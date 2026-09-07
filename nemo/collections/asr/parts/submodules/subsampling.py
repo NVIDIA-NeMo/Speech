@@ -177,6 +177,10 @@ class ConvSubsampling(torch.nn.Module):
     """Convolutional subsampling which supports VGGNet and striding approach introduced in:
     VGGNet Subsampling: Transformer-transducer: end-to-end speech recognition with self-attention (https://arxiv.org/pdf/1910.12977.pdf)
     Striding Subsampling: "Speech-Transformer: A No-Recurrence Sequence-to-Sequence Model for Speech Recognition" by Linhao Dong et al. (https://ieeexplore.ieee.org/document/8462506)
+
+    Note:
+        The 1-D stacks ("striding_conv1d", "dw_striding_conv1d") run without length masking and are
+        not padding-invariant; "lengths" only reports the valid output frames.
     Args:
         subsampling (str): The subsampling technique from {"vggnet", "striding", "dw-striding"}
         subsampling_factor (int): The subsampling factor, a power of 2 for the default layout;
@@ -832,7 +836,13 @@ class ConvSubsampling(torch.nn.Module):
             else:
                 x, lengths = self.conv(x, lengths)
         else:
-            x, lengths = self.conv(x)
+            if self.conv2d_subsampling:
+                # Chunking disabled (-1): run the masked conv stack directly.
+                x, lengths = self.conv(x, lengths)
+            else:
+                # 1-D conv stacks run without masking; keep the lengths computed above.
+                x = self.conv(x)
+                lengths = out_lengths
 
         # Flatten Channel and Frequency Axes
         if self.conv2d_subsampling:
@@ -1070,7 +1080,15 @@ class MaskedConvSequential(nn.Sequential):
     # Set by ConvSubsampling; off by default, so every other subsampling type stays on PyTorch.
     fuse_triton = False
 
-    def forward(self, x, lengths):
+    def forward(self, x, lengths=None):
+        if lengths is None:
+            # Plain pass-through, equivalent to nn.Sequential. Used by the 1-D conv
+            # stacks (striding_conv1d / dw_striding_conv1d), whose inputs are already
+            # channels-first and which do not take part in length masking.
+            for layer in self:
+                x = layer(x)
+            return x
+
         # Convert input (batch, time, features) to conv format
         x = x.unsqueeze(1)  # (batch, 1, time, features)
         current_lengths = lengths
@@ -1104,11 +1122,24 @@ class MaskedConvSequential(nn.Sequential):
             # Apply layer
             x = layer(x)
 
-            # Update lengths for stride operations with proper padding
-            if hasattr(layer, 'stride') and layer.stride != (1, 1):
-                current_lengths = calculate_conv_output_size(
-                    current_lengths, layer.kernel_size[0], layer.stride[0], _layer_padding(layer)
-                )
+            # A stride over either axis changes the shape of x, so the mask is rebuilt.
+            # Pooling layers (MaxPool2d) keep kernel_size and stride as a plain int.
+            if hasattr(layer, 'stride') and layer.stride not in (1, (1, 1)):
+                time_strided = _time_axis(layer.stride) != 1
+                if time_strided:
+                    left_pad, right_pad = _layer_padding(layer)
+                    kernel_size = _time_axis(layer.kernel_size)
+                    stride = _time_axis(layer.stride)
+                    ceil_mode = getattr(layer, 'ceil_mode', False)
+                    if ceil_mode:
+                        # Ceil-mode pooling (vggnet's MaxPool2d) emits one extra frame whenever the
+                        # floor division drops a remainder.
+                        remainder = (current_lengths + left_pad + right_pad - kernel_size) % stride
+                    current_lengths = calculate_conv_output_size(
+                        current_lengths, kernel_size, stride, (left_pad, right_pad)
+                    )
+                    if ceil_mode:
+                        current_lengths = current_lengths + (remainder != 0).long()
                 mask = self._create_mask(x, current_lengths.long())
 
         return x, current_lengths, mask

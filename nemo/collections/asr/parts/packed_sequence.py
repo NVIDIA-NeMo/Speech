@@ -264,7 +264,14 @@ def split_encoder_output(packed: PackedEncoderActivations) -> tuple[Tensor, ...]
     """Return one unpadded ``(T_i, D)`` view per utterance."""
 
     offsets = packed.cu_seqlens.tolist()
-    return tuple(packed.data[offsets[i] : offsets[i + 1]] for i in range(packed.batch_size))
+    # One ``split`` instead of per-utterance slicing: a slice's backward zero-fills a full-size gradient and adds
+    # into it, so N slices cost O(N * total) in backward (measured: ~10% of an H100 SALM step with hundreds of
+    # utterances); split's backward is a single concatenation. Same views, same values.
+    sizes = [offsets[i + 1] - offsets[i] for i in range(packed.batch_size)]
+    head = offsets[0] if offsets else 0
+    tail = packed.data.shape[0] - (offsets[-1] if offsets else 0)
+    pieces = packed.data.split([head] + sizes + [tail]) if (head or tail) else packed.data.split(sizes)
+    return tuple(pieces[1 : 1 + len(sizes)]) if (head or tail) else tuple(pieces)
 
 
 def packed_sequence_ids(packed: PackedEncoderActivations) -> Tensor:

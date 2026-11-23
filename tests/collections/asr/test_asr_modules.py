@@ -985,3 +985,22 @@ class TestASRModulesBasicTests:
 
         # assert vocab size
         assert jointnet.num_classes_with_blank == vocab_size + 1
+
+
+@pytest.mark.unit
+def test_split_encoder_output_matches_slicing_in_values_and_gradients():
+    lengths = torch.tensor([3, 0, 5, 1])
+    data = torch.randn(int(lengths.sum()), 4, requires_grad=True)
+    packed = pack_encoder_output(torch.zeros(len(lengths), int(lengths.max()), 4), lengths).with_data(data)
+    offsets = packed.cu_seqlens.tolist()
+    reference = [data[offsets[i] : offsets[i + 1]] for i in range(len(lengths))]
+
+    pieces = split_encoder_output(packed)
+
+    assert [p.shape[0] for p in pieces] == lengths.tolist()
+    weights = [torch.randn_like(p) for p in pieces]
+    (grad,) = torch.autograd.grad(sum((p * w).sum() for p, w in zip(pieces, weights)), data)
+    (expected,) = torch.autograd.grad(sum((r * w).sum() for r, w in zip(reference, weights)), data)
+    torch.testing.assert_close(grad, expected, rtol=0, atol=0)
+    for piece, ref in zip(pieces, reference):
+        assert torch.equal(piece, ref)

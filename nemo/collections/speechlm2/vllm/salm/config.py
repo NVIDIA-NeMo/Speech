@@ -46,6 +46,12 @@ _HYBRID_ARCHITECTURES = frozenset(
     }
 )
 
+# Non-hybrid backbones whose vLLM model reads its own ``layer_types`` (e.g. sliding / full attention and MLP-only
+# blocks), so the all-attention ``layer_types`` shim below must not overwrite them. They are served by the non-hybrid
+# outer class instead, which keeps vLLM off the hybrid KV-cache path.
+_OWN_LAYER_TYPES_ARCHITECTURES = frozenset({"DoryForCausalLM"})
+NON_HYBRID_SPEECHLM_ARCHITECTURE = "NeMoSpeechLMNonHybridForConditionalGeneration"
+
 # The audio locator tag this plugin supports. Hardcoded because vLLM's
 # class-level ``get_placeholder_str`` interface (used during chat-template
 # prompt assembly) cannot read per-checkpoint config. ``audio_locator_tag``
@@ -66,6 +72,21 @@ _MTP_BLOCK_TYPE_TO_VLLM_SYMBOL = {
     "attention": "*",
     "moe": "E",
 }
+
+
+def _make_backbone_config(model_type: str, config: dict) -> PretrainedConfig:
+    """Build the backbone config with vLLM's config class when vLLM registers one, else with Transformers.
+
+    This is vLLM's own precedence: its model implementation reads the attributes of its registered config class,
+    which can differ from a Transformers class of the same ``model_type``. vLLM's config classes are strict
+    dataclasses that reject explicit ``None`` values; NeMo exports write ``None`` for "use the default", so those
+    keys are dropped for them.
+    """
+    from vllm.transformers_utils.config import _CONFIG_REGISTRY
+
+    if model_type in _CONFIG_REGISTRY:
+        return _CONFIG_REGISTRY[model_type](**{k: v for k, v in config.items() if v is not None})
+    return AutoConfig.for_model(model_type, **config)
 
 
 def _is_hybrid_backend(architectures: list[str]) -> bool:
@@ -334,7 +355,7 @@ class NeMoSpeechLMConfig(PretrainedConfig):
             model_type = embedded_config.pop("model_type", None)
             if not model_type:
                 raise ValueError("NeMo SpeechLM llm_config must declare model_type.")
-            self.text_config = AutoConfig.for_model(model_type, **embedded_config)
+            self.text_config = _make_backbone_config(model_type, embedded_config)
         self.pe_encoder_path = pe_encoder_path
         self.pe_encoder_config = pe_encoder_config
         self.pe_encoder_overrides = pe_encoder_overrides
@@ -359,6 +380,7 @@ class NeMoSpeechLMConfig(PretrainedConfig):
                 f"routing ambiguous."
             )
         self.is_hybrid = _is_hybrid_backend(raw_archs)
+        self.keeps_layer_types = bool(set(raw_archs) & _OWN_LAYER_TYPES_ARCHITECTURES)
 
         if self.is_hybrid:
             # Normalize to vLLM's official NemotronH architecture name.
@@ -374,6 +396,8 @@ class NeMoSpeechLMConfig(PretrainedConfig):
                 if not hasattr(self.text_config, "layer_norm_epsilon"):
                     raise ValueError("NemotronH config must define layer_norm_epsilon.")
                 self.text_config.rms_norm_eps = self.text_config.layer_norm_epsilon
+        elif self.keeps_layer_types:
+            self.architectures = [NON_HYBRID_SPEECHLM_ARCHITECTURE]
         else:
             # All-attention ``layer_types`` makes vLLM's runtime
             # ``ModelConfig.is_hybrid`` property return False for transformer

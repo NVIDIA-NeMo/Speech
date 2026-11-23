@@ -3282,3 +3282,102 @@ class _FakeTokenizer:
 
     def encode(self, prompt, add_special_tokens=True):
         return list(range(max(1, len(prompt.split()))))
+
+
+def _has_vllm_config(model_type: str) -> bool:
+    if not _HAS_VLLM:
+        return False
+    from vllm.transformers_utils.config import _CONFIG_REGISTRY
+
+    return model_type in _CONFIG_REGISTRY
+
+
+@pytest.mark.skipif(not (_HAS_CONFIG and _has_vllm_config("dory")), reason="vLLM with Dory support not available")
+class TestDoryBackbone:
+    """Dory backbones: vLLM's config class, own ``layer_types``, non-hybrid outer class, weight names."""
+
+    _LLM_CONFIG = {
+        "model_type": "dory",
+        "architectures": ["DoryForCausalLM"],
+        "vocab_size": 100,
+        "hidden_size": 64,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "num_hidden_layers": 4,
+        "layer_types": ["sliding_attention", "mlp", "full_attention", "mlp"],
+        "n_recurrent_loops": 2,
+        "rope_theta": None,  # NeMo exports write None for "use the default"; vLLM's dataclass rejects it
+    }
+
+    def _config(self):
+        return NeMoSpeechLMConfig(**_DEFAULT_CONFIG_KWARGS, llm_config=dict(self._LLM_CONFIG))
+
+    def test_uses_vllm_config_class_and_keeps_layer_types(self):
+        from vllm.transformers_utils.config import _CONFIG_REGISTRY
+
+        cfg = self._config()
+        assert isinstance(cfg.text_config, _CONFIG_REGISTRY["dory"])
+        assert cfg.text_config.layer_types == self._LLM_CONFIG["layer_types"]
+        assert cfg.text_config.n_recurrent_loops == 2
+        assert not cfg.is_hybrid and cfg.keeps_layer_types
+        assert cfg.architectures == [_config_module.NON_HYBRID_SPEECHLM_ARCHITECTURE]
+
+    def test_vllm_config_class_wins_over_transformers(self, monkeypatch):
+        # Transformers 5.24+ also defines "dory" (with decoder layers paired), but vLLM's model reads vLLM's class.
+        def transformers_config(*args, **kwargs):
+            raise AssertionError("Transformers' config must not be used for a model type vLLM registers")
+
+        monkeypatch.setattr(_config_module.AutoConfig, "for_model", transformers_config)
+        assert self._config().text_config.num_hidden_layers == self._LLM_CONFIG["num_hidden_layers"]
+
+    def test_unknown_model_type_still_raises(self):
+        with pytest.raises(ValueError):
+            NeMoSpeechLMConfig(
+                **_DEFAULT_CONFIG_KWARGS, llm_config={"model_type": "no_such_model", "architectures": ["X"]}
+            )
+
+    def test_backend_maps_names_and_pads_vocab(self):
+        import torch
+
+        from nemo.collections.speechlm2.vllm.salm.backends import DoryBackend, make_backend
+
+        cfg = self._config()
+        backend = make_backend(cfg)
+        assert isinstance(backend, DoryBackend)
+        vocab = cfg.text_config.vocab_size  # trained vocab + serving rows
+        weights = [
+            ("llm.backbone.embeddings.weight", torch.ones(100, 64)),
+            ("llm.lm_head.weight", torch.ones(100, 64)),
+            ("llm.lm_head.logit_scale", torch.ones(100)),
+            ("llm.backbone.layers.0.mixer.q_proj.weight", torch.ones(64, 64)),
+        ]
+        out = dict(backend.nemo_to_hf_llm_weights(backend.preprocess_llm_weights(weights)))
+        assert set(out) == {
+            "backbone.embeddings.weight",
+            "lm_head.weight",
+            "lm_head.logit_scale",
+            "backbone.layers.0.mixer.q_proj.weight",
+        }
+        assert out["backbone.embeddings.weight"].shape == (vocab, 64)
+        assert out["lm_head.weight"].shape == (vocab, 64)
+        assert out["lm_head.logit_scale"].shape == (vocab,)
+        assert out["backbone.layers.0.mixer.q_proj.weight"].shape == (64, 64)
+
+    def test_backend_rejects_lora(self):
+        from nemo.collections.speechlm2.vllm.salm.backends import make_backend
+
+        cfg = self._config()
+        cfg.lora = {"r": 8}
+        with pytest.raises(ValueError, match="LoRA"):
+            make_backend(cfg).preprocess_llm_weights([])
+
+    def test_non_hybrid_outer_class_opts_out_of_hybrid(self):
+        from nemo.collections.speechlm2.vllm.salm.model import (
+            NeMoSpeechLMForConditionalGeneration,
+            NeMoSpeechLMNonHybridForConditionalGeneration,
+        )
+
+        assert issubclass(NeMoSpeechLMNonHybridForConditionalGeneration, NeMoSpeechLMForConditionalGeneration)
+        assert NeMoSpeechLMNonHybridForConditionalGeneration.is_hybrid is False
+        assert NeMoSpeechLMNonHybridForConditionalGeneration.supports_mamba_prefix_caching is False

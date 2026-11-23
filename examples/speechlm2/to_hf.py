@@ -85,9 +85,16 @@ def load_checkpoint(model: torch.nn.Module, checkpoint_path: str, checkpoint_for
     if Path(checkpoint_path).is_dir():
         from torch.distributed.checkpoint import load
 
-        state_dict = {"state_dict": model.state_dict()}
+        # Transformer Engine ``_extra_state`` (FP8 scaling metadata, not weights) differs in size between an
+        # FP8-trained checkpoint and a fresh model and is not exported, so it is neither loaded nor required.
+        state_dict = {"state_dict": {k: v for k, v in model.state_dict().items() if not k.endswith("_extra_state")}}
         load(state_dict, checkpoint_id=checkpoint_path)
-        model.load_state_dict(state_dict["state_dict"])
+        missing, unexpected = model.load_state_dict(state_dict["state_dict"], strict=False)
+        missing = [k for k in missing if not k.endswith("_extra_state")]
+        if missing or unexpected:
+            raise RuntimeError(
+                f"{len(missing)} missing / {len(unexpected)} unexpected keys: {(missing or unexpected)[:3]}"
+            )
     else:
         ckpt_data = torch.load(checkpoint_path, map_location="cpu")
         model.load_state_dict(ckpt_data["state_dict"])

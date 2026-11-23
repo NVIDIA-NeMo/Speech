@@ -346,6 +346,18 @@ class LhotseDataLoadingConfig:
     # within the current epoch via the standard PyTorch state_dict / load_state_dict protocol.
     use_stateful_dataloader: bool = False
 
+    # DP-balanced packing (packed sequence sampling without bucketing, iterable datasets only). Every data-parallel
+    # rank reads the SAME example stream and packs one global step of ``world_size`` bins, each filled to
+    # ``batch_tokens`` by exact best-fit. The bins are then re-balanced in compute cost
+    # ``n + n^2 / dp_balance_quadratic_factor`` per document of ``n`` tokens (attention is quadratic in the document
+    # length; ``null`` keeps the token-balanced bins), and each rank keeps its own bin and loads data only for it.
+    # The step then lasts as long as its costliest rank instead of the rank that drew the longest documents. No
+    # communication is needed, but every rank must use the same ``num_workers``, ``seed`` and ``shard_seed``, and the
+    # pool must hold a whole global step, so use a larger ``packing_buffer_size``. Every worker packs the whole global
+    # step, so the sampler's CPU cost grows with the data-parallel world size.
+    dp_balanced_packing: bool = False
+    dp_balance_quadratic_factor: Optional[float] = 72000.0
+
 
 def resolve_excluded_speaker_ids(excluded_speaker_ids):
     """Normalize ``excluded_speaker_ids`` from a dataloader config for :class:`SpeakerFilter`.
@@ -661,10 +673,12 @@ def get_lhotse_dataloader_from_single_config(
         # We use lhotse's own worker_init_fn which leverages information such as rank, world_size,
         # worker_id, etc. to set a different random seed for each (node, worker) combination.
         # This together with infinite datasets removes the need to split data across nodes/workers.
-        _maybe_init_main_process_for_iterable(config.num_workers, global_rank, world_size, config.seed)
+        # DP-balanced packing replicates the data stream on every rank (each rank then keeps its own bin).
+        stream_rank, stream_world = (0, 1) if config.dp_balanced_packing else (global_rank, world_size)
+        _maybe_init_main_process_for_iterable(config.num_workers, stream_rank, stream_world, config.seed)
         dloader_kwargs = dict(
             dataset=StatefulIterableDatasetWrapper(dataset=dataset, sampler=sampler),
-            worker_init_fn=make_worker_init_fn(rank=global_rank, world_size=world_size, seed=config.seed),
+            worker_init_fn=make_worker_init_fn(rank=stream_rank, world_size=stream_world, seed=config.seed),
             persistent_workers=config.num_workers > 0,  # helps Lhotse Shar maintain shuffling state
         )
     else:
@@ -820,10 +834,13 @@ def get_lhotse_dataloader_from_multi_config(
         # We use lhotse's own worker_init_fn which leverages information such as rank, world_size,
         # worker_id, etc. to set a different random seed for each (node, worker) combination.
         # This together with infinite datasets removes the need to split data across nodes/workers.
-        _maybe_init_main_process_for_iterable(shared_opts.num_workers, global_rank, world_size, shared_opts.seed)
+        # DP-balanced packing replicates the data stream on every rank (each rank then keeps its own bin).
+        balanced = bool(shared_opts.get("dp_balanced_packing", False))
+        stream_rank, stream_world = (0, 1) if balanced else (global_rank, world_size)
+        _maybe_init_main_process_for_iterable(shared_opts.num_workers, stream_rank, stream_world, shared_opts.seed)
         dloader_kwargs = dict(
             dataset=StatefulIterableDatasetWrapper(dataset=dataset, sampler=sampler),
-            worker_init_fn=make_worker_init_fn(rank=global_rank, world_size=world_size, seed=shared_opts.seed),
+            worker_init_fn=make_worker_init_fn(rank=stream_rank, world_size=stream_world, seed=shared_opts.seed),
             persistent_workers=shared_opts.num_workers > 0,  # helps Lhotse Shar maintain shuffling state
         )
     else:
@@ -1064,6 +1081,8 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
             if packing_buffer_size is None:
                 packing_buffer_size = DEFAULT_PACKING_BUFFER_SIZE
             sampler_kwargs["packing_buffer_size"] = packing_buffer_size
+            if config.dp_balanced_packing:
+                raise ValueError("dp_balanced_packing is implemented for use_bucketing=false only")
         else:
             sampler_kwargs["shuffle_buffer_size"] = config.shuffle_buffer_size
         # Determine the bucket duration bins
@@ -1097,7 +1116,17 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
             if packing_buffer_size is None:
                 packing_buffer_size = DEFAULT_PACKING_BUFFER_SIZE
             sampler_kwargs["packing_buffer_size"] = packing_buffer_size
+            if config.dp_balanced_packing:
+                if not use_iterable_dataset:
+                    raise ValueError("dp_balanced_packing requires an iterable dataset (sampler in the workers)")
+                sampler_kwargs.update(
+                    dp_rank=global_rank,
+                    dp_world_size=world_size,
+                    dp_balance_quadratic_factor=config.dp_balance_quadratic_factor,
+                )
         else:
+            if config.dp_balanced_packing:
+                raise ValueError("dp_balanced_packing requires use_packed_sequence_sampling=true")
             sampler_kwargs["shuffle_buffer_size"] = config.shuffle_buffer_size
         sampler = sampler_cls(
             cuts,
@@ -1113,8 +1142,12 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
     if use_iterable_dataset:
         # Validate after sampler selection: whether the sampler shuffles depends on the selected class
         # (e.g. PackedSequenceDynamicCutSampler never shuffles), not only on ``config.shuffle``.
+        # DP-balanced packing replicates the data stream on every rank by design, so only the workers count.
         _validate_iterable_shard_seed(
-            config, source_cuts, world_size, sampler_shuffles=bool(getattr(sampler, "shuffle", False))
+            config,
+            source_cuts,
+            1 if config.dp_balanced_packing else world_size,
+            sampler_shuffles=bool(getattr(sampler, "shuffle", False)),
         )
 
     if config.concatenate_samples:

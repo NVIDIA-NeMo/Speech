@@ -3434,3 +3434,34 @@ def test_is_pe_nemo_rejects_deeply_nested_config(tmp_path):
         member.size = len(payload)
         archive.addfile(member, io.BytesIO(payload))
     assert ParallelExpertEncoderPT.is_pe_nemo(str(path)) is False
+
+
+@pytest.mark.unit
+def test_dense_diarization_in_budget_matches_single_padded_call():
+    from types import SimpleNamespace
+
+    import torch
+
+    from nemo.collections.asr.modules.parallel_expert_encoder import ParallelExpertEncoder
+    from nemo.collections.asr.parts.packed_sequence import pack_encoder_output
+
+    torch.manual_seed(0)
+    lens = torch.tensor([7, 2, 30, 1, 12])
+    padded = torch.randn(len(lens), int(lens.max()), 4)
+    embeddings = pack_encoder_output(padded, lens)
+
+    def forward_infer(x, lengths):  # per-sample and padding-sensitive in its masking only
+        mask = (torch.arange(x.shape[1])[None, :] < lengths[:, None]).unsqueeze(-1)
+        return torch.cumsum(x * mask, dim=1).tanh()[..., :3]
+
+    cls = getattr(ParallelExpertEncoder, "__wrapped__", ParallelExpertEncoder)  # @experimental wrapper
+    pe = cls.__new__(cls)
+    torch.nn.Module.__init__(pe)
+    pe.diarization_model = SimpleNamespace(forward_infer=forward_infer)
+    pe._align_diarization_output_resolution = lambda predictions, lengths: predictions
+    proj = torch.nn.Linear(4, 4)
+    pe.diar_max_padded_frames = None
+    reference = pe._dense_diarization_in_budget(embeddings, proj)
+    for budget in (1, 13, 40):  # 1 / 13: one utterance per call or small groups; 40: groups of short utterances
+        pe.diar_max_padded_frames = budget
+        torch.testing.assert_close(pe._dense_diarization_in_budget(embeddings, proj), reference)

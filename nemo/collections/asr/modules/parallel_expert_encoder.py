@@ -1550,16 +1550,51 @@ class ParallelExpertEncoder(nn.Module):
             post_encoder = self.diarization_model.transformer_encoder
             has_post_layers = post_encoder is not None and len(post_encoder.layers) > 0
             if has_post_layers or self.diarization_model.high_resolution:
-                padded = unpack_encoder_output(embeddings)
-                if modules.encoder_proj is not None:
-                    padded = modules.encoder_proj(padded)
-                predictions = self.diarization_model.forward_infer(padded, embeddings.lengths)
-                predictions = self._align_diarization_output_resolution(predictions, embeddings.lengths)
-                return pack_encoder_output(predictions, embeddings.lengths)
+                return embeddings.with_data(self._dense_diarization_in_budget(embeddings, modules.encoder_proj))
             if post_encoder is not None and post_encoder.final_layer_norm is not None:
                 projected = post_encoder.final_layer_norm(projected)
             predictions = modules.forward_speaker_sigmoids(projected)
             return embeddings.with_data(predictions)
+
+    # Padded frames (batch x longest utterance) per dense Sortformer call. The dense head pads every utterance of a
+    # pack to the longest one: one long recording among many short ones otherwise makes a single (B, T_max, D)
+    # activation of tens of GiB. Utterances are length-sorted and grouped under this budget; the output is
+    # identical up to batch-composition numerics. ``None`` keeps the single padded call.
+    diar_max_padded_frames: Optional[int] = 32768
+
+    def _dense_diarization_in_budget(self, embeddings: PackedEncoderActivations, encoder_proj) -> torch.Tensor:
+        """Dense Sortformer head over ``embeddings`` in length-sorted sub-batches; returns packed ``(T_total, S)``."""
+        lengths = embeddings.lengths
+        budget = self.diar_max_padded_frames
+        if budget is None:
+            padded = unpack_encoder_output(embeddings)
+            if encoder_proj is not None:
+                padded = encoder_proj(padded)
+            predictions = self.diarization_model.forward_infer(padded, lengths)
+            predictions = self._align_diarization_output_resolution(predictions, lengths)
+            return pack_encoder_output(predictions, lengths).data
+        lens = lengths.tolist()
+        offsets = embeddings.cu_seqlens.tolist()
+        rows = [embeddings.data[offsets[i] : offsets[i] + n] for i, n in enumerate(lens)]
+        order = sorted(range(len(lens)), key=lambda i: lens[i])
+        out: list[Optional[torch.Tensor]] = [None] * len(lens)
+        start = 0
+        while start < len(order):
+            end = start + 1
+            # Sorted ascending: the group's padded size is (members) x (length of its last member).
+            while end < len(order) and (end - start + 1) * max(lens[order[end]], 1) <= budget:
+                end += 1
+            group = order[start:end]
+            group_lens = lengths[group]
+            padded = torch.nn.utils.rnn.pad_sequence([rows[i] for i in group], batch_first=True)
+            if encoder_proj is not None:
+                padded = encoder_proj(padded)
+            predictions = self.diarization_model.forward_infer(padded, group_lens)
+            predictions = self._align_diarization_output_resolution(predictions, group_lens)
+            for j, i in enumerate(group):
+                out[i] = predictions[j, : lens[i]]
+            start = end
+        return torch.cat(out, dim=0)
 
     def _run_asr_packed(self, features: PackedEncoderActivations) -> PackedEncoderActivations:
         """

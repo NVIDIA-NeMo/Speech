@@ -244,3 +244,27 @@ def test_configure_optimizers_with_lr_multipliers():
     assert lr_of[id(model.linear.bias)] == pytest.approx(5e-4)
     assert lr_of[id(model.conv.weight)] == pytest.approx(1e-4)
     assert id(model.conv.bias) not in lr_of
+
+
+def test_build_param_groups_mapping_spec_sets_lr_and_weight_decay():
+    import torch
+
+    from nemo.collections.speechlm2.parts.optim_setup import build_param_groups
+
+    named = [(f"{prefix}.w", torch.nn.Parameter(torch.zeros(2))) for prefix in ("llm", "perception", "other")]
+    groups = build_param_groups(
+        named,
+        {r"^llm\.": {"weight_decay": 0.0}, r"^perception\.": {"lr_multiplier": 3.0, "weight_decay": 0.05}},
+        base_lr=1e-4,
+    )
+    got = sorted((round(g["lr"], 12), g.get("weight_decay", -1.0), len(g["params"])) for g in groups)
+    assert got == [(1e-4, -1.0, 1), (1e-4, 0.0, 1), (3e-4, 0.05, 1)]  # -1: optimizer default weight decay
+
+
+def test_build_param_groups_rejects_unknown_mapping_keys():
+    import torch
+
+    from nemo.collections.speechlm2.parts.optim_setup import build_param_groups
+
+    with pytest.raises(ValueError, match="unknown keys"):
+        build_param_groups([("llm.w", torch.nn.Parameter(torch.zeros(2)))], {r"^llm\.": {"lr": 2.0}}, base_lr=1e-4)

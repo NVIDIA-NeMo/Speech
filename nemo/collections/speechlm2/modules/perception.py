@@ -45,6 +45,9 @@ def _configure_short_recording_spec_augment(spec_augmentation: nn.Module | None,
 class AudioPerceptionModule(NeuralModule, Exportable):
     """Audio perception module that consists of audio encoder(s) and modality adapter."""
 
+    # Sphere-projection radius of the output embeddings (see ``__init__``); ``None`` disables it.
+    output_norm: float | str | None = None
+
     @property
     def token_equivalent_duration(self) -> float:
         """
@@ -118,6 +121,10 @@ class AudioPerceptionModule(NeuralModule, Exportable):
             self.proj = nn.Linear(cfg.modality_adapter.d_model, cfg.output_dim)
         else:
             self.proj = nn.Identity()
+        # Optional sphere projection of the output embeddings onto a fixed L2 norm, for LLMs whose input embeddings
+        # live on a sphere (nGPT-style backbones). A float radius, or "auto" (resolved by the SALM model to the LLM's
+        # mean input-embedding norm before use). ``None`` (default) is a no-op.
+        self.output_norm = cfg.get("output_norm", None)
         # Optional Rotary Time Embedding (ROTE), applied to the encoder output features
         # at the entrance of the modality adapter. ``None`` (default) is a no-op.
         self.rote = self.from_config_dict(cfg.rote) if cfg.get("rote") is not None else None
@@ -250,7 +257,7 @@ class AudioPerceptionModule(NeuralModule, Exportable):
         encoded, encoded_len = self.modality_adapter(audio_signal=encoder_emb, length=encoded_len)
 
         # b, c, t -> b, t, c
-        encoded = self.proj(encoded.transpose(1, 2))
+        encoded = self._project(encoded.transpose(1, 2))
         result = (encoded, encoded_len)
         if return_encoder_emb:
             result += (encoder_emb.transpose(1, 2),)
@@ -303,7 +310,36 @@ class AudioPerceptionModule(NeuralModule, Exportable):
                 )
             encoder_kwargs["spk_targets"] = spk_targets
         encoded = self.encoder.forward_sequence_packed(**encoder_kwargs)
-        return encoded.with_data(self.proj(encoded.data))
+        return encoded.with_data(self._project(encoded.data))
+
+    def _project(self, x: torch.Tensor) -> torch.Tensor:
+        """Output projection, then the optional sphere projection onto ``output_norm``."""
+        x = self.proj(x)
+        if self.output_norm is None:
+            return x
+        if isinstance(self.output_norm, str):
+            raise ValueError(f"perception.output_norm={self.output_norm!r} must be resolved to a radius before use")
+        return sphere_project(x, float(self.output_norm))
+
+
+def sphere_project(x: torch.Tensor, radius: float) -> torch.Tensor:
+    """L2-normalize the last dim in (at least) fp32 and scale it to ``radius``; the result is cast back to ``x.dtype``.
+
+    Rows are first divided by their (detached) max-abs value, so the squared norm can neither underflow nor overflow
+    in fp32 for any finite row; the projection is scale-invariant, so this changes neither the value nor the
+    gradient. An exactly zero row has no direction: it maps to zero with zero gradient (never NaN/inf).
+    """
+    with torch.autocast(x.device.type, enabled=False):
+        y = x.double() if x.dtype == torch.float64 else x.float()
+        amax = y.detach().abs().amax(-1, keepdim=True)
+        nonzero = amax > 0
+        z = y / torch.where(nonzero, amax, torch.ones_like(amax))  # exact for subnormal rows too
+        # After the max-abs scaling a non-zero row has an entry of exactly +-1 and squared norm in [1, dim]: no
+        # under/overflow, and the clamp is an identity (with gradient: clamp passes it at the boundary).
+        z = z * (radius * torch.rsqrt(z.square().sum(-1, keepdim=True).clamp(min=1.0)))
+        # Zero rows: output 0 with zero gradient (``where`` selects in backward; it never multiplies inf by 0).
+        y = torch.where(nonzero, z, torch.zeros_like(z))
+    return y.to(x.dtype)
 
 
 def _sequence_packed_unsupported_reason(encoder: nn.Module) -> str:

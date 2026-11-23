@@ -50,7 +50,8 @@ def configure_optimizers(model: LightningModule):
         ``lr = optimizer.lr * multiplier``. Useful when submodules need different rates -- e.g.
         adapting a speech encoder to a new acoustic condition wants a larger step than the LoRA
         adapters on a frozen LLM. Patterns are tried in order; the first match wins, and anything
-        unmatched stays at the base LR.
+        unmatched stays at the base LR. A pattern may instead map to ``{lr_multiplier: float,
+        weight_decay: float}`` (either key optional) to also override that group's weight decay.
 
     Returns:
         PyTorch Lightning Trainer-compatible dict with structure::
@@ -186,34 +187,53 @@ def build_param_groups(
     base_lr: float,
 ) -> list[dict]:
     """
-    Split trainable parameters into optimizer groups with per-group learning rates.
+    Split trainable parameters into optimizer groups with per-group learning rates (and weight decay).
 
     Args:
         named_parameters: ``(name, parameter)`` pairs for the trainable parameters.
-        lr_multipliers: mapping of regex pattern -> multiplier applied to ``base_lr``.
-            The first matching pattern wins; unmatched parameters keep ``base_lr``.
+        lr_multipliers: mapping of regex pattern -> multiplier applied to ``base_lr``, or -> a mapping
+            ``{lr_multiplier: float, weight_decay: float}`` (either key optional) to also override the group's
+            weight decay. The first matching pattern wins; unmatched parameters keep ``base_lr`` and the optimizer's
+            weight decay.
         base_lr: the optimizer's configured learning rate.
 
     Returns:
         A list of parameter-group dicts suitable for a PyTorch optimizer.
     """
-    compiled = [(re.compile(pat), float(mult)) for pat, mult in lr_multipliers.items()]
+    compiled = []
+    for pat, spec in lr_multipliers.items():
+        if isinstance(spec, (int, float)):
+            mult, wd = float(spec), None
+        else:
+            unknown = set(spec.keys()) - {"lr_multiplier", "weight_decay"}
+            if unknown:
+                raise ValueError(f"lr_multipliers[{pat!r}]: unknown keys {sorted(unknown)}")
+            mult = float(spec.get("lr_multiplier", 1.0))
+            wd = spec.get("weight_decay", None)
+            wd = None if wd is None else float(wd)
+        compiled.append((re.compile(pat), mult, wd))
     groups = {}
     for name, param in named_parameters:
-        mult = 1.0
-        for pat, m in compiled:
+        key = (1.0, None)
+        for pat, m, wd in compiled:
             if pat.match(name) is not None:
-                mult = m
+                key = (m, wd)
                 break
-        groups.setdefault(mult, []).append(param)
+        groups.setdefault(key, []).append(param)
     out = []
-    for mult, params in sorted(groups.items()):
+    for (mult, wd), params in sorted(
+        groups.items(), key=lambda kv: (kv[0][0], -1.0 if kv[0][1] is None else kv[0][1])
+    ):
         n_elem = sum(p.numel() for p in params)
+        group = {"params": params, "lr": base_lr * mult}
+        if wd is not None:
+            group["weight_decay"] = wd
         logging.info(
-            f" | > optimizer group: lr={base_lr * mult:.3e} (x{mult}) "
-            f"{len(params)} tensors, {n_elem/1e6:.1f}M params"
+            f" | > optimizer group: lr={base_lr * mult:.3e} (x{mult})"
+            + (f" weight_decay={wd}" if wd is not None else "")
+            + f" {len(params)} tensors, {n_elem/1e6:.1f}M params"
         )
-        out.append({"params": params, "lr": base_lr * mult})
+        out.append(group)
     return out
 
 

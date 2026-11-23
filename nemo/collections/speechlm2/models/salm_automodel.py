@@ -21,9 +21,9 @@ from typing import Any
 import torch
 import torch.distributed as dist
 from lightning import LightningModule
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, OmegaConf, open_dict
 from torch import Tensor
-from torch.distributed.fsdp import fully_shard, register_fsdp_forward_method
+from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard, register_fsdp_forward_method
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor.parallel import loss_parallel
 from transformers import GenerationConfig
@@ -169,10 +169,20 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         it first to all-gather the complete embedding table — the same operation
         FSDP2 performs inside the LLM's forward pass.
         """
-        weight = self.embed_tokens.weight
+        weight = self._in_compute_dtype(self.embed_tokens.weight)
         if isinstance(weight, DTensor):
             weight = weight.full_tensor()
         return torch.nn.functional.embedding(input_ids, weight)
+
+    def _in_compute_dtype(self, weight: torch.Tensor) -> torch.Tensor:
+        """Cast a weight read outside its FSDP2 module's forward to the compute dtype.
+
+        With ``model.param_dtype`` different from the compute dtype, FSDP2 casts parameters only for the forward
+        of the module that owns them; the embedding table and the fused-CE LM head are read directly, so they get
+        the same cast here (on the shard, before any gather; gradients flow back to the stored dtype).
+        """
+        dtype = getattr(self, "_weight_compute_dtype", None)
+        return weight if dtype is None or weight.dtype == dtype else weight.to(dtype)
 
     @property
     def text_vocab_size(self):
@@ -552,7 +562,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
                 lm_head = self.llm.get_output_embeddings() if hasattr(self.llm, "get_output_embeddings") else None
                 if lm_head is None:
                     lm_head = self.llm.lm_head
-                lm_weight = lm_head.weight
+                lm_weight = self._in_compute_dtype(lm_head.weight)
             loss_sum = fused_linear_cross_entropy(
                 hidden_states,
                 target_ids,
@@ -614,7 +624,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
             lm_head = self.llm.get_output_embeddings() if hasattr(self.llm, "get_output_embeddings") else None
             if lm_head is None:
                 lm_head = self.llm.lm_head
-            shared_lm_weight = main_materialize(lm_head.weight, grad_reduce_group=dp_group)
+            shared_lm_weight = main_materialize(self._in_compute_dtype(lm_head.weight), grad_reduce_group=dp_group)
 
         with loss_parallel():
             loss_sum, logits = self._compute_training_cross_entropy_sum(
@@ -1468,6 +1478,13 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         elif hasattr(self.cfg, 'torch_dtype') and self.cfg.torch_dtype is not None:
             td = self.cfg.torch_dtype
             dtype = getattr(torch, td) if isinstance(td, str) else td
+        # ``param_dtype`` (e.g. float32) stores the parameters in another dtype than the compute dtype above; FSDP2
+        # casts them to the compute dtype for forward/backward. Needed by optimizers that update the parameters
+        # in place without fp32 master copies (e.g. Muon), whose small updates would otherwise round away in bf16.
+        param_dtype = self.cfg.get("param_dtype", None)
+        param_dtype = dtype if param_dtype is None else getattr(torch, param_dtype)
+        if param_dtype != dtype and self.cfg.get("perception_freeze_config") is not None:
+            raise ValueError("model.param_dtype cannot be combined with model.perception_freeze_config")
 
         if activation_checkpointing_perception is None and self._trainer is not None:
             activation_checkpointing_perception = getattr(
@@ -1581,7 +1598,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         self.llm = load_pretrained_automodel_llm(
             self.cfg.pretrained_llm,
             pretrained_weights=pretrained_llm_weights,
-            dtype=dtype,
+            dtype=param_dtype,
             trust_remote_code=self.cfg.get("trust_remote_code", False),
             **automodel_kwargs,
         )
@@ -1610,6 +1627,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
 
         # Fix projection dim for pretrained_weights=False (config output_dim may not match LLM)
         update_perception_output_dim(self)
+        self._resolve_perception_output_norm()
 
         # Apply LoRA adapters to the LLM.
         # When device_mesh is set, LoRA was already applied inside automodel's
@@ -1625,7 +1643,19 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         # Without an explicit freeze policy, preserve the existing SFT defaults.
         perception_freeze_config = self.cfg.get("perception_freeze_config")
         if perception_freeze_config is None:
-            if dtype != torch.float32 and device_mesh is not None:
+            if param_dtype != dtype and device_mesh is not None:
+                # Parameters stay in param_dtype and FSDP2 casts them to the compute dtype, as the LLM's policy does;
+                # floating buffers (e.g. mel filterbanks) take the compute dtype directly, as with a uniform cast.
+                self.perception.to(dtype=param_dtype)
+                for buf in self.perception.buffers():
+                    if buf.is_floating_point():
+                        buf.data = buf.data.to(dtype)
+                if perception_mixed_precision is None:
+                    perception_mixed_precision = MixedPrecisionPolicy(
+                        param_dtype=dtype, reduce_dtype=torch.float32, cast_forward_inputs=False
+                    )
+                self._weight_compute_dtype = dtype
+            elif dtype != torch.float32 and device_mesh is not None:
                 self.perception.to(dtype=dtype)
         else:
             from nemo_automodel.components.models.common.utils import prepare_frozen_parameters_for_sharding
@@ -1666,7 +1696,9 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         else:
             fsdp_mesh = device_mesh["dp"]
 
-        if fsdp_mesh.size() > 1:
+        # With ``param_dtype`` the perception must be FSDP2-wrapped even on one rank: its mixed-precision policy is
+        # what casts the stored parameters to the compute dtype.
+        if fsdp_mesh.size() > 1 or param_dtype != dtype:
             self._use_fsdp = True
             self.perception = _fully_shard_perception(
                 self.perception,
@@ -1690,6 +1722,20 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         maybe_load_pretrained_models(self)
 
         self._apply_mtp_training_mode(mtp_training_mode)
+
+    def _resolve_perception_output_norm(self) -> None:
+        """Resolve ``perception.output_norm: auto`` to the LLM's mean input-embedding norm.
+
+        The radius is written back to ``cfg.perception.output_norm``: exports and ``from_pretrained`` rebuild the
+        perception before (or without) loading the trained LLM weights, so they must not recompute it.
+        """
+        if getattr(self.perception, "output_norm", None) != "auto":
+            return
+        norm = self.embed_tokens.weight.detach().float().norm(dim=-1).mean()
+        self.perception.output_norm = float(norm.full_tensor() if isinstance(norm, DTensor) else norm)
+        with open_dict(self.cfg):
+            self.cfg.perception.output_norm = self.perception.output_norm
+        logging.info(f"perception.output_norm=auto -> {self.perception.output_norm:.4f} (mean LLM embedding norm)")
 
     @property
     def oomptimizer_schema(self) -> dict:

@@ -190,6 +190,22 @@ counted in optimizer steps, so gradient accumulation does not increase the
 collection frequency. Leave it ``null`` unless profiling shows GC-related rank
 stragglers.
 
+**Parameter storage dtype:**
+
+.. code-block:: yaml
+
+    model:
+      # Store the LLM and perception parameters in this dtype; compute stays in the
+      # trainer precision (e.g. bf16). null (default) stores parameters in the compute dtype.
+      param_dtype: float32
+
+With ``param_dtype`` different from the compute dtype, the FSDP2 mixed-precision policies
+cast the stored parameters to the compute dtype for forward and backward (the perception is
+FSDP2-wrapped even on a single rank for this). Use it with optimizers that update parameters
+in place without fp32 master weights, such as ``nemo.core.optim.muon.Muon``: their small
+updates would otherwise round away in bf16 storage. It cannot be combined with
+``perception_freeze_config``.
+
 **MoE training:**
 
 .. code-block:: yaml
@@ -508,7 +524,9 @@ Model Parameters
 - **lr_multipliers**: Optional mapping of parameter-name regex to learning-rate multiplier, e.g.
   ``{"perception\\..*": 10.0}``. Matching parameters get their own optimizer parameter group with
   ``lr = optimizer.lr * multiplier``; the first matching pattern wins and unmatched parameters keep the
-  base learning rate.
+  base learning rate. A pattern may instead map to ``{lr_multiplier: <float>, weight_decay: <float>}``
+  (either key optional) to also override that group's weight decay, e.g.
+  ``{"^perception\\.": {lr_multiplier: 3.0, weight_decay: 0.05}}``.
 - **pe_encoder_path**: Path to a standalone ParallelExpertEncoder ``.nemo`` bundle (or a pretrained model
   id) to mount as the perception encoder. Optional **pe_encoder_overrides** adjust the bundle's runtime
   settings, not its architecture: the speaker-feature contract, normalization, chunking, and
@@ -523,6 +541,10 @@ Model Parameters
 Perception Module
 ^^^^^^^^^^^^^^^^^
 
+- **output_norm**: Optional projection of the perception outputs onto a sphere of this L2 radius, for LLMs
+  whose input embeddings are normalized (nGPT-style backbones). ``auto`` uses the mean L2 norm of the LLM's
+  input-embedding rows (``SALMAutomodel``) and stores the resolved value in the config. ``null`` (default)
+  disables it.
 - **self_attention_model**: Type of attention mechanism ("rel_pos" or "abs_pos")
 - **att_context_size**: Context window size for attention ([left, right])
 - **conv_context_size**: Context type for convolutions ("causal" or "regular")

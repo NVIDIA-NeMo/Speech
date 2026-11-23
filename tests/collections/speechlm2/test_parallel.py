@@ -60,7 +60,7 @@ class TestAutomodelParallelStrategy:
         class Model:
             def load_state_dict(self, state_dict, strict):
                 assert state_dict == {}
-                assert strict is True
+                return [], []
 
         class Reader:
             def __init__(self, path):
@@ -95,6 +95,35 @@ class TestAutomodelParallelStrategy:
         strategy._checkpoint_keepalive = None
         gc.collect()
         assert checkpoint_ref() is None
+
+    @pytest.mark.parametrize("missing, raises", [(["proj._extra_state"], False), (["proj.weight"], True)])
+    def test_resume_skips_transformer_engine_extra_state(self, monkeypatch, tmp_path, missing, raises):
+        # FP8 metadata is empty in a fresh process and non-empty in the checkpoint: it must not be requested from DCP.
+        requested = {}
+
+        class Model:
+            def load_state_dict(self, state_dict, strict):
+                assert strict is False
+                return missing, []
+
+        strategy = AutomodelParallelStrategy()
+        strategy._model = Model()
+        strategy._lightning_module = SimpleNamespace(strict_loading=True)
+        strategy._optimizers = []
+        strategy.broadcast = lambda path: path
+        monkeypatch.setattr(lightning_model_parallel, "_is_sharded_checkpoint", lambda path: path == tmp_path)
+        monkeypatch.setattr(dcp, "FileSystemReader", lambda path: SimpleNamespace(read_metadata=lambda: object()))
+        monkeypatch.setattr(dcp, "load", lambda state, checkpoint_id: requested.update(state["state_dict"]))
+        monkeypatch.setattr(
+            dcp_state_dict, "get_model_state_dict", lambda model: {"proj.weight": 1, "proj._extra_state": 2}
+        )
+        monkeypatch.setattr("torch.load", lambda path, weights_only=None: {})
+        if raises:
+            with pytest.raises(RuntimeError, match="missing"):
+                strategy.load_checkpoint(tmp_path)
+        else:
+            strategy.load_checkpoint(tmp_path)
+        assert set(requested) == {"proj.weight"}
 
     def test_accepts_activation_checkpointing_flags(self):
         strategy = AutomodelParallelStrategy(

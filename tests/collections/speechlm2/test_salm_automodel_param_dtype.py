@@ -147,6 +147,15 @@ def test_output_norm_fixed_radius_is_kept(monkeypatch):
     assert model.perception.output_norm == 2.5
 
 
+@pytest.mark.parametrize("te_fp8, expected", [(None, 1), (object(), 16)])
+def test_packed_token_alignment_covers_fp8_weight_gradient_gemm(te_fp8, expected):
+    model = salm_module.SALMAutomodel.__new__(salm_module.SALMAutomodel)
+    torch.nn.Module.__init__(model)
+    model.llm = SimpleNamespace(backend=SimpleNamespace(te_fp8=te_fp8))
+    # FP8 weight-gradient GEMMs use the token count as the leading dimension: cuBLASLt needs it divisible by 16.
+    assert model._packed_token_alignment() == expected
+
+
 def _perception_projection(output_norm):
     perception = AudioPerceptionModule.__new__(AudioPerceptionModule)
     torch.nn.Module.__init__(perception)

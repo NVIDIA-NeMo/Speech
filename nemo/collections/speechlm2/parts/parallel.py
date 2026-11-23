@@ -281,7 +281,8 @@ class AutomodelParallelStrategy(ModelParallelStrategy):
     def load_checkpoint(self, checkpoint_path, weights_only: Optional[bool] = None):
         """Load DCP optimizer state while preserving lazy-state semantics.
 
-        Model tensors remain strict. Optimizer loading alone permits a complete
+        Model tensors remain strict, except for Transformer Engine ``_extra_state`` FP8 metadata, which is not
+        restored. Optimizer loading alone permits a complete
         per-parameter state to be absent when the parameter never received a
         gradient before the save; partial states and missing optimizer metadata
         remain hard errors.
@@ -303,9 +304,20 @@ class AutomodelParallelStrategy(ModelParallelStrategy):
 
         assert self.model is not None
         assert self.lightning_module is not None
-        module_state = {"state_dict": get_model_state_dict(self.model)}
+        # Transformer Engine ``_extra_state`` entries are FP8 scaling metadata (bytes) whose size depends on whether
+        # FP8 has run in this process yet (empty before the first FP8 step), so DCP cannot load them into a fresh
+        # model. Current / block scaling recipes keep no amax history, so they are rebuilt on the first step.
+        module_state = {
+            "state_dict": {k: v for k, v in get_model_state_dict(self.model).items() if not k.endswith("_extra_state")}
+        }
         load(module_state, checkpoint_id=path)
-        self.model.load_state_dict(module_state["state_dict"], strict=self.lightning_module.strict_loading)
+        missing, unexpected = self.model.load_state_dict(module_state["state_dict"], strict=False)
+        missing = [k for k in missing if not k.endswith("_extra_state")]
+        if self.lightning_module.strict_loading and (missing or unexpected):
+            raise RuntimeError(
+                f"Checkpoint {path}: {len(missing)} missing / {len(unexpected)} unexpected model keys, "
+                f"e.g. {(missing or unexpected)[:3]}"
+            )
 
         metadata = FileSystemReader(path).read_metadata()
         for idx, optimizer in enumerate(self.optimizers):

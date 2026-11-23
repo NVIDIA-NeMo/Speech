@@ -151,6 +151,15 @@ class SALMAutomodel(LightningModule, HFHubMixin):
             return 1
         return int(device_mesh["cp"].size())
 
+    def _packed_token_alignment(self) -> int:
+        """Multiple that packed LLM token counts are padded to.
+
+        FP8 GEMMs need the token count divisible by 16: the forward only needs 8, but the weight-gradient GEMM uses
+        the token dimension as its leading dimension (cuBLASLt: ``lda % 16 == 0``).
+        """
+        te_fp8 = getattr(getattr(self.llm, "backend", None), "te_fp8", None)
+        return 16 if te_fp8 is not None else 1
+
     @property
     def embed_tokens(self):
         """Navigate to the LLM's embedding layer (kept inside the LLM)."""
@@ -419,8 +428,6 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         if self.cfg.get("packed_sequences", False):
             from nemo.collections.speechlm2.parts.packed_sequences import prepare_packed_llm_inputs
 
-            te_fp8 = getattr(getattr(self.llm, "backend", None), "te_fp8", None)
-
             ans = prepare_packed_llm_inputs(
                 input_ids=batch["input_ids"],
                 text_embs=None,
@@ -432,7 +439,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
                 mtp_num_depths=self._mtp_num_depths if include_mtp_inputs else 0,
                 embed_tokens=self._embed_tokens,
                 text_cu_seqlens=batch.get("text_cu_seqlens"),
-                token_alignment=8 if te_fp8 is not None else 1,
+                token_alignment=self._packed_token_alignment(),
             )
             if dummy_audio_loss is not None:
                 ans["dummy_audio_loss"] = dummy_audio_loss

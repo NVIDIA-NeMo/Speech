@@ -31,11 +31,16 @@ so one learning-rate schedule drives both with a fixed ratio.
 from typing import Any, Callable, Dict, Iterable, Optional, Sequence, Tuple, Union
 
 import torch
+from torch.distributed.tensor import DTensor
+from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 from torch.optim.optimizer import Optimizer
 
 __all__ = ['Muon', 'update_scale', 'zeropower_via_newtonschulz5']
 
-SCALE_MODES = ('fan_in', 'fan_out', 'none')
+SCALE_MODES = ('fan_in', 'fan_out', 'rms', 'none')
+# Moonlight (Liu et al., 2025, https://arxiv.org/abs/2502.16982): 0.2 * sqrt(max(rows, columns)) gives the orthogonalized
+# update the root mean square 0.2 of a typical AdamW update, so AdamW learning rates and weight decay carry over.
+RMS_MATCH = 0.2
 
 
 class Muon(Optimizer):
@@ -62,6 +67,8 @@ class Muon(Optimizer):
     gives every update the root mean square ``1 / sqrt(fan_in)`` (the modded-nanogpt convention).
     ``'fan_out'`` uses ``sqrt(max(1, columns / rows))``, the root mean square ``1 / sqrt(fan_out)``,
     which is the same rule applied to the transposed ``(in, out)`` layout of other frameworks.
+    ``'rms'`` uses ``0.2 * sqrt(max(rows, columns))``, the root mean square ``0.2`` of an AdamW update
+    (the Moonlight convention), so a learning rate tuned for AdamW can be reused.
     ``'none'`` applies no factor.
     The same matrix in the two layouts receives the same update, transposed, when the two modes are paired,
     up to the bfloat16 rounding of the Newton-Schulz iteration.
@@ -71,6 +78,11 @@ class Muon(Optimizer):
     and by ``1 - lr * adam_lr_ratio * weight_decay`` for AdamW parameters,
     so the relative decay per step is the same fraction of the respective learning rate;
     set ``weight_decay: 0.0`` on a parameter group to exclude it.
+
+    Sharded parameters (``DTensor``, e.g. FSDP2) are orthogonalized as whole matrices:
+    every rank all-gathers the bfloat16 update of each Muon matrix, runs the Newton-Schulz iteration on it
+    and applies its own shard of the result, so the update equals the unsharded one.
+    The iteration is repeated on every rank, which is cheap next to the forward and backward pass.
 
     Args:
         params: iterable of parameters or of parameter-group dicts
@@ -257,6 +269,8 @@ def update_scale(shape: Sequence[int], scale_mode: str) -> float:
         return max(1.0, rows / columns) ** 0.5
     if scale_mode == 'fan_out':
         return max(1.0, columns / rows) ** 0.5
+    if scale_mode == 'rms':
+        return RMS_MATCH * max(rows, columns) ** 0.5
     if scale_mode == 'none':
         return 1.0
     raise ValueError(f"Unknown scale_mode {scale_mode!r}, expected one of {SCALE_MODES}")
@@ -279,11 +293,20 @@ def _muon_update(
     buf = state['momentum_buffer']
     buf.mul_(momentum).add_(grad)
     update = grad.add(buf, alpha=momentum) if nesterov else buf
+    sharded = isinstance(update, DTensor)
+    if sharded:
+        # The whole matrix (bfloat16, as the iteration runs in bfloat16 anyway); every rank keeps its own shard below.
+        update = update.to(torch.bfloat16).full_tensor()
     matrix = update if update.ndim == 2 else update.reshape(update.size(0), -1)
-    orthogonal = zeropower_via_newtonschulz5(matrix, steps=ns_steps)
+    orthogonal = zeropower_via_newtonschulz5(matrix, steps=ns_steps).reshape_as(update)
+    target = param
+    if sharded:
+        shape, offset = compute_local_shape_and_global_offset(param.shape, param.device_mesh, param.placements)
+        orthogonal = orthogonal[tuple(slice(o, o + s) for o, s in zip(offset, shape))]
+        target = param._local_tensor
     if weight_decay != 0:
-        param.mul_(1 - lr * weight_decay)
-    param.add_(orthogonal.reshape_as(param), alpha=-lr * update_scale(matrix.shape, scale_mode))
+        target.mul_(1 - lr * weight_decay)
+    target.add_(orthogonal.to(target.dtype), alpha=-lr * update_scale(matrix.shape, scale_mode))
 
 
 def _adamw_update(

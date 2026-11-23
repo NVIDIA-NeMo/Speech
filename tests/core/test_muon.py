@@ -181,6 +181,7 @@ class TestMuon:
         assert update_scale((16, 64), 'fan_in') == 1.0
         assert update_scale((16, 64), 'fan_out') == 2.0
         assert update_scale((64, 16), 'none') == 1.0
+        assert update_scale((64, 16), 'rms') == pytest.approx(0.2 * 8.0)
 
         updates = {}
         for mode in ('fan_in', 'fan_out', 'none'):
@@ -279,3 +280,51 @@ class TestMuon:
         assert 'momentum_buffer' not in state
         # a wide embedding falls back by shape alone
         assert not Muon.selects_muon(torch.empty(8192, 16), use_muon=None, adam_dim_threshold=8192)
+
+    @pytest.mark.unit
+    def test_rms_scale_matches_adamw_update_rms(self):
+        # 'rms' (Moonlight): the update root mean square is 0.2 * lr, independent of the shape
+        for shape in ((4096, 1024), (1024, 4096), (7168, 2560)):
+            matrix = torch.nn.Parameter(torch.zeros(*shape))
+            matrix.grad = torch.randn(*shape, generator=torch.Generator().manual_seed(0))
+            Muon([matrix], lr=1.0, scale_mode='rms').step()
+            assert matrix.detach().pow(2).mean().sqrt().item() == pytest.approx(0.2, rel=0.15)
+
+    @pytest.mark.unit
+    def test_sharded_update_equals_unsharded(self):
+        # FSDP2-style row sharding over two CPU ranks: every rank's shard of the update equals the unsharded update
+        torch.multiprocessing.spawn(_sharded_worker, args=(2, _free_port()), nprocs=2, join=True)
+
+
+def _free_port() -> int:
+    import socket
+
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
+def _sharded_worker(rank: int, world_size: int, port: int) -> None:
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import Shard, distribute_tensor
+
+    dist.init_process_group('gloo', init_method=f'tcp://127.0.0.1:{port}', rank=rank, world_size=world_size)
+    try:
+        mesh = init_device_mesh('cpu', (world_size,))
+        generator = torch.Generator().manual_seed(0)
+        # 49 rows: an uneven split, as FSDP2 produces for dimensions not divisible by the world size
+        full = torch.randn(49, 32, generator=generator)
+        grads = [torch.randn(49, 32, generator=generator) for _ in range(3)]
+        reference = torch.nn.Parameter(full.clone())
+        sharded = torch.nn.Parameter(distribute_tensor(full.clone(), mesh, [Shard(0)]))
+        opt_ref = Muon([reference], lr=LR, scale_mode='rms', weight_decay=WEIGHT_DECAY)
+        opt_sh = Muon([sharded], lr=LR, scale_mode='rms', weight_decay=WEIGHT_DECAY)
+        for grad in grads:
+            reference.grad = grad.clone()
+            sharded.grad = distribute_tensor(grad.clone(), mesh, [Shard(0)])
+            opt_ref.step()
+            opt_sh.step()
+        torch.testing.assert_close(sharded.detach().full_tensor(), reference.detach(), rtol=0, atol=0)
+    finally:
+        dist.destroy_process_group()

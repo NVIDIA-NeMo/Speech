@@ -417,6 +417,8 @@ def test_configure_codec_reference_speaker_encoder_updates_separate_tower_config
     updated = json.loads((tmp_path / "codec_encoder.json").read_text())
     assert "use_speaker_encoder" not in updated
     assert updated["reference_speaker_encoder_d_ffn"] == 8
+    assert updated["audio_bos_id"] == 32
+    assert updated["audio_eos_id"] == 33
     assert updated["context_audio_bos_id"] == 34
     assert updated["context_audio_eos_id"] == 35
 

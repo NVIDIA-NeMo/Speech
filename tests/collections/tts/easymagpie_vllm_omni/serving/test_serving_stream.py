@@ -104,6 +104,23 @@ async def test_input_stream_accumulates_tokens_until_first_prefill_is_complete()
     assert chunks[0].sampling_params.max_tokens == 2
 
 
+@pytest.mark.parametrize("max_new_tokens", [None, 7])
+def test_http_sampling_override_does_not_mutate_stage_defaults(max_new_tokens):
+    adapter = _build_adapter_cls()(SimpleNamespace(engine_client=None))
+    defaults = [SamplingParams(max_tokens=64), SamplingParams(max_tokens=32)]
+
+    params = adapter.apply_sampling_overrides(defaults, SimpleNamespace(max_new_tokens=max_new_tokens))
+
+    assert params[1] is defaults[1]
+    assert [item.max_tokens for item in defaults] == [64, 32]
+    if max_new_tokens is None:
+        assert params is defaults
+    else:
+        assert params is not defaults
+        assert params[0] is not defaults[0]
+        assert params[0].max_tokens == max_new_tokens
+
+
 @pytest.mark.asyncio
 async def test_http_adapter_folds_four_text_positions_into_prefill():
     adapter = _build_adapter_cls()(SimpleNamespace(engine_client=None))

@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from easymagpie_vllm_omni.serving_adapter import _build_adapter_cls
@@ -347,6 +348,38 @@ def test_two_stage_pipeline_exposes_lm_progress_for_stream_pacing():
     assert lm_stage.final_output is True
     assert lm_stage.final_output_type == "latent"
     assert lm_stage.scheduler_cls == "easymagpie_vllm_omni.scheduler.EasyMagpieARAsyncScheduler"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("message", "error", "model"),
+    [
+        ({"type": "input.text", "text": "Hello"}, "First message must be session.config", None),
+        ({"type": "session.config", "max_new_tokens": 0}, "Invalid session config", None),
+        ({"type": "session.config", "model": "bad-model"}, "Unknown speech model", "bad-model"),
+    ],
+)
+async def test_websocket_handshake_rejects_invalid_config_before_generation(message, error, model):
+    websocket = SimpleNamespace(
+        accept=AsyncMock(),
+        receive_text=AsyncMock(return_value=json.dumps(message)),
+        send_json=AsyncMock(),
+    )
+    check_model = AsyncMock(return_value="Unknown speech model")
+    handler = EasyMagpieStreamingSpeechHandler(SimpleNamespace(_tts_model_type="easymagpie", _check_model=check_model))
+
+    await handler.handle_session(websocket)
+
+    websocket.accept.assert_awaited_once()
+    websocket.send_json.assert_awaited_once()
+    payload = websocket.send_json.await_args.args[0]
+    assert payload["type"] == "error"
+    assert error in payload["message"]
+    if model is None:
+        check_model.assert_not_awaited()
+    else:
+        check_model.assert_awaited_once()
+        assert check_model.await_args.args[0].model == model
 
 
 @pytest.mark.asyncio

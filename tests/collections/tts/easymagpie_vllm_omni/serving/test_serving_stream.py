@@ -151,15 +151,19 @@ async def test_http_adapter_folds_four_text_positions_into_prefill():
 
 @pytest.mark.asyncio
 async def test_http_adapter_builds_zero_shot_prompt_from_reference_audio():
+    import numpy as np
+
+    waveform = np.array([0.25, -0.5], dtype=np.float32)
+
     class FakeServer:
         @staticmethod
         def _validate_ref_audio_format(ref_audio):
             return None
 
         @staticmethod
-        async def _resolve_ref_audio(ref_audio):
+        async def _resolve_ref_audio_array(ref_audio):
             assert ref_audio == "data:audio/wav;base64,AAAA"
-            return [0.25, -0.5], 16000
+            return waveform, 16000, "reference-cache-key"
 
     adapter = _build_adapter_cls()(SimpleNamespace(engine_client=None, server=FakeServer()))
     adapter._arch = lambda: SimpleNamespace(
@@ -183,7 +187,7 @@ async def test_http_adapter_builds_zero_shot_prompt_from_reference_audio():
 
     assert prepared.prompt == {
         "prompt_token_ids": [0, 7, 0, 0, 0, 0, 0],
-        "multi_modal_data": {"audio": [([0.25, -0.5], 16000)]},
+        "multi_modal_data": {"audio": [(waveform, 16000)]},
         "additional_information": {
             "context_text": "[EN]",
             "text_tokens": [10, 11, 12, 13, 99],

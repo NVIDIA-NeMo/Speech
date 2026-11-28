@@ -193,7 +193,7 @@ def _build_adapter_cls() -> type:
 
             arch = self._arch()
             arch.ensure_reference_audio_available()
-            waveform, sample_rate = await self.ctx.server._resolve_ref_audio(ref_audio)
+            waveform, sample_rate, _ = await self.ctx.server._resolve_ref_audio_array(ref_audio)
             if sample_rate != arch.codec_input_sample_rate:
                 raise ValueError(
                     f"EasyMagpie reference audio must be {arch.codec_input_sample_rate} Hz; received {sample_rate} Hz"

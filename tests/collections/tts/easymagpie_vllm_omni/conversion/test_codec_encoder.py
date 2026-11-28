@@ -216,3 +216,47 @@ def test_encoder_pads_each_waveform_length_to_a_complete_codec_frame():
     torch.testing.assert_close(padded[1, :9], audio[1, :9])
     torch.testing.assert_close(padded[0, 17:], torch.zeros(7))
     torch.testing.assert_close(padded[1, 9:], torch.zeros(15))
+
+
+@torch.inference_mode()
+def test_hybrid_encoder_matches_native_resampling_and_feature_order():
+    from nemo.collections.tts.modules.audio_codec_modules import GroupFiniteScalarQuantizer
+    from nemo.collections.tts.parts.utils.tts_dataset_utils import resample_batch
+
+    torch.manual_seed(37)
+    values = _tiny_config().to_dict()
+    values.update(
+        sample_rate=32000,
+        output_dim=3,
+        frame_stacking_factor=1,
+        semantic_encoder={
+            "sample_rate": 16000,
+            "samples_per_frame": 4,
+            "output_dim": 1,
+            "resolutions": [[8, 2, 8]],
+            "resolution_filters": [4],
+            "downsample_filters": [8],
+            "downsample_rates": [2],
+            "kernel_size": 3,
+            "activation": "lrelu",
+            "pad_mode": "replicate",
+        },
+    )
+    config = EasyMagpieCodecEncoderConfig(**values)
+    encoder = EasyMagpieCodecEncoder(config).eval()
+    audio = torch.randn(2, 64)
+    lengths = torch.tensor([63, 41])
+    audio[torch.arange(64)[None, :] >= lengths[:, None]] = 0
+
+    actual, actual_lengths = encoder.encode(audio, lengths)
+
+    padded_lengths = torch.tensor([64, 48])
+    acoustic, expected_lengths = encoder.audio_encoder(audio, padded_lengths)
+    resampled, _ = resample_batch(audio, lengths, 32000, 16000)
+    semantic, _ = encoder.semantic_audio_encoder(resampled, torch.tensor([32, 24]))
+    fsq = GroupFiniteScalarQuantizer(num_groups=2, num_levels_per_group=[4, 4])
+    native_order = torch.cat((semantic, acoustic), dim=1)
+    expected = fsq.encode(inputs=native_order, input_len=expected_lengths).permute(1, 0, 2)
+
+    torch.testing.assert_close(actual_lengths, expected_lengths)
+    torch.testing.assert_close(actual, expected.to(actual.dtype))

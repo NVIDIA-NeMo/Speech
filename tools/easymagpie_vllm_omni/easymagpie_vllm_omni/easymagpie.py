@@ -1598,6 +1598,7 @@ class EasyMagpieTTSForConditionalGeneration(
     # manually.
     _TTS_PREFIX_MAP = {
         "audio_encoder.": "codec_encoder.audio_encoder.",
+        "semantic_audio_encoder.": "codec_encoder.semantic_audio_encoder.",
         "reference_speaker_encoder.": "codec_encoder.reference_speaker_encoder.",
         "local_transformer.": "code_predictor.local_transformer.",
         "local_transformer_in_projection.": "code_predictor.local_transformer_in_projection.",

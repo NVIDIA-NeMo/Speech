@@ -15,6 +15,7 @@
 """Tests for the EasyMagpie streaming schedulers."""
 from __future__ import annotations
 
+from threading import Lock
 from types import SimpleNamespace
 
 import pytest
@@ -137,7 +138,8 @@ def test_codec_segment_stop_consumes_late_boundary_readiness(monkeypatch):
     scheduler._easymagpie_stopped_sessions = []
     request = SimpleNamespace(
         request_id="request",
-        additional_information={"meta": {"codec_streaming": False}},
+        additional_information={"meta": {"codec_streaming": True}},
+        num_computed_tokens=0,
     )
     monkeypatch.setattr(OmniGenerationScheduler, "_handle_stopped_request", lambda self, request: False)
 
@@ -191,6 +193,35 @@ def test_dialogue_boundary_resets_codec_before_consuming_queued_update(monkeypat
     assert scheduler._easymagpie_stopped_sessions == []
     assert scheduler._easymagpie_segment_requests == {"request"}
     assert scheduler.chunk_transfer_adapter.segment_finished_requests == set()
+
+
+def test_dialogue_boundary_resets_codec_before_a_late_prewarm():
+    adapter, request = _codec_receiver(56)
+    request.additional_information = {"meta": {"codec_streaming": False}}
+    request.streaming_queue = []
+    request._output_token_ids = [12]
+    request.block_hashes = [object()]
+    adapter.receives_chunks = True
+    adapter.requests_with_ready_chunks = set()
+    adapter._easymagpie_chunk_lock = Lock()
+    scheduler = object.__new__(EasyMagpieCodecScheduler)
+    scheduler.chunk_transfer_adapter = adapter
+    scheduler._easymagpie_reset_on_update = set()
+    queued, released = [], []
+    scheduler._enqueue_waiting_request = queued.append
+    scheduler._release_replaced_streaming_prompt_cache = released.append
+
+    assert not scheduler._handle_stopped_request(request)
+    assert request.status == RequestStatus.WAITING
+    assert queued == [request]
+
+    assert _receive_codec_chunk(adapter, request, {"codes": {"audio": torch.ones((6, 2), dtype=torch.long)}})
+    assert request.prompt_token_ids == request._all_token_ids == [0] * 6
+    assert request.num_prompt_tokens == 6
+    assert request.num_computed_tokens == 0
+    assert request._output_token_ids == request.block_hashes == []
+    assert scheduler._easymagpie_reset_on_update == set()
+    assert released == [request]
 
 
 @pytest.mark.parametrize("computed", [0, 3])

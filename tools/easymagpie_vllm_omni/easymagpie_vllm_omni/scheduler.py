@@ -182,6 +182,18 @@ class EasyMagpieCodecScheduler(OmniGenerationScheduler):
         if finished:
             self._easymagpie_reset_on_update.discard(request.request_id)
         else:
+            if reset_codec and request.request_id in self._easymagpie_reset_on_update:
+                # The connector can supply the next reply before a deferred prewarm
+                # update is consumed. Clear the completed reply before polling again.
+                with adapter._easymagpie_chunk_lock:
+                    self._release_replaced_streaming_prompt_cache(request)
+                    request.prompt_token_ids = []
+                    request._all_token_ids.clear()
+                    request._output_token_ids.clear()
+                    request.block_hashes.clear()
+                    request.num_prompt_tokens = 0
+                    request.num_computed_tokens = 0
+                    self._easymagpie_reset_on_update.discard(request.request_id)
             segment_requests = getattr(self, "_easymagpie_segment_requests", None)
             if segment_requests is not None:
                 segment_requests.add(request.request_id)

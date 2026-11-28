@@ -80,7 +80,8 @@ Every source EasyMagpie NeMo checkpoint contains the codec encoder and
 reference-speaker Transformer. They are omitted from converted artifacts by
 default and bundled together only with `--bundle-audio-encoders`; the Stage-1
 codec decoder is always bundled. Without this explicit opt-in, requests must
-select a precomputed embedding by `speaker_id`.
+select a precomputed embedding by `speaker_id`. Bundles for hybrid codecs include both the
+acoustic and semantic encoder branches.
 
 `arch.audio_input_token_id` in `prompt_token_ids` is an audio marker. Each
 marker is paired, in order, with one item from `multi_modal_data["audio"]`;

@@ -89,12 +89,14 @@ def test_validate_encoder_config_rejects_unsupported_quantizer():
         converter.validate_encoder_config(_valid_encoder_config(), quantizer)
 
 
-def test_build_encoder_config_captures_codec_and_target_fsq_layouts():
+@pytest.mark.parametrize("semantic_codec", [None, {}])
+def test_build_encoder_config_captures_codec_and_target_fsq_layouts(semantic_codec):
     nemo_config = {
         "sample_rate": 16000,
         "samples_per_frame": 8,
         "audio_encoder": _valid_encoder_config(),
         "vector_quantizer": _valid_quantizer_config(),
+        "semantic_codec": semantic_codec,
     }
     args = SimpleNamespace(
         num_codebooks=2,
@@ -110,3 +112,35 @@ def test_build_encoder_config_captures_codec_and_target_fsq_layouts():
     assert config.num_codebooks == 2
     assert config.num_levels_per_group == [4, 4]
     assert config.num_stacked_codebooks == 4
+    assert config.semantic_encoder is None
+
+
+def test_build_encoder_config_preserves_both_hybrid_branches(tmp_path):
+    config = {
+        "sample_rate": 32000,
+        "samples_per_frame": 8,
+        "audio_encoder": dict(_valid_encoder_config(), out_dim=3),
+        "vector_quantizer": _valid_quantizer_config(),
+        "semantic_codec": {
+            "sample_rate": 16000,
+            "samples_per_frame": 4,
+            "audio_encoder": dict(
+                _valid_encoder_config(), out_dim=1, resolutions=[[8, 2, 8]], resolution_filter_list=[4]
+            ),
+        },
+    }
+    args = SimpleNamespace(num_codebooks=2, num_levels_per_group=[4, 4], frame_stacking_factor=1)
+
+    converted = converter.build_encoder_config(config, args)
+    path = tmp_path / "codec_encoder.json"
+    converted.to_json_file(path, use_diff=False)
+    restored = EasyMagpieCodecEncoderConfig.from_json_file(path)
+
+    assert restored.output_dim == 3
+    assert restored.semantic_encoder.output_dim == 1
+    assert restored.semantic_encoder.sample_rate == 16000
+    assert restored.semantic_encoder.samples_per_frame == 4
+
+    config["semantic_codec"]["sample_rate"] = 8000
+    with pytest.raises(ValueError, match="frame rate"):
+        converter.build_encoder_config(config, args)

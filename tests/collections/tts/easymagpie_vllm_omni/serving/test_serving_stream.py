@@ -123,16 +123,18 @@ def test_http_sampling_override_does_not_mutate_stage_defaults(max_new_tokens):
 
 
 @pytest.mark.asyncio
-async def test_http_adapter_folds_four_text_positions_into_prefill():
+@pytest.mark.parametrize(("extra_params", "prompt_len"), [(None, 6), ({"context_text": "[EN] Station."}, 8)])
+async def test_http_adapter_folds_four_text_positions_into_prefill(extra_params, prompt_len):
     adapter = _build_adapter_cls()(SimpleNamespace(engine_client=None))
     adapter._prompt_len = lambda _speaker_id: 2
+    adapter._tokenize = lambda: lambda text: [1] if text == "[EN]" else [1, 2, 3]
     adapter._text_stream_metadata = lambda: (99, 4)
     adapter._model_tokenizer = lambda: SimpleNamespace(encode=lambda *_args, **_kwargs: [10, 11, 12, 13, 14])
     request = SimpleNamespace(
         input="hello",
         voice="eng",
         ref_audio=None,
-        extra_params=None,
+        extra_params=extra_params,
     )
 
     prepared = await adapter.build(
@@ -143,7 +145,7 @@ async def test_http_adapter_folds_four_text_positions_into_prefill():
 
     prompt = prepared.prompt
     info = prompt["additional_information"]
-    assert len(prompt["prompt_token_ids"]) == 6
+    assert len(prompt["prompt_token_ids"]) == prompt_len
     assert info["text_tokens"] == [10, 11, 12, 13, 14, 99]
     assert info["prefill_text_tokens"] == [10, 11, 12, 13]
     assert info["text_prefill_num"] == 4

@@ -170,13 +170,14 @@ def _build_adapter_cls() -> type:
         ) -> "PreparedRequest":
             del sampling_params_list, has_inline_ref_audio
             extra = request.extra_params or {}
+            context_text = extra.get("context_text") or _DEFAULT_CONTEXT_TEXT
             text_eos_id, text_prefill_num = self._text_stream_metadata()
             text_tokens = self._model_tokenizer().encode(request.input, add_special_tokens=False)
             text_tokens.append(text_eos_id)
 
             prompt = {
                 "additional_information": {
-                    "context_text": extra.get("context_text", _DEFAULT_CONTEXT_TEXT),
+                    "context_text": context_text,
                     "text_tokens": text_tokens,
                     "prefill_text_tokens": text_tokens[:text_prefill_num],
                     "text_prefill_num": text_prefill_num,
@@ -187,7 +188,11 @@ def _build_adapter_cls() -> type:
             ref_audio = request.ref_audio
             if ref_audio is None:
                 speaker_id = (request.voice or _DEFAULT_SPEAKER).strip()
-                prompt["prompt_token_ids"] = [0] * (self._prompt_len(speaker_id) + text_prefill_num)
+                prompt_len = self._prompt_len(speaker_id)
+                if context_text != _DEFAULT_CONTEXT_TEXT:
+                    tokenize = self._tokenize()
+                    prompt_len += len(tokenize(context_text)) - len(tokenize(_DEFAULT_CONTEXT_TEXT))
+                prompt["prompt_token_ids"] = [0] * (prompt_len + text_prefill_num)
                 prompt["additional_information"]["speaker_id"] = speaker_id
                 return PreparedRequest(prompt=prompt, tts_params={}, model_type=MODEL_TYPE)
 
@@ -198,7 +203,6 @@ def _build_adapter_cls() -> type:
                 raise ValueError(
                     f"EasyMagpie reference audio must be {arch.codec_input_sample_rate} Hz; received {sample_rate} Hz"
                 )
-            context_text = prompt["additional_information"]["context_text"]
             context_len = len(self._tokenize()(context_text))
             task_len = int(arch.num_task_embeddings > 0)
             prompt["prompt_token_ids"] = (

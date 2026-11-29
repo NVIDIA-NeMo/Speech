@@ -18,10 +18,13 @@ import torch
 
 from nemo.collections.asr.parts.triton.rnnt_joint import (
     _PackedJoint,
-    _PackedLogProbs,
-    lattice_layout,
+    packed_joint_hidden,
     packed_joint_logprobs,
     packed_scatter,
+)
+from nemo.collections.asr.parts.turbo_transducer.rnnt_joint_fused_vocab import (
+    PackedLattice,
+    score_packed_joint,
 )
 from nemo.core.utils.optional_libs import TRITON_AVAILABLE
 
@@ -38,25 +41,26 @@ def _joint_hidden_state(encoder, predictor, activation, dropout_p=0.0):
     target_states = predictor.shape[1]
     source_lengths = torch.full((batch,), source_steps, device=encoder.device, dtype=torch.int32)
     target_lengths = torch.full((batch,), target_states - 1, device=encoder.device, dtype=torch.int32)
-    offsets, states, total_rows = lattice_layout(source_lengths, target_lengths, source_steps, target_states)
+    layout = PackedLattice(source_lengths, target_lengths, (batch, source_steps, target_states))
     seed = source_lengths
     if dropout_p > 0.0:
         seed = torch.randint(0, 2**31 - 1, (1,), device=encoder.device, dtype=torch.int32)
     predictor_mask = torch.ones(batch, target_states, device=encoder.device, dtype=torch.bool)
-    hidden = _PackedJoint.apply(
-        encoder, predictor, offsets, states, source_lengths, seed, predictor_mask, 0, total_rows, activation, dropout_p
+    targets = torch.zeros((batch, target_states - 1), dtype=torch.long, device=encoder.device)
+    hidden, _ = packed_joint_hidden(
+        encoder, predictor, targets, layout, 0, layout.rows, activation, dropout_p, predictor_mask, seed
     )
     return hidden.view(batch, source_steps, target_states, hidden_size)
 
 
 def _scatter_row_numbers(source_lengths, target_lengths, frames, target_states):
     """Scatter each row's own number into the planes, so the layout can be read back off them."""
-    offsets, states, total_rows = lattice_layout(source_lengths, target_lengths, frames, target_states)
-    numbers = torch.arange(total_rows, device="cuda", dtype=torch.float32) + 1.0
-    planes = [torch.zeros(len(source_lengths) * frames * target_states, device="cuda") for _ in range(2)]
-    shape = (len(source_lengths), frames, target_states)
-    planes = packed_scatter(numbers, numbers, planes[0], planes[1], offsets, states, 0, shape)
-    return planes[0], total_rows
+    layout = PackedLattice(source_lengths, target_lengths, (len(source_lengths), frames, target_states))
+    numbers = torch.arange(layout.rows, device="cuda", dtype=torch.float32) + 1.0
+    targets = torch.zeros((len(source_lengths), target_states - 1), device="cuda", dtype=torch.long)
+    target, blank, valid_targets = layout.new_score_planes(targets, 2)
+    _, blank = packed_scatter(numbers, numbers, target, blank, layout, 0, valid_targets)
+    return blank.flatten(), layout.rows
 
 
 @pytest.mark.unit
@@ -191,18 +195,17 @@ def test_joint_dropout_replays_each_tile_once(monkeypatch):
     apply = _PackedJoint.apply
 
     def record(*args):
-        hidden = apply(*args)
-        start = args[7]  # First packed row of this tile.
+        hidden, labels = apply(*args)
+        start = args[5]  # First packed row of this tile.
         calls.setdefault(start, []).append(hidden.detach().clone())
-        return hidden
+        return hidden, labels
 
     monkeypatch.setattr(_PackedJoint, "apply", staticmethod(record))
     target, blank = packed_joint_logprobs(
         encoder,
         predictor,
         targets=torch.tensor([[0, 1]], device="cuda"),
-        source_lengths=torch.tensor([4], device="cuda"),
-        target_lengths=torch.tensor([2], device="cuda"),
+        layout=PackedLattice(torch.tensor([4], device="cuda"), torch.tensor([2], device="cuda"), (1, 4, 3)),
         output_weight=torch.randn(3, 8, device="cuda", requires_grad=True),
         output_bias=torch.zeros(3, device="cuda"),
         activation="relu",
@@ -227,10 +230,16 @@ def test_joint_dropout_replays_each_tile_once(monkeypatch):
 def test_packed_logprobs_large_common_offset():
     logits = torch.tensor([[0, 0, 0, 0, 0], [0, 8, 8, 0, 0]], device="cuda", dtype=torch.float32) + 1e8
     reference = logits.clone().requires_grad_()
-    targets = torch.tensor([[1]], device="cuda")
-    offsets = torch.tensor([0, 2], device="cuda")
-    states = torch.tensor([2], device="cuda")
-    target, blank = _PackedLogProbs.apply(logits.requires_grad_(), targets, offsets, states, 0, 4, 0.0, None)
+    layout = PackedLattice(torch.tensor([1], device="cuda"), torch.tensor([1], device="cuda"), (1, 1, 2))
+    target, blank = score_packed_joint(
+        logits.requires_grad_(),
+        torch.tensor([1, -1], device="cuda"),
+        layout,
+        weight=torch.eye(5, device="cuda"),
+        bias=torch.zeros(5, device="cuda"),
+        blank_id=4,
+        use_high_precision_mm=True,
+    )
     logprobs = reference.log_softmax(dim=-1)
     torch.testing.assert_close(target[0], logprobs[0, 1])
     torch.testing.assert_close(blank, logprobs[:, 4])

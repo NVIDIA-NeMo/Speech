@@ -17,20 +17,15 @@
 
 Each utterance contributes ``T * (U + 1)`` rows to one flat list, and tiles are cut from it at a
 caller-chosen row budget, so a tile carries no padding whatever lengths it spans. Rows resolve their
-own coordinates through ``_locate``, storing no per-row index array. Score planes stay rectangular
-``[B, T, U + 1]`` for the dynamic program; ``packed_positions`` maps rows onto them.
+own coordinates through ``_locate``, storing no per-row index array.
 """
 
 from __future__ import annotations
-
-from functools import partial
 
 import torch
 from torch.utils.checkpoint import checkpoint
 
 from nemo.core.utils.optional_libs import TRITON_AVAILABLE
-from nemo.utils import logging
-from nemo.utils.nemo_logging import LogMode
 
 if TRITON_AVAILABLE:
     import triton
@@ -73,6 +68,8 @@ if TRITON_AVAILABLE:
         An element's draw is fixed by its position in the grid ``_rng_row_stride`` spaces, so no mask
         is stored and every kernel reaches the same one.
         """
+        if dropout_p == 1.0:
+            return tl.zeros_like(value)
         if dropout_p > 0.0:
             keys = base_index // 4 + tl.arange(0, block_hidden // 4)
             first, second, third, fourth = tl.rand4x(seed, keys)
@@ -82,7 +79,7 @@ if TRITON_AVAILABLE:
         return value
 
     @triton.jit
-    def _locate(row_starts_ptr, states_ptr, row, batch, batch_pow2: tl.constexpr):
+    def _locate(row_starts_ptr, states_ptr, row, batch, batch_pow2: tl.constexpr, range_width=None):
         """Resolve a packed row to its sample, frame, state, and that sample's state count."""
         lanes = tl.arange(0, batch_pow2)
         starts = tl.load(row_starts_ptr + lanes, mask=lanes <= batch, other=0)
@@ -90,7 +87,8 @@ if TRITON_AVAILABLE:
         start = tl.sum(tl.where(lanes == batch_idx, starts, 0))
         states = tl.sum(tl.where(lanes == batch_idx, tl.load(states_ptr + lanes, mask=lanes < batch, other=1), 0))
         within = row - start
-        return batch_idx, within // states, within % states, states
+        width = states if range_width is None else tl.minimum(states, range_width)
+        return batch_idx, within // width, within % width, states
 
     @triton.autotune(configs=[triton.Config({}, num_warps=warps) for warps in (1, 2, 4)], key=["hidden_size"])
     @triton.jit
@@ -111,14 +109,26 @@ if TRITON_AVAILABLE:
         dropout_p: tl.constexpr,
         batch_pow2: tl.constexpr,
         block_hidden: tl.constexpr,
+        targets_ptr,
+        labels_ptr,
+        range_width=None,
+        range_starts_ptr=None,
     ):
-        """Build one packed row of the joint state: add the two strips, activate, drop out.
+        """Add the encoder and predictor states, activate, apply dropout, and write the hidden row and target ID.
 
         The hidden buffer is indexed from the tile's start, the strips by the resolved coordinates.
         """
         local = tl.program_id(0).to(tl.int64)
         row = tile_start + local
-        batch_idx, source_idx, target_idx, _ = _locate(row_starts_ptr, states_ptr, row, batch, batch_pow2)
+        batch_idx, source_idx, target_idx, states = _locate(
+            row_starts_ptr, states_ptr, row, batch, batch_pow2, range_width
+        )
+        if range_starts_ptr is not None:
+            target_idx += tl.load(range_starts_ptr + batch_idx * source_stride + source_idx)
+
+        target_offset = batch_idx.to(tl.int64) * (target_stride - 1) + target_idx
+        token = tl.load(targets_ptr + target_offset, mask=target_idx < states - 1, other=-1)
+        tl.store(labels_ptr + local, token)
 
         offsets = tl.arange(0, block_hidden)
         mask = offsets < hidden_size
@@ -143,6 +153,8 @@ if TRITON_AVAILABLE:
 
         Each row draws from its own grid position, so the mask does not depend on the block shape.
         """
+        if dropout_p == 1.0:
+            return tl.zeros_like(value)
         if dropout_p > 0.0:
             keys = base_index[:, None] // 4 + tl.arange(0, block_hidden // 4)[None, :]
             first, second, third, fourth = tl.rand4x(seed, keys)
@@ -194,6 +206,8 @@ if TRITON_AVAILABLE:
         block_states: tl.constexpr,
         block_hidden: tl.constexpr,
         span: tl.constexpr,
+        range_width=None,
+        range_starts_ptr=None,
     ):
         """Reduce the hidden-state gradient onto both axes in one pass over it.
 
@@ -220,9 +234,18 @@ if TRITON_AVAILABLE:
         hidden_mask = hidden < hidden_size
         live = frame_mask[:, None] & hidden_mask[None, :]
 
+        if range_starts_ptr is not None:
+            width = tl.minimum(states, range_width)
+            window_start = tl.load(range_starts_ptr + batch_idx * source_stride + frame, mask=frame_mask, other=0)
+            first_state = 0
+        else:
+            width = states
+            window_start = tl.full((block_frames,), 0, tl.int32)
+            first_state = state_block * span
+
         # The rows this program owns lie between these bounds, so one outside the tile does nothing.
-        low = start + frame_block * block_frames * states + state_block * span
-        high = start + min((frame_block + 1) * block_frames, source_length) * states
+        low = start + frame_block * block_frames * width + first_state
+        high = start + min((frame_block + 1) * block_frames, source_length) * width
         if high <= tile_start or low >= tile_start + tile_rows:
             return
 
@@ -237,11 +260,13 @@ if TRITON_AVAILABLE:
 
         for step in tl.range(0, span, block_states):
             state = state_block * span + step + tl.arange(0, block_states)
-            state_mask = state < states
-            row = start + frame[:, None] * states + state[None, :]
+            window_pos = state[None, :] - window_start[:, None]
+            row = start + frame[:, None] * width + window_pos
             local = row - tile_start
-            covered = frame_mask[:, None] & state_mask[None, :] & (local >= 0) & (local < tile_rows)
+            covered = frame_mask[:, None] & (window_pos >= 0) & (window_pos < width)
+            covered &= (local >= 0) & (local < tile_rows)
 
+            state_mask = state < states
             state_mask &= tl.load(predictor_mask_ptr + batch_idx * target_stride + state, mask=state_mask, other=False)
             predictor = tl.load(
                 predictor_ptr + (batch_idx * target_stride + state)[:, None] * hidden_size + hidden[None, :],
@@ -304,6 +329,8 @@ if TRITON_AVAILABLE:
         gather: tl.constexpr,
         batch_pow2: tl.constexpr,
         block_rows: tl.constexpr,
+        range_starts_ptr,
+        valid_targets_ptr,
     ):
         """Move a block of rows' scores between packed order and the rectangular planes.
 
@@ -323,128 +350,34 @@ if TRITON_AVAILABLE:
         states = tl.sum(tl.where(picked, counts[None, :], 0), axis=1)
 
         within = row - start
-        plane = (batch_idx * source_stride + within // states) * target_states + within % states
+        frame = batch_idx * source_stride + within // states
+        u = within % states
+        if range_starts_ptr is not None:
+            u += tl.load(range_starts_ptr + frame, mask=live, other=0)
+        plane = frame * target_states + u
+        has_target = tl.load(valid_targets_ptr + batch_idx * target_states + u, mask=live, other=False)
         if gather:
-            tl.store(target_ptr + local, tl.load(target_plane_ptr + plane, mask=live, other=0.0), mask=live)
+            tl.store(target_ptr + local, tl.load(target_plane_ptr + plane, mask=has_target, other=0.0), mask=live)
             tl.store(blank_ptr + local, tl.load(blank_plane_ptr + plane, mask=live, other=0.0), mask=live)
         else:
-            tl.store(target_plane_ptr + plane, tl.load(target_ptr + local, mask=live, other=0.0), mask=live)
+            tl.store(target_plane_ptr + plane, tl.load(target_ptr + local, mask=has_target, other=0.0), mask=has_target)
             tl.store(blank_plane_ptr + plane, tl.load(blank_ptr + local, mask=live, other=0.0), mask=live)
 
-    @triton.autotune(configs=[triton.Config({}, num_warps=warps) for warps in (1, 2, 4)], key=["vocab"])
-    @triton.jit
-    def _packed_logprobs_fwd(
-        logits_ptr,
-        targets_ptr,
-        row_starts_ptr,
-        states_ptr,
-        target_out_ptr,
-        blank_out_ptr,
-        tile_start,
-        batch,
-        vocab,
-        blank_id,
-        target_stride,
-        batch_pow2: tl.constexpr,
-        block_vocab: tl.constexpr,
-    ):
-        """Compute target and blank log-probabilities for one packed row."""
-        local = tl.program_id(0).to(tl.int64)
-        row = tile_start + local
-        batch_idx, source_idx, target_idx, states = _locate(row_starts_ptr, states_ptr, row, batch, batch_pow2)
 
-        offsets = tl.arange(0, block_vocab)
-        mask = offsets < vocab
-        logits = tl.load(logits_ptr + local * vocab + offsets, mask=mask, other=-float("inf")).to(tl.float32)
-        peak = tl.max(logits, axis=0)
-        shifted_logsumexp = tl.log(tl.sum(tl.exp(tl.where(mask, logits - peak, -float("inf"))), axis=0))
-
-        blank_logit = tl.load(logits_ptr + local * vocab + blank_id).to(tl.float32)
-        tl.store(blank_out_ptr + local, (blank_logit - peak) - shifted_logsumexp)
-        # the last state of a transcript has no token to score; the plane keeps its zero there
-        token_logprob = 0.0
-        if target_idx < states - 1:
-            token = tl.load(targets_ptr + batch_idx * target_stride + target_idx)
-            token_logit = tl.load(
-                logits_ptr + local * vocab + token, mask=(token >= 0) & (token < vocab), other=float("nan")
-            ).to(tl.float32)
-            token_logprob = (token_logit - peak) - shifted_logsumexp
-        tl.store(target_out_ptr + local, token_logprob)
-
-    @triton.autotune(
-        configs=[triton.Config({}, num_warps=warps) for warps in (1, 2, 4)],
-        key=["vocab"],
-        restore_value=["logits_ptr"],
-    )
-    @triton.jit
-    def _packed_logprobs_bwd(
-        logits_ptr,
-        grad_logits_ptr,
-        targets_ptr,
-        row_starts_ptr,
-        states_ptr,
-        grad_target_ptr,
-        grad_blank_ptr,
-        loss_grad_scale_ptr,
-        tile_start,
-        batch,
-        vocab,
-        blank_id,
-        target_stride,
-        clamp: float,
-        clamp_grad: tl.constexpr,
-        batch_pow2: tl.constexpr,
-        block_vocab: tl.constexpr,
-    ):
-        """Scatter the two score gradients over one packed row's vocabulary.
-
-        A log-probability's gradient is a one-hot at the label it scored minus the softmax, weighted
-        by the upstream gradient.
-        """
-        local = tl.program_id(0).to(tl.int64)
-        row = tile_start + local
-        batch_idx, source_idx, target_idx, states = _locate(row_starts_ptr, states_ptr, row, batch, batch_pow2)
-
-        offsets = tl.arange(0, block_vocab)
-        mask = offsets < vocab
-        logits = tl.load(logits_ptr + local * vocab + offsets, mask=mask, other=-float("inf")).to(tl.float32)
-        softmax = tl.softmax(logits)
-
-        grad_blank = tl.load(grad_blank_ptr + local).to(tl.float32)
-        scored = target_idx < states - 1
-        grad_token = tl.load(grad_target_ptr + local, mask=scored, other=0.0).to(tl.float32)
-        token = tl.load(targets_ptr + batch_idx * target_stride + target_idx, mask=scored, other=-1)
-
-        grad = -softmax * (grad_blank + grad_token)
-        grad += tl.where(offsets == blank_id, grad_blank, 0.0)
-        grad += tl.where(offsets == token, grad_token, 0.0)
-        if clamp_grad:
-            # The unit-scale bound follows the magnitude of each sample's upstream gradient.
-            loss_grad_scale = tl.load(loss_grad_scale_ptr + batch_idx).to(tl.float32)
-            scaled_clamp = clamp * tl.abs(loss_grad_scale)
-            grad = tl.maximum(tl.minimum(grad, scaled_clamp), -scaled_clamp)
-        tl.store(grad_logits_ptr + local * vocab + offsets, grad, mask=mask)
-
-
-def lattice_layout(source_lengths, target_lengths, source_steps, target_states):
-    """Return per-sample start rows, transcript-state counts, and the total row count.
-
-    Raises if a length reaches past the extent it indexes, since the kernels read those positions
-    rather than mask them. The check shares the transfer that brings the row count to the host.
-    """
-    states = (target_lengths + 1).to(torch.int32)
-    sizes = source_lengths.to(torch.int32) * states
-    offsets = torch.zeros(len(sizes) + 1, device=sizes.device, dtype=torch.int64)
-    offsets[1:] = torch.cumsum(sizes, 0)
-    total_rows, longest_source, most_states = torch.stack(
-        (offsets[-1].long(), source_lengths.max().long(), states.max().long())
-    ).tolist()
-    if longest_source > source_steps or most_states > target_states:
-        raise ValueError(
-            f"lengths reach beyond the states they index: {longest_source} source steps and "
-            f"{most_states} transcript states, against tensors holding {source_steps} and {target_states}"
+def packed_joint_hidden(encoder, predictor, targets, layout, start, rows, activation, dropout_p, predictor_mask, seed):
+    with torch.cuda.device(encoder.device):
+        return _PackedJoint.apply(
+            encoder.contiguous(),
+            predictor.contiguous(),
+            layout,
+            seed,
+            predictor_mask.contiguous(),
+            start,
+            rows,
+            activation,
+            dropout_p,
+            targets.contiguous(),
         )
-    return offsets, states, total_rows
 
 
 class _PackedJoint(torch.autograd.Function):
@@ -455,12 +388,24 @@ class _PackedJoint(torch.autograd.Function):
 
     @staticmethod
     def forward(
-        ctx, encoder, predictor, offsets, states, lengths, seed, predictor_mask, start, rows, activation, dropout_p
+        ctx,
+        encoder,
+        predictor,
+        layout,
+        seed,
+        predictor_mask,
+        start,
+        rows,
+        activation,
+        dropout_p,
+        targets,
     ):
+        offsets, states = layout.offsets, layout.states
+        range_width = layout.width if layout.starts is not None else None
         hidden_size = encoder.shape[2]
         hidden = torch.empty(rows, hidden_size, device=encoder.device, dtype=encoder.dtype)
+        labels = targets.new_empty(rows)
         block = triton.next_power_of_2(hidden_size)
-        batch_pow2 = triton.next_power_of_2(len(states) + 1)
         _packed_joint_fwd[(rows,)](
             encoder,
             predictor,
@@ -476,23 +421,30 @@ class _PackedJoint(torch.autograd.Function):
             hidden_size,
             activation=activation,
             dropout_p=dropout_p,
-            batch_pow2=batch_pow2,
-            block_hidden=block,
+            batch_pow2=triton.next_power_of_2(len(states) + 1),
+            block_hidden=max(4, block),
+            targets_ptr=targets,
+            labels_ptr=labels,
+            range_width=range_width,
+            range_starts_ptr=layout.starts,
         )
-        ctx.save_for_backward(encoder, predictor, offsets, states, lengths, seed, predictor_mask)
-        ctx.meta = (activation, dropout_p)
+        ctx.save_for_backward(
+            encoder, predictor, offsets, states, layout.src_lengths, seed, predictor_mask, layout.starts
+        )
+        ctx.meta = (activation, dropout_p, range_width)
         ctx.tile_start = start
-        return hidden
+        return hidden, labels
 
     @staticmethod
-    def backward(ctx, grad_hidden):
-        encoder, predictor, offsets, states, lengths, seed, predictor_mask = ctx.saved_tensors
-        activation, dropout_p = ctx.meta
+    def backward(ctx, grad_hidden, _):
+        encoder, predictor, offsets, states, lengths, seed, predictor_mask, range_starts = ctx.saved_tensors
+        activation, dropout_p, range_width = ctx.meta
         grad_hidden = grad_hidden.contiguous()
         batch, hidden_size = len(states), encoder.shape[2]
         grad_encoder = torch.zeros_like(encoder, dtype=torch.float32)
         grad_predictor = torch.zeros_like(predictor, dtype=torch.float32)
         max_states, max_frames = predictor.shape[1], encoder.shape[1]
+        # TODO: For pruned backward, process only each frame's retained window and accumulate by absolute predictor state.
         grid = lambda meta: (  # noqa: E731
             triton.cdiv(hidden_size, meta["block_hidden"]),
             triton.cdiv(max_frames, meta["block_frames"]),
@@ -516,87 +468,10 @@ class _PackedJoint(torch.autograd.Function):
             hidden_size,
             activation=activation,
             dropout_p=dropout_p,
+            range_width=range_width,
+            range_starts_ptr=range_starts,
         )
-        return (
-            grad_encoder.to(encoder.dtype),
-            grad_predictor.to(predictor.dtype),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-
-
-class _PackedLogProbs(torch.autograd.Function):
-    """The target and blank log-probabilities for one tile, ``[rows]`` each."""
-
-    @staticmethod
-    def forward(ctx, logits, targets, offsets, states, start, blank_id, clamp, loss_grad_scale):
-        rows, vocab = logits.shape
-        batch_pow2 = triton.next_power_of_2(len(states) + 1)
-        block = triton.next_power_of_2(vocab)
-        target_out = torch.empty(rows, device=logits.device, dtype=torch.float32)
-        blank_out = torch.empty(rows, device=logits.device, dtype=torch.float32)
-        _packed_logprobs_fwd[(rows,)](
-            logits,
-            targets,
-            offsets,
-            states,
-            target_out,
-            blank_out,
-            start,
-            len(states),
-            vocab,
-            blank_id,
-            targets.stride(0),
-            batch_pow2=batch_pow2,
-            block_vocab=block,
-        )
-        ctx.save_for_backward(logits, targets, offsets, states)
-        ctx.meta = (start, blank_id, batch_pow2, block, targets.stride(0))
-        ctx.clamp = float(clamp) if clamp > 0.0 else 0.0
-        # The blank-score hook fills this buffer. All tiles read from it during backward.
-        ctx.loss_grad_scale = loss_grad_scale
-        return target_out, blank_out
-
-    @staticmethod
-    def backward(ctx, grad_target, grad_blank):
-        logits, targets, offsets, states = ctx.saved_tensors
-        start, blank_id, batch_pow2, block, target_stride = ctx.meta
-        rows, vocab = logits.shape
-        # The tile owns its logits -- they are produced by the projection inside it and read by
-        # nothing else, and the linear's own backward wants the joint state, not this output -- so
-        # the gradient is written over them. Each row is loaded before it is stored and no program
-        # reads another row, so the overwrite races with nothing.
-        grad_logits = logits
-        # Any valid pointer will do when clamping is off: clamp_grad is a constexpr, so the
-        # kernel that reads it is never compiled.
-        loss_grad_scale = ctx.loss_grad_scale if ctx.loss_grad_scale is not None else grad_blank
-        _packed_logprobs_bwd[(rows,)](
-            logits,
-            grad_logits,
-            targets,
-            offsets,
-            states,
-            grad_target.contiguous(),
-            grad_blank.contiguous(),
-            loss_grad_scale,
-            start,
-            len(states),
-            vocab,
-            blank_id,
-            target_stride,
-            clamp=ctx.clamp,
-            clamp_grad=ctx.clamp > 0.0,
-            batch_pow2=batch_pow2,
-            block_vocab=block,
-        )
-        return grad_logits, None, None, None, None, None, None, None
+        return (grad_encoder.to(encoder.dtype), grad_predictor.to(predictor.dtype)) + (None,) * 8
 
 
 def packed_tile_scores(
@@ -605,9 +480,7 @@ def packed_tile_scores(
     weight,
     bias,
     targets,
-    offsets,
-    states,
-    lengths,
+    layout,
     seed,
     predictor_mask,
     start,
@@ -615,67 +488,100 @@ def packed_tile_scores(
     activation,
     dropout_p,
     blank_id,
-    clamp,
-    loss_grad_scale,
+    *,
+    row_grad_bounds=None,
+    consistency=False,
+    symmetrical=True,
+    backend=None,
+    use_high_precision_mm=False,
+    input_grad_full_precision=False,
+    weight_grad_full_precision=False,
+    backward_mode=None,
+    mm_full_precision=False,
 ):
-    """Score rows ``[start, start + rows)``: joint state, vocabulary projection, extraction.
+    """Return the target and blank log-probabilities for packed rows [start, start + rows).
 
-    Both intermediates are local to the call, so it can be wrapped in ``torch.utils.checkpoint``.
+    Checkpointing recomputes the joint hidden states in backward. Paired scoring also returns per-row KL.
     """
-    hidden = _PackedJoint.apply(
-        encoder, predictor, offsets, states, lengths, seed, predictor_mask, start, rows, activation, dropout_p
+    from nemo.collections.asr.parts.turbo_transducer.rnnt_joint_fused_vocab import score_packed_joint
+
+    hidden, labels = packed_joint_hidden(
+        encoder, predictor, targets, layout, start, rows, activation, dropout_p, predictor_mask, seed
     )
-    logits = torch.nn.functional.linear(hidden, weight, bias)
-    return _PackedLogProbs.apply(logits, targets, offsets, states, start, blank_id, clamp, loss_grad_scale)
+    return score_packed_joint(
+        hidden,
+        labels,
+        layout,
+        weight=weight,
+        bias=bias,
+        blank_id=blank_id,
+        consistency=consistency,
+        symmetrical=symmetrical,
+        backend=backend,
+        use_high_precision_mm=use_high_precision_mm,
+        input_grad_full_precision=input_grad_full_precision,
+        weight_grad_full_precision=weight_grad_full_precision,
+        backward_mode=backward_mode,
+        mm_full_precision=mm_full_precision,
+        grad_bound=None if row_grad_bounds is None else row_grad_bounds[start : start + rows],
+    )
 
 
 class _PackedScatter(torch.autograd.Function):
-    """Place one tile's two score vectors into the rectangular planes the dynamic program reads."""
+    """Place one packed range's target and blank scores into the recurrence planes."""
 
     @staticmethod
-    def forward(ctx, target_tile, blank_tile, target_plane, blank_plane, offsets, states, start, shape):
-        rows = target_tile.shape[0]
-        _packed_scatter[lambda meta: (triton.cdiv(rows, meta["block_rows"]),)](
-            target_tile,
-            blank_tile,
-            target_plane,
-            blank_plane,
-            offsets,
-            states,
-            start,
-            rows,
-            len(states),
-            shape[1],
-            shape[2],
-            gather=False,
-            batch_pow2=triton.next_power_of_2(len(states) + 1),
-        )
-        ctx.save_for_backward(offsets, states)
-        ctx.meta = (start, rows, shape)
+    def forward(ctx, target_tile, blank_tile, target_plane, blank_plane, layout, start, valid_targets):
+        rows = target_tile.numel()
+        batch, time, states = layout.shape
+        with torch.cuda.device(target_tile.device):
+            _packed_scatter[lambda meta: (triton.cdiv(rows, meta["block_rows"]),)](
+                target_tile,
+                blank_tile,
+                target_plane,
+                blank_plane,
+                layout.offsets,
+                layout.packed_states,
+                start,
+                rows,
+                batch,
+                time,
+                states,
+                gather=False,
+                batch_pow2=triton.next_power_of_2(batch + 1),
+                range_starts_ptr=layout.starts,
+                valid_targets_ptr=valid_targets,
+            )
+        ctx.save_for_backward(valid_targets)
+        ctx.layout, ctx.start, ctx.rows = layout, start, rows
         return target_plane, blank_plane
 
     @staticmethod
     def backward(ctx, grad_target_plane, grad_blank_plane):
-        offsets, states = ctx.saved_tensors
-        start, rows, shape = ctx.meta
-        grad_target = torch.empty(rows, device=offsets.device, dtype=torch.float32)
+        (valid_targets,) = ctx.saved_tensors
+        grad_target = grad_target_plane.new_empty(ctx.rows)
         grad_blank = torch.empty_like(grad_target)
-        _packed_scatter[lambda meta: (triton.cdiv(rows, meta["block_rows"]),)](
-            grad_target,
-            grad_blank,
-            grad_target_plane.contiguous(),
-            grad_blank_plane.contiguous(),
-            offsets,
-            states,
-            start,
-            rows,
-            len(states),
-            shape[1],
-            shape[2],
-            gather=True,
-            batch_pow2=triton.next_power_of_2(len(states) + 1),
-        )
-        return grad_target, grad_blank, grad_target_plane, grad_blank_plane, None, None, None, None
+        layout, start, rows = ctx.layout, ctx.start, ctx.rows
+        batch, time, states = layout.shape
+        with torch.cuda.device(grad_target.device):
+            _packed_scatter[lambda meta: (triton.cdiv(rows, meta["block_rows"]),)](
+                grad_target,
+                grad_blank,
+                grad_target_plane.contiguous(),
+                grad_blank_plane.contiguous(),
+                layout.offsets,
+                layout.packed_states,
+                start,
+                rows,
+                batch,
+                time,
+                states,
+                gather=True,
+                batch_pow2=triton.next_power_of_2(batch + 1),
+                range_starts_ptr=layout.starts,
+                valid_targets_ptr=valid_targets,
+            )
+        return grad_target, grad_blank, grad_target_plane, grad_blank_plane, None, None, None
 
 
 packed_scatter = _PackedScatter.apply
@@ -685,8 +591,7 @@ def packed_joint_logprobs(
     projected_encoder: torch.Tensor,
     projected_predictor: torch.Tensor,
     targets: torch.Tensor,
-    source_lengths: torch.Tensor,
-    target_lengths: torch.Tensor,
+    layout,
     output_weight: torch.Tensor,
     output_bias: torch.Tensor,
     activation: str,
@@ -697,67 +602,33 @@ def packed_joint_logprobs(
     predictor_mask: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return target and blank score planes [B, T, U+1]. With clamping, only the RNN-T loss may consume them."""
-    batch, source_steps = projected_encoder.shape[0], projected_encoder.shape[1]
-    target_states = projected_predictor.shape[1]
     if not projected_encoder.is_cuda:
         raise RuntimeError("Flash RNN-T training requires CUDA tensors")
-    if (
-        projected_predictor.size(0) != batch
-        or targets.size(0) != batch
-        or source_lengths.shape != (batch,)
-        or target_lengths.shape != (batch,)
-    ):
-        raise ValueError("Projected states, targets and length vectors must agree on batch size")
-
-    logits_dtype = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else projected_encoder.dtype
-    vocab = output_weight.shape[0]
-    columns_per_16_bytes = 16 // logits_dtype.itemsize
-    if vocab % columns_per_16_bytes:
-        logging.warning(
-            "Your vocabulary size of %d (including blank) will slow down Flash RNN-T training. "
-            "Use a vocabulary size divisible by %d when training with %s.",
-            vocab,
-            columns_per_16_bytes,
-            logits_dtype,
-            mode=LogMode.ONCE,
-        )
-
-    offsets, states, total_rows = lattice_layout(
-        source_lengths, target_lengths, source_steps, min(target_states, targets.shape[1] + 1)
-    )
     device = projected_encoder.device
-    lengths = source_lengths.to(torch.int32)
-    # The extraction addresses a label by row stride alone, so the columns have to be adjacent.
     targets = targets.contiguous()
-    tiles = (total_rows + max_joint_rows - 1) // max_joint_rows
-    tile_rows = (total_rows + tiles - 1) // tiles
+    tiles = (layout.rows + max_joint_rows - 1) // max_joint_rows
+    tile_rows = (layout.rows + tiles - 1) // tiles
 
-    # A checkpoint input must keep its version until replay. The per-utterance scales are filled in backward.
-    loss_grad_scale = torch.empty(batch, dtype=torch.float32, device=device) if clamp > 0 else None
-    score_tile = partial(packed_tile_scores, loss_grad_scale=loss_grad_scale)
+    # The terminal-blank hook fills one clamp bound per row before the tiles replay in backward.
+    grad_bound = torch.empty(layout.rows, dtype=torch.float32, device=device) if clamp > 0 else None
 
-    # The dynamic program reads a rectangular lattice, so each tile scatters straight into one.
-    shape = (batch, source_steps, target_states)
-    target_scores = torch.zeros(batch * source_steps * target_states, device=device, dtype=torch.float32)
-    blank_scores = torch.zeros_like(target_scores)
+    target_scores, blank_scores, valid_targets = layout.new_score_planes(targets, output_weight.shape[0])
 
-    for start in range(0, total_rows, tile_rows):
-        rows = min(tile_rows, total_rows - start)
+    for start in range(0, layout.rows, tile_rows):
+        rows = min(tile_rows, layout.rows - start)
         # Drawn outside the tile so the recomputation replays the forward's mask. With dropout off
         # the branch that reads it is not compiled, so any valid address works.
-        seed = lengths
+        seed = layout.src_lengths
         if dropout_p > 0.0:
             seed = torch.randint(0, 2**31 - 1, (1,), device=device, dtype=torch.int32)
         target_score_tile, blank_score_tile = checkpoint(
-            score_tile,
+            packed_tile_scores,
             projected_encoder,
             projected_predictor,
             output_weight,
             output_bias,
             targets,
-            offsets,
-            states,
-            lengths,
+            layout,
             seed,
             predictor_mask,
             start,
@@ -765,21 +636,26 @@ def packed_joint_logprobs(
             activation,
             dropout_p,
             blank,
-            clamp,
+            row_grad_bounds=grad_bound,
+            use_high_precision_mm=projected_encoder.dtype == torch.float32,
             use_reentrant=False,
             preserve_rng_state=False,
         )
-        # The scatter derives each address from its row, so no index over the lattice is held.
         target_scores, blank_scores = packed_scatter(
-            target_score_tile, blank_score_tile, target_scores, blank_scores, offsets, states, start, shape
+            target_score_tile, blank_score_tile, target_scores, blank_scores, layout, start, valid_targets
         )
 
-    blank_scores = blank_scores.view(shape)
-    if loss_grad_scale is not None and blank_scores.requires_grad:
+    if grad_bound is not None and blank_scores.requires_grad:
         # Every RNN-T alignment ends in this blank, so its gradient is the negative per-utterance loss scale.
         def read_terminal_blank_grad(grad):
-            terminal = grad[torch.arange(batch, device=device), (lengths - 1).clamp_min(0), target_lengths.long()]
-            loss_grad_scale.copy_(terminal)
+            terminal = grad[
+                torch.arange(layout.shape[0], device=device),
+                (layout.src_lengths - 1).clamp_min(0),
+                layout.tgt_lengths.long(),
+            ]
+            grad_bound.copy_(
+                torch.repeat_interleave(clamp * terminal.abs(), layout.offsets.diff(), output_size=layout.rows)
+            )
 
         blank_scores.register_hook(read_terminal_blank_grad)
-    return target_scores.view(shape), blank_scores
+    return target_scores, blank_scores

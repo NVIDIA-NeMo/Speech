@@ -362,12 +362,42 @@ class TestJointTurboKernel:
         torch.testing.assert_close(loss_inputs.blank_logprobs, expected[1], atol=1e-5, rtol=1e-5)
 
     @pytest.mark.unit
+    @pytest.mark.gpu
+    @requires_triton_cuda
+    def test_fused_vocab_retains_one_hidden_per_valid_state(self):
+        joint = (
+            RNNTJoint(
+                jointnet=_jointnet_config(dropout=0.25),
+                num_classes=NUM_CLASSES,
+                training_kernel=_training_kernel_config(),
+            )
+            .cuda()
+            .train()
+        )
+        inputs = _joint_inputs(device="cuda")
+        shapes = []
+
+        def record(tensor):
+            shapes.append(tensor.shape)
+            return tensor
+
+        with torch.autograd.graph.saved_tensors_hooks(record, lambda tensor: tensor):
+            scores = joint.forward_for_loss(*inputs)
+            scores.blank_logprobs.sum().backward()
+
+        # 4 frames x 4 states and 3 frames x 3 states.
+        assert shapes.count((25, joint.joint_hidden)) == 1
+        assert (2, 4, 4, joint.joint_hidden) not in shapes
+
+    @pytest.mark.unit
+    @pytest.mark.gpu
+    @requires_triton_cuda
     def test_joint_passes_flat_parameters_to_kernel(self, monkeypatch):
         calls = []
 
         def fake_fused_vocab(joint_hidden, **kwargs):
             calls.append(kwargs)
-            output = torch.zeros(joint_hidden.shape[:-1], device=joint_hidden.device)
+            output = torch.zeros(kwargs["layout"].shape, device=joint_hidden.device)
             return output, output
 
         monkeypatch.setattr(f"{RNNT_MODULE}.rnnt_joint_fused_vocab", fake_fused_vocab)
@@ -382,8 +412,8 @@ class TestJointTurboKernel:
                 "backward_mode": "chunked",
             },
         )
-        encoder_outputs, decoder_outputs, source_lengths, targets, target_lengths = _joint_inputs()
-        joint.train()
+        encoder_outputs, decoder_outputs, source_lengths, targets, target_lengths = _joint_inputs(device="cuda")
+        joint.cuda().train()
         loss_inputs = joint.forward_for_loss(
             encoder_outputs=encoder_outputs,
             decoder_outputs=decoder_outputs,
@@ -400,9 +430,9 @@ class TestJointTurboKernel:
         assert kernel_kwargs["weight"] is vocab_projection.weight
         assert kernel_kwargs["bias"] is vocab_projection.bias
         assert kernel_kwargs["targets"] is targets
-        assert kernel_kwargs["src_lengths"] is source_lengths
-        assert kernel_kwargs["tgt_lengths"] is target_lengths
-        tensor_names = {"weight", "bias", "targets", "src_lengths", "tgt_lengths"}
+        torch.testing.assert_close(kernel_kwargs["layout"].src_lengths, source_lengths)
+        assert kernel_kwargs["layout"].tgt_lengths is target_lengths
+        tensor_names = {"weight", "bias", "targets", "layout", "row_labels"}
         assert {name: value for name, value in kernel_kwargs.items() if name not in tensor_names} == {
             "blank_id": NUM_CLASSES,
             "backend": None,
@@ -411,7 +441,6 @@ class TestJointTurboKernel:
             "input_grad_full_precision": False,
             "weight_grad_full_precision": True,
             "backward_mode": "chunked",
-            "backward_pruning_range_size": None,
         }
 
     @pytest.mark.unit
@@ -439,13 +468,15 @@ class TestJointTurboKernel:
             ({"type": "two_pass", "range_size": 2}, None, True, False, None),
         ],
     )
+    @pytest.mark.gpu
+    @requires_triton_cuda
     def test_backward_pruning_schedule(
         self, monkeypatch, pruning_config, current_step, training, grad_enabled, expected_range_size
     ):
         range_sizes = []
 
-        def fake_fused_vocab(backward_pruning_range_size, **kwargs):
-            range_sizes.append(backward_pruning_range_size)
+        def fake_fused_vocab(layout, **kwargs):
+            range_sizes.append(layout.backward_width)
             return torch.zeros(2, 4, 4), torch.zeros(2, 4, 4)
 
         monkeypatch.setattr(f"{RNNT_MODULE}.rnnt_joint_fused_vocab", fake_fused_vocab)
@@ -455,9 +486,9 @@ class TestJointTurboKernel:
         restored = RNNTJoint(jointnet=_jointnet_config(), num_classes=NUM_CLASSES, training_kernel=config)
         restored.load_state_dict(joint.state_dict())
         for module in [joint, restored]:
-            module.train(training)
+            module.cuda().train(training)
             with torch.set_grad_enabled(grad_enabled):
-                module.forward_for_loss(*_joint_inputs(), current_step=current_step)
+                module.forward_for_loss(*_joint_inputs(device="cuda"), current_step=current_step)
         assert range_sizes == [expected_range_size, expected_range_size]
 
     @pytest.mark.unit
@@ -724,13 +755,15 @@ class TestJointTurboKernel:
         assert not torch.allclose(grad_after_start, dense_grad, atol=1e-6, rtol=1e-4)
 
     @pytest.mark.unit
+    @pytest.mark.gpu
+    @requires_triton_cuda
     def test_two_pass_pruning_uses_full_lattice_for_wide_range(self, monkeypatch):
         """A range covering all target positions (U+1 = 4): the full lattice is used, ranges are not estimated"""
         calls = []
 
         def fake_fused_vocab(joint_hidden, **kwargs):
             calls.append((tuple(joint_hidden.shape), kwargs))
-            output = torch.zeros(joint_hidden.shape[:-1], device=joint_hidden.device)
+            output = torch.zeros(kwargs["layout"].shape, device=joint_hidden.device)
             return output, output
 
         monkeypatch.setattr(f"{RNNT_MODULE}.rnnt_joint_fused_vocab", fake_fused_vocab)
@@ -739,13 +772,13 @@ class TestJointTurboKernel:
             num_classes=NUM_CLASSES,
             training_kernel=_training_kernel_config(pruning={"type": "two_pass", "range_size": 4}),
         )
-        joint.train()
-        loss_inputs = joint.forward_for_loss(*_joint_inputs())
+        joint.cuda().train()
+        loss_inputs = joint.forward_for_loss(*_joint_inputs(device="cuda"))
         assert loss_inputs.full_lattice_loss is None
         ((joint_hidden_shape, kernel_kwargs),) = calls
-        assert joint_hidden_shape == (2, 4, 4, 16)
-        assert kernel_kwargs["backward_pruning_range_size"] is None
-        assert "pruning_range_starts" not in kernel_kwargs
+        assert joint_hidden_shape == (25, 16)
+        assert kernel_kwargs["layout"].backward_width is None
+        assert kernel_kwargs["layout"].starts is None
 
     @pytest.mark.unit
     @pytest.mark.gpu

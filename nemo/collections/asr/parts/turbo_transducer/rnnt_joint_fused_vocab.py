@@ -16,21 +16,252 @@
 import torch
 
 from nemo.collections.asr.parts.turbo_transducer.backend import TurboTransducerBackend
-from nemo.collections.asr.parts.turbo_transducer.types import TransducerLossInputs, check_turbo_joint_backend
+from nemo.collections.asr.parts.turbo_transducer.types import (
+    FusedVocabBackwardMode,
+    TransducerLossInputs,
+    check_turbo_joint_backend,
+)
 from nemo.core.utils.optional_libs import TRITON_AVAILABLE
 
 if TRITON_AVAILABLE:
+    import triton
+    import triton.language as tl
+
     from nemo.collections.asr.parts.turbo_transducer.rnnt_joint_fused_vocab_consistency_triton import (
-        rnnt_joint_fused_vocab_consistency_triton,
+        _RnntJointFusedVocabConsistencyTritonFunction,
     )
-    from nemo.collections.asr.parts.turbo_transducer.rnnt_joint_fused_vocab_triton import rnnt_joint_fused_vocab_triton
+    from nemo.collections.asr.parts.turbo_transducer.rnnt_joint_fused_vocab_triton import (
+        _check_joint_inputs,
+        _RnntJointFusedVocabTritonFunction,
+        _select_pruning_starts,
+    )
+
+    @triton.jit(do_not_specialize=["time", "dest_width", "range_size"])
+    def _row_indices(
+        out,
+        starts,
+        offsets,
+        states,
+        lengths,
+        row_offsets,
+        time,
+        dest_width,
+        range_size,
+        block: tl.constexpr,
+    ):
+        frame = tl.program_id(0).to(tl.int64)
+        b, t = frame // time, frame % time
+        full_width = tl.load(states + b)
+        width = tl.minimum(full_width, range_size)
+        pos = tl.program_id(1) * block + tl.arange(0, block)
+        u = pos if starts is None else pos + tl.load(starts + frame)
+        if out.dtype.element_ty == tl.int1:
+            index = u < full_width
+        elif dest_width is None:
+            # Backward pruning selects rows from the full packed hidden tensor.
+            index = tl.load(offsets + b) + t * full_width + u
+        else:
+            index = frame * dest_width + u
+        row = tl.load(row_offsets + b) + t * width + pos
+        tl.store(out + row, index, mask=(t < tl.load(lengths + b)) & (pos < width))
+
+    @triton.jit
+    def _init_score_planes(
+        targets,
+        lengths,
+        target_plane,
+        blank_plane,
+        valid_targets,
+        time,
+        states,
+        length_stride,
+        target_stride_b,
+        target_stride_u,
+        vocab_size,
+        fill: tl.constexpr,
+        block: tl.constexpr,
+    ):
+        frame = tl.program_id(0).to(tl.int64)
+        b = frame // time
+        u = tl.program_id(1) * block + tl.arange(0, block)
+        # Check labels here so the vocabulary loop only scores them. Scatter preserves NaN for a missing
+        # or out-of-vocabulary label inside the transcript and ignores padding after the transcript.
+        # Checking before or after the vocabulary loop cost 2% or 13%, respectively, on RTX A6000.
+        inside = u < tl.load(lengths + b * length_stride)
+        token = tl.load(targets + b * target_stride_b + u * target_stride_u, mask=inside & (u < states - 1), other=-1)
+        valid = (token >= 0) & (token < vocab_size)
+        if frame % time == 0:
+            tl.store(valid_targets + b * states + u, valid, mask=u < states)
+        address = frame * states + u
+        tl.store(target_plane + address, tl.where(inside & ~valid, float("nan"), fill), mask=u < states)
+        tl.store(blank_plane + address, fill, mask=u < states)
+
+
+class PackedLattice:
+    """Map packed joint rows to the [B, T, U+1] lattice used by the loss.
+
+    With forward pruning, starts[b, t] gives the first target state in a window of up to width
+    states. Excluded transitions have zero probability, so the windows must admit a complete
+    alignment for a finite loss. Backward computes the exact gradient of that pruned loss.
+
+    With backward_width alone, forward scores the full lattice. Backward keeps both outgoing
+    gradients in the window with the largest sum of absolute target and blank gradients per frame.
+    This approximates the full gradient without renormalizing it. For paired batches, teacher and
+    student contribute to the same window. A nonpositive width or one covering U+1 disables
+    backward pruning.
+    """
+
+    def __init__(
+        self,
+        src_lengths,
+        tgt_lengths,
+        shape,
+        starts=None,
+        width=None,
+        backward_width=None,
+        paired=False,
+        strict_lengths=False,
+    ):
+        self.shape = shape
+        self.paired = paired
+        batch, time, states = shape
+        if src_lengths.shape != (batch,) or tgt_lengths.shape != (batch,):
+            raise ValueError("Expected one source length and one target length per utterance")
+        self.src_lengths = src_lengths.clamp(0, time)
+        self.tgt_lengths = tgt_lengths
+        self.states = (tgt_lengths + 1).clamp(0, states).to(torch.int32)
+        self.width = states if width is None else width
+        if backward_width is not None and type(backward_width) is not int:
+            raise ValueError("Backward pruning width must be an integer")
+        self.backward_width = backward_width if backward_width and 0 < backward_width < states else None
+        self.starts = None
+        self.packed_states = self.states
+        if starts is not None:
+            if self.backward_width:
+                raise ValueError("Use either forward or backward pruning")
+            expected_batch = batch // 2 if paired else batch
+            if starts.shape != (expected_batch, time):
+                raise ValueError("Expected one pruning range per frame or paired frame")
+            if starts.dtype not in (torch.int32, torch.int64) or not 1 <= self.width <= states:
+                raise ValueError("Expected integer pruning starts and a width within the target dimension")
+            self.packed_states = self.states.clamp(max=self.width)
+            if paired:
+                starts = starts.repeat(2, 1)
+            self.starts = starts.clamp(0, states - self.width).to(torch.int32)
+        frames = self.src_lengths.to(torch.int64)
+        self.offsets = torch.nn.functional.pad((frames * self.packed_states).cumsum(0), (1, 0))
+        counts = [self.offsets[-1]]
+        if self.backward_width:
+            rows = frames * self.states.clamp(max=self.backward_width)
+            self.backward_offsets = torch.nn.functional.pad(rows.cumsum(0), (1, 0))
+            counts.append(self.backward_offsets[-1])
+        if paired:
+            if batch % 2:
+                raise ValueError("Consistency loss requires a double batch")
+            half = batch // 2
+            match = (src_lengths[:half] == src_lengths[half:]) & (tgt_lengths[:half] == tgt_lengths[half:])
+            counts.append(match.all().long())
+        if strict_lengths:
+            counts.append(((src_lengths > time) | (tgt_lengths >= states)).any().long())
+        # The lengths bound the positions the kernels read. Check them in strict mode using
+        # the same device-to-host transfer as the packed row count and the paired-length check.
+        host_counts = torch.stack(counts).tolist()
+        if strict_lengths and host_counts.pop():
+            raise ValueError("lengths reach beyond the states they index")
+        self.rows = host_counts[0]
+        if self.backward_width:
+            self.backward_count = host_counts[1]
+        if paired and not host_counts[-1]:
+            raise ValueError("Consistency loss requires matching teacher and student lengths")
+
+        if self.starts is not None:
+            # A supplied window may extend past the end of a short transcript.
+            self.valid_rows = self._indices(
+                self.rows, self.offsets, self.starts, self.width, states, dtype=torch.bool
+            )
+
+    def indices(self, *, local=False, paired=False):
+        return self._indices(
+            self.rows // 2 if paired else self.rows,
+            self.offsets,
+            None if local else self.starts,
+            self.width,
+            self.width if local else self.shape[2],
+            paired=paired,
+        )
+
+    def target_ids(self, targets):
+        batch, time, states = self.shape
+        labels = torch.nn.functional.pad(targets[:, : states - 1], (0, 1), value=-1)
+        u = torch.arange(states, device=labels.device)
+        labels = torch.where(u < self.tgt_lengths[:, None], labels, -1)
+        rows = self.indices()
+        return labels.reshape(-1)[(rows // (time * states)) * states + rows % states]
+
+    def _indices(self, count, row_offsets, starts, width, dest_width, paired=False, dtype=torch.int64):
+        batch, time, _ = self.shape
+        if paired:
+            batch //= 2
+        out = self.offsets.new_empty(count, dtype=dtype)
+        with torch.cuda.device(out.device):
+            _row_indices[(batch * time, triton.cdiv(width, 64))](
+                out,
+                starts,
+                self.offsets,
+                self.states,
+                self.src_lengths,
+                row_offsets,
+                time,
+                dest_width,
+                width,
+                64,
+            )
+        return out
+
+    def new_score_planes(self, targets, vocab_size):
+        batch, time, states = self.shape
+        if targets.ndim != 2 or targets.shape[0] != batch or targets.shape[1] < states - 1:
+            raise ValueError("Expected a target ID for each nonterminal state in every transcript")
+        target = torch.empty(self.shape, device=targets.device, dtype=torch.float32)
+        blank = torch.empty_like(target)
+        valid_targets = torch.empty((batch, states), device=targets.device, dtype=torch.bool)
+        fill = 0.0 if self.starts is None else float("-inf")
+        with torch.cuda.device(targets.device):
+            _init_score_planes[(batch * time, triton.cdiv(states, 128))](
+                targets,
+                self.tgt_lengths,
+                target,
+                blank,
+                valid_targets,
+                time,
+                states,
+                self.tgt_lengths.stride(0),
+                *targets.stride(),
+                vocab_size,
+                fill,
+                128,
+            )
+        return target, blank, valid_targets
+
+    def selected_rows(self, target_grad, blank_grad, paired):
+        starts = _select_pruning_starts(
+            target_grad,
+            blank_grad,
+            self.src_lengths,
+            self.tgt_lengths.clamp(max=self.shape[2] - 1),
+            self.backward_width,
+            paired,
+            packed_layout=self,
+        )
+        if paired:
+            starts = starts.repeat(2, 1)
+        return self._indices(self.backward_count, self.backward_offsets, starts, self.backward_width, dest_width=None)
 
 
 def rnnt_joint_fused_vocab(
     joint_hidden: torch.Tensor,
     targets: torch.Tensor,
-    tgt_lengths: torch.Tensor,
-    src_lengths: torch.Tensor,
+    layout: PackedLattice,
     weight: torch.Tensor,
     bias: torch.Tensor,
     blank_id: int,
@@ -39,9 +270,9 @@ def rnnt_joint_fused_vocab(
     weight_grad_full_precision: bool = False,
     backend: str | TurboTransducerBackend | None = TurboTransducerBackend.TRITON,
     mm_full_precision: bool = False,
-    backward_pruning_range_size: int | None = None,
     backward_mode: str | None = None,
-    pruning_range_starts: torch.Tensor | None = None,
+    *,
+    row_labels: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute target/blank log-probabilities without materializing the vocabulary logits.
 
@@ -49,49 +280,33 @@ def rnnt_joint_fused_vocab(
 
     BF16 activations use BF16 matmul operands even with FP32 master parameters. ``mm_full_precision=True``
     promotes operands to FP32; ``use_high_precision_mm=True`` also promotes operands and requests IEEE input
-    precision in Triton. Gradient accumulation precision is controlled separately by the gradient flags.
+    precision in Triton. FP32 chunked GEMMs use PyTorch's matmul precision setting.
+    Chunked backward (the default) accumulates weight gradients in FP32. In atomic backward,
+    input_grad_full_precision and weight_grad_full_precision control the accumulator dtypes.
 
-    ``backward_pruning_range_size`` enables approximate backward on that many contiguous target positions per frame.
-    Windows maximize incoming target/blank gradient magnitude. Forward remains unchanged.
-    None or non-positive widths disable pruning. ``backward_mode`` selects the algorithm of the backward pass
-    independently of pruning: ``'chunked'`` (default, also if None) or ``'atomic'`` (experimental).
-
-    ``pruning_range_starts`` evaluates the Joint for the pruned lattice: ``joint_hidden`` is given only
-    for the pruning ranges, ``[B, T, range_size, hidden_dim]``, and the integer tensor ``[B, T]`` defines the first
-    target position of the range for each frame (see ``rnnt_pruning``). Forward and backward are computed only
-    inside the ranges. The outputs have the shape of the full lattice ``[B, T, U+1]`` with U = ``targets.shape[1]``
-    and are ``-inf`` outside the ranges, so the loss computed from them is the loss of the pruned lattice with
-    the exact gradient. Incompatible with ``backward_pruning_range_size``.
-
-    Returns:
-        target and blank log-probabilities, ``[B, T, U+1]``
+    Each packed hidden row has one target ID (-1 at a terminal state). Outputs use lattice shape [B, T, U+1].
     """
-    _check_backend(backend)
-    if backward_pruning_range_size is not None and backward_pruning_range_size <= 0:
-        backward_pruning_range_size = None
-    return rnnt_joint_fused_vocab_triton(
-        joint_hidden=joint_hidden,
-        targets=targets,
-        tgt_lengths=tgt_lengths,
-        src_lengths=src_lengths,
+    scores = score_packed_joint(
+        joint_hidden,
+        row_labels,
+        layout,
         weight=weight,
         bias=bias,
         blank_id=blank_id,
         use_high_precision_mm=use_high_precision_mm,
         input_grad_full_precision=input_grad_full_precision,
         weight_grad_full_precision=weight_grad_full_precision,
+        backend=backend,
         mm_full_precision=mm_full_precision,
-        backward_pruning_range_size=backward_pruning_range_size,
         backward_mode=backward_mode,
-        pruning_range_starts=pruning_range_starts,
     )
+    return _score_planes(scores, layout, targets, weight.shape[0])
 
 
 def rnnt_joint_fused_vocab_with_consistency(
     joint_hidden: torch.Tensor,
     targets: torch.Tensor,
-    tgt_lengths: torch.Tensor,
-    src_lengths: torch.Tensor,
+    layout: PackedLattice,
     weight: torch.Tensor,
     bias: torch.Tensor,
     blank_id: int,
@@ -101,39 +316,114 @@ def rnnt_joint_fused_vocab_with_consistency(
     weight_grad_full_precision: bool = False,
     backend: str | TurboTransducerBackend | None = TurboTransducerBackend.TRITON,
     mm_full_precision: bool = False,
-    backward_pruning_range_size: int | None = None,
     backward_mode: str | None = None,
-    pruning_range_starts: torch.Tensor | None = None,
+    *,
+    row_labels: torch.Tensor,
 ) -> TransducerLossInputs:
-    """
-    Same as `rnnt_joint_fused_vocab`, but for a double batch (teacher rows [0, B), student rows [B, 2B) with identical
-    lengths and targets) also computes the per-position consistency (KL) loss [B, T, U+1] inside the kernels.
-    See `rnnt_joint_fused_vocab_consistency_triton` for the semantics.
+    """Compute target and blank log-probabilities and per-position KL for paired utterances.
 
-    With the pruned lattice, `pruning_range_starts` [B, T] are shared by the teacher and the student rows:
-    the joint hidden is [2B, T, range_size, hidden_dim], and the consistency loss is computed only for
-    the positions of the ranges, [B, T, range_size] (the mean over the valid positions is the mean over the ranges).
+    The first B utterances are teachers and the next B are their students, with matching lengths
+    and transcripts. KL(teacher || student) trains the student. Symmetric consistency averages
+    both KL directions, treating the target distribution in each direction as constant.
+
+    The two score planes have shape [2B, T, U+1]. KL has shape [B, T, U+1] on the full lattice
+    or [B, T, width] for shared pruning windows. Backward-only pruning restricts the consistency
+    gradient to the same windows as the RNN-T gradients.
     """
-    _check_backend(backend)
-    if backward_pruning_range_size is not None and backward_pruning_range_size <= 0:
-        backward_pruning_range_size = None
-    return rnnt_joint_fused_vocab_consistency_triton(
-        joint_hidden=joint_hidden,
-        targets=targets,
-        tgt_lengths=tgt_lengths,
-        src_lengths=src_lengths,
+    scores = score_packed_joint(
+        joint_hidden,
+        row_labels,
+        layout,
         weight=weight,
         bias=bias,
         blank_id=blank_id,
-        consistency_symmetrical=consistency_symmetrical,
+        consistency=True,
+        symmetrical=consistency_symmetrical,
         use_high_precision_mm=use_high_precision_mm,
         input_grad_full_precision=input_grad_full_precision,
         weight_grad_full_precision=weight_grad_full_precision,
+        backend=backend,
         mm_full_precision=mm_full_precision,
-        backward_pruning_range_size=backward_pruning_range_size,
         backward_mode=backward_mode,
-        pruning_range_starts=pruning_range_starts,
     )
+    batch, time, _ = layout.shape
+    kl = scores[2].new_zeros((batch // 2, time, layout.width))
+    kl_rows = scores[2]
+    if layout.starts is not None:
+        kl_rows = kl_rows.masked_fill(~layout.valid_rows[: kl_rows.numel()], 0)
+    kl.view(-1).index_copy_(0, layout.indices(local=True, paired=True), kl_rows)
+    return TransducerLossInputs(*_score_planes(scores, layout, targets, weight.shape[0]), kl)
+
+
+def score_packed_joint(
+    hidden,
+    labels,
+    layout,
+    *,
+    weight,
+    bias,
+    blank_id,
+    consistency=False,
+    symmetrical=True,
+    backend=None,
+    use_high_precision_mm=False,
+    input_grad_full_precision=False,
+    weight_grad_full_precision=False,
+    backward_mode=None,
+    mm_full_precision=False,
+    grad_bound=None,
+):
+    _check_backend(backend)
+    _check_joint_inputs(hidden, labels, weight, bias, blank_id)
+    backward_lattice = layout if layout.backward_width else None
+    # Chunked backward avoids BF16 atomics (emulated on RTX A6000). On GB300 it was twice as fast
+    # as atomic backward for BF16 [64, 150, 73] lattices, hidden size 640, and vocabularies 1025 and 16385.
+    mode = FusedVocabBackwardMode("chunked" if backward_mode is None else backward_mode)
+    if consistency:
+        if not layout.paired or hidden.shape[0] != layout.rows:
+            raise ValueError("Consistency loss requires a double batch of matching teacher and student rows")
+        if grad_bound is not None:
+            raise ValueError("Consistency loss does not support logit gradient clamping")
+        return _RnntJointFusedVocabConsistencyTritonFunction.apply(
+            hidden,
+            labels,
+            weight,
+            bias,
+            blank_id,
+            symmetrical,
+            use_high_precision_mm,
+            input_grad_full_precision,
+            weight_grad_full_precision,
+            mode,
+            mm_full_precision,
+            backward_lattice,
+        )
+    return _RnntJointFusedVocabTritonFunction.apply(
+        hidden,
+        labels,
+        weight,
+        bias,
+        blank_id,
+        use_high_precision_mm,
+        input_grad_full_precision,
+        weight_grad_full_precision,
+        mode,
+        mm_full_precision,
+        backward_lattice,
+        grad_bound,
+    )
+
+
+def _score_planes(scores, layout, targets, vocab_size):
+    from nemo.collections.asr.parts.triton.rnnt_joint import packed_scatter
+
+    if scores[0].numel() != layout.rows:
+        raise ValueError("Expected one score per packed lattice row")
+    target, blank, valid_targets = layout.new_score_planes(targets, vocab_size)
+    blank_rows = scores[1]
+    if layout.starts is not None:
+        blank_rows = blank_rows.masked_fill(~layout.valid_rows, float("-inf"))
+    return packed_scatter(scores[0], blank_rows, target, blank, layout, 0, valid_targets)
 
 
 def _check_backend(backend: str | TurboTransducerBackend | None):

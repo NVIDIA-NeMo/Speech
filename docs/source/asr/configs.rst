@@ -690,16 +690,11 @@ Joint Training Kernels
 The Joint output of size ``[B, T, U+1, V]`` is usually the largest tensor in Transducer training, and the same amount of memory
 is required for its gradient. The RNN-T loss, however, needs only the log-probabilities of the target and blank labels,
 two tensors of size ``[B, T, U+1]``. The fused vocabulary kernel (``joint.training_kernel.type=fused_vocab``) computes these log-probabilities directly
-from the Joint hidden representation ``[B, T, U+1, H]``: the vocabulary projection and log-softmax are fused in a single GPU
-kernel, and the logits are recomputed in the backward pass instead of being stored. The Joint output and its gradient
-are never materialized, so the memory used by the Joint and the loss does not depend on the vocabulary size, and the batch
-does not need to be split, in contrast to the fused batch step described above.
-
-For example, for ``B=64``, ``T=150``, ``U=72``, ``H=640`` in ``bfloat16`` precision, the Joint and the ``turbo_rnnt`` loss
-(forward and backward) use about 3.1 GB of GPU memory with the fused vocabulary kernel for any vocabulary size, compared with 4.8 GB
-for the standard Joint with the vocabulary of 1025 tokens, and 23.5 GB with the vocabulary of 8193 tokens. The speed is
-similar to the standard Joint or better (measured on RTX A6000 with
-``tests/collections/asr/turbo_transducer/benchmark_rnnt_joint_multi.py``).
+from packed hidden states ``[N, H]``, where ``N`` is the number of valid time and target-state pairs.
+A single GPU kernel fuses the vocabulary projection with log-softmax. Backward reuses the packed hidden states
+and recomputes logits in blocks. This avoids storing the full Joint output and its gradient and allows the
+Joint to process the batch without the sub-batching used by the fused batch step above. With two-pass pruning,
+the second pass packs only the selected windows.
 
 The kernel is used only to compute the loss (in training and validation). Decoding, export and the model checkpoints are
 not affected: the parameters of the Joint are the same, so the kernel can be enabled or disabled for an existing model.
@@ -734,7 +729,7 @@ not affected: the parameters of the Joint are the same, so the kernel can be ena
 
 When switching kernels, replace the section with the options for the selected type.
 
-* ``type``: The kernel type. ``null`` (or a missing ``training_kernel`` section) disables the kernel, the other parameters are ignored. ``fused_vocab`` fuses the vocabulary projection with log-softmax; the Joint hidden representation is still materialized. ``flash`` scores packed tiles; see `Flash joint scoring for RNN-T`_.
+* ``type``: The kernel type. ``null`` (or a missing ``training_kernel`` section) disables the kernel, the other parameters are ignored. ``fused_vocab`` fuses the vocabulary projection with log-softmax; the packed Joint hidden representation is still materialized. ``flash`` scores packed tiles; see `Flash joint scoring for RNN-T`_.
 
 Flash accepts ``max_joint_rows`` (default 200000). The following options apply to ``fused_vocab``:
 
@@ -916,8 +911,8 @@ consistency loss are unsupported. Decoding uses the ordinary joint.
         fastemit_lambda: 0.0
         clamp: -1.0
 
-For a vocabulary of size V (including blank), the logits for R rows occupy R × V × element size
-bytes. Hidden states, score planes, recurrence state and gradients also contribute to peak memory.
+Flash uses the same fused vocabulary projection as ``fused_vocab``. The row limit bounds the joint hidden
+states produced in each call. The two score planes and recurrence still span the batch.
 Each tile draws its own dropout seed and reuses it in backward. Changing the row limit can therefore
 change training results when joint dropout is enabled.
 

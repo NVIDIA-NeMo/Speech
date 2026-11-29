@@ -188,21 +188,29 @@ def test_flash_rnnt_matches_numba_loss_and_gradients(dtype, activation):
 
 @requires_cuda_triton
 @pytest.mark.gpu
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("max_joint_rows", [10_000, 13])
 def test_flash_rnnt_tile_budget_equivalence(dtype, max_joint_rows):
     torch.manual_seed(23)
     batch = _batch(dtype)
-    full = _make_model().to(device="cuda", dtype=dtype)
+    full = _make_model(training_kernel={"type": "fused_vocab", "use_high_precision_mm": dtype == torch.float32}).to(
+        device="cuda", dtype=dtype
+    )
     tiled = _make_model(max_joint_rows=max_joint_rows).to(device="cuda", dtype=dtype)
     tiled.joint.load_state_dict(full.joint.state_dict())
     inputs = batch["encoded"], batch["decoder"]
+    atol, rtol = (2e-5, 2e-4) if dtype == torch.float32 else (2e-2, 2e-2)
+    with torch.no_grad():
+        args = (*inputs, batch["encoded_len"], batch["transcript"], batch["target_length"])
+        expected = full.joint.forward_for_loss(*args)
+        actual = tiled.joint.forward_for_loss(*args)
+        torch.testing.assert_close(actual.target_logprobs, expected.target_logprobs, atol=atol, rtol=rtol)
+        torch.testing.assert_close(actual.blank_logprobs, expected.blank_logprobs, atol=atol, rtol=rtol)
     single_loss = full._compute_losses(**batch)[0]
     single_grads = torch.autograd.grad(single_loss, (*inputs, *full.joint.parameters()))
     tiled_loss = tiled._compute_losses(**batch)[0]
     tiled_grads = torch.autograd.grad(tiled_loss, (*inputs, *tiled.joint.parameters()))
 
-    atol, rtol = (2e-5, 2e-4) if dtype == torch.float32 else (2e-2, 2e-2)
     torch.testing.assert_close(tiled_loss, single_loss, atol=atol, rtol=rtol)
     for actual, expected in zip(tiled_grads, single_grads):
         torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
@@ -287,15 +295,17 @@ def test_flash_rnnt_prediction_masking_matches_numba(monkeypatch):
 
 @requires_cuda_triton
 @pytest.mark.gpu
-def test_flash_rnnt_vocabulary_projection_respects_tile_budget():
+def test_flash_rnnt_vocabulary_projection_respects_tile_budget(monkeypatch):
+    from nemo.collections.asr.parts.turbo_transducer import rnnt_joint_fused_vocab as fused
+
     model = _make_model(max_joint_rows=13).cuda()
-    batch = _batch()
-    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU], record_shapes=True) as profile:
-        model._compute_losses(**batch)[0].backward()
-    projections = [
-        event.input_shapes[0]
-        for event in profile.events()
-        if event.name == "aten::linear" and event.input_shapes[1] == [NUM_LABELS + 1, JOINT_HIDDEN]
-    ]
-    assert projections
-    assert all(len(shape) == 2 and shape[0] <= 13 for shape in projections)
+    rows = []
+    score = fused.score_packed_joint
+
+    def record(hidden, *args, **kwargs):
+        rows.append(hidden.shape[0])
+        return score(hidden, *args, **kwargs)
+
+    monkeypatch.setattr(fused, "score_packed_joint", record)
+    model._compute_losses(**_batch())[0].backward()
+    assert rows and max(rows) <= 13

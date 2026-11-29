@@ -42,7 +42,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import torch
-import torch.nn.functional as F
 
 from nemo.collections.asr.losses.rnnt import RNNTLoss
 from nemo.collections.asr.modules.rnnt import RNNTJoint
@@ -50,12 +49,7 @@ from nemo.collections.asr.parts.turbo_transducer.rnnt_consistency import (
     ConsistencyRNNTLoss,
     rnnt_logprobs_with_consistency,
 )
-from nemo.collections.asr.parts.turbo_transducer.rnnt_joint_fused_vocab import (
-    rnnt_joint_fused_vocab,
-    rnnt_joint_fused_vocab_with_consistency,
-)
 from nemo.collections.asr.parts.turbo_transducer.rnnt_loss_triton import rnnt_loss_from_logprobs_triton
-from nemo.collections.asr.parts.turbo_transducer.rnnt_pruning import rnnt_pruning_range_starts
 
 STANDARD_BACKEND_LABEL = "-"
 
@@ -130,15 +124,16 @@ def _normalize_joint_backend(joint: str, joint_backend: str | None) -> str:
     return joint_backend
 
 
-def _create_standard_joint(
+def _create_joint(
     hidden_dim: int,
     vocab_size: int,
     dropout_p: float,
     fused_batch_size: int,
     device: torch.device,
     dtype: torch.dtype,
+    training_kernel=None,
 ) -> RNNTJoint:
-    """Create NeMo's standard Joint over already-projected benchmark inputs."""
+    """Create NeMo's Joint over already-projected benchmark inputs."""
     joint_module = RNNTJoint(
         jointnet={
             'encoder_hidden': hidden_dim,
@@ -149,6 +144,7 @@ def _create_standard_joint(
         },
         num_classes=vocab_size - 1,
         log_softmax=False,
+        training_kernel=training_kernel,
         fuse_loss_wer=fused_batch_size > 0,
         fused_batch_size=fused_batch_size if fused_batch_size > 0 else None,
     )
@@ -231,7 +227,6 @@ def run_benchmark(
             raise ValueError(f"Invalid pruning_type={pruning_type!r}. Expected one of {VALID_PRUNING_TYPES}.")
     # as in `RNNTJoint.forward_for_loss`: a range covering all target positions has nothing to prune (full lattice)
     pruning_is_applied = pruning_range_size is not None and pruning_range_size < max_targets + 1
-    two_pass_pruning = pruning_is_applied and pruning_type == "two_pass"
     if with_consistency:
         if not supports_consistency(joint, joint_backend):
             raise ValueError(f"Consistency loss is not supported for joint={joint!r}, backend={joint_backend!r}")
@@ -252,20 +247,21 @@ def run_benchmark(
     pred_proj = torch.randn(
         batch_size, max_target_plus_1, hidden_dim, device=device, dtype=activation_dtype, requires_grad=True
     )
-    standard_joint = None
-    if joint == "standard":
-        standard_joint = _create_standard_joint(
-            hidden_dim=hidden_dim,
-            vocab_size=vocab_size,
-            dropout_p=dropout_p,
-            fused_batch_size=fused_batch_size,
-            device=device,
-            dtype=parameter_dtype,
+    training_kernel = None
+    if joint == "fused_vocab":
+        training_kernel = dict(
+            type=joint,
+            backend=joint_backend,
+            backward_mode=backward_mode,
+            mm_full_precision=mm_full_precision,
+            use_high_precision_mm=use_high_precision_mm,
         )
-        linear = standard_joint.joint_net[-1]
-    else:
-        linear = torch.nn.Linear(hidden_dim, vocab_size, device=device, dtype=parameter_dtype)
-        linear.weight = torch.nn.Parameter(torch.rand(vocab_size, hidden_dim, device=device, dtype=parameter_dtype))
+        if pruning_is_applied:
+            training_kernel["pruning"] = dict(type=pruning_type, range_size=pruning_range_size)
+    joint_module = _create_joint(
+        hidden_dim, vocab_size, dropout_p, fused_batch_size, device, parameter_dtype, training_kernel
+    )
+    linear = joint_module.joint_net[-1]
     targets = torch.randint(0, blank_id, (batch_size, max_targets), device=device, dtype=torch.long)
     half_batch_size = batch_size // 2
     if with_consistency:
@@ -287,9 +283,9 @@ def run_benchmark(
             reduction='sum',
         )
         if fused_batch_size > 0:
-            standard_joint.set_loss(loss_module)
+            joint_module.set_loss(loss_module)
             # Required by RNNTJoint's fused path, but unused when compute_wer=False.
-            standard_joint.set_wer(object())
+            joint_module.set_wer(object())
     consistency_loss_module = (
         ConsistencyRNNTLoss(symmetrical=True, reduction='mean_volume', backend='triton') if with_consistency else None
     )
@@ -304,7 +300,7 @@ def run_benchmark(
 
     def run_fwd_standard() -> torch.Tensor:
         if fused_batch_size > 0:
-            loss_value, _, _, _ = standard_joint(
+            loss_value, _, _, _ = joint_module(
                 encoder_outputs=enc_proj.transpose(1, 2),
                 decoder_outputs=pred_proj.transpose(1, 2),
                 encoder_lengths=src_lengths,
@@ -313,7 +309,7 @@ def run_benchmark(
             )
             return loss_value
 
-        logits = standard_joint(encoder_outputs=enc_proj.transpose(1, 2), decoder_outputs=pred_proj.transpose(1, 2))
+        logits = joint_module(encoder_outputs=enc_proj.transpose(1, 2), decoder_outputs=pred_proj.transpose(1, 2))
         if with_consistency and loss_module.supports_logprobs_input:
             # one autograd function (and one gradient buffer) for the RNN-T log-probs and the consistency KL
             loss_inputs = rnnt_logprobs_with_consistency(
@@ -347,46 +343,15 @@ def run_benchmark(
         return loss_value + CONSISTENCY_LOSS_WEIGHT * consistency_loss_value
 
     def run_fwd_fused_vocab() -> torch.Tensor:
-        kernel_kwargs = dict(
-            targets=targets,
-            tgt_lengths=tgt_lengths,
-            src_lengths=src_lengths,
-            weight=linear.weight,
-            bias=linear.bias,
-            blank_id=blank_id,
-            backend=joint_backend,
-            backward_mode=backward_mode,
-            mm_full_precision=mm_full_precision,
-            use_high_precision_mm=use_high_precision_mm,
+        target_logprobs, blank_logprobs, consistency_kl, _ = joint_module.forward_for_loss(
+            enc_proj.transpose(1, 2),
+            pred_proj.transpose(1, 2),
+            src_lengths,
+            targets,
+            tgt_lengths,
+            compute_consistency=with_consistency,
+            current_step=0,
         )
-        if two_pass_pruning:
-            # first pass: full lattice without gradient and dropout => pruning ranges
-            with torch.no_grad():
-                joint_hidden = (enc_proj.unsqueeze(2) + pred_proj.unsqueeze(1)).relu_()
-                target_logprobs, blank_logprobs = rnnt_joint_fused_vocab(joint_hidden=joint_hidden, **kernel_kwargs)
-                del joint_hidden
-                pruning_range_starts, _ = rnnt_pruning_range_starts(
-                    target_logprobs, blank_logprobs, src_lengths, tgt_lengths, pruning_range_size, with_consistency
-                )
-            # second pass: Joint for the pruning ranges (shared by the halves of the double batch)
-            target_indices = pruning_range_starts.long().repeat(batch_size // pruning_range_starts.shape[0], 1)
-            target_indices = target_indices.unsqueeze(-1) + torch.arange(pruning_range_size, device=device)
-            pred_ranges = pred_proj[torch.arange(batch_size, device=device)[:, None, None], target_indices]
-            joint_hidden = enc_proj.unsqueeze(2) + pred_ranges
-            kernel_kwargs["pruning_range_starts"] = pruning_range_starts
-        else:
-            joint_hidden = enc_proj.unsqueeze(2) + pred_proj.unsqueeze(1)
-            if pruning_is_applied:
-                kernel_kwargs["backward_pruning_range_size"] = pruning_range_size
-        joint_hidden.relu_()
-        if dropout_p > 0.0:
-            joint_hidden = F.dropout(joint_hidden, p=dropout_p, training=True)
-        if with_consistency:
-            target_logprobs, blank_logprobs, consistency_kl = rnnt_joint_fused_vocab_with_consistency(
-                joint_hidden=joint_hidden, **kernel_kwargs, consistency_symmetrical=consistency_loss_module.symmetrical
-            )
-        else:
-            target_logprobs, blank_logprobs = rnnt_joint_fused_vocab(joint_hidden=joint_hidden, **kernel_kwargs)
         loss_batch = rnnt_loss_from_logprobs_triton(
             target_logprobs=target_logprobs,
             blank_logprobs=blank_logprobs,

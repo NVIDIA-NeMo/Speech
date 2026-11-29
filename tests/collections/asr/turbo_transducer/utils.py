@@ -82,6 +82,7 @@ class JointInputs:
     src_lengths: torch.Tensor  # [B]
     tgt_lengths: torch.Tensor  # [B]
     blank_id: int
+    paired: bool = False
     lattice_shape: tuple[int, ...] = field(init=False)  # [B, T, U+1]
 
     def __post_init__(self):
@@ -94,16 +95,30 @@ class JointInputs:
             for value in (self.joint_hidden, self.weight, self.bias)
         ]
 
-    def kernel_kwargs(self, leaves: list[torch.Tensor]) -> dict:
-        """Tensor arguments of the fused Joint functions with (joint_hidden, weight, bias) taken from `leaves`"""
+    def packed_layout(self, starts=None, backward_width=None, width=None):
+        from nemo.collections.asr.parts.turbo_transducer.rnnt_joint_fused_vocab import PackedLattice
+
+        return PackedLattice(
+            self.src_lengths,
+            self.tgt_lengths,
+            self.lattice_shape,
+            starts,
+            (width or PRUNING_RANGE_SIZE) if starts is not None else None,
+            backward_width,
+            paired=self.paired,
+        )
+
+    def kernel_kwargs(self, leaves: list[torch.Tensor], layout=None) -> dict:
+        """Pack the synthetic hidden input from the same rows used by the dense reference."""
+        layout = layout or self.packed_layout()
         return dict(
-            joint_hidden=leaves[0],
+            joint_hidden=leaves[0].flatten(0, 2).index_select(0, layout.indices()),
             targets=self.targets,
-            tgt_lengths=self.tgt_lengths,
-            src_lengths=self.src_lengths,
+            layout=layout,
             weight=leaves[1],
             bias=leaves[2],
             blank_id=self.blank_id,
+            row_labels=layout.target_ids(self.targets),
         )
 
     def random_grads(self, num_outputs: int = 2, seed: int = 1) -> list[torch.Tensor]:
@@ -160,6 +175,7 @@ def make_joint_inputs(
         src_lengths=src_lengths,
         tgt_lengths=tgt_lengths,
         blank_id=blank_id,
+        paired=double_batch,
     )
 
 

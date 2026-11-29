@@ -69,7 +69,7 @@ def _batch(dtype=torch.float32, device="cuda"):
     "options,match",
     [
         ({"max_joint_rows": 0}, "max_joint_rows must be positive"),
-        ({"pruning": {"type": "two_pass", "range_size": 2}}, "pruning"),
+        ({"pruning": {"type": "backward", "range_size": 2}}, "backward pruning"),
     ],
 )
 def test_flash_rnnt_rejects_invalid_configuration(options, match):
@@ -188,6 +188,33 @@ def test_flash_rnnt_matches_numba_loss_and_gradients(dtype, activation):
 
 @requires_cuda_triton
 @pytest.mark.gpu
+def test_flash_two_pass_pruning_matches_fused_vocab(monkeypatch):
+    torch.manual_seed(19)
+    batch = _batch()
+    pruning = {"type": "two_pass", "range_size": 3}
+    # A five-row tile splits a three-state pruning window across consecutive tiles.
+    flash = _make_model(turbo_kernel={"type": "flash", "pruning": pruning, "max_joint_rows": 5}).cuda()
+    fused = _make_model(turbo_kernel={"type": "fused_vocab", "pruning": pruning, "use_high_precision_mm": True}).cuda()
+    fused.joint.load_state_dict(flash.joint.state_dict())
+
+    full_losses = []
+
+    def loss_and_grads(model):
+        monkeypatch.setattr(model, "_log_full_lattice_loss", lambda loss, lengths: full_losses.append(loss))
+        loss = model._compute_losses(**batch)[0]
+        grads = torch.autograd.grad(loss, (batch["encoded"], batch["decoder"], *model.joint.parameters()))
+        return loss, grads
+
+    flash_loss, flash_grads = loss_and_grads(flash)
+    fused_loss, fused_grads = loss_and_grads(fused)
+    torch.testing.assert_close(full_losses[0], full_losses[1], atol=2e-5, rtol=2e-4)
+    torch.testing.assert_close(flash_loss, fused_loss, atol=2e-5, rtol=2e-4)
+    for actual, expected in zip(flash_grads, fused_grads, strict=True):
+        torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-4)
+
+
+@requires_cuda_triton
+@pytest.mark.gpu
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("max_joint_rows", [10_000, 13])
 def test_flash_rnnt_tile_budget_equivalence(dtype, max_joint_rows):
@@ -298,11 +325,20 @@ def test_flash_rnnt_prediction_masking_matches_numba(monkeypatch):
 def test_flash_rnnt_vocabulary_projection_respects_tile_budget(monkeypatch):
     from nemo.collections.asr.parts.turbo_transducer import rnnt_joint_fused_vocab as fused
 
-    model = _make_model(max_joint_rows=13).cuda()
+    options = dict(
+        backend="triton",
+        use_high_precision_mm=False,
+        mm_full_precision=True,
+        input_grad_full_precision=True,
+        weight_grad_full_precision=True,
+        backward_mode="atomic",
+    )
+    model = _make_model(turbo_kernel={"type": "flash", "max_joint_rows": 13, **options}).cuda()
     rows = []
     score = fused.score_packed_joint
 
     def record(hidden, *args, **kwargs):
+        assert {key: kwargs[key] for key in options} == options
         rows.append(hidden.shape[0])
         return score(hidden, *args, **kwargs)
 

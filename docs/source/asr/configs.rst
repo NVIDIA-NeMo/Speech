@@ -709,7 +709,8 @@ not affected: the parameters of the Joint are the same, so the kernel can be ena
     turbo_kernel:
       type: fused_vocab  # options: null (disabled), fused_vocab, flash
       backend: triton  # the only implemented backend
-      use_high_precision_mm: false
+      max_joint_rows: null  # Flash tile size in rows (default: 200000)
+      use_high_precision_mm: null
       mm_full_precision: false
       input_grad_full_precision: false
       weight_grad_full_precision: false
@@ -727,17 +728,15 @@ not affected: the parameters of the Joint are the same, so the kernel can be ena
   loss:
     loss_name: "turbo_rnnt"  # the loss must accept target and blank log-probabilities
 
-When switching kernels, replace the section with the options for the selected type.
-
 * ``type``: The kernel type. ``null`` (or a missing ``turbo_kernel`` section) disables the kernel, the other parameters are ignored. ``fused_vocab`` fuses the vocabulary projection with log-softmax; the packed Joint hidden representation is still materialized. ``flash`` scores packed tiles; see `Flash joint scoring for RNN-T`_.
 
-Flash accepts ``max_joint_rows`` (default 200000). The following options apply to ``fused_vocab``:
+Both kernels share the vocabulary projection settings below. ``max_joint_rows`` sets the Flash tile size (default 200000).
 
 * ``backend``: ``triton`` (default, requires Triton) is the only implemented backend; ``null`` selects it automatically. ``cutile`` is reserved for the planned cuTile backend: requesting it raises ``NotImplementedError``.
 
 * ``mm_full_precision``: With ``bfloat16`` activations (``trainer.precision: bf16``), the vocabulary projection is computed with ``bfloat16`` operands, while the parameters are stored in ``float32``. Set to ``true`` to use ``float32`` operands: more accurate, but slower. Log-softmax is always computed in ``float32``.
 
-* ``use_high_precision_mm``: Use ``float32`` operands and IEEE precision for the matrix multiplication in Triton instead of the default (TF32). Implies ``mm_full_precision``. Mostly useful for testing and debugging.
+* ``use_high_precision_mm``: Use ``float32`` operands and IEEE precision for the matrix multiplication in Triton instead of the default (TF32). Implies ``mm_full_precision``. With ``null`` (default), Flash selects IEEE precision for FP32 projected inputs, and ``fused_vocab`` uses the default Triton matmul precision. An explicit boolean overrides this choice for either kernel.
 
 * ``input_grad_full_precision``, ``weight_grad_full_precision``: Accumulate the gradient for the Joint hidden representation / the weight of the vocabulary projection in ``float32`` instead of the dtype of the activations.
 
@@ -747,9 +746,9 @@ Flash accepts ``max_joint_rows`` (default 200000). The following options apply t
 
   * ``type``: ``null`` (default) disables pruning, the other parameters are ignored.
 
-    ``backward`` computes the forward pass for the full lattice and selects the ranges with the largest gradient of the loss for the target and blank log-probabilities; only the backward pass of the Joint is pruned. The loss value is not changed, but its gradient is approximated. The backward pass is several times faster for large vocabularies.
+    ``backward`` (``fused_vocab`` only) computes the forward pass for the full lattice and selects the ranges with the largest gradient of the loss for the target and blank log-probabilities; only the backward pass of the Joint is pruned. The loss value is not changed, but its gradient is approximated. The backward pass is several times faster for large vocabularies.
 
-    ``two_pass`` first evaluates the Joint for the full lattice without gradient (and without dropout) and selects the ranges with the largest probability that an alignment passes through them. The ranges are adjusted to form a connected lattice (as in the pruned RNN-T loss of k2). Then the Joint is evaluated only for the ranges, with gradient. The loss is the loss of the pruned lattice: it is not less than the loss of the full lattice, and its gradient is exact. The activations required for the backward pass are stored only for the ranges, so the memory used by the Joint is several times lower, and the backward pass is faster than with ``backward`` pruning. The RNN-T loss of the full lattice computed by the first pass is logged as ``train_loss_full_lattice``. It is a baseline computed without dropout (and without masking of the prediction network output) and FastEmit scaling, while ``train_loss`` (``train_rnnt_loss`` for Hybrid RNNT-CTC models) is computed for the pruned lattice with the training settings, and ``train_loss`` can include auxiliary losses. The difference between them is therefore only a rough indicator: it does not isolate the probability of the alignments removed by pruning, and it also changes with dropout and the configuration of the loss. ``train_loss_full_lattice`` is not logged for the batches without pruning (before ``start_step``, or if the range covers all target positions). With the consistency loss, it is computed (and normalized) only for the positions inside the ranges. A frame can emit at most ``range_size - 1`` tokens inside its range: the loss is infinite for an utterance with more than ``(range_size - 1) * num_frames`` tokens.
+    ``two_pass`` first evaluates the Joint for the full lattice without gradient (and without dropout) and selects the ranges with the largest probability that an alignment passes through them. The ranges are adjusted to form a connected lattice (as in the pruned RNN-T loss of k2). Then the Joint is evaluated only for the ranges, with gradient. The loss is the loss of the pruned lattice: it is not less than the loss of the full lattice, and its gradient is exact. With ``fused_vocab``, the activations required for the backward pass are stored only for the ranges. The RNN-T loss of the full lattice computed by the first pass is logged as ``train_loss_full_lattice``. It is a baseline computed without dropout (and without masking of the prediction network output) and FastEmit scaling, while ``train_loss`` (``train_rnnt_loss`` for Hybrid RNNT-CTC models) is computed for the pruned lattice with the training settings, and ``train_loss`` can include auxiliary losses. The difference between them is therefore only a rough indicator: it does not isolate the probability of the alignments removed by pruning, and it also changes with dropout and the configuration of the loss. ``train_loss_full_lattice`` is not logged for the batches without pruning (before ``start_step``, or if the range covers all target positions). With the consistency loss, it is computed (and normalized) only for the positions inside the ranges. A frame can emit at most ``range_size - 1`` tokens inside its range: the loss is infinite for an utterance with more than ``(range_size - 1) * num_frames`` tokens.
 
   * ``range_size``: The number of target positions per frame, required if ``type`` is set: at least 1 for ``backward`` and at least 2 for ``two_pass``. If the range covers all target positions of a batch, the full lattice is used.
 
@@ -895,8 +894,8 @@ Flash joint scoring for RNN-T
 The Flash training backend projects the encoder and predictor once, packs valid alignment positions
 into tiles, and computes the target and blank log probabilities for each tile. Turbo RNN-T evaluates
 the loss on these two score tensors. Backward recomputes the joint intermediates one tile at a time.
-Flash uses the standard CUDA joint with Triton. Joint adapters, lattice pruning and the auxiliary
-consistency loss are unsupported. Decoding uses the ordinary joint.
+Flash supports two-pass pruning with the same ``pruning`` settings described above.
+Joint adapters and the auxiliary consistency loss are unsupported. Decoding uses the ordinary joint.
 
 .. code-block:: yaml
 

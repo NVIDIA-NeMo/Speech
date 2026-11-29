@@ -28,7 +28,6 @@ from nemo.collections.asr.modules.rnnt_abstract import AbstractRNNTJoint
 from nemo.collections.asr.parts.turbo_transducer.rnnt_consistency import ConsistencyRNNTLoss
 from nemo.collections.asr.parts.turbo_transducer.rnnt_logprobs import rnnt_logprobs_torch
 from nemo.collections.asr.parts.turbo_transducer.types import (
-    FusedVocabKernelConfig,
     TurboJointKernelConfig,
     TurboJointKernelType,
     TurboJointPruningConfig,
@@ -133,8 +132,7 @@ class TestTurboJointKernelConfig:
             ({"type": "fused_vocab", "pruning": {"type": "backward", "range": 8}}, ConfigKeyError),
             ({"type": "fused_vocab", "pruning": 8}, ValidationError),
             ({"type": "fused_vocab", "pruning": {"type": "backward", "range_size": "wide"}}, ValidationError),
-            ({"type": "fused_vocab", "max_joint_rows": 200000}, ConfigKeyError),
-            ({"type": "flash", "backward_mode": "chunked"}, ConfigKeyError),
+            ({"type": "fused_vocab", "max_joint_rows": 200000}, ValueError),
             # strict: an enabled pruning requires a valid type and range size
             ({"type": "fused_vocab", "pruning": {"type": "forward", "range_size": 8}}, ValueError),
             ({"type": "fused_vocab", "pruning": {"type": "backward"}}, ValueError),
@@ -239,7 +237,7 @@ class TestJointTurboKernel:
     def test_example_config_is_accepted(self):
         """Turbo kernel section of the example config must be consistent with the Joint"""
         joint_config = OmegaConf.load(EXAMPLE_CONFIG_PATH).model.joint
-        assert set(joint_config.turbo_kernel.keys()) == set(FusedVocabKernelConfig.__dataclass_fields__)
+        assert set(joint_config.turbo_kernel.keys()) == set(TurboJointKernelConfig.__dataclass_fields__)
         assert set(joint_config.turbo_kernel.pruning.keys()) == set(
             TurboJointPruningConfig.__dataclass_fields__.keys()
         )

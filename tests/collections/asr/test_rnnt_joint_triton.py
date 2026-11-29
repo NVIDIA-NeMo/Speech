@@ -22,10 +22,8 @@ from nemo.collections.asr.parts.triton.rnnt_joint import (
     packed_joint_logprobs,
     packed_scatter,
 )
-from nemo.collections.asr.parts.turbo_transducer.rnnt_joint_fused_vocab import (
-    PackedLattice,
-    score_packed_joint,
-)
+from nemo.collections.asr.parts.turbo_transducer.rnnt_joint_fused_vocab import PackedLattice, score_packed_joint
+from nemo.collections.asr.parts.turbo_transducer.types import TurboJointKernelConfig
 from nemo.core.utils.optional_libs import TRITON_AVAILABLE
 
 CUDA_TRITON_AVAILABLE = TRITON_AVAILABLE and torch.cuda.is_available()
@@ -212,7 +210,7 @@ def test_joint_dropout_replays_each_tile_once(monkeypatch):
         dropout_p=0.25,
         blank=2,
         clamp=0.0,
-        max_joint_rows=4,
+        config=TurboJointKernelConfig(type="flash", max_joint_rows=4),
         predictor_mask=torch.ones(1, 3, dtype=torch.bool, device="cuda"),
     )
     assert {start: len(values) for start, values in calls.items()} == {0: 1, 4: 1, 8: 1}

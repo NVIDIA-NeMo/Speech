@@ -25,6 +25,7 @@ from __future__ import annotations
 import torch
 from torch.utils.checkpoint import checkpoint
 
+from nemo.collections.asr.parts.turbo_transducer.types import TurboJointKernelConfig
 from nemo.core.utils.optional_libs import TRITON_AVAILABLE
 
 if TRITON_AVAILABLE:
@@ -360,7 +361,9 @@ if TRITON_AVAILABLE:
             tl.store(target_ptr + local, tl.load(target_plane_ptr + plane, mask=has_target, other=0.0), mask=live)
             tl.store(blank_ptr + local, tl.load(blank_plane_ptr + plane, mask=live, other=0.0), mask=live)
         else:
-            tl.store(target_plane_ptr + plane, tl.load(target_ptr + local, mask=has_target, other=0.0), mask=has_target)
+            tl.store(
+                target_plane_ptr + plane, tl.load(target_ptr + local, mask=has_target, other=0.0), mask=has_target
+            )
             tl.store(blank_plane_ptr + plane, tl.load(blank_ptr + local, mask=live, other=0.0), mask=live)
 
 
@@ -598,7 +601,7 @@ def packed_joint_logprobs(
     dropout_p: float,
     blank: int,
     clamp: float,
-    max_joint_rows: int,
+    config: TurboJointKernelConfig,
     predictor_mask: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return target and blank score planes [B, T, U+1]. With clamping, only the RNN-T loss may consume them."""
@@ -606,6 +609,7 @@ def packed_joint_logprobs(
         raise RuntimeError("Flash RNN-T training requires CUDA tensors")
     device = projected_encoder.device
     targets = targets.contiguous()
+    max_joint_rows = config.max_joint_rows
     tiles = (layout.rows + max_joint_rows - 1) // max_joint_rows
     tile_rows = (layout.rows + tiles - 1) // tiles
 
@@ -614,6 +618,7 @@ def packed_joint_logprobs(
 
     target_scores, blank_scores, valid_targets = layout.new_score_planes(targets, output_weight.shape[0])
 
+    vocab_kernel_kwargs = config.vocab_kernel_kwargs(projected_encoder.dtype)
     for start in range(0, layout.rows, tile_rows):
         rows = min(tile_rows, layout.rows - start)
         # Drawn outside the tile so the recomputation replays the forward's mask. With dropout off
@@ -637,9 +642,9 @@ def packed_joint_logprobs(
             dropout_p,
             blank,
             row_grad_bounds=grad_bound,
-            use_high_precision_mm=projected_encoder.dtype == torch.float32,
             use_reentrant=False,
             preserve_rng_state=False,
+            **vocab_kernel_kwargs,
         )
         target_scores, blank_scores = packed_scatter(
             target_score_tile, blank_score_tile, target_scores, blank_scores, layout, start, valid_targets

@@ -159,9 +159,17 @@ class TurboJointPruningConfig:
 
 @dataclass
 class TurboJointKernelConfig:
-    """Select the Turbo joint kernel. Only options for the selected implementation are accepted."""
+    """Configuration for the fused vocabulary scorer and optional Flash row tiling."""
 
     type: Optional[str] = None
+    backend: Optional[str] = TurboTransducerBackend.TRITON.value
+    use_high_precision_mm: Optional[bool] = None
+    mm_full_precision: bool = False
+    input_grad_full_precision: bool = False
+    weight_grad_full_precision: bool = False
+    backward_mode: Optional[str] = FusedVocabBackwardMode.CHUNKED.value
+    pruning: Optional[TurboJointPruningConfig] = None
+    max_joint_rows: Optional[int] = None
 
     @property
     def kernel_type(self) -> Optional[TurboJointKernelType]:
@@ -173,42 +181,38 @@ class TurboJointKernelConfig:
             raise TypeError(f"`turbo_kernel` must be a mapping or None, got {type(config).__name__}")
         if config is None or config.get("type") is None:
             return TurboJointKernelConfig()
-        kind = TurboJointKernelType(config["type"])
-        schema = FlashKernelConfig if kind is TurboJointKernelType.FLASH else FusedVocabKernelConfig
-        options = OmegaConf.to_object(OmegaConf.merge(OmegaConf.structured(schema), config))
-        options.validate()
-        return options
+        return OmegaConf.to_object(OmegaConf.merge(OmegaConf.structured(TurboJointKernelConfig), config))
 
-
-@dataclass
-class FlashKernelConfig(TurboJointKernelConfig):
-    """Maximum number of valid alignment positions per recomputed tile."""
-
-    max_joint_rows: int = 200_000
-
-    def validate(self):
-        if self.max_joint_rows < 1:
-            raise ValueError("max_joint_rows must be positive")
-
-
-@dataclass
-class FusedVocabKernelConfig(TurboJointKernelConfig):
-    """Vocabulary projection, gradient accumulation and optional lattice pruning."""
-
-    backend: Optional[str] = TurboTransducerBackend.TRITON.value
-    use_high_precision_mm: bool = False
-    mm_full_precision: bool = False
-    input_grad_full_precision: bool = False
-    weight_grad_full_precision: bool = False
-    backward_mode: Optional[str] = FusedVocabBackwardMode.CHUNKED.value
-    pruning: Optional[TurboJointPruningConfig] = None
-
-    def validate(self):
+    def __post_init__(self):
+        if self.type is None:
+            return
+        if self.kernel_type is TurboJointKernelType.FLASH:
+            if self.max_joint_rows is None:
+                self.max_joint_rows = 200_000
+            elif self.max_joint_rows < 1:
+                raise ValueError("max_joint_rows must be positive")
+            if self.pruning is not None and self.pruning.pruning_type is TurboJointPruningType.BACKWARD:
+                raise ValueError("Flash does not support backward pruning")
+        elif self.max_joint_rows is not None:
+            raise ValueError("max_joint_rows is only used by the Flash kernel")
         check_turbo_joint_backend(self.backend)
         if self.backward_mode is not None:
             FusedVocabBackwardMode(self.backward_mode)
         if self.pruning is not None:
             self.pruning.validate()
+
+    def vocab_kernel_kwargs(self, dtype: torch.dtype) -> dict:
+        high_precision = self.use_high_precision_mm
+        if high_precision is None:
+            high_precision = self.kernel_type is TurboJointKernelType.FLASH and dtype == torch.float32
+        return dict(
+            backend=self.backend,
+            use_high_precision_mm=high_precision,
+            mm_full_precision=self.mm_full_precision,
+            input_grad_full_precision=self.input_grad_full_precision,
+            weight_grad_full_precision=self.weight_grad_full_precision,
+            backward_mode=self.backward_mode,
+        )
 
     @property
     def uses_pruning(self) -> bool:

@@ -1323,8 +1323,8 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
             It also might not fix the OOM if the GPU simply does not have enough memory to compute the joint.
 
         turbo_kernel: Optional Turbo joint kernel config. `type: flash` scores packed tiles of at most
-            `max_joint_rows` valid positions. `type: fused_vocab` fuses the vocabulary projection with
-            log-softmax and accepts precision, backward and pruning options (see `FusedVocabKernelConfig`).
+            `max_joint_rows` valid positions and supports two-pass pruning. `type: fused_vocab` fuses the vocabulary
+            projection with log-softmax. Both kernels use the settings in `TurboJointKernelConfig`.
             Both return target and blank log-probabilities to the loss. A missing or null type uses the
             standard joint. Decoding uses the standard joint for every setting.
 
@@ -1467,7 +1467,7 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
                 raise ValueError("`turbo_kernel` does not support extra Joint outputs")
             if preserve_memory:
                 raise ValueError("`preserve_memory` is not applicable when `turbo_kernel` is enabled")
-            if self._turbo_kernel_type is TurboJointKernelType.FUSED_VOCAB and self._turbo_kernel_cfg.uses_pruning:
+            if self._turbo_kernel_cfg.uses_pruning:
                 logging.warning(
                     f"Pruning of the Joint lattice (`turbo_kernel.pruning.type={self._turbo_kernel_cfg.pruning.type}`) "
                     "is experimental: its behavior and config can change in future releases.",
@@ -1687,12 +1687,7 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
             weight=vocab_projection.weight,
             bias=vocab_projection.bias,
             blank_id=self._vocab_size,
-            backend=self._turbo_kernel_cfg.backend,
-            use_high_precision_mm=self._turbo_kernel_cfg.use_high_precision_mm,
-            mm_full_precision=self._turbo_kernel_cfg.mm_full_precision,
-            input_grad_full_precision=self._turbo_kernel_cfg.input_grad_full_precision,
-            weight_grad_full_precision=self._turbo_kernel_cfg.weight_grad_full_precision,
-            backward_mode=self._turbo_kernel_cfg.backward_mode,
+            **self._turbo_kernel_cfg.vocab_kernel_kwargs(joint_hidden.dtype),
         )
         if compute_consistency:
             return rnnt_joint_fused_vocab_with_consistency(
@@ -1747,7 +1742,7 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
                 dropout.p if dropout is not None and dropout.training and not deterministic else 0.0,
                 self._vocab_size,
                 self.flash_clamp,
-                self._turbo_kernel_cfg.max_joint_rows,
+                self._turbo_kernel_cfg,
                 predictor_mask,
             )
         )
@@ -2093,11 +2088,7 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
 
     def _get_active_pruning(self, current_step: Optional[int]) -> Optional[TurboJointPruningConfig]:
         """Pruning config for the current forward pass, None if pruning is not applied"""
-        if (
-            self._turbo_kernel_type is not TurboJointKernelType.FUSED_VOCAB
-            or not self.training
-            or not torch.is_grad_enabled()
-        ):
+        if not self.training or not torch.is_grad_enabled():
             return None
         return self._turbo_kernel_cfg.get_active_pruning(current_step)
 

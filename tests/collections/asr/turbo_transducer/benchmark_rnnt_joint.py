@@ -131,7 +131,7 @@ def _create_joint(
     fused_batch_size: int,
     device: torch.device,
     dtype: torch.dtype,
-    training_kernel=None,
+    turbo_kernel=None,
 ) -> RNNTJoint:
     """Create NeMo's Joint over already-projected benchmark inputs."""
     joint_module = RNNTJoint(
@@ -144,7 +144,7 @@ def _create_joint(
         },
         num_classes=vocab_size - 1,
         log_softmax=False,
-        training_kernel=training_kernel,
+        turbo_kernel=turbo_kernel,
         fuse_loss_wer=fused_batch_size > 0,
         fused_batch_size=fused_batch_size if fused_batch_size > 0 else None,
     )
@@ -247,9 +247,9 @@ def run_benchmark(
     pred_proj = torch.randn(
         batch_size, max_target_plus_1, hidden_dim, device=device, dtype=activation_dtype, requires_grad=True
     )
-    training_kernel = None
+    turbo_kernel = None
     if joint == "fused_vocab":
-        training_kernel = dict(
+        turbo_kernel = dict(
             type=joint,
             backend=joint_backend,
             backward_mode=backward_mode,
@@ -257,9 +257,9 @@ def run_benchmark(
             use_high_precision_mm=use_high_precision_mm,
         )
         if pruning_is_applied:
-            training_kernel["pruning"] = dict(type=pruning_type, range_size=pruning_range_size)
+            turbo_kernel["pruning"] = dict(type=pruning_type, range_size=pruning_range_size)
     joint_module = _create_joint(
-        hidden_dim, vocab_size, dropout_p, fused_batch_size, device, parameter_dtype, training_kernel
+        hidden_dim, vocab_size, dropout_p, fused_batch_size, device, parameter_dtype, turbo_kernel
     )
     linear = joint_module.joint_net[-1]
     targets = torch.randint(0, blank_id, (batch_size, max_targets), device=device, dtype=torch.long)

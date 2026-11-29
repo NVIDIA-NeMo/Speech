@@ -45,7 +45,7 @@ def _make_model(
     **joint_options,
 ):
     kernel = {"type": "flash", "max_joint_rows": max_joint_rows} if loss_name == "turbo_rnnt" else None
-    cfg = _model_config(EncDecRNNTModel, "", training_kernel=kernel, loss_name=loss_name, loss_kwargs=loss_kwargs)
+    cfg = _model_config(EncDecRNNTModel, "", turbo_kernel=kernel, loss_name=loss_name, loss_kwargs=loss_kwargs)
     cfg.labels = cfg.labels[:NUM_LABELS]
     cfg.model_defaults.enc_hidden = cfg.encoder.jasper[0].filters = ENCODER_HIDDEN
     cfg.model_defaults.pred_hidden = cfg.decoder.prednet.pred_hidden = PRED_HIDDEN
@@ -74,7 +74,7 @@ def _batch(dtype=torch.float32, device="cuda"):
 )
 def test_flash_rnnt_rejects_invalid_configuration(options, match):
     with pytest.raises(InstantiationException, match=match):
-        _make_model(training_kernel={"type": "flash", **options})
+        _make_model(turbo_kernel={"type": "flash", **options})
 
 
 def test_flash_rnnt_requires_triton(monkeypatch):
@@ -193,7 +193,7 @@ def test_flash_rnnt_matches_numba_loss_and_gradients(dtype, activation):
 def test_flash_rnnt_tile_budget_equivalence(dtype, max_joint_rows):
     torch.manual_seed(23)
     batch = _batch(dtype)
-    full = _make_model(training_kernel={"type": "fused_vocab", "use_high_precision_mm": dtype == torch.float32}).to(
+    full = _make_model(turbo_kernel={"type": "fused_vocab", "use_high_precision_mm": dtype == torch.float32}).to(
         device="cuda", dtype=dtype
     )
     tiled = _make_model(max_joint_rows=max_joint_rows).to(device="cuda", dtype=dtype)

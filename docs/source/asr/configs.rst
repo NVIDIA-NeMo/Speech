@@ -581,7 +581,7 @@ The Joint model config has several essential components which we discuss below :
 
 * ``fused_batch_size``: When the above flag is set to True, the model will have two distinct "batch sizes". The batch size provided in the three data loader configs (``model.*_ds.batch_size``) will now be the ``Acoustic model`` batch size, whereas the ``fused_batch_size`` will be the batch size of the ``Prediction model``, the ``Joint model``, the ``transducer loss`` module and the ``decoding`` module.
 
-* ``training_kernel``: Optional memory-efficient Joint kernel used to compute the loss during training, see :ref:`Joint Training Kernels <joint-turbo-kernel>`. Disabled by default.
+* ``turbo_kernel``: Optional memory-efficient Joint kernel used to compute the loss during training, see :ref:`Joint Turbo Kernels <joint-turbo-kernel>`. Disabled by default.
 
 * ``jointnet.joint_hidden``: The hidden intermediate dimension of the joint network.
 
@@ -684,12 +684,12 @@ The fused operation goes as follows :
 
 .. _joint-turbo-kernel:
 
-Joint Training Kernels
-^^^^^^^^^^^^^^^^^^^^^^
+Joint Turbo Kernels
+^^^^^^^^^^^^^^^^^^^
 
 The Joint output of size ``[B, T, U+1, V]`` is usually the largest tensor in Transducer training, and the same amount of memory
 is required for its gradient. The RNN-T loss, however, needs only the log-probabilities of the target and blank labels,
-two tensors of size ``[B, T, U+1]``. The fused vocabulary kernel (``joint.training_kernel.type=fused_vocab``) computes these log-probabilities directly
+two tensors of size ``[B, T, U+1]``. The fused vocabulary kernel (``joint.turbo_kernel.type=fused_vocab``) computes these log-probabilities directly
 from packed hidden states ``[N, H]``, where ``N`` is the number of valid time and target-state pairs.
 A single GPU kernel fuses the vocabulary projection with log-softmax. Backward reuses the packed hidden states
 and recomputes logits in blocks. This avoids storing the full Joint output and its gradient and allows the
@@ -704,9 +704,9 @@ not affected: the parameters of the Joint are the same, so the kernel can be ena
   joint:
     _target_: nemo.collections.asr.modules.RNNTJoint
     log_softmax: null
-    fuse_loss_wer: false  # incompatible with a training kernel
+    fuse_loss_wer: false  # incompatible with a turbo kernel
 
-    training_kernel:
+    turbo_kernel:
       type: fused_vocab  # options: null (disabled), fused_vocab, flash
       backend: triton  # the only implemented backend
       use_high_precision_mm: false
@@ -729,7 +729,7 @@ not affected: the parameters of the Joint are the same, so the kernel can be ena
 
 When switching kernels, replace the section with the options for the selected type.
 
-* ``type``: The kernel type. ``null`` (or a missing ``training_kernel`` section) disables the kernel, the other parameters are ignored. ``fused_vocab`` fuses the vocabulary projection with log-softmax; the packed Joint hidden representation is still materialized. ``flash`` scores packed tiles; see `Flash joint scoring for RNN-T`_.
+* ``type``: The kernel type. ``null`` (or a missing ``turbo_kernel`` section) disables the kernel, the other parameters are ignored. ``fused_vocab`` fuses the vocabulary projection with log-softmax; the packed Joint hidden representation is still materialized. ``flash`` scores packed tiles; see `Flash joint scoring for RNN-T`_.
 
 Flash accepts ``max_joint_rows`` (default 200000). The following options apply to ``fused_vocab``:
 
@@ -863,7 +863,7 @@ Since the loss does not materialize additional full-size tensors, fused Joint an
 required to limit the memory used by the loss itself. Fused computation can still reduce the memory used by the Joint output
 and its gradient (they are computed in sub-batches with the padding trimmed), so disable it for faster training when
 the full Joint output fits in memory. To avoid materializing the Joint output without splitting the batch, use
-the :ref:`Joint Training Kernels <joint-turbo-kernel>`.
+the :ref:`Joint Turbo Kernels <joint-turbo-kernel>`.
 
 Gradient clamping is supported with the ``clamp`` argument (as for ``warprnnt_numba``): when set to a positive value,
 the gradient of each per-utterance loss for the Joint output is clamped to ``[-clamp, clamp]`` before the reduction of the loss
@@ -902,7 +902,7 @@ consistency loss are unsupported. Decoding uses the ordinary joint.
 
   model:
     joint:
-      training_kernel:
+      turbo_kernel:
         type: flash
         max_joint_rows: 200000
     loss:

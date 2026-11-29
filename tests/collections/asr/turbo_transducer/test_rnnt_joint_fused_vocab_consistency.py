@@ -261,7 +261,7 @@ def test_joint_forward_for_loss_matches_materialized_logits_path(symmetrical, pr
     reference_joint = RNNTJoint(**joint_config).to(device).train()
     turbo_joint = RNNTJoint(
         **joint_config,
-        training_kernel={
+        turbo_kernel={
             "type": "fused_vocab",
             "backend": "triton",
             **FULL_PRECISION,

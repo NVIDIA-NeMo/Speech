@@ -61,7 +61,7 @@ class JointLossInputs(NamedTuple):
     full_lattice_loss: Optional[torch.Tensor] = None
 
 
-class TrainingKernelType(PrettyStrEnum):
+class TurboJointKernelType(PrettyStrEnum):
     """
     Optimized (training-only) Joint kernel.
 
@@ -158,30 +158,30 @@ class TurboJointPruningConfig:
 
 
 @dataclass
-class TrainingKernelConfig:
-    """Select the training joint. Only options for the selected implementation are accepted."""
+class TurboJointKernelConfig:
+    """Select the Turbo joint kernel. Only options for the selected implementation are accepted."""
 
     type: Optional[str] = None
 
     @property
-    def kernel_type(self) -> Optional[TrainingKernelType]:
-        return TrainingKernelType(self.type) if self.type is not None else None
+    def kernel_type(self) -> Optional[TurboJointKernelType]:
+        return TurboJointKernelType(self.type) if self.type is not None else None
 
     @staticmethod
-    def from_config(config: Optional[Mapping[str, Any]]) -> "TrainingKernelConfig":
+    def from_config(config: Optional[Mapping[str, Any]]) -> "TurboJointKernelConfig":
         if config is not None and not isinstance(config, Mapping):
-            raise TypeError(f"`training_kernel` must be a mapping or None, got {type(config).__name__}")
+            raise TypeError(f"`turbo_kernel` must be a mapping or None, got {type(config).__name__}")
         if config is None or config.get("type") is None:
-            return TrainingKernelConfig()
-        kind = TrainingKernelType(config["type"])
-        schema = FlashKernelConfig if kind is TrainingKernelType.FLASH else FusedVocabKernelConfig
+            return TurboJointKernelConfig()
+        kind = TurboJointKernelType(config["type"])
+        schema = FlashKernelConfig if kind is TurboJointKernelType.FLASH else FusedVocabKernelConfig
         options = OmegaConf.to_object(OmegaConf.merge(OmegaConf.structured(schema), config))
         options.validate()
         return options
 
 
 @dataclass
-class FlashKernelConfig(TrainingKernelConfig):
+class FlashKernelConfig(TurboJointKernelConfig):
     """Maximum number of valid alignment positions per recomputed tile."""
 
     max_joint_rows: int = 200_000
@@ -192,7 +192,7 @@ class FlashKernelConfig(TrainingKernelConfig):
 
 
 @dataclass
-class FusedVocabKernelConfig(TrainingKernelConfig):
+class FusedVocabKernelConfig(TurboJointKernelConfig):
     """Vocabulary projection, gradient accumulation and optional lattice pruning."""
 
     backend: Optional[str] = TurboTransducerBackend.TRITON.value

@@ -43,9 +43,9 @@ from nemo.collections.asr.parts.turbo_transducer.rnnt_joint_fused_vocab import (
 from nemo.collections.asr.parts.turbo_transducer.rnnt_pruning import rnnt_pruning_range_starts
 from nemo.collections.asr.parts.turbo_transducer.types import (
     JointLossInputs,
-    TrainingKernelConfig,
-    TrainingKernelType,
     TransducerLossInputs,
+    TurboJointKernelConfig,
+    TurboJointKernelType,
     TurboJointPruningConfig,
     TurboJointPruningType,
 )
@@ -1322,7 +1322,7 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
             Warning: This will make the forward-backward pass much slower than normal.
             It also might not fix the OOM if the GPU simply does not have enough memory to compute the joint.
 
-        training_kernel: Optional training joint config. `type: flash` scores packed tiles of at most
+        turbo_kernel: Optional Turbo joint kernel config. `type: flash` scores packed tiles of at most
             `max_joint_rows` valid positions. `type: fused_vocab` fuses the vocabulary projection with
             log-softmax and accepts precision, backward and pruning options (see `FusedVocabKernelConfig`).
             Both return target and blank log-probabilities to the loss. A missing or null type uses the
@@ -1433,7 +1433,7 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
         fused_batch_size: Optional[int] = None,
         experimental_fuse_loss_wer: Any = None,
         masking_prob: float = -1.0,
-        training_kernel: Optional[Dict[str, Any]] = None,
+        turbo_kernel: Optional[Dict[str, Any]] = None,
     ):
         super().__init__()
 
@@ -1458,18 +1458,18 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
             raise ValueError("If `fuse_loss_wer` is set, then `fused_batch_size` cannot be None!")
 
         self.flash_clamp = 0.0
-        self._training_kernel_cfg = TrainingKernelConfig.from_config(training_kernel)
-        self._training_kernel_type = self._training_kernel_cfg.kernel_type
-        if self.uses_training_kernel:
+        self._turbo_kernel_cfg = TurboJointKernelConfig.from_config(turbo_kernel)
+        self._turbo_kernel_type = self._turbo_kernel_cfg.kernel_type
+        if self.uses_turbo_kernel:
             if fuse_loss_wer:
-                raise ValueError("`training_kernel` and `fuse_loss_wer` cannot be enabled together")
+                raise ValueError("`turbo_kernel` and `fuse_loss_wer` cannot be enabled together")
             if num_extra_outputs != 0:
-                raise ValueError("`training_kernel` does not support extra Joint outputs")
+                raise ValueError("`turbo_kernel` does not support extra Joint outputs")
             if preserve_memory:
-                raise ValueError("`preserve_memory` is not applicable when `training_kernel` is enabled")
-            if self._training_kernel_type is TrainingKernelType.FUSED_VOCAB and self._training_kernel_cfg.uses_pruning:
+                raise ValueError("`preserve_memory` is not applicable when `turbo_kernel` is enabled")
+            if self._turbo_kernel_type is TurboJointKernelType.FUSED_VOCAB and self._turbo_kernel_cfg.uses_pruning:
                 logging.warning(
-                    f"Pruning of the Joint lattice (`training_kernel.pruning.type={self._training_kernel_cfg.pruning.type}`) "
+                    f"Pruning of the Joint lattice (`turbo_kernel.pruning.type={self._turbo_kernel_cfg.pruning.type}`) "
                     "is experimental: its behavior and config can change in future releases.",
                     mode=logging_mode.ONCE,
                 )
@@ -1506,10 +1506,10 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
             dropout=dropout,
         )
 
-        if self.uses_training_kernel:
+        if self.uses_turbo_kernel:
             vocab_projection = self.joint_net[-1]
             if not isinstance(vocab_projection, torch.nn.Linear) or vocab_projection.bias is None:
-                raise TypeError("`training_kernel` requires the last `joint_net` module to be nn.Linear with bias")
+                raise TypeError("`turbo_kernel` requires the last `joint_net` module to be nn.Linear with bias")
 
         # Flag needed for RNNT export support
         self._rnnt_export = False
@@ -1520,12 +1520,12 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
         self.hypotheses = None
 
     @property
-    def uses_training_kernel(self) -> bool:
-        return self._training_kernel_type is not None
+    def uses_turbo_kernel(self) -> bool:
+        return self._turbo_kernel_type is not None
 
     @property
-    def training_kernel_type(self) -> Optional[TrainingKernelType]:
-        return self._training_kernel_type
+    def turbo_kernel_type(self) -> Optional[TurboJointKernelType]:
+        return self._turbo_kernel_type
 
     @property
     def supports_loss_logprobs(self) -> bool:
@@ -1540,7 +1540,7 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
         """
         if not self.supports_loss_logprobs:
             return False
-        return self._training_kernel_type in (None, TrainingKernelType.FUSED_VOCAB)
+        return self._turbo_kernel_type in (None, TurboJointKernelType.FUSED_VOCAB)
 
     def forward_for_loss(
         self,
@@ -1575,7 +1575,7 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
                 (the batch is expected to be a double batch: teacher first half, student second half)
             consistency_symmetrical: if True, compute symmetric KL divergence for the consistency loss
             current_step: optimizer step, supplied by the model during training. Required in training mode
-                if pruning is scheduled with a positive `training_kernel.pruning.start_step`.
+                if pruning is scheduled with a positive `turbo_kernel.pruning.start_step`.
 
         Returns:
             `JointLossInputs`
@@ -1584,14 +1584,14 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
             raise NotImplementedError(f"{type(self).__name__} does not support `forward_for_loss`")
         if compute_consistency and not self.supports_consistency_loss:
             raise NotImplementedError(
-                f"Consistency loss is not supported for the training kernel `{self._training_kernel_type}`"
+                f"Consistency loss is not supported for the turbo kernel `{self._turbo_kernel_type}`"
             )
 
         encoder_output_projected = self.project_encoder(encoder_outputs.transpose(1, 2))  # [B, T, H]
         predictor_output_projected = self.project_prednet(decoder_outputs.transpose(1, 2))  # [B, U+1, H]
         blank_id = self._vocab_size
 
-        if self._training_kernel_type is None:
+        if self._turbo_kernel_type is None:
             logits = self._joint_logits_after_projection(encoder_output_projected, predictor_output_projected)
             return JointLossInputs(
                 *rnnt_logprobs_with_consistency(
@@ -1604,8 +1604,8 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
                     consistency_symmetrical=consistency_symmetrical,
                 )
             )
-        if self._training_kernel_type not in (TrainingKernelType.FUSED_VOCAB, TrainingKernelType.FLASH):
-            raise NotImplementedError(f"Training kernel `{self._training_kernel_type}` is not implemented")
+        if self._turbo_kernel_type not in (TurboJointKernelType.FUSED_VOCAB, TurboJointKernelType.FLASH):
+            raise NotImplementedError(f"Turbo kernel `{self._turbo_kernel_type}` is not implemented")
 
         pruning = self._get_active_pruning(current_step)
         if transcripts.ndim != 2 or transcripts.dtype not in (torch.int32, torch.int64):
@@ -1625,7 +1625,7 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
             shape,
             backward_width=pruning.range_size if backward else None,
             paired=compute_consistency,
-            strict_lengths=self._training_kernel_type is TrainingKernelType.FLASH,
+            strict_lengths=self._turbo_kernel_type is TurboJointKernelType.FLASH,
         )
         # a range covering all target positions: nothing to prune
         if (
@@ -1670,7 +1670,7 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
         consistency_symmetrical=True,
         deterministic=False,
     ) -> TransducerLossInputs:
-        if self._training_kernel_type is TrainingKernelType.FLASH:
+        if self._turbo_kernel_type is TurboJointKernelType.FLASH:
             return self._flash_logprobs_after_projection(encoder, predictor, transcripts, layout, deterministic)
 
         if not encoder.is_cuda:
@@ -1687,12 +1687,12 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
             weight=vocab_projection.weight,
             bias=vocab_projection.bias,
             blank_id=self._vocab_size,
-            backend=self._training_kernel_cfg.backend,
-            use_high_precision_mm=self._training_kernel_cfg.use_high_precision_mm,
-            mm_full_precision=self._training_kernel_cfg.mm_full_precision,
-            input_grad_full_precision=self._training_kernel_cfg.input_grad_full_precision,
-            weight_grad_full_precision=self._training_kernel_cfg.weight_grad_full_precision,
-            backward_mode=self._training_kernel_cfg.backward_mode,
+            backend=self._turbo_kernel_cfg.backend,
+            use_high_precision_mm=self._turbo_kernel_cfg.use_high_precision_mm,
+            mm_full_precision=self._turbo_kernel_cfg.mm_full_precision,
+            input_grad_full_precision=self._turbo_kernel_cfg.input_grad_full_precision,
+            weight_grad_full_precision=self._turbo_kernel_cfg.weight_grad_full_precision,
+            backward_mode=self._turbo_kernel_cfg.backward_mode,
         )
         if compute_consistency:
             return rnnt_joint_fused_vocab_with_consistency(
@@ -1747,7 +1747,7 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
                 dropout.p if dropout is not None and dropout.training and not deterministic else 0.0,
                 self._vocab_size,
                 self.flash_clamp,
-                self._training_kernel_cfg.max_joint_rows,
+                self._turbo_kernel_cfg.max_joint_rows,
                 predictor_mask,
             )
         )
@@ -2094,12 +2094,12 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
     def _get_active_pruning(self, current_step: Optional[int]) -> Optional[TurboJointPruningConfig]:
         """Pruning config for the current forward pass, None if pruning is not applied"""
         if (
-            self._training_kernel_type is not TrainingKernelType.FUSED_VOCAB
+            self._turbo_kernel_type is not TurboJointKernelType.FUSED_VOCAB
             or not self.training
             or not torch.is_grad_enabled()
         ):
             return None
-        return self._training_kernel_cfg.get_active_pruning(current_step)
+        return self._turbo_kernel_cfg.get_active_pruning(current_step)
 
     def _estimate_pruning_range_starts(
         self,
@@ -2215,8 +2215,8 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
         return self._fuse_loss_wer
 
     def set_fuse_loss_wer(self, fuse_loss_wer, loss=None, metric=None):
-        if fuse_loss_wer and self.uses_training_kernel:
-            raise ValueError("`training_kernel` and `fuse_loss_wer` cannot be enabled together")
+        if fuse_loss_wer and self.uses_turbo_kernel:
+            raise ValueError("`turbo_kernel` and `fuse_loss_wer` cannot be enabled together")
         self._fuse_loss_wer = fuse_loss_wer
 
         self._loss = loss

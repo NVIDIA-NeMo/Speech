@@ -32,6 +32,13 @@ model:
       prior_anneal_steps: 5000
       prior_strength: 1.0
 
+  use_attention_readout: false
+  attention_readout:
+    detach_inputs: true
+    hidden_size: 144
+    loss_weight: 0.1
+    query_chunk_size: 128
+
   use_timestamp_head: false
   timestamp_head:
     projection_size: 128

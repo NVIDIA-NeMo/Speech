@@ -32,7 +32,7 @@ import torch.utils.checkpoint
 from torch import nn
 from torch.nn import CrossEntropyLoss
 
-from nemo.collections.tts.modules.attention_alignment import apply_attention_alignment
+from nemo.collections.tts.modules.attention_alignment import apply_attention_alignment, collect_attention_readout
 from nemo.utils import logging
 
 
@@ -263,6 +263,7 @@ class NemotronHOutput:
     hidden_states: Optional[Tuple[torch.FloatTensor]] = None
     attentions: Optional[Tuple[torch.FloatTensor]] = None
     attention_alignment_loss: Optional[torch.FloatTensor] = None
+    attention_readout_features: Optional[Tuple[torch.FloatTensor]] = None
 
 
 @dataclass
@@ -275,6 +276,7 @@ class NemotronHCausalLMOutput:
     hidden_states: Optional[Tuple[torch.FloatTensor]] = None
     attentions: Optional[Tuple[torch.FloatTensor]] = None
     attention_alignment_loss: Optional[torch.FloatTensor] = None
+    attention_readout_features: Optional[Tuple[torch.FloatTensor]] = None
 
 
 class HybridMambaAttentionDynamicCache:
@@ -987,6 +989,7 @@ class NemotronHAttention(nn.Module):
         cache_position: Optional[torch.LongTensor] = None,
         attention_alignment=None,
         attention_observer=None,
+        attention_readout=None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
         bsz, q_len, _ = hidden_states.size()
 
@@ -1027,6 +1030,11 @@ class NemotronHAttention(nn.Module):
         )
 
         alignment_loss = None
+        readout_features = None
+        if attention_readout is not None:
+            readout_features = collect_attention_readout(
+                query_states, key_states, attention_readout, attention_mask=causal_mask, cache_position=cache_position
+            )
         if attention_observer is not None:
             attention_observer(query_states, key_states, attention_mask=causal_mask, cache_position=cache_position)
         if attention_alignment is not None:
@@ -1044,7 +1052,8 @@ class NemotronHAttention(nn.Module):
         attn_output = attn_output.view(bsz, q_len, self.num_heads * self.head_dim)
         attn_output = self.o_proj(attn_output)
 
-        return attn_output, alignment_loss, past_key_value
+        result = (attn_output, alignment_loss, past_key_value)
+        return result + (readout_features,) if attention_readout is not None else result
 
 
 class NemotronHFlashAttention2(NemotronHAttention):
@@ -1071,6 +1080,7 @@ class NemotronHFlashAttention2(NemotronHAttention):
         cache_position: Optional[torch.LongTensor] = None,
         attention_alignment=None,
         attention_observer=None,
+        attention_readout=None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
         if not FLASH_ATTN_AVAILABLE or _flash_attention_forward is None:
             return super().forward(
@@ -1083,6 +1093,7 @@ class NemotronHFlashAttention2(NemotronHAttention):
                 cache_position=cache_position,
                 attention_alignment=attention_alignment,
                 attention_observer=attention_observer,
+                **({'attention_readout': attention_readout} if attention_readout is not None else {}),
             )
 
         bsz, q_len, _ = hidden_states.size()
@@ -1117,6 +1128,16 @@ class NemotronHFlashAttention2(NemotronHAttention):
             key_states = key_states.to(target_dtype)
             value_states = value_states.to(target_dtype)
 
+        readout_features = None
+        if attention_readout is not None:
+            readout_features = collect_attention_readout(
+                query_states.transpose(1, 2),
+                key_states,
+                attention_readout,
+                attention_mask=attention_mask,
+                cache_position=cache_position,
+                sliding_window=getattr(self.config, 'sliding_window', None),
+            )
         if attention_observer is not None:
             attention_observer(
                 query_states.transpose(1, 2),
@@ -1158,7 +1179,8 @@ class NemotronHFlashAttention2(NemotronHAttention):
         attn_output = attn_output.reshape(bsz, q_len, self.num_heads * self.head_dim).contiguous()
         attn_output = self.o_proj(attn_output)
 
-        return attn_output, alignment_loss, past_key_value
+        result = (attn_output, alignment_loss, past_key_value)
+        return result + (readout_features,) if attention_readout is not None else result
 
 
 NEMOTRONH_ATTENTION_CLASSES = {
@@ -1416,6 +1438,7 @@ class NemotronHBlock(nn.Module):
         attention_mask: Optional[torch.Tensor] = None,
         attention_alignment=None,
         attention_observer=None,
+        attention_readout=None,
     ):
         # Use torch.cuda.stream() to avoid NaN issues when using multiple GPUs
         if hidden_states.is_cuda:
@@ -1427,10 +1450,17 @@ class NemotronHBlock(nn.Module):
                     attention_mask,
                     attention_alignment,
                     attention_observer,
+                    attention_readout,
                 )
         else:
             return self._forward_impl(
-                hidden_states, cache_params, cache_position, attention_mask, attention_alignment, attention_observer
+                hidden_states,
+                cache_params,
+                cache_position,
+                attention_mask,
+                attention_alignment,
+                attention_observer,
+                attention_readout,
             )
 
     def _forward_impl(
@@ -1441,6 +1471,7 @@ class NemotronHBlock(nn.Module):
         attention_mask: Optional[torch.Tensor] = None,
         attention_alignment=None,
         attention_observer=None,
+        attention_readout=None,
     ):
         residual = hidden_states
         hidden_states = self.norm(hidden_states.to(dtype=self.norm.weight.dtype))
@@ -1448,6 +1479,7 @@ class NemotronHBlock(nn.Module):
             residual = residual.to(torch.float32)
 
         alignment_loss = None
+        readout_features = None
 
         if self.block_type == "mamba":
             hidden_states = self.mixer(hidden_states, cache_params=cache_params, cache_position=cache_position)
@@ -1459,13 +1491,18 @@ class NemotronHBlock(nn.Module):
                 past_key_value=cache_params,
                 attention_alignment=attention_alignment,
                 attention_observer=attention_observer,
+                **({'attention_readout': attention_readout} if attention_readout is not None else {}),
             )
             alignment_loss = hidden_states[1]
+            if attention_readout is not None:
+                readout_features = hidden_states[3]
             hidden_states = hidden_states[0]
         elif self.block_type in ("mlp", "moe"):
             hidden_states = self.mixer(hidden_states)
 
         hidden_states = residual + hidden_states
+        if attention_readout is not None:
+            return hidden_states, alignment_loss, readout_features
         return (hidden_states, alignment_loss) if attention_alignment is not None else hidden_states
 
 
@@ -1548,6 +1585,7 @@ class NemotronHModel(nn.Module):
         attention_alignment=None,
         attention_observer=None,
         attention_observer_layer='middle',
+        attention_readout=None,
         **kwargs,
     ) -> Union[Tuple, NemotronHOutput]:
         # Support both cache_params and past_key_values for compatibility
@@ -1564,6 +1602,8 @@ class NemotronHModel(nn.Module):
         # Only this backbone's layers participate: auxiliary acoustic predictors
         # own separate Nemotron-H blocks and must not affect the middle ordinal.
         attention_blocks = [i for i, layer in enumerate(self.layers) if layer.block_type == 'attention']
+        if attention_readout is not None and not attention_blocks:
+            raise ValueError('Attention readout requires a main-backbone attention layer')
         alignment_blocks = set()
         if attention_alignment is not None:
             if use_cache:
@@ -1605,10 +1645,12 @@ class NemotronHModel(nn.Module):
         all_hidden_states = () if output_hidden_states else None
         all_self_attns = () if output_attentions else None
         alignment_losses = []
+        readout_layers = []
 
         for layer_idx, layer in enumerate(self.layers):
             layer_alignment = attention_alignment if layer_idx in alignment_blocks else None
             layer_observer = attention_observer if layer_idx == observer_block else None
+            layer_readout = attention_readout if layer.block_type == 'attention' else None
             if layer.block_type == "mamba":
                 layer_mask = mamba_mask
             elif layer.block_type == "attention":
@@ -1619,7 +1661,7 @@ class NemotronHModel(nn.Module):
             if output_hidden_states:
                 all_hidden_states = all_hidden_states + (hidden_states,)
 
-            def create_custom_forward(layer, layer_mask, layer_alignment):
+            def create_custom_forward(layer, layer_mask, layer_alignment, layer_readout):
                 def custom_forward(hidden_states):
                     return layer(
                         hidden_states,
@@ -1627,13 +1669,14 @@ class NemotronHModel(nn.Module):
                         cache_position=None,
                         attention_mask=layer_mask,
                         attention_alignment=layer_alignment,
+                        **({'attention_readout': layer_readout} if layer_readout is not None else {}),
                     )
 
                 return custom_forward
 
             if self.gradient_checkpointing and self.training:
                 hidden_states = torch.utils.checkpoint.checkpoint(
-                    create_custom_forward(layer, layer_mask, layer_alignment),
+                    create_custom_forward(layer, layer_mask, layer_alignment, layer_readout),
                     hidden_states,
                     use_reentrant=False,
                 )
@@ -1645,9 +1688,14 @@ class NemotronHModel(nn.Module):
                     attention_mask=layer_mask,
                     attention_alignment=layer_alignment,
                     attention_observer=layer_observer,
+                    **({'attention_readout': layer_readout} if layer_readout is not None else {}),
                 )
-            if layer_alignment is not None:
+            if layer_readout is not None:
+                hidden_states, alignment_loss, evidence = hidden_states
+                readout_layers.append(evidence)
+            elif layer_alignment is not None:
                 hidden_states, alignment_loss = hidden_states
+            if layer_alignment is not None:
                 alignment_losses.append(alignment_loss)
 
         hidden_states = self.norm_f(hidden_states).to(self.norm_f.weight.dtype)
@@ -1656,9 +1704,19 @@ class NemotronHModel(nn.Module):
             all_hidden_states = all_hidden_states + (hidden_states,)
 
         attention_alignment_loss = torch.stack(alignment_losses).mean() if alignment_losses else None
+        readout_features = (
+            tuple(
+                torch.cat([layer[index] for layer in readout_layers], dim=0)
+                for index in range(len(attention_readout.turns))
+            )
+            if attention_readout is not None
+            else None
+        )
         if not return_dict:
             return tuple(
-                v for v in [hidden_states, cache_params, all_hidden_states, attention_alignment_loss] if v is not None
+                v
+                for v in [hidden_states, cache_params, all_hidden_states, attention_alignment_loss, readout_features]
+                if v is not None
             )
 
         return NemotronHOutput(
@@ -1667,6 +1725,7 @@ class NemotronHModel(nn.Module):
             hidden_states=all_hidden_states,
             attentions=all_self_attns,
             attention_alignment_loss=attention_alignment_loss,
+            attention_readout_features=readout_features,
         )
 
     def _create_causal_mask(self, attention_mask, input_tensor, cache_position):
@@ -1764,6 +1823,7 @@ class NemotronHForCausalLM(nn.Module):
         attention_alignment=None,
         attention_observer=None,
         attention_observer_layer='middle',
+        attention_readout=None,
         **kwargs,
     ) -> Union[Tuple, NemotronHCausalLMOutput]:
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
@@ -1783,6 +1843,7 @@ class NemotronHForCausalLM(nn.Module):
             attention_alignment=attention_alignment,
             attention_observer=attention_observer,
             attention_observer_layer=attention_observer_layer,
+            **({'attention_readout': attention_readout} if attention_readout is not None else {}),
         )
 
         hidden_states = outputs.last_hidden_state if return_dict else outputs[0]
@@ -1807,6 +1868,7 @@ class NemotronHForCausalLM(nn.Module):
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
             attention_alignment_loss=outputs.attention_alignment_loss,
+            attention_readout_features=outputs.attention_readout_features,
         )
 
     def prepare_inputs_for_generation(

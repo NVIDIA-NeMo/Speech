@@ -1,0 +1,566 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import torch
+from omegaconf import OmegaConf
+
+from nemo.collections.tts.models.nemotron_tts.v2.base import TrainingMode
+from nemo.collections.tts.models.nemotron_tts.v2.model import NemotronTTSModel
+from nemo.collections.tts.modules.attention_alignment import AttentionAlignmentTurn, AttentionReadoutRequest
+from nemo.core.classes import ModelPT
+from tests.collections.tts.models.test_nemotron_asr_word_start_attention import MAPPING, _anchor_model, _anchors
+from tests.collections.tts.models.test_nemotron_ctc_timestamp_head import _batch
+from tests.collections.tts.models.test_nemotron_timestamp_head import _packed_text
+from tests.collections.tts.modules.nemotron_tts.v2.test_streaming_timestamps_model import _init_stream
+from tests.collections.tts.modules.nemotron_tts.v2.test_training_model import _inputs
+
+pytestmark = pytest.mark.unit
+
+
+def test_readout_defaults_preserve_the_tts_random_generator_state():
+    model = _anchor_model(enabled=False)
+    model.use_attention_readout = True
+    before = torch.random.get_rng_state()
+    model._init_attention_readout(OmegaConf.create({}))
+    assert torch.equal(torch.random.get_rng_state(), before)
+    assert model.attention_readout_config == dict(
+        detach_inputs=True,
+        hidden_size=144,
+        loss_weight=0.1,
+        query_chunk_size=128,
+    )
+    assert any(parameter.requires_grad for parameter in model.attention_readout.parameters())
+
+
+def test_loading_frozen_readout_teacher_preserves_tts_random_generator_and_caches_once():
+    model = _readout_model()
+    teacher = model._timestamp_teacher
+    delattr(model, '_timestamp_teacher')
+
+    def construct(config):
+        torch.rand(19)
+        return teacher
+
+    factory = 'nemo.collections.tts.modules.nemotron_tts.v2.nemotron_asr_aligner.NemotronASRTimestampAligner'
+    with patch(factory, side_effect=construct) as load:
+        before = torch.random.get_rng_state()
+        assert model._get_timestamp_teacher() is teacher
+        assert torch.equal(torch.random.get_rng_state(), before)
+        assert model._get_timestamp_teacher() is teacher
+    assert load.call_count == 1
+    assert not teacher.calls
+
+
+@pytest.mark.parametrize('detach_inputs', [True, False])
+def test_readout_loss_gradient_isolation_is_configurable_for_all_backbone_attention_layers(detach_inputs):
+    model = _readout_model(detach_inputs=detach_inputs)
+    with patch(MAPPING, side_effect=_anchors):
+        output = model.process_batch(**_inputs(model), timestamp_batch=_batch(), mode='val')
+    output.attention_readout_loss.backward()
+    assert any(_nonzero(parameter.grad) for parameter in model.attention_readout.parameters())
+    for layer in model.decoder.layers:
+        if layer.block_type == 'attention':
+            q_grad = layer.mixer.q_proj.weight.grad
+            k_grad = layer.mixer.k_proj.weight.grad
+            if detach_inputs:
+                assert q_grad is None and k_grad is None
+            else:
+                assert q_grad is not None and k_grad is not None
+                head_grads = q_grad.reshape(model.decoder.config.num_attention_heads, -1)
+                assert head_grads.abs().sum(dim=1).gt(0).all()
+                assert _nonzero(k_grad)
+    if detach_inputs:
+        assert all(
+            parameter.grad is None
+            for name, parameter in model.named_parameters()
+            if not name.startswith('attention_readout.')
+        )
+    assert all(parameter.grad is None for parameter in model.acoustic_codes_predictor.parameters())
+    assert all(parameter.grad is None for parameter in model._timestamp_teacher.parameters())
+
+
+def test_bf16_true_readout_retains_finite_fp32_loss_and_detached_backbone():
+    model = _readout_model().to(dtype=torch.bfloat16)
+    with patch(MAPPING, side_effect=_anchors):
+        output = model.process_batch(**_inputs(model), timestamp_batch=_batch(), mode='val')
+    assert output.attention_readout_loss.dtype == torch.float32 and torch.isfinite(output.attention_readout_loss)
+    output.attention_readout_loss.backward()
+    assert any(_nonzero(parameter.grad) for parameter in model.attention_readout.parameters())
+    assert all(
+        parameter.grad is None or torch.isfinite(parameter.grad).all()
+        for parameter in model.attention_readout.parameters()
+    )
+    assert all(
+        parameter.grad is None
+        for name, parameter in model.named_parameters()
+        if not name.startswith('attention_readout.')
+    )
+
+
+def test_detached_readout_preserves_tts_predictions_and_normal_training_gradients_exactly():
+    baseline, observed = _readout_model(enabled=False), _readout_model()
+    torch.manual_seed(31)
+    expected = baseline.process_batch(**_inputs(baseline), mode='val')
+    torch.manual_seed(31)
+    with patch(MAPPING, side_effect=_anchors):
+        actual = observed.process_batch(**_inputs(observed), timestamp_batch=_batch(), mode='val')
+    torch.testing.assert_close(actual.logits, expected.logits, atol=0, rtol=0)
+    torch.testing.assert_close(actual.codebook_loss, expected.codebook_loss, atol=0, rtol=0)
+    torch.testing.assert_close(
+        actual.acoustic_codes_predictor_loss, expected.acoustic_codes_predictor_loss, atol=0, rtol=0
+    )
+    expected.loss.backward()
+    actual.loss.backward()
+    observed_parameters = dict(observed.named_parameters())
+    for name, parameter in baseline.named_parameters():
+        other = observed_parameters[name]
+        if parameter.grad is None:
+            assert other.grad is None, name
+        else:
+            torch.testing.assert_close(other.grad, parameter.grad, atol=0, rtol=0, msg=name)
+    assert any(_nonzero(parameter.grad) for parameter in observed.attention_readout.parameters())
+
+
+def test_detached_readout_gradient_clipping_preserves_synthesis_updates_and_ddp_gradient_views():
+    baseline, observed = _readout_model(enabled=False), _readout_model()
+    observed_parameters = dict(observed.named_parameters())
+    for index, (name, parameter) in enumerate(baseline.named_parameters()):
+        parameter.grad = torch.full_like(parameter, 0.125 * (1 + index % 3))
+        observed_parameters[name].grad = parameter.grad.clone()
+    head_parameters = list(observed.attention_readout.parameters())
+    buffer = torch.full((sum(parameter.numel() for parameter in head_parameters),), 10000.0)
+    offset = 0
+    for parameter in head_parameters:
+        parameter.grad = buffer[offset : offset + parameter.numel()].view_as(parameter)
+        offset += parameter.numel()
+    head_views = [parameter.grad for parameter in head_parameters]
+    expected_optimizer = torch.optim.SGD(baseline.parameters(), lr=0.1)
+    observed_optimizer = torch.optim.SGD(observed.parameters(), lr=0.1)
+
+    def clip(model, optimizer, gradient_clip_val, gradient_clip_algorithm):
+        assert gradient_clip_algorithm == 'norm'
+        parameters = [parameter for group in optimizer.param_groups for parameter in group['params']]
+        torch.nn.utils.clip_grad_norm_(parameters, gradient_clip_val)
+
+    with patch.object(ModelPT, 'configure_gradient_clipping', autospec=True, side_effect=clip) as parent:
+        baseline.configure_gradient_clipping(expected_optimizer, 1.0, 'norm')
+        observed.configure_gradient_clipping(observed_optimizer, 1.0, 'norm')
+    assert parent.call_count == 3
+    assert all(parameter.grad is view for parameter, view in zip(head_parameters, head_views))
+    head_norm = torch.stack([parameter.grad.float().norm() for parameter in head_parameters]).norm()
+    assert head_norm <= 1.000001
+    expected_optimizer.step()
+    observed_optimizer.step()
+    for name, parameter in baseline.named_parameters():
+        torch.testing.assert_close(observed_parameters[name], parameter, atol=0, rtol=0, msg=name)
+
+
+@pytest.mark.parametrize('failure_call', [1, 2])
+def test_detached_readout_clipping_restores_all_gradient_references_when_lightning_raises(failure_call):
+    model = _readout_model()
+    parameters = [next(model.decoder.parameters()), next(model.attention_readout.parameters())]
+    for parameter in parameters:
+        parameter.grad = torch.ones_like(parameter)
+    references = [parameter.grad for parameter in parameters]
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    calls = 0
+
+    def clip(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == failure_call:
+            raise RuntimeError('clip failed')
+
+    with (
+        patch.object(ModelPT, 'configure_gradient_clipping', autospec=True, side_effect=clip),
+        pytest.raises(RuntimeError, match='clip failed'),
+    ):
+        model.configure_gradient_clipping(optimizer, 1.0, 'norm')
+    assert calls == failure_call
+    assert all(parameter.grad is reference for parameter, reference in zip(parameters, references))
+
+
+@pytest.mark.parametrize('enabled,detach_inputs', [(False, True), (True, False)])
+def test_disabled_or_attached_readout_keeps_the_single_lightning_clipping_call(enabled, detach_inputs):
+    model = _readout_model(enabled=enabled, detach_inputs=detach_inputs)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    sentinel = object()
+    with patch.object(ModelPT, 'configure_gradient_clipping', autospec=True, return_value=sentinel) as parent:
+        assert model.configure_gradient_clipping(optimizer, 1.0, 'norm') is sentinel
+    parent.assert_called_once_with(model, optimizer, 1.0, 'norm')
+
+
+def test_readout_uses_all_main_heads_dense_word_spans_and_one_frozen_teacher_without_feedback():
+    model = _readout_model()
+    with (
+        patch(MAPPING, side_effect=_anchors) as mapping,
+        patch.object(model, 'forward', wraps=model.forward) as forward,
+        patch.object(model.attention_readout, 'forward', wraps=model.attention_readout.forward) as readout,
+        patch(
+            'nemo.collections.tts.models.nemotron_tts.v2.model.prepare_attention_alignment_training',
+            side_effect=AssertionError('Passive readout constructed the flow aligner'),
+        ),
+    ):
+        output = model.process_batch(**_inputs(model), timestamp_batch=_batch(), mode='val')
+    assert len(model._timestamp_teacher.calls) == mapping.call_count == readout.call_count == 1
+    assert not model._timestamp_teacher.calls[0]['options'].get('return_ctc', False)
+    assert 'attention_alignment' not in forward.call_args.kwargs
+    request = forward.call_args.kwargs['attention_readout']
+    assert request.detach_inputs and request.query_chunk_size == 2
+    assert _target_rows(request.turns) == {
+        **{frame: (0, 1) for frame in range(7, 11)},
+        **{frame: (1, 2) for frame in range(11, 15)},
+    }
+    assert all(turn.key_positions.tolist() == [3, 4] for turn in request.turns)
+    assert all(turn.band_width is None for turn in request.turns)
+    channels = sum(layer.block_type == 'attention' for layer in model.decoder.layers)
+    channels *= model.decoder.config.num_attention_heads
+    features = readout.call_args.args[0]
+    assert len(features) == len(request.turns)
+    assert all(feature.size(0) == channels and not feature.requires_grad for feature in features)
+    assert all(feature.size(-1) == turn.key_positions.numel() + 1 for feature, turn in zip(features, request.turns))
+    assert output.attention_readout_loss.requires_grad and torch.isfinite(output.attention_readout_loss)
+    expected = (
+        model.parallel_codebook_loss_scale * output.codebook_loss
+        + model.acoustic_codes_predictor_loss_scale * output.acoustic_codes_predictor_loss
+        + model.attention_readout_config['loss_weight'] * output.attention_readout_loss
+    )
+    torch.testing.assert_close(output.loss, expected)
+    assert output.attention_readout_metrics is not None
+    assert output.attention_readout_diagnostics is None
+    assert output.asr_word_start_attention_loss is None
+    assert not any(
+        hasattr(model, name)
+        for name in ('text_aligner', 'ctc_timestamp_head', 'tts_ctc_head', 'timestamp_head', 'aligned_text_head')
+    )
+
+
+def test_validation_readout_probabilities_and_asr_word_spans_share_the_audio_clock():
+    model = _readout_model()
+    captured = []
+    handle = model.attention_readout.register_forward_hook(lambda module, args, values: captured.append(values))
+    try:
+        with patch(MAPPING, side_effect=_anchors):
+            output = model.process_batch(
+                **_inputs(model), timestamp_batch=_batch(), mode='val', return_attention_readout_diagnostics=True
+            )
+    finally:
+        handle.remove()
+    assert len(model._timestamp_teacher.calls) == len(captured) == len(output.attention_readout_diagnostics) == 1
+    diagnostic = output.attention_readout_diagnostics[0]
+    assert diagnostic['frame_indices'] == list(range(8))
+    assert diagnostic['frame_seconds'] == pytest.approx(0.08)
+    assert diagnostic['token_ids'] == [7, 8] and diagnostic['source_token_count'] == 2
+    assert diagnostic['token_starts'] == [0] * 4 + [1] * 4
+    assert diagnostic['token_ends'] == [1] * 4 + [2] * 4
+    assert diagnostic['detach_inputs'] is True
+    torch.testing.assert_close(torch.tensor(diagnostic['probabilities']), captured[0][0].detach(), atol=0, rtol=0)
+
+
+def test_readout_diagnostics_skip_unmapped_targets_and_bound_rows_columns_without_moving_blank():
+    model = _readout_model()
+    original_keys = torch.arange(300)
+    target = dict(
+        batch_index=0,
+        turn_index=1,
+        reference_text='later valid turn',
+        token_ids=original_keys,
+        key_positions=original_keys,
+        start_frame=10,
+        end_frame=815,
+    )
+    skipped = dict(target, turn_index=0, key_positions=None)
+    turn = AttentionAlignmentTurn(
+        batch_index=0,
+        query_positions=torch.arange(17, 822),
+        key_positions=original_keys + 2,
+        token_indices=torch.zeros(805, dtype=torch.long),
+        token_end_indices=torch.ones(805, dtype=torch.long),
+    )
+    request = AttentionReadoutRequest([turn], detach_inputs=True)
+    probabilities = torch.full((805, 301), 0.1 / 300)
+    probabilities[:, -1] = 0.9
+    records = model._collect_attention_readout_diagnostics(
+        request, (probabilities,), [skipped, target], torch.tensor([2]), torch.tensor([7])
+    )
+    assert len(records) == 1 and records[0]['turn_index'] == 1
+    diagnostic = records[0]
+    assert diagnostic['frame_indices'] == list(range(10, 810))
+    assert diagnostic['start_frame'] == 10 and diagnostic['end_frame'] == 810
+    assert diagnostic['token_ids'] == list(range(256)) and diagnostic['source_token_count'] == 300
+    compact = torch.tensor(diagnostic['probabilities'])
+    assert compact.shape == (800, 257)
+    torch.testing.assert_close(compact[:, :-1], probabilities[:800, :256], atol=0, rtol=0)
+    torch.testing.assert_close(compact[:, -1], probabilities[:800, -1], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize('detach_inputs', [True, False])
+def test_activation_checkpointing_keeps_explicit_readout_features_and_gradients(detach_inputs):
+    plain = _readout_model(detach_inputs=detach_inputs)
+    checkpointed = _readout_model(detach_inputs=detach_inputs)
+    checkpointed.decoder.gradient_checkpointing = True
+    with patch(MAPPING, side_effect=_anchors):
+        expected = plain.process_batch(**_inputs(plain), timestamp_batch=_batch(), mode='val')
+    with patch(MAPPING, side_effect=_anchors):
+        actual = checkpointed.process_batch(**_inputs(checkpointed), timestamp_batch=_batch(), mode='val')
+    torch.testing.assert_close(actual.logits, expected.logits, atol=0, rtol=0)
+    torch.testing.assert_close(actual.attention_readout_loss, expected.attention_readout_loss, atol=0, rtol=0)
+    expected.attention_readout_loss.backward()
+    actual.attention_readout_loss.backward()
+    actual_parameters = dict(checkpointed.named_parameters())
+    for name, parameter in plain.named_parameters():
+        other = actual_parameters[name]
+        if parameter.grad is None:
+            assert other.grad is None, name
+        else:
+            torch.testing.assert_close(other.grad, parameter.grad, atol=1e-7, rtol=1e-5, msg=name)
+
+
+@pytest.mark.parametrize('text_mode,delay', [('streaming', 1), ('full', 16)])
+def test_dense_readout_targets_recover_packed_turns_and_apply_context_and_speech_delay_once(text_mode, delay):
+    model = _readout_model(multiturn=True)
+    turns = []
+    inputs = _inputs(model)
+    inputs.update(
+        text=_packed_text(model, timestamp_turns=turns, fractional=True),
+        text_lens=torch.tensor([15]),
+        audio_codes=torch.zeros(1, 2, 15, dtype=torch.long),
+        audio_codes_lens=torch.tensor([15]),
+        context_text_tokens=torch.empty(1, 0, dtype=torch.long),
+        context_text_tokens_lens=torch.tensor([0]),
+    )
+    batch = dict(audio=torch.zeros(1, 120), audio_lens=torch.tensor([120]), timestamp_turns=[turns], languages=['pt'])
+    with (
+        patch(MAPPING, side_effect=_anchors) as mapping,
+        patch.object(model, 'forward', wraps=model.forward) as forward,
+    ):
+        model.process_batch(
+            **inputs, timestamp_batch=batch, mode='val', training_mode=TrainingMode(text_mode, 0, 1, 0)
+        )
+    assert mapping.call_count == 2 and len(model._timestamp_teacher.calls) == 1
+    request = forward.call_args.kwargs['attention_readout']
+    expected = {delay + frame for frame in (*range(2, 7), *range(9, 14))}
+    assert set(_target_rows(request.turns)) == expected
+    assert {tuple(turn.key_positions.tolist()) for turn in request.turns} == {(3, 4), (10, 11)}
+    assert all(turn.band_width is None for turn in request.turns)
+
+
+@pytest.mark.parametrize('reason', ['teacher', 'mapping', 'cropped', 'dropout'])
+def test_missing_readout_supervision_is_a_finite_head_connected_zero_without_backbone_gradients(reason):
+    model = _readout_model()
+    prepare = model._prepare_asr_word_start_attention
+    batch = _batch()
+    if reason == 'teacher':
+        model._timestamp_teacher.forward = lambda *args, **kwargs: [dict(words=[], error='teacher_failed')]
+
+    def targets(*args, **kwargs):
+        if reason == 'cropped':
+            args[0][0]['complete_turn'] = False
+        if reason == 'dropout':
+            kwargs['dropout_conditioning'] = True
+        return prepare(*args, **kwargs)
+
+    mapping = dict(error='input_token_mismatch', anchors=[], collision_count=0, merged_word_groups=0)
+    with (
+        patch(MAPPING, side_effect=None if reason == 'mapping' else _anchors, return_value=mapping),
+        patch.object(model, '_prepare_asr_word_start_attention', side_effect=targets),
+    ):
+        output = model.process_batch(**_inputs(model), timestamp_batch=batch, mode='val')
+    assert torch.isfinite(output.attention_readout_loss) and output.attention_readout_loss == 0
+    output.attention_readout_loss.backward()
+    assert all(
+        parameter.grad is not None and parameter.grad.eq(0).all() for parameter in model.attention_readout.parameters()
+    )
+    assert all(
+        parameter.grad is None
+        for name, parameter in model.named_parameters()
+        if not name.startswith('attention_readout.')
+    )
+
+
+def test_disabled_readout_invokes_neither_teacher_nor_readout_capture():
+    model = _readout_model(enabled=False)
+    with (
+        patch.object(model, '_get_timestamp_teacher', side_effect=AssertionError('Disabled readout loaded ASR')),
+        patch.object(
+            model, '_prepare_asr_word_start_attention', side_effect=AssertionError('Disabled readout mapped words')
+        ),
+        patch.object(model, 'forward', wraps=model.forward) as forward,
+    ):
+        output = model.process_batch(**_inputs(model), mode='val')
+    assert output.attention_readout_loss is None and not hasattr(model, 'attention_readout')
+    assert 'attention_readout' not in forward.call_args.kwargs
+    assert not model._timestamp_teacher.calls
+
+
+@pytest.mark.parametrize('use_cfg', [False, True])
+def test_passive_streaming_readout_returns_incremental_frames_without_asr_or_audio_changes(use_cfg):
+    baseline = _readout_model(enabled=False).eval()
+    observed = _readout_model().eval()
+    observed.configure_timestamps(enabled=True, retain_frame_history=True, min_confidence=0.0, min_text_mass=0.0)
+    states = [_init_stream(model, use_cfg=use_cfg, ragged=True) for model in (baseline, observed)]
+    tokens = [torch.tensor([7, 10]), torch.tensor([8, 11]), torch.tensor([9, 12])]
+    tokens += [torch.full((2,), baseline.eos_id)] * 3 + [None] * 4
+    with (
+        patch.object(observed, '_get_timestamp_teacher', side_effect=AssertionError('Streaming loaded ASR')),
+        patch.object(
+            observed, '_prepare_asr_word_start_attention', side_effect=AssertionError('Streaming mapped teacher words')
+        ),
+        patch.object(observed.attention_readout, 'forward', wraps=observed.attention_readout.forward) as readout,
+    ):
+        for token in tokens:
+            results = [model.streaming_step(state, token) for model, state in zip((baseline, observed), states)]
+            states = [result[0] for result in results]
+            torch.testing.assert_close(states[1].last_hidden, states[0].last_hidden, atol=0, rtol=0)
+            if results[0][1] is not None:
+                torch.testing.assert_close(results[1][1], results[0][1], atol=0, rtol=0)
+    assert readout.call_count > 0
+    frames = observed.drain_timestamp_frames(states[1])
+    assert frames and all(frame['batch_index'] < 2 for frame in frames)
+    assert observed.drain_timestamp_frames(states[1]) == []
+    assert all(frame['end'] >= frame['start'] for frame in frames)
+    assert not observed._timestamp_teacher.calls
+
+
+def test_policy_scoring_and_unrecorded_streaming_do_not_capture_readout_features_or_load_asr():
+    model = _readout_model().eval()
+    with (
+        patch.object(model, '_get_timestamp_teacher', side_effect=AssertionError('Inference loaded ASR')),
+        patch.object(model.attention_readout, 'forward', side_effect=AssertionError('Unrequested readout ran')),
+        patch.object(model, 'forward', wraps=model.forward) as forward,
+    ):
+        output = model.process_batch(**_inputs(model), mode='val', return_policy_logits=True)
+        assert 'attention_readout' not in forward.call_args.kwargs
+        state = _init_stream(model)
+        for token in [7, 8, model.eos_id, None, None, None]:
+            state, *_ = model.streaming_step(state, None if token is None else torch.full((2,), token))
+    assert output.attention_readout_loss is None
+
+
+@pytest.mark.parametrize(
+    'option,value',
+    [
+        ('detach_inputs', 'true'),
+        ('detach_inputs', 1),
+        ('hidden_size', 0),
+        ('hidden_size', True),
+        ('query_chunk_size', -1),
+        ('loss_weight', -0.1),
+        ('loss_weight', float('nan')),
+        ('loss_weight', True),
+        ('unknown', 1),
+    ],
+)
+def test_enabled_readout_rejects_invalid_configuration(option, value):
+    model = _anchor_model(enabled=False)
+    model.use_attention_readout = True
+    with pytest.raises(ValueError):
+        model._init_attention_readout(OmegaConf.create(dict(attention_readout={option: value})))
+
+
+def test_readout_weights_are_checkpointed_and_restored_without_loading_teacher(tmp_path):
+    model = _readout_model()
+    with torch.no_grad():
+        for parameter in model.attention_readout.parameters():
+            parameter.add_(0.125)
+    path = tmp_path / 'readout.pt'
+    torch.save(model.state_dict(), path)
+    restored = _readout_model()
+    with (
+        patch('nemo.collections.tts.models.nemotron_tts.v2.base.check_text_embedding_matches_tokenizer'),
+        patch.object(restored, '_get_timestamp_teacher', side_effect=AssertionError('Restore loaded ASR')),
+    ):
+        restored.load_state_dict(torch.load(path, weights_only=True))
+    assert any(name.startswith('attention_readout.') for name in restored.state_dict())
+    for name, value in model.attention_readout.state_dict().items():
+        torch.testing.assert_close(restored.attention_readout.state_dict()[name], value, atol=0, rtol=0)
+    assert not restored._timestamp_teacher.calls
+
+
+@pytest.mark.parametrize('multiturn', [False, True])
+def test_readout_waveform_requirements_are_available_before_modelpt_constructs_dataloaders(multiturn):
+    class LoaderConstructed(Exception):
+        pass
+
+    cfg = OmegaConf.create(
+        dict(
+            codecmodel_path='unused.nemo',
+            text_tokenizers={'bpe': {}},
+            use_multiturn_dataset=multiturn,
+            load_cached_codes_if_available=True,
+            context_duration_min=3.0,
+            context_duration_max=3.0,
+            use_attention_readout=True,
+            train_ds=dict(
+                use_lhotse=True, volume_norm=True, dataset={}, dataloader_params=dict(batch_size=2, num_workers=2)
+            ),
+        )
+    )
+    codec = SimpleNamespace(
+        sample_rate=100, output_sample_rate=100, num_codebooks=2, codebook_size=16, samples_per_frame=8
+    )
+    observed = {}
+    original = NemotronTTSModel.get_lhotse_dataloader
+
+    def loader(model, *args, **kwargs):
+        observed.update(enabled=model.use_attention_readout, head_constructed=hasattr(model, 'attention_readout'))
+        return original(model, *args, **kwargs)
+
+    def restore(*args, **kwargs):
+        return OmegaConf.create({}) if kwargs.get('return_config') else codec
+
+    prefix = 'nemo.collections.tts.models.nemotron_tts.v2'
+    with (
+        patch(f'{prefix}.base.AudioCodecModel.restore_from', side_effect=restore),
+        patch(f'{prefix}.base.setup_tokenizers', return_value=SimpleNamespace(tokens=list(range(60)), pad=0)),
+        patch(f'{prefix}.model.MagpieTTSLhotseMultiturnDataset') as mt,
+        patch(f'{prefix}.model.MagpieTTSLhotseDataset') as st,
+        patch(f'{prefix}.model.FallbackDataset', side_effect=lambda dataset: dataset),
+        patch(f'{prefix}.model.get_lhotse_dataloader_from_config', side_effect=LoaderConstructed),
+        patch.object(NemotronTTSModel, 'get_lhotse_dataloader', loader),
+        pytest.raises(LoaderConstructed),
+    ):
+        NemotronTTSModel(cfg)
+    assert observed == dict(enabled=True, head_constructed=False)
+    dataset = mt if multiturn else st
+    if multiturn:
+        assert dataset.call_args.kwargs['return_timestamp_supervision']
+    else:
+        assert dataset.call_args.kwargs['load_cached_codes_if_available'] is False
+
+
+def _readout_model(*, enabled=True, detach_inputs=True, multiturn=False):
+    model = _anchor_model(enabled=False, multiturn=multiturn)
+    model.use_attention_readout = enabled
+    model._init_attention_readout(
+        OmegaConf.create(
+            dict(
+                attention_readout=dict(
+                    detach_inputs=detach_inputs,
+                    hidden_size=8,
+                    loss_weight=0.2,
+                    query_chunk_size=2,
+                )
+            )
+        )
+    )
+    return model
+
+
+def _target_rows(turns):
+    rows = {}
+    for turn in turns:
+        for query, start, end in zip(
+            turn.query_positions.tolist(), turn.token_indices.tolist(), turn.token_end_indices.tolist()
+        ):
+            assert query not in rows
+            rows[query] = (start, end)
+    return rows
+
+
+def _nonzero(value):
+    return value is not None and bool(value.abs().sum() > 0)

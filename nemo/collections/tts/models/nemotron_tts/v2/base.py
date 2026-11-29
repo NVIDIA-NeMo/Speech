@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import math
 import random
 import tempfile
 import time
@@ -37,7 +38,11 @@ from nemo.collections.tts.data.text_to_speech_dataset_lhotse import (
 from nemo.collections.tts.models import AudioCodecModel
 from nemo.collections.tts.modules import transformer_2501
 from nemo.collections.tts.modules.aligner import init_aligned_text_head
-from nemo.collections.tts.modules.attention_alignment import StreamingTimestampSession, resolve_timestamp_config
+from nemo.collections.tts.modules.attention_alignment import (
+    AttentionReadout,
+    StreamingTimestampSession,
+    resolve_timestamp_config,
+)
 from nemo.collections.tts.modules.audio_codec_modules import (
     FiniteScalarQuantizer,
     GroupFiniteScalarQuantizer,
@@ -457,6 +462,7 @@ class NemotronTTSBase(ModelPT):
             ((cfg.get('tts_ctc_head') or {}).get('word_interval') or {}).get('enabled', False)
         )
         self.use_asr_word_start_attention = bool(cfg.get('use_asr_word_start_attention', False))
+        self.use_attention_readout = bool(cfg.get('use_attention_readout', False))
         if self.use_asr_word_start_attention and cfg.get('use_attention_alignment', False):
             raise ValueError('Choose use_asr_word_start_attention or use_attention_alignment')
         super().__init__(cfg=cfg, trainer=trainer)
@@ -646,9 +652,9 @@ class NemotronTTSBase(ModelPT):
         if self.use_ctc_timestamp_head:
             self._init_ctc_timestamp_head()
         self.tts_ctc_head_config = dict(cfg.get('tts_ctc_head', {}) or {})
-        if self.use_asr_word_start_attention:
+        if self.use_asr_word_start_attention or self.use_attention_readout:
             if self.frame_stacking_factor != 1:
-                raise ValueError('ASR word-start attention requires frame_stacking_factor=1')
+                raise ValueError('ASR attention supervision requires frame_stacking_factor=1')
             self.tts_ctc_tokenizer = TTSCtcTokenizer(self.tokenizer, self.text_conditioning_tokenizer_name)
         if self.use_tts_ctc_head:
             if self.frame_stacking_factor != 1:
@@ -662,6 +668,36 @@ class NemotronTTSBase(ModelPT):
                 projection_size=self.tts_ctc_head_config.get('projection_size', 256),
                 chunk_size=self.tts_ctc_head_config.get('chunk_size', 128),
                 distillation_weight=0.0,
+            )
+        self._init_attention_readout(cfg)
+
+    def _init_attention_readout(self, cfg):
+        """Construct a passive readout over every main-backbone attention head."""
+        self.attention_readout_config = dict(cfg.get('attention_readout') or {})
+        if not getattr(self, 'use_attention_readout', False):
+            return
+        defaults = dict(detach_inputs=True, hidden_size=144, loss_weight=0.1, query_chunk_size=128)
+        unknown = self.attention_readout_config.keys() - defaults.keys()
+        if unknown:
+            raise ValueError(f'Unknown attention_readout options: {sorted(unknown)}')
+        settings = {**defaults, **self.attention_readout_config}
+        if type(settings['detach_inputs']) is not bool:
+            raise ValueError('attention_readout.detach_inputs must be a boolean')
+        for name in ('hidden_size', 'query_chunk_size'):
+            if type(settings[name]) is not int or settings[name] < 1:
+                raise ValueError(f'attention_readout.{name} must be a positive integer')
+        weight = settings['loss_weight']
+        if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not math.isfinite(weight) or weight < 0:
+            raise ValueError('attention_readout.loss_weight must be finite and nonnegative')
+        layers = sum(kind == 'attention' for kind in self.decoder.config.layers_block_type)
+        self.attention_readout_config = settings
+        # Auxiliary initialization must not change the TTS initialization/dropout RNG sequence.
+        with torch.random.fork_rng(devices=[]):
+            self.attention_readout = AttentionReadout(
+                layers,
+                self.decoder.config.num_attention_heads,
+                settings['hidden_size'],
+                query_chunk_size=settings['query_chunk_size'],
             )
 
     def _init_ctc_timestamp_head(self):
@@ -981,7 +1017,14 @@ class NemotronTTSBase(ModelPT):
                         new_state_dict[key[len(name_with_dot) :]] = state_dict[key]
                 if (
                     name
-                    in {'text_aligner', 'aligned_text_head', 'timestamp_head', 'ctc_timestamp_head', 'tts_ctc_head'}
+                    in {
+                        'text_aligner',
+                        'aligned_text_head',
+                        'timestamp_head',
+                        'ctc_timestamp_head',
+                        'tts_ctc_head',
+                        'attention_readout',
+                    }
                     and not new_state_dict
                 ):
                     # Auxiliary modules can be introduced when fine-tuning a base TTS checkpoint.
@@ -1224,6 +1267,7 @@ class NemotronTTSBase(ModelPT):
         attention_alignment=None,
         attention_observer=None,
         attention_observer_layer: int | str | None = None,
+        attention_readout=None,
     ):
         """Run the configured decoder backend.
 
@@ -1234,6 +1278,7 @@ class NemotronTTSBase(ModelPT):
             past_key_values: Optional existing key-value cache.
             cache_position: Optional absolute cache positions used by Nemotron-H.
             attention_alignment: Optional training-time attention alignment request.
+            attention_readout: Optional passive all-layer attention evidence request.
             attention_observer: Optional callback receiving the selected attention query and keys.
             attention_observer_layer: Main-backbone attention ordinal or ``middle``. When omitted,
                 uses the model's current timestamp configuration.
@@ -1250,6 +1295,7 @@ class NemotronTTSBase(ModelPT):
             past_key_values=past_key_values,
             cache_position=cache_position,
             attention_alignment=attention_alignment,
+            **({'attention_readout': attention_readout} if attention_readout is not None else {}),
             attention_observer=attention_observer,
             attention_observer_layer=attention_observer_layer,
         )
@@ -2106,6 +2152,14 @@ class NemotronTTSBase(ModelPT):
 
             # Phase 2: Transformer forward pass
             cache_position = torch.tensor([state.cache_seq_len], device=device)
+            use_readout = (
+                getattr(self, 'use_attention_readout', False)
+                and state.timestamp_session is not None
+                and not force_dropout_text
+            )
+            readout_request = (
+                state.timestamp_session.make_readout_request(state.cache_seq_len) if use_readout else None
+            )
             transformer_out = self.forward(
                 inputs_embeds=next_input,
                 attention_mask=None,
@@ -2114,13 +2168,17 @@ class NemotronTTSBase(ModelPT):
                 cache_position=cache_position,
                 attention_observer=(
                     state.timestamp_session.observe_attention
-                    if state.timestamp_session is not None and not force_dropout_text
+                    if state.timestamp_session is not None and not force_dropout_text and not use_readout
                     else None
                 ),
                 attention_observer_layer=(
                     state.timestamp_session.config['layer'] if state.timestamp_session is not None else None
                 ),
+                **({'attention_readout': readout_request} if readout_request is not None else {}),
             )
+            if readout_request is not None:
+                probabilities = self.attention_readout(transformer_out.attention_readout_features)
+                state.timestamp_session.observe_readout(readout_request, probabilities)
 
             state.last_hidden = transformer_out.last_hidden_state
             state.past_key_values = transformer_out.past_key_values

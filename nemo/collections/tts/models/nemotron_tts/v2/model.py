@@ -17,6 +17,7 @@ import math
 import os
 import random
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
@@ -51,6 +52,8 @@ from nemo.collections.tts.modules.aligner import (
 from nemo.collections.tts.modules.attention_alignment import (
     AttentionAlignmentGuidance,
     AttentionAlignmentTurn,
+    AttentionReadoutRequest,
+    attention_readout_loss,
     plot_aligned_text_head_alignment,
 )
 from nemo.collections.tts.modules.magpietts_modules import (
@@ -152,6 +155,9 @@ class ProcessBatchOutput:
     tts_ctc_metrics: Optional[dict] = None
     asr_word_start_attention_loss: Optional[torch.Tensor] = None
     asr_word_start_attention_metrics: Optional[dict] = None
+    attention_readout_loss: Optional[torch.Tensor] = None
+    attention_readout_metrics: Optional[dict] = None
+    attention_readout_diagnostics: Optional[List[dict]] = None
 
 
 class NemotronTTSModel(NemotronTTSBase):
@@ -414,10 +420,12 @@ class NemotronTTSModel(NemotronTTSBase):
                     getattr(self, 'use_ctc_timestamp_head', False)
                     or getattr(self, 'use_tts_ctc_word_intervals', False)
                     or getattr(self, 'use_asr_word_start_attention', False)
+                    or getattr(self, 'use_attention_readout', False)
                 )
                 else self.timestamp_head_config
             )
-            teacher = NemotronASRTimestampAligner(config.get('aligner', {}))
+            with torch.random.fork_rng(devices=[]) if getattr(self, 'use_attention_readout', False) else nullcontext():
+                teacher = NemotronASRTimestampAligner(config.get('aligner', {}))
             if getattr(self, 'use_ctc_timestamp_head', False):
                 source = teacher.tokenizer.tokenizer.serialized_model_proto()
                 target = self.ctc_timestamp_tokenizer.tokenizer.serialized_model_proto()
@@ -746,12 +754,15 @@ class NemotronTTSModel(NemotronTTSBase):
         audio_lens,
         agent_mask=None,
         dropout_conditioning=False,
+        for_readout=False,
     ):
         """Anchor selected attention queries to native word spans on the audio clock."""
-        settings = self.asr_word_start_attention_config
-        mask = settings.get('mask') or {}
-        use_mask = mask.get('enabled', False)
-        loss_scale, prior_strength = alignment_schedule(mask, self.global_step) if use_mask else (1.0, 0.0)
+        settings = self.attention_readout_config if for_readout else self.asr_word_start_attention_config
+        mask = dict(look_back_tokens=0, look_ahead_tokens=0) if for_readout else settings.get('mask') or {}
+        use_mask = for_readout or mask.get('enabled', False)
+        loss_scale, prior_strength = (
+            alignment_schedule(mask, self.global_step) if use_mask and not for_readout else (1.0, 0.0)
+        )
         metrics = dict(
             turns=len(targets),
             anchors=0,
@@ -767,6 +778,8 @@ class NemotronTTSModel(NemotronTTSBase):
         )
         if use_mask:
             metrics.update(interior_frames=0, loss_scale=loss_scale, prior_strength=prior_strength)
+        if for_readout:
+            metrics['candidate_frames'] = 0
         if dropout_conditioning:
             return None, metrics
         records = {(item['batch_index'], item['turn_index']): item for item in word_targets}
@@ -777,6 +790,8 @@ class NemotronTTSModel(NemotronTTSBase):
         if agent_mask is not None:
             real_audio &= agent_mask[:, : real_audio.size(1)].bool()
         real_audio = real_audio.detach().cpu()
+        if for_readout:
+            metrics['candidate_frames'] = int(real_audio.sum())
         interval = self.codec_model_samples_per_frame / self.sample_rate
         candidates = []
         for index, target in enumerate(targets):
@@ -838,7 +853,9 @@ class NemotronTTSModel(NemotronTTSBase):
             if counts[sample, query] > 1:
                 metrics['overlapping_anchors'] += 1
                 continue
-            grouped.setdefault((index, at_start), []).append((query, first, end))
+            grouped.setdefault((index, True if for_readout else at_start), []).append((query, first, end))
+            if for_readout:
+                metrics['anchors' if at_start else 'interior_frames'] += 1
         turns = []
         for (index, at_start), values in grouped.items():
             target = targets[index]
@@ -852,10 +869,21 @@ class NemotronTTSModel(NemotronTTSBase):
                     key_positions=(target['key_positions'] + contexts[sample]).to(device),
                     token_indices=torch.tensor(starts, device=device, dtype=torch.long),
                     token_end_indices=torch.tensor(ends, device=device, dtype=torch.long),
-                    **({'band_width': mask['start_band_width' if at_start else 'band_width']} if use_mask else {}),
+                    **(
+                        {'band_width': mask['start_band_width' if at_start else 'band_width']}
+                        if use_mask and not for_readout
+                        else {}
+                    ),
                 )
             )
-            metrics['anchors' if at_start else 'interior_frames'] += len(queries)
+            if not for_readout:
+                metrics['anchors' if at_start else 'interior_frames'] += len(queries)
+        if for_readout:
+            return (
+                AttentionReadoutRequest(turns, settings['detach_inputs'], settings['query_chunk_size'])
+                if turns
+                else None
+            ), metrics
         guidance = (
             AttentionAlignmentGuidance(
                 turns=turns,
@@ -1168,19 +1196,125 @@ class NemotronTTSModel(NemotronTTSBase):
         )
 
     def _log_asr_word_start_attention_losses(self, output, mode, batch_size):
-        if output.asr_word_start_attention_loss is None:
+        self._log_attention_supervision_losses(
+            output.asr_word_start_attention_loss,
+            output.asr_word_start_attention_metrics,
+            mode,
+            batch_size,
+            'asr_word_start_attention',
+        )
+
+    def _log_attention_supervision_losses(self, loss, metrics, mode, batch_size, prefix):
+        if loss is None:
             return
-        values = {'loss': output.asr_word_start_attention_loss.detach(), **output.asr_word_start_attention_metrics}
+        values = {'loss': loss.detach(), **metrics}
         packed = torch.stack([torch.as_tensor(value, device=self.device).float() for value in values.values()])
         if mode == 'train' and getattr(self, '_trainer', None) is not None:
             packed = self.trainer.strategy.reduce(packed, reduce_op='mean')
         self.log_dict(
-            {f'{mode}/asr_word_start_attention_{key}': value for key, value in zip(values, packed.unbind())},
+            {f'{mode}/{prefix}_{key}': value for key, value in zip(values, packed.unbind())},
             on_step=mode == 'train',
             on_epoch=mode != 'train',
             batch_size=batch_size,
             sync_dist=mode != 'train',
         )
+
+    def _collect_attention_readout_diagnostics(self, request, probabilities, targets, context_lens, audio_delay):
+        """Keep bounded native occurrence probabilities for teacher-forced validation."""
+        records = []
+        for turn, values in list(zip(request.turns, probabilities))[:3]:
+            sample = turn.batch_index
+            target = next(
+                item
+                for item in targets
+                if item['batch_index'] == sample
+                and item.get('key_positions') is not None
+                and torch.equal(
+                    item['key_positions'] + int(context_lens[sample]),
+                    turn.key_positions.detach().cpu(),
+                )
+            )
+            frames = turn.query_positions.detach().cpu() - int(audio_delay[sample])
+            selected = (frames - target['start_frame']) < 800
+            columns = min(256, turn.key_positions.numel())
+            rows = selected.nonzero().flatten().to(values.device)
+            compact = torch.cat((values.index_select(0, rows)[:, :columns], values.index_select(0, rows)[:, -1:]), -1)
+            records.append(
+                dict(
+                    batch_index=sample,
+                    turn_index=target['turn_index'],
+                    reference_text=target['reference_text'],
+                    start_frame=target['start_frame'],
+                    end_frame=min(target['end_frame'], target['start_frame'] + 800),
+                    frame_indices=frames[selected].tolist(),
+                    frame_seconds=self.codec_model_samples_per_frame / self.sample_rate,
+                    token_ids=target['token_ids'][:columns].tolist(),
+                    source_token_count=turn.key_positions.numel(),
+                    token_starts=turn.token_indices.detach().cpu()[selected].tolist(),
+                    token_ends=turn.token_end_indices.detach().cpu()[selected].tolist(),
+                    probabilities=compact.detach().float().cpu().tolist(),
+                    detach_inputs=request.detach_inputs,
+                )
+            )
+        return records
+
+    def _log_attention_readout_examples(self, output):
+        """Compare ASR word spans and fused all-head evidence on the same audio grid."""
+        import matplotlib.pyplot as plt
+
+        directory = os.path.join(self.trainer.log_dir, 'val_audios', f'attention_readout_step_{self.global_step}')
+        os.makedirs(directory, exist_ok=True)
+        media = {}
+        for index, diagnostic in enumerate(output.attention_readout_diagnostics or []):
+            tokens = diagnostic['token_ids']
+            length = diagnostic['end_frame'] - diagnostic['start_frame']
+            teacher = np.full((length, len(tokens) + 1), np.nan)
+            predicted = teacher.copy()
+            for frame, first, end, values in zip(
+                diagnostic['frame_indices'],
+                diagnostic['token_starts'],
+                diagnostic['token_ends'],
+                diagnostic['probabilities'],
+            ):
+                row = frame - diagnostic['start_frame']
+                teacher[row] = 0.0
+                teacher[row, first : min(end, len(tokens))] = 1.0
+                predicted[row] = values
+            figure, axes = plt.subplots(1, 2, figsize=(14, 6), constrained_layout=True)
+            for axis, matrix, title in zip(
+                axes, (teacher, predicted), ('ASR word spans', 'All-layer attention readout')
+            ):
+                axis.imshow(
+                    np.ma.masked_invalid(matrix),
+                    aspect='auto',
+                    origin='lower',
+                    vmin=0,
+                    vmax=1,
+                    extent=(-0.5, len(tokens) + 0.5, 0, length * diagnostic['frame_seconds']),
+                )
+                ticks = sorted(set(range(0, len(tokens), max(1, len(tokens) // 12))) | {len(tokens)})
+                axis.set_xticks(
+                    ticks,
+                    [
+                        f'{j}: {self.tts_ctc_tokenizer.ids_to_text([tokens[j]])}' if j < len(tokens) else 'blank'
+                        for j in ticks
+                    ],
+                    rotation=60,
+                    ha='right',
+                )
+                axis.set(title=title, xlabel='Input BPE occurrence', ylabel='Audio time within turn (s)')
+            stem = f"sample_{diagnostic['batch_index']}_turn_{diagnostic['turn_index']}"
+            try:
+                figure.savefig(os.path.join(directory, f'{stem}.png'), dpi=150)
+                media[f'AttentionReadout/Alignment_{index}'] = wandb.Image(
+                    figure,
+                    caption=f"Teacher-forced; detached={diagnostic['detach_inputs']}; display capped at 800 frames/256 tokens.",
+                )
+            finally:
+                plt.close(figure)
+            with open(os.path.join(directory, f'{stem}.json'), 'w', encoding='utf-8') as stream:
+                json.dump(diagnostic, stream, ensure_ascii=False, allow_nan=False)
+        return media
 
     def _log_ctc_timestamp_examples(self, output):
         """Save bounded teacher/student CTC emission comparisons and decoded transcripts."""
@@ -2132,6 +2266,7 @@ class NemotronTTSModel(NemotronTTSBase):
         timestamp_batch: Optional[dict] = None,
         return_timestamp_diagnostics: bool = False,
         return_ctc_timestamp_diagnostics: bool = False,
+        return_attention_readout_diagnostics: bool = False,
     ) -> ProcessBatchOutput:
         """
         Simplified batch processing using channel-based embedding architecture.
@@ -2176,6 +2311,7 @@ class NemotronTTSModel(NemotronTTSBase):
             timestamp_batch: Original batch containing GT waveforms and reference texts for the frozen teacher.
             return_timestamp_diagnostics: Collect up to three detached validation word-boundary examples.
             return_ctc_timestamp_diagnostics: Collect up to three teacher/student CTC emission comparisons.
+            return_attention_readout_diagnostics: Collect bounded ASR/readout validation comparisons.
 
         Returns:
             ProcessBatchOutput: Contains loss values and model predictions
@@ -2190,11 +2326,12 @@ class NemotronTTSModel(NemotronTTSBase):
         use_ctc_timestamp_head = getattr(self, 'use_ctc_timestamp_head', False) and not return_policy_logits
         use_tts_ctc_head = getattr(self, 'use_tts_ctc_head', False) and not return_policy_logits
         use_word_start_attention = getattr(self, 'use_asr_word_start_attention', False) and not return_policy_logits
+        use_readout = getattr(self, 'use_attention_readout', False) and not return_policy_logits
         use_word_intervals = use_tts_ctc_head and getattr(self, 'use_tts_ctc_word_intervals', False)
-        word_targets = [] if (use_word_intervals or use_word_start_attention) else None
+        word_targets = [] if (use_word_intervals or use_word_start_attention or use_readout) else None
         word_interval_metrics = None
         tts_ctc_targets = None
-        if use_tts_ctc_head or use_word_start_attention:
+        if use_tts_ctc_head or use_word_start_attention or use_readout:
             native_frames = (audio_codes.size(-1) + self.frame_stacking_factor - 1) // self.frame_stacking_factor + 1
             tts_ctc_targets = self._prepare_tts_ctc_targets(
                 timestamp_batch,
@@ -2202,12 +2339,18 @@ class NemotronTTSModel(NemotronTTSBase):
                 text_lens,
                 audio_codes_lens,
                 native_frames,
-                **({'include_key_positions': True} if use_word_start_attention else {}),
+                **({'include_key_positions': True} if use_word_start_attention or use_readout else {}),
             )
         ctc_timestamp_targets = [] if use_ctc_timestamp_head else None
         ctc_timestamp_diagnostics = [] if use_ctc_timestamp_head and return_ctc_timestamp_diagnostics else None
         timestamp_diagnostics = [] if use_timestamp_head and return_timestamp_diagnostics else None
-        if use_timestamp_head or use_ctc_timestamp_head or use_word_intervals or use_word_start_attention:
+        if (
+            use_timestamp_head
+            or use_ctc_timestamp_head
+            or use_word_intervals
+            or use_word_start_attention
+            or use_readout
+        ):
             num_frames = (audio_codes.size(-1) + self.frame_stacking_factor - 1) // self.frame_stacking_factor + 1
             timestamp_targets, timestamp_mask, timestamp_metrics, timestamp_terminals = (
                 self._prepare_timestamp_targets(
@@ -2524,6 +2667,19 @@ class NemotronTTSModel(NemotronTTSBase):
             )
 
         # 8. Forward pass through transformer
+        readout_request = readout_metrics = readout_loss = readout_diagnostics = None
+        if use_readout:
+            readout_request, readout_metrics = self._prepare_asr_word_start_attention(
+                tts_ctc_targets,
+                word_targets,
+                context_lens,
+                audio_delay,
+                audio_codes_target,
+                audio_codes_lens_target,
+                agent_mask,
+                dropout_conditioning=dropout_text_input or dropout_conditional_input,
+                for_readout=True,
+            )
         transformer_out = self.forward(
             inputs_embeds=full_embedding,
             attention_mask=get_mask_from_lengths(combined_channel_lens),
@@ -2532,6 +2688,7 @@ class NemotronTTSModel(NemotronTTSBase):
                 if use_word_start_attention or (alignment is not None and self.use_attention_alignment)
                 else {}
             ),
+            **({'attention_readout': readout_request} if readout_request is not None else {}),
         )
         transformer_hidden_states = transformer_out.last_hidden_state  # (B, T_total, E)
 
@@ -2556,6 +2713,22 @@ class NemotronTTSModel(NemotronTTSBase):
                 agent_mask_target=agent_mask if self.cfg.get("mask_user_on_loss", False) else None,
             )
         loss = self.parallel_codebook_loss_scale * codebook_loss
+        if use_readout:
+            readout_loss = sum(parameter.float().sum() * 0.0 for parameter in self.attention_readout.parameters())
+            readout_metrics.update(valid_frames=0, accuracy=0.0, text_mass=0.0)
+            if readout_request is not None:
+                probabilities = self.attention_readout(transformer_out.attention_readout_features)
+                readout_loss, observed_metrics = attention_readout_loss(probabilities, readout_request)
+                readout_metrics.update(observed_metrics)
+                if return_attention_readout_diagnostics:
+                    readout_diagnostics = self._collect_attention_readout_diagnostics(
+                        readout_request,
+                        probabilities,
+                        tts_ctc_targets,
+                        context_lens,
+                        audio_delay,
+                    )
+            loss = loss + self.attention_readout_config['loss_weight'] * readout_loss
         word_start_loss = None
         if use_word_start_attention:
             word_start_loss = getattr(transformer_out, 'attention_alignment_loss', None)
@@ -2809,7 +2982,30 @@ class NemotronTTSModel(NemotronTTSBase):
             tts_ctc_metrics=tts_ctc_metrics,
             asr_word_start_attention_loss=word_start_loss,
             asr_word_start_attention_metrics=word_start_metrics,
+            attention_readout_loss=readout_loss,
+            attention_readout_metrics=readout_metrics,
+            attention_readout_diagnostics=readout_diagnostics,
         )
+
+    def configure_gradient_clipping(self, optimizer, gradient_clip_val=None, gradient_clip_algorithm=None):
+        """Keep detached readout gradients out of the synthesis clipping norm."""
+        if not (getattr(self, 'use_attention_readout', False) and self.attention_readout_config['detach_inputs']):
+            return super().configure_gradient_clipping(optimizer, gradient_clip_val, gradient_clip_algorithm)
+        readout_ids = {id(parameter) for parameter in self.attention_readout.parameters()}
+        parameters = [parameter for group in optimizer.param_groups for parameter in group['params']]
+        for clip_readout in (False, True):
+            held = [
+                (parameter, parameter.grad)
+                for parameter in parameters
+                if (id(parameter) in readout_ids) != clip_readout and parameter.grad is not None
+            ]
+            try:
+                for parameter, _ in held:
+                    parameter.grad = None
+                super().configure_gradient_clipping(optimizer, gradient_clip_val, gradient_clip_algorithm)
+            finally:
+                for parameter, gradient in held:
+                    parameter.grad = gradient
 
     def training_step(self, batch, batch_idx):
         if 'context_audio_codes' in batch:
@@ -3041,6 +3237,7 @@ class NemotronTTSModel(NemotronTTSBase):
                     or getattr(self, 'use_ctc_timestamp_head', False)
                     or getattr(self, 'use_tts_ctc_head', False)
                     or getattr(self, 'use_asr_word_start_attention', False)
+                    or getattr(self, 'use_attention_readout', False)
                 )
                 else None
             ),
@@ -3052,6 +3249,14 @@ class NemotronTTSModel(NemotronTTSBase):
         self._log_alignment_losses(batch_output, 'train', batch['text'].size(0))
         if getattr(self, 'use_asr_word_start_attention', False):
             self._log_asr_word_start_attention_losses(batch_output, 'train', batch['text'].size(0))
+        if getattr(self, 'use_attention_readout', False):
+            self._log_attention_supervision_losses(
+                batch_output.attention_readout_loss,
+                batch_output.attention_readout_metrics,
+                'train',
+                batch['text'].size(0),
+                'attention_readout',
+            )
         if getattr(self, 'use_timestamp_head', False):
             self._log_timestamp_losses(batch_output, 'train', batch['text'].size(0))
         if getattr(self, 'use_ctc_timestamp_head', False):
@@ -3148,6 +3353,7 @@ class NemotronTTSModel(NemotronTTSBase):
         log_aligned_text = self.use_aligned_text_head and log_examples
         log_timestamps = getattr(self, 'use_timestamp_head', False) and log_examples
         log_ctc_timestamps = getattr(self, 'use_ctc_timestamp_head', False) and log_examples
+        log_readout = getattr(self, 'use_attention_readout', False) and log_examples
         batch_output = self.process_batch(
             text=batch['text'],
             text_lens=batch['text_lens'],
@@ -3170,15 +3376,25 @@ class NemotronTTSModel(NemotronTTSBase):
                     or getattr(self, 'use_ctc_timestamp_head', False)
                     or getattr(self, 'use_tts_ctc_head', False)
                     or getattr(self, 'use_asr_word_start_attention', False)
+                    or getattr(self, 'use_attention_readout', False)
                 )
                 else None
             ),
             return_timestamp_diagnostics=log_timestamps,
             return_ctc_timestamp_diagnostics=log_ctc_timestamps,
+            **({'return_attention_readout_diagnostics': True} if log_readout else {}),
         )
         self._log_alignment_losses(batch_output, 'val', batch['text'].size(0))
         if getattr(self, 'use_asr_word_start_attention', False):
             self._log_asr_word_start_attention_losses(batch_output, 'val', batch['text'].size(0))
+        if getattr(self, 'use_attention_readout', False):
+            self._log_attention_supervision_losses(
+                batch_output.attention_readout_loss,
+                batch_output.attention_readout_metrics,
+                'val',
+                batch['text'].size(0),
+                'attention_readout',
+            )
         if getattr(self, 'use_timestamp_head', False):
             self._log_timestamp_losses(batch_output, 'val', batch['text'].size(0))
         if getattr(self, 'use_ctc_timestamp_head', False):
@@ -3206,6 +3422,8 @@ class NemotronTTSModel(NemotronTTSBase):
                 )
             )
             wandb_log_dict.update(self._log_aligned_text_head_examples(batch_output))
+            if log_readout:
+                wandb_log_dict.update(self._log_attention_readout_examples(batch_output))
             if log_timestamps:
                 wandb_log_dict.update(self._log_timestamp_head_examples(batch_output, batch))
             if log_ctc_timestamps:
@@ -3589,6 +3807,7 @@ class NemotronTTSModel(NemotronTTSBase):
                     or getattr(self, 'use_ctc_timestamp_head', False)
                     or getattr(self, 'use_tts_ctc_word_intervals', False)
                     or getattr(self, 'use_asr_word_start_attention', False)
+                    or getattr(self, 'use_attention_readout', False)
                 )
             ),
             dataset_type=dataset_type,  # train or test used for setting phone prob to 1.0 in test dataset (worker_init_fn)
@@ -3660,6 +3879,7 @@ class NemotronTTSModel(NemotronTTSBase):
                     or getattr(self, 'use_ctc_timestamp_head', False)
                     or getattr(self, 'use_tts_ctc_head', False)
                     or getattr(self, 'use_asr_word_start_attention', False)
+                    or getattr(self, 'use_attention_readout', False)
                 ),
                 phoneme_turn_dropout_batch_prob=self.cfg.get("phoneme_turn_dropout_batch_prob", 0.0),
                 phoneme_turn_dropout_turn_prob=self.cfg.get("phoneme_turn_dropout_turn_prob", 0.0),
@@ -3681,6 +3901,7 @@ class NemotronTTSModel(NemotronTTSBase):
                         or getattr(self, 'use_ctc_timestamp_head', False)
                         or getattr(self, 'use_tts_ctc_word_intervals', False)
                         or getattr(self, 'use_asr_word_start_attention', False)
+                        or getattr(self, 'use_attention_readout', False)
                     )
                 ),
                 dataset_type=mode,  # train or test used for setting phone prob to 1.0 in test dataset (worker_init_fn)

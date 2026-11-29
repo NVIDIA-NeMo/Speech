@@ -22,6 +22,7 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
+from torch import nn
 from torch.utils.checkpoint import checkpoint
 
 
@@ -111,6 +112,178 @@ class AttentionAlignmentGuidance:
         if any(layer >= num_attention_layers for layer in self.layers):
             raise ValueError('An attention alignment layer index exceeds the decoder attention-layer count')
         return self.layers
+
+
+@dataclass
+class AttentionReadoutRequest:
+    """Native text occurrences to observe without changing synthesis attention."""
+
+    turns: list[AttentionAlignmentTurn]
+    detach_inputs: bool = True
+    query_chunk_size: int = 128
+
+    def __post_init__(self):
+        if type(self.detach_inputs) is not bool:
+            raise ValueError('detach_inputs must be a boolean')
+        if type(self.query_chunk_size) is not int or self.query_chunk_size < 1:
+            raise ValueError('query_chunk_size must be a positive integer')
+
+
+def collect_attention_readout(query, key, request, attention_mask=None, cache_position=None, sliding_window=None):
+    """Return per-turn ``[heads, queries, text occurrences + blank]`` probabilities.
+
+    The denominator includes every visible physical key. Only requested query
+    rows are recomputed, in bounded chunks; no conversation-square map is saved.
+    Detachment happens before Q/K arithmetic and blocks only auxiliary gradients.
+    """
+    if query.ndim != 4 or key.ndim != 4 or query.shape[:2] != key.shape[:2] or query.size(-1) != key.size(-1):
+        raise ValueError('Expected expanded Q/K [batch, heads, queries/keys, head_dim]')
+    if query.size(2) < 1 or key.size(2) < query.size(2):
+        raise ValueError('Attention readout requires nonempty queries within the physical key cache')
+    if attention_mask is not None and attention_mask.ndim not in (2, 4):
+        raise ValueError('Attention readout requires a 2D padding or 4D attention mask')
+    if sliding_window is not None and (type(sliding_window) is not int or sliding_window < 1):
+        raise ValueError('sliding_window must be a positive integer or null')
+    if request.detach_inputs:
+        query, key = query.detach(), key.detach()
+    positions = (
+        torch.arange(key.size(2) - query.size(2), key.size(2), device=query.device)
+        if cache_position is None
+        else cache_position.to(query.device).reshape(-1)
+    )
+    if positions.numel() != query.size(2) or torch.any(positions < 0) or torch.any(positions[1:] <= positions[:-1]):
+        raise ValueError('cache_position must identify each query in increasing physical order')
+    heads = torch.arange(query.size(1), device=query.device)
+    result = []
+    for turn in request.turns:
+        if type(turn.batch_index) is not int or not 0 <= turn.batch_index < query.size(0):
+            raise ValueError('Attention readout batch index is out of range')
+        if any(
+            field.ndim != 1 or field.dtype not in (torch.int32, torch.int64)
+            for field in (turn.query_positions, turn.key_positions)
+        ):
+            raise ValueError('Attention readout positions must be 1D integer tensors')
+        rows = turn.query_positions.to(query.device).long()
+        keys = turn.key_positions.to(query.device).long()
+        if rows.ndim != 1 or keys.ndim != 1 or torch.any(keys < 0) or torch.any(keys >= key.size(2)):
+            raise ValueError('Attention readout positions must be 1D and keys within the physical cache')
+        if torch.any(keys[1:] <= keys[:-1]):
+            raise ValueError('Attention readout text keys must be distinct and increasing')
+        indices = torch.searchsorted(positions, rows)
+        if torch.any(indices >= positions.numel()) or torch.any(
+            positions[indices.clamp_max(positions.numel() - 1)] != rows
+        ):
+            raise ValueError('Attention readout queries are unavailable in this decoder call')
+        chunks = []
+        for start in range(0, rows.numel(), request.query_chunk_size):
+            selected = indices[start : start + request.query_chunk_size]
+            absolute = rows[start : start + request.query_chunk_size]
+            mask = (
+                torch.ones(1, 1, key.size(2), dtype=torch.bool, device=query.device)
+                if attention_mask is None
+                else _select_attention_mask(attention_mask, turn.batch_index, heads, selected, key.size(2))
+            )
+            q, k = query[turn.batch_index].index_select(1, selected), key[turn.batch_index]
+            args = (q, k, absolute, keys, mask, sliding_window)
+            evidence = (
+                checkpoint(_attention_readout_chunk, *args, use_reentrant=False)
+                if (torch.is_grad_enabled() and (q.requires_grad or k.requires_grad))
+                else _attention_readout_chunk(*args)
+            )
+            if attention_mask is not None and attention_mask.ndim == 2:
+                evidence = evidence * attention_mask[turn.batch_index, absolute].bool()[None, :, None]
+            chunks.append(evidence)
+        result.append(
+            torch.cat(chunks, dim=1) if chunks else query.new_zeros(query.size(1), 0, keys.numel() + 1).float()
+        )
+    return tuple(result)
+
+
+class AttentionReadout(nn.Module):
+    """Fuse every backbone layer/head while preserving unavailable text mass."""
+
+    def __init__(self, num_layers, num_heads, hidden_size=144, query_chunk_size=128):
+        super().__init__()
+        for name, value in (
+            ('num_layers', num_layers),
+            ('num_heads', num_heads),
+            ('hidden_size', hidden_size),
+            ('query_chunk_size', query_chunk_size),
+        ):
+            if type(value) is not int or value < 1:
+                raise ValueError(f'{name} must be a positive integer')
+        self.num_channels = num_layers * num_heads
+        self.query_chunk_size = query_chunk_size
+        self.mixture_logits = nn.Parameter(torch.zeros(self.num_channels))
+        self.down = nn.Linear(self.num_channels, hidden_size, bias=False)
+        self.up = nn.Linear(hidden_size, 1, bias=False)
+        nn.init.zeros_(self.up.weight)
+        self.log_temperature = nn.Parameter(torch.zeros(()))
+        self.blank_bias = nn.Parameter(torch.zeros(()))
+
+    def forward(self, features):
+        outputs = []
+        for evidence in features:
+            if evidence.ndim != 3 or evidence.size(0) != self.num_channels:
+                raise ValueError('Readout evidence must have shape [layers * heads, queries, text + blank]')
+            chunks = []
+            for start in range(0, evidence.size(1), self.query_chunk_size):
+                rows = evidence[:, start : start + self.query_chunk_size]
+                use_checkpoint = torch.is_grad_enabled() and (
+                    rows.requires_grad or any(parameter.requires_grad for parameter in self.parameters())
+                )
+                chunks.append(
+                    checkpoint(self._fuse_chunk, rows, use_reentrant=False)
+                    if use_checkpoint
+                    else self._fuse_chunk(rows)
+                )
+            outputs.append(torch.cat(chunks) if chunks else evidence.new_zeros(0, evidence.size(-1)).float())
+        return tuple(outputs)
+
+    def _fuse_chunk(self, evidence):
+        with torch.autocast(device_type=evidence.device.type, enabled=False):
+            evidence = evidence.float()
+            visible = evidence.sum(0) > 0
+            mixture = (self.mixture_logits.float().softmax(0)[:, None, None] * evidence).sum(0)
+            values = F.layer_norm(evidence.permute(1, 2, 0), (self.num_channels,))
+            residual = F.linear(F.silu(F.linear(values, self.down.weight.float())), self.up.weight.float()).squeeze(-1)
+            scores = mixture.clamp_min(torch.finfo(torch.float32).tiny).log()
+            scores = scores / self.log_temperature.float().clamp(-2.3, 2.3).exp() + residual
+            scores = torch.cat((scores[:, :-1], scores[:, -1:] + self.blank_bias.float()), dim=-1)
+            valid = visible.any(-1, keepdim=True)
+            scores = scores.masked_fill(~visible, -torch.inf).masked_fill(~valid, 0.0)
+            return scores.softmax(-1).masked_fill(~visible, 0.0)
+
+
+def attention_readout_loss(probabilities, request):
+    """Word-span NLL on fused native occurrences; blank stays in the denominator."""
+    if len(probabilities) != len(request.turns):
+        raise ValueError('Each readout turn requires one probability matrix')
+    prototype = probabilities[0] if probabilities else torch.zeros(())
+    total, count, correct, text_mass = (prototype.sum() * 0.0 for _ in range(4))
+    for values, turn in zip(probabilities, request.turns):
+        starts = turn.token_indices.to(values.device).long()
+        ends = starts + 1 if turn.token_end_indices is None else turn.token_end_indices.to(values.device).long()
+        if values.ndim != 2 or values.shape != (starts.numel(), turn.key_positions.numel() + 1):
+            raise ValueError('Readout probabilities must match requested query and text counts')
+        if torch.any(starts < 0) or torch.any(ends <= starts) or torch.any(ends >= values.size(-1)):
+            raise ValueError('Readout targets must identify nonempty native text spans')
+        indices = torch.arange(values.size(-1) - 1, device=values.device)[None]
+        spans = (indices >= starts[:, None]) & (indices < ends[:, None])
+        mass = (values[:, :-1] * spans).sum(-1)
+        causal = turn.key_positions.to(values.device)[None] <= turn.query_positions.to(values.device)[:, None]
+        valid = (values.sum(-1) > 0) & (causal & spans).any(-1)
+        total = total - mass.clamp_min(torch.finfo(torch.float32).tiny).log().masked_fill(~valid, 0.0).sum()
+        predicted = values.argmax(-1)
+        correct = correct + ((predicted >= starts) & (predicted < ends) & valid).sum()
+        text_mass = text_mass + values[:, :-1].sum(-1).masked_fill(~valid, 0.0).sum()
+        count = count + valid.sum()
+    denominator = count.clamp_min(1)
+    return total / denominator, dict(
+        valid_frames=count.detach(),
+        accuracy=(correct / denominator).detach(),
+        text_mass=(text_mass / denominator).detach(),
+    )
 
 
 def apply_attention_alignment(
@@ -851,14 +1024,18 @@ def build_token_timestamps(
     }
     result.update(
         schema_version=1,
-        source='attention',
+        source=trace.get('source', 'attention'),
         timings_are_estimates=True,
         timing_kind='attention_estimate',
         audio_duration_seconds=end_time - start_time,
         audio_offset_seconds=start_time,
         source_audio_duration_seconds=duration,
         primary_span_rule='largest probability-duration support; all disjoint spans are retained',
-        confidence_kind='mean_full_key_attention_probability',
+        confidence_kind=(
+            'mean_attention_readout_probability'
+            if trace.get('source') == 'attention_readout'
+            else 'mean_full_key_attention_probability'
+        ),
         confidence_is_calibrated=False,
     )
     if turn_index is not None:
@@ -894,7 +1071,7 @@ def build_token_timestamps(
                     )
             spans.append(clipped)
         token['spans'] = spans
-        token['source'] = 'attention'
+        token['source'] = result['source']
         if spans:
             primary = max(
                 range(len(spans)),
@@ -950,7 +1127,7 @@ def build_token_timestamps(
                 continue
             timestamps.append(
                 {
-                    'source': 'attention',
+                    'source': result['source'],
                     'turn_index': selected,
                     'token_index': index,
                     'token_id': token_id,
@@ -983,7 +1160,11 @@ def build_token_timestamps(
             result['frame_count'] = len(result['frames'])
         elif turn_index is not None or start_time != 0.0 or end_time != duration:
             result['frame_count'] = None
-        result['frame_confidence_kind'] = 'instantaneous_full_key_attention_probability'
+        result['frame_confidence_kind'] = (
+            'instantaneous_attention_readout_probability'
+            if result['source'] == 'attention_readout'
+            else 'instantaneous_full_key_attention_probability'
+        )
     if expected_input_text is not None:
         result['expected_input_text'] = expected_input_text
     return result
@@ -1153,6 +1334,7 @@ class StreamingTimestampSession:
         self._frame_history = [[] for _ in range(batch_size)]
         self._frame_counts = [0] * batch_size
         self._raw_attention = None
+        self._uses_readout = False
 
     def begin_step(self) -> None:
         """Clear the previous query before a new decoding step begins."""
@@ -1185,6 +1367,40 @@ class StreamingTimestampSession:
     def get_turn_indices(self) -> list[int]:
         """Return the current response ordinal for each conditional batch row."""
         return [turns[-1]['turn_index'] for turns in self._turns]
+
+    def make_readout_request(self, query_position: int) -> AttentionReadoutRequest | None:
+        """Observe the current physical query for registered conditional rows."""
+        if type(query_position) is not int or query_position < 0:
+            raise ValueError('query_position must be a nonnegative integer')
+        turns = []
+        for row, history in enumerate(self._turns):
+            keys = history[-1]['keys']
+            if not keys:
+                continue
+            turns.append(
+                AttentionAlignmentTurn(
+                    batch_index=row,
+                    query_positions=torch.tensor([query_position]),
+                    key_positions=torch.tensor(keys),
+                    token_indices=torch.zeros(1, dtype=torch.long),
+                    token_end_indices=torch.ones(1, dtype=torch.long),
+                )
+            )
+        return AttentionReadoutRequest(turns) if turns else None
+
+    def observe_readout(self, request: AttentionReadoutRequest, probabilities) -> None:
+        """Feed fused native-key probabilities into the existing streaming tracker."""
+        if len(request.turns) != len(probabilities):
+            raise ValueError('Each timestamp readout turn requires one probability matrix')
+        length = max((int(turn.key_positions.max()) + 1 for turn in request.turns), default=0)
+        raw = torch.zeros(self.batch_size, length)
+        for turn, values in zip(request.turns, probabilities):
+            self._validate_row(turn.batch_index)
+            if values.shape != (1, turn.key_positions.numel() + 1):
+                raise ValueError('Streaming readout must contain one current query and a final blank class')
+            raw[turn.batch_index, turn.key_positions.cpu()] = values[0, :-1].detach().float().cpu()
+        self._raw_attention = raw
+        self._uses_readout = True
 
     def observe_attention(
         self,
@@ -1320,15 +1536,15 @@ class StreamingTimestampSession:
             results.append(
                 dict(
                     schema_version=1,
-                    source='attention',
+                    source='attention_readout' if self._uses_readout else 'attention',
                     timings_are_estimates=True,
                     confidence_is_calibrated=False,
                     guidance_enabled=False,
                     causal=True,
                     audio_duration_seconds=duration,
                     frame_step_seconds=self.frame_stacking_factor * self.codec_frame_seconds,
-                    attention_layer=self.config['layer'],
-                    attention_head=self.config['head'],
+                    attention_layer='all' if self._uses_readout else self.config['layer'],
+                    attention_head='all' if self._uses_readout else self.config['head'],
                     codec_frame_seconds=self.codec_frame_seconds,
                     frame_count=self._frame_counts[row],
                     frame_history_retained=self.config['retain_frame_history'],
@@ -1406,6 +1622,23 @@ class StreamingTimestampSession:
             raise ValueError('Valid audio frames must be an integer between zero and the frame stacking factor')
         if self._ends[row] is not None and frame_start < self._ends[row]:
             raise ValueError('Audio intervals must be nonoverlapping and ordered')
+
+
+def _attention_readout_chunk(query, key, rows, text_keys, mask, sliding_window):
+    with torch.autocast(device_type=query.device.type, enabled=False):
+        scores = query.float() @ key.float().transpose(-1, -2) / math.sqrt(query.size(-1))
+        key_positions = torch.arange(key.size(1), device=key.device)[None, None, :]
+        visible = (key_positions <= rows[None, :, None]) & _mask_visibility(mask)
+        if sliding_window is not None:
+            visible &= key_positions > rows[None, :, None] - sliding_window
+        if mask.dtype != torch.bool:
+            scores = scores + mask.float()
+        valid = visible.any(-1, keepdim=True)
+        scores = scores.masked_fill(~visible, -torch.inf).masked_fill(~valid, 0.0)
+        probabilities = scores.softmax(-1).masked_fill(~visible, 0.0)
+        text = probabilities.index_select(-1, text_keys)
+        blank = (1.0 - text.sum(-1, keepdim=True)).clamp_min(0.0) * valid
+        return torch.cat((text, blank), dim=-1)
 
 
 def _alignment_chunk(

@@ -1,5 +1,79 @@
 # Nemotron-TTS V2 timestamp heads
 
+## Learned attention readout
+
+Enable a parallel readout of all main-backbone attention layers and query heads:
+
+```bash
+++model.use_attention_readout=true \
+++model.attention_readout.detach_inputs=true \
+++model.attention_readout.hidden_size=144 \
+++model.attention_readout.loss_weight=0.1 \
+++model.attention_readout.query_chunk_size=128 \
+++model.ctc_timestamp_head.aligner.snapshot_path=/path/to/local/huggingface/snapshot
+```
+
+`use_attention_readout` defaults to `false`. The readout combines the attention
+probabilities from every main-backbone attention layer and query head. Acoustic
+code-predictor layers have a different key timeline and are excluded. A learned
+arithmetic mixture preserves evidence carried by a single head; a small
+pointwise residual MLP can refine the mixture. Its output indexes native input
+BPE occurrences and a blank class. Prefix, audio-history, and other non-input
+keys contribute to blank. Attention is normalized over the complete visible
+key sequence before gathering input positions, with causal and padding masks
+preserved. The branch has no value projection or feedback into synthesis.
+
+`detach_inputs=true` stops the readout loss at its attention inputs. The readout
+parameters train, while ordinary TTS losses continue to update the backbone.
+Set it to `false` to let the auxiliary loss update the contributing attention
+layers as well. This setting differs from freezing the complete TTS model.
+For the DDP/BF16-true recipe, detached mode clips readout and TTS gradient
+norms separately; readout and lazy ASR initialization preserve the Torch RNG
+state so auxiliary initialization does not consume TTS randomness.
+
+The existing frozen Nemotron ASR teacher supplies word intervals for training
+and teacher-forced validation. Each interval ends at the next word's start;
+the first word includes leading silence and the last word includes trailing
+audio. The loss rewards readout probability on the current word's native BPE
+span, leaving the distribution among its subwords unrestricted. It does not
+claim exact subword timing or create blank labels from those expanded intervals.
+Blank remains part of the readout softmax without independent silence labels.
+The objective adds `attention_readout.loss_weight * mean_word_span_loss` to
+the normal TTS loss. User audio, EOS, invalid mappings, unavailable causal
+targets, and dropped text conditioning are excluded. The teacher is shared
+with other enabled ASR-dependent objectives and is never needed for inference.
+Turns containing inline IPA or failing native-token offset matching skip
+readout supervision while retaining their normal TTS losses. The logged
+`attention_readout_valid_frames` and `attention_readout_candidate_frames`
+counts expose coverage under the `train/` and `val/` metric prefixes.
+
+Teacher-forced validation logs `AttentionReadout/Alignment_<i>` to W&B,
+comparing ASR word spans with fused token probabilities and blank. PNG and
+JSON copies are saved under `val_audios/attention_readout_step_<step>/`.
+Each capture is limited to three turns, 800 frames, and 256 input tokens.
+
+When timestamp recording is enabled with `model.configure_timestamps(enabled=True)`,
+the trained readout supplies passive streaming alignment probabilities. The
+existing `drain_timestamp_events`, `drain_timestamp_frames`, and final timestamp
+outputs remain available. Recording observes the generated stream without
+changing audio sampling or applying an attention prior. Future text keys remain
+unavailable, and each stream uses its actual cache positions and speech delay.
+The readout predicts token occurrences, but word-span supervision leaves exact
+boundaries between a word's BPE tokens unconstrained. The streaming monotonic
+estimator therefore still produces timestamp estimates. Timestamp accuracy
+and probability calibration require separate evaluation.
+
+The separate `_no_AML_attention_readout.sub` recipe starts from
+`Nemotron_TTS_v2_FT_stage_from_Slav_ckpt_bf16-true_no_AML.sub`, preserving its
+checkpoint, dataset mixture, filtering, and training settings. It enables this
+readout with detached inputs and keeps the previous attention losses and
+timestamp/CTC student heads disabled. Its experiment, Slurm job, `srun` step,
+and launch examples use the `_attention_readout` suffix. The original recipe
+and pin remain unchanged. `ATTENTION_READOUT_DETACH_INPUTS`,
+`ATTENTION_READOUT_HIDDEN_SIZE`, `ATTENTION_READOUT_LOSS_WEIGHT`, and
+`ATTENTION_READOUT_QUERY_CHUNK_SIZE` expose the four readout settings;
+`TIMESTAMP_ALIGNER_*` selects and batches the frozen timing teacher.
+
 ## ASR word-start attention
 
 Enable sparse attention supervision from the frozen ASR aligner's word onsets:

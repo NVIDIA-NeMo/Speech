@@ -55,9 +55,7 @@ if TRITON_AVAILABLE:
         width = tl.minimum(full_width, range_size)
         pos = tl.program_id(1) * block + tl.arange(0, block)
         u = pos if starts is None else pos + tl.load(starts + frame)
-        if out.dtype.element_ty == tl.int1:
-            index = u < full_width
-        elif dest_width is None:
+        if dest_width is None:
             # Backward pruning selects rows from the full packed hidden tensor.
             index = tl.load(offsets + b) + t * full_width + u
         else:
@@ -174,20 +172,13 @@ class PackedLattice:
         if paired and not host_counts[-1]:
             raise ValueError("Consistency loss requires matching teacher and student lengths")
 
-        if self.starts is not None:
-            # A supplied window may extend past the end of a short transcript.
-            self.valid_rows = self._indices(
-                self.rows, self.offsets, self.starts, self.width, states, dtype=torch.bool
-            )
-
-    def indices(self, *, local=False, paired=False):
+    def indices(self, *, local=False):
         return self._indices(
-            self.rows // 2 if paired else self.rows,
+            self.rows,
             self.offsets,
             None if local else self.starts,
             self.width,
             self.width if local else self.shape[2],
-            paired=paired,
         )
 
     def target_ids(self, targets):
@@ -198,11 +189,9 @@ class PackedLattice:
         rows = self.indices()
         return labels.reshape(-1)[(rows // (time * states)) * states + rows % states]
 
-    def _indices(self, count, row_offsets, starts, width, dest_width, paired=False, dtype=torch.int64):
+    def _indices(self, count, row_offsets, starts, width, dest_width):
         batch, time, _ = self.shape
-        if paired:
-            batch //= 2
-        out = self.offsets.new_empty(count, dtype=dtype)
+        out = self.offsets.new_empty(count)
         with torch.cuda.device(out.device):
             _row_indices[(batch * time, triton.cdiv(width, 64))](
                 out,
@@ -218,7 +207,7 @@ class PackedLattice:
             )
         return out
 
-    def new_score_planes(self, targets, vocab_size):
+    def new_score_planes(self, targets, vocab_size, *, consistency=False):
         batch, time, states = self.shape
         if targets.ndim != 2 or targets.shape[0] != batch or targets.shape[1] < states - 1:
             raise ValueError("Expected a target ID for each nonterminal state in every transcript")
@@ -241,7 +230,8 @@ class PackedLattice:
                 fill,
                 128,
             )
-        return target, blank, valid_targets
+        kl = target.new_zeros((batch // 2, time, self.width)) if consistency else None
+        return (target, blank, kl), valid_targets
 
     def selected_rows(self, target_grad, blank_grad, paired):
         starts = _select_pruning_starts(
@@ -300,7 +290,8 @@ def rnnt_joint_fused_vocab(
         mm_full_precision=mm_full_precision,
         backward_mode=backward_mode,
     )
-    return _score_planes(scores, layout, targets, weight.shape[0])
+    target, blank, _ = _score_planes(scores, layout, targets, weight.shape[0])
+    return target, blank
 
 
 def rnnt_joint_fused_vocab_with_consistency(
@@ -346,13 +337,7 @@ def rnnt_joint_fused_vocab_with_consistency(
         mm_full_precision=mm_full_precision,
         backward_mode=backward_mode,
     )
-    batch, time, _ = layout.shape
-    kl = scores[2].new_zeros((batch // 2, time, layout.width))
-    kl_rows = scores[2]
-    if layout.starts is not None:
-        kl_rows = kl_rows.masked_fill(~layout.valid_rows[: kl_rows.numel()], 0)
-    kl.view(-1).index_copy_(0, layout.indices(local=True, paired=True), kl_rows)
-    return TransducerLossInputs(*_score_planes(scores, layout, targets, weight.shape[0]), kl)
+    return TransducerLossInputs(*_score_planes(scores, layout, targets, weight.shape[0]))
 
 
 def score_packed_joint(
@@ -380,7 +365,7 @@ def score_packed_joint(
     # as atomic backward for BF16 [64, 150, 73] lattices, hidden size 640, and vocabularies 1025 and 16385.
     mode = FusedVocabBackwardMode("chunked" if backward_mode is None else backward_mode)
     if consistency:
-        if not layout.paired or hidden.shape[0] != layout.rows:
+        if not layout.paired or hidden.shape[0] % 2:
             raise ValueError("Consistency loss requires a double batch of matching teacher and student rows")
         if grad_bound is not None:
             raise ValueError("Consistency loss does not support logit gradient clamping")
@@ -398,7 +383,7 @@ def score_packed_joint(
             mm_full_precision,
             backward_lattice,
         )
-    return _RnntJointFusedVocabTritonFunction.apply(
+    target, blank = _RnntJointFusedVocabTritonFunction.apply(
         hidden,
         labels,
         weight,
@@ -412,18 +397,17 @@ def score_packed_joint(
         backward_lattice,
         grad_bound,
     )
+    return target, blank, None
 
 
 def _score_planes(scores, layout, targets, vocab_size):
     from nemo.collections.asr.parts.triton.rnnt_joint import packed_scatter
 
-    if scores[0].numel() != layout.rows:
+    target, blank, kl = scores
+    if target.numel() != layout.rows:
         raise ValueError("Expected one score per packed lattice row")
-    target, blank, valid_targets = layout.new_score_planes(targets, vocab_size)
-    blank_rows = scores[1]
-    if layout.starts is not None:
-        blank_rows = blank_rows.masked_fill(~layout.valid_rows, float("-inf"))
-    return packed_scatter(scores[0], blank_rows, target, blank, layout, 0, valid_targets)
+    planes, valid_targets = layout.new_score_planes(targets, vocab_size, consistency=kl is not None)
+    return packed_scatter(target, blank, *planes, kl, layout, 0, valid_targets)
 
 
 def _check_backend(backend: str | TurboTransducerBackend | None):

@@ -895,7 +895,9 @@ The Flash training backend projects the encoder and predictor once, packs valid 
 into tiles, and computes the target and blank log probabilities for each tile. Turbo RNN-T evaluates
 the loss on these two score tensors. Backward recomputes the joint intermediates one tile at a time.
 Flash supports two-pass pruning with the same ``pruning`` settings described above.
-Joint adapters and the auxiliary consistency loss are unsupported. Decoding uses the ordinary joint.
+For consistency loss, each tile holds matching teacher and student rows. Both count toward
+``max_joint_rows``, so the minimum is two. Consistency requires logit-gradient clamping to be disabled.
+Joint adapters are unsupported. Decoding uses the ordinary joint.
 
 .. code-block:: yaml
 

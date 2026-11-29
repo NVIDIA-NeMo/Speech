@@ -56,8 +56,8 @@ def _scatter_row_numbers(source_lengths, target_lengths, frames, target_states):
     layout = PackedLattice(source_lengths, target_lengths, (len(source_lengths), frames, target_states))
     numbers = torch.arange(layout.rows, device="cuda", dtype=torch.float32) + 1.0
     targets = torch.zeros((len(source_lengths), target_states - 1), device="cuda", dtype=torch.long)
-    target, blank, valid_targets = layout.new_score_planes(targets, 2)
-    _, blank = packed_scatter(numbers, numbers, target, blank, layout, 0, valid_targets)
+    (target, blank, _), valid_targets = layout.new_score_planes(targets, 2)
+    _, blank, _ = packed_scatter(numbers, numbers, target, blank, None, None, layout, 0, valid_targets)
     return blank.flatten(), layout.rows
 
 
@@ -184,11 +184,13 @@ def test_joint_dropout_mask_agrees_across_kernels(hidden_size):
 @pytest.mark.unit
 @pytest.mark.skipif(not CUDA_TRITON_AVAILABLE, reason="CUDA and Triton are required")
 @pytest.mark.gpu
-def test_joint_dropout_replays_each_tile_once(monkeypatch):
+@pytest.mark.parametrize("paired", [False, True])
+def test_joint_dropout_replays_each_tile_once(monkeypatch, paired):
     torch.manual_seed(137)
     # Every pre-activation equals one, so the hidden values reveal every dropout decision.
-    encoder = torch.ones(1, 4, 8, device="cuda", requires_grad=True)
-    predictor = torch.zeros(1, 3, 8, device="cuda", requires_grad=True)
+    batch = 2 if paired else 1
+    encoder = torch.ones(batch, 4, 8, device="cuda", requires_grad=True)
+    predictor = torch.zeros(batch, 3, 8, device="cuda", requires_grad=True)
     calls = {}
     apply = _PackedJoint.apply
 
@@ -199,27 +201,39 @@ def test_joint_dropout_replays_each_tile_once(monkeypatch):
         return hidden, labels
 
     monkeypatch.setattr(_PackedJoint, "apply", staticmethod(record))
-    target, blank = packed_joint_logprobs(
+    scores = packed_joint_logprobs(
         encoder,
         predictor,
-        targets=torch.tensor([[0, 1]], device="cuda"),
-        layout=PackedLattice(torch.tensor([4], device="cuda"), torch.tensor([2], device="cuda"), (1, 4, 3)),
+        targets=torch.tensor([[0, 1]] * batch, device="cuda"),
+        layout=PackedLattice(
+            torch.tensor([4] * batch, device="cuda"),
+            torch.tensor([2] * batch, device="cuda"),
+            (batch, 4, 3),
+            paired=paired,
+        ),
         output_weight=torch.randn(3, 8, device="cuda", requires_grad=True),
         output_bias=torch.zeros(3, device="cuda"),
         activation="relu",
         dropout_p=0.25,
         blank=2,
         clamp=0.0,
-        config=TurboJointKernelConfig(type="flash", max_joint_rows=4),
-        predictor_mask=torch.ones(1, 3, dtype=torch.bool, device="cuda"),
+        config=TurboJointKernelConfig(type="flash", max_joint_rows=9 if paired else 4),
+        predictor_mask=torch.ones(batch, 3, dtype=torch.bool, device="cuda"),
+        consistency=paired,
     )
-    assert {start: len(values) for start, values in calls.items()} == {0: 1, 4: 1, 8: 1}
-    (target.sum() + blank.sum()).backward()
-    assert {start: len(values) for start, values in calls.items()} == {0: 2, 4: 2, 8: 2}
+    starts = range(0, 12, 4)
+    assert {start: len(values) for start, values in calls.items()} == dict.fromkeys(starts, 1)
+    assert (scores.consistency_kl is not None) == paired
+    sum(score.sum() for score in scores if score is not None).backward()
+    assert {start: len(values) for start, values in calls.items()} == dict.fromkeys(starts, 2)
     forward_values = torch.cat([forward for forward, _ in calls.values()])
     assert (forward_values == 0).any() and (forward_values != 0).any()
     for forward, replay in calls.values():
+        assert forward.shape == (4 * batch, 8)
         assert torch.equal(forward, replay)
+        if paired:
+            teacher, student = forward.chunk(2)
+            assert not torch.equal(teacher, student)
 
 
 @pytest.mark.unit
@@ -229,7 +243,7 @@ def test_packed_logprobs_large_common_offset():
     logits = torch.tensor([[0, 0, 0, 0, 0], [0, 8, 8, 0, 0]], device="cuda", dtype=torch.float32) + 1e8
     reference = logits.clone().requires_grad_()
     layout = PackedLattice(torch.tensor([1], device="cuda"), torch.tensor([1], device="cuda"), (1, 1, 2))
-    target, blank = score_packed_joint(
+    target, blank, _ = score_packed_joint(
         logits.requires_grad_(),
         torch.tensor([1, -1], device="cuda"),
         layout,

@@ -1534,13 +1534,8 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
 
     @property
     def supports_consistency_loss(self) -> bool:
-        """
-        Whether `forward_for_loss` can compute the consistency loss:
-        for the materialized logits and for the `fused_vocab` turbo kernel.
-        """
-        if not self.supports_loss_logprobs:
-            return False
-        return self._turbo_kernel_type in (None, TurboJointKernelType.FUSED_VOCAB)
+        """Whether the joint can score paired teacher and student rows."""
+        return self.supports_loss_logprobs
 
     def forward_for_loss(
         self,
@@ -1582,10 +1577,6 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
         """
         if not self.supports_loss_logprobs:
             raise NotImplementedError(f"{type(self).__name__} does not support `forward_for_loss`")
-        if compute_consistency and not self.supports_consistency_loss:
-            raise NotImplementedError(
-                f"Consistency loss is not supported for the turbo kernel `{self._turbo_kernel_type}`"
-            )
 
         encoder_output_projected = self.project_encoder(encoder_outputs.transpose(1, 2))  # [B, T, H]
         predictor_output_projected = self.project_prednet(decoder_outputs.transpose(1, 2))  # [B, U+1, H]
@@ -1671,7 +1662,9 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
         deterministic=False,
     ) -> TransducerLossInputs:
         if self._turbo_kernel_type is TurboJointKernelType.FLASH:
-            return self._flash_logprobs_after_projection(encoder, predictor, transcripts, layout, deterministic)
+            return self._flash_logprobs_after_projection(
+                encoder, predictor, transcripts, layout, deterministic, compute_consistency, consistency_symmetrical
+            )
 
         if not encoder.is_cuda:
             raise RuntimeError("The packed joint requires CUDA tensors")
@@ -1702,6 +1695,8 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
         targets: torch.Tensor,
         layout: PackedLattice,
         deterministic: bool,
+        compute_consistency: bool,
+        consistency_symmetrical: bool,
     ) -> TransducerLossInputs:
         """Score packed tiles from projected encoder [B, T, H] and predictor [B, U+1, H] states."""
         from nemo.collections.asr.parts.triton.rnnt_joint import packed_joint_logprobs
@@ -1730,21 +1725,21 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
         else:
             predictor_mask = torch.ones(predictor.shape[:2], dtype=torch.bool, device=predictor.device)
 
-        return TransducerLossInputs(
-            *packed_joint_logprobs(
-                encoder,
-                predictor,
-                targets,
-                layout,
-                output.weight,
-                output.bias,
-                activations[type(layers[0])],
-                dropout.p if dropout is not None and dropout.training and not deterministic else 0.0,
-                self._vocab_size,
-                self.flash_clamp,
-                self._turbo_kernel_cfg,
-                predictor_mask,
-            )
+        return packed_joint_logprobs(
+            encoder,
+            predictor,
+            targets,
+            layout,
+            output.weight,
+            output.bias,
+            activations[type(layers[0])],
+            dropout.p if dropout is not None and dropout.training and not deterministic else 0.0,
+            self._vocab_size,
+            self.flash_clamp,
+            self._turbo_kernel_cfg,
+            predictor_mask,
+            consistency=compute_consistency,
+            symmetrical=consistency_symmetrical,
         )
 
     @typecheck()

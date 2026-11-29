@@ -20,6 +20,7 @@ from hydra.errors import InstantiationException
 from nemo.collections.asr.losses.rnnt import NUMBA_RNNT_AVAILABLE, RNNTLoss
 from nemo.collections.asr.models import EncDecRNNTModel
 from nemo.collections.asr.modules.hybrid_autoregressive_transducer import HATJoint
+from nemo.collections.asr.parts.turbo_transducer.rnnt_consistency import ConsistencyRNNTLoss
 from nemo.collections.asr.parts.turbo_transducer.rnnt_logprobs import rnnt_logprobs
 from nemo.core.utils.optional_libs import TRITON_AVAILABLE
 from tests.collections.asr.turbo_transducer.test_rnnt_model_turbo_kernel import _model_config
@@ -210,6 +211,32 @@ def test_flash_two_pass_pruning_matches_fused_vocab(monkeypatch):
     torch.testing.assert_close(full_losses[0], full_losses[1], atol=2e-5, rtol=2e-4)
     torch.testing.assert_close(flash_loss, fused_loss, atol=2e-5, rtol=2e-4)
     for actual, expected in zip(flash_grads, fused_grads, strict=True):
+        torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-4)
+
+
+@requires_cuda_triton
+@pytest.mark.gpu
+@pytest.mark.parametrize("symmetrical", [False, True])
+@pytest.mark.parametrize("pruning", [None, {"type": "two_pass", "range_size": 3}])
+def test_flash_consistency_matches_fused_vocab(symmetrical, pruning):
+    torch.manual_seed(19)
+    batch = _batch()
+    for key in ("encoded_len", "target_length"):
+        batch[key] = batch[key][:2].repeat(2)
+    batch["transcript"] = batch["transcript"][:2].repeat(2, 1)
+
+    options = dict(pruning=pruning, use_high_precision_mm=True)
+    fused = _make_model(turbo_kernel={"type": "fused_vocab", **options}).cuda()
+    flash = _make_model(turbo_kernel={"type": "flash", "max_joint_rows": 11, **options}).cuda()
+    flash.joint.load_state_dict(fused.joint.state_dict())
+
+    def losses_and_grads(model):
+        model.consistency_loss = ConsistencyRNNTLoss(symmetrical=symmetrical)
+        loss, kl = model._compute_losses(**batch, compute_consistency=True)
+        grads = torch.autograd.grad(loss + 0.2 * kl, (batch["encoded"], batch["decoder"], *model.joint.parameters()))
+        return loss, kl, *grads
+
+    for actual, expected in zip(losses_and_grads(flash), losses_and_grads(fused), strict=True):
         torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-4)
 
 

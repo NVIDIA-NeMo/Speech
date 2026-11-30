@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from easymagpie_vllm_omni.codec.model import EasyMagpieCodecForConditionalGeneration
+from easymagpie_vllm_omni.codec.packed import PackedFiniteScalarDequantizer
 
 
 def _payload(frames: int, codebooks: int = 16) -> dict:
@@ -114,3 +115,23 @@ def test_forward_resolves_connector_audio_lengths_before_transferring_codes(fram
     audio = output.multimodal_outputs["model_outputs"]
     assert len(audio) == 2
     assert all(chunk.is_meta and chunk.numel() == expected_samples for chunk in audio)
+
+
+def test_load_weights_ignores_derived_dequantizer_tensors_and_maps_decoder_weights():
+    model = _codec_model(frame_stacking_factor=1)
+    model.codec.dequantizer = PackedFiniteScalarDequantizer(SimpleNamespace(num_levels_per_group=[2], codebook_size=2))
+    model.codec.audio_decoder = torch.nn.Linear(2, 2, bias=False)
+    expected_table = model.codec.dequantizer.table.clone()
+    decoder_weight = torch.full((2, 2), 3.0)
+
+    loaded = model.load_weights(
+        [
+            ("codec.dequantizer.levels", torch.tensor([4])),
+            ("codec.dequantizer.table", torch.zeros_like(expected_table)),
+            ("audio_decoder.weight", decoder_weight),
+        ]
+    )
+
+    assert loaded == {"codec.audio_decoder.weight"}
+    torch.testing.assert_close(model.codec.dequantizer.table, expected_table)
+    torch.testing.assert_close(model.codec.audio_decoder.weight, decoder_weight)

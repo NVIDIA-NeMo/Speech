@@ -53,7 +53,7 @@ class EasyMagpieCodecEncoderConfig(PretrainedConfig):
         reference_speaker_encoder_n_heads: int = 12,
         reference_speaker_encoder_kernel_size: int = 1,
         reference_speaker_encoder_max_length: int = 4096,
-        semantic_encoder: dict | None = None,
+        semantic_encoder: dict | PretrainedConfig | None = None,
         **kwargs,
     ) -> None:
         kwargs.setdefault("architectures", ["EasyMagpieCodecEncoder"])
@@ -94,7 +94,9 @@ class EasyMagpieCodecEncoderConfig(PretrainedConfig):
         self.reference_speaker_encoder_n_heads = int(reference_speaker_encoder_n_heads)
         self.reference_speaker_encoder_kernel_size = int(reference_speaker_encoder_kernel_size)
         self.reference_speaker_encoder_max_length = int(reference_speaker_encoder_max_length)
-        self.semantic_encoder = PretrainedConfig(**semantic_encoder) if semantic_encoder is not None else None
+        if semantic_encoder is not None and not isinstance(semantic_encoder, PretrainedConfig):
+            semantic_encoder = PretrainedConfig(**semantic_encoder)
+        self.semantic_encoder = semantic_encoder
         self.validate()
 
     def validate(self) -> None:

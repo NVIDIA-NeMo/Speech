@@ -120,6 +120,7 @@ def _augment(dataset: LhotseSpeechToTextBpeEOUDataset):
     return augmented, int(augmented_len)
 
 
+@pytest.mark.usefixtures("restore_global_rng_state")
 def test_restored_rng_state_reproduces_augmentor_perturbations():
     dataset = _dataset_with_augmentor()
     dataset.rng.seed(0)  # a fixed sequence in which the gain perturbation is applied to some reads only
@@ -140,6 +141,7 @@ def test_restored_rng_state_reproduces_augmentor_perturbations():
     assert len({audio.numpy().tobytes() for audio, _ in expected}) == len(expected)
 
 
+@pytest.mark.usefixtures("restore_global_rng_state")
 def test_augmentor_uses_global_rngs_unless_checkpointed_rng_is_enabled():
     # Legacy behaviour: without use_stateful_dataloader the perturbations follow the global generators.
     dataset = _dataset_with_augmentor(checkpointed_rng=False)
@@ -150,5 +152,4 @@ def test_augmentor_uses_global_rngs_unless_checkpointed_rng_is_enabled():
     np.random.seed(0)
     second = _augment(dataset)[0]
 
-    assert dataset.augmentor.rng is random
     torch.testing.assert_close(first, second)

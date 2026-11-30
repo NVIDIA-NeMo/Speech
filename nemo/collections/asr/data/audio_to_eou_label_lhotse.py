@@ -533,7 +533,9 @@ class LhotseSpeechToTextBpeEOUDataset(StatefulRandomMixin, LhotseAudioLoadingDat
             duration=audio_len.item() / self.sample_rate,
         )
         # Apply augmentation with the dataset generator (checkpointed when enabled, else the global generators).
-        self.augmentor.rng = self.rng
+        # Assign only when it changed: the assignment walks the perturbations to reach nested ones.
+        if self.augmentor.rng is not self.rng:
+            self.augmentor.rng = self.rng
         self.augmentor.perturb(audio_segment)
         audio = torch.from_numpy(audio_segment.samples).float()
         audio_len = audio.size(0)

@@ -1289,6 +1289,9 @@ def process_augmentations(augmenter, global_rank=0, world_size=1) -> Optional[Au
         ...
     perturb.register_perturbation(name_of_perturbation, CustomPerturbation)
     ```
+    A custom perturbation should draw its random numbers from ``self.rng`` (not from the global ``random`` /
+    ``np.random``). A dataset can then assign a checkpointed generator to the augmentor, and the perturbation's
+    draws are restored on resume together with the dataset state.
     Args:
         augmenter: AudioAugmentor object or
             dictionary of str -> kwargs (dict) which is parsed and used

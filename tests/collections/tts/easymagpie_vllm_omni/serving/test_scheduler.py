@@ -92,7 +92,9 @@ def test_terminal_stop_without_discard_is_inert(monkeypatch):
 
 @pytest.mark.parametrize("remaining_placeholders", [0, 1, 2])
 def test_segment_stop_discards_and_rolls_back_exact_inflight_count(monkeypatch, remaining_placeholders):
+    """vLLM-Omni 0.24 contract: hardcoded discard of 1 and no rollback, which the plugin corrects."""
     scheduler = object.__new__(EasyMagpieARAsyncScheduler)
+    scheduler._omni_corrects_stop = False
     request = SimpleNamespace(
         async_tokens_to_discard=0,
         num_computed_tokens=20,
@@ -117,6 +119,58 @@ def test_segment_stop_discards_and_rolls_back_exact_inflight_count(monkeypatch, 
     assert outputs == "outputs"
     assert request.async_tokens_to_discard == remaining_placeholders
     assert request.num_computed_tokens == 20 - remaining_placeholders
+
+
+@pytest.mark.parametrize("remaining_placeholders", [0, 1, 2])
+def test_segment_stop_is_rolled_back_exactly_once_when_omni_already_corrects(monkeypatch, remaining_placeholders):
+    """vLLM-Omni 0.26 contract: omni discards the outstanding tokens and rolls back itself; the plugin must not repeat it."""
+    scheduler = object.__new__(EasyMagpieARAsyncScheduler)
+    scheduler._omni_corrects_stop = True
+    request = SimpleNamespace(
+        async_tokens_to_discard=0,
+        num_computed_tokens=20,
+        num_output_placeholders=remaining_placeholders + 1,
+    )
+
+    def fake_update_request_with_output(self, req, new_token_ids):
+        req.num_output_placeholders -= 1  # stopping token returned
+        return new_token_ids, True
+
+    def fake_update_from_output(self, scheduler_output, model_runner_output):
+        self._update_request_with_output(request, [7])
+        outstanding = request.num_output_placeholders
+        if outstanding > 0:
+            request.async_tokens_to_discard = outstanding
+            request.num_computed_tokens -= outstanding
+            request.num_output_placeholders = 0
+        return "outputs"
+
+    monkeypatch.setattr(OmniARAsyncScheduler, "_update_request_with_output", fake_update_request_with_output)
+    monkeypatch.setattr(OmniARAsyncScheduler, "update_from_output", fake_update_from_output)
+
+    assert scheduler.update_from_output(None, None) == "outputs"
+    assert request.async_tokens_to_discard == remaining_placeholders
+    assert request.num_computed_tokens == 20 - remaining_placeholders  # not 20 - 2 * remaining_placeholders
+
+
+def test_omni_stop_correction_detection_and_override(monkeypatch):
+    import inspect as _inspect
+
+    from easymagpie_vllm_omni import scheduler as scheduler_module
+
+    monkeypatch.delenv("EASYMAGPIE_SEGMENT_STOP_CORRECTION", raising=False)
+    monkeypatch.setattr(
+        _inspect, "getsource", lambda obj: "request.async_tokens_to_discard = outstanding_async_tokens"
+    )
+    assert scheduler_module._omni_corrects_segment_stop() is True  # 0.26-style source
+    monkeypatch.setattr(_inspect, "getsource", lambda obj: "request.async_tokens_to_discard = 1  # hardcoded")
+    assert scheduler_module._omni_corrects_segment_stop() is False  # 0.24-style source
+    monkeypatch.setattr(_inspect, "getsource", lambda obj: (_ for _ in ()).throw(OSError("no source")))
+    assert scheduler_module._omni_corrects_segment_stop() is False  # undetectable: keep the 0.24 correction
+    monkeypatch.setenv("EASYMAGPIE_SEGMENT_STOP_CORRECTION", "off")
+    assert scheduler_module._omni_corrects_segment_stop() is True
+    monkeypatch.setenv("EASYMAGPIE_SEGMENT_STOP_CORRECTION", "on")
+    assert scheduler_module._omni_corrects_segment_stop() is False
 
 
 def test_terminal_streaming_output_clears_segment_marker(monkeypatch):
@@ -323,6 +377,71 @@ def test_native_codec_empty_segment_marker_wakes_scheduler_without_resetting_sta
     assert request.num_prompt_tokens == 3
     assert request.num_computed_tokens == 3
     assert adapter._finished_load_reqs == {"request"}
+
+
+def _codec_request(prompt, computed, info):
+    return SimpleNamespace(
+        prompt_token_ids=list(prompt),
+        request_id="request",
+        _all_token_ids=list(prompt),
+        num_computed_tokens=computed,
+        num_prompt_tokens=len(prompt),
+        additional_information=info,
+        update_block_hashes=lambda: None,
+    )
+
+
+def _codec_adapter():
+    adapter = object.__new__(OmniChunkTransferAdapter)
+    adapter._easymagpie_num_quantizers = 2
+    adapter._easymagpie_chunk_lock = threading.Lock()
+    adapter.segment_finished_requests = set()
+    adapter._finished_load_reqs = set()
+    return adapter
+
+
+@pytest.mark.parametrize("payload_is_terminal", [False, True])
+def test_native_codec_empty_payload_does_not_replay_the_previous_chunk(monkeypatch, payload_is_terminal):
+    """vLLM-Omni 0.26 keeps the previous chunk's codes in additional_information when an empty payload arrives."""
+    adapter = _codec_adapter()
+    stale = torch.ones((3, 2), dtype=torch.long)
+    request = _codec_request([0, 0, 0], 3, {"codes": {"audio": stale}})
+
+    def fake_poll(self, req):
+        req.prompt_token_ids = [0]  # the base adapter's scheduler-boundary placeholder
+        req._all_token_ids[:] = []
+        req.num_computed_tokens = 0
+        # the same codes dict, hence the same tensor object, survives the merge
+        req.additional_information = {
+            "codes": request.additional_information["codes"],
+            "meta": {"is_segment_finished": True},
+        }
+        return True
+
+    monkeypatch.setattr(OmniChunkTransferAdapter, "_poll_single_request", fake_poll)
+
+    assert _poll_native_codec_chunk(adapter, request) is True
+    assert request.prompt_token_ids == [0, 0, 0]  # no frames appended: the stale chunk is not scheduled again
+    assert request.num_prompt_tokens == 3
+    assert request.num_computed_tokens == 3
+
+
+def test_native_codec_new_chunk_after_an_earlier_one_is_scheduled(monkeypatch):
+    adapter = _codec_adapter()
+    request = _codec_request([0, 0, 0], 3, {"codes": {"audio": torch.ones((3, 2), dtype=torch.long)}})
+
+    def fake_poll(self, req):
+        req.prompt_token_ids = [0]
+        req._all_token_ids[:] = []
+        req.num_computed_tokens = 0
+        req.additional_information = {"codes": {"audio": torch.zeros((4, 2), dtype=torch.long)}}  # a new tensor
+        return True
+
+    monkeypatch.setattr(OmniChunkTransferAdapter, "_poll_single_request", fake_poll)
+
+    assert _poll_native_codec_chunk(adapter, request) is True
+    assert request.prompt_token_ids == [0] * 7  # 3 retained + 4 new frames
+    assert request.num_computed_tokens == 3
 
 
 def test_codec_segment_stop_consumes_late_boundary_readiness(monkeypatch):

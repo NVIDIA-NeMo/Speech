@@ -153,7 +153,7 @@ class EasyMagpieTTSForConditionalGeneration(
     omni_pooler_payload_include_hidden: bool = False
 
     # Keep small per-step tensors GPU-resident across steps (no D2H/H2D).
-    gpu_resident_buffer_keys: set[str] = {"last_audio_codes", "last_phoneme_token"}
+    gpu_resident_buffer_keys: set[str] = {"last_audio_codes", "last_phoneme_token", "phoneme_ended"}
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -284,6 +284,13 @@ class EasyMagpieTTSForConditionalGeneration(
         if self.has_phoneme:
             self._dec_phoneme_tokens = torch.zeros(max_num_tokens, arch.phoneme_stacking_factor, dtype=torch.long)
             self._dec_phoneme_valid = torch.zeros(max_num_tokens, dtype=torch.long)
+        # Batched decode preparation (opt-in): the runner resolves all single-token decode rows once per
+        # step and ``prepare_decode_batch`` updates the buffers above with a handful of launches instead of
+        # about ten per request. Results are consumed by ``preprocess`` and dropped after every batch.
+        self._batched_decode_prepare_enabled = os.environ.get("EASYMAGPIE_BATCHED_DECODE_PREPARE", "0") == "1"
+        # Opt-in (needs batched decode prepare): let the runner finish a pure single-token decode batch in one step.
+        self._complete_decode_preprocess_enabled = os.environ.get("EASYMAGPIE_COMPLETE_DECODE_PREPROCESS", "0") == "1"
+        self._prepared_decode_updates: dict[int, dict[str, Any]] = {}
 
         self._out_codes = torch.full(
             (max_num_tokens, self.num_codebooks),
@@ -318,6 +325,11 @@ class EasyMagpieTTSForConditionalGeneration(
         # for that combo (see :meth:`_load_known_speaker_embedding`), then never
         # again. Raw-reference embeddings are owned by vLLM's multimodal cache.
         self._prefill_cache: dict[tuple, torch.Tensor] = {}
+        self._timestamp_observer = None
+        if bool(getattr(hf_config, 'easymagpie_timestamps', False)):
+            from easymagpie_vllm_omni.timestamp_observer import V2TimestampObserver
+
+            self._timestamp_observer = V2TimestampObserver(self, vllm_config)
 
     # ------------------------------------------------------------------
     # Embedding helpers
@@ -792,6 +804,16 @@ class EasyMagpieTTSForConditionalGeneration(
         hidden = model_outputs
         num_tokens = int(hidden.shape[0])
         audio_codes = self._out_codes[:num_tokens].clone()
+        alignment = {}
+        observer = getattr(self, '_timestamp_observer', None)
+        if observer is not None:
+            # vLLM-Omni invokes make_omni_output AFTER the original model
+            # forward/captured-graph replay. Keep request bookkeeping and the
+            # read-only attention posterior outside that graph entirely.
+            observer.finish_forward()
+            packets = observer.output_packets
+            if any(packet.numel() for packet in packets):
+                alignment['alignment'] = packets
         if self._single_stage_audio:
             # Drainable client key (see ``self._single_stage_audio`` in __init__):
             # ``model_outputs`` is remapped to the ``audio`` modality and drained
@@ -799,13 +821,14 @@ class EasyMagpieTTSForConditionalGeneration(
             # cumulative payload. ``postprocess`` also reads this key.
             return OmniOutput(
                 text_hidden_states=hidden,
-                multimodal_outputs={"model_outputs": audio_codes},
+                multimodal_outputs={"model_outputs": audio_codes, **alignment},
             )
         return OmniOutput(
             text_hidden_states=hidden,
             multimodal_outputs={
                 "audio_codes": audio_codes,
                 "codes": {"audio": audio_codes},
+                **alignment,
             },
         )
 
@@ -860,6 +883,9 @@ class EasyMagpieTTSForConditionalGeneration(
             info_dict = dict(info_dict, _omni_is_prefill=False)
 
         start = self._batch_slot_offset(input_ids, start)
+        observer = getattr(self, '_timestamp_observer', None)
+        if info_dict.get('return_timestamps') and observer is None:
+            raise ValueError('Start the V2 server with hf_overrides.easymagpie_timestamps=true for timestamps')
         if bool(info_dict["_omni_is_prefill"]):
             # A one-token prefill has the same query shape as decode. Clear the
             # per-slot decode gates so it cannot inherit stale state when the
@@ -869,9 +895,12 @@ class EasyMagpieTTSForConditionalGeneration(
             self._dec_audio_valid[start:stop].zero_()
             if self.has_phoneme:
                 self._dec_phoneme_valid[start:stop].zero_()
-            return self._preprocess_prefill(input_ids, input_embeds, span_len, device, info_dict)
-
-        return self._preprocess_decode(input_ids, start, device, info_dict)
+            result = self._preprocess_prefill(input_ids, input_embeds, span_len, device, info_dict)
+        else:
+            result = self._preprocess_decode(input_ids, start, device, info_dict)
+        if observer is not None:
+            observer.register_query(input_ids, info_dict, result[2], start)
+        return result
 
     @staticmethod
     def _batch_slot_offset(input_ids_view: torch.Tensor, fallback: int) -> int:
@@ -1465,6 +1494,9 @@ class EasyMagpieTTSForConditionalGeneration(
         device: torch.device,
         info_dict: dict[str, Any],
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
+        prepared = self._prepared_decode_updates.pop(start, None)
+        if prepared is not None:
+            return input_ids, self._decode_zero_embedding, prepared
         decode_offset = int(info_dict.get("decode_offset", 0) or 0)
         info_update: dict[str, Any] = {"decode_offset": decode_offset + 1}
 
@@ -1560,6 +1592,141 @@ class EasyMagpieTTSForConditionalGeneration(
 
         inputs_embeds_out = torch.zeros((1, self.embedding_dim), device=device, dtype=self._combined_embeddings.dtype)
         return input_ids, inputs_embeds_out, info_update
+
+    def prepare_decode_batch(self, rows: list[tuple[int, dict[str, Any]]], device: torch.device) -> None:
+        """Batch the decode-channel updates of every eligible single-token decode row.
+
+        ``rows`` holds ``(row start, request info)`` pairs for decode requests. Metadata stays on the host and is
+        uploaded once; owned feedback stays on its current device. Rows that need anything special (streamed
+        ``additional_information``, user-audio prefill, timestamps, feedback on another device or of the wrong
+        width) are left to the single-request path, so the result is identical to the per-request loop.
+        """
+        self.clear_decode_batch()
+        if not self._batched_decode_prepare_enabled:
+            return
+        widths = {"last_audio_codes": self.num_codebooks}
+        if self.has_phoneme:
+            widths["last_phoneme_token"] = self.arch.phoneme_stacking_factor
+        eligible = []
+        stats = self.__dict__.setdefault("_prepare_decode_stats", {})
+
+        def _reject(reason: str) -> None:
+            stats[reason] = stats.get(reason, 0) + 1
+
+        stats["calls"] = stats.get("calls", 0) + 1
+        for start, info in rows:
+            if isinstance(info.get("additional_information"), dict):
+                _reject("additional_information")
+                continue
+            if info.get("user_audio_prefilled"):
+                _reject("user_audio_prefilled")
+                continue
+            if info.get("return_timestamps"):
+                _reject("return_timestamps")
+                continue
+            mismatch = None
+            for key, width in widths.items():
+                value = info.get(key)
+                if isinstance(value, torch.Tensor) and value.numel() > 0:
+                    if value.device != device:
+                        mismatch = key + "_device"
+                    elif value.dtype != torch.long:
+                        mismatch = key + "_dtype"
+                    elif value.numel() < width:
+                        mismatch = key + "_width"
+                if mismatch:
+                    break
+            if mismatch:
+                _reject(mismatch)
+                continue
+            ended = info.get("phoneme_ended", False)
+            if isinstance(ended, torch.Tensor) and (
+                ended.device != device or ended.dtype != torch.bool or ended.numel() != 1
+            ):
+                _reject("phoneme_ended")
+                continue
+            eligible.append((start, info))
+            stats["eligible"] = stats.get("eligible", 0) + 1
+        if len(eligible) < 2:
+            stats["too_few_eligible"] = stats.get("too_few_eligible", 0) + 1
+            return
+
+        if not hasattr(self, "_decode_zero_embedding"):
+            self._decode_zero_embedding = self._combined_embeddings.new_zeros(1, self.embedding_dim)
+            self._decode_bool_constants = torch.tensor([False, True], device=device)
+
+        metadata, audio, phonemes, ended_flags, updates = [], [], [], [], []
+        for start, info in eligible:
+            offset = int(info.get("decode_offset", 0) or 0)
+            update: dict[str, Any] = {"decode_offset": offset + 1}
+            text_tokens = info.get("text_tokens") or []
+            incoming = info.get("text_token") or []
+            if incoming:
+                text_tokens, appended = _merge_streaming_text_chunk(
+                    text_tokens, incoming, info.get("text_token_start")
+                )
+                if appended:
+                    update["text_tokens"] = text_tokens
+            text_valid = offset < len(text_tokens)
+            text_token = int(text_tokens[offset]) if text_valid else 0
+
+            last_audio = info.get("last_audio_codes")
+            has_audio = isinstance(last_audio, torch.Tensor) and last_audio.numel() > 0
+            audio_mode = 0 if offset < self.speech_delay else 1
+            if offset > self.speech_delay and has_audio:
+                audio_mode = 2
+            audio.append(
+                last_audio.reshape(-1)[: self.num_codebooks] if audio_mode == 2 else self._dec_audio_codes[start]
+            )
+            phoneme_mode = 0
+            if self.has_phoneme:
+                last_phoneme = info.get("last_phoneme_token")
+                if offset == self.phonemes_delay:
+                    phoneme_mode = 1
+                elif offset > self.phonemes_delay and isinstance(last_phoneme, torch.Tensor) and last_phoneme.numel():
+                    phoneme_mode = 2
+                phonemes.append(
+                    last_phoneme.reshape(-1)[: self.arch.phoneme_stacking_factor]
+                    if phoneme_mode == 2
+                    else self._dec_phoneme_tokens[start]
+                )
+                ended = info.get("phoneme_ended", False)
+                ended_flags.append(
+                    ended.reshape(())
+                    if isinstance(ended, torch.Tensor)
+                    else self._decode_bool_constants[int(bool(ended))]
+                )
+            metadata.append((start, text_token, int(text_valid), audio_mode, phoneme_mode))
+            updates.append(update)
+
+        # One metadata upload replaces the per-request scalar writes. Feedback stacks own their data before any
+        # destination row is overwritten.
+        meta = torch.tensor(metadata, device=device, dtype=torch.long)
+        indices, text, text_valid, audio_mode, phoneme_mode = meta.unbind(dim=1)
+        self._dec_text_tokens.index_copy_(
+            0, indices, torch.where(text_valid.bool(), text, self._dec_text_tokens[indices])
+        )
+        self._dec_text_mask.index_copy_(0, indices, text_valid)
+        audio_codes = torch.stack(audio)
+        audio_codes = torch.where(audio_mode[:, None] == 1, self.arch.audio_bos_id, audio_codes)
+        self._dec_audio_codes.index_copy_(0, indices, audio_codes)
+        self._dec_audio_valid.index_copy_(0, indices, (audio_mode > 0).long())
+
+        if self.has_phoneme:
+            previous_ended = torch.stack(ended_flags)
+            phoneme_tokens = torch.stack(phonemes)
+            phoneme_tokens = torch.where(phoneme_mode[:, None] == 1, self.phoneme_bos_id, phoneme_tokens)
+            self._dec_phoneme_tokens.index_copy_(0, indices, phoneme_tokens)
+            self._dec_phoneme_valid.index_copy_(0, indices, ((phoneme_mode > 0) & ~previous_ended).long())
+            ended = previous_ended | ((phoneme_mode == 2) & (phoneme_tokens == self.phoneme_eos_id).any(dim=1))
+            for index, update in enumerate(updates):
+                update["phoneme_ended"] = ended[index]
+
+        self._prepared_decode_updates = {start: update for (start, _), update in zip(eligible, updates, strict=True)}
+
+    def clear_decode_batch(self) -> None:
+        """Discard host preparation results before request rows can be reused."""
+        self._prepared_decode_updates = {}
 
     def postprocess(self, hidden_states: torch.Tensor, multimodal_outputs: Optional[dict[str, Any]] = None, **_: Any):
         """Stash the last frame's codes (and phoneme) for the next decode step."""
@@ -1691,7 +1858,12 @@ class EasyMagpieTTSForConditionalGeneration(
         # Nemotron-H names. The wrapper's ``backbone -> model`` prefix rule is a
         # no-op here because we already stripped the ``decoder.`` prefix.
         backbone_weights = list(NemotronHForCausalLM.hf_to_vllm_mapper.apply(backbone_weights))
-        backbone_loaded = self.backbone.load_weights(backbone_weights)
+        if hasattr(self.backbone, "load_weights"):
+            backbone_loaded = self.backbone.load_weights(backbone_weights)
+        else:  # vLLM >= 0.26: NemotronHModel has no load_weights
+            from vllm.model_executor.models.utils import AutoWeightsLoader
+
+            backbone_loaded = AutoWeightsLoader(self.backbone).load_weights(backbone_weights)
         loaded |= {f"backbone.{n}" for n in backbone_loaded}
         if predictor_weights:
             predictor_loaded = self.code_predictor.load_weights(predictor_weights)

@@ -79,6 +79,11 @@ async def test_terminal_update_publishes_completion_when_stages_are_already_wait
 
     monkeypatch.setattr(Orchestrator, "_handle_streaming_update", original)
     monkeypatch.delattr(Orchestrator, '_apply_raw_terminal_stage_finish', raising=False)
+    monkeypatch.setattr(
+        'vllm_omni.engine.orchestrator._infer_stage_audio_sample_rate',
+        lambda pool: pool.stage_client.audio_sample_rate,
+        raising=False,
+    )
     patch_streaming_lifecycle()
     patched = Orchestrator._handle_streaming_update
 

@@ -70,10 +70,26 @@ class EasyMagpieCodecForConditionalGeneration(nn.Module):
             dtype=vllm_config.model_config.dtype,
             prefix=prefix,
         )
+        # Opt-in: split a mixed-length batch into uniform groups so each takes the batched cuDNN path.
+        # Opt-in: replay captured CUDA graphs for exact uniform (batch, frames) shapes.
+        from easymagpie_vllm_omni.codec.cuda_graph import CodecCudaGraphs, codec_graphs_enabled
+        from easymagpie_vllm_omni.codec.uniform_groups import CodecUniformGroups, uniform_groups_enabled
+
+        self._codec_graphs = CodecCudaGraphs(self.codec, vllm_config) if codec_graphs_enabled() else None
+        self._codec_groups = (
+            CodecUniformGroups(self.codec, vllm_config, self._codec_graphs) if uniform_groups_enabled() else None
+        )
         self.have_multimodal_outputs = True
         self.has_preprocess = False
         self.has_postprocess = False
         self.requires_raw_input_tokens = True
+
+    def prewarm_codec_graphs(self, batch_sizes, frame_sizes=(1, 2, 6, 8), *, descending=False):
+        """Capture codec graph shapes after state-cache binding and before service."""
+        graphs = getattr(self, "_codec_graphs", None)
+        if graphs is None:
+            return {"enabled": False}
+        return graphs.prewarm(batch_sizes, frame_sizes, descending=descending)
 
     def embed_input_ids(self, input_ids: torch.Tensor, **_: Any) -> torch.Tensor:
         return torch.zeros((input_ids.shape[0], 1), dtype=torch.float32, device=input_ids.device)
@@ -86,10 +102,11 @@ class EasyMagpieCodecForConditionalGeneration(nn.Module):
         runtime_infos: list[dict[str, Any]],
         device: torch.device,
         request_token_spans: list[tuple[int, int]] | None = None,
-    ) -> tuple[torch.Tensor, list[int]]:
+    ) -> tuple[torch.Tensor, list[int], list[int]]:
         q = self.config.num_stacked_codebooks
         packed: list[torch.Tensor] = []
         frame_counts: list[int] = []
+        valid_sample_counts: list[int] = []
         if request_token_spans is not None and len(request_token_spans) != len(runtime_infos):
             raise ValueError(f"got {len(request_token_spans)} request spans for {len(runtime_infos)} codec payloads")
         for index, info in enumerate(runtime_infos):
@@ -101,7 +118,8 @@ class EasyMagpieCodecForConditionalGeneration(nn.Module):
                     continue
             codes = info.get("codes", {}) if isinstance(info, dict) else {}
             audio = codes.get("audio") if isinstance(codes, dict) else None
-            tensor = torch.as_tensor(audio, dtype=torch.long, device=device)
+            # Keep the payload on the host: valid-sample trimming is decided there, so no per-request GPU read-back.
+            tensor = torch.as_tensor(audio, dtype=torch.long)
             if tensor.ndim == 2:
                 if tensor.shape[1] != q:
                     raise ValueError(f"expected codec payload [frames, {q}], got {tuple(tensor.shape)}")
@@ -121,9 +139,31 @@ class EasyMagpieCodecForConditionalGeneration(nn.Module):
                 )
             packed.append(rows)
             frame_counts.append(int(rows.shape[0]))
+            valid_sample_counts.append(self._valid_sample_count(rows))
         if not packed:
-            return torch.empty((0, q), dtype=torch.long, device=device), []
-        return torch.cat(packed, dim=0), frame_counts
+            return torch.empty((0, q), dtype=torch.long, device=device), [], []
+        if all(rows.device.type == "cpu" for rows in packed):
+            codes = torch.cat(packed, dim=0).to(device=device, non_blocking=True)
+        else:
+            codes = torch.cat([rows.to(device=device, non_blocking=True) for rows in packed], dim=0)
+        return codes, frame_counts, valid_sample_counts
+
+    def _valid_sample_count(self, rows: torch.Tensor) -> int:
+        """Samples to keep for one request's chunk: the control code in the last frame trims its tail."""
+        frames = int(rows.shape[0])
+        if frames == 0:
+            return 0
+        values = rows.detach()
+        if values.device.type != "cpu":
+            values = values.to(device="cpu")
+        control = (
+            values[frames - 1].view(-1, self.config.frame_stacking_factor).ge(self.config.codebook_size).any(dim=0)
+        )
+        indices = control.nonzero(as_tuple=False)
+        if indices.numel():
+            valid_subframes = int(indices[0].item())
+            return (frames - 1) * self.config.samples_per_frame + valid_subframes * self.config.samples_per_codec_frame
+        return frames * self.config.samples_per_frame
 
     @torch.no_grad()
     def forward(
@@ -142,10 +182,12 @@ class EasyMagpieCodecForConditionalGeneration(nn.Module):
             input_ids = torch.empty((0,), dtype=torch.long, device=self.vllm_config.device_config.device)
 
         if codec_codes is not None:
-            codes = codec_codes.to(device=input_ids.device, dtype=torch.long)
+            source_codes = codec_codes.to(dtype=torch.long)
+            valid_sample_counts = [self._valid_sample_count(source_codes)]
+            codes = source_codes.to(device=input_ids.device, non_blocking=True)
             frame_counts = [int(codes.shape[0])]
         elif runtime_additional_information:
-            codes, frame_counts = self._payload_codes(
+            codes, frame_counts, valid_sample_counts = self._payload_codes(
                 runtime_additional_information,
                 input_ids.device,
                 request_token_spans,
@@ -160,30 +202,20 @@ class EasyMagpieCodecForConditionalGeneration(nn.Module):
                 device=input_ids.device,
             )
             frame_counts = [frames]
+            valid_sample_counts = [frames * self.config.samples_per_frame]
 
         if codes.shape[0] != input_ids.numel():
             raise ValueError(
                 "EasyMagpie native codec requires one scheduled placeholder per model frame: "
                 f"got {input_ids.numel()} placeholders and {codes.shape[0]} code frames"
             )
-        packed_audio = self.codec(codes)
+        groups = getattr(self, "_codec_groups", None)
+        packed_audio = self.codec(codes) if groups is None else groups.run(codes, frame_counts)
         outputs: list[torch.Tensor] = []
-        frame_offset = 0
         offset = 0
-        for frames in frame_counts:
-            samples = frames * self.config.samples_per_frame
-            valid_samples = samples
-            if frames > 0:
-                last = codes[frame_offset + frames - 1].view(-1, self.config.frame_stacking_factor)
-                control = (last >= self.config.codebook_size).any(dim=0)
-                if control.any():
-                    valid_subframes = int(control.to(torch.int64).argmax().item())
-                    valid_samples -= (self.config.frame_stacking_factor - valid_subframes) * (
-                        self.config.samples_per_codec_frame
-                    )
+        for frames, valid_samples in zip(frame_counts, valid_sample_counts, strict=True):
             outputs.append(packed_audio[offset : offset + valid_samples].float())
-            frame_offset += frames
-            offset += samples
+            offset += frames * self.config.samples_per_frame
         sample_rate = torch.tensor(self.config.output_sample_rate, dtype=torch.int32)
         return OmniOutput(
             text_hidden_states=None,

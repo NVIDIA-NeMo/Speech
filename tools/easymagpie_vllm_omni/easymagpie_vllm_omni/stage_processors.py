@@ -19,6 +19,7 @@ placeholder and one code row per newly generated acoustic frame.
 """
 from __future__ import annotations
 
+import os
 from collections import defaultdict
 from collections.abc import Mapping
 from typing import Any
@@ -195,8 +196,23 @@ def talker2code2wav_full_payload(transfer_manager, multimodal_output, request, i
     }
 
 
+# Opt-in (EASYMAGPIE_SENDER_FASTPATH=1): trim per-call work in the per-request, per-step sender. Output is identical: the
+# connector config is parsed once, the request payload is deserialized only where it is read, and rows that are already
+# CPU int64 vectors skip redundant conversions.
+_SENDER_FASTPATH = os.environ.get("EASYMAGPIE_SENDER_FASTPATH", "0").lower() in ("1", "true", "yes", "on")
+
+
 def _extract_last_frame(multimodal_output: OmniPayload | dict[str, Any]) -> torch.Tensor | None:
     audio_codes = _extract_audio_codes(multimodal_output)
+    if _SENDER_FASTPATH and isinstance(audio_codes, torch.Tensor) and audio_codes.ndim == 2:
+        if audio_codes.shape[0] == 0 or audio_codes.shape[1] == 0:
+            return None
+        frame = audio_codes[-1]
+        if int(frame[0]) == NO_AUDIO_FRAME:
+            return None  # prefill callbacks carry the no-audio sentinel
+        if frame.dtype == torch.long and not frame.is_cuda:
+            return frame  # already a 1-D int64 CPU row
+        return frame.to(torch.long).reshape(-1)
     if not isinstance(audio_codes, torch.Tensor) or audio_codes.numel() == 0:
         return None
     if audio_codes.ndim == 2:
@@ -284,8 +300,16 @@ def talker2code2wav_async_chunk(
     """
     request_id = request.external_req_id
     finished = bool(is_finished or request.is_finished())
-    info = deserialize_additional_information(getattr(request, "additional_information", None))
-    reset_codec = finished and bool(info.get("reset_codec_on_segment", False))
+    if _SENDER_FASTPATH:
+        info = None  # read lazily: only a finish and a request's first frame need it
+        reset_codec = finished and bool(
+            deserialize_additional_information(getattr(request, "additional_information", None)).get(
+                "reset_codec_on_segment", False
+            )
+        )
+    else:
+        info = deserialize_additional_information(getattr(request, "additional_information", None))
+        reset_codec = finished and bool(info.get("reset_codec_on_segment", False))
 
     if isinstance(multimodal_output, Mapping):
         frame = _extract_last_frame(multimodal_output)
@@ -293,6 +317,8 @@ def talker2code2wav_async_chunk(
         delay_state = _persistent_state(transfer_manager, "_emp_request_speech_delay")
         if request_id not in delay_state:
             base_speech_delay = _resolve_speech_delay(transfer_manager)
+            if info is None:
+                info = deserialize_additional_information(getattr(request, "additional_information", None))
             text_prefill_num = int(info.get("text_prefill_num", 0) or 0)
             if not 0 <= text_prefill_num <= base_speech_delay:
                 raise ValueError(
@@ -319,7 +345,16 @@ def talker2code2wav_async_chunk(
             # ``multimodal_output`` is already a CPU snapshot. Keep it as a
             # tensor so codec chunks can be assembled with a single stack
             # instead of a Python list round-trip.
-            frame_row = frame.detach().to(device="cpu", dtype=torch.long).reshape(-1).contiguous()
+            if (
+                _SENDER_FASTPATH
+                and frame.ndim == 1
+                and frame.dtype == torch.long
+                and not frame.is_cuda
+                and frame.is_contiguous()
+            ):
+                frame_row = frame
+            else:
+                frame_row = frame.detach().to(device="cpu", dtype=torch.long).reshape(-1).contiguous()
             frame_buffer[request_id].append(frame_row)
             # Keep the framework buffer populated too (some connector bookkeeping
             # counts active requests by its non-empty per-request lists).
@@ -327,22 +362,29 @@ def talker2code2wav_async_chunk(
     elif not finished:
         return None
 
-    connector = getattr(transfer_manager, "connector", None)
-    raw_cfg = getattr(connector, "config", {}) or {}
-    cfg = raw_cfg.get("extra", raw_cfg) if isinstance(raw_cfg, dict) else {}
-    chunk_size = int(cfg.get("codec_chunk_frames", 25))
-    raw_startup_chunks = cfg.get("codec_startup_chunk_frames", [])
-    if not isinstance(raw_startup_chunks, (list, tuple)):
-        raise ValueError(
-            "Invalid EasyMagpie codec chunk config: codec_startup_chunk_frames "
-            f"must be a list, got {type(raw_startup_chunks).__name__}"
-        )
-    startup_chunk_sizes = [int(value) for value in raw_startup_chunks]
-    if chunk_size <= 0 or any(value <= 0 for value in startup_chunk_sizes):
-        raise ValueError(
-            f"Invalid EasyMagpie codec chunk config: codec_chunk_frames={chunk_size}, "
-            f"codec_startup_chunk_frames={startup_chunk_sizes}"
-        )
+    cached_cfg = getattr(transfer_manager, "_emp_chunk_cfg", None) if _SENDER_FASTPATH else None
+    if cached_cfg is not None:
+        chunk_size, startup_chunk_sizes = cached_cfg
+    else:
+        connector = getattr(transfer_manager, "connector", None)
+        raw_cfg = getattr(connector, "config", {}) or {}
+        cfg = raw_cfg.get("extra", raw_cfg) if isinstance(raw_cfg, dict) else {}
+        chunk_size = int(cfg.get("codec_chunk_frames", 25))
+        raw_startup_chunks = cfg.get("codec_startup_chunk_frames", [])
+        if not isinstance(raw_startup_chunks, (list, tuple)):
+            raise ValueError(
+                "Invalid EasyMagpie codec chunk config: codec_startup_chunk_frames "
+                f"must be a list, got {type(raw_startup_chunks).__name__}"
+            )
+        startup_chunk_sizes = [int(value) for value in raw_startup_chunks]
+        if chunk_size <= 0 or any(value <= 0 for value in startup_chunk_sizes):
+            raise ValueError(
+                f"Invalid EasyMagpie codec chunk config: codec_chunk_frames={chunk_size}, "
+                f"codec_startup_chunk_frames={startup_chunk_sizes}"
+            )
+        if _SENDER_FASTPATH:
+            transfer_manager._emp_chunk_cfg = (chunk_size, startup_chunk_sizes)
+
     # Track one absolute emission high-water mark across resumable text
     # segments so repeated segment-finish notifications cannot duplicate frames.
     frame_buffer = _persistent_list_state(transfer_manager, "_emp_frame_buffer")

@@ -20,6 +20,7 @@ the model definition, weight names, or scheduler integration.
 """
 from __future__ import annotations
 
+import os
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from typing import Any
@@ -46,6 +47,22 @@ from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 # layers in uniform Mamba-style cache groups.
 # This works for both smaller v1 codec and larger v2 codec.
 CODEC_STATE_ELEMENTS = 6144
+
+
+def channels_last_conv_enabled() -> bool:
+    """Opt-in (``EASYMAGPIE_VLLM_CODEC_CHANNELS_LAST=1``): run codec convolutions natively in channels-last layout."""
+    return os.environ.get("EASYMAGPIE_VLLM_CODEC_CHANNELS_LAST", "0").lower() in ("1", "true", "yes", "on")
+
+
+def conv1d_channels_last(joined: torch.Tensor, weight4: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+    """Valid ``conv1d`` over a time-major ``[B, L, C]`` batch without any layout conversion.
+
+    ``joined`` is already channels-last as a 2-D image of shape ``[B, C, 1, L]``, and ``weight4`` is the conv weight
+    as ``[Cout, Cin, 1, K]`` in channels-last memory format, so cuDNN runs its NHWC kernels directly instead of
+    repacking the activations (``nchwToNhwcKernel``) around every convolution. Returns ``[B, Lout, Cout]`` contiguous.
+    """
+    outputs = F.conv2d(joined.permute(0, 2, 1).unsqueeze(2), weight4, bias)
+    return outputs.squeeze(2).permute(0, 2, 1)
 
 
 @dataclass
@@ -266,6 +283,9 @@ class PackedCausalConv1d(CodecStateLayer):
         self.conv = nn.Conv1d(in_channels, out_channels, kernel_size)
         self.in_channels = in_channels
         self.history = kernel_size - 1
+        self._channels_last = channels_last_conv_enabled()
+        self._weight4 = None
+        self._weight4_version = None
         self.activation = PackedHalfSnake(out_channels) if activate else nn.Identity()
         if self.history * self.in_channels > CODEC_STATE_ELEMENTS:
             raise ValueError("codec convolution history exceeds the uniform state page")
@@ -309,7 +329,14 @@ class PackedCausalConv1d(CodecStateLayer):
             history=self.history,
             is_decode=is_decode,
         )
-        outputs = self.conv(joined.transpose(1, 2)).transpose(1, 2).contiguous()
+        if self._channels_last and joined.is_contiguous():
+            weight = self.conv.weight
+            if self._weight4 is None or self._weight4_version != (weight.data_ptr(), weight._version):
+                self._weight4 = weight.detach().unsqueeze(2).contiguous(memory_format=torch.channels_last)
+                self._weight4_version = (weight.data_ptr(), weight._version)
+            outputs = conv1d_channels_last(joined, self._weight4, self.conv.bias)
+        else:
+            outputs = self.conv(joined.transpose(1, 2)).transpose(1, 2).contiguous()
 
         update_packed_state(
             inputs,

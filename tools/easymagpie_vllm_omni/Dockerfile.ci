@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-FROM vllm/vllm-openai:v0.24.0
+FROM vllm/vllm-openai:v0.26.0
 
 COPY tools/easymagpie_vllm_omni/requirements.txt /tmp/easymagpie-requirements.txt
 
@@ -23,6 +23,16 @@ RUN python3 -m pip install --no-cache-dir \
     pytest \
     pytest-asyncio \
     "setuptools>=64"
+
+COPY tools/easymagpie_vllm_omni/scripts/apply_runtime_patches.py \
+    /opt/easymagpie-runtime/scripts/apply_runtime_patches.py
+COPY tools/easymagpie_vllm_omni/runtime_patches/manifest.json \
+    tools/easymagpie_vllm_omni/runtime_patches/runtime.patch \
+    /opt/easymagpie-runtime/runtime_patches/
+
+RUN python3 /opt/easymagpie-runtime/scripts/apply_runtime_patches.py --check \
+    && python3 /opt/easymagpie-runtime/scripts/apply_runtime_patches.py \
+    && python3 /opt/easymagpie-runtime/scripts/apply_runtime_patches.py --verify
 
 WORKDIR /workspace
 

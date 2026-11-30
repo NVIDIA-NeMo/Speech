@@ -3,12 +3,12 @@
 Streaming TTS for **NemotronTTS** (Nemotron-H backbone + architecture-selected
 acoustic predictor over a neural audio codec) via [vLLM-Omni](https://github.com/vllm-project/vllm-omni).
 
-EasyMagpieTTS decomposes into EasyMagpie LM and SpectralCodec-BWE-22kHz:
+EasyMagpieTTS decomposes into an acoustic-token predictor and a stateful neural audio codec:
 
 | Stage | Role |
 |-------|------|
 | **0 — EasyMagpie LM** | Nemotron-H backbone + v1 local transformer or v2 acoustic predictor with global cache → stacked acoustic codes |
-| **1 — SpectralCodec-BWE-22kHz** | Stateful native vLLM codec → 22.05 kHz waveform |
+| **1 — Audio codec** | Stateful native vLLM codec → waveform at the converted codec’s `output_sample_rate` |
 
 Model definition and pipeline registration live in
 [`easymagpie_vllm_omni/`](easymagpie_vllm_omni/) and
@@ -42,21 +42,40 @@ PYTHONPATH="$PWD" python tools/easymagpie_vllm_omni/scripts/convert_to_vllm.py \
 
 ### Setup the serving environment
 
-Serving needs a GPU, matching **vLLM 0.24 / vLLM-Omni 0.24** versions, and this package.
-It does not need NeMo after conversion:
+Serving needs a GPU, **vLLM 0.26.0 / vLLM-Omni 0.26.0**, and this package.
+Use a separate serving environment so its PyTorch/CUDA dependencies do not
+replace the training environment. NeMo is needed only for conversion.
+
+The requirements also pin matching FlashInfer Python and cubin packages; an
+older cubin package can fail at import even when `pip check` passes. The cubin
+release comes from the official FlashInfer wheel index declared in the requirements.
 
 ```bash
 cd tools/easymagpie_vllm_omni
-conda create -n easymagpie-vllm python=3.12 -y
-conda activate easymagpie-vllm
-pip install -r requirements.txt
-pip install -e .
+python3.12 -m venv .venv-vllm026
+source .venv-vllm026/bin/activate
+python -m pip install -r requirements.txt
+python -m pip install -e .
+python scripts/apply_runtime_patches.py --check
+python scripts/apply_runtime_patches.py
+python scripts/apply_runtime_patches.py --verify
 # optionally for notebook
-pip install ipykernel
+python -m pip install ipykernel
 python -m ipykernel install --user \
-  --name easymagpie-vllm \
-  --display-name "Python (easymagpie-vllm)"
+  --name easymagpie-vllm026 \
+  --display-name "Python (easymagpie-vllm026)"
 ```
+
+The runtime hooks are tied to the exact versions and source hashes in
+[`runtime_patches/manifest.json`](runtime_patches/manifest.json). Install them
+offline before starting workers; mismatched or partially patched installations
+are rejected. `--check` validates without writing, and `--verify` requires the
+hooks to be installed. The server launcher runs only `--verify` and does not
+modify its runtime. `Dockerfile.ci` installs and verifies the same hooks during
+the image build.
+
+See [performance options](PERFORMANCE.md) for the opt-in speedups and their
+runtime prerequisites. Their defaults remain disabled.
 
 Mamba's selective-state-update kernel requires shape- and GPU-specific tuning, so an untuned cache can give
 suboptimal performance. Reuse the same Triton/vLLM cache directories across launches so repeated runs accumulate
@@ -141,6 +160,10 @@ with a known `voice` only; use the direct `AsyncOmni` path for multi-turn raw
 user-audio history.
 
 ### Serve over HTTP and WebSocket
+
+V2 checkpoints with a trained alignment head can also return causal streaming
+token/frame and character/time dictionaries. See [TIMESTAMPS.md](TIMESTAMPS.md)
+for the opt-in deployment field, streaming response and clock conventions.
 
 ```bash
 bash ./scripts/run_server.sh ./converted_model 8091

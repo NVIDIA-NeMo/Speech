@@ -69,6 +69,18 @@ def test_deploy_configs_initialize_tokenizer_for_multimodal_profiling():
         assert lm_stage["skip_tokenizer_init"] is False
 
 
+def test_default_deploy_config_sizes_gpu_memory_explicitly_and_releases_codec_cache():
+    deploy = yaml.safe_load((EASYMAGPIE_ROOT / "deploy" / "easymagpie.yaml").read_text())
+    stages = {stage["stage_id"]: stage for stage in deploy["stages"]}
+    # An explicit KV size per stage: a ratio-based size would fill the GPU (about 70 GB for the pair).
+    for stage in stages.values():
+        assert stage["kv_cache_memory_bytes"] > 0
+        assert stage["gpu_memory_utilization"] < 0.5
+    # The codec worker is what releases the startup profiling pass's cached memory.
+    assert stages[1]["engine_extras"]["worker_cls"] == "easymagpie_vllm_omni.runner.EasyMagpieCodecGPUGenerationWorker"
+    assert stages[0]["max_num_seqs"] == stages[1]["max_num_seqs"]
+
+
 def test_offline_demo_reuses_one_engine_with_self_contained_requests():
     notebook_path = EASYMAGPIE_ROOT.parents[1] / "tutorials" / "tts" / "easymagpie_vllm_omni" / "offline_demo.ipynb"
     notebook = json.loads(notebook_path.read_text())

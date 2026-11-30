@@ -17,15 +17,19 @@ connectors:
       connector_get_max_wait_first_chunk: 3000
       connector_get_max_wait: 300
       # Native vLLM state pages retain the decoder's exact causal history.
-      # Two startup chunks provide playback headroom before steady-state streaming.
+      # A short first chunk lowers time to first audio; the second chunk restores playback headroom.
       codec_chunk_frames: 8
-      codec_startup_chunk_frames: [6, 6]
+      codec_startup_chunk_frames: [2, 6]
 
 stages:
   # Keep engine settings flat at the stage level; nested settings are not parsed.
   - stage_id: 0
-    max_num_seqs: 32
-    gpu_memory_utilization: 0.5
+    # Up to 64 concurrent streams. The KV cache is sized explicitly (4 GiB holds about 100k tokens, several
+    # times what 64 typical utterances need) instead of filling a share of the GPU, so the stage uses about
+    # 9 GB rather than about 40 GB. gpu_memory_utilization is then only a ceiling for the startup checks.
+    max_num_seqs: 64
+    gpu_memory_utilization: 0.36
+    kv_cache_memory_bytes: 4294967296
     enforce_eager: false
     async_scheduling: true
     enable_prefix_caching: false
@@ -46,8 +50,11 @@ stages:
       max_tokens: 2048
 
   - stage_id: 1
-    max_num_seqs: 32
-    gpu_memory_utilization: 0.35
+    max_num_seqs: 64
+    # The codec's per-request state is small, so 256 MiB is ample; a ratio-based size would reserve gigabytes
+    # of unused KV cache for it.
+    gpu_memory_utilization: 0.04
+    kv_cache_memory_bytes: 268435456
     # FP16 is faster, but introduces audible codec artifacts.
     dtype: float32
     enforce_eager: true
@@ -60,6 +67,9 @@ stages:
     devices: "0"
     input_connectors:
       from_stage_0: connector_of_shared_memory
+    engine_extras:
+      # Gives back the GPU memory the startup profiling pass leaves cached when EASYMAGPIE_CODEC_RELEASE_CACHE=1.
+      worker_cls: easymagpie_vllm_omni.runner.EasyMagpieCodecGPUGenerationWorker
     default_sampling_params:
       temperature: 0.0
       max_tokens: 65536

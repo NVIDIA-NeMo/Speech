@@ -24,23 +24,38 @@ def _payload(frames: int, codebooks: int = 16) -> dict:
     return {"codes": {"audio": torch.arange(frames * codebooks).view(frames, codebooks)}}
 
 
+def _fake_model():
+    model = SimpleNamespace(
+        config=SimpleNamespace(
+            num_stacked_codebooks=16,
+            frame_stacking_factor=1,
+            codebook_size=1024,
+            samples_per_frame=6,
+            samples_per_codec_frame=6,
+        )
+    )
+    model._valid_sample_count = lambda rows: EasyMagpieCodecForConditionalGeneration._valid_sample_count(model, rows)
+    return model
+
+
 def test_payload_codes_skips_active_but_unscheduled_requests():
-    model = SimpleNamespace(config=SimpleNamespace(num_stacked_codebooks=16))
+    model = _fake_model()
     infos = [_payload(2), _payload(4), _payload(1)]
     spans = [(0, 2), (2, 2), (2, 3)]
 
-    codes, frame_counts = EasyMagpieCodecForConditionalGeneration._payload_codes(
+    codes, frame_counts, valid_samples = EasyMagpieCodecForConditionalGeneration._payload_codes(
         model, infos, torch.device("cpu"), spans
     )
 
     assert codes.shape == (3, 16)
     assert frame_counts == [2, 1]
+    assert valid_samples == [12, 6]
     assert torch.equal(codes[:2], infos[0]["codes"]["audio"])
     assert torch.equal(codes[2:], infos[2]["codes"]["audio"])
 
 
 def test_payload_codes_rejects_scheduled_frame_mismatch():
-    model = SimpleNamespace(config=SimpleNamespace(num_stacked_codebooks=16))
+    model = _fake_model()
 
     with pytest.raises(ValueError, match="scheduled 1 placeholders.*2 frames"):
         EasyMagpieCodecForConditionalGeneration._payload_codes(model, [_payload(2)], torch.device("cpu"), [(0, 1)])
@@ -81,3 +96,16 @@ def test_forward_trims_terminal_control_subframes(terminal_row, expected_samples
 
     audio = output.multimodal_outputs["model_outputs"][0]
     torch.testing.assert_close(audio, torch.arange(expected_samples, dtype=torch.float32))
+
+
+def test_payload_codes_trim_terminal_chunk_on_host_without_gpu_reads():
+    model = _fake_model()
+    final = _payload(3)
+    final["codes"]["audio"][-1, :] = 1025  # control code in the last frame: that frame carries no audio
+    codes, frame_counts, valid_samples = EasyMagpieCodecForConditionalGeneration._payload_codes(
+        model, [_payload(2), final], torch.device("cpu"), None
+    )
+
+    assert frame_counts == [2, 3]
+    assert valid_samples == [12, 12]
+    assert codes.shape == (5, 16)

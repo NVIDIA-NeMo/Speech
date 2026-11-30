@@ -21,7 +21,10 @@ Configure it on a single-stage deployment with::
 from __future__ import annotations
 
 import copy
+import inspect
+import os
 import threading
+from collections import Counter
 from types import MethodType
 
 import torch
@@ -29,6 +32,26 @@ from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARAsyncScheduler
 from vllm_omni.core.sched.omni_generation_scheduler import OmniGenerationScheduler
 from vllm_omni.distributed.omni_connectors.transfer_adapter.chunk_transfer_adapter import OmniChunkTransferAdapter
+
+
+def _omni_corrects_segment_stop() -> bool:
+    """True when vLLM-Omni's own segment-stop handler already discards the in-flight async tokens and rolls back.
+
+    vLLM-Omni 0.24 hardcoded ``async_tokens_to_discard = 1`` and never rolled ``num_computed_tokens`` back, which the
+    stop correction below repairs. vLLM-Omni 0.26 discards exactly the outstanding tokens and rolls back by the same
+    amount, so applying the correction again subtracts that count twice and the resumed request regenerates positions it
+    had already produced (repeated words at chunk boundaries). ``EASYMAGPIE_SEGMENT_STOP_CORRECTION`` forces the
+    behaviour: ``on`` always applies the correction, ``off`` never does, ``auto`` (default) detects it from the source.
+    """
+    mode = os.environ.get("EASYMAGPIE_SEGMENT_STOP_CORRECTION", "auto").lower()
+    if mode == "on":
+        return False
+    if mode == "off":
+        return True
+    try:
+        return "outstanding_async_tokens" in inspect.getsource(OmniARAsyncScheduler.update_from_output)
+    except (OSError, TypeError):
+        return False
 
 
 class EasyMagpieARAsyncScheduler(OmniARAsyncScheduler):
@@ -66,6 +89,133 @@ class EasyMagpieARAsyncScheduler(OmniARAsyncScheduler):
     branch), then drop this override.
     """
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Opt-in v1 admission policy: separate prefill and decode steps so cold prefills do not stall running streams.
+        self.phase_admission_enabled = os.environ.get("EASYMAGPIE_PHASE_ADMISSION", "0") == "1"
+        self.phase_admission_phase = "mixed"
+        self.phase_admission_force_decode = False
+        self.phase_admission_throttled = False
+        self.phase_admission_counts = Counter()
+        if self.phase_admission_enabled and getattr(self, "_easymagpie_phase_hooks_version", None) != 1:
+            raise RuntimeError("phase admission requires the version-1 scheduler eligibility hooks")
+        self.admission_decode_fence = None
+        if os.environ.get("EASYMAGPIE_ADMISSION_DECODE_FENCE", "0") == "1":
+            from .admission_fence import AdmissionDecodeFence
+
+            self.admission_decode_fence = AdmissionDecodeFence(self)
+
+    def schedule(self, throttle_prefills: bool = False):
+        return self._schedule_admission(throttle_prefills)
+
+    def _schedule_admission(self, throttle_prefills: bool = False):
+        if not getattr(self, "phase_admission_enabled", False):
+            return super().schedule(throttle_prefills)
+        self.phase_admission_throttled = throttle_prefills
+        fence = getattr(self, "admission_decode_fence", None)
+        try:
+            output = super().schedule(throttle_prefills)
+        except BaseException:
+            if fence is not None:
+                fence.clear("schedule_errors")
+            raise
+        phase = self.phase_admission_phase
+        self.phase_admission_counts[f"{phase}_steps"] += 1
+        self.phase_admission_counts[f"{phase}_requests"] += len(output.num_scheduled_tokens)
+        self.phase_admission_counts[f"{phase}_tokens"] += output.total_num_scheduled_tokens
+        if not output.num_scheduled_tokens:
+            self.phase_admission_counts[f"{phase}_empty_steps"] += 1
+        # An admission attempt cannot indefinitely prevent existing streams from decoding.
+        self.phase_admission_force_decode = phase == "prefill"
+        if fence is not None:
+            fence.after_schedule(self, output)
+        return output
+
+    def _should_defer_waiting_admission(self) -> bool:
+        return self._select_admission_phase()
+
+    def _select_admission_phase(self) -> bool:
+        parent_defer = super()._should_defer_waiting_admission()
+        if not getattr(self, "phase_admission_enabled", False):
+            return parent_defer
+        self.phase_admission_phase = "mixed"
+        unsupported = (
+            self.phase_admission_throttled
+            or self.num_spec_tokens != 0
+            or self.num_sampled_tokens_per_step != 1
+            or self.parallel_config.pipeline_parallel_size != 1
+            or self.connector is not None
+            or self.ec_connector is not None
+            or self.vllm_config.model_config.stage_id != 0
+        )
+        if unsupported:
+            self.phase_admission_counts["unsupported_fallback_steps"] += 1
+            fence = getattr(self, "admission_decode_fence", None)
+            if fence is not None:
+                fence.clear("released_unsupported")
+            return parent_defer
+
+        def has_work(request):
+            return (
+                request.status == RequestStatus.RUNNING
+                and self.current_step + 1 >= request.next_decode_eligible_step
+                and request.num_tokens_with_spec + request.num_output_placeholders > request.num_computed_tokens
+                and not (
+                    request.num_output_placeholders > 0
+                    and request.num_computed_tokens + 2 - request.num_output_placeholders
+                    >= request.num_prompt_tokens + request.max_tokens
+                )
+            )
+
+        running_prefill = False
+        running_decode = False
+        for request in self.running:
+            if has_work(request):
+                if self._phase_request_is_prefill(request):
+                    running_prefill = True
+                else:
+                    running_decode = True
+        admission_space = len(self.running) + self.num_waiting_for_streaming_input < self.max_num_running_reqs
+        waiting_prefill = admission_space and bool(self.waiting or self.skipped_waiting) and not parent_defer
+        fence = getattr(self, "admission_decode_fence", None)
+        fence_decode = fence.select(self, has_work, waiting_prefill) if fence is not None else False
+        if running_decode and (self.phase_admission_force_decode or fence_decode):
+            self.phase_admission_phase = "decode"
+        elif running_prefill or waiting_prefill:
+            self.phase_admission_phase = "prefill"
+        else:
+            self.phase_admission_phase = "decode"
+        return parent_defer
+
+    def _phase_request_is_prefill(self, request: Request) -> bool:
+        pending_tokens = request.num_tokens_with_spec + request.num_output_placeholders - request.num_computed_tokens
+        return request.is_prefill_chunk or pending_tokens > 1
+
+    def _is_running_request_eligible(self, request: Request) -> bool:
+        return self._phase_running_eligible(request)
+
+    def _phase_running_eligible(self, request: Request) -> bool:
+        phase = getattr(self, "phase_admission_phase", "mixed")
+        if not getattr(self, "phase_admission_enabled", False) or phase == "mixed":
+            return True
+        return self._phase_request_is_prefill(request) == (phase == "prefill")
+
+    def _can_schedule_waiting_requests(self) -> bool:
+        return not getattr(self, "phase_admission_enabled", False) or self.phase_admission_phase != "decode"
+
+    def phase_admission_status(self) -> dict:
+        return {
+            "enabled": self.phase_admission_enabled,
+            "phase": self.phase_admission_phase,
+            "force_decode_next": self.phase_admission_force_decode,
+            "counts": dict(self.phase_admission_counts),
+            "decode_fence": (
+                self.admission_decode_fence.status()
+                if getattr(self, "admission_decode_fence", None) is not None
+                else {"enabled": False}
+            ),
+        }
+
     def add_request(self, request: Request) -> None:
         session = self.requests.get(request.request_id)
         if (
@@ -95,6 +245,8 @@ class EasyMagpieARAsyncScheduler(OmniARAsyncScheduler):
 
         super().add_request(request)
 
+    _omni_corrects_stop = _omni_corrects_segment_stop()
+
     def _update_request_with_output(self, request: Request, new_token_ids):
         new_token_ids, stopped = super()._update_request_with_output(request, new_token_ids)
         if stopped:
@@ -115,8 +267,9 @@ class EasyMagpieARAsyncScheduler(OmniARAsyncScheduler):
         try:
             outputs = super().update_from_output(scheduler_output, model_runner_output)
             for request, snap in self._emp_stopped_this_step:
-                # Only correct resumable stops where omni actually armed a discard.
-                if getattr(request, "async_tokens_to_discard", 0) > 0:
+                # Only correct resumable stops where omni actually armed a discard, and only when omni has not already
+                # corrected the accounting itself (0.26): doing both would roll the request back twice.
+                if not self._omni_corrects_stop and getattr(request, "async_tokens_to_discard", 0) > 0:
                     request.async_tokens_to_discard = snap
                     if snap > 0:
                         request.num_computed_tokens -= snap
@@ -190,8 +343,16 @@ def _set_segment_finished(outputs, request_id: str, value: bool) -> None:
                 output.is_segment_finished = value
 
 
+def _payload_audio(info):
+    """The acoustic-code tensor held in a request's connector payload, or ``None``."""
+    codes = info.get("codes") if isinstance(info, dict) else None
+    audio = codes.get("audio") if isinstance(codes, dict) else None
+    return audio if isinstance(audio, torch.Tensor) else None
+
+
 def _poll_native_codec_chunk_unlocked(adapter: OmniChunkTransferAdapter, request: Request) -> bool:
     """Receive a chunk without resetting the vLLM state-cache position."""
+    audio_before_poll = _payload_audio(getattr(request, "additional_information", None))
     old_num_computed_tokens = request.num_computed_tokens
     # Async-chunk prewarm may install one unscheduled placeholder before the
     # first real payload. Only tokens with materialized state are retained.
@@ -218,7 +379,17 @@ def _poll_native_codec_chunk_unlocked(adapter: OmniChunkTransferAdapter, request
             adapter._finished_load_reqs.add(request.request_id)
         return segment_boundary_received
 
-    frames = _codec_payload_frames(request.additional_information, adapter._easymagpie_num_quantizers)
+    # vLLM-Omni 0.26 merges a received payload into ``additional_information`` and skips the ``codes`` entry when the
+    # payload carries no codes (a segment-boundary marker, or an empty terminal payload), so the previous chunk's codes
+    # stay in place. Counting frames from that field would schedule the previous chunk a second time (about 0.5 s of
+    # repeated audio per request). Only codes delivered by this poll, a new tensor, count as frames.
+    audio_after_poll = _payload_audio(request.additional_information)
+    delivered_new_codes = audio_after_poll is not None and audio_after_poll is not audio_before_poll
+    frames = (
+        _codec_payload_frames(request.additional_information, adapter._easymagpie_num_quantizers)
+        if delivered_new_codes
+        else 0
+    )
     placeholders = [0] * frames
     request.prompt_token_ids = old_prompt + placeholders
     request._all_token_ids[:] = old_all_token_ids + placeholders

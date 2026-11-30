@@ -674,10 +674,16 @@ class NemotronTTSBase(ModelPT):
     def _init_attention_readout(self, cfg):
         """Construct a passive readout over every main-backbone attention head."""
         self.attention_readout_config = dict(cfg.get('attention_readout') or {})
+        freeze_tts = self.attention_readout_config.get('freeze_tts', False)
+        if type(freeze_tts) is not bool:
+            raise ValueError('attention_readout.freeze_tts must be a boolean')
         if not getattr(self, 'use_attention_readout', False):
+            if freeze_tts:
+                raise ValueError('attention_readout.freeze_tts requires use_attention_readout=true')
             return
         defaults = dict(
             detach_inputs=True,
+            freeze_tts=False,
             hidden_size=144,
             loss_weight=0.1,
             query_chunk_size=128,
@@ -698,6 +704,8 @@ class NemotronTTSBase(ModelPT):
         weight = settings['loss_weight']
         if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not math.isfinite(weight) or weight < 0:
             raise ValueError('attention_readout.loss_weight must be finite and nonnegative')
+        if freeze_tts and weight == 0:
+            raise ValueError('attention_readout.freeze_tts requires a positive attention_readout.loss_weight')
         layers = sum(kind == 'attention' for kind in self.decoder.config.layers_block_type)
         self.attention_readout_config = settings
         # Auxiliary initialization must not change the TTS initialization/dropout RNG sequence.
@@ -1056,6 +1064,8 @@ class NemotronTTSBase(ModelPT):
                     excluded_param_ids.add(id(param))
 
         trainable_params = [p for p in self.parameters() if id(p) not in excluded_param_ids]
+        if getattr(self, 'attention_readout_config', {}).get('freeze_tts', False):
+            trainable_params = [p for p in trainable_params if p.requires_grad]
 
         logging.info(
             f"setup_optimizer_param_groups: {len(trainable_params)} params in optimizer, "

@@ -125,6 +125,31 @@ Its three additional controls are `ATTENTION_READOUT_USE_QK_ADAPTERS`,
 `VAL_CHECK_INTERVAL` can shorten pilot validation while its production default
 remains 10,000 steps. Existing recipes, experiment names, and pins are unchanged.
 
+### Train only the readout
+
+To add alignment to a converged TTS checkpoint, enable the readout and freeze the
+existing model with one additional parameter:
+
+```bash
+++model.use_attention_readout=true \
+++model.attention_readout.freeze_tts=true
+```
+
+`freeze_tts` defaults to `false` and works with either readout variant. When
+enabled, only the attention readout, including its optional Q/K adapters and
+fusion, has trainable parameters. Existing TTS modules stay in evaluation mode
+through training-mode changes, keeping dropout disabled and running statistics
+fixed. The optimized objective is the weighted readout loss; ordinary TTS losses
+remain available as diagnostics. The Q/K configuration above trains 1,479,926
+parameters.
+
+Select the converged checkpoint with `pretrained_model` and start a new experiment
+when switching from joint SFT, because the optimizer parameter groups change.
+The `_no_AML_attention_readout_qk_adapters_frozen_tts.sub` comparison recipe
+enables this mode and exposes `ATTENTION_READOUT_FREEZE_TTS`. It preserves the
+Q/K-adapter recipe's data, precision, learning rate, and validation cadence.
+Existing recipes and their pins remain unchanged.
+
 ## ASR word-start attention
 
 Enable sparse attention supervision from the frozen ASR aligner's word onsets:

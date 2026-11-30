@@ -248,6 +248,26 @@ class NemotronTTSModel(NemotronTTSBase):
             self._utmos_calculator = UTMOSv2Calculator(device='cpu')
             logging.info("UTMOSv2 calculator initialized for validation naturalness scoring")
 
+        self._freeze_tts_for_attention_readout()
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        if getattr(self, 'attention_readout_config', {}).get('freeze_tts', False):
+            for name, module in self.named_children():
+                if name != 'attention_readout':
+                    module.eval()
+        return self
+
+    def _freeze_tts_for_attention_readout(self):
+        """Train the attention readout while preserving the existing TTS parameters and buffers."""
+        if not getattr(self, 'attention_readout_config', {}).get('freeze_tts', False):
+            return
+        self.requires_grad_(False)
+        self.attention_readout.requires_grad_(True)
+        self.train(self.training)
+        count = sum(parameter.numel() for parameter in self.attention_readout.parameters())
+        logging.info(f'Frozen TTS for attention readout training: {count:,} trainable parameters')
+
     def restore_from_pretrained_checkpoint(self, checkpoint_path):
         super().restore_from_pretrained_checkpoint(checkpoint_path)
         # An explicitly selected acoustic teacher takes precedence over a
@@ -2950,6 +2970,9 @@ class NemotronTTSModel(NemotronTTSBase):
                     * alignment.metrics['loss_scale']
                     * attention_alignment_loss
                 )
+
+        if use_readout and self.attention_readout_config.get('freeze_tts', False):
+            loss = self.attention_readout_config['loss_weight'] * readout_loss
 
         return ProcessBatchOutput(
             loss=loss,

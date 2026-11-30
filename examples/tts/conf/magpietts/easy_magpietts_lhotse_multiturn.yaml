@@ -35,6 +35,7 @@ model:
   use_attention_readout: false
   attention_readout:
     detach_inputs: true
+    freeze_tts: false
     hidden_size: 144
     loss_weight: 0.1
     query_chunk_size: 128

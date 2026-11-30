@@ -8,7 +8,7 @@ import pytest
 import torch
 from omegaconf import OmegaConf
 
-from nemo.collections.tts.models.nemotron_tts.v2.base import TrainingMode
+from nemo.collections.tts.models.nemotron_tts.v2.base import NemotronTTSBase, TrainingMode
 from nemo.collections.tts.models.nemotron_tts.v2.model import NemotronTTSModel
 from nemo.collections.tts.modules.attention_alignment import AttentionAlignmentTurn, AttentionReadoutRequest
 from nemo.core.classes import ModelPT
@@ -29,6 +29,7 @@ def test_readout_defaults_preserve_the_tts_random_generator_state():
     assert torch.equal(torch.random.get_rng_state(), before)
     assert model.attention_readout_config == dict(
         detach_inputs=True,
+        freeze_tts=False,
         hidden_size=144,
         loss_weight=0.1,
         query_chunk_size=128,
@@ -92,12 +93,13 @@ def test_readout_loss_gradient_isolation_is_configurable_for_all_backbone_attent
 
 
 @pytest.mark.parametrize('qk_adapters', [False, True])
-def test_bf16_true_readout_retains_finite_fp32_loss_and_detached_backbone(qk_adapters):
-    model = _readout_model(qk_adapters=qk_adapters).to(dtype=torch.bfloat16)
+@pytest.mark.parametrize('freeze_tts', [False, True])
+def test_bf16_true_readout_retains_finite_fp32_loss_and_detached_backbone(qk_adapters, freeze_tts):
+    model = _readout_model(qk_adapters=qk_adapters, freeze_tts=freeze_tts).to(dtype=torch.bfloat16)
     with patch(MAPPING, side_effect=_anchors):
         output = model.process_batch(**_inputs(model), timestamp_batch=_batch(), mode='val')
     assert output.attention_readout_loss.dtype == torch.float32 and torch.isfinite(output.attention_readout_loss)
-    output.attention_readout_loss.backward()
+    (output.loss if freeze_tts else output.attention_readout_loss).backward()
     assert any(_nonzero(parameter.grad) for parameter in model.attention_readout.parameters())
     assert all(
         parameter.grad is None or torch.isfinite(parameter.grad).all()
@@ -108,6 +110,93 @@ def test_bf16_true_readout_retains_finite_fp32_loss_and_detached_backbone(qk_ada
         for name, parameter in model.named_parameters()
         if not name.startswith('attention_readout.')
     )
+
+
+@pytest.mark.parametrize('qk_adapters', [False, True])
+@pytest.mark.parametrize('detach_inputs', [False, True])
+def test_frozen_tts_keeps_only_readout_in_optimizer_and_preserves_all_other_state(qk_adapters, detach_inputs):
+    model = _readout_model(qk_adapters=qk_adapters, detach_inputs=detach_inputs)
+    model.frozen_probe = torch.nn.Sequential(torch.nn.BatchNorm1d(2), torch.nn.Dropout(0.75))
+    model.attention_readout_config['freeze_tts'] = True
+    model._freeze_tts_for_attention_readout()
+    model.setup_optimizer_param_groups()
+    parameters = model._optimizer_param_groups[0]['params']
+    assert {id(parameter) for parameter in parameters} == {
+        id(parameter) for parameter in model.attention_readout.parameters()
+    }
+    assert all(
+        parameter.requires_grad is name.startswith('attention_readout.')
+        for name, parameter in model.named_parameters()
+    )
+    frozen = {
+        name: value.detach().clone()
+        for name, value in (dict(model.named_parameters()) | dict(model.named_buffers())).items()
+        if not name.startswith('attention_readout.')
+    }
+    before = {name: value.detach().clone() for name, value in model.attention_readout.named_parameters()}
+    optimizer = torch.optim.AdamW(model._optimizer_param_groups, lr=1e-3, weight_decay=0.1)
+    for _ in range(3):
+        assert model.eval() is model and not model.attention_readout.training
+        assert model.train() is model and model.training and model.attention_readout.training
+        assert all(not child.training for name, child in model.named_children() if name != 'attention_readout')
+        model.frozen_probe(torch.randn(4, 2))
+        optimizer.zero_grad(set_to_none=True)
+        with patch(MAPPING, side_effect=_anchors):
+            output = model.process_batch(**_inputs(model), timestamp_batch=_batch(), mode='train')
+        torch.testing.assert_close(
+            output.loss, model.attention_readout_config['loss_weight'] * output.attention_readout_loss
+        )
+        assert output.codebook_loss is not None and output.acoustic_codes_predictor_loss is not None
+        output.loss.backward()
+        assert all(
+            parameter.grad is None
+            for name, parameter in model.named_parameters()
+            if not name.startswith('attention_readout.')
+        )
+        optimizer.step()
+    current = dict(model.named_parameters()) | dict(model.named_buffers())
+    for name, expected in frozen.items():
+        torch.testing.assert_close(current[name], expected, atol=0, rtol=0, msg=name)
+    assert any(
+        not torch.equal(parameter, before[name]) for name, parameter in model.attention_readout.named_parameters()
+    )
+
+
+def test_default_optimizer_groups_keep_their_membership_when_other_parameters_are_frozen():
+    model = _readout_model(qk_adapters=True)
+    model.setup_optimizer_param_groups()
+    expected = [id(parameter) for parameter in model._optimizer_param_groups[0]['params']]
+    parameter = next(model.decoder.parameters())
+    parameter.requires_grad_(False)
+    model.setup_optimizer_param_groups()
+    assert [id(value) for value in model._optimizer_param_groups[0]['params']] == expected
+    assert id(parameter) in expected
+
+
+def test_constructor_freezes_training_modules_created_after_the_base_model():
+    cfg = OmegaConf.create(dict(feature_masking=dict(_target_='torch.nn.BatchNorm1d', num_features=2)))
+
+    def base_init(model, cfg, trainer=None):
+        torch.nn.Module.__init__(model)
+        model._cfg = cfg
+        model.use_attention_readout = True
+        model.attention_readout_config = dict(freeze_tts=True)
+        model.attention_readout = torch.nn.Linear(2, 2)
+        model.decoder = torch.nn.Linear(2, 2)
+        model.timestamp_head_config = model.ctc_timestamp_head_config = model.tts_ctc_head_config = {}
+
+    with (
+        patch.object(NemotronTTSBase, '__init__', base_init),
+        patch('nemo.collections.tts.models.nemotron_tts.v2.model.init_training_alignment'),
+        patch.object(NemotronTTSModel, '_init_asr_word_start_attention'),
+    ):
+        model = NemotronTTSModel(cfg)
+    assert isinstance(model.feature_masking, torch.nn.BatchNorm1d)
+    assert not model.feature_masking.training
+    assert all(not parameter.requires_grad for parameter in model.feature_masking.parameters())
+    assert all(not parameter.requires_grad for parameter in model.decoder.parameters())
+    assert model.training and model.attention_readout.training
+    assert all(parameter.requires_grad for parameter in model.attention_readout.parameters())
 
 
 @pytest.mark.parametrize('qk_adapters', [False, True])
@@ -365,8 +454,11 @@ def test_dense_readout_targets_recover_packed_turns_and_apply_context_and_speech
 
 @pytest.mark.parametrize('reason', ['teacher', 'mapping', 'cropped', 'dropout'])
 @pytest.mark.parametrize('qk_adapters', [False, True])
-def test_missing_readout_supervision_is_a_finite_head_connected_zero_without_backbone_gradients(reason, qk_adapters):
-    model = _readout_model(qk_adapters=qk_adapters)
+@pytest.mark.parametrize('freeze_tts', [False, True])
+def test_missing_readout_supervision_is_a_finite_head_connected_zero_without_backbone_gradients(
+    reason, qk_adapters, freeze_tts
+):
+    model = _readout_model(qk_adapters=qk_adapters, freeze_tts=freeze_tts)
     prepare = model._prepare_asr_word_start_attention
     batch = _batch()
     if reason == 'teacher':
@@ -386,7 +478,9 @@ def test_missing_readout_supervision_is_a_finite_head_connected_zero_without_bac
     ):
         output = model.process_batch(**_inputs(model), timestamp_batch=batch, mode='val')
     assert torch.isfinite(output.attention_readout_loss) and output.attention_readout_loss == 0
-    output.attention_readout_loss.backward()
+    if freeze_tts:
+        assert output.loss == 0 and output.loss.requires_grad
+    (output.loss if freeze_tts else output.attention_readout_loss).backward()
     assert all(
         parameter.grad is not None and parameter.grad.eq(0).all() for parameter in model.attention_readout.parameters()
     )
@@ -450,8 +544,9 @@ def test_passive_streaming_readout_returns_incremental_frames_without_asr_or_aud
     assert not observed._timestamp_teacher.calls
 
 
-def test_policy_scoring_and_unrecorded_streaming_do_not_capture_readout_features_or_load_asr():
-    model = _readout_model().eval()
+@pytest.mark.parametrize('freeze_tts', [False, True])
+def test_policy_scoring_and_unrecorded_streaming_do_not_capture_readout_features_or_load_asr(freeze_tts):
+    model = _readout_model(freeze_tts=freeze_tts).eval()
     with (
         patch.object(model, '_get_timestamp_teacher', side_effect=AssertionError('Inference loaded ASR')),
         patch.object(model.attention_readout, 'forward', side_effect=AssertionError('Unrequested readout ran')),
@@ -470,6 +565,8 @@ def test_policy_scoring_and_unrecorded_streaming_do_not_capture_readout_features
     [
         ('detach_inputs', 'true'),
         ('detach_inputs', 1),
+        ('freeze_tts', 'true'),
+        ('freeze_tts', 1),
         ('hidden_size', 0),
         ('hidden_size', True),
         ('query_chunk_size', -1),
@@ -492,15 +589,26 @@ def test_enabled_readout_rejects_invalid_configuration(option, value):
         model._init_attention_readout(OmegaConf.create(dict(attention_readout={option: value})))
 
 
+@pytest.mark.parametrize('enabled,loss_weight', [(False, 0.1), (True, 0.0)])
+def test_frozen_tts_requires_enabled_readout_with_nonzero_training_loss(enabled, loss_weight):
+    model = _anchor_model(enabled=False)
+    model.use_attention_readout = enabled
+    with pytest.raises(ValueError):
+        model._init_attention_readout(
+            OmegaConf.create(dict(attention_readout=dict(freeze_tts=True, loss_weight=loss_weight)))
+        )
+
+
 @pytest.mark.parametrize('qk_adapters', [False, True])
-def test_readout_weights_are_checkpointed_and_restored_without_loading_teacher(tmp_path, qk_adapters):
-    model = _readout_model(qk_adapters=qk_adapters)
+@pytest.mark.parametrize('freeze_tts', [False, True])
+def test_readout_weights_are_checkpointed_and_restored_without_loading_teacher(tmp_path, qk_adapters, freeze_tts):
+    model = _readout_model(qk_adapters=qk_adapters, freeze_tts=freeze_tts)
     with torch.no_grad():
         for parameter in model.attention_readout.parameters():
             parameter.add_(0.125)
     path = tmp_path / 'readout.pt'
     torch.save(model.state_dict(), path)
-    restored = _readout_model(qk_adapters=qk_adapters)
+    restored = _readout_model(qk_adapters=qk_adapters, freeze_tts=freeze_tts)
     with (
         patch('nemo.collections.tts.models.nemotron_tts.v2.base.check_text_embedding_matches_tokenizer'),
         patch.object(restored, '_get_timestamp_teacher', side_effect=AssertionError('Restore loaded ASR')),
@@ -509,6 +617,13 @@ def test_readout_weights_are_checkpointed_and_restored_without_loading_teacher(t
     assert any(name.startswith('attention_readout.') for name in restored.state_dict())
     for name, value in model.attention_readout.state_dict().items():
         torch.testing.assert_close(restored.attention_readout.state_dict()[name], value, atol=0, rtol=0)
+    if freeze_tts:
+        restored.train()
+        assert all(
+            parameter.requires_grad is name.startswith('attention_readout.')
+            for name, parameter in restored.named_parameters()
+        )
+        assert all(not child.training for name, child in restored.named_children() if name != 'attention_readout')
     assert not restored._timestamp_teacher.calls
 
 
@@ -564,7 +679,7 @@ def test_readout_waveform_requirements_are_available_before_modelpt_constructs_d
         assert dataset.call_args.kwargs['load_cached_codes_if_available'] is False
 
 
-def _readout_model(*, enabled=True, detach_inputs=True, multiturn=False, qk_adapters=False):
+def _readout_model(*, enabled=True, detach_inputs=True, multiturn=False, qk_adapters=False, freeze_tts=False):
     model = _anchor_model(enabled=False, multiturn=multiturn)
     model.use_attention_readout = enabled
     model._init_attention_readout(
@@ -572,6 +687,7 @@ def _readout_model(*, enabled=True, detach_inputs=True, multiturn=False, qk_adap
             dict(
                 attention_readout=dict(
                     detach_inputs=detach_inputs,
+                    freeze_tts=freeze_tts,
                     hidden_size=8,
                     loss_weight=0.2,
                     query_chunk_size=2,
@@ -582,6 +698,7 @@ def _readout_model(*, enabled=True, detach_inputs=True, multiturn=False, qk_adap
             )
         )
     )
+    model._freeze_tts_for_attention_readout()
     return model
 
 

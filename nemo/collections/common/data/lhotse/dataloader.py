@@ -39,7 +39,7 @@ from lhotse.dataset import (
 )
 from lhotse.dataset.dataloading import resolve_seed
 from lhotse.dataset.sampling.base import CutSampler, SamplingConstraint, TimeConstraint
-from lhotse.lazy import IteratorNode, LazyFlattener
+from lhotse.lazy import IteratorNode, LazyFlattener, supports_graph_restore
 from lhotse.utils import fix_random_seed
 from omegaconf import DictConfig, OmegaConf
 
@@ -58,7 +58,9 @@ from nemo.collections.common.data.lhotse.sampling import (
     BucketingFilter,
     CERFilter,
     ContextSpeakerSimilarityFilter,
+    CustomFieldFilter,
     DurationFilter,
+    DurationTokenBinsFilter,
     FixedBucketBatchSizeConstraint2D,
     MultimodalFixedBucketBatchSizeConstraint2D,
     MultimodalSamplingConstraint,
@@ -172,6 +174,10 @@ class LhotseDataLoadingConfig:
     max_duration: float | None = float("inf")
     min_tps: int = -1  # allowed tokens per second (audio-only)
     max_tps: Any = float("inf")  # float | list[float]
+    # Keeps the cuts that fit one of these (max duration, max tokens) bins under the rule of strict 2D bucketing,
+    # without bucketing by them; the format of two-dimensional bucket_duration_bins for audio.
+    # A max_tps list is applied per bin as 2D bucketing applies it.
+    filter_duration_bins: Any = None  # list[list[float]] | None = None
     #   * Text input
     min_tokens: int | None = None
     max_tokens: int | None = None
@@ -189,6 +195,16 @@ class LhotseDataLoadingConfig:
 
     # 2.4 Filters on validation status. If the validation status is not "pass", the cut will be filtered out.
     keep: str = "pass"
+
+    # 2.5 Filter on custom fields of a cut (``cut.custom``; for NeMo manifests, the additional keys
+    # of a row, plus the tags of input_cfg).
+    # Maps a field name to its condition: a value to keep, e.g. {verified: true},
+    # or operators with operands (eq, neq, gt, ge, lt, le, in), e.g. {snr: {gt: 5.0, le: 10.5}}.
+    # A cut is kept when all conditions hold. A cut without the field is kept,
+    # unless the condition sets keep_if_missing: false.
+    # Unlike ``_skipme`` in a NeMo manifest row, which the reader applies before it builds the cut,
+    # this selects per config and after the reader; see docs/source/dataloaders.rst for when to use which.
+    custom_field_filter: dict[str, Any] | None = None
 
     # 3. Supported existing NeMo options.
     shuffle: bool = False
@@ -733,6 +749,17 @@ def get_lhotse_dataloader_from_multi_config(
         top_level_config["seed"] = resolve_seed(top_level_config["seed"])
         return OmegaConf.create({k: top_level_config.get(k, defaults[k]) for k in overwriting_opts})
 
+    if top_level_config.get("custom_field_filter") is not None:
+        raise ValueError(
+            "custom_field_filter is not shared by the sub-configs of a multi_config setup; "
+            "set it in each sub-config it should apply to."
+        )
+    if top_level_config.get("filter_duration_bins") is not None:
+        raise ValueError(
+            "filter_duration_bins is not shared by the sub-configs of a multi_config setup; "
+            "set it in each sub-config it should apply to."
+        )
+
     shared_opts = gather_shared_opts()
     dataset = configure_dataset_audio_loading(dataset, shared_opts.fault_tolerant_audio_loading)
     dataset = configure_dataset_checkpointed_rng(dataset, shared_opts.use_stateful_dataloader, rank=global_rank)
@@ -832,6 +859,10 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
     use_iterable_dataset = determine_use_iterable_dataset(use_iterable_dataset, config)
     source_cuts = cuts
 
+    # Custom field filtering comes first, so that rejected cuts are not tokenized.
+    if config.custom_field_filter:
+        cuts = cuts.filter(CustomFieldFilter(config.custom_field_filter))
+
     # Map-style + StatefulDataLoader requires shard_seed to be a fixed integer:
     #   * On the map path, cross-rank de-duplication is by ``rank/world_size``
     #     index slicing (passed below to DynamicBucketingSampler/DynamicCutSampler),
@@ -920,15 +951,23 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
     # 2. Optional augmentations.
     # 2.a. Noise mixing.
     if config.noise_path is not None:
-        noise = guess_parse_cutset(config.noise_path)
+        # With use_stateful_dataloader, the noise shards are shuffled with the data's shard_seed (unless noise_path
+        # sets its own), so the noise order, and therefore the mixed audio, is reproducible and replayed exactly on
+        # resume. Without it, the noise keeps its own default shard_seed, as before.
+        noise_shard_seed = config.shard_seed if config.use_stateful_dataloader else None
+        noise = guess_parse_cutset(config.noise_path, shard_seed=noise_shard_seed)
         # make sure the noise is resampled to the same sample rate as the audio cuts
-        noise = noise.resample(config.sample_rate)
+        noise = _mixable_noise(noise.resample(config.sample_rate))
+        # preserve_id="left": a noisy cut keeps its source cut's ID. Otherwise Lhotse draws the ID from a
+        # process-global UUID stream that isn't part of the dataloader state, so IDs (and any per-cut seed
+        # derived from them) would differ between an uninterrupted run and a resumed one.
         cuts = cuts.mix(
             cuts=noise,
             snr=tuple(config.noise_snr),
             mix_prob=config.noise_mix_prob,
             seed=config.shard_seed,
             random_mix_offset=True,
+            preserve_id="left",
         )
 
     # 2.b. On-the-fly speed perturbation.
@@ -987,6 +1026,13 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
     if tokenizer is not None and config.pretokenize:
         cuts = cuts.filter(TokenPerSecondFilter(config.min_tps, config.max_tps))
         cuts = cuts.filter(TokenPerTokenFilter(config.min_tpt, config.max_tpt))
+    if config.filter_duration_bins is not None:
+        cuts = cuts.filter(
+            DurationTokenBinsFilter(
+                config.filter_duration_bins,
+                max_tps=config.max_tps if isinstance(config.max_tps, Sequence) else None,
+            )
+        )
 
     # Select the strategy customizing Lhotse sampler behaviour.
     # Provides support for dynamic batch sizes, multimodal dataloading, 2D bucketing, etc.
@@ -1563,3 +1609,34 @@ def _find_fixed_order_sources(node, randomized: bool, int_seed_origin: Optional[
     elif int_seed_origin is not None and not randomized:
         found.append(int_seed_origin)
     return found
+
+
+def _mixable_noise(noise: CutSet) -> CutSet:
+    """
+    Make a noise CutSet usable by ``CutSet.mix``.
+
+    Lhotse's ``LazyCutMixer`` samples indexed, graph-restorable noise by index, which needs the noise length. Tarred
+    and Shar noise is repeated indefinitely by default (and blends may be weighted or stream-bounded), so such a noise
+    CutSet can have no length, and mixing then fails on the first batch with "... is an infinite iterator". Only
+    that case is changed: the noise is mixed as a stream, which keeps the configured repetition, weights and
+    ``max_open_streams``. Every other noise CutSet is returned unchanged, whatever ``use_stateful_dataloader`` is.
+    """
+    if not noise.is_lazy or not (
+        getattr(noise.data, "is_indexed", False) and supports_graph_restore(noise.data, require_length=True)
+    ):
+        return noise
+    try:
+        len(noise.data)
+    except TypeError:
+        return CutSet(_StreamingNoise(noise.data))
+    return noise
+
+
+class _StreamingNoise(IteratorNode):
+    """Iterates over an (infinite) indexed CutSet graph without exposing its random access to ``LazyCutMixer``."""
+
+    def __init__(self, source):
+        self.source = source
+
+    def __iter__(self):
+        yield from self.source

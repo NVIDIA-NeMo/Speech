@@ -1,5 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Focused tests for the NemotronTTS v2 architecture adapter."""
 from __future__ import annotations
 
@@ -8,7 +20,11 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("vllm")
 
-from easymagpie_vllm_omni.acoustic_predictor import CodecLatentAudioEmbedder  # noqa: E402
+from easymagpie_vllm_omni import acoustic_predictor  # noqa: E402
+from easymagpie_vllm_omni.acoustic_predictor import (  # noqa: E402
+    CodecLatentAudioEmbedder,
+    EasyMagpieAcousticCodesPredictor,
+)
 from easymagpie_vllm_omni.config import EasyMagpieOmniArch  # noqa: E402
 
 
@@ -65,3 +81,70 @@ def test_codec_latent_audio_embedder_matches_fsq_projection_and_special_rows():
         + embedder.audio_special_embeddings.weight[1]
     )
     torch.testing.assert_close(embedder.embed_audio_frame(special_codes), expected_special)
+
+
+@pytest.fixture
+def v2_predictor(monkeypatch, vllm_config_factory):
+    class RecordingBlock(torch.nn.Module):
+        def __init__(self, *, codebook_index, num_output_tokens, **_):
+            super().__init__()
+            self.codebook_indices = (codebook_index,)
+            self.num_codes = 1
+            self.num_output_tokens = num_output_tokens
+            self.logits_calls = 0
+
+        def forward(self, hidden, positions):
+            self.hidden = hidden
+            self.positions = positions
+            return hidden
+
+        def compute_logits(self, hidden):
+            self.logits_calls += 1
+            winner = 3 if self.codebook_indices == (0,) else self.num_output_tokens - 1
+            logits = hidden.new_full((hidden.shape[0], 1, self.num_output_tokens), -100.0)
+            logits[..., winner] = 100.0
+            return logits
+
+    monkeypatch.setattr(acoustic_predictor, "AcousticCodesPredictorBlock", RecordingBlock)
+    config = vllm_config_factory(**vars(_v2_arch()), num_hidden_layers=2)
+    return EasyMagpieAcousticCodesPredictor(vllm_config=config)
+
+
+def test_generate_codes_advances_all_rows_and_uses_mask_and_eos_tokens(v2_predictor):
+    predictor = v2_predictor
+    arch = predictor.arch
+    hidden = torch.zeros((2, arch.hidden_dim))
+    positions = torch.tensor([2, 7])
+
+    codes = predictor.generate_codes(hidden, positions=positions, predict=torch.tensor([True, False]))
+
+    torch.testing.assert_close(codes, torch.tensor([[3, arch.audio_eos_id], [arch.mask_token_id] * 2]))
+    first, second = predictor.blocks
+    torch.testing.assert_close(first.positions, positions)
+    torch.testing.assert_close(second.positions, positions)
+    torch.testing.assert_close(first.hidden, hidden)
+    previous = torch.tensor([[3], [arch.mask_token_id]])
+    torch.testing.assert_close(second.hidden, hidden + predictor.audio_embedder.embed_codebooks(previous, (0,)))
+
+
+def test_advance_conditions_on_mask_without_running_code_heads(v2_predictor):
+    predictor = v2_predictor
+    arch = predictor.arch
+    hidden = torch.zeros((3, arch.hidden_dim))
+    positions = torch.tensor([2, 7, 8])
+
+    predictor.advance(hidden, positions=positions)
+
+    first, second = predictor.blocks
+    assert first.logits_calls == second.logits_calls == 0
+    torch.testing.assert_close(first.positions, positions)
+    torch.testing.assert_close(second.positions, positions)
+    previous = torch.full((3, 1), arch.mask_token_id)
+    torch.testing.assert_close(second.hidden, hidden + predictor.audio_embedder.embed_codebooks(previous, (0,)))
+
+
+def test_sampling_workspace_moves_with_module_without_entering_state_dict(v2_predictor):
+    predictor = v2_predictor
+    assert predictor._gumbel_buf.dtype == torch.float32
+    assert "_gumbel_buf" not in predictor.state_dict()
+    assert predictor.to("meta")._gumbel_buf.device.type == "meta"

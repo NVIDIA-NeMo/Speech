@@ -195,11 +195,10 @@ class EasyMagpieAcousticCodesPredictor(nn.Module):
         )
 
         max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-        self._gumbel_buf = torch.zeros(
-            max_num_tokens,
-            self.num_codebooks,
-            self._sample_top_k,
-            dtype=torch.float32,
+        self.register_buffer(
+            "_gumbel_buf",
+            torch.zeros(max_num_tokens, self.num_codebooks, self._sample_top_k, dtype=torch.float32),
+            persistent=False,
         )
 
     def embed_audio_frame(self, codes: torch.Tensor) -> torch.Tensor:

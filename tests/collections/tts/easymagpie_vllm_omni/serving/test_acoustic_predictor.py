@@ -15,6 +15,8 @@
 """Focused tests for the NemotronTTS v2 architecture adapter."""
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -26,6 +28,8 @@ from easymagpie_vllm_omni.acoustic_predictor import (  # noqa: E402
     EasyMagpieAcousticCodesPredictor,
 )
 from easymagpie_vllm_omni.config import EasyMagpieOmniArch  # noqa: E402
+from vllm.config import VllmConfig, set_current_vllm_config  # noqa: E402
+from vllm.model_executor.layers.activation import get_act_fn  # noqa: E402
 
 
 def _v2_arch(**overrides) -> EasyMagpieOmniArch:
@@ -148,3 +152,25 @@ def test_sampling_workspace_moves_with_module_without_entering_state_dict(v2_pre
     assert predictor._gumbel_buf.dtype == torch.float32
     assert "_gumbel_buf" not in predictor.state_dict()
     assert predictor.to("meta")._gumbel_buf.device.type == "meta"
+
+
+@pytest.mark.parametrize("activation, registered", [("gelu", "gelu"), ("swish", "swish"), ("relu_squared", "relu2")])
+def test_predictor_block_uses_vllm_activation_registry(activation, registered, monkeypatch):
+    def make_mlp(**_):
+        layer = torch.nn.Identity()
+        layer.mixer = SimpleNamespace(act_fn=get_act_fn("relu2"))
+        return layer
+
+    monkeypatch.setattr(acoustic_predictor, "NemotronHAttentionDecoderLayer", lambda **_: torch.nn.Identity())
+    monkeypatch.setattr(acoustic_predictor, "NemotronHMLPDecoderLayer", make_mlp)
+    config = VllmConfig()
+    with set_current_vllm_config(config):
+        block = acoustic_predictor.AcousticCodesPredictorBlock(
+            vllm_config=config,
+            predictor_config=SimpleNamespace(mlp_hidden_act=activation, hidden_size=4, layer_norm_epsilon=1e-5),
+            codebook_index=0,
+            num_output_tokens=5,
+            prefix="predictor",
+            cache_layer_index=2,
+        )
+        assert block.layers[1].mixer.act_fn is get_act_fn(registered)

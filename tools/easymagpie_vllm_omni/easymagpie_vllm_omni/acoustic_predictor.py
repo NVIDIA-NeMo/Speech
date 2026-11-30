@@ -22,6 +22,7 @@ from easymagpie_vllm_omni.config import NUM_SPECIAL_AUDIO_TOKENS, EasyMagpieOmni
 from easymagpie_vllm_omni.local_transformer import EasyMagpieLocalTransformerPredictor
 from torch import nn
 from vllm.config import VllmConfig
+from vllm.model_executor.layers.activation import get_act_fn
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.nemotron_h import NemotronHAttentionDecoderLayer, NemotronHMLPDecoderLayer
@@ -132,16 +133,10 @@ class AcousticCodesPredictorBlock(nn.Module):
                 ),
             ]
         )
-        mlp = self.layers[1]
         activation = str(predictor_config.mlp_hidden_act).lower()
-        if activation in {"silu", "swish"}:
-            mlp.mixer.act_fn = nn.SiLU()
-        elif activation == "gelu":
-            mlp.mixer.act_fn = nn.GELU()
-        elif activation == "relu":
-            mlp.mixer.act_fn = nn.ReLU()
-        elif activation not in {"relu2", "relu_squared"}:
+        if activation not in {"silu", "swish", "gelu", "relu", "relu2", "relu_squared"}:
             raise ValueError(f"unsupported acoustic predictor MLP activation {activation!r}")
+        self.layers[1].mixer.act_fn = get_act_fn("relu2" if activation == "relu_squared" else activation)
 
         self.norm = RMSNorm(predictor_config.hidden_size, eps=predictor_config.layer_norm_epsilon)
         self.codebook_projection = nn.Linear(predictor_config.hidden_size, num_output_tokens)

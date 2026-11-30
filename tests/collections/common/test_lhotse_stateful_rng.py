@@ -198,6 +198,8 @@ def _make_dataloader(
             # needs a per-worker seed; an integer seed would give each worker the same stream.
             "shard_seed": "randomized" if mode == "iterable" else 0,
             "use_stateful_dataloader": use_stateful_dataloader,
+            # These cuts have no .idx: stream them (a stateful loader is indexed unless told otherwise).
+            "indexed": False,
             "force_map_dataset": mode == "map",
             "force_iterable_dataset": mode == "iterable",
         }
@@ -288,6 +290,7 @@ def test_builder_seeds_the_generator_with_the_given_rank(cuts_path, mode, monkey
             "batch_size": 2,
             "shard_seed": "randomized",
             "use_stateful_dataloader": True,
+            "indexed": False,
             "force_map_dataset": mode == "map",
             "force_iterable_dataset": mode == "iterable",
         }
@@ -319,7 +322,13 @@ def test_explicit_rank_overrides_the_environment(monkeypatch):
 def test_builder_enables_checkpointed_rng_through_fallback_dataset(cuts_path):
     inner = _RandomDrawDataset()
     config = OmegaConf.create(
-        {"cuts_path": str(cuts_path), "batch_size": 2, "force_map_dataset": True, "use_stateful_dataloader": True}
+        {
+            "cuts_path": str(cuts_path),
+            "batch_size": 2,
+            "force_map_dataset": True,
+            "use_stateful_dataloader": True,
+            "indexed": False,
+        }
     )
     get_lhotse_dataloader_from_config(config, global_rank=0, world_size=1, dataset=FallbackDataset(inner))
 

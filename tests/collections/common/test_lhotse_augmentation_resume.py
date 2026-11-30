@@ -81,6 +81,8 @@ def _loader(data_dir, mode, num_workers, aug):
         "seed": 1,
         "shard_seed": 1,
         "use_stateful_dataloader": True,
+        # The speech Shar has compressed JSONL and no .idx: stream it (a stateful loader is indexed by default).
+        "indexed": False,
         "force_map_dataset": mode == "map",
         "force_iterable_dataset": mode == "iterable",
         "sample_rate": 16000,
@@ -156,6 +158,7 @@ def test_noise_shard_seed_follows_the_stateful_flag(data_dir, monkeypatch, use_s
         "seed": 1,
         "shard_seed": 1234,
         "use_stateful_dataloader": use_stateful_dataloader,
+        "indexed": False,
         "noise_path": "unused",
         "sample_rate": 16000,
     }

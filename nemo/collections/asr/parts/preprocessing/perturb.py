@@ -40,7 +40,6 @@ import io
 import os
 import random
 import subprocess
-import tarfile
 import tempfile
 from tempfile import NamedTemporaryFile
 from types import ModuleType
@@ -87,7 +86,8 @@ def read_one_audiosegment(
         # iterator below has a position that is not checkpointed.
         if tar_random_access is None:
             raise ValueError("Tarred audio with an injected generator requires random access to the tar files.")
-        return tar_random_access.load(rng.sample(manifest.data, 1)[0], target_sr)
+        # Only entries checked against the tars are drawn, so a missing file fails on the first draw.
+        return tar_random_access.load(rng.sample(tar_random_access.entries(manifest), 1)[0], target_sr)
     if tarred_audio:
         if audio_dataset is None:
             raise TypeError("Expected augmentation dataset but got None")
@@ -409,7 +409,7 @@ class ImpulsePerturbation(Perturbation):
             self._tarred_audio = True
             self._audiodataset = AugmentationDataset(manifest_path, audio_tar_filepaths, shuffle_n)
             self._data_iterator = iter(self._audiodataset)
-            self._tar_random_access = TarredAudioRandomAccess(audio_tar_filepaths)
+            self._tar_random_access = _TarredAudioRandomAccess(audio_tar_filepaths)
 
         self._rng = rng
         random.seed(self._rng) if rng else None
@@ -531,7 +531,7 @@ class NoisePerturbation(Perturbation):
             self._tarred_audio = True
             self._audiodataset = AugmentationDataset(manifest_path, audio_tar_filepaths, shuffle_n)
             self._data_iterator = iter(self._audiodataset)
-            self._tar_random_access = TarredAudioRandomAccess(audio_tar_filepaths)
+            self._tar_random_access = _TarredAudioRandomAccess(audio_tar_filepaths)
 
         random.seed(rng) if rng else None
         self._rng = rng
@@ -758,7 +758,7 @@ class NoisePerturbationWithNormalization(Perturbation):
                     world_size=world_size,
                     global_rank=global_rank,
                 )
-                self._tar_random_access.append(TarredAudioRandomAccess(rank_tar_filepaths))
+                self._tar_random_access.append(_TarredAudioRandomAccess(rank_tar_filepaths))
                 self._tar_manifests.append(dataset._manifest)
             self._audiodataset = RandomizedChainDataset(
                 datasets, rnd_seed=(rng if rng else random.randint(0, 30000)) + global_rank
@@ -813,12 +813,7 @@ class NoisePerturbationWithNormalization(Perturbation):
         if self._tar_entries is None:
             entries = []
             for source_idx, (manifest, access) in enumerate(zip(self._tar_manifests, self._tar_random_access)):
-                present = [entry for entry in manifest.data if access.contains(entry)]
-                if not self._tar_partitioned and len(present) != len(manifest.data):
-                    raise ValueError(
-                        f"{len(manifest.data) - len(present)} manifest entries of noise source {source_idx} are not "
-                        f"in its tar files {access.tar_filepaths}."
-                    )
+                present = access.entries(manifest, require_all=not self._tar_partitioned)
                 entries.extend((source_idx, entry) for entry in present)
             if not entries:
                 raise ValueError("None of the noise manifest entries are in this rank's tar shards.")
@@ -1419,7 +1414,7 @@ def process_augmentations(augmenter, global_rank=0, world_size=1) -> Optional[Au
     return augmenter
 
 
-class TarredAudioRandomAccess:
+class _TarredAudioRandomAccess:
     """
     Random access to the audio files of tarred noise or RIR data (NeMo tarred format: one member per audio file),
     keyed by the manifest entry's file id.
@@ -1430,8 +1425,10 @@ class TarredAudioRandomAccess:
     a ``.idx`` file next to it is indexed once into a cached temporary file (local tars only; build indexes for
     remote tars with ``scripts/dataloading/build_indexes.py``).
 
-    File ids must be unique within the tar files of one instance (one noise source): every regular member of
-    every indexed range is checked, and a duplicate member name or file id raises ``ValueError``. Compressed
+    One instance serves one source: one manifest and its tar files. :meth:`entries` checks the manifest against
+    the tar members once, so that an entry missing from the tars raises ``ValueError`` on first use rather than
+    when it happens to be drawn. File ids must be unique within the tar files of one instance: every regular member
+    of every indexed range is checked, and a duplicate member name or file id raises ``ValueError``. Compressed
     archives (e.g. ``.tar.gz``) can't be read by random access and raise ``ValueError``; use uncompressed tars for
     resumable augmentation. Readers are closed after each use, so the number of tar files is not limited by the
     open-file limit.
@@ -1444,6 +1441,7 @@ class TarredAudioRandomAccess:
     def __init__(self, tar_filepaths: Union[str, List[str]]):
         self._tar_filepaths = tar_filepaths
         self._locations = None
+        self._entries = None
 
     @property
     def tar_filepaths(self) -> Union[str, List[str]]:
@@ -1452,6 +1450,28 @@ class TarredAudioRandomAccess:
     def contains(self, manifest_entry) -> bool:
         """Whether the audio of ``manifest_entry`` is in these tar files."""
         return _file_id(manifest_entry.audio_file) in self._member_locations()
+
+    def entries(self, manifest, require_all: bool = True) -> list:
+        """
+        The entries of ``manifest`` (this source's ``ASRAudioText``) whose audio is in these tar files, in manifest
+        order. Computed on the first call and cached.
+
+        Args:
+            manifest: The source's manifest.
+            require_all: Raise ``ValueError`` if any manifest entry is not in the tars. Set it to ``False`` when the
+                tars are only this rank's share of the source (``shard_strategy: scatter``).
+        """
+        if self._entries is None:
+            present = [entry for entry in manifest.data if self.contains(entry)]
+            if require_all and len(present) != len(manifest.data):
+                missing = [entry.audio_file for entry in manifest.data if not self.contains(entry)]
+                raise ValueError(
+                    f"{len(missing)} manifest entries are not in the tar files {self._tar_filepaths} "
+                    f"(e.g. {missing[:3]}). With an injected generator every entry is read by random access from "
+                    "the tars, so the manifest and the tars must match."
+                )
+            self._entries = present
+        return self._entries
 
     def load(self, manifest_entry, target_sr: int) -> AudioSegment:
         """Read the audio of ``manifest_entry`` (an ``ASRAudioText`` item), honouring its offset and duration."""
@@ -1485,7 +1505,7 @@ class TarredAudioRandomAccess:
                     # An index entry may span several members (the index groups consecutive members with the same
                     # stem), so every regular member in its range is checked, not only the first one.
                     for member_idx in range(len(reader)):
-                        for name in _regular_member_names(reader, member_idx):
+                        for name in reader.regular_member_names(member_idx):
                             file_id = _file_id(name)
                             if file_id in locations:
                                 raise ValueError(
@@ -1678,20 +1698,3 @@ def _reject_compressed_tar(tar_path: str) -> None:
             f"{tar_path} is a compressed archive, which can't be read by random access. Tarred noise/RIR audio read "
             "with an injected (checkpointed) generator must be stored in uncompressed tar files."
         )
-
-
-def _regular_member_names(reader, member_idx: int) -> List[str]:
-    """Names of all regular members within the byte range of index entry ``member_idx`` (PAX headers resolved)."""
-    start, end = int(reader.offsets[member_idx]), int(reader.offsets[member_idx + 1])
-    reader._ensure_open()
-    reader._fh.seek(start)
-    # TarFile starts reading at the current position of the file object and seeks over member payloads.
-    archive = tarfile.open(fileobj=reader._fh, mode="r:")
-    names = []
-    while True:
-        member = archive.next()
-        if member is None or member.offset >= end:
-            break
-        if member.isfile():
-            names.append(member.name)
-    return names

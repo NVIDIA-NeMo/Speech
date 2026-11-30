@@ -355,6 +355,23 @@ def test_validate_tar_member_index_layout_accepts_nemo_index(tmp_path, entries, 
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("tar_format", [tarfile.PAX_FORMAT, tarfile.GNU_FORMAT], ids=["pax", "gnu"])
+def test_indexed_tar_member_reader_lists_every_regular_member_of_an_entry(tmp_path, tar_format):
+    long_name = "d/" + "x" * 150 + ".wav"
+    entries = [("noise.wav", b"0"), ("noise.wav", b"1"), ("empty/", None), (long_name, b"2")]
+    tar_path = _write_tar(tmp_path / "audio_0.tar", entries, tar_format=tar_format)
+    idx_path = tmp_path / "audio_0.tar.idx"
+    create_tar_index(tar_path, idx_path)
+    reader = IndexedTarMemberReader(tar_path, idx_path, auto_create_index=False)
+
+    # Consecutive members with the same stem share one index entry; each of them is listed (names may repeat).
+    names = [reader.regular_member_names(i) for i in range(len(reader))]
+    reader.close()
+
+    assert names == [["noise.wav", "noise.wav"], [long_name]]
+
+
+@pytest.mark.unit
 def test_build_indexes_keeps_valid_nemo_tar_index_with_directory_entries(tmp_path):
     tar_path = _write_tar(tmp_path / "audio_0.tar", [("utt0.wav", b"0"), ("empty/", None), ("utt1.wav", b"1")])
     manifest_path = _write_manifest(tmp_path / "manifest_0.json", [_row("utt0.wav"), _row("utt1.wav")])

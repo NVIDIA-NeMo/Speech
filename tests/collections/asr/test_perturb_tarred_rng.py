@@ -116,7 +116,7 @@ def test_tarred_audio_without_injected_rng_keeps_sequential_reading(tarred_audio
     def fail(*args, **kwargs):
         raise AssertionError("random access must only be used with an injected generator")
 
-    monkeypatch.setattr(perturb.TarredAudioRandomAccess, "load", fail)
+    monkeypatch.setattr(perturb._TarredAudioRandomAccess, "load", fail)
 
     assert len(_apply(perturbation, 3)) == 3
 
@@ -177,19 +177,35 @@ def test_noise_sources_keep_their_own_file_names(tmp_path):
         np.testing.assert_array_equal(resumed.read_one_audiosegment(SAMPLE_RATE).samples, noise)
 
 
+@pytest.mark.parametrize("kind", ["noise", "impulse", "noise_with_normalization"])
+def test_manifest_entry_missing_from_tars_fails_on_first_draw(tmp_path, kind):
+    # A 10-member tar and an 11-entry manifest: the extra entry must be reported on the first draw, not when it
+    # happens to be drawn (possibly hours into training).
+    tar_path = tmp_path / "noise.tar"
+    _write_tar(tar_path, [(f"n{i}.wav", _tone(200 + 50 * i)) for i in range(10)])
+    manifest = _manifest(
+        tmp_path / "manifest.json", [{"audio_filepath": f"n{i}.wav", "duration": 1.2} for i in range(11)]
+    )
+    perturbation = _make(kind, manifest, [str(tar_path)])
+    perturbation.rng = random.Random(0)
+
+    with pytest.raises(ValueError, match="n10.wav"):
+        _apply(perturbation, 1)
+
+
 def test_duplicate_tar_member_names_are_rejected(tmp_path):
     tar_path = tmp_path / "noise.tar"
     _write_tar(tar_path, [("noise.wav", _tone(300)), ("other.wav", _tone(500)), ("noise.wav", _tone(700))])
 
     with pytest.raises(ValueError, match="noise.wav"):
-        perturb.TarredAudioRandomAccess(str(tar_path)).load(_entry("noise.wav"), SAMPLE_RATE)
+        perturb._TarredAudioRandomAccess(str(tar_path)).load(_entry("noise.wav"), SAMPLE_RATE)
 
 
 def test_manifest_offsets_into_one_member_load_their_slices(tmp_path):
     tar_path = tmp_path / "noise.tar"
     samples = np.concatenate([_tone(300, 1.0), _tone(900, 1.0)])
     _write_tar(tar_path, [("noise.wav", samples)])
-    access = perturb.TarredAudioRandomAccess(str(tar_path))
+    access = perturb._TarredAudioRandomAccess(str(tar_path))
 
     first = access.load(_entry("noise.wav", offset=0.0, duration=1.0), SAMPLE_RATE).samples
     second = access.load(_entry("noise.wav", offset=1.0, duration=1.0), SAMPLE_RATE).samples
@@ -206,7 +222,7 @@ def test_remote_tar_uses_its_existing_index(tarred_audio, monkeypatch):
     # Treat the local tar as remote: its index must exist next to it and is never created.
     monkeypatch.setattr(perturb, "_is_remote_tar", lambda path: True)
 
-    access = perturb.TarredAudioRandomAccess(tar_paths)
+    access = perturb._TarredAudioRandomAccess(tar_paths)
     loaded = access.load(_entry("audio_3.wav"), SAMPLE_RATE).samples
 
     assert loaded.shape == (int(1.2 * SAMPLE_RATE),)
@@ -219,7 +235,7 @@ def test_remote_tar_without_index_raises_actionable_error(tmp_path, monkeypatch)
     monkeypatch.setattr(perturb, "_is_remote_tar", lambda path: True)
 
     with pytest.raises(FileNotFoundError, match="build_indexes.py"):
-        perturb.TarredAudioRandomAccess(str(tar_path)).load(_entry("noise.wav"), SAMPLE_RATE)
+        perturb._TarredAudioRandomAccess(str(tar_path)).load(_entry("noise.wav"), SAMPLE_RATE)
 
 
 def test_random_access_does_not_keep_tar_files_open(tmp_path):
@@ -228,7 +244,7 @@ def test_random_access_does_not_keep_tar_files_open(tmp_path):
     num_shards = 32
     for i in range(num_shards):
         _write_tar(tmp_path / f"noise_{i}.tar", [(f"noise_{i}.wav", _tone(200 + i, 0.1))])
-    access = perturb.TarredAudioRandomAccess([str(tmp_path / f"noise_{i}.tar") for i in range(num_shards)])
+    access = perturb._TarredAudioRandomAccess([str(tmp_path / f"noise_{i}.tar") for i in range(num_shards)])
     fd_dir = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
     num_open_before = len(os.listdir(fd_dir))
 
@@ -249,7 +265,7 @@ def test_adjacent_duplicate_tar_members_are_rejected(tmp_path, with_index):
         create_tar_index(str(tar_path), str(tar_path) + ".idx")
 
     with pytest.raises(ValueError, match="noise.wav"):
-        perturb.TarredAudioRandomAccess(str(tar_path)).load(_entry("noise.wav"), SAMPLE_RATE)
+        perturb._TarredAudioRandomAccess(str(tar_path)).load(_entry("noise.wav"), SAMPLE_RATE)
 
 
 def test_compressed_tar_with_injected_rng_raises(tmp_path):

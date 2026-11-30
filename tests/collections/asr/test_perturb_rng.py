@@ -13,16 +13,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import pickle
 import random
 
 import numpy as np
 import pytest
+import soundfile as sf
 import torch
 
 from nemo.collections.asr.parts.preprocessing.perturb import (
     GainPerturbation,
     Perturbation,
+    RirAndNoisePerturbation,
     ShiftPerturbation,
     SilencePerturbation,
     WhiteNoisePerturbation,
@@ -39,6 +42,35 @@ AUGMENTOR_CFG = {
     "silence": {"prob": 0.5, "min_start_silence_secs": 0.0, "max_start_silence_secs": 0.2},
     "white_noise": {"prob": 1.0, "min_level": -60, "max_level": -40},
 }
+
+
+@pytest.fixture(scope="module")
+def manifests(tmp_path_factory):
+    """Two-file noise and RIR manifests (distinct files, so the sampled entry changes the output)."""
+    root = tmp_path_factory.mktemp("perturb_rng")
+    rng = np.random.default_rng(0)
+    paths = {}
+    for kind, duration in [("noise", 2.0), ("rir", 0.1)]:
+        lines = []
+        for i in range(2):
+            path = root / f"{kind}_{i}.wav"
+            samples = rng.standard_normal(int(duration * SAMPLE_RATE)).astype(np.float32) * (0.1 + 0.4 * i)
+            if kind == "rir":
+                samples *= np.exp(-np.arange(samples.size) / (20.0 + 100.0 * i)).astype(np.float32)
+            sf.write(path, samples, SAMPLE_RATE)
+            lines.append(json.dumps({"audio_filepath": str(path), "duration": duration, "text": ""}))
+        paths[kind] = root / f"{kind}_manifest.json"
+        paths[kind].write_text("\n".join(lines) + "\n")
+    return paths
+
+
+def _manifest_augmentor_cfg(manifests):
+    """AUGMENTOR_CFG plus manifest-sampled noise and impulse perturbations."""
+    return {
+        **AUGMENTOR_CFG,
+        "noise": {"prob": 1.0, "manifest_path": str(manifests["noise"]), "min_snr_db": 0, "max_snr_db": 20},
+        "impulse": {"prob": 0.5, "manifest_path": str(manifests["rir"])},
+    }
 
 
 def _segment():
@@ -61,6 +93,7 @@ def _assert_same(actual, expected):
         np.testing.assert_array_equal(a, e)
 
 
+@pytest.mark.usefixtures("restore_global_rng_state")
 def test_injected_rng_drives_all_augmentation_draws():
     augmentor = process_augmentations(AUGMENTOR_CFG)
     augmentor.rng = random.Random(0)
@@ -75,6 +108,24 @@ def test_injected_rng_drives_all_augmentation_draws():
 
     _assert_same(_augment(other), expected)
     # The draws vary between calls (different lengths from silence/shift, different noise).
+    assert len({out.tobytes() for out in expected}) == len(expected)
+
+
+@pytest.mark.usefixtures("restore_global_rng_state")
+def test_injected_rng_drives_manifest_sampling(manifests):
+    cfg = _manifest_augmentor_cfg(manifests)
+    augmentor = process_augmentations(cfg)
+    augmentor.rng = random.Random(0)
+    random.seed(1)
+    np.random.seed(1)
+    expected = _augment(augmentor, times=8)
+
+    other = process_augmentations(cfg)
+    other.rng = random.Random(0)
+    random.seed(2)  # the noise/RIR entries and offsets are drawn from the injected generator only
+    np.random.seed(2)
+
+    _assert_same(_augment(other, times=8), expected)
     assert len({out.tobytes() for out in expected}) == len(expected)
 
 
@@ -118,6 +169,35 @@ def test_injected_rng_reaches_nested_perturbations():
 
     nested = [composite._by_sample_rate[SAMPLE_RATE], *composite._chain, composite._single]
     assert all(p.rng is rng for p in nested)
+
+
+def test_injected_rng_reaches_rir_and_noise_perturbers(manifests):
+    perturbation = RirAndNoisePerturbation(
+        rir_manifest_path=str(manifests["rir"]),
+        noise_manifest_paths=[str(manifests["noise"])],
+        min_snr_db=[0],
+        max_snr_db=[20],
+        noise_tar_filepaths=[None],
+        bg_noise_manifest_paths=[str(manifests["noise"])],
+        bg_min_snr_db=[10],
+        bg_max_snr_db=[30],
+        bg_noise_tar_filepaths=[None],
+    )
+    rng = random.Random(0)
+    perturbation.rng = rng
+
+    nested = [
+        perturbation._rir_perturber,
+        *perturbation._fg_noise_perturbers.values(),
+        *perturbation._bg_noise_perturbers.values(),
+    ]
+    assert all(p.rng is rng for p in nested)
+
+    state = rng.getstate()
+    expected = _augment(perturbation, times=4)
+    rng.setstate(state)
+    _assert_same(_augment(perturbation, times=4), expected)
+    assert len({out.tobytes() for out in expected}) == len(expected)
 
 
 def test_default_rng_is_the_global_random_module():

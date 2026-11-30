@@ -138,13 +138,9 @@ class LhotseSpeechToTextBpeEOUDataset(StatefulRandomMixin, LhotseAudioLoadingDat
         5) concatenate the pre-padding, audio, and post-padding to get the padded audio signal
         6) update the EOU labels accordingly
 
-    Random draws use the dataset's generator ``self.rng`` (see
-    :class:`~nemo.collections.common.data.lhotse.stateful_rng.StatefulRandomMixin`). With
-    ``use_stateful_dataloader=True`` it is checkpointed, so a resumed run produces the same batches as an
-    uninterrupted run; otherwise the draws are the same as before (global ``np.random``).
-    The ``augmentor`` perturbations draw from the same generator (see ``AudioAugmentor.rng``). With checkpointed
-    randomness enabled, perturbations that read tarred audio (``audio_tar_filepaths``) choose their file with that
-    generator and read it by random access, so they resume exactly too.
+    Random draws are restored on resume with ``use_stateful_dataloader=True`` (see the dataloading docs).
+    The ``augmentor`` perturbations draw from the same generator (see ``AudioAugmentor.rng``), including those
+    that read tarred audio (``audio_tar_filepaths``), which then read their files by random access.
     """
 
     @property
@@ -462,7 +458,10 @@ class LhotseSpeechToTextBpeEOUDataset(StatefulRandomMixin, LhotseAudioLoadingDat
         post_padding_duration = None
 
         if self.padding_cfg.pad_distribution == 'uniform':
-            total_padding_duration = self._uniform(min_padding_duration, max_padding_duration)
+            if self.checkpointed_rng_enabled:
+                total_padding_duration = self.rng.uniform(min_padding_duration, max_padding_duration)
+            else:
+                total_padding_duration = np.random.uniform(min_padding_duration, max_padding_duration)
         elif self.padding_cfg.pad_distribution == 'normal':
             mean, std = self.padding_cfg.normal_mean, self.padding_cfg.normal_std
             if self.checkpointed_rng_enabled:
@@ -482,9 +481,12 @@ class LhotseSpeechToTextBpeEOUDataset(StatefulRandomMixin, LhotseAudioLoadingDat
             pre_padding_duration = total_padding_duration / 2
             post_padding_duration = total_padding_duration / 2
         else:
-            post_padding_duration = self._uniform(
-                self.padding_cfg.min_post_pad_duration, total_padding_duration - self.padding_cfg.min_pre_pad_duration
-            )
+            low = self.padding_cfg.min_post_pad_duration
+            high = total_padding_duration - self.padding_cfg.min_pre_pad_duration
+            if self.checkpointed_rng_enabled:
+                post_padding_duration = self.rng.uniform(low, high)
+            else:
+                post_padding_duration = np.random.uniform(low, high)
             pre_padding_duration = total_padding_duration - post_padding_duration
 
         if self.padding_cfg.max_pad_duration is not None:
@@ -509,10 +511,6 @@ class LhotseSpeechToTextBpeEOUDataset(StatefulRandomMixin, LhotseAudioLoadingDat
         padded_eou_targets = self._repeat_eou_labels(padded_eou_targets)
         return padded_audio, padded_audio_len, padded_eou_targets
 
-    def _uniform(self, low: float, high: float) -> float:
-        """Uniform draw from the checkpointed generator when enabled, else from ``np.random`` as before."""
-        return self.rng.uniform(low, high) if self.checkpointed_rng_enabled else np.random.uniform(low, high)
-
     def _maybe_augment_audio(self, audio: torch.Tensor, audio_len: torch.Tensor):
         """
         Apply augmentation to the audio signal if augmentor is provided.
@@ -534,7 +532,9 @@ class LhotseSpeechToTextBpeEOUDataset(StatefulRandomMixin, LhotseAudioLoadingDat
             duration=audio_len.item() / self.sample_rate,
         )
         # Apply augmentation with the dataset generator (checkpointed when enabled, else the global generators).
-        self.augmentor.rng = self.rng
+        # Assign only when it changed: the assignment walks the perturbations to reach nested ones.
+        if self.augmentor.rng is not self.rng:
+            self.augmentor.rng = self.rng
         self.augmentor.perturb(audio_segment)
         audio = torch.from_numpy(audio_segment.samples).float()
         audio_len = audio.size(0)

@@ -1582,7 +1582,10 @@ as well. Otherwise a G2P module draws from its own unseeded generator, as before
 Audio augmentation with an ``AudioAugmentor`` (``nemo.collections.asr.parts.preprocessing.perturb``) uses the global
 ``random`` module by default. A dataset assigns its generator with ``augmentor.rng = self.rng`` before calling
 ``augmentor.perturb(...)``. That generator is then used by every perturbation in the pipeline, including nested
-ones, so augmentation is restored on resume as well. ``LhotseSpeechToTextBpeEOUDataset`` does this.
+ones, so augmentation is restored on resume as well. ``LhotseSpeechToTextBpeEOUDataset`` does this. This holds
+for perturbations that draw from ``self.rng``, as all built-in ones do. A custom perturbation added with
+``register_perturbation`` must also draw from ``self.rng``; one that draws from the global ``random`` /
+``np.random`` keeps doing so and is not restored on resume.
 With an injected generator, noise and RIR perturbations that read tarred audio (``audio_tar_filepaths``) choose
 a manifest entry with that generator and read its file by random access, from its own source's tars. They use the
 ``.idx`` next to each tar; a local tar without one gets a cached temporary index, and a remote tar must have its

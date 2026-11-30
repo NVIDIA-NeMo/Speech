@@ -387,21 +387,44 @@ class _CTCSDPAAttention(nn.Module):
         attention = self.attention
         batch, frames, _ = x.shape
         heads, width = attention.n_heads, attention.head_dim
-        positions = torch.arange(frames, device=x.device).repeat(batch) if attention._uses_rope else None
+        positions = None
+        if attention._uses_rope:
+            key = (batch, frames, x.device)
+            cached = getattr(block_mask, '_nemotron_rope_positions', None)
+            if cached is None or cached[0] != key:
+                positions = torch.arange(frames, device=x.device).repeat(batch)
+                if block_mask is not None:
+                    block_mask._nemotron_rope_positions = (key, positions)
+            else:
+                positions = cached[1]
         q, k, v = attention._project_sequence_packed_qkv(
             x.reshape(batch * frames, attention.d_model), position_ids=positions, fused_qkv=True
         )
         q, k, v = (projection.view(batch, frames, heads, width).transpose(1, 2) for projection in (q, k, v))
         mask = None
         if block_mask is not None:
-            # Reuse the encoder's exact validity/causal mask. For the timestamp
-            # adapter this broadcasts to (B, 1, T, T), independent of head count.
-            mask = block_mask.mask_mod(
-                torch.arange(batch, device=x.device).view(batch, 1, 1, 1),
-                torch.arange(heads, device=x.device).view(1, heads, 1, 1),
-                torch.arange(frames, device=x.device).view(1, 1, frames, 1),
-                torch.arange(frames, device=x.device).view(1, 1, 1, frames),
-            )
+            # TransformerEncoder shares a fresh BlockMask across this forward's layers.
+            key = (batch, heads, frames, x.device, q.dtype)
+            cached = getattr(block_mask, '_nemotron_sdpa_mask', None)
+            if cached is None or cached[0] != key:
+                allowed = block_mask.mask_mod(
+                    torch.arange(batch, device=x.device).view(batch, 1, 1, 1),
+                    torch.arange(heads, device=x.device).view(1, heads, 1, 1),
+                    torch.arange(frames, device=x.device).view(1, 1, frames, 1),
+                    torch.arange(frames, device=x.device).view(1, 1, 1, frames),
+                )
+                # SDPA's efficient CUDA backend requires eight-column bias alignment.
+                columns = allowed.shape[-1]
+                mask = torch.full(
+                    (*allowed.shape[:-1], (columns + 7) // 8 * 8),
+                    -float('inf'),
+                    dtype=q.dtype,
+                    device=q.device,
+                )[..., :columns]
+                mask.masked_fill_(allowed, 0.0)
+                block_mask._nemotron_sdpa_mask = (key, mask)
+            else:
+                mask = cached[1]
         output = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=0.0)
         output = output.transpose(1, 2).contiguous().view(batch, frames, attention.d_model)
         return attention.out_proj(output)

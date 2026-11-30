@@ -601,6 +601,12 @@ records retain the existing search. Set `use_cuda_alignment=false`,
 `group_languages_by_policy=false`, and `ctc_max_batch_elements=16777216`
 to restore the original batching and CPU alignment settings.
 
+The frozen teacher shares its additive attention bias and RoPE position IDs across
+layers within each encoder forward. These caches belong to that forward's mask,
+so subsequent batches rebuild them for their own lengths and devices. The existing
+encoder/CTC precision, full acoustic context, resampling, and word intervals are
+preserved. This optimization is automatic and requires no recipe changes.
+
 ## Inspect reference-word alignments
 
 Prepare a JSONL manifest with `id`, `audio_filepath`, `text`, and `language`

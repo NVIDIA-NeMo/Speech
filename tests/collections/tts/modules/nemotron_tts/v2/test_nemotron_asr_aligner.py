@@ -104,6 +104,43 @@ def test_ctc_sdpa_matches_native_positions_and_padding_without_changing_weights(
         torch.testing.assert_close(padded[index, : 2 * count], actual[index, : 2 * count], rtol=1e-5, atol=1e-6)
 
 
+def test_ctc_sdpa_reuses_dense_mask_only_within_each_encoder_forward(monkeypatch):
+    from unittest.mock import Mock
+
+    from nemo.collections.asr.modules import transformer_encoder
+    from nemo.collections.speechlm2.parts.ctc_timestamp_utils import TransformerCTCDecoder
+
+    torch.manual_seed(1234)
+    decoder = TransformerCTCDecoder(
+        feat_in=64, num_classes=4, n_heads=2, n_layers=3, drop_rate=0.0, upsampling_factor=2
+    ).eval()
+    states = torch.randn(2, 64, 5)
+    lengths = torch.tensor([5, 3])
+    with torch.inference_mode():
+        expected = decoder(states, encoded_lengths=lengths)
+    for layer in decoder.transformer.layers:
+        layer.attn = module._CTCSDPAAttention(layer.attn)
+    masks = []
+    create_mask = transformer_encoder.create_block_mask
+
+    def observe_mask(*args, **kwargs):
+        mask = create_mask(*args, **kwargs)
+        mask.mask_mod = Mock(wraps=mask.mask_mod)
+        masks.append(mask)
+        return mask
+
+    monkeypatch.setattr(transformer_encoder, 'create_block_mask', observe_mask)
+    with torch.inference_mode():
+        actual = decoder(states, encoded_lengths=lengths)
+        # The next call has identical geometry and different padding constraints.
+        changed = decoder(states, encoded_lengths=torch.tensor([3, 5]))
+    for index, count in enumerate(lengths.tolist()):
+        torch.testing.assert_close(actual[index, : 2 * count], expected[index, : 2 * count], rtol=1e-5, atol=1e-6)
+    assert len(masks) == 2
+    assert [mask.mask_mod.call_count for mask in masks] == [1, 1]
+    assert not torch.allclose(actual[0, :6], changed[0, :6])
+
+
 def test_teacher_uses_ground_truth_lengths_and_separate_language_policies(monkeypatch):
     teacher, components, calls = _teacher(monkeypatch, measure_timings=True)
     audio = torch.arange(24, dtype=torch.bfloat16).reshape(3, 8).requires_grad_()

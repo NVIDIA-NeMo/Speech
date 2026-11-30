@@ -670,6 +670,7 @@ class TestPromptIndexDatasetRNG:
         assert set(expected) == {PROMPT_DICTIONARY['de-DE'], PROMPT_DICTIONARY['auto']}
 
     @pytest.mark.unit
+    @pytest.mark.usefixtures("restore_global_rng_state")
     def test_unified_prompt_uses_global_rng_unless_checkpointed_rng_is_enabled(self):
         # Legacy behaviour: without use_stateful_dataloader the choice follows the global ``random``.
         dataset = make_prompt_dataset(default_prompt_mode='unified')
@@ -679,8 +680,8 @@ class TestPromptIndexDatasetRNG:
         random.seed(0)
         second = [dataset._get_prompt_index_for_cut(cut) for _ in range(16)]
 
-        assert dataset.rng is random
         assert first == second
+        assert len(set(first)) > 1
 
 
 @pytest.mark.unit

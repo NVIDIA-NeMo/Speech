@@ -37,10 +37,7 @@ class LhotseSpeechToTextSpkBpeDataset(StatefulRandomMixin, LhotseAudioLoadingDat
     by Lhotse samplers instead.
 
     The target speaker of each cut is drawn at random.
-    Random draws use the dataset's generator ``self.rng`` (see
-    :class:`~nemo.collections.common.data.lhotse.stateful_rng.StatefulRandomMixin`). With
-    ``use_stateful_dataloader=True`` it is checkpointed, so a resumed run produces the same batches as an
-    uninterrupted run; otherwise the draws are the same as before (global generators).
+    Random draws are restored on resume with ``use_stateful_dataloader=True`` (see the dataloading docs).
     """
 
     @property

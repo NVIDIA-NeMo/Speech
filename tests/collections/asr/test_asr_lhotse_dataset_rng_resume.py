@@ -27,11 +27,11 @@ from lhotse import CutSet, SupervisionSegment
 from lhotse.testing.dummies import DummyManifest
 from omegaconf import OmegaConf
 
-from nemo.collections.asr.data.audio_to_eou_label_lhotse import LhotseSpeechToTextBpeEOUDataset
 from nemo.collections.asr.data.audio_to_text_lhotse_prompt_index import LhotseSpeechToTextBpeDatasetWithPromptIndex
 from nemo.collections.asr.data.audio_to_text_lhotse_speaker import LhotseSpeechToTextSpkBpeDataset
 from nemo.collections.common.data.lhotse import get_lhotse_dataloader_from_config
 from nemo.collections.common.tokenizers.sentencepiece_tokenizer import SentencePieceTokenizer, create_spt_model
+from tests.collections.asr.test_asr_lhotse_eou_dataset import make_eou_dataset
 
 pytestmark = pytest.mark.unit
 
@@ -74,19 +74,7 @@ def _cuts(kind: str) -> CutSet:
 
 def _dataset(kind: str, tokenizer, pad_distribution: str = "uniform"):
     if kind == "eou":
-        cfg = OmegaConf.create(
-            {
-                "check_tokenizer": False,
-                "sample_rate": 16000,
-                "random_padding": {
-                    "prob": 0.9,
-                    "max_total_duration": 6.0,
-                    "min_post_pad_duration": 0.5,
-                    "pad_distribution": pad_distribution,
-                },
-            }
-        )
-        return LhotseSpeechToTextBpeEOUDataset(cfg=cfg, tokenizer=tokenizer)
+        return make_eou_dataset(pad_distribution, tokenizer=tokenizer)
     if kind == "speaker":
         return LhotseSpeechToTextSpkBpeDataset(cfg={}, tokenizer=tokenizer)
     cfg = {"prompt_dictionary": PROMPT_DICTIONARY, "num_prompts": 8, "default_prompt_mode": "unified"}
@@ -127,6 +115,7 @@ def _random_part(kind, summary):
     return summary[1] if kind == "eou" else summary[4]
 
 
+@pytest.mark.usefixtures("restore_global_rng_state")
 @pytest.mark.parametrize("mode", ["map", "iterable"])
 @pytest.mark.parametrize(
     "kind,pad_distribution", [("eou", "uniform"), ("eou", "normal"), ("speaker", None), ("prompt", None)]

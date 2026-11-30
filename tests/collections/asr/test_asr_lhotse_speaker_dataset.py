@@ -124,6 +124,7 @@ def test_lhotse_asr_speaker_dataset_restored_rng_state_reproduces_target_speaker
     assert len({tuple(batch[4].flatten().tolist()) for batch in expected}) > 1
 
 
+@pytest.mark.usefixtures("restore_global_rng_state")
 def test_lhotse_asr_speaker_dataset_uses_global_rng_unless_checkpointed_rng_is_enabled(tokenizer):
     # Legacy behaviour: without use_stateful_dataloader the target speaker follows the global ``random``.
     cuts = _two_speaker_cuts()
@@ -133,5 +134,4 @@ def test_lhotse_asr_speaker_dataset_uses_global_rng_unless_checkpointed_rng_is_e
     random.seed(0)
     second = dataset[cuts][4]
 
-    assert dataset.rng is random
     torch.testing.assert_close(first, second)

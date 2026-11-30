@@ -138,10 +138,7 @@ class LhotseSpeechToTextBpeEOUDataset(StatefulRandomMixin, LhotseAudioLoadingDat
         5) concatenate the pre-padding, audio, and post-padding to get the padded audio signal
         6) update the EOU labels accordingly
 
-    Random draws use the dataset's generator ``self.rng`` (see
-    :class:`~nemo.collections.common.data.lhotse.stateful_rng.StatefulRandomMixin`). With
-    ``use_stateful_dataloader=True`` it is checkpointed, so a resumed run produces the same batches as an
-    uninterrupted run; otherwise the draws are the same as before (global ``np.random``).
+    Random draws are restored on resume with ``use_stateful_dataloader=True`` (see the dataloading docs).
     The ``augmentor`` perturbations draw from the same generator (see ``AudioAugmentor.rng``). Perturbations that
     read tarred audio (``audio_tar_filepaths``) also advance a WebDataset iterator that is not checkpointed, so
     they are not resumed exactly.
@@ -462,7 +459,10 @@ class LhotseSpeechToTextBpeEOUDataset(StatefulRandomMixin, LhotseAudioLoadingDat
         post_padding_duration = None
 
         if self.padding_cfg.pad_distribution == 'uniform':
-            total_padding_duration = self._uniform(min_padding_duration, max_padding_duration)
+            if self.checkpointed_rng_enabled:
+                total_padding_duration = self.rng.uniform(min_padding_duration, max_padding_duration)
+            else:
+                total_padding_duration = np.random.uniform(min_padding_duration, max_padding_duration)
         elif self.padding_cfg.pad_distribution == 'normal':
             mean, std = self.padding_cfg.normal_mean, self.padding_cfg.normal_std
             if self.checkpointed_rng_enabled:
@@ -482,9 +482,12 @@ class LhotseSpeechToTextBpeEOUDataset(StatefulRandomMixin, LhotseAudioLoadingDat
             pre_padding_duration = total_padding_duration / 2
             post_padding_duration = total_padding_duration / 2
         else:
-            post_padding_duration = self._uniform(
-                self.padding_cfg.min_post_pad_duration, total_padding_duration - self.padding_cfg.min_pre_pad_duration
-            )
+            low = self.padding_cfg.min_post_pad_duration
+            high = total_padding_duration - self.padding_cfg.min_pre_pad_duration
+            if self.checkpointed_rng_enabled:
+                post_padding_duration = self.rng.uniform(low, high)
+            else:
+                post_padding_duration = np.random.uniform(low, high)
             pre_padding_duration = total_padding_duration - post_padding_duration
 
         if self.padding_cfg.max_pad_duration is not None:
@@ -508,10 +511,6 @@ class LhotseSpeechToTextBpeEOUDataset(StatefulRandomMixin, LhotseAudioLoadingDat
         padded_eou_targets = torch.cat((pre_padding_eou, eou_targets, post_padding_eou), dim=0)
         padded_eou_targets = self._repeat_eou_labels(padded_eou_targets)
         return padded_audio, padded_audio_len, padded_eou_targets
-
-    def _uniform(self, low: float, high: float) -> float:
-        """Uniform draw from the checkpointed generator when enabled, else from ``np.random`` as before."""
-        return self.rng.uniform(low, high) if self.checkpointed_rng_enabled else np.random.uniform(low, high)
 
     def _maybe_augment_audio(self, audio: torch.Tensor, audio_len: torch.Tensor):
         """

@@ -27,7 +27,8 @@ pytestmark = pytest.mark.unit
 SAMPLE_RATE = 16000
 
 
-def _dataset(pad_distribution: str, checkpointed_rng: bool = True) -> LhotseSpeechToTextBpeEOUDataset:
+def make_eou_dataset(pad_distribution: str, tokenizer=None) -> LhotseSpeechToTextBpeEOUDataset:
+    """An EOU dataset with ``random_padding`` (shared with ``test_asr_lhotse_dataset_rng_resume.py``)."""
     cfg = OmegaConf.create(
         {
             "check_tokenizer": False,
@@ -40,7 +41,11 @@ def _dataset(pad_distribution: str, checkpointed_rng: bool = True) -> LhotseSpee
             },
         }
     )
-    dataset = LhotseSpeechToTextBpeEOUDataset(cfg=cfg, tokenizer=None)
+    return LhotseSpeechToTextBpeEOUDataset(cfg=cfg, tokenizer=tokenizer)
+
+
+def _dataset(pad_distribution: str, checkpointed_rng: bool = True) -> LhotseSpeechToTextBpeEOUDataset:
+    dataset = make_eou_dataset(pad_distribution)
     if checkpointed_rng:
         dataset.enable_checkpointed_rng()
     return dataset
@@ -56,6 +61,7 @@ def _pad(dataset: LhotseSpeechToTextBpeEOUDataset):
     return padded_audio, int(padded_audio_len), padded_eou_targets
 
 
+@pytest.mark.usefixtures("restore_global_rng_state")
 @pytest.mark.parametrize("pad_distribution", ["uniform", "normal"])
 def test_restored_rng_state_reproduces_random_padding(pad_distribution):
     dataset = _dataset(pad_distribution)
@@ -77,6 +83,7 @@ def test_restored_rng_state_reproduces_random_padding(pad_distribution):
     assert len({padded_audio_len for _, padded_audio_len, _ in expected}) > 1
 
 
+@pytest.mark.usefixtures("restore_global_rng_state")
 @pytest.mark.parametrize("pad_distribution", ["uniform", "normal"])
 def test_random_padding_uses_numpy_rng_unless_checkpointed_rng_is_enabled(pad_distribution):
     # Legacy behaviour: without use_stateful_dataloader the padding follows the global ``np.random``.

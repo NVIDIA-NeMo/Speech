@@ -15,6 +15,7 @@
 """Focused tests for the NemotronTTS v2 architecture adapter."""
 from __future__ import annotations
 
+from itertools import accumulate
 from types import SimpleNamespace
 
 import pytest
@@ -30,6 +31,133 @@ from easymagpie_vllm_omni.acoustic_predictor import (  # noqa: E402
 from easymagpie_vllm_omni.config import NUM_SPECIAL_AUDIO_TOKENS, EasyMagpieOmniArch  # noqa: E402
 from vllm.config import VllmConfig, set_current_vllm_config  # noqa: E402
 from vllm.model_executor.layers.activation import get_act_fn  # noqa: E402
+
+
+@pytest.fixture
+def cached_v2_predictor(tmp_path):
+    from vllm.config import AttentionConfig, CacheConfig
+    from vllm.distributed.parallel_state import (
+        destroy_distributed_environment,
+        destroy_model_parallel,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    config = VllmConfig(
+        cache_config=CacheConfig(block_size=16),
+        attention_config=AttentionConfig(backend=AttentionBackendEnum.FLASH_ATTN),
+    )
+    arch = _v2_arch(hidden_dim=32, embedding_dim=32, audio_embedding_dim=32)
+    hf_config = SimpleNamespace(
+        **vars(arch),
+        hidden_size=32,
+        head_dim=32,
+        num_attention_heads=1,
+        num_key_value_heads=1,
+        num_hidden_layers=2,
+        intermediate_size=48,
+        mlp_bias=False,
+        mlp_hidden_act="silu",
+        hybrid_override_pattern="*-",
+        layer_norm_epsilon=1e-5,
+    )
+    config.model_config = SimpleNamespace(
+        hf_config=hf_config,
+        dtype=torch.float16,
+        is_mm_prefix_lm=False,
+        is_moe=False,
+        rswa_window=None,
+        get_head_size=lambda: hf_config.head_dim,
+    )
+    with set_current_vllm_config(config):
+        init_distributed_environment(1, 0, (tmp_path / "distributed").as_uri(), 0, backend="gloo")
+        try:
+            initialize_model_parallel()
+            with torch.device("cuda"), set_default_torch_dtype(torch.float16):
+                predictor = EasyMagpieAcousticCodesPredictor(vllm_config=config, prefix="predictor")
+            rng = torch.Generator(device="cuda").manual_seed(5)
+            weights = []
+            for name, param in predictor.named_parameters():
+                tensor = torch.randn(param.shape, generator=rng, dtype=param.dtype, device=param.device) * 0.15
+                if ".qkv_proj." in name:
+                    weights.extend(
+                        (name.replace("qkv_proj", f"{shard}_proj"), value)
+                        for shard, value in zip("qkv", tensor.chunk(3), strict=True)
+                    )
+                else:
+                    weights.append((name, torch.ones_like(param) if name.endswith(".norm.weight") else tensor))
+            with torch.no_grad():
+                assert predictor.load_weights(weights) == set(dict(predictor.named_parameters()))
+
+            for layer in config.compilation_config.static_forward_context.values():
+                shape = (3, layer.num_kv_heads, config.cache_config.block_size, 2 * layer.head_size)
+                layer.bind_kv_cache(torch.zeros(shape, device="cuda", dtype=layer.kv_cache_torch_dtype))
+            predictor.temperature = 0.0
+            yield predictor, config, rng
+        finally:
+            destroy_model_parallel()
+            destroy_distributed_environment()
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not torch.version.cuda or not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8,
+    reason="FlashAttention requires NVIDIA CUDA compute capability 8.0 or newer",
+)
+@torch.inference_mode()
+def test_cached_v2_predictor_matches_independent_full_contexts(cached_v2_predictor):
+    from vllm.forward_context import set_forward_context
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
+
+    predictor, config, rng = cached_v2_predictor
+    logits = []
+    for block in predictor.blocks:
+        block.codebook_projection.register_forward_hook(lambda _module, _inputs, output: logits.append(output))
+
+    def run_step(rows, predict=None):
+        lengths = [len(hidden) for _, _, hidden in rows]
+        positions = [torch.arange(offset, offset + len(hidden), device="cuda") for _, offset, hidden in rows]
+        slots = torch.cat([page * config.cache_config.block_size + pos for (page, _, _), pos in zip(rows, positions)])
+        seq_lens = [offset + length for (_, offset, _), length in zip(rows, lengths)]
+        metadata = FlashAttentionMetadata(
+            num_actual_tokens=sum(lengths),
+            max_query_len=max(lengths),
+            max_seq_len=max(seq_lens),
+            query_start_loc=torch.tensor(list(accumulate(lengths, initial=0)), device="cuda", dtype=torch.int32),
+            seq_lens=torch.tensor(seq_lens, device="cuda", dtype=torch.int32),
+            block_table=torch.tensor([[page] for page, _, _ in rows], device="cuda", dtype=torch.int32),
+            slot_mapping=slots,
+        )
+        names = config.compilation_config.static_forward_context
+        hidden = torch.cat([hidden for _, _, hidden in rows])
+        with set_forward_context({name: metadata for name in names}, config, slot_mapping=dict.fromkeys(names, slots)):
+            if predict is None:
+                predictor.advance(hidden, positions=torch.cat(positions))
+                return
+            logits.clear()
+            codes = predictor.generate_codes(hidden, positions=torch.cat(positions), predict=predict)
+            return codes, torch.stack(logits, dim=1)
+
+    histories = [torch.randn(length + 3, 32, generator=rng, device="cuda", dtype=torch.float16) for length in (3, 2)]
+    requests = [(2, 3, histories[0]), (0, 2, histories[1])]
+    run_step([(page, 0, history[:prefix]) for page, prefix, history in requests])
+    for step in range(3):
+        requests.reverse()
+        rows = [
+            (page, prefix + step, history[prefix + step : prefix + step + 1]) for page, prefix, history in requests
+        ]
+        actual_codes, actual_logits = run_step(rows, torch.ones(2, device="cuda", dtype=torch.bool))
+        for index, (_, prefix, history) in enumerate(requests):
+            # Recompute one full request on a separate page. Prefill rows advance
+            # all blocks with MASK codes, just as in the incremental prefill.
+            full = history[: prefix + step + 1]
+            reference_codes, reference_logits = run_step(
+                [(1, 0, full)], torch.arange(len(full), device="cuda") >= prefix
+            )
+            torch.testing.assert_close(actual_codes[index], reference_codes[-1])
+            torch.testing.assert_close(actual_logits[index], reference_logits[-1], rtol=5e-3, atol=5e-3)
 
 
 def _v2_arch(**overrides) -> EasyMagpieOmniArch:

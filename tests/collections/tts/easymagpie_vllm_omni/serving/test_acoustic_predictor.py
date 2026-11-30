@@ -154,6 +154,31 @@ def test_sampling_workspace_moves_with_module_without_entering_state_dict(v2_pre
     assert predictor.to("meta")._gumbel_buf.device.type == "meta"
 
 
+@torch.no_grad()
+def test_load_weights_routes_separate_attention_weights_to_packed_shards(v2_predictor):
+    attention = torch.nn.Module()
+    attention.mixer = torch.nn.Module()
+    attention.mixer.qkv_proj = torch.nn.Linear(2, 4, bias=False)
+    v2_predictor.blocks[0].layers = torch.nn.ModuleList([attention])
+    packed_weight = attention.mixer.qkv_proj.weight
+    rows = {"q": slice(0, 2), "k": slice(2, 3), "v": slice(3, 4)}
+
+    def load_shard(param, tensor, shard_id):
+        assert param is packed_weight
+        param[rows[shard_id]].copy_(tensor)
+
+    packed_weight.weight_loader = load_shard
+    prefix = "blocks.0.layers.0.mixer"
+    q, k, v = torch.tensor([[1.0, 2.0], [3.0, 4.0]]), torch.tensor([[5.0, 6.0]]), torch.tensor([[7.0, 8.0]])
+
+    loaded = v2_predictor.load_weights(
+        [(f"{prefix}.v_proj.weight", v), (f"{prefix}.q_proj.weight", q), (f"{prefix}.k_proj.weight", k)]
+    )
+
+    assert loaded == {f"{prefix}.qkv_proj.weight"}
+    torch.testing.assert_close(packed_weight, torch.cat((q, k, v)))
+
+
 @pytest.mark.parametrize("activation, registered", [("gelu", "gelu"), ("swish", "swish"), ("relu_squared", "relu2")])
 def test_predictor_block_uses_vllm_activation_registry(activation, registered, monkeypatch):
     def make_mlp(**_):

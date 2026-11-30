@@ -676,14 +676,23 @@ class NemotronTTSBase(ModelPT):
         self.attention_readout_config = dict(cfg.get('attention_readout') or {})
         if not getattr(self, 'use_attention_readout', False):
             return
-        defaults = dict(detach_inputs=True, hidden_size=144, loss_weight=0.1, query_chunk_size=128)
+        defaults = dict(
+            detach_inputs=True,
+            hidden_size=144,
+            loss_weight=0.1,
+            query_chunk_size=128,
+            use_qk_adapters=False,
+            query_hidden_size=144,
+            key_hidden_size=16,
+        )
         unknown = self.attention_readout_config.keys() - defaults.keys()
         if unknown:
             raise ValueError(f'Unknown attention_readout options: {sorted(unknown)}')
         settings = {**defaults, **self.attention_readout_config}
-        if type(settings['detach_inputs']) is not bool:
-            raise ValueError('attention_readout.detach_inputs must be a boolean')
-        for name in ('hidden_size', 'query_chunk_size'):
+        for name in ('detach_inputs', 'use_qk_adapters'):
+            if type(settings[name]) is not bool:
+                raise ValueError(f'attention_readout.{name} must be a boolean')
+        for name in ('hidden_size', 'query_chunk_size', 'query_hidden_size', 'key_hidden_size'):
             if type(settings[name]) is not int or settings[name] < 1:
                 raise ValueError(f'attention_readout.{name} must be a positive integer')
         weight = settings['loss_weight']
@@ -698,6 +707,10 @@ class NemotronTTSBase(ModelPT):
                 self.decoder.config.num_attention_heads,
                 settings['hidden_size'],
                 query_chunk_size=settings['query_chunk_size'],
+                qk_adapters=settings['use_qk_adapters'],
+                head_dim=self.decoder.config.head_dim if settings['use_qk_adapters'] else None,
+                query_hidden_size=settings['query_hidden_size'],
+                key_hidden_size=settings['key_hidden_size'],
             )
 
     def _init_ctc_timestamp_head(self):
@@ -2160,6 +2173,8 @@ class NemotronTTSBase(ModelPT):
             readout_request = (
                 state.timestamp_session.make_readout_request(state.cache_seq_len) if use_readout else None
             )
+            if readout_request is not None and self.attention_readout_config.get('use_qk_adapters', False):
+                readout_request = self.attention_readout.prepare_request(readout_request)
             transformer_out = self.forward(
                 inputs_embeds=next_input,
                 attention_mask=None,

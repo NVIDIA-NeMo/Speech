@@ -197,3 +197,182 @@ def test_collector_rejects_unavailable_physical_query_positions():
             _request((3,), (0,), (0,), (1,)),
             cache_position=torch.tensor([5]),
         )
+
+
+def test_qk_adapters_are_opt_in_and_preserve_existing_readout_checkpoint_keys():
+    original = AttentionReadout(3, 12)
+    assert set(original.state_dict()) == {
+        'mixture_logits',
+        'down.weight',
+        'up.weight',
+        'log_temperature',
+        'blank_bias',
+    }
+    assert sum(parameter.numel() for parameter in original.parameters()) == 5366
+    request = _request()
+    assert original.prepare_request(request) is request
+    adapted = AttentionReadout(3, 12, qk_adapters=True, head_dim=128)
+    assert sum(parameter.numel() for parameter in adapted.parameters()) == 1479926
+    bound = adapted.prepare_request(request)
+    assert bound is not request and bound.turns is request.turns and request.qk_adapters == ()
+    assert bound.qk_adapters == tuple(adapted.qk_adapters)
+    restored = AttentionReadout(3, 12)
+    restored.load_state_dict(original.state_dict(), strict=True)
+
+
+@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize('chunk', [1, 2, 128])
+def test_zero_initialized_adapters_preserve_native_attention_and_input_tensors(dtype, chunk):
+    torch.manual_seed(14)
+    q, k = torch.randn(1, 2, 4, 4).to(dtype), torch.randn(1, 2, 4, 4).to(dtype)
+    original_q, original_k = q.clone(), k.clone()
+    request = _request(chunk=chunk)
+    head = AttentionReadout(1, 2, 8, qk_adapters=True, head_dim=4, query_hidden_size=8, key_hidden_size=3).to(dtype)
+    expected = collect_attention_readout(q, k, request)[0]
+    observed = collect_attention_readout(q, k, head.prepare_request(request))[0]
+    torch.testing.assert_close(observed, expected, atol=0, rtol=0)
+    torch.testing.assert_close(q, original_q, atol=0, rtol=0)
+    torch.testing.assert_close(k, original_k, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize('detach', [True, False])
+def test_qk_adapters_train_every_layer_and_head_with_independent_backbone_detachment(detach):
+    torch.manual_seed(15)
+    head = AttentionReadout(2, 2, 8, qk_adapters=True, head_dim=4, query_hidden_size=8, key_hidden_size=3)
+    with torch.no_grad():
+        for adapter in head.qk_adapters:
+            adapter.query_up.normal_(std=0.03)
+            adapter.key_up.normal_(std=0.03)
+    q = [torch.randn(1, 2, 4, 4, requires_grad=True) for _ in range(2)]
+    k = [torch.randn(1, 2, 4, 4, requires_grad=True) for _ in range(2)]
+    request = head.prepare_request(_request(detach=detach, chunk=1))
+    evidence = torch.cat(
+        [
+            collect_attention_readout(query, key, request, layer_index=index)[0]
+            for index, (query, key) in enumerate(zip(q, k))
+        ]
+    )
+    loss, metrics = attention_readout_loss(head((evidence,)), request)
+    loss.backward()
+    assert metrics['valid_frames'] == 2
+    for value in (*q, *k):
+        assert (value.grad is None) is detach
+        if not detach:
+            assert torch.isfinite(value.grad).all() and value.grad.abs().sum() > 0
+    for adapter in head.qk_adapters:
+        for parameter in adapter.parameters():
+            assert parameter.grad is not None and torch.isfinite(parameter.grad).all()
+            assert parameter.grad.flatten(1).abs().sum(1).gt(0).all()
+
+
+def test_adapter_projects_all_physical_keys_once_for_multiple_turns():
+    torch.manual_seed(16)
+    head = AttentionReadout(1, 2, 8, qk_adapters=True, head_dim=4, query_hidden_size=8, key_hidden_size=3)
+    adapter = head.qk_adapters[0]
+    with torch.no_grad():
+        adapter.query_up.normal_(std=0.03)
+        adapter.key_up.normal_(std=0.03)
+    q, k = torch.randn(1, 2, 5, 4), torch.randn(1, 2, 5, 4)
+    request = _request((3,), (0, 2, 4), (0,), (1,))
+    request.turns.append(deepcopy(request.turns[0]))
+    request = head.prepare_request(request)
+    mask = torch.ones(1, 2, 5, 5, dtype=torch.bool)
+    mask[:, 0, :, 1] = False
+    with patch.object(adapter, 'project_key', wraps=adapter.project_key) as project:
+        observed = collect_attention_readout(q, k, request, attention_mask=mask)
+    assert project.call_count == 1 and project.call_args.args[0].size(1) == 5
+    with torch.no_grad():
+        adapted_q, adapted_k = adapter.project_query(q[0, :, [3]]), adapter.project_key(k[0])
+        scores = adapted_q @ adapted_k.transpose(-1, -2) / 2
+        scores[:, :, 4] = -torch.inf
+        scores[0, :, 1] = -torch.inf
+        probabilities = scores.softmax(-1)
+        native = probabilities[:, :, [0, 2, 4]]
+        expected = torch.cat((native, 1 - native.sum(-1, keepdim=True)), dim=-1)
+    torch.testing.assert_close(observed[0], expected)
+    torch.testing.assert_close(observed[1], expected)
+    assert observed[0][:, :, 2].eq(0).all()
+
+
+def test_adapted_readout_keeps_future_and_padding_masked_and_supports_cached_queries():
+    torch.manual_seed(17)
+    head = AttentionReadout(1, 2, 8, qk_adapters=True, head_dim=4, query_hidden_size=8, key_hidden_size=3)
+    with torch.no_grad():
+        head.qk_adapters[0].query_up.normal_(std=0.03)
+        head.qk_adapters[0].key_up.normal_(std=0.03)
+    q, k = torch.randn(1, 2, 6, 4), torch.randn(1, 2, 6, 4)
+    request = head.prepare_request(_request((1, 3), (0, 2, 5)))
+    padding = torch.tensor([[True, True, False, True, True, True]])
+    full = collect_attention_readout(q, k, request, attention_mask=padding)[0]
+    cached = collect_attention_readout(
+        q[:, :, [1, 3]], k, request, attention_mask=padding, cache_position=torch.tensor([1, 3])
+    )[0]
+    torch.testing.assert_close(cached, full)
+    q[:, :, 4:] = 1000
+    k[:, :, 4:] = -1000
+    changed = collect_attention_readout(q, k, request, attention_mask=padding)[0]
+    torch.testing.assert_close(changed, full, atol=0, rtol=0)
+    assert changed[:, :, 1:3].eq(0).all()
+
+
+def test_qk_adapter_query_chunks_preserve_alignment_and_all_gradients():
+    torch.manual_seed(18)
+    first = AttentionReadout(1, 2, 8, qk_adapters=True, head_dim=4, query_hidden_size=8, key_hidden_size=3)
+    with torch.no_grad():
+        first.qk_adapters[0].query_up.normal_(std=0.03)
+        first.qk_adapters[0].key_up.normal_(std=0.03)
+    second = deepcopy(first)
+    q, k = torch.randn(1, 2, 4, 4), torch.randn(1, 2, 4, 4)
+    outputs = []
+    for head, chunk in ((first, 128), (second, 1)):
+        request = head.prepare_request(_request(chunk=chunk))
+        features = collect_attention_readout(q, k, request)
+        values = head(features)
+        attention_readout_loss(values, request)[0].backward()
+        outputs.append(values[0])
+    torch.testing.assert_close(*outputs, atol=1e-6, rtol=1e-6)
+    for actual, expected in zip(second.parameters(), first.parameters()):
+        assert actual.grad is not None and expected.grad is not None
+        torch.testing.assert_close(actual.grad, expected.grad, atol=1e-6, rtol=1e-5)
+
+
+def test_detached_adapters_can_learn_alignment_while_fusion_is_frozen():
+    torch.manual_seed(19)
+    head = AttentionReadout(1, 1, 8, qk_adapters=True, head_dim=4, query_hidden_size=8, key_hidden_size=3)
+    for name, parameter in head.named_parameters():
+        parameter.requires_grad_(name.startswith('qk_adapters.'))
+    optimizer = torch.optim.Adam(head.qk_adapters.parameters(), lr=0.05)
+    q, k = torch.randn(1, 1, 4, 4, requires_grad=True), torch.randn(1, 1, 4, 4, requires_grad=True)
+    request = head.prepare_request(_request())
+    losses = []
+    for _ in range(20):
+        optimizer.zero_grad()
+        loss, _ = attention_readout_loss(head(collect_attention_readout(q, k, request)), request)
+        losses.append(loss.item())
+        loss.backward()
+        optimizer.step()
+    assert losses[-1] < losses[0] * 0.5
+    assert q.grad is None and k.grad is None
+
+
+@pytest.mark.parametrize(
+    'kwargs',
+    [
+        dict(qk_adapters=1),
+        dict(qk_adapters=True),
+        dict(qk_adapters=True, head_dim=0),
+        dict(qk_adapters=True, head_dim=4, query_hidden_size=0),
+        dict(qk_adapters=True, head_dim=4, key_hidden_size=False),
+    ],
+)
+def test_qk_adapter_configuration_requires_valid_dimensions(kwargs):
+    with pytest.raises(ValueError):
+        AttentionReadout(1, 2, **kwargs)
+
+
+def test_qk_adapter_layer_selection_is_checked():
+    head = AttentionReadout(1, 2, 8, qk_adapters=True, head_dim=4)
+    with pytest.raises(ValueError, match='adapter index'):
+        collect_attention_readout(
+            torch.zeros(1, 2, 4, 4), torch.zeros(1, 2, 4, 4), head.prepare_request(_request()), layer_index=1
+        )

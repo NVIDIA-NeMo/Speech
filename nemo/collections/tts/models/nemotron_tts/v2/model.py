@@ -879,11 +879,14 @@ class NemotronTTSModel(NemotronTTSBase):
             if not for_readout:
                 metrics['anchors' if at_start else 'interior_frames'] += len(queries)
         if for_readout:
-            return (
+            request = (
                 AttentionReadoutRequest(turns, settings['detach_inputs'], settings['query_chunk_size'])
                 if turns
                 else None
-            ), metrics
+            )
+            if request is not None and settings.get('use_qk_adapters', False):
+                request = self.attention_readout.prepare_request(request)
+            return request, metrics
         guidance = (
             AttentionAlignmentGuidance(
                 turns=turns,

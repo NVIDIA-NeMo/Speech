@@ -964,6 +964,7 @@ class NemotronHAttention(nn.Module):
         super().__init__()
         self.config = config
         self.layer_idx = layer_idx
+        self.attention_index = config.layers_block_type[:layer_idx].count('attention')
         self.attention_dropout = config.attention_dropout
         self.hidden_size = config.hidden_size
         self.num_heads = config.num_attention_heads
@@ -1033,7 +1034,12 @@ class NemotronHAttention(nn.Module):
         readout_features = None
         if attention_readout is not None:
             readout_features = collect_attention_readout(
-                query_states, key_states, attention_readout, attention_mask=causal_mask, cache_position=cache_position
+                query_states,
+                key_states,
+                attention_readout,
+                attention_mask=causal_mask,
+                cache_position=cache_position,
+                layer_index=self.attention_index,
             )
         if attention_observer is not None:
             attention_observer(query_states, key_states, attention_mask=causal_mask, cache_position=cache_position)
@@ -1137,6 +1143,7 @@ class NemotronHFlashAttention2(NemotronHAttention):
                 attention_mask=attention_mask,
                 cache_position=cache_position,
                 sliding_window=getattr(self.config, 'sliding_window', None),
+                layer_index=self.attention_index,
             )
         if attention_observer is not None:
             attention_observer(

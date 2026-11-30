@@ -38,6 +38,9 @@ model:
     hidden_size: 144
     loss_weight: 0.1
     query_chunk_size: 128
+    use_qk_adapters: false
+    query_hidden_size: 144
+    key_hidden_size: 16
 
   use_timestamp_head: false
   timestamp_head:

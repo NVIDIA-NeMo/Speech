@@ -32,6 +32,9 @@ def test_readout_defaults_preserve_the_tts_random_generator_state():
         hidden_size=144,
         loss_weight=0.1,
         query_chunk_size=128,
+        use_qk_adapters=False,
+        query_hidden_size=144,
+        key_hidden_size=16,
     )
     assert any(parameter.requires_grad for parameter in model.attention_readout.parameters())
 
@@ -56,8 +59,9 @@ def test_loading_frozen_readout_teacher_preserves_tts_random_generator_and_cache
 
 
 @pytest.mark.parametrize('detach_inputs', [True, False])
-def test_readout_loss_gradient_isolation_is_configurable_for_all_backbone_attention_layers(detach_inputs):
-    model = _readout_model(detach_inputs=detach_inputs)
+@pytest.mark.parametrize('qk_adapters', [False, True])
+def test_readout_loss_gradient_isolation_is_configurable_for_all_backbone_attention_layers(detach_inputs, qk_adapters):
+    model = _readout_model(detach_inputs=detach_inputs, qk_adapters=qk_adapters)
     with patch(MAPPING, side_effect=_anchors):
         output = model.process_batch(**_inputs(model), timestamp_batch=_batch(), mode='val')
     output.attention_readout_loss.backward()
@@ -81,10 +85,15 @@ def test_readout_loss_gradient_isolation_is_configurable_for_all_backbone_attent
         )
     assert all(parameter.grad is None for parameter in model.acoustic_codes_predictor.parameters())
     assert all(parameter.grad is None for parameter in model._timestamp_teacher.parameters())
+    for adapter in model.attention_readout.qk_adapters:
+        for parameter in (adapter.query_up, adapter.key_up):
+            assert parameter.grad is not None and torch.isfinite(parameter.grad).all()
+            assert parameter.grad.flatten(1).abs().sum(-1).gt(0).all()
 
 
-def test_bf16_true_readout_retains_finite_fp32_loss_and_detached_backbone():
-    model = _readout_model().to(dtype=torch.bfloat16)
+@pytest.mark.parametrize('qk_adapters', [False, True])
+def test_bf16_true_readout_retains_finite_fp32_loss_and_detached_backbone(qk_adapters):
+    model = _readout_model(qk_adapters=qk_adapters).to(dtype=torch.bfloat16)
     with patch(MAPPING, side_effect=_anchors):
         output = model.process_batch(**_inputs(model), timestamp_batch=_batch(), mode='val')
     assert output.attention_readout_loss.dtype == torch.float32 and torch.isfinite(output.attention_readout_loss)
@@ -101,8 +110,9 @@ def test_bf16_true_readout_retains_finite_fp32_loss_and_detached_backbone():
     )
 
 
-def test_detached_readout_preserves_tts_predictions_and_normal_training_gradients_exactly():
-    baseline, observed = _readout_model(enabled=False), _readout_model()
+@pytest.mark.parametrize('qk_adapters', [False, True])
+def test_detached_readout_preserves_tts_predictions_and_normal_training_gradients_exactly(qk_adapters):
+    baseline, observed = _readout_model(enabled=False), _readout_model(qk_adapters=qk_adapters)
     torch.manual_seed(31)
     expected = baseline.process_batch(**_inputs(baseline), mode='val')
     torch.manual_seed(31)
@@ -125,8 +135,9 @@ def test_detached_readout_preserves_tts_predictions_and_normal_training_gradient
     assert any(_nonzero(parameter.grad) for parameter in observed.attention_readout.parameters())
 
 
-def test_detached_readout_gradient_clipping_preserves_synthesis_updates_and_ddp_gradient_views():
-    baseline, observed = _readout_model(enabled=False), _readout_model()
+@pytest.mark.parametrize('qk_adapters', [False, True])
+def test_detached_readout_gradient_clipping_preserves_synthesis_updates_and_ddp_gradient_views(qk_adapters):
+    baseline, observed = _readout_model(enabled=False), _readout_model(qk_adapters=qk_adapters)
     observed_parameters = dict(observed.named_parameters())
     for index, (name, parameter) in enumerate(baseline.named_parameters()):
         parameter.grad = torch.full_like(parameter, 0.125 * (1 + index % 3))
@@ -194,8 +205,9 @@ def test_disabled_or_attached_readout_keeps_the_single_lightning_clipping_call(e
     parent.assert_called_once_with(model, optimizer, 1.0, 'norm')
 
 
-def test_readout_uses_all_main_heads_dense_word_spans_and_one_frozen_teacher_without_feedback():
-    model = _readout_model()
+@pytest.mark.parametrize('qk_adapters', [False, True])
+def test_readout_uses_all_main_heads_dense_word_spans_and_one_frozen_teacher_without_feedback(qk_adapters):
+    model = _readout_model(qk_adapters=qk_adapters)
     with (
         patch(MAPPING, side_effect=_anchors) as mapping,
         patch.object(model, 'forward', wraps=model.forward) as forward,
@@ -221,7 +233,8 @@ def test_readout_uses_all_main_heads_dense_word_spans_and_one_frozen_teacher_wit
     channels *= model.decoder.config.num_attention_heads
     features = readout.call_args.args[0]
     assert len(features) == len(request.turns)
-    assert all(feature.size(0) == channels and not feature.requires_grad for feature in features)
+    assert all(feature.size(0) == channels and feature.requires_grad is qk_adapters for feature in features)
+    assert len(request.qk_adapters) == (channels // model.decoder.config.num_attention_heads if qk_adapters else 0)
     assert all(feature.size(-1) == turn.key_positions.numel() + 1 for feature, turn in zip(features, request.turns))
     assert output.attention_readout_loss.requires_grad and torch.isfinite(output.attention_readout_loss)
     expected = (
@@ -299,9 +312,10 @@ def test_readout_diagnostics_skip_unmapped_targets_and_bound_rows_columns_withou
 
 
 @pytest.mark.parametrize('detach_inputs', [True, False])
-def test_activation_checkpointing_keeps_explicit_readout_features_and_gradients(detach_inputs):
-    plain = _readout_model(detach_inputs=detach_inputs)
-    checkpointed = _readout_model(detach_inputs=detach_inputs)
+@pytest.mark.parametrize('qk_adapters', [False, True])
+def test_activation_checkpointing_keeps_explicit_readout_features_and_gradients(detach_inputs, qk_adapters):
+    plain = _readout_model(detach_inputs=detach_inputs, qk_adapters=qk_adapters)
+    checkpointed = _readout_model(detach_inputs=detach_inputs, qk_adapters=qk_adapters)
     checkpointed.decoder.gradient_checkpointing = True
     with patch(MAPPING, side_effect=_anchors):
         expected = plain.process_batch(**_inputs(plain), timestamp_batch=_batch(), mode='val')
@@ -350,8 +364,9 @@ def test_dense_readout_targets_recover_packed_turns_and_apply_context_and_speech
 
 
 @pytest.mark.parametrize('reason', ['teacher', 'mapping', 'cropped', 'dropout'])
-def test_missing_readout_supervision_is_a_finite_head_connected_zero_without_backbone_gradients(reason):
-    model = _readout_model()
+@pytest.mark.parametrize('qk_adapters', [False, True])
+def test_missing_readout_supervision_is_a_finite_head_connected_zero_without_backbone_gradients(reason, qk_adapters):
+    model = _readout_model(qk_adapters=qk_adapters)
     prepare = model._prepare_asr_word_start_attention
     batch = _batch()
     if reason == 'teacher':
@@ -398,9 +413,14 @@ def test_disabled_readout_invokes_neither_teacher_nor_readout_capture():
 
 
 @pytest.mark.parametrize('use_cfg', [False, True])
-def test_passive_streaming_readout_returns_incremental_frames_without_asr_or_audio_changes(use_cfg):
+@pytest.mark.parametrize('qk_adapters', [False, True])
+def test_passive_streaming_readout_returns_incremental_frames_without_asr_or_audio_changes(use_cfg, qk_adapters):
     baseline = _readout_model(enabled=False).eval()
-    observed = _readout_model().eval()
+    observed = _readout_model(qk_adapters=qk_adapters).eval()
+    with torch.no_grad():
+        for adapter in observed.attention_readout.qk_adapters:
+            adapter.query_up.normal_(std=0.02)
+            adapter.key_up.normal_(std=0.02)
     observed.configure_timestamps(enabled=True, retain_frame_history=True, min_confidence=0.0, min_text_mass=0.0)
     states = [_init_stream(model, use_cfg=use_cfg, ragged=True) for model in (baseline, observed)]
     tokens = [torch.tensor([7, 10]), torch.tensor([8, 11]), torch.tensor([9, 12])]
@@ -411,6 +431,9 @@ def test_passive_streaming_readout_returns_incremental_frames_without_asr_or_aud
             observed, '_prepare_asr_word_start_attention', side_effect=AssertionError('Streaming mapped teacher words')
         ),
         patch.object(observed.attention_readout, 'forward', wraps=observed.attention_readout.forward) as readout,
+        patch.object(
+            observed.attention_readout, 'prepare_request', wraps=observed.attention_readout.prepare_request
+        ) as prepare,
     ):
         for token in tokens:
             results = [model.streaming_step(state, token) for model, state in zip((baseline, observed), states)]
@@ -419,6 +442,7 @@ def test_passive_streaming_readout_returns_incremental_frames_without_asr_or_aud
             if results[0][1] is not None:
                 torch.testing.assert_close(results[1][1], results[0][1], atol=0, rtol=0)
     assert readout.call_count > 0
+    assert (prepare.call_count > 0) is qk_adapters
     frames = observed.drain_timestamp_frames(states[1])
     assert frames and all(frame['batch_index'] < 2 for frame in frames)
     assert observed.drain_timestamp_frames(states[1]) == []
@@ -449,6 +473,12 @@ def test_policy_scoring_and_unrecorded_streaming_do_not_capture_readout_features
         ('hidden_size', 0),
         ('hidden_size', True),
         ('query_chunk_size', -1),
+        ('use_qk_adapters', 'true'),
+        ('use_qk_adapters', 1),
+        ('query_hidden_size', 0),
+        ('query_hidden_size', True),
+        ('key_hidden_size', -1),
+        ('key_hidden_size', True),
         ('loss_weight', -0.1),
         ('loss_weight', float('nan')),
         ('loss_weight', True),
@@ -462,14 +492,15 @@ def test_enabled_readout_rejects_invalid_configuration(option, value):
         model._init_attention_readout(OmegaConf.create(dict(attention_readout={option: value})))
 
 
-def test_readout_weights_are_checkpointed_and_restored_without_loading_teacher(tmp_path):
-    model = _readout_model()
+@pytest.mark.parametrize('qk_adapters', [False, True])
+def test_readout_weights_are_checkpointed_and_restored_without_loading_teacher(tmp_path, qk_adapters):
+    model = _readout_model(qk_adapters=qk_adapters)
     with torch.no_grad():
         for parameter in model.attention_readout.parameters():
             parameter.add_(0.125)
     path = tmp_path / 'readout.pt'
     torch.save(model.state_dict(), path)
-    restored = _readout_model()
+    restored = _readout_model(qk_adapters=qk_adapters)
     with (
         patch('nemo.collections.tts.models.nemotron_tts.v2.base.check_text_embedding_matches_tokenizer'),
         patch.object(restored, '_get_timestamp_teacher', side_effect=AssertionError('Restore loaded ASR')),
@@ -533,7 +564,7 @@ def test_readout_waveform_requirements_are_available_before_modelpt_constructs_d
         assert dataset.call_args.kwargs['load_cached_codes_if_available'] is False
 
 
-def _readout_model(*, enabled=True, detach_inputs=True, multiturn=False):
+def _readout_model(*, enabled=True, detach_inputs=True, multiturn=False, qk_adapters=False):
     model = _anchor_model(enabled=False, multiturn=multiturn)
     model.use_attention_readout = enabled
     model._init_attention_readout(
@@ -544,6 +575,9 @@ def _readout_model(*, enabled=True, detach_inputs=True, multiturn=False):
                     hidden_size=8,
                     loss_weight=0.2,
                     query_chunk_size=2,
+                    use_qk_adapters=qk_adapters,
+                    query_hidden_size=8,
+                    key_hidden_size=4,
                 )
             )
         )

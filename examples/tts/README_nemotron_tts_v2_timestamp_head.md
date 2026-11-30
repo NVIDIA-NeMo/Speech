@@ -15,7 +15,7 @@ Enable a parallel readout of all main-backbone attention layers and query heads:
 
 `use_attention_readout` defaults to `false`. The readout combines the attention
 probabilities from every main-backbone attention layer and query head. Acoustic
-code-predictor layers have a different key timeline and are excluded. A learned
+code-predictor layers are excluded. A learned
 arithmetic mixture preserves evidence carried by a single head; a small
 pointwise residual MLP can refine the mixture. Its output indexes native input
 BPE occurrences and a blank class. Prefix, audio-history, and other non-input
@@ -73,6 +73,57 @@ and pin remain unchanged. `ATTENTION_READOUT_DETACH_INPUTS`,
 `ATTENTION_READOUT_HIDDEN_SIZE`, `ATTENTION_READOUT_LOSS_WEIGHT`, and
 `ATTENTION_READOUT_QUERY_CHUNK_SIZE` expose the four readout settings;
 `TIMESTAMP_ALIGNER_*` selects and batches the frozen timing teacher.
+
+### Optional Q/K adapters
+
+Enable residual adapters before computing the readout's attention probabilities:
+
+```bash
+++model.use_attention_readout=true \
+++model.attention_readout.use_qk_adapters=true \
+++model.attention_readout.detach_inputs=true \
+++model.attention_readout.query_hidden_size=144 \
+++model.attention_readout.key_hidden_size=16
+```
+
+`use_qk_adapters` defaults to `false`, preserving the original probability
+readout and its checkpoint parameter layout. When enabled, every backbone query
+head receives independent query and key adapters. Each adapter applies nonaffine
+LayerNorm, a bias-free projection, SiLU, and a bias-free output projection whose
+weights start at zero. The transformed vectors are residual additions to the
+actual Q/K used by the backbone. For the three-layer, 12-head configuration with
+128-dimensional heads, query width 144, key width 16, and fusion width 144, the
+complete readout has 1,479,926 trainable parameters, compared with 5,366 for
+probability fusion alone.
+
+Detachment happens before both the residual and adapter paths. The adapters and
+fusion train while normal TTS losses continue updating the backbone. This lets
+the readout learn a separate similarity function from the Q/K representations
+without sending its loss into synthesis. Setting `detach_inputs=false` permits
+that auxiliary gradient to reach the backbone as well. All 36 query heads remain
+available to the fusion; the acoustic-code prediction layers remain excluded.
+
+The adapted attention includes all physical keys in its causal softmax, then
+gathers input BPE occurrences and pools other keys into blank. The adapters do
+not modify synthesis Q/K, values, or cached keys. The existing ASR word-span
+targets, coverage metrics, and validation figures are reused. Adapter capacity
+does not guarantee recoverable timing, and word-span supervision still leaves
+individual subword boundaries unconstrained.
+
+Streaming timestamp recording uses the same adapters with the current query and
+visible key cache. It needs no ASR teacher, applies no sampling guidance, and adds
+no lookahead; adapter evaluation adds compute that should be profiled for the
+deployment workload.
+
+The separate `_no_AML_attention_readout_qk_adapters.sub` comparison recipe enables
+the adapters with detached inputs. It retains the previous checkpoint, data
+mixture, filtering, phoneme augmentation, precision, and learning rate. It also
+passes the activation-checkpointing control to the model and exposes the existing
+effective normalized-text preference through `LOAD_NORMALIZED_TEXT_PERCENT=1.0`.
+Its three additional controls are `ATTENTION_READOUT_USE_QK_ADAPTERS`,
+`ATTENTION_READOUT_QUERY_HIDDEN_SIZE`, and `ATTENTION_READOUT_KEY_HIDDEN_SIZE`.
+`VAL_CHECK_INTERVAL` can shorten pilot validation while its production default
+remains 10,000 steps. Existing recipes, experiment names, and pins are unchanged.
 
 ## ASR word-start attention
 

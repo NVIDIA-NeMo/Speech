@@ -16,7 +16,7 @@ import math
 import operator
 from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -121,20 +121,27 @@ class AttentionReadoutRequest:
     turns: list[AttentionAlignmentTurn]
     detach_inputs: bool = True
     query_chunk_size: int = 128
+    qk_adapters: tuple = ()
 
     def __post_init__(self):
         if type(self.detach_inputs) is not bool:
             raise ValueError('detach_inputs must be a boolean')
         if type(self.query_chunk_size) is not int or self.query_chunk_size < 1:
             raise ValueError('query_chunk_size must be a positive integer')
+        if not isinstance(self.qk_adapters, tuple):
+            raise ValueError('qk_adapters must be a tuple of per-layer adapters')
 
 
-def collect_attention_readout(query, key, request, attention_mask=None, cache_position=None, sliding_window=None):
+def collect_attention_readout(
+    query, key, request, attention_mask=None, cache_position=None, sliding_window=None, layer_index=0
+):
     """Return per-turn ``[heads, queries, text occurrences + blank]`` probabilities.
 
     The denominator includes every visible physical key. Only requested query
     rows are recomputed, in bounded chunks; no conversation-square map is saved.
     Detachment happens before Q/K arithmetic and blocks only auxiliary gradients.
+    Optional residual adapters project queries and all physical keys in a
+    separate alignment branch; repeated turns reuse the projected sample keys.
     """
     if query.ndim != 4 or key.ndim != 4 or query.shape[:2] != key.shape[:2] or query.size(-1) != key.size(-1):
         raise ValueError('Expected expanded Q/K [batch, heads, queries/keys, head_dim]')
@@ -146,6 +153,12 @@ def collect_attention_readout(query, key, request, attention_mask=None, cache_po
         raise ValueError('sliding_window must be a positive integer or null')
     if request.detach_inputs:
         query, key = query.detach(), key.detach()
+    adapter = None
+    if request.qk_adapters:
+        if type(layer_index) is not int or not 0 <= layer_index < len(request.qk_adapters):
+            raise ValueError('Readout adapter index exceeds the attention-layer count')
+        adapter = request.qk_adapters[layer_index]
+    projected_keys = {}
     positions = (
         torch.arange(key.size(2) - query.size(2), key.size(2), device=query.device)
         if cache_position is None
@@ -184,6 +197,10 @@ def collect_attention_readout(query, key, request, attention_mask=None, cache_po
                 else _select_attention_mask(attention_mask, turn.batch_index, heads, selected, key.size(2))
             )
             q, k = query[turn.batch_index].index_select(1, selected), key[turn.batch_index]
+            if adapter is not None:
+                if turn.batch_index not in projected_keys:
+                    projected_keys[turn.batch_index] = adapter.project_key(k)
+                q, k = adapter.project_query(q), projected_keys[turn.batch_index]
             args = (q, k, absolute, keys, mask, sliding_window)
             evidence = (
                 checkpoint(_attention_readout_chunk, *args, use_reentrant=False)
@@ -202,7 +219,17 @@ def collect_attention_readout(query, key, request, attention_mask=None, cache_po
 class AttentionReadout(nn.Module):
     """Fuse every backbone layer/head while preserving unavailable text mass."""
 
-    def __init__(self, num_layers, num_heads, hidden_size=144, query_chunk_size=128):
+    def __init__(
+        self,
+        num_layers,
+        num_heads,
+        hidden_size=144,
+        query_chunk_size=128,
+        qk_adapters=False,
+        head_dim=None,
+        query_hidden_size=144,
+        key_hidden_size=16,
+    ):
         super().__init__()
         for name, value in (
             ('num_layers', num_layers),
@@ -212,6 +239,16 @@ class AttentionReadout(nn.Module):
         ):
             if type(value) is not int or value < 1:
                 raise ValueError(f'{name} must be a positive integer')
+        if type(qk_adapters) is not bool:
+            raise ValueError('qk_adapters must be a boolean')
+        if qk_adapters:
+            for name, value in (
+                ('head_dim', head_dim),
+                ('query_hidden_size', query_hidden_size),
+                ('key_hidden_size', key_hidden_size),
+            ):
+                if type(value) is not int or value < 1:
+                    raise ValueError(f'{name} must be a positive integer with Q/K adapters')
         self.num_channels = num_layers * num_heads
         self.query_chunk_size = query_chunk_size
         self.mixture_logits = nn.Parameter(torch.zeros(self.num_channels))
@@ -220,6 +257,18 @@ class AttentionReadout(nn.Module):
         nn.init.zeros_(self.up.weight)
         self.log_temperature = nn.Parameter(torch.zeros(()))
         self.blank_bias = nn.Parameter(torch.zeros(()))
+        self.qk_adapters = (
+            nn.ModuleList(
+                _AttentionReadoutQKAdapter(num_heads, head_dim, query_hidden_size, key_hidden_size)
+                for _ in range(num_layers)
+            )
+            if qk_adapters
+            else nn.ModuleList()
+        )
+
+    def prepare_request(self, request):
+        """Bind the registered alignment adapters without changing the caller's request."""
+        return replace(request, qk_adapters=tuple(self.qk_adapters)) if self.qk_adapters else request
 
     def forward(self, features):
         outputs = []
@@ -1622,6 +1671,40 @@ class StreamingTimestampSession:
             raise ValueError('Valid audio frames must be an integer between zero and the frame stacking factor')
         if self._ends[row] is not None and frame_start < self._ends[row]:
             raise ValueError('Audio intervals must be nonoverlapping and ordered')
+
+
+class _AttentionReadoutQKAdapter(nn.Module):
+    """Independent residual projections for every query head and its expanded keys."""
+
+    def __init__(self, num_heads, head_dim, query_hidden_size, key_hidden_size):
+        super().__init__()
+        self.query_down = nn.Parameter(torch.empty(num_heads, head_dim, query_hidden_size))
+        self.query_up = nn.Parameter(torch.zeros(num_heads, query_hidden_size, head_dim))
+        self.key_down = nn.Parameter(torch.empty(num_heads, head_dim, key_hidden_size))
+        self.key_up = nn.Parameter(torch.zeros(num_heads, key_hidden_size, head_dim))
+        bound = 1.0 / math.sqrt(head_dim)
+        nn.init.uniform_(self.query_down, -bound, bound)
+        nn.init.uniform_(self.key_down, -bound, bound)
+
+    def project_query(self, values):
+        return self._project(values, self.query_down, self.query_up)
+
+    def project_key(self, values):
+        return self._project(values, self.key_down, self.key_up)
+
+    def _project(self, values, down, up):
+        if values.ndim != 3 or values.size(0) != down.size(0) or values.size(-1) != down.size(1):
+            raise ValueError('Readout adapter expects [heads, positions, head_dim]')
+        if torch.is_grad_enabled() and (values.requires_grad or down.requires_grad or up.requires_grad):
+            return checkpoint(self._project_residual, values, down, up, use_reentrant=False)
+        return self._project_residual(values, down, up)
+
+    @staticmethod
+    def _project_residual(values, down, up):
+        with torch.autocast(device_type=values.device.type, enabled=False):
+            values = values.float()
+            hidden = F.layer_norm(values, (values.size(-1),)) @ down.float()
+            return values + F.silu(hidden) @ up.float()
 
 
 def _attention_readout_chunk(query, key, rows, text_keys, mask, sliding_window):

@@ -70,7 +70,6 @@ import lightning.pytorch as pl
 import torch
 from omegaconf import OmegaConf, open_dict
 
-from nemo.collections.asr.inference.utils.pipeline_utils import ceil_seconds_to_frames
 from nemo.collections.asr.models import EncDecHybridRNNTCTCModel, EncDecRNNTModel
 from nemo.collections.asr.parts.submodules.rnnt_decoding import RNNTDecodingConfig
 from nemo.collections.asr.parts.utils.eval_utils import cal_write_wer
@@ -78,6 +77,7 @@ from nemo.collections.asr.parts.utils.streaming_utils import (
     BatchedFrameASRRNNT,
     BatchedFrameASRTDT,
     LongestCommonSubsequenceBatchedFrameASRRNNT,
+    ceil_seconds_to_frames,
 )
 from nemo.collections.asr.parts.utils.transcribe_utils import (
     compute_output_filename,

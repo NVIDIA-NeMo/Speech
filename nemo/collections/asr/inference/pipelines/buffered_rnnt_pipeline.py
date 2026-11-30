@@ -34,7 +34,6 @@ from nemo.collections.asr.inference.streaming.state.rnnt_state import RNNTStream
 from nemo.collections.asr.inference.utils.enums import PaddingMode
 from nemo.collections.asr.inference.utils.pipeline_utils import (
     adjust_vad_segments,
-    ceil_seconds_to_frames,
     check_existance_of_required_attributes,
     drop_trailing_features,
     get_confidence_utils,
@@ -43,6 +42,7 @@ from nemo.collections.asr.inference.utils.pipeline_utils import (
 )
 from nemo.collections.asr.parts.utils.rnnt_utils import Hypothesis as NemoHypothesis
 from nemo.collections.asr.parts.utils.rnnt_utils import batched_hyps_to_hypotheses
+from nemo.collections.asr.parts.utils.streaming_utils import ceil_seconds_to_frames
 from nemo.utils import logging
 
 if TYPE_CHECKING:

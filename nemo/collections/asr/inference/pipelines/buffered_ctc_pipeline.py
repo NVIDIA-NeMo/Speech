@@ -31,13 +31,13 @@ from nemo.collections.asr.inference.streaming.framing.request_options import ASR
 from nemo.collections.asr.inference.streaming.state.ctc_state import CTCStreamingState
 from nemo.collections.asr.inference.utils.enums import PaddingMode
 from nemo.collections.asr.inference.utils.pipeline_utils import (
-    ceil_seconds_to_frames,
     check_existance_of_required_attributes,
     drop_trailing_features,
     get_confidence_utils,
     normalize_features,
     normalize_log_probs,
 )
+from nemo.collections.asr.parts.utils.streaming_utils import ceil_seconds_to_frames
 
 if TYPE_CHECKING:
     from nemo.collections.asr.inference.itn.inverse_normalizer import AlignmentPreservingInverseNormalizer

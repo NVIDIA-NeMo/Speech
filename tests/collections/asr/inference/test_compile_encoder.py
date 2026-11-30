@@ -248,6 +248,7 @@ print(counters["inductor"]["fxgraph_cache_hit"], counters["inductor"]["fxgraph_c
 
 
 @pytest.mark.gpu
+@pytest.mark.run_only_on("GPU")
 def test_second_process_reuses_the_compiled_artifacts_from_the_cache_dir(tmp_path):
     def run():
         out = subprocess.run(

@@ -567,6 +567,7 @@ def test_short_single_item_recipe_loss_is_finite(recipe):
     cfg.model.train_ds = None
     cfg.model.validation_ds = None
     model = EncDecDenoiseMaskedTokenPredModel(cfg.model)
+    assert model.quantizer.normalize_codebooks
     model._optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
     model._trainer = SimpleNamespace(global_step=0, val_dataloaders=None)
     model.log_dict = Mock()

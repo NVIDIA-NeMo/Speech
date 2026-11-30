@@ -128,6 +128,7 @@ model:
     dist_fn: "l2"  # choices=["l2", "cosine"]
     freeze: true
     normalize_input: true
+    normalize_codebooks: true
     xavier_normal_init: false
     squeeze_single: ${model.squeeze_single}
     combine_time_steps: ${model.encoder.subsampling_factor}  # conformer sub-sampling ratio

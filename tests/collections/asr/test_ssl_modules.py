@@ -269,7 +269,8 @@ class TestRandomProjectionVectorQuantizer:
     @pytest.mark.parametrize("num_books", [1, 2])
     @pytest.mark.parametrize("dist_fn", ["l2", "cosine"])
     @pytest.mark.parametrize("freeze_after_step", [False, True])
-    def test_normalized_lookup_after_optimizer_step(self, num_books, dist_fn, freeze_after_step):
+    @pytest.mark.parametrize("normalize_codebooks", [False, True])
+    def test_lookup_after_optimizer_step(self, num_books, dist_fn, freeze_after_step, normalize_codebooks):
         q = RandomProjectionVectorQuantizer(
             feat_in=2,
             code_dim=2,
@@ -278,6 +279,7 @@ class TestRandomProjectionVectorQuantizer:
             dist_fn=dist_fn,
             time_ahead=True,
             freeze=False,
+            normalize_codebooks=normalize_codebooks,
         )
         with torch.no_grad():
             q.proj.weight.copy_(torch.eye(2).repeat(num_books, 1))
@@ -296,12 +298,16 @@ class TestRandomProjectionVectorQuantizer:
 
         projected = q.proj(q.input_norm(inputs)).view(1, 1, num_books, 2)
         projected = torch.nn.functional.normalize(projected, dim=-1)
-        lookup_codebooks = torch.nn.functional.normalize(q.codebooks, dim=-1)
-        distances = (projected.unsqueeze(-2) - lookup_codebooks).square().sum(dim=-1)
-        expected = distances.argmin(dim=-1)
+        lookup_codebooks = q.codebooks
+        if normalize_codebooks:
+            lookup_codebooks = torch.nn.functional.normalize(lookup_codebooks, dim=-1)
+        if dist_fn == "l2":
+            expected = (projected.unsqueeze(-2) - lookup_codebooks).square().sum(dim=-1).argmin(dim=-1)
+        else:
+            expected = torch.einsum('btdh,dch->btdc', projected, lookup_codebooks).argmax(dim=-1)
         _, actual = q(input_signal=inputs)
 
-        assert torch.equal(expected, torch.ones_like(expected))
+        assert torch.equal(expected, torch.full_like(expected, int(normalize_codebooks or dist_fn == "l2")))
         assert torch.equal(actual, expected)
 
     def test_l2_nearest_neighbor_correctness(self):
@@ -390,12 +396,15 @@ class TestRandomProjectionVectorQuantizer:
         pytest.param("cuda", torch.bfloat16, marks=pytest.mark.gpu),
     ],
 )
-def test_restored_quantizer_autocast_targets(dist_fn, device, dtype):
+@pytest.mark.parametrize("normalize_codebooks", [False, True])
+def test_restored_quantizer_autocast_targets(dist_fn, device, dtype, normalize_codebooks):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA not available")
     if device == "cuda" and dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
         pytest.skip("CUDA bfloat16 not supported")
-    q = RandomProjectionVectorQuantizer(2, 2, 2, 1, dist_fn=dist_fn, time_ahead=True).to(device)
+    q = RandomProjectionVectorQuantizer(
+        2, 2, 2, 1, dist_fn=dist_fn, time_ahead=True, normalize_codebooks=normalize_codebooks
+    ).to(device)
     state = q.state_dict()
     state["proj.weight"] = torch.eye(2, device=device)
     state["codebooks"] = torch.nn.functional.normalize(
@@ -412,18 +421,55 @@ def test_restored_quantizer_autocast_targets(dist_fn, device, dtype):
 
 @pytest.mark.unit
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_quantizer_matches_l2_reference_under_autocast(dtype):
+@pytest.mark.parametrize("normalize_codebooks", [False, True])
+def test_quantizer_matches_l2_reference_under_autocast(dtype, normalize_codebooks):
     torch.manual_seed(0)
-    q = RandomProjectionVectorQuantizer(16, 8, 64, 2, time_ahead=True).to(dtype)
+    q = RandomProjectionVectorQuantizer(16, 8, 64, 2, dist_fn="l2", time_ahead=True).to(dtype)
+    with torch.no_grad():
+        q.codebooks.mul_(torch.linspace(0.1, 3, 64, dtype=dtype)[None, :, None])
     inputs = torch.randn(2, 1000, 16, dtype=dtype)
-    restored = RandomProjectionVectorQuantizer(16, 8, 64, 2, time_ahead=True).to(dtype)
+    restored = RandomProjectionVectorQuantizer(
+        16, 8, 64, 2, dist_fn="l2", time_ahead=True, normalize_codebooks=normalize_codebooks
+    ).to(dtype)
     restored.load_state_dict(q.state_dict())
     with torch.autocast("cpu", dtype=torch.bfloat16):
         projected = restored.proj(inputs).reshape(2, 1000, 2, 8)
         # Match the original L2 reference for the projection produced by autocast.
         projected = torch.nn.functional.normalize(projected.to(dtype), dim=-1)
-        books = torch.nn.functional.normalize(restored.codebooks, dim=-1)
+        books = restored.codebooks
+        if normalize_codebooks:
+            books = torch.nn.functional.normalize(books, dim=-1)
         expected = (projected.unsqueeze(-2) - books).square().sum(-1).argmin(-1)
         xq, actual = restored(input_signal=inputs)
     torch.testing.assert_close(actual, expected)
     assert xq.dtype == dtype
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("num_books", [1, 2])
+@pytest.mark.parametrize(
+    "dist_fn,input_vector,expected_id",
+    [
+        ("l2", [1.0, -1.0], 1),
+        ("cosine", [1.0, 2.0], 0),
+    ],
+)
+@pytest.mark.parametrize("normalize_codebooks", [False, True])
+def test_nonunit_checkpoint_lookup_modes(tmp_path, num_books, dist_fn, input_vector, expected_id, normalize_codebooks):
+    checkpoint = tmp_path / "nonunit_quantizer.pt"
+    torch.save(
+        {
+            "proj.weight": torch.eye(2).repeat(num_books, 1),
+            "codebooks": torch.tensor([[[10.0, 0.0], [0.0, 1.0]]]).repeat(num_books, 1, 1),
+        },
+        checkpoint,
+    )
+    options = {"normalize_codebooks": True} if normalize_codebooks else {}
+    q = RandomProjectionVectorQuantizer(2, 2, 2, num_books, dist_fn=dist_fn, time_ahead=True, **options)
+    state = torch.load(checkpoint, weights_only=True)
+    q.load_state_dict(state, strict=True)
+    _, actual = q(input_signal=torch.tensor([[input_vector]]))
+    if normalize_codebooks:
+        expected_id = 1 - expected_id
+    torch.testing.assert_close(actual, torch.full((1, 1, num_books), expected_id))
+    torch.testing.assert_close(q.codebooks, state["codebooks"])

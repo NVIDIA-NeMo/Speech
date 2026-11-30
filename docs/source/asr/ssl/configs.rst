@@ -43,7 +43,10 @@ The v2 FastConformer and Transformer XL recipes explicitly enable quantizer inpu
 ``model.quantizer.normalize_input=true`` and select Xavier uniform initialization with
 ``model.quantizer.xavier_normal_init=false``. Other configurations retain unstandardized input and Xavier normal
 initialization by default. Keep the quantizer settings used to train a checkpoint when restoring it.
-Codebook vectors are normalized for lookup on every forward pass in either mode.
+Existing configurations use saved codebook vectors without changing their lengths. L2 lookup preserves
+squared Euclidean distances; the historical cosine mode preserves dot-product scores.
+The new recipes set ``model.quantizer.normalize_codebooks=true`` to normalize codebook vectors on every
+forward pass, including when frozen. Keep this option disabled for checkpoints trained with the legacy lookup.
 Lookup normalization and scores use at least float32 precision, even under autocast.
 A batch with no masked targets contributes a differentiable zero loss.
 

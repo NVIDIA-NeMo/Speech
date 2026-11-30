@@ -38,6 +38,7 @@ class RandomProjectionVectorQuantizer(NeuralModule, Exportable):
         combine_time_steps: int = 1,
         normalize_input: bool = False,
         xavier_normal_init: bool = True,
+        normalize_codebooks: bool = False,
     ):
         """Vector quantization using random projection proposed in BEST-RQ paper:
         'Self-Supervised Learning with Random-Projection Quantizer for Speech Recognition'
@@ -47,12 +48,13 @@ class RandomProjectionVectorQuantizer(NeuralModule, Exportable):
             code_dim: dimension of the codebook features
             num_classes: number of classes
             num_books: number of codebooks
-            dist_fn: distance function for unit-normalized lookup vectors, one of "l2" or "cosine"
+            dist_fn: lookup metric: "l2" uses squared distances; "cosine" uses dot-product scores
             time_ahead: if Ture, the input is of shape (B, T, D), otherwise (B, D, T)
             freeze: whether to freeze the projection matrix
             squeeze_single: if True, squeeze codebook dimension if num_books is 1
             normalize_input: if True, standardize input features with non-affine LayerNorm before projection
             xavier_normal_init: if True (default), initialize the projection with Xavier normal; otherwise Xavier uniform
+            normalize_codebooks: normalize codebook vectors on every lookup; defaults to False for legacy checkpoints
         """
         super().__init__()
 
@@ -64,6 +66,7 @@ class RandomProjectionVectorQuantizer(NeuralModule, Exportable):
         self.num_classes = num_classes
         self.num_books = num_books
         self.dist_fn = dist_fn
+        self.normalize_codebooks = normalize_codebooks
         self.time_ahead = time_ahead
         self.squeeze_single = squeeze_single
         self.combine_time_steps = combine_time_steps
@@ -146,8 +149,13 @@ class RandomProjectionVectorQuantizer(NeuralModule, Exportable):
         with torch.autocast(device_type=x.device.type, enabled=False):
             lookup_dtype = torch.promote_types(torch.promote_types(x.dtype, self.codebooks.dtype), torch.float32)
             x = F.normalize(x.to(lookup_dtype).view(B, T, self.num_books, self.code_dim), dim=-1)
-            lookup_codebooks = F.normalize(self.codebooks.to(lookup_dtype), dim=-1)
+            lookup_codebooks = self.codebooks.to(lookup_dtype)
+            if self.normalize_codebooks:
+                lookup_codebooks = F.normalize(lookup_codebooks, dim=-1)
             scores = torch.einsum('btdh,dch->btdc', x, lookup_codebooks)
+            if self.dist_fn == "l2":
+                # The query norm is constant across entries, so omit it when ranking squared distances.
+                scores = 2 * scores - lookup_codebooks.square().sum(dim=-1)
             xid = scores.argmax(dim=-1)
 
         # xid2: (B, T, num_books) -> (B, T, num_books)

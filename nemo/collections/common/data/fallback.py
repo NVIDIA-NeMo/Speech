@@ -14,6 +14,7 @@
 # limitations under the License.
 import torch
 
+from nemo.collections.common.data.lhotse.stateful_rng import _is_stateful
 from nemo.utils import logging
 
 
@@ -43,9 +44,7 @@ class FallbackDataset(torch.utils.data.Dataset):
 
     def state_dict(self) -> dict:
         """The wrapped dataset's checkpoint state, if it has one."""
-        if callable(getattr(self.dataset, "state_dict", None)) and callable(
-            getattr(self.dataset, "load_state_dict", None)
-        ):
+        if _is_stateful(self.dataset):
             return {"dataset": self.dataset.state_dict()}
         return {}
 

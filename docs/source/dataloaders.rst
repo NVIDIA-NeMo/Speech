@@ -1560,7 +1560,8 @@ transform them differently. Datasets inherit
 
 This is opt-in: the dataloader builder enables it when ``use_stateful_dataloader=True``. Otherwise ``self.rng`` is
 the global ``random`` module and the dataset draws exactly the same numbers as before. When enabled, the generator
-is seeded per dataloading process from the dataloader seed and the data-parallel rank, and its state is saved and
+is seeded per dataloading process from the dataloader seed and the data-parallel rank (the builder's
+``global_rank``, so ranks differ whatever the worker start method), and its state is saved and
 restored with the dataloader state: by ``StatefulDataLoader`` itself for map-style datasets, and by NeMo's
 ``StatefulIterableDatasetWrapper`` for iterable-style datasets. A wrapper placed around the dataset must forward
 ``state_dict()`` / ``load_state_dict()``, or the state is not saved (``FallbackDataset`` does). Across epochs: with

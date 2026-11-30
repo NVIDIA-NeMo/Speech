@@ -97,7 +97,9 @@ class TestASRSamplers:
         for index, num_frames in enumerate([160, 320, 640, 240, 480, 400, 560]):
             path = tmp_path / f'{index}.wav'
             sf.write(path, rng.uniform(-0.5, 0.5, size=num_frames), sample_rate)
-            metadata.append({'audio_filepath': str(path), 'duration': num_frames / sample_rate, 'text': 'non empty'})
+            metadata.append(
+                {'audio_filepath': str(path), 'duration': num_frames / sample_rate, 'text': 'a' * (index + 1)}
+            )
         manifest = str(tmp_path / 'manifest.json')
         write_manifest(manifest, metadata)
         dataset = audio_to_text.AudioToCharDataset(
@@ -125,6 +127,8 @@ class TestASRSamplers:
             sizes = []
             for audio, audio_lengths, tokens, token_lengths, ids in dataloader:
                 sizes.append(len(ids))
+                if len(ids) > 1:
+                    assert token_lengths.min() < token_lengths.max()
                 for row, sample_id in enumerate(ids.tolist()):
                     expected_audio, expected_length, expected_tokens, expected_token_length, _ = dataset[sample_id]
                     assert audio_lengths[row] == expected_length

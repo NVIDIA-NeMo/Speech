@@ -1476,6 +1476,20 @@ For Canary-1B, we'll also provide the special tokens tokenizer. Example:
         --sub-buckets 5 \
         input_cfg.yaml
 
+Strict 2D bucketing (``bucketing_2d_strict_mode: true``, the default) also selects the training data:
+a cut that fits none of the bins is discarded.
+The option ``filter_duration_bins`` applies this selection on its own, with any sampler.
+Use it to train on the same data as a 2D-bucketed setup with a sampler that does not take 2D buckets,
+such as packed sequence sampling (``use_packed_sequence_sampling: true``),
+or to bound the number of tokens by the duration of a cut without bucketing.
+
+.. code-block:: yaml
+
+    filter_duration_bins: [[5.0, 20], [5.0, 40], [10.0, 35], [10.0, 70]]
+
+With ``multi_config: true`` the option goes into each sub-config it should apply to, next to that sub-config's sampling options;
+at the top level it raises an error.
+
 Pushing GPU utilization to the limits with bucketing and OOMptimizer
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -1589,6 +1603,73 @@ Other, more exotic configurations:
 * With ``seed="trng"``, the base random seed itself will be drawn using a TRNG. It will be different on each GPU training process. This setting is not recommended.
 
 * With ``seed="randomized"``, the base random seed is set to Python's global RNG seed. It might be different on each GPU training process. This setting is not recommended.
+
+Randomness inside datasets
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Per-example randomness in a dataset's ``__getitem__`` (random crops, context slicing, text augmentation, ...)
+must not use the global ``random`` / ``np.random`` generators: their state is not part of the
+``StatefulDataLoader`` checkpoint, so a resumed run would read the same cuts as the uninterrupted run but
+transform them differently. Datasets inherit
+``nemo.collections.common.data.lhotse.stateful_rng.StatefulRandomMixin`` and draw from ``self.rng`` instead::
+
+    class MyDataset(StatefulRandomMixin, torch.utils.data.Dataset):
+        def __getitem__(self, cuts):
+            offsets = [self.rng.uniform(0, cut.duration) for cut in cuts]
+            ...
+
+This is opt-in: the dataloader builder enables it when ``use_stateful_dataloader=True``. Otherwise ``self.rng`` is
+the global ``random`` module and the dataset draws exactly the same numbers as before. When enabled, the generator
+is seeded per dataloading process from the dataloader seed and the data-parallel rank (the builder's
+``global_rank``, so ranks differ whatever the worker start method), and its state is saved and
+restored with the dataloader state: by ``StatefulDataLoader`` itself for map-style datasets, and by NeMo's
+``StatefulIterableDatasetWrapper`` for iterable-style datasets. A wrapper placed around the dataset must forward
+``state_dict()`` / ``load_state_dict()``, or the state is not saved (``FallbackDataset`` does). Across epochs: with
+``num_workers=0`` or persistent workers, the same generator continues its sequence, so a cut gets new random draws
+when it is read again. With non-persistent workers, each epoch starts new workers whose generators are seeded
+from that epoch's worker seeds, so the draws still differ between epochs but don't continue the previous
+sequence. Exact resume is guaranteed within an epoch.
+
+Not covered yet: these datasets still draw from the global ``random`` / ``np.random`` / ``torch`` generators, so
+they don't resume exactly even with ``use_stateful_dataloader=True``: ``LhotseAudioNoiseDataset``
+(``nemo/collections/asr/data/ssl_dataset.py``) and the speechlm2 duplex datasets
+(``nemo/collections/speechlm2/data/duplex_stt_dataset.py`` and ``duplex_ear_tts_dataset.py``).
+
+Randomness inside components a dataset calls must come from the same generator. For example, with checkpointed
+randomness enabled the TTS datasets pass ``self.rng`` to their tokenizers' G2P modules (``set_g2p_rng`` in
+``nemo.collections.tts.parts.utils.tts_dataset_utils``), so ``phoneme_probability`` decisions are restored on resume
+as well. Otherwise a G2P module draws from its own unseeded generator, as before.
+
+Audio augmentation with an ``AudioAugmentor`` (``nemo.collections.asr.parts.preprocessing.perturb``) uses the global
+``random`` module by default. A dataset assigns its generator with ``augmentor.rng = self.rng`` before calling
+``augmentor.perturb(...)``. That generator is then used by every perturbation in the pipeline, including nested
+ones, so augmentation is restored on resume as well. ``LhotseSpeechToTextBpeEOUDataset`` does this. This holds
+for perturbations that draw from ``self.rng``, as all built-in ones do. A custom perturbation added with
+``register_perturbation`` must also draw from ``self.rng``; one that draws from the global ``random`` /
+``np.random`` keeps doing so and is not restored on resume.
+With an injected generator, noise and RIR perturbations that read tarred audio (``audio_tar_filepaths``) choose
+a manifest entry with that generator and read its file by random access, from its own source's tars. On the first
+draw the manifest is checked against the tar members, and an entry that is not in the tars raises an error. They use the
+``.idx`` next to each tar; a local tar without one gets a cached temporary index, and a remote tar must have its
+``.idx`` (build it with ``scripts/dataloading/build_indexes.py``). The sequential tar reader is not used, because
+its position is not checkpointed. Random access needs uncompressed tars (a ``.tar.gz`` raises an error), and with
+``shard_strategy: scatter`` each rank samples only from the entries in its own shards.
+
+Noise mixing with ``noise_path`` (``CutSet.mix``) keeps the noise input as configured (repetition, blend weights,
+``max_open_streams``). Indexed noise with a length is sampled by index. Indexed noise without a length (repeated or
+blended tarred/Shar noise), which used to fail on the first batch with an "infinite iterator" error, is mixed as a
+stream; this bug fix applies with or without ``use_stateful_dataloader``. With ``use_stateful_dataloader=True``, the
+noise shards are shuffled with the data's ``shard_seed`` unless ``noise_path`` sets its own, so with an integer
+``shard_seed`` the mixed audio is reproducible and identical after a resume. Without it, the noise keeps its own
+default ``shard_seed`` (``"trng"``), as before. ``rir_path`` reverb draws from
+a generator that is saved with the sampler state, and it is restored exactly as well.
+
+Random transforms applied to the ``CutSet`` itself (``.map(...)`` in a data type parser) can't keep a checkpointed
+generator. They can seed a generator from the cut ID instead, e.g. ``random.Random(f"{seed}:{cut.id}")``, so the
+result is a pure function of the cut, and a cut then gets the same draw in every epoch. The
+``lhotse_magpietts_data_as_continuation`` parser does this for ``add_extra_end_silence`` when
+``extra_end_silence_seed`` is set; set it for exact resume. Without it, the silence is drawn from the global
+``random`` module as before and is not restored on resume.
 
 CP/TP-safe batches with ``BroadcastingDataLoader``
 ---------------------------------------------------
@@ -1899,7 +1980,7 @@ audio payload, configure:
 
 **Sampling — basic.** ``batch_size``, ``batch_duration``,
 ``quadratic_duration``, ``min_duration``, ``max_duration``, ``min_tps``,
-``max_tps``.
+``max_tps``, ``filter_duration_bins``.
 
 **Sampling — bucketing.** ``use_bucketing``, ``num_buckets``,
 ``bucket_duration_bins``, ``bucket_batch_size``, ``bucket_buffer_size``,
@@ -1929,7 +2010,8 @@ audio payload, configure:
 **On-the-fly augmentation.**
 
 * Speed/RIR — ``perturb_speed``, ``rir_enabled``, ``rir_path``, ``rir_prob``.
-* Noise — ``noise_path``, ``noise_snr``, ``noise_mix_prob``.
+* Noise — ``noise_path``, ``noise_snr``, ``noise_mix_prob``. A noisy cut keeps
+  its source cut's ID, so IDs stay the same after a resume.
 * Lowpass — ``lowpass_enabled``, ``lowpass_frequencies_interval``,
   ``lowpass_prob``.
 * Compression — ``compression_enabled``, ``compression_prob``,
@@ -1950,7 +2032,95 @@ audio payload, configure:
 **Field-name overrides.** ``text_field``, ``lang_field``,
 ``channel_selector``, ``sample_rate``.
 
-**Filtering.** ``max_cer``, ``min_context_speaker_similarity``, ``keep``.
+**Filtering.** ``max_cer``, ``min_context_speaker_similarity``, ``keep``,
+``custom_field_filter``.
+
+``custom_field_filter`` selects examples by their custom fields (``cut.custom``).
+For a mixed cut, each field comes from the first unmuted data track that has it,
+as with attribute access on the cut (``cut.verified``),
+not from the merged ``cut.custom`` mapping, in which a later track overrides an earlier one.
+For NeMo manifests these are the additional keys of a row,
+that is, all keys except the ones the reader consumes, such as ``audio_filepath`` and ``duration``;
+the ``tags`` of an ``input_cfg`` entry are custom fields as well.
+The option maps a field name to a condition on its value.
+An example is kept when the conditions of all fields hold:
+
+.. code-block:: yaml
+
+   custom_field_filter:
+     verified: true                    # short for {eq: true}
+     snr: {gt: 5.0, le: 10.5}          # all operators of a field must hold
+     quality: {in: [very_high, high, medium]}
+     language: {neq: unknown, keep_if_missing: false}
+
+The operators of a condition are:
+
+* ``eq``, ``neq``: the value equals, or does not equal, the operand (a bool, a number or a string).
+  A bool, a number or a string in place of the condition stands for ``eq``.
+* ``gt``, ``ge``, ``lt``, ``le``: the value is greater than, at least, less than, or at most the operand (a number).
+* ``in``: the value equals one of the operands (a list of bools, numbers or strings).
+* ``keep_if_missing`` (default ``true``): whether an example that does not have the field is kept.
+  With the default, as with ``keep`` and ``max_cer``,
+  a field that only some of the data has filters only that part,
+  and a field name that no example has filters nothing.
+  With ``false``, an example without the field is dropped;
+  ``{keep_if_missing: false}`` alone keeps exactly the examples that have the field.
+
+An unknown operator or an operand of another type raises an error when the dataloader is built.
+
+* The values are compared as Python values: ``true`` matches ``true`` and ``1``
+  but not the string ``"true"``.
+  A bool value orders as the number ``1`` or ``0``.
+* A ``null`` in the manifest is a value, not a missing field:
+  it differs from every operand, so it fails ``eq`` and ``in`` and passes ``neq``.
+  A value that is not a number, such as ``null`` or a string, does not meet ``gt``, ``ge``, ``lt`` or ``le``,
+  and a value that is a list or a mapping meets no operator, also not ``neq``;
+  in both cases the example is dropped.
+* ``keep_if_missing`` belongs inside the condition of a field; at the top level of the option it raises an error.
+* In YAML, quote strings that YAML reads as another type:
+  an unquoted ``yes`` or ``on`` is a bool there and does not match the string ``"yes"``.
+* The filter looks at the fields of the cut, not of its supervisions.
+  Text and conversation examples are filtered by their custom fields the same way;
+  for text sources these are the ``tags`` only, since the reader keeps no other key of a row.
+* It is applied first, before tokenization and augmentation.
+* It is an option of the dataloader config.
+  Inside an ``input_cfg`` entry it is ignored, like the other dataloader options.
+  With ``multi_config: true`` it goes into the sub-configs;
+  at the top level it raises an error.
+* When no example passes, a dataloader over an infinite source yields nothing and does not stop,
+  as with the other filters.
+
+How ``custom_field_filter`` relates to the other ways to drop examples by their metadata:
+
+* ``_skipme`` is a key of a NeMo manifest row.
+  The reader drops a row with a truthy ``_skipme`` before it builds the cut,
+  so no cut is built for it, and an indexed tarred set does not read its audio.
+  The selection is part of the data: every dataloader that reads the manifest skips the row,
+  and another selection needs another copy of the manifests.
+  ``custom_field_filter`` leaves the manifests as they are and selects in the config,
+  so several configs select differently from the same manifests,
+  on any source type and with conditions beyond a flag.
+  It runs after the reader, on the built cut,
+  so the reader's work for a rejected example is already spent;
+  with a sequentially read tarred source that includes reading its audio from the tar.
+  Use ``_skipme`` for a fixed exclusion,
+  or when one fixed subset is all that is needed and rewriting the manifests is acceptable;
+  use ``custom_field_filter`` to select by metadata per experiment.
+  Both can be combined: a skipped row never reaches the filter.
+
+  ``_skipme`` keeps a row with broken audio out of the data
+  only where the reader does not open the audio of a skipped row:
+  with non-tarred manifests and with indexed tarred sets.
+  The sequential tar reader reads and inspects every member before it looks at the marker,
+  so a corrupt member still raises there unless ``fault_tolerant_audio_loading`` is set.
+* ``keep`` applies the same equality rule to the fixed cut field ``validation_status``,
+  but the two options are not interchangeable.
+  ``keep`` looks at mono cuts only and runs later in the pipeline, after padding with ``pad_min_duration``,
+  which turns a short cut into a mixed cut that ``keep`` lets pass.
+  ``custom_field_filter: {validation_status: pass}`` runs first and also covers mixed cuts and text examples,
+  so it drops such a cut.
+* ``max_cer`` and ``min_context_speaker_similarity`` read fields of the first supervision,
+  which ``custom_field_filter`` does not look at.
 
 For exact types and defaults, see the dataclass definition in the source
 file — it is the single source of truth.

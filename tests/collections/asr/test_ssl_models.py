@@ -535,3 +535,52 @@ class TestMultiMLMLoss:
         loss.backward()
         assert logits.grad[:, 0].abs().sum() > 0
         torch.testing.assert_close(logits.grad[:, 1], torch.zeros_like(logits.grad[:, 1]))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("num_decoders", [1, 2])
+def test_empty_mask_loss_has_finite_zero_gradient(num_decoders):
+    logits = torch.randn(1, 7, 4, num_decoders, requires_grad=True)
+    loss = MultiMLMLoss(num_decoders=num_decoders)(
+        masks=torch.zeros(1, 2, 9),
+        decoder_outputs=logits.log_softmax(dim=2),
+        targets=torch.zeros(1, 8, num_decoders, dtype=torch.long),
+    )
+    assert loss.isfinite() and loss.item() == 0
+    loss.backward()
+    torch.testing.assert_close(logits.grad, torch.zeros_like(logits))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("recipe", ["nest_fast-conformer-v2-xlarge", "nest_streaming_fast-conformer-v2-xlarge"])
+def test_short_single_item_recipe_loss_is_finite(recipe):
+    from pathlib import Path
+    from omegaconf import OmegaConf
+
+    cfg = OmegaConf.load(Path(__file__).resolve().parents[3] / f"examples/asr/conf/ssl/nest/{recipe}.yaml")
+    assert cfg.model.train_ds.batch_size == 1
+    cfg.model.encoder.n_layers = 1
+    cfg.model.encoder.d_model = 16
+    cfg.model.encoder.n_heads = 2
+    cfg.model.encoder.subsampling_conv_channels = 16
+    cfg.model.num_classes = 16
+    cfg.model.train_ds = None
+    cfg.model.validation_ds = None
+    model = EncDecDenoiseMaskedTokenPredModel(cfg.model)
+    model._optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    model._trainer = SimpleNamespace(global_step=0, val_dataloaders=None)
+    model.log_dict = Mock()
+    audio = torch.randn(1, 17600)
+    batch = AudioNoiseBatch(
+        audio=audio, audio_len=torch.tensor([17600]), noisy_audio=audio.clone(), noisy_audio_len=torch.tensor([17600])
+    )
+    torch.manual_seed(0)
+    result = model.training_step(batch, 0)
+    assert result["loss"].isfinite() and result["loss"].item() == 0
+    result["loss"].backward()
+    assert all(p.grad.isfinite().all() for p in model.parameters() if p.grad is not None)
+    model.eval()
+    torch.manual_seed(0)
+    with torch.no_grad():
+        result = model.validation_step(batch, 0)
+    assert result["val_loss"].isfinite() and result["val_loss"].item() == 0

@@ -88,7 +88,7 @@ def test_ssl_ais_batch_switch(monkeypatch, audio_manifest, value, enabled):
         options.update(kwargs)
 
     monkeypatch.setattr(AudioSamples, "__init__", capture_options)
-    dataset = LhotseAudioNoiseDataset(OmegaConf.create({"sample_rate": 16000}))
+    dataset = LhotseAudioNoiseDataset()
     entries = [json.loads(line) for line in audio_manifest.read_text().splitlines()]
     tar_path = audio_manifest.parent / "audio_0.tar"
     with tarfile.open(tar_path, "w") as archive:
@@ -126,3 +126,111 @@ def test_xl_recipes_have_distinct_experiment_names():
     offline = OmegaConf.load(config_dir / "nest_fast-conformer-v2-xlarge.yaml")
     streaming = OmegaConf.load(config_dir / "nest_streaming_fast-conformer-v2-xlarge.yaml")
     assert offline.exp_manager.name != streaming.exp_manager.name
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("augmentor_name", [None, "SpeakerNoiseAugmentation", "MultiSpeakerNoiseAugmentation"])
+@pytest.mark.parametrize("prob", [0.0, 0.5, 1.0])
+def test_lhotse_noise_respects_each_cut_length(audio_manifest, augmentor_name, prob):
+    from lhotse import CutSet, Recording
+    from nemo.collections.asr.modules import AudioToMelSpectrogramPreprocessor
+
+    short_path = audio_manifest.parent / "audio-1.wav"
+    sf.write(short_path, np.ones(8000, dtype=np.float32) * 0.1, 16000)
+    noise_path = audio_manifest.parent / "noise.wav"
+    sf.write(noise_path, np.ones(32000, dtype=np.float32) * 0.1, 16000)
+    noise_manifest = audio_manifest.parent / "noise.jsonl"
+    noise_manifest.write_text(json.dumps({"audio_filepath": str(noise_path), "duration": 2.0}) + '\n')
+    cuts = CutSet.from_cuts([Recording.from_file(audio_manifest.parent / f"audio-{i}.wav").to_cut() for i in range(2)])
+    aug_cfg = (
+        None
+        if augmentor_name is None
+        else OmegaConf.create(
+            {
+                "_target_": f"nemo.collections.asr.modules.ssl_modules.{augmentor_name}",
+                "prob": prob,
+                "noise_ratio": 1.0,
+                "min_mix_rate": 0.5,
+                "max_mix_rate": 0.5,
+            }
+        )
+    )
+    # The old positional manifest/augmentor arguments remain supported.
+    dataset = LhotseAudioNoiseDataset(str(noise_manifest), aug_cfg)
+    batch = dataset[cuts]
+    assert batch.audio_len.tolist() == [16000, 8000]
+    torch.testing.assert_close(batch.noisy_audio_len, batch.audio_len)
+    assert batch.noise[1, 8000:].count_nonzero() == 0
+    assert batch.noisy_audio[1, 8000:].count_nonzero() == 0
+    preprocessor = AudioToMelSpectrogramPreprocessor(dither=0, pad_to=0)
+    _, clean_lens = preprocessor(input_signal=batch.audio, length=batch.audio_len)
+    _, noisy_lens = preprocessor(input_signal=batch.noisy_audio, length=batch.noisy_audio_len)
+    torch.testing.assert_close(noisy_lens, clean_lens)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("return_noise", [True, False])
+def test_generic_lhotse_ssl_without_sample_rate(audio_manifest, return_noise):
+    from nemo.collections.common.data.lhotse import get_lhotse_dataloader_from_config
+
+    cfg = OmegaConf.create({"manifest_filepath": str(audio_manifest), "batch_size": 2, "num_workers": 0})
+    dataset = LhotseAudioNoiseDataset() if return_noise else LhotseAudioNoiseDataset(return_noise=False)
+    batch = next(iter(get_lhotse_dataloader_from_config(cfg, 0, 1, dataset)))
+    assert (batch.noise is not None) == return_noise
+    assert (batch.noise_len is not None) == return_noise
+    torch.testing.assert_close(batch.noisy_audio, batch.audio)
+    torch.testing.assert_close(batch.noisy_audio_len, batch.audio_len)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("return_noise", [True, False])
+def test_legacy_ssl_noise_output_default(audio_manifest, return_noise):
+    from nemo.collections.asr.data.ssl_dataset import get_audio_noise_dataset_from_config
+
+    cfg = OmegaConf.create({"manifest_filepath": str(audio_manifest), "sample_rate": 16000, "shuffle": False})
+    kwargs = {} if return_noise else {"return_noise": False}
+    dataset = get_audio_noise_dataset_from_config(cfg, global_rank=0, world_size=1, **kwargs)
+    batch = dataset.collate_fn([dataset[0], dataset[1]])
+    assert (batch.noise is not None) == return_noise
+    assert (batch.noise_len is not None) == return_noise
+    torch.testing.assert_close(batch.noisy_audio_len, batch.audio_len)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("tarred", [False, True])
+@pytest.mark.parametrize("concat", [False, True])
+@pytest.mark.parametrize("return_noise", [True, False])
+def test_noise_outputs_through_dataset_factories(audio_manifest, tarred, concat, return_noise):
+    from itertools import islice
+    from nemo.collections.asr.data.ssl_dataset import get_audio_noise_dataset_from_config
+
+    manifest = str(audio_manifest)
+    tar_path = audio_manifest.parent / "audio.tar"
+    if tarred:
+        entries = [json.loads(line) for line in audio_manifest.read_text().splitlines()]
+        with tarfile.open(tar_path, "w") as archive:
+            for entry in entries:
+                archive.add(entry["audio_filepath"], arcname=Path(entry["audio_filepath"]).name)
+                entry["audio_filepath"] = Path(entry["audio_filepath"]).name
+        audio_manifest.write_text(''.join(json.dumps(entry) + '\n' for entry in entries))
+    cfg = OmegaConf.create(
+        {
+            "manifest_filepath": [manifest, manifest] if concat else manifest,
+            "sample_rate": 16000,
+            "shuffle": False,
+            "is_tarred": tarred,
+            "is_concat": concat,
+            "tarred_audio_filepaths": [str(tar_path), str(tar_path)] if concat else str(tar_path),
+            "concat_sampling_technique": "round-robin",
+            "concat_shuffle": False,
+        }
+    )
+    kwargs = {} if return_noise else {"return_noise": False}
+    dataset = get_audio_noise_dataset_from_config(cfg, global_rank=0, world_size=1, **kwargs)
+    collator_dataset = dataset.datasets[0] if concat else dataset
+    batch = collator_dataset.collate_fn(list(islice(iter(dataset), 2)))
+    assert batch.audio.shape == (2, 16000)
+    assert (batch.noise is not None) == return_noise
+    assert (batch.noise_len is not None) == return_noise
+    torch.testing.assert_close(batch.noisy_audio, batch.audio)
+    torch.testing.assert_close(batch.noisy_audio_len, batch.audio_len)

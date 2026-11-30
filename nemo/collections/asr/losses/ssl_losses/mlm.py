@@ -102,6 +102,9 @@ class MLMLoss(Loss):
         out_masked_only = decoder_outputs[masks]
         targets_masked_only = targets[masks]
 
+        if out_masked_only.numel() == 0:
+            return out_masked_only.sum()
+
         loss = self.nll_loss(out_masked_only, targets_masked_only)
         loss = torch.mean(loss)
 

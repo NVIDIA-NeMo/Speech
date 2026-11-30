@@ -43,6 +43,7 @@ model:
       max_r_noise: 20.0  # max energy ratio when applying noise augmentation
       min_mix_rate: 0.5  # min ratio of the input audio that would be augmented
       max_mix_rate: 0.5  # max ratio of the input audio that would be augmented
+      segment_sampling: breakpoints
       min_num_segments: 1  # min num of segments that consititute the noise audio
       max_num_segments: 1  # max num of segments that consititute the noise audio
       min_num_speakers: 1  # min num of extra speakers to add
@@ -70,6 +71,7 @@ model:
       max_r_noise: 20.0
       min_mix_rate: 0.5
       max_mix_rate: 0.5
+      segment_sampling: breakpoints
       min_num_segments: 1  # min num of segments that consititute the noise audio
       max_num_segments: 1  # max num of segments that consititute the noise audio
       min_num_speakers: 1  # min num of extra speakers to add

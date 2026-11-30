@@ -142,15 +142,13 @@ class RandomProjectionVectorQuantizer(NeuralModule, Exportable):
         # (B, T, D) -> (B, T, num_books*code_dim)
         x = self.proj(input_signal)
 
-        # normalize each projected vector
-        # (B, T, num_books*code_dim) -> (B, T, num_books, code_dim)
-        x = F.normalize(x.view(B, T, self.num_books, self.code_dim), dim=-1)
-
-        # get tokens (xid) of shape (B, T, num_books)
-        # Unit-norm lookup keeps cosine and L2 equivalent after codebook updates or checkpoint loading.
-        lookup_codebooks = F.normalize(self.codebooks, dim=-1)
-        scores = torch.einsum('btdh,dch->btdc', x, lookup_codebooks)
-        xid = scores.argmax(dim=-1)
+        # Keep target selection stable under mixed precision, including near-tied codebook entries.
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            lookup_dtype = torch.promote_types(torch.promote_types(x.dtype, self.codebooks.dtype), torch.float32)
+            x = F.normalize(x.to(lookup_dtype).view(B, T, self.num_books, self.code_dim), dim=-1)
+            lookup_codebooks = F.normalize(self.codebooks.to(lookup_dtype), dim=-1)
+            scores = torch.einsum('btdh,dch->btdc', x, lookup_codebooks)
+            xid = scores.argmax(dim=-1)
 
         # xid2: (B, T, num_books) -> (B, T, num_books)
         xid2 = xid + self.book_offsets

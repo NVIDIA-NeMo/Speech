@@ -155,6 +155,7 @@ class TestRandomBlockMasking:
         assert masked_feats.shape == feats.shape
         assert module.mask_embedding.requires_grad
 
+    @pytest.mark.gpu
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     def test_gpu(self, masking_module):
         masking_module = masking_module.cuda()
@@ -369,6 +370,7 @@ class TestRandomProjectionVectorQuantizer:
         _, xid = q(input_signal=inp)
         assert xid.item() == 0
 
+    @pytest.mark.gpu
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     def test_gpu(self, quantizer):
         quantizer = quantizer.cuda()
@@ -376,3 +378,52 @@ class TestRandomProjectionVectorQuantizer:
         xq, xid = quantizer(input_signal=x)
         assert xq.device.type == 'cuda'
         assert xid.device.type == 'cuda'
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("dist_fn", ["l2", "cosine"])
+@pytest.mark.parametrize(
+    "device,dtype",
+    [
+        ("cpu", torch.bfloat16),
+        pytest.param("cuda", torch.float16, marks=pytest.mark.gpu),
+        pytest.param("cuda", torch.bfloat16, marks=pytest.mark.gpu),
+    ],
+)
+def test_restored_quantizer_autocast_targets(dist_fn, device, dtype):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA not available")
+    if device == "cuda" and dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+        pytest.skip("CUDA bfloat16 not supported")
+    q = RandomProjectionVectorQuantizer(2, 2, 2, 1, dist_fn=dist_fn, time_ahead=True).to(device)
+    state = q.state_dict()
+    state["proj.weight"] = torch.eye(2, device=device)
+    state["codebooks"] = torch.nn.functional.normalize(
+        torch.tensor([[[1.0, 0.05], [1.0, 0.02]]], device=device), dim=-1
+    )
+    q.load_state_dict(state)
+    inputs = torch.tensor([[[1.0, 0.0]]], device=device)
+    _, expected = q(input_signal=inputs)
+    with torch.autocast(device, dtype=dtype):
+        _, actual = q(input_signal=inputs)
+    assert expected.item() == 1
+    torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_quantizer_matches_l2_reference_under_autocast(dtype):
+    torch.manual_seed(0)
+    q = RandomProjectionVectorQuantizer(16, 8, 64, 2, time_ahead=True).to(dtype)
+    inputs = torch.randn(2, 1000, 16, dtype=dtype)
+    restored = RandomProjectionVectorQuantizer(16, 8, 64, 2, time_ahead=True).to(dtype)
+    restored.load_state_dict(q.state_dict())
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        projected = restored.proj(inputs).reshape(2, 1000, 2, 8)
+        # Match the original L2 reference for the projection produced by autocast.
+        projected = torch.nn.functional.normalize(projected.to(dtype), dim=-1)
+        books = torch.nn.functional.normalize(restored.codebooks, dim=-1)
+        expected = (projected.unsqueeze(-2) - books).square().sum(-1).argmin(-1)
+        xq, actual = restored(input_signal=inputs)
+    torch.testing.assert_close(actual, expected)
+    assert xq.dtype == dtype

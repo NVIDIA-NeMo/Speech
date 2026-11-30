@@ -128,7 +128,7 @@ def _parse_manifest_item(line: str, manifest_file: str) -> Dict[str, Any]:
 
 
 def _audio_noise_collate_fn(
-    batch: List[AudioNoiseItem], batch_augmentor: Any = None, return_noise: bool = False
+    batch: List[AudioNoiseItem], batch_augmentor: Any = None, return_noise: bool = True
 ) -> AudioNoiseBatch:
     """
     Collate a batch of audio noise items into a batch of audio noise batches.
@@ -178,6 +178,8 @@ def _audio_noise_collate_fn(
         output = batch_augmentor(output)
     else:
         output.noisy_audio = output.audio + output.noise
+        padding = torch.arange(max_audio_len, device=output.audio.device)[None, :] >= output.audio_len[:, None]
+        output.noisy_audio.masked_fill_(padding, 0)
         output.noisy_audio_len = output.audio_len
 
     if not return_noise:
@@ -340,7 +342,7 @@ class AudioNoiseDataset(audio_to_text.AudioToCharDataset):
         batch_augmentor: Any | None = None,
         min_audio_len_secs: float = 1.0,
         pad_audio_mode: str = 'repeat',
-        return_noise: bool = False,
+        return_noise: bool = True,
         **kwargs,
     ):
         # add bos_id=0 to avoid empty text token
@@ -400,7 +402,7 @@ class TarredAudioNoiseDataset(audio_to_text.TarredAudioToCharDataset):
         batch_augmentor: Any | None = None,
         min_audio_len_secs: float = 1.0,
         pad_audio_mode: str = 'repeat',
-        return_noise: bool = False,
+        return_noise: bool = True,
         **kwargs,
     ):
         """
@@ -409,7 +411,7 @@ class TarredAudioNoiseDataset(audio_to_text.TarredAudioToCharDataset):
             batch_augmentor: the batch augmentor
             min_audio_len_secs: the minimum audio length in seconds, audios shorter than this will be padded
             pad_audio_mode: the padding mode for audios shorter than min_audio_len_secs, either 'repeat' or 'zero'
-            return_noise: whether to return the noise in output batch, default is False
+            return_noise: whether to return the noise in output batch, default is True
             **kwargs: other arguments for TarredAudioToCharDataset
 
         """
@@ -483,17 +485,15 @@ class TarredAudioNoiseDataset(audio_to_text.TarredAudioToCharDataset):
 class LhotseAudioNoiseDataset(LhotseAudioLoadingDatasetMixin, torch.utils.data.Dataset):
     def __init__(
         self,
-        cfg: DictConfig,
         noise_manifest: Optional[Union[str, ListConfig]] = None,
         batch_augmentor_cfg: DictConfig = None,
-        return_noise: bool = False,
+        return_noise: bool = True,
     ):
         """
         Args:
-            cfg: the dataset config
             noise_manifest: the noise manifest file or list of noise manifest files
             batch_augmentor_cfg: the batch augmentor config
-            return_noise: whether to return the noise in output batch, default is False
+            return_noise: whether to return the noise in output batch, default is True
         """
         super().__init__()
 
@@ -507,7 +507,6 @@ class LhotseAudioNoiseDataset(LhotseAudioLoadingDatasetMixin, torch.utils.data.D
         self.use_ais_get_batch = os.environ.get("USE_AIS_GET_BATCH", "False").lower() == "true"
         self.load_audio = AudioSamples(fault_tolerant=True, use_batch_loader=self.use_ais_get_batch, mono_downmix=True)
         self.return_noise = return_noise
-        self.cfg = cfg
 
     def __getitem__(self, cuts: CutSet) -> AudioNoiseBatch:
         audios, audio_lens, cuts = self.load_audio_with_cuts(cuts)
@@ -517,9 +516,14 @@ class LhotseAudioNoiseDataset(LhotseAudioLoadingDatasetMixin, torch.utils.data.D
 
         max_audio_len = audios.shape[1]
         if len(self.noise_data) > 0:
-            sampled_noises = [sample_noise(self.noise_data, self.cfg["sample_rate"], max_audio_len) for _ in cuts]
+            sampled_noises = [
+                sample_noise(self.noise_data, cut.sampling_rate, int(audio_len))
+                for cut, audio_len in zip(cuts, audio_lens)
+            ]
             sampled_noises, sampled_noises_lens = zip(*sampled_noises)
-            sampled_noises = torch.stack(sampled_noises).float()
+            sampled_noises = torch.stack(
+                [torch.nn.functional.pad(noise, (0, max_audio_len - noise.shape[0])) for noise in sampled_noises]
+            ).float()
             sampled_noises_lens = torch.tensor(sampled_noises_lens).long()
         else:
             sampled_noises = torch.zeros_like(audios)
@@ -546,14 +550,14 @@ class LhotseAudioNoiseDataset(LhotseAudioLoadingDatasetMixin, torch.utils.data.D
 
 
 def get_audio_noise_dataset(
-    config: DictConfig, augmentor: Any = None, batch_augmentor: Any = None, return_noise: bool = False
+    config: DictConfig, augmentor: Any = None, batch_augmentor: Any = None, return_noise: bool = True
 ) -> AudioNoiseDataset:
     """
     Args:
         config: the dataset config
         augmentor: the audio augmentor
         batch_augmentor: the batch augmentor
-        return_noise: whether to return the noise in output batch, default is False
+        return_noise: whether to return the noise in output batch, default is True
     """
     dataset = AudioNoiseDataset(
         noise_manifest=config.get('noise_manifest', None),
@@ -578,7 +582,7 @@ def get_concat_audio_noise_dataset(
     world_size: int,
     augmentor: Any = None,
     batch_augmentor: Any = None,
-    return_noise: bool = False,
+    return_noise: bool = True,
 ) -> ConcatDataset:
     """
     Args:
@@ -587,7 +591,7 @@ def get_concat_audio_noise_dataset(
         world_size: the global world size
         augmentor: the audio augmentor
         batch_augmentor: the batch augmentor
-        return_noise: whether to return the noise in output batch, default is False
+        return_noise: whether to return the noise in output batch, default is True
     """
     manifest_filepaths = config['manifest_filepath']
     datasets = []
@@ -628,7 +632,7 @@ def get_tarred_audio_noise_dataset(
     world_size: int,
     augmentor: Any = None,
     batch_augmentor: Any = None,
-    return_noise: bool = False,
+    return_noise: bool = True,
 ):
     """
     Args:
@@ -638,7 +642,7 @@ def get_tarred_audio_noise_dataset(
         world_size: the global world size
         augmentor: the audio augmentor
         batch_augmentor: the batch augmentor
-        return_noise: whether to return the noise in output batch, default is False
+        return_noise: whether to return the noise in output batch, default is True
     """
     tarred_audio_filepaths = config['tarred_audio_filepaths']
     manifest_filepaths = config['manifest_filepath']
@@ -703,7 +707,7 @@ def get_concat_tarred_audio_noise_dataset(
     world_size: int,
     augmentor: Any = None,
     batch_augmentor: Any = None,
-    return_noise: bool = False,
+    return_noise: bool = True,
 ):
     """
     Args:
@@ -713,7 +717,7 @@ def get_concat_tarred_audio_noise_dataset(
         world_size: the global world size
         augmentor: the audio augmentor
         batch_augmentor: the batch augmentor
-        return_noise: whether to return the noise in output batch, default is False
+        return_noise: whether to return the noise in output batch, default is True
     """
     tarred_audio_filepaths = config['tarred_audio_filepaths']
     manifest_filepaths = config['manifest_filepath']
@@ -753,14 +757,14 @@ def get_audio_noise_dataset_from_config(
     config: DictConfig,
     global_rank: int,
     world_size: int,
-    return_noise: bool = False,
+    return_noise: bool = True,
 ):
     """
     Args:
         config: the dataset config
         global_rank: the global rank
         world_size: the global world size
-        return_noise: whether to return the noise in output batch, default is False
+        return_noise: whether to return the noise in output batch, default is True
     """
     if 'augmentor' in config:
         augmentor = process_augmentations(config['augmentor'], global_rank=global_rank, world_size=world_size)

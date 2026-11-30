@@ -15,6 +15,7 @@
 
 import math
 import random
+from collections import Counter
 import torch
 
 from nemo.collections.asr.data.ssl_dataset import AudioNoiseBatch
@@ -122,7 +123,9 @@ class SpeakerNoiseAugmentation(Serialization):
             # calculate the scale factor for noise
             audio_slice = audio_signal[i, : audio_lengths[i]]
             audio_energy = torch.dot(audio_slice, audio_slice) / audio_lengths[i]
-            if src_len > 0:
+            if src_len <= mix_len and mix_len > 0:
+                noise_energy = torch.dot(noise_clip, noise_clip) / mix_len
+            elif src_len > 0:
                 src_slice = src[:src_len]
                 noise_energy = torch.dot(src_slice, src_slice) / src_len
             else:
@@ -136,6 +139,8 @@ class SpeakerNoiseAugmentation(Serialization):
             noise[i] = noise_signal
             noise_len[i] = audio_lengths[i]
 
+        padding = torch.arange(audio_signal.shape[1], device=audio_signal.device)[None, :] >= audio_lengths[:, None]
+        noise.masked_fill_(padding, 0)
         return AudioNoiseBatch(
             sample_id=batch.sample_id,
             audio=batch.audio,
@@ -143,7 +148,7 @@ class SpeakerNoiseAugmentation(Serialization):
             noise=noise,
             noise_len=noise_len,
             noisy_audio=batch.audio + noise,
-            noisy_audio_len=noise_len,
+            noisy_audio_len=audio_lengths,
         )
 
 
@@ -162,6 +167,7 @@ class MultiSpeakerNoiseAugmentation(SpeakerNoiseAugmentation):
         max_num_segments: int = 5,
         min_num_speakers: int = 1,
         max_num_speakers: int = 4,
+        segment_sampling: str = "legacy",
     ):
         super().__init__(
             prob=prob,
@@ -177,6 +183,9 @@ class MultiSpeakerNoiseAugmentation(SpeakerNoiseAugmentation):
         self.max_num_segments = max_num_segments
         self.min_num_speakers = min_num_speakers
         self.max_num_speakers = max_num_speakers
+        if segment_sampling not in ("legacy", "breakpoints"):
+            raise ValueError(f"Unknown segment_sampling: {segment_sampling}")
+        self.segment_sampling = segment_sampling
 
     def __call__(self, batch: AudioNoiseBatch) -> AudioNoiseBatch:
         audio_signal = batch.audio
@@ -201,8 +210,9 @@ class MultiSpeakerNoiseAugmentation(SpeakerNoiseAugmentation):
             num_speakers = random.randint(self.min_num_speakers, self.max_num_speakers)
             num_speakers = min(num_speakers, batch_size)
 
-            # randomly chunk mix_len into num_segments using sorted breakpoints
-            if num_segments == 1 or mix_len <= 1:
+            if self.segment_sampling == "legacy":
+                segment_lens = list(Counter(random.choices(range(num_segments), k=mix_len)).values())
+            elif num_segments == 1 or mix_len <= 1:
                 segment_lens = [mix_len]
             else:
                 k = min(num_segments - 1, mix_len - 1)
@@ -242,6 +252,8 @@ class MultiSpeakerNoiseAugmentation(SpeakerNoiseAugmentation):
             noise[i] = noise_signal
             noise_len[i] = audio_lengths[i]
 
+        padding = torch.arange(audio_signal.shape[1], device=audio_signal.device)[None, :] >= audio_lengths[:, None]
+        noise.masked_fill_(padding, 0)
         return AudioNoiseBatch(
             sample_id=batch.sample_id,
             audio=batch.audio,
@@ -249,7 +261,7 @@ class MultiSpeakerNoiseAugmentation(SpeakerNoiseAugmentation):
             noise=noise,
             noise_len=noise_len,
             noisy_audio=batch.audio + noise,
-            noisy_audio_len=noise_len,
+            noisy_audio_len=audio_lengths,
         )
 
     def get_noise_segments(self, batch_idx, batch: AudioNoiseBatch, segment_lens, num_speakers, mode):

@@ -277,6 +277,45 @@ def test_fallback_dataset_forwards_the_wrapped_dataset_state(cuts_path, mode):
     assert resumed == uninterrupted[3:]
 
 
+@pytest.mark.parametrize("mode", ["map", "iterable"])
+def test_builder_seeds_the_generator_with_the_given_rank(cuts_path, mode, monkeypatch):
+    # Dataloader workers started with spawn/forkserver may see neither RANK nor the process group, so
+    # get_rank() returns 0 on every rank; the builder's global_rank must separate the ranks regardless.
+    monkeypatch.setenv("RANK", "0")
+    config = OmegaConf.create(
+        {
+            "cuts_path": str(cuts_path),
+            "batch_size": 2,
+            "shard_seed": "randomized",
+            "use_stateful_dataloader": True,
+            "force_map_dataset": mode == "map",
+            "force_iterable_dataset": mode == "iterable",
+        }
+    )
+    draws = {}
+    for rank in [0, 1, 1]:
+        dataset = _RandomDrawDataset()
+        get_lhotse_dataloader_from_config(config, global_rank=rank, world_size=2, dataset=dataset)
+        torch.manual_seed(0)  # the same torch seed in the drawing process, as in equally seeded workers
+        sequence = [dataset.rng.random() for _ in range(3)]
+        assert draws.setdefault(rank, sequence) == sequence  # deterministic for a given rank
+
+    assert draws[0] != draws[1]
+
+
+def test_explicit_rank_overrides_the_environment(monkeypatch):
+    monkeypatch.setenv("RANK", "0")
+    torch.manual_seed(0)
+    from_env = stateful_rng.process_seeded_rng().random()
+    torch.manual_seed(0)
+    rank_0 = stateful_rng.process_seeded_rng(rank=0).random()
+    torch.manual_seed(0)
+    rank_1 = stateful_rng.process_seeded_rng(rank=1).random()
+
+    assert from_env == rank_0
+    assert rank_1 != rank_0
+
+
 def test_builder_enables_checkpointed_rng_through_fallback_dataset(cuts_path):
     inner = _RandomDrawDataset()
     config = OmegaConf.create(

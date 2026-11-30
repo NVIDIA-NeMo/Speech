@@ -626,7 +626,7 @@ def get_lhotse_dataloader_from_single_config(
     logging.info("We will be using a Lhotse DataLoader.")
     config = make_structured_with_schema_warnings(config)
     dataset = configure_dataset_audio_loading(dataset, config.fault_tolerant_audio_loading)
-    dataset = configure_dataset_checkpointed_rng(dataset, config.use_stateful_dataloader)
+    dataset = configure_dataset_checkpointed_rng(dataset, config.use_stateful_dataloader, rank=global_rank)
 
     # First, resolve the random seed in case a string value was provided.
     config.seed = resolve_seed(config.seed)
@@ -735,7 +735,7 @@ def get_lhotse_dataloader_from_multi_config(
 
     shared_opts = gather_shared_opts()
     dataset = configure_dataset_audio_loading(dataset, shared_opts.fault_tolerant_audio_loading)
-    dataset = configure_dataset_checkpointed_rng(dataset, shared_opts.use_stateful_dataloader)
+    dataset = configure_dataset_checkpointed_rng(dataset, shared_opts.use_stateful_dataloader, rank=global_rank)
     fix_random_seed(shared_opts.seed)
 
     configs = {

@@ -269,14 +269,12 @@ class TestModelTurboKernelConfig:
 
     @pytest.mark.unit
     @pytest.mark.parametrize("model_class", [EncDecRNNTModel, EncDecHybridRNNTCTCBPEModel])
-    @pytest.mark.parametrize("loss_name,loss_kwargs", [("warprnnt_numba", None), ("turbo_rnnt", {"clamp": 1.0})])
-    def test_turbo_kernel_requires_loss_from_logprobs(self, model_class, loss_name, loss_kwargs, test_data_dir):
+    def test_turbo_kernel_requires_loss_from_logprobs(self, model_class, test_data_dir):
         config = _model_config(
             model_class,
             test_data_dir,
             turbo_kernel=_turbo_kernel_config(),
-            loss_name=loss_name,
-            loss_kwargs=loss_kwargs,
+            loss_name="warprnnt_numba",
         )
         with pytest.raises(ValueError, match="turbo_kernel"):
             model_class(cfg=config)

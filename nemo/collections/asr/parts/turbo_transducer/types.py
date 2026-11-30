@@ -163,7 +163,7 @@ class TurboJointKernelConfig:
 
     type: Optional[str] = None
     backend: Optional[str] = TurboTransducerBackend.TRITON.value
-    use_high_precision_mm: Optional[bool] = None
+    use_high_precision_mm: bool = False
     mm_full_precision: bool = False
     input_grad_full_precision: bool = False
     weight_grad_full_precision: bool = False
@@ -201,13 +201,10 @@ class TurboJointKernelConfig:
         if self.pruning is not None:
             self.pruning.validate()
 
-    def vocab_kernel_kwargs(self, dtype: torch.dtype) -> dict:
-        high_precision = self.use_high_precision_mm
-        if high_precision is None:
-            high_precision = self.kernel_type is TurboJointKernelType.FLASH and dtype == torch.float32
+    def vocab_kernel_kwargs(self) -> dict:
         return dict(
             backend=self.backend,
-            use_high_precision_mm=high_precision,
+            use_high_precision_mm=self.use_high_precision_mm,
             mm_full_precision=self.mm_full_precision,
             input_grad_full_precision=self.input_grad_full_precision,
             weight_grad_full_precision=self.weight_grad_full_precision,

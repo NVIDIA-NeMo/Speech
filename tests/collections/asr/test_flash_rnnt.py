@@ -43,6 +43,7 @@ def _make_model(
     reduction="mean_batch",
     loss_kwargs=None,
     max_joint_rows=200_000,
+    use_high_precision_mm=False,
     **joint_options,
 ):
     kernel = {"type": "flash", "max_joint_rows": max_joint_rows} if loss_name == "turbo_rnnt" else None
@@ -52,6 +53,8 @@ def _make_model(
     cfg.model_defaults.pred_hidden = cfg.decoder.prednet.pred_hidden = PRED_HIDDEN
     cfg.joint.jointnet.update(dict(joint_hidden=JOINT_HIDDEN, activation=activation, dropout=dropout))
     cfg.joint.update(joint_options)
+    if use_high_precision_mm:
+        cfg.joint.turbo_kernel.use_high_precision_mm = True
     cfg.rnnt_reduction = reduction
     return EncDecRNNTModel(cfg=cfg)
 
@@ -88,7 +91,7 @@ def test_flash_rnnt_requires_triton(monkeypatch):
 @requires_cuda_triton
 @pytest.mark.gpu
 def test_flash_rnnt_reads_labels_from_a_strided_transcript():
-    model = _make_model(max_joint_rows=13).cuda()
+    model = _make_model(max_joint_rows=13, use_high_precision_mm=True).cuda()
     batch = _batch()
     encoder = batch["encoded"].transpose(1, 2)
     predictor = batch["decoder"].transpose(1, 2)
@@ -121,22 +124,20 @@ def test_rnnt_loss_forward_from_logprobs():
 @requires_cuda_triton
 @pytest.mark.gpu
 @pytest.mark.parametrize("key", ["encoded_len", "target_length"])
-def test_flash_rnnt_rejects_lengths_past_the_states_they_index(key):
-    model = _make_model().cuda()
+def test_flash_rnnt_invalid_lengths_affect_only_the_invalid_utterance(key):
+    model = _make_model(reduction=None).cuda()
     batch = _batch()
     batch[key][0] += 1
-    with pytest.raises(ValueError, match="lengths reach beyond the states they index"):
-        model._compute_losses(**batch)
+    losses = model._compute_losses(**batch)[0]
+    assert losses[0].isnan()
+    assert losses[1:].isfinite().all()
 
 
 @pytest.mark.skipif(not TRITON_AVAILABLE, reason="Triton is required")
-@pytest.mark.parametrize(
-    "layer,error", [(torch.nn.Dropout(1.0), "joint dropout"), (torch.nn.Identity(), "optional Dropout")]
-)
-def test_flash_rnnt_rejects_invalid_joint_layer(layer, error):
+def test_flash_rnnt_rejects_invalid_joint_layer():
     model = _make_model(dropout=0.1)
-    model.joint.joint_net[1] = layer
-    with pytest.raises(ValueError, match=error):
+    model.joint.joint_net[1] = torch.nn.Identity()
+    with pytest.raises(ValueError, match="optional Dropout"):
         model._compute_losses(**_batch(device="cpu"))
 
 
@@ -164,9 +165,12 @@ def test_flash_rnnt_rejects_hat_joint_without_reading_blank_out_of_bounds():
 def test_flash_rnnt_matches_numba_loss_and_gradients(dtype, activation):
     torch.manual_seed(19)
     batch = _batch(dtype)
-    flash = _make_model(activation=activation, max_joint_rows=13, loss_kwargs={"fastemit_lambda": 0.01}).to(
-        device="cuda", dtype=dtype
-    )
+    flash = _make_model(
+        activation=activation,
+        max_joint_rows=13,
+        use_high_precision_mm=dtype == torch.float32,
+        loss_kwargs={"fastemit_lambda": 0.01},
+    ).to(device="cuda", dtype=dtype)
     dense = _make_model(
         activation=activation,
         loss_name="warprnnt_numba",
@@ -195,7 +199,7 @@ def test_flash_two_pass_pruning_matches_fused_vocab(monkeypatch):
     pruning = {"type": "two_pass", "range_size": 3}
     # A five-row tile splits a three-state pruning window across consecutive tiles.
     flash = _make_model(turbo_kernel={"type": "flash", "pruning": pruning, "max_joint_rows": 5}).cuda()
-    fused = _make_model(turbo_kernel={"type": "fused_vocab", "pruning": pruning, "use_high_precision_mm": True}).cuda()
+    fused = _make_model(turbo_kernel={"type": "fused_vocab", "pruning": pruning}).cuda()
     fused.joint.load_state_dict(flash.joint.state_dict())
 
     full_losses = []
@@ -247,9 +251,7 @@ def test_flash_consistency_matches_fused_vocab(symmetrical, pruning):
 def test_flash_rnnt_tile_budget_equivalence(dtype, max_joint_rows):
     torch.manual_seed(23)
     batch = _batch(dtype)
-    full = _make_model(turbo_kernel={"type": "fused_vocab", "use_high_precision_mm": dtype == torch.float32}).to(
-        device="cuda", dtype=dtype
-    )
+    full = _make_model(turbo_kernel={"type": "fused_vocab"}).to(device="cuda", dtype=dtype)
     tiled = _make_model(max_joint_rows=max_joint_rows).to(device="cuda", dtype=dtype)
     tiled.joint.load_state_dict(full.joint.state_dict())
     inputs = batch["encoded"], batch["decoder"]
@@ -274,13 +276,16 @@ def test_flash_rnnt_tile_budget_equivalence(dtype, max_joint_rows):
 @pytest.mark.gpu
 @pytest.mark.skipif(not NUMBA_RNNT_AVAILABLE, reason="Numba RNN-T is required")
 @pytest.mark.parametrize("weighted,scale", [(False, 1.0), (False, 1024.0), (True, 1.0), (True, 1024.0), (True, 1e-6)])
-def test_flash_rnnt_clamp_matches_numba_across_tiles(weighted, scale):
+@pytest.mark.parametrize("kernel", [{"type": "fused_vocab"}, {"type": "flash", "max_joint_rows": 4}])
+def test_packed_joint_clamp_matches_numba(weighted, scale, kernel):
     torch.manual_seed(23)
     batch = _batch()
     batch["target_length"][-1] = 1
     options = dict(clamp=0.02, fastemit_lambda=0.01)
     reduction = None if weighted else "mean_batch"
-    flash = _make_model(max_joint_rows=4, reduction=reduction, loss_kwargs=options.copy()).cuda()
+    flash = _make_model(
+        turbo_kernel=kernel, use_high_precision_mm=True, reduction=reduction, loss_kwargs=options.copy()
+    ).cuda()
     dense = _make_model(loss_name="warprnnt_numba", reduction=reduction, loss_kwargs=options).cuda()
     dense.joint.load_state_dict(flash.joint.state_dict())
     inputs = batch["encoded"], batch["decoder"]
@@ -299,7 +304,7 @@ def test_flash_rnnt_clamp_matches_numba_across_tiles(weighted, scale):
 @pytest.mark.gpu
 def test_flash_rnnt_joint_dropout_backward_matches_forward():
     torch.manual_seed(137)
-    model = _make_model(activation="tanh", dropout=0.25, max_joint_rows=13).cuda()
+    model = _make_model(activation="tanh", dropout=0.25, max_joint_rows=13, use_high_precision_mm=True).cuda()
     batch = _batch()
     encoder = batch["encoded"]
     direction = torch.randn_like(encoder)
@@ -319,14 +324,14 @@ def test_flash_rnnt_joint_dropout_backward_matches_forward():
 @pytest.mark.skipif(not NUMBA_RNNT_AVAILABLE, reason="Numba RNN-T is required")
 def test_flash_rnnt_prediction_masking_matches_numba(monkeypatch):
     torch.manual_seed(31)
-    flash = _make_model(activation="tanh", masking_prob=0.5, max_joint_rows=13).cuda()
+    flash = _make_model(activation="tanh", masking_prob=0.5, max_joint_rows=13, use_high_precision_mm=True).cuda()
     dense = _make_model(activation="tanh", masking_prob=0.5, loss_name="warprnnt_numba").cuda()
     dense.joint.load_state_dict(flash.joint.state_dict())
     batch = _batch()
     encoder, predictor = batch["encoded"], batch["decoder"]
     draws = torch.rand(predictor.shape[0], predictor.shape[2])
 
-    # Flash draws [B, U+1] on CUDA; dense draws [B, 1, U+1, 1] on CPU.
+    # Use the same predictor mask for the packed and dense shapes.
     with monkeypatch.context() as rng:
         rng.setattr(torch, "rand", lambda shape, *, device=None: draws.reshape(shape).to(device=device))
         flash_loss = flash._compute_losses(**batch)[0]

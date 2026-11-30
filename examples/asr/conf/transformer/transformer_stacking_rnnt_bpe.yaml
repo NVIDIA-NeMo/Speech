@@ -109,7 +109,7 @@ model:
         range_size: 16  # target positions per frame; use values 8 or 16
         start_step: 5000
       max_joint_rows: null  # Flash tile size in rows (default: 200000)
-      use_high_precision_mm: null
+      use_high_precision_mm: false
       mm_full_precision: false
       input_grad_full_precision: false
       weight_grad_full_precision: false

@@ -710,7 +710,7 @@ not affected: the parameters of the Joint are the same, so the kernel can be ena
       type: fused_vocab  # options: null (disabled), fused_vocab, flash
       backend: triton  # the only implemented backend
       max_joint_rows: null  # Flash tile size in rows (default: 200000)
-      use_high_precision_mm: null
+      use_high_precision_mm: false
       mm_full_precision: false
       input_grad_full_precision: false
       weight_grad_full_precision: false
@@ -736,7 +736,7 @@ Both kernels share the vocabulary projection settings below. ``max_joint_rows`` 
 
 * ``mm_full_precision``: With ``bfloat16`` activations (``trainer.precision: bf16``), the vocabulary projection is computed with ``bfloat16`` operands, while the parameters are stored in ``float32``. Set to ``true`` to use ``float32`` operands: more accurate, but slower. Log-softmax is always computed in ``float32``.
 
-* ``use_high_precision_mm``: Use ``float32`` operands and IEEE precision for the matrix multiplication in Triton instead of the default (TF32). Implies ``mm_full_precision``. With ``null`` (default), Flash selects IEEE precision for FP32 projected inputs, and ``fused_vocab`` uses the default Triton matmul precision. An explicit boolean overrides this choice for either kernel.
+* ``use_high_precision_mm``: Use ``float32`` operands and IEEE precision for the matrix multiplication in Triton instead of the default (TF32). Implies ``mm_full_precision``. Defaults to ``false`` for both kernels.
 
 * ``input_grad_full_precision``, ``weight_grad_full_precision``: Accumulate the gradient for the Joint hidden representation / the weight of the vocabulary projection in ``float32`` instead of the dtype of the activations.
 
@@ -756,7 +756,7 @@ Both kernels share the vocabulary projection settings below. ``max_joint_rows`` 
 
 Requirements and limitations:
 
-* A CUDA GPU and the ``turbo_rnnt`` loss (see :ref:`Turbo-RNNT Loss <turbo-rnnt-loss>`) are required. Only the Flash kernel supports logit-gradient clamping (``clamp``). An incompatible loss is rejected when the model is constructed.
+* A CUDA GPU and the ``turbo_rnnt`` loss (see :ref:`Turbo-RNNT Loss <turbo-rnnt-loss>`) are required. Both kernels support logit-gradient clamping (``clamp``) for the standard joint. Disable joint adapters when using either packed kernel. An incompatible loss is rejected when the model is constructed.
 
 * The loss does not depend on the temperature set by the decoding config (``decoding.temperature``): the temperature is applied only in decoding. Note that the Joint output of the standard Joint with ``log_softmax: true`` is scaled by the temperature, so the loss computed from it differs if the temperature is not 1.
 
@@ -897,7 +897,7 @@ the loss on these two score tensors. Backward recomputes the joint intermediates
 Flash supports two-pass pruning with the same ``pruning`` settings described above.
 For consistency loss, each tile holds matching teacher and student rows. Both count toward
 ``max_joint_rows``, so the minimum is two. Consistency requires logit-gradient clamping to be disabled.
-Joint adapters are unsupported. Decoding uses the ordinary joint.
+Decoding uses the ordinary joint.
 
 .. code-block:: yaml
 
@@ -914,8 +914,8 @@ Joint adapters are unsupported. Decoding uses the ordinary joint.
 
 Flash uses the same fused vocabulary projection as ``fused_vocab``. The row limit bounds the joint hidden
 states produced in each call. The two score planes and recurrence still span the batch.
-Each tile draws its own dropout seed and reuses it in backward. Changing the row limit can therefore
-change training results when joint dropout is enabled.
+Both kernels draw one dropout seed per joint call. Each row uses its original packed position
+to reproduce the same mask across tile sizes and during backward replay.
 
 FastEmit Regularization
 ^^^^^^^^^^^^^^^^^^^^^^^

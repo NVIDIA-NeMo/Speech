@@ -22,6 +22,8 @@ own coordinates through ``_locate``, storing no per-row index array.
 
 from __future__ import annotations
 
+from functools import partial
+
 import torch
 from torch.utils.checkpoint import checkpoint
 
@@ -665,65 +667,69 @@ def packed_joint_logprobs(
 ) -> TransducerLossInputs:
     """Return the target and blank score planes and, for paired scoring, the per-position KL."""
     if not projected_encoder.is_cuda:
-        raise RuntimeError("Flash RNN-T training requires CUDA tensors")
-    device = projected_encoder.device
-    targets = targets.contiguous()
-    max_joint_rows = config.max_joint_rows
-    total_rows = layout.rows
-    if consistency:
-        total_rows //= 2
-        max_joint_rows //= 2
-    tiles = (total_rows + max_joint_rows - 1) // max_joint_rows
-    tile_rows = (total_rows + tiles - 1) // tiles
-
-    # The terminal-blank hook fills one clamp bound per row before the tiles replay in backward.
-    grad_bound = torch.empty(layout.rows, dtype=torch.float32, device=device) if clamp > 0 else None
-
-    planes, valid_targets = layout.new_score_planes(targets, output_weight.shape[0], consistency=consistency)
-    vocab_kernel_kwargs = config.vocab_kernel_kwargs(projected_encoder.dtype)
-    for start in range(0, total_rows, tile_rows):
-        rows = min(tile_rows, total_rows - start)
-        # Drawn outside the tile so the recomputation replays the forward's mask. With dropout off
-        # the branch that reads it is not compiled, so any valid address works.
-        seed = layout.src_lengths
-        if dropout_p > 0.0:
-            seed = torch.randint(0, 2**31 - 1, (1,), device=device, dtype=torch.int32)
-        target_tile, blank_tile, kl_tile = checkpoint(
-            packed_tile_scores,
-            projected_encoder,
-            projected_predictor,
-            output_weight,
-            output_bias,
-            targets,
-            layout,
-            seed,
-            predictor_mask,
-            start,
-            rows,
-            activation,
-            dropout_p,
-            blank,
-            row_grad_bounds=grad_bound,
-            consistency=consistency,
-            symmetrical=symmetrical,
-            use_reentrant=False,
-            preserve_rng_state=False,
-            **vocab_kernel_kwargs,
-        )
-        planes = packed_scatter(target_tile, blank_tile, *planes, kl_tile, layout, start, valid_targets)
-
-    blank_scores = planes[1]
-    if grad_bound is not None and blank_scores.requires_grad:
-        # Every RNN-T alignment ends in this blank, so its gradient is the negative per-utterance loss scale.
+        raise RuntimeError("The packed joint requires CUDA tensors")
+    if consistency and clamp > 0:
+        raise ValueError("Consistency loss does not support logit gradient clamping")
+    seed = layout.src_lengths
+    if dropout_p:
+        seed = torch.randint(0, 2**31 - 1, (1,), device=targets.device, dtype=torch.int32)
+    score_kwargs = dict(
+        activation=activation,
+        dropout_p=dropout_p,
+        blank_id=blank,
+        consistency=consistency,
+        symmetrical=symmetrical,
+        **config.vocab_kernel_kwargs(),
+    )
+    inputs = (
+        projected_encoder,
+        projected_predictor,
+        output_weight,
+        output_bias,
+        targets.contiguous(),
+        layout,
+        seed,
+        predictor_mask,
+    )
+    budget = config.max_joint_rows
+    grad_bounds = targets.new_empty(layout.rows, dtype=torch.float32) if clamp > 0 else None
+    scores = _score_tiles(*inputs, budget, grad_bounds, score_kwargs)
+    blank_scores = scores[1]
+    if grad_bounds is not None and blank_scores.requires_grad:
         def read_terminal_blank_grad(grad):
             terminal = grad[
-                torch.arange(layout.shape[0], device=device),
+                torch.arange(layout.shape[0], device=grad.device),
                 (layout.src_lengths - 1).clamp_min(0),
-                layout.tgt_lengths.long(),
+                layout.tgt_lengths.long().clamp(0, layout.shape[2] - 1),
             ]
-            grad_bound.copy_(
+            grad_bounds.copy_(
                 torch.repeat_interleave(clamp * terminal.abs(), layout.offsets.diff(), output_size=layout.rows)
             )
 
         blank_scores.register_hook(read_terminal_blank_grad)
-    return TransducerLossInputs(*planes)
+    return TransducerLossInputs(*scores)
+
+
+def _score_tiles(
+    encoder, predictor, weight, bias, targets, layout, seed, predictor_mask, budget, bounds, score_kwargs
+):
+    consistency = score_kwargs["consistency"]
+    sides = 2 if consistency else 1
+    total_rows = layout.rows // sides
+    num_tiles = 1
+    score = packed_tile_scores
+    if budget is not None:
+        if budget < sides:
+            raise ValueError("A consistency tile needs room for a teacher and a student row")
+        num_tiles = max(1, triton.cdiv(total_rows, budget // sides))
+        score = partial(checkpoint, packed_tile_scores, use_reentrant=False, preserve_rng_state=False)
+
+    planes, valid_targets = layout.new_score_planes(targets, weight.shape[0], consistency=consistency)
+    inputs = (encoder, predictor, weight, bias, targets, layout, seed, predictor_mask)
+    tile_rows = triton.cdiv(total_rows, num_tiles)
+    for tile in range(num_tiles):
+        start = tile * tile_rows
+        rows = min(tile_rows, total_rows - start)
+        target, blank, kl = score(*inputs, start, rows, row_grad_bounds=bounds, **score_kwargs)
+        planes = packed_scatter(target, blank, *planes, kl, layout, start, valid_targets)
+    return planes

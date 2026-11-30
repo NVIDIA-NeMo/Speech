@@ -43,7 +43,6 @@ from nemo.collections.asr.parts.preprocessing.segment import ChannelSelectorType
 from nemo.collections.asr.parts.submodules.rnnt_decoding import RNNTDecoding, RNNTDecodingConfig
 from nemo.collections.asr.parts.turbo_transducer.rnnt_consistency import ConsistencyRNNTLoss
 from nemo.collections.asr.parts.turbo_transducer.rnnt_loss import TurboRnntLoss
-from nemo.collections.asr.parts.turbo_transducer.types import TurboJointKernelType
 from nemo.collections.asr.parts.utils.asr_batching import get_semi_sorted_batch_sampler
 from nemo.collections.asr.parts.utils.longform_inference import (
     ChunkingConfig,
@@ -755,13 +754,13 @@ class EncDecRNNTModel(ASRModel, ASRModuleMixin, RNNTRestartMixin, ExportableEncD
         if not self.joint.uses_turbo_kernel:
             return
         backend = self.loss._loss
-        if self.joint.turbo_kernel_type is TurboJointKernelType.FLASH and isinstance(backend, TurboRnntLoss):
-            self.joint.flash_clamp = backend.clamp
+        if isinstance(backend, TurboRnntLoss):
+            self.joint.logit_clamp = backend.clamp
             backend.joint_clamps_logits = True
         if not self.loss.supports_logprobs_input:
             raise ValueError(
                 "Joint `turbo_kernel` requires an RNN-T loss that can be computed from target/blank log-probabilities: "
-                "use `loss.loss_name=turbo_rnnt` without gradient clamping"
+                "use `loss.loss_name=turbo_rnnt`"
             )
 
     def _make_loss_for_joint_turbo_kernel(self) -> RNNTLoss:

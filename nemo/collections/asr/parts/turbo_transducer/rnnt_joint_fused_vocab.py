@@ -118,7 +118,6 @@ class PackedLattice:
         width=None,
         backward_width=None,
         paired=False,
-        strict_lengths=False,
     ):
         self.shape = shape
         self.paired = paired
@@ -159,13 +158,7 @@ class PackedLattice:
             half = batch // 2
             match = (src_lengths[:half] == src_lengths[half:]) & (tgt_lengths[:half] == tgt_lengths[half:])
             counts.append(match.all().long())
-        if strict_lengths:
-            counts.append(((src_lengths > time) | (tgt_lengths >= states)).any().long())
-        # The lengths bound the positions the kernels read. Check them in strict mode using
-        # the same device-to-host transfer as the packed row count and the paired-length check.
         host_counts = torch.stack(counts).tolist()
-        if strict_lengths and host_counts.pop():
-            raise ValueError("lengths reach beyond the states they index")
         self.rows = host_counts[0]
         if self.backward_width:
             self.backward_count = host_counts[1]

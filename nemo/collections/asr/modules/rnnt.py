@@ -35,11 +35,7 @@ from omegaconf import DictConfig
 from nemo.collections.asr.modules import rnnt_abstract
 from nemo.collections.asr.parts.submodules import stateless_net
 from nemo.collections.asr.parts.turbo_transducer.rnnt_consistency import rnnt_logprobs_with_consistency
-from nemo.collections.asr.parts.turbo_transducer.rnnt_joint_fused_vocab import (
-    PackedLattice,
-    rnnt_joint_fused_vocab,
-    rnnt_joint_fused_vocab_with_consistency,
-)
+from nemo.collections.asr.parts.turbo_transducer.rnnt_joint_fused_vocab import PackedLattice
 from nemo.collections.asr.parts.turbo_transducer.rnnt_pruning import rnnt_pruning_range_starts
 from nemo.collections.asr.parts.turbo_transducer.types import (
     JointLossInputs,
@@ -1457,7 +1453,7 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
         if fuse_loss_wer and (fused_batch_size is None):
             raise ValueError("If `fuse_loss_wer` is set, then `fused_batch_size` cannot be None!")
 
-        self.flash_clamp = 0.0
+        self.logit_clamp = 0.0
         self._turbo_kernel_cfg = TurboJointKernelConfig.from_config(turbo_kernel)
         self._turbo_kernel_type = self._turbo_kernel_cfg.kernel_type
         if self.uses_turbo_kernel:
@@ -1598,6 +1594,9 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
         if self._turbo_kernel_type not in (TurboJointKernelType.FUSED_VOCAB, TurboJointKernelType.FLASH):
             raise NotImplementedError(f"Turbo kernel `{self._turbo_kernel_type}` is not implemented")
 
+        if self.get_enabled_adapters():
+            raise ValueError("Packed joint scoring does not support enabled joint adapters")
+
         pruning = self._get_active_pruning(current_step)
         if transcripts.ndim != 2 or transcripts.dtype not in (torch.int32, torch.int64):
             raise ValueError("Expected integer transcript IDs [B,U]")
@@ -1616,7 +1615,6 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
             shape,
             backward_width=pruning.range_size if backward else None,
             paired=compute_consistency,
-            strict_lengths=self._turbo_kernel_type is TurboJointKernelType.FLASH,
         )
         # a range covering all target positions: nothing to prune
         if (
@@ -1661,51 +1659,12 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
         consistency_symmetrical=True,
         deterministic=False,
     ) -> TransducerLossInputs:
-        if self._turbo_kernel_type is TurboJointKernelType.FLASH:
-            return self._flash_logprobs_after_projection(
-                encoder, predictor, transcripts, layout, deterministic, compute_consistency, consistency_symmetrical
-            )
-
-        if not encoder.is_cuda:
-            raise RuntimeError("The packed joint requires CUDA tensors")
-        joint_hidden, row_labels = self._joint_hidden_after_projection(
-            encoder, predictor, transcripts, layout, deterministic=deterministic
-        )
-        vocab_projection = self.joint_net[-1]
-        kernel_kwargs = dict(
-            joint_hidden=joint_hidden,
-            row_labels=row_labels,
-            layout=layout,
-            targets=transcripts,
-            weight=vocab_projection.weight,
-            bias=vocab_projection.bias,
-            blank_id=self._vocab_size,
-            **self._turbo_kernel_cfg.vocab_kernel_kwargs(joint_hidden.dtype),
-        )
-        if compute_consistency:
-            return rnnt_joint_fused_vocab_with_consistency(
-                consistency_symmetrical=consistency_symmetrical, **kernel_kwargs
-            )
-        return TransducerLossInputs(*rnnt_joint_fused_vocab(**kernel_kwargs))
-
-    def _flash_logprobs_after_projection(
-        self,
-        encoder: torch.Tensor,
-        predictor: torch.Tensor,
-        targets: torch.Tensor,
-        layout: PackedLattice,
-        deterministic: bool,
-        compute_consistency: bool,
-        consistency_symmetrical: bool,
-    ) -> TransducerLossInputs:
-        """Score packed tiles from projected encoder [B, T, H] and predictor [B, U+1, H] states."""
+        """Score packed rows from projected encoder and predictor states."""
         from nemo.collections.asr.parts.triton.rnnt_joint import packed_joint_logprobs
         from nemo.core.utils.optional_libs import TRITON_AVAILABLE
 
         if not TRITON_AVAILABLE:
-            raise RuntimeError("Triton is required for Flash RNN-T training")
-        if self.is_adapter_available():
-            raise ValueError("Flash does not support joint adapters")
+            raise RuntimeError("Triton is required for the packed joint")
         layers = self.joint_net
         activations = {torch.nn.ReLU: "relu", torch.nn.Sigmoid: "sigmoid", torch.nn.Tanh: "tanh"}
         if (
@@ -1713,29 +1672,29 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
             or tuple(map(type, layers))[1:] not in ((torch.nn.Linear,), (torch.nn.Dropout, torch.nn.Linear))
             or type(layers[0]) not in activations
         ):
-            raise ValueError("Flash RNN-T requires ReLU, Sigmoid or Tanh, optional Dropout, and Linear")
+            raise ValueError("The packed joint requires ReLU, Sigmoid or Tanh, optional Dropout, and Linear")
         output = layers[-1]
         if self.num_extra_outputs or output.out_features != self.num_classes_with_blank:
-            raise ValueError("The Flash joint output must include every label and the blank in the final column")
+            raise ValueError("The packed joint output must include every label and the blank in the final column")
         dropout = layers[1] if len(layers) == 3 else None
-        if dropout is not None and not 0 <= dropout.p < 1:
-            raise ValueError(f"joint dropout must be in [0, 1), got {dropout.p}")
         if self.training and self.masking_prob > 0 and not deterministic:
-            predictor_mask = torch.rand(predictor.shape[:2], device=predictor.device) > self.masking_prob
+            predictor_mask = (torch.rand(predictor.shape[:2]) > self.masking_prob).to(
+                predictor.device, non_blocking=True
+            )
         else:
             predictor_mask = torch.ones(predictor.shape[:2], dtype=torch.bool, device=predictor.device)
 
         return packed_joint_logprobs(
             encoder,
             predictor,
-            targets,
+            transcripts,
             layout,
             output.weight,
             output.bias,
             activations[type(layers[0])],
             dropout.p if dropout is not None and dropout.training and not deterministic else 0.0,
             self._vocab_size,
-            self.flash_clamp,
+            self.logit_clamp,
             self._turbo_kernel_cfg,
             predictor_mask,
             consistency=compute_consistency,
@@ -2044,32 +2003,6 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
             inp = self.forward_enabled_adapters(inp)
 
         return inp
-
-    def _joint_hidden_after_projection(self, f, g, targets, layout, deterministic=False):
-        """Combine projected encoder and predictor states before the vocabulary projection.
-
-        Return hidden states [rows, H] and target IDs [rows] in layout order. Deterministic
-        scoring disables joint dropout and predictor masking when estimating pruning windows.
-        """
-        from nemo.collections.asr.parts.triton.rnnt_joint import packed_joint_hidden
-
-        if self.is_adapter_available():
-            hidden = self._joint_input_after_projection(f, g, layout.starts, layout.width, deterministic)
-            hidden = hidden.flatten(0, 2).index_select(0, layout.indices(local=True))
-            for layer in self.joint_net[:-1]:
-                if deterministic and isinstance(layer, torch.nn.Dropout):
-                    continue
-                hidden = layer(hidden)
-            return hidden, layout.target_ids(targets)
-
-        dropout = self.joint_net[1] if len(self.joint_net) == 3 else None
-        p = dropout.p if dropout is not None and dropout.training and not deterministic else 0.0
-        seed = torch.randint(2**31 - 1, (1,), device=f.device, dtype=torch.int32) if p else layout.states
-        if self.training and self.masking_prob > 0 and not deterministic:
-            mask = (torch.rand(g.shape[:2]) > self.masking_prob).to(g.device)
-        else:
-            mask = torch.ones(g.shape[:2], dtype=torch.bool, device=g.device)
-        return packed_joint_hidden(f, g, targets, layout, 0, layout.rows, self.activation, p, mask, seed)
 
     def _joint_logits_after_projection(self, f: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
         """

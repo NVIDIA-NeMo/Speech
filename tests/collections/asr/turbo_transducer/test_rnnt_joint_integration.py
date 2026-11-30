@@ -33,18 +33,18 @@ from nemo.collections.asr.parts.turbo_transducer.types import (
     TurboJointPruningConfig,
     TurboJointPruningType,
 )
+from nemo.collections.common.parts.adapter_modules import LinearAdapterConfig
 from nemo.core.utils.optional_libs import TRITON_AVAILABLE
 from nemo.utils import logging
 
 if TRITON_AVAILABLE:
+    from nemo.collections.asr.parts.triton import rnnt_joint as packed_joint
     from nemo.collections.asr.parts.turbo_transducer import rnnt_joint_fused_vocab_triton as fused_vocab_triton_module
 
 EXAMPLE_CONFIG_PATH = (
     Path(__file__).parents[4] / "examples" / "asr" / "conf" / "transformer" / "transformer_stacking_rnnt_bpe.yaml"
 )
 NUM_CLASSES = 8
-# module of the Joint: the kernels are replaced there by name (`monkeypatch.setattr` with a dotted path)
-RNNT_MODULE = "nemo.collections.asr.modules.rnnt"
 
 requires_triton_cuda = pytest.mark.skipif(
     not (TRITON_AVAILABLE and torch.cuda.is_available()), reason="Triton and CUDA are required"
@@ -258,6 +258,14 @@ class TestJointTurboKernel:
             assert TurboJointKernelConfig.from_config(joint_config.turbo_kernel).uses_pruning
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("kernel", ["fused_vocab", "flash"])
+    def test_packed_joint_rejects_enabled_adapter(self, kernel):
+        joint = RNNTJoint(jointnet=_jointnet_config(), num_classes=NUM_CLASSES, turbo_kernel={"type": kernel})
+        joint.add_adapter("test", LinearAdapterConfig(in_features=joint.joint_hidden, dim=4))
+        with pytest.raises(ValueError, match="does not support enabled joint adapters"):
+            joint.forward_for_loss(*_joint_inputs())
+
+    @pytest.mark.unit
     def test_joint_rejects_incompatible_configuration(self):
         with pytest.raises(ValueError, match="fuse_loss_wer"):
             RNNTJoint(
@@ -391,12 +399,13 @@ class TestJointTurboKernel:
     def test_joint_passes_flat_parameters_to_kernel(self, monkeypatch):
         calls = []
 
-        def fake_fused_vocab(joint_hidden, **kwargs):
-            calls.append(kwargs)
-            output = torch.zeros(kwargs["layout"].shape, device=joint_hidden.device)
-            return output, output
+        score = packed_joint.packed_tile_scores
 
-        monkeypatch.setattr(f"{RNNT_MODULE}.rnnt_joint_fused_vocab", fake_fused_vocab)
+        def record(encoder, predictor, weight, bias, targets, layout, *args, **kwargs):
+            calls.append((weight, bias, targets, layout, kwargs))
+            return score(encoder, predictor, weight, bias, targets, layout, *args, **kwargs)
+
+        monkeypatch.setattr(packed_joint, "packed_tile_scores", record)
         joint = RNNTJoint(
             jointnet=_jointnet_config(dropout=0.25),
             num_classes=NUM_CLASSES,
@@ -420,17 +429,15 @@ class TestJointTurboKernel:
         assert loss_inputs.target_logprobs.shape == (2, 4, 4)
         assert loss_inputs.consistency_kl is None
 
-        (kernel_kwargs,) = calls
+        ((weight, bias, labels, layout, kernel_kwargs),) = calls
         vocab_projection = joint.joint_net[-1]
         # live parameters (not copies): the kernel computes gradients for them
-        assert kernel_kwargs["weight"] is vocab_projection.weight
-        assert kernel_kwargs["bias"] is vocab_projection.bias
-        assert kernel_kwargs["targets"] is targets
-        torch.testing.assert_close(kernel_kwargs["layout"].src_lengths, source_lengths)
-        assert kernel_kwargs["layout"].tgt_lengths is target_lengths
-        tensor_names = {"weight", "bias", "targets", "layout", "row_labels"}
-        assert {name: value for name, value in kernel_kwargs.items() if name not in tensor_names} == {
-            "blank_id": NUM_CLASSES,
+        assert weight is vocab_projection.weight
+        assert bias is vocab_projection.bias
+        assert labels is targets
+        torch.testing.assert_close(layout.src_lengths, source_lengths)
+        assert layout.tgt_lengths is target_lengths
+        assert {k: kernel_kwargs[k] for k in joint._turbo_kernel_cfg.vocab_kernel_kwargs()} == {
             "backend": None,
             "use_high_precision_mm": False,
             "mm_full_precision": True,
@@ -471,11 +478,13 @@ class TestJointTurboKernel:
     ):
         range_sizes = []
 
-        def fake_fused_vocab(layout, **kwargs):
-            range_sizes.append(layout.backward_width)
-            return torch.zeros(2, 4, 4), torch.zeros(2, 4, 4)
+        score = packed_joint.packed_joint_logprobs
 
-        monkeypatch.setattr(f"{RNNT_MODULE}.rnnt_joint_fused_vocab", fake_fused_vocab)
+        def record(encoder, predictor, targets, layout, *args, **kwargs):
+            range_sizes.append(layout.backward_width)
+            return score(encoder, predictor, targets, layout, *args, **kwargs)
+
+        monkeypatch.setattr(packed_joint, "packed_joint_logprobs", record)
         config = OmegaConf.create(_turbo_kernel_config(pruning=pruning_config))
         joint = RNNTJoint(jointnet=_jointnet_config(), num_classes=NUM_CLASSES, turbo_kernel=config)
         # the schedule depends only on the step supplied by the model: a restored module behaves identically
@@ -757,12 +766,14 @@ class TestJointTurboKernel:
         """A range covering all target positions (U+1 = 4): the full lattice is used, ranges are not estimated"""
         calls = []
 
-        def fake_fused_vocab(joint_hidden, **kwargs):
-            calls.append((tuple(joint_hidden.shape), kwargs))
-            output = torch.zeros(kwargs["layout"].shape, device=joint_hidden.device)
-            return output, output
+        hidden = packed_joint.packed_joint_hidden
 
-        monkeypatch.setattr(f"{RNNT_MODULE}.rnnt_joint_fused_vocab", fake_fused_vocab)
+        def record(encoder, predictor, targets, layout, *args, **kwargs):
+            result = hidden(encoder, predictor, targets, layout, *args, **kwargs)
+            calls.append((result[0].shape, layout))
+            return result
+
+        monkeypatch.setattr(packed_joint, "packed_joint_hidden", record)
         joint = RNNTJoint(
             jointnet=_jointnet_config(),
             num_classes=NUM_CLASSES,
@@ -771,10 +782,10 @@ class TestJointTurboKernel:
         joint.cuda().train()
         loss_inputs = joint.forward_for_loss(*_joint_inputs(device="cuda"))
         assert loss_inputs.full_lattice_loss is None
-        ((joint_hidden_shape, kernel_kwargs),) = calls
+        ((joint_hidden_shape, layout),) = calls
         assert joint_hidden_shape == (25, 16)
-        assert kernel_kwargs["layout"].backward_width is None
-        assert kernel_kwargs["layout"].starts is None
+        assert layout.backward_width is None
+        assert layout.starts is None
 
     @pytest.mark.unit
     @pytest.mark.gpu

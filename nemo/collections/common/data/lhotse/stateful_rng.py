@@ -35,7 +35,7 @@ How the state reaches the checkpoint:
 import os
 import random
 from types import ModuleType
-from typing import Any, Union
+from typing import Any, Optional, Union
 
 import torch
 from lhotse.dataset import IterableDatasetWrapper
@@ -51,7 +51,8 @@ class StatefulRandomMixin:
     behaviour) and the saved state is empty. Once enabled, the generator is created lazily on first use in the
     process that uses it (a dataloader worker, or the training process when ``num_workers=0``) with
     :func:`process_seeded_rng`, i.e. from ``torch.initial_seed()``, which PyTorch and Lhotse's ``worker_init_fn``
-    set per worker from the dataloader seed, combined with the data-parallel rank. A generator created in another
+    set per worker from the dataloader seed, combined with the data-parallel rank (the ``rank`` passed to
+    :meth:`enable_checkpointed_rng`, which the dataloader builders set to their ``global_rank``). A generator created in another
     process (e.g. by a ``state_dict()`` call before the dataset was copied into dataloader workers) is replaced,
     so workers never share a sequence. The draws are deterministic given the dataloader seed and the position in
     the data, and are restored exactly on resume. ``load_state_dict`` restores the generator in place, so objects
@@ -64,9 +65,17 @@ class StatefulRandomMixin:
         ...         offsets = [self.rng.uniform(0, c.duration) for c in cuts]
     """
 
-    def enable_checkpointed_rng(self) -> None:
-        """Switch ``self.rng`` from the global ``random`` module to a private, checkpointed generator."""
+    def enable_checkpointed_rng(self, rank: Optional[int] = None) -> None:
+        """
+        Switch ``self.rng`` from the global ``random`` module to a private, checkpointed generator.
+
+        Args:
+            rank: The data-parallel rank mixed into the generator seed, so that ranks draw different sequences.
+                When ``None``, it is read from the environment or the default process group (``get_rank()``),
+                which can be 0 on every rank in dataloader workers started with ``spawn``/``forkserver``.
+        """
         self._checkpointed_rng_enabled = True
+        self._checkpointed_rng_rank = rank
 
     @property
     def checkpointed_rng_enabled(self) -> bool:
@@ -81,7 +90,7 @@ class StatefulRandomMixin:
         pid = os.getpid()
         rng = self.__dict__.get("_stateful_rng")
         if rng is None or self.__dict__.get("_stateful_rng_pid") != pid:
-            rng = process_seeded_rng()
+            rng = process_seeded_rng(rank=self.__dict__.get("_checkpointed_rng_rank"))
             self._stateful_rng = rng
             self._stateful_rng_pid = pid
         return rng
@@ -135,29 +144,37 @@ class StatefulIterableDatasetWrapper(IterableDatasetWrapper):
             self.dataset.load_state_dict(sd["dataset_state"])
 
 
-def configure_dataset_checkpointed_rng(dataset: Any, enabled: bool) -> Any:
+def configure_dataset_checkpointed_rng(dataset: Any, enabled: bool, rank: Optional[int] = None) -> Any:
     """
-    Enable checkpointed randomness on a :class:`StatefulRandomMixin` dataset when ``enabled``. Wrappers that keep
-    the wrapped dataset in ``.dataset`` (e.g. ``FallbackDataset``) are looked through.
+    Enable checkpointed randomness on a :class:`StatefulRandomMixin` dataset when ``enabled``, seeding its
+    generator with the data-parallel ``rank`` (see :meth:`StatefulRandomMixin.enable_checkpointed_rng`). Wrappers
+    that keep the wrapped dataset in ``.dataset`` (e.g. ``FallbackDataset``) are looked through.
     """
     target = dataset
     while enabled and target is not None:
         if isinstance(target, StatefulRandomMixin):
-            target.enable_checkpointed_rng()
+            target.enable_checkpointed_rng(rank=rank)
             break
         target = getattr(target, "dataset", None)
     return dataset
 
 
-def process_seeded_rng(namespace: str = "") -> random.Random:
+def process_seeded_rng(namespace: str = "", rank: Optional[int] = None) -> random.Random:
     """
     Create a :class:`random.Random` seeded for the current process.
 
     The seed combines ``namespace``, ``torch.initial_seed()`` (which PyTorch and Lhotse's ``worker_init_fn`` set
     per dataloader worker from the dataloader seed) and the data-parallel rank, so it is deterministic given the
     seeds and differs between workers and ranks. It never touches the global ``random`` state.
+
+    Args:
+        namespace: Prefix that separates generators of different components in the same process.
+        rank: The data-parallel rank. Pass it when known: the fallback, ``get_rank()``, reads ``RANK`` or the
+            default process group, which dataloader workers started with ``spawn``/``forkserver`` may not have.
     """
-    return random.Random(f"{namespace}{torch.initial_seed()}:{get_rank()}")
+    if rank is None:
+        rank = get_rank()
+    return random.Random(f"{namespace}{torch.initial_seed()}:{rank}")
 
 
 def _is_stateful(obj: Any) -> bool:

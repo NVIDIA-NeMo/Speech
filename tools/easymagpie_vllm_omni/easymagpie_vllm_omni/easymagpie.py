@@ -1345,11 +1345,11 @@ class EasyMagpieTTSForConditionalGeneration(
         return embedding.to(device=device, dtype=dtype)
 
     def _maybe_set_code_sampling_params(self, info_dict: dict[str, Any]) -> None:
-        """Apply per-request audio sampling params to the acoustic predictor.
+        """Read optional model-wide acoustic sampling overrides.
 
-        Reads ``temperature`` / ``top_k`` (alias ``topk``) from the request's
-        ``additional_information`` and stores them on the code predictor. Absent
-        keys leave the existing defaults untouched.
+        CUDA graph replay does not support per-request temperature or top-k.
+        Supporting them requires fixed-address per-row inputs populated before
+        replay. Top-k would mask candidate ranks within a fixed-width selection.
         """
         temperature = info_dict.get("temperature")
         if temperature is not None:
@@ -1576,9 +1576,8 @@ class EasyMagpieTTSForConditionalGeneration(
 
         out: dict[str, Any] = {}
         mm = multimodal_outputs or {}
-        # The codes key depends on the emission mode (see make_omni_output):
-        # single-stage uses "model_outputs", two-stage uses "audio_codes" /
-        # nested "codes.audio". Read whichever is present.
+        # Two-stage output uses codes.audio, which the runner may flatten.
+        # Single-stage output uses model_outputs.
         audio_codes = mm.get("audio_codes")
         if audio_codes is None:
             audio_codes = mm.get("model_outputs")

@@ -27,7 +27,7 @@ from easymagpie_vllm_omni.acoustic_predictor import (  # noqa: E402
     CodecLatentAudioEmbedder,
     EasyMagpieAcousticCodesPredictor,
 )
-from easymagpie_vllm_omni.config import EasyMagpieOmniArch  # noqa: E402
+from easymagpie_vllm_omni.config import NUM_SPECIAL_AUDIO_TOKENS, EasyMagpieOmniArch  # noqa: E402
 from vllm.config import VllmConfig, set_current_vllm_config  # noqa: E402
 from vllm.model_executor.layers.activation import get_act_fn  # noqa: E402
 
@@ -85,6 +85,26 @@ def test_codec_latent_audio_embedder_matches_fsq_projection_and_special_rows():
         + embedder.audio_special_embeddings.weight[1]
     )
     torch.testing.assert_close(embedder.embed_audio_frame(special_codes), expected_special)
+
+
+@torch.no_grad()
+def test_embed_codebooks_averages_reordered_projection_slices_and_special_rows():
+    arch = _v2_arch()
+    embedder = CodecLatentAudioEmbedder(arch)
+    unit = torch.arange(1.0, arch.embedding_dim + 1)
+    projection = embedder.audio_code_projection
+    projection.weight.zero_()
+    projection.weight[:, 0].copy_(unit)
+    projection.weight[:, embedder.latent_dim].copy_(2 * unit)
+    projection.bias.copy_(unit / 4)
+    eos_slot = arch.audio_eos_id - arch.codebook_size
+    embedder.audio_special_embeddings.weight[eos_slot].copy_(5 * unit)
+    embedder.audio_special_embeddings.weight[NUM_SPECIAL_AUDIO_TOKENS + eos_slot].copy_(7 * unit)
+    codes = torch.tensor([[0, arch.audio_eos_id], [arch.audio_eos_id, 0]])
+
+    # Grouped FSQ code 0 decodes to -1 in each latent dimension.
+    expected = projection.bias + torch.stack((5 * unit - 2 * unit, 7 * unit - unit)) / 2
+    torch.testing.assert_close(embedder.embed_codebooks(codes, (1, 0)), expected)
 
 
 @pytest.fixture

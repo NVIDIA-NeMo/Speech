@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from easymagpie_vllm_omni.codec.encoder import EasyMagpieCodecEncoderOutput
+from easymagpie_vllm_omni.config import NO_AUDIO_FRAME
 from easymagpie_vllm_omni.easymagpie import EasyMagpieTTSForConditionalGeneration
 from torch import nn
 from vllm.config import CUDAGraphMode
@@ -750,3 +751,36 @@ def test_prefill_refreshes_the_last_phoneme(phoneme_feedback_model, prefill_rows
     torch.testing.assert_close(model._combined_embeddings[: ids.numel()], combined)
     feedback = model.postprocess(hidden[-prefill_rows:])["gpu_state"]["last_phoneme_token"]
     torch.testing.assert_close(feedback, torch.tensor([[5, 6, int(not user_audio)]]))
+
+
+@pytest.mark.parametrize("cached_predictor", [False, True])
+@pytest.mark.parametrize("query_lengths", [(1, 1), (1, 2)])
+@torch.inference_mode()
+def test_singleton_prefill_emits_no_audio_frame(phoneme_feedback_model, cached_predictor, query_lengths, monkeypatch):
+    model = phoneme_feedback_model
+    model.code_predictor.requires_all_tokens = cached_predictor
+    model._preprocess_prefill = lambda ids, embeds, *_: (ids, embeds, {})
+    model.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE))
+    model.backbone = lambda **kwargs: kwargs["inputs_embeds"]
+    ids = torch.zeros(sum(query_lengths), dtype=torch.long)
+    query_start_loc = torch.tensor([0, 1, ids.numel()])
+    metadata = SimpleNamespace(max_query_len=max(query_lengths), query_start_loc=query_start_loc)
+    ctx = SimpleNamespace(attn_metadata=metadata, batch_descriptor=None)
+    monkeypatch.setattr("easymagpie_vllm_omni.easymagpie.get_forward_context", lambda: ctx)
+
+    embeddings = torch.ones(ids.numel(), 2)
+    model._dec_audio_valid.fill_(1)
+    model.preprocess(ids[:1], embeddings[:1], _omni_is_prefill=True)
+    next_is_prefill = query_lengths[1] > 1
+    model.preprocess(ids[1:], embeddings[1:], _omni_is_prefill=next_is_prefill)
+    if not next_is_prefill:
+        # A real decode before speech_delay still contributes to warm-up accounting.
+        embeddings[1:].zero_()
+
+    hidden = model(ids, torch.arange(ids.numel()), inputs_embeds=embeddings)
+
+    expected = torch.full((ids.numel(), 2), NO_AUDIO_FRAME, dtype=torch.long)
+    if not next_is_prefill:
+        expected[1].zero_()
+    torch.testing.assert_close(model._out_codes[: ids.numel()], expected)
+    torch.testing.assert_close(hidden[:1], embeddings[:1])

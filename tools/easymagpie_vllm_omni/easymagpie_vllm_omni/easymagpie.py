@@ -73,6 +73,7 @@ _DUMMY_TOKEN_ID = 0
 _AUDIO_OUTPUT_USER = 0
 _AUDIO_OUTPUT_REFERENCE = 1
 _PHONEME_FEEDBACK = 2
+_PREFILL_AUDIO_ROW = -1
 
 
 def _merge_streaming_text_chunk(
@@ -275,6 +276,7 @@ class EasyMagpieTTSForConditionalGeneration(
         self._dec_text_tokens = torch.zeros(max_num_tokens, dtype=torch.long)
         self._dec_text_mask = torch.zeros(max_num_tokens, dtype=torch.long)
         self._dec_audio_codes = torch.zeros(max_num_tokens, self.num_codebooks, dtype=torch.long)
+        # 1 feeds back audio, 0 is decode warm-up, -1 is a prefill row.
         self._dec_audio_valid = torch.zeros(max_num_tokens, dtype=torch.long)
         if self.has_phoneme:
             # Keep the sticky EOS flag in the final column of the phoneme snapshot.
@@ -630,10 +632,10 @@ class EasyMagpieTTSForConditionalGeneration(
             else:
                 predict = torch.zeros(num_tokens, dtype=torch.bool, device=hidden_states.device)
                 if decode_idx is None:
-                    predict.copy_(self._dec_audio_valid[:num_tokens].bool())
+                    predict.copy_(self._dec_audio_valid[:num_tokens] == 1)
                 else:
                     valid = decode_idx[:num_req]
-                    predict[valid] = self._dec_audio_valid[valid].bool()
+                    predict[valid] = self._dec_audio_valid[valid] == 1
                 codes = self.code_predictor.generate_codes(hidden_states, positions=positions, predict=predict)
             if decode_idx is None:
                 assert codes is not None
@@ -665,6 +667,11 @@ class EasyMagpieTTSForConditionalGeneration(
             if self.has_phoneme:
                 self._predict_phonemes(hidden_states, valid)
 
+        # The query shape may route a singleton prefill through the decode path.
+        # Mark its output without suppressing the connector's decode warm-up rows.
+        is_prefill = self._dec_audio_valid[:num_tokens] == _PREFILL_AUDIO_ROW
+        self._out_codes[:num_tokens].masked_fill_(is_prefill.unsqueeze(-1), NO_AUDIO_FRAME)
+
         # The final prefetched text position predicts the phoneme consumed by the
         # first decode step. It does not need an acoustic-code prediction.
         if self.has_phoneme and prefill_last_idx is not None and prefill_last_idx.numel() > 0:
@@ -695,7 +702,7 @@ class EasyMagpieTTSForConditionalGeneration(
         # Audio: previous-frame codes (gated by validity).
         audio_codes = self._dec_audio_codes[idx]
         audio_emb = self.code_predictor.embed_audio_frame(audio_codes)
-        audio_emb = audio_emb * self._dec_audio_valid[idx].unsqueeze(-1).to(audio_emb.dtype)
+        audio_emb = audio_emb * (self._dec_audio_valid[idx] == 1).unsqueeze(-1).to(audio_emb.dtype)
         combined[idx] += audio_emb
 
         # Text: current subword token (gated by validity).
@@ -841,12 +848,11 @@ class EasyMagpieTTSForConditionalGeneration(
             and "text_token" in info_dict
         )
         if info_dict["_omni_is_prefill"] and not resumed_text:
-            # A one-token prefill has the same query shape as decode. Clear the
-            # per-slot decode gates so it cannot inherit stale state when the
-            # forward dispatcher intentionally treats that shape uniformly.
+            # A one-token prefill shares the decode query shape. Mark it without
+            # feeding back stale text, audio, or phoneme state for this slot.
             stop = start + span_len
             self._dec_text_mask[start:stop].zero_()
-            self._dec_audio_valid[start:stop].zero_()
+            self._dec_audio_valid[start:stop].fill_(_PREFILL_AUDIO_ROW)
             result = self._preprocess_prefill(input_ids, input_embeds, span_len, device, info_dict)
             if self.has_phoneme:
                 self._dec_phoneme_valid[start:stop].zero_()

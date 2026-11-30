@@ -39,6 +39,7 @@ from nemo.collections.asr.parts.turbo_transducer.rnnt_joint_fused_vocab_triton i
     _addmm_full_precision_,
     _autotune_size_class,
     _check_atomic_accumulators,
+    _hidden_gradient,
     _load_lattice_row_grads,
     _load_row_labels,
 )
@@ -402,7 +403,7 @@ def _rnnt_joint_fused_vocab_consistency_fwd_triton_kernel(
 def _rnnt_joint_fused_vocab_consistency_bwd_triton_kernel(
     joint_hidden_ptr,
     targets_ptr,
-    selected_ptr,
+    grad_row_to_unpruned_row_ptr,
     weight_ptr,
     bias_ptr,
     log_sum_exp_ptr,
@@ -427,7 +428,7 @@ def _rnnt_joint_fused_vocab_consistency_bwd_triton_kernel(
     """
     Atomic backward for a block of packed teacher/student pairs and vocabulary columns.
     Student scores follow the pair_flattened_size teacher scores. With backward pruning,
-    selected_ptr maps each half to the packed hidden rows where its gradients accumulate.
+    grad_row_to_unpruned_row_ptr maps each half to the packed hidden rows to read. Gradients accumulate in selection order.
     """
     compute_dtype = tl.float32
     # NB: the flags go first, Triton 3.3 does not support `and` with a comparison of dtypes on the left
@@ -481,9 +482,12 @@ def _rnnt_joint_fused_vocab_consistency_bwd_triton_kernel(
     )
     teacher_rows = block_offsets_int64(pair_start, PAIR_BLOCK)
     student_rows = block_offsets_int64(pair_start + pair_flattened_size, PAIR_BLOCK)
-    if selected_ptr is not None:
-        teacher_rows = tl.load(selected_ptr + pair_offsets, mask=pair_mask, other=0)
-        student_rows = tl.load(selected_ptr + pair_offsets + pair_flattened_size, mask=pair_mask, other=0)
+    teacher_grad_rows, student_grad_rows = teacher_rows, student_rows
+    if grad_row_to_unpruned_row_ptr is not None:
+        teacher_rows = tl.load(grad_row_to_unpruned_row_ptr + pair_offsets, mask=pair_mask, other=0)
+        student_rows = tl.load(
+            grad_row_to_unpruned_row_ptr + pair_offsets + pair_flattened_size, mask=pair_mask, other=0
+        )
     teacher_logits = tl.zeros([PAIR_BLOCK, VOCAB_BLOCK], dtype=compute_dtype) + bias_chunk[None, :]
     student_logits = tl.zeros([PAIR_BLOCK, VOCAB_BLOCK], dtype=compute_dtype) + bias_chunk[None, :]
 
@@ -537,7 +541,7 @@ def _rnnt_joint_fused_vocab_consistency_bwd_triton_kernel(
             teacher_grad_logits_matmul, weight_chunk, USE_HIGH_PRECISION=USE_HIGH_PRECISION_MM
         )
         tl.atomic_add(
-            grad_joint_hidden_out_ptr + teacher_rows[:, None] * hidden_dim + hidden_offsets[None, :],
+            grad_joint_hidden_out_ptr + teacher_grad_rows[:, None] * hidden_dim + hidden_offsets[None, :],
             teacher_grad_hidden_delta.to(grad_joint_hidden_out_ptr.dtype.element_ty),
             mask=pair_mask[:, None] & hidden_mask[None, :],
             sem="relaxed",
@@ -546,7 +550,7 @@ def _rnnt_joint_fused_vocab_consistency_bwd_triton_kernel(
             student_grad_logits_matmul, weight_chunk, USE_HIGH_PRECISION=USE_HIGH_PRECISION_MM
         )
         tl.atomic_add(
-            grad_joint_hidden_out_ptr + student_rows[:, None] * hidden_dim + hidden_offsets[None, :],
+            grad_joint_hidden_out_ptr + student_grad_rows[:, None] * hidden_dim + hidden_offsets[None, :],
             student_grad_hidden_delta.to(grad_joint_hidden_out_ptr.dtype.element_ty),
             mask=pair_mask[:, None] & hidden_mask[None, :],
             sem="relaxed",
@@ -891,14 +895,16 @@ class _RnntJointFusedVocabConsistencyTritonFunction(torch.autograd.Function):
         grad_target_scores = grad_target_scores.contiguous()
         grad_blank_scores = grad_blank_scores.contiguous()
         grad_consistency_kl = grad_consistency_kl.contiguous()
-        selected = None
+        grad_row_to_unpruned_row = None
         if ctx.backward_lattice is not None:
-            selected = ctx.backward_lattice.selected_rows(grad_target_scores, grad_blank_scores, True)
-            targets = targets.index_select(0, selected)
-            grad_target_scores = grad_target_scores.index_select(0, selected)
-            grad_blank_scores = grad_blank_scores.index_select(0, selected)
-            log_sum_exp_scores = log_sum_exp_scores.index_select(0, selected)
-            grad_consistency_kl = grad_consistency_kl.index_select(0, selected[: selected.numel() // 2])
+            grad_row_to_unpruned_row = ctx.backward_lattice.selected_rows(grad_target_scores, grad_blank_scores, True)
+            targets = targets.index_select(0, grad_row_to_unpruned_row)
+            grad_target_scores = grad_target_scores.index_select(0, grad_row_to_unpruned_row)
+            grad_blank_scores = grad_blank_scores.index_select(0, grad_row_to_unpruned_row)
+            log_sum_exp_scores = log_sum_exp_scores.index_select(0, grad_row_to_unpruned_row)
+            grad_consistency_kl = grad_consistency_kl.index_select(
+                0, grad_row_to_unpruned_row[: grad_row_to_unpruned_row.numel() // 2]
+            )
         hidden_dim = joint_hidden.shape[1]
         pair_flattened_size = len(targets) // 2
         vocab_size = weight.shape[0]
@@ -919,11 +925,11 @@ class _RnntJointFusedVocabConsistencyTritonFunction(torch.autograd.Function):
                 use_high_precision_mm=ctx.use_high_precision_mm,
                 mm_full_precision=ctx.mm_full_precision,
                 matmul_weight=matmul_weight,
-                selected=selected,
+                grad_row_to_unpruned_row=grad_row_to_unpruned_row,
             )
         else:
             grad_joint_hidden = torch.zeros(
-                joint_hidden.shape,
+                (len(targets), hidden_dim),
                 dtype=torch.float32 if ctx.input_grad_full_precision else joint_hidden.dtype,
                 device=device,
             )
@@ -944,7 +950,7 @@ class _RnntJointFusedVocabConsistencyTritonFunction(torch.autograd.Function):
                 _rnnt_joint_fused_vocab_consistency_bwd_triton_kernel[bwd_grid](
                     joint_hidden_ptr=joint_hidden,
                     targets_ptr=targets,
-                    selected_ptr=selected,
+                    grad_row_to_unpruned_row_ptr=grad_row_to_unpruned_row,
                     weight_ptr=matmul_weight,
                     bias_ptr=bias,
                     log_sum_exp_ptr=log_sum_exp_scores,
@@ -967,6 +973,7 @@ class _RnntJointFusedVocabConsistencyTritonFunction(torch.autograd.Function):
             grad_weight = grad_weight.to(weight.dtype)
             grad_bias = grad_bias.to(bias.dtype)
 
+        grad_joint_hidden = _hidden_gradient(grad_joint_hidden, grad_row_to_unpruned_row, joint_hidden.shape)
         return (grad_joint_hidden, None, grad_weight, grad_bias) + (None,) * 8
 
 
@@ -984,14 +991,14 @@ def _rnnt_joint_fused_vocab_consistency_bwd_chunked(
     use_high_precision_mm: bool,
     mm_full_precision: bool,
     matmul_weight: torch.Tensor,
-    selected=None,
+    grad_row_to_unpruned_row=None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Chunked backward over teacher/student pairs: the Triton kernel writes grad logits for the chunk pairs
     [2 * chunk_size, padded_vocab_size] (teacher rows first) to a bounded buffer, then GEMMs compute grad joint hidden
     and accumulate grad weight in full precision. No atomics except for grad bias.
     With backward pruning, teacher and student rows are gathered into one buffer, teacher rows first.
-    Their hidden gradients are scattered back to the selected rows.
+    Their hidden gradients are stored in the same order within each half.
     """
     hidden_dim = joint_hidden.shape[1]
     pair_flattened_size = len(targets) // 2
@@ -1015,7 +1022,7 @@ def _rnnt_joint_fused_vocab_consistency_bwd_chunked(
     grad_logits_buffer = torch.empty([2 * chunk_pairs, padded_vocab_size], dtype=grad_logits_dtype, device=device)
 
     # each element of grad joint hidden is computed by a single GEMM => store directly in the output dtype
-    grad_joint_hidden = torch.empty_like(joint_hidden) if selected is None else torch.zeros_like(joint_hidden)
+    grad_joint_hidden = joint_hidden.new_empty((len(targets), hidden_dim))
     grad_weight_padded = torch.zeros([padded_vocab_size, hidden_dim], dtype=torch.float32, device=device)
     grad_bias = torch.zeros([vocab_size], dtype=torch.float32, device=device)
     # all chunks must have the same autotune key
@@ -1026,9 +1033,11 @@ def _rnnt_joint_fused_vocab_consistency_bwd_chunked(
         for chunk_start in range(0, pair_flattened_size, chunk_pairs):
             chunk_size = min(chunk_pairs, pair_flattened_size - chunk_start)
             half_starts = (chunk_start, pair_flattened_size + chunk_start)
-            if selected is not None:
-                indices = torch.cat([selected[start : start + chunk_size] for start in half_starts])
-                hidden = joint_hidden.index_select(0, indices)
+            if grad_row_to_unpruned_row is not None:
+                chunk_hidden_rows = torch.cat(
+                    [grad_row_to_unpruned_row[start : start + chunk_size] for start in half_starts]
+                )
+                hidden = joint_hidden.index_select(0, chunk_hidden_rows)
                 teacher_hidden_row_start, student_hidden_row_start = 0, chunk_size
             else:
                 hidden = joint_hidden
@@ -1066,10 +1075,13 @@ def _rnnt_joint_fused_vocab_consistency_bwd_chunked(
                 TENSOR_DESCRIPTORS_ALLOWED=tensor_descriptors_allowed,
             )
             grad_logits_chunk = grad_logits_buffer[: 2 * chunk_size]
-            if selected is not None:
+            if grad_row_to_unpruned_row is not None:
                 # Gathered teacher and student rows are contiguous: one GEMM for each gradient.
                 grad = torch.mm(grad_logits_chunk, weight_padded)
-                grad_joint_hidden.index_copy_(0, indices, grad.to(joint_hidden.dtype))
+                grad_hidden_by_side = grad_joint_hidden.view(2, pair_flattened_size, hidden_dim)
+                grad_hidden_by_side[:, chunk_start : chunk_start + chunk_size].copy_(
+                    grad.view(2, chunk_size, hidden_dim)
+                )
                 _addmm_full_precision_(grad_weight_padded, grad_logits_chunk.T, hidden.to(grad_logits_dtype))
                 continue
 

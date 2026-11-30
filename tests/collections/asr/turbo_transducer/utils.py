@@ -71,6 +71,13 @@ FULL_PRECISION = dict(use_high_precision_mm=True, input_grad_full_precision=True
 FULL_PRECISION_TOLERANCE = 1e-5
 
 
+def backward_for_dense_reference(outputs, output_grads, packed_hidden, weight, bias):
+    """Propagate the standalone kernel's hidden gradient through the test fixture's dense indexing operation."""
+    hidden_grad, weight_grad, bias_grad = torch.autograd.grad(outputs, (packed_hidden, weight, bias), output_grads)
+    torch.autograd.backward((packed_hidden, weight, bias), (hidden_grad.to_dense(), weight_grad, bias_grad))
+    return hidden_grad
+
+
 @dataclass
 class JointInputs:
     """Inputs of the fused Joint kernels; for the consistency loss - the double batch [teacher; student]"""

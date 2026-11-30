@@ -16,16 +16,14 @@
 """RNN-T joint kernels over a packed lattice.
 
 Each utterance contributes ``T * (U + 1)`` rows to one flat list, and tiles are cut from it at a
-caller-chosen row budget, so a tile carries no padding whatever lengths it spans. Rows resolve their
+caller-chosen row budget, so a tile carries no padding whatever lengths it spans. In forward, rows resolve their
 own coordinates through ``_locate``, storing no per-row index array.
 """
 
 from __future__ import annotations
 
-from functools import partial
-
 import torch
-from torch.utils.checkpoint import checkpoint
+from torch.autograd.function import once_differentiable
 
 from nemo.collections.asr.parts.turbo_transducer.types import TransducerLossInputs, TurboJointKernelConfig
 from nemo.core.utils.optional_libs import TRITON_AVAILABLE
@@ -117,6 +115,7 @@ if TRITON_AVAILABLE:
         range_width=None,
         range_starts_ptr=None,
         pair_stride=0,
+        unpruned_utterance_row_starts_ptr=None,
     ):
         """Add the encoder and predictor states, activate, apply dropout, and write the hidden row and target ID.
 
@@ -149,7 +148,11 @@ if TRITON_AVAILABLE:
             other=0.0,
         ).to(tl.float32)
         hidden = _activate_fwd(encoder + predictor, activation)
-        rng_base = row * _rng_row_stride(hidden_size)
+        rng_row = row
+        if unpruned_utterance_row_starts_ptr is not None:
+            # Replay dropout at the row's original packed position.
+            rng_row = tl.load(unpruned_utterance_row_starts_ptr + batch_idx) + source_idx * states + target_idx
+        rng_base = rng_row * _rng_row_stride(hidden_size)
         hidden = _apply_dropout(hidden, tl.load(seed_ptr), rng_base, dropout_p, block_hidden)
         tl.store(hidden_ptr + local * hidden_size + offsets, hidden, mask=mask)
 
@@ -218,6 +221,8 @@ if TRITON_AVAILABLE:
         range_width=None,
         range_starts_ptr=None,
         pair_stride=0,
+        unpruned_utterance_row_starts_ptr=None,
+        grad_row_to_unpruned_row_ptr=None,
     ):
         """Reduce the hidden-state gradient onto both axes in one pass over it.
 
@@ -247,7 +252,16 @@ if TRITON_AVAILABLE:
         hidden_mask = hidden < hidden_size
         live = frame_mask[:, None] & hidden_mask[None, :]
 
-        if range_starts_ptr is not None:
+        if grad_row_to_unpruned_row_ptr is not None:
+            # The first selected row minus the frame's unpruned row offset gives the first target state in its window.
+            width = tl.minimum(states, range_width)
+            first_unpruned_row = tl.load(
+                grad_row_to_unpruned_row_ptr + start + frame.to(tl.int64) * width, mask=frame_mask, other=0
+            )
+            unpruned_utterance_start = tl.load(unpruned_utterance_row_starts_ptr + batch_idx)
+            window_start = (first_unpruned_row - unpruned_utterance_start - frame.to(tl.int64) * states).to(tl.int32)
+            first_state = 0
+        elif range_starts_ptr is not None:
             width = tl.minimum(states, range_width)
             window_start = tl.load(range_starts_ptr + batch_idx * source_stride + frame, mask=frame_mask, other=0)
             first_state = 0
@@ -270,6 +284,8 @@ if TRITON_AVAILABLE:
         total = tl.zeros((block_frames, block_hidden), tl.float32)
         seed = tl.load(seed_ptr)
         rng_stride = _rng_row_stride(hidden_size)
+        if unpruned_utterance_row_starts_ptr is not None:
+            unpruned_utterance_start = tl.load(unpruned_utterance_row_starts_ptr + batch_idx)
 
         for step in tl.range(0, span, block_states):
             state = state_block * span + step + tl.arange(0, block_states)
@@ -290,12 +306,15 @@ if TRITON_AVAILABLE:
             grad = tl.load(
                 grad_hidden_ptr + local[:, :, None] * hidden_size + hidden[None, None, :], mask=inside, other=0.0
             ).to(tl.float32)
+            rng_row = row
+            if unpruned_utterance_row_starts_ptr is not None:
+                rng_row = unpruned_utterance_start + frame[:, None].to(tl.int64) * states + state[None, :]
             # the mask is drawn per row, so the tile is flattened over its rows to draw it
             grad = tl.reshape(
                 _apply_dropout_rows(
                     tl.reshape(grad, [block_frames * block_states, block_hidden]),
                     seed,
-                    tl.reshape(row, [block_frames * block_states]) * rng_stride + chunk * block_hidden,
+                    tl.reshape(rng_row, [block_frames * block_states]) * rng_stride + chunk * block_hidden,
                     dropout_p,
                     block_frames * block_states,
                     block_hidden,
@@ -348,6 +367,7 @@ if TRITON_AVAILABLE:
         kl_ptr,
         kl_plane_ptr,
         kl_width,
+        kl_uses_full_lattice: tl.constexpr = False,
     ):
         """Move a block of rows' scores between packed order and the rectangular planes.
 
@@ -376,8 +396,8 @@ if TRITON_AVAILABLE:
             valid = live & (u < tl.load(full_states_ptr + batch_idx, mask=live, other=0))
 
         if kl_ptr is not None:
-            # KL has one plane per pair, indexed within the shared pruning window.
-            kl_pos = frame * kl_width + window_pos
+            # KL has one plane per pair. Use the target state in a full plane or the position in the shared pruning window.
+            kl_pos = frame * kl_width + (u if kl_uses_full_lattice else window_pos)
             if gather:
                 tl.store(kl_ptr + local, tl.load(kl_plane_ptr + kl_pos, mask=valid, other=0.0), mask=live)
             else:
@@ -470,10 +490,21 @@ class _PackedJoint(torch.autograd.Function):
             range_width=range_width,
             range_starts_ptr=layout.starts,
             pair_stride=pair_stride,
+            unpruned_utterance_row_starts_ptr=layout.unpruned_utterance_row_starts if dropout_p else None,
         )
         ctx.save_for_backward(
-            encoder, predictor, offsets, states, layout.src_lengths, seed, predictor_mask, layout.starts
+            encoder,
+            predictor,
+            offsets,
+            states,
+            layout.src_lengths,
+            seed,
+            predictor_mask,
+            layout.starts,
+            layout.unpruned_utterance_row_starts,
+            layout.pruned_utterance_row_offsets if layout.backward_width else None,
         )
+        ctx.backward_width = layout.backward_width
         ctx.meta = (activation, dropout_p, range_width)
         ctx.tile_start = start
         ctx.tile_rows = rows
@@ -482,9 +513,30 @@ class _PackedJoint(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_hidden, _):
-        encoder, predictor, offsets, states, lengths, seed, predictor_mask, range_starts = ctx.saved_tensors
+        (
+            encoder,
+            predictor,
+            offsets,
+            states,
+            lengths,
+            seed,
+            predictor_mask,
+            range_starts,
+            unpruned_utterance_row_starts,
+            pruned_utterance_row_offsets,
+        ) = ctx.saved_tensors
         activation, dropout_p, range_width = ctx.meta
-        grad_hidden = grad_hidden.contiguous()
+        tile_rows, pair_stride = ctx.tile_rows, ctx.pair_stride
+        grad_row_to_unpruned_row = None
+        if grad_hidden.is_sparse:
+            grad_row_to_unpruned_row = grad_hidden.indices()[0]
+            grad_hidden = grad_hidden.values()
+            unpruned_utterance_row_starts, offsets = offsets, pruned_utterance_row_offsets
+            range_width = ctx.backward_width
+            tile_rows = grad_hidden.shape[0] // (2 if pair_stride else 1)
+            pair_stride = tile_rows if pair_stride else 0
+        else:
+            grad_hidden = grad_hidden.contiguous()
         batch, hidden_size = len(states), encoder.shape[2]
         grad_encoder = torch.zeros_like(encoder, dtype=torch.float32)
         grad_predictor = torch.zeros_like(predictor, dtype=torch.float32)
@@ -507,7 +559,7 @@ class _PackedJoint(torch.autograd.Function):
             seed,
             predictor_mask,
             ctx.tile_start,
-            ctx.tile_rows,
+            tile_rows,
             max_frames,
             max_states,
             hidden_size,
@@ -515,7 +567,11 @@ class _PackedJoint(torch.autograd.Function):
             dropout_p=dropout_p,
             range_width=range_width,
             range_starts_ptr=range_starts,
-            pair_stride=ctx.pair_stride,
+            pair_stride=pair_stride,
+            grad_row_to_unpruned_row_ptr=grad_row_to_unpruned_row,
+            unpruned_utterance_row_starts_ptr=(
+                unpruned_utterance_row_starts if dropout_p or grad_row_to_unpruned_row is not None else None
+            ),
             samples_per_side=batch // 2 if ctx.pair_stride else batch,
         )
         return (grad_encoder.to(encoder.dtype), grad_predictor.to(predictor.dtype)) + (None,) * 9
@@ -609,13 +665,20 @@ class _PackedScatter(torch.autograd.Function):
                 kl_width=layout.width,
             )
         ctx.save_for_backward(valid_targets)
-        ctx.layout, ctx.start, ctx.rows, ctx.batch = layout, start, rows, batch
+        ctx.layout, ctx.start, ctx.rows = layout, start, rows
         return target_plane, blank_plane, kl_plane
 
     @staticmethod
     def backward(ctx, grad_target_plane, grad_blank_plane, grad_kl_plane):
         (valid_targets,) = ctx.saved_tensors
-        layout, start, rows, batch = ctx.layout, ctx.start, ctx.rows, ctx.batch
+        grad_target, grad_blank, grad_kl = _PackedScatter.gather(
+            grad_target_plane, grad_blank_plane, grad_kl_plane, ctx.layout, ctx.start, ctx.rows, valid_targets
+        )
+        return grad_target, grad_blank, grad_target_plane, grad_blank_plane, grad_kl_plane, grad_kl, None, None, None
+
+    @staticmethod
+    def gather(grad_target_plane, grad_blank_plane, grad_kl_plane, layout, start, rows, valid_targets):
+        batch = layout.shape[0] if grad_kl_plane is None else layout.shape[0] // 2
         _, time, states = layout.shape
         grad_kl = grad_kl_plane.new_empty(rows) if grad_kl_plane is not None else None
         grad_target = grad_target_plane.new_empty(rows if grad_kl is None else 2 * rows)
@@ -640,9 +703,10 @@ class _PackedScatter(torch.autograd.Function):
                 full_states_ptr=layout.states,
                 kl_ptr=grad_kl,
                 kl_plane_ptr=grad_kl_plane.contiguous() if grad_kl_plane is not None else None,
-                kl_width=layout.width,
+                kl_width=grad_kl_plane.shape[2] if grad_kl_plane is not None else layout.width,
+                kl_uses_full_lattice=grad_kl_plane is not None and grad_kl_plane.shape[2] != layout.width,
             )
-        return grad_target, grad_blank, grad_target_plane, grad_blank_plane, grad_kl_plane, grad_kl, None, None, None
+        return grad_target, grad_blank, grad_kl
 
 
 packed_scatter = _PackedScatter.apply
@@ -693,7 +757,10 @@ def packed_joint_logprobs(
     )
     budget = config.max_joint_rows
     grad_bounds = targets.new_empty(layout.rows, dtype=torch.float32) if clamp > 0 else None
-    scores = _score_tiles(*inputs, budget, grad_bounds, score_kwargs)
+    if budget is not None:
+        scores = _CheckpointedScores.apply(*inputs, budget, grad_bounds, score_kwargs)
+    else:
+        scores, _ = _score_tiles(*inputs, budget, grad_bounds, score_kwargs)
     blank_scores = scores[1]
     if grad_bounds is not None and blank_scores.requires_grad:
         def read_terminal_blank_grad(grad):
@@ -710,26 +777,84 @@ def packed_joint_logprobs(
     return TransducerLossInputs(*scores)
 
 
+def _tile_ranges(rows, budget, consistency, *, reverse=False):
+    sides = 2 if consistency else 1
+    rows_per_side = rows // sides
+    if budget is None:
+        yield 0, rows_per_side
+        return
+    if budget < sides:
+        raise ValueError("A consistency tile needs room for a teacher and a student row")
+    num_tiles = max(1, triton.cdiv(rows_per_side, budget // sides))
+    tile_rows = triton.cdiv(rows_per_side, num_tiles)
+    tiles = range(num_tiles)
+    for tile in reversed(tiles) if reverse else tiles:
+        start = tile * tile_rows
+        yield start, min(tile_rows, rows_per_side - start)
+
+
 def _score_tiles(
     encoder, predictor, weight, bias, targets, layout, seed, predictor_mask, budget, bounds, score_kwargs
 ):
     consistency = score_kwargs["consistency"]
-    sides = 2 if consistency else 1
-    total_rows = layout.rows // sides
-    num_tiles = 1
-    score = packed_tile_scores
-    if budget is not None:
-        if budget < sides:
-            raise ValueError("A consistency tile needs room for a teacher and a student row")
-        num_tiles = max(1, triton.cdiv(total_rows, budget // sides))
-        score = partial(checkpoint, packed_tile_scores, use_reentrant=False, preserve_rng_state=False)
-
     planes, valid_targets = layout.new_score_planes(targets, weight.shape[0], consistency=consistency)
     inputs = (encoder, predictor, weight, bias, targets, layout, seed, predictor_mask)
-    tile_rows = triton.cdiv(total_rows, num_tiles)
-    for tile in range(num_tiles):
-        start = tile * tile_rows
-        rows = min(tile_rows, total_rows - start)
-        target, blank, kl = score(*inputs, start, rows, row_grad_bounds=bounds, **score_kwargs)
+    for start, rows in _tile_ranges(layout.rows, budget, consistency):
+        target, blank, kl = packed_tile_scores(*inputs, start, rows, row_grad_bounds=bounds, **score_kwargs)
         planes = packed_scatter(target, blank, *planes, kl, layout, start, valid_targets)
-    return planes
+    return planes, valid_targets
+
+
+class _CheckpointedScores(torch.autograd.Function):
+    """Replay the packed scorer on the rows that participate in backward."""
+
+    @staticmethod
+    def forward(
+        ctx, encoder, predictor, weight, bias, targets, layout, seed, predictor_mask, budget, bounds, score_kwargs
+    ):
+        planes, valid_targets = _score_tiles(
+            encoder, predictor, weight, bias, targets, layout, seed, predictor_mask, budget, bounds, score_kwargs
+        )
+        ctx.save_for_backward(encoder, predictor, weight, bias, targets, seed, predictor_mask, valid_targets)
+        ctx.layout, ctx.budget, ctx.bounds, ctx.score_kwargs = layout, budget, bounds, score_kwargs
+        return planes
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_target, grad_blank, grad_kl):
+        encoder, predictor, weight, bias, targets, seed, predictor_mask, valid_targets = ctx.saved_tensors
+        grad_target, grad_blank = grad_target.contiguous(), grad_blank.contiguous()
+        if grad_kl is not None:
+            grad_kl = grad_kl.contiguous()
+
+        layout, bounds = ctx.layout, ctx.bounds
+        consistency = ctx.score_kwargs["consistency"]
+        if layout.backward_width:
+            layout = layout.backward_layout(grad_target, grad_blank, consistency)
+            if bounds is not None:
+                bounds = bounds.index_select(0, ctx.layout.packed_indices_for(layout))
+
+        with torch.enable_grad():
+            # Separate gradient edges give each argument its own partial derivative, even if two share a graph.
+            inputs = tuple(x.view_as(x) for x in (encoder, predictor, weight, bias))
+            trainable = tuple(x for x in inputs if x.requires_grad)
+            input_grads = None
+            num_scores = 3 if consistency else 2
+            for start, rows in _tile_ranges(layout.rows, ctx.budget, consistency, reverse=True):
+                scores = packed_tile_scores(
+                    *inputs, targets, layout, seed, predictor_mask, start, rows,
+                    row_grad_bounds=bounds, **ctx.score_kwargs,
+                )
+                tile_score_grads = _PackedScatter.gather(
+                    grad_target, grad_blank, grad_kl, layout, start, rows, valid_targets
+                )
+                grads = torch.autograd.grad(scores[:num_scores], trainable, grad_outputs=tile_score_grads[:num_scores])
+                if input_grads is None:
+                    input_grads = grads
+                else:
+                    for total, grad in zip(input_grads, grads):
+                        total.add_(grad)
+                del grads
+
+        gradients = iter(input_grads)
+        return tuple(next(gradients) if x.requires_grad else None for x in inputs) + (None,) * 7

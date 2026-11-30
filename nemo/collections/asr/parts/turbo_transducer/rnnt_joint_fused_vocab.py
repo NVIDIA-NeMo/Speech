@@ -13,6 +13,8 @@
 # limitations under the License.
 
 
+from copy import copy
+
 import torch
 
 from nemo.collections.asr.parts.turbo_transducer.backend import TurboTransducerBackend
@@ -131,6 +133,7 @@ class PackedLattice:
         if backward_width is not None and type(backward_width) is not int:
             raise ValueError("Backward pruning width must be an integer")
         self.backward_width = backward_width if backward_width and 0 < backward_width < states else None
+        self.unpruned_utterance_row_starts = None
         self.starts = None
         self.packed_states = self.states
         if starts is not None:
@@ -150,8 +153,8 @@ class PackedLattice:
         counts = [self.offsets[-1]]
         if self.backward_width:
             rows = frames * self.states.clamp(max=self.backward_width)
-            self.backward_offsets = torch.nn.functional.pad(rows.cumsum(0), (1, 0))
-            counts.append(self.backward_offsets[-1])
+            self.pruned_utterance_row_offsets = torch.nn.functional.pad(rows.cumsum(0), (1, 0))
+            counts.append(self.pruned_utterance_row_offsets[-1])
         if paired:
             if batch % 2:
                 raise ValueError("Consistency loss requires a double batch")
@@ -226,7 +229,9 @@ class PackedLattice:
         kl = target.new_zeros((batch // 2, time, self.width)) if consistency else None
         return (target, blank, kl), valid_targets
 
-    def selected_rows(self, target_grad, blank_grad, paired):
+    def backward_layout(self, target_grad, blank_grad, paired):
+        """Select a window per frame, using packed score gradients or full score planes."""
+        layout = copy(self)
         starts = _select_pruning_starts(
             target_grad,
             blank_grad,
@@ -234,11 +239,23 @@ class PackedLattice:
             self.tgt_lengths.clamp(max=self.shape[2] - 1),
             self.backward_width,
             paired,
-            packed_layout=self,
+            packed_layout=self if blank_grad.ndim == 1 else None,
         )
-        if paired:
-            starts = starts.repeat(2, 1)
-        return self._indices(self.backward_count, self.backward_offsets, starts, self.backward_width, dest_width=None)
+        layout.starts = starts.repeat(2, 1) if paired else starts
+        layout.width = self.backward_width
+        layout.packed_states = self.states.clamp(max=layout.width)
+        layout.offsets, layout.rows = self.pruned_utterance_row_offsets, self.backward_count
+        layout.backward_width = None
+        layout.unpruned_utterance_row_starts = self.offsets
+        return layout
+
+    def selected_rows(self, target_grad, blank_grad, paired):
+        layout = self.backward_layout(target_grad, blank_grad, paired)
+        return self.packed_indices_for(layout)
+
+    def packed_indices_for(self, layout):
+        """Return the original packed row index of each row in the pruned layout."""
+        return self._indices(layout.rows, layout.offsets, layout.starts, layout.width, dest_width=None)
 
 
 def rnnt_joint_fused_vocab(
@@ -268,6 +285,8 @@ def rnnt_joint_fused_vocab(
     input_grad_full_precision and weight_grad_full_precision control the accumulator dtypes.
 
     Each packed hidden row has one target ID (-1 at a terminal state). Outputs use lattice shape [B, T, U+1].
+    With backward pruning, the gradient of ``joint_hidden`` is a sparse COO tensor with one dense hidden vector
+    per selected packed row. Without backward pruning it is dense. Weight and bias gradients are always dense.
     """
     scores = score_packed_joint(
         joint_hidden,
@@ -313,6 +332,8 @@ def rnnt_joint_fused_vocab_with_consistency(
     The two score planes have shape [2B, T, U+1]. KL has shape [B, T, U+1] on the full lattice
     or [B, T, width] for shared pruning windows. Backward-only pruning restricts the consistency
     gradient to the same windows as the RNN-T gradients.
+    With backward pruning, the gradient of ``joint_hidden`` is a sparse COO tensor with one dense hidden vector
+    per selected packed row. Without backward pruning it is dense. Weight and bias gradients are always dense.
     """
     scores = score_packed_joint(
         joint_hidden,

@@ -39,6 +39,7 @@ from nemo.core.utils.optional_libs import TRITON_AVAILABLE
 from tests.collections.asr.turbo_transducer.utils import (
     assert_close_to_reference,
     assert_pruned_outputs_close_to_reference,
+    backward_for_dense_reference,
     make_joint_inputs,
     random_grads_like,
     random_pruning_range_starts,
@@ -241,7 +242,7 @@ def _run_and_compare_with_reference(
         )
         masks = [mask, mask, mask[: mask.shape[0] // 2]]
         reference_grads = [grad * grad_mask for grad, grad_mask in zip(reference_grads, masks)]
-    torch.autograd.backward(outputs, grads)
+    backward_for_dense_reference(outputs, grads, tensor_kwargs["joint_hidden"], *leaves[1:])
     torch.autograd.backward(expected_outputs, reference_grads)
     assert_close_to_reference(
         [leaf.grad for leaf in leaves], [leaf.grad for leaf in reference_leaves], TOLERANCES[1:], GRAD_NAMES

@@ -277,7 +277,7 @@ def _rnnt_joint_fused_vocab_fwd_triton_kernel(
 def _rnnt_joint_fused_vocab_bwd_triton_kernel(
     joint_hidden_ptr,
     targets_ptr,
-    selected_ptr,
+    grad_row_to_unpruned_row_ptr,
     weight_ptr,
     bias_ptr,
     peak_ptr,
@@ -301,8 +301,8 @@ def _rnnt_joint_fused_vocab_bwd_triton_kernel(
 ):
     """
     Atomic backward for one block of packed rows and vocabulary columns.
-    Each packed row indexes its joint hidden state and gradient directly. When supplied,
-    selected_ptr maps each packed row to the hidden row to read and the gradient row to update.
+    Each packed row indexes its joint hidden state and gradient directly unless pruning is enabled.
+    When supplied, grad_row_to_unpruned_row_ptr maps each packed gradient row to the hidden row to read.
     """
     compute_dtype = tl.float32
     # NB: the flags go first, Triton 3.3 does not support `and` with a comparison of dtypes on the left
@@ -344,10 +344,11 @@ def _rnnt_joint_fused_vocab_bwd_triton_kernel(
     )
 
     # rows of the joint hidden and of its gradient
-    flattened_batch_flat_indices = block_offsets_int64(flattened_batch_start, FLATTENED_BATCH_BLOCK)
-    if selected_ptr is not None:
+    grad_rows = block_offsets_int64(flattened_batch_start, FLATTENED_BATCH_BLOCK)
+    flattened_batch_flat_indices = grad_rows
+    if grad_row_to_unpruned_row_ptr is not None:
         flattened_batch_flat_indices = tl.load(
-            selected_ptr + flattened_batch_offsets, mask=flattened_batch_mask, other=0
+            grad_row_to_unpruned_row_ptr + flattened_batch_offsets, mask=flattened_batch_mask, other=0
         )
     logits_block = tl.zeros([FLATTENED_BATCH_BLOCK, VOCAB_BLOCK], dtype=compute_dtype)
 
@@ -398,7 +399,7 @@ def _rnnt_joint_fused_vocab_bwd_triton_kernel(
 
         # need atomic: different vocab parts write to the same place
         tl.atomic_add(
-            grad_joint_hidden_out_ptr + flattened_batch_flat_indices[:, None] * hidden_dim + hidden_offsets[None, :],
+            grad_joint_hidden_out_ptr + grad_rows[:, None] * hidden_dim + hidden_offsets[None, :],
             grad_hidden_delta,
             mask=flattened_batch_mask[:, None] & hidden_mask[None, :],
             sem="relaxed",  # no need to guarantee order of adding - no read inside kernel
@@ -683,15 +684,15 @@ class _RnntJointFusedVocabTritonFunction(torch.autograd.Function):
         grad_target_scores = grad_target_scores.contiguous()
         grad_blank_scores = grad_blank_scores.contiguous()
         grad_bound = ctx.grad_bound
-        selected = None
+        grad_row_to_unpruned_row = None
         if ctx.backward_lattice is not None:
-            selected = ctx.backward_lattice.selected_rows(grad_target_scores, grad_blank_scores, False)
-            targets = targets.index_select(0, selected)
-            grad_target_scores = grad_target_scores.index_select(0, selected)
-            grad_blank_scores = grad_blank_scores.index_select(0, selected)
-            log_sum = log_sum.index_select(1, selected)
+            grad_row_to_unpruned_row = ctx.backward_lattice.selected_rows(grad_target_scores, grad_blank_scores, False)
+            targets = targets.index_select(0, grad_row_to_unpruned_row)
+            grad_target_scores = grad_target_scores.index_select(0, grad_row_to_unpruned_row)
+            grad_blank_scores = grad_blank_scores.index_select(0, grad_row_to_unpruned_row)
+            log_sum = log_sum.index_select(1, grad_row_to_unpruned_row)
             if grad_bound is not None:
-                grad_bound = grad_bound.index_select(0, selected)
+                grad_bound = grad_bound.index_select(0, grad_row_to_unpruned_row)
         if ctx.backward_mode == FusedVocabBackwardMode.CHUNKED:
             grad_joint_hidden, grad_weight, grad_bias = _rnnt_joint_fused_vocab_bwd_chunked(
                 joint_hidden=joint_hidden,
@@ -705,9 +706,10 @@ class _RnntJointFusedVocabTritonFunction(torch.autograd.Function):
                 use_high_precision_mm=use_high_precision_mm,
                 mm_full_precision=mm_full_precision,
                 matmul_weight=matmul_weight,
-                selected=selected,
+                grad_row_to_unpruned_row=grad_row_to_unpruned_row,
                 grad_bound=grad_bound,
             )
+            grad_joint_hidden = _hidden_gradient(grad_joint_hidden, grad_row_to_unpruned_row, joint_hidden.shape)
             return (grad_joint_hidden, None, grad_weight, grad_bias) + (None,) * 8
 
         flattened_batch_size, hidden_dim = len(targets), joint_hidden.shape[1]
@@ -715,7 +717,7 @@ class _RnntJointFusedVocabTritonFunction(torch.autograd.Function):
         device = joint_hidden.device
 
         grad_joint_hidden = torch.zeros(
-            joint_hidden.shape,
+            (flattened_batch_size, hidden_dim),
             dtype=torch.float32 if input_grad_full_precision else joint_hidden.dtype,
             device=device,
         )
@@ -740,7 +742,7 @@ class _RnntJointFusedVocabTritonFunction(torch.autograd.Function):
             _rnnt_joint_fused_vocab_bwd_triton_kernel[bwd_grid](
                 joint_hidden_ptr=joint_hidden,
                 targets_ptr=targets,
-                selected_ptr=selected,
+                grad_row_to_unpruned_row_ptr=grad_row_to_unpruned_row,
                 weight_ptr=matmul_weight,
                 bias_ptr=bias,
                 log_sum_exp_ptr=log_sum[1],
@@ -765,7 +767,21 @@ class _RnntJointFusedVocabTritonFunction(torch.autograd.Function):
         grad_bias = grad_bias.to(bias.dtype)
         grad_joint_hidden = grad_joint_hidden.to(joint_hidden.dtype)
 
+        grad_joint_hidden = _hidden_gradient(grad_joint_hidden, grad_row_to_unpruned_row, joint_hidden.shape)
         return (grad_joint_hidden, None, grad_weight, grad_bias) + (None,) * 8
+
+
+def _hidden_gradient(values, grad_row_to_unpruned_row, shape):
+    if grad_row_to_unpruned_row is None:
+        return values
+    # Packed pruning windows enumerate unique rows in ascending order.
+    return torch.sparse_coo_tensor(
+        grad_row_to_unpruned_row.unsqueeze(0),
+        values,
+        shape,
+        is_coalesced=True,
+        check_invariants=torch.sparse.check_sparse_tensor_invariants.is_enabled(),
+    )
 
 
 def _check_joint_inputs(
@@ -826,15 +842,15 @@ def _rnnt_joint_fused_vocab_bwd_chunked(
     mm_full_precision: bool,
     matmul_weight: torch.Tensor,
     *,
-    selected=None,
+    grad_row_to_unpruned_row=None,
     grad_bound=None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Backward by row chunks of the flattened batch: Triton kernel recomputes logits and writes grad logits
     [chunk_size, padded_vocab_size] to a bounded buffer, then GEMMs compute grad joint hidden for the chunk
     and accumulate grad weight in full precision. No atomics except for grad bias.
-    With backward pruning, each chunk gathers its selected hidden rows and scatters their gradients
-    back to the same positions. Hidden rows outside the windows receive zero gradient.
+    With backward pruning, each chunk gathers its selected hidden rows and writes their gradients in the same order.
+    Hidden rows outside the windows receive zero gradient.
     """
     flattened_batch_size, hidden_dim = len(targets), joint_hidden.shape[1]
     vocab_size = weight.shape[0]
@@ -857,7 +873,7 @@ def _rnnt_joint_fused_vocab_bwd_chunked(
     grad_logits_buffer = torch.empty([chunk_rows, padded_vocab_size], dtype=grad_logits_dtype, device=device)
 
     # each element of grad joint hidden is computed by a single GEMM => store directly in the output dtype
-    grad_joint_hidden = torch.empty_like(joint_hidden) if selected is None else torch.zeros_like(joint_hidden)
+    grad_joint_hidden = joint_hidden.new_empty((flattened_batch_size, hidden_dim))
     grad_weight_padded = torch.zeros([padded_vocab_size, hidden_dim], dtype=torch.float32, device=device)
     grad_bias = torch.zeros([vocab_size], dtype=torch.float32, device=device)
 
@@ -871,8 +887,8 @@ def _rnnt_joint_fused_vocab_bwd_chunked(
             stop = chunk_start + chunk_size
             joint_hidden_chunk = (
                 joint_hidden[chunk_start:stop]
-                if selected is None
-                else joint_hidden.index_select(0, selected[chunk_start:stop])
+                if grad_row_to_unpruned_row is None
+                else joint_hidden.index_select(0, grad_row_to_unpruned_row[chunk_start:stop])
             ).to(grad_logits_dtype)
             grid = lambda META: (
                 triton.cdiv(chunk_size, META["FLATTENED_BATCH_BLOCK"])
@@ -906,10 +922,7 @@ def _rnnt_joint_fused_vocab_bwd_chunked(
             )
             grad_logits_chunk = grad_logits_buffer[:chunk_size]
             grad_joint_hidden_chunk = grad_joint_hidden[chunk_start : chunk_start + chunk_size]
-            if selected is not None:
-                grad = torch.mm(grad_logits_chunk, weight_padded).to(joint_hidden.dtype)
-                grad_joint_hidden.index_copy_(0, selected[chunk_start:stop], grad)
-            elif grad_joint_hidden_chunk.dtype == grad_logits_dtype:
+            if grad_joint_hidden_chunk.dtype == grad_logits_dtype:
                 torch.mm(grad_logits_chunk, weight_padded, out=grad_joint_hidden_chunk)
             else:
                 grad_joint_hidden_chunk.copy_(torch.mm(grad_logits_chunk, weight_padded))

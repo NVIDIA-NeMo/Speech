@@ -191,8 +191,6 @@ class TurboJointKernelConfig:
                 self.max_joint_rows = 200_000
             elif self.max_joint_rows < 1:
                 raise ValueError("max_joint_rows must be positive")
-            if self.pruning is not None and self.pruning.pruning_type is TurboJointPruningType.BACKWARD:
-                raise ValueError("Flash does not support backward pruning")
         elif self.max_joint_rows is not None:
             raise ValueError("max_joint_rows is only used by the Flash kernel")
         check_turbo_joint_backend(self.backend)

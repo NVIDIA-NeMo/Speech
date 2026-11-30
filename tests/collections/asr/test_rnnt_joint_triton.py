@@ -239,6 +239,98 @@ def test_joint_dropout_replays_each_tile_once(monkeypatch, paired):
 @pytest.mark.unit
 @pytest.mark.skipif(not CUDA_TRITON_AVAILABLE, reason="CUDA and Triton are required")
 @pytest.mark.gpu
+@pytest.mark.parametrize("paired", [False, True])
+@pytest.mark.parametrize("backward_mode", ["atomic", "chunked"])
+def test_backward_pruning_replays_selected_dropout_rows(monkeypatch, paired, backward_mode):
+    batch = 2 if paired else 1
+    device = "cuda"
+    encoder = torch.ones(batch, 4, 8, device=device, requires_grad=True)
+    predictor = torch.zeros(batch, 3, 8, device=device, requires_grad=True)
+    weight = torch.randn(3, 8, device=device, requires_grad=True)
+    bias = torch.zeros(3, device=device, requires_grad=True)
+    target_state_per_frame = torch.tensor([2, 0, 1, 2], device=device)
+    frames = torch.arange(4, device=device)
+    grad = torch.zeros(batch, 4, 3, device=device)
+    grad[:, frames, target_state_per_frame] = torch.tensor([1.0, -2.0, 3.0, -4.0], device=device)
+
+    hidden_tiles = []
+    sparse_rows = []
+    apply = _PackedJoint.apply
+
+    def record(*args):
+        hidden, labels = apply(*args)
+        hidden_tiles.append(hidden.detach().reshape(batch, -1, 8))
+        if hidden.requires_grad:
+            def record_rows(grad):
+                if grad.is_sparse:
+                    sparse_rows.append(grad.indices()[0])
+
+            hidden.register_hook(record_rows)
+        return hidden, labels
+
+    monkeypatch.setattr(_PackedJoint, "apply", staticmethod(record))
+
+    def run(width, config):
+        layout = PackedLattice(
+            torch.full((batch,), 4, device=device),
+            torch.full((batch,), 2, device=device),
+            (batch, 4, 3),
+            backward_width=width,
+            paired=paired,
+        )
+        torch.cuda.manual_seed(137)
+        scores = packed_joint_logprobs(
+            encoder,
+            predictor,
+            torch.tensor([[0, 1]] * batch, device=device),
+            layout,
+            weight,
+            bias,
+            "relu",
+            0.25,
+            2,
+            0.0 if paired else 0.1,
+            config,
+            torch.ones(batch, 3, dtype=torch.bool, device=device),
+            consistency=paired,
+        )
+        forward_hidden = torch.cat(hidden_tiles, dim=1)
+        hidden_tiles.clear()
+        loss = (scores.blank_logprobs * grad).sum()
+        if paired:
+            loss += (scores.consistency_kl * grad[:1]).sum()
+        gradients = torch.autograd.grad(loss, (encoder, predictor, weight, bias))
+        return scores, gradients, forward_hidden
+
+    flash = TurboJointKernelConfig(type="flash", backward_mode=backward_mode, max_joint_rows=4 * batch)
+    full_scores, full_grads, full_hidden = run(None, flash)
+    hidden_tiles.clear()
+    scores, grads, hidden = run(1, flash)
+    for actual, expected in zip(scores, full_scores, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(hidden, full_hidden, rtol=0, atol=0)
+    # One compact tile contains selected rows from all three forward tiles.
+    assert len(hidden_tiles) == 1
+    torch.testing.assert_close(hidden_tiles[0], full_hidden[:, frames * 3 + target_state_per_frame], rtol=0, atol=0)
+    for actual, expected in zip(grads, full_grads, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=2e-4, atol=2e-5)
+
+    hidden_tiles.clear()
+    retained_scores, retained_grads, retained_hidden = run(1, TurboJointKernelConfig(type="fused_vocab", backward_mode=backward_mode))
+    assert hidden_tiles == []  # Retained hidden rows are used directly in backward.
+    (rows,) = sparse_rows
+    expected_rows = torch.arange(batch * 4, device=device) * 3 + target_state_per_frame.repeat(batch)
+    torch.testing.assert_close(rows, expected_rows)
+    torch.testing.assert_close(retained_hidden, hidden, rtol=0, atol=0)
+    for actual, expected in zip(retained_scores, scores, strict=True):
+        torch.testing.assert_close(actual, expected)
+    for actual, expected in zip(retained_grads, grads, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=2e-4, atol=2e-5)
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(not CUDA_TRITON_AVAILABLE, reason="CUDA and Triton are required")
+@pytest.mark.gpu
 def test_packed_logprobs_large_common_offset():
     logits = torch.tensor([[0, 0, 0, 0, 0], [0, 8, 8, 0, 0]], device="cuda", dtype=torch.float32) + 1e8
     reference = logits.clone().requires_grad_()

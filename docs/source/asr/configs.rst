@@ -746,7 +746,7 @@ Both kernels share the vocabulary projection settings below. ``max_joint_rows`` 
 
   * ``type``: ``null`` (default) disables pruning, the other parameters are ignored.
 
-    ``backward`` (``fused_vocab`` only) computes the forward pass for the full lattice and selects the ranges with the largest gradient of the loss for the target and blank log-probabilities; only the backward pass of the Joint is pruned. The loss value is not changed, but its gradient is approximated. The backward pass is several times faster for large vocabularies.
+    ``backward`` computes the forward pass for the full lattice and selects the ranges with the largest gradient of the loss for the target and blank log-probabilities; only the backward pass of the Joint is pruned. The loss value is not changed, but its gradient is approximated. The backward pass is several times faster for large vocabularies.
 
     ``two_pass`` first evaluates the Joint for the full lattice without gradient (and without dropout) and selects the ranges with the largest probability that an alignment passes through them. The ranges are adjusted to form a connected lattice (as in the pruned RNN-T loss of k2). Then the Joint is evaluated only for the ranges, with gradient. The loss is the loss of the pruned lattice: it is not less than the loss of the full lattice, and its gradient is exact. With ``fused_vocab``, the activations required for the backward pass are stored only for the ranges. The RNN-T loss of the full lattice computed by the first pass is logged as ``train_loss_full_lattice``. It is a baseline computed without dropout (and without masking of the prediction network output) and FastEmit scaling, while ``train_loss`` (``train_rnnt_loss`` for Hybrid RNNT-CTC models) is computed for the pruned lattice with the training settings, and ``train_loss`` can include auxiliary losses. The difference between them is therefore only a rough indicator: it does not isolate the probability of the alignments removed by pruning, and it also changes with dropout and the configuration of the loss. ``train_loss_full_lattice`` is not logged for the batches without pruning (before ``start_step``, or if the range covers all target positions). With the consistency loss, it is computed (and normalized) only for the positions inside the ranges. A frame can emit at most ``range_size - 1`` tokens inside its range: the loss is infinite for an utterance with more than ``(range_size - 1) * num_frames`` tokens.
 
@@ -894,7 +894,7 @@ Flash joint scoring for RNN-T
 The Flash training backend projects the encoder and predictor once, packs valid alignment positions
 into tiles, and computes the target and blank log probabilities for each tile. Turbo RNN-T evaluates
 the loss on these two score tensors. Backward recomputes the joint intermediates one tile at a time.
-Flash supports two-pass pruning with the same ``pruning`` settings described above.
+Flash supports backward and two-pass pruning with the same ``pruning`` settings described above.
 For consistency loss, each tile holds matching teacher and student rows. Both count toward
 ``max_joint_rows``, so the minimum is two. Consistency requires logit-gradient clamping to be disabled.
 Decoding uses the ordinary joint.

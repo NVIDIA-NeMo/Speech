@@ -69,16 +69,9 @@ def _batch(dtype=torch.float32, device="cuda"):
     )
 
 
-@pytest.mark.parametrize(
-    "options,match",
-    [
-        ({"max_joint_rows": 0}, "max_joint_rows must be positive"),
-        ({"pruning": {"type": "backward", "range_size": 2}}, "backward pruning"),
-    ],
-)
-def test_flash_rnnt_rejects_invalid_configuration(options, match):
-    with pytest.raises(InstantiationException, match=match):
-        _make_model(turbo_kernel={"type": "flash", **options})
+def test_flash_rnnt_rejects_invalid_tile_budget():
+    with pytest.raises(InstantiationException, match="max_joint_rows must be positive"):
+        _make_model(turbo_kernel={"type": "flash", "max_joint_rows": 0})
 
 
 def test_flash_rnnt_requires_triton(monkeypatch):
@@ -193,10 +186,11 @@ def test_flash_rnnt_matches_numba_loss_and_gradients(dtype, activation):
 
 @requires_cuda_triton
 @pytest.mark.gpu
-def test_flash_two_pass_pruning_matches_fused_vocab(monkeypatch):
+@pytest.mark.parametrize("pruning_type", ["two_pass", "backward"])
+def test_flash_pruning_matches_fused_vocab(monkeypatch, pruning_type):
     torch.manual_seed(19)
     batch = _batch()
-    pruning = {"type": "two_pass", "range_size": 3}
+    pruning = {"type": pruning_type, "range_size": 3}
     # A five-row tile splits a three-state pruning window across consecutive tiles.
     flash = _make_model(turbo_kernel={"type": "flash", "pruning": pruning, "max_joint_rows": 5}).cuda()
     fused = _make_model(turbo_kernel={"type": "fused_vocab", "pruning": pruning}).cuda()
@@ -212,7 +206,8 @@ def test_flash_two_pass_pruning_matches_fused_vocab(monkeypatch):
 
     flash_loss, flash_grads = loss_and_grads(flash)
     fused_loss, fused_grads = loss_and_grads(fused)
-    torch.testing.assert_close(full_losses[0], full_losses[1], atol=2e-5, rtol=2e-4)
+    if pruning_type == "two_pass":
+        torch.testing.assert_close(full_losses[0], full_losses[1], atol=2e-5, rtol=2e-4)
     torch.testing.assert_close(flash_loss, fused_loss, atol=2e-5, rtol=2e-4)
     for actual, expected in zip(flash_grads, fused_grads, strict=True):
         torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-4)
@@ -221,7 +216,9 @@ def test_flash_two_pass_pruning_matches_fused_vocab(monkeypatch):
 @requires_cuda_triton
 @pytest.mark.gpu
 @pytest.mark.parametrize("symmetrical", [False, True])
-@pytest.mark.parametrize("pruning", [None, {"type": "two_pass", "range_size": 3}])
+@pytest.mark.parametrize(
+    "pruning", [None, {"type": "two_pass", "range_size": 3}, {"type": "backward", "range_size": 3}]
+)
 def test_flash_consistency_matches_fused_vocab(symmetrical, pruning):
     torch.manual_seed(19)
     batch = _batch()

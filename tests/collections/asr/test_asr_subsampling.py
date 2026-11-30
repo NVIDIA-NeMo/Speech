@@ -575,9 +575,8 @@ class TestConvSubsamplingForwardModes:
         assert out.shape[0] == batch_size
         assert out.shape[2] == 128
         assert out_lengths.shape == (batch_size,)
-        assert out_lengths[0].item() == out.shape[1]
-        assert (out_lengths <= out.shape[1]).all()
-        assert out_lengths[1] < out_lengths[0]
+        assert out_lengths.tolist() == [25, 20]
+        assert out.shape[1] == 25
 
         # Value check 1: chunking -1 output equals chunking 1 output
         if chunking_factor == -1:
@@ -607,3 +606,80 @@ class TestConvSubsamplingForwardModes:
                 atol=1e-6,
                 rtol=1e-5,
             )
+
+    @pytest.mark.unit
+    def test_vggnet_maxpool_padding_invariance_with_negative_activations(self):
+        """VGGNet max pooling ignores padded frames even when activations are negative."""
+        sub = ConvSubsampling(
+            subsampling="vggnet",
+            subsampling_factor=2,
+            feat_in=4,
+            feat_out=2,
+            conv_channels=1,
+            activation=torch.nn.Identity(),
+            out_bias=False,
+        ).eval()
+        with torch.no_grad():
+            for layer in sub.conv:
+                if isinstance(layer, torch.nn.Conv2d):
+                    layer.weight.zero_()
+                    layer.weight[:, :, 1, 1] = 1.0
+                    layer.bias.zero_()
+            sub.out.weight.copy_(torch.eye(2))
+
+        x = torch.full((2, 4, 4), -1.0)
+        lengths = torch.tensor([4, 3], dtype=torch.long)
+
+        with torch.no_grad():
+            out, out_lengths = sub(x, lengths)
+            alone, alone_lengths = sub(x[1:2, :3], lengths[1:2])
+
+        assert out_lengths.tolist() == [2, 2]
+        assert alone_lengths.tolist() == [2]
+        assert torch.isfinite(out).all()
+        torch.testing.assert_close(out[1, :2], -torch.ones(2, 2))
+        torch.testing.assert_close(out[1, :2], alone[0, :2])
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("activation_cls", [torch.nn.Identity, torch.nn.ReLU])
+    @pytest.mark.parametrize("subsampling_factor", [4, 8])
+    def test_vggnet_multistage_maxpool_padding_invariance(self, activation_cls, subsampling_factor):
+        """Multi-stage VGGNet pooling stays padding-invariant and passes only finite values to later convs."""
+        torch.manual_seed(0)
+        sub = ConvSubsampling(
+            subsampling="vggnet",
+            subsampling_factor=subsampling_factor,
+            feat_in=16,
+            feat_out=8,
+            conv_channels=4,
+            activation=activation_cls(),
+        ).eval()
+
+        conv_inputs_finite = []
+        handles = [
+            layer.register_forward_pre_hook(
+                lambda _mod, inputs: conv_inputs_finite.append(bool(torch.isfinite(inputs[0]).all()))
+            )
+            for layer in sub.conv
+            if isinstance(layer, torch.nn.Conv2d)
+        ]
+
+        try:
+            x = -torch.rand(3, 17, 16) - 0.5
+            lengths = torch.tensor([17, 11, 5], dtype=torch.long)
+            expected_lengths = [-(-length // subsampling_factor) for length in lengths.tolist()]
+
+            with torch.no_grad():
+                out, out_lengths = sub(x, lengths)
+                assert out_lengths.tolist() == expected_lengths
+                assert torch.isfinite(out).all()
+                assert conv_inputs_finite and all(conv_inputs_finite)
+
+                for i, length in enumerate(lengths.tolist()):
+                    alone, alone_lengths = sub(x[i : i + 1, :length], torch.tensor([length], dtype=torch.long))
+                    valid_len = alone_lengths[0].item()
+                    assert valid_len == out_lengths[i].item()
+                    torch.testing.assert_close(out[i, :valid_len], alone[0, :valid_len], atol=1e-6, rtol=1e-5)
+        finally:
+            for handle in handles:
+                handle.remove()

@@ -1063,12 +1063,14 @@ class SubsamplingReductionModule(nn.Module):
         return x, lengths
 
 
-def apply_channel_mask(tensor, mask):
-    """Apply mask to tensor with channel dimension."""
+def apply_channel_mask(tensor, mask, fill_value: float | None = None):
+    """Apply mask to tensor with channel dimension, optionally filling masked entries directly."""
     # tensor: (batch, channels, time, features)
     # mask: (batch, time, features)
     batch_size, channels, time, features = tensor.shape
     expanded_mask = mask.unsqueeze(1).expand(batch_size, channels, time, features)
+    if fill_value is not None:
+        return tensor.masked_fill(expanded_mask == 0, fill_value)
     return tensor * expanded_mask
 
 
@@ -1121,8 +1123,12 @@ class MaskedConvSequential(nn.Sequential):
 
         # Process through each layer with mask propagation
         for i, layer in enumerate(self):
-            # Apply current mask before layer
-            x = apply_channel_mask(x, mask)
+            is_max_pool = isinstance(layer, nn.MaxPool2d)
+            if is_max_pool:
+                # Mask invalid positions with -inf so max pooling never picks padded zeros over negative activations.
+                x = apply_channel_mask(x, mask, fill_value=float('-inf'))
+            else:
+                x = apply_channel_mask(x, mask)
 
             # Apply layer
             x = layer(x)
@@ -1137,6 +1143,10 @@ class MaskedConvSequential(nn.Sequential):
                     ceil_mode=getattr(layer, 'ceil_mode', False),
                 )
                 mask = self._create_mask(x, current_lengths.long())
+
+            if is_max_pool:
+                # Overwrite pooled -inf entries directly rather than multiplying by a zero mask, which yields NaN.
+                x = apply_channel_mask(x, mask, fill_value=0.0)
 
         return x, current_lengths, mask
 

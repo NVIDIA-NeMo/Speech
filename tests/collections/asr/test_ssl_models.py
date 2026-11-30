@@ -13,12 +13,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 import torch
 from omegaconf import DictConfig
 
-from nemo.collections.asr.losses import ContrastiveLoss
+from nemo.collections.asr.data.ssl_dataset import AudioNoiseBatch
+from nemo.collections.asr.losses import ContrastiveLoss, MultiMLMLoss
 from nemo.collections.asr.models import EncDecDenoiseMaskedTokenPredModel, SpeechEncDecSelfSupervisedModel
+from nemo.collections.asr.models.ssl_models import EncDecMaskedTokenPredModel
 from nemo.core.classes.common import typecheck
 
 
@@ -394,6 +399,66 @@ class TestContrastiveLoss:
 
 class TestDenoiseMLMSSLModel:
     @pytest.mark.unit
+    @pytest.mark.parametrize("model_class", [EncDecMaskedTokenPredModel, EncDecDenoiseMaskedTokenPredModel])
+    @pytest.mark.parametrize(
+        "enabled,interval,step,should_log",
+        [(True, 0, 0, False), (False, 1, 0, False), (True, 2, 0, False), (True, 2, 1, True)],
+    )
+    def test_training_step_coverage_interval(self, model_class, enabled, interval, step, should_log):
+        model = model_class.__new__(model_class)
+        torch.nn.Module.__init__(model)
+        model._cfg = DictConfig({"log_codebook_coverage": enabled})
+        model._trainer = SimpleNamespace(global_step=step, log_every_n_steps=interval)
+        model._optimizer = SimpleNamespace(param_groups=[{"lr": 0.001}])
+        outputs = (torch.zeros(1, 1, 2), torch.tensor([1]), torch.ones(1, 1, 1), torch.zeros(1, 1).long())
+        model.forward = Mock(return_value=outputs)
+        model.loss = Mock(return_value=torch.tensor(0.5))
+        model.log_codebook_coverage = Mock()
+        audio = torch.zeros(1, 160)
+        lengths = torch.tensor([160])
+        if model_class is EncDecDenoiseMaskedTokenPredModel:
+            batch = AudioNoiseBatch(audio=audio, audio_len=lengths, noisy_audio=audio, noisy_audio_len=lengths)
+        else:
+            batch = (audio, lengths)
+        result = model.training_step(batch, batch_idx=step)
+        torch.testing.assert_close(result['loss'], torch.tensor(0.5))
+        assert model.log_codebook_coverage.call_count == int(should_log)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("distributed", [False, True])
+    @pytest.mark.parametrize("single_book", [False, True])
+    def test_codebook_coverage(self, monkeypatch, distributed, single_book):
+        model = SimpleNamespace(cfg=DictConfig({'num_classes': 4}), log=Mock())
+        tokens = torch.tensor([[[0, 0], [1, 0], [3, 3]]])
+        remote_counts = torch.tensor([[0, 1, 1, 0], [0, 1, 1, 0]])
+        if single_book:
+            tokens = tokens[:, :, 0]
+            remote_counts = remote_counts[:1]
+
+        def all_reduce(tensor, op):
+            if op == torch.distributed.ReduceOp.SUM:
+                tensor.add_(remote_counts)
+            elif op == torch.distributed.ReduceOp.MAX:
+                tensor.copy_(torch.maximum(tensor, (remote_counts > 0).sum(dim=1)))
+
+        monkeypatch.setattr(torch.distributed, 'is_initialized', lambda: distributed)
+        monkeypatch.setattr(torch.distributed, 'all_reduce', all_reduce)
+        expected_counts = torch.tensor([[1, 1, 0, 0], [2, 0, 0, 0]])[: remote_counts.size(0)]
+        if distributed:
+            expected_counts += remote_counts
+
+        for step in (1, 2):
+            EncDecDenoiseMaskedTokenPredModel.log_codebook_coverage(model, tokens, torch.tensor([2]))
+            torch.testing.assert_close(model.cumulative_token_count, step * expected_counts)
+            logged = {call.args[0]: call.args[1] for call in model.log.call_args_list}
+            coverage = (expected_counts > 0).sum(dim=1) / 4.0
+            for n, expected in enumerate(coverage):
+                torch.testing.assert_close(logged[f'codebook_coverage_cb{n}'], expected)
+                torch.testing.assert_close(logged[f'cumul_codebook_coverage_cb{n}'], expected)
+            torch.testing.assert_close(logged['codebook_coverage_avg'], coverage.mean())
+            model.log.reset_mock()
+
+    @pytest.mark.unit
     def test_forward(self, denoise_mlm_ssl_model):
         input_signal = torch.randn(size=(4, 64000))
         input_length = torch.randint(low=48000, high=64000, size=[4])
@@ -445,3 +510,28 @@ class TestDenoiseMLMSSLModel:
         assert tokens.size(0) == 4
         assert masks.sum() > 0.0  # mask should be applied to the input
         assert not torch.isnan(loss_value)
+
+
+class TestMultiMLMLoss:
+    @pytest.mark.unit
+    @pytest.mark.parametrize("num_decoders,squeeze_single", [(1, True), (1, False), (2, False)])
+    def test_alignment_ignores_unmatched_decoder_frame(self, num_decoders, squeeze_single):
+        logits = torch.tensor([[[2.0, 0.0], [0.0, 2.0]]]).unsqueeze(-1).repeat(1, 1, 1, num_decoders)
+        logits.requires_grad_()
+        log_probs = logits.log_softmax(dim=2)
+        targets = torch.zeros(1, 1, num_decoders, dtype=torch.long)
+        if squeeze_single:
+            log_probs = log_probs.squeeze(-1)
+            targets = targets.squeeze(-1)
+        loss_fn = MultiMLMLoss(num_decoders=num_decoders, squeeze_single=squeeze_single)
+        loss = loss_fn(
+            masks=torch.ones(1, 1, 2),
+            decoder_outputs=log_probs,
+            targets=targets,
+            decoder_lengths=torch.tensor([2]),
+            target_lengths=torch.tensor([1]),
+        )
+        torch.testing.assert_close(loss, torch.tensor(0.126928))
+        loss.backward()
+        assert logits.grad[:, 0].abs().sum() > 0
+        torch.testing.assert_close(logits.grad[:, 1], torch.zeros_like(logits.grad[:, 1]))

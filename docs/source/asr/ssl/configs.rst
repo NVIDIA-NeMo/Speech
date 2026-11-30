@@ -5,6 +5,50 @@ This page covers NeMo configuration file setup that is specific to models in the
 For general information about how to set up and run experiments that is common to all NeMo models (e.g.
 experiment manager and PyTorch Lightning trainer parameters), see the :doc:`../../core/core`  page.
 
+NEST XL Pretraining
+------------------
+
+Run these commands from the repository root with NeMo JSONL manifests containing audio paths and durations.
+The recipes accept recordings from 1 to 60 seconds and use a training batch size of 1 per device.
+Increase the batch size to fit your device memory. Noise manifests are optional.
+
+Offline FastConformer XL:
+
+.. code-block:: bash
+
+   python examples/asr/speech_pretraining/masked_token_pred_pretrain.py \
+       --config-name=nest_fast-conformer-v2-xlarge \
+       model.train_ds.manifest_filepath=/path/to/train.jsonl \
+       model.validation_ds.manifest_filepath=/path/to/validation.jsonl \
+       model.validation_ds.batch_size=1 \
+       trainer.accelerator=gpu trainer.devices=1 trainer.num_nodes=1 \
+       exp_manager.exp_dir=./experiments
+
+Streaming FastConformer XL:
+
+.. code-block:: bash
+
+   python examples/asr/speech_pretraining/masked_token_pred_pretrain.py \
+       --config-name=nest_streaming_fast-conformer-v2-xlarge \
+       model.train_ds.manifest_filepath=/path/to/train.jsonl \
+       model.validation_ds.manifest_filepath=/path/to/validation.jsonl \
+       model.validation_ds.batch_size=1 \
+       trainer.accelerator=gpu trainer.devices=1 trainer.num_nodes=1 \
+       exp_manager.exp_dir=./experiments
+
+The two recipes use distinct experiment names, so automatic resume selects checkpoints from the matching recipe.
+Use a new experiment name or directory when changing the model architecture.
+
+The v2 FastConformer and Transformer XL recipes explicitly enable quantizer input standardization with
+``model.quantizer.normalize_input=true`` and select Xavier uniform initialization with
+``model.quantizer.xavier_normal_init=false``. Other configurations retain unstandardized input and Xavier normal
+initialization by default. Keep the quantizer settings used to train a checkpoint when restoring it.
+Codebook vectors are normalized for lookup on every forward pass in either mode.
+
+For Lhotse SSL datasets, ``fault_tolerant_audio_loading=false`` stops loading on unreadable audio;
+``true`` skips unreadable examples. Set the environment variable ``USE_AIS_GET_BATCH=true`` to enable
+AIStore batch fetching consistently with deferred tar reads.
+
 Dataset Configuration
 ---------------------
 

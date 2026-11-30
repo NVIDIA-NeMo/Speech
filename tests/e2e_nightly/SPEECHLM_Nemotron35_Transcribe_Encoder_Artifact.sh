@@ -16,8 +16,8 @@
 set -euo pipefail
 
 test_data=${NEMOTRON35_TEST_DATA:-/home/TestData}
-encoder_fixture="$test_data/speechlm/nemotron35-transcribe-encoder-ci-v1"
-audio_fixture="$test_data/speechlm/nemotron35-transcribe-ci-v1"
+encoder_fixture="$test_data/nemo-speech-ci-models/nemotron35-transcribe-encoder-ci-v1"
+audio_fixture="$test_data/nemo-speech-ci-models/nemotron35-transcribe-ci-v1"
 scratch=$(mktemp -d "${NEMOTRON35_TEST_SCRATCH:-/tmp}/nemotron35-encoder.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 export CUDA_VISIBLE_DEVICES=0

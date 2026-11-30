@@ -36,8 +36,8 @@ from nemo.collections.common.data.lhotse.indexed_adapters import create_tar_inde
 SPEAKER_COUNT = 8
 TRAINING_STEPS = 4
 RESUME_STEP = 2
-SERVING_FIXTURE = "speechlm/nemotron35-transcribe-ci-v1"
-ENCODER_FIXTURE = "speechlm/nemotron35-transcribe-encoder-ci-v1/parallel-expert-encoder.nemo"
+SERVING_FIXTURE = "nemo-speech-ci-models/nemotron35-transcribe-ci-v1"
+ENCODER_FIXTURE = "nemo-speech-ci-models/nemotron35-transcribe-encoder-ci-v1/parallel-expert-encoder.nemo"
 
 
 def prepare_training_inputs(work_dir: Path, test_data: Path):

@@ -26,7 +26,7 @@ export CUDA_VISIBLE_DEVICES=0
 export COVERAGE_FILE="${NEMOTRON35_COVERAGE_FILE:-/workspace/.coverage}"
 
 # Stage the fixture once so the engine and draft workers do their reads on local disk.
-cp -r "${NEMOTRON35_SERVING_FIXTURE:-/home/TestData/speechlm/nemotron35-transcribe-ci-v1}" "$scratch/fixture"
+cp -r "${NEMOTRON35_SERVING_FIXTURE:-/home/TestData/nemo-speech-ci-models/nemotron35-transcribe-ci-v1}" "$scratch/fixture"
 export NEMOTRON35_SERVING_DIR="$scratch"
 test_script=tests/functional_tests/nemotron35_transcribe_inference.py
 

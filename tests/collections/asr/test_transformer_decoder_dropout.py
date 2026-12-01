@@ -336,6 +336,14 @@ class TestTransformerDecoderDropout:
         # the packing is only passed to a feed-forward with a `BroadcastDropout`
         decoder = _decoder(feed_forward=_OwnFeedForward, ffn_hidden_dropout=0.0).train()
         assert decoder.forward_packed(*packed).shape == (int(lengths.sum()), HIDDEN)
+
+        class OwnContext(_OwnFeedForward):
+            def forward(self, hidden_states, context=None):
+                assert context is None  # an argument of the block's own, not the packing
+                return super().forward(hidden_states)
+
+        decoder = _decoder(feed_forward=OwnContext, ffn_hidden_dropout=0.0).train()
+        assert decoder.forward_packed(*packed).shape == (int(lengths.sum()), HIDDEN)
         decoder = _decoder(attn_score_dropout=0.0).train()
         records = _record_dropouts(decoder)
         decoder.forward_packed(*packed)
@@ -525,7 +533,6 @@ class TestTransformerDecoderDropout:
                 out = decoder.forward_packed(*inputs)
             else:
                 out = decoder(**_inputs(device="cuda"))
-        # a random projection, since the gradient of a plain sum or square vanishes before the final layer norm
         (out.float() * torch.randn(out.shape, device=out.device)).sum().backward()
         for site in BRANCH_SITES:
             dropped_input, output = records[site]
@@ -534,8 +541,13 @@ class TestTransformerDecoderDropout:
             assert _is_shared_over_time(masks) and _differ_between_sequences(masks), site
         grads = [parameter.grad for parameter in decoder.parameters()]
         assert all(grad is not None and torch.isfinite(grad).all() for grad in grads)
-        # a hidden feature that every sequence dropped gives its column of the second projection no gradient
+        # a hidden feature that every sequence dropped gets no gradient, neither its column of the second
+        # projection (zero forward value) nor its rows of the first one (zero backward through the dropout)
         kept = torch.stack([kept[0] for kept in _kept(records["ffn_hidden"], lengths)]).any(dim=0)
-        gradient = decoder.decoder.layers[0].third_sub_layer.dense_out.weight.grad
+        feed_forward = decoder.decoder.layers[0].third_sub_layer
         assert 0 < kept.sum() < kept.numel()
+        gradient = feed_forward.dense_out.weight.grad
         assert (gradient[:, ~kept] == 0).all() and (gradient[:, kept].abs().sum(dim=0) > 0).all()
+        # the gated block projects to twice the inner size: feature j is rows j and j + INNER
+        gradient = feed_forward.dense_in.weight.grad.unflatten(0, (-1, INNER)).abs().sum(dim=(0, 2))
+        assert (gradient[~kept] == 0).all() and (gradient[kept] > 0).all()

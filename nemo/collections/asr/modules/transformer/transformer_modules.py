@@ -333,8 +333,7 @@ class MultiHeadAttention(nn.Module):
     ) -> tuple[torch.Tensor, dict]:
         """Attention over token-flat queries and keys with explicit sequence boundaries instead of masks.
 
-        Bidirectional self-attention (``key_context`` is ``query_context``, not causal) also runs in float32 on CUDA;
-        the other forms need half precision there (see ``packed_cross_attention``).
+        Every form runs in any floating-point dtype on CUDA (see ``packed_attention`` and ``packed_cross_attention``).
 
         Args:
             queries: shape ``(Q_total, hidden_size)``.
@@ -349,7 +348,19 @@ class MultiHeadAttention(nn.Module):
             The output states, shape ``(Q_total, hidden_size)``, and an empty ``extra_output``:
             the attention weights that the padded forward returns with ``return_xatt_scores``
             are not formed by the fused kernels.
+
+        Raises:
+            ValueError: for queries, keys or values whose rows differ from the tokens of their contexts.
         """
+        if queries.shape[0] != query_context.total_tokens:
+            raise ValueError(
+                f"q has {queries.shape[0]} rows, query_context describes {query_context.total_tokens} tokens."
+            )
+        if keys.shape[0] != key_context.total_tokens or values.shape[0] != key_context.total_tokens:
+            raise ValueError(
+                f"k and v have {keys.shape[0]} and {values.shape[0]} rows, "
+                f"key_context describes {key_context.total_tokens} tokens."
+            )
         heads, head_size = self.num_attention_heads, self.attn_head_size
         query = self.query_net(queries).view(-1, heads, head_size)
         key = self.key_net(keys).view(-1, heads, head_size)

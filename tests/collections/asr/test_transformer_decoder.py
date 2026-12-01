@@ -418,6 +418,33 @@ def _padded_encoder_reference(encoder, states, lengths):
     return _valid_rows(encoder(encoder_states=states, encoder_mask=mask), lengths)
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("form", ["bidirectional", "causal", "cross"])
+@pytest.mark.parametrize("surplus", ["queries", "keys", "values"])
+def test_packed_attention_rejects_rows_that_differ_from_the_context(form, surplus):
+    """Every form of ``MultiHeadAttention.forward_packed`` refuses inputs whose rows the contexts do not describe."""
+    attention = MultiHeadAttention(16, 2).eval()
+    query_context = PackedAttentionContext.from_lengths(torch.tensor([2, 3]))
+    key_context = query_context if form != "cross" else PackedAttentionContext.from_lengths(torch.tensor([4, 1]))
+    inputs = {name: torch.randn(5, 16) for name in ("queries", "keys", "values")}
+    inputs[surplus] = torch.randn(6, 16)
+    with pytest.raises(ValueError, match="rows"):
+        attention.forward_packed(
+            **inputs, query_context=query_context, key_context=key_context, causal=form == "causal"
+        )
+
+
+@pytest.mark.unit
+def test_packed_cross_attention_takes_unequal_query_and_key_lengths():
+    attention = MultiHeadAttention(16, 2).eval()
+    query_context = PackedAttentionContext.from_lengths(torch.tensor([2, 3]))
+    key_context = PackedAttentionContext.from_lengths(torch.tensor([4, 1]))
+    output, _ = attention.forward_packed(
+        torch.randn(5, 16), torch.randn(5, 16), torch.randn(5, 16), query_context, key_context
+    )
+    assert output.shape == (5, 16)
+
+
 class TestPackedTransformerEncoder:
     """Sequence-packed forward of the encoder of ``modules.transformer`` against its padded forward."""
 

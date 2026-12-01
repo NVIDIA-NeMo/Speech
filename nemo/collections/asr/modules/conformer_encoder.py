@@ -227,8 +227,8 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         self_attn: block of the self-attention of every layer, see `ConformerLayer`;
             `change_attention_model` rebuilds the attention from the same block
         norm: block of every layer norm, see `ConformerLayer`
-        autocast_residual: keep the residual stream and the layer norm inputs of every layer in the autocast dtype
-            under autocast instead of float32, see `ConformerLayer`; default False. With it the encoder output,
+        autocast_residual: keep the residual stream of every layer in the autocast dtype under autocast
+            instead of float32, see `ConformerLayer`; default False. With it the encoder output,
             the InterCTC captures and the ``save_encoder_tensors`` capture come in the autocast dtype instead of
             float32; meant for bfloat16
 

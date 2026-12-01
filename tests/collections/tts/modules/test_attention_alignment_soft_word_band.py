@@ -2,10 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
+from contextlib import nullcontext
 from unittest.mock import patch
 
 import pytest
 import torch
+
+import nemo.collections.tts.modules.attention_alignment as _alignment
 
 from nemo.collections.tts.modules.attention_alignment import (
     AttentionAlignmentGuidance,
@@ -230,6 +233,76 @@ def test_band_prior_reuses_each_chunk_score_matrix_for_both_loss_and_context():
     assert [call.args[0].size(1) for call in score_calls] == [2, 1]
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA')
+@pytest.mark.parametrize(
+    'dtype',
+    [
+        torch.float32,
+        torch.float16,
+        pytest.param(
+            torch.bfloat16,
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(), reason='BF16 CUDA'
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize('mask_kind', ['bool', 'additive'])
+@pytest.mark.parametrize('scenario', ['normal', 'hidden_span', 'all_masked'])
+def test_fused_word_band_preserves_eager_loss_and_gradients(dtype, mask_kind, scenario):
+    if _alignment.triton is None:
+        pytest.skip('Triton')
+    expected = _run_fused_band_case('cuda', dtype, mask_kind, scenario, force_eager=True)
+    actual = _run_fused_band_case('cuda', dtype, mask_kind, scenario)
+    assert expected[-1] == 0 and actual[-1] > 0
+    torch.testing.assert_close(actual[0], expected[0], atol=0, rtol=0)
+    torch.testing.assert_close(actual[1], expected[1], atol=1e-5, rtol=2e-5)
+    for observed, reference in zip(actual[2], expected[2]):
+        assert (observed is None) == (reference is None)
+        if observed is not None:
+            assert torch.isfinite(observed).all()
+            torch.testing.assert_close(
+                observed,
+                reference,
+                atol=2e-3 if dtype == torch.bfloat16 else 2e-4 if dtype == torch.float16 else 2e-5,
+                rtol=2e-2 if dtype == torch.bfloat16 else 5e-3 if dtype == torch.float16 else 2e-4,
+            )
+
+
+@pytest.mark.parametrize(
+    'device',
+    [
+        'cpu',
+        pytest.param('cuda', marks=pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA')),
+    ],
+)
+def test_missing_triton_keeps_the_word_band_torch_fallback(device):
+    with patch.object(_alignment, 'triton', None):
+        result = _run_fused_band_case(device)
+    assert result[-1] == 0 and torch.isfinite(result[1])
+
+
+@pytest.mark.parametrize(
+    'device',
+    [
+        'cpu',
+        pytest.param('cuda', marks=pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA')),
+    ],
+)
+@pytest.mark.parametrize('strength,learnable_mask', [(0.5, False), (0.0, True), (0.5, True)])
+def test_word_band_prior_and_learnable_masks_use_the_torch_path(device, strength, learnable_mask):
+    result = _run_fused_band_case(device, strength=strength, learnable_mask=learnable_mask)
+    assert result[-1] == 0 and torch.isfinite(result[1])
+    if learnable_mask:
+        assert result[3] is not None and torch.isfinite(result[3]).all()
+        assert result[3].abs().sum() > 0
+
+
+def test_cpu_word_band_does_not_call_the_cuda_kernel():
+    result = _run_fused_band_case('cpu')
+    assert result[-1] == 0 and torch.isfinite(result[1])
+
+
 def _turn(rows, keys, starts, ends, width, device='cpu'):
     return AttentionAlignmentTurn(
         batch_index=0,
@@ -269,3 +342,45 @@ def _reference(q, k, v, ordinary, turns, heads, mask, strength):
                     output[0, head, row] = (probabilities @ v[0, head]).to(ordinary.dtype)
     loss = torch.stack(losses).mean() if losses else q.sum() * 0 + k.sum() * 0
     return output, loss
+
+
+def _run_fused_band_case(
+    device,
+    dtype=torch.float32,
+    mask_kind='additive',
+    scenario='normal',
+    force_eager=False,
+    strength=0.0,
+    learnable_mask=False,
+):
+    torch.manual_seed(31)
+    q = torch.randn(1, 2, 64, 8, device=device, dtype=dtype, requires_grad=True)
+    k, v, ordinary = [torch.randn_like(q, requires_grad=True) for _ in range(3)]
+    turns = [
+        _turn((12, 36), (0, 4, 10, 20, 32, 40), (0, 2), (2, 4), 0.5, device=device),
+        _turn((24, 60), (0, 4, 10, 20, 32, 40), (1, 4), (3, 6), 1.0, device=device),
+    ]
+    mask = torch.ones(1, 2, 64, 64, device=device, dtype=torch.bool)
+    if mask_kind == 'additive':
+        mask = torch.randn(1, 2, 64, 64, device=device) / 10
+    hidden = False if mask.dtype == torch.bool else -torch.inf
+    if scenario == 'all_masked':
+        mask.fill_(hidden)
+    elif scenario == 'hidden_span':
+        mask[0, 0, 12, [0, 4]] = hidden
+    mask.requires_grad_(learnable_mask)
+    gate = patch.object(_alignment, '_can_fuse_word_band', return_value=False) if force_eager else nullcontext()
+    with (
+        gate,
+        patch.object(_alignment, '_fused_word_band_qk_loss', wraps=_alignment._fused_word_band_qk_loss) as fused,
+    ):
+        output, loss = apply_attention_alignment(
+            q,
+            k,
+            v,
+            ordinary,
+            AttentionAlignmentGuidance(turns, heads=None, prior_strength=strength, query_chunk_size=2),
+            attention_mask=mask,
+        )
+        (loss + output.float().square().mean()).backward()
+    return output.detach(), loss.detach(), [x.grad for x in (q, k, v, ordinary)], mask.grad, fused.call_count

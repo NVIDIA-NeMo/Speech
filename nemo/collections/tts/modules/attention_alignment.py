@@ -25,6 +25,12 @@ import torch.nn.functional as F
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
+try:
+    import triton
+    import triton.language as tl
+except ImportError:
+    triton = None
+
 
 @dataclass
 class AttentionAlignmentTurn:
@@ -376,7 +382,7 @@ def apply_attention_alignment(
     count = 0
     seen_queries = set()
     for turn in guidance.turns:
-        _validate_turn(turn, query, query_length, batch_size)
+        query_positions = _validate_turn(turn, query, query_length, batch_size)
         if not turn.query_positions.numel() or not turn.key_positions.numel():
             continue
         positions = turn.query_positions.detach().long()
@@ -389,7 +395,7 @@ def apply_attention_alignment(
         if attention_mask is not None and attention_mask.ndim == 2:
             target_exists = target_exists & attention_mask[turn.batch_index, positions].bool()
         # Validate overlapping output spans once, outside checkpointed arithmetic.
-        for position in positions.detach().cpu().tolist():
+        for position in query_positions:
             identity = (turn.batch_index, position)
             if identity in seen_queries:
                 raise ValueError('Attention alignment query spans must not overlap')
@@ -411,6 +417,14 @@ def apply_attention_alignment(
             if turn.band_width is not None and guidance.prior_strength
             else None
         )
+        word_band_key_map = None
+        if (
+            ends is not None
+            and turn.band_width is not None
+            and not guidance.prior_strength
+            and _can_fuse_word_band(query, key, attention_mask)
+        ):
+            word_band_key_map = _make_word_band_key_map(keys, key.size(2))
         for start in range(0, positions.numel(), guidance.query_chunk_size):
             rows = positions[start : start + guidance.query_chunk_size]
             row_centers = centers[start : start + guidance.query_chunk_size]
@@ -439,8 +453,12 @@ def apply_attention_alignment(
                 args += (ends[start : start + guidance.query_chunk_size],)
                 if turn.band_width is not None:
                     ordinary_chunk = None if selected_ordinary is None else selected_ordinary.index_select(1, rows)
-                    args += (turn.band_width, ordinary_chunk)
-            if torch.is_grad_enabled() and any(tensor.requires_grad for tensor in (q, selected_key, selected_value)):
+                    args += (turn.band_width, ordinary_chunk, word_band_key_map)
+            if (
+                word_band_key_map is None
+                and torch.is_grad_enabled()
+                and any(tensor.requires_grad for tensor in (q, selected_key, selected_value))
+            ):
                 result = checkpoint(_alignment_chunk, *args, use_reentrant=False)
             else:
                 result = _alignment_chunk(*args)
@@ -1740,8 +1758,23 @@ def _alignment_chunk(
     token_ends=None,
     token_band_width=None,
     ordinary_output=None,
+    word_band_key_map=None,
 ):
     with torch.autocast(device_type=query.device.type, enabled=False):
+        if (
+            token_ends is not None
+            and token_band_width is not None
+            and not prior_strength
+            and _can_fuse_word_band(query, key, mask)
+            and mask.ndim == 3
+            and all(
+                size in (1, extent) for size, extent in zip(mask.shape, (query.size(0), query.size(1), key.size(1)))
+            )
+        ):
+            loss, valid = _fused_word_band_qk_loss(
+                query, key, text_keys, centers, token_ends, rows, mask, token_band_width, word_band_key_map
+            )
+            return loss, query.new_empty((0,)), valid
         scores = torch.matmul(query.float(), key.float().transpose(-1, -2)) / math.sqrt(query.size(-1))
         causal = torch.arange(key.size(1), device=query.device)[None, None, :] <= rows[None, :, None]
         visible = causal & _mask_visibility(mask)
@@ -1822,21 +1855,21 @@ def _validate_turn(turn, query, query_length, batch_size):
     if turn.token_end_indices is not None:
         if turn.token_end_indices.shape != turn.token_indices.shape:
             raise ValueError('Each word-span start requires one exclusive end index')
-        if torch.any(
-            (turn.token_indices < 0)
-            | (turn.token_indices >= turn.token_end_indices)
-            | (turn.token_end_indices > turn.key_positions.numel())
-        ):
+    lengths = [field.numel() for field in fields]
+    values = torch.cat([field.detach() for field in fields]).cpu().split(lengths)
+    query_positions, key_positions, token_indices = [field.tolist() for field in values[:3]]
+    if turn.token_end_indices is not None:
+        ends = values[3].tolist()
+        if any(start < 0 or start >= end or end > len(key_positions) for start, end in zip(token_indices, ends)):
             raise ValueError('Word-span indices must satisfy 0 <= start < end <= text key count')
-    for positions in (turn.query_positions, turn.key_positions):
-        if positions.numel() and (
-            torch.any(positions < 0)
-            or torch.any(positions >= query_length)
-            or torch.any(positions[1:] <= positions[:-1])
+    for positions in (query_positions, key_positions):
+        if any(position < 0 or position >= query_length for position in positions) or any(
+            right <= left for left, right in zip(positions, positions[1:])
         ):
             raise ValueError(
                 'Attention alignment positions must be strictly increasing and within the decoder timeline'
             )
+    return query_positions
 
 
 def _select_attention_mask(mask, batch_index, heads, rows, key_length):
@@ -2009,3 +2042,293 @@ def _token_label(tokenizer, token_id):
 
 def _values(value: torch.Tensor | Sequence[Any]) -> list[Any]:
     return value.detach().cpu().tolist() if isinstance(value, torch.Tensor) else list(value)
+
+
+def _can_fuse_word_band(query, key, mask):
+    return (
+        triton is not None
+        and query.is_cuda
+        and key.device == query.device
+        and query.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and key.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and 0 < key.size(-2) <= 8192
+        and not torch.compiler.is_compiling()
+        and (
+            mask is None
+            or (
+                mask.device == query.device
+                and not mask.requires_grad
+                and mask.dtype in (torch.bool, torch.int32, torch.int64, torch.float16, torch.bfloat16, torch.float32)
+            )
+        )
+    )
+
+
+def _make_word_band_key_map(text_keys, key_length):
+    key_map = torch.full((key_length,), -1, device=text_keys.device, dtype=torch.int32)
+    key_map.scatter_(0, text_keys.long(), torch.arange(text_keys.numel(), device=text_keys.device, dtype=torch.int32))
+    return key_map
+
+
+def _fused_word_band_qk_loss(query, key, text_keys, centers, ends, rows, mask, bandwidth, key_map=None):
+    """Return summed loss/count; retain Q/K and row statistics, not score matrices."""
+    if triton is None or not query.is_cuda:
+        raise RuntimeError('Fused Q/K word-band loss requires Triton and CUDA')
+    if query.ndim != 3 or key.ndim != 3 or query.size(0) != key.size(0) or query.size(-1) != key.size(-1):
+        raise ValueError('Expected query [H,R,D] and key [H,K,D]')
+    if bandwidth <= 0:
+        raise ValueError('bandwidth must be positive')
+    if not query.numel():
+        return query.float().sum() * 0.0 + key.float().sum() * 0.0, torch.zeros(
+            (), dtype=torch.long, device=query.device
+        )
+    if key_map is None:
+        key_map = _make_word_band_key_map(text_keys, key.size(-2))
+    return _WordBandQKLoss.apply(query, key, key_map, centers, ends, rows, mask, float(bandwidth))
+
+
+class _WordBandQKLoss(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, query, key, key_map, centers, ends, rows, mask, bandwidth):
+        heads, queries, width = query.shape
+        keys = key.size(-2)
+        mask = mask.expand(heads, queries, keys)
+        kind = 1 if mask.is_floating_point() else (0 if mask.dtype == torch.bool else 2)
+        threshold = torch.finfo(mask.dtype).min / 2 if kind == 1 else 0.0
+        loss = torch.empty((heads, queries), device=query.device, dtype=torch.float32)
+        valid = torch.empty((heads, queries), device=query.device, dtype=torch.int32)
+        normalizers = torch.empty((2, heads, queries), device=query.device, dtype=torch.float32)
+        options = dict(
+            R=queries,
+            K=keys,
+            C_STRIDE=centers.stride(0),
+            E_STRIDE=ends.stride(0),
+            Q_STRIDE=rows.stride(0),
+            M0=mask.stride(0),
+            M1=mask.stride(1),
+            M2=mask.stride(2),
+            MAP_STRIDE=key_map.stride(0),
+            KIND=kind,
+            MIN_MASK=threshold,
+            WIDTH=bandwidth,
+            BLOCK=triton.next_power_of_2(keys),
+        )
+        with torch.cuda.device(query.device), torch.autocast(device_type='cuda', enabled=False):
+            scores = torch.matmul(query.float(), key.float().transpose(-1, -2)) / math.sqrt(width)
+            _word_band_forward[(heads * queries,)](
+                scores,
+                key_map,
+                centers,
+                ends,
+                rows,
+                mask,
+                loss,
+                valid,
+                normalizers,
+                **options,
+                num_warps=4 if keys <= 4096 else 8,
+            )
+        ctx.save_for_backward(query, key, key_map, centers, ends, rows, mask, valid, normalizers)
+        ctx.options = options
+        count = valid.sum(dtype=torch.long)
+        ctx.mark_non_differentiable(count)
+        return loss.sum(), count
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_loss, grad_count):
+        query, key, key_map, centers, ends, rows, mask, valid, normalizers = ctx.saved_tensors
+        with torch.cuda.device(query.device), torch.autocast(device_type='cuda', enabled=False):
+            query_float, key_float = query.float(), key.float()
+            scale = math.sqrt(query.size(-1))
+            scores = torch.matmul(query_float, key_float.transpose(-1, -2)) / scale
+            gradient = torch.empty_like(scores)
+            _word_band_backward[(query.size(0) * query.size(1),)](
+                scores,
+                key_map,
+                centers,
+                ends,
+                rows,
+                mask,
+                valid,
+                normalizers,
+                grad_loss,
+                gradient,
+                **ctx.options,
+                num_warps=4 if key.size(-2) <= 4096 else 8,
+            )
+            # Match DivBackward before MatmulBackward; gradients return in source dtype.
+            gradient.div_(scale)
+            query_gradient = torch.matmul(gradient, key_float).to(query.dtype) if ctx.needs_input_grad[0] else None
+            key_gradient = (
+                torch.matmul(gradient.transpose(-1, -2), query_float).to(key.dtype)
+                if ctx.needs_input_grad[1]
+                else None
+            )
+        return query_gradient, key_gradient, None, None, None, None, None, None
+
+
+if triton is not None:
+
+    @triton.jit
+    def _word_band_row(
+        S,
+        Map,
+        Centers,
+        Ends,
+        Rows,
+        Mask,
+        pid,
+        offsets,
+        R,
+        K,
+        C_STRIDE: tl.constexpr,
+        E_STRIDE: tl.constexpr,
+        Q_STRIDE: tl.constexpr,
+        M0,
+        M1,
+        M2,
+        MAP_STRIDE: tl.constexpr,
+        KIND: tl.constexpr,
+        MIN_MASK: tl.constexpr,
+        WIDTH: tl.constexpr,
+    ):
+        head, row = pid // R, pid % R
+        qpos = tl.load(Rows + row * Q_STRIDE)
+        center = tl.load(Centers + row * C_STRIDE)
+        end = tl.load(Ends + row * E_STRIDE)
+        ordinal = tl.load(Map + offsets * MAP_STRIDE, offsets < K, other=-1)
+        bias = tl.load(Mask + head * M0 + row * M1 + offsets * M2, offsets < K, other=0)
+        visible = (offsets < K) & (offsets <= qpos)
+        if KIND == 0:
+            visible = visible & bias
+        elif KIND == 1:
+            visible = visible & (bias > MIN_MASK) & (tl.abs(bias) != float('inf'))
+        else:
+            visible = visible & (bias != 0)
+        score = tl.load(S + pid * K + offsets, offsets < K, other=0)
+        if KIND != 0:
+            score = score + bias.to(tl.float32)
+        score = tl.where(visible, score, float('-inf'))
+        distance = (tl.maximum(center - ordinal, 0) + tl.maximum(ordinal - end + 1, 0)).to(tl.float32)
+        distance = distance / WIDTH
+        weighted = tl.where(visible & (ordinal >= 0), score - 0.5 * distance * distance, float('-inf'))
+        valid = tl.sum((visible & (ordinal >= center) & (ordinal < end)).to(tl.int32), axis=0) > 0
+        return score, weighted, valid
+
+    @triton.jit
+    def _word_band_forward(
+        S,
+        Map,
+        Centers,
+        Ends,
+        Rows,
+        Mask,
+        Loss,
+        Valid,
+        Norm,
+        R,
+        K,
+        C_STRIDE: tl.constexpr,
+        E_STRIDE: tl.constexpr,
+        Q_STRIDE: tl.constexpr,
+        M0,
+        M1,
+        M2,
+        MAP_STRIDE: tl.constexpr,
+        KIND: tl.constexpr,
+        MIN_MASK: tl.constexpr,
+        WIDTH: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        offsets = tl.arange(0, BLOCK)
+        score, weighted, valid = _word_band_row(
+            S,
+            Map,
+            Centers,
+            Ends,
+            Rows,
+            Mask,
+            pid,
+            offsets,
+            R,
+            K,
+            C_STRIDE,
+            E_STRIDE,
+            Q_STRIDE,
+            M0,
+            M1,
+            M2,
+            MAP_STRIDE,
+            KIND,
+            MIN_MASK,
+            WIDTH,
+        )
+        # Invalid rows contribute zero and have finite saved normalizers.
+        score = tl.where(valid, score, 0.0)
+        weighted = tl.where(valid, weighted, 0.0)
+        maximum = tl.max(score, axis=0)
+        word_maximum = tl.max(weighted, axis=0)
+        denominator = maximum + tl.log(tl.sum(tl.exp(score - maximum), axis=0))
+        numerator = word_maximum + tl.log(tl.sum(tl.exp(weighted - word_maximum), axis=0))
+        tl.store(Loss + pid, tl.where(valid, denominator - numerator, 0.0))
+        tl.store(Valid + pid, valid.to(tl.int32))
+        tl.store(Norm + pid, denominator)
+        tl.store(Norm + tl.num_programs(0) + pid, numerator)
+
+    @triton.jit
+    def _word_band_backward(
+        S,
+        Map,
+        Centers,
+        Ends,
+        Rows,
+        Mask,
+        Valid,
+        Norm,
+        GradLoss,
+        GradS,
+        R,
+        K,
+        C_STRIDE: tl.constexpr,
+        E_STRIDE: tl.constexpr,
+        Q_STRIDE: tl.constexpr,
+        M0,
+        M1,
+        M2,
+        MAP_STRIDE: tl.constexpr,
+        KIND: tl.constexpr,
+        MIN_MASK: tl.constexpr,
+        WIDTH: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        offsets = tl.arange(0, BLOCK)
+        score, weighted, _ = _word_band_row(
+            S,
+            Map,
+            Centers,
+            Ends,
+            Rows,
+            Mask,
+            pid,
+            offsets,
+            R,
+            K,
+            C_STRIDE,
+            E_STRIDE,
+            Q_STRIDE,
+            M0,
+            M1,
+            M2,
+            MAP_STRIDE,
+            KIND,
+            MIN_MASK,
+            WIDTH,
+        )
+        valid = tl.load(Valid + pid) != 0
+        denominator = tl.load(Norm + pid)
+        numerator = tl.load(Norm + tl.num_programs(0) + pid)
+        gradient = (tl.exp(score - denominator) - tl.exp(weighted - numerator)) * tl.load(GradLoss)
+        tl.store(GradS + pid * K + offsets, tl.where(valid, gradient, 0.0), offsets < K)

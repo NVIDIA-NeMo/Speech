@@ -231,6 +231,22 @@ prior. With the defaults above, the ramp finishes at step 1,000 and the prior
 reaches zero at step 6,000; the loss remains active. Inference uses ordinary
 attention and requires no ASR teacher or guidance.
 
+With a zero training prior, supported CUDA word-band losses use optional
+Triton reductions and a first-order Q/K backward pass. The implementation
+retains Q/K and row statistics, recomputing score chunks during backward.
+Sequence lengths and mask strides are runtime arguments, allowing batches
+to reuse compiled shape buckets. CPU execution, missing Triton, active
+priors, learnable attention masks, and unsupported shapes use the Torch path.
+
+The existing query chunk control can reduce launch overhead:
+
+```bash
+++model.asr_word_start_attention.query_chunk_size=512
+```
+
+Its default remains 128. Changing the chunk size preserves the objective;
+peak memory and throughput should be checked for the intended batch shapes.
+
 The separate `_asr_word_start_attention_mask.sub` recipe enables this mode
 with the timestamp and CTC student heads disabled. Its experiment and Slurm
 names use the same suffix. `ASR_WORD_START_ATTENTION_MASK_*` environment

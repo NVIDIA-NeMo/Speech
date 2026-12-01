@@ -732,17 +732,27 @@ class IndexedTarMemberReader:
         start = int(self.offsets[idx])
         end = int(self.offsets[idx + 1])
         self._ensure_open()
+        return _read_tar_member_header(self._read_range, start, end, self.data_path)
 
-        def read_range(range_start: int, range_end: int) -> bytes:
-            self._fh.seek(range_start)
-            data = self._fh.read(range_end - range_start)
-            if len(data) != range_end - range_start:
-                raise EOFError(
-                    f"Unexpected EOF reading tar header range [{range_start}, {range_end}) in {self.data_path}"
-                )
-            return data
+    def regular_member_names(self, idx: int) -> list[str]:
+        """Return the names of all regular members in the byte range of index entry ``idx``, in archive order.
 
-        return _read_tar_member_header(read_range, start, end, self.data_path)
+        Reads tar headers only (no payloads). An entry written by :func:`create_tar_index` usually holds one
+        member, but consecutive members with the same stem share one entry, so a range can hold several (and
+        names may repeat). Callers that need unique names check for duplicates themselves.
+        """
+        idx = _resolve_idx(idx, self._len)
+        self._ensure_open()
+        return _regular_member_names_in_range(
+            self._read_range, int(self.offsets[idx]), int(self.offsets[idx + 1]), self.data_path
+        )
+
+    def _read_range(self, range_start: int, range_end: int) -> bytes:
+        self._fh.seek(range_start)
+        data = self._fh.read(range_end - range_start)
+        if len(data) != range_end - range_start:
+            raise EOFError(f"Unexpected EOF reading tar header range [{range_start}, {range_end}) in {self.data_path}")
+        return data
 
     def _build_name_index(self, *, reject_duplicates: bool = False) -> dict[str, int]:
         """Walk the tar headers once to build a name → sample-index map.
@@ -1194,14 +1204,24 @@ def validate_tar_member_index_layout(tar_path, idx_path) -> None:
 
 
 def _regular_member_stems_in_range(read_range, start: int, end: int, source_path: str) -> list[str]:
-    """Return the basename stems of the regular members in the tar byte range ``[start, end)``.
+    """Return the unique basename stems of the regular members in the tar byte range ``[start, end)``."""
+    stems: list[str] = []
+    for name in _regular_member_names_in_range(read_range, start, end, source_path):
+        stem = Path(name).stem
+        if stem not in stems:
+            stems.append(stem)
+    return stems
+
+
+def _regular_member_names_in_range(read_range, start: int, end: int, source_path: str) -> list[str]:
+    """Return the names of all regular members in the tar byte range ``[start, end)``, in order (may repeat).
 
     Walks headers only (no payload reads). Non-regular entries such as directories are skipped,
     PAX and GNU long-name metadata name the following regular member, and the walk ends cleanly
     at the range end or at the end-of-archive marker. An entry whose header or payload extends
     past ``end`` raises ``ValueError`` because the range does not hold complete entries.
     """
-    stems: list[str] = []
+    names: list[str] = []
     pax_headers: dict[str, str] = {}
     long_name: str | None = None
     position = start
@@ -1230,13 +1250,11 @@ def _regular_member_stems_in_range(read_range, start: int, end: int, source_path
             pass  # Link target of the next entry; irrelevant for sample names.
         else:
             if info.type in (tarfile.REGTYPE, tarfile.AREGTYPE):
-                stem = Path(pax_headers.get("path") or long_name or info.name).stem
-                if stem not in stems:
-                    stems.append(stem)
+                names.append(pax_headers.get("path") or long_name or info.name)
             # Per-entry metadata applies only to the entry that follows it.
             pax_headers, long_name = {}, None
         position = next_position
-    return stems
+    return names
 
 
 def _scan_wds_v2_tar(tar_path: str) -> tuple[list[int], int, int]:

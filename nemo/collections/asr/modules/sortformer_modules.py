@@ -414,8 +414,9 @@ class SortformerModules(NeuralModule, Exportable):
         layout = packed_slot_layout(hidden_states, gap=self.subpixel_upsample.padding[0])
         slots = layout.scatter(hidden_states.data)
         if slots.shape[0] == 0:
-            # a batch without utterances: one zero frame keeps the convolution and its gradient edges defined
-            slots = slots.new_zeros((1, slots.shape[1]))
+            # a batch without utterances: one zero frame keeps the convolution defined, and padding the empty slots
+            # keeps the gradient edges to the input, so distributed reductions see every parameter on every rank
+            slots = F.pad(slots, (0, 0, 0, 1))
         projected = self.subpixel_upsample(slots.transpose(0, 1).unsqueeze(0)).squeeze(0).transpose(0, 1)
         data = layout.gather(projected).reshape(-1, self.hidden_size)
         return PackedEncoderActivations.from_validated(

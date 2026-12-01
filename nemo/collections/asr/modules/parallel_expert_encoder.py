@@ -57,7 +57,7 @@ from nemo.collections.asr.parts.preprocessing.features import normalize_batch, n
 from nemo.core.classes import ModelPT
 from nemo.core.classes.common import PretrainedModelInfo, Serialization
 from nemo.core.classes.module import freeze, unfreeze
-from nemo.utils import logging
+from nemo.utils import logging, logging_mode
 from nemo.utils.decorators import experimental
 
 __all__ = [
@@ -765,7 +765,10 @@ class ParallelExpertEncoder(nn.Module):
                 the padded head of earlier versions: its upsampling reads the padded states after every utterance
                 shorter than the longest of the batch, so the last output frame of such an utterance depends on
                 the batch. When on, every utterance gets the output of a batch of one, and memory scales with the
-                total number of frames instead of the batch size times the longest utterance.
+                total number of frames instead of the batch size times the longest utterance. Post-encoder layers
+                without a packed form in the current mode (enabled adapters, or attention dropout in training
+                where only FlexAttention would run) keep any head on the padded batch, warned once padding makes up
+                most of a batch, whatever ``allow_padded_fallback`` says, since that is how such heads always ran.
         """
         super().__init__()
         if not isinstance(allow_padded_fallback, bool):
@@ -1570,9 +1573,9 @@ class ParallelExpertEncoder(nn.Module):
     def _diarization_head_packed(self, embeddings: PackedEncoderActivations) -> PackedEncoderActivations:
         """
         Run the Sortformer speaker head on packed encoder states, on the ASR frame grid.
-        Each utterance is processed as if it were alone in its batch. A high-resolution head does so only with
-        ``diar_packed_high_resolution``; otherwise it runs ``forward_infer`` on the padded batch, as in earlier
-        versions, and the predictions are re-packed.
+        Each utterance is processed as if it were alone in its batch. A head without a packed form
+        (see ``_diarization_head_unsupported_reason``) runs ``forward_infer`` on the padded batch instead,
+        as in earlier versions, and its predictions are re-packed.
 
         Args:
             embeddings (PackedEncoderActivations): Packed Sortformer encoder states shaped ``(T_total, D)``.
@@ -1581,15 +1584,11 @@ class ParallelExpertEncoder(nn.Module):
             PackedEncoderActivations: Packed speaker probabilities shaped ``(T_total, S)`` with the metadata of
                 ``embeddings``.
         """
+        reason = self._diarization_head_unsupported_reason()
+        if reason is not None:
+            return self._diarization_head_padded(embeddings, reason)
         model = self.diarization_model
         modules = model.sortformer_modules
-        if model.high_resolution and not self.diar_packed_high_resolution:
-            padded = unpack_encoder_output(embeddings)
-            if modules.encoder_proj is not None:
-                padded = modules.encoder_proj(padded)
-            predictions = model.forward_infer(padded, embeddings.lengths)
-            predictions = self._align_diarization_output_resolution(predictions, embeddings.lengths)
-            return pack_encoder_output(predictions, embeddings.lengths)
         projected = embeddings.data
         if modules.encoder_proj is not None:
             projected = modules.encoder_proj(projected)
@@ -1603,6 +1602,62 @@ class ParallelExpertEncoder(nn.Module):
                 f"diar={predictions.lengths.tolist()} encoder={embeddings.lengths.tolist()}."
             )
         return embeddings.with_data(predictions.data)
+
+    def _diarization_head_unsupported_reason(self) -> Optional[str]:
+        """
+        Why the Sortformer head cannot run on packed sequences, or None when it can.
+        A high-resolution head runs packed only with ``diar_packed_high_resolution``, and post-encoder
+        Transformer layers only as their ``sequence_packed_unsupported_reason`` allows in the current mode and
+        autocast dtype (enabled adapters, and attention dropout in training where FlexAttention would run, keep
+        the padded head).
+
+        Returns:
+            Optional[str]: The reason, or None.
+        """
+        model = self.diarization_model
+        if model.high_resolution and not self.diar_packed_high_resolution:
+            return (
+                "a high-resolution head runs on the padded batch unless diar_packed_high_resolution=True, "
+                "which changes the last output frame of every utterance shorter than the longest of its batch "
+                "to the output of a batch of one."
+            )
+        post_encoder = model.transformer_encoder
+        if post_encoder is None:
+            return None
+        return post_encoder.sequence_packed_unsupported_reason()
+
+    def _diarization_head_padded(self, embeddings: PackedEncoderActivations, reason: str) -> PackedEncoderActivations:
+        """
+        Run the Sortformer speaker head with ``forward_infer`` on the padded batch and re-pack the predictions.
+        Logs ``reason`` once, as soon as padding makes up most of a batch; an out-of-memory error names it as well.
+
+        Args:
+            embeddings (PackedEncoderActivations): Packed Sortformer encoder states shaped ``(T_total, D)``.
+            reason (str): Why the head does not run packed.
+
+        Returns:
+            PackedEncoderActivations: Packed speaker probabilities shaped ``(T_total, S)``.
+        """
+        padded_frames = embeddings.batch_size * embeddings.max_seqlen
+        message = (
+            f"Padded Sortformer head: {reason} Its memory grows with the batch size times the square of the "
+            "longest utterance instead of with the total number of frames."
+        )
+        if padded_frames > 2 * embeddings.total_tokens:
+            logging.warning(message, mode=logging_mode.ONCE)
+        model = self.diarization_model
+        padded = unpack_encoder_output(embeddings)
+        if model.sortformer_modules.encoder_proj is not None:
+            padded = model.sortformer_modules.encoder_proj(padded)
+        try:
+            predictions = model.forward_infer(padded, embeddings.lengths)
+        except torch.OutOfMemoryError as error:
+            raise torch.OutOfMemoryError(
+                f"{error}\n{message} This batch holds {embeddings.total_tokens} frames padded to "
+                f"{embeddings.batch_size} x {embeddings.max_seqlen}."
+            ) from error
+        predictions = self._align_diarization_output_resolution(predictions, embeddings.lengths)
+        return pack_encoder_output(predictions, embeddings.lengths)
 
     def _run_asr_packed(self, features: PackedEncoderActivations) -> PackedEncoderActivations:
         """

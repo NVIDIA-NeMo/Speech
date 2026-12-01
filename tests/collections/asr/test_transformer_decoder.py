@@ -473,6 +473,46 @@ class TestPackedTransformerEncoder:
         torch.testing.assert_close(packed, padded[0])
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("form", ["bidirectional", "causal", "cross"])
+    @pytest.mark.parametrize("surplus", ["queries", "keys", "values"])
+    def test_attention_rejects_rows_that_differ_from_their_context(self, form, surplus):
+        attention = MultiHeadAttention(16, 2).eval()
+        query_context = PackedAttentionContext.from_lengths(torch.tensor([2, 1]))
+        key_context = PackedAttentionContext.from_lengths(torch.tensor([4, 3])) if form == "cross" else query_context
+        rows = {"queries": query_context.total_tokens, "keys": key_context.total_tokens}
+        rows["values"] = rows["keys"]
+        rows[surplus] += 1
+        inputs = {name: torch.randn(count, 16) for name, count in rows.items()}
+        with pytest.raises(ValueError, match="rows"):
+            attention.forward_packed(
+                inputs["queries"],
+                inputs["keys"],
+                inputs["values"],
+                query_context,
+                key_context,
+                causal=form == "causal",
+            )
+
+    @pytest.mark.unit
+    def test_cross_attention_with_unequal_query_and_key_lengths_matches_padded(self):
+        torch.manual_seed(0)
+        attention = MultiHeadAttention(16, 2).double().eval()
+        query_lengths, key_lengths = torch.tensor([2, 1]), torch.tensor([4, 3])
+        queries = torch.randn(2, 2, 16, dtype=torch.float64)
+        keys = torch.randn(2, 4, 16, dtype=torch.float64)
+        key_mask = (torch.arange(4)[None, :] < key_lengths[:, None]).to(torch.float64)
+        padded, _ = attention(queries, keys, keys, ((1 - key_mask) * -10000.0)[:, None, None, :])
+        packed_keys = pack_encoder_output(keys, key_lengths)
+        packed, _ = attention.forward_packed(
+            pack_encoder_output(queries, query_lengths).data,
+            packed_keys.data,
+            packed_keys.data,
+            PackedAttentionContext.from_lengths(query_lengths),
+            PackedAttentionContext(packed_keys),
+        )
+        torch.testing.assert_close(packed, _valid_rows(padded, query_lengths))
+
+    @pytest.mark.unit
     def test_rejects_other_diagonals_and_adapters(self, monkeypatch):
         encoder = TransformerEncoder(num_layers=1, hidden_size=16, inner_size=24, num_attention_heads=2)
         context = PackedAttentionContext.from_lengths(torch.tensor([3]))

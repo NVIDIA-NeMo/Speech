@@ -183,7 +183,10 @@ Note the differences from the SALM configuration:
   the padded states after every utterance shorter than the longest of the batch: the last output frame of
   such an utterance depends on the batch, and the packed head gives the output of a batch of one instead.
   The Transformer layers of the head choose their attention backend like ``abs_pos`` attention (see
-  "Packed encoder sequences" below).
+  "Packed encoder sequences" below). A head whose Transformer layers have no packed form in the current mode
+  (enabled adapters, or attention dropout in training where only FlexAttention would run) keeps the padded head,
+  whatever ``allow_padded_fallback`` says. A padded head logs its reason once padding makes up most of a batch,
+  and an out-of-memory error in it names that reason too.
 
 SALMAutomodel-Specific Options
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

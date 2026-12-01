@@ -479,11 +479,14 @@ class TestSortformerModules_HighResolution:
     def test_packed_upsampler_without_utterances_keeps_gradient_edges(self):
         sortformer_modules = SortformerModules(tf_d_model=4, upsample_factor=2)
         packed = pack_encoder_output(torch.randn(0, 3, 4), torch.zeros(0, dtype=torch.long))
+        inputs = packed.data.clone().requires_grad_()
 
-        result = sortformer_modules.upsample_hidden_packed(packed)
+        result = sortformer_modules.upsample_hidden_packed(packed.with_data(inputs))
 
         assert result.data.shape == (0, 4)
         result.data.sum().backward()
+        # the upstream graph stays connected, so a rank without utterances reduces the same gradients
+        assert inputs.grad is not None and inputs.grad.shape == (0, 4)
         assert sortformer_modules.subpixel_upsample.weight.grad is not None
 
     @pytest.mark.unit

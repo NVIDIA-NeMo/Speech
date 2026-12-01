@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import datetime
 import gc
 import importlib.util
 import io
@@ -24,6 +25,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.distributed as dist
+import torch.multiprocessing as mp
 from omegaconf import DictConfig, OmegaConf
 from torch import nn
 
@@ -43,6 +45,7 @@ from nemo.collections.asr.modules.transformer_encoder import TransformerEncoder
 from nemo.collections.asr.parts.packed_sequence import pack_encoder_output, unpack_encoder_output
 from nemo.collections.asr.parts.preprocessing.features import normalize_batch, normalize_packed_batch
 from nemo.collections.asr.parts.submodules import packed_attention as packed_attention_module
+from nemo.collections.common.parts.adapter_modules import LinearAdapterConfig
 from nemo.collections.common.parts.optional_cuda_graphs import capture_cuda_graph
 from nemo.collections.speechlm2.parts import ctc_timestamp_utils
 from nemo.collections.speechlm2.parts.ctc_timestamp_utils import (
@@ -1959,7 +1962,7 @@ def test_packed_diarization_supports_optional_post_encoder():
     assert torch.isfinite(predictions.data).all()
 
 
-def _dense_head_pe_encoder(high_resolution=False, pre_ln=False, **overrides):
+def _dense_head_pe_encoder(high_resolution=False, pre_ln=False, attn_score_dropout=0.0, heads=4, **overrides):
     """A trainable PEE whose Sortformer head has two post-encoder layers and random learned parameters.
 
     The upsampler of a high-resolution head gets nonzero off-center taps and bias: its default initialization
@@ -1969,6 +1972,8 @@ def _dense_head_pe_encoder(high_resolution=False, pre_ln=False, **overrides):
     config.high_resolution = high_resolution
     config.transformer_encoder.num_layers = 2
     config.transformer_encoder.pre_ln = pre_ln
+    config.transformer_encoder.attn_score_dropout = attn_score_dropout
+    config.transformer_encoder.num_attention_heads = heads
     encoder = build_toy_pe_encoder(diarization_model_cfg=config, freeze_diar=False, **overrides).eval()
     model = encoder.diarization_model
     with torch.no_grad():
@@ -2160,6 +2165,181 @@ def test_packed_diarization_head_on_cuda_matches_padded_and_saves_memory():
 
     torch.testing.assert_close(packed, padded, atol=3e-2, rtol=3e-2)
     assert packed_peak < 0.25 * padded_peak, (packed_peak, padded_peak)
+
+
+def _capture_nemo_log(monkeypatch, caplog, request):
+    """Capture NeMo log records exactly once and reset the warn-once registry."""
+    monkeypatch.setattr(logging._logger, "propagate", False)
+    logging._logger.addHandler(caplog.handler)
+    request.addfinalizer(lambda: logging._logger.removeHandler(caplog.handler))
+    monkeypatch.setattr(logging, "once_logged", set())
+
+
+def _enable_speaker_adapter(encoder):
+    """An enabled linear adapter with learned (nonzero) weights in every post-encoder layer."""
+    for layer in encoder.diarization_model.transformer_encoder.layers:
+        layer.add_adapter("speaker", OmegaConf.structured(LinearAdapterConfig(in_features=_DIAR_TF_D_MODEL, dim=4)))
+        layer.set_enabled_adapters("speaker", enabled=True)
+    with torch.no_grad():
+        for name, parameter in encoder.diarization_model.transformer_encoder.named_parameters():
+            if "adapter" in name:
+                parameter.normal_(0, 0.3)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("allow_padded_fallback", [False, True])
+def test_head_with_enabled_adapters_keeps_the_padded_head(monkeypatch, caplog, request, allow_padded_fallback):
+    """Post-encoder layers with enabled adapters have no packed form: the head runs padded as it always did,
+    with its adapters, whatever allow_padded_fallback says, and says so once."""
+    _capture_nemo_log(monkeypatch, caplog, request)
+    torch.manual_seed(0)
+    encoder = _dense_head_pe_encoder(allow_padded_fallback=allow_padded_fallback)
+    without_adapter = pack_encoder_output(torch.randn(len(_HEAD_LENGTHS), 11, _DIAR_FC_D_MODEL), _HEAD_LENGTHS)
+    with torch.no_grad():
+        reference_without_adapter = encoder._diarization_head_packed(without_adapter).data
+    _enable_speaker_adapter(encoder)
+    reason = encoder.diarization_model.transformer_encoder.sequence_packed_unsupported_reason()
+    assert reason is not None and "adapters" in reason
+
+    with torch.no_grad():
+        first = encoder._diarization_head_packed(without_adapter).data
+        second = encoder._diarization_head_packed(without_adapter).data
+        padded = _padded_diarization_head(encoder, without_adapter)
+        lengths = torch.tensor([80, 53])
+        mels = torch.randn(2, _MEL_FEATURES, 80)
+        fused = encoder.forward_sequence_packed(pack_encoder_output(mels.transpose(1, 2), lengths))
+
+    assert torch.equal(first, padded) and torch.equal(second, padded)
+    assert (first - reference_without_adapter).abs().max() > 1e-3
+    assert caplog.text.count(f"Padded Sortformer head: {reason}") == 1
+    assert fused.lengths.tolist() == [10, 7] and torch.isfinite(fused.data).all()
+
+
+@pytest.mark.unit
+def test_legacy_transformer_encoder_reports_its_packed_capability(monkeypatch):
+    from nemo.collections.asr.modules.transformer.transformer_encoders import TransformerEncoder as PostEncoder
+
+    encoder = PostEncoder(num_layers=1, hidden_size=16, inner_size=24, num_attention_heads=2, attn_score_dropout=0.5)
+    # off CUDA the dense reference attention applies dropout and runs causal attention
+    assert encoder.supports_sequence_packed_output
+    encoder.diag = 0
+    assert encoder.sequence_packed_unsupported_reason() is None
+    encoder.diag = 3
+    assert "diagonal 3" in encoder.sequence_packed_unsupported_reason()
+    encoder.diag = None
+    monkeypatch.setattr(type(encoder.layers[0]), "get_enabled_adapters", lambda self: ["speaker"])
+    assert "adapters" in encoder.sequence_packed_unsupported_reason()
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("allow_padded_fallback", [False, True])
+def test_trainable_fp32_cuda_head_with_attention_dropout_keeps_the_padded_head(allow_padded_fallback):
+    """FlexAttention, the float32 CUDA path, has no attention dropout: a head training with it runs padded,
+    with its dropout, instead of raising; under bfloat16 autocast FlashAttention keeps it packed."""
+    torch.manual_seed(0)
+    encoder = _dense_head_pe_encoder(attn_score_dropout=0.5, heads=2, allow_padded_fallback=allow_padded_fallback)
+    encoder = encoder.cuda().train()
+    lengths = torch.tensor([9, 1, 4], device="cuda")
+    embeddings = pack_encoder_output(torch.randn(3, 9, _DIAR_FC_D_MODEL, device="cuda"), lengths)
+    inputs = embeddings.data.clone().requires_grad_()
+
+    torch.manual_seed(1)
+    output = encoder._diarization_head_packed(embeddings.with_data(inputs))
+    output.data.sum().backward()
+    torch.manual_seed(1)
+    expected = _padded_diarization_head(encoder, embeddings)
+    torch.testing.assert_close(output.data, expected)
+    assert inputs.grad is not None and torch.isfinite(inputs.grad).all()
+    assert "dropout" in encoder._diarization_head_unsupported_reason()
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        assert encoder._diarization_head_unsupported_reason() is None
+
+
+@pytest.mark.unit
+def test_padded_high_resolution_head_warns_once_and_names_the_option_on_oom(monkeypatch, caplog, request):
+    """The default padded high-resolution head keeps its outputs; it points to diar_packed_high_resolution once
+    padding dominates a batch, and when it runs out of memory."""
+    _capture_nemo_log(monkeypatch, caplog, request)
+    torch.manual_seed(0)
+    encoder = _dense_head_pe_encoder(high_resolution=True)
+    balanced = pack_encoder_output(torch.randn(2, 11, _DIAR_FC_D_MODEL), torch.tensor([11, 10]))
+    skewed = pack_encoder_output(torch.randn(len(_HEAD_LENGTHS), 11, _DIAR_FC_D_MODEL), _HEAD_LENGTHS)
+    with torch.no_grad():
+        encoder._diarization_head_packed(balanced)
+        assert "diar_packed_high_resolution=True" not in caplog.text
+        default = encoder._diarization_head_packed(skewed)
+        encoder._diarization_head_packed(skewed)
+        assert torch.equal(default.data, _padded_diarization_head(encoder, skewed))
+    assert caplog.text.count("diar_packed_high_resolution=True") == 1
+
+    def out_of_memory(*args, **kwargs):
+        raise torch.OutOfMemoryError("CUDA out of memory.")
+
+    monkeypatch.setattr(encoder.diarization_model, "forward_infer", out_of_memory)
+    with pytest.raises(torch.OutOfMemoryError, match="diar_packed_high_resolution=True") as error:
+        encoder._diarization_head_packed(skewed)
+    assert "padded to 6 x 11" in str(error.value)
+
+
+@pytest.mark.unit
+def test_packed_high_resolution_head_without_utterances_keeps_gradient_edges():
+    """A rank without utterances still connects every trainable diarization parameter to its output,
+    with zero gradients, so that distributed gradient reductions see the same parameters on all ranks."""
+    torch.manual_seed(0)
+    encoder = _dense_head_pe_encoder(high_resolution=True, diar_packed_high_resolution=True)
+    features = pack_encoder_output(torch.randn(0, 8, _MEL_FEATURES), torch.zeros(0, dtype=torch.long))
+
+    predictions = encoder._run_diarization_packed(features)
+    predictions.data.sum().backward()
+
+    assert predictions.data.shape == (0, _N_SPK)
+    model = encoder.diarization_model
+    for module in (model.encoder, model.sortformer_modules.encoder_proj, model.transformer_encoder):
+        for name, parameter in module.named_parameters():
+            if parameter.requires_grad:
+                assert parameter.grad is not None, name
+                assert not parameter.grad.any(), name
+
+
+class _DiarizationHead(nn.Module):
+    """The trainable diarization branch of a PEE as one DDP module."""
+
+    def __init__(self, encoder):
+        super().__init__()
+        self.encoder = encoder
+        for name, parameter in encoder.named_parameters():
+            parameter.requires_grad_(name.startswith("diarization_model.") and parameter.requires_grad)
+
+    def forward(self, features):
+        return self.encoder._run_diarization_packed(features).data
+
+
+def _run_ddp_with_an_empty_rank(rank, world_size, init_file):
+    # one thread per rank: two ranks share the cores of one machine; a stuck collective fails instead of hanging
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+        timeout=datetime.timedelta(seconds=120),
+    )
+    try:
+        torch.manual_seed(0)
+        encoder = _dense_head_pe_encoder(high_resolution=True, diar_packed_high_resolution=True)
+        model = torch.nn.parallel.DistributedDataParallel(_DiarizationHead(encoder))
+        lengths = torch.tensor([40, 17]) if rank == 0 else torch.zeros(0, dtype=torch.long)
+        for _ in range(2):
+            features = pack_encoder_output(torch.randn(len(lengths), 40, _MEL_FEATURES), lengths)
+            model(features).sum().backward()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.unit
+def test_packed_high_resolution_head_trains_under_ddp_with_an_empty_rank(tmp_path):
+    mp.spawn(_run_ddp_with_an_empty_rank, args=(2, str(tmp_path / "ddp_init")), nprocs=2, join=True)
 
 
 @pytest.mark.unit

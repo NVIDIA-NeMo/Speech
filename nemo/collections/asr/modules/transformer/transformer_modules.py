@@ -25,6 +25,7 @@ from nemo.collections.asr.modules.transformer_encoder_utils import _apply_packed
 from nemo.collections.asr.parts.submodules.multi_head_attention import RotaryPositionalEncoding
 from nemo.collections.asr.parts.submodules.packed_attention import (
     PackedAttentionContext,
+    _check_rows,
     packed_attention,
     packed_cross_attention,
 )
@@ -350,6 +351,7 @@ class MultiHeadAttention(nn.Module):
             the attention weights that the padded forward returns with ``return_xatt_scores``
             are not formed by the fused kernels.
         """
+        _check_rows(queries, keys, values, query_context, key_context)
         heads, head_size = self.num_attention_heads, self.attn_head_size
         query = self.query_net(queries).view(-1, heads, head_size)
         key = self.key_net(keys).view(-1, heads, head_size)

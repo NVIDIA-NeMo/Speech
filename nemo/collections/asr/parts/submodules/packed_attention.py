@@ -343,6 +343,9 @@ def packed_attention(
 
     Returns:
         Context vectors of shape ``(T_total, H, d_k)``.
+
+    Raises:
+        ValueError: for queries, keys or values whose rows differ from the tokens of ``context``.
     """
     if (pos_query is None) != (pos_emb is None):
         raise ValueError("pos_query and pos_emb come together: give both or neither.")
@@ -359,6 +362,7 @@ def packed_attention(
             f"{2 * context.max_seqlen - 1} (2 * max_seqlen - 1); only a key window bounded on both sides "
             "takes a narrower one."
         )
+    _check_rows(q, k, v, context, context)
     if context.total_tokens == 0:
         # keep every projection in the autograd graph when a rank holds no valid token,
         # so distributed gradient reductions see the same parameters on all ranks
@@ -503,12 +507,7 @@ def packed_cross_attention(
         raise ValueError(f"scale must be positive, got {scale}.")
     if query_context.lengths.numel() != key_context.lengths.numel():
         raise ValueError("query_context and key_context must describe the same number of sequences.")
-    if q.shape[0] != query_context.total_tokens:
-        raise ValueError(f"q has {q.shape[0]} rows, query_context describes {query_context.total_tokens} tokens.")
-    if k.shape[0] != key_context.total_tokens or v.shape[0] != key_context.total_tokens:
-        raise ValueError(
-            f"k and v have {k.shape[0]} and {v.shape[0]} rows, key_context describes {key_context.total_tokens} tokens."
-        )
+    _check_rows(q, k, v, query_context, key_context)
     if causal and query_context is not key_context and not torch.equal(query_context.lengths, key_context.lengths):
         raise ValueError("causal packed attention needs equal query and key lengths per sequence.")
     if query_context.total_tokens == 0 or key_context.total_tokens == 0:
@@ -540,6 +539,18 @@ def packed_cross_attention(
     return _reference_packed_cross_attention(
         q, k, v, query_context, key_context, causal=causal, dropout_p=dropout_p, scale=scale
     )
+
+
+def _check_rows(
+    q: Tensor, k: Tensor, v: Tensor, query_context: PackedAttentionContext, key_context: PackedAttentionContext
+) -> None:
+    """Refuse queries, keys or values whose token rows differ from what their contexts describe."""
+    if q.shape[0] != query_context.total_tokens:
+        raise ValueError(f"q has {q.shape[0]} rows, query_context describes {query_context.total_tokens} tokens.")
+    if k.shape[0] != key_context.total_tokens or v.shape[0] != key_context.total_tokens:
+        raise ValueError(
+            f"k and v have {k.shape[0]} and {v.shape[0]} rows, key_context describes {key_context.total_tokens} tokens."
+        )
 
 
 def _padded_size(value: int, floor: int) -> int:

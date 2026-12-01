@@ -38,11 +38,15 @@ The kernels read the kept features from the ``(sequences, D)`` matrix of boolean
 instead of hashing every element.
 The activation and its derivative are evaluated in float32 and the results stored in the input dtype,
 so the output is rounded once where the separate modules round after the activation and after the scaling.
+A backward under ``create_graph`` computes the input gradient in PyTorch operations with the same mask,
+so second derivatives work as with the separate modules.
 
 The activations are the ones a feed-forward block takes from ``activation_registry``
 that have a closed form here: identity, ReLU, squared ReLU, SiLU (Swish) and the exact (erf) GELU.
 ``fused_activation_name`` maps an activation module to its name, or to None for the others.
 """
+
+import math
 
 import torch
 import triton
@@ -176,7 +180,7 @@ def activation_dropout_mask(shape: tuple[int, ...], p: float, seed: Tensor, devi
     For the per-element mask ``shape`` is the shape of ``x``;
     for the broadcast mask it is ``(sequences, D)``, the mask of every sequence in its row.
     """
-    seed = seed.to(device=device, dtype=torch.int32)
+    seed = (seed.to(device=device, dtype=torch.int64) & (2**31 - 1)).to(torch.int32)
     mask = torch.empty(shape, dtype=torch.bool, device=device)
     numel = mask.numel()
     if numel:
@@ -284,7 +288,11 @@ class _ActivationDropoutLinear(torch.autograd.Function):
     def backward(ctx, d_out: Tensor):
         x, seed, keep, sequence_ids, weight = ctx.saved_tensors
         needs_x, _, _, _, _, _, _, needs_weight, needs_bias = ctx.needs_input_grad
-        d_out_rows = d_out.reshape(-1, d_out.shape[-1])
+        # the row count is spelled out: -1 is ambiguous beside a zero width
+        rows = math.prod(d_out.shape[:-1])
+        d_out_rows = d_out.reshape(rows, d_out.shape[-1])
+        # with create_graph the backward is differentiated in turn, which the backward kernel is not
+        backward = _differentiable_backward if torch.is_grad_enabled() else torch.ops.nemo_asr.activation_dropout_bwd
         # the matmuls run under the autocast state of the forward,
         # so a float32 weight meets a half-precision gradient as in the backward of a linear layer under autocast
         d_weight = d_bias = d_x = None
@@ -292,15 +300,13 @@ class _ActivationDropoutLinear(torch.autograd.Function):
             hidden = torch.ops.nemo_asr.activation_dropout_fwd(
                 x, ctx.activation, ctx.p, seed, keep, sequence_ids, ctx.rows_per_sequence
             )
-            d_weight = torch.matmul(d_out_rows.transpose(0, 1), hidden.reshape(-1, hidden.shape[-1]))
+            d_weight = torch.matmul(d_out_rows.transpose(0, 1), hidden.reshape(rows, hidden.shape[-1]))
             d_weight = d_weight.to(weight.dtype)
         if needs_bias and ctx.has_bias:
             d_bias = d_out_rows.sum(dim=0).to(weight.dtype)
         if needs_x:
             d_hidden = torch.matmul(d_out, weight).to(x.dtype)
-            d_x = torch.ops.nemo_asr.activation_dropout_bwd(
-                x, d_hidden, ctx.activation, ctx.p, seed, keep, sequence_ids, ctx.rows_per_sequence
-            )
+            d_x = backward(x, d_hidden, ctx.activation, ctx.p, seed, keep, sequence_ids, ctx.rows_per_sequence)
         return d_x, None, None, None, None, None, None, d_weight, d_bias
 
 
@@ -420,15 +426,64 @@ def _setup_context(ctx, inputs, output):
 
 def _autograd_backward(ctx, d_out):
     x, seed, keep, sequence_ids = ctx.saved_tensors
+    args = (ctx.activation, ctx.p, seed, keep, sequence_ids, ctx.rows_per_sequence)
     if x is None:
-        d_x = torch.ops.nemo_asr.activation_dropout_fwd(
-            d_out, ctx.activation, ctx.p, seed, keep, sequence_ids, ctx.rows_per_sequence
-        )
+        d_x = torch.ops.nemo_asr.activation_dropout_fwd(d_out, *args)
     else:
-        d_x = torch.ops.nemo_asr.activation_dropout_bwd(
-            x, d_out, ctx.activation, ctx.p, seed, keep, sequence_ids, ctx.rows_per_sequence
-        )
+        # with create_graph the backward is differentiated in turn, which the backward kernel is not
+        backward = _differentiable_backward if torch.is_grad_enabled() else torch.ops.nemo_asr.activation_dropout_bwd
+        d_x = backward(x, d_out, *args)
     return d_x, None, None, None, None, None, None
+
+
+def _differentiable_backward(
+    x: Tensor,
+    d_out: Tensor,
+    activation: int,
+    p: float,
+    seed: Tensor,
+    keep: Tensor | None,
+    sequence_ids: Tensor | None,
+    rows_per_sequence: int,
+) -> Tensor:
+    """The backward kernel in PyTorch operations with the same mask, for a backward that is differentiated."""
+    dy = _activation_derivative(x, activation)
+    factor = _dropout_factor(x, p, seed, keep, sequence_ids, rows_per_sequence)
+    return d_out * dy if factor is None else d_out * dy * factor
+
+
+def _activation_derivative(x: Tensor, activation: int) -> Tensor:
+    """The derivative of the activation as ``_activation`` computes it, in PyTorch operations."""
+    if activation == 0:
+        return torch.ones_like(x)
+    if activation == 1:
+        return (x > 0).to(x.dtype)
+    if activation == 2:
+        return 2.0 * torch.relu(x)
+    if activation == 3:
+        s = torch.sigmoid(x)
+        return s * (1.0 + x * (1.0 - s))
+    cdf = 0.5 * (1.0 + torch.erf(x * 0.7071067811865476))
+    return cdf + x * 0.3989422804014327 * torch.exp(-0.5 * x * x)
+
+
+def _dropout_factor(
+    x: Tensor, p: float, seed: Tensor, keep: Tensor | None, sequence_ids: Tensor | None, rows_per_sequence: int
+) -> Tensor | None:
+    """The factor of every element of ``x`` under the kernels' mask, 0 or ``1 / (1 - p)``; None without dropout."""
+    if p <= 0.0:
+        return None
+    if keep is None:
+        mask = activation_dropout_mask(tuple(x.shape), p, seed, x.device)
+    elif sequence_ids is None:
+        mask = keep.repeat_interleave(rows_per_sequence, dim=0).reshape(x.shape)
+    else:
+        # a row whose id is outside the range is dropped whole, as in the kernels
+        ids = sequence_ids.long()
+        valid = (ids >= 0) & (ids < keep.shape[0])
+        padded = torch.cat([keep, keep.new_zeros(1, keep.shape[1])])
+        mask = padded.index_select(0, torch.where(valid, ids, keep.shape[0]))
+    return mask.to(x.dtype) * (1.0 / (1.0 - p))
 
 
 torch.library.register_autograd("nemo_asr::activation_dropout_fwd", _autograd_backward, setup_context=_setup_context)

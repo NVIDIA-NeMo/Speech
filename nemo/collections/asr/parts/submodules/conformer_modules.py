@@ -193,7 +193,6 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
         conv_context_size=None,
         dropout=0.1,
         dropout_att=0.1,
-        dropout_broadcast=False,
         pos_bias_u=None,
         pos_bias_v=None,
         att_context_size=[-1, -1],
@@ -205,6 +204,8 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
         conv: ModuleBlock | None = None,
         self_attn: ModuleBlock | None = None,
         norm: ModuleBlock | None = None,
+        *,
+        dropout_broadcast=False,
     ):
         super(ConformerLayer, self).__init__()
 
@@ -218,7 +219,6 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
 
         norm = norm or LayerNorm
         feed_forward = feed_forward or ConformerFeedForward
-        self.dropout_broadcast = dropout_broadcast
         ff_defaults = dict(d_model=d_model, d_ff=d_ff, dropout=dropout, use_bias=use_bias)
         if dropout_broadcast:
             # passed only when set, so a feed-forward block without the argument keeps working with the default
@@ -375,13 +375,9 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
         if reason is not None:
             raise NotImplementedError(reason)
 
-        # the broadcast dropouts take the packing to give every row the mask of its sequence;
-        # a feed-forward block receives it only with the option, so a block without the argument keeps working
-        ff_kwargs = dict(context=attention_context) if self.dropout_broadcast else {}
-
         residual = x
         x = self.norm_feed_forward1(x)
-        x = self.feed_forward1(x, **ff_kwargs)
+        x = self._feed_forward_packed(self.feed_forward1, x, attention_context)
         residual = residual + apply_dropout(self.dropout, x, attention_context) * self.fc_factor
 
         x = self.norm_self_att(residual)
@@ -402,7 +398,7 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
         residual = residual + apply_dropout(self.dropout, x, attention_context)
 
         x = self.norm_feed_forward2(residual)
-        x = self.feed_forward2(x, **ff_kwargs)
+        x = self._feed_forward_packed(self.feed_forward2, x, attention_context)
         residual = residual + apply_dropout(self.dropout, x, attention_context) * self.fc_factor
 
         x = self.norm_out(residual)
@@ -410,6 +406,19 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
             pack_input = {'x': x, 'loc': 'post'}
             x = self.forward_enabled_adapters(pack_input)['x']
         return x
+
+    def _feed_forward_packed(
+        self, feed_forward: nn.Module, x: torch.Tensor, context: PackedAttentionContext
+    ) -> torch.Tensor:
+        """Run a feed-forward block on packed states, with their packing where a broadcast dropout needs it.
+
+        That is with the layer's option, or for a block whose ``dropout`` is a `BroadcastDropout` of its own;
+        any other block receives the states alone, so one without the ``context`` argument keeps working.
+        """
+        dropouts = (self.dropout, getattr(feed_forward, 'dropout', None))
+        if any(isinstance(dropout, BroadcastDropout) for dropout in dropouts):
+            return feed_forward(x, context=context)
+        return feed_forward(x)
 
     def sequence_packed_adapters_unsupported_reason(self) -> str | None:
         """Why ``forward_packed`` cannot run the enabled adapters of this layer, or None when it can.
@@ -738,8 +747,8 @@ class ConformerFeedForward(nn.Module):
     (:mod:`nemo.collections.asr.parts.triton.activation_dropout`) for the activations the kernel implements:
     the pre-activation is the one tensor of width ``d_ff`` saved for the backward,
     instead of the activation output, the mask and the second linear layer's input.
-    The other activations, a replaced ``dropout`` or ``linear2`` module, evaluation and other devices
-    run the modules one after the other.
+    The other activations, a replaced ``dropout`` or ``linear2`` module, evaluation (also of the dropout alone)
+    and other devices run the modules one after the other.
     """
 
     def __init__(
@@ -796,7 +805,7 @@ class ConformerFeedForward(nn.Module):
         # the fused path stands in for the plain modules only, not for a replaced dropout or linear layer
         if type(self.dropout) not in (nn.Dropout, BroadcastDropout):
             return None
-        if not 0.0 < self.dropout.p < 1.0:
+        if not (self.dropout.training and 0.0 < self.dropout.p < 1.0):
             return None
         if type(self.linear2) is not nn.Linear:
             return None

@@ -26,6 +26,7 @@ from nemo.core.utils.optional_libs import TRITON_AVAILABLE
 if not TRITON_AVAILABLE:
     pytest.skip("requires Triton", allow_module_level=True)
 
+from nemo.collections.asr.parts.triton import activation_dropout as kernels  # noqa: E402
 from nemo.collections.asr.parts.triton.activation_dropout import (  # noqa: E402
     FUSED_ACTIVATIONS,
     activation_dropout,
@@ -521,3 +522,115 @@ class TestBroadcastActivationDropout:
         ).shape == (0, 7)
         padded = torch.randn(2, 5, 7, device="cuda")
         torch.testing.assert_close(activation_dropout(padded, "relu", 0.0, broadcast=True), torch.relu(padded))
+
+
+@requires_cuda
+@pytest.mark.gpu
+class TestActivationDropoutEdgeCases:
+    @pytest.mark.unit
+    @pytest.mark.parametrize("seed", [7, 2**31 + 7, -1, 2**32 + 5])
+    def test_mask_helper_takes_the_seed_as_the_operation_does(self, seed):
+        seed = torch.tensor([seed], dtype=torch.int64, device="cuda")
+        x = torch.ones(4, 6, 64, device="cuda")
+        out = activation_dropout(x, "identity", 0.5, seed=seed)
+        assert torch.equal(out != 0, activation_dropout_mask(x.shape, 0.5, seed, x.device))
+        out = activation_dropout(x, "identity", 0.5, broadcast=True, seed=seed)
+        assert torch.equal((out != 0)[:, 0], activation_dropout_mask((4, 64), 0.5, seed, x.device))
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("shape, d_out", [((3, 0), 4), ((3, 5), 0), ((0, 5), 4), ((2, 0, 5), 4)])
+    def test_empty_axes_match_the_separate_modules(self, shape, d_out):
+        torch.manual_seed(0)
+        x = torch.randn(shape, device="cuda", requires_grad=True)
+        reference = x.detach().clone().requires_grad_()
+        linear = torch.nn.Linear(shape[-1], d_out).cuda()
+        out = activation_dropout_linear(x, "silu", 0.2, linear.weight, linear.bias, seed=_seed(3))
+        out.sum().backward()
+        grads = linear.weight.grad.clone(), linear.bias.grad.clone()
+        linear.zero_grad()
+        keep = activation_dropout_mask(x.shape, 0.2, _seed(3), x.device)
+        expected = linear(torch.where(keep, torch.nn.functional.silu(reference) / 0.8, 0.0))
+        expected.sum().backward()
+        assert out.shape == expected.shape and x.grad.shape == x.shape
+        torch.testing.assert_close(out, expected)
+        torch.testing.assert_close(x.grad, reference.grad)
+        torch.testing.assert_close(grads[0], linear.weight.grad)
+        torch.testing.assert_close(grads[1], linear.bias.grad)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("activation", sorted(FUSED_ACTIVATIONS))
+    @pytest.mark.parametrize("broadcast", [False, True])
+    def test_second_derivatives_match_the_separate_modules(self, activation, broadcast, monkeypatch):
+        """A backward with ``create_graph`` is differentiable; a plain backward stays in the kernels."""
+        torch.manual_seed(0)
+        calls = []
+        differentiable = kernels._differentiable_backward
+        monkeypatch.setattr(
+            kernels, "_differentiable_backward", lambda *args: calls.append(1) or differentiable(*args)
+        )
+        linear = torch.nn.Linear(16, 4).cuda()
+        x = torch.randn(3, 5, 16, device="cuda", requires_grad=True)
+        if broadcast:
+            keep = activation_dropout_mask((3, 16), 0.25, _seed(5), x.device)[:, None].expand(3, 5, 16)
+        else:
+            keep = activation_dropout_mask(x.shape, 0.25, _seed(5), x.device)
+
+        def fused(states):
+            return activation_dropout_linear(
+                states, activation, 0.25, linear.weight, linear.bias, broadcast=broadcast, seed=_seed(5)
+            )
+
+        def separate(states):
+            return linear(torch.where(keep, REFERENCE[activation](states) / 0.75, 0.0))
+
+        results = []
+        for forward in (fused, separate):
+            states = x.detach().clone().requires_grad_()
+            linear.zero_grad()
+            (d_states,) = torch.autograd.grad(forward(states).pow(3).sum(), states, create_graph=True)
+            d_states.pow(2).sum().backward()
+            results.append((d_states.detach(), states.grad, linear.weight.grad.clone(), linear.bias.grad.clone()))
+        assert calls
+        for got, expected in zip(*results):
+            torch.testing.assert_close(got, expected, rtol=1e-4, atol=1e-5)
+        # the operation alone
+        results = []
+        for forward in (
+            lambda states: activation_dropout(states, activation, 0.25, broadcast=broadcast, seed=_seed(5)),
+            lambda states: torch.where(keep, REFERENCE[activation](states) / 0.75, 0.0),
+        ):
+            states = x.detach().clone().requires_grad_()
+            (d_states,) = torch.autograd.grad(forward(states).pow(3).sum(), states, create_graph=True)
+            d_states.pow(2).sum().backward()
+            results.append((d_states.detach(), states.grad))
+        for got, expected in zip(*results):
+            torch.testing.assert_close(got, expected, rtol=1e-4, atol=1e-5)
+        # the first-order backward runs the kernels
+        del calls[:]
+        fused(x).sum().backward()
+        activation_dropout(x, activation, 0.25, seed=_seed(5)).sum().backward()
+        assert not calls
+
+    @pytest.mark.unit
+    def test_second_derivatives_of_packed_states(self):
+        """Packed rows take the mask of their sequence in the differentiated backward; a row outside is dropped."""
+        torch.manual_seed(0)
+        ids = torch.tensor([0, 0, 1, 5, 1, -1], device="cuda")
+        x = torch.randn(6, 16, device="cuda", requires_grad=True)
+        masks = activation_dropout_mask((2, 16), 0.25, _seed(5), x.device)
+        keep = torch.stack([masks[i] if 0 <= i < 2 else torch.zeros_like(masks[0]) for i in ids.tolist()])
+        results = []
+        for forward in (
+            lambda states: activation_dropout(
+                states, "gelu", 0.25, broadcast=True, sequence_ids=ids, num_sequences=2, seed=_seed(5)
+            ),
+            lambda states: torch.where(keep, REFERENCE["gelu"](states) / 0.75, 0.0),
+        ):
+            states = x.detach().clone().requires_grad_()
+            # the offset gives the dropped rows a nonzero output gradient, so their factor counts
+            (d_states,) = torch.autograd.grad((forward(states) + 1).pow(3).sum(), states, create_graph=True)
+            d_states.pow(2).sum().backward()
+            results.append((d_states.detach(), states.grad))
+        for got, expected in zip(*results):
+            torch.testing.assert_close(got, expected, rtol=1e-4, atol=1e-5)
+        assert torch.equal(results[0][0][[3, 5]], torch.zeros(2, 16, device="cuda"))

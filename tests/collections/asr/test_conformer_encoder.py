@@ -532,6 +532,76 @@ class TestDropoutBroadcast:
         assert (BroadcastDropout(1.0).to(device_type).train()(x) == 0).all()
 
     @pytest.mark.unit
+    def test_option_is_keyword_only_and_leaves_the_positional_arguments(self):
+        for module, following in ((ConformerEncoder, "stochastic_depth_drop_prob"), (ConformerLayer, "pos_bias_u")):
+            parameters = inspect.signature(module.__init__).parameters
+            assert parameters["dropout_broadcast"].kind is inspect.Parameter.KEYWORD_ONLY
+            names = list(parameters)
+            assert names[names.index("dropout_att") + 1] == following
+        # a positional call written against the signature before the option
+        u, v = torch.nn.Parameter(torch.zeros(2, 8)), torch.nn.Parameter(torch.ones(2, 8))
+        layer = ConformerLayer(16, 32, 'rel_pos', 0, 1, False, 2, 3, 'layer_norm', None, 0.1, 0.0, u, v)
+        assert layer.self_attn.pos_bias_u is u and layer.self_attn.pos_bias_v is v
+        assert type(layer.dropout) is torch.nn.Dropout
+        assert type(ConformerLayer(16, 32, dropout_broadcast=True).dropout) is BroadcastDropout
+
+    @pytest.mark.unit
+    def test_packed_forward_passes_the_packing_to_a_feed_forward_block_with_its_own_option(self):
+        """The option bound in the feed-forward block alone, the layers' own dropouts per element."""
+        torch.manual_seed(0)
+        feed_forward = functools.partial(ConformerFeedForward, dropout_broadcast=True)
+        encoder = _packed_encoder(dropout=0.3, feed_forward=feed_forward).train()
+        assert type(encoder.layers[0].dropout) is torch.nn.Dropout
+        assert type(encoder.layers[0].feed_forward1.dropout) is BroadcastDropout
+        lengths = torch.tensor([40, 25])
+        features = _packed_test_features(lengths, dtype=torch.float32, device="cpu")
+        captured = []
+        encoder.layers[0].feed_forward1.dropout.register_forward_hook(
+            lambda module, args, out: captured.append((args[0], out))
+        )
+        packed = encoder.forward_sequence_packed(features, lengths)
+        assert torch.isfinite(packed.data).all()
+        ((hidden, out),) = captured
+        kept = [
+            (rows != 0)[inputs.ne(0).all(1)]
+            for inputs, rows in zip(hidden.split(packed.lengths.tolist()), out.split(packed.lengths.tolist()))
+        ]
+        assert all(torch.equal(rows, rows[:1].expand_as(rows)) for rows in kept)
+        assert not torch.equal(kept[0][0], kept[1][0])
+
+        # with the encoder's option a block takes the packing whatever it calls its dropout;
+        # without it a block without the argument keeps working
+        class Wrapped(torch.nn.Module):
+            def __init__(self, d_model, d_ff, dropout, use_bias=True, dropout_broadcast=False):
+                super().__init__()
+                self.inner = ConformerFeedForward(d_model, d_ff, dropout, dropout_broadcast=dropout_broadcast)
+
+            def forward(self, x, context=None):
+                return self.inner(x, context=context)
+
+        class StatesOnly(ConformerFeedForward):
+            def forward(self, x):
+                return super().forward(x)
+
+        wrapped = _packed_encoder(dropout=0.3, dropout_broadcast=True, feed_forward=Wrapped).train()
+        assert torch.isfinite(wrapped.forward_sequence_packed(features, lengths).data).all()
+        states_only = _packed_encoder(dropout=0.3, feed_forward=StatesOnly).train()
+        assert torch.isfinite(states_only.forward_sequence_packed(features, lengths).data).all()
+
+    @pytest.mark.run_only_on('GPU')
+    @pytest.mark.unit
+    @pytest.mark.parametrize("dropout_broadcast", [False, True])
+    def test_feed_forward_respects_a_dropout_in_evaluation(self, dropout_broadcast):
+        torch.manual_seed(0)
+        module = ConformerFeedForward(16, 64, 0.5, dropout_broadcast=dropout_broadcast).cuda().train()
+        x = torch.randn(4, 50, 16, device="cuda")
+        hidden = module.linear1(x)
+        assert module._fused_activation(hidden) == ("silu" if TRITON_AVAILABLE else None)
+        module.dropout.eval()
+        assert module._fused_activation(hidden) is None
+        assert torch.equal(module(x), module.linear2(module.activation(hidden)))
+
+    @pytest.mark.unit
     def test_feed_forward_on_cpu_runs_the_modules_with_the_broadcast_mask(self):
         torch.manual_seed(0)
         module = ConformerFeedForward(16, 32, 0.5, activation="squared_relu", dropout_broadcast=True).train()

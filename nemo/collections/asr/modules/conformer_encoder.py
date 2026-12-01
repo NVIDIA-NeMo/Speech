@@ -381,7 +381,6 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         dropout_pre_encoder=0.1,
         dropout_emb=0.1,
         dropout_att=0.0,
-        dropout_broadcast: bool = False,
         stochastic_depth_drop_prob: float = 0.0,
         stochastic_depth_mode: str = "linear",
         stochastic_depth_start_layer: int = 1,
@@ -401,6 +400,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         norm: ModuleBlock | None = None,
         *,
         packed_rel_pos_attention: str = 'triton',
+        dropout_broadcast: bool = False,
     ):
         super().__init__()
         d_ff = d_model * ff_expansion_factor

@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Dropout with one mask over the feature axis per sequence, shared by every position of the sequence."""
+"""Dropout with one mask per sequence, shared over time."""
 
 import torch
 import torch.nn.functional as F
@@ -29,26 +29,22 @@ __all__ = ['BroadcastDropout']
 
 
 class BroadcastDropout(nn.Module):
-    """Dropout with one mask over the last axis per sequence, shared by every position of the sequence.
+    """Dropout that drops the same features at every position of a sequence, and other ones in every sequence.
 
-    ``torch.nn.Dropout`` draws a mask per element.
-    This module draws one mask of the feature width for every sequence of the batch
-    and broadcasts it over the time axis, the second to last one,
-    so a sequence loses the same features at every position, and every sequence its own;
-    the kept features are scaled by ``1 / (1 - p)``.
-    Sequence-packed states, token-flat rows without a batch axis, get the same masks:
-    with their packing context every row takes the mask of its sequence.
+    For padded states ``(B, T, D)`` this is ``torch.nn.Dropout1d`` on ``(B, D, T)``.
+    This module keeps the features on the last axis, takes further leading axes,
+    and takes sequence-packed states ``(T_total, D)``, where every row gets the mask of its sequence.
     In training on CUDA with Triton installed, float32, bfloat16 or float16 states and ``p < 1``,
     a kernel applies the masks from its own random stream; sequence-packed states then save
     the ``(sequences, D)`` mask alone for the backward instead of a mask of their own size.
 
     Args:
-        p: dropout probability in ``[0, 1]``, as for ``torch.nn.Dropout``
+        p: dropout probability in ``[0, 1]``
     """
 
     def __init__(self, p: float = 0.5):
         super().__init__()
-        if p < 0 or p > 1:
+        if not 0 <= p <= 1:  # also rejects NaN
             raise ValueError(f"dropout probability has to be between 0 and 1, but got {p}")
         self.p = p
 
@@ -64,8 +60,7 @@ class BroadcastDropout(nn.Module):
             context: the packing of token-flat states, which gives the sequence of every row
 
         Returns:
-            ``x`` itself in evaluation mode or with ``p = 0``;
-            otherwise ``x`` with the dropped features zeroed and the kept ones scaled, same shape and dtype.
+            ``x`` with the dropped features zeroed and the kept ones scaled, same shape and dtype.
         """
         if not self.training or self.p == 0.0:
             return x

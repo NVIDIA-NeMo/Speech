@@ -743,6 +743,47 @@ To enable bucketing, set ``batch_size: null`` and use the following options:
   It needs tokenized examples, so pass a tokenizer with ``pretokenize: true`` (with or without ``prompt_format``);
   an untokenized example raises, and so does a single example above the cap, which ``max_tokens`` filters beforehand.
 
+* ``dp_balanced_packing: true`` (packed sequence sampling only) balances the work of each training step across
+  data-parallel ranks. Every rank reads the same example stream and packs one global step of ``world_size`` batches,
+  one per rank, under every packed-batch cap (``batch_tokens`` with ``quadratic_factor``, ``batch_output_tokens``,
+  ``batch_size``). With ``dp_balance_quadratic_factor`` (default ``72000``), the batches are then rebalanced towards
+  an equal compute cost ``n + n^2 / dp_balance_quadratic_factor`` per example of ``n`` tokens, so ranks that draw long
+  examples receive fewer tokens; ``null`` keeps token-balanced batches. This cost target is soft and never relaxes a
+  hard cap. Each rank keeps and loads only its own batch, and no communication is needed. The setup raises a
+  ``ValueError`` unless all of the following hold:
+
+  * the dataset is iterable (``force_iterable_dataset: true``, or tarred / Shar / indexed input) and bucketing is off,
+    including bucketing enabled implicitly by ``bucket_duration_bins`` or ``bucket_batch_size``;
+  * ``shard_seed`` is an integer or ``"randomized"`` at the loader level and in every ``input_cfg`` entry that
+    overrides it; ``"trng"`` (the default) gives each rank a different stream, and so does ``"randomized"`` with
+    ``num_workers: 0``, so that case requires an integer;
+  * ``truncate_offset_type`` is not ``random`` when ``truncate_duration`` is set;
+  * with ``multi_config: true``, both options are set at the top level only.
+
+  Every rank must also use the same ``num_workers`` and ``seed``. Each example of the stream goes to exactly one rank.
+  When a finite stream ends, all ranks stop after the same step: a partial last step still gives every rank a batch
+  (with ``drop_last: true`` it is dropped unless every batch is full), and the last examples are dropped when fewer
+  than ``world_size`` remain. Every dataloading worker packs whole global steps, so the sampler's CPU cost grows with
+  ``world_size``; a larger ``packing_buffer_size`` improves the fill. A complete example:
+
+  .. code-block:: yaml
+
+      train_ds:
+        input_cfg: /path/to/input_cfg.yaml  # indexed sources, or randomized shard shuffling with workers
+        force_iterable_dataset: true
+        num_workers: 4
+        seed: 42
+        shard_seed: "randomized"
+        use_multimodal_sampling: true
+        # audio inputs also need audio_token_estimator (see "Packed sequence sampling contract")
+        use_packed_sequence_sampling: true
+        use_bucketing: false
+        batch_tokens: 65536
+        max_tokens: 65536
+        packing_buffer_size: 1024
+        dp_balanced_packing: true
+        dp_balance_quadratic_factor: 72000
+
 * (non-oomptimizer-only) ``quadratic_factor`` is a quadratic penalty to equalize the GPU memory usage between buckets of short and long sequence lengths for models with quadratic memory usage. It is only a heuristic and may not be as efficient as using OOMptimizer.
 
 **Joint dataloading of text/audio/multimodal data.** The key strength of this approach is that we can easily combine audio datasets and text datasets,
@@ -1539,6 +1580,11 @@ Other, more exotic configurations:
    ranks and workers, so they accept an integer ``shard_seed`` (and indexed weighted blends require one; see the
    item above for how indexed ``nemo`` sources treat string seeds). Single-process loading (``num_workers <= 1`` on one rank) and map-style loading also still accept an integer
    ``shard_seed``.
+
+   With ``dp_balanced_packing: true``, every rank intentionally reads the same stream, so this check counts only the
+   dataloading workers of one rank (``max(num_workers, 1) > 1``): an integer ``shard_seed`` is accepted on any number
+   of ranks with ``num_workers: 0`` or ``1``, or with indexed sources. ``"trng"`` is rejected there instead (see
+   ``dp_balanced_packing`` above).
 
 * With ``seed="trng"``, the base random seed itself will be drawn using a TRNG. It will be different on each GPU training process. This setting is not recommended.
 

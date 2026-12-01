@@ -23,8 +23,8 @@ COMPOSITE_BASH = ["bash", "--noprofile", "--norc", "-eo", "pipefail"]
 RUN_ID = "46543168893"
 WORKDIR_ID = "e93f68ed-f545-42e4-af48-fb1567d54516"
 RUNNER = "nemo-ci-aws-gpu-x2-zt6cp-runner-ltsdh"
-IMAGE = "766267172432.dkr.ecr.us-east-1.amazonaws.com/nemo-speech:nemo_container-46543168893"
-DATA_PATH = "/mnt/datadrive/TestData"
+IMAGE = "registry.example.com/nemo-speech:nemo_container-46543168893"
+DATA_PATH = "/data/TestData"
 BODY = '    bash tests/{0}/{1}.sh &&     echo "Finished successfully." || echo "Did not finish."'
 
 RECORDER = r"""#!/bin/bash

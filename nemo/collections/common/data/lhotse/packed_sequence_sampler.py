@@ -27,7 +27,7 @@ from lhotse.lazy import get_graph_origin, resolve_iterator_source
 
 from nemo.collections.common.data.lhotse.sampling import MultimodalSamplingConstraint
 
-PACKING_POLICIES = ("best_fit", "sequential")
+_PACKING_POLICIES = ("best_fit", "sequential")
 
 
 def _select_best_fit_indices(lengths: Sequence[int], capacity: int, max_items: int | None = None) -> list[int]:
@@ -141,8 +141,7 @@ def _fit_output_cap(
 class ExactTokenBatcher(DurationBatcher):
     """Bounded-lookahead best-fit batching for padding-free sequences.
 
-    With ``packing_policy="sequential"`` the examples are taken in reading order instead,
-    and a batch closes before the first example that would exceed a limit.
+    ``packing_policy`` is described at :class:`PackedSequenceDynamicCutSampler`.
     """
 
     def __init__(self, *args, packing_buffer_size: int, packing_policy: str = "best_fit", **kwargs):
@@ -243,10 +242,10 @@ class ExactTokenBatcher(DurationBatcher):
                 f"batch_tokens={batch_tokens}; increase batch_tokens or quadratic_factor."
             )
 
-        remaining_items = None if max_examples is None else max_examples - 1
         if self.packing_policy == "sequential":
             examples = self._take_examples_in_order()
         else:
+            remaining_items = None if max_examples is None else max_examples - 1
             tail_indices = _select_best_fit_indices(
                 budget_lengths[1:],
                 batch_tokens - anchor_budget,
@@ -285,13 +284,13 @@ class ExactTokenBatcher(DurationBatcher):
         return self._detuplify(examples)
 
     def _take_examples_in_order(self) -> list:
-        """Take examples in reading order until the next one would exceed a limit; that one stays buffered."""
         self.constraint.reset()
         examples = []
         while True:
             self._fill_packing_buffer(1)
             if not self.reuse_cuts_buffer:
                 break
+            self._measure_integer_length(self.reuse_cuts_buffer[0])
             measured = self._measured_example(self.reuse_cuts_buffer[0])
             if self.constraint.would_exceed(measured):
                 if examples:
@@ -635,13 +634,9 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
     ``shuffle_buffer_size`` retains its parent-class meaning but has no effect
     on packing lookahead in this sampler.
 
-    ``packing_policy="sequential"`` replaces the best-fit selection:
-    the examples are taken in reading order,
-    and a batch closes before the first example that would exceed
-    the token cap, the output-token cap or the example cap.
-    That example opens the next batch.
-    Nothing beyond it is read ahead, so ``packing_buffer_size`` has no effect.
-    The policy is part of the sampler state: a restored sampler continues with the saved one.
+    ``packing_policy="sequential"`` fills each batch in reading order instead
+    and closes it before the first example that would exceed a cap;
+    ``packing_buffer_size`` then has no effect.
     """
 
     def __init__(
@@ -694,7 +689,8 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
     def state_dict(self) -> dict[str, Any]:
         state = super().state_dict()
         state["packing_buffer_size"] = self.packing_buffer_size
-        state["packing_policy"] = self.packing_policy
+        if self.packing_policy != "best_fit":
+            state["packing_policy"] = self.packing_policy
         if self._uses_indexed_restore():
             if self._batcher is not None:
                 state["packing_buffer_tokens"] = self._capture_packing_buffer_tokens(self._batcher.reuse_cuts_buffer)
@@ -706,17 +702,19 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
         return state
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        saved_policy = state_dict.get("packing_policy", "best_fit")
+        if saved_policy != self.packing_policy:
+            raise ValueError(
+                f"The sampler state was saved with packing_policy={saved_policy!r}, "
+                f"but the sampler is configured with {self.packing_policy!r}."
+            )
+        state_dict.pop("packing_policy", None)
         packing_buffer_size = state_dict.pop("packing_buffer_size", self.packing_buffer_size)
         if packing_buffer_size is None or packing_buffer_size <= 0:
             raise ValueError(
                 "Restored packing_buffer_size must be a positive packing-buffer size " f"(got {packing_buffer_size})"
             )
         self.packing_buffer_size = packing_buffer_size
-        # A replay restore re-forms the consumed batches, so it needs the policy that formed them;
-        # a state without the key was saved before the option existed.
-        packing_policy = state_dict.pop("packing_policy", "best_fit")
-        _check_packing_policy(packing_policy, self.constraint)
-        self.packing_policy = packing_policy
         tokens = state_dict.pop("packing_buffer_tokens", None)
         self._restored_packing_buffer_tokens = [] if tokens is None else list(tokens)
         # Read checkpoints created by the previous one-candidate implementation.
@@ -781,12 +779,14 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
 
 
 def _check_packing_policy(packing_policy: str, constraint: Any) -> None:
-    if packing_policy not in PACKING_POLICIES:
-        raise ValueError(f"packing_policy must be one of {PACKING_POLICIES} (got {packing_policy!r})")
+    if packing_policy not in _PACKING_POLICIES:
+        raise ValueError(f"packing_policy must be one of {_PACKING_POLICIES} (got {packing_policy!r})")
     if packing_policy == "sequential" and not (
-        isinstance(constraint, MultimodalSamplingConstraint) and constraint.use_packed_sequence_sampling
+        isinstance(constraint, MultimodalSamplingConstraint)
+        and constraint.use_packed_sequence_sampling
+        and constraint.bucket_duration_bins is None
     ):
         raise ValueError(
             "packing_policy='sequential' requires a MultimodalSamplingConstraint "
-            f"with use_packed_sequence_sampling=True (got {constraint!r})"
+            f"with use_packed_sequence_sampling=True and no per-bucket caps (got {constraint!r})"
         )

@@ -340,52 +340,84 @@ def test_sequential_policy_resume_keeps_the_deferred_example(tmp_path, indexed):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("indexed", [False, True])
 @pytest.mark.parametrize(("saved_policy", "first_batch"), [("sequential", [0]), ("best_fit", [0, 3])])
-def test_restored_sampler_continues_with_the_saved_policy(tmp_path, indexed, saved_policy, first_batch):
+def test_resume_under_another_policy_raises(tmp_path, saved_policy, first_batch):
     cuts_path = tmp_path / "cuts.jsonl"
-    _make_cuts((7.0, 4.0, 6.0, 3.0, 2.0, 5.0, 1.0, 8.0, 2.0, 2.0, 9.0, 1.0)).to_file(cuts_path)
-    if indexed:
-        create_jsonl_index(cuts_path)
-
-        def make_source():
-            return CutSet(LazyIndexedManifestIterator(cuts_path))
-
-    else:
-
-        def make_source():
-            return CutSet.from_jsonl_lazy(cuts_path)
-
-    sampler = _make_sampler(make_source(), packing_policy=saved_policy)
+    _make_cuts((7.0, 4.0, 6.0, 3.0, 2.0, 5.0)).to_file(cuts_path)
+    sampler = _make_sampler(CutSet.from_jsonl_lazy(cuts_path), packing_policy=saved_policy, packing_buffer_size=4)
     iterator = iter(sampler)
     assert _batch_ids([next(iterator)]) == _ids([first_batch])
     state = sampler.state_dict()
-    assert state["packing_policy"] == saved_policy
-    remaining = _batch_ids(_drain(iterator))
+    # a best-fit state stays loadable by a version without the option
+    assert state.get("packing_policy") == (None if saved_policy == "best_fit" else saved_policy)
 
     other_policy = "best_fit" if saved_policy == "sequential" else "sequential"
-    resumed = _make_sampler(make_source(), packing_policy=other_policy)
-    resumed.load_state_dict(deepcopy(state))
+    resumed = _make_sampler(CutSet.from_jsonl_lazy(cuts_path), packing_policy=other_policy, packing_buffer_size=2)
+    with pytest.raises(ValueError, match=f"saved with packing_policy='{saved_policy}'"):
+        resumed.load_state_dict(deepcopy(state))
 
-    assert resumed.packing_policy == saved_policy
-    assert _batch_ids(_drain(iter(resumed))) == remaining
+    # the rejected state left the sampler as configured
+    assert (resumed.packing_policy, resumed.packing_buffer_size) == (other_policy, 2)
 
 
 @pytest.mark.unit
-def test_state_without_policy_restores_best_fit(tmp_path):
+@pytest.mark.parametrize("length", [0, 2.5])
+def test_sequential_policy_rejects_invalid_length_of_a_later_example(tmp_path, length):
+    class Constraint(MultimodalSamplingConstraint):
+        def measure_length(self, example):
+            return length if example.id == "dummy-mono-cut-0001" else 3
+
+    cuts_path = tmp_path / "cuts.jsonl"
+    _make_cuts((3.0, 3.0, 3.0)).to_file(cuts_path)
+    sampler = PackedSequenceDynamicCutSampler(
+        CutSet.from_jsonl_lazy(cuts_path),
+        constraint=Constraint(token_equivalent_duration=1.0, batch_tokens=10, use_packed_sequence_sampling=True),
+        packing_policy="sequential",
+    )
+
+    with pytest.raises(ValueError, match="Packed sequence sampling requires (positive|integer) token lengths"):
+        list(sampler)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "constraint",
+    [
+        MultimodalSamplingConstraint(token_equivalent_duration=1.0, batch_tokens=10),
+        MultimodalSamplingConstraint(
+            audio_token_estimator=AudioTokenEstimator.from_config(SECONDS_ESTIMATOR, sample_rate=SAMPLE_RATE),
+            batch_tokens=10,
+            use_packed_sequence_sampling=True,
+            bucket_duration_bins=[5, 10],
+            bucket_batch_size=[3, 2],
+        ),
+    ],
+)
+def test_sequential_policy_rejects_unsupported_constraints(constraint):
+    with pytest.raises(ValueError, match="packing_policy='sequential' requires a MultimodalSamplingConstraint"):
+        PackedSequenceDynamicCutSampler(_make_cuts((1.0,)), constraint=constraint, packing_policy="sequential")
+
+
+@pytest.mark.unit
+def test_top_level_packing_policy_is_rejected_in_multi_config(tmp_path):
     cuts_path = tmp_path / "cuts.jsonl"
     _make_cuts((7.0, 4.0, 6.0, 3.0)).to_file(cuts_path)
-    sampler = _make_sampler(CutSet.from_jsonl_lazy(cuts_path), packing_policy="best_fit")
-    iterator = iter(sampler)
-    next(iterator)
-    state = sampler.state_dict()
-    del state["packing_policy"]
+    sub_config = OmegaConf.to_container(_config(cuts_path))
+    config = {
+        "multi_config": True,
+        "packing_policy": "sequential",
+        "seed": 0,
+        "shard_seed": 0,
+        "shuffle": False,
+        "num_workers": 0,
+        "first": sub_config,
+        "second": sub_config,
+    }
 
-    resumed = _make_sampler(CutSet.from_jsonl_lazy(cuts_path))
-    resumed.load_state_dict(state)
-
-    assert resumed.packing_policy == "best_fit"
-    assert _batch_ids(_drain(iter(resumed))) == _ids([[1, 2]])
+    with pytest.raises(ValueError, match="packing_policy is not shared by the sub-configs"):
+        get_lhotse_dataloader_from_config(
+            config, global_rank=0, world_size=1, dataset=IdentityDataset(), tokenizer=object()
+        )
 
 
 @pytest.mark.unit
@@ -461,11 +493,11 @@ def test_sequential_policy_from_config(tmp_path):
         ({"packing_policy": "in_order"}, "packing_policy must be one of"),
         (
             {"packing_policy": "sequential", "use_bucketing": True, "bucket_duration_bins": [5.0]},
-            "packing_policy='sequential' is available only for packed sequence sampling without bucketing",
+            "packing_policy='sequential': only 'best_fit' is available",
         ),
         (
             {"packing_policy": "sequential", "use_packed_sequence_sampling": False},
-            "packing_policy='sequential' is available only for packed sequence sampling without bucketing",
+            "packing_policy='sequential': only 'best_fit' is available",
         ),
     ],
 )

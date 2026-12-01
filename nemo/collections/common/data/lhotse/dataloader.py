@@ -126,10 +126,7 @@ class LhotseDataLoadingConfig:
     # Explicit legacy shuffle_buffer_size values are copied here during schema
     # merge; otherwise packed sampling uses DEFAULT_PACKING_BUFFER_SIZE candidates.
     packing_buffer_size: int | None = None
-    # How packed sequence sampling without bucketing forms a batch:
-    # "best_fit" selects the best-fitting subset of the packing buffer,
-    # "sequential" takes the examples in reading order
-    # and closes the batch before the first one that would exceed a limit.
+    # Packed sampling without bucketing: "best_fit", or "sequential" to fill each batch in reading order.
     packing_policy: str = "best_fit"
     concurrent_bucketing: bool = True  # fetches data in a background thread
     bucketing_2d_strict_mode: bool = True  # reduces padding by discarding significant outliers
@@ -764,6 +761,11 @@ def get_lhotse_dataloader_from_multi_config(
             "filter_duration_bins is not shared by the sub-configs of a multi_config setup; "
             "set it in each sub-config it should apply to."
         )
+    if top_level_config.get("packing_policy", "best_fit") != "best_fit":
+        raise ValueError(
+            "packing_policy is not shared by the sub-configs of a multi_config setup; "
+            "set it in each sub-config it should apply to."
+        )
 
     shared_opts = gather_shared_opts()
     dataset = configure_dataset_audio_loading(dataset, shared_opts.fault_tolerant_audio_loading)
@@ -1052,9 +1054,8 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
     # 3. The sampler.
     if config.packing_policy != "best_fit" and (config.use_bucketing or not config.use_packed_sequence_sampling):
         raise ValueError(
-            f"packing_policy={config.packing_policy!r} is available only "
-            "for packed sequence sampling without bucketing "
-            "(use_packed_sequence_sampling=True, use_bucketing=False); every other sampler uses 'best_fit'."
+            f"packing_policy={config.packing_policy!r}: only 'best_fit' is available "
+            "with bucketing or without use_packed_sequence_sampling."
         )
     if config.use_bucketing:
         # Bucketing. Some differences from NeMo's native bucketing:

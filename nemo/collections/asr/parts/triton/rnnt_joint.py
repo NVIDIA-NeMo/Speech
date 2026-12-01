@@ -90,7 +90,7 @@ if TRITON_AVAILABLE:
         return batch_idx, within // width, within % width, states
 
     @triton.autotune(configs=[triton.Config({}, num_warps=warps) for warps in (1, 2, 4)], key=["hidden_size"])
-    @triton.jit
+    @triton.jit(do_not_specialize=["batch", "source_stride", "target_stride"])
     def _packed_joint_fwd(
         encoder_ptr,
         predictor_ptr,
@@ -182,7 +182,7 @@ if TRITON_AVAILABLE:
         # without this every trial would accumulate on top of the last.
         reset_to_zero=["grad_encoder_ptr", "grad_predictor_ptr"],
     )
-    @triton.jit
+    @triton.jit(do_not_specialize=["source_stride", "target_stride"])
     def _packed_joint_bwd(
         encoder_ptr,
         predictor_ptr,
@@ -312,7 +312,7 @@ if TRITON_AVAILABLE:
         # The work per row is the same at every shape, so one choice serves the whole run.
         key=[],
     )
-    @triton.jit
+    @triton.jit(do_not_specialize=["rows", "batch", "source_stride", "target_states", "kl_width"])
     def _packed_scatter(
         target_ptr,
         blank_ptr,

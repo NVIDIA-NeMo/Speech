@@ -63,7 +63,7 @@ if TRITON_AVAILABLE:
         row = tl.load(row_offsets + b) + t * width + pos
         tl.store(out + row, index, mask=(t < tl.load(lengths + b)) & (pos < width))
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["time", "states", "target_stride_b"])
     def _init_score_planes(
         targets,
         lengths,

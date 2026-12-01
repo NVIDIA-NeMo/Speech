@@ -19,6 +19,7 @@ import pytest
 import torch
 
 from nemo.collections.asr.modules.sortformer_modules import SortformerModules
+from nemo.collections.asr.parts.packed_sequence import pack_encoder_output, unpack_encoder_output
 
 
 class TestSortformerModules_CheckStreamingParameters:
@@ -434,6 +435,74 @@ class TestSortformerModules_HighResolution:
         result = SortformerModules.downsample_preds(preds, downsample_factor=downsample_factor)
 
         assert result is preds
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("upsample_factor", [1, 3])
+    def test_packed_upsampler_matches_each_utterance_alone(self, upsample_factor):
+        """Learned off-center taps and bias: the first and last frames of every utterance read zeros beyond it."""
+        torch.manual_seed(0)
+        sortformer_modules = SortformerModules(tf_d_model=4, upsample_factor=upsample_factor).double()
+        if upsample_factor > 1:
+            with torch.no_grad():
+                sortformer_modules.subpixel_upsample.weight.normal_(0, 0.5)
+                sortformer_modules.subpixel_upsample.bias.normal_(0, 0.5)
+        lengths = torch.tensor([6, 1, 0, 3, 6])
+        hidden = torch.randn(len(lengths), 6, 4, dtype=torch.float64)
+        packed = pack_encoder_output(hidden, lengths)
+        inputs = packed.data.clone().requires_grad_()
+
+        result = sortformer_modules.upsample_hidden_packed(packed.with_data(inputs))
+
+        if upsample_factor == 1:
+            assert result.data is inputs
+            return
+        assert result.lengths.tolist() == (lengths * upsample_factor).tolist()
+        assert result.max_seqlen == 6 * upsample_factor
+        reference_inputs = hidden.detach().clone().requires_grad_()
+        # the padded upsampler on a batch of one, for every nonempty utterance
+        alone = [
+            sortformer_modules.upsample_hidden(reference_inputs[index : index + 1, :length])[0]
+            for index, length in enumerate(lengths.tolist())
+            if length
+        ]
+        torch.testing.assert_close(result.data, torch.cat(alone), atol=1e-12, rtol=1e-12)
+        weights = torch.randn_like(result.data)
+        (result.data * weights).sum().backward()
+        packed_grads = [parameter.grad.clone() for parameter in sortformer_modules.subpixel_upsample.parameters()]
+        sortformer_modules.zero_grad()
+        (torch.cat(alone) * weights).sum().backward()
+        torch.testing.assert_close(inputs.grad, pack_encoder_output(reference_inputs.grad, lengths).data)
+        for packed_grad, parameter in zip(packed_grads, sortformer_modules.subpixel_upsample.parameters()):
+            torch.testing.assert_close(packed_grad, parameter.grad)
+
+    @pytest.mark.unit
+    def test_packed_upsampler_without_utterances_keeps_gradient_edges(self):
+        sortformer_modules = SortformerModules(tf_d_model=4, upsample_factor=2)
+        packed = pack_encoder_output(torch.randn(0, 3, 4), torch.zeros(0, dtype=torch.long))
+
+        result = sortformer_modules.upsample_hidden_packed(packed)
+
+        assert result.data.shape == (0, 4)
+        result.data.sum().backward()
+        assert sortformer_modules.subpixel_upsample.weight.grad is not None
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("downsample_factor", [1, 2, 3, 8])
+    def test_downsample_preds_packed_matches_downsample_preds_with_lengths(self, downsample_factor):
+        lengths = torch.tensor([17, 1, 0, 8, 16, 5])
+        preds = torch.rand(len(lengths), 17, 3, dtype=torch.float64)
+        packed = pack_encoder_output(preds, lengths)
+
+        result = SortformerModules.downsample_preds_packed(packed, downsample_factor)
+
+        expected = SortformerModules.downsample_preds(preds, downsample_factor, lengths=lengths)
+        expected_lengths = (lengths + downsample_factor - 1) // downsample_factor
+        assert result.lengths.tolist() == expected_lengths.tolist()
+        assert result.max_seqlen == int(expected_lengths.max())
+        torch.testing.assert_close(
+            unpack_encoder_output(result, total_length=expected.shape[1]),
+            expected * (torch.arange(expected.shape[1])[None, :, None] < expected_lengths[:, None, None]),
+        )
 
 
 class TestSortformerModules_StreamingUtils:

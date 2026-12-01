@@ -109,6 +109,7 @@ _BUNDLE_CONFIG_OVERRIDE_KEYS = frozenset(
         "asr_normalize_type",
         "chunk_size_seconds",
         "diar_normalize_type",
+        "diar_packed_high_resolution",
         "diar_packed_rel_pos_attention",
         "frame_shift_seconds",
         "max_speaker_count",
@@ -421,6 +422,7 @@ class ParallelExpertEncoderPT(ModelPT):
             max_speaker_count=self._cfg.get("max_speaker_count", 8),
             diar_packed_rel_pos_attention=self._cfg.get("diar_packed_rel_pos_attention", None),
             allow_padded_fallback=self._cfg.get("allow_padded_fallback", False),
+            diar_packed_high_resolution=self._cfg.get("diar_packed_high_resolution", False),
             # Timestamp artifacts are deployment inputs, not portable PEE architecture.
             ctc_timestamp_model_path=None,
         )
@@ -436,6 +438,7 @@ class ParallelExpertEncoderPT(ModelPT):
         self.encoder._bundle_config.sync_max_audio_length = self.encoder.sync_max_audio_length
         self.encoder._bundle_config.max_speaker_count = self.encoder.max_speaker_count
         self.encoder._bundle_config.allow_padded_fallback = self.encoder.allow_padded_fallback
+        self.encoder._bundle_config.diar_packed_high_resolution = self.encoder.diar_packed_high_resolution
         self.encoder._bundle_config.ctc_timestamp_model_path = None
 
     @staticmethod
@@ -665,6 +668,7 @@ class ParallelExpertEncoderPT(ModelPT):
         template_cfg.sync_max_audio_length = encoder.sync_max_audio_length
         template_cfg.max_speaker_count = encoder.max_speaker_count
         template_cfg.allow_padded_fallback = encoder.allow_padded_fallback
+        template_cfg.diar_packed_high_resolution = encoder.diar_packed_high_resolution
         template_cfg.ctc_timestamp_model_path = None
         shell._cfg = template_cfg
         shell.save_to(output_nemo_path)
@@ -715,6 +719,7 @@ class ParallelExpertEncoder(nn.Module):
         ctc_timestamp_alignment: Optional[Dict[str, Any]] = None,
         diar_packed_rel_pos_attention: Optional[str] = None,
         allow_padded_fallback: bool = False,
+        diar_packed_high_resolution: bool = False,
     ):
         """
         Initialize the ASR and diarization experts and their fusion layers.
@@ -755,12 +760,20 @@ class ParallelExpertEncoder(nn.Module):
             allow_padded_fallback (bool): Whether ``forward_sequence_packed`` may run a branch encoder
                 without a sequence-packed form for its configuration on the padded batch, with one warning.
                 By default such a branch is an error with the encoder's reason, not the slower path.
-                The Sortformer modules after the diarization encoder always run padded.
+            diar_packed_high_resolution (bool): Whether ``forward_sequence_packed`` runs the head of a
+                high-resolution Sortformer on packed sequences like any other head. Off by default, which keeps
+                the padded head of earlier versions: its upsampling reads the padded states after every utterance
+                shorter than the longest of the batch, so the last output frame of such an utterance depends on
+                the batch. When on, every utterance gets the output of a batch of one, and memory scales with the
+                total number of frames instead of the batch size times the longest utterance.
         """
         super().__init__()
         if not isinstance(allow_padded_fallback, bool):
             raise TypeError(f"allow_padded_fallback must be a bool, got {allow_padded_fallback!r}.")
         self.allow_padded_fallback = allow_padded_fallback
+        if not isinstance(diar_packed_high_resolution, bool):
+            raise TypeError(f"diar_packed_high_resolution must be a bool, got {diar_packed_high_resolution!r}.")
+        self.diar_packed_high_resolution = diar_packed_high_resolution
 
         # Lazy import: SortformerEncLabelModel imports from asr.modules.
         from nemo.collections.asr.models.sortformer_diar_models import SortformerEncLabelModel
@@ -1534,10 +1547,8 @@ class ParallelExpertEncoder(nn.Module):
 
     def _run_diarization_packed(self, features: PackedEncoderActivations) -> PackedEncoderActivations:
         """
-        Normalize each utterance, then run the frozen streaming-trained Sortformer.
-        Without post-encoder layers or high-resolution output, the speaker head runs
-        token-flat. Otherwise the embeddings are unpacked for ``forward_infer`` and the
-        predictions are re-packed.
+        Normalize each utterance, then run the frozen streaming-trained Sortformer encoder token-flat
+        and its speaker head (see ``_diarization_head_packed``).
 
         Args:
             features (PackedEncoderActivations): Packed mel features shaped ``(T_total, D)``.
@@ -1554,24 +1565,44 @@ class ParallelExpertEncoder(nn.Module):
                 features,
                 self.chunk_size_seconds,
             )
-            modules = self.diarization_model.sortformer_modules
-            projected = embeddings.data
-            if modules.encoder_proj is not None:
-                projected = modules.encoder_proj(projected)
+            return self._diarization_head_packed(embeddings)
 
-            post_encoder = self.diarization_model.transformer_encoder
-            has_post_layers = post_encoder is not None and len(post_encoder.layers) > 0
-            if has_post_layers or self.diarization_model.high_resolution:
-                padded = unpack_encoder_output(embeddings)
-                if modules.encoder_proj is not None:
-                    padded = modules.encoder_proj(padded)
-                predictions = self.diarization_model.forward_infer(padded, embeddings.lengths)
-                predictions = self._align_diarization_output_resolution(predictions, embeddings.lengths)
-                return pack_encoder_output(predictions, embeddings.lengths)
-            if post_encoder is not None and post_encoder.final_layer_norm is not None:
-                projected = post_encoder.final_layer_norm(projected)
-            predictions = modules.forward_speaker_sigmoids(projected)
-            return embeddings.with_data(predictions)
+    def _diarization_head_packed(self, embeddings: PackedEncoderActivations) -> PackedEncoderActivations:
+        """
+        Run the Sortformer speaker head on packed encoder states, on the ASR frame grid.
+        Each utterance is processed as if it were alone in its batch. A high-resolution head does so only with
+        ``diar_packed_high_resolution``; otherwise it runs ``forward_infer`` on the padded batch, as in earlier
+        versions, and the predictions are re-packed.
+
+        Args:
+            embeddings (PackedEncoderActivations): Packed Sortformer encoder states shaped ``(T_total, D)``.
+
+        Returns:
+            PackedEncoderActivations: Packed speaker probabilities shaped ``(T_total, S)`` with the metadata of
+                ``embeddings``.
+        """
+        model = self.diarization_model
+        modules = model.sortformer_modules
+        if model.high_resolution and not self.diar_packed_high_resolution:
+            padded = unpack_encoder_output(embeddings)
+            if modules.encoder_proj is not None:
+                padded = modules.encoder_proj(padded)
+            predictions = model.forward_infer(padded, embeddings.lengths)
+            predictions = self._align_diarization_output_resolution(predictions, embeddings.lengths)
+            return pack_encoder_output(predictions, embeddings.lengths)
+        projected = embeddings.data
+        if modules.encoder_proj is not None:
+            projected = modules.encoder_proj(projected)
+        predictions = model.forward_infer_packed(embeddings.with_data(projected))
+        native_factor = 1 if model.high_resolution else int(model.encoder.subsampling_factor)
+        downsample_factor = int(model.output_subsampling_factor) // native_factor
+        predictions = modules.downsample_preds_packed(predictions, downsample_factor)
+        if not torch.equal(predictions.lengths, embeddings.lengths):
+            raise RuntimeError(
+                "Packed Sortformer predictions did not align with the encoder frames: "
+                f"diar={predictions.lengths.tolist()} encoder={embeddings.lengths.tolist()}."
+            )
+        return embeddings.with_data(predictions.data)
 
     def _run_asr_packed(self, features: PackedEncoderActivations) -> PackedEncoderActivations:
         """

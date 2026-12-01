@@ -1959,6 +1959,209 @@ def test_packed_diarization_supports_optional_post_encoder():
     assert torch.isfinite(predictions.data).all()
 
 
+def _dense_head_pe_encoder(high_resolution=False, pre_ln=False, **overrides):
+    """A trainable PEE whose Sortformer head has two post-encoder layers and random learned parameters.
+
+    The upsampler of a high-resolution head gets nonzero off-center taps and bias: its default initialization
+    reads only the center frame, which would hide any difference at utterance edges.
+    """
+    config = toy_diarization_model_cfg()
+    config.high_resolution = high_resolution
+    config.transformer_encoder.num_layers = 2
+    config.transformer_encoder.pre_ln = pre_ln
+    encoder = build_toy_pe_encoder(diarization_model_cfg=config, freeze_diar=False, **overrides).eval()
+    model = encoder.diarization_model
+    with torch.no_grad():
+        for parameter in list(model.sortformer_modules.parameters()) + list(model.transformer_encoder.parameters()):
+            parameter.normal_(0, 0.3)
+    if high_resolution:
+        assert model.sortformer_modules.subpixel_upsample.weight[:, :, [0, 2]].abs().min() > 0
+    return encoder
+
+
+def _padded_diarization_head(encoder, embeddings, mask_padding=False):
+    """The padded Sortformer head: ``forward_infer`` on the unpacked batch, pooled to the ASR grid and re-packed."""
+    model = encoder.diarization_model
+    padded = model.sortformer_modules.encoder_proj(unpack_encoder_output(embeddings))
+    predictions = model.forward_infer(padded, embeddings.lengths, mask_padding=mask_padding)
+    predictions = encoder._align_diarization_output_resolution(predictions, embeddings.lengths)
+    return pack_encoder_output(predictions, embeddings.lengths).data
+
+
+# encoder frames of a mixed batch: unequal lengths, one frame, no frame, and the longest utterance twice
+_HEAD_LENGTHS = torch.tensor([11, 1, 0, 5, 11, 2])
+
+
+def _head_grads(encoder, inputs, output, upstream):
+    encoder.zero_grad()
+    inputs.grad = None
+    (output * upstream).sum().backward()
+    head = encoder.diarization_model
+    named = list(head.sortformer_modules.named_parameters()) + list(head.transformer_encoder.named_parameters())
+    return inputs.grad.clone(), {
+        name: parameter.grad.clone() for name, parameter in named if parameter.grad is not None
+    }
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("pre_ln", [False, True])
+@pytest.mark.parametrize("dtype, tolerance", [(torch.float64, 1e-12), (torch.float32, 1e-6)])
+def test_packed_diarization_head_matches_padded_forward_infer(pre_ln, dtype, tolerance):
+    """Post-encoder layers, mixed lengths: packed outputs and gradients equal those of the padded head."""
+    torch.manual_seed(0)
+    encoder = _dense_head_pe_encoder(pre_ln=pre_ln).to(dtype)
+    embeddings = pack_encoder_output(torch.randn(len(_HEAD_LENGTHS), 11, _DIAR_FC_D_MODEL, dtype=dtype), _HEAD_LENGTHS)
+    inputs = embeddings.data.clone().requires_grad_()
+    upstream = torch.randn(int(_HEAD_LENGTHS.sum()), _N_SPK, dtype=dtype)
+
+    packed = encoder._diarization_head_packed(embeddings.with_data(inputs))
+    packed_grads = _head_grads(encoder, inputs, packed.data, upstream)
+    padded = _padded_diarization_head(encoder, embeddings.with_data(inputs))
+    padded_grads = _head_grads(encoder, inputs, padded, upstream)
+
+    close = dict(atol=tolerance, rtol=tolerance)
+    assert torch.equal(packed.lengths, _HEAD_LENGTHS) and torch.equal(packed.cu_seqlens, embeddings.cu_seqlens)
+    torch.testing.assert_close(packed.data, padded, **close)
+    torch.testing.assert_close(packed_grads[0], padded_grads[0], **close)
+    assert packed_grads[1].keys() == padded_grads[1].keys() and len(padded_grads[1]) > 0
+    for name, grad in padded_grads[1].items():
+        torch.testing.assert_close(packed_grads[1][name], grad, msg=name, **close)
+
+
+@pytest.mark.unit
+def test_packed_high_resolution_head_matches_padded_batch_of_one_and_longest_utterance():
+    """The padded high-resolution head upsamples the unmasked padded states after every shorter utterance;
+    packed, every utterance gets the output of a batch of one. Only the last frame of a shorter utterance
+    differs from the padded batch, and its difference is far above rounding."""
+    torch.manual_seed(0)
+    encoder = _dense_head_pe_encoder(high_resolution=True, diar_packed_high_resolution=True).double()
+    padded_embeddings = torch.randn(len(_HEAD_LENGTHS), 11, _DIAR_FC_D_MODEL, dtype=torch.float64)
+    embeddings = pack_encoder_output(padded_embeddings, _HEAD_LENGTHS)
+    inputs = embeddings.data.clone().requires_grad_()
+    upstream = torch.randn(int(_HEAD_LENGTHS.sum()), _N_SPK, dtype=torch.float64)
+
+    packed = encoder._diarization_head_packed(embeddings.with_data(inputs))
+    packed_grads = _head_grads(encoder, inputs, packed.data, upstream)
+    masked = _padded_diarization_head(encoder, embeddings.with_data(inputs), mask_padding=True)
+    masked_grads = _head_grads(encoder, inputs, masked, upstream)
+    with torch.no_grad():
+        legacy = _padded_diarization_head(encoder, embeddings).split(_HEAD_LENGTHS.tolist())
+        # the padded head cannot upsample an empty batch of one, whose output is empty anyway
+        alone = [
+            (
+                _padded_diarization_head(
+                    encoder, pack_encoder_output(padded_embeddings[index : index + 1], length[None])
+                )
+                if length
+                else padded_embeddings.new_zeros((0, _N_SPK))
+            )
+            for index, length in enumerate(_HEAD_LENGTHS)
+        ]
+
+    close = dict(atol=1e-12, rtol=1e-12)
+    torch.testing.assert_close(packed.data, masked, **close)
+    torch.testing.assert_close(packed_grads[0], masked_grads[0], **close)
+    for name, grad in masked_grads[1].items():
+        torch.testing.assert_close(packed_grads[1][name], grad, msg=name, **close)
+    longest = int(_HEAD_LENGTHS.max())
+    for utterance, length, batch_of_one, padded_batch in zip(
+        packed.data.detach().split(_HEAD_LENGTHS.tolist()), _HEAD_LENGTHS.tolist(), alone, legacy
+    ):
+        torch.testing.assert_close(utterance, batch_of_one, **close)
+        if length == longest or length == 0:
+            torch.testing.assert_close(utterance, padded_batch, **close)
+            continue
+        torch.testing.assert_close(utterance[:-1], padded_batch[:-1], **close)
+        assert (utterance[-1] - padded_batch[-1]).abs().max() > 1e-3
+
+
+@pytest.mark.unit
+def test_high_resolution_head_stays_padded_by_default():
+    """Without the opt-in, a high-resolution head keeps the outputs of the padded head exactly."""
+    torch.manual_seed(0)
+    encoder = _dense_head_pe_encoder(high_resolution=True)
+    assert encoder.diar_packed_high_resolution is False
+    embeddings = pack_encoder_output(torch.randn(len(_HEAD_LENGTHS), 11, _DIAR_FC_D_MODEL), _HEAD_LENGTHS)
+
+    with torch.no_grad():
+        default = encoder._diarization_head_packed(embeddings)
+        padded = _padded_diarization_head(encoder, embeddings)
+
+    assert torch.equal(default.data, padded)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("high_resolution", [False, True])
+def test_packed_diarization_head_never_pads(monkeypatch, high_resolution):
+    encoder = _dense_head_pe_encoder(high_resolution=high_resolution, diar_packed_high_resolution=True)
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("the packed diarization head must not build a padded batch")
+
+    monkeypatch.setattr("nemo.collections.asr.modules.parallel_expert_encoder.unpack_encoder_output", refuse)
+    monkeypatch.setattr(encoder.diarization_model, "forward_infer", refuse)
+    lengths = torch.tensor([80, 9, 53])
+    mels = torch.randn(3, _MEL_FEATURES, 80)
+    with torch.no_grad():
+        predictions = encoder._run_diarization_packed(pack_encoder_output(mels.transpose(1, 2), lengths))
+
+    assert predictions.lengths.tolist() == [10, 2, 7]
+    assert torch.isfinite(predictions.data).all()
+
+
+@pytest.mark.unit
+def test_diar_packed_high_resolution_is_read_from_the_bundle_config_and_its_overrides(tmp_path):
+    default = ParallelExpertEncoderPT(bundle_config()).encoder
+    assert default.diar_packed_high_resolution is False
+    assert default._bundle_config.diar_packed_high_resolution is False
+    enabled = ParallelExpertEncoderPT(bundle_config(diar_packed_high_resolution=True)).encoder
+    assert enabled.diar_packed_high_resolution is True
+
+    source = build_toy_pe_encoder()
+    archive = tmp_path / "bundle.nemo"
+    write_bundle(archive, bundle_config(), {f"encoder.{key}": value for key, value in source.state_dict().items()})
+    restored = ParallelExpertEncoderPT.load_from_nemo(
+        str(archive), strict=True, config_overrides={"diar_packed_high_resolution": True}
+    )
+    assert restored.diar_packed_high_resolution is True
+
+    saved = tmp_path / "saved.nemo"
+    ParallelExpertEncoderPT.save_to_nemo(restored, str(saved), template_bundle_path=str(archive))
+    assert ParallelExpertEncoderPT.load_from_nemo(str(saved), strict=True).diar_packed_high_resolution is True
+    with pytest.raises(TypeError, match="diar_packed_high_resolution must be a bool"):
+        build_toy_pe_encoder(diar_packed_high_resolution="true")
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_packed_diarization_head_on_cuda_matches_padded_and_saves_memory():
+    """One long utterance among short ones under bfloat16 autocast: the padded head's attention scores
+    grow with the batch size times the square of the longest utterance, the packed head's do not."""
+    torch.manual_seed(0)
+    encoder = _dense_head_pe_encoder().cuda()
+    lengths = torch.tensor([1024] + [32] * 7, device="cuda")
+    embeddings = pack_encoder_output(torch.randn(len(lengths), 1024, _DIAR_FC_D_MODEL, device="cuda"), lengths)
+
+    def run(head):
+        torch.cuda.synchronize()
+        baseline = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+            output = head(encoder, embeddings)
+        torch.cuda.synchronize()
+        return output.float(), torch.cuda.max_memory_allocated() - baseline
+
+    def packed_head(encoder, embeddings):
+        return encoder._diarization_head_packed(embeddings).data
+
+    run(packed_head)  # compiles and warms up the attention kernels
+    packed, packed_peak = run(packed_head)
+    padded, padded_peak = run(_padded_diarization_head)
+
+    torch.testing.assert_close(packed, padded, atol=3e-2, rtol=3e-2)
+    assert packed_peak < 0.25 * padded_peak, (packed_peak, padded_peak)
+
+
 @pytest.mark.unit
 def test_packed_fallback_matches_padded_forward_for_dense_and_packed_inputs():
     torch.manual_seed(0)

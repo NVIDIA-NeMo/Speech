@@ -22,6 +22,7 @@ from omegaconf import DictConfig
 
 from nemo.collections.asr.modules.transformer.transformer_modules import MultiHeadAttention, PositionWiseFF
 from nemo.collections.asr.parts.submodules.adapters.attention_adapter_mixin import AttentionAdapterModuleMixin
+from nemo.collections.asr.parts.submodules.packed_attention import PackedAttentionContext
 from nemo.collections.asr.parts.utils import adapter_utils
 from nemo.collections.common.parts import form_attention_mask
 from nemo.core.classes.mixins import adapter_mixins
@@ -149,6 +150,42 @@ class TransformerEncoderBlock(nn.Module, AttentionAdapterModuleMixin):
         else:
             return self.forward_postln(encoder_query, encoder_mask, encoder_keys)
 
+    def forward_packed(
+        self, encoder_states: torch.Tensor, encoder_context: PackedAttentionContext, *, causal: bool = False
+    ) -> torch.Tensor:
+        """The block over token-flat states, each sequence attending only to itself.
+
+        Args:
+            encoder_states: shape ``(T_total, hidden_size)``.
+            encoder_context: boundaries and positions of the tokens.
+            causal: let every token see only the tokens at its position or before.
+
+        Returns:
+            The output states, shape ``(T_total, hidden_size)``.
+        """
+        if self.get_enabled_adapters():
+            raise NotImplementedError("Enabled adapters are not supported in the sequence-packed encoder block.")
+        # the residual adds are in place like in the padded blocks
+        if self.pre_ln:
+            residual = encoder_states
+            normed = self.layer_norm_1(encoder_states)
+            attended, _ = self.first_sub_layer.forward_packed(
+                normed, normed, normed, encoder_context, encoder_context, causal=causal
+            )
+            attended += residual
+            output_states = self.second_sub_layer(self.layer_norm_2(attended))
+            output_states += attended
+            return output_states
+
+        attended, _ = self.first_sub_layer.forward_packed(
+            encoder_states, encoder_states, encoder_states, encoder_context, encoder_context, causal=causal
+        )
+        attended += encoder_states
+        attended = self.layer_norm_1(attended)
+        output_states = self.second_sub_layer(attended)
+        output_states += attended
+        return self.layer_norm_2(output_states)
+
     def get_accepted_adapter_types(self) -> Set[type]:
         types = super().get_accepted_adapter_types()
 
@@ -238,6 +275,31 @@ class TransformerEncoder(nn.Module):
             return cached_mems_list
         else:
             return cached_mems_list[-1]
+
+    def forward_packed(self, encoder_states: torch.Tensor, encoder_context: PackedAttentionContext) -> torch.Tensor:
+        """The counterpart of ``forward`` over sequence-packed inputs, without padded positions.
+
+        Every sequence attends only to itself, which is what the padding mask of ``forward`` achieves;
+        the valid outputs agree with ``forward`` up to floating-point rounding.
+        Supports full attention and the causal mask of ``mask_future``;
+        cached memories and other attention diagonals are not provided in this form.
+
+        Args:
+            encoder_states: input states of all sequences, shape ``(T_total, hidden_size)``.
+            encoder_context: boundaries and positions of the tokens.
+
+        Returns:
+            The output states, shape ``(T_total, hidden_size)``, after the final norm when configured.
+        """
+        if self.diag not in (None, 0):
+            raise NotImplementedError(
+                f"forward_packed implements full attention and the causal mask of diagonal 0, got diagonal {self.diag}."
+            )
+        for layer in self.layers:
+            encoder_states = layer.forward_packed(encoder_states, encoder_context, causal=self.diag == 0)
+        if self.final_layer_norm is not None:
+            encoder_states = self.final_layer_norm(encoder_states)
+        return encoder_states
 
 
 class TransformerEncoderAdapter(TransformerEncoder, adapter_mixins.AdapterModuleMixin):

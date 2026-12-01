@@ -176,7 +176,14 @@ Note the differences from the SALM configuration:
   inside ``pe_encoder_config`` for an inline one,
   and under ``speaker_encoder`` for the independent speaker encoder.
   A config, bundle or exported model without the key refuses the fallback, in training and in serving.
-  The Sortformer modules after the diarization encoder of a ``ParallelExpertEncoder`` always run padded.
+* The Sortformer head after the diarization encoder of a ``ParallelExpertEncoder`` runs sequence-packed,
+  every utterance as if it were alone in its batch, so its memory grows with the total number of frames.
+  A high-resolution head (10 ms output) does so only with ``diar_packed_high_resolution: true``, set like
+  ``allow_padded_fallback``. By default it keeps the padded head of earlier versions, whose upsampling reads
+  the padded states after every utterance shorter than the longest of the batch: the last output frame of
+  such an utterance depends on the batch, and the packed head gives the output of a batch of one instead.
+  The Transformer layers of the head choose their attention backend like ``abs_pos`` attention (see
+  "Packed encoder sequences" below).
 
 SALMAutomodel-Specific Options
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -521,8 +528,9 @@ Model Parameters
   base learning rate.
 - **pe_encoder_path**: Path to a standalone ParallelExpertEncoder ``.nemo`` bundle (or a pretrained model
   id) to mount as the perception encoder. Optional **pe_encoder_overrides** adjust the bundle's runtime
-  settings, not its architecture: the speaker-feature contract, normalization, chunking, and
-  ``diar_packed_rel_pos_attention``, the packed attention backend of the diarization branch (see
+  settings, not its architecture: the speaker-feature contract, normalization, chunking,
+  ``diar_packed_rel_pos_attention``, the packed attention backend of the diarization branch, and
+  ``diar_packed_high_resolution``, the packed head of a high-resolution diarization branch (see
   "Packed encoder sequences" above).
 - **pe_encoder_config**: Inline ParallelExpertEncoder config, as embedded in consolidated checkpoints.
   It constructs only the encoder architecture: the weights must come from the checkpoint loaded

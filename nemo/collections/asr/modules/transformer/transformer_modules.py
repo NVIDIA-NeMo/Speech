@@ -23,7 +23,11 @@ from torch import nn
 
 from nemo.collections.asr.modules.transformer_encoder_utils import _apply_packed_rope
 from nemo.collections.asr.parts.submodules.multi_head_attention import RotaryPositionalEncoding
-from nemo.collections.asr.parts.submodules.packed_attention import PackedAttentionContext, packed_cross_attention
+from nemo.collections.asr.parts.submodules.packed_attention import (
+    PackedAttentionContext,
+    packed_attention,
+    packed_cross_attention,
+)
 from nemo.collections.common.parts import form_attention_mask
 from nemo.collections.common.parts.utils import build_activation
 
@@ -329,6 +333,9 @@ class MultiHeadAttention(nn.Module):
     ) -> tuple[torch.Tensor, dict]:
         """Attention over token-flat queries and keys with explicit sequence boundaries instead of masks.
 
+        Bidirectional self-attention (``key_context`` is ``query_context``, not causal) also runs in float32 on CUDA;
+        the other forms need half precision there (see ``packed_cross_attention``).
+
         Args:
             queries: shape ``(Q_total, hidden_size)``.
             keys: shape ``(K_total, hidden_size)``, packed in the same sequence order as the queries.
@@ -352,15 +359,15 @@ class MultiHeadAttention(nn.Module):
                 raise NotImplementedError("The rotary position embedding applies to self-attention only.")
             self.rotary_pos_enc.extend_pe(query_context.max_seqlen, key.device, key.dtype)
             query, key = _apply_packed_rope(self.rotary_pos_enc, query, key, query_context.position_ids)
-        context = packed_cross_attention(
-            query,
-            key,
-            value,
-            query_context,
-            key_context,
-            causal=causal,
-            dropout_p=self.attn_dropout.p if self.training else 0.0,
-        )
+        dropout_p = self.attn_dropout.p if self.training else 0.0
+        if query_context is key_context and not causal:
+            # pre-scaled like the padded forward, so that half-precision scores stay finite on every backend
+            root = self.attn_scale
+            context = packed_attention(query / root, key / root, value, query_context, dropout_p=dropout_p, scale=1.0)
+        else:
+            context = packed_cross_attention(
+                query, key, value, query_context, key_context, causal=causal, dropout_p=dropout_p
+            )
         output_states = self.out_projection(context.reshape(-1, heads * head_size))
         return self.layer_dropout(output_states), {}
 

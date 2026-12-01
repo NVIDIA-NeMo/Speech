@@ -51,7 +51,23 @@ from nemo.collections.tts.modules.nemotron_h_decoder import (
     NemotronHModel,
     NemotronHMOE,
     NemotronHTopkRouter,
+    get_activation_fn,
 )
+
+
+@pytest.mark.unit
+def test_relu2_activation_matches_pretrained_nemotron_and_backpropagates():
+    values = torch.tensor([-2.0, 0.0, 3.0], requires_grad=True)
+    output = get_activation_fn('relu2')(values)
+    torch.testing.assert_close(output, torch.tensor([0.0, 0.0, 9.0]))
+    output.sum().backward()
+    torch.testing.assert_close(values.grad, torch.tensor([0.0, 0.0, 6.0]))
+
+
+@pytest.mark.unit
+def test_time_step_limit_accepts_hydra_sequences():
+    config = NemotronHConfig(time_step_limit=[0.0, 1e30])
+    assert config.time_step_limit == (0.0, 1e30)
 
 
 def test_mamba_rmsnorm_gated_pytorch_fallback_matches_grouped_reference():

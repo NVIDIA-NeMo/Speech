@@ -3,11 +3,14 @@
 """Focused tests for the NemotronTTS v2 architecture adapter."""
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 torch = pytest.importorskip("torch")
 pytest.importorskip("vllm")
 
+import easymagpie_vllm_omni.acoustic_predictor as acoustic_predictor  # noqa: E402
 from easymagpie_vllm_omni.acoustic_predictor import CodecLatentAudioEmbedder  # noqa: E402
 from easymagpie_vllm_omni.config import EasyMagpieOmniArch  # noqa: E402
 
@@ -65,3 +68,46 @@ def test_codec_latent_audio_embedder_matches_fsq_projection_and_special_rows():
         + embedder.audio_special_embeddings.weight[1]
     )
     torch.testing.assert_close(embedder.embed_audio_frame(special_codes), expected_special)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("present", "override", "expected"), [(False, None, 8), (True, None, 8), (True, 12, 12)])
+def test_acoustic_predictor_ffn_override_keeps_backbone_config(monkeypatch, present, override, expected):
+    received = []
+
+    class _Block(torch.nn.Module):
+        def __init__(self, *, predictor_config, **kwargs):
+            super().__init__()
+            received.append(predictor_config)
+
+    monkeypatch.setattr(acoustic_predictor, "AcousticCodesPredictorBlock", _Block)
+    hf_config = SimpleNamespace(**vars(_v2_arch()), hidden_size=4, num_hidden_layers=2, intermediate_size=8)
+    if present:
+        hf_config.acoustic_codes_predictor_intermediate_size = override
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=hf_config),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=2),
+    )
+
+    model = acoustic_predictor.EasyMagpieAcousticCodesPredictor(vllm_config=config)
+
+    assert len(model.blocks) == len(received) == 2
+    assert all(predictor_config.intermediate_size == expected for predictor_config in received)
+    assert all(predictor_config is not hf_config for predictor_config in received)
+    assert hf_config.intermediate_size == 8
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("intermediate_size", [0, -1])
+def test_acoustic_predictor_rejects_invalid_ffn_override(intermediate_size):
+    hf_config = SimpleNamespace(
+        **vars(_v2_arch()),
+        hidden_size=4,
+        num_hidden_layers=2,
+        intermediate_size=8,
+        acoustic_codes_predictor_intermediate_size=intermediate_size,
+    )
+    config = SimpleNamespace(model_config=SimpleNamespace(hf_config=hf_config))
+
+    with pytest.raises(ValueError, match="intermediate_size must be positive"):
+        acoustic_predictor.EasyMagpieAcousticCodesPredictor(vllm_config=config)

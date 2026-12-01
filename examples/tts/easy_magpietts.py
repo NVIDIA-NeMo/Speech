@@ -80,6 +80,13 @@ def main(cfg):
 
     model.maybe_init_from_pretrained_checkpoint(cfg=cfg)
 
+    text_checkpoint = cfg.get('pretrained_text_model_path')
+    if text_checkpoint:
+        if not hasattr(model, 'restore_from_text_pretrained_checkpoint'):
+            raise ValueError('pretrained_text_model_path requires Nemotron-TTS V2')
+        text_options = OmegaConf.to_container(cfg.get('pretrained_text_model', OmegaConf.create({})), resolve=True)
+        model.restore_from_text_pretrained_checkpoint(text_checkpoint, **text_options)
+
     # Restore the acoustic teacher after initializing the TTS model.
     aligner_checkpoint = cfg.get('pretrained_model_text_speech_aligner') or cfg.model.get(
         'pretrained_model_text_speech_aligner'

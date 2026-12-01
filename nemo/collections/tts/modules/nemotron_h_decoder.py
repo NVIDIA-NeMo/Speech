@@ -31,6 +31,7 @@ import torch.nn.functional as F
 import torch.utils.checkpoint
 from torch import nn
 from torch.nn import CrossEntropyLoss
+from transformers.activations import ACT2FN
 
 from nemo.collections.tts.modules.attention_alignment import apply_attention_alignment, collect_attention_readout
 from nemo.utils import logging
@@ -142,14 +143,9 @@ def get_cached_mamba_ssm_state(
 
 def get_activation_fn(activation: str):
     """Get activation function by name."""
-    if activation == "silu" or activation == "swish":
-        return F.silu
-    elif activation == "gelu":
-        return F.gelu
-    elif activation == "relu":
-        return F.relu
-    else:
+    if activation not in ACT2FN:
         raise ValueError(f"Unsupported activation: {activation}")
+    return ACT2FN[activation]
 
 
 @dataclass
@@ -231,6 +227,7 @@ class NemotronHConfig:
     _attn_implementation: str = "sdpa"  # "eager", "sdpa", or "flash_attention_2"
 
     def __post_init__(self):
+        self.time_step_limit = tuple(self.time_step_limit)
         # Derive layers_block_type from hybrid_override_pattern
         pattern_map = {'M': 'mamba', '*': 'attention', '-': 'mlp', 'E': 'moe'}
         self.layers_block_type = [pattern_map.get(c, 'mamba') for c in self.hybrid_override_pattern]

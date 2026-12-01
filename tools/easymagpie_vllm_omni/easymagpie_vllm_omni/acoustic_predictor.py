@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
+from copy import copy
 
 import torch
 from easymagpie_vllm_omni.config import NUM_SPECIAL_AUDIO_TOKENS, EasyMagpieOmniArch
@@ -167,7 +168,12 @@ class EasyMagpieAcousticCodesPredictor(nn.Module):
         self.top_k = _DEFAULT_TOP_K
         self._sample_top_k = min(self.top_k, self.num_output_tokens)
 
-        predictor_config = vllm_config.model_config.hf_config
+        predictor_config = copy(vllm_config.model_config.hf_config)
+        intermediate_size = getattr(predictor_config, "acoustic_codes_predictor_intermediate_size", None)
+        if intermediate_size is not None:
+            if int(intermediate_size) <= 0:
+                raise ValueError("acoustic_codes_predictor_intermediate_size must be positive")
+            predictor_config.intermediate_size = int(intermediate_size)
         self.blocks = nn.ModuleList(
             [
                 AcousticCodesPredictorBlock(

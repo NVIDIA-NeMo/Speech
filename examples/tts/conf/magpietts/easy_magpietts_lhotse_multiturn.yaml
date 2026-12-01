@@ -2,12 +2,19 @@ name: Magpie-TTS-DecoderOnly-EN
 
 quadratic_duration: 20
 
+pretrained_text_model_path: null
+pretrained_text_model:
+  layer_indices: null
+  expert_indices: null
+  use_shared_experts: false
+
 # Adjust batch size based on GPU memory
 # When doing weighted sampling with multiple manifests, this defines how many training steps are in an epoch.
 # If null, then weighted sampling is disabled.
 
 model:
   use_lhotse: true
+  acoustic_codes_predictor_intermediate_size: null
 
   use_aligned_text_head: false
   aligned_text_head_dim: 128

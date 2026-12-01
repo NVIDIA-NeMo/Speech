@@ -113,6 +113,26 @@ def test_blocks_reuse_the_complete_backbone_config():
     assert not hasattr(predictor, "out_proj")
 
 
+def test_predictor_can_override_ffn_width_without_changing_backbone_or_attention():
+    config = _backbone_config()
+    predictor = _make_predictor(backbone_config=config, intermediate_size=32)
+
+    assert config.intermediate_size == 48
+    for block in predictor.blocks:
+        assert block.config.intermediate_size == 32
+        assert block.config.num_attention_heads == config.num_attention_heads
+        for layer in block.layers:
+            if layer.block_type == 'mlp':
+                assert layer.mixer.up_proj.out_features == 32
+                assert layer.mixer.down_proj.in_features == 32
+
+
+@pytest.mark.parametrize('width', [0, -1])
+def test_predictor_rejects_nonpositive_ffn_width(width):
+    with pytest.raises(ValueError, match='intermediate_size must be positive'):
+        _make_predictor(intermediate_size=width)
+
+
 def test_schedule_must_cover_every_code_channel():
     with pytest.raises(AssertionError, match="expected 8"):
         _make_predictor(prediction_schedule=(2, 5))

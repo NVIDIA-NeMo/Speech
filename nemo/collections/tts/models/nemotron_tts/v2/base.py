@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import json
 import math
 import random
 import tempfile
@@ -637,6 +638,7 @@ class NemotronTTSBase(ModelPT):
             codebook_size=self.codebook_size,
             prediction_schedule=prediction_schedule,
             n_layers=cfg.get('acoustic_codes_predictor_n_layers', 1),
+            intermediate_size=cfg.get('acoustic_codes_predictor_intermediate_size'),
         )
         init_aligned_text_head(self, cfg)
         self.timestamp_head_config = dict(cfg.get('timestamp_head', {}) or {})
@@ -792,6 +794,180 @@ class NemotronTTSBase(ModelPT):
 
             self.load_state_dict(checkpoint_state, strict=True)
             logging.info(f"Model restored from the checkpoint: {checkpoint_path} !")
+
+    def restore_from_text_pretrained_checkpoint(
+        self,
+        checkpoint_dir: str,
+        *,
+        layer_indices: Optional[Sequence[int]] = None,
+        expert_indices: Optional[Sequence[int]] = None,
+        use_shared_experts: bool = False,
+    ) -> Dict[str, Any]:
+        """Initialize the complete native backbone from selected HF layers and experts.
+
+        ``layer_indices`` maps target layers to source layers. ``expert_indices``
+        selects the same source experts and router rows in every retained MoE.
+        ``use_shared_experts`` initializes dense FFNs from source shared FFNs.
+        All target tensors must match; source-only tensors are discarded. Only
+        selected safetensors shards are read, on CPU, before any weights change.
+        """
+        from safetensors import safe_open
+
+        checkpoint_dir = Path(checkpoint_dir)
+        source_config = json.loads((checkpoint_dir / 'config.json').read_text())
+        source_config = source_config.get('llm_config', source_config)
+        config = self.decoder.config
+        source_types = source_config.get('layers_block_type')
+        if source_types is None:
+            types = {'M': 'mamba', 'E': 'moe', '-': 'mlp', '*': 'attention'}
+            source_types = [types[c] for c in source_config['hybrid_override_pattern']]
+        target_types = config.layers_block_type
+        layer_indices = list(range(len(target_types))) if layer_indices is None else list(layer_indices)
+        if (
+            len(layer_indices) != len(target_types)
+            or any(type(i) is not int or not 0 <= i < len(source_types) for i in layer_indices)
+            or layer_indices != sorted(set(layer_indices))
+        ):
+            raise ValueError('layer_indices must select one unique, ordered source layer per target layer')
+        for target_type, source_index in zip(target_types, layer_indices):
+            source_type = source_types[source_index]
+            if target_type != source_type and not (
+                use_shared_experts and target_type == 'mlp' and source_type == 'moe'
+            ):
+                raise ValueError(
+                    f'Incompatible layer types: source {source_index}={source_type}, target={target_type}'
+                )
+        semantic_keys = [
+            'hidden_size',
+            'num_attention_heads',
+            'num_key_value_heads',
+            'head_dim',
+            'mamba_num_heads',
+            'mamba_head_dim',
+            'ssm_state_size',
+            'n_groups',
+            'conv_kernel',
+            'mamba_hidden_act',
+            'use_bias',
+            'use_conv_bias',
+            'attention_bias',
+            'layer_norm_epsilon',
+        ]
+        if any(t in ('mlp', 'moe') for t in target_types):
+            semantic_keys += ['mlp_hidden_act', 'mlp_bias']
+        if 'moe' in target_types:
+            semantic_keys += ['norm_topk_prob', 'routed_scaling_factor']
+        for key in semantic_keys:
+            source_value = source_config.get(key, getattr(config, key))
+            if key == 'head_dim' and source_value is None:
+                source_value = source_config['hidden_size'] // source_config['num_attention_heads']
+            if source_value != getattr(config, key):
+                raise ValueError(f'Incompatible {key}: source={source_value}, target={getattr(config, key)}')
+        if 'moe' in target_types:
+            expert_indices = list(range(config.n_routed_experts)) if expert_indices is None else list(expert_indices)
+            if (
+                len(expert_indices) != config.n_routed_experts
+                or len(set(expert_indices)) != len(expert_indices)
+                or any(type(i) is not int or not 0 <= i < source_config['n_routed_experts'] for i in expert_indices)
+            ):
+                raise ValueError('expert_indices must select one unique source expert per target expert')
+        elif expert_indices is not None:
+            raise ValueError('expert_indices requires target MoE layers')
+
+        index_path = checkpoint_dir / 'model.safetensors.index.json'
+        if index_path.is_file():
+            weight_map = json.loads(index_path.read_text())['weight_map']
+        else:
+            with safe_open(checkpoint_dir / 'model.safetensors', framework='pt', device='cpu') as shard:
+                weight_map = dict.fromkeys(shard.keys(), 'model.safetensors')
+        suffix = 'layers.0.norm.weight'
+        prefixes = [key[: -len(suffix)] for key in weight_map if key.endswith(suffix)]
+        backbone_prefixes = [prefix for prefix in prefixes if prefix.endswith('backbone.')]
+        prefixes = backbone_prefixes or prefixes
+        if len(prefixes) != 1:
+            raise ValueError(f'Expected one Nemotron backbone prefix, found {prefixes}')
+        prefix = prefixes[0]
+        target_state = self.decoder.state_dict()
+        requests = {}
+        selected_source = set()
+        for target_key in target_state:
+            parts = target_key.split('.')
+            rows = None
+            if parts[0] == 'layers':
+                target_index = int(parts[1])
+                parts[1] = str(layer_indices[target_index])
+                if target_types[target_index] == 'moe':
+                    if parts[2:4] == ['mixer', 'experts']:
+                        parts[4] = str(expert_indices[int(parts[4])])
+                    elif parts[2:4] == ['mixer', 'gate']:
+                        rows = expert_indices
+                elif target_types[target_index] == 'mlp' and source_types[layer_indices[target_index]] == 'moe':
+                    if parts[2] == 'mixer':
+                        parts.insert(3, 'shared_experts')
+            source_key = prefix + '.'.join(parts)
+            if source_key not in weight_map:
+                raise ValueError(f'Missing pretrained backbone tensor for {target_key}: {source_key}')
+            requests.setdefault(weight_map[source_key], []).append((target_key, source_key, rows))
+            selected_source.add(source_key)
+
+        restored = {}
+        inspected_source_parameters = {}
+        source_backbone = {
+            key
+            for key in weight_map
+            if key.startswith(prefix + 'layers.') or key.startswith(prefix + 'norm_f.') or key in selected_source
+        }
+        for shard_name, tensors in requests.items():
+            relative_path = Path(shard_name)
+            if relative_path.is_absolute() or '..' in relative_path.parts:
+                raise ValueError(f'Checkpoint shard is outside checkpoint_dir: {shard_name}')
+            shard_path = checkpoint_dir / relative_path
+            if not shard_path.is_file():
+                raise FileNotFoundError(shard_path)
+            with safe_open(shard_path, framework='pt', device='cpu') as shard:
+                shard_keys = set(shard.keys())
+                for key in source_backbone.intersection(shard_keys):
+                    if not key.endswith('e_score_correction_bias'):
+                        inspected_source_parameters[key] = math.prod(shard.get_slice(key).get_shape())
+                for target_key, source_key, rows in tensors:
+                    if source_key not in shard_keys:
+                        raise ValueError(f'Indexed tensor {source_key} is absent from {shard_name}')
+                    shape = list(shard.get_slice(source_key).get_shape())
+                    if rows is not None:
+                        if not shape or max(rows, default=-1) >= shape[0]:
+                            raise ValueError(f'Invalid router rows for {source_key}')
+                        shape[0] = len(rows)
+                    if tuple(shape) != tuple(target_state[target_key].shape):
+                        raise ValueError(
+                            f'Incompatible tensor {target_key}: source={tuple(shape)}, '
+                            f'target={tuple(target_state[target_key].shape)}'
+                        )
+                    tensor = shard.get_tensor(source_key)
+                    restored[target_key] = tensor if rows is None else tensor[rows]
+
+        parameters = sum(parameter.numel() for parameter in self.decoder.parameters())
+        source_parameter_keys = {key for key in source_backbone if not key.endswith('e_score_correction_bias')}
+        dropped_parameters = None
+        if source_parameter_keys.issubset(inspected_source_parameters):
+            dropped_parameters = sum(inspected_source_parameters.values()) - parameters
+        report = dict(
+            loaded_parameters=parameters,
+            total_parameters=parameters,
+            loaded_tensors=len(restored),
+            dropped_source_parameters=dropped_parameters,
+            dropped_source_tensors=len(source_backbone - selected_source),
+            layer_indices=layer_indices,
+            expert_indices=expert_indices,
+        )
+        restored = set_model_dict_for_partial_init(restored, target_state, allow_partial_copy=False)
+        self.decoder.load_state_dict(restored, strict=True)
+        logging.info(
+            f'Text-pretrained backbone restored from {checkpoint_dir}: {parameters:,}/{parameters:,} parameters '
+            f'in {len(restored)} tensors; dropped source backbone parameters={dropped_parameters}, '
+            f'dropped tensors={report["dropped_source_tensors"]}. '
+            f'Source layers={layer_indices}; source experts={expert_indices}; shared FFNs={use_shared_experts}.'
+        )
+        return report
 
     def _apply(self, fn, recurse=True):
         """Keep acoustic and evaluation modules in FP32 during precision conversion."""

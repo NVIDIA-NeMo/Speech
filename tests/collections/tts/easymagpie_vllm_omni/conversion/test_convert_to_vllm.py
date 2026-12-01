@@ -504,6 +504,46 @@ def test_validate_model_config_accepts_v2_acoustic_predictor():
     assert converter.acoustic_predictor_type(model) == "acoustic_codes_predictor"
 
 
+@pytest.mark.parametrize("intermediate_size", [None, 12])
+def test_build_config_preserves_separate_acoustic_ffn_width(monkeypatch, intermediate_size):
+    class _FakeNemotronHConfig:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "nemo.collections.tts.modules.nemotron_h_decoder",
+        types.SimpleNamespace(NemotronHConfig=_FakeNemotronHConfig),
+    )
+    model = _validation_model()
+    model.cfg.nemotron_h_config.intermediate_size = 8
+    model.cfg.use_codec_latent_audio_embedding = True
+    model.cfg.acoustic_codes_predictor_intermediate_size = intermediate_size
+    model.__dict__.update(
+        acoustic_codes_predictor=types.SimpleNamespace(prediction_schedule=(1, 1)),
+        num_audio_codebooks=2,
+        codebook_size=32,
+        frame_stacking_factor=1,
+        eos_id=101,
+        task_embedding=None,
+        training_modes=[],
+        audio_bos_id=32,
+        audio_eos_id=33,
+        mask_token_id=36,
+    )
+
+    config = converter.build_config(
+        model, vocab_size=104, torch_dtype="float32", codec_num_levels_per_group=[2, 2, 2, 2, 2]
+    )
+
+    assert config["intermediate_size"] == 8
+    assert model.cfg.nemotron_h_config.intermediate_size == 8
+    if intermediate_size is None:
+        assert "acoustic_codes_predictor_intermediate_size" not in config
+    else:
+        assert config["acoustic_codes_predictor_intermediate_size"] == intermediate_size
+
+
 @pytest.mark.parametrize(
     ("schedule", "n_layers", "message"),
     [

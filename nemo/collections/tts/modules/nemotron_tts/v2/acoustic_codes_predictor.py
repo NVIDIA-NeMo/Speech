@@ -168,6 +168,7 @@ class AcousticCodesPredictor(torch.nn.Module):
         codebook_size: int,
         prediction_schedule,
         n_layers: int = 1,
+        intermediate_size: Optional[int] = None,
     ):
         """Build the sequence of predictor blocks described by ``prediction_schedule``.
 
@@ -180,8 +181,13 @@ class AcousticCodesPredictor(torch.nn.Module):
             codebook_size: Number of codec tokens in each codebook.
             prediction_schedule: Number of codebooks predicted by each block.
             n_layers: Number of attention and feed-forward layer pairs in each block.
+            intermediate_size: Dense feed-forward width; defaults to the backbone's width.
         """
         super().__init__()
+        if intermediate_size is not None:
+            if intermediate_size <= 0:
+                raise ValueError('Acoustic predictor intermediate_size must be positive')
+            backbone_config = replace(backbone_config, intermediate_size=intermediate_size)
         prediction_schedule = tuple(int(num_codes) for num_codes in prediction_schedule)
         assert prediction_schedule, "acoustic_codes_predictor_schedule must not be empty"
         assert all(

@@ -483,6 +483,9 @@ def build_config(
         config["local_transformer_hidden_dim"] = int(cfg.get("local_transformer_hidden_dim", hidden_dim))
     else:
         config["use_codec_latent_audio_embedding"] = bool(cfg.get("use_codec_latent_audio_embedding", False))
+        predictor_intermediate_size = cfg.get("acoustic_codes_predictor_intermediate_size")
+        if predictor_intermediate_size is not None:
+            config["acoustic_codes_predictor_intermediate_size"] = int(predictor_intermediate_size)
         if codec_num_levels_per_group is None:
             _, codec_num_levels_per_group, _ = resolve_codec_layout(model)
         config["codec_num_levels_per_group"] = list(codec_num_levels_per_group)

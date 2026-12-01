@@ -24,9 +24,6 @@ model:
     sync_max_audio_length: false
   spk_kernel_scale: 1.0
   pretrained_weights: true
-  # FP32 parameter storage (compute stays BF16): Muon updates parameters in place without an FP32 master copy, so its
-  # small updates would round away in BF16 storage.
-  param_dtype: float32
   init_from_checkpoint: null  # weights only; to continue a run with its full state, rely on exp_manager resume
   use_nemo_automodel: true
   trust_remote_code: false
@@ -68,9 +65,8 @@ model:
   perception:
     target: nemo.collections.speechlm2.modules.perception.AudioPerceptionModule
     output_dim: 2560  # replaced by the LLM hidden size when the model loads
-    # Dory's input embeddings lie on a sphere: project the audio embeddings onto a sphere of the LLM's mean
-    # embedding norm (resolved at load and saved with the model).
-    output_norm: auto
+    # Dory's input embedding rows have unit norm: normalize the audio embeddings to unit length too.
+    normalize_output: true
     spec_augment:
       _target_: nemo.collections.asr.modules.SpectrogramAugmentation
       freq_masks: 2
@@ -124,6 +120,9 @@ trainer:
   accumulate_grad_batches: 1
   strategy:
     _target_: nemo.collections.speechlm2.parts.parallel.AutomodelParallelStrategy
+    # FP32 parameter storage (compute stays BF16): Muon updates parameters in place without an FP32 master copy, so
+    # its small updates would round away in BF16 storage.
+    param_storage_dtype: float32
     dp_size: null  # FSDP over all ranks
     dp_replicate_size: 1
     tp_size: 1

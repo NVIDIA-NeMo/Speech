@@ -215,7 +215,7 @@ def load_noise_audio(
     pad_to_max: bool = True,
     min_white_noise_db: int = -90,
     max_white_noise_db: int = -46,
-    max_trial: int = 1,
+    max_trial: int = 100,
 ):
     """
     Load noise audio from the manifest item, and apply white noise if the loaded noise audio is empty.

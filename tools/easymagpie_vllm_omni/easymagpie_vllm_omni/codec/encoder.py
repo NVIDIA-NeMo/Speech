@@ -287,7 +287,13 @@ class EasyMagpieCodecEncoder(nn.Module):
             padded_audio, padded_lens = self._pad_audio(audio.float(), audio_lens)
             encoded, encoded_lens = self.audio_encoder(padded_audio, padded_lens)
             if self.semantic_audio_encoder is not None:
-                from torchaudio.functional import resample
+                try:
+                    from torchaudio.functional import resample
+                except ModuleNotFoundError as error:
+                    if error.name != "torchaudio":
+                        raise
+                    # Speech ships the same resampler for environments without TorchAudio.
+                    from nemo.collections.audio.parts.utils.transforms import resample
 
                 semantic_config = self.config.semantic_encoder
                 source_rate = self.config.sample_rate

@@ -67,6 +67,12 @@ def _features(lengths, dtype=torch.float64, device="cpu"):
     return torch.randn(len(lengths), 8, int(max(lengths)), dtype=dtype, device=device), lengths.to(device)
 
 
+def _loss(output):
+    """A fixed random projection: the sum of squares is almost constant after the final layer norm."""
+    projection = torch.randn(output.shape, generator=torch.Generator().manual_seed(7), dtype=torch.float64)
+    return output.mul(projection.to(output)).sum()
+
+
 def _gradient_pairs(separate, fused):
     """Per parameter of the separate module: its name, its gradient and the matching gradient of the fused module.
 
@@ -108,8 +114,8 @@ class TestFusedQKVAttention:
         output, output_lengths = fused(audio_signal=features, length=lengths)
         assert output_lengths.tolist() == reference_lengths.tolist()
         torch.testing.assert_close(output, reference)
-        reference.square().sum().backward()
-        output.square().sum().backward()
+        _loss(reference).backward()
+        _loss(output).backward()
         _assert_gradients_match(separate, fused)
 
     @pytest.mark.unit
@@ -122,8 +128,8 @@ class TestFusedQKVAttention:
         output = fused.forward_sequence_packed(features, lengths)
         assert output.lengths.tolist() == reference.lengths.tolist()
         torch.testing.assert_close(output.data, reference.data)
-        reference.data.square().sum().backward()
-        output.data.square().sum().backward()
+        _loss(reference.data).backward()
+        _loss(output.data).backward()
         _assert_gradients_match(separate, fused)
 
     @pytest.mark.unit
@@ -138,8 +144,8 @@ class TestFusedQKVAttention:
         reference = separate(query, key, value, mask=None)
         output = fused(query, key, value, mask=None)
         torch.testing.assert_close(output, reference)
-        reference.square().sum().backward()
-        output.square().sum().backward()
+        _loss(reference).backward()
+        _loss(output).backward()
         _assert_gradients_match(separate, fused)
 
     @pytest.mark.unit
@@ -219,28 +225,55 @@ class TestFusedQKVAttention:
             torch.testing.assert_close(restored.get_parameter(name), parameter, msg=name)
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("strict", [True, False])
     @pytest.mark.parametrize("fused_qkv", [True, False])
-    def test_incomplete_or_ambiguous_state_dict_is_rejected(self, fused_qkv):
+    def test_both_layouts_in_one_state_dict_are_refused(self, fused_qkv, strict):
         separate = MultiHeadAttention(n_head=2, n_feat=6, dropout_rate=0.0)
         fused = MultiHeadAttention(n_head=2, n_feat=6, dropout_rate=0.0, fused_qkv=True)
         target = MultiHeadAttention(n_head=2, n_feat=6, dropout_rate=0.0, fused_qkv=fused_qkv)
-        # both forms at once
-        with pytest.raises(RuntimeError, match="Unexpected key"):
-            target.load_state_dict({**separate.state_dict(), **fused.state_dict()}, strict=True)
-        # a separate form without its key projection
-        incomplete = {name: value for name, value in separate.state_dict().items() if "linear_k" not in name}
-        with pytest.raises(RuntimeError, match="Missing key"):
-            target.load_state_dict(incomplete, strict=True)
+        with pytest.raises(RuntimeError, match="both projection layouts"):
+            target.load_state_dict({**separate.state_dict(), **fused.state_dict()}, strict=strict)
+        one_part = {"linear_q.weight": separate.state_dict()["linear_q.weight"], **fused.state_dict()}
+        with pytest.raises(RuntimeError, match="both projection layouts: linear_qkv.weight, linear_q.weight"):
+            target.load_state_dict(one_part, strict=strict)
 
     @pytest.mark.unit
-    def test_separate_projections_of_unequal_shapes_are_not_fused(self):
+    @pytest.mark.parametrize("strict", [True, False])
+    def test_fused_projection_is_not_restored_in_part(self, strict):
+        separate = MultiHeadAttention(n_head=2, n_feat=6, dropout_rate=0.0)
         fused = MultiHeadAttention(n_head=2, n_feat=6, dropout_rate=0.0, fused_qkv=True)
-        state = MultiHeadAttention(n_head=2, n_feat=6, dropout_rate=0.0).state_dict()
-        # 18 rows in total, as the fused weight has
-        state["linear_q.weight"] = torch.zeros(8, 6)
-        state["linear_k.weight"] = torch.zeros(4, 6)
-        with pytest.raises(RuntimeError, match="Missing key"):
-            fused.load_state_dict(state, strict=True)
+        incomplete = {name: value for name, value in separate.state_dict().items() if "linear_k" not in name}
+        with pytest.raises(RuntimeError, match="cannot be restored in part.*linear_k.weight"):
+            fused.load_state_dict(incomplete, strict=strict)
+        # a partial load within one layout stays what it was
+        result = MultiHeadAttention(n_head=2, n_feat=6, dropout_rate=0.0).load_state_dict(incomplete, strict=False)
+        assert result.missing_keys == ["linear_k.weight", "linear_k.bias"] and not result.unexpected_keys
+        without_projections = {name: value for name, value in separate.state_dict().items() if "linear_out" in name}
+        result = fused.load_state_dict(without_projections, strict=False)
+        assert result.missing_keys == ["linear_qkv.weight", "linear_qkv.bias"] and not result.unexpected_keys
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("strict", [True, False])
+    @pytest.mark.parametrize(
+        "fused_qkv, wrong_shapes",
+        [
+            # separate parts whose rows add up to the fused rows
+            (True, {"linear_q.weight": (8, 6), "linear_k.weight": (4, 6)}),
+            (True, {"linear_q.bias": (8,), "linear_k.bias": (4,)}),
+            (True, {"linear_v.weight": (6, 5)}),
+            (False, {"linear_qkv.weight": (12, 6)}),
+            (False, {"linear_qkv.weight": (18, 5)}),
+            (False, {"linear_qkv.bias": (12,)}),
+        ],
+    )
+    def test_conversion_checks_the_shapes(self, fused_qkv, wrong_shapes, strict):
+        target = MultiHeadAttention(n_head=2, n_feat=6, dropout_rate=0.0, fused_qkv=fused_qkv)
+        state = MultiHeadAttention(n_head=2, n_feat=6, dropout_rate=0.0, fused_qkv=not fused_qkv).state_dict()
+        state.update({name: torch.zeros(shape) for name, shape in wrong_shapes.items()})
+        with pytest.raises(RuntimeError) as error:
+            target.load_state_dict(state, strict=strict)
+        assert "converting the projection layout needs shape" in str(error.value)
+        assert all(f"{name} {shape}" in str(error.value) for name, shape in wrong_shapes.items())
 
     @pytest.mark.unit
     @pytest.mark.parametrize("value", ["false", 1, None])
@@ -329,7 +362,7 @@ class TestFusedQKVAttentionCuda:
                     output = encoder.forward_sequence_packed(features, lengths).data
                 else:
                     output = encoder(audio_signal=features, length=lengths)[0]
-            output.float().square().sum().backward()
+            _loss(output.float()).backward()
             outputs.append(output.float())
         torch.testing.assert_close(outputs[1], outputs[0], atol=1e-2, rtol=1e-2)
         for name, reference, gradient in _gradient_pairs(separate, fused):

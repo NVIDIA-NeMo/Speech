@@ -72,11 +72,8 @@ class MultiHeadAttention(nn.Module):
         use_pytorch_sdpa_backends list[str]: list of backend names to use in sdpa. None or empty list means all backends. e.g. ["MATH"]
         fused_qkv (bool): one projection `linear_qkv` of size (3 * n_feat, n_feat) in place of the three separate ones
 
-    With `fused_qkv`, the weight and bias of `linear_qkv` are those of `linear_q`, `linear_k` and `linear_v`
-    concatenated in that order, so the module computes the same function,
-    and a state dict of either form loads into a module of the other.
-    What changes is the parameter an optimizer sees:
-    one that treats every weight matrix as a whole, such as Muon, then updates the three projections as one matrix.
+    With `fused_qkv` the module computes the same function, and a state dict of either layout loads into the other.
+    An optimizer that treats each weight matrix as a whole, such as Muon, then updates the three as one matrix.
     """
 
     def __init__(
@@ -301,20 +298,49 @@ class MultiHeadAttention(nn.Module):
         """Hook for subclasses to apply a positional transformation to Q/K. No-op by default."""
         return q, k
 
-    def _load_from_state_dict(self, state_dict: dict[str, torch.Tensor], prefix: str, *args, **kwargs) -> None:
-        """Converts the projections of a state dict in the other form: fused is the separate ones concatenated."""
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, torch.Tensor],
+        prefix: str,
+        local_metadata: dict,
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        # A state dict of the other projection layout holds the same weights under other names.
+        # What cannot be converted is an error also for a non-strict load, which would skip it silently.
+        n_feat = self.h * self.d_k
         for name in ('weight', 'bias'):
             fused_key = f"{prefix}linear_qkv.{name}"
             separate_keys = [f"{prefix}linear_{part}.{name}" for part in 'qkv']
-            if self.linear_qkv is None:
-                if fused_key in state_dict and not any(key in state_dict for key in separate_keys):
-                    for key, part in zip(separate_keys, state_dict.pop(fused_key).chunk(3)):
-                        state_dict[key] = part
-            elif fused_key not in state_dict and all(key in state_dict for key in separate_keys):
-                # unequal parts are left to the missing and unexpected key report
-                if len({state_dict[key].shape for key in separate_keys}) == 1:
-                    state_dict[fused_key] = torch.cat([state_dict.pop(key) for key in separate_keys])
-        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+            present = [key for key in separate_keys if key in state_dict]
+            if fused_key in state_dict and present:
+                error_msgs.append(f"the state dict has both projection layouts: {fused_key}, {', '.join(present)}")
+                continue
+            if self.linear_qkv is None and fused_key in state_dict:
+                sources, rows = [fused_key], 3 * n_feat
+            elif self.linear_qkv is not None and present:
+                sources, rows = separate_keys, n_feat
+                if len(present) < 3:
+                    missing = ', '.join(key for key in separate_keys if key not in present)
+                    error_msgs.append(f"{fused_key} cannot be restored in part: the state dict has no {missing}")
+                    continue
+            else:
+                continue
+            expected = (rows, n_feat) if name == 'weight' else (rows,)
+            wrong = [
+                f"{key} {tuple(state_dict[key].shape)}" for key in sources if tuple(state_dict[key].shape) != expected
+            ]
+            if wrong:
+                error_msgs.append(f"converting the projection layout needs shape {expected}, got {', '.join(wrong)}")
+            elif self.linear_qkv is None:
+                state_dict.update(zip(separate_keys, state_dict.pop(fused_key).chunk(3)))
+            else:
+                state_dict[fused_key] = torch.cat([state_dict.pop(key) for key in separate_keys])
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
 
 
 class RelPositionMultiHeadAttention(MultiHeadAttention):

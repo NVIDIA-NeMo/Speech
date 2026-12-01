@@ -412,11 +412,13 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
     ) -> torch.Tensor:
         """Run a feed-forward block on packed states, with their packing where a broadcast dropout needs it.
 
-        That is with the layer's option, or for a block whose ``dropout`` is a `BroadcastDropout` of its own;
-        any other block receives the states alone, so one without the ``context`` argument keeps working.
+        That is with the layer's option, or for a block with a `BroadcastDropout` among its modules,
+        which therefore has to accept ``context``;
+        any other block receives the states alone, so one without the argument keeps working.
         """
-        dropouts = (self.dropout, getattr(feed_forward, 'dropout', None))
-        if any(isinstance(dropout, BroadcastDropout) for dropout in dropouts):
+        if isinstance(self.dropout, BroadcastDropout) or any(
+            isinstance(module, BroadcastDropout) for module in feed_forward.modules()
+        ):
             return feed_forward(x, context=context)
         return feed_forward(x)
 

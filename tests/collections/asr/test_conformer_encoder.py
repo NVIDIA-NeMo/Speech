@@ -569,8 +569,8 @@ class TestDropoutBroadcast:
         assert all(torch.equal(rows, rows[:1].expand_as(rows)) for rows in kept)
         assert not torch.equal(kept[0][0], kept[1][0])
 
-        # with the encoder's option a block takes the packing whatever it calls its dropout;
-        # without it a block without the argument keeps working
+        # with the encoder's option, or its own, a block takes the packing wherever it holds its dropout;
+        # without them a block without the argument keeps working
         class Wrapped(torch.nn.Module):
             def __init__(self, d_model, d_ff, dropout, use_bias=True, dropout_broadcast=False):
                 super().__init__()
@@ -584,6 +584,9 @@ class TestDropoutBroadcast:
                 return super().forward(x)
 
         wrapped = _packed_encoder(dropout=0.3, dropout_broadcast=True, feed_forward=Wrapped).train()
+        assert torch.isfinite(wrapped.forward_sequence_packed(features, lengths).data).all()
+        feed_forward = functools.partial(Wrapped, dropout_broadcast=True)
+        wrapped = _packed_encoder(dropout=0.3, feed_forward=feed_forward).train()
         assert torch.isfinite(wrapped.forward_sequence_packed(features, lengths).data).all()
         states_only = _packed_encoder(dropout=0.3, feed_forward=StatesOnly).train()
         assert torch.isfinite(states_only.forward_sequence_packed(features, lengths).data).all()

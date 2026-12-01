@@ -332,9 +332,10 @@ class AutomodelParallelStrategy(ModelParallelStrategy):
             policy (``distributed_config.mp_policy.param_dtype``, bfloat16 by
             default). Optimizers then update parameters of this dtype, which
             matters for optimizers without a separate higher-precision master
-            copy. Requires ``trainer.precision: bf16-automodel`` and an FSDP2
-            ``distributed_config`` whose ``mp_policy.param_dtype`` is bfloat16;
-            other settings raise an error. ``None`` (default) stores the
+            copy. Requires ``trainer.precision: bf16-automodel``, an FSDP2
+            ``distributed_config`` whose ``mp_policy.param_dtype`` is bfloat16 and
+            more than one data-parallel rank; other settings raise an error.
+            Unknown dtype names raise as well. ``None`` (default) stores the
             parameters in the compute dtype.
         save_distributed_checkpoint: If True, each rank saves its shard of weights
             and optimizer states. If False, full state is assembled on rank 0.
@@ -451,8 +452,10 @@ class AutomodelParallelStrategy(ModelParallelStrategy):
                 f"got {type(perception_fsdp_wrap_asr_layers).__name__}."
             )
         self._perception_fsdp_wrap_asr_layers = perception_fsdp_wrap_asr_layers
-        if isinstance(param_storage_dtype, str):
-            param_storage_dtype = getattr(torch, param_storage_dtype, None)
+        if param_storage_dtype is not None:
+            from nemo.utils.dtype import str_to_dtype
+
+            param_storage_dtype = str_to_dtype(param_storage_dtype)  # unknown names raise
         if param_storage_dtype not in (None, torch.float32, torch.bfloat16):
             raise ValueError(f"param_storage_dtype must be float32, bfloat16 or None, got {param_storage_dtype!r}.")
         self._param_storage_dtype = param_storage_dtype

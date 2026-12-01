@@ -163,8 +163,10 @@ Use it with optimizers that update the parameters in place without a separate
 higher-precision master copy (for example ``nemo.core.optim.muon.Muon``): with
 bfloat16 storage, small updates are lost to rounding.
 
-* Requires ``trainer.precision: bf16-automodel`` and an FSDP2
-  ``distributed_config`` whose ``mp_policy.param_dtype`` is bfloat16 (the default).
+* Requires ``trainer.precision: bf16-automodel``, an FSDP2 ``distributed_config``
+  whose ``mp_policy.param_dtype`` is bfloat16 (the default), and more than one
+  data-parallel rank (on a single rank the LLM is not FSDP2-sharded, so nothing
+  would cast its parameters).
   Any other precision (``bf16-true``, ``bf16-mixed``, ``bf16-flash``) or a
   non-FSDP2 ``distributed_config`` raises an error instead of silently storing
   bfloat16 parameters.

@@ -174,6 +174,28 @@ class SALMAutomodel(LightningModule, HFHubMixin):
             weight = weight.full_tensor()
         return torch.nn.functional.embedding(input_ids, weight)
 
+    def _materialize_lm_weights(self, with_mtp: bool, dp_group) -> tuple[Tensor | None, Tensor | None]:
+        """LM-head weights materialized for the fused main CE and the fused MTP loss: ``(main, mtp)``.
+
+        When both losses are fused they share one gather, so their gradients accumulate into one reduce-scatter.
+        With a separate parameter storage dtype a fused MTP loss also gets the gathered weight when the main loss is
+        eager. The stored weight is gathered first (its gradient is reduced in the storage dtype) and then cast to the
+        compute dtype. ``None`` lets a loss read the head weight itself.
+        """
+        main_materialize = getattr(getattr(self, "_fused_linear_cross_entropy", None), "materialize_lm_weight", None)
+        mtp_materialize = getattr(getattr(self, "_mtp_loss_fn", None), "materialize_lm_weight", None)
+        if not with_mtp or not callable(mtp_materialize):
+            return None, None
+        lm_head = self.llm.get_output_embeddings() if hasattr(self.llm, "get_output_embeddings") else None
+        if lm_head is None:
+            lm_head = self.llm.lm_head
+        if callable(main_materialize):
+            shared = self._in_compute_dtype(main_materialize(lm_head.weight, grad_reduce_group=dp_group))
+            return shared, shared
+        if getattr(self, "_weight_compute_dtype", None) is None:
+            return None, None
+        return None, self._in_compute_dtype(mtp_materialize(lm_head.weight, grad_reduce_group=dp_group))
+
     def _in_compute_dtype(self, weight: torch.Tensor) -> torch.Tensor:
         """Cast a weight that is read outside its module's forward to the compute dtype.
 
@@ -562,7 +584,13 @@ class SALMAutomodel(LightningModule, HFHubMixin):
                 lm_head = self.llm.get_output_embeddings() if hasattr(self.llm, "get_output_embeddings") else None
                 if lm_head is None:
                     lm_head = self.llm.lm_head
-                lm_weight = self._in_compute_dtype(lm_head.weight)
+                lm_weight = lm_head.weight
+                if getattr(self, "_weight_compute_dtype", None) is not None:
+                    # Gather the stored weight first (gradient reduction in the storage dtype), then cast.
+                    materialize = getattr(fused_linear_cross_entropy, "materialize_lm_weight", None)
+                    if callable(materialize):
+                        lm_weight = materialize(lm_weight, grad_reduce_group=dp_group)
+                    lm_weight = self._in_compute_dtype(lm_weight)
             loss_sum = fused_linear_cross_entropy(
                 hidden_states,
                 target_ids,
@@ -617,14 +645,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         # outside the owning FSDP module. Gather it once and share the regular
         # tensor so their gradients accumulate into one reduce-scatter graph.
         mtp_h = forward_outputs.get("mtp_per_depth_h", None)
-        shared_lm_weight = None
-        main_materialize = getattr(getattr(self, "_fused_linear_cross_entropy", None), "materialize_lm_weight", None)
-        mtp_materialize = getattr(getattr(self, "_mtp_loss_fn", None), "materialize_lm_weight", None)
-        if mtp_h is not None and callable(main_materialize) and callable(mtp_materialize):
-            lm_head = self.llm.get_output_embeddings() if hasattr(self.llm, "get_output_embeddings") else None
-            if lm_head is None:
-                lm_head = self.llm.lm_head
-            shared_lm_weight = main_materialize(self._in_compute_dtype(lm_head.weight), grad_reduce_group=dp_group)
+        shared_lm_weight, mtp_lm_weight = self._materialize_lm_weights(mtp_h is not None, dp_group)
 
         with loss_parallel():
             loss_sum, logits = self._compute_training_cross_entropy_sum(
@@ -674,7 +695,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
                     scaling_factor=self._mtp_loss_scaling_factor,
                     num_label_tokens=num_frames_global,
                     grad_reduce_group=dp_group,
-                    lm_weight=shared_lm_weight,
+                    lm_weight=mtp_lm_weight,
                     cu_seqlens=mtp_cu_seqlens,
                     return_per_depth=True,
                 )
@@ -1485,8 +1506,13 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         if self._trainer is not None:
             storage_dtype = getattr(self._trainer.strategy, "param_storage_dtype", None) or dtype
         separate_storage = storage_dtype != dtype
-        if separate_storage and device_mesh is None:
-            raise ValueError("trainer.strategy.param_storage_dtype requires AutomodelParallelStrategy's device mesh.")
+        if separate_storage and (device_mesh is None or not _llm_is_fsdp2_sharded(device_mesh)):
+            # Without FSDP2 sharding (e.g. one rank) Automodel applies no mixed-precision policy to the LLM, so its
+            # parameters would compute in the storage dtype.
+            raise ValueError(
+                "trainer.strategy.param_storage_dtype needs the LLM sharded by FSDP2 (more than one data-parallel "
+                "rank under AutomodelParallelStrategy); it is not supported on a single rank."
+            )
         if separate_storage:
             if perception_mixed_precision is None:
                 llm_policy = getattr(getattr(self._trainer.strategy, "distributed_config", None), "mp_policy", None)
@@ -1850,3 +1876,10 @@ def _fully_shard_perception(
     perception = fully_shard(perception, mesh=mesh, **kwargs)
     register_fsdp_forward_method(perception, "forward_sequence_packed")
     return perception
+
+
+def _llm_is_fsdp2_sharded(device_mesh) -> bool:
+    """Whether Automodel shards the LLM with FSDP2 (and so applies its mixed-precision policy) on this mesh."""
+    from nemo_automodel.components.distributed.fsdp2 import fsdp2_sharding_enabled
+
+    return fsdp2_sharding_enabled(device_mesh)

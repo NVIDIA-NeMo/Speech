@@ -1611,8 +1611,6 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
             raise NotImplementedError(
                 f"Consistency loss is not supported for the turbo kernel `{self._turbo_kernel_type}`"
             )
-        if self.get_enabled_adapters():
-            raise ValueError("Packed joint scoring does not support enabled joint adapters")
 
         encoder_output_projected = self.project_encoder(encoder_outputs.transpose(1, 2))  # [B, T, H]
         predictor_output_projected = self.project_prednet(decoder_outputs.transpose(1, 2))  # [B, U+1, H]
@@ -1633,6 +1631,9 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
             )
         if self._turbo_kernel_type is not TurboJointKernelType.FUSED_VOCAB:
             raise NotImplementedError(f"Turbo kernel `{self._turbo_kernel_type}` is not implemented")
+
+        if self.get_enabled_adapters():
+            raise ValueError("Packed joint scoring does not support enabled joint adapters")
 
         pruning = self._get_active_pruning(current_step)
         batch, time = encoder_output_projected.shape[:2]

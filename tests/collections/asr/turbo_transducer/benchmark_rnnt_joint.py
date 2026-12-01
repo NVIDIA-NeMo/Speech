@@ -725,7 +725,7 @@ def main():
         vocab_size=args.vocab_size,
         max_targets=args.max_targets,
         forward_only=args.forward_only,
-        dropout_p=0.0 if args.no_dropout else None,
+        dropout_p=0.0 if args.no_dropout else 0.2,
         workload=args.workload,
         fused_batch_size=args.fused_batch_size,
         mm_full_precision=args.mm_full_precision,

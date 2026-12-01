@@ -697,10 +697,10 @@ A second GPU kernel fuses the vocabulary projection and log-softmax, and the log
 are never materialized, so the memory used by the Joint and the loss does not depend on the vocabulary size, and the batch
 does not need to be split, in contrast to the fused batch step described above.
 
-For example, for ``B=64``, ``T=150``, ``U=72``, ``H=640`` in ``bfloat16`` precision, we measured peak additional GPU memory
+For example, for ``B=64``, ``T=150``, ``U=72``, ``H=640`` in ``bfloat16`` precision with joint dropout 0.2, we measured peak additional GPU memory
 for Joint and ``turbo_rnnt`` loss forward and backward on a 32 GB RTX 5090 with
 ``tests/collections/asr/turbo_transducer/benchmark_rnnt_joint.py``. At 1025 vocabulary entries, the standard Joint used
-3.52 GiB and ``fused_vocab`` used 1.82 GiB. At 8193 entries, the standard Joint ran out of memory in this benchmark
+4.77 GiB and ``fused_vocab`` used 1.82 GiB. At 8193 entries, the standard Joint ran out of memory in this benchmark
 and ``fused_vocab`` used 1.85 GiB.
 
 The kernel is used only to compute the loss (in training and validation). Decoding, export and the model checkpoints are

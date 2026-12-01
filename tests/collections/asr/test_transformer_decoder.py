@@ -473,27 +473,6 @@ class TestPackedTransformerEncoder:
         torch.testing.assert_close(packed, padded[0])
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("form", ["bidirectional", "causal", "cross"])
-    @pytest.mark.parametrize("surplus", ["queries", "keys", "values"])
-    def test_attention_rejects_rows_that_differ_from_their_context(self, form, surplus):
-        attention = MultiHeadAttention(16, 2).eval()
-        query_context = PackedAttentionContext.from_lengths(torch.tensor([2, 1]))
-        key_context = PackedAttentionContext.from_lengths(torch.tensor([4, 3])) if form == "cross" else query_context
-        rows = {"queries": query_context.total_tokens, "keys": key_context.total_tokens}
-        rows["values"] = rows["keys"]
-        rows[surplus] += 1
-        inputs = {name: torch.randn(count, 16) for name, count in rows.items()}
-        with pytest.raises(ValueError, match="rows"):
-            attention.forward_packed(
-                inputs["queries"],
-                inputs["keys"],
-                inputs["values"],
-                query_context,
-                key_context,
-                causal=form == "causal",
-            )
-
-    @pytest.mark.unit
     def test_cross_attention_with_unequal_query_and_key_lengths_matches_padded(self):
         torch.manual_seed(0)
         attention = MultiHeadAttention(16, 2).double().eval()
@@ -513,25 +492,25 @@ class TestPackedTransformerEncoder:
         torch.testing.assert_close(packed, _valid_rows(padded, query_lengths))
 
     @pytest.mark.unit
-    def test_rejects_other_diagonals_and_adapters(self, monkeypatch):
+    def test_rejects_other_diagonals(self):
         encoder = TransformerEncoder(num_layers=1, hidden_size=16, inner_size=24, num_attention_heads=2)
         context = PackedAttentionContext.from_lengths(torch.tensor([3]))
         encoder.diag = 7
-        with pytest.raises(NotImplementedError, match="diagonal 7"):
-            encoder.forward_packed(torch.randn(3, 16), context)
-        encoder.diag = None
-        monkeypatch.setattr(type(encoder.layers[0]), "get_enabled_adapters", lambda self: ["adapter"])
-        with pytest.raises(NotImplementedError, match="adapters"):
+        with pytest.raises(ValueError, match="diagonal 7"):
             encoder.forward_packed(torch.randn(3, 16), context)
 
     @pytest.mark.unit
     @pytest.mark.gpu
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
     @pytest.mark.parametrize("autocast", [True, False])
-    def test_matches_padded_forward_on_cuda(self, autocast):
-        """Variable-length FlashAttention under bfloat16 autocast, FlexAttention in float32."""
+    @pytest.mark.parametrize("mask_future", [False, True])
+    def test_matches_padded_forward_on_cuda(self, autocast, mask_future):
+        """Variable-length FlashAttention under bfloat16 autocast; in float32 FlexAttention,
+        and memory-efficient attention for causal attention."""
         torch.manual_seed(0)
-        encoder = TransformerEncoder(num_layers=2, hidden_size=64, inner_size=96, num_attention_heads=4).cuda()
+        encoder = TransformerEncoder(
+            num_layers=2, hidden_size=64, inner_size=96, num_attention_heads=4, mask_future=mask_future
+        ).cuda()
         lengths = torch.tensor([150, 1, 37, 0, 90], device="cuda")
         states = torch.randn(len(lengths), 150, 64, device="cuda")
         packed_states = pack_encoder_output(states, lengths)
@@ -540,3 +519,26 @@ class TestPackedTransformerEncoder:
             packed = encoder.forward_packed(packed_states.data, PackedAttentionContext(packed_states))
         tolerance = 3e-2 if autocast else 1e-4
         torch.testing.assert_close(packed.float(), padded.float(), atol=tolerance, rtol=tolerance)
+
+    @pytest.mark.unit
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+    @pytest.mark.parametrize("autocast", [False, True], ids=["fp32", "bf16"])
+    def test_trains_with_attention_dropout_on_cuda(self, autocast):
+        """Attention dropout in training mode, also where FlashAttention does not run (float32, head width 4)."""
+        torch.manual_seed(0)
+        encoder = TransformerEncoder(
+            num_layers=2, hidden_size=16, inner_size=24, num_attention_heads=4, attn_score_dropout=0.5
+        )
+        encoder = encoder.cuda().train()
+        lengths = torch.tensor([40, 1, 0, 17], device="cuda")
+        packed_states = pack_encoder_output(torch.randn(len(lengths), 40, 16, device="cuda"), lengths)
+        inputs = packed_states.data.clone().requires_grad_()
+        context = PackedAttentionContext(packed_states)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
+            first = encoder.forward_packed(inputs, context)
+            second = encoder.forward_packed(inputs, context)
+        first.float().sum().backward()
+        assert (first - second).abs().max() > 0
+        assert torch.isfinite(inputs.grad).all() and inputs.grad.abs().max() > 0
+        assert torch.isfinite(first).all()

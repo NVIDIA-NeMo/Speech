@@ -197,7 +197,6 @@ def _hf_export_config(model: torch.nn.Module, dtype: str | torch.dtype) -> dict[
             ("speaker_activity_threshold", "speaker_activity_threshold"),
             ("spk_kernel_scale", "spk_kernel_scale"),
             ("allow_padded_fallback", "allow_padded_fallback"),
-            ("diar_packed_high_resolution", "diar_packed_high_resolution"),
         ):
             if hasattr(pe_encoder, attr_name):
                 bundle_config[config_key] = getattr(pe_encoder, attr_name)

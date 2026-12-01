@@ -22,13 +22,11 @@ from omegaconf import DictConfig
 
 from nemo.collections.asr.modules.transformer.transformer_modules import MultiHeadAttention, PositionWiseFF
 from nemo.collections.asr.parts.submodules.adapters.attention_adapter_mixin import AttentionAdapterModuleMixin
-from nemo.collections.asr.parts.submodules.packed_attention import (
-    PackedAttentionContext,
-    packed_attention_supports_dropout,
-)
+from nemo.collections.asr.parts.submodules.packed_attention import PackedAttentionContext
 from nemo.collections.asr.parts.utils import adapter_utils
 from nemo.collections.common.parts import form_attention_mask
 from nemo.core.classes.mixins import adapter_mixins
+from nemo.core.classes.mixins.adapter_mixin_strategies import ResidualAddAdapterStrategy
 
 __all__ = ["TransformerEncoder"]
 
@@ -158,6 +156,10 @@ class TransformerEncoderBlock(nn.Module, AttentionAdapterModuleMixin):
     ) -> torch.Tensor:
         """The block over token-flat states, each sequence attending only to itself.
 
+        Enabled adapters run at the same places as in ``forward``, attention adapters within the sequences.
+        In training mode an adapter with an auxiliary L2 loss (``l2_lambda`` above zero) is refused:
+        that loss averages over padded batch rows.
+
         Args:
             encoder_states: shape ``(T_total, hidden_size)``.
             encoder_context: boundaries and positions of the tokens.
@@ -166,8 +168,15 @@ class TransformerEncoderBlock(nn.Module, AttentionAdapterModuleMixin):
         Returns:
             The output states, shape ``(T_total, hidden_size)``.
         """
-        if self.get_enabled_adapters():
-            raise NotImplementedError("Enabled adapters are not supported in the sequence-packed encoder block.")
+        if self.training:
+            for name in self.get_enabled_adapters():
+                strategy = self.adapter_layer[name].adapter_strategy
+                if isinstance(strategy, ResidualAddAdapterStrategy) and strategy.l2_lambda > 0.0:
+                    raise NotImplementedError(
+                        f"The auxiliary L2 loss of the adapter {name!r} (l2_lambda={strategy.l2_lambda}) averages "
+                        "over padded batch rows and has no sequence-packed form: set l2_lambda: 0 on its "
+                        "adapter_strategy."
+                    )
         # the residual adds are in place like in the padded blocks
         if self.pre_ln:
             residual = encoder_states
@@ -176,17 +185,20 @@ class TransformerEncoderBlock(nn.Module, AttentionAdapterModuleMixin):
                 normed, normed, normed, encoder_context, encoder_context, causal=causal
             )
             attended += residual
+            attended = self._forward_packed_adapters(attended, 'mha', encoder_context, causal)
             output_states = self.second_sub_layer(self.layer_norm_2(attended))
             output_states += attended
-            return output_states
+            return self._forward_packed_adapters(output_states, 'post', encoder_context, causal)
 
         attended, _ = self.first_sub_layer.forward_packed(
             encoder_states, encoder_states, encoder_states, encoder_context, encoder_context, causal=causal
         )
         attended += encoder_states
+        attended = self._forward_packed_adapters(attended, 'mha', encoder_context, causal)
         attended = self.layer_norm_1(attended)
         output_states = self.second_sub_layer(attended)
         output_states += attended
+        output_states = self._forward_packed_adapters(output_states, 'post', encoder_context, causal)
         return self.layer_norm_2(output_states)
 
     def get_accepted_adapter_types(self) -> Set[type]:
@@ -201,6 +213,15 @@ class TransformerEncoderBlock(nn.Module, AttentionAdapterModuleMixin):
             )
             types = self.get_accepted_adapter_types()
         return types
+
+    def _forward_packed_adapters(
+        self, x: torch.Tensor, loc: str, attention_context: PackedAttentionContext, causal: bool
+    ) -> torch.Tensor:
+        """Run the enabled adapters of one location over token-flat states."""
+        if not self.is_adapter_available():
+            return x
+        pack_input = {'x': x, 'loc': loc, 'attention_context': attention_context, 'causal': causal}
+        return self.forward_enabled_adapters(pack_input)['x']
 
 
 class TransformerEncoder(nn.Module):
@@ -295,7 +316,7 @@ class TransformerEncoder(nn.Module):
             The output states, shape ``(T_total, hidden_size)``, after the final norm when configured.
         """
         if self.diag not in (None, 0):
-            raise NotImplementedError(
+            raise ValueError(
                 f"forward_packed implements full attention and the causal mask of diagonal 0, got diagonal {self.diag}."
             )
         for layer in self.layers:
@@ -303,47 +324,6 @@ class TransformerEncoder(nn.Module):
         if self.final_layer_norm is not None:
             encoder_states = self.final_layer_norm(encoder_states)
         return encoder_states
-
-    @property
-    def supports_sequence_packed_output(self) -> bool:
-        """Whether ``forward_packed`` runs this encoder as configured, in its current mode and autocast dtype."""
-        return self.sequence_packed_unsupported_reason() is None
-
-    def sequence_packed_unsupported_reason(self) -> str | None:
-        """Why ``forward_packed`` cannot run this encoder as configured, or None when it can.
-
-        Without a sequence-packed form: attention diagonals other than full attention and ``mask_future``,
-        and enabled adapters. On CUDA, causal attention needs variable-length FlashAttention
-        (float16 or bfloat16, autocast counts, with a head width that is a multiple of 8 up to 256),
-        and full attention keeps a nonzero dropout of a layer in training mode only there,
-        since FlexAttention, its path otherwise, has no dropout (see ``packed_attention_supports_dropout``).
-        """
-        if self.diag not in (None, 0):
-            return f"Attention diagonal {self.diag} has no sequence-packed form; only full and causal attention do."
-        if any(layer.get_enabled_adapters() for layer in self.layers):
-            return "Enabled adapters have no sequence-packed form in this encoder."
-        parameter = next(self.parameters(), None)
-        if parameter is None or parameter.device.type != "cuda" or len(self.layers) == 0:
-            return None
-        dtype = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else parameter.dtype
-        head_dim = self.layers[0].first_sub_layer.attn_head_size
-        flash = dtype != torch.float64 and packed_attention_supports_dropout(parameter.device, dtype, head_dim)
-        if self.diag == 0 and not flash:
-            return (
-                "Causal attention over packed sequences on CUDA runs variable-length FlashAttention only, which needs "
-                f"float16 or bfloat16 (autocast) and a head width that is a multiple of 8 up to 256; got {dtype} with "
-                f"head width {head_dim}."
-            )
-        dropout = any(
-            layer.first_sub_layer.training and layer.first_sub_layer.attn_dropout.p > 0 for layer in self.layers
-        )
-        if dropout and not packed_attention_supports_dropout(parameter.device, dtype, head_dim):
-            return (
-                "Attention dropout over packed sequences on CUDA needs variable-length FlashAttention: float16 or "
-                f"bfloat16 (autocast) and a head width that is a multiple of 8 up to 256; got {dtype} with head width "
-                f"{head_dim}. FlexAttention, the path otherwise, has no dropout on the attention weights."
-            )
-        return None
 
 
 class TransformerEncoderAdapter(TransformerEncoder, adapter_mixins.AdapterModuleMixin):

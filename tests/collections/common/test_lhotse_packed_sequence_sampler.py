@@ -1641,6 +1641,8 @@ def test_dp_balanced_packing_finite_tail(tmp_path, _clean_worker_env, durations,
         ([1.0, 1.0, 4.0], 3),  # the cost target defers the 4-token example; it must join the last step
         ([1.0, 1.0, 6.0, 3.0], 4),
         ([1.0, 1.0, 10.0], 3),  # fits only after re-partitioning the last step: [10] and [1, 1]
+        ([5.0, 6.0, 2.0, 4.0, 3.0], 5),  # the token partition [5, 2, 3] / [6, 4] keeps all five
+        ([6.0, 5.0, 4.0, 3.0, 2.0], 5),  # only best-fit decreasing places all five: [6, 4] / [5, 3, 2]
         ([10.0, 10.0, 10.0], 2),  # the third example fits in no bin of the last step and is dropped
     ],
 )

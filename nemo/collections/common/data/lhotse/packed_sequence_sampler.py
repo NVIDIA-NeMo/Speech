@@ -352,6 +352,8 @@ class ExactTokenBatcher(DurationBatcher):
             chosen.extend(picked)
             taken = set(picked)
             available = [index for index in available if index not in taken]
+        # The token partition already fits every hard cap: the last step falls back to it when balancing strands examples.
+        token_bins, token_available = [list(chosen) for chosen in bins], list(available)
         if self.dp_balance_quadratic_factor:
             _balance_bins(
                 bins,
@@ -366,15 +368,12 @@ class ExactTokenBatcher(DurationBatcher):
             )
         if self._source_exhausted and not self.drop_last and 0 < len(available) < world:
             # The last global step: fewer examples than ranks would be left over and dropped, so place them now.
-            _place_final_remainder(
-                bins,
-                available,
-                budgets,
-                outputs,
-                capacity=batch_tokens,
-                output_cap=output_cap,
-                max_examples=max_examples,
-            )
+            caps = dict(capacity=batch_tokens, output_cap=output_cap, max_examples=max_examples)
+            _place_final_remainder(bins, available, budgets, outputs, **caps)
+            if available and len(token_available) < world:
+                _place_final_remainder(token_bins, token_available, budgets, outputs, **caps)
+                if len(token_available) < len(available):
+                    bins, available = token_bins, token_available
 
         bin_examples = [[pool[index] for index in sorted(chosen)] for chosen in bins]
         all_full = True
@@ -809,8 +808,8 @@ def _place_final_remainder(
     """Place the ``remainder`` of the last global step into ``bins`` under every hard cap, ignoring the cost target.
 
     The remainder is first added to the existing bins (least-filled first). Whatever still does not fit triggers a
-    re-partition of the whole step by worst-fit decreasing, which is kept only if it places every example. Examples
-    that fit in no bin stay in ``remainder``. Mutates ``bins`` and ``remainder``.
+    re-partition of the whole step by worst-fit, then best-fit decreasing, kept only if it places every example and
+    leaves no bin empty. Examples that fit in no bin stay in ``remainder``. Mutates ``bins`` and ``remainder``.
     """
 
     def fits(chosen, index):
@@ -831,15 +830,24 @@ def _place_final_remainder(
             remainder.remove(index)
     if not remainder:
         return
+
+    def most_filled_fit(candidate_bins, index):
+        order = sorted(range(len(candidate_bins)), key=lambda k: -sum(budgets[i] for i in candidate_bins[k]))
+        return next((k for k in order if fits(candidate_bins[k], index)), None)
+
     members = sorted([index for chosen in bins for index in chosen] + remainder, key=lambda i: (-budgets[i], i))
-    repartitioned = [[] for _ in bins]
-    for index in members:
-        k = least_filled_fit(repartitioned, index)
-        if k is None:
-            return
-        repartitioned[k].append(index)
-    bins[:] = repartitioned
-    remainder.clear()
+    for choose in (least_filled_fit, most_filled_fit):
+        repartitioned = [[] for _ in bins]
+        for index in members:
+            k = choose(repartitioned, index)
+            if k is None:
+                break
+            repartitioned[k].append(index)
+        else:
+            if all(repartitioned):
+                bins[:] = repartitioned
+                remainder.clear()
+                return
 
 
 def _best_fit_fill(

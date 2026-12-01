@@ -15,7 +15,7 @@
 """
 Triton `fused_vocab` Joint with the consistency (KL) loss computed inside the kernels.
 
-The joint hidden tensor is a double batch [2B, T, U+1, hidden]: rows [0, B) are the teacher pass, rows [B, 2B) are the
+The joint hidden tensor contains paired rows [2N,H], rows [0, N) are the teacher pass, rows [N, 2N) are the
 student pass of the same utterances (identical lengths and targets). The KL divergence at each lattice position needs
 both full distributions over the vocabulary, so each program processes *pairs* of rows: a teacher row and the
 corresponding student row, offset by the half of the flattened batch. Both rows share each loaded weight tile.
@@ -25,8 +25,8 @@ Backward recomputes logits for both rows and adds the consistency gradient to th
 the single contraction with the vocabulary projection weight (atomic or chunked algorithm, see
 `FusedVocabBackwardMode`). With backward pruning, one target window is selected per teacher/student frame pair, and
 the consistency gradient is also restricted to this window (the loss value is computed exactly).
-With the pruned lattice (`pruning_range_starts`), the joint hidden is given only for the pruning ranges shared by
-the teacher and the student: [2B, T, range_size, hidden]; both losses are computed only inside the ranges.
+With two-pass pruning, the second forward pass packs only the rows in the ranges shared by the teacher and student.
+Both the RNN-T and consistency losses are computed on those ranges.
 """
 
 import torch
@@ -42,18 +42,10 @@ from nemo.collections.asr.parts.turbo_transducer.rnnt_joint_fused_vocab_triton i
     _addmm_full_precision_,
     _autotune_size_class,
     _check_atomic_accumulators,
-    _check_joint_inputs,
-    _copy_pruned_hidden,
-    _exclude_utterances_without_grad,
-    _get_lattice_offsets,
-    _has_utterance_grad,
+    _hidden_gradient,
     _load_lattice_row_grads,
-    _load_lattice_rows,
-    _normalize_backward_options,
-    _normalize_pruning_range_starts,
-    _select_pruning_starts,
+    _load_row_labels,
 )
-from nemo.collections.asr.parts.turbo_transducer.types import TransducerLossInputs
 from nemo.collections.asr.parts.turbo_transducer.utils_triton import (
     autotune,
     block_offsets_int64,
@@ -148,29 +140,20 @@ def _bwd_chunked_grad_logits_autotune_configs():
 # `autotune_size_class` is not used by the kernels: it is only a part of the autotune key.
 @triton.jit(
     do_not_specialize=[
-        "max_src_len",
-        "max_tgt_len_plus_1",
         "pair_flattened_size",
-        "student_lattice_offset",
         "autotune_size_class",
     ]
 )
 def _rnnt_joint_fused_vocab_consistency_fwd_triton_kernel(
     joint_hidden_ptr,
     targets_ptr,
-    src_lengths_ptr,
-    tgt_lengths_ptr,
     weight_ptr,
     bias_ptr,
     target_logprobs_out_ptr,
     blank_logprobs_out_ptr,
     log_sum_exp_out_ptr,
     consistency_kl_out_ptr,
-    pruning_starts_ptr,
-    max_src_len: int,
-    max_tgt_len_plus_1: int,
     pair_flattened_size: int,
-    student_lattice_offset: int,
     autotune_size_class: int,
     hidden_dim: tl.constexpr,
     vocab_size: tl.constexpr,
@@ -181,29 +164,24 @@ def _rnnt_joint_fused_vocab_consistency_fwd_triton_kernel(
     SYMMETRICAL: tl.constexpr,
     USE_HIGH_PRECISION_MM: tl.constexpr,
     MM_FULL_PRECISION: tl.constexpr = False,
-    PRUNING_RANGE: tl.constexpr = 0,
     TENSOR_DESCRIPTORS: tl.constexpr = False,
     TENSOR_DESCRIPTORS_ALLOWED: tl.constexpr = False,
 ):
     """
     Teacher rows are [0, pair_flattened_size) of the flattened batch, student rows are offset by pair_flattened_size.
-    The rows are the positions of the lattice [B, T, U+1], or, with `PRUNING_RANGE`, the positions of the pruning
-    ranges [B, T, PRUNING_RANGE] (pruned lattice). The log-probabilities are always stored to the lattice
-    [B, T, U+1], `student_lattice_offset` = B * T * (U+1) is the offset of the student outputs;
-    the consistency loss is stored for the rows.
+    The rows are packed positions of the full lattice or the pruning ranges. Log-probabilities and consistency loss
+    are stored in packed order.
     Log-softmax and KL accumulators are computed online over vocabulary blocks with running max and exp-sums:
     KL(teacher || student) = sum(p_teacher * (z_teacher - z_student)) - (lse_teacher - lse_student)
     Target and blank logits are computed after the vocabulary loop from the gathered weight rows: extracting them
-    from each block of logits needs more registers than the two logits accumulators leave (the best configs for
-    the vocab 16385 are 35-40% slower, RTX A6000). They must be consistent with the logits used for the log-sum-exp,
+    from each block of logits needs more registers than the two logits accumulators leave. They must be consistent with the logits used for the log-sum-exp,
     otherwise the log-probability of a label with the probability close to 1 can be positive (negative loss):
     - the matmul does not round its operands (BF16 operands, or `USE_HIGH_PRECISION_MM`): dot products computed
       by CUDA cores, see `_target_blank_logits`. They differ from the logits of the blocks only by the order of
       the FP32 accumulation (~1e-7 of the magnitude of the logits);
     - the matmul rounds FP32 operands to TF32 (`MATMUL_ROUNDS_OPERANDS_TO_TF32`; the error is ~1e-3 of
       the magnitude of the logits, which is larger than the log-probabilities of the confident predictions):
-      the same matmul for the labels of the rows, see `_target_blank_logits_matmul`. It is not used in the first
-      case: the forward kernel is 0.6% (vocab 1025) - 4.7% (vocab 16385) slower with it for BF16 (RTX A6000).
+      the same matmul for the labels of the rows, see `_target_blank_logits_matmul`.
     In both cases the log-probabilities are limited by 0.
     With `TENSOR_DESCRIPTORS` (autotune config) and `TENSOR_DESCRIPTORS_ALLOWED` (see `can_use_tensor_descriptors`),
     the tiles of the joint hidden and of the weight are loaded with tensor descriptors, otherwise - with pointers
@@ -230,20 +208,8 @@ def _rnnt_joint_fused_vocab_consistency_fwd_triton_kernel(
     pair_mask = teacher_offsets < pair_flattened_size
     student_offsets = teacher_offsets + pair_flattened_size
 
-    teacher_lattice_offsets = _get_lattice_offsets(
-        teacher_offsets, pair_mask, pruning_starts_ptr, max_tgt_len_plus_1, PRUNING_RANGE
-    )
-    student_lattice_offsets = teacher_lattice_offsets + student_lattice_offset
-    # teacher and student rows have identical lengths and targets => load lattice rows once (also saves registers)
-    blank_mask, target_mask, targets = _load_lattice_rows(
-        teacher_lattice_offsets,
-        pair_mask,
-        targets_ptr,
-        src_lengths_ptr,
-        tgt_lengths_ptr,
-        max_src_len,
-        max_tgt_len_plus_1,
-    )
+    # Each pair shares a transcript, so load its target label once.
+    target_mask, targets = _load_row_labels(teacher_offsets, pair_mask, targets_ptr)
 
     vocab_offsets_in_block = tl.arange(0, VOCAB_BLOCK)
     teacher_rows = block_offsets_int64(pair_start, PAIR_BLOCK)
@@ -342,7 +308,7 @@ def _rnnt_joint_fused_vocab_consistency_fwd_triton_kernel(
             weight_ptr,
             bias_ptr,
             targets,
-            blank_mask,
+            pair_mask,
             blank_id,
             hidden_dim,
             vocab_size,
@@ -355,7 +321,7 @@ def _rnnt_joint_fused_vocab_consistency_fwd_triton_kernel(
             weight_ptr,
             bias_ptr,
             targets,
-            blank_mask,
+            pair_mask,
             blank_id,
             hidden_dim,
             vocab_size,
@@ -370,7 +336,7 @@ def _rnnt_joint_fused_vocab_consistency_fwd_triton_kernel(
             weight_ptr,
             bias_ptr,
             targets,
-            blank_mask,
+            pair_mask,
             blank_id,
             hidden_dim,
             vocab_size,
@@ -382,7 +348,7 @@ def _rnnt_joint_fused_vocab_consistency_fwd_triton_kernel(
             weight_ptr,
             bias_ptr,
             targets,
-            blank_mask,
+            pair_mask,
             blank_id,
             hidden_dim,
             vocab_size,
@@ -395,28 +361,28 @@ def _rnnt_joint_fused_vocab_consistency_fwd_triton_kernel(
         consistency_kl = teacher_kl_sum / teacher_exp_sum - (teacher_lse - student_lse)
 
     tl.store(
-        blank_logprobs_out_ptr + teacher_lattice_offsets,
+        blank_logprobs_out_ptr + teacher_offsets,
         _limit_logprobs(teacher_blank_logits - teacher_lse),
-        mask=blank_mask,
+        mask=pair_mask,
     )
     tl.store(
-        target_logprobs_out_ptr + teacher_lattice_offsets,
+        target_logprobs_out_ptr + teacher_offsets,
         _limit_logprobs(teacher_target_logits - teacher_lse),
         mask=target_mask,
     )
-    tl.store(log_sum_exp_out_ptr + teacher_lattice_offsets, teacher_lse, mask=blank_mask)
+    tl.store(log_sum_exp_out_ptr + teacher_offsets, teacher_lse, mask=pair_mask)
     tl.store(
-        blank_logprobs_out_ptr + student_lattice_offsets,
+        blank_logprobs_out_ptr + student_offsets,
         _limit_logprobs(student_blank_logits - student_lse),
-        mask=blank_mask,
+        mask=pair_mask,
     )
     tl.store(
-        target_logprobs_out_ptr + student_lattice_offsets,
+        target_logprobs_out_ptr + student_offsets,
         _limit_logprobs(student_target_logits - student_lse),
         mask=target_mask,
     )
-    tl.store(log_sum_exp_out_ptr + student_lattice_offsets, student_lse, mask=blank_mask)
-    tl.store(consistency_kl_out_ptr + teacher_offsets, consistency_kl, mask=blank_mask)
+    tl.store(log_sum_exp_out_ptr + student_offsets, student_lse, mask=pair_mask)
+    tl.store(consistency_kl_out_ptr + teacher_offsets, consistency_kl, mask=pair_mask)
 
 
 @autotune(
@@ -426,8 +392,6 @@ def _rnnt_joint_fused_vocab_consistency_fwd_triton_kernel(
         "vocab_size",
         "USE_HIGH_PRECISION_MM",
         "MM_FULL_PRECISION",
-        "PRUNING_RANGE",
-        "PACKED_HIDDEN",
         "SYMMETRICAL",
         "autotune_size_class",
     ],
@@ -435,18 +399,14 @@ def _rnnt_joint_fused_vocab_consistency_fwd_triton_kernel(
 )
 @triton.jit(
     do_not_specialize=[
-        "max_src_len",
-        "max_tgt_len_plus_1",
         "pair_flattened_size",
-        "student_lattice_offset",
         "autotune_size_class",
     ]
 )
 def _rnnt_joint_fused_vocab_consistency_bwd_triton_kernel(
     joint_hidden_ptr,
     targets_ptr,
-    src_lengths_ptr,
-    tgt_lengths_ptr,
+    grad_row_to_unpruned_row_ptr,
     weight_ptr,
     bias_ptr,
     log_sum_exp_ptr,
@@ -456,11 +416,7 @@ def _rnnt_joint_fused_vocab_consistency_bwd_triton_kernel(
     grad_joint_hidden_out_ptr,
     grad_weight_out_ptr,
     grad_bias_out_ptr,
-    pruning_starts_ptr,
-    max_src_len: int,
-    max_tgt_len_plus_1: int,
     pair_flattened_size: int,
-    student_lattice_offset: int,
     autotune_size_class: int,
     hidden_dim: tl.constexpr,
     vocab_size: tl.constexpr,
@@ -471,15 +427,11 @@ def _rnnt_joint_fused_vocab_consistency_bwd_triton_kernel(
     SYMMETRICAL: tl.constexpr,
     USE_HIGH_PRECISION_MM: tl.constexpr = False,
     MM_FULL_PRECISION: tl.constexpr = False,
-    PRUNING_RANGE: tl.constexpr = 0,
-    PACKED_HIDDEN: tl.constexpr = False,
 ):
     """
-    Atomic backward for (pair block, vocab block) tiles. `pair_flattened_size` is the number of processed teacher
-    rows (B * T * (U+1), or B * T * PRUNING_RANGE with pruning); `student_lattice_offset` = B * T * (U+1).
-    With pruning, the joint hidden and its gradient are either dense [2B, T, U+1, hidden_dim] (rows of the ranges
-    are gathered/scattered), or, with `PACKED_HIDDEN`, contain only the rows of the ranges
-    [2B, T, PRUNING_RANGE, hidden_dim].
+    Atomic backward for a block of packed teacher/student pairs and vocabulary columns.
+    Student scores follow the pair_flattened_size teacher scores. With backward pruning,
+    grad_row_to_unpruned_row_ptr maps each half to the packed hidden rows to read. Gradients accumulate in selection order.
     """
     compute_dtype = tl.float32
     # NB: the flags go first, Triton 3.3 does not support `and` with a comparison of dtypes on the left
@@ -508,26 +460,13 @@ def _rnnt_joint_fused_vocab_consistency_bwd_triton_kernel(
 
     pair_offsets = pair_start + tl.arange(0, PAIR_BLOCK)
     pair_mask = pair_offsets < pair_flattened_size
-    teacher_lattice_offsets = _get_lattice_offsets(
-        pair_offsets, pair_mask, pruning_starts_ptr, max_tgt_len_plus_1, PRUNING_RANGE
-    )
-    student_lattice_offsets = teacher_lattice_offsets + student_lattice_offset
-    blank_mask, target_mask, _ = _load_lattice_rows(
-        teacher_lattice_offsets,
-        pair_mask,
-        targets_ptr,
-        src_lengths_ptr,
-        tgt_lengths_ptr,
-        max_src_len,
-        max_tgt_len_plus_1,
-    )
+    student_lattice_offsets = pair_offsets + pair_flattened_size
     # labels without a mask: the labels from the masked load fail to compile in Triton 3.7
-    targets = _load_targets_unmasked(
-        teacher_lattice_offsets, targets_ptr, student_lattice_offset, max_src_len, max_tgt_len_plus_1
-    )
+    targets = tl.load(targets_ptr + tl.minimum(pair_offsets, pair_flattened_size - 1))
+    target_mask = pair_mask & (targets != -1)
     teacher_lse, teacher_grad_target, teacher_grad_blank = _load_lattice_row_grads(
-        teacher_lattice_offsets,
-        blank_mask,
+        pair_offsets,
+        pair_mask,
         target_mask,
         log_sum_exp_ptr,
         grad_target_scores_ptr,
@@ -536,35 +475,34 @@ def _rnnt_joint_fused_vocab_consistency_bwd_triton_kernel(
     )
     student_lse, student_grad_target, student_grad_blank = _load_lattice_row_grads(
         student_lattice_offsets,
-        blank_mask,
+        pair_mask,
         target_mask,
         log_sum_exp_ptr,
         grad_target_scores_ptr,
         grad_blank_scores_ptr,
         compute_dtype,
     )
-    grad_consistency_kl = tl.load(grad_consistency_kl_ptr + teacher_lattice_offsets, mask=blank_mask, other=0.0).to(
+    grad_consistency_kl = tl.load(grad_consistency_kl_ptr + pair_offsets, mask=pair_mask, other=0.0).to(
         compute_dtype
     )
-
-    # rows of the joint hidden and of its gradient
-    if PRUNING_RANGE != 0 and not PACKED_HIDDEN:
-        # rows of the pruning ranges are gathered from / scattered to the dense joint hidden
-        teacher_rows = teacher_lattice_offsets.to(tl.int64)
-        student_rows = student_lattice_offsets.to(tl.int64)
-    else:
-        teacher_rows = block_offsets_int64(pair_start, PAIR_BLOCK)
-        student_rows = block_offsets_int64(pair_start + pair_flattened_size, PAIR_BLOCK)
+    teacher_rows = block_offsets_int64(pair_start, PAIR_BLOCK)
+    student_rows = block_offsets_int64(pair_start + pair_flattened_size, PAIR_BLOCK)
+    teacher_grad_rows, student_grad_rows = teacher_rows, student_rows
+    if grad_row_to_unpruned_row_ptr is not None:
+        teacher_rows = tl.load(grad_row_to_unpruned_row_ptr + pair_offsets, mask=pair_mask, other=0)
+        student_rows = tl.load(
+            grad_row_to_unpruned_row_ptr + pair_offsets + pair_flattened_size, mask=pair_mask, other=0
+        )
     teacher_logits = tl.zeros([PAIR_BLOCK, VOCAB_BLOCK], dtype=compute_dtype) + bias_chunk[None, :]
     student_logits = tl.zeros([PAIR_BLOCK, VOCAB_BLOCK], dtype=compute_dtype) + bias_chunk[None, :]
 
     # Inner loop 1: recompute logits for teacher and student rows
     for hidden_start in tl.range(0, hidden_dim, HIDDEN_BLOCK):
         teacher_hidden_chunk = load_rows_block(
-            joint_hidden_ptr, teacher_rows, blank_mask, hidden_start, hidden_dim, HIDDEN_BLOCK
+            joint_hidden_ptr, teacher_rows, pair_mask, hidden_start, hidden_dim, HIDDEN_BLOCK
         ).to(matmul_dtype)
         student_hidden_chunk = load_rows_block(
-            joint_hidden_ptr, student_rows, blank_mask, hidden_start, hidden_dim, HIDDEN_BLOCK
+            joint_hidden_ptr, student_rows, pair_mask, hidden_start, hidden_dim, HIDDEN_BLOCK
         ).to(matmul_dtype)
         weight_chunk_t = load_rows_block(
             weight_ptr, weight_rows, vocab_mask, hidden_start, hidden_dim, HIDDEN_BLOCK
@@ -583,9 +521,7 @@ def _rnnt_joint_fused_vocab_consistency_bwd_triton_kernel(
         student_grad_blank,
         grad_consistency_kl,
         targets,
-        blank_mask,
-        (vocab_block_start + VOCAB_BLOCK > vocab_size)
-        | _has_excluded_rows(teacher_lattice_offsets, pair_mask, src_lengths_ptr, max_src_len, max_tgt_len_plus_1),
+        pair_mask,
         vocab_offsets,
         vocab_size,
         blank_id,
@@ -610,18 +546,18 @@ def _rnnt_joint_fused_vocab_consistency_bwd_triton_kernel(
             teacher_grad_logits_matmul, weight_chunk, USE_HIGH_PRECISION=USE_HIGH_PRECISION_MM
         )
         tl.atomic_add(
-            grad_joint_hidden_out_ptr + teacher_rows[:, None] * hidden_dim + hidden_offsets[None, :],
+            grad_joint_hidden_out_ptr + teacher_grad_rows[:, None] * hidden_dim + hidden_offsets[None, :],
             teacher_grad_hidden_delta.to(grad_joint_hidden_out_ptr.dtype.element_ty),
-            mask=blank_mask[:, None] & hidden_mask[None, :],
+            mask=pair_mask[:, None] & hidden_mask[None, :],
             sem="relaxed",
         )
         student_grad_hidden_delta = matmul(
             student_grad_logits_matmul, weight_chunk, USE_HIGH_PRECISION=USE_HIGH_PRECISION_MM
         )
         tl.atomic_add(
-            grad_joint_hidden_out_ptr + student_rows[:, None] * hidden_dim + hidden_offsets[None, :],
+            grad_joint_hidden_out_ptr + student_grad_rows[:, None] * hidden_dim + hidden_offsets[None, :],
             student_grad_hidden_delta.to(grad_joint_hidden_out_ptr.dtype.element_ty),
-            mask=blank_mask[:, None] & hidden_mask[None, :],
+            mask=pair_mask[:, None] & hidden_mask[None, :],
             sem="relaxed",
         )
 
@@ -632,10 +568,10 @@ def _rnnt_joint_fused_vocab_consistency_bwd_triton_kernel(
         hidden_mask = hidden_offsets < hidden_dim
 
         teacher_hidden_chunk_t = load_rows_block(
-            joint_hidden_ptr, teacher_rows, blank_mask, hidden_start, hidden_dim, HIDDEN_BLOCK
+            joint_hidden_ptr, teacher_rows, pair_mask, hidden_start, hidden_dim, HIDDEN_BLOCK
         ).T.to(matmul_dtype)
         student_hidden_chunk_t = load_rows_block(
-            joint_hidden_ptr, student_rows, blank_mask, hidden_start, hidden_dim, HIDDEN_BLOCK
+            joint_hidden_ptr, student_rows, pair_mask, hidden_start, hidden_dim, HIDDEN_BLOCK
         ).T.to(matmul_dtype)
 
         grad_weight_delta = matmul(
@@ -662,7 +598,6 @@ def _rnnt_joint_fused_vocab_consistency_bwd_triton_kernel(
         "vocab_size",
         "USE_HIGH_PRECISION_MM",
         "MM_FULL_PRECISION",
-        "PRUNING_RANGE",
         "SYMMETRICAL",
         "TENSOR_DESCRIPTORS_ALLOWED",
         "autotune_size_class",
@@ -671,8 +606,6 @@ def _rnnt_joint_fused_vocab_consistency_bwd_triton_kernel(
 )
 @triton.jit(
     do_not_specialize=[
-        "max_src_len",
-        "max_tgt_len_plus_1",
         "student_lattice_offset",
         "teacher_hidden_row_start",
         "student_hidden_row_start",
@@ -684,8 +617,6 @@ def _rnnt_joint_fused_vocab_consistency_bwd_triton_kernel(
 def _rnnt_joint_fused_vocab_consistency_bwd_grad_logits_triton_kernel(
     hidden_ptr,
     targets_ptr,
-    src_lengths_ptr,
-    tgt_lengths_ptr,
     weight_ptr,
     bias_ptr,
     log_sum_exp_ptr,
@@ -694,9 +625,6 @@ def _rnnt_joint_fused_vocab_consistency_bwd_grad_logits_triton_kernel(
     grad_consistency_kl_ptr,
     grad_logits_out_ptr,
     grad_bias_out_ptr,
-    pruning_starts_ptr,
-    max_src_len: int,
-    max_tgt_len_plus_1: int,
     student_lattice_offset: int,
     teacher_hidden_row_start: int,
     student_hidden_row_start: int,
@@ -714,7 +642,6 @@ def _rnnt_joint_fused_vocab_consistency_bwd_grad_logits_triton_kernel(
     SYMMETRICAL: tl.constexpr,
     USE_HIGH_PRECISION_MM: tl.constexpr = False,
     MM_FULL_PRECISION: tl.constexpr = False,
-    PRUNING_RANGE: tl.constexpr = 0,
     TENSOR_DESCRIPTORS: tl.constexpr = False,
     TENSOR_DESCRIPTORS_ALLOWED: tl.constexpr = False,
 ):
@@ -722,7 +649,7 @@ def _rnnt_joint_fused_vocab_consistency_bwd_grad_logits_triton_kernel(
     Recompute logits for teacher pair rows [chunk_start, chunk_start + chunk_size) and the corresponding student rows,
     store grad logits into grad_logits_out [2 * chunk_size, padded_vocab_size]: teacher rows first, then student rows.
     Hidden rows are read from `hidden_ptr` [*, hidden_dim] starting at `teacher_hidden_row_start` and
-    `student_hidden_row_start` (the dense joint hidden, or the packed pruned rows of the chunk).
+    `student_hidden_row_start` (the packed batch, or the selected rows gathered for this chunk).
     With `TENSOR_DESCRIPTORS` (autotune config) and `TENSOR_DESCRIPTORS_ALLOWED` (see `can_use_tensor_descriptors`),
     the tiles of the hidden, of the weight and of the grad logits are loaded / stored with tensor descriptors,
     otherwise - with pointers and explicit masks.
@@ -750,9 +677,7 @@ def _rnnt_joint_fused_vocab_consistency_bwd_grad_logits_triton_kernel(
     chunk_block_start = pair_block_index * PAIR_BLOCK
     chunk_offsets = chunk_block_start + tl.arange(0, PAIR_BLOCK)
     chunk_mask = chunk_offsets < chunk_size
-    teacher_lattice_offsets = _get_lattice_offsets(
-        chunk_start + chunk_offsets, chunk_mask, pruning_starts_ptr, max_tgt_len_plus_1, PRUNING_RANGE
-    )
+    teacher_lattice_offsets = chunk_start + chunk_offsets
     student_lattice_offsets = teacher_lattice_offsets + student_lattice_offset
     vocab_start = vocab_block_index * VOCAB_BLOCK
     vocab_offsets = vocab_start + tl.arange(0, VOCAB_BLOCK)
@@ -825,22 +750,12 @@ def _rnnt_joint_fused_vocab_consistency_bwd_grad_logits_triton_kernel(
     teacher_logits += bias_chunk[None, :]
     student_logits += bias_chunk[None, :]
 
-    blank_mask, target_mask, _ = _load_lattice_rows(
-        teacher_lattice_offsets,
-        chunk_mask,
-        targets_ptr,
-        src_lengths_ptr,
-        tgt_lengths_ptr,
-        max_src_len,
-        max_tgt_len_plus_1,
-    )
     # labels without a mask: the labels from the masked load fail to compile in Triton 3.7
-    targets = _load_targets_unmasked(
-        teacher_lattice_offsets, targets_ptr, student_lattice_offset, max_src_len, max_tgt_len_plus_1
-    )
+    targets = tl.load(targets_ptr + tl.minimum(teacher_lattice_offsets, student_lattice_offset - 1))
+    target_mask = chunk_mask & (targets != -1)
     teacher_lse, teacher_grad_target, teacher_grad_blank = _load_lattice_row_grads(
         teacher_lattice_offsets,
-        blank_mask,
+        chunk_mask,
         target_mask,
         log_sum_exp_ptr,
         grad_target_scores_ptr,
@@ -849,14 +764,14 @@ def _rnnt_joint_fused_vocab_consistency_bwd_grad_logits_triton_kernel(
     )
     student_lse, student_grad_target, student_grad_blank = _load_lattice_row_grads(
         student_lattice_offsets,
-        blank_mask,
+        chunk_mask,
         target_mask,
         log_sum_exp_ptr,
         grad_target_scores_ptr,
         grad_blank_scores_ptr,
         compute_dtype,
     )
-    grad_consistency_kl = tl.load(grad_consistency_kl_ptr + teacher_lattice_offsets, mask=blank_mask, other=0.0).to(
+    grad_consistency_kl = tl.load(grad_consistency_kl_ptr + teacher_lattice_offsets, mask=chunk_mask, other=0.0).to(
         compute_dtype
     )
 
@@ -871,9 +786,7 @@ def _rnnt_joint_fused_vocab_consistency_bwd_grad_logits_triton_kernel(
         student_grad_blank,
         grad_consistency_kl,
         targets,
-        blank_mask,
-        (vocab_start + VOCAB_BLOCK > vocab_size)
-        | _has_excluded_rows(teacher_lattice_offsets, chunk_mask, src_lengths_ptr, max_src_len, max_tgt_len_plus_1),
+        chunk_mask,
         vocab_offsets,
         vocab_size,
         blank_id,
@@ -915,8 +828,6 @@ class _RnntJointFusedVocabConsistencyTritonFunction(torch.autograd.Function):
         ctx,
         joint_hidden: torch.Tensor,
         targets: torch.Tensor,
-        tgt_lengths: torch.Tensor,
-        src_lengths: torch.Tensor,
         weight: torch.Tensor,
         bias: torch.Tensor,
         blank_id: int,
@@ -926,23 +837,15 @@ class _RnntJointFusedVocabConsistencyTritonFunction(torch.autograd.Function):
         weight_grad_full_precision: bool,
         backward_mode: FusedVocabBackwardMode,
         mm_full_precision: bool,
-        backward_pruning_range_size: int | None,
-        pruning_range_starts: torch.Tensor | None = None,
+        backward_lattice=None,
     ):
 
-        # number of rows of the joint hidden for a frame: U+1, or the pruning range size for the pruned lattice
-        batch_size, src_max_length, num_frame_rows, hidden_dim = joint_hidden.shape
-        packed_hidden = pruning_range_starts is not None
-        tgt_max_length_plus_1 = targets.shape[1] + 1 if packed_hidden else num_frame_rows
-        half_batch_size = batch_size // 2
-        pair_flattened_size = half_batch_size * src_max_length * num_frame_rows
+        num_rows, hidden_dim = joint_hidden.shape
+        pair_flattened_size = num_rows // 2
         vocab_size = weight.shape[0]
-        device = joint_hidden.device
 
         joint_hidden = joint_hidden.contiguous()
         targets = targets.contiguous()
-        src_lengths = src_lengths.contiguous()
-        tgt_lengths = tgt_lengths.contiguous()
         weight = weight.contiguous()
         bias = bias.contiguous()
         # Cast once, rather than reloading and converting FP32 master weights in every vocabulary tile.
@@ -952,19 +855,10 @@ class _RnntJointFusedVocabConsistencyTritonFunction(torch.autograd.Function):
             else weight
         )
 
-        # pruned lattice: zero probability outside the pruning ranges
-        target_logprobs = torch.full(
-            [batch_size, src_max_length, tgt_max_length_plus_1],
-            fill_value=float("-inf") if packed_hidden else 0.0,
-            dtype=torch.float32,
-            device=device,
-        )
-        blank_logprobs = target_logprobs.clone()
+        target_logprobs = joint_hidden.new_zeros(num_rows, dtype=torch.float32)
+        blank_logprobs = torch.empty_like(target_logprobs)
         log_sum_exp_scores = torch.empty_like(target_logprobs)
-        # the consistency loss is computed for the rows of the joint hidden
-        consistency_kl = torch.zeros(
-            [half_batch_size, src_max_length, num_frame_rows], dtype=torch.float32, device=device
-        )
+        consistency_kl = target_logprobs.new_empty(pair_flattened_size)
 
         fwd_grid = lambda META: (triton.cdiv(pair_flattened_size, META["PAIR_BLOCK"]),)
         launch_kernel_on_device(
@@ -973,33 +867,25 @@ class _RnntJointFusedVocabConsistencyTritonFunction(torch.autograd.Function):
             joint_hidden,
             joint_hidden_ptr=joint_hidden,
             targets_ptr=targets,
-            src_lengths_ptr=src_lengths,
-            tgt_lengths_ptr=tgt_lengths,
             weight_ptr=matmul_weight,
             bias_ptr=bias,
             target_logprobs_out_ptr=target_logprobs,
             blank_logprobs_out_ptr=blank_logprobs,
             log_sum_exp_out_ptr=log_sum_exp_scores,
             consistency_kl_out_ptr=consistency_kl,
-            pruning_starts_ptr=pruning_range_starts,
-            max_src_len=src_max_length,
-            max_tgt_len_plus_1=tgt_max_length_plus_1,
             pair_flattened_size=pair_flattened_size,
             autotune_size_class=_autotune_size_class(2 * pair_flattened_size),
-            student_lattice_offset=half_batch_size * src_max_length * tgt_max_length_plus_1,
             hidden_dim=hidden_dim,
             vocab_size=vocab_size,
             blank_id=blank_id,
             SYMMETRICAL=symmetrical,
             USE_HIGH_PRECISION_MM=use_high_precision_mm,
             MM_FULL_PRECISION=mm_full_precision,
-            PRUNING_RANGE=num_frame_rows if packed_hidden else 0,
             TENSOR_DESCRIPTORS_ALLOWED=can_use_tensor_descriptors(joint_hidden, matmul_weight),
         )
 
-        ctx.save_for_backward(
-            joint_hidden, weight, bias, targets, src_lengths, tgt_lengths, log_sum_exp_scores, matmul_weight
-        )
+        ctx.save_for_backward(joint_hidden, weight, bias, targets, log_sum_exp_scores, matmul_weight)
+        ctx.backward_lattice = backward_lattice
         ctx.blank_id = blank_id
         ctx.symmetrical = symmetrical
         ctx.use_high_precision_mm = use_high_precision_mm
@@ -1007,55 +893,27 @@ class _RnntJointFusedVocabConsistencyTritonFunction(torch.autograd.Function):
         ctx.input_grad_full_precision = input_grad_full_precision
         ctx.weight_grad_full_precision = weight_grad_full_precision
         ctx.backward_mode = backward_mode
-        ctx.backward_pruning_range_size = backward_pruning_range_size
-        ctx.pruning_range_starts = pruning_range_starts
         return target_logprobs, blank_logprobs, consistency_kl
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_target_scores, grad_blank_scores, grad_consistency_kl):
-        (joint_hidden, weight, bias, targets, src_lengths, tgt_lengths, log_sum_exp_scores, matmul_weight) = (
-            ctx.saved_tensors
-        )
+        (joint_hidden, weight, bias, targets, log_sum_exp_scores, matmul_weight) = ctx.saved_tensors
         grad_target_scores = grad_target_scores.contiguous()
         grad_blank_scores = grad_blank_scores.contiguous()
         grad_consistency_kl = grad_consistency_kl.contiguous()
-        # a pair of utterances (teacher, student) is excluded only if it has no upstream gradient at all
-        half_batch_size = joint_hidden.shape[0] // 2
-        has_utterance_grad = _has_utterance_grad(torch.logical_or(grad_target_scores, grad_blank_scores))
-        has_pair_grad = (
-            has_utterance_grad[:half_batch_size]
-            | has_utterance_grad[half_batch_size:]
-            | _has_utterance_grad(grad_consistency_kl)
-        )
-        src_lengths = _exclude_utterances_without_grad(src_lengths, has_pair_grad.repeat(2))
-
-        # pruning ranges: given for the pruned lattice (packed joint hidden), or selected by the gradients
-        pruning_starts = ctx.pruning_range_starts
-        packed_hidden = pruning_starts is not None
-        pruning_range_size = joint_hidden.shape[2] if packed_hidden else ctx.backward_pruning_range_size
-        if pruning_range_size is not None and not packed_hidden:
-            pruning_starts = _select_pruning_starts(
-                grad_target_scores,
-                grad_blank_scores,
-                src_lengths,
-                tgt_lengths,
-                pruning_range_size,
-                paired=True,
+        grad_row_to_unpruned_row = None
+        if ctx.backward_lattice is not None:
+            grad_row_to_unpruned_row = ctx.backward_lattice.selected_rows(grad_target_scores, grad_blank_scores, True)
+            targets = targets.index_select(0, grad_row_to_unpruned_row)
+            grad_target_scores = grad_target_scores.index_select(0, grad_row_to_unpruned_row)
+            grad_blank_scores = grad_blank_scores.index_select(0, grad_row_to_unpruned_row)
+            log_sum_exp_scores = log_sum_exp_scores.index_select(0, grad_row_to_unpruned_row)
+            grad_consistency_kl = grad_consistency_kl.index_select(
+                0, grad_row_to_unpruned_row[: grad_row_to_unpruned_row.numel() // 2]
             )
-
-        batch_size, src_max_length, _, hidden_dim = joint_hidden.shape
-        tgt_max_length_plus_1 = log_sum_exp_scores.shape[2]
-        if packed_hidden:
-            # the kernels read the upstream gradients from the lattice [B, T, U+1]
-            target_indices = pruning_starts.long().unsqueeze(-1) + torch.arange(
-                pruning_range_size, device=pruning_starts.device
-            )
-            grad_consistency_kl = torch.zeros_like(grad_target_scores[: batch_size // 2]).scatter_(
-                2, target_indices, grad_consistency_kl.to(grad_target_scores.dtype)
-            )
-        student_lattice_offset = half_batch_size * src_max_length * tgt_max_length_plus_1
-        pair_flattened_size = half_batch_size * src_max_length * (pruning_range_size or tgt_max_length_plus_1)
+        hidden_dim = joint_hidden.shape[1]
+        pair_flattened_size = len(targets) // 2
         vocab_size = weight.shape[0]
         device = joint_hidden.device
 
@@ -1063,8 +921,6 @@ class _RnntJointFusedVocabConsistencyTritonFunction(torch.autograd.Function):
             grad_joint_hidden, grad_weight, grad_bias = _rnnt_joint_fused_vocab_consistency_bwd_chunked(
                 joint_hidden=joint_hidden,
                 targets=targets,
-                src_lengths=src_lengths,
-                tgt_lengths=tgt_lengths,
                 weight=weight,
                 bias=bias,
                 log_sum_exp_scores=log_sum_exp_scores,
@@ -1076,13 +932,11 @@ class _RnntJointFusedVocabConsistencyTritonFunction(torch.autograd.Function):
                 use_high_precision_mm=ctx.use_high_precision_mm,
                 mm_full_precision=ctx.mm_full_precision,
                 matmul_weight=matmul_weight,
-                pruning_starts=pruning_starts,
-                pruning_range_size=pruning_range_size,
-                packed_hidden=packed_hidden,
+                grad_row_to_unpruned_row=grad_row_to_unpruned_row,
             )
         else:
             grad_joint_hidden = torch.zeros(
-                joint_hidden.shape,
+                (len(targets), hidden_dim),
                 dtype=torch.float32 if ctx.input_grad_full_precision else joint_hidden.dtype,
                 device=device,
             )
@@ -1103,8 +957,7 @@ class _RnntJointFusedVocabConsistencyTritonFunction(torch.autograd.Function):
                 _rnnt_joint_fused_vocab_consistency_bwd_triton_kernel[bwd_grid](
                     joint_hidden_ptr=joint_hidden,
                     targets_ptr=targets,
-                    src_lengths_ptr=src_lengths,
-                    tgt_lengths_ptr=tgt_lengths,
+                    grad_row_to_unpruned_row_ptr=grad_row_to_unpruned_row,
                     weight_ptr=matmul_weight,
                     bias_ptr=bias,
                     log_sum_exp_ptr=log_sum_exp_scores,
@@ -1114,108 +967,26 @@ class _RnntJointFusedVocabConsistencyTritonFunction(torch.autograd.Function):
                     grad_joint_hidden_out_ptr=grad_joint_hidden,
                     grad_weight_out_ptr=grad_weight,
                     grad_bias_out_ptr=grad_bias,
-                    pruning_starts_ptr=pruning_starts,
-                    max_src_len=src_max_length,
-                    max_tgt_len_plus_1=tgt_max_length_plus_1,
                     pair_flattened_size=pair_flattened_size,
                     autotune_size_class=_autotune_size_class(2 * pair_flattened_size),
-                    student_lattice_offset=student_lattice_offset,
                     hidden_dim=hidden_dim,
                     vocab_size=vocab_size,
                     blank_id=ctx.blank_id,
                     SYMMETRICAL=ctx.symmetrical,
                     USE_HIGH_PRECISION_MM=ctx.use_high_precision_mm,
                     MM_FULL_PRECISION=ctx.mm_full_precision,
-                    PRUNING_RANGE=pruning_range_size or 0,
-                    PACKED_HIDDEN=packed_hidden,
                 )
             grad_joint_hidden = grad_joint_hidden.to(joint_hidden.dtype)
             grad_weight = grad_weight.to(weight.dtype)
             grad_bias = grad_bias.to(bias.dtype)
 
-        return (grad_joint_hidden, None, None, None, grad_weight, grad_bias) + (None,) * 9
-
-
-def rnnt_joint_fused_vocab_consistency_triton(
-    joint_hidden: torch.Tensor,
-    targets: torch.Tensor,
-    tgt_lengths: torch.Tensor,
-    src_lengths: torch.Tensor,
-    weight: torch.Tensor,
-    bias: torch.Tensor,
-    blank_id: int,
-    consistency_symmetrical: bool = True,
-    use_high_precision_mm: bool = False,
-    input_grad_full_precision: bool = False,
-    weight_grad_full_precision: bool = False,
-    backward_mode: str | FusedVocabBackwardMode | None = None,
-    mm_full_precision: bool = False,
-    backward_pruning_range_size: int | None = None,
-    pruning_range_starts: torch.Tensor | None = None,
-) -> TransducerLossInputs:
-    """
-    Compute target/blank log probabilities and the per-position consistency loss from the joint hidden of a double
-    batch without materializing logits [2B, T, U+1, V].
-
-    Rows [0, B) of the double batch are the teacher pass, rows [B, 2B) are the student pass of the same utterances
-    (identical lengths and targets in both halves; not checked to avoid host-device synchronization, the kernels
-    read lengths and targets of the teacher half for both rows of a pair).
-    The consistency loss is KL(teacher || student), or 0.5 * (KL(teacher || student) + KL(student || teacher))
-    if `consistency_symmetrical`. Its gradient treats the other distribution as a constant target in each KL
-    direction: student gets `coef * (p_student - p_teacher)`, teacher gets the negated value when symmetrical
-    (`coef = 0.5`), otherwise no consistency gradient (`coef = 1`).
-
-    Args: see `rnnt_joint_fused_vocab_triton`. With backward pruning, one target window per frame is shared by the
-        teacher and the student rows (selected by their summed gradient importance), and the consistency gradient
-        is restricted to this window too; the loss values are computed exactly.
-        With the pruned lattice, `pruning_range_starts` [B, T] are the starts of the pruning ranges shared by
-        the teacher and the student rows, the joint hidden is [2B, T, range_size, hidden_dim]. The log-probabilities
-        are `-inf` outside the ranges, and the consistency loss is computed only for the positions of the ranges.
-
-    Returns:
-        `TransducerLossInputs`: target/blank log-probabilities [2B, T, U+1], consistency loss [B, T, U+1]
-        (zero at invalid positions of the teacher). With the pruned lattice, the consistency loss is
-        [B, T, range_size]: the loss at `range_index` of a frame is the loss of the target position
-        `start + range_index`.
-    """
-    if joint_hidden.shape[0] % 2 != 0:
-        raise ValueError(f"Consistency loss requires a double batch, got odd batch size {joint_hidden.shape[0]}")
-    _check_joint_inputs(
-        joint_hidden, targets, tgt_lengths, src_lengths, weight, bias, blank_id, pruning_range_starts is not None
-    )
-    pruning_range_starts = _normalize_pruning_range_starts(
-        joint_hidden, targets, pruning_range_starts, backward_pruning_range_size, paired=True
-    )
-    backward_mode, backward_pruning_range_size = _normalize_backward_options(
-        joint_hidden, backward_mode, backward_pruning_range_size
-    )
-    target_logprobs, blank_logprobs, consistency_kl = _RnntJointFusedVocabConsistencyTritonFunction.apply(
-        joint_hidden,
-        targets,
-        tgt_lengths,
-        src_lengths,
-        weight,
-        bias,
-        blank_id,
-        consistency_symmetrical,
-        use_high_precision_mm,
-        input_grad_full_precision,
-        weight_grad_full_precision,
-        backward_mode,
-        mm_full_precision,
-        backward_pruning_range_size,
-        pruning_range_starts,
-    )
-    return TransducerLossInputs(
-        target_logprobs=target_logprobs, blank_logprobs=blank_logprobs, consistency_kl=consistency_kl
-    )
+        grad_joint_hidden = _hidden_gradient(grad_joint_hidden, grad_row_to_unpruned_row, joint_hidden.shape)
+        return (grad_joint_hidden, None, grad_weight, grad_bias) + (None,) * 8
 
 
 def _rnnt_joint_fused_vocab_consistency_bwd_chunked(
     joint_hidden: torch.Tensor,
     targets: torch.Tensor,
-    src_lengths: torch.Tensor,
-    tgt_lengths: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor,
     log_sum_exp_scores: torch.Tensor,
@@ -1227,27 +998,17 @@ def _rnnt_joint_fused_vocab_consistency_bwd_chunked(
     use_high_precision_mm: bool,
     mm_full_precision: bool,
     matmul_weight: torch.Tensor,
-    pruning_starts: torch.Tensor | None = None,
-    pruning_range_size: int | None = None,
-    packed_hidden: bool = False,
+    grad_row_to_unpruned_row=None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Chunked backward over teacher/student pairs: the Triton kernel writes grad logits for the chunk pairs
     [2 * chunk_size, padded_vocab_size] (teacher rows first) to a bounded buffer, then GEMMs compute grad joint hidden
     and accumulate grad weight in full precision. No atomics except for grad bias.
-
-    With `pruning_range_size`, only the rows of the pruning ranges are processed. They are gathered from the dense
-    joint hidden [2B, T, U+1, hidden_dim] to a buffer (and the gradient is scattered back), unless the joint hidden
-    is `packed_hidden`: [2B, T, pruning_range_size, hidden_dim], only the rows of the ranges.
+    With backward pruning, teacher and student rows are gathered into one buffer, teacher rows first.
+    Their hidden gradients are stored in the same order within each half.
     """
-    batch_size, src_max_length, num_frame_rows, hidden_dim = joint_hidden.shape
-    tgt_max_length_plus_1 = log_sum_exp_scores.shape[2]
-    half_batch_size = batch_size // 2
-    num_hidden_rows = batch_size * src_max_length * num_frame_rows
-    student_hidden_offset = num_hidden_rows // 2  # first row of the student half of the joint hidden
-    student_lattice_offset = half_batch_size * src_max_length * tgt_max_length_plus_1
-    pair_flattened_size = half_batch_size * src_max_length * (pruning_range_size or tgt_max_length_plus_1)
-    gather_hidden = pruning_range_size is not None and not packed_hidden
+    hidden_dim = joint_hidden.shape[1]
+    pair_flattened_size = len(targets) // 2
     vocab_size = weight.shape[0]
     device = joint_hidden.device
 
@@ -1262,50 +1023,32 @@ def _rnnt_joint_fused_vocab_consistency_bwd_chunked(
     # accumulated by the kernel, so it must be possible only for the first chunk (the same autotune key)
     autotune_size_class = int(2 * chunk_pairs * padded_vocab_size >= _AUTOTUNE_MIN_GRAD_LOGITS)
 
-    joint_hidden_flat = joint_hidden.view(num_hidden_rows, hidden_dim)
     # zero rows for padded vocab: grad logits there are zeros, padding only keeps GEMM operands aligned
     weight_padded = torch.zeros([padded_vocab_size, hidden_dim], dtype=grad_logits_dtype, device=device)
     weight_padded[:vocab_size] = matmul_weight
     grad_logits_buffer = torch.empty([2 * chunk_pairs, padded_vocab_size], dtype=grad_logits_dtype, device=device)
 
     # each element of grad joint hidden is computed by a single GEMM => store directly in the output dtype
-    grad_joint_hidden = torch.zeros_like(joint_hidden) if gather_hidden else torch.empty_like(joint_hidden)
-    grad_joint_hidden_flat = grad_joint_hidden.view(num_hidden_rows, hidden_dim)
-    if gather_hidden:
-        gathered_hidden = torch.empty([2 * chunk_pairs, hidden_dim], dtype=grad_logits_dtype, device=device)
-        gathered_grad_hidden = torch.empty_like(gathered_hidden)
+    grad_joint_hidden = joint_hidden.new_empty((len(targets), hidden_dim))
     grad_weight_padded = torch.zeros([padded_vocab_size, hidden_dim], dtype=torch.float32, device=device)
     grad_bias = torch.zeros([vocab_size], dtype=torch.float32, device=device)
-    # contiguous views of the halves of the double batch: lattice offsets of pairs index both of them
-    joint_hidden_halves = (joint_hidden[:half_batch_size], joint_hidden[half_batch_size:])
-    grad_joint_hidden_halves = (grad_joint_hidden[:half_batch_size], grad_joint_hidden[half_batch_size:])
     # all chunks must have the same autotune key
-    tensor_descriptors_allowed = can_use_tensor_descriptors(
-        gathered_hidden if gather_hidden else joint_hidden, matmul_weight, grad_logits_buffer
-    )
+    tensor_descriptors_allowed = can_use_tensor_descriptors(joint_hidden, matmul_weight, grad_logits_buffer)
 
     # GEMMs use the dtypes selected above also if backward is called inside autocast
     with cuda_device_guard(joint_hidden), torch.autocast(joint_hidden.device.type, enabled=False):
         for chunk_start in range(0, pair_flattened_size, chunk_pairs):
             chunk_size = min(chunk_pairs, pair_flattened_size - chunk_start)
-            if gather_hidden:
-                for half_index, joint_hidden_half in enumerate(joint_hidden_halves):
-                    _copy_pruned_hidden(
-                        joint_hidden_half,
-                        gathered_hidden[half_index * chunk_size :],
-                        pruning_starts,
-                        src_lengths,
-                        tgt_lengths,
-                        chunk_start,
-                        chunk_size,
-                        pruning_range_size,
-                        scatter=False,
-                    )
-                hidden = gathered_hidden
+            half_starts = (chunk_start, pair_flattened_size + chunk_start)
+            if grad_row_to_unpruned_row is not None:
+                chunk_hidden_rows = torch.cat(
+                    [grad_row_to_unpruned_row[start : start + chunk_size] for start in half_starts]
+                )
+                hidden = joint_hidden.index_select(0, chunk_hidden_rows)
                 teacher_hidden_row_start, student_hidden_row_start = 0, chunk_size
             else:
                 hidden = joint_hidden
-                teacher_hidden_row_start, student_hidden_row_start = chunk_start, student_hidden_offset + chunk_start
+                teacher_hidden_row_start, student_hidden_row_start = half_starts
             grid = lambda META: (
                 triton.cdiv(chunk_size, META["PAIR_BLOCK"]) * triton.cdiv(padded_vocab_size, META["VOCAB_BLOCK"]),
             )
@@ -1315,8 +1058,6 @@ def _rnnt_joint_fused_vocab_consistency_bwd_chunked(
                 joint_hidden,
                 hidden_ptr=hidden,
                 targets_ptr=targets,
-                src_lengths_ptr=src_lengths,
-                tgt_lengths_ptr=tgt_lengths,
                 weight_ptr=matmul_weight,
                 bias_ptr=bias,
                 log_sum_exp_ptr=log_sum_exp_scores,
@@ -1325,10 +1066,7 @@ def _rnnt_joint_fused_vocab_consistency_bwd_chunked(
                 grad_consistency_kl_ptr=grad_consistency_kl,
                 grad_logits_out_ptr=grad_logits_buffer,
                 grad_bias_out_ptr=grad_bias,
-                pruning_starts_ptr=pruning_starts,
-                max_src_len=src_max_length,
-                max_tgt_len_plus_1=tgt_max_length_plus_1,
-                student_lattice_offset=student_lattice_offset,
+                student_lattice_offset=pair_flattened_size,
                 teacher_hidden_row_start=teacher_hidden_row_start,
                 student_hidden_row_start=student_hidden_row_start,
                 chunk_start=chunk_start,
@@ -1341,31 +1079,22 @@ def _rnnt_joint_fused_vocab_consistency_bwd_chunked(
                 SYMMETRICAL=symmetrical,
                 USE_HIGH_PRECISION_MM=use_high_precision_mm,
                 MM_FULL_PRECISION=mm_full_precision,
-                PRUNING_RANGE=pruning_range_size or 0,
                 TENSOR_DESCRIPTORS_ALLOWED=tensor_descriptors_allowed,
             )
             grad_logits_chunk = grad_logits_buffer[: 2 * chunk_size]
-            if gather_hidden:
+            if grad_row_to_unpruned_row is not None:
                 # gathered rows of the teacher and the student are contiguous => one GEMM for each gradient
-                torch.mm(grad_logits_chunk, weight_padded, out=gathered_grad_hidden[: 2 * chunk_size])
-                for half_index, grad_joint_hidden_half in enumerate(grad_joint_hidden_halves):
-                    _copy_pruned_hidden(
-                        grad_joint_hidden_half,
-                        gathered_grad_hidden[half_index * chunk_size :],
-                        pruning_starts,
-                        src_lengths,
-                        tgt_lengths,
-                        chunk_start,
-                        chunk_size,
-                        pruning_range_size,
-                        scatter=True,
-                    )
-                _addmm_full_precision_(grad_weight_padded, grad_logits_chunk.T, gathered_hidden[: 2 * chunk_size])
+                grad = torch.mm(grad_logits_chunk, weight_padded)
+                grad_hidden_by_side = grad_joint_hidden.view(2, pair_flattened_size, hidden_dim)
+                grad_hidden_by_side[:, chunk_start : chunk_start + chunk_size].copy_(
+                    grad.view(2, chunk_size, hidden_dim)
+                )
+                _addmm_full_precision_(grad_weight_padded, grad_logits_chunk.T, hidden.to(grad_logits_dtype))
                 continue
 
-            for half_index, row_start in enumerate((chunk_start, student_hidden_offset + chunk_start)):
+            for half_index, row_start in enumerate(half_starts):
                 grad_logits_half = grad_logits_chunk[half_index * chunk_size : (half_index + 1) * chunk_size]
-                grad_joint_hidden_rows = grad_joint_hidden_flat[row_start : row_start + chunk_size]
+                grad_joint_hidden_rows = grad_joint_hidden[row_start : row_start + chunk_size]
                 if grad_joint_hidden_rows.dtype == grad_logits_dtype:
                     torch.mm(grad_logits_half, weight_padded, out=grad_joint_hidden_rows)
                 else:
@@ -1373,7 +1102,7 @@ def _rnnt_joint_fused_vocab_consistency_bwd_chunked(
                 _addmm_full_precision_(
                     grad_weight_padded,
                     grad_logits_half.T,
-                    joint_hidden_flat[row_start : row_start + chunk_size].to(grad_logits_dtype),
+                    joint_hidden[row_start : row_start + chunk_size].to(grad_logits_dtype),
                 )
 
     grad_weight = grad_weight_padded[:vocab_size].to(weight.dtype)
@@ -1536,7 +1265,6 @@ def _paired_grad_logits(
     grad_consistency_kl,
     targets,
     row_mask,
-    mask_logits,
     vocab_offsets,
     vocab_size: tl.constexpr,
     blank_id: tl.constexpr,
@@ -1550,15 +1278,18 @@ def _paired_grad_logits(
     Terms are grouped by probabilities with per-row coefficients to keep few [rows, vocab] tensors alive.
     Gradients are zero for invalid rows and padded vocabulary columns without masking the [rows, vocab] outputs:
     probabilities are zero there (+inf log-sum-exp, -inf logits), upstream gradients of invalid rows are zero.
-    The logits are masked only if `mask_logits` is set (a scalar, computed for the tile): for the padded vocabulary
-    columns, and for all invalid rows if the tile contains the rows of an excluded utterance, see
-    `_has_excluded_rows` (the recomputed logits of these rows can be non-finite: NaN probabilities for +inf
-    log-sum-exp). Masking each tile makes the chunked backward ~1% slower (RTX A6000, vocab 1025).
     """
-    if mask_logits:
-        logits_mask = row_mask[:, None] & (vocab_offsets < vocab_size)[None, :]
-        teacher_logits = tl.where(logits_mask, teacher_logits, -float("inf"))
-        student_logits = tl.where(logits_mask, student_logits, -float("inf"))
+    # A pair with zero RNN-T gradients can still receive a gradient from the consistency loss.
+    row_mask = row_mask & (
+        (teacher_grad_target != 0)
+        | (student_grad_target != 0)
+        | (teacher_grad_blank != 0)
+        | (student_grad_blank != 0)
+        | (grad_consistency_kl != 0)
+    )
+    logits_mask = row_mask[:, None] & (vocab_offsets < vocab_size)[None, :]
+    teacher_logits = tl.where(logits_mask, teacher_logits, -float("inf"))
+    student_logits = tl.where(logits_mask, student_logits, -float("inf"))
     teacher_lse = tl.where(row_mask, teacher_lse, float("inf"))
     student_lse = tl.where(row_mask, student_lse, float("inf"))
     consistency_coef = (0.5 if SYMMETRICAL else 1.0) * grad_consistency_kl
@@ -1583,36 +1314,3 @@ def _paired_grad_logits(
     student_grad_logits += tl.where(is_target_col, student_grad_target[:, None], 0.0)
     student_grad_logits += tl.where(is_blank_col, student_grad_blank[:, None], 0.0)
     return teacher_grad_logits, student_grad_logits
-
-
-@triton.jit
-def _has_excluded_rows(lattice_offsets, row_mask, src_lengths_ptr, max_src_len, max_tgt_len_plus_1):
-    """
-    Whether the tile contains a row of an utterance with zero source length (scalar): backward excludes
-    the utterances without upstream gradients by their source lengths, see `_exclude_utterances_without_grad`
-    """
-    batch_index = lattice_offsets // (max_src_len * max_tgt_len_plus_1)
-    source_length = tl.load(src_lengths_ptr + batch_index, mask=row_mask, other=1)
-    return tl.min(source_length, axis=0) == 0
-
-
-@triton.jit
-def _load_targets_unmasked(lattice_offsets, targets_ptr, lattice_size, max_src_len, max_tgt_len_plus_1):
-    """
-    Target labels for flat offsets in the [B, T, U+1] lattice without a masked load: the index is clamped in-bounds,
-    labels at positions without a target are arbitrary (callers zero their target gradients).
-    Used by the backward kernels for all Triton versions. Workaround for Triton 3.7: when the labels from a masked
-    load (`_load_lattice_rows`) are broadcast against the vocabulary block, the kernels can't be compiled
-    ("PassManager::run failed": `TritonGPURemoveLayoutConversions` fails with "'tt.load' op failed to verify that
-    mask type matches ptr type") for the tiles of 32+ rows with 2+ warps, i.e., for all production configs.
-    """
-    max_tgt_len = max_tgt_len_plus_1 - 1
-    clamped_offsets = tl.minimum(lattice_offsets, lattice_size - 1)
-    batch_index = clamped_offsets // (max_src_len * max_tgt_len_plus_1)
-    target_index = tl.minimum(clamped_offsets % max_tgt_len_plus_1, max_tgt_len - 1)
-    if max_tgt_len > 0:
-        targets = tl.load(targets_ptr + batch_index * max_tgt_len + target_index)
-    else:
-        # empty targets tensor: nothing to load
-        targets = tl.zeros_like(target_index).to(targets_ptr.dtype.element_ty)
-    return targets

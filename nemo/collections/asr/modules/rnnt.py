@@ -35,13 +35,11 @@ from omegaconf import DictConfig
 from nemo.collections.asr.modules import rnnt_abstract
 from nemo.collections.asr.parts.submodules import stateless_net
 from nemo.collections.asr.parts.turbo_transducer.rnnt_consistency import rnnt_logprobs_with_consistency
-from nemo.collections.asr.parts.turbo_transducer.rnnt_joint_fused_vocab import (
-    rnnt_joint_fused_vocab,
-    rnnt_joint_fused_vocab_with_consistency,
-)
+from nemo.collections.asr.parts.turbo_transducer.rnnt_joint_fused_vocab import PackedLattice
 from nemo.collections.asr.parts.turbo_transducer.rnnt_pruning import rnnt_pruning_range_starts
 from nemo.collections.asr.parts.turbo_transducer.types import (
     JointLossInputs,
+    TransducerLossInputs,
     TurboJointKernelConfig,
     TurboJointKernelType,
     TurboJointPruningConfig,
@@ -1327,7 +1325,7 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
             The following key-value pairs are supported:
 
             type: kernel type. None (default) disables the turbo kernel; `fused_vocab` fuses the vocabulary
-                projection with log-softmax.
+                projection with log-softmax over packed Joint hidden states.
 
             backend: `triton` (default), the only implemented backend. `cutile` is reserved for the planned
                 cuTile backend and raises `NotImplementedError`.
@@ -1347,15 +1345,15 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
                 is logged if pruning is enabled.
                 With pruning, the Joint is evaluated only for `range_size` contiguous target positions per frame.
                 `type`: None (default) disables pruning. `backward` computes the full forward pass and selects
-                the positions by the gradient of the loss: the loss value is exact, its gradient is approximated,
-                the backward pass is faster. `two_pass` selects the positions by a forward pass without gradient
+                the positions by the gradient of the loss: the loss value is exact, its gradient is approximated.
+                `two_pass` selects the positions by a forward pass without gradient
                 (and without dropout), then evaluates the Joint only for them: the loss is the loss of the pruned
-                lattice with the exact gradient, the memory for the activations is several times lower.
+                lattice with the exact gradient. Only the selected hidden states are retained.
                 `range_size` is required if `type` is set (at least 2 for `two_pass`). `start_step` is the first
                 optimizer step with pruning (None or non-positive: prune from the first step).
                 Pruning is applied only in training mode.
 
-            Incompatible with `fuse_loss_wer`, `preserve_memory` and extra outputs (e.g., TDT durations).
+            Incompatible with `fuse_loss_wer`, `preserve_memory`, enabled Joint adapters and extra outputs (e.g., TDT durations).
 
         fuse_loss_wer: Optional bool, set to False by default.
 
@@ -1613,6 +1611,8 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
             raise NotImplementedError(
                 f"Consistency loss is not supported for the turbo kernel `{self._turbo_kernel_type}`"
             )
+        if self.get_enabled_adapters():
+            raise ValueError("Packed joint scoring does not support enabled joint adapters")
 
         encoder_output_projected = self.project_encoder(encoder_outputs.transpose(1, 2))  # [B, T, H]
         predictor_output_projected = self.project_prednet(decoder_outputs.transpose(1, 2))  # [B, U+1, H]
@@ -1634,23 +1634,21 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
         if self._turbo_kernel_type is not TurboJointKernelType.FUSED_VOCAB:
             raise NotImplementedError(f"Turbo kernel `{self._turbo_kernel_type}` is not implemented")
 
-        vocab_projection = self.joint_net[-1]
-        kernel_kwargs = dict(
-            targets=transcripts,
-            tgt_lengths=transcript_lengths,
-            src_lengths=encoder_lengths,
-            weight=vocab_projection.weight,
-            bias=vocab_projection.bias,
-            blank_id=blank_id,
-            backend=self._turbo_kernel_cfg.backend,
-            use_high_precision_mm=self._turbo_kernel_cfg.use_high_precision_mm,
-            mm_full_precision=self._turbo_kernel_cfg.mm_full_precision,
-            input_grad_full_precision=self._turbo_kernel_cfg.input_grad_full_precision,
-            weight_grad_full_precision=self._turbo_kernel_cfg.weight_grad_full_precision,
-            backward_mode=self._turbo_kernel_cfg.backward_mode,
-        )
         pruning = self._get_active_pruning(current_step)
+        batch, time = encoder_output_projected.shape[:2]
+        states = predictor_output_projected.shape[1]
+        if transcripts.shape[0] != batch or (states > 1 and transcripts.shape[1] != states - 1):
+            raise ValueError("Expected one transcript label for each nonterminal predictor state")
+        shape = (batch, time, states)
         full_lattice_loss = None
+        backward = pruning is not None and pruning.pruning_type is TurboJointPruningType.BACKWARD
+        layout = PackedLattice(
+            encoder_lengths,
+            transcript_lengths,
+            shape,
+            backward_width=pruning.range_size if backward else None,
+            paired=compute_consistency,
+        )
         # a range covering all target positions: nothing to prune
         if (
             pruning is not None
@@ -1660,35 +1658,79 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
             pruning_range_starts, full_lattice_loss = self._estimate_pruning_range_starts(
                 encoder_output_projected,
                 predictor_output_projected,
+                layout=layout,
                 range_size=pruning.range_size,
                 paired=compute_consistency,
-                kernel_kwargs=kernel_kwargs,
+                targets=transcripts,
             )
-            kernel_kwargs["pruning_range_starts"] = pruning_range_starts
-            kernel_kwargs["joint_hidden"] = self._joint_hidden_after_projection(
-                encoder_output_projected,
-                predictor_output_projected,
-                pruning_range_starts=pruning_range_starts,
-                pruning_range_size=pruning.range_size,
+            layout = PackedLattice(
+                encoder_lengths,
+                transcript_lengths,
+                shape,
+                pruning_range_starts,
+                pruning.range_size,
+                paired=compute_consistency,
+            )
+        scores = self._packed_logprobs_after_projection(
+            encoder_output_projected,
+            predictor_output_projected,
+            transcripts,
+            layout,
+            compute_consistency=compute_consistency,
+            consistency_symmetrical=consistency_symmetrical,
+        )
+        return JointLossInputs(*scores, full_lattice_loss=full_lattice_loss)
+
+    def _packed_logprobs_after_projection(
+        self,
+        encoder,
+        predictor,
+        transcripts,
+        layout,
+        *,
+        compute_consistency=False,
+        consistency_symmetrical=True,
+        deterministic=False,
+    ) -> TransducerLossInputs:
+        """Score packed rows from projected encoder and predictor states."""
+        from nemo.collections.asr.parts.triton.rnnt_joint import packed_joint_logprobs
+        from nemo.core.utils.optional_libs import TRITON_AVAILABLE
+
+        if not TRITON_AVAILABLE:
+            raise RuntimeError("Triton is required for the packed joint")
+        layers = self.joint_net
+        activations = {torch.nn.ReLU: "relu", torch.nn.Sigmoid: "sigmoid", torch.nn.Tanh: "tanh"}
+        if (
+            type(layers) is not torch.nn.Sequential
+            or tuple(map(type, layers))[1:] not in ((torch.nn.Linear,), (torch.nn.Dropout, torch.nn.Linear))
+            or type(layers[0]) not in activations
+        ):
+            raise ValueError("The packed joint requires ReLU, Sigmoid or Tanh, optional Dropout, and Linear")
+        output = layers[-1]
+        if self.num_extra_outputs or output.out_features != self.num_classes_with_blank:
+            raise ValueError("The packed joint output must include every label and the blank in the final column")
+        dropout = layers[1] if len(layers) == 3 else None
+        if self.training and self.masking_prob > 0 and not deterministic:
+            predictor_mask = (torch.rand(predictor.shape[:2]) > self.masking_prob).to(
+                predictor.device, non_blocking=True
             )
         else:
-            is_backward_pruning = pruning is not None and pruning.pruning_type is TurboJointPruningType.BACKWARD
-            kernel_kwargs["backward_pruning_range_size"] = pruning.range_size if is_backward_pruning else None
-            kernel_kwargs["joint_hidden"] = self._joint_hidden_after_projection(
-                encoder_output_projected, predictor_output_projected
-            )
-        if compute_consistency:
-            target_logprobs, blank_logprobs, consistency_kl = rnnt_joint_fused_vocab_with_consistency(
-                consistency_symmetrical=consistency_symmetrical, **kernel_kwargs
-            )
-        else:
-            target_logprobs, blank_logprobs = rnnt_joint_fused_vocab(**kernel_kwargs)
-            consistency_kl = None
-        return JointLossInputs(
-            target_logprobs=target_logprobs,
-            blank_logprobs=blank_logprobs,
-            consistency_kl=consistency_kl,
-            full_lattice_loss=full_lattice_loss,
+            predictor_mask = torch.ones(predictor.shape[:2], dtype=torch.bool, device=predictor.device)
+
+        return packed_joint_logprobs(
+            encoder,
+            predictor,
+            transcripts,
+            layout,
+            output.weight,
+            output.bias,
+            activations[type(layers[0])],
+            dropout.p if dropout is not None and dropout.training and not deterministic else 0.0,
+            self._vocab_size,
+            self._turbo_kernel_cfg,
+            predictor_mask,
+            consistency=compute_consistency,
+            symmetrical=consistency_symmetrical,
         )
 
     @typecheck()
@@ -1994,40 +2036,6 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
 
         return inp
 
-    def _joint_hidden_after_projection(
-        self,
-        f: torch.Tensor,
-        g: torch.Tensor,
-        pruning_range_starts: Optional[torch.Tensor] = None,
-        pruning_range_size: Optional[int] = None,
-        deterministic: bool = False,
-    ) -> torch.Tensor:
-        """
-        Compute the Joint hidden (input of the vocabulary projection, the last module of `joint_net`)
-        from the projected encoder/predictor outputs.
-
-        Args:
-            f, g, pruning_range_starts, pruning_range_size: see `_joint_input_after_projection`
-            deterministic: do not apply dropout and the random masking of the predictor output
-
-        Returns:
-            Joint hidden of shape [B, T, U, H]; with pruning ranges - [B, T, pruning_range_size, H]
-        """
-        joint_hidden = self._joint_input_after_projection(
-            f,
-            g,
-            pruning_range_starts=pruning_range_starts,
-            pruning_range_size=pruning_range_size,
-            deterministic=deterministic,
-        )
-        # all modules except the vocabulary projection: activation and dropout
-        for layer_index in range(len(self.joint_net) - 1):
-            layer = self.joint_net[layer_index]
-            if deterministic and isinstance(layer, torch.nn.Dropout):
-                continue
-            joint_hidden = layer(joint_hidden)
-        return joint_hidden
-
     def _joint_logits_after_projection(self, f: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
         """
         Compute raw Joint logits (before log-softmax and temperature scaling) from the projected
@@ -2045,7 +2053,13 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
         return self._turbo_kernel_cfg.get_active_pruning(current_step)
 
     def _estimate_pruning_range_starts(
-        self, f: torch.Tensor, g: torch.Tensor, range_size: int, paired: bool, kernel_kwargs: Dict[str, Any]
+        self,
+        f: torch.Tensor,
+        g: torch.Tensor,
+        range_size: int,
+        paired: bool,
+        targets: torch.Tensor,
+        layout: PackedLattice,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         The first pass of the two-pass pruning: evaluate the Joint for the full lattice without gradient,
@@ -2057,21 +2071,19 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
             g: Output of the Decoder model after projection, [B, U+1, H]
             range_size: number of target positions in a pruning range
             paired: one range for each pair of frames of the halves of a double batch (consistency loss)
-            kernel_kwargs: arguments of the Joint kernel (without the Joint hidden and pruning)
+            targets: transcript token IDs [B, U]
 
         Returns:
             starts of the pruning ranges, [B, T] ([B // 2, T] if `paired`),
             and the RNN-T loss of the full lattice for each utterance, [B]
         """
         with torch.no_grad():
-            target_logprobs, blank_logprobs = rnnt_joint_fused_vocab(
-                joint_hidden=self._joint_hidden_after_projection(f, g, deterministic=True), **kernel_kwargs
-            )
+            scores = self._packed_logprobs_after_projection(f, g, targets, layout, deterministic=True)
             return rnnt_pruning_range_starts(
-                target_logprobs=target_logprobs,
-                blank_logprobs=blank_logprobs,
-                src_lengths=kernel_kwargs["src_lengths"],
-                tgt_lengths=kernel_kwargs["tgt_lengths"],
+                target_logprobs=scores.target_logprobs,
+                blank_logprobs=scores.blank_logprobs,
+                src_lengths=layout.src_lengths,
+                tgt_lengths=layout.tgt_lengths,
                 range_size=range_size,
                 paired=paired,
             )

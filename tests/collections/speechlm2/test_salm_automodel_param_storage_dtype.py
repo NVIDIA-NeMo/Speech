@@ -48,6 +48,9 @@ class _LLM(torch.nn.Module):
         self.model = torch.nn.Module()
         self.model.embed_tokens = torch.nn.Embedding(5, 4).to(dtype)
 
+    def get_input_embeddings(self):
+        return self.model.embed_tokens
+
 
 class _Mesh:
     mesh_dim_names = ("dp",)

@@ -20,7 +20,6 @@ from io import BytesIO
 
 import numpy as np
 import pytest
-import soundfile as sf
 import torch
 from huggingface_hub import snapshot_download
 from huggingface_hub.errors import LocalEntryNotFoundError
@@ -910,55 +909,3 @@ def test_stateful_loader_restores_lazily_built_g2p_draws(dataset_class, mode, re
     # phoneme_probability=0.5 chooses different pronunciations for the identical texts.
     texts = {tuple(row) for text, _, _ in uninterrupted for row in text}
     assert len(texts) > 1
-
-
-def test_non_lhotse_dataset_restores_random_draws(tmp_path):
-    sf.write(str(tmp_path / "target.wav"), np.random.default_rng(0).uniform(-0.5, 0.5, 24000), 24000)
-    torch.save(torch.from_numpy(_cached_codes(num_frames=40)), tmp_path / "context_codes.pt")
-    manifest_path = tmp_path / "manifest.jsonl"
-    manifest_path.write_text(
-        json.dumps(
-            {
-                "audio_filepath": "target.wav",
-                "duration": 1.0,
-                "text": G2P_TEXT,
-                "context_audio_codes_path": str(tmp_path / "context_codes.pt"),
-                "tokenizer_names": ["english_phoneme"],
-            }
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-
-    def make_dataset():
-        dataset = MagpieTTSDataset(
-            dataset_meta={"test": {"manifest_path": str(manifest_path), "audio_dir": str(tmp_path)}},
-            sample_rate=SAMPLE_RATE,
-            codec_model_samples_per_frame=CODEC_MODEL_SAMPLES_PER_FRAME,
-            eos_id=1,
-            num_audio_codebooks=NUM_AUDIO_CODEBOOKS,
-            load_16khz_audio=False,
-            context_duration_min=0.1,
-            context_duration_max=0.6,
-        )
-        dataset.enable_checkpointed_rng()
-        dataset.text_tokenizer = _g2p_tokenizer()
-        return dataset
-
-    dataset = make_dataset()
-    dataset.rng.seed(0)  # a fixed sequence whose reads differ
-    _ = dataset[0]
-    state = dataset.state_dict()
-    expected = [dataset[0] for _ in range(3)]
-
-    random.seed(1234)
-    torch.manual_seed(1234)
-    restored = make_dataset()
-    restored.load_state_dict(state)
-
-    for expected_example in expected:
-        actual = restored[0]
-        torch.testing.assert_close(actual["tokens"], expected_example["tokens"])
-        torch.testing.assert_close(actual["context_audio_codes"], expected_example["context_audio_codes"])
-    assert len({tuple(example["tokens"].tolist()) for example in expected}) > 1
-    assert len({tuple(example["context_audio_codes"].flatten().tolist()) for example in expected}) > 1

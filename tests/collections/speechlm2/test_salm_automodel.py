@@ -225,6 +225,16 @@ def test_salm_automodel_forward_enters_configured_te_fp8_context():
     assert events == ["enter", "forward", "exit"]
 
 
+@pytest.mark.parametrize("te_fp8, expected", [(None, 1), (object(), 16)])
+def test_salm_automodel_packed_token_alignment_covers_fp8_weight_gradient_gemm(te_fp8, expected):
+    model = SALMAutomodel.__new__(SALMAutomodel)
+    LightningModule.__init__(model)
+    model.llm = torch.nn.Module()
+    model.llm.backend = type("Backend", (), {"te_fp8": te_fp8})()
+
+    assert model._packed_token_alignment() == expected
+
+
 @pytest.mark.gpu
 def test_salm_automodel_backward_does_not_enter_te_fp8_context(monkeypatch):
     events = []

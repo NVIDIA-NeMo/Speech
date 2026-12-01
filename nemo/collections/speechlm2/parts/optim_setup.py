@@ -103,6 +103,8 @@ def configure_optimizers_exclude_norm_from_wd(model: LightningModule):
     * (optional) ``prevent_freeze_params`` with a list of regex patterns for keeping specific parameters trainable.
     * (optional) ``lr_scheduler`` with hydra-style ``_target_`` pointing to LR scheduler class.
 
+    ``lr_multipliers`` is not supported here and raises ``ValueError``.
+
     Returns:
         PyTorch Lightning Trainer-compatible dict with structure::
 
@@ -113,6 +115,11 @@ def configure_optimizers_exclude_norm_from_wd(model: LightningModule):
     """
     assert hasattr(model, "cfg"), "Expected `model.cfg` attribute to exist."
     assert "optimizer" in model.cfg, "Expected `model.cfg` to contain 'optimizer' configuration."
+    if model.cfg.get("lr_multipliers", None):
+        raise ValueError(
+            "lr_multipliers cannot be combined with excluding normalization and bias parameters from weight decay "
+            "(exclude_norm_from_wd); set exclude_norm_from_wd: false to use lr_multipliers."
+        )
 
     # 1. Identify trainable parameters using the standard freezing logic
     trainable_params_gen = freeze_and_subset(

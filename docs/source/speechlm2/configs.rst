@@ -522,7 +522,8 @@ Model Parameters
   also set that group's weight decay, e.g. ``{"perception\\..*": {lr_multiplier: 3.0, weight_decay: 0.0}}``.
   Either key is optional: a missing ``lr_multiplier`` means ``1.0`` and a missing or ``null``
   ``weight_decay`` keeps the optimizer's value. Unknown keys and a negative or non-finite ``weight_decay``
-  raise an error.
+  raise an error. Models that exclude normalization and bias parameters from weight decay
+  (``exclude_norm_from_wd: true``, the ``DuplexEARTTS`` default) reject ``lr_multipliers``.
 - **pe_encoder_path**: Path to a standalone ParallelExpertEncoder ``.nemo`` bundle (or a pretrained model
   id) to mount as the perception encoder. Optional **pe_encoder_overrides** adjust the bundle's runtime
   settings, not its architecture: the speaker-feature contract, normalization, chunking, and

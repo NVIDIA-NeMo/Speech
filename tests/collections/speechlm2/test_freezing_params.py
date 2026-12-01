@@ -297,3 +297,18 @@ def test_configure_optimizers_group_weight_decay_updates(group_weight_decay, exp
     assert torch.allclose(model.linear.weight, torch.full_like(model.linear.weight, expected_linear))
     assert torch.allclose(model.linear.bias, torch.full_like(model.linear.bias, expected_linear))
     assert torch.allclose(model.conv.weight, torch.full_like(model.conv.weight, 0.95))
+
+
+@pytest.mark.parametrize("spec", [{"weight_decay": 0.0}, {"weight_decay": -1.0}, 2.0])
+def test_norm_excluding_optimizer_rejects_lr_multipliers(monkeypatch, spec):
+    from nemo.collections.speechlm2.models.duplex_ear_tts import DuplexEARTTS
+    from nemo.collections.speechlm2.parts import optim_setup
+
+    def instantiate(*args, **kwargs):
+        raise AssertionError("the optimizer must not be constructed")
+
+    monkeypatch.setattr(optim_setup, "safe_instantiate", instantiate)
+    model = _weight_decay_model(spec)  # no exclude_norm_from_wd: DuplexEARTTS defaults to the norm-excluding path
+
+    with pytest.raises(ValueError, match="lr_multipliers cannot be combined with .*exclude_norm_from_wd"):
+        DuplexEARTTS.configure_optimizers(model)

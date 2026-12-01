@@ -74,6 +74,22 @@ def prepare_native_export_model_config(model_cfg: dict) -> dict:
     return model_cfg
 
 
+def _transformer_engine_extra_state_keys(model: torch.nn.Module) -> set[str]:
+    """Return the state-dict keys of Transformer Engine modules' ``_extra_state``.
+
+    A module counts when a class in its MRO is defined in the ``transformer_engine`` package and implements
+    ``get_extra_state`` (TE base modules, attention and fusible ops), so this works without importing TE.
+    """
+    keys = set()
+    for name, module in model.named_modules():
+        if any(
+            cls.__module__.startswith("transformer_engine.") and "get_extra_state" in vars(cls)
+            for cls in type(module).__mro__
+        ):
+            keys.add(f"{name}._extra_state" if name else "_extra_state")
+    return keys
+
+
 def load_checkpoint(model: torch.nn.Module, checkpoint_path: str, checkpoint_format: str = "lightning") -> None:
     if checkpoint_format == "nemo_rl":
         from nemo.collections.speechlm2.parts.weight_loading import load_nemo_rl_checkpoint
@@ -87,10 +103,12 @@ def load_checkpoint(model: torch.nn.Module, checkpoint_path: str, checkpoint_for
 
         # Transformer Engine ``_extra_state`` (FP8 scaling metadata, not weights) differs in size between an
         # FP8-trained checkpoint and a fresh model and is not exported, so it is neither loaded nor required.
-        state_dict = {"state_dict": {k: v for k, v in model.state_dict().items() if not k.endswith("_extra_state")}}
+        # Every other key, including other modules' extra state, must load.
+        skipped = _transformer_engine_extra_state_keys(model)
+        state_dict = {"state_dict": {k: v for k, v in model.state_dict().items() if k not in skipped}}
         load(state_dict, checkpoint_id=checkpoint_path)
         missing, unexpected = model.load_state_dict(state_dict["state_dict"], strict=False)
-        missing = [k for k in missing if not k.endswith("_extra_state")]
+        missing = [k for k in missing if k not in skipped]
         if missing or unexpected:
             raise RuntimeError(
                 f"{len(missing)} missing / {len(unexpected)} unexpected keys: {(missing or unexpected)[:3]}"

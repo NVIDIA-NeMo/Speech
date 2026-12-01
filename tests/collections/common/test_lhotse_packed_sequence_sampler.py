@@ -1803,3 +1803,15 @@ def test_dp_balanced_packing_documented_example_builds(tmp_path, _clean_worker_e
         sampler = loader.dataset.sampler
         assert (sampler.dp_rank, sampler.dp_world_size, sampler.dp_balance_quadratic_factor) == (rank, 2, 72000)
 
+
+def test_dp_balanced_packing_benchmark_reports_measured_and_retained_numbers(_clean_worker_env):
+    from scripts.dataloading.benchmark_dp_balanced_packing import format_rows, run_benchmark
+
+    rows = run_benchmark(world_sizes=[2], num_examples=40, batch_tokens=256, hidden=32, heads=2, threads=1)
+
+    assert [row["mode"] for row in rows] == ["off", "dp, tokens", "dp, q=256"]
+    for row in rows:
+        assert 0 < row["retained"] <= row["examples"] == 40
+        assert row["steps"] > 0 and row["compute_s"] > 0 and row["tokens_per_s"] > 0 and row["sampler_s_per_step"] > 0
+    assert all(row["retained"] == 40 for row in rows[1:])  # DP-balanced packing keeps every example here
+    assert format_rows(rows).count("\n") == len(rows) + 1

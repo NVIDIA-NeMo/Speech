@@ -765,7 +765,9 @@ To enable bucketing, set ``batch_size: null`` and use the following options:
   (with ``drop_last: true`` it is dropped unless every batch is full). With ``drop_last: false``, the last step takes
   every remaining example that fits under the hard caps, ignoring the cost target; only examples that fit in no batch
   of the last step are dropped, with a warning. Every dataloading worker packs whole global steps, so the sampler's
-  CPU cost grows with ``world_size``; a larger ``packing_buffer_size`` improves the fill. A complete example:
+  CPU cost grows with ``world_size``; a larger ``packing_buffer_size`` improves the fill.
+  ``scripts/dataloading/benchmark_dp_balanced_packing.py`` measures sampler time, retained examples and per-rank layer
+  compute with the option off and on for given world sizes. A complete example:
 
   .. code-block:: yaml
 

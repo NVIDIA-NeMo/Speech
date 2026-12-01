@@ -35,6 +35,7 @@ from nemo.collections.asr.modules.transformer.transformer_utils import get_nemo_
 from nemo.collections.asr.parts.packed_sequence import pack_encoder_output
 from nemo.collections.asr.parts.submodules.packed_attention import PackedAttentionContext
 from nemo.collections.common.parts.transformer_utils import transformer_weights_init
+from nemo.core.classes import ModelPT
 from nemo.core.optim.muon import Muon
 
 _FUSED_BLOCKS = dict(
@@ -167,6 +168,90 @@ class TestTransformerDecoderBlockComposition:
         output, _ = attention(queries, keys, values, mask)
         expected, _ = reference(queries, keys, values, mask)
         torch.testing.assert_close(output, expected)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("strict", [True, False])
+    @pytest.mark.parametrize(
+        "target, source, extra",
+        [
+            (dict(), dict(), "qkv_net"),
+            (dict(), dict(), "kv_net"),
+            (dict(fused_qkv=True), dict(), "kv_net"),
+            (dict(fused_kv=True), dict(), "qkv_net"),
+            (dict(fused_qkv=True), dict(), "qkv_net"),
+            (dict(fused_kv=True), dict(), "kv_net"),
+            (dict(), dict(fused_kv=True), "qkv_net"),
+            (dict(fused_qkv=True), dict(fused_kv=True), "qkv_net"),
+            (dict(fused_kv=True), dict(fused_kv=True), "qkv_net"),
+        ],
+    )
+    def test_projection_layouts_in_one_state_dict_are_refused(self, target, source, extra, strict):
+        # the entries of one layout plus a fused entry for the same rows: no layout takes precedence over the other
+        state = MultiHeadAttention(16, 2, **source).state_dict()
+        fused = MultiHeadAttention(16, 2, fused_qkv=extra == "qkv_net", fused_kv=extra == "kv_net").state_dict()
+        state.update({name: torch.full_like(value, 7.0) for name, value in fused.items() if name.startswith(extra)})
+        attention = MultiHeadAttention(16, 2, **target)
+        with pytest.raises(RuntimeError, match="hold the same projections"):
+            attention.load_state_dict(state, strict=strict)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("strict", [True, False])
+    @pytest.mark.parametrize("leaf", ["weight", "bias"])
+    @pytest.mark.parametrize(
+        "source, target, rows",
+        [
+            # the wrong row counts of the parts add up to the row count of the fused projection
+            (dict(), dict(fused_qkv=True), dict(query_net=12, key_net=20)),
+            (dict(), dict(fused_kv=True), dict(key_net=12, value_net=20)),
+            (dict(fused_kv=True), dict(fused_qkv=True), dict(kv_net=40, query_net=8)),
+            (dict(fused_qkv=True), dict(), dict(qkv_net=45)),
+            (dict(fused_qkv=True), dict(fused_kv=True), dict(qkv_net=51)),
+        ],
+    )
+    def test_projection_layouts_check_the_shapes_they_convert(self, source, target, rows, leaf, strict):
+        state = MultiHeadAttention(16, 2, **source).state_dict()
+        for name, count in rows.items():
+            state[f"{name}.{leaf}"] = torch.zeros(count, 16) if leaf == "weight" else torch.zeros(count)
+        attention = MultiHeadAttention(16, 2, **target)
+        with pytest.raises(RuntimeError, match=f"{next(iter(rows))} has shape"):
+            attention.load_state_dict(state, strict=strict)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "target, exclude, restored, untouched",
+        [
+            (dict(), "key_net", ["query_net", "value_net"], ["key_net"]),
+            (dict(fused_qkv=True), "key_net", None, None),
+            (dict(fused_kv=True), "value_net", None, None),
+            # the query is not part of the fused key-value projection
+            (dict(fused_kv=True), "query_net", ["kv_net"], ["query_net"]),
+            (dict(fused_qkv=True), "_net", [], ["qkv_net"]),
+        ],
+    )
+    def test_fused_projections_are_not_restored_in_part(self, target, exclude, restored, untouched):
+        """The include and exclude filters of ``init_from_ptl_ckpt``, which load non-strictly."""
+        torch.manual_seed(0)
+        model = torch.nn.Module()
+        model.attention = MultiHeadAttention(16, 2, **target)
+        reference = MultiHeadAttention(16, 2, **target)
+        checkpoint = {f"attention.{name}": value for name, value in MultiHeadAttention(16, 2).state_dict().items()}
+        reference.load_state_dict({name.removeprefix("attention."): value for name, value in checkpoint.items()})
+        before = {name: value.clone() for name, value in model.attention.state_dict().items()}
+
+        def restore():
+            # the filter is a method of ModelPT that needs nothing of a model but its state dict
+            ModelPT.load_part_of_state_dict(model, checkpoint, include=["attention"], exclude=[exclude])
+
+        if restored is None:
+            with pytest.raises(RuntimeError, match="cannot be restored in part"):
+                restore()
+            return
+        restore()
+        after, expected = model.attention.state_dict(), reference.state_dict()
+        for name in [*restored, "out_projection"]:
+            torch.testing.assert_close(after[f"{name}.weight"], expected[f"{name}.weight"], msg=name)
+        for name in untouched:
+            torch.testing.assert_close(after[f"{name}.weight"], before[f"{name}.weight"], msg=name)
 
     @pytest.mark.unit
     def test_fused_projections_are_single_matrices_for_muon(self):

@@ -333,20 +333,35 @@ class MultiHeadAttention(nn.Module):
             )
         return self.query_net(queries), self.key_net(keys), self.value_net(values)
 
-    def _load_from_state_dict(self, state_dict: dict[str, torch.Tensor], prefix: str, *args, **kwargs) -> None:
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, torch.Tensor],
+        prefix: str,
+        local_metadata: dict,
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
         # a checkpoint of another projection layout holds the same weights under other names:
-        # split the fused entries this module does not hold, then join the ones it holds
-        for leaf in ("weight", "bias"):
-            for fused, parts in _FUSED_PROJECTIONS.items():
-                key = f"{prefix}{fused}.{leaf}"
-                if getattr(self, fused) is None and key in state_dict:
-                    chunks = state_dict.pop(key).chunk(len(parts))
-                    state_dict.update({f"{prefix}{part}.{leaf}": chunk for part, chunk in zip(parts, chunks)})
-            for fused, parts in _FUSED_PROJECTIONS.items():
-                keys = [f"{prefix}{part}.{leaf}" for part in parts]
-                if getattr(self, fused) is not None and all(key in state_dict for key in keys):
-                    state_dict[f"{prefix}{fused}.{leaf}"] = torch.cat([state_dict.pop(key) for key in keys])
-        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+        # split the fused entries this module does not hold, then join the ones it holds.
+        # What cannot be converted is an error also for a non-strict load, which would otherwise skip it silently.
+        held = next((fused for fused in _FUSED_PROJECTIONS if getattr(self, fused) is not None), None)
+        names = (*_FUSED_PROJECTIONS, *_FUSED_PROJECTIONS["qkv_net"])
+        for leaf, columns in (("weight", (self.hidden_size,)), ("bias", ())):
+            entries = {
+                name: state_dict[f"{prefix}{name}.{leaf}"] for name in names if f"{prefix}{name}.{leaf}" in state_dict
+            }
+            converted, error = _convert_projection_entries(entries, held, self.hidden_size, columns)
+            if error is not None:
+                error_msgs.append(f"{type(self).__name__} {prefix}*.{leaf}: {error}")
+                continue
+            for name in entries:
+                del state_dict[f"{prefix}{name}.{leaf}"]
+            state_dict.update({f"{prefix}{name}.{leaf}": tensor for name, tensor in converted.items()})
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
 
     def forward(self, queries, keys, values, attention_mask):
 
@@ -558,6 +573,68 @@ class AttentionBridge(torch.nn.Module):
             return M, ortho_loss
         else:
             return M
+
+
+def _convert_projection_entries(
+    entries: dict[str, torch.Tensor], held: str | None, hidden_size: int, columns: tuple[int, ...]
+) -> tuple[dict[str, torch.Tensor], str | None]:
+    """
+    Convert the projection weights (or biases) of a state dict to the layout of the module that loads them.
+
+    Args:
+        entries: projection name (``query_net``, ``key_net``, ``value_net``, ``qkv_net``, ``kv_net``) -> tensor,
+            as far as the state dict has them.
+        held: the fused projection of the loading module, ``None`` for separate projections.
+        hidden_size: rows of one separate projection.
+        columns: shape after the row axis, ``(hidden_size,)`` for weights and ``()`` for biases.
+
+    Returns:
+        The entries under the names of the loading module and ``None``, or the unchanged entries and
+        the reason why they cannot be converted.
+        Entries that need no conversion pass through unchecked; the regular load reports them.
+    """
+
+    def wrong_shape(name: str) -> str | None:
+        expected = (hidden_size * len(_FUSED_PROJECTIONS.get(name, (name,))), *columns)
+        if not torch.is_tensor(entries[name]):
+            return f"{name} is a {type(entries[name]).__name__}, a conversion to another layout needs a tensor"
+        if tuple(entries[name].shape) == expected:
+            return None
+        return f"{name} has shape {tuple(entries[name].shape)}, a conversion to another layout needs {expected}"
+
+    for fused, parts in _FUSED_PROJECTIONS.items():
+        doubled = [
+            name for name in entries if name != fused and set(_FUSED_PROJECTIONS.get(name, (name,))) & set(parts)
+        ]
+        if fused in entries and doubled:
+            return (
+                entries,
+                f"the state dict has {fused} together with {', '.join(doubled)}, which hold the same projections",
+            )
+    converted = dict(entries)
+    for fused, parts in _FUSED_PROJECTIONS.items():
+        if fused in converted and fused != held:
+            error = wrong_shape(fused)
+            if error is not None:
+                return entries, error
+            converted.update(zip(parts, converted.pop(fused).chunk(len(parts))))
+    if held is not None and held not in converted:
+        parts = _FUSED_PROJECTIONS[held]
+        missing = [part for part in parts if part not in converted]
+        if len(missing) == len(parts):
+            return converted, None
+        if missing:
+            return entries, (
+                f"{held} needs all of {', '.join(parts)}, but the state dict has no {', '.join(missing)}; "
+                f"a fused projection cannot be restored in part"
+            )
+        for part in parts:
+            # the rows of a part are entries of the original state dict or chunks of a checked fused one
+            error = wrong_shape(part) if part in entries else None
+            if error is not None:
+                return entries, error
+        converted[held] = torch.cat([converted.pop(part) for part in parts])
+    return converted, None
 
 
 def _linear_rows(linear: nn.Linear, inputs: torch.Tensor, start: int, stop: int) -> torch.Tensor:

@@ -14,7 +14,7 @@
 # limitations under the License.
 
 from dataclasses import dataclass
-from typing import Dict, Mapping, Optional, Tuple
+from typing import Dict, Mapping, Optional, Sequence, Tuple
 
 import torch
 
@@ -121,12 +121,8 @@ class CompositeLoss(Loss):
         """The scale of the term ``name``."""
         return self.scales.get(name, self.default_scale)
 
-    def _scales_tensor(self, names: list, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
-        """The scales of ``names`` as a device tensor, built once per combination.
-
-        A fresh tensor from the Python floats would be a host-to-device copy in every step,
-        which a CUDA-graph capture of the training step refuses.
-        """
+    def _scales_tensor(self, names: Sequence[str], dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+        """The scales of ``names`` as a tensor on ``device``, built once per names, dtype and device."""
         key = (tuple(names), dtype, device)
         scales = self._scale_tensors.get(key)
         if scales is None:

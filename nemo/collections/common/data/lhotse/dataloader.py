@@ -347,14 +347,14 @@ class LhotseDataLoadingConfig:
     use_stateful_dataloader: bool = False
 
     # DP-balanced packing (packed sequence sampling without bucketing, iterable datasets only). Every data-parallel
-    # rank reads the SAME example stream and packs one global step of ``world_size`` bins, each filled to
-    # ``batch_tokens`` by exact best-fit. The bins are then re-balanced in compute cost
-    # ``n + n^2 / dp_balance_quadratic_factor`` per document of ``n`` tokens (attention is quadratic in the document
-    # length; ``null`` keeps the token-balanced bins), and each rank keeps its own bin and loads data only for it.
-    # The step then lasts as long as its costliest rank instead of the rank that drew the longest documents. No
-    # communication is needed, but every rank must use the same ``num_workers``, ``seed`` and ``shard_seed``, and the
-    # pool must hold a whole global step, so use a larger ``packing_buffer_size``. Every worker packs the whole global
-    # step, so the sampler's CPU cost grows with the data-parallel world size.
+    # rank reads the SAME example stream and packs one global step of ``world_size`` bins under every packed-batch cap
+    # (``batch_tokens`` with ``quadratic_factor``, ``batch_output_tokens``, ``batch_size``). The bins are then
+    # re-balanced in compute cost ``n + n^2 / dp_balance_quadratic_factor`` per document of ``n`` tokens (a soft
+    # target; ``null`` keeps the token-balanced bins), and each rank keeps its own bin and loads data only for it.
+    # Requirements (checked at setup): ``shard_seed`` must be an integer, or ``"randomized"`` with ``num_workers > 0``,
+    # everywhere in ``input_cfg``; every rank must use the same ``num_workers`` and ``seed``; random-offset truncation
+    # is rejected. A finite stream ends on all ranks together; its last fewer-than-``world_size`` examples are dropped.
+    # Every worker packs the whole global step, so the sampler's CPU cost grows with the data-parallel world size.
     dp_balanced_packing: bool = False
     dp_balance_quadratic_factor: Optional[float] = 72000.0
 
@@ -750,6 +750,9 @@ def get_lhotse_dataloader_from_multi_config(
             "force_finite",
             "use_stateful_dataloader",
             "fault_tolerant_audio_loading",
+            # DP-balanced packing replicates the data stream on every rank: a loader-wide setting.
+            "dp_balanced_packing",
+            "dp_balance_quadratic_factor",
             # Indexed dataloading flags must propagate too — otherwise a
             # top-level ``indexed: true`` / ``indexes_root: /tmp/idx`` on the
             # train_ds namespace silently fails to reach sub-configs, and the
@@ -787,6 +790,12 @@ def get_lhotse_dataloader_from_multi_config(
 
     source_samplers, source_use_iterable_dataset = {}, []
     for name, config in configs.items():
+        for k in ("dp_balanced_packing", "dp_balance_quadratic_factor"):
+            if k in config and config[k] != shared_opts[k]:
+                raise ValueError(
+                    f"{k}={config[k]} in the multi_config sub-config '{name}' conflicts with the loader-wide value "
+                    f"{shared_opts[k]}: set {k} at the top level of a multi_config setup only."
+                )
         try:
             expanded_config = make_structured_with_schema_warnings(config)
             for k, v in shared_opts.items():
@@ -835,8 +844,7 @@ def get_lhotse_dataloader_from_multi_config(
         # worker_id, etc. to set a different random seed for each (node, worker) combination.
         # This together with infinite datasets removes the need to split data across nodes/workers.
         # DP-balanced packing replicates the data stream on every rank (each rank then keeps its own bin).
-        balanced = bool(shared_opts.get("dp_balanced_packing", False))
-        stream_rank, stream_world = (0, 1) if balanced else (global_rank, world_size)
+        stream_rank, stream_world = (0, 1) if shared_opts.dp_balanced_packing else (global_rank, world_size)
         _maybe_init_main_process_for_iterable(shared_opts.num_workers, stream_rank, stream_world, shared_opts.seed)
         dloader_kwargs = dict(
             dataset=StatefulIterableDatasetWrapper(dataset=dataset, sampler=sampler),
@@ -913,6 +921,8 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
         config.shard_seed = fixed_seed
 
     _auto_detect_bucketing_and_validate_batch_size(config)
+    if config.dp_balanced_packing:
+        _validate_dp_balanced_packing(config, source_cuts, use_iterable_dataset)
     audio_token_estimator = AudioTokenEstimator.from_config(
         config.audio_token_estimator,
         sample_rate=config.sample_rate,
@@ -1081,8 +1091,6 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
             if packing_buffer_size is None:
                 packing_buffer_size = DEFAULT_PACKING_BUFFER_SIZE
             sampler_kwargs["packing_buffer_size"] = packing_buffer_size
-            if config.dp_balanced_packing:
-                raise ValueError("dp_balanced_packing is implemented for use_bucketing=false only")
         else:
             sampler_kwargs["shuffle_buffer_size"] = config.shuffle_buffer_size
         # Determine the bucket duration bins
@@ -1117,16 +1125,12 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
                 packing_buffer_size = DEFAULT_PACKING_BUFFER_SIZE
             sampler_kwargs["packing_buffer_size"] = packing_buffer_size
             if config.dp_balanced_packing:
-                if not use_iterable_dataset:
-                    raise ValueError("dp_balanced_packing requires an iterable dataset (sampler in the workers)")
                 sampler_kwargs.update(
                     dp_rank=global_rank,
                     dp_world_size=world_size,
                     dp_balance_quadratic_factor=config.dp_balance_quadratic_factor,
                 )
         else:
-            if config.dp_balanced_packing:
-                raise ValueError("dp_balanced_packing requires use_packed_sequence_sampling=true")
             sampler_kwargs["shuffle_buffer_size"] = config.shuffle_buffer_size
         sampler = sampler_cls(
             cuts,
@@ -1559,6 +1563,48 @@ def _cut_text_into_windows(cut, num_tokens: int, tokenizer) -> list:
     return ans
 
 
+def _validate_dp_balanced_packing(config: DictConfig, cuts: CutSet, use_iterable_dataset: bool) -> None:
+    """Reject configurations under which DP-balanced packing would duplicate or skip examples across ranks.
+
+    Every rank must read the identical example stream and pack it the same way, so the packed, non-bucketing sampler
+    must run in the dataloading workers, every seed that orders the stream must be deterministic, and no transform
+    before the sampler may draw from the global RNG (rank-local dataset code advances it differently on each rank).
+    """
+    if config.use_bucketing:
+        raise ValueError(
+            "dp_balanced_packing requires use_bucketing=false (bucketing is enabled explicitly or by "
+            "bucket_duration_bins / bucket_batch_size)"
+        )
+    if not config.use_packed_sequence_sampling:
+        raise ValueError("dp_balanced_packing requires use_packed_sequence_sampling=true")
+    if not use_iterable_dataset:
+        raise ValueError("dp_balanced_packing requires an iterable dataset (sampler in the dataloading workers)")
+    factor = config.dp_balance_quadratic_factor
+    if factor is not None and factor <= 0:
+        raise ValueError(f"dp_balance_quadratic_factor must be positive or null (got {factor})")
+    # "randomized" resolves to a per-worker seed shared by all ranks, but without workers it reads the global RNG.
+    rank_divergent_seeds = {"trng"} if config.num_workers > 0 else {"trng", "randomized"}
+    supported = "an integer or 'randomized'" if config.num_workers > 0 else "an integer (with num_workers=0)"
+    shard_seed = config.shard_seed
+    if not _is_int_seed(shard_seed) and (not isinstance(shard_seed, str) or shard_seed in rank_divergent_seeds):
+        raise ValueError(
+            f"dp_balanced_packing requires shard_seed to be {supported} (got {shard_seed!r}): every rank must read "
+            "the identical example stream."
+        )
+    offending = _find_seeded_nodes(cuts, rank_divergent_seeds, found=[])
+    if offending:
+        raise ValueError(
+            f"dp_balanced_packing requires shard_seed to be {supported} everywhere in the input, but "
+            f"{', '.join(sorted(set(offending)))} would give each rank a different example stream. Fix every "
+            "input_cfg entry that overrides shard_seed."
+        )
+    if config.truncate_duration is not None and config.truncate_offset_type == "random":
+        raise ValueError(
+            "dp_balanced_packing does not support truncate_offset_type='random': random truncation draws from the "
+            "global RNG, which rank-local dataset code advances differently on each rank. Use 'start' or 'end'."
+        )
+
+
 def _validate_iterable_shard_seed(config: DictConfig, cuts: CutSet, world_size: int, sampler_shuffles: bool) -> None:
     """Reject integer shard seeds that make every worker of a non-indexed iterable pipeline yield the same stream.
 
@@ -1641,6 +1687,23 @@ def _find_fixed_order_sources(node, randomized: bool, int_seed_origin: Optional[
             _find_fixed_order_sources(child, randomized=randomized, int_seed_origin=int_seed_origin, found=found)
     elif int_seed_origin is not None and not randomized:
         found.append(int_seed_origin)
+    return found
+
+
+def _find_seeded_nodes(node, seeds: set[str], found: list) -> list:
+    """Collect the reader-graph nodes (sources, blends, shard shufflers) whose seed is one of the string ``seeds``."""
+    if hasattr(node, "data") and not callable(getattr(node, "data")):
+        node = node.data  # unwrap CutSet
+    for attr in ("shard_seed", "seed"):
+        value = getattr(node, attr, None)
+        if isinstance(value, str) and value in seeds:
+            found.append(f"{type(node).__name__}({attr}={value!r})")
+    if isinstance(node, IteratorNode):
+        sources = getattr(node, "sources", None)
+        children = list(sources) if isinstance(sources, (list, tuple)) else [getattr(node, "source", None)]
+        for child in children:
+            if isinstance(child, (IteratorNode, CutSet)):
+                _find_seeded_nodes(child, seeds, found=found)
     return found
 
 

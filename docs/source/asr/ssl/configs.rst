@@ -49,6 +49,7 @@ The new recipes set ``model.quantizer.normalize_codebooks=true`` to normalize co
 forward pass, including when frozen. Keep this option disabled for checkpoints trained with the legacy lookup.
 Lookup normalization and scores use at least float32 precision, even under autocast.
 A batch with no masked targets contributes a differentiable zero loss.
+Codebook coverage and entropy exclude padding in the clean quantizer targets, including in streaming batches.
 
 Audio-noise dataset constructors and factories return the separate noise tensors by default.
 Pass ``return_noise=False`` to omit them; the denoising SSL model opts out automatically.

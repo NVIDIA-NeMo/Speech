@@ -707,6 +707,22 @@ class EncDecMaskedTokenPredModel(SpeechEncDecSelfSupervisedModel):
         processed_signal_length=None,
         apply_mask=False,
     ):
+        return self._forward_with_target_lengths(
+            input_signal=input_signal,
+            input_signal_length=input_signal_length,
+            processed_signal=processed_signal,
+            processed_signal_length=processed_signal_length,
+            apply_mask=apply_mask,
+        )[:4]
+
+    def _forward_with_target_lengths(
+        self,
+        input_signal=None,
+        input_signal_length=None,
+        processed_signal=None,
+        processed_signal_length=None,
+        apply_mask=False,
+    ):
         has_input_signal = input_signal is not None and input_signal_length is not None
         has_processed_signal = processed_signal is not None and processed_signal_length is not None
         if (has_input_signal ^ has_processed_signal) == False:
@@ -727,8 +743,10 @@ class EncDecMaskedTokenPredModel(SpeechEncDecSelfSupervisedModel):
             encoded, encoded_len = self.encoder(audio_signal=processed_signal, length=processed_signal_length)
             masks = self.pre_encoder.get_current_mask()
             feats = self.pre_encoder.get_current_feat()
+            target_feature_lengths = self.pre_encoder.get_current_feat_lengths()
             _, tokens = self.quantizer(input_signal=feats.transpose(1, 2))
         else:
+            target_feature_lengths = processed_signal_length
             _, tokens = self.quantizer(input_signal=processed_signal)
             if apply_mask:
                 masked_signal, masks = self.mask_processor(
@@ -741,16 +759,21 @@ class EncDecMaskedTokenPredModel(SpeechEncDecSelfSupervisedModel):
 
         log_probs = self.decoder(encoder_output=encoded)
 
-        return log_probs, encoded_len, masks, tokens
+        target_lengths = torch.div(
+            target_feature_lengths + self.quantizer.combine_time_steps - 1,
+            self.quantizer.combine_time_steps,
+            rounding_mode="floor",
+        ).clamp(max=tokens.size(1))
+        return log_probs, encoded_len, masks, tokens, target_lengths
 
     def training_step(self, batch, batch_idx=0):
         input_signal, input_signal_length = batch[0], batch[1]
         if isinstance(batch, DALIOutputs) and batch.has_processed_signal:
-            log_probs, encoded_len, masks, tokens = self.forward(
+            log_probs, encoded_len, masks, tokens, target_lengths = self._forward_with_target_lengths(
                 processed_signal=input_signal, processed_signal_length=input_signal_length, apply_mask=True
             )
         else:
-            log_probs, encoded_len, masks, tokens = self.forward(
+            log_probs, encoded_len, masks, tokens, target_lengths = self._forward_with_target_lengths(
                 input_signal=input_signal, input_signal_length=input_signal_length, apply_mask=True
             )
 
@@ -762,7 +785,7 @@ class EncDecMaskedTokenPredModel(SpeechEncDecSelfSupervisedModel):
             'train_loss': loss_value,
         }
 
-        self._maybe_log_codebook_coverage(tokens, encoded_len, batch_idx)
+        self._maybe_log_codebook_coverage(tokens, target_lengths, batch_idx)
 
         return {'loss': loss_value, 'log': tensorboard_logs}
 
@@ -824,18 +847,17 @@ class EncDecMaskedTokenPredModel(SpeechEncDecSelfSupervisedModel):
         tensorboard_logs = {'test_loss': test_loss_mean}
         return {'test_loss': test_loss_mean, 'log': tensorboard_logs}
 
-    def log_codebook_coverage(self, tokens: torch.Tensor, encoded_len: torch.Tensor):
+    def log_codebook_coverage(self, tokens: torch.Tensor, target_lengths: torch.Tensor):
         if tokens.ndim == 2:
             _tokens = tokens.unsqueeze(-1)  # shape [B, T, 1]
         else:
             _tokens = tokens  # shape [B, T, N]
 
         # find the number of unique tokens in the batch, excluding padding; count per codebook (batch collapsed) -> [N]
-        # encoded_len is of shape [B]; valid positions: t < encoded_len[b] for each batch item b
         T, N = _tokens.size(1), _tokens.size(2)
-        valid_mask = torch.arange(T, device=_tokens.device, dtype=encoded_len.dtype).unsqueeze(
+        valid_mask = torch.arange(T, device=_tokens.device, dtype=target_lengths.dtype).unsqueeze(
             0
-        ) < encoded_len.unsqueeze(1)
+        ) < target_lengths.unsqueeze(1)
 
         # Initialize cumulative token count if it doesn't exist, it's okay that each training job will reset it,
         # as long as the curve for each job is showing increasing cumulative coverage.
@@ -877,7 +899,7 @@ class EncDecMaskedTokenPredModel(SpeechEncDecSelfSupervisedModel):
         self.log(f"cumul_codebook_coverage_avg", cumulative_codebook_coverage.mean().float())
         self.log(f"cumul_codebook_entropy_avg", cumulative_codebook_entropy.mean().float())
 
-    def _maybe_log_codebook_coverage(self, tokens, encoded_len, batch_idx):
+    def _maybe_log_codebook_coverage(self, tokens, target_lengths, batch_idx):
         if not self.cfg.get("log_codebook_coverage", False):
             return
         if getattr(self, '_trainer', None) is not None:
@@ -887,7 +909,7 @@ class EncDecMaskedTokenPredModel(SpeechEncDecSelfSupervisedModel):
             interval = 1
             step = batch_idx
         if interval > 0 and (step + 1) % interval == 0:
-            self.log_codebook_coverage(tokens, encoded_len)
+            self.log_codebook_coverage(tokens, target_lengths)
 
 
 class EncDecDenoiseMaskedTokenPredModel(EncDecMaskedTokenPredModel):
@@ -1036,6 +1058,38 @@ class EncDecDenoiseMaskedTokenPredModel(EncDecMaskedTokenPredModel):
             masks: Masks of the model of shape [B, D, T].
             tokens: Target tokens of the model of shape [B, T, N] or [B, T] if num_books == 1 and squeeze_single is True.
         """
+        return self._forward_with_target_lengths(
+            input_signal=input_signal,
+            input_signal_length=input_signal_length,
+            processed_signal=processed_signal,
+            processed_signal_length=processed_signal_length,
+            noise_signal=noise_signal,
+            noise_signal_length=noise_signal_length,
+            processed_noise_signal=processed_noise_signal,
+            processed_noise_signal_length=processed_noise_signal_length,
+            noisy_input_signal=noisy_input_signal,
+            noisy_input_signal_length=noisy_input_signal_length,
+            processed_noisy_input_signal=processed_noisy_input_signal,
+            processed_noisy_input_signal_length=processed_noisy_input_signal_length,
+            apply_mask=apply_mask,
+        )[:4]
+
+    def _forward_with_target_lengths(
+        self,
+        input_signal=None,
+        input_signal_length=None,
+        processed_signal=None,
+        processed_signal_length=None,
+        noise_signal=None,  # noqa
+        noise_signal_length=None,  # noqa
+        processed_noise_signal=None,  # noqa
+        processed_noise_signal_length=None,  # noqa
+        noisy_input_signal=None,
+        noisy_input_signal_length=None,
+        processed_noisy_input_signal=None,
+        processed_noisy_input_signal_length=None,
+        apply_mask=False,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         has_input_signal = input_signal is not None and input_signal_length is not None
         has_processed_signal = processed_signal is not None and processed_signal_length is not None
         if (has_input_signal ^ has_processed_signal) == False:
@@ -1081,7 +1135,9 @@ class EncDecDenoiseMaskedTokenPredModel(EncDecMaskedTokenPredModel):
 
         if self.pre_encoder is not None:
             # mask after convolutional sub-sampling
-            feats, _ = self.pre_encoder.pre_encode(x=processed_signal, lengths=processed_signal_length)
+            feats, target_feature_lengths = self.pre_encoder.pre_encode(
+                x=processed_signal.transpose(1, 2), lengths=processed_signal_length
+            )
             _, tokens = self.quantizer(input_signal=feats.transpose(1, 2))
 
             self.pre_encoder.set_masking_enabled(apply_mask=apply_mask)
@@ -1090,6 +1146,7 @@ class EncDecDenoiseMaskedTokenPredModel(EncDecMaskedTokenPredModel):
             )
             masks = self.pre_encoder.get_current_mask()
         else:
+            target_feature_lengths = processed_signal_length
             _, tokens = self.quantizer(input_signal=processed_signal)
             if apply_mask:
                 masked_signal, masks = self.mask_processor(
@@ -1102,10 +1159,15 @@ class EncDecDenoiseMaskedTokenPredModel(EncDecMaskedTokenPredModel):
 
         log_probs = self.decoder(encoder_output=encoded)
 
-        return log_probs, encoded_len, masks, tokens
+        target_lengths = torch.div(
+            target_feature_lengths + self.quantizer.combine_time_steps - 1,
+            self.quantizer.combine_time_steps,
+            rounding_mode="floor",
+        ).clamp(max=tokens.size(1))
+        return log_probs, encoded_len, masks, tokens, target_lengths
 
     def training_step(self, batch: ssl_dataset.AudioNoiseBatch, batch_idx: int):
-        log_probs, encoded_len, masks, tokens = self.forward(
+        log_probs, encoded_len, masks, tokens, target_lengths = self._forward_with_target_lengths(
             input_signal=batch.audio,
             input_signal_length=batch.audio_len,
             noise_signal=batch.noise,
@@ -1123,7 +1185,7 @@ class EncDecDenoiseMaskedTokenPredModel(EncDecMaskedTokenPredModel):
             'train_loss': loss_value,
         }
 
-        self._maybe_log_codebook_coverage(tokens, encoded_len, batch_idx)
+        self._maybe_log_codebook_coverage(tokens, target_lengths, batch_idx)
 
         return {'loss': loss_value, 'log': tensorboard_logs}
 

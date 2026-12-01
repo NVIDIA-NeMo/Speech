@@ -411,7 +411,7 @@ class TestDenoiseMLMSSLModel:
         model._trainer = SimpleNamespace(global_step=step, log_every_n_steps=interval)
         model._optimizer = SimpleNamespace(param_groups=[{"lr": 0.001}])
         outputs = (torch.zeros(1, 1, 2), torch.tensor([1]), torch.ones(1, 1, 1), torch.zeros(1, 1).long())
-        model.forward = Mock(return_value=outputs)
+        model._forward_with_target_lengths = Mock(return_value=(*outputs, torch.tensor([1])))
         model.loss = Mock(return_value=torch.tensor(0.5))
         model.log_codebook_coverage = Mock()
         audio = torch.zeros(1, 160)
@@ -425,9 +425,9 @@ class TestDenoiseMLMSSLModel:
         assert model.log_codebook_coverage.call_count == int(should_log)
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("distributed", [False, True])
+    @pytest.mark.parametrize("distributed,empty_rank", [(False, False), (True, False), (True, True)])
     @pytest.mark.parametrize("single_book", [False, True])
-    def test_codebook_coverage(self, monkeypatch, distributed, single_book):
+    def test_codebook_coverage(self, monkeypatch, distributed, empty_rank, single_book):
         model = SimpleNamespace(cfg=DictConfig({'num_classes': 4}), log=Mock())
         tokens = torch.tensor([[[0, 0], [1, 0], [3, 3]]])
         remote_counts = torch.tensor([[0, 1, 1, 0], [0, 1, 1, 0]])
@@ -444,11 +444,15 @@ class TestDenoiseMLMSSLModel:
         monkeypatch.setattr(torch.distributed, 'is_initialized', lambda: distributed)
         monkeypatch.setattr(torch.distributed, 'all_reduce', all_reduce)
         expected_counts = torch.tensor([[1, 1, 0, 0], [2, 0, 0, 0]])[: remote_counts.size(0)]
+        if empty_rank:
+            expected_counts.zero_()
         if distributed:
             expected_counts += remote_counts
 
         for step in (1, 2):
-            EncDecDenoiseMaskedTokenPredModel.log_codebook_coverage(model, tokens, torch.tensor([2]))
+            EncDecDenoiseMaskedTokenPredModel.log_codebook_coverage(
+                model, tokens, torch.tensor([0 if empty_rank else 2])
+            )
             torch.testing.assert_close(model.cumulative_token_count, step * expected_counts)
             logged = {call.args[0]: call.args[1] for call in model.log.call_args_list}
             coverage = (expected_counts > 0).sum(dim=1) / 4.0
@@ -585,3 +589,60 @@ def test_short_single_item_recipe_loss_is_finite(recipe):
     with torch.no_grad():
         result = model.validation_step(batch, 0)
     assert result["val_loss"].isfinite() and result["val_loss"].item() == 0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("model_class", [EncDecMaskedTokenPredModel, EncDecDenoiseMaskedTokenPredModel])
+@pytest.mark.parametrize("recipe", ["nest_fast-conformer-v2-xlarge", "nest_streaming_fast-conformer-v2-xlarge"])
+@pytest.mark.parametrize("num_books,squeeze_single", [(1, True), (2, False)])
+@pytest.mark.parametrize("mask_position", ["pre_conv", "post_conv"])
+def test_training_coverage_excludes_clean_padding(model_class, recipe, num_books, squeeze_single, mask_position):
+    from pathlib import Path
+    from omegaconf import OmegaConf
+
+    cfg = OmegaConf.load(Path(__file__).resolve().parents[3] / f"examples/asr/conf/ssl/nest/{recipe}.yaml")
+    cfg.model.encoder.n_layers = 1
+    cfg.model.encoder.d_model = 16
+    cfg.model.encoder.n_heads = 2
+    cfg.model.encoder.subsampling_conv_channels = 16
+    cfg.model.num_classes = 16
+    cfg.model.num_books = num_books
+    cfg.model.squeeze_single = squeeze_single
+    cfg.model.mask_position = mask_position
+    if mask_position == "post_conv":
+        cfg.model.quantizer.combine_time_steps = 1
+    cfg.model.train_ds = None
+    cfg.model.validation_ds = None
+    cfg.model.log_codebook_coverage = True
+    torch.manual_seed(0)
+    model = model_class(cfg.model).eval()
+    model._optimizer = SimpleNamespace(param_groups=[{"lr": 0.01}])
+    model._trainer = SimpleNamespace(global_step=0, log_every_n_steps=1)
+    model.log = Mock()
+    log_coverage = model.log_codebook_coverage
+    model.log_codebook_coverage = lambda tokens, lengths: log_coverage(tokens[:1], lengths[:1])
+    short = torch.randn(17600)
+    long = torch.randn(41600)
+    histograms = []
+    for padded in (False, True):
+        audio = torch.zeros(2 if padded else 1, 41600 if padded else 17600)
+        audio[0, :17600] = short
+        if padded:
+            audio[1] = long
+        lengths = torch.tensor([17600, 41600] if padded else [17600])
+        if model_class is EncDecDenoiseMaskedTokenPredModel:
+            batch = AudioNoiseBatch(
+                audio=audio,
+                audio_len=lengths,
+                noisy_audio=torch.nn.functional.pad(audio, (0, 1600)),
+                noisy_audio_len=lengths + 1600,
+            )
+        else:
+            batch = (audio, lengths)
+        model.cumulative_token_count = None
+        with torch.no_grad():
+            model.training_step(batch, 0)
+        histograms.append(model.cumulative_token_count.clone())
+    expected_count = 15 if mask_position == "post_conv" and "streaming" in recipe else 14
+    assert histograms[0].sum() == expected_count * num_books
+    torch.testing.assert_close(histograms[0], histograms[1])

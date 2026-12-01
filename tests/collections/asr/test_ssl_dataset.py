@@ -234,3 +234,33 @@ def test_noise_outputs_through_dataset_factories(audio_manifest, tarred, concat,
     assert (batch.noise_len is not None) == return_noise
     torch.testing.assert_close(batch.noisy_audio, batch.audio)
     torch.testing.assert_close(batch.noisy_audio_len, batch.audio_len)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("failures,limit,expected_calls", [(0, None, 1), (1, None, 2), (100, 3, 3)])
+def test_noise_read_retries(audio_manifest, monkeypatch, failures, limit, expected_calls):
+    from nemo.collections.asr.data import ssl_dataset
+
+    entries = [json.loads(line) for line in audio_manifest.read_text().splitlines()]
+    reader = ssl_dataset.AudioSegment.from_file
+    calls = 0
+
+    def flaky_reader(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls <= failures:
+            raise OSError("transient noise read failure")
+        return reader(*args, **kwargs)
+
+    monkeypatch.setattr(ssl_dataset.AudioSegment, "from_file", flaky_reader)
+    options = {} if limit is None else {"max_trial": limit}
+    noise, length = ssl_dataset.sample_noise(entries, 16000, 8000, **options)
+    assert calls == expected_calls
+    assert length == 8000
+    assert bool(noise.count_nonzero()) == (failures < expected_calls)
+
+    calls = 0
+    noise, length = ssl_dataset.sample_noise([], 16000, 8000)
+    assert calls == 0
+    assert length == 8000
+    assert noise.count_nonzero() == 0

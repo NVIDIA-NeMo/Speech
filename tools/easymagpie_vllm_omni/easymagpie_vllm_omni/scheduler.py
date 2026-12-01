@@ -26,6 +26,7 @@ from types import MethodType
 from typing import TYPE_CHECKING, Any
 
 import torch
+from easymagpie_vllm_omni.connector_lifecycle import install_committed_token_dedup
 from easymagpie_vllm_omni.stream_policy import end_stream_at_terminal_stop, is_late_stream_input
 from vllm.logger import init_logger
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
@@ -74,6 +75,11 @@ class EasyMagpieARAsyncScheduler(OmniARAsyncScheduler):
     and ``num_computed_tokens -= num_output_placeholders`` (matching the resume
     branch), then drop this override.
     """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        if self.chunk_transfer_adapter is not None:
+            install_committed_token_dedup(self.chunk_transfer_adapter)
 
     def add_request(self, request: Request) -> None:
         session = self.requests.get(request.request_id)

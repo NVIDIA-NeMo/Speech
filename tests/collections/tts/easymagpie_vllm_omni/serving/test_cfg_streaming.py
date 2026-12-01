@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 
 import pytest
-from test_cfg_concurrency import _batch_output, _mixed_scheduler, _plain
+from test_cfg_concurrency import _batch_output, _guided, _mixed_scheduler, _plain
 from test_cfg_scheduler import _request
 from vllm.v1.engine import FinishReason
 from vllm.v1.request import RequestStatus
@@ -372,11 +372,19 @@ def test_stream_text_buffer_is_bounded_by_segment_generation_limit(initial: bool
         scheduler.add_request(request)
 
 
-def test_stream_generation_bound_and_pressure_cover_entire_history() -> None:
-    """Verify stream generation bound and pressure cover entire history."""
-    scheduler = _mixed_scheduler(max_num_seqs=4, num_blocks=18)
+def test_stream_generation_bound_holds_while_a_newer_pair_is_preempted_under_pressure() -> None:
+    """Verify only the newer pairs are preempted, whole, while a stream consumes text up to its generation bound.
+
+    Like stock admission, a stream's continuation waits for blocks instead of preempting running pairs.
+    """
+    scheduler = _mixed_scheduler(max_num_seqs=6, num_blocks=17)
+    free = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
     scheduler.add_request(_chunk(initial=True))
-    scheduler.add_request(_chunk(initial=True, request_id="waiting"))
+    scheduler.add_request(_guided("waiting"))
+    scheduler.add_request(_guided("late"))
+    stream_ids = set(scheduler.cfg_pairs["stream"].physical_ids)
+    pairs = {name: set(scheduler.cfg_pairs[name].physical_ids) for name in ("waiting", "late")}
+    preempted: set[str] = set()
     for i in range(6):
         if i:
             update = _chunk()
@@ -386,16 +394,26 @@ def test_stream_generation_bound_and_pressure_cover_entire_history() -> None:
             scheduler.add_request(update)
         for _ in range(2):
             step = scheduler.schedule()
-            assert len(step.num_scheduled_tokens) == 2 and "stream" in step.num_scheduled_tokens
-            assert not step.preempted_req_ids
+            assert not stream_ids & set(step.preempted_req_ids)
+            preempted |= set(step.preempted_req_ids)
             scheduler.update_from_output(step, _batch_output(step))
         assert all(r.async_tokens_to_discard == 0 for r in scheduler.requests.values())
+    newer = pairs["waiting"] | pairs["late"]
+    assert preempted and preempted <= newer, "pressure must preempt only the newer pairs"
+    for ids in pairs.values():
+        assert len(preempted & ids) in (0, 2), "a pair was split"
     update = _chunk()
     update.additional_information = serialize_additional_information({"text_token": [], "text_token_start": 12})
     with pytest.raises(ValueError, match="max_stream_tokens"):
         scheduler.add_request(update)
     scheduler.finish_requests("stream", RequestStatus.FINISHED_ABORTED)
-    assert "waiting" in scheduler.schedule().num_scheduled_tokens
+    for _ in range(30):
+        if not scheduler.requests:
+            break
+        step = scheduler.schedule()
+        scheduler.update_from_output(step, _batch_output(step))
+    assert not scheduler.requests and not scheduler.cfg_pairs
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free
 
 
 def _chunk(

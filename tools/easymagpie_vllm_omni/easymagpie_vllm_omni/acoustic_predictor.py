@@ -199,14 +199,29 @@ class EasyMagpieAcousticCodesPredictor(nn.Module):
         return self.audio_embedder.embed_audio_frame(codes)
 
     @torch.no_grad()
-    def advance(self, hidden_states: torch.Tensor, *, positions: torch.Tensor) -> None:
-        """Populate every predictor cache using MASK conditioning between blocks."""
+    def advance(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        positions: torch.Tensor,
+        forced: torch.Tensor | None = None,
+        forced_codes: torch.Tensor | None = None,
+    ) -> None:
+        """Populate every predictor cache using MASK conditioning between blocks.
+
+        Args:
+            hidden_states: Backbone output rows.
+            positions: Absolute model positions.
+            forced: Rows replayed after preemption, which feed ``forced_codes`` instead of MASK.
+            forced_codes: Codes each replayed row sampled when it was first decoded.
+        """
         num_tokens = hidden_states.shape[0]
         # Decoder residual norms may update their input in place. The phoneme
         # head still consumes the shared backbone output after this predictor.
         hidden_states = hidden_states.clone()
         previous_codes = None
         previous_indices = None
+        code_offset = 0
         for block in self.blocks:
             if previous_codes is not None:
                 hidden_states = hidden_states + self.audio_embedder.embed_codebooks(previous_codes, previous_indices)
@@ -217,7 +232,9 @@ class EasyMagpieAcousticCodesPredictor(nn.Module):
                 dtype=torch.long,
                 device=hidden_states.device,
             )
+            previous_codes = _force_feedback(previous_codes, forced, forced_codes, code_offset, block.num_codes)
             previous_indices = block.codebook_indices
+            code_offset += block.num_codes
 
     @torch.no_grad()
     def generate_codes(
@@ -232,8 +249,13 @@ class EasyMagpieAcousticCodesPredictor(nn.Module):
         temperature: torch.Tensor | float | None = None,
         top_k: torch.Tensor | int | None = None,
         fixed_sampling: bool = False,
+        forced: torch.Tensor | None = None,
+        forced_codes: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Advance physical caches, guide logits, and share logical sampled feedback.
+
+        Rows in ``forced`` are replayed after preemption: their caches are rebuilt with the codes they
+        sampled when first decoded (``forced_codes``), whatever is sampled now.
 
         ``pairing`` is an eager-only token-row map supplied after runner reordering.
         ``graph_pairing`` instead supplies fixed-shape runtime tensor mappings.
@@ -352,6 +374,7 @@ class EasyMagpieAcousticCodesPredictor(nn.Module):
                 # Physical rows already own their samples and next-block feedback.
                 # Apply masks directly, avoiding buffer fill, scatter and owner gather per block.
                 previous_codes = torch.where(predict[:, None], sampled, self.arch.mask_token_id)
+                previous_codes = _force_feedback(previous_codes, forced, forced_codes, code_offset, block.num_codes)
             else:
                 # CFG still needs remapping so paired branches receive their owner's feedback.
                 previous_codes = torch.full(
@@ -361,6 +384,8 @@ class EasyMagpieAcousticCodesPredictor(nn.Module):
                     device=hidden_states.device,
                 )
                 previous_codes[rows] = torch.where(predict[rows, None], sampled, self.arch.mask_token_id)
+                # Replayed public rows carry their recorded codes; the gather shares them with partners.
+                previous_codes = _force_feedback(previous_codes, forced, forced_codes, code_offset, block.num_codes)
                 previous_codes = previous_codes[owners]
             codes[:, code_offset : code_offset + block.num_codes] = previous_codes
             previous_indices = block.codebook_indices
@@ -435,3 +460,27 @@ def create_acoustic_predictor(*, vllm_config: VllmConfig, prefix: str = "") -> n
     if arch.acoustic_predictor_type == "acoustic_codes_predictor":
         return EasyMagpieAcousticCodesPredictor(vllm_config=vllm_config, prefix=prefix)
     raise ValueError(f"unsupported acoustic predictor {arch.acoustic_predictor_type!r}")
+
+
+def _force_feedback(
+    codes: torch.Tensor,
+    forced: torch.Tensor | None,
+    forced_codes: torch.Tensor | None,
+    offset: int,
+    count: int,
+) -> torch.Tensor:
+    """Replace the next-block feedback of replayed rows with the codes they originally sampled.
+
+    Args:
+        codes: Feedback codes of one block, one row per token.
+        forced: Replayed rows, or ``None``.
+        forced_codes: Recorded codes of every codebook, one row per token.
+        offset: First codebook of this block.
+        count: Number of codebooks of this block.
+
+    Returns:
+        The feedback codes with replayed rows replaced (graph-safe, no host synchronization).
+    """
+    if forced is None:
+        return codes
+    return torch.where(forced[:, None], forced_codes[:, offset : offset + count], codes)

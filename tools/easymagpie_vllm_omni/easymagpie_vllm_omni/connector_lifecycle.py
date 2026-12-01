@@ -45,6 +45,39 @@ def install_sender_metadata_cleanup(adapter: Any) -> None:
     adapter._easymagpie_sender_metadata_cleanup = True
 
 
+def install_committed_token_dedup(adapter: Any) -> None:
+    """Make the stage-zero sender judge "already sent" by committed tokens, not computed tokens.
+
+    vLLM-Omni's ``save_async`` skips a callback while ``num_computed_tokens - num_output_placeholders`` is below the
+    watermark of the last send. A preemption resets ``num_computed_tokens`` to zero, so the frame of a step that was
+    in flight at preemption time is dropped and Stage 1 never receives it. The committed token count
+    (``Request.num_tokens``: prompt plus committed outputs) is not reset by preemption and is monotonic within a
+    segment, so it gives the same decisions as the native basis without preemption and keeps the in-flight frame
+    with it. Streaming segment stops clear the outputs and the native watermark together, so the basis restarts
+    with the watermark.
+
+    Args:
+        adapter: The initialized native chunk adapter. Adapters of later stages are left unchanged.
+    """
+    connector = getattr(adapter, "connector", None)
+    if getattr(connector, "stage_id", None) != 0 or getattr(adapter, "_easymagpie_committed_token_dedup", False):
+        return
+
+    def committed_tokens(request: Any) -> int:
+        """Return the committed token count of a request.
+
+        Args:
+            request: Engine request whose output is being enqueued.
+
+        Returns:
+            Prompt plus committed output tokens, unaffected by preemption.
+        """
+        return int(request.num_tokens)
+
+    adapter._confirmed_num_computed_tokens = committed_tokens
+    adapter._easymagpie_committed_token_dedup = True
+
+
 class _PendingSHMKeys(set[str]):
     """Retain outstanding native keys, rather than every publication ever made.
 

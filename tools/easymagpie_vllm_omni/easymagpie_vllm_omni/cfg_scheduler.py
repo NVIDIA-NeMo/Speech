@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -167,15 +168,21 @@ class _CFGHistoryScheduler(OmniARScheduler):
             raise CFGPairingError("CFG pairing requires synchronous output before the next step")
         try:
             waiting = self.waiting
+            # Cache pressure on the running units is resolved before the stock scheduler runs, one whole unit at a
+            # time, so it never preempts half a pair. Stock admits nothing in a step that preempted.
+            preempted = self._preempt_units_for_growth()
             try:
-                self.waiting = self._admit_waiting_units()
-                return super().schedule(*args, **kwargs)
+                self.waiting = create_request_queue(self.policy) if preempted else self._admit_waiting_units()
+                output = super().schedule(*args, **kwargs)
             finally:
                 if self.waiting is not waiting:
                     # Preserve FCFS order when a pause prevents consumption.
                     for request in reversed(list(self.waiting)):
                         waiting.prepend_request(request)
                     self.waiting = waiting
+            if preempted:
+                output.preempted_req_ids = {*(output.preempted_req_ids or ()), *preempted}
+            return output
         except Exception:
             # The stock scheduler may have admitted only the first branch or
             # preempted one before our validation hook. Neither may reach forward.
@@ -192,7 +199,9 @@ class _CFGHistoryScheduler(OmniARScheduler):
             CFGPairingError: If the input or engine state violates the supported contract.
         """
         if scheduler_output.preempted_req_ids:
-            raise CFGPairingError("CFG scheduling does not support preemption/recomputation")
+            # The pre-pass resolves cache pressure before the stock scheduler runs, so a stock preemption means the
+            # pre-pass mispredicted: it could split a pair.
+            raise CFGPairingError("CFG scheduling preempted outside the whole-unit pre-pass")
         for pair in self.cfg_pairs.values():
             pair.validate_step(
                 scheduler_output.num_scheduled_tokens,
@@ -202,6 +211,14 @@ class _CFGHistoryScheduler(OmniARScheduler):
         # before metadata/block tables can be sent to a worker.
         super()._update_after_schedule(scheduler_output)
         self._cfg_step_pending = bool(scheduler_output.total_num_scheduled_tokens)
+
+    def _preempt_units_for_growth(self) -> list[str]:
+        """Preempt whole running units until this step's growth fits; the base scheduler never preempts.
+
+        Returns:
+            Physical request identities preempted, none by default.
+        """
+        return []
 
     def update_from_output(
         self,
@@ -311,6 +328,7 @@ class EasyMagpieCFGScheduler(_CFGHistoryScheduler):
         if self.max_num_scheduled_tokens < self.max_num_running_reqs:
             raise ValueError("Mixed CFG token budget must cover every physical decode sequence")
         self._cfg_streams: dict[str, _CFGTextStream] = {}
+        self._running_growth = 0
 
     def add_request(self, request: OmniRequest) -> None:
         """Admit a fresh request or resume a live logical text stream.
@@ -622,7 +640,163 @@ class EasyMagpieCFGScheduler(_CFGHistoryScheduler):
         return True
 
     def _admit_waiting_units(self) -> RequestQueue:
-        """Reserve and admit complete logical units in FCFS order.
+        """Admit complete logical units in FCFS order, each allocated what it needs now.
+
+        This is the stock admission rule at unit granularity: a fresh unit needs its prompt, a preempted one its prompt
+        plus everything generated so far, a resumed stream its next rows. Both branches or neither are admitted, and
+        the watermark applies once something runs, as in stock.
+
+        Returns:
+            Units whose physical histories are allocated for this step.
+        """
+        admitted = create_request_queue(self.policy)
+        slots = self.max_num_running_reqs - len(self.running)
+        tokens = self.max_num_scheduled_tokens - self._running_token_cost()
+        # Stock grows the running requests first and admits from what is left. Admission allocates up front here, so
+        # it must leave the blocks the running units are about to take (the pre-pass guaranteed they exist).
+        growth = self._running_growth
+        seen = set()
+        # A parked stream that continues holds blocks while it waits. Serve such owners before fresh admissions, so
+        # a new request waiting for blocks cannot starve the stream whose completion releases them.
+        for request in sorted(self.waiting, key=lambda r: r.num_computed_tokens == 0):
+            if request.request_id in seen:
+                continue
+            unit = self._unit_of(request)
+            seen.update(r.request_id for r in unit)
+            if any(not self._can_schedule_history(r) for r in unit):
+                continue
+            if any(r.status == RequestStatus.WAITING_FOR_STREAMING_REQ for r in unit):
+                continue
+            cost = sum(r.num_tokens - r.num_computed_tokens for r in unit)
+            if len(unit) > slots or cost > tokens:
+                break
+            fresh: list[Request] = []
+            try:
+                for physical in unit:
+                    blocks = self.kv_cache_manager.allocate_slots(
+                        physical,
+                        physical.num_tokens - physical.num_computed_tokens,
+                        has_scheduled_reqs=bool(self.running) or len(admitted) > 0 or bool(fresh),
+                        reserved_blocks=growth,
+                    )
+                    if blocks is None:
+                        break
+                    fresh.append(physical)
+            except Exception:
+                self._release_unallocated(unit)
+                raise
+            if len(fresh) != len(unit):
+                self._release_unallocated(unit)
+                break
+            self.waiting.remove_requests(unit)
+            for physical in unit:
+                admitted.add_request(physical)
+            slots -= len(unit)
+            tokens -= cost
+        return admitted
+
+    def _release_unallocated(self, unit: list[Request]) -> None:
+        """Free the blocks of branches that own no computed state, after a unit failed to be admitted.
+
+        A parked stream keeps the blocks of its computed rows, which the failed attempt must not touch.
+
+        Args:
+            unit: Physical branches of the logical unit.
+        """
+        for physical in unit:
+            if physical.num_computed_tokens == 0:
+                self.kv_cache_manager.free(physical)
+
+    def _preempt_units_for_growth(self) -> list[str]:
+        """Preempt whole running units, newest first, until the step's cache growth fits.
+
+        Stock vLLM grows its running requests oldest first and, when a block is missing, preempts the newest running
+        request. Here the same decision is made before the stock scheduler runs, for logical units: a unit that is
+        preempted loses both branches, so no pair is ever split. Its blocks are freed, its computed count restarts at
+        zero and it queues at the head of the waiting queue, to be recomputed as one unit.
+
+        Returns:
+            Physical request identities preempted in this step.
+
+        Raises:
+            CFGPairingError: If the recompute of a victim could never fit one step's token budget.
+        """
+        units: list[list[Request]] = []
+        seen: set[str] = set()
+        for request in self.running:
+            if request.request_id not in seen:
+                unit = self._unit_of(request)
+                seen.update(r.request_id for r in unit)
+                units.append(unit)
+        preempted: list[str] = []
+        timestamp = time.monotonic()
+        consumed = 0
+        index = 0
+        # Walk the running units oldest first, as stock allocates. Stock releases the blocks a request no longer needs
+        # (the stale Mamba state) just before it allocates, so the walk does the same, in the same order.
+        while index < len(units):
+            needed = sum(self._growth_blocks(r) for r in units[index])
+            if consumed + needed <= self.kv_cache_manager.block_pool.get_num_free_blocks():
+                consumed += needed
+                index += 1
+                continue
+            victim = units.pop()
+            if sum(r.num_tokens for r in victim) > self.max_num_scheduled_tokens:
+                raise CFGPairingError("Recompute of a preempted unit would exceed the step token budget")
+            for physical in reversed(victim):
+                self.running.remove(physical)
+                self._preempt_request(physical, timestamp)
+                preempted.append(physical.request_id)
+        self._running_growth = consumed
+        return preempted
+
+    def _growth_blocks(self, request: Request) -> int:
+        """Count the blocks a running request needs to run its next tokens, as stock allocation computes it.
+
+        Like stock, first release the blocks the request no longer needs (stale Mamba state), which is idempotent.
+
+        Args:
+            request: Running physical request.
+
+        Returns:
+            Blocks to allocate; none when the request is not scheduled this step.
+        """
+        computed = request.num_computed_tokens
+        new_tokens = min(
+            request.num_tokens + request.num_output_placeholders - computed, self.max_model_len - 1 - computed
+        )
+        if new_tokens <= 0:
+            return 0
+        manager = self.kv_cache_manager
+        manager.coordinator.remove_skipped_blocks(request.request_id, computed)
+        return manager.coordinator.get_num_blocks_to_allocate(
+            request_id=request.request_id,
+            num_tokens=min(computed + new_tokens + self.num_lookahead_tokens, self.max_model_len),
+            new_computed_blocks=manager.empty_kv_cache_blocks.blocks,
+            num_encoder_tokens=0,
+            total_computed_tokens=computed,
+            num_tokens_main_model=computed + new_tokens,
+        )
+
+    def _unit_of(self, request: Request) -> list[Request]:
+        """Return the physical branches of the logical unit a request belongs to.
+
+        Args:
+            request: Any physical request.
+
+        Returns:
+            Both branches of a CFG pair, conditional first, or the request alone.
+        """
+        pair = self.cfg_pairs.get(request.request_id)
+        if pair is None and is_cfg_hidden_id(request.request_id):
+            pair = next(p for p in self.cfg_pairs.values() if p.unconditional_id == request.request_id)
+        return [self.requests[rid] for rid in pair.physical_ids] if pair else [request]
+
+    def _admit_reserved_units(self) -> RequestQueue:
+        """Reserve and admit complete logical units in FCFS order (whole-history reservation).
+
+        Superseded for the synchronous scheduler by need-based admission with preemption. The asynchronous
+        scheduler still uses it until its own preemption path replaces it.
 
         Returns:
             Requests admitted with every physical history fully reserved.

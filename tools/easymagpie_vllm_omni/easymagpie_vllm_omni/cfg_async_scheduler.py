@@ -37,6 +37,7 @@ if TYPE_CHECKING:
 
     from vllm.config import VllmConfig
     from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.core.sched.request_queue import RequestQueue
     from vllm.v1.engine import EngineCoreOutputs
     from vllm.v1.outputs import ModelRunnerOutput
     from vllm.v1.request import Request, StreamingUpdate
@@ -420,6 +421,14 @@ class EasyMagpieCFGAsyncScheduler(EasyMagpieCFGScheduler, AsyncScheduler):
             if fence == self.sched_step_seq and rid not in output.finished_req_ids:
                 raise CFGPairingError("Retirement fence is missing worker cleanup identity")
         AsyncScheduler._update_after_schedule(self, output)
+
+    def _admit_waiting_units(self) -> RequestQueue:
+        """Admit units with whole-history reservation: async CFG cannot preempt yet.
+
+        Returns:
+            Units whose full histories are reserved.
+        """
+        return self._admit_reserved_units()
 
     def _preempt_request(
         self,

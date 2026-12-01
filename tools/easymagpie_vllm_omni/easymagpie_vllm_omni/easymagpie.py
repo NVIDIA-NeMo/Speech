@@ -155,9 +155,10 @@ class EasyMagpieTTSForConditionalGeneration(
     # transport of hidden states (the default is True and would pass them).
     omni_pooler_payload_include_hidden: bool = False
 
-    # Keep small per-step tensors GPU-resident across steps (no D2H/H2D).
+    # Keep small per-step tensors GPU-resident across steps (no D2H/H2D). ``decode_history`` is the
+    # request's recorded decode inputs, written in place every decode step (see :meth:`_record_decode_row`).
     strict_worker_feedback = True
-    gpu_resident_buffer_keys: set[str] = {"last_audio_codes", "last_phoneme_token", "phoneme_ended"}
+    gpu_resident_buffer_keys: set[str] = {"last_audio_codes", "last_phoneme_token", "phoneme_ended", "decode_history"}
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -310,6 +311,9 @@ class EasyMagpieTTSForConditionalGeneration(
             NO_AUDIO_FRAME,
             dtype=torch.long,
         )
+        # Recompute after preemption: a request's decode history is bounded by the model length.
+        self.max_model_len = int(vllm_config.model_config.max_model_len)
+        self._init_replay_state(max_num_tokens)
 
         # ── Audio-EOS → engine stop ─────────────────────────────────────
         # The model signals end-of-speech inside the audio codebooks.
@@ -578,17 +582,7 @@ class EasyMagpieTTSForConditionalGeneration(
         prefill_last_indices = start_loc[1:][~is_decode] - 1
 
         num_requests = decode_token_indices.shape[0]
-        padded_num_requests = num_requests
-        if self.vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
-            sizes = self.vllm_config.compilation_config.cudagraph_capture_sizes
-            idx = bisect.bisect_left(sizes, num_requests)
-            if idx < len(sizes):
-                padded_num_requests = sizes[idx]
-        if padded_num_requests != num_requests:
-            decode_token_indices = torch.nn.functional.pad(
-                decode_token_indices, (0, padded_num_requests - num_requests)
-            )
-        return decode_token_indices, num_requests, prefill_last_indices
+        return self._pad_decode_rows(decode_token_indices), num_requests, prefill_last_indices
 
     # ------------------------------------------------------------------
     # forward
@@ -623,21 +617,14 @@ class EasyMagpieTTSForConditionalGeneration(
         logits_index = kwargs.get("logits_index")
 
         decode_idx, num_req, prefill_last_idx = self._get_query_dispatch()
+        # Recompute rows: replayed rows are assembled like decode rows, and each request's next real
+        # decode row inside a recompute span is predicted like one.
+        decode_idx, num_req, assemble_idx = self._merge_replay_rows(decode_idx, num_req, combined.device)
+        forced_kwargs = self._forced_feedback(num_tokens)
 
         graph_buffers = getattr(self, "cfg_graph_buffers", None)
         layout = getattr(self, "cfg_guidance_layout", None)
-        if graph_buffers is not None:
-            owners = graph_buffers.owners[:num_tokens]
-            self._dec_audio_codes[:num_tokens].copy_(self._dec_audio_codes[owners])
-            self._dec_audio_valid[:num_tokens].copy_(self._dec_audio_valid[owners] * graph_buffers.active[:num_tokens])
-        elif layout is not None:
-            # The public branch owns the previous acoustic frame, even when private
-            # downstream postprocessing is suppressed by the runner.
-            for conditional, unconditional in zip(layout.conditional_rows, layout.unconditional_rows):
-                c = torch.tensor(conditional, device=combined.device, dtype=torch.long)
-                u = torch.tensor(unconditional, device=combined.device, dtype=torch.long)
-                self._dec_audio_codes[u] = self._dec_audio_codes[c]
-                self._dec_audio_valid[u] = self._dec_audio_valid[c]
+        self._share_conditional_inputs(num_tokens, combined.device, graph_buffers, layout)
 
         if decode_idx is not None:
             # Acoustic prediction is skipped on prefill rows. Clear their shared
@@ -646,9 +633,8 @@ class EasyMagpieTTSForConditionalGeneration(
         if decode_idx is None:
             # Warm-up or decode-only batches exercise the full decode path.
             self._assemble_decode_embeddings(combined, slice(0, num_tokens))
-        elif num_req > 0:
-            valid = decode_idx[:num_req]
-            self._assemble_decode_embeddings(combined, valid)
+        elif assemble_idx is not None:
+            self._assemble_decode_embeddings(combined, assemble_idx)
 
         hidden_states = self.backbone(
             input_ids=input_ids,
@@ -664,7 +650,7 @@ class EasyMagpieTTSForConditionalGeneration(
             if decode_idx is not None and num_req == 0:
                 # Pure prefill: advance all global predictor caches without
                 # projecting/sampling logits that no request will consume.
-                self.code_predictor.advance(hidden_states, positions=positions)
+                self.code_predictor.advance(hidden_states, positions=positions, **forced_kwargs)
                 codes = None
             else:
                 predict = torch.zeros(num_tokens, dtype=torch.bool, device=hidden_states.device)
@@ -684,7 +670,7 @@ class EasyMagpieTTSForConditionalGeneration(
                         fixed_sampling=getattr(self, "use_fixed_acoustic_sampling", False),
                     )
                 codes = self.code_predictor.generate_codes(
-                    hidden_states, positions=positions, predict=predict, **sampling_kwargs
+                    hidden_states, positions=positions, predict=predict, **sampling_kwargs, **forced_kwargs
                 )
             if decode_idx is None:
                 assert codes is not None
@@ -720,6 +706,12 @@ class EasyMagpieTTSForConditionalGeneration(
         # first decode step. It does not need an acoustic-code prediction.
         if self.has_phoneme and prefill_last_idx is not None and prefill_last_idx.numel() > 0:
             self._predict_phonemes(hidden_states, prefill_last_idx)
+
+        # Replayed rows reproduce state only: they emit no frame and never stop the request.
+        forced = forced_kwargs.get("forced")
+        if forced is not None:
+            self._out_codes[:num_tokens].masked_fill_(forced.unsqueeze(-1), NO_AUDIO_FRAME)
+            self._token_stop[:num_tokens].masked_fill_(forced, False)
 
         # Re-index _token_stop into _sample_stop.
         # this only happens for mixed/prefill, since for capture logits_index is None,
@@ -923,6 +915,12 @@ class EasyMagpieTTSForConditionalGeneration(
             self._acoustic_temperature[start : start + span_len] = settings.temperature
             self._acoustic_top_k[start : start + span_len] = settings.top_k
             self._cfg_scale[start : start + span_len] = settings.cfg_scale if settings.use_cfg else 1.0
+        position = int(info_dict.get("_omni_num_computed_tokens", 0) or 0)
+        replay_until = self._replay_target(info_dict, position)
+        if replay_until is not None:
+            # vLLM recomputes a preempted request from position 0: rebuild its prompt and
+            # replay its recorded decode rows before the next real decode row.
+            return self._preprocess_replay(input_ids, input_embeds, start, span_len, device, info_dict, replay_until)
         # Appending one streaming placeholder grows vLLM's prompt length. It
         # labels that row as prefill, although our speaker/text warmup is already
         # cached and this row must consume the next text/phoneme/audio inputs.
@@ -942,10 +940,10 @@ class EasyMagpieTTSForConditionalGeneration(
             return self._preprocess_prefill(input_ids, input_embeds, span_len, device, info_dict)
 
         result = self._preprocess_decode(input_ids, start, device, info_dict)
-        if settings.use_cfg and info_dict[CFG_PAIR_METADATA_KEY]["branch"] == "unconditional":
-            self._dec_text_mask[start : start + span_len].zero_()
-            if self.has_phoneme:
-                self._dec_phoneme_valid[start : start + span_len].zero_()
+        self._mask_unconditional_row(info_dict, start, span_len)
+        if hasattr(self, "_dec_forced"):
+            # Partially constructed models carry no recompute state and record nothing.
+            result[2].update(self._record_decode_row(info_dict, start, position))
         return result
 
     @staticmethod
@@ -1099,6 +1097,14 @@ class EasyMagpieTTSForConditionalGeneration(
             )
         if text_tokens_changed:
             info_update["text_tokens"] = text_tokens
+        # Recompute bookkeeping: positions processed so far, and where decode rows (the recorded
+        # history) begin. A later prefill turn is not recorded, so its request cannot be replayed.
+        info_update["_processed_end"] = offset + span_len
+        history_base = info_dict.get("decode_history_base")
+        if history_base is None and offset + span_len >= prompt_len:
+            info_update["decode_history_base"] = prompt_len
+        elif history_base is not None and offset >= int(history_base):
+            info_update["decode_history_replayable"] = False
         input_ids_out = torch.full_like(input_ids, _DUMMY_TOKEN_ID)
         return input_ids_out, take, info_update
 
@@ -1687,10 +1693,22 @@ class EasyMagpieTTSForConditionalGeneration(
         inputs_embeds_out = torch.zeros((1, self.embedding_dim), device=device, dtype=self._combined_embeddings.dtype)
         return input_ids, inputs_embeds_out, info_update
 
-    def postprocess(self, hidden_states: torch.Tensor, multimodal_outputs: Optional[dict[str, Any]] = None, **_: Any):
-        """Stash the last frame's codes (and phoneme) for the next decode step."""
+    def postprocess(
+        self, hidden_states: torch.Tensor, multimodal_outputs: Optional[dict[str, Any]] = None, **info: Any
+    ):
+        """Stash the last frame's codes (and phoneme) for the next decode step.
+
+        A recompute chunk that ends before the request's next real decode row keeps the request's
+        feedback unchanged: its last row is a replayed row, not a new step.
+        """
         if hidden_states.numel() == 0:
             return {}
+        if info.get("_replay_skip_postprocess"):
+            return {
+                key: info[key]
+                for key in ("last_audio_codes", "last_phoneme_token")
+                if isinstance(info.get(key), torch.Tensor)
+            }
         stride0 = hidden_states.stride(0) or 1
         req_start = hidden_states.storage_offset() // stride0
         last = req_start + hidden_states.shape[0] - 1
@@ -1714,6 +1732,324 @@ class EasyMagpieTTSForConditionalGeneration(
         if self.has_phoneme:
             out["last_phoneme_token"] = self._dec_phoneme_tokens[last : last + 1].detach().clone()
         return out
+
+    # ------------------------------------------------------------------
+    # Recompute after preemption
+    # ------------------------------------------------------------------
+    #
+    # vLLM preempts a request by freeing its cache and later recomputes it from position 0 as one
+    # prefill over prompt + generated tokens. The token ids carry no acoustic history, so every row
+    # processed by the decode path records exactly the inputs it consumed (``decode_history``). A
+    # recompute span then has three parts: prompt rows rebuilt by the prefill path, replayed rows
+    # (recorded inputs, predictor fed the codes they sampled, no frame, no stop), and the request's
+    # next real decode row, built from the current state like any decode step.
+
+    def begin_preprocess_step(self, num_tokens: int) -> None:
+        """Reset the per-step recompute row sets before the runner preprocesses a batch.
+
+        Args:
+            num_tokens: Padded number of token rows of the coming model invocation.
+        """
+        self._replay_forced_rows: list[int] = []
+        self._replay_final_rows: list[int] = []
+        self._dec_forced[:num_tokens].fill_(False)
+
+    def _init_replay_state(self, max_num_tokens: int) -> None:
+        """Allocate the address-stable recompute buffers and empty per-step row sets.
+
+        Args:
+            max_num_tokens: Maximum number of token rows per model invocation.
+        """
+        device = self._out_codes.device
+        # Graph-safe per-row flags: replayed rows feed recorded codes to the predictor and are masked.
+        self._dec_forced = torch.zeros(max_num_tokens, dtype=torch.bool, device=device)
+        self._dec_forced_codes = torch.full(
+            (max_num_tokens, self.num_codebooks), self.arch.mask_token_id, dtype=torch.long, device=device
+        )
+        self._replay_forced_rows = []
+        self._replay_final_rows = []
+
+    @staticmethod
+    def _replay_target(info_dict: dict[str, Any], position: int) -> Optional[int]:
+        """Return the position of the request's next real decode row while it is being recomputed.
+
+        Args:
+            info_dict: Request state.
+            position: First absolute position of this step's span.
+
+        Returns:
+            The recompute target, or ``None`` when the span is not part of a recompute.
+        """
+        target = info_dict.get("_replay_until")
+        if target is None:
+            processed = int(info_dict.get("_processed_end", 0) or 0)
+            # Only a preemption restarts an already processed request at position 0.
+            return processed if position == 0 and processed > 0 else None
+        return int(target) if position <= int(target) else None
+
+    def _preprocess_replay(
+        self,
+        input_ids: torch.Tensor,
+        input_embeds: Optional[torch.Tensor],
+        start: int,
+        span_len: int,
+        device: torch.device,
+        info_dict: dict[str, Any],
+        target: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
+        """Build one recompute span: prompt rows, replayed decode rows and, at the end, the next real row.
+
+        Args:
+            input_ids: Token ids of the span.
+            input_embeds: Runner embeddings of the span (multimodal prompt rows), or ``None``.
+            start: Batch row of the span's first token.
+            span_len: Number of rows in the span.
+            device: Device of the decode buffers.
+            info_dict: Request state.
+            target: Position of the request's next real decode row.
+
+        Returns:
+            Dummy token ids, the span's input embeddings, and the request state update.
+
+        Raises:
+            ValueError: If the request has no complete recorded history for the span.
+        """
+        position = int(info_dict.get("_omni_num_computed_tokens", 0) or 0)
+        end = position + span_len
+        base = info_dict.get("decode_history_base")
+        if base is None or info_dict.get("decode_history_replayable") is False:
+            raise ValueError("EasyMagpie cannot recompute this request: its decode history was not recorded")
+        base = int(base)
+        if end > target + 1:
+            raise ValueError(f"Recompute span [{position}:{end}] runs past the next decode row at {target}")
+        dtype = self._combined_embeddings.dtype
+        pieces = []
+        update: dict[str, Any] = {}
+
+        prompt_end = min(end, base)
+        if position < prompt_end:
+            count = prompt_end - position
+            rows = slice(start, start + count)
+            self._dec_text_mask[rows].zero_()
+            self._dec_audio_valid[rows].zero_()
+            if self.has_phoneme:
+                self._dec_phoneme_valid[rows].zero_()
+            prompt_info = dict(info_dict, _omni_num_computed_tokens=position, _omni_prompt_len=base)
+            prompt_embeds = None if input_embeds is None else input_embeds[:count]
+            # The prompt is rebuilt exactly as first prefilled; its state update was applied then.
+            _, take, _ = self._preprocess_prefill(input_ids[:count], prompt_embeds, count, device, prompt_info)
+            pieces.append(take.to(dtype))
+
+        replay_begin, replay_end = max(position, base), min(end, target)
+        if replay_begin < replay_end:
+            self._replay_history_rows(
+                info_dict, start + replay_begin - position, replay_begin - base, replay_end - base, target - base
+            )
+            pieces.append(torch.zeros((replay_end - replay_begin, self.embedding_dim), device=device, dtype=dtype))
+
+        if end == target + 1:
+            row = start + target - position
+            final_ids = input_ids[target - position : target - position + 1]
+            _, final_embeds, decode_update = self._preprocess_decode(final_ids, row, device, info_dict)
+            self._mask_unconditional_row(info_dict, row, 1)
+            update.update(decode_update)
+            update.update(self._record_decode_row(info_dict, row, target))
+            update.update(_replay_until=None, _replay_skip_postprocess=None)
+            self._replay_final_rows.append(row)
+            pieces.append(final_embeds.to(dtype))
+        else:
+            # The span ends on a replayed row: the request's feedback must stay as it was.
+            update.update(_replay_until=target, _replay_skip_postprocess=True)
+
+        input_ids_out = torch.full_like(input_ids, _DUMMY_TOKEN_ID)
+        return input_ids_out, torch.cat(pieces, dim=0), update
+
+    def _replay_history_rows(self, info_dict: dict[str, Any], row: int, first: int, last: int, needed: int) -> None:
+        """Load recorded decode inputs into batch rows and mark them for predictor teacher forcing.
+
+        Args:
+            info_dict: Request state holding ``decode_history``.
+            row: Batch row of history entry ``first``.
+            first: First history entry to replay.
+            last: History entry after the last one to replay.
+            needed: Number of history entries the whole recompute replays.
+
+        Raises:
+            ValueError: If the recorded history is shorter than the recompute needs.
+        """
+        history = info_dict.get("decode_history")
+        recorded = int(info_dict.get("decode_history_rows", 0) or 0)
+        if not isinstance(history, torch.Tensor) or recorded < needed:
+            raise ValueError(f"EasyMagpie recompute needs {needed} recorded decode rows, but {recorded} were recorded")
+        codebooks = self.num_codebooks
+        block = history[first:last]
+        rows = slice(row, row + last - first)
+        self._dec_text_tokens[rows].copy_(block[:, 0])
+        self._dec_text_mask[rows].copy_(block[:, 1])
+        self._dec_audio_valid[rows].copy_(block[:, 2])
+        self._dec_audio_codes[rows].copy_(block[:, 3 : 3 + codebooks])
+        if self.has_phoneme:
+            self._dec_phoneme_valid[rows].copy_(block[:, 3 + codebooks])
+            self._dec_phoneme_tokens[rows].copy_(block[:, 4 + codebooks :])
+        # A row's sampled frame is the next row's audio input; the last recorded row's frame is the
+        # request's current feedback. Rows that did not predict fed MASK to the predictor.
+        following = history[first + 1 : min(last + 1, needed), 3 : 3 + codebooks]
+        if last == needed:
+            current = info_dict.get("last_audio_codes")
+            if isinstance(current, torch.Tensor) and current.numel() > 0:
+                current = current.to(device=history.device, dtype=history.dtype).reshape(1, -1)[:, :codebooks]
+            else:
+                current = torch.full_like(history[:1, 3 : 3 + codebooks], self.arch.mask_token_id)
+            following = torch.cat((following, current), dim=0)
+        predicted = block[:, 2].bool().unsqueeze(-1)
+        self._dec_forced_codes[rows].copy_(torch.where(predicted, following, self.arch.mask_token_id))
+        self._dec_forced[rows].fill_(True)
+        self._replay_forced_rows.extend(range(rows.start, rows.stop))
+
+    def _record_decode_row(self, info_dict: dict[str, Any], row: int, position: int) -> dict[str, Any]:
+        """Record the inputs that one decode row consumed into the request's decode history.
+
+        The history is written in place; it is returned in the update only when (re)allocated.
+
+        Args:
+            info_dict: Request state.
+            row: Batch row of the decode token.
+            position: Absolute position of the decode token.
+
+        Returns:
+            The request state update for the recorded row.
+        """
+        update: dict[str, Any] = {"_processed_end": position + 1}
+        base = info_dict.get("decode_history_base")
+        if base is None:
+            base = position
+            update["decode_history_base"] = base
+        index = position - int(base)
+        history = info_dict.get("decode_history")
+        width = 3 + self.num_codebooks + (1 + self.arch.phoneme_stacking_factor if self.has_phoneme else 0)
+        if not isinstance(history, torch.Tensor) or index >= history.shape[0]:
+            capacity = max(self.max_model_len - int(base), index + 1)
+            grown = torch.zeros((capacity, width), dtype=torch.long, device=self._dec_audio_codes.device)
+            if isinstance(history, torch.Tensor):
+                grown[: history.shape[0]].copy_(history)
+            history = grown
+            update["decode_history"] = history
+        fields = [
+            self._dec_text_tokens[row : row + 1],
+            self._dec_text_mask[row : row + 1],
+            self._dec_audio_valid[row : row + 1],
+            self._dec_audio_codes[row],
+        ]
+        if self.has_phoneme:
+            fields += [self._dec_phoneme_valid[row : row + 1], self._dec_phoneme_tokens[row]]
+        torch.cat(fields, out=history[index])
+        update["decode_history_rows"] = index + 1
+        return update
+
+    def _merge_replay_rows(
+        self, decode_idx: Optional[torch.Tensor], num_req: int, device: torch.device
+    ) -> tuple[Optional[torch.Tensor], int, Optional[torch.Tensor]]:
+        """Add recompute rows to the query dispatch of a batch with prefill rows.
+
+        Args:
+            decode_idx: Padded decode rows from :meth:`_get_query_dispatch`, or ``None`` for decode-only batches.
+            num_req: Number of unpadded decode rows.
+            device: Device of the row indices.
+
+        Returns:
+            Padded prediction rows, their unpadded count, and the rows whose decode embeddings are assembled.
+        """
+        if decode_idx is None:
+            # Decode-shaped batches assemble and predict every row; forced flags mask replayed ones.
+            return None, 0, None
+        decode_rows = decode_idx[:num_req]
+        final = getattr(self, "_replay_final_rows", ())
+        replayed = getattr(self, "_replay_forced_rows", ())
+        if not final and not replayed:
+            return decode_idx, num_req, (decode_rows if num_req > 0 else None)
+        extra = sorted(set(final) - set(decode_rows.tolist()))
+        rows = torch.cat((decode_rows, torch.tensor(extra, dtype=decode_rows.dtype, device=decode_rows.device)))
+        assemble = torch.cat((rows, torch.tensor(sorted(replayed), dtype=rows.dtype, device=rows.device)))
+        return self._pad_decode_rows(rows), int(rows.shape[0]), assemble
+
+    def _mask_unconditional_row(self, info_dict: dict[str, Any], row: int, count: int) -> None:
+        """Mask the text and phoneme inputs of an unconditional CFG branch's decode rows.
+
+        Args:
+            info_dict: Request state.
+            row: First batch row.
+            count: Number of rows.
+        """
+        if info_dict.get("use_cfg") and info_dict[CFG_PAIR_METADATA_KEY]["branch"] == "unconditional":
+            self._dec_text_mask[row : row + count].zero_()
+            if self.has_phoneme:
+                self._dec_phoneme_valid[row : row + count].zero_()
+
+    def _share_conditional_inputs(
+        self, num_tokens: int, device: torch.device, graph_buffers: Optional[CFGGraphBuffers], layout: Any
+    ) -> None:
+        """Give every unconditional row the conditional row's audio input and predictor feedback.
+
+        The public branch owns the previous acoustic frame, even when private downstream postprocessing is
+        suppressed by the runner. During a recompute the same holds for replayed rows: the unconditional branch
+        carries no audio history of its own, and the predictor is fed the codes the conditional row sampled.
+
+        Args:
+            num_tokens: Number of token rows of this invocation.
+            device: Device of the decode buffers.
+            graph_buffers: Fixed-shape pairing tensors of the compiled path, or ``None``.
+            layout: Row pairing of the eager path, or ``None``.
+        """
+        if graph_buffers is not None:
+            owners = graph_buffers.owners[:num_tokens]
+            self._dec_audio_codes[:num_tokens].copy_(self._dec_audio_codes[owners])
+            self._dec_audio_valid[:num_tokens].copy_(self._dec_audio_valid[owners] * graph_buffers.active[:num_tokens])
+            if hasattr(self, "_dec_forced"):
+                self._dec_forced[:num_tokens].copy_(self._dec_forced[owners])
+                self._dec_forced_codes[:num_tokens].copy_(self._dec_forced_codes[owners])
+        elif layout is not None:
+            for conditional, unconditional in zip(layout.conditional_rows, layout.unconditional_rows):
+                c = torch.tensor(conditional, device=device, dtype=torch.long)
+                u = torch.tensor(unconditional, device=device, dtype=torch.long)
+                self._dec_audio_codes[u] = self._dec_audio_codes[c]
+                self._dec_audio_valid[u] = self._dec_audio_valid[c]
+                if hasattr(self, "_dec_forced"):
+                    self._dec_forced[u] = self._dec_forced[c]
+                    self._dec_forced_codes[u] = self._dec_forced_codes[c]
+
+    def _forced_feedback(self, num_tokens: int) -> dict[str, torch.Tensor]:
+        """Return the graph-safe replay flags and codes for the predictor, if this model has them.
+
+        Args:
+            num_tokens: Number of token rows of this invocation.
+
+        Returns:
+            ``forced`` and ``forced_codes`` row views, or an empty dict.
+        """
+        forced = getattr(self, "_dec_forced", None)
+        if forced is None:
+            return {}
+        return dict(forced=forced[:num_tokens], forced_codes=self._dec_forced_codes[:num_tokens])
+
+    def _pad_decode_rows(self, rows: torch.Tensor) -> torch.Tensor:
+        """Pad decode rows to the next CUDA-graph capture size, as the predictor expects.
+
+        Args:
+            rows: Unpadded decode rows.
+
+        Returns:
+            The rows, padded with row 0 to a capture size when graphs are enabled.
+        """
+        count = int(rows.shape[0])
+        padded = count
+        if self.vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
+            sizes = self.vllm_config.compilation_config.cudagraph_capture_sizes
+            index = bisect.bisect_left(sizes, count)
+            if index < len(sizes):
+                padded = sizes[index]
+        if padded != count:
+            rows = torch.nn.functional.pad(rows, (0, padded - count))
+        return rows
 
     # ------------------------------------------------------------------
     # weight loading

@@ -33,6 +33,11 @@ class _Module(LightningModule):
         return {"loss": batch.sum() + batch_idx}
 
 
+class _BatchOnlyModule(LightningModule):
+    def training_step(self, batch):
+        return {"loss": batch.sum()}
+
+
 def _copy_on_the_host(src):
     """``struct_copy_one`` for a CPU test of the wrapper: the callback's copy moves the step output to CUDA."""
     return {key: value.clone() for key, value in src.items()}
@@ -50,9 +55,9 @@ class _Fetcher:
 
 class TestCUDAGraphCallbackPatches:
     @pytest.mark.unit
-    def test_autocast_replacement_keeps_the_signature_and_compiles_autocast_scopes(self):
-        """Dynamo binds the arguments of an autocast scope against ``inspect.signature(torch.autocast)``,
-        so the replacement installed by ``setup`` keeps the original parameters and still turns the cache off."""
+    def test_autocast_replacement_keeps_the_signature_and_compiles_autocast_scopes(self, monkeypatch):
+        """The replacement installed by ``setup`` keeps the original parameters, which Dynamo binds against."""
+        monkeypatch.setenv("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")  # the constructor sets it for the process
         original = torch.autocast.__init__
         callback = CUDAGraphCallback(capture_iteration=12)
         callback.setup(trainer=None, pl_module=None, stage="fit")
@@ -89,22 +94,32 @@ class TestCUDAGraphCallbackPatches:
         assert float(module.training_step(torch.ones(2), 3)["loss"]) == 5.0
 
     @pytest.mark.unit
-    def test_wrapped_training_step_keeps_the_signature_lightning_reads(self, monkeypatch):
+    @pytest.mark.parametrize(
+        "module_class, parameters, step_args, loss",
+        [
+            (_Module, ["batch", "batch_idx"], (torch.ones(2), 3), 5.0),
+            (_BatchOnlyModule, ["batch"], (torch.ones(2),), 2.0),
+        ],
+    )
+    def test_wrapped_training_step_keeps_the_signature_lightning_reads(
+        self, monkeypatch, module_class, parameters, step_args, loss
+    ):
         """Lightning passes the batch index only when ``training_step`` takes a second parameter after ``self``."""
+        monkeypatch.setenv("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
         # the static-buffer loader and the output copy need CUDA; the signature and the forwarding do not
         monkeypatch.setattr(cuda_graph_module, "StaticBufferLoader", lambda loader: loader)
         monkeypatch.setattr(cuda_graph_module, "struct_copy_one", _copy_on_the_host)
-        module = _Module()
+        module = module_class()
         loader = DataLoader(TensorDataset(torch.zeros(2, 1)), batch_size=1)
         fit_loop = SimpleNamespace(_combined_loader=CombinedLoader(loader), _data_fetcher=_Fetcher())
         trainer = SimpleNamespace(fit_loop=fit_loop, optimizers=[], lr_scheduler_configs=[])
         callback = CUDAGraphCallback(capture_iteration=12)
         callback.on_train_start(trainer, module)
         try:
-            assert is_param_in_hook_signature(module.training_step, "batch_idx", min_args=2)
-            assert list(inspect.signature(module.training_step).parameters) == ["batch", "batch_idx"]
-            assert float(module.training_step(torch.ones(2), 3)["loss"]) == 5.0
+            assert is_param_in_hook_signature(module.training_step, "batch_idx", min_args=2) is (len(parameters) == 2)
+            assert list(inspect.signature(module.training_step).parameters) == parameters
+            assert float(module.training_step(*step_args)["loss"]) == loss
         finally:
             callback.on_train_end(trainer, module)
-        assert list(inspect.signature(module.training_step).parameters) == ["batch", "batch_idx"]
+        assert list(inspect.signature(module.training_step).parameters) == parameters
         assert fit_loop._combined_loader._iterables is loader

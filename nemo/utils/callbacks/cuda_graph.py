@@ -37,7 +37,7 @@ import os
 import time
 from dataclasses import dataclass
 from types import MethodType
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import lightning.pytorch as pl
 import torch
@@ -212,13 +212,7 @@ def get_optimizer_step(state):
 
 
 def get_training_step(state):
-    """Create the training-step function for the current capture state.
-
-    The function forwards what Lightning passes to the module's ``training_step``:
-    the batch, and the batch index when the step takes a second parameter after ``self``
-    (Lightning checks the parameter count, not the name).
-    ``on_train_start`` gives it the original's signature, which Lightning reads for that.
-    """
+    """Create the training-step wrapper for the capture state; it forwards all arguments to the module's step."""
 
     def training_step(self, *args, **kwargs):
         results = self.__orig_training_step__(*args, **kwargs)
@@ -234,15 +228,15 @@ def get_training_step(state):
 
 
 def get_amp_autocast_init(state):
-    """Create the replacement of ``torch.autocast.__init__`` that turns the autocast cache off unless asked for.
+    """Create the replacement of ``torch.autocast.__init__`` that turns the cache off unless the caller asks for it."""
 
-    The replacement keeps the original's parameters:
-    Dynamo binds the arguments of an autocast scope inside compiled code against ``inspect.signature(torch.autocast)``
-    and re-enters the scope with positional values,
-    which a ``(*args, **kwargs)`` replacement cannot take.
-    """
-
-    def amp_autocast_init(self, device_type, dtype=None, enabled=True, cache_enabled=None):
+    def amp_autocast_init(
+        self,
+        device_type: str,
+        dtype: Optional[torch.dtype] = None,
+        enabled: bool = True,
+        cache_enabled: Optional[bool] = None,
+    ):
         if cache_enabled is None:
             cache_enabled = False
             if state.current_iteration == 0:
@@ -382,8 +376,8 @@ class CUDAGraphCallback(Callback):
         pl_module.__orig_training_step__ = pl_module.training_step
         training_step = get_training_step(self.state)
         # Lightning reads the signature of training_step to decide whether it passes the batch index
-        original = pl_module.training_step
-        functools.update_wrapper(training_step, original.__func__ if isinstance(original, MethodType) else original)
+        original = pl_module.__orig_training_step__
+        functools.update_wrapper(training_step, getattr(original, "__func__", original))
         pl_module.training_step = MethodType(training_step, pl_module)
 
         # Capture CUDA graph from model forward propagation to optimizer step

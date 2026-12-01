@@ -39,7 +39,6 @@ from nemo.core.utils.optional_libs import TRITON_AVAILABLE
 if TRITON_AVAILABLE:
     from nemo.collections.asr.parts.triton.activation_dropout import (
         ACTIVATION_DROPOUT_DTYPES,
-        activation_dropout,
         activation_dropout_linear,
         fused_activation_name,
     )
@@ -48,7 +47,6 @@ __all__ = [
     'ConformerConvolution',
     'ConformerFeedForward',
     'ConformerLayer',
-    'FusedBroadcastDropout',
     'apply_dropout',
     'build_self_attention',
 ]
@@ -268,7 +266,7 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
         self.norm_feed_forward2 = build_module(norm, normalized_shape=d_model)
         self.feed_forward2 = build_module(feed_forward, **ff_defaults)
 
-        self.dropout = FusedBroadcastDropout(dropout) if dropout_broadcast else nn.Dropout(dropout)
+        self.dropout = BroadcastDropout(dropout) if dropout_broadcast else nn.Dropout(dropout)
         self.norm_out = build_module(norm, normalized_shape=d_model)
 
     def forward(self, x, att_mask=None, pos_emb=None, pad_mask=None, cache_last_channel=None, cache_last_time=None):
@@ -761,7 +759,7 @@ class ConformerFeedForward(nn.Module):
         if isinstance(activation, str):
             activation = activation_registry[activation]()
         self.activation = activation
-        self.dropout = FusedBroadcastDropout(dropout) if dropout_broadcast else nn.Dropout(p=dropout)
+        self.dropout = BroadcastDropout(dropout) if dropout_broadcast else nn.Dropout(p=dropout)
         self.linear2 = nn.Linear(d_ff, d_model, bias=self.use_bias)
 
     def forward(self, x, context: PackedAttentionContext | None = None):
@@ -796,7 +794,7 @@ class ConformerFeedForward(nn.Module):
         if not (TRITON_AVAILABLE and self.training and hidden.is_cuda and hidden.dtype in ACTIVATION_DROPOUT_DTYPES):
             return None
         # the fused path stands in for the plain modules only, not for a replaced dropout or linear layer
-        if type(self.dropout) not in (nn.Dropout, BroadcastDropout, FusedBroadcastDropout):
+        if type(self.dropout) not in (nn.Dropout, BroadcastDropout):
             return None
         if not 0.0 < self.dropout.p < 1.0:
             return None
@@ -813,42 +811,6 @@ class ConformerFeedForward(nn.Module):
             if self.use_bias:
                 nn.init.uniform_(self.linear1.bias, -ffn1_max, ffn1_max)
                 nn.init.uniform_(self.linear2.bias, -ffn2_max, ffn2_max)
-
-
-class FusedBroadcastDropout(BroadcastDropout):
-    """`BroadcastDropout` through the fused kernels in training on CUDA.
-
-    The kernel reads every row's mask at its sequence, so sequence-packed states save the ``(sequences, D)``
-    mask alone instead of a mask of their own size, and padded states save their ``(..., 1, D)`` mask;
-    the masks come from the kernels' own random stream.
-    Elsewhere (evaluation, CPU, other dtypes, Triton missing, ``p`` of 1) the module behaves as `BroadcastDropout`.
-    The shape checks repeat the base class's with its words, so both paths refuse the same inputs alike.
-    """
-
-    def forward(self, x: torch.Tensor, context: PackedAttentionContext | None = None) -> torch.Tensor:
-        fused = TRITON_AVAILABLE and self.training and x.is_cuda and x.dtype in ACTIVATION_DROPOUT_DTYPES
-        if not fused or not 0.0 < self.p < 1.0:
-            return super().forward(x, context)
-        if context is not None:
-            if x.dim() != 2 or x.shape[0] != context.total_tokens:
-                raise ValueError(
-                    f"BroadcastDropout with a packing context of {context.total_tokens} tokens needs states"
-                    f" of shape (T_total, D), got {tuple(x.shape)}"
-                )
-            return activation_dropout(
-                x,
-                "identity",
-                self.p,
-                broadcast=True,
-                sequence_ids=context.sequence_ids,
-                num_sequences=context.lengths.numel(),
-            )
-        if x.dim() < 3:
-            raise ValueError(
-                f"BroadcastDropout needs padded states of shape (..., T, D) with a batch axis, got {tuple(x.shape)};"
-                " sequence-packed states (T_total, D) need their packing context"
-            )
-        return activation_dropout(x, "identity", self.p, broadcast=True)
 
 
 def apply_dropout(dropout: nn.Module, x: torch.Tensor, context: PackedAttentionContext | None) -> torch.Tensor:

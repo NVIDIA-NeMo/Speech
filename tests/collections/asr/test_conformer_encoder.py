@@ -32,14 +32,13 @@ from nemo.collections.asr.parts.packed_sequence import (
     packed_slot_layout,
     unpack_encoder_output,
 )
-from nemo.collections.asr.parts.submodules import conformer_modules
+from nemo.collections.asr.parts.submodules import broadcast_dropout, conformer_modules
 from nemo.collections.asr.parts.submodules import packed_attention as packed_attention_module
 from nemo.collections.asr.parts.submodules.broadcast_dropout import BroadcastDropout
 from nemo.collections.asr.parts.submodules.conformer_modules import (
     ConformerConvolution,
     ConformerFeedForward,
     ConformerLayer,
-    FusedBroadcastDropout,
 )
 from nemo.collections.asr.parts.submodules.multi_head_attention import (
     MultiHeadAttention,
@@ -388,6 +387,20 @@ class TestDropoutBroadcast:
     """`dropout_broadcast`: one mask over the feature axis per sequence, shared over the sequence's positions."""
 
     @staticmethod
+    def _spy_on_the_kernel(monkeypatch):
+        """The keyword arguments of every kernel call of `BroadcastDropout`; no call without Triton."""
+        calls = []
+        if TRITON_AVAILABLE:
+            kernel = broadcast_dropout.activation_dropout
+
+            def spy(*args, **kwargs):
+                calls.append(kwargs)
+                return kernel(*args, **kwargs)
+
+            monkeypatch.setattr(broadcast_dropout, "activation_dropout", spy)
+        return calls
+
+    @staticmethod
     def _dropouts(encoder):
         yield encoder.pos_enc.dropout
         for layer in encoder.layers:
@@ -406,10 +419,7 @@ class TestDropoutBroadcast:
     def test_option_reaches_every_layer_and_leaves_evaluation_unchanged(self):
         torch.manual_seed(0)
         encoder = _composed_encoder(dropout=0.1, dropout_pre_encoder=0.1, dropout_broadcast=True)
-        assert all(isinstance(module, BroadcastDropout) and module.p == 0.1 for module in self._dropouts(encoder))
-        # the layers take the kernel form, the positional encoding the plain module
-        assert all(type(module) is FusedBroadcastDropout for module in list(self._dropouts(encoder))[1:])
-        assert type(encoder.pos_enc.dropout) is BroadcastDropout
+        assert all(type(module) is BroadcastDropout and module.p == 0.1 for module in self._dropouts(encoder))
         assert type(encoder.layers[0].self_attn.dropout) is torch.nn.Dropout
         default = _composed_encoder(dropout=0.1, dropout_pre_encoder=0.1)
         default.load_state_dict(encoder.state_dict())
@@ -477,11 +487,12 @@ class TestDropoutBroadcast:
 
     @pytest.mark.unit
     @pytest.mark.parametrize("device_type", ["cpu", pytest.param("cuda", marks=pytest.mark.run_only_on("GPU"))])
-    def test_fused_module_keeps_the_semantics_of_the_plain_module(self, device_type):
+    def test_module_draws_one_mask_per_sequence(self, device_type, monkeypatch):
         """Padded states get one mask per sequence over time, packed rows the mask of their sequence."""
         torch.manual_seed(0)
-        module = FusedBroadcastDropout(0.5).to(device_type).train()
-        assert repr(module) == "FusedBroadcastDropout(p=0.5)"
+        kernel_calls = self._spy_on_the_kernel(monkeypatch)
+        module = BroadcastDropout(0.5).to(device_type).train()
+        assert repr(module) == "BroadcastDropout(p=0.5)"
         x = torch.ones(4, 7, 1000, device=device_type, requires_grad=True)
         out = module(x)
         kept = out != 0
@@ -503,16 +514,22 @@ class TestDropoutBroadcast:
         assert not torch.equal(kept[0][0], kept[3][0])
         out.float().sum().backward()
         assert torch.equal(packed.grad != 0, out != 0)
-        # what the plain module refuses, the fused one refuses with the same words
+        # the kernel applied the three masks on CUDA, with the packing of the packed states
+        if device_type == "cuda" and TRITON_AVAILABLE:
+            assert [call["num_sequences"] for call in kernel_calls] == [None, None, 4]
+            assert kernel_calls[-1]["sequence_ids"] is context.sequence_ids
+        else:
+            assert not kernel_calls
+        # the same refusals on both devices
         with pytest.raises(ValueError, match="packing context"):
             module(torch.ones(11, 1000, device=device_type))
         with pytest.raises(ValueError, match="packing context of 11 tokens"):
             module(torch.ones(5, 1000, device=device_type), context)
         module.eval()
         assert module(x) is x and module(packed, context) is packed
-        assert FusedBroadcastDropout(0.0).train()(x) is x
-        # a rate of one is torch's range, served by the plain path
-        assert (FusedBroadcastDropout(1.0).to(device_type).train()(x) == 0).all()
+        assert BroadcastDropout(0.0).train()(x) is x
+        # a rate of one is torch's range, without the kernel
+        assert (BroadcastDropout(1.0).to(device_type).train()(x) == 0).all()
 
     @pytest.mark.unit
     def test_feed_forward_on_cpu_runs_the_modules_with_the_broadcast_mask(self):
@@ -620,15 +637,24 @@ class TestDropoutBroadcast:
 
     @pytest.mark.run_only_on('GPU')
     @pytest.mark.unit
-    def test_encoder_trains_with_the_option(self):
+    @pytest.mark.parametrize("attention", ["rel_pos", "abs_pos", "rope", "rel_pos_local_attn"])
+    def test_encoder_trains_with_the_option(self, attention, monkeypatch):
         torch.manual_seed(0)
-        encoder = _composed_encoder(dropout=0.1, dropout_broadcast=True).cuda().train()
+        kernel_calls = self._spy_on_the_kernel(monkeypatch)
+        options = dict(att_context_size=[2, 2]) if attention == "rel_pos_local_attn" else {}
+        encoder = _composed_encoder(
+            dropout=0.1, dropout_pre_encoder=0.1, dropout_broadcast=True, self_attention_model=attention, **options
+        )
+        encoder.cuda().train()
         features = torch.randn(2, 8, 40, device="cuda")
         lengths = torch.tensor([40, 25], device="cuda")
         with torch.autocast("cuda", dtype=torch.bfloat16):
             states, _ = encoder(audio_signal=features, length=lengths)
         states.float().sum().backward()
         assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in encoder.parameters())
+        # the pre-encoder dropout and the four residual dropouts of each of the two layers;
+        # the feed-forward dropouts run in their fused kernel
+        assert len(kernel_calls) == (9 if TRITON_AVAILABLE else 0)
 
 
 def _composed_encoder(**overrides):

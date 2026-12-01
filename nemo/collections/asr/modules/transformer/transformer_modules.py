@@ -247,7 +247,9 @@ class MultiHeadAttention(nn.Module):
             Only the parameter layout changes, not the function or the computation:
             an optimizer that treats a weight matrix as a whole, such as Muon, updates one matrix instead of three,
             and an initializer that depends on the shape, such as Xavier, sees the fused shape.
-            A state dict of either layout loads into either.
+            A state dict of any of the three layouts (separate, ``fused_qkv``, ``fused_kv``) loads into any of them.
+            A state dict that holds only some parts of a fused projection, for example after an ``exclude`` filter
+            of ``init_from_ptl_ckpt``, or two layouts at once, is refused, also by a non-strict load.
         fused_kv: hold the key and value projections as one weight matrix ``kv_net``
             of shape ``(2 * hidden_size, hidden_size)``, rows in the order key, value,
             in place of ``key_net`` and ``value_net``, and keep ``query_net``;

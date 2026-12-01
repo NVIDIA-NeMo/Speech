@@ -1773,6 +1773,7 @@ class TestConformerLayerAutocastResidual:
         The linear adapter after the norm and the attention adapter under float16 return float32 (the cells that
         failed before the fix); the linear adapter before the norm and the attention adapter under bfloat16 return
         the autocast dtype already and serve as controls.
+        The padded and the sequence-packed forward both run.
         """
         options = dict(
             feat_in=8,
@@ -1803,11 +1804,14 @@ class TestConformerLayerAutocastResidual:
         features, lengths = torch.randn(2, 8, 40, device="cuda"), torch.tensor([40, 25], device="cuda")
         expected, _ = self._run(reference, features, lengths, "cuda", dtype)
         out, _ = self._run(encoder, features, lengths, "cuda", dtype)
-        assert expected.dtype == torch.float32 and out.dtype == dtype
+        packed, _ = self._run(encoder, features, lengths, "cuda", dtype, packed=True)
+        assert expected.dtype == torch.float32 and out.dtype == dtype and packed.dtype == dtype
         valid = (torch.arange(10, device="cuda")[None, None, :] < (lengths // 4)[:, None, None]).float()
         torch.testing.assert_close(out.float() * valid, expected * valid, atol=0.1, rtol=0.1)
-        self._readout_loss(out * valid).backward()
-        assert all(torch.isfinite(p.grad).all() for p in encoder.parameters() if p.grad is not None)
+        for states in (out * valid, packed):
+            encoder.zero_grad()
+            self._readout_loss(states).backward()
+            assert all(torch.isfinite(p.grad).all() for p in encoder.parameters() if p.grad is not None)
 
 
 class TestCacheAwareTraining:

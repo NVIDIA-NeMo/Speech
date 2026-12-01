@@ -670,13 +670,21 @@ class _TwoArgumentConv(ConformerConvolution):
         return super().forward_packed(x, layout)
 
 
+class _TwoArgumentConvNamedContext(ConformerConvolution):
+    """The earlier signature with the layout parameter named ``context``."""
+
+    def forward_packed(self, x, context):
+        return super().forward_packed(x, context)
+
+
 class TestPackedConformerEncoder:
     """forward_sequence_packed against forward at the valid frames, for the three attention types."""
 
     @pytest.mark.unit
     @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
-    def test_conv_block_without_the_context_argument(self, device):
-        """A block whose ``forward_packed`` takes ``(x, layout)`` only runs over the gapped layout,
+    @pytest.mark.parametrize("block", [_TwoArgumentConv, _TwoArgumentConvNamedContext])
+    def test_conv_block_without_the_context_argument(self, device, block):
+        """A block whose ``forward_packed`` takes two positional arguments only runs over the gapped layout,
         with the outputs and gradients of the built-in block."""
         if device == "cuda" and not torch.cuda.is_available():
             pytest.skip("requires CUDA")
@@ -684,7 +692,7 @@ class TestPackedConformerEncoder:
         tolerance = dict(rtol=1e-4, atol=1e-5) if device == "cuda" else {}
         torch.manual_seed(5)
         encoder = _packed_encoder().to(device=device, dtype=dtype).eval()
-        prior = _packed_encoder(conv=functools.partial(_TwoArgumentConv, kernel_size=4, norm_eps=1e-3))
+        prior = _packed_encoder(conv=functools.partial(block, kernel_size=4, norm_eps=1e-3))
         prior = prior.to(device=device, dtype=dtype).eval()
         prior.load_state_dict(encoder.state_dict())
         assert not prior.layers[0].conv_takes_packed_context and encoder.layers[0].conv_takes_packed_context

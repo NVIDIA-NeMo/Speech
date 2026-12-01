@@ -231,10 +231,12 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
             # a block with its own kernel derives its own padding
             conv_defaults['conv_context_size'] = None
         self.conv = build_module(conv or ConformerConvolution, **conv_defaults)
-        # a block with the earlier forward_packed(x, layout) signature keeps that call and the gapped layout
+        # a block with the earlier two-argument forward_packed keeps that call and the gapped layout:
+        # only a ``context`` parameter after the two positional ones takes the new call
         conv_forward_packed = getattr(self.conv, 'forward_packed', None)
         self.conv_takes_packed_context = (
-            conv_forward_packed is not None and 'context' in inspect.signature(conv_forward_packed).parameters
+            conv_forward_packed is not None
+            and 'context' in list(inspect.signature(conv_forward_packed).parameters)[2:]
         )
 
         # multi-headed self-attention module

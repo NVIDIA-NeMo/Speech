@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import copy
+import inspect
 from typing import List, Optional, Set
 
 import torch
@@ -52,13 +53,9 @@ class TransformerDecoderBlock(nn.Module, AttentionAdapterModuleMixin):
         self_attn: block of the self-attention, default `MultiHeadAttention`
         cross_attn: block of the attention over the encoder states, default `MultiHeadAttention`
         feed_forward: block of the feed-forward sub-layer, default `PositionWiseFF`
-        ffn_hidden_dropout: probability of dropout applied inside the feed-forward,
-            to the activation output before the second projection;
-            passed on to the feed-forward block when not zero, which then has to accept it
-        dropout_broadcast: draw the masks of the dropouts on the three sub-layer outputs
-            (``attn_layer_dropout``, ``ffn_dropout``) and inside the feed-forward (``ffn_hidden_dropout``)
-            once per sequence over the feature axis, shared over time, instead of per element;
-            passed on to the three blocks when set, which then have to accept it
+        ffn_hidden_dropout: probability of dropout applied inside the feed-forward, before its second projection
+        dropout_broadcast: one mask per sequence, shared over time, for the dropouts on the three sub-layer outputs
+            and inside the feed-forward, see ``BroadcastDropout``
     """
 
     def __init__(
@@ -80,7 +77,6 @@ class TransformerDecoderBlock(nn.Module, AttentionAdapterModuleMixin):
     ):
         super().__init__()
         self.pre_ln = pre_ln
-        self.dropout_broadcast = dropout_broadcast
         norm = norm or nn.LayerNorm
         # the two options are only named when set, so that blocks without them keep working with the defaults
         broadcast_defaults = dict(dropout_broadcast=True) if dropout_broadcast else {}
@@ -104,9 +100,11 @@ class TransformerDecoderBlock(nn.Module, AttentionAdapterModuleMixin):
             inner_size=inner_size,
             ffn_dropout=ffn_dropout,
             hidden_act=hidden_act,
-            **(dict(ffn_hidden_dropout=ffn_hidden_dropout) if ffn_hidden_dropout else {}),
+            **(dict(ffn_hidden_dropout=ffn_hidden_dropout) if ffn_hidden_dropout != 0.0 else {}),
             **broadcast_defaults,
         )
+        # `forward_packed` passes the packing to a feed-forward that takes it, for `dropout_broadcast` there
+        self._feed_forward_takes_context = "context" in inspect.signature(self.third_sub_layer.forward).parameters
 
         # Information for the adapter module mixin
         self.self_attention_model = "transf_abs"
@@ -225,9 +223,7 @@ class TransformerDecoderBlock(nn.Module, AttentionAdapterModuleMixin):
         """
         if self.get_enabled_adapters():
             raise NotImplementedError("Enabled adapters are not supported in the sequence-packed decoder block.")
-        # the mask per sequence of `dropout_broadcast` needs the packing; only named when set,
-        # so that feed-forward blocks without the argument keep working
-        packing = dict(context=decoder_context) if self.dropout_broadcast else {}
+        packing = dict(context=decoder_context) if self._feed_forward_takes_context else {}
         # the residual adds are in place like in the padded blocks, which keeps the residual stream in the
         # autocast dtype from the first block on
         if self.pre_ln:
@@ -295,10 +291,9 @@ class TransformerDecoder(nn.Module):
         self_attn: block of the self-attention of every block, see `TransformerDecoderBlock`
         cross_attn: block of the attention over the encoder states of every block, see `TransformerDecoderBlock`
         feed_forward: block of the feed-forward sub-layer of every block, see `TransformerDecoderBlock`
-        ffn_hidden_dropout: probability of dropout applied inside the feed-forward,
-            to the activation output before the second projection
-        dropout_broadcast: one mask over the feature axis per sequence, shared over time,
-            for the dropouts on the sub-layer outputs and inside the feed-forward, see `TransformerDecoderBlock`
+        ffn_hidden_dropout: probability of dropout applied inside the feed-forward, before its second projection
+        dropout_broadcast: one mask per sequence, shared over time, for the dropouts on the sub-layer outputs
+            and inside the feed-forward, see `TransformerDecoderBlock`
     """
 
     def __init__(

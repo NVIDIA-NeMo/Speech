@@ -39,6 +39,17 @@ INNER = 24
 RATE = 0.5
 
 
+class _OwnFeedForward(torch.nn.Module):
+    """A feed-forward block without the options of the tests and without the packing argument."""
+
+    def __init__(self, hidden_size, inner_size, ffn_dropout, hidden_act):
+        super().__init__()
+        self.dense = torch.nn.Linear(hidden_size, hidden_size)
+
+    def forward(self, hidden_states):
+        return self.dense(hidden_states)
+
+
 def _decoder(**overrides):
     """The composed decoder of the tests, every dropout at ``RATE`` except what ``overrides`` names."""
     options = dict(
@@ -68,19 +79,20 @@ def _decoder(**overrides):
     return decoder
 
 
-def _inputs(batch_size=3):
+def _inputs(batch_size=3, device="cpu"):
     input_ids = torch.tensor([[10, 1, 5, 7, 2, 4], [10, 3, 4, 6, 0, 0], [10, 8, 0, 0, 0, 0]])[:batch_size]
     decoder_mask = (input_ids != 0).long()
     encoder_states = torch.randn(batch_size, 9, HIDDEN)
     encoder_mask = torch.ones(batch_size, 9, dtype=torch.long)
-    return dict(
+    inputs = dict(
         input_ids=input_ids, decoder_mask=decoder_mask, encoder_embeddings=encoder_states, encoder_mask=encoder_mask
     )
+    return {name: tensor.to(device) for name, tensor in inputs.items()}
 
 
-def _packed_inputs(batch_size=3):
+def _packed_inputs(batch_size=3, device="cpu"):
     """The batch of ``_inputs`` in the sequence-packed form, and the decoder lengths."""
-    inputs = _inputs(batch_size)
+    inputs = _inputs(batch_size, device)
     valid = inputs["decoder_mask"].bool()
     lengths = valid.sum(dim=1)
     packed_encoder = pack_encoder_output(inputs["encoder_embeddings"], inputs["encoder_mask"].sum(dim=1))
@@ -207,8 +219,6 @@ class TestBroadcastDropout:
         for shape in [(5, 7), (2, 3, 7)]:
             with pytest.raises(ValueError, match="packing context of 6 tokens"):
                 BroadcastDropout(0.5).train()(torch.ones(shape), context)
-        x = torch.ones(5, 7)
-        assert BroadcastDropout(0.5).eval()(x, context) is x
 
     @pytest.mark.unit
     def test_drop_rate(self):
@@ -222,6 +232,9 @@ class TestBroadcastDropout:
         x = torch.randn(3, 4, 7)
         assert BroadcastDropout(0.5).eval()(x) is x
         assert BroadcastDropout(0.0).train()(x) is x
+        packed = torch.randn(5, 7)
+        context = PackedAttentionContext.from_lengths(torch.tensor([3, 2]))
+        assert BroadcastDropout(0.5).eval()(packed, context) is packed
 
     @pytest.mark.unit
     @pytest.mark.parametrize("p", [1.5, -0.1])
@@ -230,6 +243,13 @@ class TestBroadcastDropout:
             BroadcastDropout(p)
         with pytest.raises(ValueError, match="dropout probability"):
             torch.nn.Dropout(p)
+
+    @pytest.mark.unit
+    def test_rejects_a_nan_rate_at_construction(self):
+        with pytest.raises(ValueError, match="dropout probability"):
+            BroadcastDropout(float("nan"))
+        with pytest.raises(ValueError, match="dropout probability"):
+            _decoder(ffn_hidden_dropout=float("nan"), dropout_broadcast=True)
 
     @pytest.mark.unit
     def test_everything_dropped_at_rate_one(self):
@@ -293,19 +313,27 @@ class TestTransformerDecoderDropout:
         output.square().sum().backward()
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("feed_forward", [GatedPositionWiseFF, PositionWiseFF])
+    def test_packed_forward_with_the_option_on_the_feed_forward_block_only(self, feed_forward):
+        torch.manual_seed(0)
+        decoder = _decoder(
+            feed_forward=functools.partial(feed_forward, dropout_broadcast=True), attn_score_dropout=0.0
+        ).train()
+        records = _record_dropouts(decoder)
+        packed, lengths = _packed_inputs()
+        decoder.forward_packed(*packed)
+        for site in ("ffn_hidden", "ffn_output"):
+            masks = _kept(records[site], lengths)
+            assert _is_shared_over_time(masks) and not _is_shared_over_batch(masks), site
+        for site in ("self_attn_output", "cross_attn_output"):
+            assert not _is_shared_over_time(_kept(records[site], lengths)), site
+
+    @pytest.mark.unit
     def test_packed_forward_without_the_option(self):
-        class OwnFeedForward(torch.nn.Module):
-            def __init__(self, hidden_size, inner_size, ffn_dropout, hidden_act):
-                super().__init__()
-                self.dense = torch.nn.Linear(hidden_size, hidden_size)
-
-            def forward(self, hidden_states):
-                return self.dense(hidden_states)
-
         torch.manual_seed(0)
         packed, lengths = _packed_inputs()
-        # the packing is only passed on with the option, so a block without the argument keeps working
-        decoder = _decoder(feed_forward=OwnFeedForward, ffn_hidden_dropout=0.0).train()
+        # the packing is only passed to a feed-forward that takes it
+        decoder = _decoder(feed_forward=_OwnFeedForward, ffn_hidden_dropout=0.0).train()
         assert decoder.forward_packed(*packed).shape == (int(lengths.sum()), HIDDEN)
         decoder = _decoder(attn_score_dropout=0.0).train()
         records = _record_dropouts(decoder)
@@ -451,21 +479,13 @@ class TestTransformerDecoderDropout:
 
     @pytest.mark.unit
     def test_block_without_the_options(self):
-        class OwnFeedForward(torch.nn.Module):
-            def __init__(self, hidden_size, inner_size, ffn_dropout, hidden_act):
-                super().__init__()
-                self.dense = torch.nn.Linear(hidden_size, hidden_size)
-
-            def forward(self, hidden_states):
-                return self.dense(hidden_states)
-
         options = dict(vocab_size=11, hidden_size=HIDDEN, num_layers=1, inner_size=INNER, num_attention_heads=2)
-        TransformerDecoderNM(feed_forward=OwnFeedForward, **options)
+        TransformerDecoderNM(feed_forward=_OwnFeedForward, **options)
         # a block that lacks an option is not built with the option silently dropped
         with pytest.raises(TypeError, match="OwnFeedForward.*dropout_broadcast"):
-            TransformerDecoderNM(feed_forward=OwnFeedForward, dropout_broadcast=True, **options)
+            TransformerDecoderNM(feed_forward=_OwnFeedForward, dropout_broadcast=True, **options)
         with pytest.raises(TypeError, match="OwnFeedForward.*ffn_hidden_dropout"):
-            TransformerDecoderNM(feed_forward=OwnFeedForward, ffn_hidden_dropout=RATE, **options)
+            TransformerDecoderNM(feed_forward=_OwnFeedForward, ffn_hidden_dropout=RATE, **options)
 
     @pytest.mark.unit
     @pytest.mark.parametrize("dropout_broadcast", [True, False])
@@ -487,19 +507,29 @@ class TestTransformerDecoderDropout:
         assert torch.isfinite(x.grad).all()
 
     @pytest.mark.unit
+    @pytest.mark.gpu
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
     @pytest.mark.parametrize("pre_ln", [True, False])
-    def test_training_step_under_bfloat16_autocast(self, pre_ln):
+    @pytest.mark.parametrize("feed_forward", [GatedPositionWiseFF, PositionWiseFF])
+    @pytest.mark.parametrize("packed", [True, False])
+    def test_training_step_under_bfloat16_autocast(self, pre_ln, feed_forward, packed):
         torch.manual_seed(0)
-        decoder = _decoder(pre_ln=pre_ln, dropout_broadcast=True).cuda().train()
+        decoder = _decoder(pre_ln=pre_ln, feed_forward=feed_forward, dropout_broadcast=True, attn_score_dropout=0.0)
+        decoder = decoder.cuda().train()
         records = _record_dropouts(decoder)
-        inputs = {name: tensor.cuda() for name, tensor in _inputs().items()}
+        lengths = None
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            out = decoder(**inputs)
-        out.float().square().sum().backward()
+            if packed:
+                inputs, lengths = _packed_inputs(device="cuda")
+                out = decoder.forward_packed(*inputs)
+            else:
+                out = decoder(**_inputs(device="cuda"))
+        # a fixed random projection: its gradient passes the final layer norm
+        (out.float() * torch.randn(out.shape, device=out.device)).sum().backward()
         for site in BRANCH_SITES:
             dropped_input, output = records[site]
             assert output.dtype == dropped_input.dtype == torch.bfloat16, site
-            masks = _kept(records[site])
+            masks = _kept(records[site], lengths)
             assert _is_shared_over_time(masks) and not _is_shared_over_batch(masks), site
-        assert all(torch.isfinite(parameter.grad).all() for parameter in decoder.parameters())
+        grads = [parameter.grad for parameter in decoder.parameters()]
+        assert all(grad is not None and torch.isfinite(grad).all() for grad in grads)

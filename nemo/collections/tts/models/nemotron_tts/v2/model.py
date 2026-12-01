@@ -812,6 +812,7 @@ class NemotronTTSModel(NemotronTTSBase):
         real_audio = real_audio.detach().cpu()
         if for_readout:
             metrics['candidate_frames'] = int(real_audio.sum())
+        audio_valid = real_audio.tolist()
         interval = self.codec_model_samples_per_frame / self.sample_rate
         candidates = []
         for index, target in enumerate(targets):
@@ -842,6 +843,7 @@ class NemotronTTSModel(NemotronTTSBase):
             metrics['collision_count'] += mapping['collision_count']
             metrics['merged_word_groups'] += mapping['merged_word_groups']
             keys = positions + contexts[sample]
+            key_values = keys.tolist()
             anchors = mapping['anchors']
             for ordinal, anchor in enumerate(anchors):
                 onset, first, end = (anchor[key] for key in ('frame_index', 'token_start', 'token_end'))
@@ -851,12 +853,13 @@ class NemotronTTSModel(NemotronTTSBase):
                     if use_mask
                     else onset + 1
                 )
+                first_visible_key = min(key_values[first:end], default=math.inf)
                 for frame in range(max(begin, target['start_frame']), min(finish, target['end_frame'])):
-                    if not real_audio[sample, frame]:
+                    if not audio_valid[sample][frame]:
                         metrics['skipped_non_audio_anchors'] += 1
                         continue
                     query = frame + delays[sample]
-                    if not (keys[first:end] <= query).any():
+                    if first_visible_key > query:
                         metrics['skipped_causal_anchors'] += 1
                         continue
                     at_start = frame == onset

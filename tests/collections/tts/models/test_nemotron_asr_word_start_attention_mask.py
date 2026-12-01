@@ -209,6 +209,17 @@ def test_enabled_mask_rejects_invalid_band_and_schedule_settings(key, value):
         model._init_asr_word_start_attention(cfg)
 
 
+@pytest.mark.parametrize('enabled', [False, True])
+def test_word_mask_preparation_keeps_per_frame_checks_on_the_host(enabled):
+    model = _mask_model(enabled=enabled, ramp_steps=0)
+    with patch.object(
+        torch.Tensor, '__bool__', side_effect=AssertionError('Per-frame preparation used a scalar tensor check')
+    ):
+        guidance, metrics = _prepare(model)
+    assert guidance is not None and metrics['anchors'] == 2
+    assert len(_rows(guidance)) == (8 if enabled else 2)
+
+
 def _mask_model(enabled=True, multiturn=False, **overrides):
     model = _anchor_model(multiturn=multiturn)
     model.asr_word_start_attention_config['mask'] = dict(

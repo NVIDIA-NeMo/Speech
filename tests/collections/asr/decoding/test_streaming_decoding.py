@@ -1,4 +1,5 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -96,6 +97,7 @@ def get_batch_encoder_outputs_from_records(records, model, device):
 @pytest.mark.parametrize("chunk_size", [1, 3])
 @pytest.mark.parametrize("batch_size", [4])
 @pytest.mark.parametrize("max_symbols", [10])
+@pytest.mark.gpu
 def test_label_looping_streaming_batched_state(
     tmp_path_factory,
     an4_val_manifest_corrected,
@@ -141,7 +143,7 @@ def test_label_looping_streaming_batched_state(
                 current_len = torch.full_like(encoder_output_len, fill_value=chunk_size)
                 current_len = torch.minimum(current_len, rest_len)
                 current_len = torch.maximum(current_len, torch.zeros_like(current_len))
-                batched_hyps_chunk, _, state = decoding_computer(
+                batched_hyps_chunk, state = decoding_computer(
                     x=encoder_output[:, t : t + chunk_size],
                     out_len=current_len,
                     prev_batched_state=state,
@@ -151,7 +153,7 @@ def test_label_looping_streaming_batched_state(
                 else:
                     batched_hyps.merge_(batched_hyps_chunk)
             assert batched_hyps is not None
-            all_hyps.extend(batched_hyps_to_hypotheses(batched_hyps, None, batch_size=local_batch_size))
+            all_hyps.extend(batched_hyps_to_hypotheses(batched_hyps, batch_size=local_batch_size))
 
     streaming_transcripts = []
     for hyp in all_hyps:
@@ -168,6 +170,7 @@ def test_label_looping_streaming_batched_state(
 @pytest.mark.parametrize("chunk_size", [1, 3])
 @pytest.mark.parametrize("batch_size", [4])
 @pytest.mark.parametrize("max_symbols", [10])
+@pytest.mark.gpu
 def test_label_looping_streaming_partial_hypotheses(
     tmp_path_factory,
     an4_val_manifest_corrected,
@@ -234,6 +237,7 @@ def test_label_looping_streaming_partial_hypotheses(
 @pytest.mark.parametrize("chunk_size", [1, 3])
 @pytest.mark.parametrize("batch_size", [4])
 @pytest.mark.parametrize("max_symbols", [10])
+@pytest.mark.gpu
 def test_label_looping_continuous_streaming_batched_state(
     tmp_path_factory,
     an4_val_manifest_corrected,
@@ -295,12 +299,12 @@ def test_label_looping_continuous_streaming_batched_state(
             current_len = torch.full_like(encoder_output_len, fill_value=chunk_size)
             current_len = torch.minimum(current_len, rest_len)
             encoder_frames = encoder_output[expanded_batch_indices, :, frame_indices]
-            batched_hyps, _, state = decoding_computer(
+            batched_hyps, state = decoding_computer(
                 x=encoder_frames,
                 out_len=current_len,
                 prev_batched_state=state,
             )
-            hyps_continuations = batched_hyps_to_hypotheses(batched_hyps, None, batch_size=batch_size)
+            hyps_continuations = batched_hyps_to_hypotheses(batched_hyps, batch_size=batch_size)
             for i, (hyp, hyp_continuation) in enumerate(zip(hyps, hyps_continuations)):
                 if hyp is None:
                     hyps[i] = hyp_continuation
@@ -357,6 +361,7 @@ def test_label_looping_continuous_streaming_batched_state(
 @pytest.mark.parametrize("chunk_size", [1, 3])
 @pytest.mark.parametrize("batch_size", [4])
 @pytest.mark.parametrize("max_symbols", [10])
+@pytest.mark.gpu
 def test_label_looping_continuous_streaming_partial_hypotheses(
     tmp_path_factory,
     an4_val_manifest_corrected,
@@ -470,6 +475,7 @@ def test_label_looping_continuous_streaming_partial_hypotheses(
     assert ref_transcripts == streaming_transcripts
 
 
+@pytest.mark.pleasefixme
 @pytest.mark.with_downloads
 @pytest.mark.parametrize(
     "device,use_cuda_graph_decoder",
@@ -570,7 +576,7 @@ def test_label_looping_streaming_boosting_with_ref_transcripts(
                 current_len = torch.minimum(current_len, rest_len)
                 current_len = torch.maximum(current_len, torch.zeros_like(current_len))
 
-                batched_hyps_chunk, _, state = decoding_computer(
+                batched_hyps_chunk, state = decoding_computer(
                     x=encoder_output[:, t : t + chunk_size],
                     out_len=current_len,
                     prev_batched_state=state,
@@ -589,7 +595,7 @@ def test_label_looping_streaming_boosting_with_ref_transcripts(
                     request.multi_model_id = None
 
             assert batched_hyps is not None
-            all_hyps.extend(batched_hyps_to_hypotheses(batched_hyps, None, batch_size=local_batch_size))
+            all_hyps.extend(batched_hyps_to_hypotheses(batched_hyps, batch_size=local_batch_size))
 
     streaming_transcripts = []
     for hyp in all_hyps:

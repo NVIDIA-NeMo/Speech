@@ -1,4 +1,5 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -17,9 +18,9 @@ import glob
 import os
 from pathlib import Path
 
-import jiwer
 import pytest
 import torch
+from kaldialign import edit_distance
 from omegaconf import open_dict
 from tqdm import tqdm
 
@@ -43,7 +44,8 @@ MAX_SAMPLES = 10
 DEVICES = [torch.device("cpu")]
 
 if torch.cuda.is_available():
-    DEVICES.append(torch.device('cuda'))
+    # The `gpu` marker puts the CUDA cases in the GPU CI jobs (see tests/functional_tests/_gpu_unit_test_selection.sh).
+    DEVICES.append(pytest.param(torch.device('cuda'), marks=pytest.mark.gpu))
 
 NUMBA_RNNT_LOSS_AVAILABLE = numba_utils.numba_cpu_is_supported(
     __NUMBA_MINIMUM_VERSION__
@@ -217,12 +219,11 @@ def check_res_nbest_hyps(num_samples, batch_nbest_hyps):
             ]
         )
 
+        # Empty transcript (blank-only beam) is valid; y_sequence and timestamp must stay aligned.
         assert all(
-            [
-                len(batch_nbest_hyps[idx].n_best_hypotheses[hyp_idx].y_sequence) > 0
-                and len(batch_nbest_hyps[idx].n_best_hypotheses[hyp_idx].timestamp) > 0
-                for hyp_idx in range(len(batch_nbest_hyps[idx].n_best_hypotheses))
-            ]
+            len(batch_nbest_hyps[idx].n_best_hypotheses[hyp_idx].y_sequence)
+            == len(batch_nbest_hyps[idx].n_best_hypotheses[hyp_idx].timestamp)
+            for hyp_idx in range(len(batch_nbest_hyps[idx].n_best_hypotheses))
         )
 
 
@@ -325,6 +326,7 @@ class TestRNNTDecoding:
     )
     @pytest.mark.parametrize("beam_size", [4])
     @pytest.mark.parametrize("batch_size", [4])
+    @pytest.mark.gpu
     def test_rnnt_beam_decoding_return_nbest(
         self, test_audio_filenames, rnnt_model, get_rnnt_encoder_output, beam_config, device, beam_size, batch_size
     ):
@@ -381,6 +383,7 @@ class TestRNNTDecoding:
     @pytest.mark.parametrize("beam_size", [4])
     @pytest.mark.parametrize("pruning_mode", ["late", "early"])
     @pytest.mark.parametrize("blank_lm_score_mode", ["no_score", "lm_weighted_full"])
+    @pytest.mark.gpu
     def test_rnnt_beam_decoding_kenlm(
         self,
         kenlm_model_path,
@@ -511,6 +514,7 @@ class TestTDTDecoding:
     )
     @pytest.mark.parametrize("beam_size", [4])
     @pytest.mark.parametrize("batch_size", [4])
+    @pytest.mark.gpu
     def test_tdt_beam_decoding_return_nbest(
         self, test_audio_filenames, tdt_model, get_tdt_encoder_output, beam_config, device, beam_size, batch_size
     ):
@@ -570,6 +574,7 @@ class TestTDTDecoding:
     @pytest.mark.parametrize("beam_size", [4])
     @pytest.mark.parametrize("pruning_mode", ["late", "early"])
     @pytest.mark.parametrize("blank_lm_score_mode", ["lm_weighted_full", "no_score"])
+    @pytest.mark.gpu
     def test_tdt_beam_decoding_kenlm(
         self,
         kenlm_model_path,
@@ -631,6 +636,7 @@ class TestTDTDecoding:
             print_res_best_hyps(hyps)
 
 
+@pytest.mark.gpu
 class TestTransducerCudaGraphBeamDecoding:
     """
     Tests CudaGraphs implementations from Transducer models (RNN-T and TDT)
@@ -670,7 +676,7 @@ class TestTransducerCudaGraphBeamDecoding:
         # transcribe with use implementation with cuda graphs
         decoding_config["beam"]["allow_cuda_graphs"] = True
         model.change_decoding_strategy(decoding_config)
-        model.decoding.decoding._decoding_computer.force_cuda_graphs_mode(mode=force_mode)
+        model.decoding.decoding.decoding_computer.force_cuda_graphs_mode(mode=force_mode)
 
         cudagraph_hypotheses = model.transcribe(test_audio_filenames, batch_size=batch_size, num_workers=None)
         cudagraph_transcripts = [[hyp.text for hyp in cudagraphs_beam] for cudagraphs_beam in cudagraph_hypotheses]
@@ -686,11 +692,13 @@ class TestTransducerCudaGraphBeamDecoding:
                 cudagraph_timestamps[batch_idx] == actual_timestamps[batch_idx]
             ), f"Timestamps mismatch for batch_idx {batch_idx}"
 
-            wer = jiwer.wer(actual_transcripts[batch_idx], cudagraph_transcripts[batch_idx])
-
-            assert wer <= 1e-3, "Cuda graph greedy decoder should match original decoder implementation."
-
             for actual, fast in zip(actual_transcripts[batch_idx], cudagraph_transcripts[batch_idx]):
+                ref_words = actual.split()
+                hyp_words = fast.split()
+                wer = edit_distance(ref_words, hyp_words)['total'] / max(len(ref_words), 1)
+
+                assert wer <= 1e-3, "Cuda graph beam decoder should match original decoder implementation."
+
                 if actual != fast:
                     print("Erroneous samples in batch:", batch_idx)
                     print("Original transcript:", actual)
@@ -731,7 +739,7 @@ class TestTransducerCudaGraphBeamDecoding:
             # transcribe with use implementation with cuda graphs
             decoding_config["beam"]["allow_cuda_graphs"] = True
             model.change_decoding_strategy(decoding_config)
-            model.decoding.decoding._decoding_computer.force_cuda_graphs_mode(mode=force_mode)
+            model.decoding.decoding.decoding_computer.force_cuda_graphs_mode(mode=force_mode)
 
             with torch.cuda.amp.autocast(dtype=torch.bfloat16, enabled=True):
                 model.transcribe(test_audio_filenames, batch_size=batch_size, num_workers=None)
@@ -793,6 +801,7 @@ class TestCTCDecoding:
     )
     @pytest.mark.parametrize("beam_size", [4])
     @pytest.mark.parametrize("batch_size", [4])
+    @pytest.mark.gpu
     def test_ctc_beam_decoding_return_nbest(
         self, test_audio_filenames, ctc_model, get_ctc_output, beam_config, device, beam_size, batch_size
     ):
@@ -837,6 +846,7 @@ class TestCTCDecoding:
     )
     @pytest.mark.parametrize("batch_size", [4])
     @pytest.mark.parametrize("beam_size", [4])
+    @pytest.mark.gpu
     def test_ctc_beam_decoding_kenlm(
         self,
         kenlm_model_path,

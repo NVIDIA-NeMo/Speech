@@ -1,4 +1,5 @@
-# Copyright (c) 2020, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2020, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -42,24 +43,33 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+"""
+Utility helpers for TTS data processing, attention alignment, spectrogram
+plotting, audio logging, and segment manipulation used across NeMo TTS models.
+"""
+
+import string
+import typing
+from collections import defaultdict
 from enum import Enum
-from typing import Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+if typing.TYPE_CHECKING:
+    import lightning.pytorch as pl
+    from omegaconf import DictConfig
+    from torch.utils.data import DataLoader
 
 import librosa
-import matplotlib.pylab as plt
 import numpy as np
+import soundfile as sf
 import torch
 from numba import jit, prange
 
+from nemo.collections.tts.parts.utils.tts_dataset_utils import stack_tensors
 from nemo.collections.tts.torch.tts_data_types import DATA_STR2DATA_CLASS, MAIN_DATA_TYPES, WithLens
+from nemo.core.optim.lr_scheduler import compute_max_steps
 from nemo.utils import logging
 from nemo.utils.decorators import deprecated
-
-HAVE_WANDB = True
-try:
-    import wandb
-except ModuleNotFoundError:
-    HAVE_WANDB = False
 
 try:
     from lightning.pytorch.utilities import rank_zero_only
@@ -74,6 +84,8 @@ except ModuleNotFoundError:
             )
             exit(1)
 
+        return wrapped_fn
+
 
 class OperationMode(Enum):
     """Training or Inference (Evaluation) mode"""
@@ -83,7 +95,7 @@ class OperationMode(Enum):
     infer = 2
 
 
-def get_batch_size(train_dataloader):
+def get_batch_size(train_dataloader: "DataLoader") -> int:
     if train_dataloader.batch_size is not None:
         return train_dataloader.batch_size
     elif train_dataloader.batch_sampler is not None:
@@ -95,11 +107,49 @@ def get_batch_size(train_dataloader):
         raise ValueError(f'Could not find batch_size from train_dataloader: {train_dataloader}')
 
 
-def get_num_workers(trainer):
+def get_num_workers(trainer: "pl.Trainer") -> int:
     return trainer.num_devices * trainer.num_nodes
 
 
-def binarize_attention(attn, in_len, out_len):
+def get_max_steps(cfg: "DictConfig", trainer: "pl.Trainer", train_dataloader: "DataLoader") -> int:
+    """
+    Resolve the total number of training steps from a model config.
+
+    Uses ``cfg.max_steps`` if set; otherwise ``cfg.max_epochs * cfg.steps_per_epoch``; otherwise derives the number
+    of steps per epoch from the length of the training dataset. The last option requires a dataset with a length:
+    an unsized dataset (e.g. Lhotse tarred/Shar/iterable data) raises a ``ValueError``.
+    """
+    if "max_steps" in cfg:
+        return cfg.get("max_steps")
+
+    if "max_epochs" not in cfg:
+        raise ValueError("Must specify 'max_steps' or 'max_epochs'.")
+
+    if "steps_per_epoch" in cfg:
+        return cfg.max_epochs * cfg.steps_per_epoch
+
+    try:
+        num_samples = len(train_dataloader.dataset)
+    except TypeError as e:
+        raise ValueError(
+            "Cannot derive the number of training steps from 'max_epochs': the training dataset "
+            f"({type(train_dataloader.dataset).__name__}) has no length, which is the case for Lhotse iterable "
+            "(tarred/Shar/parquet or force_iterable_dataset) data. Set 'max_steps' in the model config, "
+            "or set 'steps_per_epoch' alongside 'max_epochs'."
+        ) from e
+
+    return compute_max_steps(
+        max_epochs=cfg.max_epochs,
+        accumulate_grad_batches=trainer.accumulate_grad_batches,
+        limit_train_batches=trainer.limit_train_batches,
+        num_workers=get_num_workers(trainer),
+        num_samples=num_samples,
+        batch_size=get_batch_size(train_dataloader),
+        drop_last=train_dataloader.drop_last,
+    )
+
+
+def binarize_attention(attn: torch.Tensor, in_len: torch.Tensor, out_len: torch.Tensor) -> torch.Tensor:
     """Convert soft attention matrix to hard attention matrix.
 
     Args:
@@ -120,7 +170,7 @@ def binarize_attention(attn, in_len, out_len):
     return attn_out
 
 
-def binarize_attention_parallel(attn, in_lens, out_lens):
+def binarize_attention_parallel(attn: torch.Tensor, in_lens: torch.Tensor, out_lens: torch.Tensor) -> torch.Tensor:
     """For training purposes only. Binarizes attention with MAS.
        These will no longer receive a gradient.
 
@@ -193,7 +243,7 @@ def unsort_tensor(ordered: torch.Tensor, indices: torch.Tensor, dim: Optional[in
 
 
 @jit(nopython=True)
-def mas(attn_map, width=1):
+def mas(attn_map: np.ndarray, width: int = 1) -> np.ndarray:
     # assumes mel x text
     opt = np.zeros_like(attn_map)
     attn_map = np.log(attn_map)
@@ -224,7 +274,7 @@ def mas(attn_map, width=1):
 
 
 @jit(nopython=True)
-def mas_width1(log_attn_map):
+def mas_width1(log_attn_map: np.ndarray) -> np.ndarray:
     """mas with hardcoded width=1"""
     # assumes mel x text
     neg_inf = log_attn_map.dtype.type(-np.inf)
@@ -253,7 +303,7 @@ def mas_width1(log_attn_map):
 
 
 @jit(nopython=True, parallel=True)
-def b_mas(b_log_attn_map, in_lens, out_lens, width=1):
+def b_mas(b_log_attn_map: np.ndarray, in_lens: np.ndarray, out_lens: np.ndarray, width: int = 1) -> np.ndarray:
     assert width == 1
     attn_out = np.zeros_like(b_log_attn_map)
 
@@ -263,7 +313,7 @@ def b_mas(b_log_attn_map, in_lens, out_lens, width=1):
     return attn_out
 
 
-def griffin_lim(magnitudes, n_iters=50, n_fft=1024):
+def griffin_lim(magnitudes: np.ndarray, n_iters: int = 50, n_fft: int = 1024) -> np.ndarray:
     """
     Griffin-Lim algorithm to convert magnitude spectrograms to audio signals
     """
@@ -283,17 +333,17 @@ def griffin_lim(magnitudes, n_iters=50, n_fft=1024):
 
 @rank_zero_only
 def log_audio_to_tb(
-    swriter,
-    spect,
-    name,
-    step,
-    griffin_lim_mag_scale=1024,
-    griffin_lim_power=1.2,
-    sr=22050,
-    n_fft=1024,
-    n_mels=80,
-    fmax=8000,
-):
+    swriter: Any,
+    spect: torch.Tensor,
+    name: str,
+    step: int,
+    griffin_lim_mag_scale: int = 1024,
+    griffin_lim_power: float = 1.2,
+    sr: int = 22050,
+    n_fft: int = 1024,
+    n_mels: int = 80,
+    fmax: int = 8000,
+) -> None:
     filterbank = librosa.filters.mel(sr=sr, n_fft=n_fft, n_mels=n_mels, fmax=fmax)
     log_mel = spect.data.cpu().numpy().T
     mel = np.exp(log_mel)
@@ -302,147 +352,17 @@ def log_audio_to_tb(
     swriter.add_audio(name, audio / max(np.abs(audio)), step, sample_rate=sr)
 
 
-@rank_zero_only
-def tacotron2_log_to_tb_func(
-    swriter,
-    tensors,
-    step,
-    tag="train",
-    log_images=False,
-    log_images_freq=1,
-    add_audio=True,
-    griffin_lim_mag_scale=1024,
-    griffin_lim_power=1.2,
-    sr=22050,
-    n_fft=1024,
-    n_mels=80,
-    fmax=8000,
-):
-    _, spec_target, mel_postnet, gate, gate_target, alignments = tensors
-    if log_images and step % log_images_freq == 0:
-        swriter.add_image(
-            f"{tag}_alignment",
-            plot_alignment_to_numpy(alignments[0].data.cpu().numpy().T),
-            step,
-            dataformats="HWC",
-        )
-        swriter.add_image(
-            f"{tag}_mel_target",
-            plot_spectrogram_to_numpy(spec_target[0].data.cpu().numpy()),
-            step,
-            dataformats="HWC",
-        )
-        swriter.add_image(
-            f"{tag}_mel_predicted",
-            plot_spectrogram_to_numpy(mel_postnet[0].data.cpu().numpy()),
-            step,
-            dataformats="HWC",
-        )
-        swriter.add_image(
-            f"{tag}_gate",
-            plot_gate_outputs_to_numpy(
-                gate_target[0].data.cpu().numpy(),
-                torch.sigmoid(gate[0]).data.cpu().numpy(),
-            ),
-            step,
-            dataformats="HWC",
-        )
+def plot_alignment_to_numpy(
+    alignment: np.ndarray,
+    title: str = '',
+    info: Optional[str] = None,
+    phoneme_seq: Optional[List[str]] = None,
+    vmin: Optional[float] = None,
+    vmax: Optional[float] = None,
+    attended: Optional[List[int]] = None,
+) -> np.ndarray:
+    import matplotlib.pylab as plt
 
-        if add_audio:
-            filterbank = librosa.filters.mel(sr=sr, n_fft=n_fft, n_mels=n_mels, fmax=fmax)
-            log_mel = mel_postnet[0].data.cpu().numpy().T
-            mel = np.exp(log_mel)
-            magnitude = np.dot(mel, filterbank) * griffin_lim_mag_scale
-            audio = griffin_lim(magnitude.T**griffin_lim_power)
-            swriter.add_audio(f"audio/{tag}_predicted", audio / max(np.abs(audio)), step, sample_rate=sr)
-
-            log_mel = spec_target[0].data.cpu().numpy().T
-            mel = np.exp(log_mel)
-            magnitude = np.dot(mel, filterbank) * griffin_lim_mag_scale
-            audio = griffin_lim(magnitude.T**griffin_lim_power)
-            swriter.add_audio(f"audio/{tag}_target", audio / max(np.abs(audio)), step, sample_rate=sr)
-
-
-def tacotron2_log_to_wandb_func(
-    swriter,
-    tensors,
-    step,
-    tag="train",
-    log_images=False,
-    log_images_freq=1,
-    add_audio=True,
-    griffin_lim_mag_scale=1024,
-    griffin_lim_power=1.2,
-    sr=22050,
-    n_fft=1024,
-    n_mels=80,
-    fmax=8000,
-):
-    _, spec_target, mel_postnet, gate, gate_target, alignments = tensors
-    if not HAVE_WANDB:
-        return
-    if log_images and step % log_images_freq == 0:
-        alignments = []
-        specs = []
-        gates = []
-        alignments += [
-            wandb.Image(
-                plot_alignment_to_numpy(alignments[0].data.cpu().numpy().T),
-                caption=f"{tag}_alignment",
-            )
-        ]
-        alignments += [
-            wandb.Image(
-                plot_spectrogram_to_numpy(spec_target[0].data.cpu().numpy()),
-                caption=f"{tag}_mel_target",
-            ),
-            wandb.Image(
-                plot_spectrogram_to_numpy(mel_postnet[0].data.cpu().numpy()),
-                caption=f"{tag}_mel_predicted",
-            ),
-        ]
-        gates += [
-            wandb.Image(
-                plot_gate_outputs_to_numpy(
-                    gate_target[0].data.cpu().numpy(),
-                    torch.sigmoid(gate[0]).data.cpu().numpy(),
-                ),
-                caption=f"{tag}_gate",
-            )
-        ]
-
-        swriter.log({"specs": specs, "alignments": alignments, "gates": gates})
-
-        if add_audio:
-            audios = []
-            filterbank = librosa.filters.mel(sr=sr, n_fft=n_fft, n_mels=n_mels, fmax=fmax)
-            log_mel = mel_postnet[0].data.cpu().numpy().T
-            mel = np.exp(log_mel)
-            magnitude = np.dot(mel, filterbank) * griffin_lim_mag_scale
-            audio_pred = griffin_lim(magnitude.T**griffin_lim_power)
-
-            log_mel = spec_target[0].data.cpu().numpy().T
-            mel = np.exp(log_mel)
-            magnitude = np.dot(mel, filterbank) * griffin_lim_mag_scale
-            audio_true = griffin_lim(magnitude.T**griffin_lim_power)
-
-            audios += [
-                wandb.Audio(
-                    audio_true / max(np.abs(audio_true)),
-                    caption=f"{tag}_wav_target",
-                    sample_rate=sr,
-                ),
-                wandb.Audio(
-                    audio_pred / max(np.abs(audio_pred)),
-                    caption=f"{tag}_wav_predicted",
-                    sample_rate=sr,
-                ),
-            ]
-
-            swriter.log({"audios": audios})
-
-
-def plot_alignment_to_numpy(alignment, title='', info=None, phoneme_seq=None, vmin=None, vmax=None, attended=None):
     if phoneme_seq:
         fig, ax = plt.subplots(figsize=(15, 10))
     else:
@@ -473,16 +393,18 @@ def plot_alignment_to_numpy(alignment, title='', info=None, phoneme_seq=None, vm
 
 
 def plot_alignment_to_numpy_for_speechllm(
-    alignment,
-    title='',
-    info=None,
-    phoneme_seq=None,
-    vmin=None,
-    vmax=None,
-    phoneme_ver=0,
-    phone_offset=2,
-    h_offset=True,
-):
+    alignment: np.ndarray,
+    title: str = '',
+    info: Optional[str] = None,
+    phoneme_seq: Optional[List[str]] = None,
+    vmin: Optional[float] = None,
+    vmax: Optional[float] = None,
+    phoneme_ver: int = 0,
+    phone_offset: int = 2,
+    h_offset: bool = True,
+) -> np.ndarray:
+    import matplotlib.pylab as plt
+
     alignment = np.clip(alignment, a_min=0, a_max=None)
     fig, ax = plt.subplots(figsize=(8, 6))
     im = ax.imshow(alignment, aspect='auto', origin='lower', interpolation='none', vmin=vmin, vmax=vmax)
@@ -529,7 +451,9 @@ def plot_alignment_to_numpy_for_speechllm(
     return data
 
 
-def plot_pitch_to_numpy(pitch, ylim_range=None):
+def plot_pitch_to_numpy(pitch: np.ndarray, ylim_range: Optional[Tuple[float, float]] = None) -> np.ndarray:
+    import matplotlib.pylab as plt
+
     fig, ax = plt.subplots(figsize=(12, 3))
     plt.plot(pitch)
     if ylim_range is not None:
@@ -544,7 +468,11 @@ def plot_pitch_to_numpy(pitch, ylim_range=None):
     return data
 
 
-def plot_multipitch_to_numpy(pitch_gt, pitch_pred, ylim_range=None):
+def plot_multipitch_to_numpy(
+    pitch_gt: np.ndarray, pitch_pred: np.ndarray, ylim_range: Optional[Tuple[float, float]] = None
+) -> np.ndarray:
+    import matplotlib.pylab as plt
+
     fig, ax = plt.subplots(figsize=(12, 3))
     plt.plot(pitch_gt, label="Ground truth")
     plt.plot(pitch_pred, label="Predicted")
@@ -561,7 +489,9 @@ def plot_multipitch_to_numpy(pitch_gt, pitch_pred, ylim_range=None):
     return data
 
 
-def plot_spectrogram_to_numpy(spectrogram):
+def plot_spectrogram_to_numpy(spectrogram: np.ndarray) -> np.ndarray:
+    import matplotlib.pylab as plt
+
     spectrogram = spectrogram.astype(np.float32)
     fig, ax = plt.subplots(figsize=(12, 3))
     im = ax.imshow(spectrogram, aspect="auto", origin="lower", interpolation='none')
@@ -576,7 +506,9 @@ def plot_spectrogram_to_numpy(spectrogram):
     return data
 
 
-def create_plot(data, x_axis, y_axis, output_filepath=None):
+def create_plot(data: np.ndarray, x_axis: str, y_axis: str, output_filepath: Optional[str] = None) -> np.ndarray:
+    import matplotlib.pylab as plt
+
     fig, ax = plt.subplots(figsize=(12, 3))
     im = ax.imshow(data, aspect="auto", origin="lower", interpolation="none")
     plt.colorbar(im, ax=ax)
@@ -593,7 +525,9 @@ def create_plot(data, x_axis, y_axis, output_filepath=None):
     return data
 
 
-def plot_gate_outputs_to_numpy(gate_targets, gate_outputs):
+def plot_gate_outputs_to_numpy(gate_targets: np.ndarray, gate_outputs: np.ndarray) -> np.ndarray:
+    import matplotlib.pylab as plt
+
     fig, ax = plt.subplots(figsize=(12, 3))
     ax.scatter(
         range(len(gate_targets)),
@@ -624,66 +558,89 @@ def plot_gate_outputs_to_numpy(gate_targets, gate_outputs):
     return data
 
 
-def save_figure_to_numpy(fig):
+def save_figure_to_numpy(fig: Any) -> np.ndarray:
     img_array = np.array(fig.canvas.renderer.buffer_rgba())
     return img_array
 
 
-@rank_zero_only
-def waveglow_log_to_tb_func(
-    swriter,
-    tensors,
-    step,
-    tag="train",
-    n_fft=1024,
-    hop_length=256,
-    window="hann",
-    mel_fb=None,
-):
-    _, audio_pred, spec_target, mel_length = tensors
-    mel_length = mel_length[0]
-    spec_target = spec_target[0].data.cpu().numpy()[:, :mel_length]
-    swriter.add_image(
-        f"{tag}_mel_target",
-        plot_spectrogram_to_numpy(spec_target),
-        step,
-        dataformats="HWC",
+def plot_expert_usage_heatmap_to_numpy(
+    layer_expert_usage: np.ndarray,
+    ideal_usage: float,
+    title: str,
+) -> np.ndarray:
+    """
+    Render a layer-wise expert usage heatmap and return it as a numpy image.
+
+    Rows = decoder layers (bottom = layer 0), columns = experts.
+    Cell values are delta from ideal usage (usage - ideal), so 0 = perfectly balanced,
+    positive = overused, negative = underused.
+
+    Args:
+        layer_expert_usage: shape (n_layers, num_experts), per-layer expert usage fractions.
+        ideal_usage: expected uniform value (1 / num_experts).
+        title: figure title.
+
+    Returns:
+        numpy array in RGBA HWC format suitable for wandb.Image().
+    """
+    import matplotlib.pylab as plt
+    from matplotlib.colors import TwoSlopeNorm
+
+    n_layers, num_experts = layer_expert_usage.shape
+    delta = layer_expert_usage - ideal_usage
+
+    row_labels = [f"L{i}" for i in range(n_layers)]
+    col_labels = [f"E{i}" for i in range(num_experts)]
+
+    abs_max = max(np.abs(delta).max(), 1e-9)
+    norm = TwoSlopeNorm(vcenter=0.0, vmin=-abs_max, vmax=abs_max)
+
+    dpi = 150
+    fig, ax = plt.subplots(
+        figsize=(max(6, num_experts * 0.55), max(2.4, n_layers * 0.4)),
+        dpi=dpi,
     )
-    if mel_fb is not None:
-        mag, _ = librosa.core.magphase(
-            librosa.core.stft(
-                np.nan_to_num(audio_pred[0].cpu().detach().numpy()),
-                n_fft=n_fft,
-                hop_length=hop_length,
-                window=window,
+    im = ax.imshow(delta, aspect='auto', cmap='RdBu_r', norm=norm, origin='lower', interpolation='nearest')
+
+    ax.set_xticks(range(num_experts))
+    ax.set_xticklabels(col_labels, fontsize=7)
+    ax.set_yticks(range(n_layers))
+    ax.set_yticklabels(row_labels, fontsize=7)
+    ax.set_xlabel("Experts", fontsize=8)
+    ax.set_ylabel("Layers", fontsize=8)
+    ax.set_title(f"{title}\nideal = {ideal_usage:.4f}", fontsize=9, pad=8)
+
+    for row in range(n_layers):
+        for col in range(num_experts):
+            ax.text(
+                col,
+                row,
+                f"{delta[row, col]:+.3f}",
+                ha='center',
+                va='center',
+                fontsize=5,
+                color='white' if abs(delta[row, col]) > abs_max * 0.6 else 'black',
             )
-        )
-        mel_pred = np.matmul(mel_fb.cpu().numpy(), mag).squeeze()
-        log_mel_pred = np.log(np.clip(mel_pred, a_min=1e-5, a_max=None))
-        swriter.add_image(
-            f"{tag}_mel_predicted",
-            plot_spectrogram_to_numpy(log_mel_pred[:, :mel_length]),
-            step,
-            dataformats="HWC",
-        )
 
+    cbar = fig.colorbar(im, ax=ax, fraction=0.02, pad=0.04)
+    cbar.ax.tick_params(labelsize=6)
+    cbar.set_label("Δ from ideal", fontsize=7)
 
-def remove(conv_list):
-    new_conv_list = torch.nn.ModuleList()
-    for old_conv in conv_list:
-        old_conv = torch.nn.utils.remove_weight_norm(old_conv)
-        new_conv_list.append(old_conv)
-    return new_conv_list
+    fig.tight_layout()
+    fig.canvas.draw()
+    data = save_figure_to_numpy(fig)
+    plt.close(fig)
+    return data
 
 
 def regulate_len(
-    durations,
-    enc_out,
-    pace=1.0,
-    mel_max_len=None,
-    group_size=1,
-    dur_lens: torch.tensor = None,
-):
+    durations: torch.Tensor,
+    enc_out: torch.Tensor,
+    pace: float = 1.0,
+    mel_max_len: Optional[int] = None,
+    group_size: int = 1,
+    dur_lens: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
     """A function that takes predicted durations per encoded token, and repeats enc_out according to the duration.
     NOTE: durations.shape[1] == enc_out.shape[1]
 
@@ -725,22 +682,7 @@ def regulate_len(
     return enc_rep, dec_lens
 
 
-def split_view(tensor, split_size: int, dim: int = 0):
-    if dim < 0:  # Support negative indexing
-        dim = len(tensor.shape) + dim
-    # If not divisible by split_size, we need to pad with 0
-    if tensor.shape[dim] % split_size != 0:
-        to_pad = split_size - (tensor.shape[dim] % split_size)
-        padding = [0] * len(tensor.shape) * 2
-        padding[dim * 2 + 1] = to_pad
-        padding.reverse()
-        tensor = torch.nn.functional.pad(tensor, padding)
-    cur_shape = tensor.shape
-    new_shape = cur_shape[:dim] + (tensor.shape[dim] // split_size, split_size) + cur_shape[dim + 1 :]
-    return tensor.reshape(*new_shape)
-
-
-def slice_segments(x, ids_str, segment_size=4):
+def slice_segments(x: torch.Tensor, ids_str: torch.Tensor, segment_size: int = 4) -> torch.Tensor:
     """
     Time-wise slicing (patching) of bathches for audio/spectrogram
     [B x C x T] -> [B x C x segment_size]
@@ -757,7 +699,9 @@ def slice_segments(x, ids_str, segment_size=4):
     return ret
 
 
-def rand_slice_segments(x, x_lengths=None, segment_size=4):
+def rand_slice_segments(
+    x: torch.Tensor, x_lengths: Optional[torch.Tensor] = None, segment_size: int = 4
+) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Chooses random indices and slices segments from batch
     [B x C x T] -> [B x C x segment_size]
@@ -774,7 +718,11 @@ def rand_slice_segments(x, x_lengths=None, segment_size=4):
     return ret, ids_str
 
 
-def clip_grad_value_(parameters, clip_value, norm_type=2):
+def clip_grad_value_(
+    parameters: Union[torch.Tensor, typing.Iterable[torch.nn.Parameter]],
+    clip_value: Optional[float] = None,
+    norm_type: float = 2,
+) -> float:
     if isinstance(parameters, torch.Tensor):
         parameters = [parameters]
     parameters = list(filter(lambda p: p.grad is not None, parameters))
@@ -792,12 +740,12 @@ def clip_grad_value_(parameters, clip_value, norm_type=2):
     return total_norm
 
 
-def convert_pad_shape(pad_shape):
+def convert_pad_shape(pad_shape: List[List[int]]) -> List[int]:
     pad_shape = [item for sublist in pad_shape[::-1] for item in sublist]
     return pad_shape
 
 
-def generate_path(duration, mask):
+def generate_path(duration: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
     """
     duration: [b, 1, t_x]
     mask: [b, 1, t_y, t_x]
@@ -813,7 +761,7 @@ def generate_path(duration, mask):
     return path
 
 
-def process_batch(batch_data, sup_data_types_set):
+def process_batch(batch_data: Tuple, sup_data_types_set: set) -> Dict[str, Any]:
     batch_dict = {}
     batch_index = 0
     for name, datatype in DATA_STR2DATA_CLASS.items():
@@ -883,11 +831,11 @@ def batch_from_ragged(
 
 
 def sample_tts_input(
-    export_config,
-    device,
-    max_batch=1,
-    max_dim=127,
-):
+    export_config: Dict[str, Any],
+    device: torch.device,
+    max_batch: int = 1,
+    max_dim: int = 127,
+) -> Dict[str, torch.Tensor]:
     """
     Generates input examples for tracing etc.
     Returns:
@@ -940,3 +888,149 @@ def g2p_backward_compatible_support(g2p_target: str) -> str:
     # for backward compatibility
     g2p_target_new = g2p_target.replace("nemo_text_processing.g2p", "nemo.collections.tts.g2p")
     return g2p_target_new
+
+
+def process_text_for_cer(input_text):
+    """Normalizes text for CER/WER calculation."""
+    text = input_text.lower()
+    for char in [",", "'", ";", "."]:
+        text = text.replace(char, "")
+    text = text.replace("-", " ")
+    text = " ".join(text.split())
+    # Strip any remaining punctuation characters
+    text = text.translate(str.maketrans('', '', string.punctuation))
+    # Fix common ASR transcript artifacts
+    text = text.replace("h t t p", "http")
+    text = text.replace("w w w", "www")
+    return text
+
+
+def transcribe_with_whisper(
+    audio_filepath: str,
+    language: Optional[str],
+    whisper_processor: Any,
+    whisper_model: Any,
+    device: torch.device,
+    normalizer: Optional[Any] = None,
+) -> str:
+    """
+    Transcribe audio with Whisper. Optionally normalize the transcript if a normalizer is provided.
+    """
+    transcripts = transcribe_with_whisper_from_filepaths(
+        audio_filepaths=[audio_filepath],
+        language=language,
+        whisper_processor=whisper_processor,
+        whisper_model=whisper_model,
+        device=device,
+        normalizer=normalizer,
+    )
+    return transcripts[0]
+
+
+def transcribe_with_whisper_from_filepaths(
+    audio_filepaths: Sequence[str],
+    language: Optional[Union[str, Sequence[Optional[str]]]],
+    whisper_processor: Any,
+    whisper_model: Any,
+    device: torch.device,
+    normalizer: Optional[Any] = None,
+    batch_size: Optional[int] = None,
+) -> List[str]:
+    """
+    Transcribe a list of audios with Whisper using batched inference.
+    Supports a single language for all files or per-file language values.
+    """
+    if len(audio_filepaths) == 0:
+        return []
+
+    if batch_size is None:
+        batch_size = len(audio_filepaths)
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be > 0, but received: {batch_size}")
+
+    if isinstance(language, str) or language is None:
+        languages = [language] * len(audio_filepaths)
+    else:
+        if len(language) != len(audio_filepaths):
+            raise ValueError(
+                f"Expected len(language) == len(audio_filepaths), but got {len(language)} and {len(audio_filepaths)}."
+            )
+        languages = list(language)
+
+    grouped_indices = defaultdict(list)
+    for idx, lang in enumerate(languages):
+        grouped_indices[lang].append(idx)
+
+    transcripts = [""] * len(audio_filepaths)
+    for lang, indices in grouped_indices.items():
+        forced_decoder_ids = (
+            whisper_processor.get_decoder_prompt_ids(language=lang, task="transcribe") if lang else None
+        )
+        for start_idx in range(0, len(indices), batch_size):
+            batch_indices = indices[start_idx : start_idx + batch_size]
+            speech_arrays = [librosa.load(audio_filepaths[idx], sr=16000)[0] for idx in batch_indices]
+            inputs = whisper_processor(
+                speech_arrays, sampling_rate=16000, return_tensors="pt", padding=True
+            ).input_features
+            inputs = inputs.to(device=device, dtype=whisper_model.dtype)
+            with torch.no_grad():
+                predicted_ids = whisper_model.generate(inputs, forced_decoder_ids=forced_decoder_ids)
+            batch_transcripts = whisper_processor.batch_decode(predicted_ids, skip_special_tokens=True)
+            if normalizer is not None:
+                batch_transcripts = [normalizer.normalize(text) for text in batch_transcripts]
+            for idx, text in zip(batch_indices, batch_transcripts):
+                transcripts[idx] = text
+
+    return transcripts
+
+
+def get_speaker_embeddings_from_filepaths(
+    filepaths: List[str], speaker_verification_model: Any, device: torch.device
+) -> torch.Tensor:
+    """
+    Get speaker embeddings from audio filepaths using a speaker verification model.
+    """
+    audio_batch = []
+    audio_lengths = []
+    for filepath in filepaths:
+        audio, sr = sf.read(filepath)
+        if sr != 16000:
+            audio = librosa.core.resample(audio, orig_sr=sr, target_sr=16000)
+        audio_tensor = torch.tensor(audio, dtype=torch.float32, device=device)
+        audio_batch.append(audio_tensor)
+        audio_lengths.append(audio_tensor.size(0))
+
+    batch_audio_lens = torch.tensor(audio_lengths, device=device).long()
+    max_audio_len = int(batch_audio_lens.max().item())
+    audio_batch = stack_tensors(audio_batch, max_lens=[max_audio_len])
+
+    _, speaker_embeddings = speaker_verification_model.forward(
+        input_signal=audio_batch, input_signal_length=batch_audio_lens
+    )
+
+    return speaker_embeddings
+
+
+def print_grad_weight_summary(metrics: Dict[str, float], step: int, is_global_zero: bool = True) -> None:
+    """Print a compact per-module summary of grad_norm / weight_norm / weight_delta."""
+    if not is_global_zero:
+        return
+
+    lines = [
+        f"\n[grad/weight] step={step}  "
+        f"grad={metrics.get('grad_norm/global', 0.0):.6f}  "
+        f"w={metrics.get('weight_norm/global', 0.0):.4f}  "
+        f"Δw={metrics.get('weight_delta/global', 0.0):.8f}"
+    ]
+
+    module_names = sorted(
+        k.split('/')[1] for k in metrics if k.startswith('weight_norm/') and k != 'weight_norm/global'
+    )
+    for name in module_names:
+        gn = metrics.get(f'grad_norm/{name}', 0.0)
+        wn = metrics.get(f'weight_norm/{name}', 0.0)
+        wd = metrics.get(f'weight_delta/{name}', 0.0)
+        lines.append(f"  {name:40s}  grad={gn:.6f}  w={wn:.4f}  Δw={wd:.8f}")
+
+    summary = "\n".join(lines)
+    logging.info(summary)

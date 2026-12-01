@@ -1,4 +1,5 @@
-# Copyright (c) 2020, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2020, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -14,23 +15,26 @@
 
 import itertools
 from pathlib import Path
+from typing import Dict, Optional
 
 import torch
 import torch.nn.functional as F
-from hydra.utils import instantiate
+from lightning.pytorch import Trainer
 from lightning.pytorch.loggers.wandb import WandbLogger
 from omegaconf import DictConfig, OmegaConf, open_dict
 
 from nemo.collections.tts.losses.hifigan_losses import DiscriminatorLoss, FeatureMatchingLoss, GeneratorLoss
 from nemo.collections.tts.models.base import Vocoder
 from nemo.collections.tts.modules.hifigan_modules import MultiPeriodDiscriminator, MultiScaleDiscriminator
+from nemo.collections.tts.one_logger import TTSThroughputPolicy
 from nemo.collections.tts.parts.utils.callbacks import LoggingCallback
-from nemo.collections.tts.parts.utils.helpers import get_batch_size, get_num_workers, plot_spectrogram_to_numpy
+from nemo.collections.tts.parts.utils.helpers import get_max_steps, plot_spectrogram_to_numpy
 from nemo.core.classes import Exportable
-from nemo.core.classes.common import PretrainedModelInfo, typecheck
+from nemo.core.classes.common import PretrainedModelInfo, safe_instantiate, typecheck
 from nemo.core.neural_types.elements import AudioSignal, MelSpectrogramType
 from nemo.core.neural_types.neural_type import NeuralType
-from nemo.core.optim.lr_scheduler import compute_max_steps, prepare_lr_scheduler
+from nemo.core.optim.lr_scheduler import prepare_lr_scheduler
+from nemo.lightning.speech_throughput import register_throughput_policy
 from nemo.utils import logging, model_utils
 
 HAVE_WANDB = True
@@ -40,6 +44,7 @@ except ModuleNotFoundError:
     HAVE_WANDB = False
 
 
+@register_throughput_policy(TTSThroughputPolicy)
 class HifiGanModel(Vocoder, Exportable):
     """
     HiFi-GAN model (https://arxiv.org/abs/2010.05646) that is used to generate audio from mel spectrogram.
@@ -53,10 +58,10 @@ class HifiGanModel(Vocoder, Exportable):
 
         super().__init__(cfg=cfg, trainer=trainer)
 
-        self.audio_to_melspec_precessor = instantiate(cfg.preprocessor)
+        self.audio_to_melspec_precessor = safe_instantiate(cfg.preprocessor)
         # We use separate preprocessor for training, because we need to pass grads and remove pitch fmax limitation
-        self.trg_melspec_fn = instantiate(cfg.preprocessor, highfreq=None, use_grads=True)
-        self.generator = instantiate(cfg.generator)
+        self.trg_melspec_fn = safe_instantiate(cfg.preprocessor, highfreq=None, use_grads=True)
+        self.generator = safe_instantiate(cfg.generator)
         self.mpd = MultiPeriodDiscriminator(debug=cfg.debug if "debug" in cfg else False)
         self.msd = MultiScaleDiscriminator(debug=cfg.debug if "debug" in cfg else False)
         self.feature_loss = FeatureMatchingLoss()
@@ -81,24 +86,7 @@ class HifiGanModel(Vocoder, Exportable):
 
     @property
     def max_steps(self):
-        if "max_steps" in self._cfg:
-            return self._cfg.get("max_steps")
-
-        if "max_epochs" not in self._cfg:
-            raise ValueError("Must specify 'max_steps' or 'max_epochs'.")
-
-        if "steps_per_epoch" in self._cfg:
-            return self._cfg.max_epochs * self._cfg.steps_per_epoch
-
-        return compute_max_steps(
-            max_epochs=self._cfg.max_epochs,
-            accumulate_grad_batches=self.trainer.accumulate_grad_batches,
-            limit_train_batches=self.trainer.limit_train_batches,
-            num_workers=get_num_workers(self.trainer),
-            num_samples=len(self._train_dl.dataset),
-            batch_size=get_batch_size(self._train_dl),
-            drop_last=self._train_dl.drop_last,
-        )
+        return get_max_steps(self._cfg, self.trainer, self._train_dl)
 
     @staticmethod
     def get_warmup_steps(max_steps, warmup_steps, warmup_ratio):
@@ -119,8 +107,8 @@ class HifiGanModel(Vocoder, Exportable):
 
         gen_params = self.generator.parameters()
         disc_params = itertools.chain(self.msd.parameters(), self.mpd.parameters())
-        optim_g = instantiate(optim_config, params=gen_params)
-        optim_d = instantiate(optim_config, params=disc_params)
+        optim_g = safe_instantiate(optim_config, params=gen_params)
+        optim_d = safe_instantiate(optim_config, params=disc_params)
 
         if sched_config is None:
             return [optim_g, optim_d]
@@ -336,7 +324,7 @@ class HifiGanModel(Vocoder, Exportable):
         return audio_denoised
 
     def _setup_train_dataloader(self, cfg):
-        dataset = instantiate(cfg.dataset)
+        dataset = safe_instantiate(cfg.dataset)
         sampler = dataset.get_sampler(cfg.dataloader_params.batch_size, world_size=self.trainer.world_size)
         data_loader = torch.utils.data.DataLoader(
             dataset, collate_fn=dataset.collate_fn, sampler=sampler, **cfg.dataloader_params
@@ -344,7 +332,7 @@ class HifiGanModel(Vocoder, Exportable):
         return data_loader
 
     def _setup_test_dataloader(self, cfg):
-        dataset = instantiate(cfg.dataset)
+        dataset = safe_instantiate(cfg.dataset)
         data_loader = torch.utils.data.DataLoader(dataset, collate_fn=dataset.collate_fn, **cfg.dataloader_params)
         return data_loader
 
@@ -366,7 +354,7 @@ class HifiGanModel(Vocoder, Exportable):
         elif not shuffle_should_be and cfg.dataloader_params.shuffle:
             logging.error(f"The {name} dataloader for {self} has shuffle set to True!!!")
 
-        dataset = instantiate(cfg.dataset)
+        dataset = safe_instantiate(cfg.dataset)
         return torch.utils.data.DataLoader(dataset, collate_fn=dataset.collate_fn, **cfg.dataloader_params)
 
     def setup_training_data(self, cfg):
@@ -393,7 +381,7 @@ class HifiGanModel(Vocoder, Exportable):
             raise ValueError(f"Sample logging only supported for VocoderDataset, got {sample_ds_class}")
 
         data_loader = self._setup_test_dataloader(self.log_config)
-        generators = instantiate(self.log_config.generators)
+        generators = safe_instantiate(self.log_config.generators)
         log_dir = Path(self.log_config.log_dir) if self.log_config.log_dir else None
         log_callback = LoggingCallback(
             generators=generators,

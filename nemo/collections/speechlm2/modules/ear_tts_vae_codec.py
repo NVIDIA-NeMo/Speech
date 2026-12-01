@@ -1,4 +1,5 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,11 +13,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# zero_module is adapted from OpenAI guided-diffusion:
+# Copyright (c) 2021 OpenAI. Licensed under the MIT License.
+# Source: https://github.com/openai/guided-diffusion
+#
+# ConvNeXt1d is adapted from Vocos:
+# Copyright (c) 2023 Charactr Inc. Licensed under the MIT License.
+# Source: https://github.com/gemelo-ai/vocos
+
 import functools
 import math
 from collections.abc import Callable
 from contextlib import contextmanager
-from typing import Any, Concatenate
+from typing import Any
 
 import librosa
 import torch
@@ -111,7 +120,7 @@ def spectrogram(
     n_fft: int,
     hop_length: int,
     win_length: int,
-    window_fn: Callable[Concatenate[int, ...], Tensor] = torch.hann_window,
+    window_fn: Callable = torch.hann_window,
 ) -> Tensor:
     """
     Computes the Short-Time Fourier Transform (STFT) of a waveform with manual padding.
@@ -167,7 +176,7 @@ def spec_to_wav(
     n_fft: int,
     hop_length: int,
     win_length: int,
-    window_fn: Callable[Concatenate[int, ...], Tensor] = torch.hann_window,
+    window_fn: Callable = torch.hann_window,
     constrain_value_range: bool = False,
 ) -> Tensor:
     """
@@ -255,7 +264,7 @@ def spectrogram_mag(
     n_fft: int,
     hop_length: int,
     win_length: int,
-    window_fn: Callable[Concatenate[int, ...], Tensor] = torch.hann_window,
+    window_fn: Callable = torch.hann_window,
     power: float = 1.0,
 ) -> Tensor:
     """
@@ -355,7 +364,7 @@ def mel_spectrogram(
     n_mels: int,
     f_min: float,
     f_max: float | None = None,
-    window_fn: Callable[Concatenate[int, ...], Tensor] = torch.hann_window,
+    window_fn: Callable = torch.hann_window,
     power: float = 1.0,
     log_scale: str | None = "natural",
 ) -> Tensor:

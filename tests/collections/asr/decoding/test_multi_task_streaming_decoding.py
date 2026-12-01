@@ -1,4 +1,5 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,9 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import editdistance
 import pytest
 import torch
+from kaldialign import edit_distance
 from omegaconf import OmegaConf
 from tqdm.auto import tqdm
 
@@ -68,7 +69,9 @@ def get_batch_encoder_outputs_from_records(records, model, device):
 @pytest.mark.with_downloads
 @pytest.mark.parametrize(
     "device,use_cuda_graph_decoder",
-    [(device, False) for device in DEVICES] + [(device, True) for device in DEVICES if device.type == "cuda"],
+    # The `gpu` marker puts the CUDA cases in the GPU CI jobs.
+    [pytest.param(device, False, marks=pytest.mark.gpu if device.type == "cuda" else ()) for device in DEVICES]
+    + [pytest.param(device, True, marks=pytest.mark.gpu) for device in DEVICES if device.type == "cuda"],
 )
 @pytest.mark.parametrize("decoding_policy", ["waitk", "alignatt"])
 @pytest.mark.parametrize("chunk_size", [3, 4])
@@ -166,7 +169,9 @@ def test_multi_task_streaming_decoding(
 
     # compare decoding results with reference transcripts
     ref_transcripts = [item['text'] for item in manifest]
-    assert editdistance.eval(ref_transcripts, all_hyps) <= len(ref_transcripts) * 0.1  # Expected WER is less than 10%
+    assert (
+        edit_distance(ref_transcripts, all_hyps)['total'] <= len(ref_transcripts) * 0.1
+    )  # Expected WER is less than 10%
 
     # compute latency
     audio_encoder_fs = 80  # in ms

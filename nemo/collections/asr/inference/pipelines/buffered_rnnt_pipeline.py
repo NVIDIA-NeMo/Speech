@@ -1,4 +1,5 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -26,11 +27,11 @@ from nemo.collections.asr.inference.model_wrappers.rnnt_inference_wrapper import
 from nemo.collections.asr.inference.pipelines.base_pipeline import BasePipeline
 from nemo.collections.asr.inference.streaming.decoders.greedy.greedy_rnnt_decoder import ClippedRNNTGreedyDecoder
 from nemo.collections.asr.inference.streaming.endpointing.greedy.greedy_rnnt_endpointing import RNNTGreedyEndpointing
-from nemo.collections.asr.inference.streaming.framing.multi_stream import ContinuousBatchedRequestStreamer
-from nemo.collections.asr.inference.streaming.framing.request import FeatureBuffer, Frame, Request
+from nemo.collections.asr.inference.streaming.framing.multi_stream import ContinuousBatchedFrameStreamer
+from nemo.collections.asr.inference.streaming.framing.request import Frame
 from nemo.collections.asr.inference.streaming.framing.request_options import ASRRequestOptions
 from nemo.collections.asr.inference.streaming.state.rnnt_state import RNNTStreamingState
-from nemo.collections.asr.inference.utils.enums import FeatureBufferPaddingMode, RequestType
+from nemo.collections.asr.inference.utils.enums import PaddingMode
 from nemo.collections.asr.inference.utils.pipeline_utils import (
     adjust_vad_segments,
     check_existance_of_required_attributes,
@@ -123,17 +124,17 @@ class BufferedRNNTPipeline(BasePipeline):
             self.right_padding_size = self.tokens_per_right_padding * self.model_stride_in_secs
             self.buffer_size_in_secs = self.chunk_size + self.left_padding_size + self.right_padding_size
 
-        self.request_type = RequestType.from_str(cfg.streaming.request_type)
-        self.padding_mode = FeatureBufferPaddingMode.from_str(cfg.streaming.padding_mode)
-        self.right_padding = self.padding_mode is FeatureBufferPaddingMode.RIGHT
+        self.flush_size_in_secs = cfg.streaming.get("flush_size_in_secs", 0.0)  # 0.0 disables
+        self.padding_mode = PaddingMode.from_str(cfg.streaming.padding_mode)
+        self.right_padding = self.padding_mode is PaddingMode.RIGHT
         self.stop_history_eou_in_milliseconds = cfg.endpointing.stop_history_eou
         self.residue_tokens_at_end = cfg.endpointing.residue_tokens_at_end
         self.word_boundary_tolerance = cfg.streaming.word_boundary_tolerance
         self.return_tail_result = cfg.return_tail_result
+        # Language used to select the prompt for prompt-conditioned models; None selects "auto".
+        self.default_language_code = cfg.get('lang', None)
         self.tokens_to_move = self.punctuation_ids.union(self.language_token_ids)
 
-        # Keep small amount of extra padding
-        self.tail_padding_in_samples = max(int(self.chunk_size * self.sample_rate * 0.45), 6400)
         self.zero_encoded = self.init_zero_enc() if self.right_padding else None
 
     def init_endpointer(self) -> None:
@@ -200,16 +201,15 @@ class BufferedRNNTPipeline(BasePipeline):
         )
 
         if self.prompt_enabled:
-            # Use "en-US" as the default prompt for zero encoding
-            # This region is sliced out before decoding, so language choice doesn't matter
-            default_prompt_idx = self._resolve_prompt_index("en-US")
+            # This region is sliced out before decoding, so the language choice doesn't matter; any
+            # index the model defines will do.
+            default_prompt_idx = next(iter(self._prompt_config['prompt_dict'].values()))
             prompt_indices = torch.tensor([default_prompt_idx], device=self.device, dtype=torch.long)
-            prompt_vector = self._create_one_hot_prompts(prompt_indices)  # [1, num_prompts]
 
             zero_encoded, _ = self.asr_model.encode_with_prompts(
                 processed_signal=zero_features,
                 processed_signal_length=zero_features_len,
-                prompt_vectors=prompt_vector,
+                language_prompt_indices=prompt_indices,
             )
         else:
             zero_encoded, _ = self.asr_model.encode(
@@ -228,24 +228,20 @@ class BufferedRNNTPipeline(BasePipeline):
         """
         state = RNNTStreamingState()
         state.set_global_offset(-self.initial_delay)
-        new_options = options.augment_with_defaults(
-            default_enable_itn=self.text_processor.is_itn_enabled(),
-            default_enable_pnc=self.text_processor.is_pnc_enabled(),
+        new_options = options.fill_defaults(
+            default_enable_itn=self.text_processor.itn_enabled,
             default_enable_nmt=self.nmt_enabled,
             default_source_language=self.nmt_model.source_language if self.nmt_enabled else None,
             default_target_language=self.nmt_model.target_language if self.nmt_enabled else None,
             default_stop_history_eou=self.stop_history_eou_in_milliseconds,
             default_asr_output_granularity=self.asr_output_granularity,
-            default_language_code="en-US" if self.prompt_enabled else None,
+            default_language_code=self.default_language_code if self.prompt_enabled else None,
         )
         state.set_options(new_options)
 
-        # Create per-stream prompt index for prompt-enabled models
+        # Create per-stream prompt index for prompt-enabled models; no language selects "auto".
         if self.prompt_enabled:
-            lang_code = getattr(new_options, "language_code", None)
-            if not isinstance(lang_code, str) or len(lang_code) == 0:
-                raise ValueError("Prompt-enabled model requires a valid language_code in request options.")
-            prompt_idx = self._resolve_prompt_index(lang_code)
+            prompt_idx = self._resolve_prompt_index(getattr(new_options, "language_code", None))
             state.set_prompt_index(prompt_idx)
 
         return state
@@ -314,10 +310,10 @@ class BufferedRNNTPipeline(BasePipeline):
             buffers.append(buffer.unsqueeze_(0))
 
         # Only final frames have right padding
-        # Keep some amount of extra padding to avoid the performance degradation
-        right_paddings = torch.tensor(
-            [frame.size - frame.valid_size - self.tail_padding_in_samples for frame in frames], device=self.device
-        ).clamp(min=0)
+        # Calculate right paddings
+        right_paddings = torch.tensor([frame.size - frame.valid_size for frame in frames], device=self.device).clamp(
+            min=0
+        )
 
         # Create and adjust the buffer lens
         buffer_lens = torch.tensor([buffers[0].size(1)] * len(buffers), device=self.device)
@@ -331,16 +327,15 @@ class BufferedRNNTPipeline(BasePipeline):
             expected_feature_buffer_len=self.expected_feature_buffer_len,
         )
 
-        # Build prompt vectors if prompts are enabled
+        # Build prompt indices if prompts are enabled
         if self.prompt_enabled:
             requests_states = [self.get_state(f.stream_id) for f in frames]
-            prompt_vectors = self._build_prompt_vectors(requests_states)
+            prompt_indices = self._build_prompt_indices(requests_states)
 
-            # Use encode_with_prompts which handles dimension expansion
             encoded, encoded_len = self.asr_model.encode_with_prompts(
                 processed_signal=feature_buffers,
                 processed_signal_length=feature_buffer_lens,
-                prompt_vectors=prompt_vectors,
+                language_prompt_indices=prompt_indices,
             )
         else:
             encoded, encoded_len = self.asr_model.encode(
@@ -357,53 +352,8 @@ class BufferedRNNTPipeline(BasePipeline):
                     lpad = int(lpad / self.sample_rate / self.model_stride_in_secs)
                     encoded[i] = encoded[i].roll(lpad, dims=1)
                     encoded[i][:, :lpad] = self.zero_encoded[:, :lpad]
-                    encoded_len[i] = encoded_len[i] + lpad
+                    encoded_len[i] = torch.clamp(encoded_len[i] + lpad, max=encoded.shape[-1])
 
-        return encoded, encoded_len
-
-    def encode_processed_signals(
-        self, fbuffers: list[FeatureBuffer], processed_signals: list[Tensor]
-    ) -> tuple[Tensor, Tensor]:
-        """
-        Run Encoder part on the feature buffers.
-        Args:
-            fbuffers: (list[FeatureBuffer]) Feature buffers.
-            processed_signals: (list[Tensor]) Processed buffers.
-        Returns:
-            (tuple[Tensor, Tensor]) Encoder output and their lengths.
-        """
-
-        processed_signals = torch.cat([sig.unsqueeze_(0) for sig in processed_signals]).to(self.device)
-        processed_signals = drop_trailing_features(processed_signals, self.expected_feature_buffer_len)
-        processed_signal_lengths = torch.tensor([f.valid_size for f in fbuffers], device=self.device)
-        processed_signals = normalize_features(processed_signals, processed_signal_lengths)
-        processed_signal_lengths = processed_signal_lengths.clamp(max=processed_signals.shape[2])
-
-        # Build prompt vectors if prompts are enabled
-        if self.prompt_enabled:
-            requests_states = [self.get_state(f.stream_id) for f in fbuffers]
-            prompt_vectors = self._build_prompt_vectors(requests_states)
-
-            # Use encode_with_prompts which handles dimension expansion
-            encoded, encoded_len = self.asr_model.encode_with_prompts(
-                processed_signal=processed_signals,
-                processed_signal_length=processed_signal_lengths,
-                prompt_vectors=prompt_vectors,
-            )
-        else:
-            encoded, encoded_len = self.asr_model.encode(
-                processed_signal=processed_signals, processed_signal_length=processed_signal_lengths
-            )
-        encoded = encoded.clone()
-        encoded_len = encoded_len.clone()
-
-        if self.right_padding:
-            for i in range(encoded.shape[0]):
-                lpad = int(fbuffers[i].roll_size / self.subsampling_factor)
-                if lpad > 0:
-                    encoded[i] = encoded[i].roll(lpad, dims=1)
-                    encoded[i][:, :lpad] = self.zero_encoded[:, :lpad]
-                    encoded_len[i] = encoded_len[i] + lpad
         return encoded, encoded_len
 
     def encode_frames(self, frames: list[Frame]) -> tuple[Tensor, Tensor]:
@@ -420,24 +370,10 @@ class BufferedRNNTPipeline(BasePipeline):
             encs, enc_lens = self.encode_raw_signals(frames, raw_signals, left_paddings)
         return encs, enc_lens
 
-    def encode_feature_buffers(self, fbuffers: list[FeatureBuffer]) -> tuple[Tensor, Tensor]:
-        """
-        Encode the feature buffers using the Encoder part of the ASR model.
-        Args:
-            fbuffers: (list[FeatureBuffer]) Feature buffers to transcribe.
-        Returns:
-            (tuple[Tensor, Tensor]) Encoder output and their lengths.
-        """
-        processed_signals = self.bufferer.update(fbuffers)
-        encs, enc_lens = None, None
-        if len(processed_signals) > 0:
-            encs, enc_lens = self.encode_processed_signals(fbuffers, processed_signals)
-        return encs, enc_lens
-
     def run_greedy_decoder(
         self,
         state: RNNTStreamingState,
-        request: Request,
+        request: Frame,
         timesteps: torch.Tensor,
         tokens: torch.Tensor,
         start: int,
@@ -445,12 +381,13 @@ class BufferedRNNTPipeline(BasePipeline):
         alignment_length: int,
         timestamp_offset: int = 0,
         vad_segments: torch.Tensor = None,
+        confidences: torch.Tensor | None = None,
     ) -> bool:
         """
         Greedy RNN-T decoder.
         Args:
             state: (RNNTStreamingState) Current state for the particular stream.
-            request: (Request) Current request for the particular stream.
+            request: (Frame) Current request for the particular stream.
             timesteps: (Tensor) Timesteps.
             tokens: (Tensor) Tokens.
             start: (int) Start index.
@@ -458,6 +395,7 @@ class BufferedRNNTPipeline(BasePipeline):
             alignment_length: (int) Length of the alignment.
             timestamp_offset: (int) Timestamp offset.
             vad_segments: (Tensor) VAD segments.
+            confidences: (Tensor | None) Per-token (non-blank) confidence scores aligned with `tokens`.
         Returns:
             (bool) Whether EOU is detected.
         """
@@ -478,6 +416,7 @@ class BufferedRNNTPipeline(BasePipeline):
             timestamp_offset=timestamp_offset,
             vad_segments=vad_segments,
             stop_history_eou=state.options.stop_history_eou,
+            confidences=confidences,
         )
         state.update_state(clipped_output, eou_detected)
         state.update_from_decoder_results(start_idx, end_idx)
@@ -490,13 +429,13 @@ class BufferedRNNTPipeline(BasePipeline):
         return eou_detected
 
     def stateless_transcribe_step(
-        self, requests: list[Request], encs: Tensor, enc_lens: Tensor, ready_state_ids: set
+        self, requests: list[Frame], encs: Tensor, enc_lens: Tensor, ready_state_ids: set
     ) -> None:
         """
         Stateless transcribe step.
         Stateless assumes that we don't keep track of partial hypotheses (partial_hypotheses=None).
         Args:
-            requests: (list[Request]) List of requests to transcribe.
+            requests: (list[Frame]) List of requests to transcribe.
             encs: (Tensor) Encoder output.
             enc_lens: (Tensor) Encoder output lengths.
             ready_state_ids: (set) Set of ready state IDs.
@@ -508,13 +447,13 @@ class BufferedRNNTPipeline(BasePipeline):
         ready_state_ids.update(ready_states)
 
     def stateful_transcribe_step(
-        self, requests: list[Request], encs: Tensor, enc_lens_chunk: Tensor, enc_lens: Tensor, ready_state_ids: set
+        self, requests: list[Frame], encs: Tensor, enc_lens_chunk: Tensor, enc_lens: Tensor, ready_state_ids: set
     ) -> None:
         """
         Stateful transcribe step.
         Stateful assumes that we keep track of partial hypotheses.
         Args:
-            requests: (list[Request]) List of requests to transcribe.
+            requests: (list[Frame]) List of requests to transcribe.
             encs: (Tensor) Encoder output.
             enc_lens_chunk: (Tensor) Encoder output lengths for the chunk.
             enc_lens: (Tensor) Encoder output lengths.
@@ -567,7 +506,7 @@ class BufferedRNNTPipeline(BasePipeline):
         encs_dim_last = encs.transpose(1, 2)
         # decode chunk
         with torch.inference_mode(), torch.no_grad():
-            best_batched_hyps_chunk, _, batched_state = self.decoding_computer(
+            best_batched_hyps_chunk, batched_state = self.decoding_computer(
                 encs_dim_last,
                 enc_lens_chunk,
                 batched_rnnt_states,
@@ -590,7 +529,7 @@ class BufferedRNNTPipeline(BasePipeline):
             # pad with zeros everything beyond needed context
             shift_indices = torch.where(shift_indices < max_time, shift_indices, torch.zeros_like(shift_indices))
             with torch.inference_mode(), torch.no_grad():
-                best_batched_hyps_rc, _, _ = self.decoding_computer(
+                best_batched_hyps_rc, _ = self.decoding_computer(
                     torch.gather(encs_dim_last, dim=1, index=shift_indices[:, :, None].expand(-1, -1, feat_dim)),
                     enc_lens - enc_lens_chunk,
                     batched_state,
@@ -614,13 +553,13 @@ class BufferedRNNTPipeline(BasePipeline):
                         biasing_multi_model=self.decoding_computer.biasing_multi_model
                     )
 
-    def decode_step(self, best_hyp: list, requests: list[Request], states: list[RNNTStreamingState]) -> set:
+    def decode_step(self, best_hyp: list, requests: list[Frame], states: list[RNNTStreamingState]) -> set:
         """
         Perform greedy RNNT decoding to get the best hypothesis and update the state.
         If EOU is detected, push the words to the state and cleanup the state.
         Args:
             best_hyp: (list) Best hypothesis.
-            requests: (list[Request]) List of requests to transcribe.
+            requests: (list[Frame]) List of requests to transcribe.
             states: (list[RNNTStreamingState]) List of states.
         Returns:
             (set) Set of ready state IDs.
@@ -633,10 +572,7 @@ class BufferedRNNTPipeline(BasePipeline):
             if self.stateful:
                 alignment_length = self.tokens_per_right_padding + self.tokens_per_frame
             else:
-                if self.request_type is RequestType.FEATURE_BUFFER:
-                    alignment_length = math.ceil(request.size / self.subsampling_factor)
-                else:  # RequestType.FRAME
-                    alignment_length = math.ceil(self.expected_feature_buffer_len / self.subsampling_factor)
+                alignment_length = math.ceil(self.expected_feature_buffer_len / self.subsampling_factor)
 
             if self.stateful:
                 start, end = 0, self.tokens_per_frame
@@ -654,6 +590,11 @@ class BufferedRNNTPipeline(BasePipeline):
             timestamp = update_punctuation_and_language_tokens_timestamps(
                 tokens, timestamp, self.tokens_to_move, self.underscore_id
             )
+            # Per-token non-blank confidence precomputed during RNN-T decoding (aligned with `tokens`).
+            # Populated when greedy or batched-beam preserve_frame_confidence is enabled; otherwise None.
+            confidences = hyp.non_blank_step_confidence_precomputed
+            if confidences is not None:
+                confidences = torch.tensor(confidences, dtype=torch.float32, device=tokens.device)
             vad_segments = request.vad_segments
             eou_detected = self.run_greedy_decoder(
                 state=state,
@@ -665,6 +606,7 @@ class BufferedRNNTPipeline(BasePipeline):
                 alignment_length=alignment_length,
                 timestamp_offset=state.timestamp_offset,
                 vad_segments=vad_segments,
+                confidences=confidences,
             )
 
             if eou_detected:
@@ -673,13 +615,13 @@ class BufferedRNNTPipeline(BasePipeline):
                 ready_state_ids.add(request.stream_id)
         return ready_state_ids
 
-    def shared_transcribe_step_stateful(self, requests: list[Request], encs: Tensor, enc_lens: Tensor) -> None:
+    def shared_transcribe_step_stateful(self, requests: list[Frame], encs: Tensor, enc_lens: Tensor) -> None:
         """
         Stateful transcribe step.
         After detecting EOU, it updates the state and run text processor.
         If there are multiple streams, it waits until all states are ready to run text processor.
         Args:
-            requests: (list[Request]) List of requests to transcribe.
+            requests: (list[Frame]) List of requests to transcribe.
             encs: (Tensor) Encoder output.
             enc_lens: (Tensor) Encoder output lengths.
         """
@@ -721,13 +663,13 @@ class BufferedRNNTPipeline(BasePipeline):
 
         self.update_partial_transcript(requests, self.tokenizer, self.leading_regex_pattern)
 
-    def shared_transcribe_step(self, requests: list[Request], encs: Tensor, enc_lens: Tensor) -> None:
+    def shared_transcribe_step(self, requests: list[Frame], encs: Tensor, enc_lens: Tensor) -> None:
         """
         Stateless transcribe step.
         After detecting EOU, it updates the state and run text processor.
         If there are multiple streams, it waits until all stated are ready to run text processor.
         Args:
-            requests: (list[Request]) List of requests to transcribe.
+            requests: (list[Frame]) List of requests to transcribe.
             encs: (Tensor) Encoder output.
             enc_lens: (Tensor) Encoder output lengths.
         """
@@ -765,19 +707,6 @@ class BufferedRNNTPipeline(BasePipeline):
 
         self.update_partial_transcript(requests, self.tokenizer, self.leading_regex_pattern)
 
-    def transcribe_step_for_feature_buffers(self, fbuffers: list[FeatureBuffer]) -> None:
-        """
-        Transcribe a step for feature buffers.
-        Args:
-            fbuffers: (list[FeatureBuffer]) List of feature buffers to transcribe.
-        """
-        encs, enc_lens = self.encode_feature_buffers(fbuffers)
-        if encs is not None:
-            if self.stateful:
-                self.shared_transcribe_step_stateful(requests=fbuffers, encs=encs, enc_lens=enc_lens)
-            else:
-                self.shared_transcribe_step(requests=fbuffers, encs=encs, enc_lens=enc_lens)
-
     def transcribe_step_for_frames(self, frames: list[Frame]) -> None:
         """
         Transcribe a step for frames.
@@ -791,23 +720,18 @@ class BufferedRNNTPipeline(BasePipeline):
             else:
                 self.shared_transcribe_step(requests=frames, encs=encs, enc_lens=enc_lens)
 
-    def get_request_generator(self) -> ContinuousBatchedRequestStreamer:
+    def get_request_generator(self) -> ContinuousBatchedFrameStreamer:
         """
         Initialize the request generator.
         Returns:
-            (ContinuousBatchedRequestStreamer) Request generator.
+            (ContinuousBatchedFrameStreamer) Request generator.
         """
-        request_generator = ContinuousBatchedRequestStreamer(
+        request_generator = ContinuousBatchedFrameStreamer(
             n_frames_per_stream=1,
             frame_size_in_secs=self.chunk_size,
             sample_rate=self.sample_rate,
             batch_size=self.batch_size,
-            request_type=self.request_type,
-            preprocessor=self.preprocessor,
-            buffer_size_in_secs=self.buffer_size_in_secs,
-            device=self.device,
             pad_last_frame=True,
-            right_pad_features=self.right_padding,
-            tail_padding_in_samples=self.tail_padding_in_samples,
+            flush_size_in_secs=self.flush_size_in_secs,
         )
         return request_generator

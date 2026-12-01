@@ -1,4 +1,5 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,13 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import os
 import shutil
 import tempfile
 
 import pytest
 import torch
-from omegaconf import DictConfig
+from omegaconf import DictConfig, open_dict
 
 from nemo.collections.asr.models.hybrid_rnnt_ctc_bpe_models_prompt import EncDecHybridRNNTCTCBPEModelWithPrompt
 from nemo.collections.asr.parts.submodules import rnnt_beam_decoding as beam_decode
@@ -145,7 +147,8 @@ class TestEncDecHybridRNNTCTCBPEModelWithPrompt:
         reason='RNNTLoss has not been compiled with appropriate numba version.',
     )
     @pytest.mark.unit
-    def test_forward(self, hybrid_asr_model_with_prompt):
+    def test_forward_with_prompt(self, hybrid_asr_model_with_prompt):
+        """Exercise the legacy 3D one-hot ``prompt`` forward path."""
         hybrid_asr_model_with_prompt = hybrid_asr_model_with_prompt.eval()
 
         hybrid_asr_model_with_prompt.preprocessor.featurizer.dither = 0.0
@@ -195,8 +198,127 @@ class TestEncDecHybridRNNTCTCBPEModelWithPrompt:
         diff = torch.max(torch.abs(logits_instance - logprobs_batch))
         assert diff <= 1e-6
 
+    @pytest.mark.skipif(
+        not NUMBA_RNNT_LOSS_AVAILABLE,
+        reason='RNNTLoss has not been compiled with appropriate numba version.',
+    )
     @pytest.mark.unit
-    def test_predict_step(self, hybrid_asr_model_with_prompt):
+    def test_forward(self, hybrid_asr_model_with_prompt):
+        """Exercise the canonical 1D ``prompt_indices`` forward path (model builds the one-hot internally)."""
+        hybrid_asr_model_with_prompt = hybrid_asr_model_with_prompt.eval()
+
+        hybrid_asr_model_with_prompt.preprocessor.featurizer.dither = 0.0
+        hybrid_asr_model_with_prompt.preprocessor.featurizer.pad_to = 0
+
+        hybrid_asr_model_with_prompt.compute_eval_loss = False
+
+        input_signal = torch.randn(size=(4, 512))
+        length = torch.randint(low=321, high=500, size=[4])
+
+        # 1D per-sample language ids
+        prompt_indices = torch.tensor([0, 1, 2, 3], dtype=torch.long)
+
+        with torch.no_grad():
+            # batch size 1
+            logprobs_instance = []
+            for i in range(input_signal.size(0)):
+                logprobs_ins, _ = hybrid_asr_model_with_prompt.forward(
+                    input_signal=input_signal[i : i + 1],
+                    input_signal_length=length[i : i + 1],
+                    prompt_indices=prompt_indices[i : i + 1],
+                )
+                logprobs_instance.append(logprobs_ins)
+            logits_instance = torch.cat(logprobs_instance, 0)
+
+            # batch size 4
+            logprobs_batch, _ = hybrid_asr_model_with_prompt.forward(
+                input_signal=input_signal, input_signal_length=length, prompt_indices=prompt_indices
+            )
+
+        assert logits_instance.shape == logprobs_batch.shape
+        diff = torch.mean(torch.abs(logits_instance - logprobs_batch))
+        assert diff <= 1e-6
+        diff = torch.max(torch.abs(logits_instance - logprobs_batch))
+        assert diff <= 1e-6
+
+    @pytest.mark.skipif(
+        not NUMBA_RNNT_LOSS_AVAILABLE,
+        reason='RNNTLoss has not been compiled with appropriate numba version.',
+    )
+    @pytest.mark.unit
+    def test_forward_prompt_vs_indices_equivalence(self, hybrid_asr_model_with_prompt):
+        """A 3D one-hot ``prompt`` and the matching 1D ``prompt_indices`` must produce identical output."""
+        hybrid_asr_model_with_prompt = hybrid_asr_model_with_prompt.eval()
+
+        hybrid_asr_model_with_prompt.preprocessor.featurizer.dither = 0.0
+        hybrid_asr_model_with_prompt.preprocessor.featurizer.pad_to = 0
+
+        input_signal = torch.randn(size=(4, 512))
+        length = torch.randint(low=321, high=500, size=[4])
+        prompt_indices = torch.tensor([0, 1, 2, 3], dtype=torch.long)
+
+        # Build a 3D one-hot prompt that matches what the model would build internally.
+        with torch.no_grad():
+            processed, processed_len = hybrid_asr_model_with_prompt.preprocessor(
+                input_signal=input_signal, length=length
+            )
+            encoded_sample, _ = hybrid_asr_model_with_prompt.encoder(audio_signal=processed, length=processed_len)
+            time_steps = encoded_sample.shape[2]  # [B, D, T]
+
+        num_prompts = hybrid_asr_model_with_prompt.num_prompts
+        prompt_one_hot = torch.zeros(4, time_steps, num_prompts)
+        prompt_one_hot.scatter_(2, prompt_indices.view(4, 1, 1).expand(-1, time_steps, -1), 1.0)
+
+        with torch.no_grad():
+            out_from_prompt, _ = hybrid_asr_model_with_prompt.forward(
+                input_signal=input_signal, input_signal_length=length, prompt=prompt_one_hot
+            )
+            out_from_indices, _ = hybrid_asr_model_with_prompt.forward(
+                input_signal=input_signal, input_signal_length=length, prompt_indices=prompt_indices
+            )
+
+        assert out_from_prompt.shape == out_from_indices.shape
+        assert torch.max(torch.abs(out_from_prompt - out_from_indices)) <= 1e-6
+
+    @pytest.mark.unit
+    def test_language_prompt_names_match_deprecated_names(self, hybrid_asr_model_with_prompt):
+        """``language_prompt_*`` are the primary names; ``prompt`` / ``prompt_indices`` are deprecated aliases."""
+        hybrid_asr_model_with_prompt = hybrid_asr_model_with_prompt.eval()
+        hybrid_asr_model_with_prompt.preprocessor.featurizer.dither = 0.0
+        hybrid_asr_model_with_prompt.preprocessor.featurizer.pad_to = 0
+
+        input_signal = torch.randn(size=(2, 512))
+        length = torch.tensor([512, 400])
+        prompt_indices = torch.tensor([0, 3], dtype=torch.long)
+
+        with torch.no_grad():
+            from_new, _ = hybrid_asr_model_with_prompt.forward(
+                input_signal=input_signal, input_signal_length=length, language_prompt_indices=prompt_indices
+            )
+            from_deprecated, _ = hybrid_asr_model_with_prompt.forward(
+                input_signal=input_signal, input_signal_length=length, prompt_indices=prompt_indices
+            )
+            time_steps = from_new.shape[2]
+            prompt_one_hot = torch.zeros(2, time_steps, hybrid_asr_model_with_prompt.num_prompts)
+            prompt_one_hot.scatter_(2, prompt_indices.view(2, 1, 1).expand(-1, time_steps, -1), 1.0)
+            from_features, _ = hybrid_asr_model_with_prompt.forward(
+                input_signal=input_signal, input_signal_length=length, language_prompt_features=prompt_one_hot
+            )
+
+            with pytest.raises(ValueError, match="not both"):
+                hybrid_asr_model_with_prompt.forward(
+                    input_signal=input_signal,
+                    input_signal_length=length,
+                    language_prompt_indices=prompt_indices,
+                    prompt_indices=prompt_indices,
+                )
+
+        assert torch.equal(from_new, from_deprecated)
+        assert torch.max(torch.abs(from_new - from_features)) <= 1e-6
+
+    @pytest.mark.unit
+    def test_predict_step_with_prompt(self, hybrid_asr_model_with_prompt):
+        """Exercise the legacy ``.dim() == 3`` branch of predict_step (3D one-hot prompt in the batch)."""
         hybrid_asr_model_with_prompt = hybrid_asr_model_with_prompt.eval()
 
         # Create a simple batch manually
@@ -220,11 +342,34 @@ class TestEncDecHybridRNNTCTCBPEModelWithPrompt:
         assert len(outputs[0]) == 2
         assert isinstance(outputs[0][1], Hypothesis)
 
+    @pytest.mark.unit
+    def test_predict_step(self, hybrid_asr_model_with_prompt):
+        """Exercise the canonical ``.dim() == 1`` branch of predict_step (1D prompt_indices in the batch)."""
+        hybrid_asr_model_with_prompt = hybrid_asr_model_with_prompt.eval()
+
+        batch_size = 1
+        seq_len = 1600
+
+        audio_signal = torch.randn(batch_size, seq_len)
+        audio_lengths = torch.tensor([seq_len])
+        transcript = torch.randint(0, 10, (batch_size, 10))
+        transcript_lengths = torch.tensor([10])
+        # 1D tensor -> hits the prompt_indices branch in predict_step.
+        prompt_indices = torch.tensor([0], dtype=torch.long)
+
+        batch = (audio_signal, audio_lengths, transcript, transcript_lengths, prompt_indices)
+
+        outputs = hybrid_asr_model_with_prompt.predict_step(batch, 0)
+        assert len(outputs) == 1
+        assert len(outputs[0]) == 2
+        assert isinstance(outputs[0][1], Hypothesis)
+
     @pytest.mark.skipif(
         not NUMBA_RNNT_LOSS_AVAILABLE,
         reason='RNNTLoss has not been compiled with appropriate numba version.',
     )
     @pytest.mark.unit
+    @pytest.mark.gpu
     def test_save_restore_artifact(self, hybrid_asr_model_with_prompt):
         hybrid_asr_model_with_prompt.train()
 
@@ -243,6 +388,7 @@ class TestEncDecHybridRNNTCTCBPEModelWithPrompt:
         reason='RNNTLoss has not been compiled with appropriate numba version.',
     )
     @pytest.mark.unit
+    @pytest.mark.gpu
     def test_save_restore_artifact_spe(self, hybrid_asr_model_with_prompt, test_data_dir):
         hybrid_asr_model_with_prompt.train()
 
@@ -262,6 +408,7 @@ class TestEncDecHybridRNNTCTCBPEModelWithPrompt:
             assert new_model.spe_vocab_path.endswith('_tokenizer.vocab')
 
     @pytest.mark.unit
+    @pytest.mark.gpu
     def test_save_restore_artifact_agg(self, hybrid_asr_model_with_prompt, test_data_dir):
         tokenizer_dir = os.path.join(test_data_dir, "asr", "tokenizers", "an4_spe_128")
         tok_en = {"dir": tokenizer_dir, "type": "wpe"}
@@ -279,9 +426,10 @@ class TestEncDecHybridRNNTCTCBPEModelWithPrompt:
             assert isinstance(new_model, type(hybrid_asr_model_with_prompt))
             assert isinstance(new_model.tokenizer, tokenizers.AggregateTokenizer)
 
-            # should be double
-            assert new_model.tokenizer.tokenizer.vocab_size == 254
-            assert len(new_model.tokenizer.tokenizer.get_vocab()) == 254
+            # Both source tokenizers are the same 132-token vocab; the AggregateTokenizer
+            # deduplicates 10 shared control tokens, so total = 132 + (132 - 10) = 254.
+            assert new_model.tokenizer.tokenizer.vocab_size == 264
+            assert len(new_model.tokenizer.tokenizer.get_vocab()) == 264
 
     @pytest.mark.skipif(
         not NUMBA_RNNT_LOSS_AVAILABLE,
@@ -317,6 +465,38 @@ class TestEncDecHybridRNNTCTCBPEModelWithPrompt:
             joint_joint = 3 * (hybrid_asr_model_with_prompt.joint.joint_hidden + 1)
             ctc_decoder = 3 * (hybrid_asr_model_with_prompt.ctc_decoder._feat_in + 1)
             assert hybrid_asr_model_with_prompt.num_weights == (nw1 + (pred_embedding + joint_joint) + ctc_decoder)
+
+    @pytest.mark.skipif(
+        not NUMBA_RNNT_LOSS_AVAILABLE,
+        reason='RNNTLoss has not been compiled with appropriate numba version.',
+    )
+    @pytest.mark.unit
+    def test_wer_text_normalize(self, test_data_dir, hybrid_asr_model_with_prompt):
+        assert hybrid_asr_model_with_prompt.wer.wer_text_normalize is False
+        assert hybrid_asr_model_with_prompt.ctc_wer.wer_text_normalize is False
+
+        cfg = copy.deepcopy(hybrid_asr_model_with_prompt.cfg)
+        with open_dict(cfg):
+            cfg.wer_text_normalize = True
+        model = EncDecHybridRNNTCTCBPEModelWithPrompt(cfg=cfg)
+        assert model.wer.wer_text_normalize is True
+        assert model.ctc_wer.wer_text_normalize is True
+
+        # flag is preserved when WER is re-created
+        model.change_decoding_strategy(decoding_cfg=DictConfig({'strategy': 'greedy', 'greedy': {'max_symbols': 10}}))
+        assert model.wer.wer_text_normalize is True
+        model.change_decoding_strategy(decoding_cfg=DictConfig({'strategy': 'greedy'}), decoder_type='ctc')
+        assert model.ctc_wer.wer_text_normalize is True
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            new_tokenizer_dir = os.path.join(tmpdir, 'tokenizer')
+            os.makedirs(new_tokenizer_dir, exist_ok=True)
+            shutil.copy2(
+                os.path.join(test_data_dir, "asr", "tokenizers", "an4_wpe_128", 'vocab.txt'), new_tokenizer_dir
+            )
+            model.change_vocabulary(new_tokenizer_dir=new_tokenizer_dir, new_tokenizer_type='wpe')
+        assert model.wer.wer_text_normalize is True
+        assert model.ctc_wer.wer_text_normalize is True
 
     @pytest.mark.skipif(
         not NUMBA_RNNT_LOSS_AVAILABLE,
@@ -457,3 +637,56 @@ class TestEncDecHybridRNNTCTCBPEModelWithPrompt:
         # Should not crash and should produce valid output
         assert encoded.shape[0] == 1
         assert encoded_len.shape[0] == 1
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('decoder_type', ['rnnt', 'ctc'])
+@pytest.mark.parametrize('timestamps', [True, False])
+def test_planned_chunking_skips_legacy_timestamp_setup(
+    hybrid_asr_model_with_prompt, monkeypatch, decoder_type, timestamps
+):
+    from nemo.collections.asr.parts.mixins.transcription import ChunkingConfig, TranscriptionMixin
+
+    model = hybrid_asr_model_with_prompt
+    model.change_decoding_strategy(decoder_type=decoder_type, verbose=False)
+    settings = copy.deepcopy(model.cfg)
+
+    def change_decoding_strategy(*args, **kwargs):
+        raise AssertionError('Planned chunking must not change the model decoding.')
+
+    seen = []
+    monkeypatch.setattr(model, 'change_decoding_strategy', change_decoding_strategy)
+    monkeypatch.setattr(
+        TranscriptionMixin,
+        'transcribe',
+        lambda self, audio, override_config=None, **kwargs: seen.append(override_config),
+    )
+    chunking = ChunkingConfig(chunk_size=10.0, context_size=1.0)
+    model.transcribe(['audio.wav'], chunking=chunking, timestamps=timestamps)
+    assert len(seen) == 1 and seen[0].chunking == chunking and seen[0].timestamps is timestamps
+    assert model.cfg == settings
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('decoder_type', ['rnnt', 'ctc'])
+def test_override_config_takes_precedence_over_the_chunking_argument(
+    hybrid_asr_model_with_prompt, monkeypatch, decoder_type
+):
+    from nemo.collections.asr.models.hybrid_rnnt_ctc_bpe_models_prompt import HybridRNNTCTCPromptTranscribeConfig
+    from nemo.collections.asr.parts.mixins.transcription import ChunkingConfig, TranscriptionMixin
+
+    model = hybrid_asr_model_with_prompt
+    model.change_decoding_strategy(decoder_type=decoder_type, verbose=False)
+    changes, seen = [], []
+    monkeypatch.setattr(model, 'change_decoding_strategy', lambda *args, **kwargs: changes.append(args))
+    monkeypatch.setattr(
+        TranscriptionMixin,
+        'transcribe',
+        lambda self, audio, override_config=None, **kwargs: seen.append(override_config),
+    )
+    override = HybridRNNTCTCPromptTranscribeConfig(timestamps=True, return_hypotheses=True)
+    model.transcribe(['audio.wav'], timestamps=True, override_config=override, chunking=ChunkingConfig(10.0, 1.0))
+    # The override config has no chunking, so the plain path runs with the usual timestamp setup.
+    decoding_cfg = model.cfg.aux_ctc.decoding if decoder_type == 'ctc' else model.cfg.decoding
+    assert seen == [override] and override.chunking is None
+    assert changes and decoding_cfg.compute_timestamps

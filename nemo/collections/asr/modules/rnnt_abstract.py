@@ -1,4 +1,5 @@
-# Copyright (c) 2020, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2020, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -26,6 +27,19 @@ class AbstractRNNTJoint(NeuralModule, ABC):
     Represents the abstract RNNT Joint network, which accepts the acoustic model and prediction network
     embeddings in order to compute the joint of the two prior to decoding the output sequence.
     """
+
+    @property
+    def uses_turbo_kernel(self) -> bool:
+        """Whether this Joint uses an optimized training-only kernel (requires computing the loss from log-probs)."""
+        return False
+
+    @property
+    def supports_loss_logprobs(self) -> bool:
+        """
+        Whether this Joint implements `forward_for_loss`, i.e. can produce target/blank log-probabilities
+        (and, optionally, the consistency loss) directly instead of the full logits tensor.
+        """
+        return False
 
     @abstractmethod
     def joint_after_projection(self, f: torch.Tensor, g: torch.Tensor) -> Any:

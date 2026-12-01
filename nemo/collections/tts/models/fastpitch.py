@@ -1,4 +1,5 @@
-# Copyright (c) 2021, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2021, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -17,7 +18,6 @@ from pathlib import Path
 from typing import List, Optional
 
 import torch
-from hydra.utils import instantiate
 from lightning.pytorch import Trainer
 from lightning.pytorch.loggers import TensorBoardLogger
 from omegaconf import DictConfig, OmegaConf, open_dict
@@ -28,6 +28,7 @@ from nemo.collections.tts.losses.aligner_loss import BinLoss, ForwardSumLoss
 from nemo.collections.tts.losses.fastpitchloss import DurationLoss, EnergyLoss, MelLoss, PitchLoss
 from nemo.collections.tts.models.base import SpectrogramGenerator
 from nemo.collections.tts.modules.fastpitch import FastPitchModule
+from nemo.collections.tts.one_logger import TTSThroughputPolicy
 from nemo.collections.tts.parts.mixins import FastPitchAdapterModelMixin
 from nemo.collections.tts.parts.utils.callbacks import LoggingCallback
 from nemo.collections.tts.parts.utils.helpers import (
@@ -39,7 +40,7 @@ from nemo.collections.tts.parts.utils.helpers import (
     sample_tts_input,
 )
 from nemo.core.classes import Exportable
-from nemo.core.classes.common import PretrainedModelInfo, typecheck
+from nemo.core.classes.common import PretrainedModelInfo, safe_instantiate, typecheck
 from nemo.core.neural_types.elements import (
     Index,
     LengthsType,
@@ -51,6 +52,7 @@ from nemo.core.neural_types.elements import (
     TokenLogDurationType,
 )
 from nemo.core.neural_types.neural_type import NeuralType
+from nemo.lightning.speech_throughput import register_throughput_policy
 from nemo.utils import logging, model_utils
 
 
@@ -79,6 +81,7 @@ class TextTokenizerConfig:
     text_tokenizer: TextTokenizer = field(default_factory=lambda: TextTokenizer())
 
 
+@register_throughput_policy(TTSThroughputPolicy)
 class FastPitchModel(SpectrogramGenerator, Exportable, FastPitchAdapterModelMixin):
     """FastPitch model (https://arxiv.org/abs/2006.06873) that is used to generate mel spectrogram from text."""
 
@@ -135,18 +138,18 @@ class FastPitchModel(SpectrogramGenerator, Exportable, FastPitchAdapterModelMixi
         self.aligner = None
         if self.learn_alignment:
             aligner_loss_scale = cfg.get("aligner_loss_scale", 1.0)
-            self.aligner = instantiate(self._cfg.alignment_module)
+            self.aligner = safe_instantiate(self._cfg.alignment_module)
             self.forward_sum_loss_fn = ForwardSumLoss(loss_scale=aligner_loss_scale)
             self.bin_loss_fn = BinLoss(loss_scale=aligner_loss_scale)
 
-        self.preprocessor = instantiate(self._cfg.preprocessor)
-        input_fft = instantiate(self._cfg.input_fft, **input_fft_kwargs)
-        output_fft = instantiate(self._cfg.output_fft)
-        duration_predictor = instantiate(self._cfg.duration_predictor)
-        pitch_predictor = instantiate(self._cfg.pitch_predictor)
-        speaker_encoder = instantiate(self._cfg.get("speaker_encoder", None))
+        self.preprocessor = safe_instantiate(self._cfg.preprocessor)
+        input_fft = safe_instantiate(self._cfg.input_fft, **input_fft_kwargs)
+        output_fft = safe_instantiate(self._cfg.output_fft)
+        duration_predictor = safe_instantiate(self._cfg.duration_predictor)
+        pitch_predictor = safe_instantiate(self._cfg.pitch_predictor)
+        speaker_encoder = safe_instantiate(self._cfg.get("speaker_encoder", None))
         energy_embedding_kernel_size = cfg.get("energy_embedding_kernel_size", 0)
-        energy_predictor = instantiate(self._cfg.get("energy_predictor", None))
+        energy_predictor = safe_instantiate(self._cfg.get("energy_predictor", None))
 
         # [TODO] may remove if we change the pre-trained config
         # cfg: condition_types = [ "add" ]
@@ -230,10 +233,10 @@ class FastPitchModel(SpectrogramGenerator, Exportable, FastPitchAdapterModelMixi
                 )
 
             # for backward compatability
-            text_tokenizer_kwargs["g2p"] = instantiate(cfg.text_tokenizer.g2p, **g2p_kwargs)
+            text_tokenizer_kwargs["g2p"] = safe_instantiate(cfg.text_tokenizer.g2p, **g2p_kwargs)
 
         # TODO @xueyang: rename the instance of tokenizer because vocab is misleading.
-        self.vocab = instantiate(cfg.text_tokenizer, **text_tokenizer_kwargs)
+        self.vocab = safe_instantiate(cfg.text_tokenizer, **text_tokenizer_kwargs)
 
     @property
     def tb_logger(self):
@@ -605,7 +608,7 @@ class FastPitchModel(SpectrogramGenerator, Exportable, FastPitchAdapterModelMixi
             phon_mode = self.vocab.set_phone_prob(self.vocab.phoneme_probability)
 
         with phon_mode:
-            dataset = instantiate(
+            dataset = safe_instantiate(
                 cfg.dataset,
                 text_tokenizer=self.vocab,
             )
@@ -621,7 +624,7 @@ class FastPitchModel(SpectrogramGenerator, Exportable, FastPitchAdapterModelMixi
             phon_mode = self.vocab.set_phone_prob(0.0)
 
         with phon_mode:
-            dataset = instantiate(
+            dataset = safe_instantiate(
                 cfg.dataset,
                 text_tokenizer=self.vocab,
             )
@@ -652,14 +655,14 @@ class FastPitchModel(SpectrogramGenerator, Exportable, FastPitchAdapterModelMixi
                 phon_mode = self.vocab.set_phone_prob(prob=None if name == "val" else self.vocab.phoneme_probability)
 
             with phon_mode:
-                dataset = instantiate(
+                dataset = safe_instantiate(
                     cfg.dataset,
                     text_normalizer=self.normalizer,
                     text_normalizer_call_kwargs=self.text_normalizer_call_kwargs,
                     text_tokenizer=self.vocab,
                 )
         else:
-            dataset = instantiate(cfg.dataset)
+            dataset = safe_instantiate(cfg.dataset)
 
         return torch.utils.data.DataLoader(dataset, collate_fn=dataset.collate_fn, **cfg.dataloader_params)
 
@@ -689,7 +692,7 @@ class FastPitchModel(SpectrogramGenerator, Exportable, FastPitchAdapterModelMixi
 
         data_loader = self._setup_test_dataloader(self.log_config)
 
-        generators = instantiate(self.log_config.generators)
+        generators = safe_instantiate(self.log_config.generators)
         log_dir = Path(self.log_config.log_dir) if self.log_config.log_dir else None
         log_callback = LoggingCallback(
             generators=generators,
@@ -784,20 +787,6 @@ class FastPitchModel(SpectrogramGenerator, Exportable, FastPitchAdapterModelMixi
             description="This model is trained on a single female speaker in SFSpeech Bilingual Chinese/English dataset"
             " sampled at 22050Hz and can be used to generate female Mandarin Chinese voices. It is improved"
             " using richer dict and jieba word segmenter for polyphone disambiguation.",
-            class_=cls,
-        )
-        list_of_models.append(model)
-
-        # en, multi speaker, LibriTTS, 16000 Hz
-        # stft 25ms 10ms matching ASR params
-        # for use during Enhlish ASR training/adaptation
-        model = PretrainedModelInfo(
-            pretrained_model_name="tts_en_fastpitch_for_asr_finetuning",
-            location="https://api.ngc.nvidia.com/v2/models/nvidia/nemo/tts_en_fastpitch_spectrogram_enhancer_for_asr_finetuning/versions/1.20.0/files/tts_en_fastpitch_for_asr_finetuning.nemo",
-            description="This model is trained on LibriSpeech, train-960 subset."
-            " STFT parameters follow those commonly used in ASR: 25 ms window, 10 ms hop."
-            " This model is supposed to be used with its companion SpetrogramEnhancer for "
-            " ASR fine-tuning. Usage for regular TTS tasks is not advised.",
             class_=cls,
         )
         list_of_models.append(model)

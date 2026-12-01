@@ -1,4 +1,5 @@
-# Copyright (c) 2020, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2020, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -16,7 +17,8 @@ import json
 import os
 import tarfile
 from abc import ABC, abstractmethod
-from typing import List
+from pathlib import PurePosixPath
+from typing import List, Optional
 
 import torch
 from omegaconf import DictConfig, OmegaConf, open_dict
@@ -26,12 +28,15 @@ import nemo.collections.asr.models as asr_models
 from nemo.collections.asr.parts.mixins.asr_adapter_mixins import ASRAdapterModelMixin
 from nemo.collections.asr.parts.mixins.streaming import StreamingEncoder
 from nemo.collections.asr.parts.utils import asr_module_utils
+from nemo.collections.asr.parts.utils.prompt_language_utils import resolve_prompt_index
 from nemo.collections.asr.parts.utils.rnnt_utils import Hypothesis
 from nemo.collections.asr.parts.utils.tokenizer_utils import (
     extract_capitalized_tokens_from_vocab,
     extract_punctuation_from_vocab,
 )
 from nemo.collections.common import tokenizers
+from nemo.collections.common.parts.utils import ModuleBlock
+from nemo.core.connectors.save_restore_connector import SaveRestoreConnector
 from nemo.utils import app_state, logging
 from nemo.utils.file_utils import robust_copy
 
@@ -58,6 +63,14 @@ class ASRBPEMixin(ABC):
 
     # this will be used in configs and nemo artifacts
     AGGREGATE_TOKENIZERS_DICT_PREFIX = 'langs'
+
+    @staticmethod
+    def _get_extracted_tokenizer_name(member_name: str) -> str:
+        member_file_name = PurePosixPath(member_name).name
+        new_name = member_file_name.split("_")[1:]
+        if len(new_name) > 1:
+            return "_".join(new_name)
+        return new_name[0]
 
     def _setup_tokenizer(self, tokenizer_cfg: DictConfig):
         tokenizer_type = tokenizer_cfg.get('type')
@@ -466,21 +479,15 @@ class ASRBPEMixin(ABC):
             except tarfile.ReadError:
                 # can be older checkpoint => try compressed tar
                 tar_header = "r:gz"
-            tar = tarfile.open(restore_path, tar_header)
+            with tarfile.open(restore_path, tar_header) as tar:
+                for nemo_object_name in nemo_file_objects:
+                    members = [x for x in tar.getmembers() if nemo_object_name in x.name]
+                    extracted_members = SaveRestoreConnector._safe_extract(tar, dir, members=members)
+                    for member in extracted_members:
+                        new_name = self._get_extracted_tokenizer_name(member.name)
+                        os.rename(os.path.join(dir, member.name), os.path.join(dir, new_name))
 
-            for nemo_object_name in nemo_file_objects:
-                members = [x for x in tar.getmembers() if nemo_object_name in x.name]
-                for member in members:
-                    tar.extract(member, dir)
-
-                    new_name = member.name.split("_")[1:]
-                    if len(new_name) > 1:
-                        new_name = "_".join(new_name)
-                    else:
-                        new_name = new_name[0]
-                    os.rename(os.path.join(dir, member.name), os.path.join(dir, new_name))
-
-                    logging.info(f"Saved {nemo_object_name} at {os.path.join(dir, new_name)}")
+                        logging.info(f"Saved {nemo_object_name} at {os.path.join(dir, new_name)}")
 
     def _derive_tokenizer_properties(self):
         vocab = self.tokenizer.tokenizer.get_vocab()
@@ -517,7 +524,13 @@ class ASRModuleMixin(ASRAdapterModelMixin):
         )
 
     def change_attention_model(
-        self, self_attention_model: str = None, att_context_size: List[int] = None, update_config: bool = True
+        self,
+        self_attention_model: str = None,
+        att_context_size: List[int] = None,
+        update_config: bool = True,
+        rope_base: float = None,
+        rotary_fraction: float = None,
+        self_attn: ModuleBlock | None = None,
     ):
         """
         Update the self_attention_model if function is available in encoder.
@@ -535,13 +548,29 @@ class ASRModuleMixin(ASRAdapterModelMixin):
                 'abs_pos':
                     absolute positional embedding and Transformer
 
+                'rope':
+                    rotary position embedding
+
                 If None is provided, the self_attention_model isn't changed. Defauts to None.
             att_context_size (List[int]): List of 2 ints corresponding to left and right attention context sizes,
                 or None to keep as it is. Defauts to None.
             update_config (bool): Whether to update the config or not with the new attention model.
                 Defaults to True.
+            rope_base (float): Theta base for rotary position embedding. Only used when
+                ``self_attention_model='rope'``. If None, the existing value is kept.
+            rotary_fraction (float): Fraction of the per-head dim to rotate. Only used when
+                ``self_attention_model='rope'``. If None, the existing value is kept.
+            self_attn: the block the new attention layers are built from, see `ConformerEncoder.change_attention_model`;
+                an encoder built from a `self_attn` block needs a new block here to change its attention model,
+                and with `update_config` the block must be a Hydra section.
         """
-        if self_attention_model is None and att_context_size is None:
+        if (
+            self_attention_model is None
+            and att_context_size is None
+            and rope_base is None
+            and rotary_fraction is None
+            and self_attn is None
+        ):
             return
 
         if not hasattr(self, 'encoder'):
@@ -555,11 +584,24 @@ class ASRModuleMixin(ASRAdapterModelMixin):
             logging.info("Model encoder doesn't have a change_attention_model method ")
             return
 
-        self.encoder.change_attention_model(self_attention_model, att_context_size, update_config, self.device)
+        self.encoder.change_attention_model(
+            self_attention_model=self_attention_model,
+            att_context_size=att_context_size,
+            update_config=update_config,
+            device=self.device,
+            rope_base=rope_base,
+            rotary_fraction=rotary_fraction,
+            self_attn=self_attn,
+        )
         if update_config:
             with open_dict(self.cfg):
-                self.cfg.encoder.self_attention_model = self_attention_model
-                self.cfg.encoder.att_context_size = att_context_size
+                self.cfg.encoder.self_attention_model = self.encoder.self_attention_model
+                self.cfg.encoder.att_context_size = self.encoder.att_context_size
+                if self.encoder.self_attention_model == 'rope':
+                    self.cfg.encoder.rope_base = self.encoder._cfg.rope_base
+                    self.cfg.encoder.rotary_fraction = self.encoder._cfg.rotary_fraction
+                if self_attn is not None:
+                    self.cfg.encoder.self_attn = self.encoder._cfg.self_attn
 
     def change_subsampling_conv_chunking_factor(
         self, subsampling_conv_chunking_factor: int, update_config: bool = True
@@ -588,6 +630,12 @@ class ASRModuleMixin(ASRAdapterModelMixin):
         if update_config:
             with open_dict(self.cfg):
                 self.cfg.encoder.subsampling_conv_chunking_factor = subsampling_conv_chunking_factor
+
+    def _apply_prompt_to_encoded(self, encoded: Tensor) -> Tensor:
+        """Hook for prompt-conditioned subclasses to inject a language prompt
+        into the encoder output. Default: no-op. See ``PromptStreamingMixin``
+        for the prompt-aware override."""
+        return encoded
 
     def conformer_stream_step(
         self,
@@ -661,6 +709,8 @@ class ASRModuleMixin(ASRAdapterModelMixin):
             bypass_pre_encode=bypass_pre_encode,
         )
 
+        encoded = self._apply_prompt_to_encoded(encoded)
+
         if isinstance(self, asr_models.EncDecCTCModel) or (
             isinstance(self, asr_models.EncDecHybridRNNTCTCModel) and self.cur_decoder == "ctc"
         ):
@@ -704,12 +754,33 @@ class ASRModuleMixin(ASRAdapterModelMixin):
                     all_hyp_or_transcribed_texts.append(decoded_out[0])
             best_hyp = None
         else:
-            best_hyp = self.decoding.rnnt_decoder_predictions_tensor(
-                encoder_output=encoded,
-                encoded_lengths=encoded_len,
-                return_hypotheses=True,
-                partial_hypotheses=previous_hypotheses,
-            )
+            restart_token_ids = getattr(self.decoding, 'restart_token_ids', None)
+            if restart_token_ids:
+                if not hasattr(self, 'decode_chunk_with_restart'):
+                    raise NotImplementedError(f"`restart_after_tokens` is not supported by {type(self).__name__}.")
+                if bypass_pre_encode:
+                    raise NotImplementedError("`restart_after_tokens` is not supported with `bypass_pre_encode`.")
+                hyps, (cache_last_channel_next, cache_last_time_next, cache_last_channel_next_len) = (
+                    self.decode_chunk_with_restart(
+                        encoded=encoded,
+                        encoded_len=encoded_len,
+                        processed_signal=processed_signal,
+                        processed_signal_length=processed_signal_length,
+                        hypotheses=previous_hypotheses,
+                        caches=(cache_last_channel_next, cache_last_time_next, cache_last_channel_next_len),
+                        restart_token_ids=restart_token_ids,
+                        keep_all_outputs=keep_all_outputs,
+                        drop_extra_pre_encoded=drop_extra_pre_encoded or 0,
+                    )
+                )
+                best_hyp = self.decoding.postprocess_hypotheses(hyps, return_hypotheses=True)
+            else:
+                best_hyp = self.decoding.rnnt_decoder_predictions_tensor(
+                    encoder_output=encoded,
+                    encoded_lengths=encoded_len,
+                    return_hypotheses=True,
+                    partial_hypotheses=previous_hypotheses,
+                )
             greedy_predictions = [hyp.y_sequence for hyp in best_hyp]
 
             all_hyp_or_transcribed_texts = best_hyp
@@ -897,3 +968,118 @@ class DiarizationMixin(VerificationMixin):
             Speaker labels
         """
         pass
+
+
+class PromptStreamingMixin:
+    """Adds language-ID prompt conditioning to a cache-aware streaming ASR model.
+
+    Overrides ``ASRModuleMixin._apply_prompt_to_encoded`` so that
+    ``conformer_stream_step`` injects a one-hot language prompt into the
+    encoder output. Subclasses must call ``super().initialize_prompt_feature()``
+    to populate ``self.concat``, ``self.num_prompts``, and ``self.prompt_kernel``;
+    they may then attach their own decoding / WER objects.
+    """
+
+    # Plain class-level defaults document the mixin contract. ``prompt_kernel``
+    # is intentionally NOT declared here — it's an ``nn.Module`` and a class-level
+    # default would shadow ``nn.Module.__getattr__``'s lookup into ``_modules``
+    # after the real Sequential is registered in ``initialize_prompt_feature``.
+    concat: bool = False
+    num_prompts: int = None
+
+    def initialize_prompt_feature(self):
+        """Populate the attributes ``_apply_prompt_to_encoded`` depends on.
+
+        Subclasses should call ``super().initialize_prompt_feature()`` first,
+        then attach their decoding / WER / joint objects. The mixin sets
+        ``self.concat``, ``self.num_prompts``, and ``self.prompt_kernel``.
+        """
+        self.concat = True
+        self.num_prompts = self.cfg.get('num_prompts', 128)
+
+        proj_in_size = self.num_prompts + self._cfg.model_defaults.enc_hidden
+        proj_out_size = self._cfg.model_defaults.enc_hidden
+        self.prompt_kernel = torch.nn.Sequential(
+            torch.nn.Linear(proj_in_size, proj_out_size * 2),
+            torch.nn.ReLU(),
+            torch.nn.Linear(proj_out_size * 2, proj_out_size),
+        )
+
+    def resolve_prompt_language(self, target_lang: Optional[str]) -> int:
+        """Map a language name to its prompt index.
+
+        Accepts an exact ``prompt_dictionary`` key (``"de-DE"``, ``"de"``) or a bare language code
+        that matches exactly one locale key. None selects the language-agnostic ``"auto"`` prompt.
+
+        Args:
+            target_lang: Language name, or None for the language-agnostic prompt.
+
+        Returns:
+            (int) Index into the prompt one-hot vector.
+
+        Raises:
+            ValueError: If the language is not supported by the model, or is ambiguous.
+        """
+        return resolve_prompt_index(target_lang, self.cfg.model_defaults.get('prompt_dictionary') or {})
+
+    def set_inference_prompt(self, target_lang: Optional[str]):
+        """
+        Set the language prompt for streaming inference.
+
+        Call this before ``conformer_stream_step`` to condition decoding on
+        a specific language, following the same pattern as
+        ``change_decoding_strategy``.
+
+        Args:
+            target_lang: Language name, resolved by :meth:`resolve_prompt_language`
+                         (e.g. ``"en-US"``, ``"auto"``).
+        """
+        self._inference_prompt_index = self.resolve_prompt_language(target_lang)
+        logging.info(f"Inference prompt set to '{target_lang}' (index {self._inference_prompt_index})")
+
+    def _apply_prompt_to_encoded(self, encoded: Tensor) -> Tensor:
+        """
+        Inject the language-ID prompt into encoder output during streaming.
+
+        ``encoded`` arrives as (B, D, T) from the encoder cache-aware step.
+        Returns the same shape after prompt concatenation + projection.
+        """
+        if not self.concat or not hasattr(self, '_inference_prompt_index'):
+            return encoded
+
+        encoded = encoded.transpose(1, 2)  # (B, D, T) -> (B, T, D)
+
+        batch_size, time_steps, _ = encoded.shape
+        prompt = torch.zeros(
+            batch_size,
+            time_steps,
+            self.num_prompts,
+            dtype=encoded.dtype,
+            device=encoded.device,
+        )
+        idx = torch.full(
+            (batch_size,),
+            self._inference_prompt_index,
+            dtype=torch.long,
+            device=encoded.device,
+        )
+        prompt.scatter_(2, idx.view(batch_size, 1, 1).expand(-1, time_steps, -1), 1.0)
+
+        out_dtype = encoded.dtype
+        encoded = self.prompt_kernel(torch.cat([encoded, prompt], dim=-1)).to(out_dtype)
+        return encoded.transpose(1, 2)  # (B, T, D) -> (B, D, T)
+
+    def _transcribe_chunk_batch(self, audio, lengths, cuts, trcfg):
+        """Retain each utterance's language prompt when its chunks share an inference batch."""
+        languages = [
+            (
+                trcfg.target_lang
+                if trcfg.target_lang is not None
+                else (cut.supervisions[0].language if cut is not None and cut.supervisions else None)
+            )
+            for cut in cuts
+        ]
+        indices = torch.tensor(
+            [self.resolve_prompt_language(lang) for lang in languages], device=audio.device, dtype=torch.long
+        )
+        return audio, lengths, None, None, indices

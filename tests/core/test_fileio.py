@@ -1,4 +1,5 @@
-# Copyright (c) 2020, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2020, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -107,8 +108,8 @@ def asr_model():
 class TestFileIO:
     @pytest.mark.unit
     def test_to_from_config_file(self, asr_model):
-        """" Test makes sure that the second instance created with the same configuration (BUT NOT checkpoint)
-        has different weights. """
+        """ " Test makes sure that the second instance created with the same configuration (BUT NOT checkpoint)
+        has different weights."""
 
         with tempfile.NamedTemporaryFile() as fp:
             yaml_filename = fp.name
@@ -126,9 +127,10 @@ class TestFileIO:
             assert not np.array_equal(w1, w2)
 
     @pytest.mark.unit
+    @pytest.mark.gpu
     def test_save_restore_from_nemo_file(self, asr_model):
-        """" Test makes sure that the second instance created from the same configuration AND checkpoint 
-        has the same weights. """
+        """ " Test makes sure that the second instance created from the same configuration AND checkpoint
+        has the same weights."""
 
         with tempfile.NamedTemporaryFile() as fp:
             filename = fp.name
@@ -152,7 +154,7 @@ class TestFileIO:
     @requires_eff
     @pytest.mark.unit
     def test_eff_save_restore_from_nemo_file_encrypted(self, asr_model):
-        """" Test makes sure that after encrypted save-restore the model has the same weights. """
+        """ " Test makes sure that after encrypted save-restore the model has the same weights."""
 
         with tempfile.NamedTemporaryFile() as fp:
             filename = fp.name
@@ -180,8 +182,9 @@ class TestFileIO:
             assert asr_model.num_weights == asr_model3.num_weights
 
     @pytest.mark.unit
+    @pytest.mark.gpu
     def test_save_restore_from_nemo_file_with_override(self, asr_model, tmpdir):
-        """" Test makes sure that the second instance created from the same configuration AND checkpoint
+        """ " Test makes sure that the second instance created from the same configuration AND checkpoint
         has the same weights.
 
         Args:
@@ -227,6 +230,7 @@ class TestFileIO:
             assert asr_model2.cfg.encoder.activation == 'swish'
 
     @pytest.mark.unit
+    @pytest.mark.gpu
     def test_save_model_level_pt_ckpt(self, asr_model):
         with tempfile.TemporaryDirectory() as ckpt_dir:
             nemo_file = os.path.join(ckpt_dir, 'asr.nemo')
@@ -261,6 +265,7 @@ class TestFileIO:
             assert np.array_equal(w1, w2)
 
     @pytest.mark.unit
+    @pytest.mark.gpu
     def test_save_module_level_pt_ckpt(self, asr_model):
         with tempfile.TemporaryDirectory() as ckpt_dir:
             nemo_file = os.path.join(ckpt_dir, 'asr.nemo')

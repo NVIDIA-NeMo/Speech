@@ -1,4 +1,5 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -14,13 +15,19 @@
 from .asr_bleu import ASRBLEU
 from .asr_cer_wer import Intelligibility
 from .bleu import BLEU
+from .perplexity import Perplexity, ValidationLoss
 from .results_logger import ResultsLogger
 from .token_accuracy import TokenAccuracy
+from .turn_taking import TurnTakingMetrics
 from .wer import WER
 
 __all__ = [
     'ASRBLEU',
     'BLEU',
+    'TurnTakingMetrics',
+    'ResultsLogger',
+    'Perplexity',
+    'ValidationLoss',
     'WER',
     'TokenAccuracy',
     'ResultsLogger',

@@ -1,4 +1,5 @@
-# Copyright (c) 2020, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2020, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -242,7 +243,7 @@ class ConvASREncoder(NeuralModule, Exportable, AccessMixin):
 
 class ParallelConvASREncoder(NeuralModule, Exportable):
     """
-    Convolutional encoder for ASR models with parallel blocks. CarneliNet can be implemented with this class.
+    Convolutional encoder for ASR models with parallel blocks.
     """
 
     def _prepare_for_export(self):

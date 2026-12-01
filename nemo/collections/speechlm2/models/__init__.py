@@ -1,4 +1,5 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -14,13 +15,19 @@
 from .duplex_ear_tts import DuplexEARTTS
 from .duplex_s2s_model import DuplexS2SModel
 from .duplex_s2s_speech_decoder_model import DuplexS2SSpeechDecoderModel
+from .duplex_stt_model import DuplexSTTModel
+from .nemotron_voicechat import NemotronVoiceChat
 from .salm import SALM
 from .salm_asr_decoder import SALMWithAsrDecoder
+from .salm_automodel import SALMAutomodel
 
 __all__ = [
     'DuplexS2SModel',
     'DuplexS2SSpeechDecoderModel',
+    'DuplexSTTModel',
     'DuplexEARTTS',
     'SALM',
+    'SALMAutomodel',
     'SALMWithAsrDecoder',
+    'NemotronVoiceChat',
 ]

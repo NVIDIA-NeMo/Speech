@@ -1,4 +1,5 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -26,8 +27,12 @@ from nemo.collections.common.prompts import PromptFormatter
 from nemo.collections.speechlm2.data import SALMDataset
 from nemo.collections.speechlm2.models.salm_asr_decoder import SALMWithAsrDecoder
 
-if torch.cuda.is_available():
-    torch.set_default_device('cuda')
+# Run on CUDA when available, without leaking the default device to other test modules (see conftest.py).
+pytestmark = pytest.mark.usefixtures("cuda_default_device")
+
+# A TinyLlama training or generation step usually takes under a minute on a CPU runner but has exceeded 300 s on
+# busy ones.
+pytestmark = pytest.mark.timeout(600)
 
 
 def resolve_pretrained_models():
@@ -49,8 +54,8 @@ AUDIO_LOCATOR_TAG = "<|audioplaceholder|>"
 PROMPT = "llama2"
 
 
-@pytest.fixture(scope="session")
-def model():
+@pytest.fixture(scope="module")
+def model(cuda_default_device):
     cfg = {
         **resolve_pretrained_models(),
         "pretrained_weights": True,
@@ -112,18 +117,18 @@ def model():
     return model
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture(scope="module")
 def dataset(model):
     return SALMDataset(model.tokenizer)
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture(scope="module")
 def prompt_formatter(model):
     return PromptFormatter.resolve(PROMPT)(model.tokenizer)
 
 
-@pytest.fixture(scope="session")
-def training_cutset_batch():
+@pytest.fixture(scope="module")
+def training_cutset_batch(cuda_default_device):
     cut = dummy_cut(0, recording=dummy_recording(0, with_data=True))
     cut.supervisions = [
         SupervisionSegment(
@@ -145,6 +150,7 @@ def training_cutset_batch():
     )
 
 
+@pytest.mark.gpu
 def test_salm_dataset(dataset, prompt_formatter, training_cutset_batch):
     # This first step pre-tokenizes the examples, usually handled within `get_lhotse_dataloder_from_config`.
     training_cutset_batch = training_cutset_batch.map(lambda c: c.apply_prompt_format(prompt_formatter), apply_fn=None)
@@ -152,7 +158,7 @@ def test_salm_dataset(dataset, prompt_formatter, training_cutset_batch):
     tokenized = training_cutset_batch[0].input_ids
     assert (
         prompt_formatter.tokenizer.tokenizer.decode(tokenized) ==
-        f"<s> [INST] Repeat after me: {AUDIO_LOCATOR_TAG}  [/INST] Some text transcription. </s>"
+        f"<s> [INST] Repeat after me: {AUDIO_LOCATOR_TAG} [/INST] Some text transcription. </s>"
     )
     # fmt: on
     batch = dataset[training_cutset_batch]
@@ -161,6 +167,7 @@ def test_salm_dataset(dataset, prompt_formatter, training_cutset_batch):
         assert torch.is_tensor(batch[key])
 
 
+@pytest.mark.gpu
 def test_salm_training_step(model, dataset, prompt_formatter, training_cutset_batch):
     training_cutset_batch = training_cutset_batch.map(lambda c: c.apply_prompt_format(prompt_formatter), apply_fn=None)
     batch = dataset[training_cutset_batch]
@@ -169,8 +176,13 @@ def test_salm_training_step(model, dataset, prompt_formatter, training_cutset_ba
     assert torch.is_tensor(results["loss"])
     assert not torch.isnan(results["loss"])
     assert results["loss"] > 0
+    assert torch.is_tensor(model._last_batch_num_tokens)
+    assert model._last_batch_num_tokens.ndim == 0
+    assert model._last_batch_num_tokens > 0
+    assert model._last_batch_num_examples == batch["input_ids"].shape[0]
 
 
+@pytest.mark.gpu
 def test_salm_validation_step(model, dataset, prompt_formatter, training_cutset_batch):
     model.on_validation_epoch_start()
     training_cutset_batch = training_cutset_batch.map(lambda c: c.apply_prompt_format(prompt_formatter), apply_fn=None)
@@ -180,6 +192,7 @@ def test_salm_validation_step(model, dataset, prompt_formatter, training_cutset_
     assert results is None
 
 
+@pytest.mark.gpu
 def test_salm_generation(model):
     answer = model.generate(
         prompts=[
@@ -197,6 +210,49 @@ def test_salm_generation(model):
     assert (answer < model.text_vocab_size).all()
 
 
+@pytest.mark.parametrize(
+    ("enable_thinking", "expected_formatter_kwargs"),
+    [
+        (False, {"enable_thinking": False}),
+        (None, {}),
+    ],
+)
+@pytest.mark.gpu
+def test_salm_generation_passes_enable_thinking(model, monkeypatch, enable_thinking, expected_formatter_kwargs):
+    seen = {}
+
+    class _FakeFormatter:
+        def __init__(self, tokenizer):
+            pass
+
+        def encode_dialog(self, turns, **kwargs):
+            seen["turns"] = turns
+            seen["formatter_kwargs"] = kwargs
+            return {"input_ids": torch.tensor([1, 2], dtype=torch.long)}
+
+    def fake_generate(*, inputs_embeds, attention_mask, generation_config, **kwargs):
+        seen["inputs_embeds"] = inputs_embeds
+        seen["attention_mask"] = attention_mask
+        max_new_tokens = kwargs["max_new_tokens"]
+        return torch.zeros((inputs_embeds.shape[0], max_new_tokens), dtype=torch.long, device=inputs_embeds.device)
+
+    monkeypatch.setattr(PromptFormatter, "resolve", staticmethod(lambda name: _FakeFormatter))
+    monkeypatch.setattr(model.llm, "generate", fake_generate, raising=False)
+
+    answer = model.generate(
+        prompts=[[{"role": "user", "slots": {"message": "test"}}]],
+        enable_thinking=enable_thinking,
+        max_new_tokens=3,
+    )
+
+    assert seen["formatter_kwargs"] == expected_formatter_kwargs
+    assert seen["turns"] == [{"role": "user", "slots": {"message": "test"}}]
+    assert seen["inputs_embeds"].shape[:2] == (1, 2)
+    assert torch.equal(seen["attention_mask"], torch.ones((1, 2), dtype=torch.bool, device=model.device))
+    assert answer.shape == (1, 3)
+
+
+@pytest.mark.gpu
 def test_salm_generation_audios_via_prompt(model, tmp_path):
     audio_path = tmp_path / "audio.wav"
     dummy_cut(0, with_data=True).save_audio(audio_path)
@@ -220,6 +276,7 @@ def test_salm_generation_audios_via_prompt(model, tmp_path):
     assert (answer < model.text_vocab_size).all()
 
 
+@pytest.mark.gpu
 def test_salm_generation_prompts_as_tensor(model):
     answer = model.generate(
         prompts=torch.tensor([[1, 2, 3, 4, 5, 6, 7, model.audio_locator_tag_id]]),

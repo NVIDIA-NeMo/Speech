@@ -1,4 +1,5 @@
-# Copyright (c) 2022, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -17,7 +18,6 @@ import os
 from pathlib import Path
 from typing import List, Optional, Tuple, Union
 
-import matplotlib.pyplot as plt
 import numpy as np
 from sklearn.metrics import (
     PrecisionRecallDisplay,
@@ -105,27 +105,29 @@ def ece(
 
     ECE measures how close the correct prediction scores are to one and the incorrect prediction scores are to zero.
     ECE ranges from zero to one with the best value zero (the lower the value, the better).
+
+    Scores are split into ``n_bins`` equal-width bins over [0, 1]. For every bin, the share of correct
+    predictions (``y_true == 1``) is compared with the mean score, and the absolute gaps are averaged
+    with weights proportional to the bin sizes.
     """
     y_true = np.array(y_true)
     y_score = np.array(y_score)
     assert len(y_true) == len(y_score)
     assert np.all(y_true >= 0) and np.all(y_true <= 1)
-    py = np.array([1 - y_score, y_score]).T
     acc, conf = np.zeros(n_bins), np.zeros(n_bins)
     Bm = np.zeros(n_bins)
     ece_curve = []
     thresholds = []
     for m in range(n_bins):
         a, b = m / n_bins, (m + 1) / n_bins
-        threshold = (a + b) / 2
-        thresholds.append(threshold)
-        py_index = (py.T[1] >= threshold).astype(int)
-        py_value = py[np.arange(len(py_index)), py_index]
-        bin_range = ((py_value > a) & (py_value <= b)).nonzero()[0]
+        thresholds.append((a + b) / 2)
+        # every score falls into exactly one bin (a, b]; the first bin also takes scores equal to zero
+        lower_ok = y_score >= a if m == 0 else y_score > a
+        bin_range = (lower_ok & (y_score <= b)).nonzero()[0]
         Bm[m] = len(bin_range)
         if Bm[m] > 0:
-            acc[m] = (py_index[bin_range] == y_true[bin_range]).sum() / Bm[m]
-            conf[m] = py_value[bin_range].sum() / Bm[m]
+            acc[m] = y_true[bin_range].sum() / Bm[m]
+            conf[m] = y_score[bin_range].sum() / Bm[m]
         ece_curve.append(Bm[m] * np.abs(acc[m] - conf[m]))
     ece = sum(ece_curve) / sum(Bm)
     if return_curve:
@@ -190,6 +192,8 @@ def auc_yc(
 
 
 def save_confidence_hist(y_score: Union[List[float], np.ndarray], plot_dir: Union[str, Path], name: str = "hist"):
+    import matplotlib.pyplot as plt
+
     os.makedirs(plot_dir, exist_ok=True)
     plt.hist(np.array(y_score), 50, range=(0, 1))
     plt.title(name)
@@ -205,6 +209,8 @@ def save_roc_curve(
     plot_dir: Union[str, Path],
     name: str = "roc",
 ):
+    import matplotlib.pyplot as plt
+
     assert len(y_true) == len(y_score)
     os.makedirs(plot_dir, exist_ok=True)
     fpr, tpr, _ = roc_curve(1 - np.array(y_true), 1 - np.array(y_score))
@@ -220,6 +226,8 @@ def save_pr_curve(
     plot_dir: Union[str, Path],
     name: str = "pr",
 ):
+    import matplotlib.pyplot as plt
+
     assert len(y_true) == len(y_score)
     os.makedirs(plot_dir, exist_ok=True)
     precision, recall, _ = precision_recall_curve(np.array(y_true), np.array(y_score))
@@ -235,6 +243,8 @@ def save_nt_curve(
     plot_dir: Union[str, Path],
     name: str = "nt",
 ):
+    import matplotlib.pyplot as plt
+
     assert len(y_true) == len(y_score)
     os.makedirs(plot_dir, exist_ok=True)
     precision, recall, _ = precision_recall_curve(1 - np.array(y_true), 1 - np.array(y_score))
@@ -252,6 +262,8 @@ def save_custom_confidence_curve(
     xlabel: Optional[str] = None,
     ylabel: Optional[str] = None,
 ):
+    import matplotlib.pyplot as plt
+
     assert len(thresholds) == len(values)
     os.makedirs(plot_dir, exist_ok=True)
     plt.plot(thresholds, values)

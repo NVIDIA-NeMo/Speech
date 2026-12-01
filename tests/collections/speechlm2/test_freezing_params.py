@@ -244,3 +244,56 @@ def test_configure_optimizers_with_lr_multipliers():
     assert lr_of[id(model.linear.bias)] == pytest.approx(5e-4)
     assert lr_of[id(model.conv.weight)] == pytest.approx(1e-4)
     assert id(model.conv.bias) not in lr_of
+
+
+def test_build_param_groups_mapping_spec_sets_lr_and_weight_decay():
+    from nemo.collections.speechlm2.parts.optim_setup import build_param_groups
+
+    named = [(f"{prefix}.w", torch.nn.Parameter(torch.zeros(2))) for prefix in ("llm", "perception", "other")]
+    groups = build_param_groups(
+        named,
+        {r"^llm\.": {"weight_decay": 0.0}, r"^perception\.": {"lr_multiplier": 3.0, "weight_decay": 0.05}},
+        base_lr=1e-4,
+    )
+    got = sorted((round(g["lr"], 12), g.get("weight_decay"), len(g["params"])) for g in groups if "weight_decay" in g)
+    assert got == [(1e-4, 0.0, 1), (3e-4, 0.05, 1)]
+    (inherited,) = [g for g in groups if "weight_decay" not in g]
+    assert inherited["lr"] == pytest.approx(1e-4)
+    assert inherited["params"] == [named[2][1]]
+
+
+def test_build_param_groups_rejects_unknown_mapping_keys():
+    from nemo.collections.speechlm2.parts.optim_setup import build_param_groups
+
+    with pytest.raises(ValueError, match="unknown keys"):
+        build_param_groups([("llm.w", torch.nn.Parameter(torch.zeros(2)))], {r"^llm\.": {"lr": 2.0}}, base_lr=1e-4)
+
+
+def _weight_decay_model(group_weight_decay):
+    model = DummyModel()
+    model.cfg = DictConfig(
+        {
+            "optimizer": {"_target_": "torch.optim.adamw.AdamW", "lr": 0.1, "weight_decay": 0.5},
+            "lr_multipliers": {"linear": {"weight_decay": group_weight_decay}},
+        }
+    )
+    return model
+
+
+@pytest.mark.parametrize("weight_decay", [-1.0, float("nan"), float("inf")])
+def test_configure_optimizers_rejects_invalid_group_weight_decay(weight_decay):
+    with pytest.raises(ValueError, match=r"lr_multipliers\['linear'\]: weight_decay must be finite and >= 0"):
+        configure_optimizers(_weight_decay_model(weight_decay))
+
+
+@pytest.mark.parametrize("group_weight_decay, expected_linear", [(0.0, 1.0), (None, 0.95)])
+def test_configure_optimizers_group_weight_decay_updates(group_weight_decay, expected_linear):
+    # Zero gradients isolate decoupled weight decay: p <- p * (1 - lr * weight_decay).
+    model = _weight_decay_model(group_weight_decay)
+    for p in model.parameters():
+        torch.nn.init.ones_(p)
+        p.grad = torch.zeros_like(p)
+    configure_optimizers(model)["optimizer"].step()
+    assert torch.allclose(model.linear.weight, torch.full_like(model.linear.weight, expected_linear))
+    assert torch.allclose(model.linear.bias, torch.full_like(model.linear.bias, expected_linear))
+    assert torch.allclose(model.conv.weight, torch.full_like(model.conv.weight, 0.95))

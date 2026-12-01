@@ -518,7 +518,11 @@ Model Parameters
 - **lr_multipliers**: Optional mapping of parameter-name regex to learning-rate multiplier, e.g.
   ``{"perception\\..*": 10.0}``. Matching parameters get their own optimizer parameter group with
   ``lr = optimizer.lr * multiplier``; the first matching pattern wins and unmatched parameters keep the
-  base learning rate.
+  base learning rate. A pattern may instead map to ``{lr_multiplier: <float>, weight_decay: <float>}`` to
+  also set that group's weight decay, e.g. ``{"perception\\..*": {lr_multiplier: 3.0, weight_decay: 0.0}}``.
+  Either key is optional: a missing ``lr_multiplier`` means ``1.0`` and a missing or ``null``
+  ``weight_decay`` keeps the optimizer's value. Unknown keys and a negative or non-finite ``weight_decay``
+  raise an error.
 - **pe_encoder_path**: Path to a standalone ParallelExpertEncoder ``.nemo`` bundle (or a pretrained model
   id) to mount as the perception encoder. Optional **pe_encoder_overrides** adjust the bundle's runtime
   settings, not its architecture: the speaker-feature contract, normalization, chunking, and

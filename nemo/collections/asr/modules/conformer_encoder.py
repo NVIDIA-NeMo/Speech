@@ -1001,10 +1001,12 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
             if self.pos_enc.dropout_emb:
                 pos_emb = self.pos_enc.dropout_emb(pos_emb)
 
-        # where their Triton kernel runs, the depthwise convolutions take the utterance boundaries from the context;
-        # elsewhere they run over one gapped layout, wide enough for the largest kernel
+        # the depthwise convolutions take the boundaries from the context where their Triton kernel runs;
+        # elsewhere, or for a block without the context argument, they run over one gapped layout
         conv_layout = None
-        if not packed_depthwise_conv_kernel_available(x):
+        if not (
+            packed_depthwise_conv_kernel_available(x) and all(layer.conv_takes_packed_context for layer in self.layers)
+        ):
             conv_gap = max(layer.conv.kernel_size for layer in self.layers) - 1
             conv_layout = packed_slot_layout(packed, gap=conv_gap)
 

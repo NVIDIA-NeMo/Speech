@@ -265,7 +265,7 @@ class TestPackedDepthwiseConvKernel:
 
         def step():
             out = kernel_module.packed_depthwise_conv1d(
-                x, weight, bias, static_starts, static_lengths, pad_left=pad_left
+                x, weight, bias, static_starts, static_lengths, pad_left=pad_left, check_bounds=False
             )
             return (out,) + torch.autograd.grad(out, [x, weight, bias], d_out)
 
@@ -293,6 +293,66 @@ class TestPackedDepthwiseConvKernel:
             eager = step()
             for name, got, want in zip(("out", "dx", "dw", "db"), replayed, eager, strict=True):
                 torch.testing.assert_close(got, want, msg=name)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("has_bias", [True, False])
+    def test_compiled_step_matches_eager(self, has_bias):
+        """``torch.compile`` of a step runs the two custom ops: outputs and all gradients as in eager mode,
+        from a non-contiguous input."""
+        torch.manual_seed(7)
+        lengths = [37, 0, 5, 64]
+        seq_lens, seq_starts = _lengths_starts(lengths)
+        _, weight, bias = _inputs(lengths, 44, 5, has_bias=has_bias, dtype=torch.float32)
+        wide = torch.randn(sum(lengths), 88, device="cuda", requires_grad=True)
+        leaves = [wide, weight] + ([bias] if has_bias else [])
+
+        def step(wide, weight, bias):
+            out = kernel_module.packed_depthwise_conv1d(
+                wide[:, ::2], weight, bias, seq_starts, seq_lens, pad_left=2, check_bounds=False
+            )
+            return out, out.square().sum()
+
+        out, loss = step(wide, weight, bias)
+        grads = torch.autograd.grad(loss, leaves)
+        compiled_out, compiled_loss = torch.compile(step, fullgraph=True)(wide, weight, bias)
+        compiled_grads = torch.autograd.grad(compiled_loss, leaves)
+        torch.testing.assert_close(compiled_out, out)
+        for compiled_grad, grad in zip(compiled_grads, grads, strict=True):
+            torch.testing.assert_close(compiled_grad, grad)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("has_bias", [True, False])
+    def test_rows_without_an_utterance_are_exact_zeros(self, has_bias):
+        """No utterance at all: exact zeros and zero gradients,
+        also for non-finite unused rows and float16 weights whose sum overflows."""
+        column = torch.tensor([1.0, float("nan"), float("inf")], device="cuda", dtype=torch.float16)
+        x = column[:, None].repeat(1, 8).requires_grad_()
+        weight = torch.full((8, 8), 10000.0, device="cuda", dtype=torch.float16, requires_grad=True)
+        bias = torch.randn(8, device="cuda", dtype=torch.float16, requires_grad=True) if has_bias else None
+        no_bounds = torch.zeros(0, dtype=torch.int32, device="cuda")
+        out = kernel_module.packed_depthwise_conv1d(x, weight, bias, no_bounds, no_bounds, pad_left=3)
+        leaves = [x, weight] + ([bias] if has_bias else [])
+        grads = torch.autograd.grad(out.sum(), leaves)
+        assert out.shape == x.shape and not out.any()
+        for leaf, grad in zip(leaves, grads, strict=True):
+            assert grad.shape == leaf.shape and not grad.any()
+
+    @pytest.mark.unit
+    def test_rejects_bounds_out_of_row_order(self):
+        x = torch.randn(7, 8, device="cuda")
+        weight = torch.randn(8, 3, device="cuda")
+        # reversed, an empty utterance after the one that shares its start, overlap, past the rows, a negative length
+        for starts, lengths in (
+            ([4, 0], [3, 2]),
+            ([0, 0], [2, 0]),
+            ([0, 1], [2, 3]),
+            ([0, 4], [2, 4]),
+            ([0, 2], [2, -1]),
+        ):
+            starts = torch.tensor(starts, dtype=torch.int32, device="cuda")
+            lengths = torch.tensor(lengths, dtype=torch.int32, device="cuda")
+            with pytest.raises(ValueError, match="row order"):
+                kernel_module.packed_depthwise_conv1d(x, weight, None, starts, lengths, pad_left=1)
 
     @pytest.mark.unit
     def test_empty_input_keeps_the_gradient_edges(self):

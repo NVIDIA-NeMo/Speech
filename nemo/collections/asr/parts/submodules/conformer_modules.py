@@ -14,6 +14,8 @@
 # limitations under the License.
 #
 
+import inspect
+
 import torch
 from torch import nn as nn
 from torch.nn import LayerNorm
@@ -229,6 +231,11 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
             # a block with its own kernel derives its own padding
             conv_defaults['conv_context_size'] = None
         self.conv = build_module(conv or ConformerConvolution, **conv_defaults)
+        # a block with the earlier forward_packed(x, layout) signature keeps that call and the gapped layout
+        conv_forward_packed = getattr(self.conv, 'forward_packed', None)
+        self.conv_takes_packed_context = (
+            conv_forward_packed is not None and 'context' in inspect.signature(conv_forward_packed).parameters
+        )
 
         # multi-headed self-attention module
         self.norm_self_att = build_module(norm, normalized_shape=d_model)
@@ -354,7 +361,8 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
             attention_context: packing metadata for the self-attention, with the limited attention context if any,
                 and for the depthwise convolution.
             conv_layout: gapped layout for the depthwise convolution where its Triton kernel does not run
-                (see ``ConformerConvolution.forward_packed``), None where it does.
+                (see ``ConformerConvolution.forward_packed``) or the block's ``forward_packed`` takes no ``context``,
+                else None.
             pos_emb: relative positional embedding ``(1, 2 * max_seqlen - 1, d_model)`` for ``rel_pos`` attention,
                 the one of the window for ``rel_pos_local_attn``, else None.
 
@@ -384,7 +392,10 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
             residual = self.forward_enabled_adapters(pack_input)['x']
 
         x = self.norm_conv(residual)
-        x = self.conv.forward_packed(x, conv_layout, context=attention_context)
+        if self.conv_takes_packed_context:
+            x = self.conv.forward_packed(x, conv_layout, context=attention_context)
+        else:
+            x = self.conv.forward_packed(x, conv_layout)
         residual = residual + self.dropout(x)
 
         x = self.norm_feed_forward2(residual)
@@ -436,7 +447,8 @@ def packed_depthwise_conv_kernel_available(x: torch.Tensor) -> bool:
     """Whether the depthwise convolution of ``ConformerConvolution.forward_packed`` runs its Triton kernel for ``x``.
 
     The kernel runs on CUDA with Triton installed, in float32, bfloat16 and float16
-    (:mod:`nemo.collections.asr.parts.triton.packed_depthwise_conv`); the encoder then builds no gapped layout.
+    (:mod:`nemo.collections.asr.parts.triton.packed_depthwise_conv`); the encoder then builds no gapped layout
+    unless the block of a layer takes no ``context``.
     Elsewhere the convolution runs over the gapped layout of the utterances.
     """
     return TRITON_AVAILABLE and x.is_cuda and x.dtype in PACKED_DEPTHWISE_CONV_DTYPES
@@ -645,6 +657,7 @@ class ConformerConvolution(nn.Module):
                 context.seq_starts,
                 context.seq_lens,
                 pad_left=self.conv_context_size[0],
+                check_bounds=False,
             )
         elif layout is not None:
             # one channel-first sequence over the gapped slots; the empty slots are the zero padding between utterances

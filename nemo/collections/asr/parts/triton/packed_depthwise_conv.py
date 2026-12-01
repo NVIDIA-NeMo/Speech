@@ -21,11 +21,9 @@ The kernels read the rows of an utterance only, so no gapped or padded copy of t
 and rows outside every utterance are neither read nor written.
 They follow the register-window depthwise kernels of rwth-i6/returnn (``returnn/triton/depthwise_conv.py``).
 
-The forward and the input gradient run one program per (row block of an utterance, channel block):
-the row blocks of all utterances form one list (cumulative block counts on the device, a binary search per program),
-so the programs follow the rows of the batch, not the longest utterance.
-The filter and bias gradients sum fixed row splits without atomics, so the result is deterministic.
-The grids are sized from the shapes alone, so the kernels follow new contents and lengths on a CUDA-graph replay.
+The cost follows the rows of the batch, not the longest utterance.
+The filter and bias gradients are deterministic,
+and the kernels follow new contents, starts and lengths on a CUDA-graph replay.
 """
 
 from __future__ import annotations
@@ -97,15 +95,10 @@ def _window_kernel(
     KW: tl.constexpr,
 ):
     """out[r, c] = bias[c] + sum_k taps[k, c] * in[r + k - pad, c] over the rows of one utterance
-    (with FLIP: out[r, c] = sum_k taps[k, c] * in[r - k + (KW - 1 - pad), c]),
-    one program per (output row block of an utterance, channel block); ``Taps`` is the filter as (tap, channel).
+    (with FLIP: out[r, c] = sum_k taps[k, c] * in[r - k + (KW - 1 - pad), c]); ``Taps`` is the filter as (tap, channel).
 
-    ``CuBlocks[b]`` counts the row blocks of the utterances up to and including ``b``:
-    program ``pid`` owns block ``pid - CuBlocks[b - 1]`` of the first utterance ``b`` with ``CuBlocks[b] > pid``
-    and returns past the last block.
-    Window row ``j`` is the utterance's input row ``t0 + j - pad`` for ``j`` in ``[0, BLOCK_R + KW - 1)``;
-    it serves the output rows ``i`` with tap ``j - i`` (``KW - 1 - (j - i)`` with FLIP),
-    and the rows are visited in the order that adds the taps of every output row in increasing order."""
+    A program owns one row block of one utterance (``CuBlocks``: the cumulative row-block counts)
+    and masks its loads and stores to the rows of that utterance, so nothing crosses a boundary."""
     pid = tl.program_id(0)
     if pid < tl.load(CuBlocks + n_batch - 1):
         lo_b = tl.zeros_like(pid)
@@ -201,16 +194,10 @@ def _filter_grad_kernel(
     KW_P: tl.constexpr,
 ):
     """Partial[s, k, c] = sum over the rows r of split s of d_out[r, c] * x[r + k - pad_left, c],
-    the tap row inside the utterance of r, plus the d_out row sum as tap KW for the bias;
-    one program per (row split, channel block).
+    the tap row inside the utterance of r, plus the d_out row sum as tap KW for the bias.
 
-    The program walks its rows in blocks of up to BLOCK_R rows that end at the utterance boundaries:
-    the utterance of its first row is the last one that starts at or before it
-    (an empty utterance shares its start with its successor),
-    and the walk moves on to the next utterances as the rows pass their ends.
-    Each block stages its d_out rows and loads every input row of its window once;
-    the blocks add into the taps in increasing row order.
-    Rows outside every utterance (a gap before an utterance, the slack past the last one) add nothing."""
+    Needs the utterances in row order, an empty one before the utterance that shares its start.
+    Rows outside every utterance add nothing, and the fixed row splits make the sums deterministic."""
     pid_s = tl.program_id(0)
     offs_c = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
     c_mask = offs_c < n_chan
@@ -412,6 +399,29 @@ torch.library.register_autograd(
 )
 
 
+def _check_bounds(seq_starts: Tensor, seq_lens: Tensor, n_rows: int) -> None:
+    """Reject utterances that are not in row order inside the ``n_rows`` rows, with one device read."""
+    if torch.compiler.is_compiling():
+        raise RuntimeError(_NO_DEVICE_READ.format(where="in compiled code"))
+    with torch.cuda.device(seq_starts.device):
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(_NO_DEVICE_READ.format(where="during CUDA-graph capture"))
+        ends = seq_starts.long() + seq_lens
+        previous_ends = torch.nn.functional.pad(ends[:-1], (1, 0))
+        in_order = bool(((seq_lens >= 0) & (seq_starts >= previous_ends)).all() & (ends[-1] <= n_rows))
+    if not in_order:
+        raise ValueError(
+            "seq_starts and seq_lens must give the utterances in row order, without overlap and inside the rows "
+            "of x, an empty utterance before the one that shares its start."
+        )
+
+
+_NO_DEVICE_READ = (
+    "packed_depthwise_conv1d(check_bounds=True) reads the starts and lengths from the device, "
+    "which is impossible {where}: validate them outside the compiled or captured region and pass check_bounds=False."
+)
+
+
 def packed_depthwise_conv1d(
     x: Tensor,
     weight: Tensor,
@@ -420,6 +430,7 @@ def packed_depthwise_conv1d(
     seq_lens: Tensor,
     *,
     pad_left: int,
+    check_bounds: bool = True,
 ) -> Tensor:
     """Depthwise convolution of every utterance of a packed buffer along time, with the output rows of the input.
 
@@ -428,10 +439,13 @@ def packed_depthwise_conv1d(
         weight: one filter per channel, ``(C, K)``, in the dtype of ``x``.
         bias: ``(C,)`` in the dtype of ``x``, or None.
         seq_starts: first row of every utterance, ``(B,)``, int32 or int64.
-        seq_lens: rows of every utterance, ``(B,)``, int32 or int64; the utterances must not overlap.
-            On a CUDA-graph replay the kernels follow new starts and lengths.
+        seq_lens: rows of every utterance, ``(B,)``, int32 or int64.
+            The utterances must be in row order without overlap, an empty one before the utterance
+            that shares its start; the starts and lengths of a CUDA-graph replay must keep that.
         pad_left: frames of zero padding before the first frame of an utterance, in ``[0, K)``;
             ``K - 1 - pad_left`` frames follow its last one.
+        check_bounds: read the starts and lengths from the device once and reject ones that break this order.
+            Pass False in compiled code and during CUDA-graph capture, where no read is possible.
 
     Returns:
         ``(T_total, C)`` in the dtype of ``x``, accumulated in float32; a row outside every utterance is zero.
@@ -461,9 +475,11 @@ def packed_depthwise_conv1d(
     if not 0 <= pad_left < width:
         raise ValueError(f"pad_left must be in [0, {width}), got {pad_left}.")
     if x.shape[0] == 0 or seq_lens.shape[0] == 0:
-        # nothing to convolve; the parameters keep a zero gradient edge
-        anchor = weight.sum() if bias is None else weight.sum() + bias.sum()
-        return x * 0.0 + anchor.to(x.dtype) * 0.0
+        # nothing to convolve: exact zeros, with a zero gradient edge to every input
+        out = torch.zeros_like(x) + x[:0].sum() + weight[:0].sum()
+        return out if bias is None else out + bias[:0].sum()
+    if check_bounds:
+        _check_bounds(seq_starts, seq_lens, x.shape[0])
     return torch.ops.nemo_asr.packed_depthwise_conv1d_fwd(
         x.contiguous(),
         weight.contiguous(),

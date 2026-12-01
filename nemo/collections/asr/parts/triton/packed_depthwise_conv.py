@@ -15,38 +15,17 @@
 
 """Depthwise 1-D convolution over sequence-packed activations with explicit utterance boundaries.
 
-The convolution module of the sequence-packed Conformer convolves every utterance along time
-with one filter per channel.
-Its input ``(T_total, C)`` holds the utterances one after another without padding,
-and every utterance is given by its start row and its length (device tensors),
-so the kernels read the rows of an utterance only, never a neighbour's,
-and no gapped or padded copy of the activations is formed.
-With ``K`` taps and ``pad_left`` frames of zero padding before the first frame of an utterance
-(``K - 1 - pad_left`` after its last one, so the output has as many rows as the input)::
+The input ``(T_total, C)`` holds the utterances one after another without padding,
+and every utterance is given by its start row and its length.
+The kernels read the rows of an utterance only, so no gapped or padded copy of the activations is formed,
+and rows outside every utterance are neither read nor written.
+They follow the register-window depthwise kernels of rwth-i6/returnn (``returnn/triton/depthwise_conv.py``).
 
-    out[r, c] = bias[c] + sum_k w[c, k] * x[r + k - pad_left, c]    the tap row inside the utterance of r
-    dx[r, c]  = sum_k w[c, k] * d_out[r - k + pad_left, c]          the correlation with the flipped filter
-    dw[c, k]  = sum_r d_out[r, c] * x[r + k - pad_left, c]
-    db[c]     = sum_r d_out[r, c]
-
-The kernels follow the register-window depthwise kernels of rwth-i6/returnn (``returnn/triton/depthwise_conv.py``):
-a program owns ``BLOCK_R`` consecutive output rows of one utterance and ``BLOCK_C`` channels,
-loads each of its ``BLOCK_R + K - 1`` input rows once as a float32 vector
-and adds it into the register accumulators of the output rows it serves,
-one fused multiply-add per element and tap, the taps of every row in increasing order.
-
-The forward and the input gradient run one program per (utterance, row block, channel block)
-and return at once for a row block past the utterance's length,
-so the grid is bounded by the longest utterance
-and the kernels follow new contents and new lengths within that bound on a CUDA-graph replay.
-The filter and bias gradients reduce over all rows: a fixed number of row splits,
-each walked in blocks that end at the utterance boundaries
-(the utterance of a row is found by a binary search over the starts),
-with one float32 accumulator per tap, into a (split, tap, channel) buffer summed afterwards,
-so the result is deterministic and the scratch does not grow with the rows.
-Rows outside every utterance (gaps between utterances, the slack of a capacity buffer) are neither read nor written.
-The offsets into the activations are 64-bit.
-The two custom ops have fake implementations, so a traced or captured training step sees opaque ops.
+The forward and the input gradient run one program per (row block of an utterance, channel block):
+the row blocks of all utterances form one list (cumulative block counts on the device, a binary search per program),
+so the programs follow the rows of the batch, not the longest utterance.
+The filter and bias gradients sum fixed row splits without atomics, so the result is deterministic.
+The grids are sized from the shapes alone, so the kernels follow new contents and lengths on a CUDA-graph replay.
 """
 
 from __future__ import annotations
@@ -62,9 +41,7 @@ __all__ = ["PACKED_DEPTHWISE_CONV_DTYPES", "packed_depthwise_conv1d"]
 
 PACKED_DEPTHWISE_CONV_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
-# a program owns 32 output rows and 256 channels over four warps, two channels per thread:
-# the row accumulators of the window and the taps live in registers
-# (about 150 to 200 per thread at 32 taps, no spills on a GB300)
+# output rows and channels per program: the row accumulators and the taps stay in registers
 BLOCK_R = 32
 BLOCK_C = 256
 NUM_WARPS = 4
@@ -108,7 +85,8 @@ def _window_kernel(
     Bias,
     Starts,
     Lens,
-    n_blocks_t,
+    CuBlocks,
+    n_batch,
     n_chan,
     pad,
     Out,
@@ -120,16 +98,28 @@ def _window_kernel(
 ):
     """out[r, c] = bias[c] + sum_k taps[k, c] * in[r + k - pad, c] over the rows of one utterance
     (with FLIP: out[r, c] = sum_k taps[k, c] * in[r - k + (KW - 1 - pad), c]),
-    one program per (utterance, output row block, channel block); ``Taps`` is the filter as (tap, channel).
+    one program per (output row block of an utterance, channel block); ``Taps`` is the filter as (tap, channel).
 
+    ``CuBlocks[b]`` counts the row blocks of the utterances up to and including ``b``:
+    program ``pid`` owns block ``pid - CuBlocks[b - 1]`` of the first utterance ``b`` with ``CuBlocks[b] > pid``
+    and returns past the last block.
     Window row ``j`` is the utterance's input row ``t0 + j - pad`` for ``j`` in ``[0, BLOCK_R + KW - 1)``;
     it serves the output rows ``i`` with tap ``j - i`` (``KW - 1 - (j - i)`` with FLIP),
     and the rows are visited in the order that adds the taps of every output row in increasing order."""
     pid = tl.program_id(0)
-    b = pid // n_blocks_t
-    t0 = (pid % n_blocks_t) * BLOCK_R
-    length = tl.load(Lens + b)
-    if t0 < length:
+    if pid < tl.load(CuBlocks + n_batch - 1):
+        lo_b = tl.zeros_like(pid)
+        hi_b = lo_b + n_batch - 1
+        while lo_b < hi_b:
+            mid = (lo_b + hi_b) // 2
+            if tl.load(CuBlocks + mid) > pid:
+                hi_b = mid
+            else:
+                lo_b = mid + 1
+        b = lo_b
+        first_block = tl.where(b > 0, tl.load(CuBlocks + tl.maximum(b - 1, 0)), 0)
+        t0 = (pid - first_block) * BLOCK_R
+        length = tl.load(Lens + b)
         start = tl.load(Starts + b)
         offs_c = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
         c_mask = offs_c < n_chan
@@ -268,20 +258,28 @@ def _filter_grad_kernel(
         tl.store(p_base + k * n_chan, acc[k], mask=c_mask)
 
 
-def _forward(x, weight, bias, seq_starts, seq_lens, max_seqlen: int, pad_left: int) -> Tensor:
+def _row_blocks(seq_lens: Tensor, n_rows: int) -> tuple[Tensor, int]:
+    """The cumulative row-block counts of the utterances ``(B,)`` and the number of programs along the blocks:
+    at most ``n_rows // BLOCK_R`` full blocks and one partial block per utterance, a bound from the shapes."""
+    blocks = torch.div(seq_lens + (BLOCK_R - 1), BLOCK_R, rounding_mode="floor")
+    return torch.cumsum(blocks, dim=0, dtype=torch.int32), n_rows // BLOCK_R + seq_lens.shape[0]
+
+
+def _forward(x, weight, bias, seq_starts, seq_lens, pad_left: int) -> Tensor:
     """Launch the forward window kernel; rows outside every utterance are zero."""
     n_chan = x.shape[1]
     taps = weight.t().contiguous()
     out = torch.zeros_like(x)
-    n_blocks_t = triton.cdiv(max_seqlen, BLOCK_R)
-    grid = (seq_lens.shape[0] * n_blocks_t, triton.cdiv(n_chan, BLOCK_C))
+    cu_blocks, n_programs = _row_blocks(seq_lens, x.shape[0])
+    grid = (n_programs, triton.cdiv(n_chan, BLOCK_C))
     _window_kernel[grid](
         x,
         taps,
         bias if bias is not None else taps,
         seq_starts,
         seq_lens,
-        n_blocks_t,
+        cu_blocks,
+        seq_lens.shape[0],
         n_chan,
         pad_left,
         out,
@@ -295,7 +293,7 @@ def _forward(x, weight, bias, seq_starts, seq_lens, max_seqlen: int, pad_left: i
     return out
 
 
-def _backward(x, weight, d_out, seq_starts, seq_lens, max_seqlen: int, pad_left: int, has_bias: bool):
+def _backward(x, weight, d_out, seq_starts, seq_lens, pad_left: int, has_bias: bool):
     """Launch the input-gradient window kernel and the filter-gradient kernel.
 
     Returns:
@@ -306,15 +304,16 @@ def _backward(x, weight, d_out, seq_starts, seq_lens, max_seqlen: int, pad_left:
     width = weight.shape[1]
     taps = weight.t().contiguous()
     dx = torch.zeros_like(x)
-    n_blocks_t = triton.cdiv(max_seqlen, BLOCK_R)
-    grid = (seq_lens.shape[0] * n_blocks_t, triton.cdiv(n_chan, BLOCK_C))
+    cu_blocks, n_programs = _row_blocks(seq_lens, n_rows)
+    grid = (n_programs, triton.cdiv(n_chan, BLOCK_C))
     _window_kernel[grid](
         d_out,
         taps,
         taps,
         seq_starts,
         seq_lens,
-        n_blocks_t,
+        cu_blocks,
+        seq_lens.shape[0],
         n_chan,
         width - 1 - pad_left,
         dx,
@@ -356,17 +355,16 @@ def _fwd_op(
     bias: Optional[Tensor],
     seq_starts: Tensor,
     seq_lens: Tensor,
-    max_seqlen: int,
     pad_left: int,
 ) -> Tensor:
     # a compiled graph may feed the op any layout
     bias = bias.contiguous() if bias is not None else None
-    return _forward(x.contiguous(), weight.contiguous(), bias, seq_starts, seq_lens, max_seqlen, pad_left)
+    return _forward(x.contiguous(), weight.contiguous(), bias, seq_starts, seq_lens, pad_left)
 
 
 @_fwd_op.register_fake
-def _fwd_fake(x, weight, bias, seq_starts, seq_lens, max_seqlen, pad_left):
-    del weight, bias, seq_starts, seq_lens, max_seqlen, pad_left
+def _fwd_fake(x, weight, bias, seq_starts, seq_lens, pad_left):
+    del weight, bias, seq_starts, seq_lens, pad_left
     return x.new_empty(x.shape)
 
 
@@ -377,27 +375,23 @@ def _bwd_op(
     d_out: Tensor,
     seq_starts: Tensor,
     seq_lens: Tensor,
-    max_seqlen: int,
     pad_left: int,
     has_bias: bool,
 ) -> tuple[Tensor, Tensor]:
-    return _backward(
-        x.contiguous(), weight.contiguous(), d_out.contiguous(), seq_starts, seq_lens, max_seqlen, pad_left, has_bias
-    )
+    return _backward(x.contiguous(), weight.contiguous(), d_out.contiguous(), seq_starts, seq_lens, pad_left, has_bias)
 
 
 @_bwd_op.register_fake
-def _bwd_fake(x, weight, d_out, seq_starts, seq_lens, max_seqlen, pad_left, has_bias):
-    del d_out, seq_starts, seq_lens, max_seqlen, pad_left
+def _bwd_fake(x, weight, d_out, seq_starts, seq_lens, pad_left, has_bias):
+    del d_out, seq_starts, seq_lens, pad_left
     return x.new_empty(x.shape), x.new_empty((weight.shape[1] + int(has_bias), weight.shape[0]), dtype=torch.float32)
 
 
 def _setup_context(ctx, inputs, output):
     del output
-    x, weight, bias, seq_starts, seq_lens, max_seqlen, pad_left = inputs
+    x, weight, bias, seq_starts, seq_lens, pad_left = inputs
     ctx.save_for_backward(x, weight, seq_starts, seq_lens)
     ctx.bias_dtype = bias.dtype if bias is not None else None
-    ctx.max_seqlen = max_seqlen
     ctx.pad_left = pad_left
 
 
@@ -406,11 +400,11 @@ def _autograd_backward(ctx, d_out):
     width = weight.shape[1]
     has_bias = ctx.bias_dtype is not None
     dx, summed = torch.ops.nemo_asr.packed_depthwise_conv1d_bwd(
-        x, weight, d_out, seq_starts, seq_lens, ctx.max_seqlen, ctx.pad_left, has_bias
+        x, weight, d_out, seq_starts, seq_lens, ctx.pad_left, has_bias
     )
     d_weight = summed[:width].t().contiguous().to(weight.dtype)
     d_bias = summed[width].to(ctx.bias_dtype) if has_bias else None
-    return dx, d_weight, d_bias, None, None, None, None
+    return dx, d_weight, d_bias, None, None, None
 
 
 torch.library.register_autograd(
@@ -424,7 +418,6 @@ def packed_depthwise_conv1d(
     bias: Optional[Tensor],
     seq_starts: Tensor,
     seq_lens: Tensor,
-    max_seqlen: int,
     *,
     pad_left: int,
 ) -> Tensor:
@@ -436,8 +429,7 @@ def packed_depthwise_conv1d(
         bias: ``(C,)`` in the dtype of ``x``, or None.
         seq_starts: first row of every utterance, ``(B,)``, int32 or int64.
         seq_lens: rows of every utterance, ``(B,)``, int32 or int64; the utterances must not overlap.
-        max_seqlen: the longest utterance (a host integer, it sizes the grid); on a CUDA-graph replay the kernels
-            follow new starts and lengths up to this bound.
+            On a CUDA-graph replay the kernels follow new starts and lengths.
         pad_left: frames of zero padding before the first frame of an utterance, in ``[0, K)``;
             ``K - 1 - pad_left`` frames follow its last one.
 
@@ -468,9 +460,7 @@ def packed_depthwise_conv1d(
             )
     if not 0 <= pad_left < width:
         raise ValueError(f"pad_left must be in [0, {width}), got {pad_left}.")
-    if int(max_seqlen) != max_seqlen or max_seqlen < 0:
-        raise ValueError(f"max_seqlen must be a non-negative integer, got {max_seqlen}.")
-    if x.shape[0] == 0 or max_seqlen == 0:
+    if x.shape[0] == 0 or seq_lens.shape[0] == 0:
         # nothing to convolve; the parameters keep a zero gradient edge
         anchor = weight.sum() if bias is None else weight.sum() + bias.sum()
         return x * 0.0 + anchor.to(x.dtype) * 0.0
@@ -480,6 +470,5 @@ def packed_depthwise_conv1d(
         bias.contiguous() if bias is not None else None,
         seq_starts.to(torch.int32).contiguous(),
         seq_lens.to(torch.int32).contiguous(),
-        int(max_seqlen),
         int(pad_left),
     )

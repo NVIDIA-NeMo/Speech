@@ -614,6 +614,7 @@ class TestPackedConformerConvolution:
         torch.testing.assert_close(packed_in.grad[valid], padded_in.grad[valid])
 
     @pytest.mark.unit
+    @pytest.mark.gpu
     @pytest.mark.skipif(not (torch.cuda.is_available() and TRITON_AVAILABLE), reason="requires CUDA and Triton")
     @pytest.mark.parametrize("autocast", [False, True])
     def test_kernel_matches_padded_without_a_gapped_copy(self, monkeypatch, autocast):

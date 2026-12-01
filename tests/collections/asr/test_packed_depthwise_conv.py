@@ -87,6 +87,7 @@ def _compare(kernel, reference, *, dtype):
             assert _relative_norm_error(grad, ref_grad) < 2e-2
 
 
+@pytest.mark.gpu
 @requires_kernel
 class TestPackedDepthwiseConvKernel:
     """Outputs and the gradients for the input, the filter and the bias against the float64 reference."""
@@ -102,9 +103,7 @@ class TestPackedDepthwiseConvKernel:
         d_out = torch.randn_like(x)
         leaves = [x, weight, bias]
         kernel = _run(
-            lambda: kernel_module.packed_depthwise_conv1d(
-                x, weight, bias, starts, lengths, max(LENGTHS), pad_left=pad_left
-            ),
+            lambda: kernel_module.packed_depthwise_conv1d(x, weight, bias, starts, lengths, pad_left=pad_left),
             leaves,
             d_out,
         )
@@ -125,9 +124,7 @@ class TestPackedDepthwiseConvKernel:
         x, weight, bias = _inputs(lengths, 1024, 32, has_bias=True, dtype=torch.bfloat16)
         d_out = torch.randn_like(x)
         kernel = _run(
-            lambda: kernel_module.packed_depthwise_conv1d(
-                x, weight, bias, starts, length_tensor, max(lengths), pad_left=15
-            ),
+            lambda: kernel_module.packed_depthwise_conv1d(x, weight, bias, starts, length_tensor, pad_left=15),
             [x, weight, bias],
             d_out,
         )
@@ -136,14 +133,49 @@ class TestPackedDepthwiseConvKernel:
         _compare(kernel, reference, dtype=torch.bfloat16)
         # the filter gradient reduces over fixed row splits without atomics: a second run is bitwise the same
         again = _run(
-            lambda: kernel_module.packed_depthwise_conv1d(
-                x, weight, bias, starts, length_tensor, max(lengths), pad_left=15
-            ),
+            lambda: kernel_module.packed_depthwise_conv1d(x, weight, bias, starts, length_tensor, pad_left=15),
             [x, weight, bias],
             d_out,
         )
         for first, second in zip(kernel[1], again[1], strict=True):
             assert torch.equal(first, second)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_one_long_utterance_among_many_short_ones(self, dtype):
+        """Widely different lengths: the programs are the row blocks of the utterances, in one list,
+        so the short utterances, the empty ones and the long one before, between and after them all match."""
+        torch.manual_seed(6)
+        short = [3, 0, 40, 1, 33, 64, 7, 32]
+        lengths = short * 12 + [1500] + short * 12 + [0, 0, 700]
+        length_tensor, starts = _lengths_starts(lengths)
+        x, weight, bias = _inputs(lengths, 44, 32, has_bias=True, dtype=dtype)
+        d_out = torch.randn_like(x)
+        kernel = _run(
+            lambda: kernel_module.packed_depthwise_conv1d(x, weight, bias, starts, length_tensor, pad_left=15),
+            [x, weight, bias],
+            d_out,
+        )
+        ref_leaves = [leaf.detach().double().requires_grad_() for leaf in (x, weight, bias)]
+        reference = _run(lambda: _dense_reference(*ref_leaves, lengths, 15), ref_leaves, d_out)
+        # in norm: the filter gradient sums 4,800 rows, beyond an element-wise float32 bound
+        bound = 1e-5 if dtype == torch.float32 else 2e-2
+        assert _relative_norm_error(kernel[0], reference[0]) < bound
+        for grad, ref_grad in zip(kernel[1], reference[1], strict=True):
+            assert _relative_norm_error(grad, ref_grad) < bound
+
+    @pytest.mark.unit
+    def test_programs_follow_the_rows_not_the_longest_utterance(self):
+        """The grid along the row blocks is sized from the rows and the number of utterances:
+        the full blocks of the buffer plus one partial block per utterance, whatever the longest one is,
+        and the cumulative block counts skip the utterances without rows."""
+        block = kernel_module.BLOCK_R
+        lengths = [10 * block, 0, 1, block, block + 1, 0]
+        length_tensor, _ = _lengths_starts(lengths)
+        cu_blocks, n_programs = kernel_module._row_blocks(length_tensor, sum(lengths))
+        assert cu_blocks.dtype == torch.int32 and cu_blocks.tolist() == [10, 10, 11, 12, 14, 14]
+        assert n_programs == sum(lengths) // block + len(lengths)
+        assert cu_blocks[-1] <= n_programs < len(lengths) * (max(lengths) // block)
 
     @pytest.mark.unit
     def test_float16_matches_float64_reference(self):
@@ -152,7 +184,7 @@ class TestPackedDepthwiseConvKernel:
         x, weight, bias = _inputs(LENGTHS, 64, 32, has_bias=True, dtype=torch.float16)
         d_out = torch.randn_like(x)
         kernel = _run(
-            lambda: kernel_module.packed_depthwise_conv1d(x, weight, bias, starts, lengths, max(LENGTHS), pad_left=15),
+            lambda: kernel_module.packed_depthwise_conv1d(x, weight, bias, starts, lengths, pad_left=15),
             [x, weight, bias],
             d_out,
         )
@@ -170,7 +202,7 @@ class TestPackedDepthwiseConvKernel:
         d_out = torch.randn_like(x)
 
         def run(x):
-            out = kernel_module.packed_depthwise_conv1d(x, weight, bias, starts, length_tensor, 40, pad_left=3)
+            out = kernel_module.packed_depthwise_conv1d(x, weight, bias, starts, length_tensor, pad_left=3)
             (dx,) = torch.autograd.grad(out, [x], d_out)
             return out, dx
 
@@ -195,7 +227,7 @@ class TestPackedDepthwiseConvKernel:
         starts = torch.tensor([0, 15, 25], dtype=torch.int32, device="cuda")
         lengths = torch.tensor([10, 7, 20], dtype=torch.int32, device="cuda")
         bias = torch.randn(channels, device="cuda", requires_grad=True)
-        out = kernel_module.packed_depthwise_conv1d(x, weight, bias, starts, lengths, 20, pad_left=1)
+        out = kernel_module.packed_depthwise_conv1d(x, weight, bias, starts, lengths, pad_left=1)
         # junk in the rows outside every utterance must not enter the filter and bias gradients
         d_out = torch.randn_like(out)
         dx, dw, db = torch.autograd.grad(out, [x, weight, bias], d_out)
@@ -233,7 +265,7 @@ class TestPackedDepthwiseConvKernel:
 
         def step():
             out = kernel_module.packed_depthwise_conv1d(
-                x, weight, bias, static_starts, static_lengths, 60, pad_left=pad_left
+                x, weight, bias, static_starts, static_lengths, pad_left=pad_left
             )
             return (out,) + torch.autograd.grad(out, [x, weight, bias], d_out)
 
@@ -247,7 +279,7 @@ class TestPackedDepthwiseConvKernel:
         with torch.cuda.graph(graph):
             static_outputs = step()
 
-        for lengths in ([30, 0, 55], [60, 20, 5], [1, 59, 25]):
+        for lengths in ([30, 0, 55], [60, 20, 5], [1, 84, 0], [0, 0, 85]):
             new_lengths, new_starts = _lengths_starts(lengths)
             static_lengths.copy_(new_lengths)
             static_starts.copy_(new_starts)
@@ -269,7 +301,7 @@ class TestPackedDepthwiseConvKernel:
         bias = torch.randn(8, device="cuda", requires_grad=True)
         starts = torch.zeros(2, dtype=torch.int32, device="cuda")
         lengths = torch.zeros(2, dtype=torch.int32, device="cuda")
-        out = kernel_module.packed_depthwise_conv1d(x, weight, bias, starts, lengths, 0, pad_left=1)
+        out = kernel_module.packed_depthwise_conv1d(x, weight, bias, starts, lengths, pad_left=1)
         assert out.shape == (0, 8)
         grads = torch.autograd.grad(out.sum(), [x, weight, bias])
         assert all(not grad.any() for grad in grads)
@@ -280,16 +312,16 @@ class TestPackedDepthwiseConvKernel:
         x, weight, bias = _inputs([4, 6], 8, 3, has_bias=True, dtype=torch.float32)
         call = kernel_module.packed_depthwise_conv1d
         with pytest.raises(ValueError, match="CUDA"):
-            call(x.cpu(), weight.cpu(), bias.cpu(), starts.cpu(), lengths.cpu(), 6, pad_left=1)
+            call(x.cpu(), weight.cpu(), bias.cpu(), starts.cpu(), lengths.cpu(), pad_left=1)
         with pytest.raises(ValueError, match="float32, bfloat16 or float16"):
-            call(x.double(), weight.double(), bias.double(), starts, lengths, 6, pad_left=1)
+            call(x.double(), weight.double(), bias.double(), starts, lengths, pad_left=1)
         with pytest.raises(ValueError, match="dtype and device of x"):
-            call(x, weight.half(), bias, starts, lengths, 6, pad_left=1)
+            call(x, weight.half(), bias, starts, lengths, pad_left=1)
         with pytest.raises(ValueError, match="shape \\(C, K\\)"):
-            call(x, weight[:4], bias, starts, lengths, 6, pad_left=1)
+            call(x, weight[:4], bias, starts, lengths, pad_left=1)
         with pytest.raises(ValueError, match="pad_left"):
-            call(x, weight, bias, starts, lengths, 6, pad_left=3)
+            call(x, weight, bias, starts, lengths, pad_left=3)
         with pytest.raises(ValueError, match="int32 or int64"):
-            call(x, weight, bias, starts.float(), lengths, 6, pad_left=1)
+            call(x, weight, bias, starts.float(), lengths, pad_left=1)
         with pytest.raises(ValueError, match="same shape"):
-            call(x, weight, bias, starts[:1], lengths, 6, pad_left=1)
+            call(x, weight, bias, starts[:1], lengths, pad_left=1)

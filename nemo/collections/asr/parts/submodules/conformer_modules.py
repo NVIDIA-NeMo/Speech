@@ -612,7 +612,7 @@ class ConformerConvolution(nn.Module):
             layout: gapped layout of the utterances with at least ``kernel_size - 1`` empty frames after each,
                 so the depthwise convolution reads zeros beyond an utterance,
                 as it does beyond the masked padding of a padded batch; needed where the kernel does not run.
-            context: packing metadata of the batch (the utterance starts, lengths and the longest utterance),
+            context: packing metadata of the batch (the utterance starts and lengths),
                 which the kernel reads the boundaries from; needed where it runs.
 
         Returns:
@@ -644,7 +644,6 @@ class ConformerConvolution(nn.Module):
                 bias,
                 context.seq_starts,
                 context.seq_lens,
-                context.max_seqlen,
                 pad_left=self.conv_context_size[0],
             )
         elif layout is not None:

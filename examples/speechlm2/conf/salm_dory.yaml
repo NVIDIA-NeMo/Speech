@@ -22,9 +22,6 @@ model:
     speaker_activity_threshold: 0.5
     speaker_feature_config_version: 1
     sync_max_audio_length: false
-    # Run the high-resolution diarization head packed: the padded fallback pads every utterance of a pack to the
-    # longest one, which runs out of memory with long packs.
-    diar_packed_high_resolution: true
   spk_kernel_scale: 1.0
   pretrained_weights: true
   init_from_checkpoint: null  # weights only; to continue a run with its full state, rely on exp_manager resume

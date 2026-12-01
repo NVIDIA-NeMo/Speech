@@ -16,6 +16,7 @@
 
 import pytest
 import torch
+from omegaconf import OmegaConf
 
 from nemo.collections.asr.parts.packed_sequence import unpack_encoder_output
 from nemo.collections.speechlm2.modules.perception import AudioPerceptionModule, unit_l2_normalize
@@ -104,3 +105,73 @@ def test_normalize_output_applies_to_padded_and_packed_forward():
     torch.testing.assert_close(packed_out.data.norm(dim=-1), torch.ones(packed_out.data.shape[0]))
     restored = unpack_encoder_output(packed_out, total_length=padded.shape[1])
     torch.testing.assert_close(restored[valid], padded[valid], rtol=2e-5, atol=3e-6)
+
+
+def _configured_perception(normalize_output):
+    """A real, tiny AudioPerceptionModule built from its config (``None`` omits the option)."""
+    cfg = {
+        "preprocessor": {
+            "_target_": "nemo.collections.asr.modules.AudioToMelSpectrogramPreprocessor",
+            "features": 16,
+            "dither": 0.0,
+            "pad_to": 0,
+        },
+        "encoder": {
+            "_target_": "nemo.collections.asr.modules.ConformerEncoder",
+            "feat_in": 16,
+            "n_layers": 1,
+            "d_model": 16,
+            "n_heads": 2,
+            "subsampling_factor": 4,
+            "subsampling_conv_channels": 8,
+            "ff_expansion_factor": 2,
+            "dropout": 0.0,
+            "dropout_pre_encoder": 0.0,
+            "dropout_emb": 0.0,
+            "dropout_att": 0.0,
+        },
+        "modality_adapter": {
+            "_target_": "nemo.collections.speechlm2.modules.perception.IdentityConnector",
+            "d_model": 16,
+        },
+        "output_dim": 8,
+    }
+    if normalize_output is not None:
+        cfg["normalize_output"] = normalize_output
+    torch.manual_seed(0)
+    return AudioPerceptionModule(OmegaConf.create(cfg)).eval()
+
+
+@pytest.mark.parametrize("normalize_output", [None, False, True])
+def test_normalize_output_is_read_from_the_config(normalize_output):
+    perception = _configured_perception(normalize_output)
+    assert perception.normalize_output is bool(normalize_output)
+    audio = torch.randn(2, 16000)
+    lengths = torch.tensor([16000, 9000])
+    with torch.no_grad():
+        out, out_lengths = perception(input_signal=audio, input_signal_length=lengths)
+        plain = perception.proj(
+            perception.modality_adapter(
+                audio_signal=perception.encoder(
+                    audio_signal=perception.preprocessor(input_signal=audio, length=lengths)[0],
+                    length=perception.preprocessor(input_signal=audio, length=lengths)[1],
+                )[0],
+                length=out_lengths,
+            )[0].transpose(1, 2)
+        )
+    valid = torch.arange(out.shape[1])[None, :] < out_lengths[:, None]
+    if normalize_output:
+        torch.testing.assert_close(out[valid].norm(dim=-1), torch.ones(int(valid.sum())))
+        torch.testing.assert_close(out[valid], torch.nn.functional.normalize(plain[valid], dim=-1))
+    else:
+        torch.testing.assert_close(out, plain)
+
+
+def test_unit_l2_normalize_keeps_nan_rows_non_finite():
+    x = torch.tensor([[float("nan"), 3.0, 4.0], [0.0, 0.0, 0.0], [3.0, 0.0, 4.0]], requires_grad=True)
+    y = unit_l2_normalize(x)
+    assert not torch.isfinite(y[0]).all()  # a numerical failure stays visible
+    assert torch.equal(y[1], torch.zeros(3))
+    torch.testing.assert_close(y[2], torch.tensor([0.6, 0.0, 0.8]))
+    y[1:].sum().backward()
+    assert torch.equal(x.grad[1], torch.zeros(3))

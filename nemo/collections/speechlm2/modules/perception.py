@@ -322,7 +322,7 @@ def unit_l2_normalize(x: torch.Tensor) -> torch.Tensor:
     """L2-normalize the last dimension to unit length, computed in at least fp32 and returned in ``x.dtype``.
 
     Every finite row gives a finite result, including rows whose squared norm would underflow or overflow; an
-    all-zero row stays zero with a zero gradient. The gradient is the projection of the incoming gradient onto the
+    all-zero row stays zero with a zero gradient, and a row containing NaN stays non-finite. The gradient is the projection of the incoming gradient onto the
     tangent space of the unit sphere, divided by the row norm (so it grows as the row norm shrinks).
     """
     with torch.autocast(x.device.type, enabled=False):
@@ -330,7 +330,8 @@ def unit_l2_normalize(x: torch.Tensor) -> torch.Tensor:
         # Dividing by the (detached) max-abs value first keeps the squared norm in [1, dim]; normalization is
         # scale-invariant, so neither the value nor the gradient changes.
         amax = y.detach().abs().amax(-1, keepdim=True)
-        nonzero = amax > 0
+        # Only exactly-zero rows map to zero; a NaN row stays NaN instead of turning into a valid-looking zero frame.
+        nonzero = amax != 0
         z = y / torch.where(nonzero, amax, torch.ones_like(amax))
         z = z * torch.rsqrt(z.square().sum(-1, keepdim=True).clamp(min=1.0))
         y = torch.where(nonzero, z, torch.zeros_like(z))

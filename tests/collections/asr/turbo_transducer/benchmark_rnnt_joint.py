@@ -64,9 +64,10 @@ VALID_PRUNING_TYPES = ('backward', 'two_pass')
 CONSISTENCY_LOSS_WEIGHT = 0.2
 
 # The workloads were obtained by 2D bucketing English Granary and Longform TED-LIUM 3 to 30 buckets
-WORKLOADS = {"short": ((47, 69), (29, 50)),
-             "medium": ((227, 244), (40, 96)),
-             "long": ((851, 885), (325, 458)),
+WORKLOADS = {
+    "short": ((47, 69), (29, 50)),
+    "medium": ((227, 244), (40, 96)),
+    "long": ((851, 885), (325, 458)),
 }
 
 
@@ -649,7 +650,8 @@ def main():
         help='Mixed precision uses FP32 parameters and BF16 forward autocast (default: bfloat16)',
     )
     parser.add_argument(
-        '--workload', choices=WORKLOADS,
+        '--workload',
+        choices=WORKLOADS,
         help='Generate lengths for --batch-size utterances using the workload ranges. Overrides '
         '--max-time and --max-targets. '
         'Consistency pairs each utterance with a second copy.',

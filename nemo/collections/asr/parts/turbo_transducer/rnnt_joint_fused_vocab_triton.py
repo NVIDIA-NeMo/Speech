@@ -355,7 +355,12 @@ def _rnnt_joint_fused_vocab_bwd_triton_kernel(
     for hidden_start in tl.range(0, hidden_dim, HIDDEN_BLOCK):
         # hidden_chunk: [FLATTENED_BATCH_BLOCK, HIDDEN_BLOCK]
         hidden_chunk = load_rows_block(
-            joint_hidden_ptr, flattened_batch_flat_indices, flattened_batch_mask, hidden_start, hidden_dim, HIDDEN_BLOCK
+            joint_hidden_ptr,
+            flattened_batch_flat_indices,
+            flattened_batch_mask,
+            hidden_start,
+            hidden_dim,
+            HIDDEN_BLOCK,
         ).to(matmul_dtype)
         # weight_chunk: [VOCAB_BLOCK, HIDDEN_BLOCK]
         weight_chunk_t = load_rows_block(
@@ -407,7 +412,12 @@ def _rnnt_joint_fused_vocab_bwd_triton_kernel(
         hidden_mask = hidden_offsets < hidden_dim
 
         joint_hidden_chunk_t = load_rows_block(
-            joint_hidden_ptr, flattened_batch_flat_indices, flattened_batch_mask, hidden_start, hidden_dim, HIDDEN_BLOCK
+            joint_hidden_ptr,
+            flattened_batch_flat_indices,
+            flattened_batch_mask,
+            hidden_start,
+            hidden_dim,
+            HIDDEN_BLOCK,
         ).T.to(matmul_dtype)
 
         grad_weight_delta = matmul(

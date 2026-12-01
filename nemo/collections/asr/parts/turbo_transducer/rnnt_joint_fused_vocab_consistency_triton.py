@@ -482,9 +482,7 @@ def _rnnt_joint_fused_vocab_consistency_bwd_triton_kernel(
         grad_blank_scores_ptr,
         compute_dtype,
     )
-    grad_consistency_kl = tl.load(grad_consistency_kl_ptr + pair_offsets, mask=pair_mask, other=0.0).to(
-        compute_dtype
-    )
+    grad_consistency_kl = tl.load(grad_consistency_kl_ptr + pair_offsets, mask=pair_mask, other=0.0).to(compute_dtype)
     teacher_rows = block_offsets_int64(pair_start, PAIR_BLOCK)
     student_rows = block_offsets_int64(pair_start + pair_flattened_size, PAIR_BLOCK)
     teacher_grad_rows, student_grad_rows = teacher_rows, student_rows

@@ -868,7 +868,9 @@ def test_target_length_beyond_targets_tensor(consistency_symmetrical, pruned_lat
     # the ranges of the last utterance contain the last target position (without a label)
     kwargs = _invalid_input_cases(inputs, pruned_lattice, range_start=num_targets + 1 - PRUNING_RANGE_SIZE)
     with torch.no_grad():
-        expected_outputs, _ = _fused_joint(inputs, inputs.leaves(), consistency_symmetrical, **kwargs, **FULL_PRECISION)
+        expected_outputs, _ = _fused_joint(
+            inputs, inputs.leaves(), consistency_symmetrical, **kwargs, **FULL_PRECISION
+        )
 
     # the last utterance (of each half of a double batch): the target length exceeds the number of targets
     tgt_lengths = inputs.tgt_lengths.clone()
@@ -915,7 +917,9 @@ def test_target_label_outside_vocabulary(consistency_symmetrical, pruned_lattice
     # the ranges of the first utterance contain the target position with the invalid label
     kwargs = _invalid_input_cases(inputs, pruned_lattice, range_start=invalid_target_index - 1)
     with torch.no_grad():
-        expected_outputs, _ = _fused_joint(inputs, inputs.leaves(), consistency_symmetrical, **kwargs, **FULL_PRECISION)
+        expected_outputs, _ = _fused_joint(
+            inputs, inputs.leaves(), consistency_symmetrical, **kwargs, **FULL_PRECISION
+        )
 
     targets = inputs.targets.clone()
     # arbitrary values of the padding

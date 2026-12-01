@@ -25,6 +25,7 @@ import importlib.util
 import os
 import subprocess
 import sys
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -352,6 +353,43 @@ class TestNeMoSpeechLMConfig:
         assert cfg.pretrained_llm == "llm_backbone"
         assert cfg.llm_config == embedded_config
         assert cfg.text_config is text_config
+
+    @pytest.fixture
+    def without_vllm(self, monkeypatch):
+        """Make vLLM (an optional extra) unimportable, as if it were not installed."""
+        for name in [name for name in sys.modules if name.split(".")[0] == "vllm"] + ["vllm"]:
+            monkeypatch.setitem(sys.modules, name, None)
+
+    def test_embedded_transformers_backbone_config_does_not_need_vllm(self, without_vllm, tmp_path):
+        from transformers import Qwen2Config
+
+        cfg = NeMoSpeechLMConfig(
+            **_DEFAULT_CONFIG_KWARGS,
+            llm_config={
+                "model_type": "qwen2",
+                "architectures": ["Qwen2ForCausalLM"],
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "num_hidden_layers": 2,
+                "vocab_size": 100,
+            },
+        )
+        assert type(cfg.text_config) is Qwen2Config
+        assert cfg.speechlm_output_vocab_size == 100
+        assert cfg.layer_types == ["attention"] * 2
+        cfg.save_pretrained(tmp_path)
+        assert type(NeMoSpeechLMConfig.from_pretrained(tmp_path).text_config) is Qwen2Config
+
+    def test_installed_but_broken_vllm_still_raises(self, monkeypatch):
+        monkeypatch.setitem(sys.modules, "vllm", type(sys)("vllm"))
+        monkeypatch.setitem(sys.modules, "vllm.transformers_utils", None)
+        monkeypatch.setitem(sys.modules, "vllm.transformers_utils.config", None)
+        with pytest.raises(ModuleNotFoundError):
+            NeMoSpeechLMConfig(
+                **_DEFAULT_CONFIG_KWARGS, llm_config={"model_type": "qwen2", "architectures": ["Qwen2ForCausalLM"]}
+            )
 
     def test_preserves_explicit_phpee_export_schema(self):
         pe_config = {
@@ -3322,6 +3360,32 @@ class TestDoryBackbone:
         assert cfg.text_config.n_recurrent_loops == 2
         assert not cfg.is_hybrid and cfg.keeps_layer_types
         assert cfg.architectures == [_config_module.NON_HYBRID_SPEECHLM_ARCHITECTURE]
+
+    def test_validates_and_round_trips_through_save_pretrained(self, tmp_path):
+        from vllm.transformers_utils.config import _CONFIG_REGISTRY
+
+        cfg = self._config()
+        rope_parameters = deepcopy(cfg.text_config.rope_parameters)
+        cfg.validate()
+        cfg.save_pretrained(tmp_path)
+        # Validation must not rewrite the runtime layout (vLLM's Dory model needs its MLP-only blocks) or RoPE.
+        assert cfg.text_config.layer_types == self._LLM_CONFIG["layer_types"]
+        assert cfg.text_config.rope_parameters == rope_parameters
+
+        restored = NeMoSpeechLMConfig.from_pretrained(tmp_path)
+        assert isinstance(restored.text_config, _CONFIG_REGISTRY["dory"])
+        assert restored.text_config.layer_types == self._LLM_CONFIG["layer_types"]
+        assert restored.text_config.n_recurrent_loops == self._LLM_CONFIG["n_recurrent_loops"]
+        assert restored.text_config.vocab_size == cfg.text_config.vocab_size > self._LLM_CONFIG["vocab_size"]
+        assert restored.speechlm_output_vocab_size == self._LLM_CONFIG["vocab_size"]
+        assert restored.architectures == [_config_module.NON_HYBRID_SPEECHLM_ARCHITECTURE]
+        restored.validate()
+
+    def test_validate_rejects_invalid_dory_layout(self):
+        cfg = self._config()
+        vars(cfg.text_config)["layer_types"] = ["sliding_attention", "invalid", "full_attention", "mlp"]
+        with pytest.raises(StrictDataclassClassValidationError, match="layer_types"):
+            cfg.validate()
 
     def test_vllm_config_class_wins_over_transformers(self, monkeypatch):
         # Transformers 5.24+ also defines "dory" (with decoder layers paired), but vLLM's model reads vLLM's class.

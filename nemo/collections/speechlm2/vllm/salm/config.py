@@ -23,6 +23,8 @@ vs standard transformer backends are auto-detected from the backbone's
 own ``architectures`` field.
 """
 
+import importlib.util
+import sys
 from collections.abc import Iterable, Mapping
 from copy import copy
 from typing import Any
@@ -82,11 +84,27 @@ def _make_backbone_config(model_type: str, config: dict) -> PretrainedConfig:
     dataclasses that reject explicit ``None`` values; NeMo exports write ``None`` for "use the default", so those
     keys are dropped for them.
     """
+    vllm_config_class = _vllm_config_class(model_type)
+    if vllm_config_class is not None:
+        return vllm_config_class(**{k: v for k, v in config.items() if v is not None})
+    return AutoConfig.for_model(model_type, **config)
+
+
+def _vllm_config_class(model_type: str) -> type[PretrainedConfig] | None:
+    """vLLM's registered config class for ``model_type``, or None when vLLM (an optional extra) is not installed.
+
+    Only the absence of vLLM is tolerated: an installed vLLM whose import fails still raises.
+    """
+    if "vllm" in sys.modules:
+        vllm_installed = sys.modules["vllm"] is not None  # None marks a blocked import
+    else:
+        vllm_installed = importlib.util.find_spec("vllm") is not None
+    if not vllm_installed:
+        return None
     from vllm.transformers_utils.config import _CONFIG_REGISTRY
 
-    if model_type in _CONFIG_REGISTRY:
-        return _CONFIG_REGISTRY[model_type](**{k: v for k, v in config.items() if v is not None})
-    return AutoConfig.for_model(model_type, **config)
+    # Index, not ``.get()``: the registry resolves its lazily imported classes in ``__getitem__``.
+    return _CONFIG_REGISTRY[model_type] if model_type in _CONFIG_REGISTRY else None
 
 
 def _is_hybrid_backend(architectures: list[str]) -> bool:
@@ -488,7 +506,14 @@ class NeMoSpeechLMConfig(PretrainedConfig):
         # hf_config.layer_types. Normalize only a copy for upstream validation.
         validation_config = copy(self)
         layer_types = getattr(self, "layer_types", None)
-        if not self.is_hybrid and isinstance(layer_types, (list, tuple)):
+        if self.__dict__.get("keeps_layer_types", False) and isinstance(layer_types, (list, tuple)):
+            # The backbone's own layout (e.g. Dory's MLP-only blocks) is outside Transformers' generic
+            # ``layer_types`` vocabulary, so the backbone's config class validates it. The wrapper copy marks
+            # MLP-only blocks as full attention; the real attention kinds stay, because the generic RoPE
+            # validator uses them to find per-kind ``rope_parameters``.
+            self.text_config.validate()
+            validation_config.layer_types = ["full_attention" if layer == "mlp" else layer for layer in layer_types]
+        elif not self.is_hybrid and isinstance(layer_types, (list, tuple)):
             validation_config.layer_types = [
                 "full_attention" if layer == "attention" else layer for layer in layer_types
             ]

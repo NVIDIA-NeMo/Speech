@@ -18,12 +18,15 @@ import weakref
 from types import SimpleNamespace
 
 import pytest
+import torch
 import torch.distributed.checkpoint as dcp
 import torch.distributed.checkpoint.state_dict as dcp_state_dict
 from lightning.pytorch.strategies import model_parallel as lightning_model_parallel
 from lightning.pytorch.strategies.model_parallel import ModelParallelStrategy
 from nemo_automodel.components.distributed.config import FSDP2Config, MoEParallelizerConfig
 from omegaconf import DictConfig
+from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
+from torch.distributed.checkpoint.api import CheckpointException
 
 from nemo.collections.speechlm2.parts.parallel import AutomodelParallelStrategy, _validate_missing_optimizer_state
 from nemo.utils.trainer_utils import _resolve_automodel_configs, resolve_trainer_cfg
@@ -57,7 +60,7 @@ class TestAutomodelParallelStrategy:
         class CheckpointMetadata:
             pass
 
-        class Model:
+        class Model(torch.nn.Module):
             def load_state_dict(self, state_dict, strict):
                 assert state_dict == {}
                 assert strict is True
@@ -195,6 +198,121 @@ class TestAutomodelParallelStrategy:
                 parameter_names=set(),
                 optimizer_key="optimizer_0",
             )
+
+
+# ---------------------------------------------------------------------------
+# AutomodelParallelStrategy.load_checkpoint: real DCP round trips
+# ---------------------------------------------------------------------------
+
+
+class TransformerEngineBaseModule(torch.nn.Module):
+    """Mimics a Transformer Engine module: its FP8 metadata is empty until FP8 runs in the process."""
+
+    def __init__(self, fp8_ran: bool):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.zeros(2))
+        self.fp8_meta = torch.arange(4, dtype=torch.uint8) if fp8_ran else torch.empty(0, dtype=torch.uint8)
+        self.restored = []
+
+    def get_extra_state(self):
+        return self.fp8_meta.clone()
+
+    def set_extra_state(self, state):
+        self.restored.append(state)
+
+
+TransformerEngineBaseModule.__module__ = "transformer_engine.pytorch.module.base"
+
+
+class FP8Linear(TransformerEngineBaseModule):
+    pass
+
+
+class ExtraStateModule(torch.nn.Module):
+    def __init__(self, value: float):
+        super().__init__()
+        self.value = torch.tensor([value])
+
+    def get_extra_state(self):
+        return self.value.clone()
+
+    def set_extra_state(self, state):
+        self.value = state.clone()
+
+
+class ResumeModel(torch.nn.Module):
+    def __init__(self, value: float = 0.0, fp8_ran: bool = False, proj_size: int = 2, proj_bias: bool = True):
+        super().__init__()
+        self.proj = torch.nn.Linear(proj_size, proj_size, bias=proj_bias)
+        self.fp8_linear = checkpoint_wrapper(FP8Linear(fp8_ran))  # state-dict keys omit the wrapper name
+        self.custom = ExtraStateModule(value)
+        self.register_buffer("cached_extra_state", torch.tensor([value]))
+
+
+def _strategy_for(model):
+    strategy = AutomodelParallelStrategy()
+    strategy._model = model
+    strategy._lightning_module = SimpleNamespace(strict_loading=True)
+    strategy._optimizers = []
+    strategy.broadcast = lambda obj, src=0: obj
+    return strategy
+
+
+def _save(model, path):
+    _strategy_for(model).save_checkpoint({"state_dict": dcp_state_dict.get_model_state_dict(model), "epoch": 3}, path)
+
+
+class TestLoadCheckpointRoundTrip:
+    def test_restores_everything_except_transformer_engine_fp8_metadata(self, tmp_path):
+        source = ResumeModel(value=7.0, fp8_ran=True)
+        torch.nn.init.normal_(source.proj.weight)
+        _save(source, tmp_path)
+        target = ResumeModel()
+
+        checkpoint = _strategy_for(target).load_checkpoint(tmp_path)
+
+        assert checkpoint["epoch"] == 3
+        torch.testing.assert_close(target.proj.weight, source.proj.weight)
+        assert target.custom.value.tolist() == [7.0]
+        assert target.cached_extra_state.tolist() == [7.0]
+        (restored,) = target.fp8_linear._checkpoint_wrapped_module.restored
+        assert restored.numel() == 0  # the fresh process's metadata, not the checkpoint's
+
+    def test_missing_ordinary_tensor_fails(self, tmp_path):
+        _save(ResumeModel(proj_bias=False), tmp_path)
+        with pytest.raises(CheckpointException, match=r"Missing key .*proj\.bias"):
+            _strategy_for(ResumeModel()).load_checkpoint(tmp_path)
+
+    def test_wrong_shaped_ordinary_tensor_fails(self, tmp_path):
+        _save(ResumeModel(proj_size=3), tmp_path)
+        with pytest.raises(CheckpointException, match=r"Size mismatch .*proj\.weight"):
+            _strategy_for(ResumeModel()).load_checkpoint(tmp_path)
+
+    @pytest.mark.gpu
+    def test_resumes_after_real_transformer_engine_fp8_step(self, tmp_path):
+        if not torch.cuda.is_available():
+            pytest.skip("Transformer Engine FP8 requires CUDA")
+        te = pytest.importorskip("transformer_engine.pytorch")
+        from transformer_engine.common.recipe import DelayedScaling
+
+        if not te.is_fp8_available():
+            pytest.skip("this GPU does not support FP8")
+
+        def make_model():
+            model = torch.nn.Module()
+            model.linear = te.Linear(16, 16, device="cuda")
+            return model
+
+        source = make_model()
+        with te.fp8_autocast(enabled=True, fp8_recipe=DelayedScaling()):
+            source.linear(torch.randn(16, 16, device="cuda"))
+        assert source.linear.get_extra_state().numel() > 0
+        _save(source, tmp_path)
+        target = make_model()
+
+        _strategy_for(target).load_checkpoint(tmp_path)
+
+        torch.testing.assert_close(target.linear.weight, source.linear.weight)
 
 
 # ---------------------------------------------------------------------------

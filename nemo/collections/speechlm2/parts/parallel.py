@@ -37,6 +37,9 @@ _MIN_TE_VERSION_FOR_FLASH_ATTN_4 = Version("2.21")
 # with TE 2.14 and 2.15) silently amplifies THD/padding_causal gradients 8x-960x per layer.
 _SM120 = (12, 0)
 
+# Module-name parts that wrappers insert but canonical state-dict keys omit.
+_WRAPPER_NAME_PARTS = frozenset({"_checkpoint_wrapped_module", "_orig_mod"})
+
 
 def _validate_missing_optimizer_state(
     *,
@@ -111,6 +114,22 @@ def _optimizer_load_planner(optimizer_state: dict, metadata, optimizer_key: str)
     if not missing_parameters:
         return strict_planner, missing_parameters
     return DefaultLoadPlanner(allow_partial_load=True), missing_parameters
+
+
+def _transformer_engine_extra_state_keys(model: torch.nn.Module) -> set[str]:
+    """Return the state-dict keys of the ``_extra_state`` owned by Transformer Engine modules in ``model``.
+
+    Only modules whose ``get_extra_state`` is Transformer Engine's own qualify; other extra state is not matched.
+    Keys use the canonical names of ``get_model_state_dict`` (no activation-checkpoint or compile wrappers).
+    """
+    keys = set()
+    for name, module in model.named_modules():
+        owner = next((cls for cls in type(module).__mro__ if "get_extra_state" in vars(cls)), None)
+        if owner is None or not owner.__module__.startswith("transformer_engine."):
+            continue
+        parts = [part for part in name.split(".") if part not in _WRAPPER_NAME_PARTS] if name else []
+        keys.add(".".join(parts + [torch.nn.modules.module._EXTRA_STATE_KEY_SUFFIX]))
+    return keys
 
 
 def validate_parallelism_compatibility(
@@ -336,7 +355,9 @@ class AutomodelParallelStrategy(ModelParallelStrategy):
     def load_checkpoint(self, checkpoint_path, weights_only: Optional[bool] = None):
         """Load DCP optimizer state while preserving lazy-state semantics.
 
-        Model tensors remain strict. Optimizer loading alone permits a complete
+        Model tensors remain strict, except that Transformer Engine modules keep
+        their FP8 scaling metadata (``_extra_state``) from the current process
+        instead of the checkpoint. Optimizer loading alone permits a complete
         per-parameter state to be absent when the parameter never received a
         gradient before the save; partial states and missing optimizer metadata
         remain hard errors.
@@ -358,9 +379,18 @@ class AutomodelParallelStrategy(ModelParallelStrategy):
 
         assert self.model is not None
         assert self.lightning_module is not None
-        module_state = {"state_dict": get_model_state_dict(self.model)}
+        # Transformer Engine extra state holds FP8 scaling metadata whose serialized size depends on whether FP8 has
+        # run in this process, so a fresh process cannot load the saved value. Those modules keep their fresh
+        # metadata, which Transformer Engine rebuilds during training; every other key loads strictly.
+        model_state = get_model_state_dict(self.model)
+        te_extra_state = {
+            k: model_state.pop(k) for k in _transformer_engine_extra_state_keys(self.model) & set(model_state)
+        }
+        module_state = {"state_dict": model_state}
         load(module_state, checkpoint_id=path)
-        self.model.load_state_dict(module_state["state_dict"], strict=self.lightning_module.strict_loading)
+        self.model.load_state_dict(
+            {**module_state["state_dict"], **te_extra_state}, strict=self.lightning_module.strict_loading
+        )
 
         metadata = FileSystemReader(path).read_metadata()
         for idx, optimizer in enumerate(self.optimizers):

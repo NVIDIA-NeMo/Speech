@@ -762,9 +762,10 @@ To enable bucketing, set ``batch_size: null`` and use the following options:
 
   Every rank must also use the same ``num_workers`` and ``seed``. Each example of the stream goes to exactly one rank.
   When a finite stream ends, all ranks stop after the same step: a partial last step still gives every rank a batch
-  (with ``drop_last: true`` it is dropped unless every batch is full), and the last examples are dropped when fewer
-  than ``world_size`` remain. Every dataloading worker packs whole global steps, so the sampler's CPU cost grows with
-  ``world_size``; a larger ``packing_buffer_size`` improves the fill. A complete example:
+  (with ``drop_last: true`` it is dropped unless every batch is full). With ``drop_last: false``, the last step takes
+  every remaining example that fits under the hard caps, ignoring the cost target; only examples that fit in no batch
+  of the last step are dropped, with a warning. Every dataloading worker packs whole global steps, so the sampler's
+  CPU cost grows with ``world_size``; a larger ``packing_buffer_size`` improves the fill. A complete example:
 
   .. code-block:: yaml
 

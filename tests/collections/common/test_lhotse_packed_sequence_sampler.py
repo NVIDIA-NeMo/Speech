@@ -1634,6 +1634,57 @@ def test_dp_balanced_packing_finite_tail(tmp_path, _clean_worker_env, durations,
     assert len(seen) == expected_ids
 
 
+@pytest.mark.parametrize("dp_balance_quadratic_factor", [None, 55.0, 72000.0])
+@pytest.mark.parametrize(
+    "durations, expected_ids",
+    [
+        ([1.0, 1.0, 4.0], 3),  # the cost target defers the 4-token example; it must join the last step
+        ([1.0, 1.0, 6.0, 3.0], 4),
+        ([1.0, 1.0, 10.0], 3),  # fits only after re-partitioning the last step: [10] and [1, 1]
+        ([10.0, 10.0, 10.0], 2),  # the third example fits in no bin of the last step and is dropped
+    ],
+)
+def test_dp_balanced_packing_finite_tail_keeps_examples_that_fit(
+    tmp_path, _clean_worker_env, durations, expected_ids, dp_balance_quadratic_factor
+):
+    cuts_path = tmp_path / "tail.jsonl"
+    _make_cuts(durations).to_file(cuts_path)
+    config = OmegaConf.to_container(
+        _dp_config(tmp_path, cuts_path=str(cuts_path), dp_balance_quadratic_factor=dp_balance_quadratic_factor)
+    )
+
+    streams = _load_rank_streams(config, world=2, key=lambda cut: cut)
+
+    seen = _assert_shared_stream_steps([[[cut.id for cut in batch] for batch in stream] for stream in streams])
+    assert len(seen) == expected_ids
+    assert all(sum(cut.duration for cut in batch) <= 10 for stream in streams for batch in stream)
+
+
+@pytest.mark.parametrize(
+    "output_tokens, expected_ids",
+    [
+        ([6, 1, 3], 3),  # the remainder joins the bin whose output tokens leave room for it
+        ([6, 6, 3], 2),  # any pair exceeds batch_output_tokens=8, so the remainder is dropped
+    ],
+)
+def test_dp_balanced_packing_finite_tail_respects_the_output_token_cap(
+    tmp_path, _clean_worker_env, output_tokens, expected_ids
+):
+    cuts_path = tmp_path / "tail.jsonl"
+    _make_cuts_with_tokens([1.0, 1.0, 4.0], output_tokens).to_file(cuts_path)
+    config = OmegaConf.to_container(
+        _dp_config(tmp_path, cuts_path=str(cuts_path), batch_output_tokens=8, dp_balance_quadratic_factor=55.0)
+    )
+
+    streams = _load_rank_streams(config, world=2, key=lambda cut: cut)
+
+    seen = _assert_shared_stream_steps([[[cut.id for cut in batch] for batch in stream] for stream in streams])
+    assert len(seen) == expected_ids
+    for batch in (batch for stream in streams for batch in stream):
+        assert sum(len(cut.supervisions[0].tokens) for cut in batch) <= 8
+        assert sum(cut.duration for cut in batch) <= 10
+
+
 @pytest.mark.parametrize("drop_last", [False, True])
 def test_dp_balanced_packing_fewer_examples_than_ranks_stops_every_rank(drop_last):
     world = 4
@@ -1751,3 +1802,4 @@ def test_dp_balanced_packing_documented_example_builds(tmp_path, _clean_worker_e
         )
         sampler = loader.dataset.sampler
         assert (sampler.dp_rank, sampler.dp_world_size, sampler.dp_balance_quadratic_factor) == (rank, 2, 72000)
+

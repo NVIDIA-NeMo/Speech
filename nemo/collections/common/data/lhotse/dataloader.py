@@ -353,7 +353,8 @@ class LhotseDataLoadingConfig:
     # target; ``null`` keeps the token-balanced bins), and each rank keeps its own bin and loads data only for it.
     # Requirements (checked at setup): ``shard_seed`` must be an integer, or ``"randomized"`` with ``num_workers > 0``,
     # everywhere in ``input_cfg``; every rank must use the same ``num_workers`` and ``seed``; random-offset truncation
-    # is rejected. A finite stream ends on all ranks together; its last fewer-than-``world_size`` examples are dropped.
+    # is rejected. A finite stream ends on all ranks together; with ``drop_last=False`` only examples that fit in no
+    # batch of the last step are dropped.
     # Every worker packs the whole global step, so the sampler's CPU cost grows with the data-parallel world size.
     dp_balanced_packing: bool = False
     dp_balance_quadratic_factor: Optional[float] = 72000.0

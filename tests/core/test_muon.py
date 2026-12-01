@@ -127,7 +127,10 @@ class TestMuon:
         assert torch.equal(optimizer.state[parameters['hidden']]['momentum_buffer'], buf)
 
     @pytest.mark.unit
-    def test_adamw_fallback_matches_torch_adamw(self):
+    @pytest.mark.parametrize('scale_mode', ['fan_in', 'rms'])
+    def test_adamw_fallback_matches_torch_adamw(self, scale_mode):
+        # With adam_lr_ratio=1.0 the fallback parameters train exactly as torch AdamW at the same learning rate,
+        # also with the AdamW-matched 'rms' scale of the Muon matrices.
         parameters = _parameters()
         reference = copy.deepcopy(parameters)
         betas, eps = (0.9, 0.95), 1e-8
@@ -138,6 +141,7 @@ class TestMuon:
             adam_betas=betas,
             adam_eps=eps,
             adam_lr_ratio=1.0,
+            scale_mode=scale_mode,
         )
         adamw_names = ['bias', 'conv', 'embedding']
         adamw = torch.optim.AdamW(

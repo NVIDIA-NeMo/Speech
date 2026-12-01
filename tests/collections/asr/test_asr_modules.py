@@ -988,23 +988,15 @@ class TestASRModulesBasicTests:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("lengths", [[3, 0, 5, 1], [0, 2], [0], []])
-def test_split_encoder_output_matches_slicing_in_values_and_gradients(lengths):
-    lengths = torch.tensor(lengths, dtype=torch.int64)
-    data = torch.randn(int(lengths.sum()), 4, requires_grad=True)
-    padded = torch.zeros(len(lengths), max(lengths.tolist(), default=0), 4)
-    packed = pack_encoder_output(padded, lengths).with_data(data)
-    offsets = packed.cu_seqlens.tolist()
-    reference = [data[offsets[i] : offsets[i + 1]] for i in range(len(lengths))]
+def test_split_encoder_output_views_allow_in_place_updates():
+    # Callers may update the returned views in place; each view aliases the packed storage.
+    x = torch.arange(12.0, requires_grad=True)
+    packed = pack_encoder_output((x * 2).reshape(2, 3, 2), torch.tensor([3, 2]))
 
     pieces = split_encoder_output(packed)
+    pieces[0].add_(1)
+    sum(piece.sum() for piece in pieces).backward()
 
-    assert isinstance(pieces, tuple)
-    assert [p.shape[0] for p in pieces] == lengths.tolist()
-    for piece, ref in zip(pieces, reference):
-        assert torch.equal(piece, ref)
-    if data.numel():
-        weights = [torch.randn_like(p) for p in pieces]
-        (grad,) = torch.autograd.grad(sum((p * w).sum() for p, w in zip(pieces, weights)), data)
-        (expected,) = torch.autograd.grad(sum((r * w).sum() for r, w in zip(reference, weights)), data)
-        torch.testing.assert_close(grad, expected, rtol=0, atol=0)
+    assert all(piece.untyped_storage().data_ptr() == packed.data.untyped_storage().data_ptr() for piece in pieces)
+    assert torch.equal(packed.data[:3], torch.tensor([[1.0, 3.0], [5.0, 7.0], [9.0, 11.0]]))
+    assert x.grad.tolist() == [2.0] * 10 + [0.0, 0.0]

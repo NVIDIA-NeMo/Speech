@@ -315,9 +315,8 @@ def forward_padded_fallback(
 def split_encoder_output(packed: PackedEncoderActivations) -> tuple[Tensor, ...]:
     """Return one unpadded ``(T_i, D)`` view per utterance."""
 
-    # One split instead of per-utterance slices: the backward of each slice materializes a zero-filled gradient of
-    # the whole packed tensor, so slicing costs O(batch_size * T_total) in backward.
-    return packed.data.split(packed.lengths.tolist())
+    offsets = packed.cu_seqlens.tolist()
+    return tuple(packed.data[offsets[i] : offsets[i + 1]] for i in range(packed.batch_size))
 
 
 def packed_sequence_ids(packed: PackedEncoderActivations) -> Tensor:

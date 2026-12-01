@@ -16,6 +16,7 @@
 import gc
 import weakref
 from types import SimpleNamespace
+from typing import Optional
 
 import pytest
 import torch
@@ -206,19 +207,19 @@ class TestAutomodelParallelStrategy:
 
 
 class TransformerEngineBaseModule(torch.nn.Module):
-    """Mimics a Transformer Engine module: its FP8 metadata is empty until FP8 runs in the process."""
+    """Mimics a Transformer Engine module: its serialized FP8 metadata is empty until FP8 runs in the process."""
 
-    def __init__(self, fp8_ran: bool):
+    def __init__(self, fp8_meta: bytes = b""):
         super().__init__()
         self.weight = torch.nn.Parameter(torch.zeros(2))
-        self.fp8_meta = torch.arange(4, dtype=torch.uint8) if fp8_ran else torch.empty(0, dtype=torch.uint8)
+        self.fp8_meta = torch.tensor(list(fp8_meta), dtype=torch.uint8)
         self.restored = []
 
     def get_extra_state(self):
         return self.fp8_meta.clone()
 
     def set_extra_state(self, state):
-        self.restored.append(state)
+        self.restored.append(bytes(state.tolist()))
 
 
 TransformerEngineBaseModule.__module__ = "transformer_engine.pytorch.module.base"
@@ -240,12 +241,33 @@ class ExtraStateModule(torch.nn.Module):
         self.value = state.clone()
 
 
+class VersionedModule(torch.nn.Module):
+    _version = 2
+
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.zeros(1))
+        self.loaded_versions = []
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, *args, **kwargs):
+        self.loaded_versions.append(local_metadata.get("version"))
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, *args, **kwargs)
+
+
 class ResumeModel(torch.nn.Module):
-    def __init__(self, value: float = 0.0, fp8_ran: bool = False, proj_size: int = 2, proj_bias: bool = True):
+    def __init__(
+        self,
+        value: float = 0.0,
+        fp8_meta: Optional[bytes] = b"",
+        proj_size: int = 2,
+        proj_bias: bool = True,
+    ):
         super().__init__()
         self.proj = torch.nn.Linear(proj_size, proj_size, bias=proj_bias)
-        self.fp8_linear = checkpoint_wrapper(FP8Linear(fp8_ran))  # state-dict keys omit the wrapper name
+        if fp8_meta is not None:
+            self.fp8_linear = checkpoint_wrapper(FP8Linear(fp8_meta))  # state-dict keys omit the wrapper name
         self.custom = ExtraStateModule(value)
+        self.versioned = VersionedModule()
         self.register_buffer("cached_extra_state", torch.tensor([value]))
 
 
@@ -263,20 +285,30 @@ def _save(model, path):
 
 
 class TestLoadCheckpointRoundTrip:
-    def test_restores_everything_except_transformer_engine_fp8_metadata(self, tmp_path):
-        source = ResumeModel(value=7.0, fp8_ran=True)
+    # Fresh process: FP8 has not run, so the metadata is empty. Initialized: same size as saved, other values.
+    @pytest.mark.parametrize("target_fp8_meta", [b"", b"\x00" * 4], ids=["fresh", "initialized"])
+    def test_restores_saved_transformer_engine_fp8_metadata(self, tmp_path, target_fp8_meta):
+        source = ResumeModel(value=7.0, fp8_meta=b"\x01\x02\x03\x04")
         torch.nn.init.normal_(source.proj.weight)
         _save(source, tmp_path)
-        target = ResumeModel()
+        target = ResumeModel(fp8_meta=target_fp8_meta)
 
         checkpoint = _strategy_for(target).load_checkpoint(tmp_path)
 
         assert checkpoint["epoch"] == 3
+        assert target.fp8_linear._checkpoint_wrapped_module.restored == [b"\x01\x02\x03\x04"]
         torch.testing.assert_close(target.proj.weight, source.proj.weight)
         assert target.custom.value.tolist() == [7.0]
         assert target.cached_extra_state.tolist() == [7.0]
-        (restored,) = target.fp8_linear._checkpoint_wrapped_module.restored
-        assert restored.numel() == 0  # the fresh process's metadata, not the checkpoint's
+        assert target.versioned.loaded_versions == [2]
+
+    def test_module_versions_reach_load_hooks_without_transformer_engine(self, tmp_path):
+        _save(ResumeModel(fp8_meta=None), tmp_path)
+        target = ResumeModel(fp8_meta=None)
+
+        _strategy_for(target).load_checkpoint(tmp_path)
+
+        assert target.versioned.loaded_versions == [2]
 
     def test_missing_ordinary_tensor_fails(self, tmp_path):
         _save(ResumeModel(proj_bias=False), tmp_path)
@@ -288,31 +320,82 @@ class TestLoadCheckpointRoundTrip:
         with pytest.raises(CheckpointException, match=r"Size mismatch .*proj\.weight"):
             _strategy_for(ResumeModel()).load_checkpoint(tmp_path)
 
-    @pytest.mark.gpu
-    def test_resumes_after_real_transformer_engine_fp8_step(self, tmp_path):
-        if not torch.cuda.is_available():
-            pytest.skip("Transformer Engine FP8 requires CUDA")
-        te = pytest.importorskip("transformer_engine.pytorch")
+
+def _transformer_engine_fp8():
+    if not torch.cuda.is_available():
+        pytest.skip("Transformer Engine FP8 requires CUDA")
+    te = pytest.importorskip("transformer_engine.pytorch")
+    if not te.is_fp8_available():
+        pytest.skip("this GPU does not support FP8")
+    return te
+
+
+def _fp8_model(te):
+    model = torch.nn.Module()
+    model.linear = te.Linear(16, 16, device="cuda")
+    return model
+
+
+def _fp8_step(te, model, recipe, scale):
+    torch.manual_seed(int(scale))
+    with te.fp8_autocast(enabled=True, fp8_recipe=recipe):
+        out = model.linear(scale * torch.randn(16, 16, device="cuda"))
+    out.float().square().sum().backward()
+    return out.detach()
+
+
+@pytest.mark.gpu
+class TestLoadCheckpointTransformerEngineFP8:
+    @pytest.mark.parametrize("initialized_target", [False, True], ids=["fresh", "initialized"])
+    def test_delayed_scaling_resume_matches_uninterrupted_run(self, tmp_path, monkeypatch, initialized_target):
+        te = _transformer_engine_fp8()
         from transformer_engine.common.recipe import DelayedScaling
 
-        if not te.is_fp8_available():
-            pytest.skip("this GPU does not support FP8")
-
-        def make_model():
-            model = torch.nn.Module()
-            model.linear = te.Linear(16, 16, device="cuda")
-            return model
-
-        source = make_model()
-        with te.fp8_autocast(enabled=True, fp8_recipe=DelayedScaling()):
-            source.linear(torch.randn(16, 16, device="cuda"))
-        assert source.linear.get_extra_state().numel() > 0
+        monkeypatch.setenv("NVTE_ALLOW_UNSAFE_PICKLE_EXTRA_STATE", "1")  # a trusted, locally written checkpoint
+        recipe = DelayedScaling(amax_history_len=4)
+        source = _fp8_model(te)
+        _fp8_step(te, source, recipe, 1.0)
+        _fp8_step(te, source, recipe, 2.0)
         _save(source, tmp_path)
-        target = make_model()
+        target = _fp8_model(te)
+        if initialized_target:
+            _fp8_step(te, target, recipe, 5.0)
 
         _strategy_for(target).load_checkpoint(tmp_path)
 
-        torch.testing.assert_close(target.linear.weight, source.linear.weight)
+        for direction in ("scaling_fwd", "scaling_bwd"):
+            expected, actual = source.linear.fp8_meta[direction], target.linear.fp8_meta[direction]
+            torch.testing.assert_close(actual.scale, expected.scale, rtol=0, atol=0)
+            torch.testing.assert_close(actual.amax_history, expected.amax_history, rtol=0, atol=0)
+        assert torch.equal(_fp8_step(te, target, recipe, 3.0), _fp8_step(te, source, recipe, 3.0))
+
+    def test_untrusted_delayed_scaling_metadata_is_refused(self, tmp_path, monkeypatch):
+        te = _transformer_engine_fp8()
+        pytest.importorskip("transformer_engine.pytorch._extra_state")  # versions with the pickle safety check
+        from transformer_engine.common.recipe import DelayedScaling
+
+        monkeypatch.delenv("NVTE_ALLOW_UNSAFE_PICKLE_EXTRA_STATE", raising=False)
+        source = _fp8_model(te)
+        _fp8_step(te, source, DelayedScaling(), 1.0)
+        _save(source, tmp_path)
+
+        with pytest.raises(RuntimeError, match="Refusing to load pickled Transformer Engine extra state"):
+            _strategy_for(_fp8_model(te)).load_checkpoint(tmp_path)
+
+    def test_stateless_recipe_resume_matches_uninterrupted_run(self, tmp_path):
+        te = _transformer_engine_fp8()
+        from transformer_engine.common.recipe import Float8CurrentScaling
+
+        recipe = Float8CurrentScaling()
+        source = _fp8_model(te)
+        _fp8_step(te, source, recipe, 1.0)
+        _save(source, tmp_path)
+        target = _fp8_model(te)
+
+        _strategy_for(target).load_checkpoint(tmp_path)
+
+        torch.testing.assert_close(target.linear.weight, source.linear.weight, rtol=0, atol=0)
+        assert torch.equal(_fp8_step(te, target, recipe, 3.0), _fp8_step(te, source, recipe, 3.0))
 
 
 # ---------------------------------------------------------------------------

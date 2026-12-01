@@ -132,6 +132,29 @@ def _transformer_engine_extra_state_keys(model: torch.nn.Module) -> set[str]:
     return keys
 
 
+def _size_transformer_engine_extra_state_like_checkpoint(model_state: dict, te_keys: set[str], metadata) -> None:
+    """Replace Transformer Engine extra-state load targets with buffers of the size saved in the checkpoint.
+
+    Transformer Engine serializes FP8 metadata into a byte tensor whose length depends on whether FP8 has run in the
+    process, so a fresh model's target cannot hold the saved bytes. Only 1-D byte tensors in the checkpoint qualify;
+    any other mismatch is left for the strict load to report. ``model_state`` is updated in place.
+    """
+    from torch.distributed.checkpoint.metadata import TensorStorageMetadata
+
+    for key in te_keys & model_state.keys():
+        saved = metadata.state_dict_metadata.get(f"state_dict.{key}")
+        current = model_state[key]
+        if (
+            isinstance(saved, TensorStorageMetadata)
+            and saved.properties.dtype == torch.uint8
+            and len(saved.size) == 1
+            and isinstance(current, torch.Tensor)
+            and current.dtype == torch.uint8
+            and current.shape != saved.size
+        ):
+            model_state[key] = torch.empty(saved.size, dtype=torch.uint8, device=current.device)
+
+
 def validate_parallelism_compatibility(
     *,
     packed_sequences: bool,
@@ -355,10 +378,9 @@ class AutomodelParallelStrategy(ModelParallelStrategy):
     def load_checkpoint(self, checkpoint_path, weights_only: Optional[bool] = None):
         """Load DCP optimizer state while preserving lazy-state semantics.
 
-        Model tensors remain strict, except that Transformer Engine modules keep
-        their FP8 scaling metadata (``_extra_state``) from the current process
-        instead of the checkpoint. Optimizer loading alone permits a complete
-        per-parameter state to be absent when the parameter never received a
+        Model tensors remain strict; Transformer Engine FP8 metadata is restored
+        even when this process has not run FP8 yet. Optimizer loading alone
+        permits a complete per-parameter state to be absent when the parameter never received a
         gradient before the save; partial states and missing optimizer metadata
         remain hard errors.
         """
@@ -379,20 +401,15 @@ class AutomodelParallelStrategy(ModelParallelStrategy):
 
         assert self.model is not None
         assert self.lightning_module is not None
-        # Transformer Engine extra state holds FP8 scaling metadata whose serialized size depends on whether FP8 has
-        # run in this process, so a fresh process cannot load the saved value. Those modules keep their fresh
-        # metadata, which Transformer Engine rebuilds during training; every other key loads strictly.
+        metadata = FileSystemReader(path).read_metadata()
         model_state = get_model_state_dict(self.model)
-        te_extra_state = {
-            k: model_state.pop(k) for k in _transformer_engine_extra_state_keys(self.model) & set(model_state)
-        }
+        _size_transformer_engine_extra_state_like_checkpoint(
+            model_state, _transformer_engine_extra_state_keys(self.model), metadata
+        )
         module_state = {"state_dict": model_state}
         load(module_state, checkpoint_id=path)
-        self.model.load_state_dict(
-            {**module_state["state_dict"], **te_extra_state}, strict=self.lightning_module.strict_loading
-        )
+        self.model.load_state_dict(module_state["state_dict"], strict=self.lightning_module.strict_loading)
 
-        metadata = FileSystemReader(path).read_metadata()
         for idx, optimizer in enumerate(self.optimizers):
             optimizer_key = f"optimizer_{idx}"
             restore_optimizer = get_fused_adam_restore_optimizer(optimizer) or optimizer

@@ -288,7 +288,7 @@ class TestMuon:
     @pytest.mark.unit
     def test_rms_scale_matches_adamw_update_rms(self):
         # 'rms' (Moonlight): the update root mean square is 0.2 * lr, independent of the shape
-        for shape in ((4096, 1024), (1024, 4096), (7168, 2560)):
+        for shape in ((256, 64), (64, 256), (448, 160)):
             matrix = torch.nn.Parameter(torch.zeros(*shape))
             matrix.grad = torch.randn(*shape, generator=torch.Generator().manual_seed(0))
             Muon([matrix], lr=1.0, scale_mode='rms').step()

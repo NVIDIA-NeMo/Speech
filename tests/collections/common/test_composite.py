@@ -82,6 +82,22 @@ class TestCompositeLoss:
         assert terms["ce"].summed.grad.item() == 0.0
 
     @pytest.mark.unit
+    def test_scales_live_on_the_device_once(self):
+        """The scales tensor is reused across calls and the total is unchanged."""
+        loss = CompositeLoss(scales={"a": 2.0}, default_scale=1.0)
+        terms = {
+            "a": LossTerm(torch.tensor(4.0), torch.tensor(2.0)),
+            "b": LossTerm(torch.tensor(3.0), torch.tensor(3.0)),
+        }
+        first, _ = loss(terms)
+        second, _ = loss(terms)
+        assert torch.equal(first, second) and float(first) == 2.0 * 2.0 + 1.0
+        (scales,) = loss._scale_tensors.values()
+        assert scales.tolist() == [2.0, 1.0]
+        loss({name: terms[name] for name in ["b", "a"]})
+        assert [t.tolist() for t in loss._scale_tensors.values()] == [[2.0, 1.0], [1.0, 2.0]]
+
+    @pytest.mark.unit
     def test_unknown_scale_names_and_normalizations_are_rejected(self):
         with pytest.raises(ValueError, match="not provided"):
             CompositeLoss(scales={"rnnt": 1.0})(_terms())

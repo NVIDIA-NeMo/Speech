@@ -160,8 +160,9 @@ def _is_shared_over_time(masks):
     return all(bool((kept == kept[0]).all()) for kept in masks)
 
 
-def _is_shared_over_batch(masks):
-    return all(bool((kept[0] == masks[0][0]).all()) for kept in masks)
+def _differ_between_sequences(masks):
+    first_rows = [kept[0] for kept in masks]
+    return all(bool((a != b).any()) for i, a in enumerate(first_rows) for b in first_rows[:i])
 
 
 BRANCH_SITES = ["self_attn_output", "cross_attn_output", "ffn_hidden", "ffn_output"]
@@ -208,10 +209,10 @@ class TestBroadcastDropout:
         sequences = kept.split(lengths.tolist())
         for sequence in sequences:
             assert (sequence == sequence[:1]).all()
-        assert not (sequences[0][0] == sequences[3][0]).all()
+        assert _differ_between_sequences([sequence for sequence in sequences if len(sequence) > 0])
         # the padded form of the same batch: the same rule, one mask per row of the batch
         padded = BroadcastDropout(0.5).train()(torch.ones(4, 6, 7)) != 0
-        assert (padded == padded[:, :1]).all() and not (padded[0, 0] == padded[3, 0]).all()
+        assert (padded == padded[:, :1]).all() and _differ_between_sequences(list(padded))
 
     @pytest.mark.unit
     def test_packed_states_must_match_their_context(self):
@@ -281,7 +282,7 @@ class TestTransformerDecoderDropout:
         decoder(**_inputs())
         for site in BRANCH_SITES:
             masks = _kept(records[site])
-            assert _is_shared_over_time(masks) and not _is_shared_over_batch(masks), site
+            assert _is_shared_over_time(masks) and _differ_between_sequences(masks), site
             assert 0 < masks[0][0].sum() < masks[0].shape[1], site
         assert records["ffn_hidden"][0].shape[-1] == INNER and records["ffn_output"][0].shape[-1] == HIDDEN
         # the embedding and the attention weights keep one draw per element
@@ -307,7 +308,7 @@ class TestTransformerDecoderDropout:
         assert output.shape == (int(lengths.sum()), HIDDEN)
         for site in BRANCH_SITES:
             masks = _kept(records[site], lengths)
-            assert _is_shared_over_time(masks) and not _is_shared_over_batch(masks), site
+            assert _is_shared_over_time(masks) and _differ_between_sequences(masks), site
             assert 0 < masks[0][0].sum() < masks[0].shape[1], site
         assert not _is_shared_over_time(_kept(records["embedding"], lengths))
         output.square().sum().backward()
@@ -324,7 +325,7 @@ class TestTransformerDecoderDropout:
         decoder.forward_packed(*packed)
         for site in ("ffn_hidden", "ffn_output"):
             masks = _kept(records[site], lengths)
-            assert _is_shared_over_time(masks) and not _is_shared_over_batch(masks), site
+            assert _is_shared_over_time(masks) and _differ_between_sequences(masks), site
         for site in ("self_attn_output", "cross_attn_output"):
             assert not _is_shared_over_time(_kept(records[site], lengths)), site
 
@@ -332,7 +333,7 @@ class TestTransformerDecoderDropout:
     def test_packed_forward_without_the_option(self):
         torch.manual_seed(0)
         packed, lengths = _packed_inputs()
-        # the packing is only passed to a feed-forward that takes it
+        # the packing is only passed to a feed-forward with a `BroadcastDropout`
         decoder = _decoder(feed_forward=_OwnFeedForward, ffn_hidden_dropout=0.0).train()
         assert decoder.forward_packed(*packed).shape == (int(lengths.sum()), HIDDEN)
         decoder = _decoder(attn_score_dropout=0.0).train()
@@ -371,7 +372,7 @@ class TestTransformerDecoderDropout:
             expected = torch.nn.functional.silu(first)
         torch.testing.assert_close(activated, expected)
         masks = _kept((activated, dropped))
-        assert _is_shared_over_time(masks) == dropout_broadcast and not _is_shared_over_batch(masks)
+        assert _is_shared_over_time(masks) == dropout_broadcast and _differ_between_sequences(masks)
         torch.testing.assert_close(out, ff.dense_out(dropped))
 
     @pytest.mark.unit
@@ -503,7 +504,7 @@ class TestTransformerDecoderDropout:
         out, _ = attention(x, x, x, None)
         out.sum().backward()
         masks = _kept(records["output"])
-        assert _is_shared_over_time(masks) == dropout_broadcast and not _is_shared_over_batch(masks)
+        assert _is_shared_over_time(masks) == dropout_broadcast and _differ_between_sequences(masks)
         assert torch.isfinite(x.grad).all()
 
     @pytest.mark.unit
@@ -524,12 +525,17 @@ class TestTransformerDecoderDropout:
                 out = decoder.forward_packed(*inputs)
             else:
                 out = decoder(**_inputs(device="cuda"))
-        # a fixed random projection: its gradient passes the final layer norm
+        # a random projection, since the gradient of a plain sum or square vanishes before the final layer norm
         (out.float() * torch.randn(out.shape, device=out.device)).sum().backward()
         for site in BRANCH_SITES:
             dropped_input, output = records[site]
             assert output.dtype == dropped_input.dtype == torch.bfloat16, site
             masks = _kept(records[site], lengths)
-            assert _is_shared_over_time(masks) and not _is_shared_over_batch(masks), site
+            assert _is_shared_over_time(masks) and _differ_between_sequences(masks), site
         grads = [parameter.grad for parameter in decoder.parameters()]
         assert all(grad is not None and torch.isfinite(grad).all() for grad in grads)
+        # a hidden feature that every sequence dropped gives its column of the second projection no gradient
+        kept = torch.stack([kept[0] for kept in _kept(records["ffn_hidden"], lengths)]).any(dim=0)
+        gradient = decoder.decoder.layers[0].third_sub_layer.dense_out.weight.grad
+        assert 0 < kept.sum() < kept.numel()
+        assert (gradient[:, ~kept] == 0).all() and (gradient[:, kept].abs().sum(dim=0) > 0).all()

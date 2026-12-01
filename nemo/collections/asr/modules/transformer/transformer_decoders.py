@@ -14,7 +14,6 @@
 # limitations under the License.
 
 import copy
-import inspect
 from typing import List, Optional, Set
 
 import torch
@@ -23,6 +22,7 @@ from omegaconf import DictConfig
 
 from nemo.collections.asr.modules.transformer.transformer_modules import MultiHeadAttention, PositionWiseFF
 from nemo.collections.asr.parts.submodules.adapters.attention_adapter_mixin import AttentionAdapterModuleMixin
+from nemo.collections.asr.parts.submodules.broadcast_dropout import BroadcastDropout
 from nemo.collections.asr.parts.submodules.packed_attention import PackedAttentionContext
 from nemo.collections.asr.parts.utils import adapter_utils
 from nemo.collections.common.parts import form_attention_mask
@@ -52,7 +52,8 @@ class TransformerDecoderBlock(nn.Module, AttentionAdapterModuleMixin):
             built from the arguments the parent supplies, so a block section only names what deviates
         self_attn: block of the self-attention, default `MultiHeadAttention`
         cross_attn: block of the attention over the encoder states, default `MultiHeadAttention`
-        feed_forward: block of the feed-forward sub-layer, default `PositionWiseFF`
+        feed_forward: block of the feed-forward sub-layer, default `PositionWiseFF`;
+            one that holds a ``BroadcastDropout`` gets the packing as ``context`` in ``forward_packed``
         ffn_hidden_dropout: probability of dropout applied inside the feed-forward, before its second projection
         dropout_broadcast: one mask per sequence, shared over time, for the dropouts on the three sub-layer outputs
             and inside the feed-forward, see ``BroadcastDropout``
@@ -103,8 +104,7 @@ class TransformerDecoderBlock(nn.Module, AttentionAdapterModuleMixin):
             **(dict(ffn_hidden_dropout=ffn_hidden_dropout) if ffn_hidden_dropout != 0.0 else {}),
             **broadcast_defaults,
         )
-        # `forward_packed` passes the packing to a feed-forward that takes it, for `dropout_broadcast` there
-        self._feed_forward_takes_context = "context" in inspect.signature(self.third_sub_layer.forward).parameters
+        self._feed_forward_needs_packing = any(isinstance(m, BroadcastDropout) for m in self.third_sub_layer.modules())
 
         # Information for the adapter module mixin
         self.self_attention_model = "transf_abs"
@@ -223,7 +223,7 @@ class TransformerDecoderBlock(nn.Module, AttentionAdapterModuleMixin):
         """
         if self.get_enabled_adapters():
             raise NotImplementedError("Enabled adapters are not supported in the sequence-packed decoder block.")
-        packing = dict(context=decoder_context) if self._feed_forward_takes_context else {}
+        packing = dict(context=decoder_context) if self._feed_forward_needs_packing else {}
         # the residual adds are in place like in the padded blocks, which keeps the residual stream in the
         # autocast dtype from the first block on
         if self.pre_ln:

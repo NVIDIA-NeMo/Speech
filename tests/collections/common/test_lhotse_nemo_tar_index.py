@@ -238,7 +238,7 @@ def test_indexed_nemo_tarred_rejects_lhotse_paired_tar_index_at_construction(tmp
     create_lhotse_tar_index(tar_path)
     assert len(read_index(f"{tar_path}.idx")) == 3
 
-    with pytest.raises(ValueError, match=r"has 4 rows.*lists only 2 members.*build_indexes\.py --force"):
+    with pytest.raises(ValueError, match=r"has 4 rows.*lists only 2 members.*wrong layout.*build_indexes\.py"):
         LazyNeMoTarredIterator(manifest_path=str(manifest_path), tar_paths=str(tar_path), indexed=True)
 
 
@@ -352,6 +352,23 @@ def test_validate_tar_member_index_layout_accepts_nemo_index(tmp_path, entries, 
     validate_tar_member_index_layout(tar_path, idx_path)
 
     assert build_indexes._is_indexed(build_indexes.IndexJob(str(tar_path), build_indexes.NEMO_TAR))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("tar_format", [tarfile.PAX_FORMAT, tarfile.GNU_FORMAT], ids=["pax", "gnu"])
+def test_indexed_tar_member_reader_lists_every_regular_member_of_an_entry(tmp_path, tar_format):
+    long_name = "d/" + "x" * 150 + ".wav"
+    entries = [("noise.wav", b"0"), ("noise.wav", b"1"), ("empty/", None), (long_name, b"2")]
+    tar_path = _write_tar(tmp_path / "audio_0.tar", entries, tar_format=tar_format)
+    idx_path = tmp_path / "audio_0.tar.idx"
+    create_tar_index(tar_path, idx_path)
+    reader = IndexedTarMemberReader(tar_path, idx_path, auto_create_index=False)
+
+    # Consecutive members with the same stem share one index entry; each of them is listed (names may repeat).
+    names = [reader.regular_member_names(i) for i in range(len(reader))]
+    reader.close()
+
+    assert names == [["noise.wav", "noise.wav"], [long_name]]
 
 
 @pytest.mark.unit

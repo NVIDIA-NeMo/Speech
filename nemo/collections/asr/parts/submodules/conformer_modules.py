@@ -20,7 +20,7 @@ from torch.nn import LayerNorm
 
 from nemo.collections.asr.parts.packed_sequence import PackedSlotLayout
 from nemo.collections.asr.parts.submodules.adapters.attention_adapter_mixin import AttentionAdapterModuleMixin
-from nemo.collections.asr.parts.submodules.batchnorm import FusedBatchNorm1d
+from nemo.collections.asr.parts.submodules.batchnorm import FusedBatchNorm1d, MaskedBatchNorm1d
 from nemo.collections.asr.parts.submodules.causal_convs import CausalConv1D
 from nemo.collections.asr.parts.submodules.multi_head_attention import (
     MultiHeadAttention,
@@ -429,6 +429,10 @@ class ConformerConvolution(nn.Module):
             the paper.
         use_bias (bool): Use bias in all Linear and Conv1d layers improve activation flow and stabilize training of huge models.
             Defaults to True
+        norm_type (str): `batch_norm` (default), `masked_batch_norm`, `instance_norm`, `layer_norm`,
+            `fused_batch_norm` or `group_norm<groups>`.
+            `masked_batch_norm` is `batch_norm` without the padded frames in the training statistics
+            (`MaskedBatchNorm1d`), see `conv_norm_type` of `ConformerEncoder`.
         norm_eps: epsilon of the normalization layer
     """
 
@@ -494,6 +498,8 @@ class ConformerConvolution(nn.Module):
 
         if norm_type == 'batch_norm':
             self.batch_norm = nn.BatchNorm1d(dw_conv_input_dim, eps=norm_eps)
+        elif norm_type == 'masked_batch_norm':
+            self.batch_norm = MaskedBatchNorm1d(dw_conv_input_dim, eps=norm_eps)
         elif norm_type == 'instance_norm':
             self.batch_norm = nn.InstanceNorm1d(dw_conv_input_dim, eps=norm_eps)
         elif norm_type == 'layer_norm':
@@ -545,6 +551,9 @@ class ConformerConvolution(nn.Module):
         if self.norm_type == "layer_norm":
             x = x.transpose(1, 2)
             x = self.batch_norm(x)
+        elif isinstance(self.batch_norm, MaskedBatchNorm1d):  # its fused replacement takes no mask
+            x = self.batch_norm(x, mask=None if pad_mask is None else ~pad_mask)
+            x = x.transpose(1, 2)
         else:
             x = self.batch_norm(x)
             x = x.transpose(1, 2)
@@ -560,9 +569,10 @@ class ConformerConvolution(nn.Module):
         """The module over token-flat input of all utterances.
 
         Batch normalization takes its statistics from the valid frames only.
-        The padded forward includes the padded frames,
+        The padded forward of ``batch_norm`` includes the padded frames,
         which hold the bias and the boundary tails of the depthwise convolution,
-        so the two forms differ in training mode by the share of padding in the batch and agree in evaluation mode.
+        so the two forms differ in training mode by the share of padding in the batch and agree in evaluation mode;
+        with ``masked_batch_norm`` they agree in both modes.
         Instance and group normalization take the statistics of every utterance from its own frames,
         in both modes (see ``_utterance_norm_packed``),
         so an utterance gets the result of the padded forward on that utterance alone;
@@ -570,7 +580,8 @@ class ConformerConvolution(nn.Module):
         Without any frame (a rank whose share of a batch is empty) the convolution is skipped
         and its parameters keep a zero gradient edge;
         a single valid frame, which ``BatchNorm1d`` refuses to normalize in training mode,
-        is normalized to the bias (see ``_batch_norm_one_frame``).
+        is normalized to the bias (see ``_batch_norm_one_frame``);
+        ``masked_batch_norm`` does the same and leaves its running statistics as they are.
 
         Args:
             x: input signals, shape ``(T_total, d_model)``.

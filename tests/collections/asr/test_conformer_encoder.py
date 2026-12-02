@@ -33,6 +33,7 @@ from nemo.collections.asr.parts.packed_sequence import (
     unpack_encoder_output,
 )
 from nemo.collections.asr.parts.submodules import packed_attention as packed_attention_module
+from nemo.collections.asr.parts.submodules.batchnorm import MaskedBatchNorm1d, replace_bn_with_fused_bn_all
 from nemo.collections.asr.parts.submodules.conformer_modules import (
     ConformerConvolution,
     ConformerFeedForward,
@@ -605,6 +606,127 @@ class TestPackedConformerConvolution:
         padded_out[valid].square().sum().backward()
         packed_out.square().sum().backward()
         torch.testing.assert_close(packed_in.grad[valid], padded_in.grad[valid])
+
+
+class TestConformerConvolutionMaskedBatchNorm:
+    """conv_norm_type masked_batch_norm: the padded forward leaves the padded frames out of the batch statistics."""
+
+    lengths = torch.tensor([9, 2, 40])
+
+    def _modules(self, kernel_size=4):
+        torch.manual_seed(1)
+        plain = ConformerConvolution(d_model=6, kernel_size=kernel_size).double()
+        masked = ConformerConvolution(d_model=6, kernel_size=kernel_size, norm_type="masked_batch_norm").double()
+        masked.load_state_dict(plain.state_dict())  # the two norm types share their state
+        return plain, masked
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("kernel_size", [4, 31])
+    def test_training_matches_packed(self, kernel_size):
+        _, padded_module = self._modules(kernel_size)
+        packed_module = copy.deepcopy(padded_module)
+        padded_in = torch.randn(3, 40, 6, dtype=torch.float64, requires_grad=True)
+        valid = torch.arange(40)[None, :] < self.lengths[:, None]
+        padded_out = padded_module(padded_in, pad_mask=~valid)
+        packed_in = padded_in.detach().clone().requires_grad_()
+        packed = pack_encoder_output(packed_in, self.lengths)
+        packed_out = packed_module.forward_packed(packed.data, packed_slot_layout(packed, gap=kernel_size - 1))
+        torch.testing.assert_close(packed_out, padded_out[valid])
+        for name, value in packed_module.batch_norm.state_dict().items():
+            torch.testing.assert_close(value, padded_module.batch_norm.state_dict()[name], msg=name)
+        assert padded_module.batch_norm.num_batches_tracked == 1
+        padded_out[valid].square().sum().backward()
+        packed_out.square().sum().backward()
+        torch.testing.assert_close(packed_in.grad[valid], padded_in.grad[valid])
+        for name, parameter in packed_module.named_parameters():
+            torch.testing.assert_close(parameter.grad, dict(padded_module.named_parameters())[name].grad, msg=name)
+
+    @pytest.mark.unit
+    def test_differs_from_batch_norm_only_by_the_padded_frames(self):
+        plain, masked = self._modules()
+        x = torch.randn(3, 40, 6, dtype=torch.float64)
+        pad_mask = torch.arange(40)[None, :] >= self.lengths[:, None]
+        valid = ~pad_mask
+        # training on a batch with padding: batch_norm counts the padded frames, masked_batch_norm does not
+        assert not torch.allclose(masked(x, pad_mask=pad_mask)[valid], plain(x, pad_mask=pad_mask)[valid])
+        # without padding, and without a mask at all, the two agree, also in their running statistics
+        plain, masked = self._modules()
+        no_padding = torch.zeros(3, 40, dtype=torch.bool)
+        torch.testing.assert_close(masked(x, pad_mask=no_padding), plain(x, pad_mask=no_padding))
+        torch.testing.assert_close(masked(x), plain(x))
+        for name, value in plain.batch_norm.state_dict().items():
+            torch.testing.assert_close(masked.batch_norm.state_dict()[name], value, msg=name)
+        # evaluation uses the running statistics, which the padding does not touch
+        plain.eval()
+        masked.eval()
+        torch.testing.assert_close(masked(x, pad_mask=pad_mask), plain(x, pad_mask=pad_mask))
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("lengths", [[1, 0], [0, 0]])
+    def test_one_or_no_valid_frame_in_training(self, lengths):
+        """The padded and the packed forward agree and leave the running statistics as they are."""
+        _, padded_module = self._modules()
+        packed_module = copy.deepcopy(padded_module)
+        state = copy.deepcopy(padded_module.batch_norm.state_dict())
+        lengths = torch.tensor(lengths)
+        x = torch.randn(2, 3, 6, dtype=torch.float64)
+        valid = torch.arange(3)[None, :] < lengths[:, None]
+        padded_out = padded_module(x, pad_mask=~valid)
+        packed = pack_encoder_output(x, lengths)
+        packed_out = packed_module.forward_packed(packed.data, packed_slot_layout(packed, gap=3))
+        torch.testing.assert_close(packed_out, padded_out[valid])
+        assert torch.isfinite(padded_out).all()
+        for module in (padded_module, packed_module):
+            for name, value in module.batch_norm.state_dict().items():
+                torch.testing.assert_close(value, state[name], msg=name)
+
+    @pytest.mark.unit
+    def test_fused_replacement_runs_the_padded_forward(self):
+        _, masked = self._modules()
+        x = torch.randn(3, 40, 6, dtype=torch.float64)
+        pad_mask = torch.arange(40)[None, :] >= self.lengths[:, None]
+        masked(x, pad_mask=pad_mask)  # move the running statistics
+        expected = masked.eval()(x, pad_mask=pad_mask)
+        assert replace_bn_with_fused_bn_all(masked) == ["batch_norm"]
+        torch.testing.assert_close(masked(x, pad_mask=pad_mask), expected)
+
+    @pytest.mark.unit
+    def test_streaming_cache(self):
+        _, masked = self._modules()
+        x = torch.randn(3, 40, 6, dtype=torch.float64)
+        pad_mask = torch.arange(40)[None, :] >= self.lengths[:, None]
+        offline = copy.deepcopy(masked)
+        masked.depthwise_conv.cache_drop_size = 0  # the encoder's streaming setup sets it
+        cache = torch.zeros(3, 6, masked.conv_context_size[0], dtype=torch.float64)
+        out, next_cache = masked(x, pad_mask=pad_mask, cache=cache)
+        assert next_cache.shape == cache.shape
+        # a zero cache is the left zero padding of the offline forward
+        torch.testing.assert_close(out, offline(x, pad_mask=pad_mask))
+
+    @pytest.mark.unit
+    def test_encoder_training_matches_packed(self):
+        torch.manual_seed(3)
+        padded_encoder = _packed_encoder(conv_norm_type="masked_batch_norm").double().train()
+        assert all(isinstance(layer.conv.batch_norm, MaskedBatchNorm1d) for layer in padded_encoder.layers)
+        packed_encoder = copy.deepcopy(padded_encoder)
+        lengths = torch.tensor([50, 7, 31, 1])
+        features = _packed_test_features(lengths)
+        padded_out, padded_lengths = padded_encoder(audio_signal=features, length=lengths)
+        packed = packed_encoder.forward_sequence_packed(features, lengths)
+        torch.testing.assert_close(packed.data, _valid_frames(padded_out, padded_lengths))
+        padded_state = padded_encoder.state_dict()
+        for name, value in packed_encoder.state_dict().items():
+            torch.testing.assert_close(value, padded_state[name], msg=name)
+        _valid_frames(padded_out, padded_lengths).square().mean().backward()
+        packed.data.square().mean().backward()
+        padded_parameters = dict(padded_encoder.named_parameters())
+        for name, parameter in packed_encoder.named_parameters():
+            torch.testing.assert_close(parameter.grad, padded_parameters[name].grad, msg=name)
+        # the default norm type does not agree in training mode on this batch
+        default_encoder = _packed_encoder().double().train()
+        default_out, _ = default_encoder(audio_signal=features, length=lengths)
+        default_packed = default_encoder.forward_sequence_packed(features, lengths)
+        assert not torch.allclose(default_packed.data, _valid_frames(default_out, padded_lengths))
 
 
 class TestPackedConformerEncoder:

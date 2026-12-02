@@ -117,6 +117,51 @@ class TestMaskedBatchNorm1d:
             module(valid.T, lengths)
 
     @pytest.mark.unit
+    def test_mask_argument(self):
+        torch.manual_seed(5)
+        x = torch.randn(2, 4, 6) * 3 + 1
+        lengths = torch.tensor([6, 3])
+        by_lengths, by_mask = MaskedBatchNorm1d(4).train(), MaskedBatchNorm1d(4).train()
+        torch.testing.assert_close(
+            by_mask(x, mask=torch.arange(6)[None, :] < lengths[:, None]), by_lengths(x, lengths)
+        )
+        torch.testing.assert_close(by_mask.running_var, by_lengths.running_var)
+        # any frames, not only a prefix
+        mask = torch.tensor([[True, False, True, True, False, True], [False, False, True, False, True, False]])
+        x[~mask[:, None, :].expand_as(x)] = 1e6  # masked frames must not enter the statistics
+        module = MaskedBatchNorm1d(4, momentum=1.0, affine=False).train()
+        out = module(x, mask=mask)
+        valid = x.transpose(1, 2)[mask]  # (N, D)
+        torch.testing.assert_close(module.running_mean, valid.mean(0))
+        torch.testing.assert_close(module.running_var, valid.var(0))
+        expected = (valid - valid.mean(0)) * torch.rsqrt(valid.var(0, unbiased=False) + 1e-5)
+        torch.testing.assert_close(out.transpose(1, 2)[mask], expected)
+        with pytest.raises(ValueError, match="not both"):
+            module(x, lengths, mask=mask)
+        with pytest.raises(ValueError, match="needs"):
+            module(valid, mask=mask)
+        # a mask that would only broadcast, or is not boolean, is refused, in evaluation as well
+        for wrong in (torch.ones(1, 6, dtype=torch.bool), torch.ones(2, 1, dtype=torch.bool), mask.float()):
+            with pytest.raises(ValueError, match="boolean mask"):
+                module(x, mask=wrong)
+        with pytest.raises(ValueError, match="boolean mask"):
+            module.eval()(x, mask=torch.ones(1, 6, dtype=torch.bool))
+
+    @pytest.mark.unit
+    def test_fused_replacement(self):
+        torch.manual_seed(6)
+        model = nn.Sequential(OrderedDict([("linear", nn.Linear(3, 4)), ("bn", MaskedBatchNorm1d(4))]))
+        model(torch.randn(8, 3))  # move the running statistics
+        x = torch.randn(5, 3)
+        expected = model.eval()(x)
+        model.add_module("plain", MaskedBatchNorm1d(4, affine=False))  # nothing to fuse: left as it is
+        assert replace_bn_with_fused_bn_all(model) == ["bn"]
+        assert isinstance(model.plain, MaskedBatchNorm1d)
+        del model.plain
+        assert isinstance(model.bn, FusedBatchNorm1d)
+        torch.testing.assert_close(model(x), expected)
+
+    @pytest.mark.unit
     def test_unbiased_running_var_option(self):
         torch.manual_seed(2)
         x = torch.randn(2, 4, 6)

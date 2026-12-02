@@ -39,16 +39,16 @@ class FusedBatchNorm1d(nn.Module):
         self.bias = nn.Parameter(torch.zeros(num_features))
 
     @classmethod
-    def from_batchnorm(cls, bn: nn.BatchNorm1d) -> FusedBatchNorm1d:
+    def from_batchnorm(cls, bn: nn.BatchNorm1d | MaskedBatchNorm1d) -> FusedBatchNorm1d:
         """
-        Construct FusedBatchNorm1d module from BatchNorm1d
+        Construct FusedBatchNorm1d module from BatchNorm1d or MaskedBatchNorm1d
         Args:
             bn: original BatchNorm module
 
         Returns:
             FusedBatchNorm1d module with initialized params; in eval mode result is equivalent to original BatchNorm
         """
-        assert isinstance(bn, nn.BatchNorm1d)
+        assert isinstance(bn, (nn.BatchNorm1d, MaskedBatchNorm1d))
         fused_bn = FusedBatchNorm1d(bn.num_features)
         # init projection params from original batch norm
         # so, for inference mode output is the same
@@ -65,9 +65,9 @@ class FusedBatchNorm1d(nn.Module):
 
 
 class MaskedBatchNorm1d(nn.Module):
-    """Batch normalization over (B, D, T) features that excludes frames beyond each sequence's length.
+    """Batch normalization over (B, D, T) features that excludes the padded frames.
 
-    With ``lengths=None`` it behaves as ``torch.nn.BatchNorm1d`` and carries the same state
+    Without ``lengths`` and ``mask`` it behaves as ``torch.nn.BatchNorm1d``, and it carries the same state
     (``weight``, ``bias``, ``running_mean``, ``running_var``, ``num_batches_tracked``),
     so checkpoints move between the two.
     Training normalizes with the statistics of the batch's valid frames per feature
@@ -119,21 +119,33 @@ class MaskedBatchNorm1d(nn.Module):
             self.register_buffer("running_var", None)
             self.register_buffer("num_batches_tracked", None)
 
-    def forward(self, x: torch.Tensor, lengths: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, lengths: torch.Tensor | None = None, mask: torch.Tensor | None = None
+    ) -> torch.Tensor:
         """Normalize padded features.
 
         Args:
             x: Features with shape (B, D, T), or (N, D) as ``torch.nn.BatchNorm1d`` accepts them.
-            lengths: Valid frames per sequence with shape (B,); None counts every frame.
+            lengths: Valid frames per sequence with shape (B,).
+            mask: Valid frames as a boolean tensor with shape (B, T), instead of ``lengths``.
+                Without either, every frame counts.
 
         Returns:
             Normalized features with the shape and dtype of ``x``.
         """
-        if lengths is None:
+        if lengths is None and mask is None:
             return self._normalize(x, None)
+        if lengths is not None and mask is not None:
+            raise ValueError(f"{self} takes lengths or mask, not both.")
         if x.dim() != 3:
-            raise ValueError(f"{self} needs (B, D, T) features with lengths, got shape {tuple(x.shape)}.")
-        mask = torch.arange(x.shape[2], device=x.device)[None, :] < lengths[:, None]
+            raise ValueError(f"{self} needs (B, D, T) features with lengths or mask, got shape {tuple(x.shape)}.")
+        if mask is None:
+            mask = torch.arange(x.shape[2], device=x.device)[None, :] < lengths[:, None]
+        elif mask.dtype != torch.bool or mask.shape != (x.shape[0], x.shape[2]):
+            raise ValueError(
+                f"{self} needs a boolean mask with shape {(x.shape[0], x.shape[2])}, "
+                f"got {mask.dtype} with shape {tuple(mask.shape)}."
+            )
         return self._normalize(x, mask.unsqueeze(1))
 
     def forward_packed(self, data: torch.Tensor) -> torch.Tensor:
@@ -196,13 +208,13 @@ def _get_module_by_name(module: nn.Module, full_layer_name: str) -> nn.Module:
 
 def replace_bn_with_fused_bn(module: nn.Module, full_layer_name: str):
     """
-    Replace BatchNorm1d named `full_layer_name` in nn.Module with FusedBatchNorm1d
+    Replace BatchNorm1d or MaskedBatchNorm1d named `full_layer_name` in nn.Module with FusedBatchNorm1d
     Args:
         module: nn.Module instance, modified inplace
-        full_layer_name: name of BatchNorm1d submodule in module to replace
+        full_layer_name: name of the submodule in module to replace
     """
     bn = _get_module_by_name(module, full_layer_name)
-    assert isinstance(bn, nn.BatchNorm1d)
+    assert isinstance(bn, (nn.BatchNorm1d, MaskedBatchNorm1d))
     fused_bn = FusedBatchNorm1d.from_batchnorm(bn)
     try:
         parent_name, norm_name = full_layer_name.rsplit(".", maxsplit=1)
@@ -214,7 +226,8 @@ def replace_bn_with_fused_bn(module: nn.Module, full_layer_name: str):
 
 def replace_bn_with_fused_bn_all(model: nn.Module) -> List[str]:
     """
-    Replace BatchNorm1d with FusedBatchNorm1d in model
+    Replace BatchNorm1d with FusedBatchNorm1d in model,
+    and MaskedBatchNorm1d where it has the scale, shift and running statistics to fuse
     Args:
         model: nn.Module instance, modified inplace
 
@@ -223,7 +236,8 @@ def replace_bn_with_fused_bn_all(model: nn.Module) -> List[str]:
     """
     replaced_module_names = []
     for name, module in model.named_modules():
-        if isinstance(module, nn.BatchNorm1d):
+        fusable_masked = isinstance(module, MaskedBatchNorm1d) and module.affine and module.track_running_stats
+        if isinstance(module, nn.BatchNorm1d) or fusable_masked:
             replace_bn_with_fused_bn(model, name)
             replaced_module_names.append(name)
     return replaced_module_names

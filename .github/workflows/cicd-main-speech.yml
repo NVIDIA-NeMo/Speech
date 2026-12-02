@@ -273,6 +273,10 @@ jobs:
     if: >-
       contains(fromJSON(inputs.test_to_run), 'all') ||
       contains(fromJSON(inputs.test_to_run), 'SPEECHLM_Nemotron35_Transcribe_Inference')
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: read
     uses: ./.github/workflows/_build_container.yml
     with:
       image-name: nemo_container_transcribe_vllm

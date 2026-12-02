@@ -267,3 +267,61 @@ def test_noise_read_retries(tmp_path, monkeypatch, failures, limit, expected_cal
     assert calls == 0
     assert length == 8000
     assert noise.count_nonzero() == 0
+
+
+@pytest.mark.unit
+def test_noise_crop_recovery_through_factory(tmp_path, monkeypatch):
+    from nemo.collections.asr.data import ssl_dataset
+
+    sample_rate = 16000
+    lengths = [16000, 24000]
+    speech_entries = []
+    for i, length in enumerate(lengths):
+        path = tmp_path / f"speech-{i}.wav"
+        sf.write(path, np.full(length, 0.125, dtype=np.float32), sample_rate)
+        speech_entries.append({"audio_filepath": str(path), "duration": length / sample_rate})
+    speech_manifest = tmp_path / "speech.jsonl"
+    speech_manifest.write_text(''.join(json.dumps(entry) + '\n' for entry in speech_entries))
+
+    noise_path = tmp_path / "noise.wav"
+    noise = np.concatenate([np.zeros(32000, dtype=np.float32), np.full(32000, 0.25, dtype=np.float32)])
+    sf.write(noise_path, noise, sample_rate)
+    noise_manifest = tmp_path / "noise.jsonl"
+    noise_manifest.write_text(json.dumps({"audio_filepath": str(noise_path), "duration": 4.0}) + '\n')
+
+    # Each item first reads silence, then a crop containing the configured noise.
+    offsets = iter([0.0, 1.5, 0.0, 1.5])
+    monkeypatch.setattr(ssl_dataset.np.random, "uniform", lambda low, high: next(offsets))
+    reader = ssl_dataset.AudioSegment.from_file
+    noise_reads = []
+
+    def track_noise_reads(audio_file, *args, **kwargs):
+        if str(audio_file) == str(noise_path):
+            noise_reads.append((kwargs['offset'], kwargs['duration']))
+        return reader(audio_file, *args, **kwargs)
+
+    monkeypatch.setattr(ssl_dataset.AudioSegment, "from_file", track_noise_reads)
+    cfg = OmegaConf.create(
+        {
+            "manifest_filepath": str(speech_manifest),
+            "noise_manifest": str(noise_manifest),
+            "sample_rate": sample_rate,
+            "shuffle": False,
+        }
+    )
+    dataset = ssl_dataset.get_audio_noise_dataset_from_config(cfg, global_rank=0, world_size=1)
+    batch = dataset.collate_fn([dataset[0], dataset[1]])
+
+    expected_noise = torch.zeros(2, max(lengths))
+    expected_audio = torch.zeros_like(expected_noise)
+    for i, length in enumerate(lengths):
+        expected_noise[i, 8000:length] = 0.25
+        expected_audio[i, :length] = 0.125
+    torch.testing.assert_close(batch.noise, expected_noise, rtol=0, atol=0)
+    torch.testing.assert_close(batch.audio, expected_audio, rtol=0, atol=0)
+    torch.testing.assert_close(batch.noisy_audio, expected_audio + expected_noise, rtol=0, atol=0)
+    assert noise_reads == [(0.0, 1.0), (1.5, 1.0), (0.0, 1.5), (1.5, 1.5)]
+    for valid_lengths in (batch.audio_len, batch.noise_len, batch.noisy_audio_len):
+        assert valid_lengths.tolist() == lengths
+    for waveform in (batch.audio, batch.noise, batch.noisy_audio):
+        assert waveform[0, lengths[0] :].count_nonzero() == 0

@@ -509,29 +509,19 @@ class SpectrogramAugmentation(NeuralModule):
             Defaults to 25.
         use_numba_spec_augment: use numba code for Spectrogram augmentation
         use_vectorized_spec_augment: use vectorized code for Spectrogram augmentation
-        time_masks_per_frames (int): selects the length-following SpecAugment policy.
-            ``time_masks`` then counts masks per ``time_masks_per_frames`` frames instead of per sequence:
-            a sequence of ``L`` frames gets up to ``time_masks * max(L // time_masks_per_frames, 2)`` time masks,
-            and never more than ``L``.
-            The number of masks is drawn per sequence, uniformly between the minimum and that maximum
-            (frequency masks: between ``min_freq_masks`` and ``freq_masks``).
-            Every mask starts at a distinct random position,
-            has a width drawn uniformly from 1 to ``time_width`` or ``freq_width`` (inclusive),
-            and is cut off at the end of the sequence or of the frequency axis.
-            All random numbers are drawn on the device of the input; ``rng`` is not used.
-            Requires an integer ``time_width`` and the vectorized implementation without Numba.
+        time_masks_per_frames (int): selects the length-following policy,
+            in which ``time_masks`` counts masks per this many frames and the number of masks is drawn per sequence;
+            see "Length-following SpecAugment" in the ASR configuration docs.
             Defaults to None, the fixed mask counts.
         min_freq_masks (int): smallest number of frequency masks per sequence, with the length-following policy.
             Defaults to 0.
         min_time_masks (int): smallest number of time masks per sequence, with the length-following policy.
             Defaults to 0.
-        mask_schedule (list): stages that replace the mask counts of the length-following policy
-            from a training step on.
-            Each stage is a mapping with the key ``step`` and any of ``freq_masks``, ``time_masks``,
-            ``min_freq_masks`` and ``min_time_masks``;
-            a count that a stage does not give keeps its value of the stage before.
-            Before the first stage the arguments above apply.
-            The step is the one given to ``set_num_updates``, which the ASR models call with the trainer's global step.
+        mask_schedule (list): stages of the length-following policy,
+            each a mapping with a ``step`` and the counts that change from that training step on
+            (``freq_masks``, ``time_masks``, ``min_freq_masks``, ``min_time_masks``);
+            before the first stage the arguments above apply.
+            Needs the training step, see ``set_num_updates``.
             Defaults to None, no schedule.
 
     """
@@ -649,12 +639,10 @@ class SpectrogramAugmentation(NeuralModule):
     def set_num_updates(self, num_updates: int | torch.Tensor) -> None:
         """Set the training step that ``mask_schedule`` selects its stage by.
 
-        The ASR models call this before every training batch with the trainer's global step.
-        Code that trains the module without them calls it itself;
-        a training forward with a ``mask_schedule`` raises otherwise.
+        Call it before every training step; a training forward with a ``mask_schedule`` raises if it never was.
 
         Args:
-            num_updates: number of optimizer steps done so far, a Python integer or a scalar tensor.
+            num_updates: number of optimizer steps done so far, an integer or a scalar integer tensor.
         """
         if isinstance(self.spec_augment, SpecAugment):
             self.spec_augment.set_num_updates(num_updates)

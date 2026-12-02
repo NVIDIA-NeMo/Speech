@@ -17,6 +17,7 @@ import copy
 import random
 
 import lightning.pytorch as pl
+import numpy as np
 import pytest
 import torch
 from omegaconf import OmegaConf
@@ -1050,9 +1051,11 @@ class TestSpecAugmentLengthFollowing:
         augment = modules.SpectrogramAugmentation(
             freq_masks=1, min_freq_masks=1, freq_width=4, time_masks_per_frames=10
         )
-        widths, cut_off = set(), 0
+        widths, cut_off, rows_differ = set(), 0, False
         for _ in range(300):
             masked = (augment(input_spec=features, length=lengths) == 0).all(dim=2)
+            # the first masked bin is the start of the row's one mask
+            rows_differ |= bool(masked[0].int().argmax() != masked[1].int().argmax())
             for row in masked:
                 bins = row.nonzero().flatten()
                 assert bins[-1] - bins[0] + 1 == bins.numel()
@@ -1060,6 +1063,26 @@ class TestSpecAugmentLengthFollowing:
                 cut_off += int(bins[-1] == 11)
         assert widths == {1, 2, 3, 4}
         assert cut_off > 0
+        assert rows_differ
+
+    @pytest.mark.unit
+    def test_time_mask_widths_cover_the_range(self):
+        augment = modules.SpectrogramAugmentation(
+            time_masks=1, min_time_masks=1, time_width=5, time_masks_per_frames=100
+        )
+        # The short-recording cap leaves exactly one time mask per sequence, with its full width.
+        augment.configure_short_recording_time_mask_cap(frame_duration_seconds=0.01, max_mask_fraction=1.0)
+        lengths = torch.tensor([60])
+        features = torch.ones(1, 2, 60)
+
+        torch.manual_seed(13)
+        widths = set()
+        for _ in range(200):
+            masked = (augment(input_spec=features, length=lengths) == 0).all(dim=1)[0]
+            # a mask that reaches the last frame may be cut off
+            if not masked[-1]:
+                widths.add(masked.sum().item())
+        assert widths == {1, 2, 3, 4, 5}
 
     @pytest.mark.unit
     def test_time_masks_stay_inside_the_sequence(self):
@@ -1176,6 +1199,19 @@ class TestSpecAugmentLengthFollowing:
         assert torch.equal(augment(input_spec=features, length=lengths), features)
 
     @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "value", [2.5, None, "3", torch.tensor(2.5), torch.tensor(True), torch.tensor(3 + 0j), torch.tensor([3])]
+    )
+    def test_set_num_updates_rejects_non_integers(self, value):
+        augment = modules.SpectrogramAugmentation(
+            freq_width=1, time_masks_per_frames=10, mask_schedule=[{"step": 3, "freq_masks": 1}]
+        )
+        augment.set_num_updates(np.int64(3))
+        with pytest.raises(TypeError):
+            augment.set_num_updates(value)
+        assert augment.spec_augment.schedule_step.item() == 3
+
+    @pytest.mark.unit
     def test_state_dict_has_no_entry(self):
         schedule = [{"step": 3, "freq_masks": 1}]
         assert modules.SpectrogramAugmentation(freq_masks=2, time_masks=2).state_dict() == {}
@@ -1223,7 +1259,26 @@ class TestSpecAugmentLengthFollowing:
         assert augment.spec_augment._stage_counts.tolist() == [[0, 0, 0, 0], [2, 1, 0, 0], [5, 1, 2, 1]]
 
     @pytest.mark.unit
-    def test_model_training_gives_the_global_step_to_the_schedule(self):
+    def test_structured_config_takes_the_options(self):
+        config = OmegaConf.structured(
+            modules.audio_preprocessing.SpectrogramAugmentationConfig(
+                freq_masks=2,
+                min_freq_masks=1,
+                freq_width=4,
+                time_masks=2,
+                min_time_masks=1,
+                time_width=5,
+                time_masks_per_frames=20,
+                mask_schedule=[{"step": 5, "time_masks": 3}],
+            )
+        )
+        augment = modules.SpectrogramAugmentation.from_config_dict(config)
+
+        assert augment.spec_augment.time_masks_per_frames == 20
+        assert augment.spec_augment._stage_counts.tolist() == [[2, 2, 1, 1], [2, 3, 1, 1]]
+
+    @pytest.mark.unit
+    def test_model_training_gives_the_global_step_to_the_schedule(self, tmp_path):
         config = OmegaConf.create(
             {
                 "preprocessor": {"_target_": "nemo.collections.asr.modules.AudioToMelSpectrogramPreprocessor"},
@@ -1268,14 +1323,50 @@ class TestSpecAugmentLengthFollowing:
             torch.tensor([2, 1]),
         )
         assert not any("schedule_step" in key for key in model.state_dict())
-
-        trainer = pl.Trainer(
-            max_steps=4, accelerator="cpu", logger=False, enable_checkpointing=False, enable_progress_bar=False
+        # a second schedule, nested below another module
+        nested = modules.SpectrogramAugmentation(
+            freq_width=1, time_masks_per_frames=20, mask_schedule=[{"step": 1, "freq_masks": 1}]
         )
-        trainer.fit(model, train_dataloaders=torch.utils.data.DataLoader([batch] * 4, collate_fn=lambda x: x[0]))
+        model.nested_augmentation = torch.nn.Sequential(nested)
 
-        # the last of the four training batches started at global step 3
-        assert model.spec_augmentation.spec_augment.schedule_step.item() == 3
+        steps = []
+
+        def record_steps(model):
+            schedule_step = model.spec_augmentation.spec_augment.schedule_step
+            model.spec_augmentation.register_forward_pre_hook(lambda *_: steps.append(schedule_step.item()))
+
+        def fit(model, max_steps, ckpt_path=None):
+            trainer = pl.Trainer(
+                max_steps=max_steps,
+                accumulate_grad_batches=2,
+                accelerator="cpu",
+                logger=False,
+                enable_progress_bar=False,
+                default_root_dir=tmp_path,
+                callbacks=[pl.callbacks.ModelCheckpoint(dirpath=tmp_path, every_n_train_steps=2, save_top_k=-1)],
+            )
+            loader = torch.utils.data.DataLoader([batch] * 12, collate_fn=lambda x: x[0])
+            trainer.fit(model, train_dataloaders=loader, ckpt_path=ckpt_path)
+
+        record_steps(model)
+        fit(model, max_steps=4)
+        # the optimizer step, not the batch index
+        assert steps == [0, 0, 1, 1, 2, 2, 3, 3]
+        assert nested.spec_augment.schedule_step.item() == 3
+
+        # a new model resumed in the middle of the epoch continues with the checkpoint's step
+        steps.clear()
+        resumed = EncDecCTCModel(cfg=config)
+        record_steps(resumed)
+        fit(resumed, max_steps=4, ckpt_path=str(tmp_path / "epoch=0-step=2.ckpt"))
+        assert steps == [2, 2, 3, 3]
+
+        # a model without a schedule collects nothing and needs no trainer in the hook
+        config.spec_augment = {"_target_": "nemo.collections.asr.modules.SpectrogramAugmentation", "freq_masks": 1}
+        fixed_counts = EncDecCTCModel(cfg=config)
+        fixed_counts.on_train_start()
+        assert fixed_counts._mask_schedule_modules == ()
+        assert fixed_counts.on_train_batch_start(batch, 0) is None
 
     @pytest.mark.unit
     @pytest.mark.parametrize(

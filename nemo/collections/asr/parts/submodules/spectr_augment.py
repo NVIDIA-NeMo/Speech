@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import operator
 import random
 from collections.abc import Mapping, Sequence
 
@@ -53,7 +54,6 @@ class SpecAugment(nn.Module, Typing):
         https://github.com/pytorch/audio/blob/ea437b31ce316ea3d66fe73768c0dcb94edb79ad/src/torchaudio/functional/functional.py#L816
     time_masks_per_frames, min_freq_masks, min_time_masks, mask_schedule - the length-following mask policy
         and its schedule, off by default; see `SpectrogramAugmentation` for the description.
-        The schedule reads the training step that `set_num_updates` stores.
     """
 
     FREQ_AXIS = 1  # Frequency axis in the spectrogram tensor
@@ -130,8 +130,14 @@ class SpecAugment(nn.Module, Typing):
         """Set the training step that `mask_schedule` selects its stage by.
 
         Args:
-            num_updates: number of optimizer steps done so far, a Python integer or a scalar tensor.
+            num_updates: number of optimizer steps done so far, an integer or a scalar integer tensor.
         """
+        if isinstance(num_updates, torch.Tensor):
+            is_integer = not (num_updates.is_floating_point() or num_updates.is_complex())
+            if num_updates.ndim != 0 or not is_integer or num_updates.dtype == torch.bool:
+                raise TypeError(f"num_updates must be an integer or a scalar integer tensor, got {num_updates!r}")
+        else:
+            num_updates = operator.index(num_updates)
         if self.schedule_step is not None:
             self.schedule_step.fill_(num_updates)
             self._schedule_step_is_set = True
@@ -313,8 +319,7 @@ class SpecAugment(nn.Module, Typing):
         if self.schedule_step is not None:
             if self.training and not self._schedule_step_is_set:
                 raise RuntimeError(
-                    "mask_schedule needs the training step: call set_num_updates(step) before every training step "
-                    "(the NeMo ASR models do this with the trainer's global step)"
+                    "mask_schedule needs the training step: call set_num_updates(step) before every training step"
                 )
             # index_select: indexing with a 0-dim tensor would read the stage on the host
             stage = (self.schedule_step >= self._stage_steps).sum()

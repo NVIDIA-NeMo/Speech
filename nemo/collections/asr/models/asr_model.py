@@ -33,6 +33,9 @@ __all__ = ['ASRModel']
 
 
 class ASRModel(ModelPT, WithOptionalCudaGraphs, ABC):
+    # The SpecAugment modules with a mask schedule, collected when a training starts and fixed for it.
+    _mask_schedule_modules: tuple[SpecAugment, ...] = ()
+
     def multi_validation_epoch_end(self, outputs, dataloader_idx: int = 0):
         val_loss = {}
         tensorboard_logs = {}
@@ -214,12 +217,19 @@ class ASRModel(ModelPT, WithOptionalCudaGraphs, ABC):
         return state_changed
 
     def on_train_batch_start(self, batch: Any, batch_idx: int, unused: int = 0) -> Optional[int]:
-        """Give the trainer's global step to SpecAugment, for its mask schedule."""
+        """Give the trainer's global step to the SpecAugment modules that have a mask schedule."""
         result = super().on_train_batch_start(batch, batch_idx, unused)
-        for module in self.modules():
-            if isinstance(module, SpecAugment):
-                module.set_num_updates(self.trainer.global_step)
+        for module in self._mask_schedule_modules:
+            module.set_num_updates(self.trainer.global_step)
         return result
+
+    def on_train_start(self) -> None:
+        """Collect the SpecAugment modules that have a mask schedule."""
+        super().on_train_start()
+        # Not at the epoch start: Lightning skips that hook when it resumes in the middle of an epoch.
+        self._mask_schedule_modules = tuple(
+            module for module in self.modules() if isinstance(module, SpecAugment) and module.schedule_step is not None
+        )
 
     def on_train_epoch_start(self) -> None:
         """

@@ -1351,12 +1351,16 @@ class EasyMagpieTTSForConditionalGeneration(
         Supporting them requires fixed-address per-row inputs populated before
         replay. Top-k would mask candidate ranks within a fixed-width selection.
         """
+        top_k = info_dict.get("top_k", info_dict.get("topk"))
+        if top_k is not None:
+            if self.arch.acoustic_predictor_type == "acoustic_codes_predictor" and top_k != self.code_predictor.top_k:
+                raise ValueError(
+                    f"Can't set top_k per request for EasyMagpie v2 (fixed at {self.code_predictor.top_k})."
+                )
+            self.code_predictor.top_k = int(top_k)
         temperature = info_dict.get("temperature")
         if temperature is not None:
             self.code_predictor.temperature = float(temperature)
-        top_k = info_dict.get("top_k", info_dict.get("topk"))
-        if top_k is not None:
-            self.code_predictor.top_k = int(top_k)
 
     def _get_text_tokenizer(self):
         """Lazily load target/context tokenization from the model directory."""

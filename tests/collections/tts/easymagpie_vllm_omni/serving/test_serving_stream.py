@@ -152,6 +152,16 @@ async def test_http_adapter_folds_four_text_positions_into_prefill(extra_params,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["top_k", "topk"])
+async def test_v2_http_adapter_rejects_non_default_top_k(key):
+    adapter = _build_adapter_cls()(SimpleNamespace(engine_client=None))
+    adapter._arch = lambda: SimpleNamespace(acoustic_predictor_type="acoustic_codes_predictor")
+    request = SimpleNamespace(input="hello", voice="eng", ref_audio=None, extra_params={key: 1})
+    with pytest.raises(ValueError, match="Can't set top_k per request.*fixed at 80"):
+        await adapter.build(request, sampling_params_list=[], has_inline_ref_audio=False)
+
+
+@pytest.mark.asyncio
 async def test_http_adapter_builds_zero_shot_prompt_from_reference_audio():
     import numpy as np
 

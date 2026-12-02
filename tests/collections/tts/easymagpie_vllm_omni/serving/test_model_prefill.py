@@ -146,6 +146,19 @@ def test_prefill_infers_raw_reference_when_speaker_id_is_absent():
     torch.testing.assert_close(rows, torch.full((2, 2), 7.0))
 
 
+@pytest.mark.parametrize("key", ["top_k", "topk"])
+def test_v2_prefill_rejects_non_default_top_k(key):
+    model = _raw_reference_prefill_model()
+    model.arch = SimpleNamespace(acoustic_predictor_type="acoustic_codes_predictor")
+    model.code_predictor = SimpleNamespace(top_k=80)
+    ids = torch.ones(2, dtype=torch.long)
+    info = {"_omni_num_computed_tokens": 0, "_omni_prompt_len": 2, key: 1}
+
+    with pytest.raises(ValueError, match="Can't set top_k per request.*fixed at 80"):
+        model._preprocess_prefill(ids, None, len(ids), ids.device, info)
+    model._preprocess_prefill(ids, None, len(ids), ids.device, {**info, key: 80})
+
+
 def test_reference_prefill_rejects_non_default_task_mode():
     model = _reference_prefill_model()
 

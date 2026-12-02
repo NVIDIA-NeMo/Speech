@@ -170,6 +170,9 @@ def _build_adapter_cls() -> type:
         ) -> "PreparedRequest":
             del sampling_params_list, has_inline_ref_audio
             extra = request.extra_params or {}
+            top_k = extra.get("top_k", extra.get("topk", _DEFAULT_TOP_K))
+            if top_k != _DEFAULT_TOP_K and self._arch().acoustic_predictor_type == "acoustic_codes_predictor":
+                raise ValueError(f"Can't set top_k per request for EasyMagpie v2 (fixed at {_DEFAULT_TOP_K}).")
             context_text = extra.get("context_text") or _DEFAULT_CONTEXT_TEXT
             text_eos_id, text_prefill_num = self._text_stream_metadata()
             text_tokens = self._model_tokenizer().encode(request.input, add_special_tokens=False)

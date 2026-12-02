@@ -29,6 +29,8 @@ from easymagpie_vllm_omni.cfg_pairing import CFGPairingError, filter_cfg_outputs
 from easymagpie_vllm_omni.cfg_scheduler import EasyMagpieCFGScheduler, _CFGHistoryScheduler, validate_cfg_config
 from easymagpie_vllm_omni.stream_policy import StreamStop, end_stream_at_terminal_stop
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.sched.request_queue import create_request_queue
+from vllm.v1.request import RequestStatus
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
 from vllm_omni.engine.serialization import deserialize_additional_information
 
@@ -37,7 +39,6 @@ if TYPE_CHECKING:
 
     from vllm.config import VllmConfig
     from vllm.v1.core.sched.output import SchedulerOutput
-    from vllm.v1.core.sched.request_queue import RequestQueue
     from vllm.v1.engine import EngineCoreOutputs
     from vllm.v1.outputs import ModelRunnerOutput
     from vllm.v1.request import Request, StreamingUpdate
@@ -119,7 +120,7 @@ class EasyMagpieCFGAsyncScheduler(EasyMagpieCFGScheduler, AsyncScheduler):
         return _CFGHistoryScheduler.add_request(self, request)
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
-        """Admit complete CFG units, schedule one native batch, and record it for result association.
+        """Resolve cache pressure by whole units, admit units by need, schedule one native batch, and record it.
 
         Args:
             throttle_prefills: Forwarded to the native scheduler to throttle prefills.
@@ -135,12 +136,17 @@ class EasyMagpieCFGAsyncScheduler(EasyMagpieCFGScheduler, AsyncScheduler):
             raise CFGPairingError("Async CFG permits at most two unconsumed engine batches")
         waiting = self.waiting
         try:
-            self.waiting = self._admit_waiting_units()
+            # As in the synchronous scheduler: the newest units are preempted whole before the stock scheduler runs,
+            # and nothing is admitted in a step that preempted.
+            preempted = self._preempt_units_for_growth()
+            self.waiting = create_request_queue(self.policy) if preempted else self._admit_waiting_units()
             # Omni -> AsyncScheduler -> Scheduler: pair validation is our hook;
             # native progress and placeholder hooks each run exactly once. The
             # native segment-limit skip keeps every running history, streaming or
             # not, from being submitted past its known generation limit.
             output = OmniARScheduler.schedule(self, throttle_prefills)
+            if preempted:
+                output.preempted_req_ids = {*(output.preempted_req_ids or ()), *preempted}
             positions = {rid: self.requests[rid].num_computed_tokens for rid in output.num_scheduled_tokens}
             self.cfg_step_stats.record_schedule(output, running=len(self.running), in_flight=len(self._cfg_steps))
             self._cfg_steps.append(
@@ -189,6 +195,15 @@ class EasyMagpieCFGAsyncScheduler(EasyMagpieCFGScheduler, AsyncScheduler):
             # Rows of histories that finished after this step was submitted are
             # speculative work; the native update skips them.
             discarded = sum(rid not in self.requests for rid in record.counts)
+            # A stream preempted while this step was in flight may pause on its result. The native update then drops
+            # it from the waiting queue as a stopped preempted request, although the session lives on.
+            preempted_streams = [
+                self.requests[rid]
+                for rid in record.counts
+                if rid in self.requests
+                and self.requests[rid].resumable
+                and self.requests[rid].status == RequestStatus.PREEMPTED
+            ]
             self._cfg_applying_step = record
             # Preserve the public decision without consuming tokens a second time.
             output = copy.copy(model_runner_output)
@@ -200,6 +215,7 @@ class EasyMagpieCFGAsyncScheduler(EasyMagpieCFGScheduler, AsyncScheduler):
                         output.sampled_token_ids[by_id[pair.conditional_id]]
                     )
             result = OmniARScheduler.update_from_output(self, scheduler_output, output)
+            self._requeue_paused_streams(preempted_streams)
             # Omni arms one async discard at every resumable stop, assuming a
             # speculative successor. A paused stream has none: the native skip
             # never submits past a segment limit, and _handle_stopped_request
@@ -320,18 +336,40 @@ class EasyMagpieCFGAsyncScheduler(EasyMagpieCFGScheduler, AsyncScheduler):
         )
 
     def _can_schedule_history(self, request: Request) -> bool:
-        """Allow a waiting or resumed history only when it has no unconfirmed step.
+        """Allow a waiting, paused or preempted history only when it has no unconfirmed step.
+
+        A preempted unit is recomputed from its committed tokens and its model history; both are final only once
+        every step submitted before the preemption has been applied.
 
         Args:
             request: Waiting physical history considered for admission.
 
         Returns:
-            Whether the history has no unconfirmed recorded step.
+            Whether the history has no unconfirmed recorded step and no output placeholder.
         """
-        # Consulted only on the waiting/resume admission path, where a history
-        # cannot have an unconfirmed step by construction. Running histories,
-        # streaming or not, keep their native lookahead.
-        return self._pending_stream_steps(request) == 0
+        # Consulted only on the waiting/resume admission path. Results are applied in submission order and nothing
+        # is admitted in a preempting step, so this holds by construction; it is checked, not assumed. Running
+        # histories, streaming or not, keep their native lookahead.
+        return not request.num_output_placeholders and not any(
+            request.request_id in record.counts for record in self._cfg_steps
+        )
+
+    def _growth_blocks(self, request: Request) -> int:
+        """Count the blocks a running request needs this step, skipping a request the native scheduler skips.
+
+        Async scheduling does not submit a step past a request's known generation limit, so such a request does
+        not grow (identical rule to ``Scheduler.schedule`` in 0.24).
+
+        Args:
+            request: Running physical request.
+
+        Returns:
+            Blocks to allocate; none when the request is not scheduled this step.
+        """
+        pending = request.num_output_placeholders
+        if pending > 0 and request.num_computed_tokens + 2 - pending >= request.num_prompt_tokens + request.max_tokens:
+            return 0
+        return super()._growth_blocks(request)
 
     def _handle_stopped_request(self, request: Request) -> bool:
         """Apply the stream stop policy, count acoustic-EOS ends, and check that a pause is safe.
@@ -376,7 +414,16 @@ class EasyMagpieCFGAsyncScheduler(EasyMagpieCFGScheduler, AsyncScheduler):
         try:
             if self._pending_stream_steps(session, exclude_applying=True) or session.num_output_placeholders:
                 raise CFGPairingError("Cannot resume streaming history with an unconfirmed step")
+            # vLLM keeps the computed output tokens of a session as prompt and drops the last sampled one, which was
+            # never fed back. A session preempted while the step ending its segment was in flight has computed
+            # nothing, so vLLM would drop its whole history. Keep what an unpreempted pause keeps, then recompute it
+            # all from position 0, as any preempted request is.
+            recompute = session.num_computed_tokens == 0 and session.num_tokens > session.num_prompt_tokens
+            if recompute:
+                session.num_computed_tokens = session.num_tokens - 1
             super()._update_request_as_session(session, update)
+            if recompute:
+                session.num_computed_tokens = 0
         except Exception as error:
             self._cfg_failure = error
             raise
@@ -402,10 +449,12 @@ class EasyMagpieCFGAsyncScheduler(EasyMagpieCFGScheduler, AsyncScheduler):
             output: Scheduled physical requests and token counts for this step.
 
         Raises:
-            CFGPairingError: If the step preempts, splits a pair, or misses a fenced worker cleanup.
+            CFGPairingError: If the stock scheduler preempted, a pair is split, or a fenced worker cleanup is missing.
         """
         if output.preempted_req_ids:
-            raise CFGPairingError("Async CFG does not support preemption")
+            # The pre-pass resolves cache pressure before the stock scheduler runs (its preemptions are added to the
+            # output afterwards), so a stock preemption means the pre-pass mispredicted: it could split a pair.
+            raise CFGPairingError("Async CFG scheduling preempted outside the whole-unit pre-pass")
         for pair in self.cfg_pairs.values():
             pair.validate_step(
                 output.num_scheduled_tokens, {rid: self.requests[rid].num_computed_tokens for rid in pair.physical_ids}
@@ -422,44 +471,37 @@ class EasyMagpieCFGAsyncScheduler(EasyMagpieCFGScheduler, AsyncScheduler):
                 raise CFGPairingError("Retirement fence is missing worker cleanup identity")
         AsyncScheduler._update_after_schedule(self, output)
 
-    def _admit_waiting_units(self) -> RequestQueue:
-        """Admit units with whole-history reservation: async CFG cannot preempt yet.
-
-        Returns:
-            Units whose full histories are reserved.
-        """
-        return self._admit_reserved_units()
-
-    def _preempt_request(
-        self,
-        request: Request,
-        timestamp: float,
-    ) -> None:
-        """Reject preemption of a physical history.
+    def _requeue_paused_streams(self, streams: list[Request]) -> None:
+        """Return to the head of the waiting queue the preempted streams that paused, or resumed, on a result.
 
         Args:
-            request: Physical history the native scheduler would preempt.
-            timestamp: Preemption time supplied by the native scheduler.
-
-        Raises:
-            CFGPairingError: Always; async CFG cannot preempt.
+            streams: Resumable histories that were preempted when the result was applied.
         """
-        raise CFGPairingError("Async CFG cannot preempt a physical history")
+        lost = [
+            request
+            for request in streams
+            if request.request_id in self.requests
+            and request.status in (RequestStatus.WAITING, RequestStatus.WAITING_FOR_STREAMING_REQ)
+            and request not in self.waiting
+        ]
+        # Conditional branch first, as the pre-pass queued the unit.
+        for request in sorted(lost, key=lambda r: not is_cfg_hidden_id(r.request_id)):
+            self.waiting.prepend_request(request)
 
     def _free_request_blocks(self, request: Request) -> None:
-        """Retire a finished history and defer its block return until the cleanup batch is consumed.
+        """Return a history's blocks at once, as stock; a finished history also retires its identity.
+
+        Stock vLLM returns the blocks of a preempted or finished request to the pool at once, even with a step in
+        flight: a later write to them is ordered after that step on the device stream.
 
         Args:
-            request: Finished physical history whose KV blocks are released.
+            request: Preempted or finished physical history whose KV blocks are released.
         """
-        # Next schedule carries finished_req_ids to the worker. FIFO consumption
-        # of that cleanup batch fences every earlier reference, including B after
-        # terminal A. Reuse native deferred blocks, not a second allocator.
-        fence = self.sched_step_seq + 1
-        self._cfg_retiring[request.request_id] = fence
-        blocks = self.kv_cache_manager.pop_blocks_for_free(request)
-        if blocks:
-            self.deferred_frees.append((fence, blocks))
+        self.kv_cache_manager.free(request)
+        if request.is_finished():
+            # Next schedule carries finished_req_ids to the worker. FIFO consumption of that cleanup batch fences
+            # every earlier reference to the identity, including B after terminal A; until then it cannot be reused.
+            self._cfg_retiring[request.request_id] = self.sched_step_seq + 1
 
     def _validate_result(
         self,

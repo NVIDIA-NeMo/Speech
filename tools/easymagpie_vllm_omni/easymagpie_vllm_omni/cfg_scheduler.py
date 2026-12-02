@@ -56,7 +56,7 @@ class _CFGHistoryScheduler(OmniARScheduler):
     """Allocate real engine histories for two branches and expose one logical output.
 
     Shared cache ownership, feedback, and cleanup for CFG synthesis. The concrete
-    scheduler supplies whole-request reservation and streaming admission.
+    scheduler supplies unit admission, unit preemption and streaming admission.
     """
 
     def __init__(
@@ -301,11 +301,11 @@ class _CFGHistoryScheduler(OmniARScheduler):
 
 
 class EasyMagpieCFGScheduler(_CFGHistoryScheduler):
-    """FCFS mixed CFG/conditional requests with whole-request cache reservation.
+    """FCFS mixed CFG/conditional requests scheduled by stock rules, one logical unit at a time.
 
-    A logical unit needs two sequence slots for CFG and one otherwise. Reserve
-    its entire bounded history before admission so decode never needs preemption.
-    This trades cache utilization for safe Mamba ownership and bounded scheduling.
+    A logical unit needs two sequence slots for CFG and one otherwise. Units are admitted by current need, grow per
+    step and, under cache pressure, the newest unit is preempted whole and recomputed later, as stock vLLM does for a
+    single request.
     """
 
     def __init__(
@@ -791,70 +791,6 @@ class EasyMagpieCFGScheduler(_CFGHistoryScheduler):
         if pair is None and is_cfg_hidden_id(request.request_id):
             pair = next(p for p in self.cfg_pairs.values() if p.unconditional_id == request.request_id)
         return [self.requests[rid] for rid in pair.physical_ids] if pair else [request]
-
-    def _admit_reserved_units(self) -> RequestQueue:
-        """Reserve and admit complete logical units in FCFS order (whole-history reservation).
-
-        Superseded for the synchronous scheduler by need-based admission with preemption. The asynchronous
-        scheduler still uses it until its own preemption path replaces it.
-
-        Returns:
-            Requests admitted with every physical history fully reserved.
-        """
-        admitted = create_request_queue(self.policy)
-        slots = self.max_num_running_reqs - len(self.running)
-        tokens = self.max_num_scheduled_tokens - self._running_token_cost()
-        seen = set()
-        # A parked stream owns its reservation. Resume owners before fresh
-        # admissions so a new request waiting for those blocks cannot deadlock
-        # the stream that must finish to release them. Fresh admission stays FCFS.
-        for request in sorted(self.waiting, key=lambda r: not getattr(r, "_cfg_cache_reserved", False)):
-            if request.request_id in seen:
-                continue
-            pair = self.cfg_pairs.get(request.request_id)
-            if pair is None and is_cfg_hidden_id(request.request_id):
-                pair = next(p for p in self.cfg_pairs.values() if p.unconditional_id == request.request_id)
-            unit = [self.requests[rid] for rid in pair.physical_ids] if pair else [request]
-            seen.update(r.request_id for r in unit)
-            if any(not self._can_schedule_history(r) for r in unit):
-                continue
-            if any(r.status == RequestStatus.WAITING_FOR_STREAMING_REQ for r in unit):
-                continue
-            cost = sum(r.num_tokens - r.num_computed_tokens for r in unit)
-            if len(unit) > slots or cost > tokens:
-                break
-            reserved = []
-            try:
-                for physical in unit:
-                    if getattr(physical, "_cfg_cache_reserved", False):
-                        reserved.append(physical)
-                        continue
-                    if (
-                        self.kv_cache_manager.allocate_slots(
-                            physical,
-                            self._reservation_size(physical) - physical.num_computed_tokens,
-                            has_scheduled_reqs=False,
-                            reserved_blocks=self.kv_cache_manager.watermark_blocks,
-                        )
-                        is None
-                    ):
-                        break
-                    reserved.append(physical)
-            except Exception:
-                for physical in unit:
-                    self.kv_cache_manager.free(physical)
-                raise
-            if len(reserved) != len(unit):
-                for physical in unit:
-                    self.kv_cache_manager.free(physical)
-                break
-            self.waiting.remove_requests(unit)
-            for physical in unit:
-                physical._cfg_cache_reserved = True
-                admitted.add_request(physical)
-            slots -= len(unit)
-            tokens -= cost
-        return admitted
 
 
 def validate_cfg_config(config: VllmConfig) -> None:

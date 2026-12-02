@@ -153,8 +153,8 @@ def test_native_prefill_decode_placeholder_transitions(monkeypatch: pytest.Monke
     ] == [(4, 0, 2)] * 2
 
 
-def test_abort_holds_blocks_until_cleanup_result(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify an aborted pair keeps its cache blocks and request id until the cleanup step result is applied.
+def test_abort_returns_blocks_at_once_and_fences_the_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify an aborted pair returns its blocks at once, as stock, and keeps its id until the cleanup is applied.
 
     Args:
         monkeypatch: Pytest fixture used to build the async scheduler.
@@ -164,17 +164,17 @@ def test_abort_holds_blocks_until_cleanup_result(monkeypatch: pytest.MonkeyPatch
     scheduler.add_request(_request("a"))
     ids = scheduler.cfg_pairs["a"].physical_ids
     a, b = scheduler.schedule(), scheduler.schedule()
-    held = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
     assert scheduler.finish_requests(ids[1], RequestStatus.FINISHED_ABORTED) == [("a", 0)]
     assert scheduler.finish_requests(ids[0], RequestStatus.FINISHED_ABORTED) == []
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == held
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free
     with pytest.raises(ValueError, match="retir"):
         scheduler.add_request(_request("a"))
     scheduler.update_from_output(a, _batch_output(a))
     cleanup = scheduler.schedule()
     assert cleanup.finished_req_ids == set(ids)
     scheduler.update_from_output(b, _batch_output(b))
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == held
+    with pytest.raises(ValueError, match="retir"):
+        scheduler.add_request(_request("a"))
     scheduler.update_from_output(cleanup, _batch_output(cleanup))
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free
     scheduler.add_request(_request("a"))
@@ -349,8 +349,10 @@ def test_second_branch_reservation_failure_rolls_back_only_new_pair(monkeypatch:
     scheduler.update_from_output(b, _batch_output(b))
 
 
-def test_cache_pressure_keeps_retired_blocks_unavailable_until_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify retired pair blocks stay unavailable to a waiting request until the cleanup result is applied.
+def test_cache_pressure_admits_from_retired_blocks_at_once_like_stock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify an aborted pair's blocks admit a waiting pair in the cleanup step itself, as stock does.
+
+    The retiring identities stay fenced until that cleanup step is applied.
 
     Args:
         monkeypatch: Pytest fixture used to build the async scheduler.
@@ -360,19 +362,24 @@ def test_cache_pressure_keeps_retired_blocks_unavailable_until_cleanup(monkeypat
     free = manager.block_pool.get_num_free_blocks()
     scheduler.add_request(_request("first"))
     a, b = scheduler.schedule(), scheduler.schedule()
+    old_ids = scheduler.cfg_pairs["first"].physical_ids
     old_blocks = manager.get_blocks("first").get_block_ids()
     scheduler.finish_requests("first", RequestStatus.FINISHED_ABORTED)
+    assert manager.block_pool.get_num_free_blocks() == free
     scheduler.add_request(_request("second"))
     scheduler.update_from_output(a, _batch_output(a))
     cleanup = scheduler.schedule()
-    assert not cleanup.num_scheduled_tokens
+    assert "second" in cleanup.num_scheduled_tokens
+    assert cleanup.finished_req_ids == set(old_ids)
+    assert set(old_ids) <= set(scheduler._cfg_retiring)
     scheduler.update_from_output(b, _batch_output(b))
-    assert manager.block_pool.get_num_free_blocks() < free
     scheduler.update_from_output(cleanup, _batch_output(cleanup))
+    assert not scheduler._cfg_retiring
+    assert old_blocks  # Actual block identities were allocated before the abort.
+    while scheduler.requests or scheduler._cfg_retiring:
+        step = scheduler.schedule()
+        scheduler.update_from_output(step, _batch_output(step))
     assert manager.block_pool.get_num_free_blocks() == free
-    next_step = scheduler.schedule()
-    assert "second" in next_step.num_scheduled_tokens
-    assert old_blocks  # Actual block identities were allocated and quarantined.
 
 
 @pytest.mark.parametrize("allowance", [1, 2, 4])
@@ -409,7 +416,9 @@ def test_exact_generation_caps_and_empty_work(
 
 
 def test_terminal_a_with_b_pending_is_public_once_and_cleanup_fenced(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify a stop in step A is published once, B's late result is hidden, and blocks free after cleanup.
+    """Verify a stop in step A is published once, B's late result is hidden, and the identity retires after cleanup.
+
+    The blocks return at the stop, as stock.
 
     Args:
         monkeypatch: Pytest fixture used to build the async scheduler.
@@ -421,11 +430,13 @@ def test_terminal_a_with_b_pending_is_public_once_and_cleanup_fenced(monkeypatch
     out = scheduler.update_from_output(a, _batch_output(a, stopped={"a"}))
     assert [o.request_id for o in out[0].outputs] == ["a"]
     assert out[0].finished_requests == {"a"}
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free
     cleanup = scheduler.schedule()
     late = scheduler.update_from_output(b, _batch_output(b))
     assert not any(client.outputs for client in late.values())
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() < free
+    assert "a" in scheduler._cfg_retiring
     scheduler.update_from_output(cleanup, _batch_output(cleanup))
+    assert not scheduler._cfg_retiring
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free
 
 
@@ -501,21 +512,32 @@ def test_result_out_of_order_is_fatal(monkeypatch: pytest.MonkeyPatch) -> None:
     assert scheduler.processed_step_seq == 0
 
 
-def test_preemption_fails_before_resource_mutation(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify preempting a dispatched request raises without changing its tokens or cache blocks.
+def test_preemption_of_a_dispatched_pair_is_stock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify preempting a dispatched pair returns its blocks at once and still commits its in-flight output.
 
     Args:
         monkeypatch: Pytest fixture used to build the async scheduler.
     """
     scheduler = async_scheduler(monkeypatch)
-    scheduler.add_request(_request("a"))
-    step = scheduler.schedule()
-    request = scheduler.requests["a"]
     free = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
-    with pytest.raises(Exception, match="cannot preempt"):
+    scheduler.add_request(_request("a"))
+    ids = scheduler.cfg_pairs["a"].physical_ids
+    step = scheduler.schedule()
+    for rid in reversed(ids):
+        request = scheduler.requests[rid]
+        scheduler.running.remove(request)
         scheduler._preempt_request(request, 0)
-    assert request.num_computed_tokens == 3
+    assert [
+        (r.status, r.num_computed_tokens, r.num_output_placeholders) for r in map(scheduler.requests.get, ids)
+    ] == [(RequestStatus.PREEMPTED, 0, 1)] * 2
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free
+    out = scheduler.update_from_output(step, _batch_output(step))
+    assert [o.request_id for o in out[0].outputs] == ["a"]
+    assert [(r.num_output_tokens, r.num_output_placeholders) for r in map(scheduler.requests.get, ids)] == [(1, 0)] * 2
+    resume = scheduler.schedule()
+    assert set(resume.scheduled_cached_reqs.resumed_req_ids) == set(ids)
+    assert resume.num_scheduled_tokens == dict.fromkeys(ids, 4)
+    scheduler.update_from_output(resume, _batch_output(resume))
 
 
 def test_full_history_bounds_and_oversize_reservations(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -610,7 +632,9 @@ def test_exact_full_history_limit_does_not_submit_extra_decode(monkeypatch: pyte
 
 
 def test_scheduler_application_error_keeps_resources_and_latches(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify an error while applying a result keeps cache blocks held and latches the scheduler unusable.
+    """Verify an error while applying a result keeps the live pair's blocks and latches the scheduler unusable.
+
+    A later logical teardown returns the blocks, as stock, and fences the identities.
 
     Args:
         monkeypatch: Pytest fixture used to build the async scheduler and inject the accounting failure.
@@ -618,7 +642,9 @@ def test_scheduler_application_error_keeps_resources_and_latches(monkeypatch: py
     from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 
     scheduler = async_scheduler(monkeypatch)
+    free = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
     scheduler.add_request(_request("a"))
+    ids = scheduler.cfg_pairs["a"].physical_ids
     step = scheduler.schedule()
     held = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
     original = AsyncScheduler._update_request_with_output
@@ -655,11 +681,12 @@ def test_scheduler_application_error_keeps_resources_and_latches(monkeypatch: py
     with pytest.raises(Exception, match="unusable"):
         scheduler.add_request(_request("fresh"))
     scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)  # Logical teardown is permitted.
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == held
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free
+    assert set(ids) <= set(scheduler._cfg_retiring), "the identities stay fenced until a cleanup is applied"
 
 
-def test_successor_uses_distinct_actual_blocks_before_old_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify a new pair admitted alongside a retiring pair's cleanup gets disjoint cache blocks.
+def test_successor_is_admitted_beside_the_old_identity_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify a new pair is admitted in the step that carries a retiring pair's cleanup, and the old ids retire.
 
     Args:
         monkeypatch: Pytest fixture used to build the async scheduler.
@@ -669,14 +696,13 @@ def test_successor_uses_distinct_actual_blocks_before_old_cleanup(monkeypatch: p
     scheduler.add_request(_request("old"))
     a, b = scheduler.schedule(), scheduler.schedule()
     old_ids = scheduler.cfg_pairs["old"].physical_ids
-    old_blocks = [set(sum(manager.get_blocks(rid).get_block_ids(), [])) for rid in old_ids]
     scheduler.finish_requests("old", RequestStatus.FINISHED_ABORTED)
     scheduler.update_from_output(a, _batch_output(a))
     scheduler.add_request(_request("new"))
     cleanup_and_prefill = scheduler.schedule()
     new_ids = scheduler.cfg_pairs["new"].physical_ids
-    new_blocks = [set(sum(manager.get_blocks(rid).get_block_ids(), [])) for rid in new_ids]
-    assert all(x.isdisjoint(y) for x in old_blocks for y in new_blocks)
+    assert all(any(manager.get_blocks(rid).get_block_ids()) for rid in new_ids)
+    assert set(cleanup_and_prefill.num_scheduled_tokens) == set(new_ids)
     assert cleanup_and_prefill.finished_req_ids == set(old_ids)
     scheduler.update_from_output(b, _batch_output(b))
     scheduler.update_from_output(cleanup_and_prefill, _batch_output(cleanup_and_prefill))
@@ -701,7 +727,7 @@ def test_sequence_slots_remain_atomic_while_first_result_pending(monkeypatch: py
 
 
 def test_allocator_pressure_cannot_preempt_half_of_submitted_pair(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify allocation failure for a submitted pair raises and latches instead of preempting one branch.
+    """Verify an allocation failure the pre-pass did not predict latches instead of dispatching a split pair.
 
     Args:
         monkeypatch: Pytest fixture used to build the async scheduler and patch slot allocation.
@@ -710,13 +736,10 @@ def test_allocator_pressure_cannot_preempt_half_of_submitted_pair(monkeypatch: p
     scheduler.add_request(_request("a"))
     a = scheduler.schedule()
     manager = scheduler.kv_cache_manager
-    held = manager.block_pool.get_num_free_blocks()
     monkeypatch.setattr(manager, "allocate_slots", lambda *a, **k: None)
-    with pytest.raises(Exception, match="cannot preempt"):
+    with pytest.raises(Exception, match="pre-pass"):
         scheduler.schedule()
     assert scheduler._cfg_failure is not None
-    assert manager.block_pool.get_num_free_blocks() == held
-    assert all(r.num_computed_tokens == 3 for r in scheduler.requests.values())
     assert len(scheduler._cfg_steps) == 1  # No successor batch can reach dispatch.
 
 

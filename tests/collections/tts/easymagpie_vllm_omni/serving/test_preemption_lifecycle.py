@@ -25,6 +25,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+import pytest
 import torch
 from easymagpie_vllm_omni.config import NO_AUDIO_FRAME
 from easymagpie_vllm_omni.connector_lifecycle import install_committed_token_dedup
@@ -180,7 +181,90 @@ def test_update_queued_for_a_preempted_session_is_applied_after_resume() -> None
     assert engine.segment_stops[session_id] >= 1, "the queued update must start a new segment after the resume"
 
 
+@pytest.mark.parametrize("update_before_pause", [True, False])
+def test_session_preempted_while_its_step_ends_the_segment_keeps_its_history(update_before_pause: bool) -> None:
+    """A session preempted while its in-flight step ends a segment pauses with nothing computed; it must resume.
+
+    Only async scheduling reaches this: the step that ends the segment is applied after the preemption. vLLM-Omni then
+    drops the session from the waiting queue as a stopped preempted request, and stock vLLM keeps as prompt only the
+    "computed" output tokens, which after a preemption are none. The session must instead keep exactly the history of
+    an unpreempted pause, be recomputed from position 0 and finish like the unpreempted run.
+
+    Args:
+        update_before_pause: Whether the next segment is queued before the pause or arrives after it.
+    """
+    reference = _run_session(force=False, update_before_pause=update_before_pause)
+    forced = _run_session(force=True, update_before_pause=update_before_pause)
+
+    assert "session" not in reference.preempted
+    assert forced.forced_at_placeholders == 1, "the forced preemption must hit the in-flight segment-ending step"
+    assert "session" in forced.preempted
+    assert forced.recomputed_from_zero, "the session is recomputed from position 0"
+    assert not forced.scheduler.has_unfinished_requests(), "the session was lost"
+    assert forced.history == reference.history, "the session keeps exactly the history of an unpreempted pause"
+    assert forced.free_blocks == forced.idle_free_blocks
+
+
 # ---------------------------------------------------------------- helpers
+
+
+def _run_session(*, force: bool, update_before_pause: bool) -> _Engine:
+    """Run an older request and a newer three-segment session; optionally preempt it as its first segment ends.
+
+    The preemption is forced through stock vLLM: the older request's allocation fails once while the session's
+    in-flight step is the last of its segment, so stock preempts the newest running request, the session.
+
+    Args:
+        force: Whether to force the preemption.
+        update_before_pause: Whether the second segment is queued before the first one ends or after it pauses.
+
+    Returns:
+        The finished engine with ``history`` (the session's prompt at every span scheduled as new data),
+        ``forced_at_placeholders`` and ``recomputed_from_zero``.
+    """
+    engine = _Engine(num_blocks=64, model=False)
+    engine.add("first", max_tokens=_MAX_TOKENS)
+    engine.add("session", max_tokens=3, resumable=True)
+    session = engine.scheduler.requests["session"]
+    manager = engine.scheduler.kv_cache_manager
+    allocate_slots = manager.allocate_slots
+    engine.forced_at_placeholders = None
+    engine.recomputed_from_zero = False
+    engine.history = []
+    segments = 2
+
+    def failing_allocate_slots(request: Any, *args: Any, **kwargs: Any) -> Any:
+        ends_segment = (
+            session.status == RequestStatus.RUNNING
+            and session.num_output_placeholders == 1
+            and session.num_output_tokens + 1 >= session.max_tokens
+        )
+        if force and engine.forced_at_placeholders is None and ends_segment and request.request_id == "first":
+            engine.forced_at_placeholders = session.num_output_placeholders
+            return None
+        return allocate_slots(request, *args, **kwargs)
+
+    manager.allocate_slots = failing_allocate_slots
+
+    def record_session_span(step: Any) -> None:
+        # A session span (the initial prompt, each resumed segment, or a recompute) reaches the worker as new data.
+        new = {req.req_id: req.num_computed_tokens for req in step.scheduled_new_reqs}
+        if "session" in new:
+            engine.history.append(list(session.prompt_token_ids))
+            engine.recomputed_from_zero |= engine.forced_at_placeholders is not None and new["session"] == 0
+
+    if update_before_pause:
+        engine.add("session", prompt=1, max_tokens=3, resumable=True)
+        segments -= 1
+    for _ in range(80):
+        if not engine.scheduler.has_unfinished_requests() and engine._in_flight is None:
+            break
+        engine.step(after_schedule=record_session_span)
+        if session.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
+            # The session paused: deliver the next segment, or close it after the last one.
+            engine.add("session", prompt=1, max_tokens=3, resumable=segments > 0)
+            segments -= 1
+    return engine
 
 
 @dataclass

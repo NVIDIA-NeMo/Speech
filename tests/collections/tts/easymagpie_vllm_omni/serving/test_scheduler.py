@@ -46,6 +46,7 @@ def test_no_stop_is_inert_for_non_resumable_requests(monkeypatch):
     """A plain HTTP request never hits a segment stop, so the override must pass
     ``super()`` through unchanged and leave request accounting untouched."""
     scheduler = object.__new__(EasyMagpieARAsyncScheduler)
+    scheduler.requests = {}
     request = SimpleNamespace(
         async_tokens_to_discard=0,
         num_computed_tokens=20,
@@ -74,6 +75,7 @@ def test_terminal_stop_without_discard_is_inert(monkeypatch):
     """HTTP requests end on a normal audio-EOS stop (not a resumable segment
     stop), so omni arms no discard and the override must not roll anything back."""
     scheduler = object.__new__(EasyMagpieARAsyncScheduler)
+    scheduler.requests = {}
     request = SimpleNamespace(
         async_tokens_to_discard=0,
         num_computed_tokens=20,
@@ -101,6 +103,7 @@ def test_terminal_stop_without_discard_is_inert(monkeypatch):
 @pytest.mark.parametrize("remaining_placeholders", [0, 1, 2])
 def test_segment_stop_discards_and_rolls_back_exact_inflight_count(monkeypatch, remaining_placeholders):
     scheduler = object.__new__(EasyMagpieARAsyncScheduler)
+    scheduler.requests = {}
     request = SimpleNamespace(
         async_tokens_to_discard=0,
         num_computed_tokens=20,
@@ -129,6 +132,7 @@ def test_segment_stop_discards_and_rolls_back_exact_inflight_count(monkeypatch, 
 
 def test_terminal_streaming_output_clears_segment_marker(monkeypatch):
     scheduler = object.__new__(EasyMagpieARAsyncScheduler)
+    scheduler.requests = {}
     request = SimpleNamespace(
         request_id="request",
         resumable=False,

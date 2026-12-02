@@ -29,7 +29,6 @@ from typing import Any
 import torch
 from easymagpie_vllm_omni.cfg_pairing import CFGPair, CFGPairingLayout, CFGPairingTransferFilter, is_cfg_hidden_id
 from easymagpie_vllm_omni.config import NO_AUDIO_FRAME
-from easymagpie_vllm_omni.connector_lifecycle import install_committed_token_dedup
 from test_cfg_concurrency import _guided, _mixed_scheduler, _plain
 from test_recompute_replay import PROMPT, ROWS, _embedding, _feedback, _fields, _live, _merge, _model, _request
 from test_sender_dedup import _adapter
@@ -187,7 +186,6 @@ class _Engine:
     def __init__(self, num_blocks: int) -> None:
         self.scheduler = _mixed_scheduler(max_num_seqs=8, num_blocks=num_blocks)
         self.adapter = _adapter()
-        install_committed_token_dedup(self.adapter)
         self.scheduler.chunk_transfer_adapter = CFGPairingTransferFilter(self.adapter)
         self.model = _model()
         self.model.arch.cfg_capability = {"version": 1}

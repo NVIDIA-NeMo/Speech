@@ -148,8 +148,16 @@ class EasyMagpieARAsyncScheduler(OmniARAsyncScheduler):
 
     def update_from_output(self, scheduler_output, model_runner_output):
         self._emp_stopped_this_step = []
+        # A session preempted while this step was in flight may pause on its result. vLLM-Omni then drops it from
+        # the waiting queue as a stopped preempted request, although the session lives on.
+        preempted_sessions = [
+            request
+            for request in self.requests.values()
+            if request.resumable and request.status == RequestStatus.PREEMPTED
+        ]
         try:
             outputs = super().update_from_output(scheduler_output, model_runner_output)
+            self._requeue_paused_sessions(preempted_sessions)
             for request, snap in self._emp_stopped_this_step:
                 # Only correct resumable stops where omni actually armed a discard.
                 if getattr(request, "async_tokens_to_discard", 0) > 0:
@@ -175,7 +183,16 @@ class EasyMagpieARAsyncScheduler(OmniARAsyncScheduler):
 
     def _update_request_as_session(self, session: Request, update: StreamingUpdate) -> None:
         outstanding_async_tokens = getattr(session, "num_output_placeholders", 0)
+        # vLLM keeps the computed output tokens of a session as prompt and drops the last sampled one, which was
+        # never fed back. A session preempted while the step ending its segment was in flight has computed nothing,
+        # so vLLM would drop its whole history. Keep what an unpreempted pause keeps, then recompute it all from
+        # position 0, as any preempted request is.
+        recompute = session.num_computed_tokens == 0 and session.num_tokens > session.num_prompt_tokens
+        if recompute:
+            session.num_computed_tokens = session.num_tokens - 1
         super()._update_request_as_session(session, update)
+        if recompute:
+            session.num_computed_tokens = 0
 
         # Upstream hardcodes one discard on resume even when multiple async
         # outputs are outstanding. Its rollback is otherwise correct, so retain
@@ -200,6 +217,20 @@ class EasyMagpieARAsyncScheduler(OmniARAsyncScheduler):
         # prompt cache hit (see Scheduler._update_waiting_for_remote_kv).
         if session.num_computed_tokens >= session.num_tokens:
             session.num_computed_tokens = session.num_tokens - 1
+
+    def _requeue_paused_sessions(self, sessions: list[Request]) -> None:
+        """Return to the head of the waiting queue the preempted sessions that paused, or resumed, on a result.
+
+        Args:
+            sessions: Resumable requests that were preempted when the result was applied.
+        """
+        for request in sessions:
+            if (
+                request.request_id in self.requests
+                and request.status in (RequestStatus.WAITING, RequestStatus.WAITING_FOR_STREAMING_REQ)
+                and request not in self.waiting
+            ):
+                self.waiting.prepend_request(request)
 
 
 def _codec_payload_frames(info, num_quantizers: int) -> int:

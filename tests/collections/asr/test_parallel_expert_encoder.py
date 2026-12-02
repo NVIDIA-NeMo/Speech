@@ -55,6 +55,7 @@ from nemo.collections.speechlm2.parts.ctc_timestamp_utils import (
     merge_prepared_batches,
 )
 from nemo.core.utils.optional_libs import TRITON_AVAILABLE
+from nemo.utils import logging
 from tests.collections.asr.ctc_timestamp_test_utils import search_streams
 
 # ``@experimental`` wraps the class in a wrapt proxy, so ``__new__`` (used to build
@@ -2016,8 +2017,9 @@ def test_fastconformer_asr_branch_with_attention_dropout_in_packed_training(monk
 
     With Triton the FastConformer branch with ``dropout_att > 0`` runs its native packed path.
     Without it the branch has no native packed form in training mode: its ``supports_sequence_packed_output``
-    says so, the PEE keeps the padded fallback it ran before the native path existed, and the step completes
-    forward and backward; in evaluation mode the native path is available again.
+    says so and the PEE refuses the step with that reason.
+    With ``allow_padded_fallback=True`` the PEE runs that branch on the padded batch,
+    and the step completes forward and backward; in evaluation mode the native path is available again.
     """
     # two heads over the 32-wide toy encoders: head dimension 16
     asr_encoder_cfg = toy_asr_encoder_cfg()
@@ -2052,6 +2054,9 @@ def test_fastconformer_asr_branch_with_attention_dropout_in_packed_training(monk
         native_calls.clear()
     monkeypatch.setattr(packed_attention_module, "TRITON_AVAILABLE", False)
     assert not encoder.asr_encoder.supports_sequence_packed_output
+    with pytest.raises(NotImplementedError, match="keeps its dropout through its Triton kernel"):
+        encoder.forward_sequence_packed(mels, lengths, spk_targets=targets)
+    encoder.allow_padded_fallback = True
     packed = encoder.forward_sequence_packed(mels, lengths, spk_targets=targets)
     assert native_calls == [] and torch.isfinite(packed.data).all()
     packed.data.square().mean().backward()
@@ -2100,10 +2105,12 @@ def test_fastconformer_asr_branch_with_full_attention_dropout_trains_packed(monk
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("diar_normalize_type", ["per_feature", "NA"])
 def test_native_packed_path_normalizes_diar_and_asr_independently_without_unpack(
     monkeypatch,
+    diar_normalize_type,
 ):
-    encoder = build_toy_packed_pe_encoder().eval()
+    encoder = build_toy_packed_pe_encoder(diar_normalize_type=diar_normalize_type).eval()
     lengths = torch.tensor([80, 53])
     mels = torch.randn(2, _MEL_FEATURES, 80)
     packed = pack_encoder_output(mels.transpose(1, 2), lengths)
@@ -2127,9 +2134,10 @@ def test_native_packed_path_normalizes_diar_and_asr_independently_without_unpack
         encoder.diarization_model.encoder,
         encoder.asr_encoder,
     ]
-    expected_diar = normalize_packed_batch(packed, "per_feature")
-    torch.testing.assert_close(calls[0][1], expected_diar.data)
-    torch.testing.assert_close(calls[1][1], expected_diar.data)
+    expected_asr = normalize_packed_batch(packed, "per_feature").data
+    expected_diar = packed.data if diar_normalize_type == "NA" else expected_asr
+    torch.testing.assert_close(calls[0][1], expected_diar)
+    torch.testing.assert_close(calls[1][1], expected_asr)
     assert torch.equal(output.lengths, torch.tensor([10, 7]))
     assert torch.isfinite(output.data).all()
 
@@ -2147,6 +2155,48 @@ def test_native_packed_output_matches_padded_two_branch_path():
     restored = unpack_encoder_output(packed, total_length=padded.shape[-1])
     valid = torch.arange(padded.shape[-1])[None, :] < padded_lengths[:, None]
     torch.testing.assert_close(restored[valid], padded.transpose(1, 2)[valid], rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("mixed_rttm", [False, True], ids=["all-missing", "missing-silent-and-observed"])
+def test_native_packed_training_preserves_missing_rttm_features_and_gradients(mixed_rttm):
+    torch.manual_seed(7)
+    diar_cfg = toy_packed_diarization_model_cfg()
+    diar_cfg.max_num_of_spks = diar_cfg.sortformer_modules.num_spks = 8
+    diar_cfg.high_resolution = True
+    diar_cfg.output_subsampling_factor = 1
+    encoder = build_toy_packed_pe_encoder(
+        diarization_model_cfg=diar_cfg,
+        diar_normalize_type="NA",
+        chunk_size_seconds=0.32,
+        speaker_feature_mode="thresholded",
+        speaker_activity_threshold=0.5,
+    ).train()
+    lengths = torch.tensor([72, 55, 103])
+    mels = torch.randn(3, _MEL_FEATURES, 103, requires_grad=True)
+    oracle_targets = torch.zeros(3, 13, 8)
+    oracle_targets[2, :8, 7] = 1.0
+    targets = torch.full_like(oracle_targets, -1.0)
+
+    inferred = encoder.forward_sequence_packed(mels, lengths)
+    oracle = encoder.forward_sequence_packed(mels, lengths, spk_targets=oracle_targets)
+    assert not torch.allclose(inferred.data[:9], oracle.data[:9])
+    if mixed_rttm:
+        targets[1:] = oracle_targets[1:]
+        expected = torch.cat((inferred.data[:9], oracle.data[9:]))
+    else:
+        expected = inferred.data
+    actual = encoder.forward_sequence_packed(mels, lengths, spk_targets=targets)
+
+    assert actual.lengths.tolist() == [9, 7, 13]
+    assert actual.cu_seqlens.tolist() == [0, 9, 16, 29]
+    torch.testing.assert_close(actual.data, expected)
+    grad_inputs = (mels, encoder.asr_norm.weight)
+    expected_grads = torch.autograd.grad(expected.square().mean(), grad_inputs)
+    actual_grads = torch.autograd.grad(actual.data.square().mean(), grad_inputs)
+    for actual_grad, expected_grad in zip(actual_grads, expected_grads):
+        assert torch.isfinite(actual_grad).all() and torch.count_nonzero(actual_grad) > 0
+        torch.testing.assert_close(actual_grad, expected_grad)
 
 
 @pytest.mark.unit
@@ -2197,6 +2247,83 @@ def test_packed_fallback_rejects_online_scope():
         encoder.forward_sequence_packed(torch.randn(1, _MEL_FEATURES, 32), torch.tensor([32]))
 
 
+_UNSUPPORTED_REASON = "This toy configuration has no sequence-packed form."
+
+
+@pytest.mark.unit
+def test_padded_fallback_of_a_branch_is_warned_once_with_the_reason(monkeypatch, caplog, request):
+    """The ASR branch reports no sequence-packed form: it runs padded, which the log says once, not per forward."""
+    # caplog reads the root logger, to which the NeMo logger propagates only in some environments:
+    # attach its handler to the NeMo logger alone, so that a record is captured exactly once
+    monkeypatch.setattr(logging._logger, "propagate", False)
+    logging._logger.addHandler(caplog.handler)
+    request.addfinalizer(lambda: logging._logger.removeHandler(caplog.handler))
+    torch.manual_seed(0)
+    encoder = build_toy_pe_encoder(allow_padded_fallback=True).eval()
+    lengths = torch.tensor([80, 53])
+    packed_input = pack_encoder_output(torch.randn(2, 80, _MEL_FEATURES), lengths)
+    targets = torch.ones(2, 10, _N_SPK)
+    with torch.no_grad():
+        native = encoder.forward_sequence_packed(packed_input, spk_targets=targets)
+    assert "no sequence-packed form" not in caplog.text
+
+    monkeypatch.setattr(logging, "once_logged", set())
+    monkeypatch.setattr(encoder.asr_encoder, "sequence_packed_unsupported_reason", lambda: _UNSUPPORTED_REASON)
+    assert not encoder.asr_encoder.supports_sequence_packed_output
+    with torch.no_grad():
+        first = encoder.forward_sequence_packed(packed_input, spk_targets=targets)
+        second = encoder.forward_sequence_packed(packed_input, spk_targets=targets)
+
+    warning = f"ConformerEncoder has no sequence-packed form in this configuration: {_UNSUPPORTED_REASON}"
+    assert caplog.text.count(warning) == 1
+    assert caplog.text.count("allow_padded_fallback=True") == 1
+    assert torch.equal(first.lengths, native.lengths) and torch.equal(first.data, second.data)
+    torch.testing.assert_close(first.data, native.data, rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.unit
+def test_padded_fallback_raises_with_the_reason_by_default(monkeypatch):
+    """Without the option, the branch without a sequence-packed form is an error; native branches still run."""
+    encoder = build_toy_pe_encoder().eval()
+    assert encoder.allow_padded_fallback is False
+    packed_input = pack_encoder_output(torch.randn(2, 80, _MEL_FEATURES), torch.tensor([80, 53]))
+    targets = torch.ones(2, 10, _N_SPK)
+    with torch.no_grad():
+        assert torch.isfinite(encoder.forward_sequence_packed(packed_input, spk_targets=targets).data).all()
+
+    monkeypatch.setattr(encoder.asr_encoder, "sequence_packed_unsupported_reason", lambda: _UNSUPPORTED_REASON)
+    with pytest.raises(NotImplementedError, match=_UNSUPPORTED_REASON) as error, torch.no_grad():
+        encoder.forward_sequence_packed(packed_input, spk_targets=targets)
+    assert "ConformerEncoder" in str(error.value) and "allow_padded_fallback=True" in str(error.value)
+
+
+@pytest.mark.unit
+def test_allow_padded_fallback_is_read_from_the_bundle_config_and_its_overrides(tmp_path, monkeypatch):
+    default = ParallelExpertEncoderPT(bundle_config()).encoder
+    assert default.allow_padded_fallback is False and default._bundle_config.allow_padded_fallback is False
+    assert ParallelExpertEncoderPT(bundle_config(allow_padded_fallback=True)).encoder.allow_padded_fallback is True
+
+    source = build_toy_pe_encoder()
+    archive = tmp_path / "bundle.nemo"
+    write_bundle(archive, bundle_config(), {f"encoder.{key}": value for key, value in source.state_dict().items()})
+    restored = ParallelExpertEncoderPT.load_from_nemo(
+        str(archive), strict=True, config_overrides={"allow_padded_fallback": True}
+    )
+    assert restored.allow_padded_fallback is True and restored._bundle_config.allow_padded_fallback is True
+
+    saved = tmp_path / "saved.nemo"
+    ParallelExpertEncoderPT.save_to_nemo(restored, str(saved), template_bundle_path=str(archive))
+    assert ParallelExpertEncoderPT.load_from_nemo(str(saved), strict=True).allow_padded_fallback is True
+    # a bad value is refused before either expert is built
+    built = []
+    monkeypatch.setattr(
+        "nemo.core.classes.common.Serialization.from_config_dict", lambda *args, **kwargs: built.append(1)
+    )
+    with pytest.raises(TypeError, match="allow_padded_fallback must be a bool"):
+        build_toy_pe_encoder(allow_padded_fallback="false")
+    assert built == []
+
+
 @pytest.mark.unit
 def test_activation_checkpointing_wraps_trainable_asr_layers_and_packed_backward():
     encoder = build_toy_packed_pe_encoder().train()
@@ -2237,6 +2364,30 @@ def test_online_inference_context_controls_dispatch_and_restores_state():
     with encoder.online_inference():
         assert encoder(audio, length)[0] == "online"
     assert encoder(audio, length)[0] == "offline"
+
+
+@pytest.mark.unit
+def test_online_scope_keeps_explicit_missing_rttm_targets_on_offline_path():
+    torch.manual_seed(0)
+    encoder = build_toy_packed_pe_encoder(
+        online_inference_length=10,
+        chunk_left_context=2,
+        chunk_right_context=2,
+    ).eval()
+    encoder._suppress_online_pbar = True
+    mels = torch.randn(2, _MEL_FEATURES, 160)
+    lengths = torch.tensor([160, 103])
+    targets = torch.full((2, 20, _N_SPK), -1.0)
+
+    with torch.no_grad():
+        offline = encoder(mels, lengths, spk_targets=targets)
+        with encoder.online_inference():
+            supplied_targets = encoder(mels, lengths, spk_targets=targets)
+            no_targets = encoder(mels, lengths)
+
+    torch.testing.assert_close(supplied_targets, offline)
+    torch.testing.assert_close(no_targets[1], offline[1])
+    assert not torch.allclose(no_targets[0][0], offline[0][0])
 
 
 @pytest.mark.unit

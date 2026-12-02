@@ -44,6 +44,67 @@ def audio_manifest(tmp_path):
     return manifest
 
 
+@pytest.fixture
+def stereo_audio_manifest(tmp_path):
+    entries = []
+    for i, length in enumerate((16000, 8000)):
+        path = tmp_path / f"stereo-{i}.wav"
+        audio = np.tile(np.array([0.125, 0.375], dtype=np.float32), (length, 1))
+        sf.write(path, audio, 16000)
+        entries.append(
+            {
+                "audio_filepath": str(path),
+                "duration": length / 16000,
+                "text": "",
+                "sampling_rate": 16000,
+                "num_channels": 2,
+            }
+        )
+    manifest = tmp_path / "stereo.jsonl"
+    manifest.write_text(''.join(json.dumps(entry) + '\n' for entry in entries))
+    return manifest
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("channel_selector,expected_value", [(None, 0.25), (0, 0.125), (1, 0.375)])
+def test_lhotse_ssl_stereo_loading(stereo_audio_manifest, monkeypatch, channel_selector, expected_value):
+    from nemo.collections.common.data.lhotse import LazyNeMoIterator, get_lhotse_dataloader_from_config
+
+    monkeypatch.delenv("USE_AIS_GET_BATCH", raising=False)
+    cuts = list(LazyNeMoIterator(stereo_audio_manifest))
+    assert len(cuts) == 2
+    for cut, length in zip(cuts, (16000, 8000)):
+        assert cut.channel == [0, 1]
+        assert cut.recording.channel_ids == [0, 1]
+        assert cut.recording.sources[0].channels == [0, 1]
+        assert cut.recording.sampling_rate == 16000
+        assert cut.recording.num_samples == length
+
+    config = OmegaConf.create(
+        {
+            "manifest_filepath": str(stereo_audio_manifest),
+            "sample_rate": 16000,
+            "batch_size": 2,
+            "shuffle": False,
+            "use_bucketing": False,
+            "num_workers": 0,
+            "pin_memory": False,
+            "fault_tolerant_audio_loading": False,
+            "channel_selector": channel_selector,
+        }
+    )
+    loader = get_lhotse_dataloader_from_config(config, global_rank=0, world_size=1, dataset=LhotseAudioNoiseDataset())
+    batch = next(iter(loader))
+    expected = torch.full((2, 16000), expected_value)
+    expected[1, 8000:] = 0
+    assert batch.audio.shape == (2, 16000)
+    torch.testing.assert_close(batch.audio, expected, rtol=0, atol=0)
+    torch.testing.assert_close(batch.noisy_audio, expected, rtol=0, atol=0)
+    torch.testing.assert_close(batch.noise, torch.zeros_like(expected), rtol=0, atol=0)
+    for lengths in (batch.audio_len, batch.noisy_audio_len, batch.noise_len):
+        assert lengths.tolist() == [16000, 8000]
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize("fault_tolerant", [False, True])
 @pytest.mark.parametrize("missing_audio", [False, True])

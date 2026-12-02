@@ -1297,11 +1297,7 @@ resume:
 * ``num_workers`` and ``world_size`` must match between save and restore (a
   hard requirement of ``StatefulDataLoader``).
 
-Every input, including ``noise_path``, must be indexed: Lhotse 2.0 removed the
-replay-based restore of streamed inputs, so the dataloader raises a ``ValueError``
-when it is built with ``use_stateful_dataloader: true`` over an input that is not
-indexed. Indexed packed-sequence loaders restore the packing pool and bucket queues
-together with their source iterator positions.
+Every input, including ``noise_path``, must be indexed; otherwise the dataloader raises an error.
 
 For the iterator graph contract itself, see Lhotse's
 `indexed manifests guide <https://lhotse.readthedocs.io/en/latest/indexed-manifests.html>`_.
@@ -1597,18 +1593,15 @@ draw the manifest is checked against the tar members, and an entry that is not i
 its position is not checkpointed. Random access needs uncompressed tars (a ``.tar.gz`` raises an error), and with
 ``shard_strategy: scatter`` each rank samples only from the entries in its own shards.
 
-Noise mixing with ``noise_path`` (``CutSet.mix``) without ``use_stateful_dataloader`` keeps the noise input as
-configured (repetition, blend weights, ``max_open_streams``). Indexed noise with a length is sampled by index.
-Indexed noise without a length (repeated or blended tarred/Shar noise), which used to fail on the first batch with
-an "infinite iterator" error, is mixed as a stream. The noise keeps its own default ``shard_seed`` (``"trng"``).
-
-With ``use_stateful_dataloader=True``, ``noise_path`` must be a single indexed source: one indexed manifest or
-Shar, which may be split into several shards. It is read once instead of repeated, because the mixer samples it by index, and its shards are shuffled with
-the data's ``shard_seed`` unless ``noise_path`` sets its own. With an integer ``shard_seed`` the mixed audio is
-reproducible and identical after a resume. Lhotse cannot checkpoint mixing from streamed noise or from a blend of
-noise sources (several ``shar_path`` or ``input_cfg`` entries, or ``max_open_streams``), so the dataloader raises a
-``ValueError`` for them; merge the noise into one indexed manifest or Shar instead. ``rir_path`` reverb draws from
-a generator that is saved with the sampler state, and it is restored exactly as well.
+Noise mixing with ``noise_path`` (``CutSet.mix``) keeps the noise input as configured (repetition, blend weights,
+``max_open_streams``). Indexed noise with a length is sampled by index. Indexed noise without a length (repeated or
+blended tarred/Shar noise), which used to fail on the first batch with an "infinite iterator" error, is mixed as a
+stream; this bug fix applies with or without ``use_stateful_dataloader``. With ``use_stateful_dataloader=True``, the
+noise shards are shuffled with the data's ``shard_seed`` unless ``noise_path`` sets its own, so with an integer
+``shard_seed`` the mixed audio is reproducible and identical after a resume. Without it, the noise keeps its own
+default ``shard_seed`` (``"trng"``), as before. With ``use_stateful_dataloader=True``,
+``noise_path`` must be one indexed source (shards are fine; blends and ``max_open_streams`` are not).
+``rir_path`` reverb draws from a generator that is saved with the sampler state, and it is restored exactly as well.
 
 Random transforms applied to the ``CutSet`` itself (``.map(...)`` in a data type parser) can't keep a checkpointed
 generator. They can seed a generator from the cut ID instead, e.g. ``random.Random(f"{seed}:{cut.id}")``, so the

@@ -193,9 +193,7 @@ that destination exactly.
 the checkpointed main-thread state.
 
 **Fix**: set `concurrent_bucketing: false` for resumable training so only the
-checkpointed path advances the iterator. Lhotse 2.0 also turns concurrent
-bucketing off for indexed inputs and logs a warning, so a stateful loader (which
-requires indexed inputs) runs synchronously even when the flag is left on.
+checkpointed path advances the iterator. Lhotse 2.0 does this automatically for indexed inputs.
 
 ## §18 - Iterable mode partitions when partition signal is missing or wrong
 

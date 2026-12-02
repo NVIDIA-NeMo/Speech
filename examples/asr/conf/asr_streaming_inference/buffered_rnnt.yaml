@@ -106,6 +106,7 @@ streaming:
   left_padding_size: 1.6                      # Left padding duration in seconds
   right_padding_size: 1.6                     # Right padding duration in seconds
   chunk_size: 4.8                             # Audio chunk size in seconds
+  exact_frame_counts: false                   # Use exactly n frames for a size of n whole model frames (false may use n + 1)
   word_boundary_tolerance: 4                  # Tolerance for word boundaries
   flush_size_in_secs: 0.0                     # Silence appended per stream so the decoder can flush its tail; 0.0 appends none
   stateful: true                              # Whether to use stateful processing

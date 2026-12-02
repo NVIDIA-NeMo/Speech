@@ -25,13 +25,16 @@ class AudioBufferer:
     It buffers the audio chunks and maintains the buffer.
     """
 
-    def __init__(self, sample_rate: int, buffer_size_in_secs: float):
+    def __init__(self, sample_rate: int, buffer_size_in_secs: float, buffer_size_in_samples: int | None = None):
         """
         Args:
             sample_rate (int): sample rate
             buffer_size_in_secs (float): buffer size in seconds
+            buffer_size_in_samples (int | None): buffer size in samples; overrides buffer_size_in_secs if given
         """
-        self.buffer_size = int(buffer_size_in_secs * sample_rate)
+        if buffer_size_in_samples is None:
+            buffer_size_in_samples = int(buffer_size_in_secs * sample_rate)
+        self.buffer_size = buffer_size_in_samples
         self.sample_buffer = torch.zeros(self.buffer_size, dtype=torch.float32)
         self.left_padding = self.buffer_size
 
@@ -79,14 +82,16 @@ class BatchedAudioBufferer:
     It buffers the audio chunks from multiple streams and returns the buffers.
     """
 
-    def __init__(self, sample_rate: int, buffer_size_in_secs: float):
+    def __init__(self, sample_rate: int, buffer_size_in_secs: float, buffer_size_in_samples: int | None = None):
         """
         Args:
             sample_rate (int): sample rate
             buffer_size_in_secs (float): buffer size in seconds
+            buffer_size_in_samples (int | None): buffer size in samples; overrides buffer_size_in_secs if given
         """
         self.sample_rate = sample_rate
         self.buffer_size_in_secs = buffer_size_in_secs
+        self.buffer_size_in_samples = buffer_size_in_samples
         self.bufferers = {}
 
     def reset(self) -> None:
@@ -119,7 +124,7 @@ class BatchedAudioBufferer:
             bufferer = self.bufferers.get(frame.stream_id, None)
 
             if bufferer is None:
-                bufferer = AudioBufferer(self.sample_rate, self.buffer_size_in_secs)
+                bufferer = AudioBufferer(self.sample_rate, self.buffer_size_in_secs, self.buffer_size_in_samples)
                 self.bufferers[frame.stream_id] = bufferer
 
             bufferer.update(frame)

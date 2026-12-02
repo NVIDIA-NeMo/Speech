@@ -237,6 +237,10 @@ class EasyMagpieCodecEncoder(nn.Module):
         super().__init__()
         self.config = config
         self.audio_encoder = MultiResolutionSTFTEncoder(config)
+        self.semantic_audio_encoder = None
+        if config.semantic_encoder_config is not None:
+            semantic = EasyMagpieCodecEncoderConfig(**config.semantic_encoder_config)
+            self.semantic_audio_encoder = MultiResolutionSTFTEncoder(semantic)
         self.reference_speaker_encoder = EasyMagpieReferenceSpeakerEncoder(
             n_layers=config.reference_speaker_encoder_n_layers,
             d_model=config.embedding_dim,
@@ -251,12 +255,14 @@ class EasyMagpieCodecEncoder(nn.Module):
         self.register_buffer("target_levels", scalar_levels.view(1, -1, 1), persistent=False)
         self.register_buffer("target_bases", target_bases.view(1, 1, -1, 1), persistent=False)
 
-    def _pad_audio(self, audio: torch.Tensor, audio_lens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _pad_audio(
+        self, audio: torch.Tensor, audio_lens: torch.Tensor, frame: int | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         if audio.ndim != 2 or audio_lens.ndim != 1 or audio.shape[0] != audio_lens.shape[0]:
             raise ValueError("audio must be [batch, samples] and audio_lens must be [batch]")
         if torch.any(audio_lens <= 0) or torch.any(audio_lens > audio.shape[1]):
             raise ValueError("audio_lens must be positive and no larger than the input waveform")
-        frame = self.config.samples_per_frame
+        frame = self.config.samples_per_frame if frame is None else frame
         padded_lens = torch.div(audio_lens + frame - 1, frame, rounding_mode="floor") * frame
         max_audio_len = int(padded_lens.max().item())
         audio = _mask_sequence(audio, audio_lens)
@@ -280,6 +286,25 @@ class EasyMagpieCodecEncoder(nn.Module):
         with _without_autocast(audio.device.type):
             padded_audio, padded_lens = self._pad_audio(audio.float(), audio_lens.long())
             encoded, encoded_lens = self.audio_encoder(padded_audio, padded_lens)
+            if self.semantic_audio_encoder is not None:
+                from easymagpie_vllm_omni.codec.resample import resample
+
+                semantic = self.config.semantic_encoder_config
+                source_rate = self.config.sample_rate
+                target_rate = int(semantic["sample_rate"])
+                # Native AudioCodecModel resamples the original waveform before
+                # padding either branch to its own (equal-duration) frame size.
+                semantic_audio = resample(audio.float(), source_rate, target_rate)
+                semantic_lens = torch.div(
+                    audio_lens.long() * target_rate + source_rate - 1, source_rate, rounding_mode="floor"
+                )
+                semantic_audio, semantic_lens = self._pad_audio(
+                    semantic_audio, semantic_lens, frame=int(semantic["samples_per_frame"])
+                )
+                semantic_encoded, semantic_encoded_lens = self.semantic_audio_encoder(semantic_audio, semantic_lens)
+                if not torch.equal(semantic_encoded_lens, encoded_lens):
+                    raise ValueError("semantic and acoustic encoder frame lengths differ")
+                encoded = torch.cat((semantic_encoded, encoded), dim=1)
             return self._quantize_and_repack(encoded.float(), encoded_lens), encoded_lens
 
     def stack_codes(self, codes: torch.Tensor, code_lens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

@@ -21,6 +21,65 @@ from easymagpie_vllm_omni.easymagpie import EasyMagpieTTSForConditionalGeneratio
 from torch import nn
 
 
+def test_semantic_codec_weights_are_routed_to_bundled_encoder():
+    from easymagpie_vllm_omni.longform_model import EasyMagpieLongformTTSForConditionalGeneration
+
+    model = EasyMagpieLongformTTSForConditionalGeneration.__new__(EasyMagpieLongformTTSForConditionalGeneration)
+    nn.Module.__init__(model)
+    assert model._remap_tts_key("semantic_audio_encoder.pre_conv.conv.weight") == (
+        "codec_encoder.semantic_audio_encoder.pre_conv.conv.weight"
+    )
+
+
+@pytest.mark.parametrize("prefill", [False, True])
+@pytest.mark.parametrize("longform", [False, True])
+def test_longform_protects_phoneme_states_without_changing_regular_predictor_execution(prefill, longform, monkeypatch):
+    model = EasyMagpieTTSForConditionalGeneration.__new__(EasyMagpieTTSForConditionalGeneration)
+    nn.Module.__init__(model)
+    model.arch = SimpleNamespace(native_v2_user_audio_prefill=longform)
+    expected = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    model._combined_embeddings = torch.zeros_like(expected)
+    model._token_stop = torch.zeros(2, dtype=torch.bool)
+    model._sample_stop = torch.zeros(2, dtype=torch.bool)
+    model._out_codes = torch.zeros(2, 16, dtype=torch.long)
+    model._dec_audio_valid = torch.ones(2, dtype=torch.long)
+    model.backbone = lambda **kwargs: expected.clone()
+    model._get_query_dispatch = lambda: (
+        (torch.empty(0, dtype=torch.long), 0, torch.tensor([1])) if prefill else (None, 0, None)
+    )
+    model._assemble_decode_embeddings = lambda *args: None
+    model._flag_audio_eos = lambda *args: None
+    observed = []
+    model.has_phoneme = True
+    model._predict_phonemes = lambda hidden, indices: observed.append(hidden.clone())
+
+    def mutate(hidden, **kwargs):
+        hidden.add_(100)
+        return torch.zeros(2, 16, dtype=torch.long)
+
+    if longform:
+        from easymagpie_vllm_omni.acoustic_predictor import EasyMagpieAcousticCodesPredictor
+        from easymagpie_vllm_omni.longform_acoustic_predictor import EasyMagpieLongformAcousticCodesPredictor
+
+        predictor = EasyMagpieLongformAcousticCodesPredictor.__new__(EasyMagpieLongformAcousticCodesPredictor)
+        nn.Module.__init__(predictor)
+        predictor.audio_eos_policy = "any"
+        predictor._generate_codes_pass = mutate
+        monkeypatch.setattr(
+            EasyMagpieAcousticCodesPredictor, "advance", lambda self, hidden, **kw: mutate(hidden, **kw)
+        )
+        model.code_predictor = predictor
+    else:
+        model.code_predictor = SimpleNamespace(requires_all_tokens=True, advance=mutate, generate_codes=mutate)
+    actual = model(torch.zeros(2, dtype=torch.long), torch.arange(2))
+    # The regular path historically passes the original storage into the
+    # predictor. Only native longform opts in to protecting that storage.
+    expected_result = expected if longform else expected + 100
+    torch.testing.assert_close(actual, expected_result)
+    assert len(observed) == 1
+    torch.testing.assert_close(observed[0], expected_result)
+
+
 def test_text_prefill_embeddings_add_phoneme_bos_at_position_three():
     model = EasyMagpieTTSForConditionalGeneration.__new__(EasyMagpieTTSForConditionalGeneration)
     nn.Module.__init__(model)

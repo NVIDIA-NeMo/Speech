@@ -57,6 +57,14 @@ def convert_encoder_state_dict(state: Mapping[str, torch.Tensor]) -> dict[str, t
     """Extract the codec encoder and materialize all weight-normalized convolutions."""
     prefix = "audio_encoder."
     encoder = {name: tensor for name, tensor in state.items() if name.startswith(prefix)}
+    semantic_prefix = "semantic_codec.audio_encoder."
+    encoder.update(
+        {
+            "semantic_audio_encoder." + name[len(semantic_prefix) :]: tensor
+            for name, tensor in state.items()
+            if name.startswith(semantic_prefix)
+        }
+    )
     if not encoder:
         raise KeyError(f"checkpoint does not contain any {prefix} weights")
 

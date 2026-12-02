@@ -233,6 +233,48 @@ class EasyMagpieGPUARModelRunner(GPUARModelRunner):
         return super()._update_streaming_request(req_id, new_req_data)
 
 
+class EasyMagpieLongformGPUARModelRunner(EasyMagpieGPUARModelRunner):
+    """Opt-in runner that retains feedback for hidden acoustic CFG companions."""
+
+    def _process_additional_information_updates(
+        self,
+        hidden_states,
+        multimodal_outputs,
+        num_scheduled_tokens_np,
+        scheduler_output,
+        combined_hidden_states=None,
+        combined_multimodal_outputs=None,
+        req_ids_filter=None,
+        req_ids=None,
+        query_start_loc_cpu=None,
+    ):
+        # Omni normally postprocesses only requests that send downstream data.
+        # A hidden CFG companion has no codec stage, but still needs its own
+        # acoustic feedback to advance the unconditional backbone correctly.
+        active = self.input_batch.req_ids if req_ids is None else req_ids
+        if req_ids_filter is not None:
+            companions = set()
+            for req_id in active:
+                request = self.requests.get(req_id)
+                params = getattr(request, "sampling_params", None)
+                extra = getattr(params, "extra_args", None) or {}
+                if extra.get("cfg_role") == "uncond":
+                    companions.add(req_id)
+            if companions:
+                req_ids_filter = set(req_ids_filter) | companions
+        return super()._process_additional_information_updates(
+            hidden_states,
+            multimodal_outputs,
+            num_scheduled_tokens_np,
+            scheduler_output,
+            combined_hidden_states=combined_hidden_states,
+            combined_multimodal_outputs=combined_multimodal_outputs,
+            req_ids_filter=req_ids_filter,
+            req_ids=req_ids,
+            query_start_loc_cpu=query_start_loc_cpu,
+        )
+
+
 class EasyMagpieGPUARWorker(GPUARWorker):
     """GPU AR worker that constructs :class:`EasyMagpieGPUARModelRunner`."""
 
@@ -264,6 +306,18 @@ class EasyMagpieGPUARWorker(GPUARWorker):
         gpu_ar_worker.GPUARModelRunner = EasyMagpieGPUARModelRunner
         try:
             return super().init_device()
+        finally:
+            gpu_ar_worker.GPUARModelRunner = original_runner_cls
+
+
+class EasyMagpieLongformGPUARWorker(EasyMagpieGPUARWorker):
+    """Dedicated longform worker; regular workers retain their original runner."""
+
+    def init_device(self):
+        original_runner_cls = gpu_ar_worker.GPUARModelRunner
+        gpu_ar_worker.GPUARModelRunner = EasyMagpieLongformGPUARModelRunner
+        try:
+            return GPUARWorker.init_device(self)
         finally:
             gpu_ar_worker.GPUARModelRunner = original_runner_cls
 

@@ -53,6 +53,35 @@ def _output(value: int):
     return {"audio_codes": torch.tensor([[value, value + 100]], dtype=torch.long)}
 
 
+def test_user_audio_warmup_does_not_discard_the_first_real_speech_frame():
+    from easymagpie_vllm_omni.longform_stage_processors import talker2code2wav_async_chunk
+
+    manager = _manager()
+    manager.config.hf_config.streaming_speech_delay = 5
+    manager.connector.config["extra"]["codec_chunk_frames"] = 1
+    request = _Request()
+    request.additional_information = {"text_prefill_num": 4, "audio_warmup_steps": 5}
+    payload = talker2code2wav_async_chunk(manager, _output(7), request)
+    assert payload is not None
+    assert payload.codes.audio.tolist() == [[7, 107]]
+
+
+def test_codec_silence_prefix_is_inserted_once_and_released_at_request_end():
+    from easymagpie_vllm_omni.longform_stage_processors import talker2code2wav_async_chunk
+
+    manager = _manager()
+    manager.config.hf_config.streaming_speech_delay = 0
+    manager.connector.config["extra"].update(codec_chunk_frames=1, codec_warmup_frames=2, codec_silence_codes=[9, 9])
+    request = _Request()
+    payloads = [talker2code2wav_async_chunk(manager, _output(value), request) for value in [3, 4, 5]]
+    request.finished = True
+    request.resumable = False
+    payloads.append(talker2code2wav_async_chunk(manager, None, request, is_finished=True))
+    rows = torch.cat([payload.codes.audio for payload in payloads if payload is not None])
+    assert rows.tolist() == [[9, 9], [9, 9], [3, 103], [4, 104], [5, 105]]
+    assert request.external_req_id not in manager._emp_codec_prefix_done
+
+
 def test_async_codec_state_stays_continuous_across_resumable_segments():
     manager = _manager()
     request = _Request()

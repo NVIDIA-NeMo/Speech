@@ -81,6 +81,130 @@ Mamba's selective-state-update kernel requires shape- and GPU-specific tuning, s
 suboptimal performance. Reuse the same Triton/vLLM cache directories across launches so repeated runs accumulate
 better kernels; for an explicit sweep, run `python scripts/tune_mamba_ssu.py --model converted_model` and restart.
 
+### Repeatable single-turn baseline
+
+Before changing continuation behavior, test the ordinary known-speaker request
+with the pinned serving stack. `Dockerfile.baseline` uses the same 0.26.0 image,
+requirements, and verified runtime patches as `Dockerfile.ci`, and additionally
+installs this package:
+
+```bash
+docker build -f tools/easymagpie_vllm_omni/Dockerfile.baseline \
+  -t easymagpie-vllm:0.26.0-baseline .
+```
+
+Use `deploy/easymagpie_baseline.yaml` for BF16 language-model inference and an
+FP32 codec. Its Stage-0 context and batching limits are both 4096. Export the
+checkpoint with `--dtype float32`; pass `--bundle-audio-encoders` if the later
+continuation experiment will need raw user audio. Export a named speaker with
+`--context_audio` and `--speaker_name megan`. Set `--context_audio_duration`
+explicitly when the full reference should be used; the conversion default is
+five seconds.
+
+Inside the GPU serving environment, run:
+
+```bash
+python tools/easymagpie_vllm_omni/scripts/smoke_single_turn.py \
+  --model /path/to/converted_model \
+  --deploy-config tools/easymagpie_vllm_omni/deploy/easymagpie_baseline.yaml \
+  --speaker-id megan --language en --out /path/to/baseline_outputs
+```
+
+The runner uses the existing single-turn protocol, with no user audio or
+previous-audio input. It performs two fresh requests in one engine, saves each
+WAV, and records initialization time, generation time, and RTF in
+`single_turn_report.json`. The model's audio-code sampler uses temperature 0.7
+and top-k 80; the outer vLLM sampling remains deterministic as in the notebook.
+Building the image and passing CPU request tests alone do not validate synthesis:
+inspect the generated speech before proceeding to continuation changes.
+
+### Sentence-by-sentence continuation (v2, opt-in)
+
+Export a v2 checkpoint with `--bundle-audio-encoders` and a fixed named speaker,
+then create a separate continuation deployment:
+
+```bash
+python tools/easymagpie_vllm_omni/scripts/prepare_longform_deployment.py \
+  --model /path/to/converted_model \
+  --base-config tools/easymagpie_vllm_omni/deploy/easymagpie_baseline.yaml \
+  --out /path/to/longform.yaml
+python tools/easymagpie_vllm_omni/scripts/synthesize_longform.py \
+  --model /path/to/converted_model --deploy-config /path/to/longform.yaml \
+  --text-file /path/to/text.txt --speaker-id megan --language en \
+  --out /path/to/longform_outputs
+```
+
+`build_longform_prompt` accepts separate `user_audio` and `previous_audio`
+parameters. User audio is exactly 0.4 seconds of silence. Each subsequent
+request receives only the preceding sentence's generated waveform as
+`previous_audio`; it is encoded into assistant audio embeddings, independently
+of the fixed speaker reference. The prompt explicitly labels audio roles with
+`mm_processor_kwargs={"audio_roles": ["previous", "user"]}` (only `"user"`
+on the first sentence). The processor and model require
+`hf_overrides.enable_previous_audio=true` for this new role; ordinary requests
+retain their existing behavior.
+
+Longform uses the separate `pipeline: easymagpie_longform` topology,
+`EasyMagpieLongformGPUARWorker`, and `EasyMagpieLongformAcousticCodesPredictor`.
+The regular model, predictor, architecture, multimodal processor, codec, and
+chunk sender implementations are unchanged. Native prefill and codec overrides
+live in dedicated longform modules selected only by this pipeline.
+The launcher sets
+`EASYMAGPIE_ENABLE_LONGFORM=1` before registering the plugin or creating engines.
+Custom direct-API clients must set that variable before importing vLLM and
+registering the plugin, and use the generated longform deployment. Use
+`EasyMagpieLongformOmniArch` from `longform_config` when building prompts directly.
+Run this deployment in its own process: acoustic CFG requires upstream process-wide
+scheduler hooks. Regular deployments leave the variable unset and continue
+using `pipeline: easymagpie`, their original workers, and their existing model
+and codec defaults. Neither converted model files nor base deployment files
+are modified by the longform deployment generator.
+
+The runner splits only at sentence endings, preserves commas, includes the
+language tag, and uses a fresh request ID and empty model caches each turn.
+`native_v2_user_audio_prefill=true` matches the native v2 blank prefix and
+raw-user edge-frame crop. Four target warmup rows are prefetched; the fifth
+runs autoregressively with the first predicted phoneme. That non-speech step
+is discarded by the sender, while every generated speech frame is retained.
+Previous-audio embeddings reconstruct the native audio-only turn prefix,
+including its user-speaking boundary; the previous decoded EOS tail is excluded
+only from history, without trimming the output waveform.
+Raw audio items are encoded independently at their own lengths. The codec's
+noncausal replicate padding makes a short user-silence clip's tokens depend on
+batch padding when it is encoded together with a longer previous sentence.
+The opt-in deployment uses native CFG 2.5, with synchronized conditional and
+unconditional requests and guidance applied at every acoustic-code head. Both
+histories receive the same sampled codes; phonemes come from the conditional
+backbone. The unconditional history drops the reference, target text, phonemes,
+and user waveform while retaining audio inputs. Set `--cfg-scale 1` on the
+deployment generator for an unguided comparison. Ordinary single-turn requests
+retain their existing unguided behavior.
+
+The deployment uses strict-majority EOS: more than half the codebooks
+ends the sentence; minority EOS frames are redrawn with EOS forbidden. It uses
+eager Stage-0 execution for this retry path. The codec decodes five native
+silence-code warmup frames per request and excludes only that decoded prefix;
+the final EOS frame is decoded as native silence. There are no fades, filters,
+tail cleanup, or generated-speech token trims. `turns.json` records exact join
+sample offsets, text, and per-sentence timings; `joined.wav` is a direct
+concatenation of generated sentences.
+
+This recipe currently uses one concurrent parent request (two internal model
+sequences with CFG) and matching codec input and
+output sample rates. The previous waveform must fit the exported raw-audio
+duration limit (30 seconds by default); increase `--max-audio-seconds` when
+exporting if complete sentences need a longer limit. The serving sampler uses
+temperature 0.7 and top-k 80; `--temperature` overrides acoustic sampling for
+controlled comparisons. The language model runs in BF16 and the codec in FP32;
+native FP32 inference is not numerically identical.
+
+Longform continuation does not guarantee transcript fidelity. In a 65-sentence
+75.5k-checkpoint test with the Megan reference, one sentence replayed the
+reference recording's words. The same failure was present in the earlier native
+continuation output and persisted in lower-temperature vLLM retries. Automated
+waveform and same-code codec checks cannot guarantee the absence of perceptible
+clicks; listen to the output as well as checking the transcript.
+
 ### Quick start — offline synthesis
 
 See the [`offline_demo.ipynb`](../../tutorials/tts/easymagpie_vllm_omni/offline_demo.ipynb) tutorial to check how

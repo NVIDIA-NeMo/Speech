@@ -406,6 +406,7 @@ def build_config(
     # ── EasyMagpie scalars (read by EasyMagpieOmniArch.from_hf_config) ──
     config["text_vocab_size"] = vocab_size
     config["text_eos_id"] = int(model.eos_id)
+    config["cfg_unk_token_id"] = int(getattr(model, "cfg_unk_token_id", model.eos_id + 1))
     config["use_multiturn_dataset"] = bool(cfg.get("use_multiturn_dataset", False))
     config["condition_on_user_speech"] = bool(cfg.get("condition_on_user_speech", False))
     config["use_user_speaking_token"] = bool(cfg.get("use_user_speaking_token", False))
@@ -736,6 +737,9 @@ def convert(args) -> None:
         max_audio_seconds=args.max_audio_seconds,
         codec_num_levels_per_group=num_levels_per_group,
     )
+    if args.bundle_audio_encoders:
+        model._generate_codec_silence_buffer()
+        config["codec_silence_codes"] = model._codec_sil_codes_buffer.detach().long().reshape(-1).cpu().tolist()
     encoder_path = convert_codec_artifacts(
         args.codec_model_path,
         args.outdir,

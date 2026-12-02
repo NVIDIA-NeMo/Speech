@@ -38,6 +38,7 @@ class EasyMagpieCodecEncoderConfig(PretrainedConfig):
         kernel_size: int = 3,
         activation: str = "lrelu",
         pad_mode: str = "replicate",
+        semantic_encoder_config: dict | None = None,
         original_num_codebooks: int = 5,
         original_num_levels_per_group: list[int] | None = None,
         num_codebooks: int = 8,
@@ -76,6 +77,7 @@ class EasyMagpieCodecEncoderConfig(PretrainedConfig):
         self.kernel_size = int(kernel_size)
         self.activation = activation
         self.pad_mode = pad_mode
+        self.semantic_encoder_config = semantic_encoder_config
         self.original_num_codebooks = int(original_num_codebooks)
         self.original_num_levels_per_group = list(
             [4] * 8 if original_num_levels_per_group is None else original_num_levels_per_group
@@ -141,10 +143,19 @@ class EasyMagpieCodecEncoderConfig(PretrainedConfig):
             raise ValueError(f"codec encoder pad_mode must be 'replicate', got {self.pad_mode!r}")
         original_dim = self.original_num_codebooks * len(self.original_num_levels_per_group)
         target_dim = self.num_codebooks * len(self.num_levels_per_group)
-        if self.output_dim != original_dim or self.output_dim != target_dim:
+        semantic_dim = 0
+        if self.semantic_encoder_config is not None:
+            semantic = EasyMagpieCodecEncoderConfig(**self.semantic_encoder_config)
+            if semantic.semantic_encoder_config is not None:
+                raise ValueError("nested semantic codec encoders are not supported")
+            if semantic.samples_per_frame * self.sample_rate != self.samples_per_frame * semantic.sample_rate:
+                raise ValueError("semantic and acoustic encoder frame rates must match")
+            semantic_dim = semantic.output_dim
+        combined_dim = self.output_dim + semantic_dim
+        if combined_dim != original_dim or combined_dim != target_dim:
             raise ValueError(
-                "output_dim must equal both FSQ layouts, got "
-                f"{self.output_dim}, {self.original_num_codebooks} * "
+                "combined encoder output_dim must equal both FSQ layouts, got "
+                f"{combined_dim}, {self.original_num_codebooks} * "
                 f"{len(self.original_num_levels_per_group)}, and "
                 f"{self.num_codebooks} * {len(self.num_levels_per_group)}"
             )

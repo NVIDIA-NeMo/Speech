@@ -116,10 +116,23 @@ def build_encoder_config(nemo_config: dict, args: argparse.Namespace) -> EasyMag
     validate_encoder_config(encoder_config, quantizer_config)
     downsample_filters = list(encoder_config.get("down_sample_filter_list", []))
     downsample_rates = list(encoder_config.get("down_sample_rate_list", [2] * len(downsample_filters)))
+    semantic_encoder_config = None
+    semantic_codec = nemo_config.get("semantic_codec")
+    if semantic_codec is not None:
+        if semantic_codec.get("semantic_codec") is not None:
+            raise ValueError("nested semantic codec encoders are not supported")
+        quantizer = semantic_codec["vector_quantizer"]
+        semantic_args = argparse.Namespace(
+            num_codebooks=int(quantizer["num_groups"]),
+            num_levels_per_group=list(quantizer["num_levels_per_group"]),
+            frame_stacking_factor=1,
+        )
+        semantic_encoder_config = build_encoder_config(semantic_codec, semantic_args).to_dict()
     return EasyMagpieCodecEncoderConfig(
         sample_rate=int(nemo_config["sample_rate"]),
         samples_per_frame=int(nemo_config["samples_per_frame"]),
         output_dim=int(encoder_config["out_dim"]),
+        semantic_encoder_config=semantic_encoder_config,
         resolutions=[list(value) for value in encoder_config["resolutions"]],
         resolution_filters=list(encoder_config["resolution_filter_list"]),
         downsample_filters=downsample_filters,
@@ -135,11 +148,12 @@ def build_encoder_config(nemo_config: dict, args: argparse.Namespace) -> EasyMag
     )
 
 
-def restore_speech_encoder(encoder_config: dict, state: dict[str, torch.Tensor]) -> torch.nn.Module:
+def restore_speech_encoder(
+    encoder_config: dict, state: dict[str, torch.Tensor], prefix: str = "audio_encoder."
+) -> torch.nn.Module:
     """Instantiate and strictly restore the canonical Speech encoder."""
     from hydra.utils import instantiate
 
-    prefix = "audio_encoder."
     encoder_state = {name.removeprefix(prefix): tensor for name, tensor in state.items() if name.startswith(prefix)}
     encoder = instantiate(encoder_config)
     encoder.load_state_dict(encoder_state, strict=True)
@@ -154,6 +168,11 @@ def convert_encoder_checkpoint(
     """Validate and save the optional standalone encoder checkpoint."""
     config = build_encoder_config(nemo_config, args)
     encoder = restore_speech_encoder(nemo_config["audio_encoder"], state)
+    if nemo_config.get("semantic_codec") is not None:
+        semantic = restore_speech_encoder(
+            nemo_config["semantic_codec"]["audio_encoder"], state, prefix="semantic_codec.audio_encoder."
+        )
+        del semantic
     converted = convert_encoder_state_dict(state)
     parameter_count = sum(parameter.numel() for parameter in converted.values())
     del encoder

@@ -684,14 +684,10 @@ as shown below we can update this config prior to restoring the model.
 Allowed Config Targets
 ~~~~~~~~~~~~~~~~~~~~~~
 
-The ``_target_`` entries of a model config are instantiated when the model is built or restored,
-so a ``.nemo`` file from an untrusted source could otherwise run arbitrary code when it is loaded.
-NeMo therefore only instantiates targets from its own namespaces and from a short list of libraries
-(``torch.nn``, ``torch.optim``, ``lightning.pytorch``, ``torchmetrics`` and a few more),
-and refuses every other target with ``UnsafeTargetError``.
-
-To use modules from another package you installed yourself, for example a custom attention block,
-name the package in the environment variable ``NEMO_ALLOWED_TARGET_PREFIXES`` (comma-separated module prefixes),
+NeMo instantiates a ``_target_`` of a model config only from its own namespaces and a short list of libraries,
+so that a ``.nemo`` file from an untrusted source cannot run arbitrary code; every other target raises ``UnsafeTargetError``.
+To use a class or function of another package, for example a custom attention block,
+name the package in the environment variable ``NEMO_ALLOWED_TARGET_PREFIXES`` (comma-separated module names)
 or call :func:`~nemo.core.classes.common.add_allowed_target_prefixes` before the model is built:
 
 .. code-block:: Python
@@ -701,9 +697,8 @@ or call :func:`~nemo.core.classes.common.add_allowed_target_prefixes` before the
     add_allowed_target_prefixes("my_blocks")
     model = ModelPT.restore_from('/path/to/model.nemo')
 
-Only classes and functions defined under an added prefix are instantiated;
-an attribute path that leads out of the package stays blocked.
-Trust only packages you would import yourself.
+A config can then call every class and function defined in that package, with arguments of its choosing,
+so add only packages you trust with every config and ``.nemo`` file you load.
 
 Register Artifacts
 ------------------

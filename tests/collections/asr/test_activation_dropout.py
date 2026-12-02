@@ -526,6 +526,57 @@ class TestBroadcastActivationDropout:
 
 @requires_cuda
 @pytest.mark.gpu
+class TestActivationDropoutDevice:
+    """The kernels launch on the device of their tensors, not on the current CUDA device."""
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("broadcast", [False, True])
+    def test_every_launch_makes_the_device_of_the_tensors_current(self, broadcast, monkeypatch):
+        entered = []
+
+        class RecordingDevice(torch.cuda.device):
+            def __init__(self, device):
+                entered.append(torch.device(device))
+                super().__init__(device)
+
+        x = torch.randn(3, 5, 8, device="cuda:0", requires_grad=True)
+        weight = torch.randn(4, 8, device="cuda:0", requires_grad=True)
+        monkeypatch.setattr(torch.cuda, "device", RecordingDevice)
+        out = activation_dropout_linear(x, "squared_relu", 0.5, weight, None, broadcast=broadcast)
+        launches = len(entered)
+        # the forward kernel, and the mask kernel of the broadcast mask
+        assert launches == (2 if broadcast else 1)
+        out.sum().backward()
+        # the backward recomputes the hidden and runs the backward kernel
+        assert len(entered) == launches + 2
+        assert set(entered) == {x.device}
+
+    @pytest.mark.unit
+    @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires at least 2 CUDA devices")
+    @pytest.mark.parametrize("broadcast", [False, True])
+    def test_on_a_device_that_is_not_current(self, broadcast):
+        assert torch.cuda.current_device() == 0
+        device = torch.device("cuda:1")
+        torch.manual_seed(3)
+        x = torch.randn(3, 5, 8, device=device, requires_grad=True)
+        weight = torch.randn(4, 8, device=device, requires_grad=True)
+        seed = _seed(11)
+        out = activation_dropout_linear(x, "squared_relu", 0.5, weight, None, broadcast=broadcast, seed=seed)
+        keep = activation_dropout_mask((3, 8) if broadcast else tuple(x.shape), 0.5, seed, device)
+        assert keep.device == device
+        if broadcast:
+            keep = keep[:, None, :]
+        expected = torch.nn.functional.linear(torch.relu(x).square() * keep / 0.5, weight)
+        torch.testing.assert_close(out, expected)
+        grads = torch.autograd.grad(out.sum(), [x, weight])
+        expected_grads = torch.autograd.grad(expected.sum(), [x, weight])
+        for grad, expected_grad in zip(grads, expected_grads):
+            torch.testing.assert_close(grad, expected_grad)
+        assert torch.cuda.current_device() == 0
+
+
+@requires_cuda
+@pytest.mark.gpu
 class TestActivationDropoutEdgeCases:
     @pytest.mark.unit
     @pytest.mark.parametrize("seed", [7, 2**31 + 7, -1, 2**32 + 5])

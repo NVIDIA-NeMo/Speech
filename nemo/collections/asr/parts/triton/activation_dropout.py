@@ -184,8 +184,10 @@ def activation_dropout_mask(shape: tuple[int, ...], p: float, seed: Tensor, devi
     mask = torch.empty(shape, dtype=torch.bool, device=device)
     numel = mask.numel()
     if numel:
-        # the kernels read and write the booleans as bytes: Triton's one-bit pointers are not reliable
-        _mask_kernel[(triton.cdiv(numel, BLOCK),)](mask.view(torch.uint8), seed, numel, p, BLOCK=BLOCK)
+        # the kernels read and write the booleans as bytes: Triton's one-bit pointers are not reliable;
+        # Triton launches on the current CUDA device, so the device of the tensors is made current
+        with torch.cuda.device(device):
+            _mask_kernel[(triton.cdiv(numel, BLOCK),)](mask.view(torch.uint8), seed, numel, p, BLOCK=BLOCK)
     return mask
 
 
@@ -311,16 +313,20 @@ class _ActivationDropoutLinear(torch.autograd.Function):
 
 
 def _launch(kernel, x: Tensor, keep: Tensor | None, sequence_ids: Tensor | None, rows_per_sequence: int, **tensors):
-    """Launch a kernel over ``x``: flat tiles for the per-element mask, one program per row and column tile otherwise."""
+    """Launch a kernel over ``x``: flat tiles for the per-element mask, one program per row and column tile otherwise.
+
+    Triton launches on the current CUDA device, so the device of ``x`` is made current for the launch.
+    """
     numel = x.numel()
     if not numel:
         return
     width = x.shape[-1] if x.ndim else 1
     common = dict(numel=numel, width=width, rows_per_sequence=rows_per_sequence, BLOCK=BLOCK, **tensors)
     if keep is None:
-        kernel[(triton.cdiv(numel, BLOCK),)](
-            Keep=None, SeqIds=None, num_sequences=0, BROADCAST=False, HAS_IDS=False, **common
-        )
+        with torch.cuda.device(x.device):
+            kernel[(triton.cdiv(numel, BLOCK),)](
+                Keep=None, SeqIds=None, num_sequences=0, BROADCAST=False, HAS_IDS=False, **common
+            )
         return
     if keep.dtype != torch.bool or keep.ndim != 2 or keep.shape[1] != width:
         raise ValueError(
@@ -332,14 +338,15 @@ def _launch(kernel, x: Tensor, keep: Tensor | None, sequence_ids: Tensor | None,
     ):
         raise ValueError(f"{rows} rows of {rows_per_sequence} per sequence do not match the {keep.shape[0]} masks.")
     grid = (rows, triton.cdiv(width, BLOCK))
-    kernel[grid](
-        Keep=keep.view(torch.uint8),
-        SeqIds=sequence_ids,
-        num_sequences=keep.shape[0],
-        BROADCAST=True,
-        HAS_IDS=sequence_ids is not None,
-        **common,
-    )
+    with torch.cuda.device(x.device):
+        kernel[grid](
+            Keep=keep.view(torch.uint8),
+            SeqIds=sequence_ids,
+            num_sequences=keep.shape[0],
+            BROADCAST=True,
+            HAS_IDS=sequence_ids is not None,
+            **common,
+        )
 
 
 @torch.library.custom_op("nemo_asr::activation_dropout_fwd", mutates_args=(), device_types="cuda")

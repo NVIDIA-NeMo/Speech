@@ -749,7 +749,8 @@ class ConformerFeedForward(nn.Module):
     (:mod:`nemo.collections.asr.parts.triton.activation_dropout`) for the activations the kernel implements:
     the pre-activation is the one tensor of width ``d_ff`` saved for the backward,
     instead of the activation output, the mask and the second linear layer's input.
-    The other activations, a replaced ``dropout`` or ``linear2`` module, evaluation (also of the dropout alone)
+    The other activations, a replaced ``dropout`` or ``linear2`` module, a hook on ``activation``, ``dropout``
+    or ``linear2`` (the fused path does not call the three modules), evaluation (also of the dropout alone)
     and other devices run the modules one after the other.
     """
 
@@ -811,6 +812,9 @@ class ConformerFeedForward(nn.Module):
             return None
         if type(self.linear2) is not nn.Linear:
             return None
+        # the fused path does not call the three modules, so their hooks would not run
+        if _has_hooks(self.activation) or _has_hooks(self.dropout) or _has_hooks(self.linear2):
+            return None
         return fused_activation_name(self.activation)
 
     def reset_parameters_ff(self):
@@ -822,6 +826,21 @@ class ConformerFeedForward(nn.Module):
             if self.use_bias:
                 nn.init.uniform_(self.linear1.bias, -ffn1_max, ffn1_max)
                 nn.init.uniform_(self.linear2.bias, -ffn2_max, ffn2_max)
+
+
+def _has_hooks(module: nn.Module) -> bool:
+    """Whether calling the module runs any hook, of the module or global: the condition of ``nn.Module.__call__``."""
+    module_hooks = torch.nn.modules.module
+    return bool(
+        module._forward_hooks
+        or module._forward_pre_hooks
+        or module._backward_hooks
+        or module._backward_pre_hooks
+        or module_hooks._global_forward_hooks
+        or module_hooks._global_forward_pre_hooks
+        or module_hooks._global_backward_hooks
+        or module_hooks._global_backward_pre_hooks
+    )
 
 
 def apply_dropout(dropout: nn.Module, x: torch.Tensor, context: PackedAttentionContext | None) -> torch.Tensor:

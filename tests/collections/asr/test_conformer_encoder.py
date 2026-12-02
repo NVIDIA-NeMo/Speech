@@ -319,6 +319,47 @@ class TestConformerFeedForwardActivationDropout:
     @pytest.mark.run_only_on('GPU')
     @pytest.mark.unit
     @pytest.mark.skipif(not TRITON_AVAILABLE, reason="requires Triton")
+    @pytest.mark.parametrize("name", ["activation", "dropout", "linear2"])
+    @pytest.mark.parametrize(
+        "kind", ["forward", "forward_pre", "full_backward", "full_backward_pre", "legacy_backward", "global_forward"]
+    )
+    def test_a_hook_on_a_fused_module_runs(self, name, kind):
+        """With a hook on the activation, the dropout or the second linear layer the modules are called."""
+        module = ConformerFeedForward(16, 64, 0.5, activation="squared_relu").cuda().train()
+        target = getattr(module, name)
+        x = torch.randn(3, 7, 16, device="cuda", requires_grad=True)
+        assert module._fused_activation(module.linear1(x)) == "squared_relu"
+        calls = []
+        if kind == "forward":
+            # the hook replaces the output of its module, which the output of the block must show
+            handle = target.register_forward_hook(lambda mod, args, out: calls.append(mod) or out * 0)
+        elif kind == "forward_pre":
+            handle = target.register_forward_pre_hook(lambda mod, args: calls.append(mod))
+        elif kind == "full_backward":
+            handle = target.register_full_backward_hook(lambda mod, grad_in, grad_out: calls.append(mod))
+        elif kind == "full_backward_pre":
+            handle = target.register_full_backward_pre_hook(lambda mod, grad_out: calls.append(mod))
+        elif kind == "legacy_backward":
+            handle = target.register_backward_hook(lambda mod, grad_in, grad_out: calls.append(mod))
+        else:
+            handle = torch.nn.modules.module.register_module_forward_hook(
+                lambda mod, args, out: calls.append(mod) if mod is target else None
+            )
+        try:
+            assert module._fused_activation(module.linear1(x)) is None
+            out = module(x)
+            out.sum().backward()
+        finally:
+            handle.remove()
+        assert calls == [target]
+        if kind == "forward":
+            expected = module.linear2.bias.expand_as(out) if name != "linear2" else torch.zeros_like(out)
+            torch.testing.assert_close(out, expected)
+        assert module._fused_activation(module.linear1(x)) == "squared_relu"
+
+    @pytest.mark.run_only_on('GPU')
+    @pytest.mark.unit
+    @pytest.mark.skipif(not TRITON_AVAILABLE, reason="requires Triton")
     def test_the_fused_path_stands_in_for_the_plain_modules_only(self):
         """Dropout zero, a float64 module, a replaced dropout or linear layer run the modules as they are."""
         x = torch.randn(3, 7, 16, device="cuda", requires_grad=True)

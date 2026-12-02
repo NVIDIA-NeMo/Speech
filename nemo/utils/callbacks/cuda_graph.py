@@ -33,6 +33,7 @@
 #    can also lead to silent failure.
 
 import functools
+import inspect
 import os
 import time
 from dataclasses import dataclass
@@ -227,6 +228,22 @@ def get_training_step(state):
     return training_step
 
 
+def get_training_step_signature_source(step):
+    """Return the level of the step's decorator chain whose signature says whether the step takes the batch index.
+
+    A level with ``*args`` and no parameter for the index does not say it and is skipped.
+    """
+    seen = set()
+    while id(step) not in seen:
+        seen.add(id(step))
+        spec = inspect.getfullargspec(step)
+        undecided = spec.varargs is not None and len(spec.args) <= 2 and "batch_idx" not in spec.args
+        if not undecided or not callable(getattr(step, "__wrapped__", None)):
+            break
+        step = step.__wrapped__
+    return getattr(step, "__func__", step)
+
+
 def get_amp_autocast_init(state):
     """Create the replacement of ``torch.autocast.__init__`` that turns the cache off unless the caller asks for it."""
 
@@ -375,10 +392,8 @@ class CUDAGraphCallback(Callback):
         # Save model outputs to static buffer for PL states reconstruct
         pl_module.__orig_training_step__ = pl_module.training_step
         training_step = get_training_step(self.state)
-        # Lightning reads the signature one decorator level down to decide whether it passes the batch index
-        original = pl_module.__orig_training_step__
-        original = getattr(original, "__wrapped__", original)
-        functools.update_wrapper(training_step, getattr(original, "__func__", original))
+        # Lightning reads this signature to decide whether it passes the batch index
+        functools.update_wrapper(training_step, get_training_step_signature_source(pl_module.training_step))
         pl_module.training_step = MethodType(training_step, pl_module)
 
         # Capture CUDA graph from model forward propagation to optimizer step

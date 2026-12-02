@@ -15,15 +15,16 @@
 
 import functools
 import inspect
+from collections import OrderedDict
 from types import MethodType, SimpleNamespace
 
 import pytest
 import torch
 import torch._dynamo
 from lightning.pytorch import LightningModule
+from lightning.pytorch.loops.training_epoch_loop import _TrainingEpochLoop
 from lightning.pytorch.utilities import CombinedLoader
 from lightning.pytorch.utilities.compile import from_compiled
-from lightning.pytorch.utilities.signature_utils import is_param_in_hook_signature
 from torch.utils.data import DataLoader, TensorDataset
 
 from nemo.utils.callbacks import cuda_graph as cuda_graph_module
@@ -35,12 +36,26 @@ class _Module(LightningModule):
         return {"loss": batch.sum() + batch_idx}
 
 
-class _BatchOnlyModule(LightningModule):
-    def training_step(self, batch):
-        return {"loss": batch.sum()}
+class _RecordingModule(LightningModule):
+    """Records the batch index that its step and a decorator of the step receive."""
+
+    def __init__(self):
+        super().__init__()
+        self.step_indices = []
+        self.decorator_indices = []
 
 
-def _decorated(step):
+def _indexed(self, batch, batch_idx):
+    self.step_indices.append(batch_idx)
+    return {"loss": batch.sum()}
+
+
+def _batch_only(self, batch):
+    self.step_indices.append(None)
+    return {"loss": batch.sum()}
+
+
+def _forwards(step):
     @functools.wraps(step)
     def wrapper(*args, **kwargs):
         return step(*args, **kwargs)
@@ -48,22 +63,21 @@ def _decorated(step):
     return wrapper
 
 
-class _DecoratedBatchOnlyModule(LightningModule):
-    @_decorated
-    def training_step(self, batch):
-        return {"loss": batch.sum()}
+def _forwards_named(step):
+    @functools.wraps(step)
+    def wrapper(self, batch, *args, **kwargs):
+        return step(self, batch, *args, **kwargs)
+
+    return wrapper
 
 
-class _TwiceDecoratedBatchOnlyModule(LightningModule):
-    @_decorated
-    @_decorated
-    def training_step(self, batch):
-        return {"loss": batch.sum()}
+def _consumes_index(step):
+    @functools.wraps(step)
+    def wrapper(self, batch, batch_idx):
+        self.decorator_indices.append(batch_idx)
+        return step(self, batch)
 
-
-def _compiled_batch_only_module():
-    """The module as ``Trainer.fit`` prepares a compiled one: its steps wrapped by Dynamo."""
-    return from_compiled(torch.compile(_BatchOnlyModule(), backend="eager"))
+    return wrapper
 
 
 def _copy_on_the_host(src):
@@ -123,37 +137,53 @@ class TestCUDAGraphCallbackPatches:
 
     @pytest.mark.unit
     @pytest.mark.parametrize(
-        "make_module, parameters, step_args, loss",
+        "step, compiled, step_index, decorator_indices",
         [
-            (_Module, ["batch", "batch_idx"], (torch.ones(2), 3), 5.0),
-            (_BatchOnlyModule, ["batch"], (torch.ones(2),), 2.0),
-            (_DecoratedBatchOnlyModule, ["batch"], (torch.ones(2),), 2.0),
-            # Lightning reads the inner decorator here and passes the index, with or without the callback
-            (_TwiceDecoratedBatchOnlyModule, ["batch"], (torch.ones(2),), 2.0),
-            (_compiled_batch_only_module, ["batch"], (torch.ones(2),), 2.0),
+            pytest.param(_indexed, False, 3, [], id="indexed"),
+            pytest.param(_batch_only, False, None, [], id="batch-only"),
+            pytest.param(_forwards(_batch_only), False, None, [], id="forwarded"),
+            pytest.param(_forwards(_forwards(_batch_only)), False, None, [], id="forwarded-twice"),
+            pytest.param(_forwards_named(_batch_only), False, None, [], id="forwarded-named-batch"),
+            pytest.param(_forwards(_forwards_named(_batch_only)), False, None, [], id="forwarded-twice-named-batch"),
+            pytest.param(_forwards(_forwards(_indexed)), False, 3, [], id="forwarded-twice-indexed"),
+            pytest.param(_batch_only, True, None, [], id="compiled"),
+            pytest.param(_forwards(_batch_only), True, None, [], id="compiled-forwarded"),
+            pytest.param(_indexed, True, 3, [], id="compiled-indexed"),
+            pytest.param(_consumes_index(_batch_only), False, None, [3], id="index-consumed"),
+            pytest.param(_forwards(_consumes_index(_batch_only)), False, None, [3], id="forwarded-index-consumed"),
+            pytest.param(_consumes_index(_batch_only), True, None, [3], id="compiled-index-consumed"),
         ],
     )
-    def test_wrapped_training_step_keeps_the_signature_lightning_reads(
-        self, monkeypatch, make_module, parameters, step_args, loss
+    def test_lightning_passes_the_batch_index_only_where_it_is_taken(
+        self, monkeypatch, step, compiled, step_index, decorator_indices
     ):
-        """Lightning decides on the batch index as it does without the callback."""
+        """Forwarding wrappers keep a batch-only step working; a decorator that takes the index gets it."""
         monkeypatch.setenv("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
-        # the static-buffer loader and the output copy need CUDA; the signature and the forwarding do not
+        # the static-buffer loader and the output copy need CUDA; the arguments Lightning builds do not
         monkeypatch.setattr(cuda_graph_module, "StaticBufferLoader", lambda loader: loader)
         monkeypatch.setattr(cuda_graph_module, "struct_copy_one", _copy_on_the_host)
-        module = make_module()
+        module = type("_StepModule", (_RecordingModule,), {"training_step": step})()
+        if compiled:
+            # the module as ``Trainer.fit`` prepares a compiled one: its steps wrapped by Dynamo
+            module = from_compiled(torch.compile(module, backend="eager"))
         loader = DataLoader(TensorDataset(torch.zeros(2, 1)), batch_size=1)
         fit_loop = SimpleNamespace(_combined_loader=CombinedLoader(loader), _data_fetcher=_Fetcher())
-        trainer = SimpleNamespace(fit_loop=fit_loop, optimizers=[], lr_scheduler_configs=[])
+        trainer = SimpleNamespace(fit_loop=fit_loop, optimizers=[], lr_scheduler_configs=[], lightning_module=module)
         original = module.training_step
-        takes_index = is_param_in_hook_signature(original, "batch_idx", min_args=2)
         callback = CUDAGraphCallback(capture_iteration=12)
+        torch._dynamo.reset()
         callback.on_train_start(trainer, module)
         try:
-            assert is_param_in_hook_signature(module.training_step, "batch_idx", min_args=2) is takes_index
-            assert list(inspect.signature(module.training_step).parameters) == parameters
-            assert float(module.training_step(*step_args)["loss"]) == loss
+            # the arguments of the step as the training loop builds and passes them
+            kwargs = _TrainingEpochLoop._build_kwargs(
+                SimpleNamespace(trainer=trainer), OrderedDict(), torch.ones(2), 3
+            )
+            assert float(module.training_step(*kwargs.values())["loss"]) == 2.0
+            assert callback.state.output is not None
         finally:
             callback.on_train_end(trainer, module)
+            torch._dynamo.reset()
+        assert module.step_indices == [step_index]
+        assert module.decorator_indices == decorator_indices
         assert module.training_step == original
         assert fit_loop._combined_loader._iterables is loader

@@ -481,8 +481,8 @@ class TestSequencePackedInterCTC:
     @pytest.mark.parametrize(
         "lengths",
         [
-            (64, 9, 40, 3, 0),  # 3 input frames leave no encoder frame, as the empty utterance
-            (4, 3, 0, 5, 1),  # one encoder frame or none per utterance
+            (64, 9, 40, 3, 0),  # 16, 3, 10, 1 and 0 encoder frames
+            (4, 3, 0, 5, 1),  # 1, 1, 0, 2 and 1 encoder frames
         ],
     )
     @pytest.mark.parametrize(
@@ -680,6 +680,37 @@ class TestSequencePackedInterCTC:
                 AccessMixin.set_access_enabled(access_enabled=False, guid=model.model_guid)
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("strategy", ["greedy", "greedy_batch"])
+    def test_wer_follows_the_labels_of_the_packed_capture(self, strategy):
+        """With the padded hypotheses of a layer as references its WER is zero, which wrong labels would not give."""
+        padded_model, packed_model = _padded_and_packed_models(strategy=strategy)
+        features, lengths, _, _ = _interctc_batch((64, 9, 40))
+        AccessMixin.set_access_enabled(access_enabled=True, guid=padded_model.model_guid)
+        try:
+            padded_model.eval().encoder(audio_signal=features, length=lengths)
+            log_probs, capture_lengths = padded_model.get_captured_interctc_tensors()[1]
+        finally:
+            AccessMixin.reset_registry(padded_model)
+            AccessMixin.set_access_enabled(access_enabled=False, guid=padded_model.model_guid)
+        # greedy CTC decoding by hand: merge repeated labels, then drop the blank, the last class
+        blank = len(PACKED_VOCABULARY)
+        references = []
+        for frames, length in zip(log_probs.argmax(dim=-1), capture_lengths):
+            merged = torch.unique_consecutive(frames[:length])
+            references.append(merged[merged != blank])
+        targets = torch.nn.utils.rnn.pad_sequence(references, batch_first=True)
+        target_lengths = torch.tensor([len(reference) for reference in references])
+        assert int(target_lengths.min()) > 0
+        for model, packed in ((padded_model, False), (packed_model, True)):
+            _, metrics = _interctc_step(
+                model.eval(), features, lengths, targets, target_lengths, packed=packed, compute_loss=False
+            )
+            assert float(metrics["inter_wer_l1"]) == 0.0
+            assert float(metrics["inter_wer_denom_l1"]) > 0
+            # the other layer decodes to other labels
+            assert float(metrics["inter_wer_l0"]) > 0
+
+    @pytest.mark.unit
     def test_metrics_without_loss_match_padded(self):
         """Validation without the loss: the WER metrics alone, with their prefix."""
         padded_model, packed_model = _padded_and_packed_models()
@@ -775,7 +806,7 @@ class TestSequencePackedInterCTC:
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 class TestSequencePackedInterCTCCuda:
-    """The FastConformer layout (``dw_striding`` by 8, ``rel_pos``) with InterCTC, as the trainings run it."""
+    """The FastConformer layout (``dw_striding`` by 8, ``rel_pos``) with InterCTC."""
 
     OPTIONS = {
         "subsampling": "dw_striding",
@@ -812,13 +843,14 @@ class TestSequencePackedInterCTCCuda:
             padded_loss, padded_metrics = _interctc_step(padded_model, *batch, packed=False, compute_wer=False)
             packed_loss, packed_metrics = _interctc_step(packed_model, *batch, packed=True, compute_wer=False)
         assert packed_loss.dtype == torch.float32
-        torch.testing.assert_close(packed_loss, padded_loss, rtol=2e-2, atol=2e-2)
+        # measured 4e-4 relative
+        torch.testing.assert_close(packed_loss, padded_loss, rtol=3e-3, atol=0)
         for name, value in padded_metrics.items():
-            torch.testing.assert_close(packed_metrics[name], value, rtol=2e-2, atol=2e-2, msg=name)
+            torch.testing.assert_close(packed_metrics[name], value, rtol=3e-3, atol=0, msg=name)
         padded_loss.backward()
         packed_loss.backward()
         # bf16 rounds differently in the padded and the packed kernels and small gradients carry that noise in full,
-        # so the gradients are compared as one vector: measured 2.3e-3, the same as without InterCTC
+        # so the gradients are compared as one vector: measured 2e-3, the same as without InterCTC
         padded_parameters = dict(padded_model.named_parameters())
         difference = reference_norm = 0.0
         for name, parameter in packed_model.named_parameters():

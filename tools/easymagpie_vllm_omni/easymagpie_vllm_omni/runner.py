@@ -232,10 +232,6 @@ class EasyMagpieGPUARModelRunner(GPUARModelRunner):
 
         return super()._update_streaming_request(req_id, new_req_data)
 
-
-class EasyMagpieLongformGPUARModelRunner(EasyMagpieGPUARModelRunner):
-    """Opt-in runner that retains feedback for hidden acoustic CFG companions."""
-
     def _process_additional_information_updates(
         self,
         hidden_states,
@@ -306,18 +302,6 @@ class EasyMagpieGPUARWorker(GPUARWorker):
         gpu_ar_worker.GPUARModelRunner = EasyMagpieGPUARModelRunner
         try:
             return super().init_device()
-        finally:
-            gpu_ar_worker.GPUARModelRunner = original_runner_cls
-
-
-class EasyMagpieLongformGPUARWorker(EasyMagpieGPUARWorker):
-    """Dedicated longform worker; regular workers retain their original runner."""
-
-    def init_device(self):
-        original_runner_cls = gpu_ar_worker.GPUARModelRunner
-        gpu_ar_worker.GPUARModelRunner = EasyMagpieLongformGPUARModelRunner
-        try:
-            return GPUARWorker.init_device(self)
         finally:
             gpu_ar_worker.GPUARModelRunner = original_runner_cls
 

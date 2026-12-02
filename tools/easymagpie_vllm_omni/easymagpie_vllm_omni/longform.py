@@ -8,7 +8,7 @@ import uuid
 
 import numpy as np
 
-from easymagpie_vllm_omni.longform_config import EasyMagpieLongformOmniArch as EasyMagpieOmniArch
+from easymagpie_vllm_omni.config import EasyMagpieOmniArch
 
 
 def build_longform_prompt(
@@ -19,6 +19,7 @@ def build_longform_prompt(
     conditioning_rows: int,
     user_audio: tuple[np.ndarray, int],
     previous_audio: tuple[np.ndarray, int] | None = None,
+    previous_audio_tokens: list[list[int]] | np.ndarray | None = None,
     language: str = "en",
     temperature: float = 0.7,
     cfg_scale: float = 1.0,
@@ -37,6 +38,13 @@ def build_longform_prompt(
     silence = _validate_audio(user_audio, arch)
     if silence[0].size != round(0.4 * arch.codec_input_sample_rate) or np.count_nonzero(silence[0]):
         raise ValueError("longform user_audio must be exactly 0.4 seconds of silence")
+    if previous_audio is not None and previous_audio_tokens is not None:
+        raise ValueError("Provide either previous_audio or previous_audio_tokens, not both")
+    previous_rows = 0
+    if previous_audio_tokens is not None:
+        arch.require_previous_audio_prefill()
+        normalized = _normalize_previous_audio_tokens(previous_audio_tokens, arch)
+        previous_rows = normalized.shape[0] + 2 * arch.streaming_speech_delay
     audio, roles = [], []
     if previous_audio is not None:
         arch.require_previous_audio_prefill()
@@ -47,10 +55,10 @@ def build_longform_prompt(
     from easymagpie_vllm_omni.cfg import validate_cfg_scale
 
     cfg_scale = validate_cfg_scale(cfg_scale)
-    if cfg_scale > 1 and not arch.native_v2_user_audio_prefill:
+    if cfg_scale > 1 and not arch.longform:
         raise ValueError("CFG requires the native v2 user-audio layout")
     prompt = {
-        "prompt_token_ids": [0] * conditioning_rows + [arch.audio_input_token_id] * len(audio),
+        "prompt_token_ids": [0] * (conditioning_rows + previous_rows) + [arch.audio_input_token_id] * len(audio),
         "multi_modal_data": {"audio": audio},
         "mm_processor_kwargs": {"audio_roles": roles},
         "additional_information": {
@@ -64,6 +72,8 @@ def build_longform_prompt(
             "reset_codec_on_segment": True,
         },
     }
+    if previous_audio_tokens is not None:
+        prompt["additional_information"]["previous_audio_tokens"] = np.asarray(previous_audio_tokens).tolist()
     if cfg_scale > 1:
         prompt["additional_information"].update(
             cfg_role="cond",
@@ -134,3 +144,27 @@ def _validate_audio(audio, arch):
     if waveform.size > arch.max_audio_seconds * arch.codec_input_sample_rate:
         raise ValueError("audio exceeds the exported max_audio_seconds")
     return np.ascontiguousarray(waveform), int(rate)
+
+
+def _normalize_previous_audio_tokens(tokens, arch):
+    """Validate time-major generated codec frames and materialize their native EOS tail.
+
+    A terminal all-codebook EOS is optional. It represents the silence frame
+    decoded at the end of the preceding turn, which is excluded from history.
+    """
+    codes = np.asarray(tokens)
+    if codes.ndim != 2 or codes.shape[1] != arch.num_stacked_codebooks or not codes.shape[0]:
+        raise ValueError("previous_audio_tokens must be non-empty [frames, codebooks]")
+    if not np.issubdtype(codes.dtype, np.integer):
+        raise ValueError("previous_audio_tokens must contain integer codec indices")
+    eos = np.all(codes[-1] == arch.audio_eos_id)
+    speech = codes[:-1] if eos else codes
+    if not speech.shape[0] or np.any(speech < 0) or np.any(speech >= arch.codebook_size):
+        raise ValueError("previous_audio_tokens contains invalid/interior control tokens")
+    maximum = arch.codec_num_frames(round(arch.max_audio_seconds * arch.codec_input_sample_rate))
+    if speech.shape[0] + 1 > maximum:
+        raise ValueError("previous_audio_tokens exceeds the exported max_audio_seconds")
+    silence = np.asarray(arch.codec_silence_codes, dtype=np.int64)[None]
+    if silence.shape != (1, arch.num_stacked_codebooks):
+        raise ValueError("previous_audio_tokens requires exported native codec silence codes")
+    return np.concatenate((speech.astype(np.int64, copy=False), silence), axis=0)

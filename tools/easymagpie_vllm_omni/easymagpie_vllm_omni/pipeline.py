@@ -22,9 +22,6 @@ its HF architecture or an explicit ``pipeline: …`` deployment setting.
   prediction only (no in-engine Code2Wav). Use this to benchmark and develop
   EasyMagpie LM in isolation; select it with ``pipeline: easymagpie_lm``.
 """
-from copy import deepcopy
-from dataclasses import replace
-
 from vllm_omni.config.stage_config import PipelineConfig, StageExecutionType, StagePipelineConfig
 
 _PROC = "easymagpie_vllm_omni.stage_processors"
@@ -63,6 +60,7 @@ EASYMAGPIE_PIPELINE = PipelineConfig(
             # non-resumable single-shot HTTP requests.
             scheduler_cls="easymagpie_vllm_omni.scheduler.EasyMagpieARAsyncScheduler",
             async_chunk_process_next_stage_input_func=f"{_PROC}.talker2code2wav_async_chunk",
+            prompt_expand_func="easymagpie_vllm_omni.cfg.expand_cfg_prompts",
             custom_process_next_stage_input_func=f"{_PROC}.talker2code2wav_full_payload",
             sampling_constraints={
                 "detokenize": False,
@@ -87,21 +85,6 @@ EASYMAGPIE_PIPELINE = PipelineConfig(
     ),
 )
 
-EASYMAGPIE_LONGFORM_PIPELINE = replace(
-    deepcopy(EASYMAGPIE_PIPELINE),
-    model_type="easymagpie_longform",
-    model_arch="EasyMagpieLongformTTSForConditionalGeneration",
-    hf_architectures=(),
-    stages=(
-        replace(
-            deepcopy(EASYMAGPIE_PIPELINE.stages[0]),
-            model_arch="EasyMagpieLongformTTSForConditionalGeneration",
-            async_chunk_process_next_stage_input_func="easymagpie_vllm_omni.longform_stage_processors.talker2code2wav_async_chunk",
-            prompt_expand_func="easymagpie_vllm_omni.cfg.expand_cfg_prompts",
-        ),
-        replace(deepcopy(EASYMAGPIE_PIPELINE.stages[1]), model_arch="EasyMagpieLongformCodecForConditionalGeneration"),
-    ),
-)
 
 EASYMAGPIE_LM_PIPELINE = PipelineConfig(
     model_type="easymagpie_lm",

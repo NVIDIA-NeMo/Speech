@@ -44,6 +44,7 @@ from easymagpie_vllm_omni.codec.encoder import EasyMagpieCodecEncoder
 from easymagpie_vllm_omni.codec.encoder_config import EasyMagpieCodecEncoderConfig
 from easymagpie_vllm_omni.config import NO_AUDIO_FRAME, EasyMagpieOmniArch
 from easymagpie_vllm_omni.multimodal import (
+    _AUDIO_OUTPUT_PREVIOUS,
     EasyMagpieDummyInputsBuilder,
     EasyMagpieMultiModalProcessor,
     EasyMagpieProcessingInfo,
@@ -330,6 +331,26 @@ class EasyMagpieTTSForConditionalGeneration(
             from easymagpie_vllm_omni.timestamp_observer import V2TimestampObserver
 
             self._timestamp_observer = V2TimestampObserver(self, vllm_config)
+        if arch.longform:
+            from weakref import WeakMethod
+
+            from easymagpie_vllm_omni.cfg import validate_cfg_scale
+
+            hf_config = vllm_config.model_config.hf_config
+            self.cfg_scale = validate_cfg_scale(getattr(hf_config, "easymagpie_cfg_scale", 1.0))
+            self.cfg_unk_token_id = int(
+                getattr(
+                    hf_config,
+                    "cfg_unk_token_id",
+                    self.arch.resolved_text_eos_id(self.text_embedding.num_embeddings) + 1,
+                )
+            )
+            if self.cfg_scale > 1 and not self.arch.longform:
+                raise ValueError("Acoustic CFG requires longform=true")
+            if self.cfg_scale > 1 and not 0 <= self.cfg_unk_token_id < self.text_embedding.num_embeddings:
+                raise ValueError("cfg_unk_token_id is outside the exported text embedding table")
+            self._cfg_query_info = {}
+            self.code_predictor.cfg_pair_provider = WeakMethod(self._take_cfg_pairs)
 
     # ------------------------------------------------------------------
     # Embedding helpers
@@ -427,12 +448,18 @@ class EasyMagpieTTSForConditionalGeneration(
             raise TypeError("audio_output_kinds must be a tensor or list")
         if output_kinds.numel() != lengths.numel():
             raise ValueError(f"Got {output_kinds.numel()} audio outputs but {lengths.numel()} audio lengths")
-        if torch.any((output_kinds != _AUDIO_OUTPUT_USER) & (output_kinds != _AUDIO_OUTPUT_REFERENCE)):
+        if torch.any(
+            (output_kinds != _AUDIO_OUTPUT_USER)
+            & (output_kinds != _AUDIO_OUTPUT_REFERENCE)
+            & (output_kinds != _AUDIO_OUTPUT_PREVIOUS)
+        ):
             raise ValueError("audio_output_kinds contains an unsupported internal value")
         if torch.any(output_kinds == _AUDIO_OUTPUT_REFERENCE):
             self.arch.ensure_reference_audio_available()
         if torch.any(output_kinds == _AUDIO_OUTPUT_USER):
             self.arch.require_user_audio_prefill()
+        if torch.any(output_kinds == _AUDIO_OUTPUT_PREVIOUS):
+            self.arch.require_previous_audio_prefill()
         if self.codec_encoder is None:
             raise RuntimeError("The converted EasyMagpie artifact does not contain the configured audio encoders")
 
@@ -464,11 +491,27 @@ class EasyMagpieTTSForConditionalGeneration(
                 start = int(batch_lengths[item_index].item()) - original_len if is_short_user else 0
                 audio_batch[item_index, start : start + original_len].copy_(source[:original_len])
 
-        encoded = self.codec_encoder(
-            audio_batch,
-            batch_lengths,
-            audio_frame_embedder=self.code_predictor.embed_audio_frame,
-        )
+        separate_items = bool(getattr(self.arch, "longform", False))
+        if separate_items:
+            # The noncausal codec encoder uses replicate padding. Padding a
+            # short item to another item's duration changes its boundary
+            # features even with a length mask. Native continuation encodes
+            # the silent user clip independently of the previous sentence.
+            encoded_items = [
+                self.codec_encoder(
+                    audio_batch[index : index + 1, : int(length)],
+                    batch_lengths[index : index + 1],
+                    audio_frame_embedder=self.code_predictor.embed_audio_frame,
+                )
+                for index, length in enumerate(batch_lengths.tolist())
+            ]
+            encoded = encoded_items[0]
+        else:
+            encoded = self.codec_encoder(
+                audio_batch,
+                batch_lengths,
+                audio_frame_embedder=self.code_predictor.embed_audio_frame,
+            )
         profile_codes = torch.full(
             (1, self.num_codebooks),
             self.arch.audio_user_speaking_id,
@@ -481,14 +524,38 @@ class EasyMagpieTTSForConditionalGeneration(
             raise RuntimeError("Codec tower did not return reference-speaker embeddings for every audio item")
         outputs: list[torch.Tensor] = []
         for item_index, output_kind in enumerate(output_kinds.tolist()):
+            encoded_index = 0 if separate_items else item_index
+            if separate_items:
+                encoded = encoded_items[item_index]
             if output_kind == _AUDIO_OUTPUT_REFERENCE:
-                num_rows = int(encoded.reference_speaker_embedding_lens[item_index].item())
-                output = encoded.reference_speaker_embeddings[item_index, :num_rows].to(
+                num_rows = int(encoded.reference_speaker_embedding_lens[encoded_index].item())
+                output = encoded.reference_speaker_embeddings[encoded_index, :num_rows].to(
                     self._combined_embeddings.dtype
                 )
+            elif output_kind == _AUDIO_OUTPUT_PREVIOUS:
+                num_frames = int(encoded.acoustic_lens[encoded_index].item())
+                item_codes = encoded.acoustic_codes[encoded_index, :, :num_frames].T.long()
+                history = self.code_predictor.embed_audio_frame(item_codes)
+                if getattr(self.arch, "longform", False):
+                    output = self._build_previous_audio_rows(item_codes)
+                    outputs.append(output.to(self._combined_embeddings.dtype))
+                    continue
+                bos_codes = torch.full_like(item_codes[:1], self.arch.audio_bos_id)
+                bos = self.code_predictor.embed_audio_frame(bos_codes)
+                # Assistant history uses the generated-audio channel only.
+                # It does not replace the speaker reference or carry user-speaking flags.
+                output = torch.cat((bos, history), dim=0).to(self._combined_embeddings.dtype)
             else:
-                num_frames = int(encoded.acoustic_lens[item_index].item())
-                item_codes = encoded.acoustic_codes[item_index, :, :num_frames].T.long()
+                num_frames = int(encoded.acoustic_lens[encoded_index].item())
+                item_codes = encoded.acoustic_codes[encoded_index, :, :num_frames].T.long()
+                if getattr(self.arch, "longform", False):
+                    user_rows = self._build_native_user_audio_rows(item_codes)
+                    blank = user_rows.new_zeros((self.speech_delay, self.embedding_dim))
+                    # Leave the last cropped user row for autoregressive
+                    # decoding: it consumes the first predicted phoneme.
+                    output = torch.cat((blank, user_rows[:-1]), dim=0)
+                    outputs.append(output.to(self._combined_embeddings.dtype))
+                    continue
                 user_embedding = self.code_predictor.embed_audio_frame(item_codes)
                 user_embedding = torch.cat((torch.zeros_like(user_embedding[:1]), user_embedding), dim=0)
                 output = (user_embedding + profile_embedding).to(self._combined_embeddings.dtype)
@@ -883,6 +950,18 @@ class EasyMagpieTTSForConditionalGeneration(
             info_dict = dict(info_dict, _omni_is_prefill=False)
 
         start = self._batch_slot_offset(input_ids, start)
+        role = info_dict.get("cfg_role")
+        query_info = getattr(self, "_cfg_query_info", None)
+        if query_info is not None:
+            for index in list(query_info):
+                if start <= index < start + span_len:
+                    query_info.pop(index)
+            if role is not None:
+                from easymagpie_vllm_omni.cfg import validate_cfg_scale
+
+                if role not in {"cond", "uncond"} or not info_dict.get("cfg_pair_id"):
+                    raise ValueError("Invalid CFG role or missing pair ID")
+                query_info[start] = (info_dict["cfg_pair_id"], role, validate_cfg_scale(info_dict["cfg_scale"]))
         observer = getattr(self, '_timestamp_observer', None)
         if info_dict.get('return_timestamps') and observer is None:
             raise ValueError('Start the V2 server with hf_overrides.easymagpie_timestamps=true for timestamps')
@@ -898,6 +977,13 @@ class EasyMagpieTTSForConditionalGeneration(
             result = self._preprocess_prefill(input_ids, input_embeds, span_len, device, info_dict)
         else:
             result = self._preprocess_decode(input_ids, start, device, info_dict)
+        if query_info is not None and role == "uncond":
+            if bool(info_dict["_omni_is_prefill"]):
+                result = (result[0], self._unconditional_prefill(result[1], info_dict), result[2])
+            else:
+                self._dec_text_mask[start] = 0
+                if self.has_phoneme:
+                    self._dec_phoneme_valid[start] = 0
         if observer is not None:
             observer.register_query(input_ids, info_dict, result[2], start)
         return result
@@ -921,6 +1007,7 @@ class EasyMagpieTTSForConditionalGeneration(
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
         self._maybe_set_code_sampling_params(info_dict)
         # Absolute position within this request's retained Stage-0 state.
+        user_prefill_steps = self.speech_delay - int(getattr(getattr(self, "arch", None), "longform", False))
         offset = int(info_dict["_omni_num_computed_tokens"])
         text_tokens = list(info_dict.get("text_tokens") or [])
         text_tokens_changed = False
@@ -964,7 +1051,7 @@ class EasyMagpieTTSForConditionalGeneration(
             decode_offset = (
                 0
                 if conditioning_len == 0
-                else (self.speech_delay if has_user_audio else int(info_dict.get("text_prefill_num", 0) or 0))
+                else (user_prefill_steps if has_user_audio else int(info_dict.get("text_prefill_num", 0) or 0))
             )
         elif reference_prefilled:
             # Process a later user-audio turn in the same request. Reference conditioning
@@ -987,7 +1074,7 @@ class EasyMagpieTTSForConditionalGeneration(
                 span_len=span_len,
                 prompt_len=prompt_len,
             )
-            decode_offset = self.speech_delay
+            decode_offset = user_prefill_steps
             has_user_audio = True
         else:
             # Load the precomputed speaker embedding selected by speaker_id.
@@ -1011,7 +1098,7 @@ class EasyMagpieTTSForConditionalGeneration(
                     span_len=span_len,
                     prompt_len=prompt_len,
                 )
-                decode_offset = self.speech_delay
+                decode_offset = user_prefill_steps
             else:
                 target_prefill = self._build_text_prefill_embeds(device, conditioning.dtype, info_dict)
                 prefill_embeds = (
@@ -1025,6 +1112,21 @@ class EasyMagpieTTSForConditionalGeneration(
                     "[task?] + speaker frames + context-text tokens + text_prefill_num."
                 )
                 decode_offset = int(info_dict.get("text_prefill_num", 0) or 0)
+
+        previous_tokens = info_dict.get("previous_audio_tokens")
+        if previous_tokens is not None:
+            from easymagpie_vllm_omni.longform import _normalize_previous_audio_tokens
+
+            self.arch.require_previous_audio_prefill()
+            codes = torch.as_tensor(_normalize_previous_audio_tokens(previous_tokens, self.arch), device=device)
+            history = self._build_previous_audio_rows(codes).to(take.dtype)
+            current_user_rows = 2 * self.speech_delay - 1
+            if not has_user_audio or prompt_len - conditioning_len != len(history) + current_user_rows:
+                raise ValueError("previous_audio_tokens requires its reserved history rows and silent user audio")
+            low = max(offset, conditioning_len)
+            high = min(offset + span_len, conditioning_len + len(history))
+            if high > low:
+                take[low - offset : high - offset] = history[low - conditioning_len : high - conditioning_len]
 
         info_update: dict[str, Any] = {"decode_offset": decode_offset}
         if uses_raw_reference and conditioning_len > 0:
@@ -1138,7 +1240,8 @@ class EasyMagpieTTSForConditionalGeneration(
         overlay(context_rows, context_start)
         if has_user_audio:
             warmup = self._build_user_audio_warmup_embeds(device, dtype, text_tokens)
-            overlay(warmup, prompt_len - self.speech_delay, add=True)
+            prefilled = self.speech_delay - int(getattr(self.arch, "longform", False))
+            overlay(warmup[:prefilled], prompt_len - prefilled, add=True)
         else:
             target_prefill = self._build_text_prefill_embeds(device, dtype, info_dict)
             overlay(target_prefill, conditioning_len)
@@ -1156,6 +1259,10 @@ class EasyMagpieTTSForConditionalGeneration(
         """Return whether this request chunk contains appended user-audio rows."""
         if not self.arch.condition_on_user_speech or prompt_len <= legacy_prompt_len:
             return False
+        if getattr(self.arch, "longform", False):
+            # A fresh continuation can schedule only reserved token-history
+            # rows before reaching the final user's multimodal placeholder.
+            return True
         # The first scheduling chunk can contain only the ordinary context
         # prefix. Every later audio chunk contains the expanded placeholder.
         # Checking it prevents a later text-only streaming update from being
@@ -1190,12 +1297,12 @@ class EasyMagpieTTSForConditionalGeneration(
             count = prefix_end - offset
             take[:count].copy_(conditioning[offset:prefix_end])
 
-        # Native inference executes the final ``speech_delay`` user rows as
-        # prefill-like warmup steps with the first target-text tokens. vLLM can
-        # causally prefill these rows together. The only approximation is that
-        # the final warmup row cannot consume the phoneme predicted by its
-        # predecessor until vLLM supports an interleaved prefill callback.
-        warmup_start = prompt_len - self.speech_delay
+        # The native opt-in prefills only the deterministic warmup rows. Its
+        # final user row runs through ordinary autoregressive decoding so it
+        # consumes the phoneme predicted by the preceding BOS row. The legacy
+        # path retains its original all-rows-at-once prefill behavior.
+        prefilled = self.speech_delay - int(getattr(getattr(self, "arch", None), "longform", False))
+        warmup_start = prompt_len - prefilled
         overlap_start = max(offset, warmup_start)
         overlap_end = min(offset + span_len, prompt_len)
         if overlap_end > overlap_start:
@@ -1591,6 +1698,18 @@ class EasyMagpieTTSForConditionalGeneration(
                 self._dec_audio_valid[start] = 1
 
         inputs_embeds_out = torch.zeros((1, self.embedding_dim), device=device, dtype=self._combined_embeddings.dtype)
+        if (
+            getattr(self.arch, "longform", False)
+            and info_dict.get("user_audio_prefilled")
+            and decode_offset == self.speech_delay - 1
+        ):
+            # Native v2's final user row has zero cropped audio, the learned
+            # USER_SPEAKING input, target token 4, and predicted phoneme 1.
+            # Keep acoustic output masked until the next USER_SPEAKING_END row.
+            profile = torch.full(
+                (1, self.num_codebooks), self.arch.audio_user_speaking_id, device=device, dtype=torch.long
+            )
+            inputs_embeds_out += self.code_predictor.embed_audio_frame(profile).to(inputs_embeds_out.dtype)
         return input_ids, inputs_embeds_out, info_update
 
     def prepare_decode_batch(self, rows: list[tuple[int, dict[str, Any]]], device: torch.device) -> None:
@@ -1765,6 +1884,7 @@ class EasyMagpieTTSForConditionalGeneration(
     # HF Nemotron-H naming + Mamba/MoE packing). The TTS submodules are copied
     # manually.
     _TTS_PREFIX_MAP = {
+        "semantic_audio_encoder.": "codec_encoder.semantic_audio_encoder.",
         "audio_encoder.": "codec_encoder.audio_encoder.",
         "reference_speaker_encoder.": "codec_encoder.reference_speaker_encoder.",
         "local_transformer.": "code_predictor.local_transformer.",
@@ -1875,3 +1995,75 @@ class EasyMagpieTTSForConditionalGeneration(
 
         logger.info("Loaded %d weights for EasyMagpieTTSForConditionalGeneration", len(loaded))
         return loaded
+
+    def _build_previous_audio_rows(self, codes: torch.Tensor) -> torch.Tensor:
+        """Reconstruct native assistant history, excluding only its decoded EOS tail."""
+        silence = codes.new_tensor(self.arch.codec_silence_codes)[None].expand(self.speech_delay, -1)
+        user_rows = self._build_native_user_audio_rows(silence)
+        end = self.code_predictor.embed_audio_frame(torch.full_like(codes[:1], self.arch.audio_user_speaking_end_id))
+        history = self.code_predictor.embed_audio_frame(codes[:-1])
+        return torch.cat((torch.zeros_like(user_rows), user_rows, end, history), dim=0)
+
+    def _build_native_user_audio_rows(self, codes: torch.Tensor) -> torch.Tensor:
+        """Match v2's raw-user edge crop, restored timeline, and audio input shift."""
+        rows = self.code_predictor.embed_audio_frame(codes).clone()
+        rows[0].zero_()
+        rows[-1].zero_()
+        profile = self.code_predictor.embed_audio_frame(torch.full_like(codes[:1], self.arch.audio_user_speaking_id))
+        rows += profile
+        rows[0] = self.code_predictor.embed_audio_frame(torch.full_like(codes[:1], self.arch.audio_bos_id))[0]
+        return rows
+
+    def _take_cfg_pairs(self, predict, positions):
+        """Consume query metadata only for the opt-in acoustic predictor."""
+        from easymagpie_vllm_omni.cfg import collect_cfg_pairs
+
+        try:
+            if predict is None:
+                return []
+            pairs = collect_cfg_pairs(self._cfg_query_info, predict.nonzero().flatten().tolist())
+            for cond, uncond, _ in pairs:
+                if int(positions[cond].item()) != int(positions[uncond].item()):
+                    raise RuntimeError("CFG companions have different cache positions")
+                if not torch.equal(self._dec_audio_codes[cond], self._dec_audio_codes[uncond]):
+                    raise RuntimeError("CFG companions have different previous-audio feedback")
+            return pairs
+        finally:
+            self._cfg_query_info.clear()
+
+    def _unconditional_prefill(self, rows, info):
+        """Drop reference/text/phonemes/user waveform, preserving native audio inputs."""
+        if not getattr(self.arch, "longform", False):
+            raise ValueError("Unconditional prefill requires the native v2 user-audio layout")
+        conditioning = int(info["conditioning_rows"])
+        prompt_len = int(info["_omni_prompt_len"])
+        offset = int(info["_omni_num_computed_tokens"])
+        current_rows = 2 * self.speech_delay - 1
+        previous_rows = prompt_len - conditioning - current_rows
+        if conditioning <= 0 or previous_rows < 0:
+            raise ValueError("Invalid conditional/unconditional prompt layout")
+        result = rows.clone()
+
+        def overlay(source, absolute_start):
+            low, high = max(offset, absolute_start), min(offset + len(rows), absolute_start + len(source))
+            if high > low:
+                result[low - offset : high - offset] = source[low - absolute_start : high - absolute_start].to(
+                    result.dtype
+                )
+
+        token = torch.tensor([self.cfg_unk_token_id], device=rows.device, dtype=torch.long)
+        overlay(self.text_embedding(token).expand(conditioning, -1), 0)
+        codes = torch.full(
+            (self.speech_delay, self.num_codebooks),
+            self.arch.audio_user_speaking_id,
+            device=rows.device,
+            dtype=torch.long,
+        )
+        codes[0].fill_(self.arch.audio_bos_id)
+        profile = self.code_predictor.embed_audio_frame(codes)
+        if previous_rows:
+            if previous_rows <= 2 * self.speech_delay:
+                raise ValueError("Previous-audio CFG prefix is incomplete")
+            overlay(profile, conditioning + self.speech_delay)
+        overlay(profile[:-1], prompt_len - (self.speech_delay - 1))
+        return result

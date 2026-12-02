@@ -63,6 +63,8 @@ class EasyMagpieCodecForConditionalGeneration(nn.Module):
             # AutoConfig registration is process-global and some inspection
             # paths may deserialize a generic PretrainedConfig first.
             config = EasyMagpieCodecConfig(**config.to_dict())
+        if bool(getattr(config, "longform", False)):
+            _configure_native_codec(config, config)
         self.config = config
         self.vllm_config = vllm_config
         self.codec = PackedEasyMagpieCodec(
@@ -137,6 +139,7 @@ class EasyMagpieCodecForConditionalGeneration(nn.Module):
                     f"scheduled {scheduled_frames} placeholders for request {index}, "
                     f"but its codec payload has {rows.shape[0]} frames"
                 )
+            rows = _replace_terminal_control(rows, self.config)
             packed.append(rows)
             frame_counts.append(int(rows.shape[0]))
             valid_sample_counts.append(self._valid_sample_count(rows))
@@ -177,12 +180,12 @@ class EasyMagpieCodecForConditionalGeneration(nn.Module):
         request_token_spans: list[tuple[int, int]] | None = None,
         **_: Any,
     ) -> OmniOutput:
-        del positions, intermediate_tensors, inputs_embeds
+        del intermediate_tensors, inputs_embeds
         if input_ids is None:
             input_ids = torch.empty((0,), dtype=torch.long, device=self.vllm_config.device_config.device)
 
         if codec_codes is not None:
-            source_codes = codec_codes.to(dtype=torch.long)
+            source_codes = _replace_terminal_control(codec_codes.to(dtype=torch.long), self.config)
             valid_sample_counts = [self._valid_sample_count(source_codes)]
             codes = source_codes.to(device=input_ids.device, non_blocking=True)
             frame_counts = [int(codes.shape[0])]
@@ -212,9 +215,14 @@ class EasyMagpieCodecForConditionalGeneration(nn.Module):
         groups = getattr(self, "_codec_groups", None)
         packed_audio = self.codec(codes) if groups is None else groups.run(codes, frame_counts)
         outputs: list[torch.Tensor] = []
+        skip_samples = (
+            _prefix_skip_samples(self.config, positions, frame_counts, request_token_spans)
+            if codec_codes is not None or runtime_additional_information
+            else [0] * len(frame_counts)
+        )
         offset = 0
-        for frames, valid_samples in zip(frame_counts, valid_sample_counts, strict=True):
-            outputs.append(packed_audio[offset : offset + valid_samples].float())
+        for frames, valid_samples, skip in zip(frame_counts, valid_sample_counts, skip_samples, strict=True):
+            outputs.append(packed_audio[offset + skip : offset + max(skip, valid_samples)].float())
             offset += frames * self.config.samples_per_frame
         sample_rate = torch.tensor(self.config.output_sample_rate, dtype=torch.int32)
         return OmniOutput(
@@ -235,3 +243,54 @@ class EasyMagpieCodecForConditionalGeneration(nn.Module):
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         mapped = ((f"codec.{name}" if name.startswith("audio_decoder.") else name, tensor) for name, tensor in weights)
         return AutoWeightsLoader(self, skip_prefixes=["codec.dequantizer."]).load_weights(mapped)
+
+
+def _replace_terminal_control(rows, config):
+    if (
+        not getattr(config, "longform", False)
+        or not getattr(config, "include_terminal_eos_frame", False)
+        or rows.shape[0] == 0
+    ):
+        return rows
+    if bool(rows[-1].ge(config.codebook_size).any().item()):
+        rows = rows.clone()
+        rows[-1] = torch.as_tensor(config.silence_codes, dtype=rows.dtype, device=rows.device)
+    return rows
+
+
+def _prefix_skip_samples(config, positions, frame_counts, request_token_spans):
+    prefix = int(getattr(config, "prefix_silence_frames", 0)) if getattr(config, "longform", False) else 0
+    if not prefix:
+        return [0] * len(frame_counts)
+    if positions is None:
+        raise ValueError("codec prefix trimming requires absolute frame positions")
+    if request_token_spans is None:
+        starts = []
+        offset = 0
+        for count in frame_counts:
+            starts.append(offset)
+            offset += count
+    else:
+        starts = [start for start, end in request_token_spans if end > start]
+    if len(starts) != len(frame_counts):
+        raise ValueError("codec frame spans do not match active requests")
+    return [
+        max(0, min(count, prefix - int(positions[start].item()))) * config.samples_per_frame
+        for start, count in zip(starts, frame_counts, strict=True)
+    ]
+
+
+def _configure_native_codec(config, hf_config):
+    config.prefix_silence_frames = int(getattr(hf_config, "prefix_silence_frames", 0))
+    silence = getattr(hf_config, "silence_codes", None)
+    config.silence_codes = None if silence is None else list(silence)
+    config.include_terminal_eos_frame = bool(getattr(hf_config, "include_terminal_eos_frame", False))
+    if not 0 <= config.prefix_silence_frames <= 64:
+        raise ValueError("prefix_silence_frames must be between 0 and 64")
+    if config.prefix_silence_frames or config.include_terminal_eos_frame:
+        if config.frame_stacking_factor != 1:
+            raise ValueError("longform codec warm-up currently requires frame_stacking_factor=1")
+        if config.silence_codes is None or len(config.silence_codes) != config.num_stacked_codebooks:
+            raise ValueError("longform codec settings require one silence code per codebook")
+        if any(not 0 <= value < config.codebook_size for value in config.silence_codes):
+            raise ValueError("silence_codes must be codec vocabulary indices")

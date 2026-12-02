@@ -40,39 +40,10 @@ def test_two_stage_pipeline_unchanged():
     assert len(EASYMAGPIE_PIPELINE.stages) == 2
     assert EASYMAGPIE_PIPELINE.stages[1].final_output is True
     assert EASYMAGPIE_PIPELINE.stages[1].final_output_type == "audio"
-    assert EASYMAGPIE_PIPELINE.stages[0].prompt_expand_func is None
+    assert EASYMAGPIE_PIPELINE.stages[0].prompt_expand_func == "easymagpie_vllm_omni.cfg.expand_cfg_prompts"
 
 
-def test_longform_uses_explicit_routing_without_changing_regular_topology():
-    from dataclasses import replace
-
-    from easymagpie_vllm_omni.pipeline import EASYMAGPIE_LONGFORM_PIPELINE
-
-    assert EASYMAGPIE_LONGFORM_PIPELINE.model_type == "easymagpie_longform"
-    assert EASYMAGPIE_LONGFORM_PIPELINE.hf_architectures == ()
-    assert EASYMAGPIE_LONGFORM_PIPELINE.stages[0].prompt_expand_func == ("easymagpie_vllm_omni.cfg.expand_cfg_prompts")
-    assert EASYMAGPIE_LONGFORM_PIPELINE.model_arch == "EasyMagpieLongformTTSForConditionalGeneration"
-    assert (
-        replace(
-            EASYMAGPIE_LONGFORM_PIPELINE.stages[0],
-            prompt_expand_func=None,
-            model_arch=EASYMAGPIE_PIPELINE.stages[0].model_arch,
-            async_chunk_process_next_stage_input_func=EASYMAGPIE_PIPELINE.stages[
-                0
-            ].async_chunk_process_next_stage_input_func,
-        )
-        == EASYMAGPIE_PIPELINE.stages[0]
-    )
-    assert (
-        replace(EASYMAGPIE_LONGFORM_PIPELINE.stages[1], model_arch=EASYMAGPIE_PIPELINE.stages[1].model_arch)
-        == EASYMAGPIE_PIPELINE.stages[1]
-    )
-
-
-def test_longform_configuration_mutation_cannot_change_regular_pipeline(monkeypatch):
-    from easymagpie_vllm_omni.pipeline import EASYMAGPIE_LONGFORM_PIPELINE
-
-    for original, longform in zip(EASYMAGPIE_PIPELINE.stages, EASYMAGPIE_LONGFORM_PIPELINE.stages):
-        before = dict(original.sampling_constraints)
-        monkeypatch.setitem(longform.sampling_constraints, "max_tokens", 123)
-        assert original.sampling_constraints == before
+def test_continuation_reuses_the_existing_model_codec_and_worker_topology():
+    assert EASYMAGPIE_PIPELINE.model_arch == "EasyMagpieTTSForConditionalGeneration"
+    assert EASYMAGPIE_PIPELINE.stages[1].model_arch == "EasyMagpieCodecForConditionalGeneration"
+    assert EASYMAGPIE_PIPELINE.stages[0].prompt_expand_func == "easymagpie_vllm_omni.cfg.expand_cfg_prompts"

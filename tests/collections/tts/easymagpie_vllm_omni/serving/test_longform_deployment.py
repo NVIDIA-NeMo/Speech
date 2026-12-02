@@ -36,15 +36,15 @@ def test_generated_deployment_keeps_codec_context_within_batch_budget(tmp_path):
     output = tmp_path / "longform.yaml"
     module.prepare(model, base, output)
     assert yaml.safe_load(base.read_text())["pipeline"] == "easymagpie"
-    assert "enable_previous_audio" not in json.loads((model / "config.json").read_text())
+    assert "longform" not in json.loads((model / "config.json").read_text())
     deploy = yaml.safe_load(output.read_text())
-    assert deploy["pipeline"] == "easymagpie_longform"
+    assert deploy["pipeline"] == "easymagpie"
     stages = {stage["stage_id"]: stage for stage in deploy["stages"]}
     for stage in stages.values():
         assert stage["max_num_batched_tokens"] >= stage["max_model_len"]
     assert stages[0]["enforce_eager"] is True
-    assert stages[0]["engine_extras"]["worker_cls"] == "easymagpie_vllm_omni.runner.EasyMagpieLongformGPUARWorker"
-    assert stages[0]["hf_overrides"]["enable_previous_audio"] is True
+    assert stages[0]["engine_extras"]["worker_cls"] == "easymagpie_vllm_omni.runner.EasyMagpieGPUARWorker"
+    assert stages[0]["hf_overrides"]["longform"] is True
     assert stages[0]["hf_overrides"]["easymagpie_audio_eos_policy"] == "majority"
     assert stages[1]["dtype"] == "float32"
     assert stages[1]["hf_overrides"]["include_terminal_eos_frame"] is True

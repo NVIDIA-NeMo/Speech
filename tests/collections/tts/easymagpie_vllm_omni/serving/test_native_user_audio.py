@@ -5,9 +5,9 @@ import numpy as np
 import pytest
 import torch
 from easymagpie_vllm_omni.codec.encoder import EasyMagpieCodecEncoderOutput
+from easymagpie_vllm_omni.config import EasyMagpieOmniArch
+from easymagpie_vllm_omni.easymagpie import EasyMagpieTTSForConditionalGeneration
 from easymagpie_vllm_omni.longform import build_longform_prompt
-from easymagpie_vllm_omni.longform_config import EasyMagpieLongformOmniArch as EasyMagpieOmniArch
-from easymagpie_vllm_omni.longform_model import EasyMagpieLongformTTSForConditionalGeneration
 from torch import nn
 
 
@@ -18,8 +18,7 @@ def _arch():
         condition_on_user_speech=True,
         use_user_speaking_token=True,
         use_user_speaking_end_token=True,
-        enable_previous_audio=True,
-        native_v2_user_audio_prefill=True,
+        longform=True,
         acoustic_predictor_type="acoustic_codes_predictor",
         use_codec_latent_audio_embedding=True,
         num_audio_codebooks=2,
@@ -35,7 +34,7 @@ def _arch():
 
 
 def _model():
-    model = EasyMagpieLongformTTSForConditionalGeneration.__new__(EasyMagpieLongformTTSForConditionalGeneration)
+    model = EasyMagpieTTSForConditionalGeneration.__new__(EasyMagpieTTSForConditionalGeneration)
     nn.Module.__init__(model)
     model.arch = _arch()
     model.num_codebooks = 2
@@ -145,3 +144,81 @@ def test_native_user_audio_is_encoded_at_its_own_length():
     )
     assert calls == [((1, 16000), [16000]), ((1, 12800), [12800])]
     assert [len(row) for row in rows] == [17, 9]
+
+
+def test_previous_tokens_and_waveform_are_mutually_exclusive():
+    with pytest.raises(ValueError, match="either"):
+        build_longform_prompt(
+            "Hello.",
+            arch=_arch(),
+            speaker_id="megan",
+            conditioning_rows=7,
+            user_audio=(np.zeros(12800, dtype=np.float32), 32000),
+            previous_audio=(np.zeros(12800, dtype=np.float32), 32000),
+            previous_audio_tokens=[[1, 2]],
+        )
+
+
+@pytest.mark.parametrize(
+    "tokens", [[], [[1]], [[1.0, 2.0]], [[1, -1]], [[16, 1]], [[17, 1]], [[17, 17]], [[17, 17], [1, 2]]]
+)
+def test_invalid_previous_tokens_are_rejected(tokens):
+    from easymagpie_vllm_omni.longform import _normalize_previous_audio_tokens
+
+    with pytest.raises(ValueError, match="previous_audio_tokens"):
+        _normalize_previous_audio_tokens(tokens, _arch())
+
+
+def test_optional_terminal_eos_preserves_every_generated_speech_token():
+    from easymagpie_vllm_omni.longform import _normalize_previous_audio_tokens
+
+    arch = _arch()
+    speech = [[1, 2], [5, 6]]
+    expected = np.array(speech + [[3, 4]])
+    np.testing.assert_array_equal(_normalize_previous_audio_tokens(speech, arch), expected)
+    np.testing.assert_array_equal(_normalize_previous_audio_tokens(speech + [[17, 17]], arch), expected)
+    prompt = build_longform_prompt(
+        "Hello.",
+        arch=arch,
+        speaker_id="megan",
+        conditioning_rows=7,
+        user_audio=(np.zeros(12800, dtype=np.float32), 32000),
+        previous_audio_tokens=speech,
+    )
+    assert prompt["mm_processor_kwargs"]["audio_roles"] == ["user"]
+    assert prompt["prompt_token_ids"] == [0] * (7 + 3 + 10) + [1]
+    assert prompt["additional_information"]["previous_audio_tokens"] == speech
+
+
+def test_previous_token_history_uses_the_same_native_prefix_and_user_boundary():
+    model = _model()
+    speech_and_tail = torch.tensor([[1, 2], [5, 6], [3, 4]])
+    history = model._build_previous_audio_rows(speech_and_tail)
+    assert history.shape == (13, 2)
+    torch.testing.assert_close(history[:5], torch.zeros(5, 2))
+    torch.testing.assert_close(history[10], torch.tensor([22.0, 22.0]))
+    torch.testing.assert_close(history[11:], speech_and_tail[:2].float())
+
+
+def test_previous_tokens_cannot_enable_longform_on_a_regular_deployment():
+    arch = _arch()
+    arch.longform = False
+    with pytest.raises(RuntimeError, match="longform=true"):
+        build_longform_prompt(
+            "Hello.",
+            arch=arch,
+            speaker_id="megan",
+            conditioning_rows=7,
+            user_audio=(np.zeros(12800, dtype=np.float32), 32000),
+            previous_audio_tokens=[[1, 2]],
+        )
+
+
+def test_chunked_previous_token_rows_use_user_prefill_before_the_audio_marker_arrives():
+    model = _model()
+    kwargs = dict(
+        input_ids=torch.zeros(3, dtype=torch.long), offset=7, conditioning_len=7, prompt_len=29, legacy_prompt_len=11
+    )
+    assert model._is_user_audio_prefill_chunk(**kwargs)
+    model.arch.longform = False
+    assert not model._is_user_audio_prefill_chunk(**kwargs)

@@ -141,19 +141,30 @@ request receives only the preceding sentence's generated waveform as
 of the fixed speaker reference. The prompt explicitly labels audio roles with
 `mm_processor_kwargs={"audio_roles": ["previous", "user"]}` (only `"user"`
 on the first sentence). The processor and model require
-`hf_overrides.enable_previous_audio=true` for this new role; ordinary requests
+`hf_overrides.longform=true` for this new role; ordinary requests
 retain their existing behavior.
 
-Longform uses the separate `pipeline: easymagpie_longform` topology,
-`EasyMagpieLongformGPUARWorker`, and `EasyMagpieLongformAcousticCodesPredictor`.
-The regular model, predictor, architecture, multimodal processor, codec, and
-chunk sender implementations are unchanged. Native prefill and codec overrides
-live in dedicated longform modules selected only by this pipeline.
+Alternatively, pass `previous_audio_tokens` to `build_longform_prompt` instead
+of `previous_audio`. It accepts integer, time-major `[frames, codebooks]` codec
+indices, with an optional final all-codebook EOS row. Pass the generated speech
+frames only, excluding the five codec warm-up frames. This bypasses waveform
+re-encoding; the model embeds the codec indices through its existing audio
+embedder and reconstructs the same assistant-history prefix. The helper reserves
+the corresponding prompt rows and supplies the tokens in
+`additional_information.previous_audio_tokens`. Supplying both forms is rejected.
+The language, fixed speaker and 0.4-second silent user input are required for
+either form. The sentence runner uses waveform history by default.
+
+Longform reuses `pipeline: easymagpie`, its existing model, worker, multimodal
+processor, acoustic predictor and codec. The `longform` parameter defaults to
+false. Enabling it selects native continuation prefill and history conditioning
+inside those same implementations; requests on regular deployments retain their
+existing behavior. No parallel longform model or pipeline is registered.
 The launcher sets
 `EASYMAGPIE_ENABLE_LONGFORM=1` before registering the plugin or creating engines.
 Custom direct-API clients must set that variable before importing vLLM and
 registering the plugin, and use the generated longform deployment. Use
-`EasyMagpieLongformOmniArch` from `longform_config` when building prompts directly.
+`EasyMagpieOmniArch` from `config` when building prompts directly.
 Run this deployment in its own process: acoustic CFG requires upstream process-wide
 scheduler hooks. Regular deployments leave the variable unset and continue
 using `pipeline: easymagpie`, their original workers, and their existing model
@@ -162,7 +173,7 @@ are modified by the longform deployment generator.
 
 The runner splits only at sentence endings, preserves commas, includes the
 language tag, and uses a fresh request ID and empty model caches each turn.
-`native_v2_user_audio_prefill=true` matches the native v2 blank prefix and
+`longform=true` matches the native v2 blank prefix and
 raw-user edge-frame crop. Four target warmup rows are prefetched; the fifth
 runs autoregressively with the first predicted phoneme. That non-speech step
 is discarded by the sender, while every generated speech frame is retained.

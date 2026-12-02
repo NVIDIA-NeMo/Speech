@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from easymagpie_vllm_omni.longform_acoustic_predictor import EasyMagpieLongformAcousticCodesPredictor
+from easymagpie_vllm_omni.acoustic_predictor import EasyMagpieAcousticCodesPredictor
 from torch import nn
 
 
@@ -18,14 +18,9 @@ def test_predictor_factory_preserves_regular_class_by_default(monkeypatch, nativ
     monkeypatch.setattr(
         module.EasyMagpieOmniArch,
         "from_hf_config",
-        lambda hf: SimpleNamespace(
-            acoustic_predictor_type="acoustic_codes_predictor", native_v2_user_audio_prefill=native
-        ),
+        lambda hf: SimpleNamespace(acoustic_predictor_type="acoustic_codes_predictor", longform=native),
     )
     monkeypatch.setattr(module, "EasyMagpieAcousticCodesPredictor", lambda **kw: "regular")
-    from easymagpie_vllm_omni import longform_acoustic_predictor as longform_module
-
-    monkeypatch.setattr(longform_module, "EasyMagpieLongformAcousticCodesPredictor", lambda **kw: "longform")
     config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=SimpleNamespace(easymagpie_audio_eos_policy=policy))
     )
@@ -55,9 +50,10 @@ class _Block(nn.Module):
 
 
 def _predictor(votes, policy="majority", books=4):
-    model = EasyMagpieLongformAcousticCodesPredictor.__new__(EasyMagpieLongformAcousticCodesPredictor)
+    model = EasyMagpieAcousticCodesPredictor.__new__(EasyMagpieAcousticCodesPredictor)
     nn.Module.__init__(model)
     model.arch = SimpleNamespace(codebook_size=3, audio_eos_id=4, mask_token_id=5)
+    model.uses_longform_sampling = True
     model.audio_eos_policy = policy
     model.eos_resample_count = 0
     model.num_codebooks = books

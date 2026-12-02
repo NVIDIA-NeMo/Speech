@@ -35,18 +35,23 @@ from vllm.multimodal.processing import (
     PromptReplacement,
 )
 
+_AUDIO_OUTPUT_PREVIOUS = 2
 _AUDIO_OUTPUT_USER = 0
 _AUDIO_OUTPUT_REFERENCE = 1
 _AUDIO_OUTPUTS_KWARG = "_easymagpie_audio_outputs"
 
 
-def _infer_audio_output_kinds(prompt: str | list[int], audio_count: int, marker_id: int) -> list[int]:
+def _infer_audio_output_kinds(
+    prompt: str | list[int], audio_count: int, marker_id: int, audio_roles: Sequence[str] | None = None
+) -> list[int]:
     """Classify audio items from their matching markers in the layout-only prompt.
 
     Each ``marker_id`` occurrence corresponds, in order, to one audio item.
     Non-audio rows use a different dummy token, so a non-final first marker is
     the reference and every remaining marker is user history.
     """
+    if audio_roles is not None and (not isinstance(audio_roles, (list, tuple)) or len(audio_roles) != audio_count):
+        raise ValueError("audio_roles must contain exactly one role for each audio item")
     if audio_count == 0:
         return []
     if not isinstance(prompt, list):
@@ -56,6 +61,17 @@ def _infer_audio_output_kinds(prompt: str | list[int], audio_count: int, marker_
         raise ValueError(
             f"EasyMagpie prompt contains {len(marker_positions)} audio markers for {audio_count} audio items"
         )
+    if audio_roles is not None:
+        roles = {"reference": _AUDIO_OUTPUT_REFERENCE, "user": _AUDIO_OUTPUT_USER, "previous": _AUDIO_OUTPUT_PREVIOUS}
+        if any(not isinstance(role, str) or role not in roles for role in audio_roles):
+            raise ValueError("audio_roles supports only reference, previous, and user")
+        if any(audio_roles.count(role) > 1 for role in roles):
+            raise ValueError("audio_roles cannot repeat an audio role")
+        if "reference" in audio_roles and audio_roles[0] != "reference":
+            raise ValueError("reference audio must precede history")
+        if "previous" in audio_roles and audio_roles[-1] != "user":
+            raise ValueError("previous_audio requires a final user audio item")
+        return [roles[role] for role in audio_roles]
     output_kinds = [_AUDIO_OUTPUT_USER] * audio_count
     if marker_positions[0] < len(prompt) - 1:
         output_kinds[0] = _AUDIO_OUTPUT_REFERENCE
@@ -99,7 +115,9 @@ class EasyMagpieProcessingInfo(BaseProcessingInfo):
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
         if not self.arch.codec_encoder_bundled:
             return {}
-        count = 1 + int(self.arch.use_multiturn_dataset and self.arch.condition_on_user_speech)
+        count = (
+            1 + int(self.arch.use_multiturn_dataset and self.arch.condition_on_user_speech) + int(self.arch.longform)
+        )
         return {"audio": count}
 
     def get_mm_max_tokens_per_item(
@@ -108,7 +126,10 @@ class EasyMagpieProcessingInfo(BaseProcessingInfo):
         mm_counts: Mapping[str, int],
     ) -> Mapping[str, int]:
         del seq_len, mm_counts
-        return {"audio": self.get_max_audio_tokens()}
+        maximum = self.get_max_audio_tokens()
+        if self.arch.longform:
+            maximum = max(maximum, self.arch.previous_audio_num_rows(self.get_max_audio_samples()))
+        return {"audio": maximum}
 
     def get_max_audio_samples(self) -> int:
         return math.ceil(self.arch.max_audio_seconds * self.arch.codec_input_sample_rate)
@@ -192,12 +213,16 @@ class EasyMagpieMultiModalProcessor(BaseMultiModalProcessor[EasyMagpieProcessing
         output_kinds = [int(kind) for kind in raw_output_kinds]
         if len(output_kinds) != len(audio_values):
             raise ValueError(f"Got {len(output_kinds)} audio outputs for {len(audio_values)} audio items")
-        if any(kind not in {_AUDIO_OUTPUT_USER, _AUDIO_OUTPUT_REFERENCE} for kind in output_kinds):
+        if any(
+            kind not in {_AUDIO_OUTPUT_USER, _AUDIO_OUTPUT_REFERENCE, _AUDIO_OUTPUT_PREVIOUS} for kind in output_kinds
+        ):
             raise ValueError("EasyMagpie received an invalid internal audio output kind")
         if _AUDIO_OUTPUT_REFERENCE in output_kinds:
             self.info.arch.ensure_reference_audio_available()
         if _AUDIO_OUTPUT_USER in output_kinds:
             self.info.arch.require_user_audio_prefill()
+        if _AUDIO_OUTPUT_PREVIOUS in output_kinds:
+            self.info.arch.require_previous_audio_prefill()
 
         return BatchFeature(
             {
@@ -217,6 +242,7 @@ class EasyMagpieMultiModalProcessor(BaseMultiModalProcessor[EasyMagpieProcessing
             inputs.prompt,
             audio_count,
             self.info.arch.audio_input_token_id,
+            audio_roles=processor_kwargs.pop("audio_roles", None),
         )
         processor_kwargs[_AUDIO_OUTPUTS_KWARG] = output_kinds
         updated_inputs = replace(inputs, hf_processor_mm_kwargs=processor_kwargs)
@@ -263,11 +289,15 @@ class EasyMagpieMultiModalProcessor(BaseMultiModalProcessor[EasyMagpieProcessing
             self.info.arch.ensure_reference_audio_available()
         if _AUDIO_OUTPUT_USER in output_kinds:
             self.info.arch.require_user_audio_prefill()
+        if _AUDIO_OUTPUT_PREVIOUS in output_kinds:
+            self.info.arch.require_previous_audio_prefill()
 
         def get_replacement(item_idx: int) -> list[int]:
             audio_len = audio_items.get_audio_length(item_idx)
             if output_kinds[item_idx] == _AUDIO_OUTPUT_REFERENCE:
                 num_rows = self.info.arch.reference_audio_num_rows(audio_len)
+            elif output_kinds[item_idx] == _AUDIO_OUTPUT_PREVIOUS:
+                num_rows = self.info.arch.previous_audio_num_rows(audio_len)
             else:
                 min_samples = self.info.arch.streaming_speech_delay * self.info.arch.codec_samples_per_row
                 num_rows = self.info.arch.user_audio_num_rows(max(audio_len, min_samples))

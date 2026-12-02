@@ -54,7 +54,7 @@ def _output(value: int):
 
 
 def test_user_audio_warmup_does_not_discard_the_first_real_speech_frame():
-    from easymagpie_vllm_omni.longform_stage_processors import talker2code2wav_async_chunk
+    from easymagpie_vllm_omni.stage_processors import talker2code2wav_async_chunk
 
     manager = _manager()
     manager.config.hf_config.streaming_speech_delay = 5
@@ -67,7 +67,7 @@ def test_user_audio_warmup_does_not_discard_the_first_real_speech_frame():
 
 
 def test_codec_silence_prefix_is_inserted_once_and_released_at_request_end():
-    from easymagpie_vllm_omni.longform_stage_processors import talker2code2wav_async_chunk
+    from easymagpie_vllm_omni.stage_processors import talker2code2wav_async_chunk
 
     manager = _manager()
     manager.config.hf_config.streaming_speech_delay = 0

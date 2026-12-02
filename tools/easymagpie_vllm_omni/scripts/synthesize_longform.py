@@ -25,9 +25,9 @@ async def synthesize(args):
 
     vllm_plugin_easymagpie_omni.register()
     from easymagpie_vllm_omni.audio_output import extract_audio_from_stage_output
+    from easymagpie_vllm_omni.config import EasyMagpieOmniArch
     from easymagpie_vllm_omni.easymagpie import EasyMagpieTTSForConditionalGeneration
     from easymagpie_vllm_omni.longform import build_longform_prompt, split_sentences
-    from easymagpie_vllm_omni.longform_config import EasyMagpieLongformOmniArch as EasyMagpieOmniArch
     from transformers import AutoTokenizer
     from vllm import SamplingParams
     from vllm.sampling_params import RequestOutputKind
@@ -35,7 +35,7 @@ async def synthesize(args):
 
     config = json.loads((args.model / "config.json").read_text())
     deploy = yaml.safe_load(args.deploy_config.read_text())
-    if deploy.get("pipeline") != "easymagpie_longform":
+    if deploy.get("pipeline") != "easymagpie":
         raise ValueError("Use prepare_longform_deployment.py to create a dedicated longform deployment")
     stage0 = next(stage for stage in deploy["stages"] if stage["stage_id"] == 0)
     stage1 = next(stage for stage in deploy["stages"] if stage["stage_id"] == 1)

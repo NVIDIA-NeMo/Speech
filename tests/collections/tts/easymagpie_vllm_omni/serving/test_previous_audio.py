@@ -7,20 +7,20 @@ import numpy as np
 import pytest
 import torch
 from easymagpie_vllm_omni.codec.encoder import EasyMagpieCodecEncoderOutput
+from easymagpie_vllm_omni.config import EasyMagpieOmniArch
+from easymagpie_vllm_omni.easymagpie import EasyMagpieTTSForConditionalGeneration
 from easymagpie_vllm_omni.longform import build_longform_prompt, split_sentences
-from easymagpie_vllm_omni.longform_config import EasyMagpieLongformOmniArch as EasyMagpieOmniArch
-from easymagpie_vllm_omni.longform_model import EasyMagpieLongformTTSForConditionalGeneration
-from easymagpie_vllm_omni.longform_multimodal import _infer_audio_output_kinds
+from easymagpie_vllm_omni.multimodal import _infer_audio_output_kinds
 from torch import nn
 
 
-def test_regular_architecture_ignores_longform_options():
+def test_regular_architecture_does_not_enable_longform_from_checkpoint_capability():
     from easymagpie_vllm_omni.config import EasyMagpieOmniArch as RegularArch
 
     regular = RegularArch.from_hf_config(
-        SimpleNamespace(enable_previous_audio=True, native_v2_user_audio_prefill=True)
+        SimpleNamespace(use_multiturn_dataset=True, condition_on_user_speech=True, use_user_speaking_token=True)
     )
-    assert vars(regular) == vars(RegularArch.from_hf_config(SimpleNamespace()))
+    assert regular.longform is False
 
 
 def _arch():
@@ -30,14 +30,19 @@ def _arch():
         condition_on_user_speech=True,
         use_user_speaking_token=True,
         use_user_speaking_end_token=True,
-        enable_previous_audio=True,
+        longform=True,
+        acoustic_predictor_type="acoustic_codes_predictor",
+        frame_stacking_factor=1,
+        streaming_speech_delay=5,
+        streaming_phonemes_delay=3,
+        codec_silence_codes=[0] * 8,
         codec_input_sample_rate=16000,
     )
 
 
 def test_longform_architecture_loads_exported_config_and_preserves_validation():
-    arch = EasyMagpieOmniArch.from_hf_config(SimpleNamespace(enable_previous_audio=True))
-    assert arch.enable_previous_audio
+    arch = EasyMagpieOmniArch.from_hf_config(SimpleNamespace())
+    assert not arch.longform
     with pytest.raises(ValueError, match="text_vocab_size must be positive"):
         EasyMagpieOmniArch.from_hf_config(SimpleNamespace(text_vocab_size=0))
 
@@ -61,7 +66,7 @@ def test_previous_audio_does_not_replace_the_fixed_speaker_or_user_audio():
     assert second["mm_processor_kwargs"]["audio_roles"] == ["previous", "user"]
     assert second["additional_information"]["speaker_id"] == "megan"
     assert second["additional_information"]["context_text"] == "[EN]"
-    assert second["additional_information"]["audio_warmup_steps"] == arch.streaming_speech_delay
+    assert second["additional_information"]["audio_warmup_steps"] == arch.user_audio_warmup_prefill_steps
     assert second["multi_modal_data"]["audio"][0][0] is history[0]
     assert second["multi_modal_data"]["audio"][1][0] is silence[0]
     assert second["prompt_token_ids"] == [0] * 7 + [1, 1]
@@ -110,7 +115,7 @@ class _Codec(nn.Module):
 
 
 def test_previous_audio_embeddings_have_bos_but_no_speaker_or_user_profile():
-    model = EasyMagpieLongformTTSForConditionalGeneration.__new__(EasyMagpieLongformTTSForConditionalGeneration)
+    model = EasyMagpieTTSForConditionalGeneration.__new__(EasyMagpieTTSForConditionalGeneration)
     nn.Module.__init__(model)
     model.arch = SimpleNamespace(
         audio_bos_id=51,

@@ -324,7 +324,14 @@ def talker2code2wav_async_chunk(
                 raise ValueError(
                     f"Invalid EasyMagpie text_prefill_num={text_prefill_num} for speech delay {base_speech_delay}"
                 )
-            delay_state[request_id] = base_speech_delay - text_prefill_num
+            # User-audio prefill can consume all five speech-delay steps even
+            # when the ordinary text-only prefix contains only four rows.
+            # Subtract the completed warmup, not just the text prefix, so the
+            # first real speech frame is retained.
+            audio_warmup_steps = int(info.get("audio_warmup_steps", text_prefill_num))
+            if not text_prefill_num <= audio_warmup_steps <= base_speech_delay:
+                raise ValueError("audio_warmup_steps must lie between text_prefill_num and streaming_speech_delay")
+            delay_state[request_id] = base_speech_delay - audio_warmup_steps
         speech_delay = delay_state[request_id]
 
         # Count actual predicted code frames across segment stops. The prefill
@@ -355,6 +362,16 @@ def talker2code2wav_async_chunk(
                 frame_row = frame
             else:
                 frame_row = frame.detach().to(device="cpu", dtype=torch.long).reshape(-1).contiguous()
+            prefix_frames, silence = _codec_prefix_config(transfer_manager)
+            if prefix_frames:
+                prefix_done = _persistent_state(transfer_manager, "_emp_codec_prefix_done")
+                if not prefix_done[request_id]:
+                    if silence.numel() != frame_row.numel():
+                        raise ValueError("codec silence codes do not match the generated codebook count")
+                    for _ in range(prefix_frames):
+                        frame_buffer[request_id].append(silence)
+                        transfer_manager.code_prompt_token_ids[request_id].append(silence)
+                    prefix_done[request_id] = 1
             frame_buffer[request_id].append(frame_row)
             # Keep the framework buffer populated too (some connector bookkeeping
             # counts active requests by its non-empty per-request lists).
@@ -407,6 +424,9 @@ def talker2code2wav_async_chunk(
         _persistent_state(transfer_manager, "_emp_request_speech_delay").pop(request_id, None)
         base_state.pop(request_id, None)
         frame_buffer.pop(request_id, None)
+        prefix_done = getattr(transfer_manager, "_emp_codec_prefix_done", None)
+        if prefix_done is not None:
+            prefix_done.pop(request_id, None)
 
     if length <= 0:
         if finished:
@@ -489,3 +509,22 @@ def _empty_prompt():
         mm_processor_kwargs=None,
         additional_information=None,
     )
+
+
+def _codec_prefix_config(transfer_manager):
+    cached = getattr(transfer_manager, "_emp_codec_prefix_cfg", None)
+    if cached is not None:
+        return cached
+    connector = getattr(transfer_manager, "connector", None)
+    raw = getattr(connector, "config", {}) or {}
+    config = raw.get("extra", raw) if isinstance(raw, dict) else {}
+    frames = int(config.get("codec_warmup_frames", 0))
+    if not 0 <= frames <= 64:
+        raise ValueError("codec_warmup_frames must be between 0 and 64")
+    silence = None
+    if frames:
+        silence = torch.as_tensor(config.get("codec_silence_codes", []), dtype=torch.long).contiguous()
+        if silence.ndim != 1 or not silence.numel() or bool(silence.lt(0).any()):
+            raise ValueError("codec warm-up requires a vector of valid silence codes")
+    transfer_manager._emp_codec_prefix_cfg = (frames, silence)
+    return frames, silence

@@ -22,9 +22,9 @@ from torch import nn
 
 
 def test_semantic_codec_weights_are_routed_to_bundled_encoder():
-    from easymagpie_vllm_omni.longform_model import EasyMagpieLongformTTSForConditionalGeneration
+    from easymagpie_vllm_omni.easymagpie import EasyMagpieTTSForConditionalGeneration
 
-    model = EasyMagpieLongformTTSForConditionalGeneration.__new__(EasyMagpieLongformTTSForConditionalGeneration)
+    model = EasyMagpieTTSForConditionalGeneration.__new__(EasyMagpieTTSForConditionalGeneration)
     nn.Module.__init__(model)
     assert model._remap_tts_key("semantic_audio_encoder.pre_conv.conv.weight") == (
         "codec_encoder.semantic_audio_encoder.pre_conv.conv.weight"
@@ -36,7 +36,7 @@ def test_semantic_codec_weights_are_routed_to_bundled_encoder():
 def test_longform_protects_phoneme_states_without_changing_regular_predictor_execution(prefill, longform, monkeypatch):
     model = EasyMagpieTTSForConditionalGeneration.__new__(EasyMagpieTTSForConditionalGeneration)
     nn.Module.__init__(model)
-    model.arch = SimpleNamespace(native_v2_user_audio_prefill=longform)
+    model.arch = SimpleNamespace(longform=longform)
     expected = torch.arange(6, dtype=torch.float32).reshape(2, 3)
     model._combined_embeddings = torch.zeros_like(expected)
     model._token_stop = torch.zeros(2, dtype=torch.bool)
@@ -59,15 +59,22 @@ def test_longform_protects_phoneme_states_without_changing_regular_predictor_exe
 
     if longform:
         from easymagpie_vllm_omni.acoustic_predictor import EasyMagpieAcousticCodesPredictor
-        from easymagpie_vllm_omni.longform_acoustic_predictor import EasyMagpieLongformAcousticCodesPredictor
 
-        predictor = EasyMagpieLongformAcousticCodesPredictor.__new__(EasyMagpieLongformAcousticCodesPredictor)
+        predictor = EasyMagpieAcousticCodesPredictor.__new__(EasyMagpieAcousticCodesPredictor)
         nn.Module.__init__(predictor)
         predictor.audio_eos_policy = "any"
+        predictor.uses_longform_sampling = True
         predictor._generate_codes_pass = mutate
-        monkeypatch.setattr(
-            EasyMagpieAcousticCodesPredictor, "advance", lambda self, hidden, **kw: mutate(hidden, **kw)
-        )
+        predictor.arch = SimpleNamespace(mask_token_id=4)
+
+        class Block(nn.Module):
+            num_codes = 16
+            codebook_indices = tuple(range(16))
+
+            def forward(self, hidden, positions):
+                return mutate(hidden)
+
+        predictor.blocks = nn.ModuleList([Block()])
         model.code_predictor = predictor
     else:
         model.code_predictor = SimpleNamespace(requires_all_tokens=True, advance=mutate, generate_codes=mutate)

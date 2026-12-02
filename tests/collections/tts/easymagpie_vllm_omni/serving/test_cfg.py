@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from easymagpie_vllm_omni.acoustic_predictor import EasyMagpieAcousticCodesPredictor
 from easymagpie_vllm_omni.cfg import (
     blend_cfg_logits,
     collect_cfg_pairs,
@@ -12,8 +13,7 @@ from easymagpie_vllm_omni.cfg import (
     synchronize_cfg_codes,
     validate_cfg_scale,
 )
-from easymagpie_vllm_omni.longform_acoustic_predictor import EasyMagpieLongformAcousticCodesPredictor
-from easymagpie_vllm_omni.longform_model import EasyMagpieLongformTTSForConditionalGeneration
+from easymagpie_vllm_omni.easymagpie import EasyMagpieTTSForConditionalGeneration
 from torch import nn
 
 
@@ -44,7 +44,7 @@ def test_pair_collection_checks_roles_and_matches_identity():
 
 @pytest.mark.parametrize("prefill", [False, True])
 def test_longform_predictor_consumes_query_metadata_once(prefill):
-    model = EasyMagpieLongformTTSForConditionalGeneration.__new__(EasyMagpieLongformTTSForConditionalGeneration)
+    model = EasyMagpieTTSForConditionalGeneration.__new__(EasyMagpieTTSForConditionalGeneration)
     nn.Module.__init__(model)
     model._cfg_query_info = {0: ("pair", "cond", 2.5), 1: ("pair", "uncond", 2.5)}
     model._dec_audio_codes = torch.zeros(2, 16, dtype=torch.long)
@@ -104,7 +104,7 @@ def test_regular_plugin_registration_does_not_install_cfg_hooks(monkeypatch):
 
 
 def test_hidden_cfg_companions_still_receive_model_feedback(monkeypatch):
-    from easymagpie_vllm_omni.runner import EasyMagpieLongformGPUARModelRunner
+    from easymagpie_vllm_omni.runner import EasyMagpieGPUARModelRunner
     from vllm_omni.worker.gpu_ar_model_runner import GPUARModelRunner
 
     seen = []
@@ -113,7 +113,7 @@ def test_hidden_cfg_companions_still_receive_model_feedback(monkeypatch):
         "_process_additional_information_updates",
         lambda self, *args, **kwargs: seen.append(kwargs["req_ids_filter"]),
     )
-    runner = EasyMagpieLongformGPUARModelRunner.__new__(EasyMagpieLongformGPUARModelRunner)
+    runner = EasyMagpieGPUARModelRunner.__new__(EasyMagpieGPUARModelRunner)
     runner.input_batch = SimpleNamespace(req_ids=["cond", "uncond"])
     runner.requests = {
         "cond": SimpleNamespace(sampling_params=SimpleNamespace(extra_args=dict(cfg_role="cond"))),
@@ -123,19 +123,28 @@ def test_hidden_cfg_companions_still_receive_model_feedback(monkeypatch):
     assert seen == [{"cond", "uncond"}]
 
 
-def test_regular_runner_retains_upstream_feedback_method():
+def test_regular_runner_preserves_feedback_filter_without_cfg(monkeypatch):
     from easymagpie_vllm_omni.runner import EasyMagpieGPUARModelRunner
     from vllm_omni.worker.gpu_ar_model_runner import GPUARModelRunner
 
-    assert EasyMagpieGPUARModelRunner._process_additional_information_updates is (
-        GPUARModelRunner._process_additional_information_updates
+    seen = []
+    monkeypatch.setattr(
+        GPUARModelRunner,
+        "_process_additional_information_updates",
+        lambda self, *args, **kw: seen.append(kw["req_ids_filter"]),
     )
+    runner = EasyMagpieGPUARModelRunner.__new__(EasyMagpieGPUARModelRunner)
+    runner.input_batch = SimpleNamespace(req_ids=["regular"])
+    runner.requests = {"regular": SimpleNamespace(sampling_params=SimpleNamespace(extra_args={}))}
+    selected = {"regular"}
+    runner._process_additional_information_updates(None, None, None, None, req_ids_filter=selected)
+    assert seen[0] is selected
 
 
 def test_unconditional_prefill_drops_native_conditioning_and_user_waveform_only():
-    model = EasyMagpieLongformTTSForConditionalGeneration.__new__(EasyMagpieLongformTTSForConditionalGeneration)
+    model = EasyMagpieTTSForConditionalGeneration.__new__(EasyMagpieTTSForConditionalGeneration)
     nn.Module.__init__(model)
-    model.arch = SimpleNamespace(native_v2_user_audio_prefill=True, audio_user_speaking_id=21, audio_bos_id=16)
+    model.arch = SimpleNamespace(longform=True, audio_user_speaking_id=21, audio_bos_id=16)
     model.speech_delay = 5
     model.num_codebooks = 2
     model.cfg_unk_token_id = 29
@@ -181,7 +190,7 @@ def test_guidance_is_applied_inside_the_acoustic_predictor_before_majority_eos()
         def compute_logits(self, hidden):
             return torch.tensor([[[0.0, 2.0, 0.0, 1.0]], [[0.0, 1.8, 0.0, -1.0]]])
 
-    model = EasyMagpieLongformAcousticCodesPredictor.__new__(EasyMagpieLongformAcousticCodesPredictor)
+    model = EasyMagpieAcousticCodesPredictor.__new__(EasyMagpieAcousticCodesPredictor)
     nn.Module.__init__(model)
     model.arch = SimpleNamespace(codebook_size=3, audio_eos_id=4, mask_token_id=5)
     model.audio_eos_policy = "majority"

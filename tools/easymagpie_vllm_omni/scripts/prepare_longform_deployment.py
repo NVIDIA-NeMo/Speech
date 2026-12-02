@@ -24,17 +24,16 @@ def prepare(model: Path, base_config: Path, output: Path, cfg_scale: float = 2.5
     deploy = yaml.safe_load(base_config.read_text())
     if not deploy.get("async_chunk", False):
         raise ValueError("longform requires async_chunk=true for native codec warm-up")
-    deploy["pipeline"] = "easymagpie_longform"
+    deploy["pipeline"] = "easymagpie"
     deploy["dtype"] = "bfloat16"
     stage0 = next(stage for stage in deploy["stages"] if stage["stage_id"] == 0)
     stage0.update(
         dtype="bfloat16", max_num_seqs=1, max_model_len=4096, max_num_batched_tokens=4096, enforce_eager=True
     )
-    stage0.setdefault("engine_extras", {})["worker_cls"] = "easymagpie_vllm_omni.runner.EasyMagpieLongformGPUARWorker"
+    stage0.setdefault("engine_extras", {})["worker_cls"] = "easymagpie_vllm_omni.runner.EasyMagpieGPUARWorker"
     stage0.setdefault("hf_overrides", {}).update(
-        architectures=["EasyMagpieLongformTTSForConditionalGeneration"],
-        enable_previous_audio=True,
-        native_v2_user_audio_prefill=True,
+        architectures=["EasyMagpieTTSForConditionalGeneration"],
+        longform=True,
         easymagpie_audio_eos_policy="majority",
         easymagpie_cfg_scale=cfg_scale,
     )
@@ -45,7 +44,8 @@ def prepare(model: Path, base_config: Path, output: Path, cfg_scale: float = 2.5
         dtype="float32", max_num_seqs=1, max_model_len=4096, max_num_batched_tokens=4096, gpu_memory_utilization=0.15
     )
     stage1.setdefault("hf_overrides", {}).update(
-        architectures=["EasyMagpieLongformCodecForConditionalGeneration"],
+        architectures=["EasyMagpieCodecForConditionalGeneration"],
+        longform=True,
         prefix_silence_frames=delay,
         silence_codes=silence,
         include_terminal_eos_frame=True,

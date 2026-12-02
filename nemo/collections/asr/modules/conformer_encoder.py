@@ -933,8 +933,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
 
         InterCTC captures are registered token-flat:
         ``interctc/layer_output_X`` is a ``PackedEncoderActivations`` with data ``(sum(T'_i), feat_out)``
-        where the padded forward registers ``(B, feat_out, T')``,
-        and ``InterCTCMixin`` takes it through ``ConvASRDecoder.forward_packed`` and ``CTCLoss.forward_packed``.
+        where the padded forward registers ``(B, feat_out, T')``.
 
         Args:
             audio_signal: packed features (``PackedEncoderActivations`` with data ``(sum(T_i), feat_in)``),

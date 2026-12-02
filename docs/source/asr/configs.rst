@@ -932,16 +932,13 @@ Note that the final-layer CTC loss weight is automatically computed to normalize
 all weight to 1 (0.6 in the example above).
 
 InterCTC also works when the Conformer encoder runs without padding, through ``forward_sequence_packed``.
-The encoder then registers the intermediate layer outputs as ``PackedEncoderActivations``, one row per valid frame,
-and ``InterCTCMixin`` passes them through ``ConvASRDecoder.forward_packed`` and ``CTCLoss.forward_packed``,
-so the intermediate losses need no padded tensor.
 The models' own ``training_step`` runs the padded encoder; a step that runs the packed encoder looks like this:
 
 .. code-block:: python
 
     from nemo.core.classes.mixins import AccessMixin
 
-    # the encoder captures intermediate layers only while the access is enabled, as ``training_step`` enables it
+    # the encoder captures intermediate layers only while the access is enabled, as training_step enables it
     AccessMixin.set_access_enabled(access_enabled=True, guid=model.model_guid)
     encoded = model.encoder.forward_sequence_packed(features, feature_lengths)
     log_probs = model.decoder.forward_packed(encoded)
@@ -953,8 +950,6 @@ Requirements and limits of the packed form:
 
 * The CTC decoder and the loss need a ``forward_packed`` method. ``ConvASRDecoder`` and ``CTCLoss`` have one;
   ``TransformerCTCDecoder`` has one for the Conv-only head without upsampling and raises otherwise.
-* ``CTCLoss.forward_packed`` runs its token-flat kernel on CUDA with Triton installed,
-  for float32, bfloat16 and float16 log probabilities; elsewhere it pads the log probabilities for the loss.
 * With ``compute_wer=True`` the WER of an intermediate layer is decoded from its best label per frame.
   The ``greedy`` and ``greedy_batch`` decoding strategies accept that, unless they preserve alignments or confidences
   or score with a fusion model (n-gram LM, boosting tree);

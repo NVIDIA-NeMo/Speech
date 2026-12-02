@@ -238,10 +238,13 @@ def test_noise_outputs_through_dataset_factories(audio_manifest, tarred, concat,
 
 @pytest.mark.unit
 @pytest.mark.parametrize("failures,limit,expected_calls", [(0, None, 1), (1, None, 2), (100, 3, 3)])
-def test_noise_read_retries(audio_manifest, monkeypatch, failures, limit, expected_calls):
+def test_noise_read_retries(tmp_path, monkeypatch, failures, limit, expected_calls):
     from nemo.collections.asr.data import ssl_dataset
 
-    entries = [json.loads(line) for line in audio_manifest.read_text().splitlines()]
+    # Positive samples prevent segment resampling from adding unrelated file reads.
+    noise_path = tmp_path / "noise.wav"
+    sf.write(noise_path, np.full(16000, 0.25, dtype=np.float32), 16000)
+    entries = [{"audio_filepath": str(noise_path), "duration": 1.0}]
     reader = ssl_dataset.AudioSegment.from_file
     calls = 0
 

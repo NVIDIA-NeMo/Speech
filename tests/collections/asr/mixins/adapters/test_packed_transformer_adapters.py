@@ -121,7 +121,11 @@ class TestPackedTransformerAdapters:
         assert (packed - without_adapter).abs().max() > 1e-3
         packed_grads = _gradients(encoder, states, packed.square().sum())
         padded_grads = _gradients(encoder, states, padded.square().sum())
-        assert all(gradient.abs().max() > 0 for name, gradient in packed_grads.items() if "adapter_layer" in name)
+        # A key bias shifts every score of a query equally, so softmax gives it an exactly zero gradient.
+        trained = {
+            name: g for name, g in packed_grads.items() if "adapter_layer" in name and "key_net.bias" not in name
+        }
+        assert all(gradient.abs().max() > 0 for gradient in trained.values())
         for name, gradient in packed_grads.items():
             torch.testing.assert_close(gradient, padded_grads[name], msg=name)
 

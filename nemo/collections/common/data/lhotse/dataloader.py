@@ -1654,17 +1654,10 @@ def _has_multiplexer(node) -> bool:
         node = node.data
     if not isinstance(node, IteratorNode):
         return False
-    sources = getattr(node, "sources", None)
-    if isinstance(sources, (list, tuple)):
-        if isinstance(node, (LazyIteratorMultiplexer, LazyInfiniteApproximateMultiplexer)) and len(sources) > 1:
-            return True
-        return any(_has_multiplexer(source) for source in sources)
-    # Compare with None explicitly: truth-testing an infinite Lhotse iterator calls __len__ and raises.
-    for attr in ("source", "iterator"):
-        child = getattr(node, attr, None)
-        if child is not None:
-            return _has_multiplexer(child)
-    return False
+    children = list(node.iter_children())
+    if isinstance(node, (LazyIteratorMultiplexer, LazyInfiniteApproximateMultiplexer)) and len(children) > 1:
+        return True
+    return any(_has_multiplexer(child) for child in children)
 
 
 def _mixable_noise(noise: CutSet) -> CutSet:

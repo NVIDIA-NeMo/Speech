@@ -35,6 +35,7 @@ from vllm.model_executor.layers.activation import get_act_fn  # noqa: E402
 
 @pytest.fixture
 def cached_v2_predictor(tmp_path):
+    from convert_to_vllm import select_weights
     from vllm.config import AttentionConfig, CacheConfig
     from vllm.distributed.parallel_state import (
         destroy_distributed_environment,
@@ -66,6 +67,7 @@ def cached_v2_predictor(tmp_path):
     config.model_config = SimpleNamespace(
         hf_config=hf_config,
         dtype=torch.float16,
+        is_diffusion=False,
         is_mm_prefix_lm=False,
         is_moe=False,
         rswa_window=None,
@@ -78,27 +80,79 @@ def cached_v2_predictor(tmp_path):
             with torch.device("cuda"), set_default_torch_dtype(torch.float16):
                 predictor = EasyMagpieAcousticCodesPredictor(vllm_config=config, prefix="predictor")
             rng = torch.Generator(device="cuda").manual_seed(5)
-            weights = []
+            checkpoint = {}
             for name, param in predictor.named_parameters():
                 tensor = torch.randn(param.shape, generator=rng, dtype=param.dtype, device=param.device) * 0.15
-                if ".qkv_proj." in name:
-                    weights.extend(
-                        (name.replace("qkv_proj", f"{shard}_proj"), value)
-                        for shard, value in zip("qkv", tensor.chunk(3), strict=True)
-                    )
+                if name.startswith("audio_embedder."):
+                    checkpoint[name.removeprefix("audio_embedder.")] = tensor
+                elif ".qkv_proj." in name:
+                    for shard, value in zip("qkv", tensor.chunk(3), strict=True):
+                        checkpoint[f"acoustic_codes_predictor.{name.replace('qkv_proj', f'{shard}_proj')}"] = value
                 else:
-                    weights.append((name, torch.ones_like(param) if name.endswith(".norm.weight") else tensor))
+                    checkpoint[f"acoustic_codes_predictor.{name}"] = (
+                        torch.ones_like(param) if name.endswith(".norm.weight") else tensor
+                    )
+            converted = select_weights(checkpoint, arch.hidden_dim, torch.float16)
+            weights = (
+                (
+                    (
+                        name.removeprefix("acoustic_codes_predictor.")
+                        if name.startswith("acoustic_codes_predictor.")
+                        else f"audio_embedder.{name}"
+                    ),
+                    value,
+                )
+                for name, value in converted.items()
+                if not name.startswith("decoder.")
+            )
             with torch.no_grad():
                 assert predictor.load_weights(weights) == set(dict(predictor.named_parameters()))
 
             for layer in config.compilation_config.static_forward_context.values():
-                shape = (3, layer.num_kv_heads, config.cache_config.block_size, 2 * layer.head_size)
+                shape = (2, layer.num_kv_heads, config.cache_config.block_size, 2 * layer.head_size)
                 layer.bind_kv_cache(torch.zeros(shape, device="cuda", dtype=layer.kv_cache_torch_dtype))
-            predictor.temperature = 0.0
-            yield predictor, config, rng
+            # Use greedy codes so the comparison is independent of sampling noise.
+            predictor._sample_top_k = 1
+            predictor._gumbel_buf = predictor._gumbel_buf[..., :1].contiguous()
+            yield predictor, config, rng, checkpoint
         finally:
             destroy_model_parallel()
             destroy_distributed_environment()
+
+
+def _full_context_v2_reference(predictor, history, prefill_len, checkpoint, eps):
+    """Evaluate the fixture's single-head blocks with dense causal attention."""
+    from torch.nn import functional as F
+
+    hidden = history.float()
+    causal_mask = torch.ones(len(history), len(history), device=history.device, dtype=torch.bool).tril()
+    codes, logits = [], []
+    arch = predictor.arch
+    for book in range(arch.num_stacked_codebooks):
+        prefix = f"acoustic_codes_predictor.blocks.{book}"
+
+        def weight(name):
+            return checkpoint[f"{prefix}.{name}"].float()
+
+        def norm(rows, name):
+            return F.rms_norm(rows, (arch.hidden_dim,), weight(f"{name}.weight"), eps)
+
+        x = norm(hidden, "layers.0.norm")
+        q, k, v = (F.linear(x, weight(f"layers.0.mixer.{part}_proj.weight")) for part in "qkv")
+        scores = (q @ k.T) * (q.shape[-1] ** -0.5)
+        attended = scores.masked_fill(~causal_mask, -torch.inf).softmax(dim=-1) @ v
+        hidden = hidden + F.linear(attended, weight("layers.0.mixer.o_proj.weight"))
+        up = F.linear(norm(hidden, "layers.1.norm"), weight("layers.1.mixer.up_proj.weight"))
+        hidden = norm(hidden + F.linear(F.silu(up), weight("layers.1.mixer.down_proj.weight")), "norm")
+        book_logits = F.linear(hidden, weight("codebook_projection.weight"), weight("codebook_projection.bias"))
+        book_codes = book_logits.argmax(dim=-1)
+        book_codes = torch.where(book_codes == arch.codebook_size, arch.audio_eos_id, book_codes)
+        book_codes[:prefill_len] = arch.mask_token_id
+        logits.append(book_logits)
+        codes.append(book_codes)
+        if book + 1 < arch.num_stacked_codebooks:
+            hidden = hidden + predictor.audio_embedder.embed_codebooks(book_codes.unsqueeze(-1), (book,))
+    return torch.stack(codes, dim=1), torch.stack(logits, dim=1)
 
 
 @pytest.mark.gpu
@@ -111,7 +165,7 @@ def test_cached_v2_predictor_matches_independent_full_contexts(cached_v2_predict
     from vllm.forward_context import set_forward_context
     from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
 
-    predictor, config, rng = cached_v2_predictor
+    predictor, config, rng, checkpoint = cached_v2_predictor
     logits = []
     for block in predictor.blocks:
         block.codebook_projection.register_forward_hook(lambda _module, _inputs, output: logits.append(output))
@@ -134,14 +188,19 @@ def test_cached_v2_predictor_matches_independent_full_contexts(cached_v2_predict
         hidden = torch.cat([hidden for _, _, hidden in rows])
         with set_forward_context({name: metadata for name in names}, config, slot_mapping=dict.fromkeys(names, slots)):
             if predict is None:
-                predictor.advance(hidden, positions=torch.cat(positions))
-                return
+                return predictor.advance(hidden, positions=torch.cat(positions))
             logits.clear()
             codes = predictor.generate_codes(hidden, positions=torch.cat(positions), predict=predict)
             return codes, torch.stack(logits, dim=1)
 
     histories = [torch.randn(length + 3, 32, generator=rng, device="cuda", dtype=torch.float16) for length in (3, 2)]
-    requests = [(2, 3, histories[0]), (0, 2, histories[1])]
+    requests = [(1, 3, histories[0]), (0, 2, histories[1])]
+    references = {
+        page: _full_context_v2_reference(
+            predictor, history, prefix, checkpoint, config.model_config.hf_config.layer_norm_epsilon
+        )
+        for page, prefix, history in requests
+    }
     run_step([(page, 0, history[:prefix]) for page, prefix, history in requests])
     for step in range(3):
         requests.reverse()
@@ -149,15 +208,12 @@ def test_cached_v2_predictor_matches_independent_full_contexts(cached_v2_predict
             (page, prefix + step, history[prefix + step : prefix + step + 1]) for page, prefix, history in requests
         ]
         actual_codes, actual_logits = run_step(rows, torch.ones(2, device="cuda", dtype=torch.bool))
-        for index, (_, prefix, history) in enumerate(requests):
-            # Recompute one full request on a separate page. Prefill rows advance
-            # all blocks with MASK codes, just as in the incremental prefill.
-            full = history[: prefix + step + 1]
-            reference_codes, reference_logits = run_step(
-                [(1, 0, full)], torch.arange(len(full), device="cuda") >= prefix
+        for index, (page, prefix, _) in enumerate(requests):
+            reference_codes, reference_logits = references[page]
+            torch.testing.assert_close(actual_codes[index], reference_codes[prefix + step])
+            torch.testing.assert_close(
+                actual_logits[index].float(), reference_logits[prefix + step], rtol=5e-3, atol=5e-3
             )
-            torch.testing.assert_close(actual_codes[index], reference_codes[-1])
-            torch.testing.assert_close(actual_logits[index], reference_logits[-1], rtol=5e-3, atol=5e-3)
 
 
 def _v2_arch(**overrides) -> EasyMagpieOmniArch:

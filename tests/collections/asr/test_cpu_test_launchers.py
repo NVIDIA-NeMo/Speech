@@ -14,11 +14,12 @@ import pytest
 
 @pytest.mark.unit
 @pytest.mark.parametrize("shard_id", range(6))
+@pytest.mark.parametrize("exit_code", [0, 17])
 @pytest.mark.parametrize(
     "overrides",
     [{}, {"OMP_NUM_THREADS": "3"}, {"MKL_NUM_THREADS": "2"}, {"OMP_NUM_THREADS": "3", "MKL_NUM_THREADS": "2"}],
 )
-def test_cpu_asr_launcher_bounds_threads_without_changing_coverage(tmp_path, shard_id, overrides):
+def test_cpu_asr_launcher_bounds_threads_without_changing_coverage(tmp_path, shard_id, overrides, exit_code):
     launcher = Path(__file__).parents[2] / "functional_tests" / f"L0_Unit_Tests_CPU_ASR_{shard_id + 1}.sh"
     coverage = tmp_path / "coverage"
     coverage.write_text(
@@ -26,6 +27,7 @@ def test_cpu_asr_launcher_bounds_threads_without_changing_coverage(tmp_path, sha
         "import json, os, sys\n"
         "keys = ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'CUDA_VISIBLE_DEVICES', 'NEMO_NUMBA_MINVER')\n"
         "print(json.dumps({'args': sys.argv[1:], 'env': {key: os.environ.get(key) for key in keys}}))\n"
+        f"sys.exit({exit_code})\n"
     )
     coverage.chmod(0o755)
     env = dict(os.environ, PATH=f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
@@ -33,7 +35,8 @@ def test_cpu_asr_launcher_bounds_threads_without_changing_coverage(tmp_path, sha
         env.pop(name, None)
     env.update(overrides)
 
-    result = subprocess.run(["bash", str(launcher)], env=env, cwd=tmp_path, check=True, capture_output=True, text=True)
+    result = subprocess.run(["bash", str(launcher)], env=env, cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode == exit_code
     invocation = json.loads(result.stdout)
 
     assert invocation["args"] == [
@@ -54,5 +57,36 @@ def test_cpu_asr_launcher_bounds_threads_without_changing_coverage(tmp_path, sha
     ]
     assert invocation["env"]["CUDA_VISIBLE_DEVICES"] == ""
     assert invocation["env"]["NEMO_NUMBA_MINVER"] == "0.53"
+    assert invocation["env"]["OMP_NUM_THREADS"] == overrides.get("OMP_NUM_THREADS", "8")
+    assert invocation["env"]["MKL_NUM_THREADS"] == overrides.get("MKL_NUM_THREADS")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("shard_id", range(6))
+@pytest.mark.parametrize(
+    ("overrides", "expected_threads"),
+    [
+        ({}, 8),
+        ({"OMP_NUM_THREADS": "3"}, 3),
+        ({"MKL_NUM_THREADS": "2"}, 2),
+        ({"OMP_NUM_THREADS": "3", "MKL_NUM_THREADS": "2"}, 2),
+        ({"OMP_NUM_THREADS": "3,2"}, 3),
+        ({"OMP_NUM_THREADS": "1"}, 1),
+        ({"OMP_NUM_THREADS": "", "MKL_NUM_THREADS": ""}, 8),
+    ],
+)
+def test_cpu_asr_launcher_preserves_effective_torch_threads(tmp_path, shard_id, overrides, expected_threads):
+    launcher = Path(__file__).parents[2] / "functional_tests" / f"L0_Unit_Tests_CPU_ASR_{shard_id + 1}.sh"
+    coverage = tmp_path / "coverage"
+    coverage.write_text(f"#!{sys.executable}\nimport torch\nprint(torch.get_num_threads())\n")
+    coverage.chmod(0o755)
+    env = dict(os.environ, PATH=f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
     for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS"):
-        assert invocation["env"][name] == overrides.get(name, "8")
+        env.pop(name, None)
+    env.update(overrides)
+
+    result = subprocess.run(
+        ["bash", str(launcher)], env=env, cwd=tmp_path, check=True, capture_output=True, text=True, timeout=60
+    )
+
+    assert int(result.stdout) == expected_threads

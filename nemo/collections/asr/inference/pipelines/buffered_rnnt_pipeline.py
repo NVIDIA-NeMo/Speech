@@ -126,6 +126,7 @@ class BufferedRNNTPipeline(BasePipeline):
             self.chunk_size = self.tokens_per_frame * self.model_stride_in_secs
             self.right_padding_size = self.tokens_per_right_padding * self.model_stride_in_secs
             self.buffer_size_in_secs = self.chunk_size + self.left_padding_size + self.right_padding_size
+        self.init_buffer_size_in_samples()
 
         self.flush_size_in_secs = cfg.streaming.get("flush_size_in_secs", 0.0)  # 0.0 disables
         self.padding_mode = PaddingMode.from_str(cfg.streaming.padding_mode)
@@ -193,10 +194,9 @@ class BufferedRNNTPipeline(BasePipeline):
             (Tensor) Encoder output for the zero buffer.
         """
         check_existance_of_required_attributes(
-            self, ['buffer_size_in_secs', 'sample_rate', 'device', 'expected_feature_buffer_len']
+            self, ['buffer_size_in_samples', 'sample_rate', 'device', 'expected_feature_buffer_len']
         )
-        buffer_size_in_samples = int(self.buffer_size_in_secs * self.sample_rate)
-        zero_buffer = torch.zeros(1, buffer_size_in_samples, device=self.device)
+        zero_buffer = torch.zeros(1, self.buffer_size_in_samples, device=self.device)
         zero_features, zero_features_len = self.preprocess(
             buffers=zero_buffer,
             buffer_lens=torch.tensor([zero_buffer.shape[1]], device=self.device),
@@ -352,7 +352,7 @@ class BufferedRNNTPipeline(BasePipeline):
             for i in range(encoded.shape[0]):
                 lpad = left_paddings[i]
                 if lpad > 0:
-                    lpad = int(lpad / self.sample_rate / self.model_stride_in_secs)
+                    lpad = self.padding_samples_to_frames(lpad)
                     encoded[i] = encoded[i].roll(lpad, dims=1)
                     encoded[i][:, :lpad] = self.zero_encoded[:, :lpad]
                     encoded_len[i] = torch.clamp(encoded_len[i] + lpad, max=encoded.shape[-1])

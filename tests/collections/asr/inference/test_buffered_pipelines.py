@@ -16,9 +16,12 @@
 from pathlib import Path
 
 import pytest
+import torch
 from omegaconf import OmegaConf
 
 from nemo.collections.asr.inference.factory.pipeline_builder import PipelineBuilder
+from nemo.collections.asr.inference.pipelines.buffered_ctc_pipeline import BufferedCTCPipeline
+from nemo.collections.asr.inference.streaming.framing.request import Frame
 
 CONFIG_DIR = Path(__file__).parents[4] / "examples" / "asr" / "conf" / "asr_streaming_inference"
 # A hybrid RNNT/CTC model, so one checkpoint serves both buffered pipelines.
@@ -108,3 +111,51 @@ def test_shipped_contexts_keep_their_frame_counts(decoding_type, stateful, exact
     assert cfg.exact_frame_counts is False
     assert (pipeline.tokens_per_frame, pipeline.mid_delay) == (60, 80)
     assert pipeline.expected_feature_buffer_len == 800
+
+
+@pytest.mark.with_downloads
+@pytest.mark.unit
+@pytest.mark.parametrize("decoding_type, stateful", [("rnnt", True), ("ctc", None)])
+def test_exact_frame_counts_restore_whole_padding_frames_of_right_padded_streams(decoding_type, stateful):
+    # 0.08 + 0.56 + 0.72 s is 17 frames of 1280 samples, but 21759.99... samples in floating point.
+    pipeline = _buffered_pipeline(
+        decoding_type,
+        left_padding_size=0.08,
+        chunk_size=0.56,
+        right_padding_size=0.72,
+        stateful=stateful,
+        exact_frame_counts=True,
+    )
+    chunk_samples = 8960
+    generator = torch.Generator().manual_seed(0)
+
+    def step(frames: list[Frame]) -> list[int]:
+        """Encode one chunk per stream and return the number of leading frames copied from the zero buffer."""
+        if isinstance(pipeline, BufferedCTCPipeline):
+            output = pipeline.compute_logprobs_from_frames(frames)
+            zero_output = pipeline.zero_log_probs
+        else:
+            output = pipeline.encode_frames(frames)[0].transpose(1, 2)
+            zero_output = pipeline.zero_encoded.T
+        restored = []
+        for stream_output in output:
+            num_frames = 0
+            while torch.equal(stream_output[num_frames], zero_output[num_frames]):
+                num_frames += 1
+            restored.append(num_frames)
+        return restored
+
+    def chunk(stream_id: int, is_first: bool, is_last: bool = False, length: int = chunk_samples) -> Frame:
+        samples = torch.zeros(chunk_samples)
+        samples[:length] = 0.1 * torch.randn(length, generator=generator)
+        return Frame(samples=samples, stream_id=stream_id, is_first=is_first, is_last=is_last, length=length)
+
+    assert step([chunk(0, is_first=True), chunk(1, is_first=True)]) == [10, 10]
+    bufferers = pipeline.bufferer.bufferers
+    assert [bufferers[i].buffer_size for i in (0, 1)] == [21760, 21760]
+    assert [bufferers[i].get_left_padding() for i in (0, 1)] == [12800, 12800]
+
+    # Stream 1 ends with a padded chunk while stream 0 continues.
+    assert step([chunk(0, is_first=False), chunk(1, is_first=False, is_last=True, length=4000)]) == [3, 3]
+    assert bufferers[0].get_left_padding() == 3840
+    assert 1 not in bufferers

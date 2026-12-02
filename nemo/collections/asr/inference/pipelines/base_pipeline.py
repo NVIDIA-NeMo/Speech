@@ -408,15 +408,57 @@ class BasePipeline(PipelineInterface):
         self.nmt_model = nmt_model
         self.nmt_enabled = nmt_model is not None
 
+    def init_buffer_size_in_samples(self) -> None:
+        """
+        Initialize the audio buffer size in samples for buffered streaming.
+        With exact frame counts, contexts that are whole model frames give a buffer of whole model frames, and the
+        feature buffer length matches the audio buffer.
+        """
+        check_existance_of_required_attributes(
+            self,
+            [
+                'exact_frame_counts',
+                'sample_rate',
+                'window_stride',
+                'buffer_size_in_secs',
+                'left_padding_size',
+                'chunk_size',
+                'right_padding_size',
+            ],
+        )
+        if not self.exact_frame_counts:
+            self.buffer_size_in_samples = int(self.buffer_size_in_secs * self.sample_rate)
+            return
+        # Summing the contexts in seconds can land below a whole sample (0.08 + 0.56 + 0.72 s is 21759.99... samples).
+        self.buffer_size_in_samples = sum(
+            round(size_in_secs * self.sample_rate)
+            for size_in_secs in (self.left_padding_size, self.chunk_size, self.right_padding_size)
+        )
+        self.expected_feature_buffer_len = self.buffer_size_in_samples // round(self.window_stride * self.sample_rate)
+
+    def padding_samples_to_frames(self, num_samples: int | Tensor) -> int:
+        """
+        Convert a number of padding samples to the number of model frames they fill completely.
+        Args:
+            num_samples: (int | Tensor) Number of padding samples.
+        Returns:
+            (int) Number of model frames.
+        """
+        if self.exact_frame_counts:
+            return int(num_samples) // round(self.model_stride_in_secs * self.sample_rate)
+        return int(num_samples / self.sample_rate / self.model_stride_in_secs)
+
     def init_bufferer_for_buffered_streaming(self) -> None:
         """Initialize the bufferer."""
         check_existance_of_required_attributes(
             self,
-            ['sample_rate', 'buffer_size_in_secs'],
+            ['sample_rate', 'buffer_size_in_secs', 'buffer_size_in_samples'],
         )
 
         self.bufferer = BatchedAudioBufferer(
-            sample_rate=self.sample_rate, buffer_size_in_secs=self.buffer_size_in_secs
+            sample_rate=self.sample_rate,
+            buffer_size_in_secs=self.buffer_size_in_secs,
+            buffer_size_in_samples=self.buffer_size_in_samples,
         )
 
     def init_bufferer_for_cache_aware_streaming(self) -> None:

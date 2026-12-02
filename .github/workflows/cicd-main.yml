@@ -35,8 +35,12 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   ephemeral-runner-routing:
+    permissions: {}
     uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_ephemeral_runner_routing.yml@4fe957d4ea5816af1d67fae130bbab4b434c10b3 # v1.9.2
     with:
       lane: ${{ vars.NEMO_CI_EPHEMERAL_LANE }}
@@ -46,6 +50,9 @@ jobs:
 
   pre-flight:
     needs: [ephemeral-runner-routing]
+    permissions:
+      contents: read
+      pull-requests: read
     uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml@d0878a142525ff79366ca96fbc0b306cd8d64670 # v1.9.0
     with:
       default_runner_prefix: ${{ vars.DEFAULT_RUNNER_PREFIX }}
@@ -55,12 +62,16 @@ jobs:
       default_registry: ${{ vars.DEFAULT_CONTAINER_REGISTRY }}
       non_nvidia_registry: ${{ vars.NON_NVIDIA_CONTAINER_REGISTRY }}
       sso_users_filename: ${{ vars.SSO_USERS_FILENAME }}
+      workflow_ref: 6d72fc11d03aa5133e103c5a5499c1ea9e1a0cc6 # main
     secrets:
       NVIDIA_MANAGEMENT_ORG_PAT: ${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}
 
   configure:
     runs-on: ubuntu-latest
     needs: [pre-flight]
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       test_to_run: ${{ steps.test_to_run.outputs.main }}
       no_fail_fast: ${{ steps.no_fail_fast.outputs.main }}
@@ -76,6 +87,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Select components to run
         id: components_to_run
@@ -136,6 +148,9 @@ jobs:
   code-linting:
     if: needs.configure.outputs.test_to_run != '[]'
     needs: [configure]
+    permissions:
+      contents: read
+      pull-requests: read
     uses: ./.github/workflows/code-linting.yml
     with:
       skip_docs: ${{ needs.configure.outputs.skip_docs }}
@@ -145,6 +160,7 @@ jobs:
     needs: [pre-flight, configure, code-linting]
     runs-on: ubuntu-latest
     environment: test
+    permissions: {}
     if: |
       needs.configure.outputs.test_to_run != '[]'
       && needs.configure.outputs.components_to_run != '[]'
@@ -157,6 +173,10 @@ jobs:
   cicd-test-container-build:
     uses: ./.github/workflows/_build_container.yml
     needs: [pre-flight, configure, code-linting, cicd-wait-in-queue]
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: read
     if: |
       needs.configure.outputs.test_to_run != '[]'
       && needs.configure.outputs.components_to_run != '[]'
@@ -189,6 +209,8 @@ jobs:
       && !cancelled()
     needs: [cicd-test-container-build, configure, pre-flight]
     runs-on: ${{ startsWith(needs.pre-flight.outputs.runner_prefix, 'ephe-v2-') && format('{0}-a{1}', needs.pre-flight.outputs.runner_prefix, github.run_attempt) || needs.pre-flight.outputs.runner_prefix }}
+    permissions:
+      contents: read
     steps:
       - name: Create UUID
         id: uuid
@@ -199,21 +221,28 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           path: ${{ github.run_id }}/${{steps.uuid.outputs.id }}/NeMo
+          persist-credentials: false
 
       - name: Check uv and Python as root and non-root
+        env:
+          WORKDIR_ID: ${{ steps.uuid.outputs.id }}
+          IMAGE: ${{ needs.cicd-test-container-build.outputs.image }}
         run: |
-          bash ${{ github.run_id }}/${{ steps.uuid.outputs.id }}/NeMo/docker/check_runtime_users.sh \
-            ${{ needs.cicd-test-container-build.outputs.image }}
+          bash "${{ github.run_id }}/${WORKDIR_ID}/NeMo/docker/check_runtime_users.sh" \
+            "$IMAGE"
 
       - name: Run some checks
+        env:
+          WORKDIR_ID: ${{ steps.uuid.outputs.id }}
+          IMAGE: ${{ needs.cicd-test-container-build.outputs.image }}
         run: |
           docker run \
               --rm \
             --gpus all \
             --shm-size=8g \
-            --volume $(pwd)/${{ github.run_id }}/${{steps.uuid.outputs.id }}/NeMo:/workspace \
+            --volume "$(pwd)/${{ github.run_id }}/${WORKDIR_ID}/NeMo:/workspace" \
             --env TRANSFORMERS_OFFLINE=0 \
-            --env HYDRA_FULL_ERROR=1 --env PYTHONUNBUFFERED=1 ${{ needs.cicd-test-container-build.outputs.image }} bash -c '\
+            --env HYDRA_FULL_ERROR=1 --env PYTHONUNBUFFERED=1 "$IMAGE" bash -c '\
             # PyTorch Lightning version
             python -c "import lightning.pytorch; print(lightning.pytorch.__version__)"
 
@@ -236,13 +265,18 @@ jobs:
         )
       )
       && !cancelled()
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: Checkout NeMo
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           path: ${{ github.run_id }}
+          persist-credentials: false
 
       - name: main
         uses: ./.github/actions/test-template
@@ -255,6 +289,8 @@ jobs:
 
   cicd-main-unit-tests:
     needs: [pre-flight, configure, cicd-test-container-build]
+    permissions:
+      contents: read
     uses: ./.github/workflows/cicd-main-unit-tests.yml
     if: |
       needs.configure.outputs.test_to_run != '[]'
@@ -278,6 +314,10 @@ jobs:
 
   cicd-main-speech:
     needs: [pre-flight, configure, cicd-test-container-build]
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: read
     uses: ./.github/workflows/cicd-main-speech.yml
     if: |
       (
@@ -312,10 +352,15 @@ jobs:
       - cicd-main-speech
     if: always()
     runs-on: ubuntu-latest
-    permissions: write-all
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Get workflow result
         id: result
@@ -414,12 +459,16 @@ jobs:
         || needs.Nemo_CICD_Test.result == 'success'
       )
       && !cancelled()
+    permissions:
+      contents: read
     strategy:
       matrix:
         flag: [unit-test, e2e]
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Download coverage reports of current branch
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7

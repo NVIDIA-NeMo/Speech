@@ -55,4 +55,4 @@ def test_cpu_asr_launcher_bounds_threads_without_changing_coverage(tmp_path, sha
     assert invocation["env"]["CUDA_VISIBLE_DEVICES"] == ""
     assert invocation["env"]["NEMO_NUMBA_MINVER"] == "0.53"
     for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS"):
-        assert invocation["env"][name] == overrides.get(name, "1")
+        assert invocation["env"][name] == overrides.get(name, "8")

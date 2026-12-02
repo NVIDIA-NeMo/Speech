@@ -223,16 +223,38 @@ class TestMuonParamAxes:
         return fused, expected
 
     @pytest.mark.unit
-    @pytest.mark.parametrize('options', [{}, {'nesterov': False}, {'scale_mode': 'fan_out'}, {'weight_decay': 0.0}])
+    @pytest.mark.parametrize(
+        'options',
+        [
+            {},
+            {'nesterov': False},
+            {'scale_mode': 'fan_out'},
+            {'weight_decay': 0.0},
+            {'foreach': False},
+            {'foreach': False, 'nesterov': False},
+            {'lr': torch.tensor(0.05)},
+            {'lr': torch.tensor(0.05), 'foreach': False},
+        ],
+    )
     def test_split_blocks_equals_separate_parameters(self, options):
         fused, expected = self._fused_and_separate([DIM, DIM, DIM], [DIM], **options)
         assert torch.equal(fused, expected)
 
     @pytest.mark.unit
+    @pytest.mark.parametrize('foreach', [True, False])
     @pytest.mark.parametrize('dtype', [torch.float32, torch.float64])
-    def test_split_blocks_over_both_axes(self, dtype):
-        fused, expected = self._fused_and_separate([DIM, 2 * DIM], [5, DIM], dtype=dtype)
+    def test_split_blocks_over_both_axes(self, dtype, foreach):
+        fused, expected = self._fused_and_separate([DIM, 2 * DIM], [5, DIM], dtype=dtype, foreach=foreach)
         assert torch.equal(fused, expected)
+
+    @pytest.mark.unit
+    def test_split_blocks_foreach_matches_the_loop(self):
+        """Both step forms update the blocks; they differ by the bfloat16 rounding of the batched iteration only."""
+        results = []
+        for foreach in (True, False):
+            fused, _ = self._fused_and_separate([DIM, DIM, DIM], [DIM], foreach=foreach)
+            results.append(fused)
+        assert torch.allclose(results[0], results[1], atol=2e-2)
 
     @pytest.mark.unit
     @pytest.mark.run_only_on('GPU')
@@ -423,6 +445,17 @@ class TestMuonParamAxes:
     def test_config_dataclass(self):
         params = config.MuonParams(lr=0.02)
         assert (params.split_blocks, params.select_by_role) == (False, False)
+
+    @pytest.mark.unit
+    def test_loaded_state_keeps_the_execution_options(self):
+        module = FusedProjection()
+        saved = Muon(apply_param_axes(module, module.parameters()), split_blocks=True, foreach=False)
+        _set_gradients([module.weight], seed=0)
+        saved.step()
+        optimizer = Muon(apply_param_axes(module, module.parameters()), capturable=True)
+        optimizer.load_state_dict(saved.state_dict())
+        (group,) = optimizer.param_groups
+        assert (group['foreach'], group['capturable'], group['split_blocks']) == (True, True, True)
 
 
 class AxesModel(ModelPT):

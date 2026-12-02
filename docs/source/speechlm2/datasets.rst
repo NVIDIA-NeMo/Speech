@@ -900,8 +900,9 @@ per-source iterator cursors, and per-worker prefetch queues are all restored
 exactly without replay.
 
 With a regular ``DataLoader`` (``use_stateful_dataloader`` unset or
-``False``) ``state_dict``/``load_state_dict`` become no-ops and resume falls
-back to Lhotse's ``_fast_forward()`` replay path.
+``False``) ``state_dict``/``load_state_dict`` become no-ops, so a resumed run
+does not continue from the saved data position. Lhotse 2.0 removed the
+replay-based restore of streamed inputs.
 
 Two constraints to keep in mind across save/restore:
 

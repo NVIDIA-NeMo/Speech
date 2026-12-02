@@ -20,7 +20,8 @@ from collections import defaultdict
 import pytest
 import torch
 from lhotse import CutSet
-from lhotse.dataset import SimpleCutSampler
+from lhotse.dataset import DynamicCutSampler
+from lhotse.indexing import create_jsonl_index
 from lhotse.testing.dummies import DummyManifest
 from omegaconf import OmegaConf
 
@@ -141,24 +142,32 @@ def test_rng_inherited_from_another_process_is_reseeded(monkeypatch):
     assert dataset.rng is not parent_rng
 
 
-def test_iterable_wrapper_checkpoints_dataset_state():
-    cuts = DummyManifest(CutSet, begin_id=0, end_id=10)
-    wrapper = StatefulIterableDatasetWrapper(_enabled(), SimpleCutSampler(cuts, max_cuts=2))
+def _indexed_cuts(tmp_path, num_cuts: int) -> CutSet:
+    # Lhotse samplers checkpoint only indexed lazy inputs.
+    path = tmp_path / "cuts.jsonl"
+    DummyManifest(CutSet, begin_id=0, end_id=num_cuts).to_file(path)
+    create_jsonl_index(path)
+    return CutSet.from_file(path, indexed=True)
+
+
+def test_iterable_wrapper_checkpoints_dataset_state(tmp_path):
+    cuts = _indexed_cuts(tmp_path, 10)
+    wrapper = StatefulIterableDatasetWrapper(_enabled(), DynamicCutSampler(cuts, max_cuts=2))
     it = iter(wrapper)
     next(it)
     state = wrapper.state_dict()
     expected = list(it)
 
-    restored = StatefulIterableDatasetWrapper(_enabled(), SimpleCutSampler(cuts, max_cuts=2))
+    restored = StatefulIterableDatasetWrapper(_enabled(), DynamicCutSampler(cuts, max_cuts=2))
     restored.load_state_dict(state)
 
     assert "dataset_state" in state
     assert list(iter(restored)) == expected
 
 
-def test_iterable_wrapper_accepts_checkpoint_without_dataset_state():
-    cuts = DummyManifest(CutSet, begin_id=0, end_id=4)
-    wrapper = StatefulIterableDatasetWrapper(_enabled(), SimpleCutSampler(cuts, max_cuts=2))
+def test_iterable_wrapper_accepts_checkpoint_without_dataset_state(tmp_path):
+    cuts = _indexed_cuts(tmp_path, 4)
+    wrapper = StatefulIterableDatasetWrapper(_enabled(), DynamicCutSampler(cuts, max_cuts=2))
     state = wrapper.state_dict()
     del state["dataset_state"]
 
@@ -167,10 +176,10 @@ def test_iterable_wrapper_accepts_checkpoint_without_dataset_state():
     assert len(list(iter(wrapper))) == 2
 
 
-def test_iterable_wrapper_raises_on_dataset_state_for_stateless_dataset():
-    cuts = DummyManifest(CutSet, begin_id=0, end_id=4)
-    state = StatefulIterableDatasetWrapper(_enabled(), SimpleCutSampler(cuts, max_cuts=2)).state_dict()
-    wrapper = StatefulIterableDatasetWrapper(_StatelessDataset(), SimpleCutSampler(cuts, max_cuts=2))
+def test_iterable_wrapper_raises_on_dataset_state_for_stateless_dataset(tmp_path):
+    cuts = _indexed_cuts(tmp_path, 4)
+    state = StatefulIterableDatasetWrapper(_enabled(), DynamicCutSampler(cuts, max_cuts=2)).state_dict()
+    wrapper = StatefulIterableDatasetWrapper(_StatelessDataset(), DynamicCutSampler(cuts, max_cuts=2))
 
     with pytest.raises(RuntimeError, match="does not implement load_state_dict"):
         wrapper.load_state_dict(state)
@@ -178,8 +187,9 @@ def test_iterable_wrapper_raises_on_dataset_state_for_stateless_dataset():
 
 @pytest.fixture(scope="module")
 def cuts_path(tmp_path_factory):
-    path = tmp_path_factory.mktemp("stateful_rng") / "cuts.jsonl.gz"
+    path = tmp_path_factory.mktemp("stateful_rng") / "cuts.jsonl"
     DummyManifest(CutSet, begin_id=0, end_id=20).to_file(path)
+    create_jsonl_index(path)
     return path
 
 
@@ -194,9 +204,9 @@ def _make_dataloader(
             "use_bucketing": False,
             "num_workers": num_workers,
             "seed": 0,
-            # On the iterable path every worker runs its own sampler over the (non-indexed) cuts, so the shuffle
-            # needs a per-worker seed; an integer seed would give each worker the same stream.
-            "shard_seed": "randomized" if mode == "iterable" else 0,
+            # A stateful loader checkpoints only indexed inputs; on the iterable path the workers partition them.
+            "indexed": True,
+            "shard_seed": 0,
             "use_stateful_dataloader": use_stateful_dataloader,
             "force_map_dataset": mode == "map",
             "force_iterable_dataset": mode == "iterable",

@@ -296,6 +296,58 @@ class TestPackedDepthwiseConvKernel:
 
     @pytest.mark.unit
     @pytest.mark.parametrize("has_bias", [True, False])
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_second_derivatives_match_float64_reference(self, has_bias, dtype):
+        """A backward pass through the first gradients (``create_graph=True``) for the input, the filter and the bias."""
+        torch.manual_seed(3)
+        width, pad_left, channels = 5, 2, 44
+        lengths, starts = _lengths_starts(LENGTHS)
+        leaves = list(_inputs(LENGTHS, channels, width, has_bias=has_bias, dtype=dtype))
+        ref_leaves = [leaf.detach().double().requires_grad_() if leaf is not None else None for leaf in leaves]
+
+        def second_derivatives(fn, leaves):
+            leaves = [leaf for leaf in leaves if leaf is not None]
+            first = torch.autograd.grad(fn().float().square().sum(), leaves, create_graph=True)
+            return torch.autograd.grad(sum(grad.float().square().sum() for grad in first), leaves)
+
+        kernel = second_derivatives(
+            lambda: kernel_module.packed_depthwise_conv1d(*leaves, starts, lengths, pad_left=pad_left), leaves
+        )
+        reference = second_derivatives(lambda: _dense_reference(*ref_leaves, LENGTHS, pad_left), ref_leaves)
+        for grad, ref_grad in zip(kernel, reference, strict=True):
+            assert _relative_norm_error(grad, ref_grad) < (1e-4 if dtype == torch.float32 else 1e-2)
+
+    @pytest.mark.unit
+    @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two GPUs")
+    @pytest.mark.parametrize("has_bias", [True, False])
+    def test_runs_on_a_device_that_is_not_current(self, has_bias):
+        """All tensors on the second GPU while the first one is current: outputs and first and second gradients."""
+        torch.manual_seed(5)
+        device = "cuda:1"
+        assert torch.cuda.current_device() == 0
+        width, pad_left, channels = 5, 2, 44
+        lengths, starts = _lengths_starts(LENGTHS, device=device)
+        leaves = list(_inputs(LENGTHS, channels, width, has_bias=has_bias, dtype=torch.float32, device=device))
+        ref_leaves = [leaf.detach().double().requires_grad_() if leaf is not None else None for leaf in leaves]
+
+        def derivatives(fn, leaves):
+            leaves = [leaf for leaf in leaves if leaf is not None]
+            out = fn()
+            first = torch.autograd.grad(out.square().sum(), leaves, create_graph=True)
+            second = torch.autograd.grad(sum(grad.square().sum() for grad in first), leaves)
+            return [out.detach(), *(grad.detach() for grad in first), *second]
+
+        kernel = derivatives(
+            lambda: kernel_module.packed_depthwise_conv1d(*leaves, starts, lengths, pad_left=pad_left), leaves
+        )
+        reference = derivatives(lambda: _dense_reference(*ref_leaves, LENGTHS, pad_left), ref_leaves)
+        assert torch.cuda.current_device() == 0
+        for value, ref_value in zip(kernel, reference, strict=True):
+            assert value.device == torch.device(device)
+            assert _relative_norm_error(value, ref_value) < 1e-4
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("has_bias", [True, False])
     def test_compiled_step_matches_eager(self, has_bias):
         """``torch.compile`` of a step runs the two custom ops: outputs and all gradients as in eager mode,
         from a non-contiguous input."""

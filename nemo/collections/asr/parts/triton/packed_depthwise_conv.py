@@ -259,24 +259,26 @@ def _forward(x, weight, bias, seq_starts, seq_lens, pad_left: int) -> Tensor:
     out = torch.zeros_like(x)
     cu_blocks, n_programs = _row_blocks(seq_lens, x.shape[0])
     grid = (n_programs, triton.cdiv(n_chan, BLOCK_C))
-    _window_kernel[grid](
-        x,
-        taps,
-        bias if bias is not None else taps,
-        seq_starts,
-        seq_lens,
-        cu_blocks,
-        seq_lens.shape[0],
-        n_chan,
-        pad_left,
-        out,
-        FLIP=False,
-        HAS_BIAS=bias is not None,
-        BLOCK_R=BLOCK_R,
-        BLOCK_C=BLOCK_C,
-        KW=weight.shape[1],
-        num_warps=NUM_WARPS,
-    )
+    # Triton launches on the current device
+    with torch.cuda.device(x.device):
+        _window_kernel[grid](
+            x,
+            taps,
+            bias if bias is not None else taps,
+            seq_starts,
+            seq_lens,
+            cu_blocks,
+            seq_lens.shape[0],
+            n_chan,
+            pad_left,
+            out,
+            FLIP=False,
+            HAS_BIAS=bias is not None,
+            BLOCK_R=BLOCK_R,
+            BLOCK_C=BLOCK_C,
+            KW=weight.shape[1],
+            num_warps=NUM_WARPS,
+        )
     return out
 
 
@@ -293,45 +295,46 @@ def _backward(x, weight, d_out, seq_starts, seq_lens, pad_left: int, has_bias: b
     dx = torch.zeros_like(x)
     cu_blocks, n_programs = _row_blocks(seq_lens, n_rows)
     grid = (n_programs, triton.cdiv(n_chan, BLOCK_C))
-    _window_kernel[grid](
-        d_out,
-        taps,
-        taps,
-        seq_starts,
-        seq_lens,
-        cu_blocks,
-        seq_lens.shape[0],
-        n_chan,
-        width - 1 - pad_left,
-        dx,
-        FLIP=True,
-        HAS_BIAS=False,
-        BLOCK_R=BLOCK_R,
-        BLOCK_C=BLOCK_C,
-        KW=width,
-        num_warps=NUM_WARPS,
-    )
     rows_per_prog = max(triton.cdiv(n_rows, FILTER_GRAD_SPLITS), 1)
     n_splits = max(triton.cdiv(n_rows, rows_per_prog), 1)
     partial = torch.empty((n_splits, width + int(has_bias), n_chan), dtype=torch.float32, device=x.device)
-    _filter_grad_kernel[(n_splits, triton.cdiv(n_chan, BLOCK_C))](
-        x,
-        d_out,
-        seq_starts,
-        seq_lens,
-        n_rows,
-        seq_lens.shape[0],
-        n_chan,
-        pad_left,
-        rows_per_prog,
-        partial,
-        HAS_BIAS=has_bias,
-        BLOCK_R=BLOCK_R,
-        BLOCK_C=BLOCK_C,
-        KW=width,
-        KW_P=width + int(has_bias),
-        num_warps=NUM_WARPS,
-    )
+    with torch.cuda.device(x.device):
+        _window_kernel[grid](
+            d_out,
+            taps,
+            taps,
+            seq_starts,
+            seq_lens,
+            cu_blocks,
+            seq_lens.shape[0],
+            n_chan,
+            width - 1 - pad_left,
+            dx,
+            FLIP=True,
+            HAS_BIAS=False,
+            BLOCK_R=BLOCK_R,
+            BLOCK_C=BLOCK_C,
+            KW=width,
+            num_warps=NUM_WARPS,
+        )
+        _filter_grad_kernel[(n_splits, triton.cdiv(n_chan, BLOCK_C))](
+            x,
+            d_out,
+            seq_starts,
+            seq_lens,
+            n_rows,
+            seq_lens.shape[0],
+            n_chan,
+            pad_left,
+            rows_per_prog,
+            partial,
+            HAS_BIAS=has_bias,
+            BLOCK_R=BLOCK_R,
+            BLOCK_C=BLOCK_C,
+            KW=width,
+            KW_P=width + int(has_bias),
+            num_warps=NUM_WARPS,
+        )
     return dx, partial.sum(dim=0)
 
 
@@ -399,6 +402,33 @@ torch.library.register_autograd(
 )
 
 
+def _bwd_setup_context(ctx, inputs, output):
+    del output
+    x, weight, d_out, seq_starts, seq_lens, pad_left, has_bias = inputs
+    ctx.save_for_backward(x, weight, d_out, seq_starts, seq_lens)
+    ctx.pad_left = pad_left
+    ctx.has_bias = has_bias
+
+
+def _bwd_autograd_backward(ctx, g_dx, g_summed):
+    """Higher-order gradients: the backward op is linear in ``d_out`` and in each of ``x`` and ``weight``,
+    so its own gradients are the two ops again, with the incoming gradients in the place of an input."""
+    x, weight, d_out, seq_starts, seq_lens = ctx.saved_tensors
+    width = weight.shape[1]
+    bounds = (seq_starts, seq_lens, ctx.pad_left)
+    g_taps = g_summed[:width].t()
+    g_bias = g_summed[width] if ctx.has_bias else None
+    forward_op = torch.ops.nemo_asr.packed_depthwise_conv1d_fwd
+    g_x, g_weight = torch.ops.nemo_asr.packed_depthwise_conv1d_bwd(g_dx, g_taps, d_out, *bounds, False)
+    g_d_out = forward_op(g_dx, weight, None, *bounds) + forward_op(x, g_taps, g_bias, *bounds)
+    return g_x, g_weight.t().to(weight.dtype), g_d_out, None, None, None, None
+
+
+torch.library.register_autograd(
+    "nemo_asr::packed_depthwise_conv1d_bwd", _bwd_autograd_backward, setup_context=_bwd_setup_context
+)
+
+
 def _check_bounds(seq_starts: Tensor, seq_lens: Tensor, n_rows: int) -> None:
     """Reject utterances that are not in row order inside the ``n_rows`` rows, with one device read."""
     if torch.compiler.is_compiling():
@@ -449,7 +479,7 @@ def packed_depthwise_conv1d(
 
     Returns:
         ``(T_total, C)`` in the dtype of ``x``, accumulated in float32; a row outside every utterance is zero.
-        The gradients for ``x``, ``weight`` and ``bias`` are those of the per-utterance convolution;
+        The gradients for ``x``, ``weight`` and ``bias`` are those of the per-utterance convolution, of any order;
         rows of the output gradient outside every utterance do not enter them.
     """
     if x.ndim != 2:

@@ -746,13 +746,8 @@ To enable bucketing, set ``batch_size: null`` and use the following options:
 * ``packing_policy: sequential`` (packed sequence sampling without bucketing only)
   fills each batch in reading order and closes it before the first example that would exceed
   ``batch_tokens``, ``batch_output_tokens`` or ``batch_size``.
-  The default ``best_fit`` reorders examples within its packing pool to fill ``batch_tokens`` more closely,
-  and searches the pool for every batch.
-  The search is slow when ``batch_tokens`` is a large number:
-  for batches of 4,000 seconds of audio and a pool of 400 examples,
-  it takes about 1 ms with ``batch_tokens`` in encoder frames (50,000)
-  and about 2 s with ``batch_tokens`` in audio samples (64,000,000).
-  ``sequential`` needs no pool and no search.
+  The default ``best_fit`` may reorder examples to fill ``batch_tokens`` more closely.
+  It costs more sampling time per batch, noticeably so when ``batch_tokens`` counts audio samples.
   Unlike the sampler without ``use_packed_sequence_sampling``, which also batches in order,
   it counts the sum of lengths and never exceeds a cap.
   A checkpoint resumes only under the policy it was saved with.

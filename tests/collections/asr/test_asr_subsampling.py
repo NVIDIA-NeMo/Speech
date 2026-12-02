@@ -12,14 +12,25 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import os
+import tempfile
+
+import onnx
 import pytest
 import torch
+from omegaconf import ListConfig
 
 from nemo.collections.asr.models import ASRModel
+from nemo.collections.asr.parts.packed_sequence import pack_encoder_output
 from nemo.collections.asr.parts.submodules import subsampling as subsampling_module
-from nemo.collections.asr.parts.submodules.subsampling import ConvSubsampling, SubsamplingReductionModule
+from nemo.collections.asr.parts.submodules.subsampling import (
+    ConvSubsampling,
+    SubsamplingReductionModule,
+    _layer_padding,
+)
 
 
+@pytest.mark.gpu
 class TestASRSubsamplingConvChunking:
     @pytest.mark.with_downloads()
     @pytest.mark.unit
@@ -216,3 +227,459 @@ class TestSubsamplingReductionModulePooling:
         assert out_lengths[0].item() == out.shape[1]
         expected = torch.div(lengths - reduction_factor, reduction_factor, rounding_mode='floor') + 1
         assert out_lengths.tolist() == expected.tolist()
+
+
+def _build_strided_conv_subsampling(**overrides):
+    """A tiny striding ConvSubsampling with per-stage time strides and a frequency pool."""
+    options = dict(
+        subsampling="striding",
+        subsampling_factor=6,
+        feat_in=8,
+        feat_out=16,
+        conv_channels=[2, 3, 3],
+        conv_strides=[1, 3, 2],
+        freq_pools=[2, 1, 1],
+        out_bias=False,
+    )
+    options.update(overrides)
+    return ConvSubsampling(**options).eval()
+
+
+class TestConvSubsamplingStrides:
+    @pytest.mark.unit
+    def test_lengths_shapes_and_padding_invariance(self):
+        torch.manual_seed(0)
+        module = _build_strided_conv_subsampling()
+        features = torch.randn(2, 50, 8)
+        lengths = torch.tensor([50, 31])
+        with torch.no_grad():
+            out, out_lengths = module(x=features, lengths=lengths)
+            alone, alone_lengths = module(x=features[1:, :31], lengths=lengths[1:])
+        # time strides 1, 3, 2 with kernel 3 and padding 1: ceil(ceil(T / 3) / 2)
+        assert out.shape == (2, 9, 16)
+        assert out_lengths.tolist() == [9, 6] and alone_lengths.tolist() == [6]
+        assert module.out.bias is None
+        # the frequency axis is halved once by the pool, so the projection sees 3 channels x 4 bins
+        assert module.out.weight.shape == (16, 12)
+        torch.testing.assert_close(out[1, :6], alone[0, :6], atol=1e-5, rtol=1e-5)
+
+    @pytest.mark.unit
+    def test_channels_as_omegaconf_list(self):
+        module = _build_strided_conv_subsampling(conv_channels=ListConfig([2, 3, 3]), freq_pools=ListConfig([2, 1, 1]))
+        assert module.out.weight.shape == (16, 12)
+
+    @pytest.mark.unit
+    def test_validation(self):
+        with pytest.raises(ValueError, match="product of conv_strides"):
+            ConvSubsampling("striding", 4, 8, 16, [2, 2], conv_strides=[1, 3])
+        with pytest.raises(ValueError, match="only supported with subsampling='striding'"):
+            ConvSubsampling("dw_striding", 6, 8, 16, [2, 2, 2], conv_strides=[1, 3, 2])
+        with pytest.raises(ValueError, match="one entry per stride"):
+            ConvSubsampling("striding", 6, 8, 16, [2, 2], conv_strides=[1, 3, 2])
+        with pytest.raises(ValueError, match="needs conv_strides"):
+            ConvSubsampling("striding", 4, 8, 16, [2, 3])
+        with pytest.raises(ValueError, match="conv_strides must be positive integers"):
+            ConvSubsampling("striding", 6, 8, 16, 4, conv_strides=[-1, -3, 2])
+        with pytest.raises(ValueError, match="freq_pools must be positive integers"):
+            ConvSubsampling("striding", 6, 8, 16, 4, conv_strides=[1, 3, 2], freq_pools=[0, 1, 1])
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("batch_size", [4, 1])
+    def test_batch_chunking_matches_unchunked(self, batch_size):
+        torch.manual_seed(0)
+        module = _build_strided_conv_subsampling()
+        features = torch.randn(batch_size, 50, 8)
+        lengths = torch.tensor([50, 31, 50, 12][:batch_size])
+        with torch.no_grad():
+            reference, reference_lengths = module(x=features, lengths=lengths)
+            # a factor above 1 always splits by batch; a batch of one falls back to the unsplit convolution
+            module.change_subsampling_conv_chunking_factor(2)
+            out, out_lengths = module(x=features, lengths=lengths)
+        torch.testing.assert_close(out, reference, atol=1e-5, rtol=1e-5)
+        assert out_lengths.tolist() == reference_lengths.tolist()
+
+    @pytest.mark.unit
+    def test_export_to_onnx(self):
+        torch.manual_seed(0)
+        module = _build_strided_conv_subsampling()
+        features = torch.randn(2, 50, 8)
+        lengths = torch.tensor([50, 31])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            filename = os.path.join(tmpdir, 'subsampling.onnx')
+            torch.onnx.export(
+                module,
+                (features, lengths),
+                filename,
+                input_names=['features', 'lengths'],
+                output_names=['outputs', 'out_lengths'],
+                dynamic_axes={
+                    'features': {0: 'batch', 1: 'time'},
+                    'lengths': {0: 'batch'},
+                    'outputs': {0: 'batch', 1: 'time'},
+                    'out_lengths': {0: 'batch'},
+                },
+                opset_version=17,
+                dynamo=False,
+            )
+            onnx_model = onnx.load(filename)
+            onnx.checker.check_model(onnx_model, full_check=True)  # throws when failed
+            assert [node.name for node in onnx_model.graph.input] == ['features', 'lengths']
+            try:
+                import onnxruntime
+            except ImportError:
+                return
+            session = onnxruntime.InferenceSession(filename, providers=['CPUExecutionProvider'])
+            outputs, out_lengths = session.run(None, {'features': features.numpy(), 'lengths': lengths.numpy()})
+        with torch.no_grad():
+            reference, reference_lengths = module(x=features, lengths=lengths)
+        torch.testing.assert_close(torch.from_numpy(outputs), reference, atol=1e-5, rtol=1e-5)
+        assert out_lengths.tolist() == reference_lengths.tolist()
+
+    @pytest.mark.unit
+    def test_production_configuration(self):
+        # 80 mel features, channels 32, 64, 64, time strides 1, 3, 2 and one frequency pool of 2
+        module = _build_strided_conv_subsampling(feat_in=80, feat_out=256, conv_channels=[32, 64, 64])
+        features = torch.randn(3, 101, 80)
+        lengths = torch.tensor([101, 67, 13])
+        with torch.no_grad():
+            out, out_lengths = module(x=features, lengths=lengths)
+        assert out.shape == (3, 17, 256) and out_lengths.tolist() == [17, 12, 3]
+        assert module.out.weight.shape == (256, 64 * 40)
+        # the 32-bit indexing guard counts the first convolution's output elements,
+        # which in this configuration is the largest activation of the stack
+        first_conv_numel = module.conv[0](features.unsqueeze(1)).numel()
+        assert module._first_conv_output_numel(features) == first_conv_numel
+        assert module._max_conv_numel(features) == first_conv_numel
+
+    @pytest.mark.unit
+    def test_max_conv_numel_counts_every_stage(self):
+        # channels 2 then 8 with time strides 2, 1 and no pooling: the second convolution's output
+        # is four times the first one's, so the first-conv estimate alone would under-count the stack
+        module = _build_strided_conv_subsampling(
+            subsampling_factor=2, conv_channels=[2, 8], conv_strides=[2, 1], freq_pools=[1, 1]
+        )
+        features = torch.randn(4, 50, 8)
+        activation_numels = [features.numel()]
+        x = features.unsqueeze(1)
+        with torch.no_grad():
+            for layer in module.conv:
+                x = layer(x)
+                if isinstance(layer, torch.nn.Conv2d):
+                    activation_numels.append(x.numel())
+        assert activation_numels == [1600, 1600, 6400]
+        assert module._max_conv_numel(features) == max(activation_numels)
+        assert module._first_conv_output_numel(features) == 1600
+        # a frequency pool after the first stage halves the second convolution's map
+        pooled = _build_strided_conv_subsampling(
+            subsampling_factor=2, conv_channels=[2, 8], conv_strides=[2, 1], freq_pools=[2, 1]
+        )
+        assert pooled._max_conv_numel(features) == 3200
+
+    @pytest.mark.unit
+    def test_guard_splits_when_a_later_convolution_is_largest(self, monkeypatch):
+        torch.manual_seed(0)
+        module = _build_strided_conv_subsampling(
+            subsampling_factor=2, conv_channels=[2, 8], conv_strides=[2, 1], freq_pools=[1, 1]
+        )
+        features = torch.randn(4, 50, 8)
+        lengths = torch.tensor([50, 31, 50, 12])
+        with torch.no_grad():
+            reference, reference_lengths = module(x=features, lengths=lengths)
+        # the limit sits at the second convolution's output, above the input and the first output
+        limit = module._max_conv_numel(features)
+        assert limit > max(features.numel(), module._first_conv_output_numel(features))
+        monkeypatch.setattr(subsampling_module, "_MAX_CONV_NUMEL_32BIT", limit)
+        split_calls = _install_split_spy(monkeypatch, module)
+        chunk_batches = []
+        original_forward = module.conv.forward
+
+        def recording_forward(inp, lens):
+            chunk_batches.append(int(inp.shape[0]))
+            return original_forward(inp, lens)
+
+        monkeypatch.setattr(module.conv, "forward", recording_forward)
+        with torch.no_grad():
+            out, out_lengths = module(x=features, lengths=lengths)
+        assert split_calls == [4] and chunk_batches == [2, 2]
+        for chunk_batch in chunk_batches:
+            assert module._max_conv_numel(features[:chunk_batch]) < limit
+        torch.testing.assert_close(out, reference, atol=1e-5, rtol=1e-5)
+        assert out_lengths.tolist() == reference_lengths.tolist()
+        # with a frequency pool after the first stage the stack stays below the same limit: no split
+        pooled = _build_strided_conv_subsampling(
+            subsampling_factor=2, conv_channels=[2, 8], conv_strides=[2, 1], freq_pools=[2, 1]
+        )
+        pooled_split_calls = _install_split_spy(monkeypatch, pooled)
+        with torch.no_grad():
+            pooled(x=features, lengths=lengths)
+        assert not pooled_split_calls
+
+    @pytest.mark.unit
+    def test_defaults_unchanged(self):
+        module = ConvSubsampling("striding", 4, 8, 16, 4)
+        assert module.out.bias is not None and module.out.weight.shape == (16, 8)
+        features = torch.randn(1, 20, 8)
+        out, out_lengths = module(x=features, lengths=torch.tensor([20]))
+        assert out.shape == (1, 5, 16) and out_lengths.tolist() == [5]
+
+    @pytest.mark.unit
+    def test_reset_parameters_without_output_bias(self):
+        # reset_parameters re-initializes the dw_striding stages and the projection; no bias to draw without out_bias
+        module = ConvSubsampling("dw_striding", 4, 8, 16, 4, out_bias=False)
+        assert module.out.bias is None
+        module.reset_parameters()
+        with_bias = ConvSubsampling("dw_striding", 4, 8, 16, 4)
+        torch.nn.init.zeros_(with_bias.out.bias)
+        with_bias.reset_parameters()
+        assert with_bias.out.bias.abs().sum() > 0
+
+    @pytest.mark.unit
+    def test_layer_padding_of_pooling_layers(self):
+        assert _layer_padding(torch.nn.MaxPool2d(kernel_size=(1, 2), stride=(1, 2))) == (0, 0)
+        assert _layer_padding(torch.nn.Conv2d(1, 1, kernel_size=3, padding=1)) == (1, 1)
+
+
+def _valid_frames(padded, lengths):
+    """Rows of a padded (B, T, D) batch inside the lengths, in packing order."""
+    mask = torch.arange(padded.shape[1], device=padded.device)[None, :] < lengths[:, None]
+    return padded[mask]
+
+
+def _strided_subsampling():
+    return ConvSubsampling(
+        subsampling="striding",
+        subsampling_factor=6,
+        feat_in=8,
+        feat_out=12,
+        conv_channels=[2, 3, 3],
+        conv_strides=[1, 3, 2],
+        freq_pools=[2, 1, 1],
+        out_bias=False,
+    )
+
+
+def _packed_test_features(lengths, feat_in=8):
+    torch.manual_seed(0)
+    return torch.randn(len(lengths), int(max(lengths)), feat_in, dtype=torch.float64)
+
+
+class TestPackedConvSubsampling:
+    """forward_packed against forward at the valid frames: outputs, lengths and gradients."""
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "module",
+        [
+            _strided_subsampling,
+            lambda: ConvSubsampling("striding", 4, 8, 12, 4),
+            lambda: ConvSubsampling("dw_striding", 8, 8, 12, 4),
+        ],
+        ids=["strides_1_3_2_pool", "striding_4", "dw_striding_8"],
+    )
+    def test_matches_padded_outputs_lengths_and_gradients(self, module):
+        module = module().double()
+        lengths = torch.tensor([37, 1, 12, 36, 6])
+        features = _packed_test_features(lengths).requires_grad_()
+        padded_out, padded_lengths = module(x=features, lengths=lengths)
+        packed_features = features.detach().clone().requires_grad_()
+        packed_out = module.forward_packed(pack_encoder_output(packed_features, lengths))
+
+        assert packed_out.lengths.tolist() == padded_lengths.tolist()
+        assert packed_out.data.shape == (int(padded_lengths.sum()), 12)
+        torch.testing.assert_close(packed_out.data, _valid_frames(padded_out, padded_lengths))
+
+        _valid_frames(padded_out, padded_lengths).square().sum().backward()
+        packed_out.data.square().sum().backward()
+        torch.testing.assert_close(_valid_frames(packed_features.grad, lengths), _valid_frames(features.grad, lengths))
+
+    @pytest.mark.unit
+    def test_sequence_groups_match_one_group(self):
+        module = _strided_subsampling().double()
+        lengths = torch.tensor([37, 1, 12, 36, 6])
+        packed = pack_encoder_output(_packed_test_features(lengths), lengths)
+        whole = module.forward_packed(packed)
+        module.subsampling_conv_chunking_factor = 2
+        grouped = module.forward_packed(packed)
+        torch.testing.assert_close(grouped.data, whole.data)
+        assert grouped.lengths.tolist() == whole.lengths.tolist()
+
+    @pytest.mark.unit
+    def test_rejects_unsupported_stacks(self):
+        packed = pack_encoder_output(torch.randn(1, 10, 8), torch.tensor([10]))
+        with pytest.raises(NotImplementedError):
+            ConvSubsampling("striding_conv1d", 4, 8, 12, 4).forward_packed(packed)
+        with pytest.raises(NotImplementedError):
+            ConvSubsampling("striding", 4, 8, 12, 4, is_causal=True).forward_packed(packed)
+        with pytest.raises(NotImplementedError, match="vggnet"):
+            ConvSubsampling("vggnet", 4, 8, 12, 4).forward_packed(packed)
+
+    @pytest.mark.unit
+    def test_empty_batch_keeps_gradients(self):
+        """A batch without utterances (a rank's share may be empty) gives an empty output with every gradient edge."""
+        module = ConvSubsampling("striding", 4, 8, 12, 4).double()
+        features = torch.empty(0, 0, 8, dtype=torch.float64, requires_grad=True)
+        out = module.forward_packed(pack_encoder_output(features, torch.empty(0, dtype=torch.long)))
+        assert out.data.shape == (0, 12)
+        assert out.lengths.tolist() == [] and out.cu_seqlens.tolist() == [0] and out.max_seqlen == 0
+        out.data.sum().backward()
+        assert features.grad is not None
+        assert all(parameter.grad is not None for parameter in module.parameters())
+
+    @pytest.mark.unit
+    def test_rejects_a_stack_that_reads_across_utterances(self):
+        module = ConvSubsampling("striding", 4, 8, 12, 4)
+        # the second 3x3 stage has two empty frames after every utterance; a time padding of three would read the next
+        module.conv[2].padding = (3, 3)
+        packed = pack_encoder_output(torch.randn(1, 10, 8), torch.tensor([10]))
+        with pytest.raises(NotImplementedError, match="reads beyond the 2 empty frames"):
+            module.forward_packed(packed)
+
+
+class TestConvSubsamplingForwardModes:
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "subsampling,chunking_factor",
+        [
+            ("striding", -1),
+            ("striding", 1),
+            ("dw_striding", -1),
+            ("dw_striding", 1),
+            ("striding_conv1d", -1),
+            ("striding_conv1d", 1),
+            ("dw_striding_conv1d", -1),
+            ("dw_striding_conv1d", 1),
+            ("vggnet", -1),
+            ("vggnet", 1),
+        ],
+    )
+    def test_forward_with_lengths(self, subsampling, chunking_factor):
+        """Verify forward pass executes and returns valid shapes and lengths across all subsampling types."""
+        torch.manual_seed(0)
+        sub = ConvSubsampling(
+            subsampling=subsampling,
+            subsampling_factor=4,
+            feat_in=80,
+            feat_out=128,
+            conv_channels=64,
+            subsampling_conv_chunking_factor=chunking_factor,
+        ).eval()
+
+        batch_size = 2
+        time_len = 100
+        x = torch.randn(batch_size, time_len, 80)
+        lengths = torch.tensor([100, 77], dtype=torch.long)
+
+        out, out_lengths = sub(x, lengths)
+
+        assert out.ndim == 3
+        assert out.shape[0] == batch_size
+        assert out.shape[2] == 128
+        assert out_lengths.shape == (batch_size,)
+        assert out_lengths.tolist() == [25, 20]
+        assert out.shape[1] == 25
+
+        # Value check 1: chunking -1 output equals chunking 1 output
+        if chunking_factor == -1:
+            torch.manual_seed(0)
+            sub_chunked = ConvSubsampling(
+                subsampling=subsampling,
+                subsampling_factor=4,
+                feat_in=80,
+                feat_out=128,
+                conv_channels=64,
+                subsampling_conv_chunking_factor=1,
+            ).eval()
+            sub_chunked.load_state_dict(sub.state_dict())
+            out_chunked, lengths_chunked = sub_chunked(x, lengths)
+            torch.testing.assert_close(out, out_chunked)
+            assert out_lengths.tolist() == lengths_chunked.tolist()
+
+        # Value check 2: shorter utterance alone gives same valid frames as in batch (for 2D stacks)
+        if sub.conv2d_subsampling:
+            single_x = x[1:2, : lengths[1]]
+            single_lengths = lengths[1:2]
+            single_out, single_out_lengths = sub(single_x, single_lengths)
+            valid_len = single_out_lengths[0].item()
+            torch.testing.assert_close(
+                out[1, :valid_len],
+                single_out[0, :valid_len],
+                atol=1e-6,
+                rtol=1e-5,
+            )
+
+    @pytest.mark.unit
+    def test_vggnet_maxpool_padding_invariance_with_negative_activations(self):
+        """VGGNet max pooling ignores padded frames even when activations are negative."""
+        sub = ConvSubsampling(
+            subsampling="vggnet",
+            subsampling_factor=2,
+            feat_in=4,
+            feat_out=2,
+            conv_channels=1,
+            activation=torch.nn.Identity(),
+            out_bias=False,
+        ).eval()
+        with torch.no_grad():
+            for layer in sub.conv:
+                if isinstance(layer, torch.nn.Conv2d):
+                    layer.weight.zero_()
+                    layer.weight[:, :, 1, 1] = 1.0
+                    layer.bias.zero_()
+            sub.out.weight.copy_(torch.eye(2))
+
+        x = torch.full((2, 4, 4), -1.0)
+        lengths = torch.tensor([4, 3], dtype=torch.long)
+
+        with torch.no_grad():
+            out, out_lengths = sub(x, lengths)
+            alone, alone_lengths = sub(x[1:2, :3], lengths[1:2])
+
+        assert out_lengths.tolist() == [2, 2]
+        assert alone_lengths.tolist() == [2]
+        assert torch.isfinite(out).all()
+        torch.testing.assert_close(out[1, :2], -torch.ones(2, 2))
+        torch.testing.assert_close(out[1, :2], alone[0, :2])
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("activation_cls", [torch.nn.Identity, torch.nn.ReLU])
+    @pytest.mark.parametrize("subsampling_factor", [4, 8])
+    def test_vggnet_multistage_maxpool_padding_invariance(self, activation_cls, subsampling_factor):
+        """Multi-stage VGGNet pooling stays padding-invariant and passes only finite values to later convs."""
+        torch.manual_seed(0)
+        sub = ConvSubsampling(
+            subsampling="vggnet",
+            subsampling_factor=subsampling_factor,
+            feat_in=16,
+            feat_out=8,
+            conv_channels=4,
+            activation=activation_cls(),
+        ).eval()
+
+        conv_inputs_finite = []
+        handles = [
+            layer.register_forward_pre_hook(
+                lambda _mod, inputs: conv_inputs_finite.append(bool(torch.isfinite(inputs[0]).all()))
+            )
+            for layer in sub.conv
+            if isinstance(layer, torch.nn.Conv2d)
+        ]
+
+        try:
+            x = -torch.rand(3, 17, 16) - 0.5
+            lengths = torch.tensor([17, 11, 5], dtype=torch.long)
+            expected_lengths = [-(-length // subsampling_factor) for length in lengths.tolist()]
+
+            with torch.no_grad():
+                out, out_lengths = sub(x, lengths)
+                assert out_lengths.tolist() == expected_lengths
+                assert torch.isfinite(out).all()
+                assert conv_inputs_finite and all(conv_inputs_finite)
+
+                for i, length in enumerate(lengths.tolist()):
+                    alone, alone_lengths = sub(x[i : i + 1, :length], torch.tensor([length], dtype=torch.long))
+                    valid_len = alone_lengths[0].item()
+                    assert valid_len == out_lengths[i].item()
+                    torch.testing.assert_close(out[i, :valid_len], alone[0, :valid_len], atol=1e-6, rtol=1e-5)
+        finally:
+            for handle in handles:
+                handle.remove()

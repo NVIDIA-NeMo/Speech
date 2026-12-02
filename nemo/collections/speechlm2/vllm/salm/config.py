@@ -23,9 +23,24 @@ vs standard transformer backends are auto-detected from the backbone's
 own ``architectures`` field.
 """
 
+from collections.abc import Iterable, Mapping
 from copy import copy
+from typing import Any
 
 from transformers import AutoConfig, PretrainedConfig
+
+from nemo.constants import NEMO_ENV_TRUST_REMOTE_CODE
+from nemo.utils.env_var_parsing import get_env_opt_in
+
+# Architectures a checkpoint's config.json names, and the architectures and
+# model types of its MTP draft. A ParallelExpertEncoder on a NemotronH backbone
+# has its own, the names vLLM's native implementation uses.
+SPEECHLM_ARCHITECTURE = "NeMoSpeechLMForConditionalGeneration"
+SPEECHLM_MTP_ARCHITECTURE = "NeMoSpeechLMMTPModel"
+SPEECHLM_MTP_MODEL_TYPE = "nemo_speechlm_mtp"
+TRANSCRIBE_ARCHITECTURE = "Nemotron3_5TranscribeForConditionalGeneration"
+TRANSCRIBE_MTP_ARCHITECTURE = "Nemotron3_5TranscribeMTPModel"
+TRANSCRIBE_MTP_MODEL_TYPE = "nemotron3_5_transcribe_mtp"
 
 _HYBRID_ARCHITECTURES = frozenset(
     {
@@ -58,6 +73,21 @@ _MTP_BLOCK_TYPE_TO_VLLM_SYMBOL = {
 
 def _is_hybrid_backend(architectures: list[str]) -> bool:
     return bool(set(architectures) & _HYBRID_ARCHITECTURES)
+
+
+def checkpoint_architecture(model_cfg: Mapping[str, Any], backbone_architectures: Iterable[str]) -> str:
+    """Return the architecture a SpeechLM checkpoint's ``config.json`` names.
+
+    A ParallelExpertEncoder on a NemotronH backbone gets a dedicated name. The
+    encoder is ``pe_encoder_path`` in a training config and
+    ``pe_encoder_config`` once exported.
+    """
+    pe_encoder_path = model_cfg.get("pe_encoder_path")
+    pe_encoder_config = model_cfg.get("pe_encoder_config")
+    uses_pe_encoder = pe_encoder_path not in (None, "", False) or pe_encoder_config not in (None, {}, "", False)
+    if uses_pe_encoder and _is_hybrid_backend(list(backbone_architectures)):
+        return TRANSCRIBE_ARCHITECTURE
+    return SPEECHLM_ARCHITECTURE
 
 
 def _mtp_pattern_from_backbone_config(text_config) -> str | None:
@@ -299,7 +329,9 @@ class NeMoSpeechLMConfig(PretrainedConfig):
         self.encoder_chunk_size_seconds = encoder_chunk_size_seconds
 
         if llm_config is None:
-            self.text_config = AutoConfig.from_pretrained(pretrained_llm, trust_remote_code=True)
+            self.text_config = AutoConfig.from_pretrained(
+                pretrained_llm, trust_remote_code=get_env_opt_in(NEMO_ENV_TRUST_REMOTE_CODE)
+            )
         else:
             if not isinstance(llm_config, dict):
                 raise ValueError(f"NeMo SpeechLM llm_config must be a dict, got {type(llm_config).__name__}.")

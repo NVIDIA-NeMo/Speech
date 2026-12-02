@@ -163,16 +163,21 @@ CTC timestamps in vLLM chat responses
 
 A vLLM server whose checkpoint bundles a compatible CTC timestamp head, or
 configures ``ctc_timestamps.adapter_path``, can attach timestamps to chat
-completions. Enable the middleware when starting the server:
+completions, on vLLM's V1 GPU model runner and on Model Runner V2. Start the
+server with the middleware and per-request multimodal kwargs allowed:
 
 .. code-block:: bash
 
     vllm serve /path/to/checkpoint \
-        --middleware nemo.collections.speechlm2.vllm.salm.ctc_serving.ctc_timestamp_middleware
+        --middleware nemo.collections.speechlm2.vllm.salm.ctc_serving.ctc_timestamp_middleware \
+        --trust-request-mm-kwargs
 
-Timestamps need vLLM's V1 GPU model runner. When the engine uses Model Runner
-V2 (for example with a DFlash2 draft, and by default from vLLM 0.30), a bundled
-head is skipped with a warning and opted-in requests report
+Requests opt in through ``mm_processor_kwargs``, which vLLM 0.31 and later
+reject unless the server sets ``--trust-request-mm-kwargs``; set it only when
+clients are trusted. vLLM 0.28 has no such flag, so leave it out there.
+
+When the engine cannot produce timestamps, for example with a chunked encoder,
+a bundled head is skipped with a warning and opted-in requests report
 ``error="not_enabled"``; a configured ``adapter_path`` or
 ``ctc_timestamps.enabled=true`` fails at startup instead. Set
 ``ctc_timestamps.enabled=false``, in ``config.json`` or with
@@ -456,7 +461,9 @@ custom code, opt in at runtime and pin the repository to a reviewed revision:
         trust_remote_code=True,
     )
 
-The ``trust_remote_code`` setting stored in a checkpoint configuration is ignored.
+The ``trust_remote_code`` setting stored in a checkpoint configuration is ignored,
+including configurations with a nested ``model`` section. The caller's runtime
+choice applies to both layouts, and exported configurations omit the setting.
 This prevents a model repository from opting itself into executing downloaded
 Python code.
 
@@ -485,3 +492,13 @@ Model Configuration
 All models in this collection use a configuration-based approach, where a YAML configuration file specifies the model architecture, components, and training parameters. See the :doc:`configurations documentation <configs>` for details on these configuration files.
 
 For information about scaling and training these models at scale, see the :doc:`training and scaling documentation <training_and_scaling>`.
+
+Backbone configuration loading
+------------------------------
+
+The vLLM SpeechLM configuration loader defaults to ``trust_remote_code=False``
+when reading a backbone config. Set ``NEMO_TRUST_REMOTE_CODE=true`` in the launching
+environment to allow a vetted custom config. The opt-in is read from the process
+environment, not from the model configuration. Only ``true``, ``1``, ``yes``, ``y``
+or ``t`` enable it; an unset or empty value, or ``false``, ``0``, ``no``, ``n``, ``f``
+or ``none``, keeps it disabled; any other value raises an error.

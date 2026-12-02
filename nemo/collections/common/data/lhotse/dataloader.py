@@ -1116,6 +1116,7 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
         _validate_iterable_shard_seed(
             config, source_cuts, world_size, sampler_shuffles=bool(getattr(sampler, "shuffle", False))
         )
+        _validate_indexed_blend_shard_seed(config, sampler.cuts, world_size)
 
     if config.concatenate_samples:
         # Cut concatenation will produce longer samples out of shorter samples
@@ -1186,7 +1187,7 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
             )
         )
 
-    _validate_blend_sampling_graph(config, sampler, use_iterable_dataset=use_iterable_dataset, world_size=world_size)
+    _validate_bucketing_checkpointable(config, sampler)
 
     return sampler, use_iterable_dataset
 
@@ -1528,83 +1529,76 @@ def _cut_text_into_windows(cut, num_tokens: int, tokenizer) -> list:
     return ans
 
 
-def _validate_blend_sampling_graph(config, sampler, *, use_iterable_dataset: bool, world_size: int) -> None:
-    """Reject sampling graphs that Lhotse can't iterate or checkpoint, before training starts.
+def _validate_bucketing_checkpointable(config, sampler) -> None:
+    """Reject a stateful bucketing pipeline that Lhotse can't checkpoint, before training starts.
 
-    Both checks inspect the CutSet graph the sampler was built from, so they cover every way of
-    creating a weighted blend (``input_cfg`` weights and nested groups, weighted ``manifest_filepath``
-    or ``shar_path`` lists), all of which end in a Lhotse multiplexer.
+    ``DynamicBucketingSampler.state_dict()`` saves its bucket buffers as graph-restore tokens. That works when the
+    whole CutSet graph can be restored from an index, and falls back to O(N) replay when no part of it is indexed.
+    When only some of it is indexed (e.g. a blend of indexed and streamed sources, or indexed sources mixed with a
+    streamed ``noise_path``), ``state_dict()`` raises, i.e. at the first checkpoint save.
     """
-    sources = list(getattr(sampler, "cuts", ()))
-    nodes, leaves = _walk_cut_graph(sources)
-
-    # Iterable path: each (DP rank x DataLoader worker) shard reads a disjoint slice of every indexed source.
-    # Lhotse refuses seed='randomized' for a multiplexer of indexed sources under multi-shard iteration
-    # (every shard would route to sources with a different RNG); raise here with the NeMo config key instead.
-    num_shards = world_size * max(config.num_workers, 1) if use_iterable_dataset else 1
-    if num_shards > 1 and any(
-        isinstance(n, LazyIteratorMultiplexer) and n.seed == "randomized" and n.is_indexed for n in nodes
-    ):
-        raise ValueError(
-            f"shard_seed='randomized' is not supported for a weighted blend of indexed sources when the "
-            f"iterable dataloader is split into {num_shards} shards (world_size={world_size} x "
-            f"num_workers={config.num_workers}): every shard would pick blend sources with a different RNG, "
-            f"which skews the global blend weights. Set an integer shard_seed "
-            f"(e.g. 'shard_seed: {config.seed}'). With indexed sources an integer shard_seed doesn't "
-            "duplicate data across workers or ranks, because each shard reads a disjoint slice of every "
-            "source's index."
-        )
-
-    # DynamicBucketingSampler.state_dict() saves its bucket buffers as graph-restore tokens. That works
-    # when every source is graph-restorable (indexed), and falls back to O(N) replay when none is.
-    # A graph with only some indexed sources fails in state_dict(), i.e. at the first checkpoint save.
     if not config.use_stateful_dataloader or not isinstance(sampler, DynamicBucketingSampler):
         return
-    restorable = [bool(getattr(leaf, "has_constant_time_access", False)) for leaf in leaves]
-    if any(restorable) and not all(bool(getattr(s, "has_constant_time_access", False)) for s in sources):
-        indexed_names = sorted({type(leaf).__name__ for leaf, r in zip(leaves, restorable) if r})
-        streaming_names = sorted({type(leaf).__name__ for leaf, r in zip(leaves, restorable) if not r})
-        raise ValueError(
-            "use_stateful_dataloader=True with use_bucketing=True can't checkpoint this data blend: some "
-            f"sources are read through an index ({', '.join(indexed_names)}) and others are streamed "
-            f"({', '.join(streaming_names)}), so the bucketing sampler would fail at the first checkpoint save. "
-            "When 'indexed' is null (the default), Lhotse 'cuts_path' manifests use their .idx file if one "
-            "exists, while other source types stream. Fix it in one of these ways: (1) set 'indexed: true' "
-            "and build indexes for every source with scripts/dataloading/build_indexes.py (exact O(1) "
-            "resume; recommended); (2) set 'indexed: false' so that no source uses an index (resume replays "
-            "the epoch up to the checkpoint); or (3) disable bucketing with 'use_bucketing: false' and no "
-            "'bucket_duration_bins' or 'bucket_batch_size' (either one turns bucketing back on)."
+    sources = list(getattr(sampler, "cuts", ()))
+    graph = list(_iter_cut_graph(sources))
+    indexed_leaves = sorted({type(n).__name__ for n, children in graph if not children and _is_restorable(n)})
+    if not indexed_leaves or all(_is_restorable(s) for s in sources):
+        return
+    # Name the lowest parts that can't be restored: a leaf reader that streams, or a node (such as the noise mixer)
+    # that can't be restored although everything below it can.
+    blockers = sorted(
+        {
+            type(n).__name__
+            for n, children in graph
+            if not _is_restorable(n) and all(_is_restorable(c) for c in children)
+        }
+    )
+    hints = []
+    if "LazyCutMixer" in blockers:
+        hints.append(
+            "LazyCutMixer mixes in the 'noise_path' cuts, and it can be restored only when the noise is indexed "
+            "too: use a Lhotse JSONL noise manifest with an .idx file (e.g. 'lhotse index jsonl <noise_path>')."
         )
+    if any(b != "LazyCutMixer" for b in blockers):
+        hints.append(
+            "When 'indexed' is null (the default), Lhotse 'cuts_path' manifests use their .idx file if one "
+            "exists, while other source types stream."
+        )
+    raise ValueError(
+        "use_stateful_dataloader=True with use_bucketing=True can't checkpoint this data pipeline: it reads some "
+        f"sources through an index ({', '.join(indexed_leaves)}), but {', '.join(blockers)} can't be restored "
+        "from an index, so the bucketing sampler would fail at the first checkpoint save. "
+        + " ".join(hints)
+        + " Fix it in one of these ways: (1) set 'indexed: true' and build indexes for every source with "
+        "scripts/dataloading/build_indexes.py, and for 'noise_path' if you use it (exact O(1) resume; "
+        "recommended); (2) set 'indexed: false' so that no source uses an index (resume replays the epoch up to "
+        "the checkpoint); or (3) disable bucketing with 'use_bucketing: false' and no 'bucket_duration_bins' or "
+        "'bucket_batch_size' (either one turns bucketing back on)."
+    )
 
 
-def _walk_cut_graph(sources: list) -> tuple[list, list]:
-    """Return ``(nodes, leaves)`` of the Lhotse lazy-iterator graph rooted at ``sources``.
+def _validate_indexed_blend_shard_seed(config: DictConfig, cuts, world_size: int) -> None:
+    """Reject shard_seed='randomized' for a blend of indexed sources on a multi-shard iterable path.
 
-    Mirrors how Lhotse's DynamicBucketingSampler finds leaf sources when it checkpoints: unwrap
-    ``CutSet.data``, then descend through ``sources`` (multiplexers, chains) or ``source`` (filters,
-    mappers, repeaters). A node with neither is a leaf data reader.
+    Each (DP rank x DataLoader worker) shard reads a disjoint slice of every indexed source. Lhotse refuses
+    ``seed='randomized'`` for a multiplexer of indexed sources under multi-shard iteration (every shard would pick
+    sources with a different RNG); raise here, when the dataloader is built, with the NeMo config key instead.
     """
-    nodes, leaves = [], []
-    stack = list(reversed(sources))
-    while stack:
-        node = stack.pop()
-        if hasattr(node, "data") and not callable(getattr(node, "data")):
-            node = node.data
-        nodes.append(node)
-        children = None
-        if isinstance(node, IteratorNode):
-            srcs = getattr(node, "sources", None)
-            if isinstance(srcs, (list, tuple)) and srcs:
-                children = list(srcs)
-            else:
-                src = getattr(node, "source", None)
-                if src is not None and not callable(src):
-                    children = [src]
-        if children:
-            stack.extend(reversed(children))
-        else:
-            leaves.append(node)
-    return nodes, leaves
+    num_shards = world_size * max(config.num_workers, 1)
+    if num_shards <= 1 or not any(
+        isinstance(n, LazyIteratorMultiplexer) and n.seed == "randomized" and n.is_indexed
+        for n, _ in _iter_cut_graph(cuts if isinstance(cuts, (list, tuple)) else [cuts])
+    ):
+        return
+    raise ValueError(
+        f"shard_seed='randomized' is not supported for a weighted blend of indexed sources when the "
+        f"iterable dataloader is split into {num_shards} shards (world_size={world_size} x "
+        f"num_workers={config.num_workers}): every shard would pick blend sources with a different RNG, "
+        f"which skews the global blend weights. Set an integer shard_seed "
+        f"(e.g. 'shard_seed: {config.seed}'). With indexed sources an integer shard_seed doesn't "
+        "duplicate data across workers or ranks, because each shard reads a disjoint slice of every "
+        "source's index."
+    )
 
 
 def _validate_iterable_shard_seed(config: DictConfig, cuts: CutSet, world_size: int, sampler_shuffles: bool) -> None:
@@ -1665,8 +1659,7 @@ def _find_fixed_order_sources(node, randomized: bool, int_seed_origin: Optional[
     manifest, so such a source is conservatively treated as randomized (the check may miss it, but never rejects a
     randomized source).
     """
-    if hasattr(node, "data") and not callable(getattr(node, "data")):
-        node = node.data  # unwrap CutSet
+    node = _unwrap_cut_graph_node(node)
     if getattr(node, "is_indexed", False):
         return found
     seed = getattr(node, "shard_seed", getattr(node, "seed", None))
@@ -1676,13 +1669,10 @@ def _find_fixed_order_sources(node, randomized: bool, int_seed_origin: Optional[
         randomized = randomized or isinstance(seed, str)
         if _is_int_seed(seed):
             int_seed_origin = f"{type(node).__name__}(seed={seed})"
-    children = []
-    if isinstance(node, IteratorNode):
-        sources = getattr(node, "sources", None)
-        children = list(sources) if isinstance(sources, (list, tuple)) else [getattr(node, "source", None)]
-        weights = getattr(node, "weights", None)
-        if isinstance(weights, (list, tuple)) and len(weights) == len(children):
-            children = [c for c, w in zip(children, weights) if w > 0]
+    children = _cut_graph_children(node)
+    weights = getattr(node, "weights", None)
+    if isinstance(weights, (list, tuple)) and len(weights) == len(children):
+        children = [c for c, w in zip(children, weights) if w > 0]
     children = [c for c in children if isinstance(c, (IteratorNode, CutSet))]
     if children:
         for child in children:
@@ -1690,6 +1680,43 @@ def _find_fixed_order_sources(node, randomized: bool, int_seed_origin: Optional[
     elif int_seed_origin is not None and not randomized:
         found.append(int_seed_origin)
     return found
+
+
+def _iter_cut_graph(roots):
+    """Yield ``(node, children)`` for every node of the Lhotse lazy-iterator graph below ``roots``, depth-first.
+
+    Nodes are unwrapped from ``CutSet`` and children are found the way Lhotse's samplers walk the graph when they
+    checkpoint (see :func:`_cut_graph_children`). A node without children is a leaf data reader.
+    """
+    stack = list(reversed(list(roots)))
+    while stack:
+        node = _unwrap_cut_graph_node(stack.pop())
+        children = [_unwrap_cut_graph_node(c) for c in _cut_graph_children(node)]
+        yield node, children
+        stack.extend(reversed(children))
+
+
+def _unwrap_cut_graph_node(node):
+    """Return the lazy iterator behind a ``CutSet`` (its ``.data``), or ``node`` itself."""
+    if hasattr(node, "data") and not callable(getattr(node, "data")):
+        return node.data
+    return node
+
+
+def _cut_graph_children(node) -> list:
+    """Children of an unwrapped graph node: its ``sources`` (multiplexers, chains) or its ``source`` (filters,
+    mappers, repeaters, mixers). Other inputs, such as a mixer's noise cuts, aren't descended into, like in Lhotse."""
+    if not isinstance(node, IteratorNode):
+        return []
+    sources = getattr(node, "sources", None)
+    if isinstance(sources, (list, tuple)) and sources:
+        return list(sources)
+    source = getattr(node, "source", None)
+    return [source] if source is not None and not callable(source) else []
+
+
+def _is_restorable(node) -> bool:
+    return bool(getattr(node, "has_constant_time_access", False))
 
 
 def _mixable_noise(noise: CutSet) -> CutSet:

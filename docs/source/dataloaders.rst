@@ -1317,7 +1317,10 @@ The dataloader checks two blend rules when it's built and raises a
   streamed sources can't be checkpointed by the bucketing sampler. This is easy
   to hit by accident: when ``indexed`` is left unset (``null``), a ``lhotse``
   ``cuts_path`` source uses its ``.idx`` file if one exists, while ``nemo``
-  sources stream. Set ``indexed: true`` and build indexes for every source
+  sources stream. The same applies to ``noise_path``: indexed sources mixed
+  with a streamed noise manifest can't be checkpointed either, so give a Lhotse
+  JSONL noise manifest an ``.idx`` file too (``lhotse index jsonl``). Set
+  ``indexed: true`` and build indexes for every source and for the noise
   (recommended), set ``indexed: false``, or disable bucketing (also remove
   ``bucket_duration_bins`` and ``bucket_batch_size``, which turn it back on).
 * An iterable blend of indexed sources that's split into more than one shard

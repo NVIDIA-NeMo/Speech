@@ -267,8 +267,9 @@ class TransformerDecoderNM(DecoderModule, Exportable):
             self_attn=self_attn,
             cross_attn=cross_attn,
             feed_forward=feed_forward,
-            ffn_hidden_dropout=ffn_hidden_dropout,
-            dropout_broadcast=dropout_broadcast,
+            # named only when set, so a custom DECODER_TYPE without the options keeps working
+            **(dict(ffn_hidden_dropout=ffn_hidden_dropout) if ffn_hidden_dropout != 0.0 else {}),
+            **(dict(dropout_broadcast=True) if dropout_broadcast else {}),
         )
 
     @typecheck()

@@ -22,6 +22,7 @@ import torch
 from omegaconf import DictConfig, OmegaConf
 
 from nemo.collections.asr.modules.transformer.transformer import NeMoTransformerDecoderConfig, TransformerDecoderNM
+from nemo.collections.asr.modules.transformer.transformer_decoders import TransformerDecoder
 from nemo.collections.asr.modules.transformer.transformer_modules import (
     GatedPositionWiseFF,
     MultiHeadAttention,
@@ -495,6 +496,53 @@ class TestTransformerDecoderDropout:
             TransformerDecoderNM(feed_forward=_OwnFeedForward, dropout_broadcast=True, **options)
         with pytest.raises(TypeError, match="OwnFeedForward.*ffn_hidden_dropout"):
             TransformerDecoderNM(feed_forward=_OwnFeedForward, ffn_hidden_dropout=RATE, **options)
+
+    @pytest.mark.unit
+    def test_decoder_type_without_the_options(self):
+        class OwnDecoder(TransformerDecoder):
+            def __init__(
+                self,
+                num_layers,
+                hidden_size,
+                inner_size,
+                num_attention_heads,
+                attn_score_dropout,
+                attn_layer_dropout,
+                ffn_dropout,
+                hidden_act,
+                pre_ln,
+                pre_ln_final_layer_norm,
+                norm,
+                self_attn,
+                cross_attn,
+                feed_forward,
+            ):
+                super().__init__(
+                    num_layers,
+                    hidden_size,
+                    inner_size,
+                    num_attention_heads,
+                    attn_score_dropout,
+                    attn_layer_dropout,
+                    ffn_dropout,
+                    hidden_act,
+                    pre_ln,
+                    pre_ln_final_layer_norm,
+                    norm,
+                    self_attn,
+                    cross_attn,
+                    feed_forward,
+                )
+
+        class OwnDecoderNM(TransformerDecoderNM):
+            DECODER_TYPE = OwnDecoder
+
+        options = dict(vocab_size=11, hidden_size=HIDDEN, num_layers=1, inner_size=INNER, num_attention_heads=2)
+        OwnDecoderNM(**options)
+        with pytest.raises(TypeError, match="dropout_broadcast"):
+            OwnDecoderNM(dropout_broadcast=True, **options)
+        with pytest.raises(TypeError, match="ffn_hidden_dropout"):
+            OwnDecoderNM(ffn_hidden_dropout=RATE, **options)
 
     @pytest.mark.unit
     @pytest.mark.parametrize("dropout_broadcast", [True, False])

@@ -45,13 +45,14 @@ from nemo.core.neural_types import LengthsType, MelSpectrogramType, NeuralType
 MIN_MERGE_SUBSEQUENCE_LEN = 1
 
 
-def ceil_seconds_to_frames(seconds: float, model_stride_in_secs: float) -> int:
+def ceil_seconds_to_frames(seconds: float, model_stride_in_secs: float, exact_frame_counts: bool) -> int:
     """
-    Convert seconds to the number of frames that cover them; a whole number of frames up to floating point error
-    (0.56 s at a stride of 0.08 s) gives exactly that number.
+    Convert seconds to the number of frames that cover them.
     Args:
         seconds: (float) Time in seconds
         model_stride_in_secs: (float) Stride of the model in seconds
+        exact_frame_counts: (bool) Whether a whole number of frames up to floating point error (0.56 s at a stride
+            of 0.08 s) gives exactly that number. If False, it can give one frame more.
     Returns:
         (int) Number of frames
     """
@@ -59,7 +60,7 @@ def ceil_seconds_to_frames(seconds: float, model_stride_in_secs: float) -> int:
     # Durations in seconds are not exact in binary floating point, so a whole number of frames can come out a few
     # ULPs off (0.56 / 0.08 = 7.000000000000001). A count within 1e-6 frames of an integer is that integer; a real
     # partial frame is orders of magnitude larger (1e-6 frames at a 80 ms stride is 80 ns).
-    if math.isclose(frames, round(frames), rel_tol=0.0, abs_tol=1e-6):
+    if exact_frame_counts and math.isclose(frames, round(frames), rel_tol=0.0, abs_tol=1e-6):
         return round(frames)
     return math.ceil(frames)
 

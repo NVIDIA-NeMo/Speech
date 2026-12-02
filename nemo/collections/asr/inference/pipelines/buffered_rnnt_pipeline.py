@@ -93,6 +93,7 @@ class BufferedRNNTPipeline(BasePipeline):
         self.stateful = cfg.streaming.stateful
         self.stateless = not self.stateful
         self.batch_size = cfg.streaming.batch_size
+        self.exact_frame_counts = cfg.streaming.get("exact_frame_counts", False)
 
         self.chunk_size = cfg.streaming.chunk_size
         self.left_padding_size = cfg.streaming.left_padding_size
@@ -100,13 +101,14 @@ class BufferedRNNTPipeline(BasePipeline):
         self.buffer_size_in_secs = self.chunk_size + self.left_padding_size + self.right_padding_size
         self.expected_feature_buffer_len = int(self.buffer_size_in_secs / self.window_stride)
 
-        self.mid_delay = ceil_seconds_to_frames(self.chunk_size + self.right_padding_size, self.model_stride_in_secs)
+        stride, exact = self.model_stride_in_secs, self.exact_frame_counts
+        self.mid_delay = ceil_seconds_to_frames(self.chunk_size + self.right_padding_size, stride, exact)
         self.tokens_per_frame_float = self.chunk_size / self.model_stride_in_secs
         self.tokens_per_left_padding_float = self.left_padding_size / self.model_stride_in_secs
         self.tokens_per_right_padding_float = self.right_padding_size / self.model_stride_in_secs
-        self.tokens_per_frame = ceil_seconds_to_frames(self.chunk_size, self.model_stride_in_secs)
-        self.tokens_per_left_padding = ceil_seconds_to_frames(self.left_padding_size, self.model_stride_in_secs)
-        self.tokens_per_right_padding = ceil_seconds_to_frames(self.right_padding_size, self.model_stride_in_secs)
+        self.tokens_per_frame = ceil_seconds_to_frames(self.chunk_size, stride, exact)
+        self.tokens_per_left_padding = ceil_seconds_to_frames(self.left_padding_size, stride, exact)
+        self.tokens_per_right_padding = ceil_seconds_to_frames(self.right_padding_size, stride, exact)
 
         if self.stateful:
             self.initial_delay = self.right_padding_size / self.model_stride_in_secs

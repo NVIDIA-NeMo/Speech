@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -169,15 +170,22 @@ class TestCeilSecondsToFrames:
         [(0.0, 0), (0.08, 1), (0.56, 7), (1.12, 14), (2.24, 28), (4.48, 56), (5.6, 70), (8.88, 111)],
     )
     def test_whole_frames_give_exactly_that_many_frames(self, seconds, expected_frames):
-        assert ceil_seconds_to_frames(seconds, self.MODEL_STRIDE_IN_SECS) == expected_frames
+        assert ceil_seconds_to_frames(seconds, self.MODEL_STRIDE_IN_SECS, exact_frame_counts=True) == expected_frames
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("seconds", [0.0, 0.08, 0.56, 1.12, 2.24, 4.48, 5.6, 8.88])
+    def test_without_exact_frame_counts_matches_ceil(self, seconds):
+        expected_frames = math.ceil(seconds / self.MODEL_STRIDE_IN_SECS)
+        assert ceil_seconds_to_frames(seconds, self.MODEL_STRIDE_IN_SECS, exact_frame_counts=False) == expected_frames
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("exact_frame_counts", [False, True])
     @pytest.mark.parametrize("seconds, expected_frames", [(0.001, 1), (0.081, 2), (0.5, 7), (0.57, 8)])
-    def test_partial_frame_rounds_up(self, seconds, expected_frames):
-        assert ceil_seconds_to_frames(seconds, self.MODEL_STRIDE_IN_SECS) == expected_frames
+    def test_partial_frame_rounds_up(self, seconds, expected_frames, exact_frame_counts):
+        assert ceil_seconds_to_frames(seconds, self.MODEL_STRIDE_IN_SECS, exact_frame_counts) == expected_frames
 
     @pytest.mark.unit
     @pytest.mark.parametrize("offset_in_frames, expected_frames", [(1e-9, 7), (-1e-9, 7), (1e-5, 8)])
     def test_only_offsets_within_tolerance_count_as_whole_frames(self, offset_in_frames, expected_frames):
         seconds = (7 + offset_in_frames) * self.MODEL_STRIDE_IN_SECS
-        assert ceil_seconds_to_frames(seconds, self.MODEL_STRIDE_IN_SECS) == expected_frames
+        assert ceil_seconds_to_frames(seconds, self.MODEL_STRIDE_IN_SECS, exact_frame_counts=True) == expected_frames

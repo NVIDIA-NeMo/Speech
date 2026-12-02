@@ -1587,12 +1587,13 @@ class TestConformerLayerAutocastResidual:
         ]
         with torch.autocast(device_type, dtype=dtype):
             if packed:
-                out = encoder.forward_sequence_packed(features, lengths).data
+                activations = encoder.forward_sequence_packed(features, lengths)
+                out, out_lengths = activations.data, activations.lengths
             else:
-                out = encoder(audio_signal=features, length=lengths)[0]
+                out, out_lengths = encoder(audio_signal=features, length=lengths)
         for hook in hooks:
             hook.remove()
-        return out, norm_dtypes
+        return out, out_lengths, norm_dtypes
 
     @staticmethod
     def _encoders(**overrides):
@@ -1602,6 +1603,11 @@ class TestConformerLayerAutocastResidual:
         encoder = _composed_encoder(dropout=0.0, autocast_residual=True, **overrides).train()
         encoder.load_state_dict(reference.state_dict())
         return reference, encoder
+
+    @staticmethod
+    def _valid_mask(out, out_lengths):
+        """The frames of a padded (B, D, T) output inside the output lengths, as a float mask."""
+        return (torch.arange(out.shape[-1], device=out.device)[None, None, :] < out_lengths[:, None, None]).float()
 
     @staticmethod
     def _readout_loss(out):
@@ -1655,8 +1661,8 @@ class TestConformerLayerAutocastResidual:
         # CPU autocast leaves layer norms in the input dtype, so the float32 stream is bfloat16 there as well
         reference, encoder = self._encoders()
         features, lengths = torch.randn(2, 8, 40), torch.tensor([40, 25])
-        expected, _ = self._run(reference, features, lengths, "cpu")
-        out, _ = self._run(encoder, features, lengths, "cpu")
+        expected, _, _ = self._run(reference, features, lengths, "cpu")
+        out, _, _ = self._run(encoder, features, lengths, "cpu")
         assert out.dtype == expected.dtype == torch.bfloat16
         torch.testing.assert_close(out, expected, atol=0.1, rtol=0.1)
         self._readout_loss(expected).backward()
@@ -1690,6 +1696,27 @@ class TestConformerLayerAutocastResidual:
             assert all(p.grad is not None for p in layer.parameters())
         finally:
             torch._dynamo.reset()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.run_only_on('GPU'))])
+    def test_packed_matches_padded_in_eval(self, device):
+        # in evaluation the batch norms use their stored statistics, so the packed forward is the padded one;
+        # CUDA autocast is where the option changes the computation, CPU autocast keeps the stream's dtype anyway
+        torch.manual_seed(9)
+        padded_encoder = _packed_encoder(d_model=32, n_heads=2, autocast_residual=True).to(device).eval()
+        packed_encoder = copy.deepcopy(padded_encoder)
+        lengths = torch.tensor([300, 7, 150], device=device)
+        features = _packed_test_features(lengths, dtype=torch.float32, device=device)
+        padded_out, padded_lengths, _ = self._run(padded_encoder, features, lengths, device)
+        packed_out, packed_lengths, _ = self._run(packed_encoder, features, lengths, device, packed=True)
+        assert packed_lengths.tolist() == padded_lengths.tolist()
+        padded_valid = _valid_frames(padded_out, padded_lengths).float()
+        torch.testing.assert_close(packed_out.float(), padded_valid, atol=5e-2, rtol=5e-2)
+        generator = torch.Generator().manual_seed(7)
+        readout = torch.randn(padded_valid.shape, generator=generator).to(device)
+        (padded_valid * readout).sum().backward()
+        (packed_out.float() * readout).sum().backward()
+        self._assert_gradients_close(packed_encoder, padded_encoder, tolerance=0.1)
 
     @pytest.mark.run_only_on('GPU')
     @pytest.mark.unit
@@ -1725,21 +1752,21 @@ class TestConformerLayerAutocastResidual:
         reference.cuda()
         encoder.cuda()
         features, lengths = torch.randn(2, 8, 40, device="cuda"), torch.tensor([40, 25], device="cuda")
-        expected, reference_dtypes = self._run(reference, features, lengths, "cuda", dtype)
-        out, dtypes = self._run(encoder, features, lengths, "cuda", dtype)
-        packed, packed_dtypes = self._run(encoder, features, lengths, "cuda", dtype, packed=True)
+        expected, _, reference_dtypes = self._run(reference, features, lengths, "cuda", dtype)
+        out, out_lengths, dtypes = self._run(encoder, features, lengths, "cuda", dtype)
+        packed, _, packed_dtypes = self._run(encoder, features, lengths, "cuda", dtype, packed=True)
         # the float32 stream: CUDA autocast runs the layer norms in float32, and the stream follows them
         assert expected.dtype == torch.float32 and (torch.float32, torch.float32) in reference_dtypes
         # the autocast-dtype stream: every norm block, whatever its class, reads it and still computes in float32
         assert out.dtype == dtype and packed.dtype == dtype
         assert dtypes == {(dtype, torch.float32)} and packed_dtypes == {(dtype, torch.float32)}
-        valid = (torch.arange(10, device="cuda")[None, None, :] < (lengths // 4)[:, None, None]).float()
+        valid = self._valid_mask(out, out_lengths)
         torch.testing.assert_close(out.float() * valid, expected * valid, atol=0.1, rtol=0.1)
         self._readout_loss(expected * valid).backward()
         self._readout_loss(out.float() * valid).backward()
         self._assert_gradients_close(encoder, reference, tolerance=0.1)
         # in training mode the packed form's batch norms see the valid frames only, so its values are checked
-        # for finiteness here and against the padded form in evaluation by TestPackedConformerEncoder
+        # for finiteness here and against the padded form in evaluation by test_packed_matches_padded_in_eval
         assert torch.isfinite(packed).all()
         self._readout_loss(packed).backward()
         assert all(torch.isfinite(p.grad).all() for p in encoder.parameters())
@@ -1783,11 +1810,11 @@ class TestConformerLayerAutocastResidual:
         reference, encoder = encoders
         encoder.load_state_dict(reference.state_dict())
         features, lengths = torch.randn(2, 8, 40, device="cuda"), torch.tensor([40, 25], device="cuda")
-        expected, _ = self._run(reference, features, lengths, "cuda", dtype)
-        out, _ = self._run(encoder, features, lengths, "cuda", dtype)
-        packed, _ = self._run(encoder, features, lengths, "cuda", dtype, packed=True)
+        expected, _, _ = self._run(reference, features, lengths, "cuda", dtype)
+        out, out_lengths, _ = self._run(encoder, features, lengths, "cuda", dtype)
+        packed, _, _ = self._run(encoder, features, lengths, "cuda", dtype, packed=True)
         assert expected.dtype == torch.float32 and out.dtype == dtype and packed.dtype == dtype
-        valid = (torch.arange(10, device="cuda")[None, None, :] < (lengths // 4)[:, None, None]).float()
+        valid = self._valid_mask(out, out_lengths)
         torch.testing.assert_close(out.float() * valid, expected * valid, atol=0.1, rtol=0.1)
         for states in (out * valid, packed):
             encoder.zero_grad()

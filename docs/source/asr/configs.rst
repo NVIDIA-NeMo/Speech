@@ -445,16 +445,14 @@ Please refer to the model page of :ref:`Conformer-Transducer <Conformer-Transduc
 Residual stream precision under autocast
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Under mixed precision (``trainer.precision: bf16-mixed``) the layers of every Conformer encoder keep their residual
-stream in float32, since autocast runs the layer norms in float32, and every norm keeps its float32 input for the
-backward. With ``autocast_residual: true`` in the encoder section the stream stays in the autocast dtype: the
-norms run under autocast as before (in float32 on CUDA), from the stream in the autocast dtype, and their output
-is cast back to it. A compiled training step then keeps the norm inputs in the autocast dtype instead of float32;
-an eager step saves nothing and keeps slightly more. The numerics change: the residual additions are
-rounded to the autocast dtype, and the encoder output, the InterCTC captures and the ``save_encoder_tensors``
-capture come in that dtype instead of float32. A training with the option is a different run from one without
-it, so the default is off. The option is meant for bfloat16: float16's range may overflow a stream that float32
-carries.
+``autocast_residual: true`` in the encoder section keeps the residual stream of every Conformer layer in the
+autocast dtype under CUDA mixed precision (``trainer.precision: bf16-mixed``), where it is float32 by default.
+This can reduce the activation memory of a compiled training step; an eager step gains nothing.
+The option changes the numerical results, and the encoder output, the InterCTC captures and the
+``save_encoder_tensors`` capture come in the autocast dtype instead of float32, so a training with it is a
+different run and the default is off. Without autocast the option has no effect, and CPU autocast keeps the
+stream in the autocast dtype with or without it. Under float16 autocast a large residual can overflow where
+float32 does not.
 
 .. code-block:: yaml
 

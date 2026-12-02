@@ -22,6 +22,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from nemo_automodel.components.loss.linear_ce_base import LinearCrossEntropy
+from nemo_automodel.components.models.common import utils as automodel_utils
 from omegaconf import DictConfig
 from torch.distributed.fsdp import MixedPrecisionPolicy
 from torch.distributed.tensor import DTensor
@@ -153,6 +154,10 @@ def test_storage_dtype_does_not_apply_without_a_trainer(monkeypatch):
     assert getattr(model, "_weight_compute_dtype", None) is None
 
 
+@pytest.mark.skipif(
+    not hasattr(automodel_utils, "prepare_frozen_parameters_for_sharding"),
+    reason="perception_freeze_config needs a newer NeMo Automodel",
+)
 def test_storage_dtype_with_perception_freeze_config(monkeypatch):
     freeze = {"freeze_modules": [{"path": "encoder"}]}
     model, loaded, sharded = _configure(monkeypatch, freeze_config=freeze)

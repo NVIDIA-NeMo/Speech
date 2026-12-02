@@ -677,14 +677,23 @@ class _TwoArgumentConvNamedContext(ConformerConvolution):
         return super().forward_packed(x, context)
 
 
+class _TwoArgumentConvPositionalOnlyContext(ConformerConvolution):
+    """The earlier signature with a third, positional-only parameter named ``context``."""
+
+    def forward_packed(self, x, layout, context=None, /):
+        return super().forward_packed(x, layout)
+
+
 class TestPackedConformerEncoder:
     """forward_sequence_packed against forward at the valid frames, for the three attention types."""
 
     @pytest.mark.unit
     @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
-    @pytest.mark.parametrize("block", [_TwoArgumentConv, _TwoArgumentConvNamedContext])
+    @pytest.mark.parametrize(
+        "block", [_TwoArgumentConv, _TwoArgumentConvNamedContext, _TwoArgumentConvPositionalOnlyContext]
+    )
     def test_conv_block_without_the_context_argument(self, device, block):
-        """A block whose ``forward_packed`` takes two positional arguments only runs over the gapped layout,
+        """A block whose ``forward_packed`` cannot take ``context`` by keyword runs over the gapped layout,
         with the outputs and gradients of the built-in block."""
         if device == "cuda" and not torch.cuda.is_available():
             pytest.skip("requires CUDA")

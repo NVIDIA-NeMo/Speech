@@ -614,6 +614,7 @@ class TestPackedConformerConvolution:
         torch.testing.assert_close(packed_in.grad[valid], padded_in.grad[valid])
 
     @pytest.mark.unit
+    @pytest.mark.gpu
     @pytest.mark.skipif(not (torch.cuda.is_available() and TRITON_AVAILABLE), reason="requires CUDA and Triton")
     @pytest.mark.parametrize("autocast", [False, True])
     def test_kernel_matches_padded_without_a_gapped_copy(self, monkeypatch, autocast):
@@ -662,8 +663,49 @@ class TestPackedConformerConvolution:
         )
 
 
+class _TwoArgumentConv(ConformerConvolution):
+    """A block with the earlier ``forward_packed(x, layout)`` signature."""
+
+    def forward_packed(self, x, layout):
+        return super().forward_packed(x, layout)
+
+
+class _TwoArgumentConvNamedContext(ConformerConvolution):
+    """The earlier signature with the layout parameter named ``context``."""
+
+    def forward_packed(self, x, context):
+        return super().forward_packed(x, context)
+
+
 class TestPackedConformerEncoder:
     """forward_sequence_packed against forward at the valid frames, for the three attention types."""
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+    @pytest.mark.parametrize("block", [_TwoArgumentConv, _TwoArgumentConvNamedContext])
+    def test_conv_block_without_the_context_argument(self, device, block):
+        """A block whose ``forward_packed`` takes two positional arguments only runs over the gapped layout,
+        with the outputs and gradients of the built-in block."""
+        if device == "cuda" and not torch.cuda.is_available():
+            pytest.skip("requires CUDA")
+        dtype = torch.float64 if device == "cpu" else torch.float32
+        tolerance = dict(rtol=1e-4, atol=1e-5) if device == "cuda" else {}
+        torch.manual_seed(5)
+        encoder = _packed_encoder().to(device=device, dtype=dtype).eval()
+        prior = _packed_encoder(conv=functools.partial(block, kernel_size=4, norm_eps=1e-3))
+        prior = prior.to(device=device, dtype=dtype).eval()
+        prior.load_state_dict(encoder.state_dict())
+        assert not prior.layers[0].conv_takes_packed_context and encoder.layers[0].conv_takes_packed_context
+        lengths = torch.tensor([50, 7, 31], device=device)
+        features = _packed_test_features(lengths.cpu(), dtype=dtype, device=device)
+        out = encoder.forward_sequence_packed(features, lengths).data
+        prior_out = prior.forward_sequence_packed(features, lengths).data
+        torch.testing.assert_close(prior_out, out, **tolerance)
+        out.square().mean().backward()
+        prior_out.square().mean().backward()
+        grads = dict(encoder.named_parameters())
+        for name, parameter in prior.named_parameters():
+            torch.testing.assert_close(parameter.grad, grads[name].grad, msg=name, **tolerance)
 
     @pytest.mark.unit
     @pytest.mark.parametrize("self_attention_model", ["rel_pos", "abs_pos", "rope"])

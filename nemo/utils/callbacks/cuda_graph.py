@@ -375,8 +375,9 @@ class CUDAGraphCallback(Callback):
         # Save model outputs to static buffer for PL states reconstruct
         pl_module.__orig_training_step__ = pl_module.training_step
         training_step = get_training_step(self.state)
-        # Lightning reads the signature of training_step to decide whether it passes the batch index
+        # Lightning reads the signature one decorator level down to decide whether it passes the batch index
         original = pl_module.__orig_training_step__
+        original = getattr(original, "__wrapped__", original)
         functools.update_wrapper(training_step, getattr(original, "__func__", original))
         pl_module.training_step = MethodType(training_step, pl_module)
 

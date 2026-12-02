@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
 import inspect
 from types import MethodType, SimpleNamespace
 
@@ -21,6 +22,7 @@ import torch
 import torch._dynamo
 from lightning.pytorch import LightningModule
 from lightning.pytorch.utilities import CombinedLoader
+from lightning.pytorch.utilities.compile import from_compiled
 from lightning.pytorch.utilities.signature_utils import is_param_in_hook_signature
 from torch.utils.data import DataLoader, TensorDataset
 
@@ -36,6 +38,32 @@ class _Module(LightningModule):
 class _BatchOnlyModule(LightningModule):
     def training_step(self, batch):
         return {"loss": batch.sum()}
+
+
+def _decorated(step):
+    @functools.wraps(step)
+    def wrapper(*args, **kwargs):
+        return step(*args, **kwargs)
+
+    return wrapper
+
+
+class _DecoratedBatchOnlyModule(LightningModule):
+    @_decorated
+    def training_step(self, batch):
+        return {"loss": batch.sum()}
+
+
+class _TwiceDecoratedBatchOnlyModule(LightningModule):
+    @_decorated
+    @_decorated
+    def training_step(self, batch):
+        return {"loss": batch.sum()}
+
+
+def _compiled_batch_only_module():
+    """The module as ``Trainer.fit`` prepares a compiled one: its steps wrapped by Dynamo."""
+    return from_compiled(torch.compile(_BatchOnlyModule(), backend="eager"))
 
 
 def _copy_on_the_host(src):
@@ -95,31 +123,37 @@ class TestCUDAGraphCallbackPatches:
 
     @pytest.mark.unit
     @pytest.mark.parametrize(
-        "module_class, parameters, step_args, loss",
+        "make_module, parameters, step_args, loss",
         [
             (_Module, ["batch", "batch_idx"], (torch.ones(2), 3), 5.0),
             (_BatchOnlyModule, ["batch"], (torch.ones(2),), 2.0),
+            (_DecoratedBatchOnlyModule, ["batch"], (torch.ones(2),), 2.0),
+            # Lightning reads the inner decorator here and passes the index, with or without the callback
+            (_TwiceDecoratedBatchOnlyModule, ["batch"], (torch.ones(2),), 2.0),
+            (_compiled_batch_only_module, ["batch"], (torch.ones(2),), 2.0),
         ],
     )
     def test_wrapped_training_step_keeps_the_signature_lightning_reads(
-        self, monkeypatch, module_class, parameters, step_args, loss
+        self, monkeypatch, make_module, parameters, step_args, loss
     ):
-        """Lightning passes the batch index only when ``training_step`` takes a second parameter after ``self``."""
+        """Lightning decides on the batch index as it does without the callback."""
         monkeypatch.setenv("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
         # the static-buffer loader and the output copy need CUDA; the signature and the forwarding do not
         monkeypatch.setattr(cuda_graph_module, "StaticBufferLoader", lambda loader: loader)
         monkeypatch.setattr(cuda_graph_module, "struct_copy_one", _copy_on_the_host)
-        module = module_class()
+        module = make_module()
         loader = DataLoader(TensorDataset(torch.zeros(2, 1)), batch_size=1)
         fit_loop = SimpleNamespace(_combined_loader=CombinedLoader(loader), _data_fetcher=_Fetcher())
         trainer = SimpleNamespace(fit_loop=fit_loop, optimizers=[], lr_scheduler_configs=[])
+        original = module.training_step
+        takes_index = is_param_in_hook_signature(original, "batch_idx", min_args=2)
         callback = CUDAGraphCallback(capture_iteration=12)
         callback.on_train_start(trainer, module)
         try:
-            assert is_param_in_hook_signature(module.training_step, "batch_idx", min_args=2) is (len(parameters) == 2)
+            assert is_param_in_hook_signature(module.training_step, "batch_idx", min_args=2) is takes_index
             assert list(inspect.signature(module.training_step).parameters) == parameters
             assert float(module.training_step(*step_args)["loss"]) == loss
         finally:
             callback.on_train_end(trainer, module)
-        assert list(inspect.signature(module.training_step).parameters) == parameters
+        assert module.training_step == original
         assert fit_loop._combined_loader._iterables is loader

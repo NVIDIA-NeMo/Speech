@@ -20,6 +20,7 @@ import lightning.pytorch as pl
 import numpy as np
 import pytest
 import torch
+from lightning.pytorch.plugins import HalfPrecision
 from omegaconf import OmegaConf
 
 from nemo.collections.asr import modules
@@ -1147,6 +1148,35 @@ class TestSpecAugmentLengthFollowing:
         assert not (expected[1, :, :7] == -2.0).all(dim=0).any()
         expected = pack_encoder_output(expected.transpose(1, 2), lengths)
         torch.testing.assert_close(actual.data, expected.data, rtol=0.0, atol=0.0)
+
+    @pytest.mark.unit
+    def test_masks_do_not_depend_on_the_default_dtype(self):
+        # Precision "bf16-true" makes bfloat16 the default dtype; random scores drawn in it would tie.
+        augment = modules.SpectrogramAugmentation(
+            freq_masks=3,
+            min_freq_masks=1,
+            freq_width=3,
+            time_masks=3,
+            min_time_masks=1,
+            time_width=1,
+            time_masks_per_frames=10,
+        )
+        # many rows and bins, so that each of the three draws differs between the two dtypes
+        lengths = torch.tensor([4000] * 16 + [700])
+        features = torch.ones(17, 256, 4000)
+
+        torch.manual_seed(31)
+        expected = augment(input_spec=features, length=lengths) == 0
+        with HalfPrecision("bf16-true").forward_context():
+            assert torch.get_default_dtype() == torch.bfloat16
+            torch.manual_seed(31)
+            dense = augment(input_spec=features.bfloat16(), length=lengths)
+            torch.manual_seed(31)
+            packed = augment.forward_packed(pack_encoder_output(features.bfloat16().transpose(1, 2), lengths))
+
+        assert dense.dtype == torch.bfloat16
+        assert torch.equal(dense == 0, expected)
+        assert torch.equal(packed.data, pack_encoder_output(dense.transpose(1, 2), lengths).data)
 
     @pytest.mark.unit
     @pytest.mark.parametrize("packed", [False, True])

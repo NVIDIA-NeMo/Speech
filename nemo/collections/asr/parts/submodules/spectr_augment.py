@@ -333,7 +333,8 @@ class SpecAugment(nn.Module, Typing):
             max_masks = torch.minimum(max_masks, lengths)
             num_masks = _draw_counts(torch.minimum(min_time_masks, lengths), max_masks)
             # Distinct start positions inside every sequence: the top scores among its frames.
-            scores = torch.rand(batch_size, max_length, device=device)
+            # float32 explicitly: under a bfloat16 default dtype (precision bf16-true) the scores would tie
+            scores = torch.rand(batch_size, max_length, device=device, dtype=torch.float32)
             scores.masked_fill_(torch.arange(max_length, device=device) >= lengths[:, None], -1.0)
             starts = scores.topk(slots, dim=1).indices
             widths = torch.randint(1, self.time_width + 1, (batch_size, slots), device=device)
@@ -351,7 +352,8 @@ class SpecAugment(nn.Module, Typing):
         slots = min(num_freq_bins, self._max_freq_masks)
         if slots > 0:
             num_masks = _draw_counts(min_freq_masks.expand(batch_size), max_freq_masks.expand(batch_size))
-            starts = torch.rand(batch_size, num_freq_bins, device=device).topk(slots, dim=1).indices
+            scores = torch.rand(batch_size, num_freq_bins, device=device, dtype=torch.float32)
+            starts = scores.topk(slots, dim=1).indices
             widths = torch.randint(1, self.freq_width + 1, (batch_size, slots), device=device)
             valid = torch.arange(slots, device=device) < num_masks[:, None]
             bins = torch.arange(num_freq_bins, device=device)
@@ -597,7 +599,8 @@ def _is_int(value: object) -> bool:
 def _draw_counts(min_counts: torch.Tensor, max_counts: torch.Tensor) -> torch.Tensor:
     """Draw one integer per row, uniformly from ``[min_counts, max_counts]``."""
     span = (max_counts - min_counts + 1).to(torch.float32)
-    counts = min_counts + (torch.rand(max_counts.shape, device=max_counts.device) * span).long()
+    draw = torch.rand(max_counts.shape, device=max_counts.device, dtype=torch.float32)
+    counts = min_counts + (draw * span).long()
     return torch.minimum(counts, max_counts)
 
 

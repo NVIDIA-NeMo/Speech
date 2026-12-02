@@ -1352,11 +1352,14 @@ The dataloader checks two blend rules when it's built and raises a
 * With ``use_stateful_dataloader: true`` and ``use_bucketing: true``, either
   every source in the blend is indexed or none is. A blend of indexed and
   streamed sources can't be checkpointed by the bucketing sampler. Such a blend
-  usually comes from setting ``indexed: false`` on only some ``input_cfg`` entries. Index
-  every source (leave ``indexed`` unset or set it to ``true``, and build the
-  indexes; recommended), set ``indexed: false`` for every source, or disable
-  bucketing (also remove ``bucket_duration_bins`` and ``bucket_batch_size``,
-  which turn it back on).
+  usually comes from setting ``indexed: false`` on only some ``input_cfg`` entries.
+  The same applies to ``noise_path``: indexed sources mixed with a streamed noise
+  manifest can't be checkpointed either, so give a Lhotse JSONL noise manifest an
+  ``.idx`` file too (``lhotse index jsonl``). Index every source and the noise
+  (leave ``indexed`` unset or set it to ``true``, and build the indexes;
+  recommended), set ``indexed: false`` for every source, or disable bucketing
+  (also remove ``bucket_duration_bins`` and ``bucket_batch_size``, which turn it
+  back on).
 * An iterable blend of indexed sources that's split into more than one shard
   (``num_workers > 1``, or more than one data-parallel rank) can't use
   ``shard_seed: randomized``, because each shard would pick sources with its

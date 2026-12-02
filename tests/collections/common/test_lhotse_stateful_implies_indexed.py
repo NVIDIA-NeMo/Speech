@@ -446,7 +446,7 @@ def test_stateful_converter_nested_mixed_blend(tmp_path):
         bucket_buffer_size=20,
         concurrent_bucketing=False,
     )
-    with pytest.raises(ValueError, match="can't checkpoint this data blend"):
+    with pytest.raises(ValueError, match="can't checkpoint this data pipeline"):
         _sampler_cuts(_cfg([conv], **bucketing))
 
 

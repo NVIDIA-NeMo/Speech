@@ -185,3 +185,35 @@ def test_streaming_iterable_blend_randomized_shard_seed_is_allowed(lhotse_cuts_p
     # Lhotse only restricts 'randomized' for blends of indexed sources.
     cfg = _iterable_indexed_blend(lhotse_cuts_paths, shard_seed="randomized", num_workers=2, indexed=False)
     _build_sampler(cfg, world_size=1)
+
+
+@pytest.fixture
+def noise_cuts_path(tmp_path):
+    cuts = DummyManifest(CutSet, begin_id=500, end_id=505, with_data=False)
+    for c in cuts:
+        c.duration = 1.0
+    path = tmp_path / "noise.jsonl"
+    cuts.to_file(path)
+    return path
+
+
+@pytest.mark.unit
+def test_bucketing_indexed_blend_with_streamed_noise_names_the_mixer(lhotse_cuts_paths, noise_cuts_path):
+    # Every data source is indexed, but the noise JSONL has no .idx, so the noise mixer is the part that can't
+    # be restored. The error must point at it (and at noise_path), not at the data sources.
+    create_jsonl_index(lhotse_cuts_paths["b"])
+    cfg = _blend(_lhotse_sources(lhotse_cuts_paths), indexed=True, noise_path=str(noise_cuts_path))
+    with pytest.raises(ValueError, match="LazyCutMixer") as exc:
+        _build_loader(cfg)
+    assert "noise_path" in str(exc.value)
+    assert "()" not in str(exc.value)
+
+
+@pytest.mark.unit
+def test_bucketing_indexed_blend_with_indexed_noise_checkpoints(lhotse_cuts_paths, noise_cuts_path):
+    create_jsonl_index(lhotse_cuts_paths["b"])
+    create_jsonl_index(noise_cuts_path)
+    cfg = _blend(_lhotse_sources(lhotse_cuts_paths), indexed=True, noise_path=str(noise_cuts_path))
+    sampler, _ = _build_sampler(cfg)
+    assert len(list(islice(iter(sampler), 3))) == 3
+    sampler.state_dict()

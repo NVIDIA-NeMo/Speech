@@ -47,14 +47,10 @@ class InterCTCMixin:
           in the `multi_test_epoch_end` method.
 
     An encoder that ran sequence-packed (``ConformerEncoder.forward_sequence_packed``)
-    registers ``interctc/layer_output_X`` as ``PackedEncoderActivations``.
-    Such a capture stays token-flat through the CTC decoder and the loss,
-    which need a ``forward_packed`` method (``ConvASRDecoder`` and ``CTCLoss`` have one),
-    so the padded log probabilities are not formed where ``CTCLoss.forward_packed`` runs its token-flat kernel.
-    The WER of a packed capture is decoded from its per-frame best labels,
-    which the ``greedy`` and ``greedy_batch`` CTC decoding strategies accept
-    unless they preserve alignments or confidences or score with a fusion model;
-    other decoding configurations raise.
+    registers its captures as ``PackedEncoderActivations``.
+    The CTC decoder and the loss then need a ``forward_packed`` method (``ConvASRDecoder`` and ``CTCLoss`` have one),
+    and the WER needs the ``greedy`` or ``greedy_batch`` decoding strategy
+    without preserved alignments, confidences or a fusion model; other configurations raise.
     """
 
     def _process_config_values(self, loss_weights: List[float], apply_at_layers: List[int]):

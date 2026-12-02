@@ -472,12 +472,8 @@ class ConvASRDecoder(NeuralModule, Exportable, adapter_mixins.AdapterModuleMixin
     def forward_packed(self, encoder_output: PackedEncoderActivations) -> PackedEncoderActivations:
         """Log probabilities of token-flat encoder states, equal to ``forward`` at the valid frames.
 
-        The kernel-1 convolution runs as a linear layer over the token axis,
-        so no padded ``(B, D, T)`` tensor is formed;
-        ``CTCLoss.forward_packed`` takes the result.
-        Enabled adapters run on the token-flat states;
-        an adapter strategy with ``l2_lambda`` above zero raises in training mode,
-        since its auxiliary loss sums over the frames of an utterance.
+        Enabled adapters run as in ``forward``;
+        an adapter strategy with ``l2_lambda`` above zero raises in training mode.
         A subclass that overrides ``forward`` overrides this method as well, or raises in it.
 
         Args:

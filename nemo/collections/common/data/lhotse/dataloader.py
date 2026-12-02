@@ -39,7 +39,13 @@ from lhotse.dataset import (
 )
 from lhotse.dataset.dataloading import resolve_seed
 from lhotse.dataset.sampling.base import CutSampler, SamplingConstraint, TimeConstraint, has_graph_restorable_sources
-from lhotse.lazy import IteratorNode, LazyFlattener, supports_graph_restore
+from lhotse.lazy import (
+    IteratorNode,
+    LazyFlattener,
+    LazyInfiniteApproximateMultiplexer,
+    LazyIteratorMultiplexer,
+    supports_graph_restore,
+)
 from lhotse.utils import fix_random_seed
 from omegaconf import DictConfig, OmegaConf
 
@@ -1640,14 +1646,19 @@ def _sets_max_open_streams(noise_path) -> bool:
 
 
 def _has_multiplexer(node) -> bool:
-    """Whether a CutSet graph interleaves more than one source anywhere."""
+    """Whether a CutSet graph interleaves (multiplexes) more than one source anywhere.
+
+    Concatenated sources, such as the manifest shards of one NeMo source (``LazyIteratorChain``), are not a blend.
+    """
     if isinstance(node, CutSet):
         node = node.data
     if not isinstance(node, IteratorNode):
         return False
     sources = getattr(node, "sources", None)
     if isinstance(sources, (list, tuple)):
-        return len(sources) > 1 or any(_has_multiplexer(source) for source in sources)
+        if isinstance(node, (LazyIteratorMultiplexer, LazyInfiniteApproximateMultiplexer)) and len(sources) > 1:
+            return True
+        return any(_has_multiplexer(source) for source in sources)
     # Compare with None explicitly: truth-testing an infinite Lhotse iterator calls __len__ and raises.
     for attr in ("source", "iterator"):
         child = getattr(node, attr, None)

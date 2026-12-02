@@ -22,6 +22,8 @@ import pytest
 import soundfile as sf
 from lhotse import CutSet, Recording, RecordingSet
 from lhotse.dataset.iterable_dataset import IdentityDataset
+from lhotse.indexing import create_jsonl_index
+from lhotse.serialization import save_to_jsonl
 from omegaconf import OmegaConf
 
 from nemo.collections.common.data.lhotse import get_lhotse_dataloader_from_config
@@ -51,6 +53,15 @@ def data_dir(tmp_path_factory):
         )
     (root / "noise").mkdir()
     _wav_cuts(root, "noise", 12, rng).to_shar(root / "noise", fields={"recording": "wav"}, shard_size=4)
+    # One indexed NeMo noise source split into two manifest shards (read as a chain, not a blend).
+    for shard in range(2):
+        manifest = root / f"noise_nemo_{shard}.jsonl"
+        rows = [
+            {"audio_filepath": cut.recording.sources[0].source, "duration": cut.duration, "text": ""}
+            for cut in _wav_cuts(root, f"noise_nemo_{shard}", 4, rng)
+        ]
+        save_to_jsonl(rows, manifest)
+        create_jsonl_index(manifest)
     rir_recordings = []
     for i in range(4):
         path = root / f"rir_{i}.wav"
@@ -67,6 +78,8 @@ def _noise_path(data_dir, aug):
     if aug == "noise_bounded":
         # A blend read with at most one open stream at a time.
         return {"shar_path": [str(data_dir / "noise_a"), str(data_dir / "noise_b")], "max_open_streams": 1}
+    if aug == "noise_nemo_shards":
+        return {"manifest_filepath": str(data_dir / "noise_nemo__OP_0..1_CL_.jsonl"), "indexed": True}
     return {"shar_path": str(data_dir / aug)}
 
 
@@ -112,6 +125,7 @@ def _take(data_dir, mode, num_workers, aug, num_batches, state=None):
     "aug,num_workers",
     [
         ("noise_indexed", 0),
+        ("noise_nemo_shards", 0),
         ("rir", 0),
     ],
 )

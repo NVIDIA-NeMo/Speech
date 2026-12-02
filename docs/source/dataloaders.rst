@@ -1602,8 +1602,8 @@ configured (repetition, blend weights, ``max_open_streams``). Indexed noise with
 Indexed noise without a length (repeated or blended tarred/Shar noise), which used to fail on the first batch with
 an "infinite iterator" error, is mixed as a stream. The noise keeps its own default ``shard_seed`` (``"trng"``).
 
-With ``use_stateful_dataloader=True``, ``noise_path`` must be a single indexed source (one indexed manifest or
-Shar). It is read once instead of repeated, because the mixer samples it by index, and its shards are shuffled with
+With ``use_stateful_dataloader=True``, ``noise_path`` must be a single indexed source: one indexed manifest or
+Shar, which may be split into several shards. It is read once instead of repeated, because the mixer samples it by index, and its shards are shuffled with
 the data's ``shard_seed`` unless ``noise_path`` sets its own. With an integer ``shard_seed`` the mixed audio is
 reproducible and identical after a resume. Lhotse cannot checkpoint mixing from streamed noise or from a blend of
 noise sources (several ``shar_path`` or ``input_cfg`` entries, or ``max_open_streams``), so the dataloader raises a

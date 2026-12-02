@@ -252,7 +252,9 @@ class MuonParams(OptimizerParams):
         adam_eps: term added to the AdamW denominator
         adam_lr_ratio: the AdamW learning rate is ``lr * adam_lr_ratio``
         adam_dim_threshold: matrices with a dimension of at least this size use AdamW
-        use_muon: force or exclude the Muon update; None selects by shape
+        use_muon: force or exclude the Muon update; None selects by shape, or by role with ``select_by_role``
+        split_blocks: update each block of the declared parameter axes as a matrix of its own
+        select_by_role: select by the declared axis roles in place of the shape
     """
 
     momentum: float = 0.95
@@ -265,6 +267,8 @@ class MuonParams(OptimizerParams):
     adam_lr_ratio: float = 0.025
     adam_dim_threshold: int = 8192
     use_muon: Optional[bool] = None
+    split_blocks: bool = False
+    select_by_role: bool = False
 
 
 def register_optimizer_params(name: str, optimizer_params: OptimizerParams):

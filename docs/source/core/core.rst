@@ -504,6 +504,65 @@ in Python or, for a model attribute, through ``optim_param_groups``:
                 use_muon: false
                 weight_decay: 0.0
 
+Muon can also read what a module declares about the axes of its parameters, in place of the shape.
+A module declares, per axis, a role (``output``, ``input``, ``vocab`` or ``kernel``)
+and optionally the sizes of the blocks the axis is made of:
+
+.. code-block:: python
+
+    from nemo.core.optim.param_axes import set_param_axes
+
+    class FusedProjection(torch.nn.Module):
+        """Query, key and value projections stored as one (3 * d, d) weight."""
+
+        def __init__(self, d: int):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.randn(3 * d, d))
+            set_param_axes(self, "weight", [("output", (d, d, d)), ("input", None)])
+
+``optim_param_axes: true`` in the model config passes the declarations to the optimizer.
+Two Muon options use them:
+
+* ``split_blocks`` updates each declared block as a matrix of its own,
+  so the stacked projections above get the update of three separate parameters.
+  It costs about the step of the separate parameters, which is more than the step of the one stacked matrix,
+  and it is an error when no Muon parameter declares blocks.
+* ``select_by_role`` gives the Muon update to every parameter with an output and an input axis, whatever its size.
+  Use it in place of ``adam_dim_threshold`` when hidden matrices reach the threshold;
+  ``use_muon`` on a parameter group stays the way to force single parameters either way.
+
+Without a declaration, only the weights of ``Linear``, ``Embedding`` and ungrouped ``Conv1d``, ``Conv2d`` and ``Conv3d`` layers have roles.
+With ``select_by_role``:
+
+* An output projection counts as a hidden matrix until it is declared.
+* Convolution filters take the Muon update.
+* Any other parameter with two or more dimensions is an error until it is declared or its group sets ``use_muon``:
+  grouped and transposed convolutions, recurrent layers, relative-position biases, tied embeddings.
+  A parameter that takes Muon by its roles needs the output axis first.
+
+For a Conformer CTC model with ``striding`` subsampling, two rules are enough:
+
+.. code-block:: yaml
+
+    model:
+        optim:
+            name: muon
+            lr: 0.02
+            select_by_role: true
+        optim_param_axes: true
+        optim_param_group_rules:
+            output_projection:
+                param_names: ["decoder.decoder_layers.0.weight"]
+                param_axes: [[vocab, null], [input, null], [kernel, null]]
+            not_matrices:
+                param_names: ["*.depthwise_conv.weight", "*.pos_bias_u", "*.pos_bias_v"]
+                use_muon: false
+
+``optim_param_axes`` splits the optimizer's parameter groups, for every optimizer:
+as with ``optim_param_group_rules``, a saved optimizer state then fails to load or loads onto other parameters.
+A loaded state keeps the ``param_axes`` of the current model and, like every optimizer option,
+brings its own ``split_blocks`` and ``select_by_role``.
+
 Optimizer Params
 ~~~~~~~~~~~~~~~~
 

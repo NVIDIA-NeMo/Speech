@@ -242,30 +242,13 @@ class MultiHeadAttention(nn.Module):
             None (default) for no rotation
         fused_qkv: hold the query, key and value projections as one weight matrix ``qkv_net``
             of shape ``(3 * hidden_size, hidden_size)``, rows in the order query, key, value,
-            in place of ``query_net``, ``key_net`` and ``value_net``;
-            for self-attention, where queries and keys are states of the same sequence.
-            Only the parameter layout changes, not the function or the computation:
-            an optimizer that treats a weight matrix as a whole, such as Muon, updates one matrix instead of three,
-            and an initializer that depends on the shape, such as Xavier, sees the fused shape.
-            A state dict of any of the three layouts (separate, ``fused_qkv``, ``fused_kv``) loads into any of them.
-            A state dict that holds only some parts of a fused projection, for example after an ``exclude`` filter
-            of ``init_from_ptl_ckpt``, or two layouts at once, is refused, also by a non-strict load.
+            in place of ``query_net``, ``key_net`` and ``value_net``; for self-attention.
+            Model weights load across layouts.
+            To resume training with optimizer state, keep the original layout.
         fused_kv: hold the key and value projections as one weight matrix ``kv_net``
             of shape ``(2 * hidden_size, hidden_size)``, rows in the order key, value,
-            in place of ``key_net`` and ``value_net``, and keep ``query_net``;
-            for cross-attention, where keys and values are projections of the same encoder states.
-            Excludes ``fused_qkv``.
-
-    Example, the block sections of a decoder with fused projections::
-
-        self_attn:
-          _target_: nemo.collections.asr.modules.transformer.transformer_modules.MultiHeadAttention
-          _partial_: true
-          fused_qkv: true
-        cross_attn:
-          _target_: nemo.collections.asr.modules.transformer.transformer_modules.MultiHeadAttention
-          _partial_: true
-          fused_kv: true
+            in place of ``key_net`` and ``value_net``, and keep ``query_net``; for cross-attention.
+            Excludes ``fused_qkv``; loading and resuming as for it.
     """
 
     def __init__(

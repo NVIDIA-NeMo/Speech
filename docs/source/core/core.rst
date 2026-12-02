@@ -692,6 +692,7 @@ or call :func:`~nemo.core.classes.common.add_allowed_target_prefixes` before the
 
 .. code-block:: Python
 
+    from nemo.core.classes import ModelPT
     from nemo.core.classes.common import add_allowed_target_prefixes
 
     add_allowed_target_prefixes("my_blocks")

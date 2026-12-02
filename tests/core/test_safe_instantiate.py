@@ -187,13 +187,7 @@ def test_safe_instantiate_allows_experimental_asr_transformer_encoder():
 
 @pytest.fixture
 def external_package(tmp_path, monkeypatch):
-    """Two packages outside NeMo's allow-list, importable for the test: `trusted_blocks` and `trusted_blocks_other`.
-
-    `trusted_blocks` defines an `nn.Module`, a function returning one and two plain classes in `trusted_blocks.layers`,
-    re-exports the module and the function at the top level, and imports `os` and `torch` like any real package.
-    Its top level also has decorated variants and two names that are not defined in the package.
-    No prefix is added when the fixture starts; the test adds what it needs.
-    """
+    """Provide packages outside NeMo's allow-list for testing target opt-in and namespace isolation."""
     (tmp_path / "trusted_blocks").mkdir()
     (tmp_path / "trusted_blocks" / "__init__.py").write_text(
         textwrap.dedent(

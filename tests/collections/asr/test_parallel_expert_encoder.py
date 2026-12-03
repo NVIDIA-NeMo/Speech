@@ -2049,6 +2049,22 @@ def test_packed_diarization_head_matches_padded_forward_infer(pre_ln, dtype, tol
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("dropped", ["head", "adapter"])
+def test_packed_causal_diarization_head_with_full_attention_dropout_matches_padded(dropped):
+    """``attn_score_dropout=1.0`` in causal post-encoder layers or in their attention adapters drops every
+    attention weight in training: packed outputs and gradients equal those of the padded head."""
+    torch.manual_seed(0)
+    encoder = _dense_head_pe_encoder(
+        mask_future=True, adapters=True, attn_score_dropout=1.0 if dropped == "head" else 0.0
+    ).double()
+    if dropped == "adapter":
+        for layer in encoder.diarization_model.transformer_encoder.layers:
+            layer.adapter_layer["speaker_attention"].attn_dropout.p = 1.0
+    encoder.diarization_model.train()
+    _assert_packed_head_matches_padded(encoder, torch.float64, 1e-12, adapter_grads=True)
+
+
+@pytest.mark.unit
 def test_packed_diarization_head_trains_adapters_whose_l2_loss_is_not_computed():
     """Adapters with ``l2_lambda`` above zero train sequence-packed when the ``compute_adapter_loss`` access setting
     turns their loss off, matching the padded head; with the loss on, the packed head refuses them."""

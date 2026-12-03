@@ -581,7 +581,8 @@ def packed_cross_attention(
         query_context: packing metadata of the queries.
         key_context: packing metadata of the keys; the same object as ``query_context`` in self-attention.
         causal: let every query see only the keys at its position or before; needs equal query and key lengths.
-        dropout_p: dropout on the attention weights, in ``[0, 1)``.
+        dropout_p: dropout on the attention weights, in ``[0, 1]``; at 1 every weight is dropped
+            and the context is zero.
         scale: positive score scale, ``1 / sqrt(d_k)`` by default.
 
     Returns:
@@ -593,8 +594,8 @@ def packed_cross_attention(
     """
     if scale is None:
         scale = 1.0 / math.sqrt(q.shape[-1])
-    if not 0.0 <= dropout_p < 1.0:
-        raise ValueError(f"dropout_p must be in [0, 1), got {dropout_p}.")
+    if not 0.0 <= dropout_p <= 1.0:
+        raise ValueError(f"dropout_p must be in [0, 1], got {dropout_p}.")
     if not (math.isfinite(scale) and scale > 0.0):
         raise ValueError(f"scale must be positive, got {scale}.")
     if query_context.lengths.numel() != key_context.lengths.numel():
@@ -607,7 +608,9 @@ def packed_cross_attention(
         )
     if causal and query_context is not key_context and not torch.equal(query_context.lengths, key_context.lengths):
         raise ValueError("causal packed attention needs equal query and key lengths per sequence.")
-    if query_context.total_tokens == 0 or key_context.total_tokens == 0:
+    if query_context.total_tokens == 0 or key_context.total_tokens == 0 or dropout_p == 1.0:
+        # a zero context without keys, or with every weight dropped as nn.Dropout(1.0) on the attention weights
+        # would, the same on every backend (FlashAttention raises for dropout 1.0);
         # empty-slice sums keep the gradient edges to q, k and v without summing the inputs,
         # which overflows in float16 and turns the zero anchor into NaN
         anchor = q[:0].sum() + k[:0].sum() + v[:0].sum()

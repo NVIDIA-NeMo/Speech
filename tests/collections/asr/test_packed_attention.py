@@ -1114,12 +1114,37 @@ class TestPackedCrossAttention:
 
     @pytest.mark.unit
     @pytest.mark.parametrize("device", ["cpu", _cuda_param()])
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16], ids=["fp32", "bf16", "fp16"])
+    @pytest.mark.parametrize("causal", [False, True], ids=["full", "causal"])
+    def test_full_dropout_gives_zeros_on_every_backend(self, device, dtype, causal):
+        """``dropout_p=1.0`` drops every weight: zeros with zero gradients to q, k and v, whatever the backend
+        would do with it; the inputs are still checked against their contexts."""
+        query_context = PackedAttentionContext.from_lengths(torch.tensor([5, 0, 3], device=device))
+        key_context = (
+            query_context if causal else PackedAttentionContext.from_lengths(torch.tensor([2, 1, 4], device=device))
+        )
+        q = torch.randn(8, 2, 64, device=device, dtype=dtype, requires_grad=True)
+        k, v = (
+            torch.randn(key_context.total_tokens, 2, 64, device=device, dtype=dtype, requires_grad=True) for _ in "kv"
+        )
+        # values whose sum is beyond the float16 range must not turn the zeros into NaN
+        out = packed_cross_attention(
+            q * 3000.0, k * 3000.0, v * 3000.0, query_context, key_context, causal=causal, dropout_p=1.0
+        )
+        assert out.dtype == dtype and torch.equal(out, torch.zeros_like(q))
+        grads = torch.autograd.grad(out.float().sum(), (q, k, v))
+        assert all(not grad.any() for grad in grads)
+        with pytest.raises(ValueError, match="rows"):
+            packed_cross_attention(q[:5], k, v, query_context, key_context, causal=causal, dropout_p=1.0)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("device", ["cpu", _cuda_param()])
     def test_scalar_arguments_are_checked_before_the_dispatch(self, device):
-        """The same ranges on both backends: dropout in [0, 1), a positive finite scale; the boundaries run."""
+        """The same ranges on both backends: dropout in [0, 1], a positive finite scale; the boundaries run."""
         dtype = torch.bfloat16 if device == "cuda" else torch.float32
         context = PackedAttentionContext.from_lengths(torch.tensor([5, 3], device=device))
         x = torch.randn(8, 2, 64, device=device, dtype=dtype)
-        for dropout_p in (1.0, -0.1, float("nan")):
+        for dropout_p in (1.5, -0.1, float("nan")):
             with pytest.raises(ValueError, match="dropout_p"):
                 packed_cross_attention(x, x, x, context, context, dropout_p=dropout_p)
         for scale in (-0.125, 0.0, float("nan"), float("inf")):

@@ -269,6 +269,24 @@ class TestPackedTransformerAdapters:
             torch.testing.assert_close(gradient, padded_grads[name], msg=name)
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("pre_ln", [True, False])
+    def test_causal_attention_adapter_with_full_dropout(self, pre_ln):
+        """``attn_score_dropout=1.0`` drops every attention weight of a causal adapter in training,
+        as in the padded forward: outputs and gradients match."""
+        torch.manual_seed(9)
+        encoder = _encoder(pre_ln=pre_ln, mask_future=True)
+        _add_adapter(encoder, "adapter_0", "mha", attn_score_dropout=1.0)
+        encoder.double().train()
+        states = torch.randn(len(LENGTHS), 9, HIDDEN, dtype=torch.float64, requires_grad=True)
+        packed = _packed_forward(encoder, states, LENGTHS)
+        padded = _padded_forward(encoder, states, LENGTHS)
+        torch.testing.assert_close(packed, padded)
+        packed_grads = _gradients(encoder, states, packed.square().sum())
+        padded_grads = _gradients(encoder, states, padded.square().sum())
+        for name, gradient in packed_grads.items():
+            torch.testing.assert_close(gradient, padded_grads[name], msg=name)
+
+    @pytest.mark.unit
     @pytest.mark.parametrize("kind", ["linear", "mha"])
     def test_batch_without_tokens_keeps_gradient_edges(self, kind):
         """A rank without tokens connects every parameter to its output, adapters included."""

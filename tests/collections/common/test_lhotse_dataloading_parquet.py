@@ -176,7 +176,7 @@ def test_parquet_corrupt_audio_getitem_raises(parquet_with_corrupt_row):
     it = _parquet_iterator(parquet_with_corrupt_row, indexed=True, fault_tolerant_audio_loading=True)
     assert it[0].id == "good"
     # Random access cannot skip a row, so it raises a descriptive error even in fault-tolerant mode.
-    with pytest.raises(RuntimeError, match=r"row 1 \(id='corrupt'\) of Parquet file .*failed to decode audio"):
+    with pytest.raises(RuntimeError, match=r"row 1 \(id='corrupt'\) of Parquet file .*audio failed to decode"):
         it.__getitem__(1)
 
 
@@ -325,7 +325,7 @@ def test_parquet_loader_audio_policy(tmp_path, indexed, policy, malformed, monke
     )
     if malformed or policy is False:
         error = nemo_adapters.ParquetRowError if malformed else nemo_adapters.ParquetAudioDecodeError
-        reason = "audio column 'audio' holds NoneType" if malformed else "failed to decode audio bytes"
+        reason = "audio column 'audio' holds NoneType" if malformed else "audio failed to decode"
         with pytest.raises(error, match=r"row 1 \(id='corrupt'\).*loader_policy\.parquet.*" + reason):
             list(loader)
     else:
@@ -406,8 +406,7 @@ def test_read_parquet_manifest_respects_fault_tolerant_audio_loading(parquet_wit
 @pytest.mark.unit
 @pytest.mark.skipif(not HAVE_PARQUET, reason="PyArrow required for this test")
 def test_parquet_fallback_ids_are_global_and_match_across_modes(tmp_path, monkeypatch):
-    # Rows without an ``id`` column get IDs from their position in the file. Streaming reads the file in
-    # record batches; IDs must not restart in each batch and must match the IDs from indexed mode.
+    # With no ``id`` column, IDs come from the row position. Streaming must not restart them per batch.
     buf = io.BytesIO()
     sf.write(buf, np.zeros(160, dtype=np.float32), 16000, format='WAV')
     path = tmp_path / "noid.parquet"
@@ -429,7 +428,7 @@ def test_parquet_fallback_ids_are_global_and_match_across_modes(tmp_path, monkey
 @pytest.mark.skipif(not HAVE_PARQUET, reason="PyArrow required for this test")
 @pytest.mark.parametrize("indexed", [False, True])
 def test_parquet_fallback_ids_reach_collation(tmp_path, monkeypatch, indexed):
-    # Same as above, but through the real dataloader: sampling plus audio collation of two-item batches.
+    # Same, through the real (non-stateful) dataloader with audio collation.
     from lhotse.dataset.collation import collate_audio
 
     from nemo.collections.common.data.lhotse import get_lhotse_dataloader_from_config

@@ -732,17 +732,27 @@ class IndexedTarMemberReader:
         start = int(self.offsets[idx])
         end = int(self.offsets[idx + 1])
         self._ensure_open()
+        return _read_tar_member_header(self._read_range, start, end, self.data_path)
 
-        def read_range(range_start: int, range_end: int) -> bytes:
-            self._fh.seek(range_start)
-            data = self._fh.read(range_end - range_start)
-            if len(data) != range_end - range_start:
-                raise EOFError(
-                    f"Unexpected EOF reading tar header range [{range_start}, {range_end}) in {self.data_path}"
-                )
-            return data
+    def regular_member_names(self, idx: int) -> list[str]:
+        """Return the names of all regular members in the byte range of index entry ``idx``, in archive order.
 
-        return _read_tar_member_header(read_range, start, end, self.data_path)
+        Reads tar headers only (no payloads). An entry written by :func:`create_tar_index` usually holds one
+        member, but consecutive members with the same stem share one entry, so a range can hold several (and
+        names may repeat). Callers that need unique names check for duplicates themselves.
+        """
+        idx = _resolve_idx(idx, self._len)
+        self._ensure_open()
+        return _regular_member_names_in_range(
+            self._read_range, int(self.offsets[idx]), int(self.offsets[idx + 1]), self.data_path
+        )
+
+    def _read_range(self, range_start: int, range_end: int) -> bytes:
+        self._fh.seek(range_start)
+        data = self._fh.read(range_end - range_start)
+        if len(data) != range_end - range_start:
+            raise EOFError(f"Unexpected EOF reading tar header range [{range_start}, {range_end}) in {self.data_path}")
+        return data
 
     def _build_name_index(self, *, reject_duplicates: bool = False) -> dict[str, int]:
         """Walk the tar headers once to build a name → sample-index map.
@@ -1156,6 +1166,95 @@ def create_tar_index(tar_path, idx_path):
         buf.extend(struct.pack("<Q", file_size))
         f_out.write(buf)
     os.replace(tmp_path, idx_path)
+
+
+def validate_tar_member_index_layout(tar_path, idx_path) -> None:
+    """
+    Raise ``ValueError`` when ``idx_path`` does not use the one-entry-per-member layout
+    written by :func:`create_tar_index`.
+
+    ``lhotse index tar`` (:func:`lhotse.indexing.create_tar_index`) writes the Shar/WebDataset
+    paired layout, with one entry per *two* consecutive members. Readers such as
+    :class:`IndexedTarMemberReader` would then see only half of the samples. Only the first
+    indexed byte range is inspected: its regular members must share a single basename, while
+    non-regular entries (e.g. directories, which :func:`create_tar_index` skips) are allowed.
+    This reads just the tar headers in that range (no payloads), so it is cheap enough to run
+    on every existing sidecar.
+    """
+    from lhotse.indexing import read_index
+
+    offsets = read_index(idx_path)
+    if offsets.shape[0] < 2:
+        # No entries besides the size sentinel: nothing to validate.
+        return
+    tar_path = str(tar_path)
+    start, end = int(offsets[0]), int(offsets[1])
+
+    def read_range(range_start: int, range_end: int) -> bytes:
+        return read_exact_range(tar_path, range_start, range_end)
+
+    stems = _regular_member_stems_in_range(read_range, start, end, tar_path)
+    if len(stems) > 1:
+        raise ValueError(
+            f"Tar index {idx_path} does not have the one-entry-per-member layout expected for {tar_path}: "
+            f"its first entry spans members of {len(stems)} different samples ({stems[:4]}). "
+            "It was likely written by 'lhotse index tar', which uses the Lhotse Shar paired-member layout. "
+            "Rebuild it with 'python scripts/dataloading/build_indexes.py --force <input_cfg.yaml>'."
+        )
+
+
+def _regular_member_stems_in_range(read_range, start: int, end: int, source_path: str) -> list[str]:
+    """Return the unique basename stems of the regular members in the tar byte range ``[start, end)``."""
+    stems: list[str] = []
+    for name in _regular_member_names_in_range(read_range, start, end, source_path):
+        stem = Path(name).stem
+        if stem not in stems:
+            stems.append(stem)
+    return stems
+
+
+def _regular_member_names_in_range(read_range, start: int, end: int, source_path: str) -> list[str]:
+    """Return the names of all regular members in the tar byte range ``[start, end)``, in order (may repeat).
+
+    Walks headers only (no payload reads). Non-regular entries such as directories are skipped,
+    PAX and GNU long-name metadata name the following regular member, and the walk ends cleanly
+    at the range end or at the end-of-archive marker. An entry whose header or payload extends
+    past ``end`` raises ``ValueError`` because the range does not hold complete entries.
+    """
+    names: list[str] = []
+    pax_headers: dict[str, str] = {}
+    long_name: str | None = None
+    position = start
+    while position < end:
+        if position + _TAR_BLOCK_SIZE > end:
+            raise ValueError(f"Truncated tar header at {position} in indexed range [{start}, {end}) of {source_path}")
+        header = read_range(position, position + _TAR_BLOCK_SIZE)
+        if header == _TAR_ZERO_BLOCK:
+            break  # End-of-archive marker after the last member.
+        try:
+            info = tarfile.TarInfo.frombuf(header, tarfile.ENCODING, "surrogateescape")
+        except tarfile.TarError as ex:
+            raise ValueError(f"{ex} — reading tar header at {position} in {source_path}") from ex
+        data_position = position + _TAR_BLOCK_SIZE
+        next_position = data_position + (-(-info.size // _TAR_BLOCK_SIZE) * _TAR_BLOCK_SIZE)
+        if data_position + info.size > end:
+            raise ValueError(
+                f"Tar entry {info.name!r} at {position} extends past indexed range [{start}, {end}) in {source_path}"
+            )
+        if info.type in (tarfile.XHDTYPE, tarfile.XGLTYPE):
+            pax_headers.update(_parse_pax_headers(read_range(data_position, data_position + info.size)))
+        elif info.type == tarfile.GNUTYPE_LONGNAME:
+            raw_name = read_range(data_position, data_position + info.size)
+            long_name = raw_name.rstrip(b"\0\n").decode(tarfile.ENCODING, "surrogateescape")
+        elif info.type == tarfile.GNUTYPE_LONGLINK:
+            pass  # Link target of the next entry; irrelevant for sample names.
+        else:
+            if info.type in (tarfile.REGTYPE, tarfile.AREGTYPE):
+                names.append(pax_headers.get("path") or long_name or info.name)
+            # Per-entry metadata applies only to the entry that follows it.
+            pax_headers, long_name = {}, None
+        position = next_position
+    return names
 
 
 def _scan_wds_v2_tar(tar_path: str) -> tuple[list[int], int, int]:

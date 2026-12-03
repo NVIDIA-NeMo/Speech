@@ -465,6 +465,7 @@ conflicts = [
     ],
 ]
 override-dependencies = [
+    "certifi>=2026.10.18",
     "black>=26.10.1",
     "anyio>=4.14.2",
     "dnspython>=2.9.2",

@@ -217,6 +217,7 @@ class LazyNeMoIterator(IteratorNode):
                     decode=GraphOriginDict,
                     skip_decode_errors=False,
                     decode_error_callback=_warn_malformed_indexed_manifest_record,
+                    auto_create_index=False,
                 )
                 for p in paths
             ]

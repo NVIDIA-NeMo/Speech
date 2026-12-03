@@ -35,7 +35,7 @@ jobs:
       actions: read
       contents: read
       pull-requests: read
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_test_approval_queue.yml@main
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_test_approval_queue.yml@6d72fc11d03aa5133e103c5a5499c1ea9e1a0cc6 # main
     with:
       workflow_name: CICD NeMo
       max_concurrency_internal: ${{ fromJSON(vars.MAX_CONCURRENCY || '1') }}

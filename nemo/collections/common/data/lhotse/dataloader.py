@@ -38,8 +38,14 @@ from lhotse.dataset import (
     make_worker_init_fn,
 )
 from lhotse.dataset.dataloading import resolve_seed
-from lhotse.dataset.sampling.base import CutSampler, SamplingConstraint, TimeConstraint
-from lhotse.lazy import IteratorNode, LazyFlattener, LazyIteratorMultiplexer, supports_graph_restore
+from lhotse.dataset.sampling.base import CutSampler, SamplingConstraint, TimeConstraint, has_graph_restorable_sources
+from lhotse.lazy import (
+    IteratorNode,
+    LazyFlattener,
+    LazyInfiniteApproximateMultiplexer,
+    LazyIteratorMultiplexer,
+    supports_graph_restore,
+)
 from lhotse.utils import fix_random_seed
 from omegaconf import DictConfig, OmegaConf
 
@@ -312,14 +318,10 @@ class LhotseDataLoadingConfig:
     # The first K examples will actually be read and then discarded, incurring the IO cost, due to
     # our support of object stores and gzipped files that generally don't have indexes of byte offsets per line.
     slice_length: Optional[int] = None
-    # Read data sources through their ``.idx`` index sidecars (O(1) random access and exact resume).
-    # Cascades through ``read_dataset_config`` to every nested ``input_cfg`` entry.
-    # ``True`` = read every source through its index.
-    # ``False`` = streaming reads only.
-    # ``None`` (unset) = with ``use_stateful_dataloader=True``, same as ``True`` but every index must
-    #   already exist (build them with ``scripts/dataloading/build_indexes.py``) and every source type must
-    #   support indexing; otherwise startup fails. Without the stateful dataloader, ``None`` keeps the
-    #   per-source auto-detection (``lhotse`` ``cuts_path`` uses its .idx if present, other types stream).
+    # Read every source through its pre-built ``.idx`` index (O(1) random access, exact resume).
+    # Cascades to nested ``input_cfg`` entries. ``False`` = stream.
+    # ``None`` (unset) = ``True`` with ``use_stateful_dataloader``; otherwise auto-detected per source
+    #   (a ``lhotse`` ``cuts_path`` uses its .idx if present, other types stream).
     indexed: Optional[bool] = None
     # When set, ``.idx`` sidecars are read from a mirror under this root that
     # preserves the data files' directory structure (URL schemes are stripped,
@@ -781,9 +783,7 @@ def get_lhotse_dataloader_from_multi_config(
             expanded_config = make_structured_with_schema_warnings(config)
             for k, v in shared_opts.items():
                 if k == "indexed" and v is None:
-                    # Unset at the top level: keep the sub-config's own value. With use_stateful_dataloader,
-                    # an unset value is resolved to True when the sub-config's CutSet is read.
-                    continue
+                    continue  # unset at the top level: keep the sub-config's own value
                 expanded_config[k] = v
             s, t = get_lhotse_sampler_from_config(
                 config=expanded_config, global_rank=global_rank, world_size=world_size, tokenizer=tokenizer
@@ -962,8 +962,16 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
         # With use_stateful_dataloader, the noise shards are shuffled with the data's shard_seed (unless noise_path
         # sets its own), so the noise order, and therefore the mixed audio, is reproducible and replayed exactly on
         # resume. Without it, the noise keeps its own default shard_seed, as before.
+        # A stateful loader also reads the noise once: the mixer draws indexed noise by random index, and only finite
+        # indexed noise lets Lhotse checkpoint the mixed cuts.
         noise_shard_seed = config.shard_seed if config.use_stateful_dataloader else None
-        noise = guess_parse_cutset(config.noise_path, shard_seed=noise_shard_seed)
+        if config.use_stateful_dataloader and _sets_max_open_streams(config.noise_path):
+            raise ValueError(_STATEFUL_NOISE_BLEND_ERROR)
+        noise = guess_parse_cutset(
+            config.noise_path, shard_seed=noise_shard_seed, force_finite=config.use_stateful_dataloader
+        )
+        if config.use_stateful_dataloader and _has_multiplexer(noise):
+            raise ValueError(_STATEFUL_NOISE_BLEND_ERROR)
         # make sure the noise is resampled to the same sample rate as the audio cuts
         noise = _mixable_noise(noise.resample(config.sample_rate))
         # preserve_id="left": a noisy cut keeps its source cut's ID. Otherwise Lhotse draws the ID from a
@@ -1118,6 +1126,9 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
             **sampler_kwargs,
         )
 
+    if config.use_stateful_dataloader:
+        _require_restorable_sources(sampler.cuts)
+
     if use_iterable_dataset:
         # Validate after sampler selection: whether the sampler shuffles depends on the selected class
         # (e.g. PackedSequenceDynamicCutSampler never shuffles), not only on ``config.shuffle``.
@@ -1194,8 +1205,6 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
                 seed=config.shard_seed,
             )
         )
-
-    _validate_bucketing_checkpointable(config, sampler)
 
     return sampler, use_iterable_dataset
 
@@ -1537,71 +1546,33 @@ def _cut_text_into_windows(cut, num_tokens: int, tokenizer) -> list:
     return ans
 
 
-def _validate_bucketing_checkpointable(config, sampler) -> None:
-    """Reject a stateful bucketing pipeline that Lhotse can't checkpoint, before training starts.
-
-    ``DynamicBucketingSampler.state_dict()`` saves its bucket buffers as graph-restore tokens. That works when the
-    whole CutSet graph can be restored from an index, and falls back to O(N) replay when no part of it is indexed.
-    When only some of it is indexed (e.g. a blend of indexed and streamed sources, or indexed sources mixed with a
-    streamed ``noise_path``), ``state_dict()`` raises, i.e. at the first checkpoint save. Without the stateful
-    dataloader such a pipeline is allowed, with a warning when ``indexed`` is unset, since that is usually unintended.
-    """
-    sources = list(getattr(sampler, "cuts", ()))
-    graph = list(_iter_cut_graph(sources))
-    indexed_leaves = sorted({type(n).__name__ for n, children in graph if not children and _is_restorable(n)})
-    if not indexed_leaves or all(_is_restorable(s) for s in sources):
+def _require_restorable_sources(sources) -> None:
+    """Raise, naming the parts that aren't indexed, unless every input is indexed (so the sampler can be
+    checkpointed). Runs before workers start, not at the first checkpoint save."""
+    if has_graph_restorable_sources(sources):
         return
-    # Name the lowest parts that can't be restored: a leaf reader that streams, or a node (such as the noise mixer)
-    # that can't be restored although everything below it can.
+    # Lowest parts that aren't indexed: a streaming reader, or a node over indexed inputs (e.g. the noise mixer).
     blockers = sorted(
         {
             type(n).__name__
-            for n, children in graph
+            for n, children in _iter_cut_graph(sources)
             if not _is_restorable(n) and all(_is_restorable(c) for c in children)
         }
     )
-    if not config.use_stateful_dataloader and config.get("indexed") is None:
-        # Allowed without the stateful dataloader, but usually unintended: an unset 'indexed' lets each
-        # source type decide for itself, and turning use_stateful_dataloader on later indexes all of them.
-        logging.warning(
-            "This data pipeline is only partly indexed: some sources are read through an index "
-            f"({', '.join(indexed_leaves)}) and {', '.join(blockers)} can't be restored from an index, because "
-            "'indexed' is unset and each source type auto-detects it (Lhotse 'cuts_path' manifests use their "
-            ".idx file if one exists, other source types stream). Set 'indexed: true' (build the indexes with "
-            "scripts/dataloading/build_indexes.py) or 'indexed: false' to make the choice explicit."
-        )
-    if not config.use_stateful_dataloader or not isinstance(sampler, DynamicBucketingSampler):
-        return
-    hints = []
+    hint = ""
     if "LazyCutMixer" in blockers:
-        hints.append(
-            "LazyCutMixer mixes in the 'noise_path' cuts, and it can be restored only when the noise is indexed "
-            "too: use a Lhotse JSONL noise manifest with an .idx file (e.g. 'lhotse index jsonl <noise_path>')."
-        )
-    if any(b != "LazyCutMixer" for b in blockers):
-        hints.append(
-            "This happens when 'indexed: false' is set on some input_cfg entries but not on others, or when "
-            "'indexed: true' is set explicitly and a source type only supports streaming."
-        )
+        hint = " LazyCutMixer is not indexed because noise_path is not indexed."
     raise ValueError(
-        "use_stateful_dataloader=True with use_bucketing=True can't checkpoint this data pipeline: it reads some "
-        f"sources through an index ({', '.join(indexed_leaves)}), but {', '.join(blockers)} can't be restored "
-        "from an index, so the bucketing sampler would fail at the first checkpoint save. "
-        + " ".join(hints)
-        + " Fix it in one of these ways: (1) index every source: leave 'indexed' unset or set it to true, and build "
-        "the indexes with scripts/dataloading/build_indexes.py, for 'noise_path' too if you use it (exact O(1) "
-        "resume; recommended); (2) set 'indexed: false' for every source (resume replays the epoch up to the "
-        "checkpoint); or (3) disable bucketing with 'use_bucketing: false' and no 'bucket_duration_bins' or "
-        "'bucket_batch_size' (either one turns bucketing back on)."
+        f"use_stateful_dataloader=True requires indexed lazy inputs, but {', '.join(blockers) or 'the input'} "
+        f"is not indexed.{hint} Set indexed: true and build indexes for every source, including noise_path, with "
+        "scripts/dataloading/build_indexes.py, or set use_stateful_dataloader: false for non-resumable streaming."
     )
 
 
 def _validate_indexed_blend_shard_seed(config: DictConfig, cuts, world_size: int) -> None:
-    """Reject shard_seed='randomized' for a blend of indexed sources on a multi-shard iterable path.
+    """Reject shard_seed='randomized' for a blend of indexed sources read by more than one iterable shard.
 
-    Each (DP rank x DataLoader worker) shard reads a disjoint slice of every indexed source. Lhotse refuses
-    ``seed='randomized'`` for a multiplexer of indexed sources under multi-shard iteration (every shard would pick
-    sources with a different RNG); raise here, when the dataloader is built, with the NeMo config key instead.
+    Lhotse rejects it too, but only once iteration starts and in its own terms.
     """
     num_shards = world_size * max(config.num_workers, 1)
     if num_shards <= 1 or not any(
@@ -1610,13 +1581,10 @@ def _validate_indexed_blend_shard_seed(config: DictConfig, cuts, world_size: int
     ):
         return
     raise ValueError(
-        f"shard_seed='randomized' is not supported for a weighted blend of indexed sources when the "
-        f"iterable dataloader is split into {num_shards} shards (world_size={world_size} x "
-        f"num_workers={config.num_workers}): every shard would pick blend sources with a different RNG, "
-        f"which skews the global blend weights. Set an integer shard_seed "
-        f"(e.g. 'shard_seed: {config.seed}'). With indexed sources an integer shard_seed doesn't "
-        "duplicate data across workers or ranks, because each shard reads a disjoint slice of every "
-        "source's index."
+        f"shard_seed='randomized' skews the weights of a blend of indexed sources read by {num_shards} shards "
+        f"(world_size={world_size} x num_workers={config.num_workers}). Set an integer shard_seed "
+        f"(e.g. 'shard_seed: {config.seed}'). It doesn't duplicate data: each shard reads its own slice of "
+        "every index."
     )
 
 
@@ -1702,10 +1670,9 @@ def _find_fixed_order_sources(node, randomized: bool, int_seed_origin: Optional[
 
 
 def _iter_cut_graph(roots):
-    """Yield ``(node, children)`` for every node of the Lhotse lazy-iterator graph below ``roots``, depth-first.
+    """Yield ``(node, children)`` for each node of the lazy-iterator graph below ``roots``, depth-first.
 
-    Nodes are unwrapped from ``CutSet`` and children are found the way Lhotse's samplers walk the graph when they
-    checkpoint (see :func:`_cut_graph_children`). A node without children is a leaf data reader.
+    ``CutSet`` wrappers are unwrapped. A node without children is a data reader.
     """
     stack = list(reversed(list(roots)))
     while stack:
@@ -1723,8 +1690,8 @@ def _unwrap_cut_graph_node(node):
 
 
 def _cut_graph_children(node) -> list:
-    """Children of an unwrapped graph node: its ``sources`` (multiplexers, chains) or its ``source`` (filters,
-    mappers, repeaters, mixers). Other inputs, such as a mixer's noise cuts, aren't descended into, like in Lhotse."""
+    """A node's ``sources`` (blends, chains) or its ``source`` (filters, mappers, mixers). A mixer's noise isn't
+    a child."""
     if not isinstance(node, IteratorNode):
         return []
     sources = getattr(node, "sources", None)
@@ -1736,6 +1703,25 @@ def _cut_graph_children(node) -> list:
 
 def _is_restorable(node) -> bool:
     return bool(getattr(node, "has_constant_time_access", False))
+
+
+_STATEFUL_NOISE_BLEND_ERROR = (
+    "use_stateful_dataloader=True supports noise_path with a single indexed noise source: Lhotse cannot checkpoint "
+    "noise mixing from a blend of sources (several shar_path entries or input_cfg entries, or max_open_streams). "
+    "Merge the noise into one indexed manifest or Shar, or set use_stateful_dataloader: false."
+)
+
+
+def _sets_max_open_streams(noise_path) -> bool:
+    return isinstance(noise_path, (dict, DictConfig)) and noise_path.get("max_open_streams") is not None
+
+
+def _has_multiplexer(cuts) -> bool:
+    """Whether a CutSet graph interleaves more than one source. Concatenated shards of one source are not a blend."""
+    return any(
+        isinstance(n, (LazyIteratorMultiplexer, LazyInfiniteApproximateMultiplexer)) and len(children) > 1
+        for n, children in _iter_cut_graph([cuts])
+    )
 
 
 def _mixable_noise(noise: CutSet) -> CutSet:

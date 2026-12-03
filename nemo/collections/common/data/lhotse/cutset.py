@@ -14,14 +14,11 @@
 # limitations under the License.
 """Lhotse CutSet utilities and Parquet manifest support for NeMo."""
 
-import inspect
 import io
 import logging
 import random
 import re
 import warnings
-from contextlib import contextmanager
-from contextvars import ContextVar
 from copy import deepcopy
 from functools import partial
 from itertools import repeat
@@ -145,21 +142,12 @@ def read_cutset_from_config(config: Union[DictConfig, dict]) -> Tuple[CutSet, bo
     if not isinstance(config, DictConfig):
         config = DictConfig(config)
 
-    # The resumable dataloader restores indexed sources in O(1) and exactly (also under bucketing),
-    # so ``use_stateful_dataloader: true`` with ``indexed`` unset reads every source through its index.
-    # As with any indexed read, the indexes must be pre-built; a source type that can't be indexed is an error.
-    # An explicit ``indexed: false`` (top-level or per input_cfg entry) opts out.
+    # A stateful loader requires indexed inputs, so an unset ``indexed`` means ``True`` there.
+    # Resolve on a copy so the caller's config stays unset.
     if config.get("use_stateful_dataloader", False) and config.get("indexed") is None:
-        # Resolve on a copy: the caller's config keeps its unset value, so a later read of the same config
-        # is still treated as implied (and nested propagation doesn't leak into it).
         config = deepcopy(config)
         config.indexed = True
-        with _indexed_implied_by_stateful():
-            return _read_cutset_from_config(config)
-    return _read_cutset_from_config(config)
 
-
-def _read_cutset_from_config(config: DictConfig) -> Tuple[CutSet, bool]:
     if config.get("input_cfg") is not None:
         cuts, is_tarred = read_dataset_config(config)
     else:
@@ -171,7 +159,6 @@ def _read_cutset_from_config(config: DictConfig) -> Tuple[CutSet, bool]:
             cuts, is_tarred = read_nemo_manifest(config)
         else:
             cuts, is_tarred = read_lhotse_manifest(config)
-        _check_source_is_indexed(cuts, config)
 
     return cuts, is_tarred
 
@@ -339,10 +326,6 @@ def parse_group(grp_cfg: DictConfig, propagate_attrs: dict) -> [CutSet, bool]:
     if grp_cfg.type != "group":
         parser_fn = get_parser_fn(grp_cfg.type)
         cuts, is_tarred = parser_fn(grp_cfg)
-        if grp_cfg.get("input_cfg") is None:
-            # Converters with a nested ``input_cfg`` read it recursively, which validates their leaves;
-            # an explicit opt-out on a nested leaf must not make the enclosing converter fail.
-            _check_source_is_indexed(cuts, grp_cfg)
     else:
         cuts, is_tarred = parse_and_combine_datasets(
             grp_cfg.input_cfg,
@@ -814,7 +797,7 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
                 slice_length=config.get("slice_length", None),
                 indexed=indexed,
                 indexes_root=indexes_root,
-                **_shar_no_auto_index_kwargs(),
+                auto_create_index=False,
             )
             if not metadata_only and not force_finite:
                 cuts = cuts.repeat(preserve_id=True)
@@ -835,7 +818,7 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
                         slice_length=config.get("slice_length", None),
                         indexed=indexed,
                         indexes_root=indexes_root,
-                        **_shar_no_auto_index_kwargs(),
+                        auto_create_index=False,
                     )
                     weight = len(cs)
                 else:
@@ -855,7 +838,7 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
                         slice_length=config.get("slice_length", None),
                         indexed=indexed,
                         indexes_root=indexes_root,
-                        **_shar_no_auto_index_kwargs(),
+                        auto_create_index=False,
                     )
                 cutsets.append(cs)
                 weights.append(weight)
@@ -884,7 +867,7 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
                 slice_length=config.get("slice_length", None),
                 indexed=indexed,
                 indexes_root=indexes_root,
-                **_shar_no_auto_index_kwargs(),
+                auto_create_index=False,
             )
             if not metadata_only and not force_finite:
                 cuts = cuts.repeat(preserve_id=True)
@@ -2003,6 +1986,7 @@ def mux(
 def guess_parse_cutset(
     inp: Union[str, dict, omegaconf.DictConfig],
     shard_seed: Union[int, str, None] = None,
+    force_finite: bool = False,
 ) -> CutSet:
     """
     Utility function that supports opening a CutSet from:
@@ -2016,6 +2000,8 @@ def guess_parse_cutset(
 
     ``shard_seed``, when given, is used for shard shuffling unless ``inp`` sets its own ``shard_seed``
     (the default is ``"trng"``, which makes the shard order differ between runs).
+
+    ``force_finite=True`` reads the inputs once instead of repeating them indefinitely, whatever ``inp`` sets.
     """
     from nemo.collections.common.data.lhotse.dataloader import make_structured_with_schema_warnings
 
@@ -2025,6 +2011,8 @@ def guess_parse_cutset(
             if shard_seed is not None and "shard_seed" not in inp:
                 dotlist.append(f"shard_seed={shard_seed}")
             config = make_structured_with_schema_warnings(OmegaConf.from_dotlist(dotlist))
+            if force_finite:
+                config.force_finite = True
             cuts, _ = read_cutset_from_config(config)
             return cuts
         except Exception as e:
@@ -2043,6 +2031,8 @@ def guess_parse_cutset(
             config = make_structured_with_schema_warnings(OmegaConf.from_dotlist([f"manifest_filepath={inp}"]))
         if shard_seed is not None:
             config.shard_seed = shard_seed
+        if force_finite:
+            config.force_finite = True
         cuts, _ = read_cutset_from_config(config)
         return cuts
     else:
@@ -2170,38 +2160,11 @@ def read_nemo_tarred_to_duplex(config) -> tuple[CutSet, bool]:
     return cuts, is_tarred
 
 
-# Set while reading a CutSet whose ``indexed`` was resolved to ``True`` by ``use_stateful_dataloader``.
-_INDEXED_IMPLIED_BY_STATEFUL: ContextVar[bool] = ContextVar("_INDEXED_IMPLIED_BY_STATEFUL", default=False)
-
-
-@contextmanager
-def _indexed_implied_by_stateful():
-    token = _INDEXED_IMPLIED_BY_STATEFUL.set(True)
-    try:
-        yield
-    finally:
-        _INDEXED_IMPLIED_BY_STATEFUL.reset(token)
-
-
-def _shar_no_auto_index_kwargs() -> dict:
-    """``{"auto_create_index": False}`` when the installed Lhotse's ``CutSet.from_shar`` accepts it, else ``{}``.
-
-    With that switch Lhotse itself refuses to build a missing Shar index, which also covers remote
-    (``s3://``, ``ais://``) Shar directories that ``_require_prebuilt_shar_indexes`` can't list. Detected by
-    signature rather than version so that older Lhotse releases (e.g. 2.0.0a6) keep working.
-    """
-    if "auto_create_index" in inspect.signature(CutSet.from_shar).parameters:
-        return {"auto_create_index": False}
-    return {}
-
-
 def _require_prebuilt_shar_indexes(shar_inputs: dict, indexes_root) -> None:
-    """Check the ``.idx`` files of the Shar shards that ``CutSet.from_shar(indexed=True)`` will open.
+    """Raise :class:`MissingIndexError` listing every missing ``.idx`` of a local Shar input.
 
-    Lhotse's indexed Shar reader builds missing indexes when it opens them; NeMo requires them pre-built.
-    The shard files are enumerated the same way ``scripts/dataloading/build_indexes.py`` does (every
-    uncompressed ``.jsonl`` / ``.tar`` in a local Shar directory). Remote directories can't be listed here;
-    for those, ``_shar_no_auto_index_kwargs`` makes Lhotse raise instead, when the installed version supports it.
+    Shard files are found like ``build_indexes.py`` finds them. Remote directories are skipped here; Lhotse
+    rejects their missing indexes because NeMo passes ``auto_create_index=False``.
     """
     if (fields := shar_inputs.get("fields")) is not None:
         files = [str(p) for paths in fields.values() for p in paths]
@@ -2212,24 +2175,3 @@ def _require_prebuilt_shar_indexes(shar_inputs: dict, indexes_root) -> None:
         files = [str(p) for p in sorted(Path(in_dir).iterdir()) if p.suffix in (".jsonl", ".tar")]
     files = [f for f in files if f.endswith((".jsonl", ".tar"))]
     require_prebuilt_indexes(files, indexes_root)
-
-
-def _check_source_is_indexed(cuts: CutSet, config: DictConfig) -> None:
-    """With ``indexed`` implied by ``use_stateful_dataloader``, reject a source that was read without an index."""
-    if not _INDEXED_IMPLIED_BY_STATEFUL.get() or not config.get("indexed", False) or cuts.is_indexed:
-        return
-    desc = config.get("type") or "manifest"
-    location = next(
-        (
-            config.get(k)
-            for k in ("manifest_filepath", "cuts_path", "shar_path", "paths", "source_paths", "data_dir")
-            if config.get(k) is not None
-        ),
-        None,
-    )
-    raise ValueError(
-        f"use_stateful_dataloader=True with 'indexed' unset reads every data source through its index, but the "
-        f"'{desc}' source ({location}) can't be read through an index; this data type only supports streaming. "
-        f"Set 'indexed: false' explicitly (top-level, or on this input_cfg entry) to stream it; resume then "
-        f"replays the data up to the checkpoint."
-    )

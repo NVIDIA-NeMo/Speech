@@ -96,19 +96,17 @@ BUILD_INDEXES_COMMAND = "python scripts/dataloading/build_indexes.py <input_cfg>
 
 
 class MissingIndexError(FileNotFoundError):
-    """An indexed data source has no pre-built ``.idx`` sidecar.
+    """An indexed data source has no pre-built ``.idx`` file.
 
-    NeMo never builds indexes while setting up a dataloader: building them reads every data file and writes
-    sidecars next to the data, from every rank at once. Indexes are built ahead of time with
-    ``scripts/dataloading/build_indexes.py``.
+    NeMo doesn't build indexes at startup (every rank would read all data and write sidecars at once).
+    Build them with ``scripts/dataloading/build_indexes.py``.
     """
 
 
 def require_prebuilt_indexes(data_paths, indexes_root: str | Path | None = None, idx_paths=None) -> None:
-    """Raise :class:`MissingIndexError` naming every data file in ``data_paths`` whose ``.idx`` doesn't exist.
+    """Raise :class:`MissingIndexError` listing every file in ``data_paths`` without an ``.idx``.
 
-    The index location follows :func:`lhotse.indexing.index_file_path` (``<data>.idx``, or mirrored under
-    ``indexes_root``), unless ``idx_paths`` gives it explicitly for each data path.
+    Index paths follow :func:`lhotse.indexing.index_file_path` unless ``idx_paths`` gives them.
     """
     from lhotse.indexing import index_exists, index_file_path
 
@@ -121,9 +119,9 @@ def require_prebuilt_indexes(data_paths, indexes_root: str | Path | None = None,
     shown = "\n".join(f"  {d} (expected index: {i})" for d, i in missing[:10])
     more = f"\n  ... and {len(missing) - 10} more" if len(missing) > 10 else ""
     raise MissingIndexError(
-        f"Indexed data loading requires pre-built index files, but {len(missing)} are missing:\n{shown}{more}\n"
-        f"NeMo doesn't build indexes when it sets up a dataloader. Build them with '{BUILD_INDEXES_COMMAND}' "
-        "(pass the same indexes_root you train with, if any), or set 'indexed: false' to stream this data."
+        f"Missing {len(missing)} index file(s) for indexed data loading:\n{shown}{more}\n"
+        f"Build them with '{BUILD_INDEXES_COMMAND}' (with your indexes_root, if any). To stream instead, set "
+        "'indexed: false' and 'use_stateful_dataloader: false'."
     )
 
 
@@ -728,8 +726,7 @@ class IndexedTarMemberReader:
         self._fh = None
         resolved_idx = str(idx_path) if idx_path else self.data_path + ".idx"
         if auto_create_index:
-            # Standalone default. NeMo's dataloader adapters pass auto_create_index=False,
-            # because indexed data loading requires pre-built indexes.
+            # Standalone default; NeMo's dataloader adapters pass False and require pre-built indexes.
             if not os.path.exists(resolved_idx):
                 create_tar_index(self.data_path, resolved_idx)
         else:

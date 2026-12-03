@@ -6,12 +6,7 @@
 # You may obtain a copy of the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
-"""``use_stateful_dataloader: true`` with ``indexed`` unset reads every source through its index.
-
-Before, an unset ``indexed`` let each source type decide: a ``lhotse`` ``cuts_path`` used its ``.idx`` if one
-happened to exist, while ``nemo`` manifests streamed. A stateful blend could then end up partly indexed, which
-can't be checkpointed with bucketing and resumes by O(N) replay instead of O(1).
-"""
+"""With ``use_stateful_dataloader: true``, an unset ``indexed`` reads every source through its pre-built index."""
 import json
 
 import pytest
@@ -35,34 +30,23 @@ class _Identity:
         return cuts
 
 
+_NOT_INDEXED = "requires indexed lazy inputs"
+
+
 @pytest.mark.unit
-@pytest.mark.parametrize("supported", [True, False])
-def test_from_shar_gets_auto_create_index_false_when_lhotse_supports_it(monkeypatch, supported):
-    # Remote Shar directories can't be listed for the NeMo-side pre-check, so Lhotse's own
-    # 'auto_create_index=False' switch is passed whenever the installed version has it.
+def test_from_shar_gets_auto_create_index_false(monkeypatch):
+    # Remote Shar directories can't be listed by NeMo, so Lhotse must refuse to build their indexes.
     from nemo.collections.common.data.lhotse.cutset import read_cutset_from_config
 
     calls = []
-    dummy = DummyManifest(CutSet, begin_id=0, end_id=2)
 
-    if supported:
-
-        def fake_from_shar(fields=None, in_dir=None, *, indexed=None, auto_create_index=True, **kwargs):
-            calls.append({"indexed": indexed, "auto_create_index": auto_create_index})
-            return dummy
-
-    else:
-
-        def fake_from_shar(fields=None, in_dir=None, *, indexed=None, **kwargs):
-            assert "auto_create_index" not in kwargs
-            calls.append({"indexed": indexed})
-            return dummy
+    def fake_from_shar(fields=None, in_dir=None, *, indexed=None, auto_create_index=True, **kwargs):
+        calls.append({"indexed": indexed, "auto_create_index": auto_create_index})
+        return DummyManifest(CutSet, begin_id=0, end_id=2)
 
     monkeypatch.setattr(CutSet, "from_shar", staticmethod(fake_from_shar))
-    cfg = OmegaConf.create({"shar_path": "ais://bucket/shar", "indexed": True, "force_finite": True})
-    read_cutset_from_config(cfg)
-    expected = {"indexed": True, "auto_create_index": False} if supported else {"indexed": True}
-    assert calls == [expected]
+    read_cutset_from_config(OmegaConf.create({"shar_path": "ais://bucket/shar", "indexed": True, "force_finite": True}))
+    assert calls == [{"indexed": True, "auto_create_index": False}]
 
 
 @pytest.fixture
@@ -155,31 +139,27 @@ def _assert_collated(batch):
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    "sources,overrides,expect_indexed",
+    "sources,overrides",
     [
-        (["nemo"], {}, True),  # stateful + unset -> indexed
-        (["lhotse"], {}, True),
-        (["nemo", "lhotse"], {}, True),  # blend, both indexed
-        (["nemo"], {"indexed": True}, True),  # explicit
-        (["nemo", "lhotse"], {"indexed": False}, False),  # explicit opt-out streams, no index needed
+        (["nemo"], {}),  # stateful + unset -> indexed
+        (["lhotse"], {}),
+        (["nemo", "lhotse"], {}),  # blend, both indexed
+        (["nemo"], {"indexed": True}),  # explicit
     ],
 )
-def test_stateful_dataloader_end_to_end(audio_sources, sources, overrides, expect_indexed):
+def test_stateful_dataloader_end_to_end(audio_sources, sources, overrides):
     entries = [_nemo(audio_sources["nemo"]) if s == "nemo" else _lhotse(audio_sources["lhotse"]) for s in sources]
     cfg = _cfg(entries, **overrides)
     data_files = [audio_sources[s] for s in sources]
 
-    if expect_indexed:
-        # Startup rejects missing indexes without creating them ...
-        with pytest.raises(MissingIndexError):
-            _build_audio_loader(cfg)
-        assert not any(f.with_name(f.name + ".idx").exists() for f in data_files)
-        # ... and loads once they're built ahead of time.
-        for f in data_files:
-            create_jsonl_index(f)
-    assert _sampler_cuts(cfg).is_indexed == expect_indexed
-    if not expect_indexed:
-        assert not any(f.with_name(f.name + ".idx").exists() for f in data_files)
+    # Startup rejects missing indexes without creating them ...
+    with pytest.raises(MissingIndexError):
+        _build_audio_loader(cfg)
+    assert not any(f.with_name(f.name + ".idx").exists() for f in data_files)
+    # ... and loads once they're built ahead of time.
+    for f in data_files:
+        create_jsonl_index(f)
+    assert _sampler_cuts(cfg).is_indexed
 
     # Consume collated batches through the real (stateful) dataloader, then check checkpoint/restore.
     dl = _build_audio_loader(cfg)
@@ -212,7 +192,6 @@ def test_non_stateful_unset_indexed_end_to_end_auto_detects(audio_sources):
 def test_stateful_unset_indexed_reads_every_source_through_its_index(lhotse_path, nemo_path):
     create_jsonl_index(lhotse_path)
     create_jsonl_index(nemo_path)
-    # Before: the nemo source streamed (an unset 'indexed' is falsy for it) while the lhotse one was indexed.
     assert _sampler_cuts(_cfg([_nemo(nemo_path)])).is_indexed
     assert _sampler_cuts(_cfg([_nemo(nemo_path), _lhotse(lhotse_path)])).is_indexed
 
@@ -362,30 +341,21 @@ def test_stateful_unset_indexed_streaming_only_type_raises(tmp_path):
     txt = tmp_path / "text.txt"
     txt.write_text("hello\nworld\n")
     src = {"type": "txt", "paths": str(txt), "language": "en"}
-    with pytest.raises(ValueError, match="indexed: false"):
+    with pytest.raises(ValueError, match=_NOT_INDEXED):
         _sampler_cuts(_cfg([src], force_map_dataset=False, force_iterable_dataset=True))
-    # An explicit opt-out streams it.
-    assert not _sampler_cuts(
-        _cfg([{**src, "indexed": False}], force_map_dataset=False, force_iterable_dataset=True)
-    ).is_indexed
 
 
 @pytest.mark.unit
-def test_stateful_unset_indexed_resolution_does_not_mutate_callers_config(tmp_path, lhotse_path):
+def test_stateful_unset_indexed_resolution_does_not_mutate_callers_config(lhotse_path):
     from nemo.collections.common.data.lhotse.cutset import read_cutset_from_config
 
-    txt = tmp_path / "text.txt"
-    txt.write_text("hello\nworld\n")
-    cfg = OmegaConf.create(
-        {"use_stateful_dataloader": True, "input_cfg": [{"type": "txt", "paths": str(txt), "language": "en"}]}
-    )
+    cfg = OmegaConf.create({"use_stateful_dataloader": True, "input_cfg": [_lhotse(lhotse_path)]})
     for _ in range(2):  # a failed read must not turn the implied value into an explicit one
-        with pytest.raises(ValueError, match="only supports streaming"):
+        with pytest.raises(MissingIndexError):
             read_cutset_from_config(cfg)
         assert cfg.get("indexed") is None
 
     create_jsonl_index(lhotse_path)
-    cfg = OmegaConf.create({"use_stateful_dataloader": True, "input_cfg": [_lhotse(lhotse_path)]})
     for _ in range(2):
         cuts, _ = read_cutset_from_config(cfg)
         assert cuts.is_indexed
@@ -412,15 +382,8 @@ def _as_conversation(*sources):
 
 
 @pytest.mark.unit
-def test_stateful_converter_respects_nested_opt_out(tmp_path):
-    # The converter reads its nested input_cfg recursively; a nested 'indexed: false' must stream instead of
-    # making the enclosing converter fail as if it were a streaming-only source.
+def test_stateful_converter_indexes_nested_sources(tmp_path):
     path = _conversation_cuts_path(tmp_path, "a", 0)
-    cuts = _sampler_cuts(_cfg([_as_conversation(_lhotse(path, indexed=False))]))
-    assert not cuts.is_indexed
-    assert sorted(c.id for c in cuts) == ["dummy-mono-cut-0000", "dummy-mono-cut-0001"]
-
-    # Without an opt-out, the nested source is indexed (and needs its index).
     with pytest.raises(MissingIndexError):
         _sampler_cuts(_cfg([_as_conversation(_lhotse(path))]))
     create_jsonl_index(path)
@@ -428,37 +391,27 @@ def test_stateful_converter_respects_nested_opt_out(tmp_path):
 
 
 @pytest.mark.unit
-def test_stateful_converter_nested_mixed_blend(tmp_path):
+def test_stateful_converter_nested_opt_out_is_rejected(tmp_path):
     indexed_path = _conversation_cuts_path(tmp_path, "a", 0)
     streamed_path = _conversation_cuts_path(tmp_path, "b", 10)
     create_jsonl_index(indexed_path)
     conv = _as_conversation(
         {"weight": 0.5, **_lhotse(indexed_path)}, {"weight": 0.5, **_lhotse(streamed_path, indexed=False)}
     )
-    # Allowed without bucketing ...
-    assert not _sampler_cuts(_cfg([conv])).is_indexed
-    # ... and rejected by the blend check when bucketing can't checkpoint it.
-    bucketing = dict(
-        use_bucketing=True,
-        num_buckets=2,
-        bucket_duration_bins=[1.5],
-        batch_duration=3.0,
-        bucket_buffer_size=20,
-        concurrent_bucketing=False,
-    )
-    with pytest.raises(ValueError, match="can't checkpoint this data pipeline"):
-        _sampler_cuts(_cfg([conv], **bucketing))
+    with pytest.raises(ValueError, match=_NOT_INDEXED):
+        _sampler_cuts(_cfg([conv]))
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("where", ["top", "entry"])
-def test_stateful_explicit_indexed_false_streams(lhotse_path, nemo_path, where):
+def test_stateful_explicit_indexed_false_is_kept_and_rejected(lhotse_path, nemo_path, where):
     sources = [_nemo(nemo_path), _lhotse(lhotse_path)]
     if where == "top":
         cfg = _cfg(sources, indexed=False)
     else:
         cfg = _cfg([{**s, "indexed": False} for s in sources])
-    assert not _sampler_cuts(cfg).is_indexed
+    with pytest.raises(ValueError, match=_NOT_INDEXED):
+        _sampler_cuts(cfg)
     assert not nemo_path.with_name(nemo_path.name + ".idx").exists()
     assert not lhotse_path.with_name(lhotse_path.name + ".idx").exists()
 
@@ -474,39 +427,6 @@ def test_non_stateful_unset_indexed_keeps_auto_detection(lhotse_path, nemo_path)
     other.write_text(lhotse_path.read_text())
     assert not _sampler_cuts(_cfg([_lhotse(other)], use_stateful_dataloader=False)).is_indexed
     assert not other.with_name("other.jsonl.idx").exists()
-
-
-def _build_and_collect_partly_indexed_warnings(monkeypatch, cfg) -> list[str]:
-    # Spy on NeMo's logger directly rather than using caplog: whether NeMo's logger propagates to the root
-    # logger depends on what other tests ran earlier in the same session.
-    from nemo.collections.common.data.lhotse import dataloader as dataloader_module
-
-    messages = []
-    original = dataloader_module.logging.warning
-
-    def spy(msg, *args, **kwargs):
-        messages.append(str(msg))
-        return original(msg, *args, **kwargs)
-
-    monkeypatch.setattr(dataloader_module.logging, "warning", spy)
-    get_lhotse_dataloader_from_config(OmegaConf.create(cfg), global_rank=0, world_size=1, dataset=_Identity())
-    return [m for m in messages if "only partly indexed" in m]
-
-
-@pytest.mark.unit
-def test_non_stateful_partly_indexed_blend_warns_once(lhotse_path, nemo_path, monkeypatch):
-    create_jsonl_index(lhotse_path)
-    cfg = _cfg([_nemo(nemo_path), _lhotse(lhotse_path)], use_stateful_dataloader=False)
-    assert len(_build_and_collect_partly_indexed_warnings(monkeypatch, cfg)) == 1
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("indexed", [True, False])
-def test_non_stateful_explicit_indexed_blend_does_not_warn(lhotse_path, nemo_path, monkeypatch, indexed):
-    create_jsonl_index(lhotse_path)
-    create_jsonl_index(nemo_path)
-    cfg = _cfg([_nemo(nemo_path), _lhotse(lhotse_path)], use_stateful_dataloader=False, indexed=indexed)
-    assert _build_and_collect_partly_indexed_warnings(monkeypatch, cfg) == []
 
 
 @pytest.mark.unit
@@ -529,10 +449,10 @@ def test_stateful_unset_indexed_resolves_in_nested_input_cfg(lhotse_path, nemo_p
     with pytest.raises(MissingIndexError, match="other.json"):
         _sampler_cuts(_cfg([group]))
 
-    # A nested opt-out is respected (no bucketing here, so a partly indexed blend is allowed).
+    # A nested opt-out is kept, and the stateful loader rejects it.
     group["input_cfg"][-1]["indexed"] = False
-    cuts = _sampler_cuts(_cfg([group]))
-    assert not cuts.is_indexed
+    with pytest.raises(ValueError, match=_NOT_INDEXED):
+        _sampler_cuts(_cfg([group]))
     assert not other.with_name("other.json.idx").exists()
 
 
@@ -564,17 +484,11 @@ def test_stateful_unset_indexed_resolves_in_multi_config(lhotse_path, nemo_path)
     a, b = _multi_sampler_cuts(_multi_cfg({"manifest_filepath": str(nemo_path)}, {"cuts_path": str(lhotse_path)}))
     assert a.is_indexed and b.is_indexed
 
-    # A sub-config's explicit opt-out is kept (it used to be overwritten by the unset top-level value).
-    a, b = _multi_sampler_cuts(
-        _multi_cfg({"manifest_filepath": str(nemo_path), "indexed": False}, {"cuts_path": str(lhotse_path)})
-    )
-    assert not a.is_indexed and b.is_indexed
-
-    # A top-level value still applies to every sub-config.
-    a, b = _multi_sampler_cuts(
-        _multi_cfg({"manifest_filepath": str(nemo_path)}, {"cuts_path": str(lhotse_path)}, indexed=False)
-    )
-    assert not a.is_indexed and not b.is_indexed
+    # An unset top-level value doesn't overwrite a sub-config's explicit opt-out, which is then rejected.
+    with pytest.raises(ValueError, match=_NOT_INDEXED):
+        _multi_sampler_cuts(
+            _multi_cfg({"manifest_filepath": str(nemo_path), "indexed": False}, {"cuts_path": str(lhotse_path)})
+        )
 
 
 @pytest.mark.unit

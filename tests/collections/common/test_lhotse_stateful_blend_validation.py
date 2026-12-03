@@ -6,12 +6,10 @@
 # You may obtain a copy of the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
-"""Weighted blends that Lhotse can't iterate or checkpoint must be rejected when the dataloader is built.
+"""Blends that Lhotse can't checkpoint or shard are rejected when the dataloader is built, with an actionable error.
 
-(a) Stateful loader + bucketing + a blend of indexed and streamed sources: before the fix, training started
-    and then crashed at the first checkpoint save inside ``DynamicBucketingSampler.state_dict()``.
-(b) Iterable blend of indexed sources split into several shards + ``shard_seed='randomized'``: before the fix,
-    Lhotse raised from inside the dataloader iterator, naming its own arguments instead of NeMo's config keys.
+(a) A stateful loader whose blend has a part that isn't indexed: the error names that part.
+(b) An iterable blend of indexed sources read by several shards with ``shard_seed='randomized'``.
 """
 import json
 from itertools import islice
@@ -85,15 +83,6 @@ def _lhotse_sources(paths):
     return [{"type": "lhotse", "cuts_path": str(p)} for p in (paths["a"], paths["b"])]
 
 
-def _mixed_lhotse_sources(paths):
-    # With use_stateful_dataloader an unset 'indexed' means 'true' for every source, so a partly indexed
-    # blend needs an explicit per-entry opt-out: cuts_a.jsonl is indexed, cuts_b.jsonl is streamed.
-    return [
-        {"type": "lhotse", "cuts_path": str(paths["a"])},
-        {"type": "lhotse", "cuts_path": str(paths["b"]), "indexed": False},
-    ]
-
-
 def _build_loader(cfg, world_size=1):
     return get_lhotse_dataloader_from_config(
         OmegaConf.create(cfg), global_rank=0, world_size=world_size, dataset=_Identity()
@@ -105,43 +94,42 @@ def _build_sampler(cfg, world_size=1):
     return get_lhotse_sampler_from_config(config, global_rank=0, world_size=world_size)
 
 
-@pytest.mark.unit
-def test_bucketing_blend_of_indexed_and_streamed_lhotse_sources_raises(lhotse_cuts_paths):
-    with pytest.raises(ValueError, match="indexed: false"):
-        _build_loader(_blend(_mixed_lhotse_sources(lhotse_cuts_paths)))
+_NO_BUCKETING = {"use_bucketing": False, "bucket_duration_bins": None, "batch_size": 2}
 
 
 @pytest.mark.unit
-def test_bucketing_blend_of_nemo_and_indexed_lhotse_sources_raises(lhotse_cuts_paths, nemo_manifest_path):
+@pytest.mark.parametrize("overrides", [{}, _NO_BUCKETING])
+def test_stateful_blend_of_indexed_and_streamed_lhotse_sources_raises(lhotse_cuts_paths, overrides):
+    # cuts_a.jsonl (has .idx) is indexed; cuts_b.jsonl opts out and streams.
+    sources = _lhotse_sources(lhotse_cuts_paths)
+    sources[1]["indexed"] = False
+    with pytest.raises(ValueError, match="requires indexed lazy inputs, but LazyJsonlIterator is not indexed"):
+        _build_loader(_blend(sources, **overrides))
+
+
+@pytest.mark.unit
+def test_stateful_blend_of_nemo_and_indexed_lhotse_sources_raises(lhotse_cuts_paths, nemo_manifest_path):
     sources = [
         {"type": "nemo", "manifest_filepath": str(nemo_manifest_path), "indexed": False},
         {"type": "lhotse", "cuts_path": str(lhotse_cuts_paths["a"])},
     ]
-    with pytest.raises(ValueError, match="use_bucketing: false"):
+    with pytest.raises(ValueError, match="LazyJsonlIterator is not indexed") as exc:
         _build_loader(_blend(sources))
+    assert "LazyCutMixer" not in str(exc.value)
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "overrides",
-    [
-        {"indexed": False},
-        {"use_bucketing": False, "bucket_duration_bins": None, "batch_size": 2},
-        {"use_stateful_dataloader": False},
-    ],
-)
-def test_bucketing_blend_mixed_indexing_passing_configs(lhotse_cuts_paths, overrides):
-    _build_loader(_blend(_mixed_lhotse_sources(lhotse_cuts_paths), **overrides))
+def test_blend_of_indexed_and_streamed_sources_without_stateful_loader(lhotse_cuts_paths):
+    _build_loader(_blend(_lhotse_sources(lhotse_cuts_paths), use_stateful_dataloader=False))
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("indexed", [True, False])
-def test_bucketing_blend_with_uniform_indexing_checkpoints(lhotse_cuts_paths, indexed):
+def test_bucketing_blend_of_indexed_sources_checkpoints(lhotse_cuts_paths):
     create_jsonl_index(lhotse_cuts_paths["b"])
-    sampler, _ = _build_sampler(_blend(_lhotse_sources(lhotse_cuts_paths), indexed=indexed))
+    sampler, _ = _build_sampler(_blend(_lhotse_sources(lhotse_cuts_paths), indexed=True))
     batches = list(islice(iter(sampler), 3))
     assert len(batches) == 3
-    sampler.state_dict()  # used to be where the mixed case failed
+    sampler.state_dict()
 
 
 def _iterable_indexed_blend(paths, **overrides):
@@ -183,7 +171,9 @@ def test_indexed_iterable_blend_passing_shard_seeds(lhotse_cuts_paths, overrides
 @pytest.mark.unit
 def test_streaming_iterable_blend_randomized_shard_seed_is_allowed(lhotse_cuts_paths):
     # Lhotse only restricts 'randomized' for blends of indexed sources.
-    cfg = _iterable_indexed_blend(lhotse_cuts_paths, shard_seed="randomized", num_workers=2, indexed=False)
+    cfg = _iterable_indexed_blend(
+        lhotse_cuts_paths, shard_seed="randomized", num_workers=2, indexed=False, use_stateful_dataloader=False
+    )
     _build_sampler(cfg, world_size=1)
 
 
@@ -198,15 +188,14 @@ def noise_cuts_path(tmp_path):
 
 
 @pytest.mark.unit
-def test_bucketing_indexed_blend_with_streamed_noise_names_the_mixer(lhotse_cuts_paths, noise_cuts_path):
-    # Every data source is indexed, but the noise JSONL has no .idx, so the noise mixer is the part that can't
-    # be restored. The error must point at it (and at noise_path), not at the data sources.
+def test_indexed_blend_with_streamed_noise_names_the_mixer(lhotse_cuts_paths, noise_cuts_path):
+    # Every data source is indexed but the noise JSONL has no .idx: the error must name the mixer and noise_path.
     create_jsonl_index(lhotse_cuts_paths["b"])
     cfg = _blend(_lhotse_sources(lhotse_cuts_paths), indexed=True, noise_path=str(noise_cuts_path))
     with pytest.raises(ValueError, match="LazyCutMixer") as exc:
         _build_loader(cfg)
-    assert "noise_path" in str(exc.value)
-    assert "()" not in str(exc.value)
+    assert "because noise_path is not indexed" in str(exc.value)
+    assert "LazyJsonlIterator" not in str(exc.value)
 
 
 @pytest.mark.unit

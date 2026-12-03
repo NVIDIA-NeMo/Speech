@@ -379,16 +379,15 @@ Some other Lhotse related arguments we support:
 * ``indexed`` (default unset) opts the dataloader into Lhotse's indexed-manifest
   path, giving every adapter O(1) random access and graph-token-based exact restore.
   Requires ``.idx`` sidecars next to every JSONL/tar file (or under
-  ``indexes_root``), built before training; NeMo checks for them at startup
-  instead of building them (see the remote-Shar caveat below). When unset, it's
-  ``true`` with ``use_stateful_dataloader: true`` and auto-detected per source
-  otherwise. See :ref:`indexed-resumable-dataloading` below.
+  ``indexes_root``), built before training. When unset, it's ``true`` with
+  ``use_stateful_dataloader: true`` and auto-detected per source otherwise. See
+  :ref:`indexed-resumable-dataloading` below.
 
 * ``use_stateful_dataloader`` (default ``False``) swaps PyTorch's
   ``DataLoader`` for ``torchdata.stateful_dataloader.StatefulDataLoader`` so
   that per-worker iterator state is captured in checkpoints and restored
-  exactly on resume. It also makes an unset ``indexed`` mean ``true``, for full
-  O(1) restore.
+  exactly on resume. Every input must be indexed; an unset ``indexed`` means
+  ``true``.
 
 The full and always up-to-date list of supported options can be found in ``LhotseDataLoadingConfig`` class.
 
@@ -972,38 +971,16 @@ When set at the top level, ``indexed: true`` is propagated by
 top-level flag covers every nested ``input_cfg`` group. You can still override
 it per-source if needed.
 
-With ``use_stateful_dataloader: true``, leaving ``indexed`` unset (or ``null``)
-means ``indexed: true`` for every source, including nested ``input_cfg`` groups
-and ``multi_config`` sub-configs. A source type that only supports streaming
-(such as ``txt`` or ``txt_pair``) then raises at startup; set ``indexed: false``
-on it. Without ``use_stateful_dataloader``, an unset ``indexed``
-is auto-detected per source: a ``lhotse`` ``cuts_path`` uses its ``.idx`` file
-if one exists, while other source types stream. If a blend ends up only partly
-indexed this way, the dataloader logs a warning; set ``indexed`` explicitly to
-silence it.
+With ``use_stateful_dataloader: true``, an unset (or ``null``) ``indexed`` means
+``true`` for every source, including nested ``input_cfg`` groups and
+``multi_config`` sub-configs. Without it, an unset ``indexed`` is auto-detected
+per source: a ``lhotse`` ``cuts_path`` uses its ``.idx`` file if one exists, and
+other source types stream.
 
-Pre-build indexes before training, whether ``indexed: true`` is set explicitly
-or implied by ``use_stateful_dataloader``: building an index at startup reads
-the whole data file and writes the sidecar next to the data, from every rank at
-once. Build them with ``python scripts/dataloading/build_indexes.py
-<input_cfg>`` (pass ``--indexes-root`` if you train with ``indexes_root``), or
-set ``indexed: false`` to stream the data instead.
-
-NeMo checks the index files of every source it can enumerate before opening it:
-JSONL ``.idx`` files (mirrored under ``indexes_root`` when set), NeMo tarred
-audio ``.idx`` files, and the ``.idx`` files of every field of a local Shar
-directory or of an explicit Shar ``fields`` list. A missing one raises NeMo's
-``MissingIndexError`` at startup, listing the missing files. Other startup
-errors come from elsewhere: a declared ``index_pack`` that doesn't exist raises
-a ``FileNotFoundError`` naming the pack, and Lhotse's readers raise their own
-errors for indexes they find invalid.
-
-NeMo can't list a remote Shar directory (``s3://``, ``ais://``) before
-opening it. Strictly preventing index creation for remote Shar directories
-requires a Lhotse version whose ``CutSet.from_shar`` exposes
-``auto_create_index``; NeMo passes ``auto_create_index=False`` when it's
-available. With older Lhotse versions, a missing index in a remote Shar
-directory is still built by Lhotse's reader at startup.
+Build indexes before training with ``python scripts/dataloading/build_indexes.py
+<input_cfg>`` (add ``--indexes-root`` if you train with ``indexes_root``). NeMo
+never builds them at startup: a missing index raises ``MissingIndexError``, which
+lists the missing files.
 
 Per-adapter support
 ^^^^^^^^^^^^^^^^^^^
@@ -1334,9 +1311,7 @@ resume:
 * ``num_workers`` and ``world_size`` must match between save and restore (a
   hard requirement of ``StatefulDataLoader``).
 
-Non-indexed pipelines fall back to Lhotse's ``_fast_forward()`` replay (O(N)
-in batches consumed before the checkpoint) and require ``num_workers`` only to
-be consistent for replay-based restore — not exact restore.
+Every input, including ``noise_path``, must be indexed; otherwise the dataloader raises an error.
 
 For the iterator graph contract itself, see Lhotse's
 `indexed manifests guide <https://lhotse.readthedocs.io/en/latest/indexed-manifests.html>`_.
@@ -1344,28 +1319,13 @@ For the iterator graph contract itself, see Lhotse's
 Blends
 ^^^^^^
 
-A weighted blend (``input_cfg`` with ``weight`` entries or nested groups, or a
-weighted ``manifest_filepath`` / ``shar_path`` list) multiplexes its sources.
-The dataloader checks two blend rules when it's built and raises a
-``ValueError`` before training starts if a rule is broken:
-
-* With ``use_stateful_dataloader: true`` and ``use_bucketing: true``, either
-  every source in the blend is indexed or none is. A blend of indexed and
-  streamed sources can't be checkpointed by the bucketing sampler. Such a blend
-  usually comes from setting ``indexed: false`` on only some ``input_cfg`` entries.
-  The same applies to ``noise_path``: indexed sources mixed with a streamed noise
-  manifest can't be checkpointed either, so give a Lhotse JSONL noise manifest an
-  ``.idx`` file too (``lhotse index jsonl``). Index every source and the noise
-  (leave ``indexed`` unset or set it to ``true``, and build the indexes;
-  recommended), set ``indexed: false`` for every source, or disable bucketing
-  (also remove ``bucket_duration_bins`` and ``bucket_batch_size``, which turn it
-  back on).
-* An iterable blend of indexed sources that's split into more than one shard
-  (``num_workers > 1``, or more than one data-parallel rank) can't use
-  ``shard_seed: randomized``, because each shard would pick sources with its
-  own RNG and skew the blend weights. Set an integer ``shard_seed``. Each shard
-  reads a disjoint slice of every indexed source, so an integer seed doesn't
-  duplicate data across workers or ranks.
+An iterable blend of indexed sources (``input_cfg`` with ``weight`` entries,
+or a weighted ``manifest_filepath`` / ``shar_path`` list) can't use
+``shard_seed: randomized`` when it's read by more than one shard
+(``num_workers > 1`` or more than one rank): each shard would pick sources with
+its own RNG and skew the blend weights. The dataloader raises a ``ValueError``.
+Set an integer ``shard_seed``. It doesn't duplicate data, because each shard
+reads its own slice of every index.
 
 Pre-computing bucket duration bins
 ------------------------------------
@@ -1664,8 +1624,9 @@ blended tarred/Shar noise), which used to fail on the first batch with an "infin
 stream; this bug fix applies with or without ``use_stateful_dataloader``. With ``use_stateful_dataloader=True``, the
 noise shards are shuffled with the data's ``shard_seed`` unless ``noise_path`` sets its own, so with an integer
 ``shard_seed`` the mixed audio is reproducible and identical after a resume. Without it, the noise keeps its own
-default ``shard_seed`` (``"trng"``), as before. ``rir_path`` reverb draws from
-a generator that is saved with the sampler state, and it is restored exactly as well.
+default ``shard_seed`` (``"trng"``), as before. With ``use_stateful_dataloader=True``,
+``noise_path`` must be one indexed source (shards are fine; blends and ``max_open_streams`` are not).
+``rir_path`` reverb draws from a generator that is saved with the sampler state, and it is restored exactly as well.
 
 Random transforms applied to the ``CutSet`` itself (``.map(...)`` in a data type parser) can't keep a checkpointed
 generator. They can seed a generator from the cut ID instead, e.g. ``random.Random(f"{seed}:{cut.id}")``, so the
@@ -1931,8 +1892,7 @@ The most common foot-guns when standing up a NeMo Lhotse recipe:
 
 4. **Mismatched** ``num_workers`` / ``world_size`` **on resume.** Exact
    per-worker resume with ``StatefulDataLoader`` requires both to match
-   between save and restore. Replay-based restore with the regular
-   ``DataLoader`` is more lenient.
+   between save and restore.
 
 5. ``indexed: true`` **is incompatible with** ``extra_fields`` **and**
    ``slice_length`` on ``nemo`` / ``nemo_tarred``. Both expand or rewrite

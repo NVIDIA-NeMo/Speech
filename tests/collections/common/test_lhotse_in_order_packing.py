@@ -19,12 +19,14 @@ from copy import deepcopy
 import pytest
 from lhotse import CutSet, SupervisionSegment
 from lhotse.dataset.iterable_dataset import IdentityDataset
+from lhotse.dataset.sampling.base import TimeConstraint
 from lhotse.indexing import create_jsonl_index
 from lhotse.lazy import LazyIndexedManifestIterator
 from lhotse.testing.dummies import dummy_cut
 from lhotse.utils import fastcopy
 from omegaconf import OmegaConf
 
+from nemo.collections.common.data.lhotse import packed_sequence_sampler
 from nemo.collections.common.data.lhotse.audio_token_estimator import AudioTokenEstimator
 from nemo.collections.common.data.lhotse.dataloader import (
     get_lhotse_dataloader_from_config,
@@ -226,7 +228,7 @@ def test_in_order_fill_matches_in_order_reference(
 
 @pytest.mark.unit
 def test_in_order_fill_at_sample_budgets(tmp_path):
-    # budgets in audio samples and target tokens, as a packed encoder-decoder training sets them
+    # budgets in audio samples and target tokens
     rng = random.Random(11)
     durations = [rng.randint(1600, 640000) / SAMPLE_RATE for _ in range(400)]
     token_counts = [max(1, int(duration * rng.uniform(2.0, 8.0))) for duration in durations]
@@ -331,7 +333,9 @@ def test_in_order_fill_resume_keeps_the_deferred_example(tmp_path):
 
 @pytest.mark.unit
 @pytest.mark.parametrize(("saved_size", "other_size"), [(0, 4), (4, 0)])
-def test_resume_continues_with_the_saved_buffer_size(tmp_path, saved_size, other_size):
+def test_resume_continues_with_the_saved_buffer_size(tmp_path, monkeypatch, saved_size, other_size):
+    messages = []
+    monkeypatch.setattr(packed_sequence_sampler.logging, "warning", messages.append)
     cuts_path = tmp_path / "cuts.jsonl"
     _make_cuts((7.0, 4.0, 6.0, 3.0, 2.0, 5.0)).to_file(cuts_path)
     create_jsonl_index(cuts_path)
@@ -351,6 +355,55 @@ def test_resume_continues_with_the_saved_buffer_size(tmp_path, saved_size, other
 
     assert resumed.packing_buffer_size == saved_size
     assert _batch_ids(_drain(iter(resumed))) == remaining
+    assert len(messages) == 1
+    assert f"saved with packing_buffer_size={saved_size}" in messages[0]
+
+
+@pytest.mark.unit
+def test_buffer_that_limits_the_batch_warns_once(tmp_path, monkeypatch):
+    messages = []
+    monkeypatch.setattr(packed_sequence_sampler.logging, "warning", messages.append)
+    cuts_path = tmp_path / "cuts.jsonl"
+    _make_cuts((1.0,) * 12).to_file(cuts_path)
+
+    # ten of these examples fit a batch, the pool holds three
+    batches = list(_make_sampler(CutSet.from_jsonl_lazy(cuts_path), packing_buffer_size=3))
+    assert [len(batch) for batch in batches] == [3, 3, 3, 3]
+    assert len(messages) == 1
+    assert "took all packing_buffer_size=3 pooled examples and fills 3 of batch_tokens=10" in messages[0]
+
+    # no warning: a pool larger than a batch, a batch closed by the example cap or by the output cap,
+    # a batch without room for another example of its size, and the end of the data
+    messages.clear()
+    list(_make_sampler(CutSet.from_jsonl_lazy(cuts_path), packing_buffer_size=11))
+    list(_make_sampler(CutSet.from_jsonl_lazy(cuts_path), packing_buffer_size=3, batch_size=3))
+    list(_make_sampler(_make_cuts((1.0,) * 12, (2,) * 12), packing_buffer_size=3, batch_output_tokens=6))
+    list(_make_sampler(_make_cuts((3.0,) * 12), packing_buffer_size=3))
+    assert _batch_ids(list(_make_sampler(_make_cuts((1.0,) * 3), packing_buffer_size=3))) == _ids([[0, 1, 2]])
+    assert messages == []
+
+
+@pytest.mark.unit
+def test_resume_rejects_a_saved_size_that_the_constraint_does_not_support(tmp_path):
+    cuts_path = tmp_path / "cuts.jsonl"
+    _make_cuts((7.0, 4.0, 6.0, 3.0)).to_file(cuts_path)
+    create_jsonl_index(cuts_path)
+    state = _make_sampler(CutSet(LazyIndexedManifestIterator(cuts_path))).state_dict()
+    assert state["packing_buffer_size"] == 0
+
+    resumed = PackedSequenceDynamicCutSampler(
+        CutSet(LazyIndexedManifestIterator(cuts_path)),
+        constraint=MultimodalSamplingConstraint(
+            audio_token_estimator=AudioTokenEstimator.from_config(SECONDS_ESTIMATOR, sample_rate=SAMPLE_RATE),
+            batch_tokens=10,
+            use_packed_sequence_sampling=True,
+            bucket_duration_bins=[5, 10],
+            bucket_batch_size=[3, 2],
+        ),
+        packing_buffer_size=4,
+    )
+    with pytest.raises(ValueError, match="packing_buffer_size=0 disables the pool"):
+        resumed.load_state_dict(state)
 
 
 @pytest.mark.unit
@@ -387,8 +440,29 @@ def test_in_order_fill_rejects_invalid_length_of_a_later_example(tmp_path, lengt
     ],
 )
 def test_in_order_fill_rejects_unsupported_constraints(constraint):
-    with pytest.raises(ValueError, match="packing_buffer_size=0 disables the pool.*requires a MultimodalSampling"):
+    with pytest.raises(ValueError, match="packing_buffer_size=0 disables the pool.*requires use_packed_sequence"):
         PackedSequenceDynamicCutSampler(_make_cuts((1.0,)), constraint=constraint, packing_buffer_size=0)
+
+
+@pytest.mark.unit
+def test_in_order_fill_rejects_other_constraint_types():
+    with pytest.raises(TypeError, match="requires a MultimodalSamplingConstraint .got TimeConstraint."):
+        PackedSequenceDynamicCutSampler(
+            _make_cuts((1.0,)), constraint=TimeConstraint(max_duration=10.0), packing_buffer_size=0
+        )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("size", [0, -1])
+def test_legacy_shuffle_buffer_size_does_not_select_in_order_fill(tmp_path, size):
+    cuts_path = tmp_path / "cuts.jsonl"
+    _make_cuts((7.0, 4.0, 6.0, 3.0)).to_file(cuts_path)
+
+    config = _config(cuts_path, shuffle_buffer_size=size)
+
+    assert config.packing_buffer_size is None
+    sampler, _ = get_lhotse_sampler_from_config(config, global_rank=0, world_size=1, tokenizer=object())
+    assert _batch_ids(list(sampler)) == _ids([[0, 3], [1, 2]])
 
 
 @pytest.mark.unit

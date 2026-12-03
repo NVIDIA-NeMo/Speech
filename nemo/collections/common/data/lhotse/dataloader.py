@@ -1394,7 +1394,8 @@ def make_structured_with_schema_warnings(config: Union[DictConfig, dict]) -> Dic
     config = OmegaConf.masked_copy(config, list(supported_keys))
 
     config = OmegaConf.merge(default, config)
-    if legacy_packing_buffer_size is not None:
+    # A non-positive packing_buffer_size selects another batching rule, which the legacy option never meant.
+    if legacy_packing_buffer_size is not None and legacy_packing_buffer_size > 0:
         config.packing_buffer_size = legacy_packing_buffer_size
         logging.info(
             "Treating explicitly configured shuffle_buffer_size=%s as packing_buffer_size for compatibility.",

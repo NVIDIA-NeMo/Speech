@@ -26,6 +26,7 @@ from lhotse.dataset.sampling.dynamic_bucketing import BucketSelectionState, Dyna
 from lhotse.lazy import get_graph_origin, resolve_iterator_source
 
 from nemo.collections.common.data.lhotse.sampling import MultimodalSamplingConstraint
+from nemo.utils import logging
 
 
 def _select_best_fit_indices(lengths: Sequence[int], capacity: int, max_items: int | None = None) -> list[int]:
@@ -147,6 +148,7 @@ class ExactTokenBatcher(DurationBatcher):
         _check_packing_buffer_size(packing_buffer_size, self.constraint)
         self.packing_buffer_size = packing_buffer_size
         self._source_exhausted = False
+        self._warned_small_pool = False
 
     @staticmethod
     def _detuplify(examples):
@@ -274,6 +276,22 @@ class ExactTokenBatcher(DurationBatcher):
         if is_final_batch and self.drop_last and not self.constraint.close_to_exceeding():
             self._discard(examples)
             raise StopIteration()
+
+        if (
+            not fill_in_order
+            and not self._warned_small_pool
+            and len(examples) == self.packing_buffer_size
+            and not self.constraint.close_to_exceeding()
+        ):
+            # the whole pool went into a batch with room left: read one example ahead to tell the end of the data
+            self._fill_packing_buffer(1)
+            if self.reuse_cuts_buffer:
+                self._warned_small_pool = True
+                logging.warning(
+                    f"A packed batch took all packing_buffer_size={self.packing_buffer_size} pooled examples "
+                    f"and fills {sum(budget_lengths)} of batch_tokens={batch_tokens}: the pool limits the batch. "
+                    "Increase packing_buffer_size, or set it to 0 to fill batches in reading order."
+                )
 
         return self._detuplify(examples)
 
@@ -657,6 +675,12 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
         packing_buffer_size = state_dict.pop("packing_buffer_size", self.packing_buffer_size)
         if packing_buffer_size is None:
             raise ValueError("Restored packing_buffer_size must be an integer (got None)")
+        _check_packing_buffer_size(packing_buffer_size, self.constraint)
+        if packing_buffer_size != self.packing_buffer_size:
+            logging.warning(
+                f"The sampler state was saved with packing_buffer_size={packing_buffer_size}; "
+                f"it replaces the configured packing_buffer_size={self.packing_buffer_size}."
+            )
         self.packing_buffer_size = packing_buffer_size
         tokens = state_dict.pop("packing_buffer_tokens", None)
         self._restored_packing_buffer_tokens = [] if tokens is None else list(tokens)
@@ -719,13 +743,14 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
 
 
 def _check_packing_buffer_size(packing_buffer_size: int, constraint: Any) -> None:
-    if packing_buffer_size <= 0 and not (
-        isinstance(constraint, MultimodalSamplingConstraint)
-        and constraint.use_packed_sequence_sampling
-        and constraint.bucket_duration_bins is None
-    ):
+    if packing_buffer_size > 0:
+        return
+    in_order = f"packing_buffer_size={packing_buffer_size} disables the pool and fills batches in reading order"
+    if not isinstance(constraint, MultimodalSamplingConstraint):
+        raise TypeError(f"{in_order}; that requires a MultimodalSamplingConstraint (got {type(constraint).__name__})")
+    if not constraint.use_packed_sequence_sampling or constraint.bucket_duration_bins is not None:
         raise ValueError(
-            f"packing_buffer_size={packing_buffer_size} disables the pool and fills batches in reading order; "
-            "that requires a MultimodalSamplingConstraint "
-            f"with use_packed_sequence_sampling=True and no per-bucket caps (got {constraint!r})"
+            f"{in_order}; that requires use_packed_sequence_sampling=True and no per-bucket caps "
+            f"(got use_packed_sequence_sampling={constraint.use_packed_sequence_sampling}, "
+            f"bucket_duration_bins={constraint.bucket_duration_bins})"
         )

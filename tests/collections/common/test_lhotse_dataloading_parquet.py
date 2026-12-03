@@ -176,7 +176,7 @@ def test_parquet_corrupt_audio_getitem_raises(parquet_with_corrupt_row):
     it = _parquet_iterator(parquet_with_corrupt_row, indexed=True, fault_tolerant_audio_loading=True)
     assert it[0].id == "good"
     # Random access cannot skip a row, so it raises a descriptive error even in fault-tolerant mode.
-    with pytest.raises(RuntimeError, match=r"row 1 \(id='corrupt'\) of Parquet file .*failed to decode audio"):
+    with pytest.raises(RuntimeError, match=r"row 1 \(id='corrupt'\) of Parquet file .*audio failed to decode"):
         it.__getitem__(1)
 
 
@@ -325,7 +325,7 @@ def test_parquet_loader_audio_policy(tmp_path, indexed, policy, malformed, monke
     )
     if malformed or policy is False:
         error = nemo_adapters.ParquetRowError if malformed else nemo_adapters.ParquetAudioDecodeError
-        reason = "audio column 'audio' holds NoneType" if malformed else "failed to decode audio bytes"
+        reason = "audio column 'audio' holds NoneType" if malformed else "audio failed to decode"
         with pytest.raises(error, match=r"row 1 \(id='corrupt'\).*loader_policy\.parquet.*" + reason):
             list(loader)
     else:

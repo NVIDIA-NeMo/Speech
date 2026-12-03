@@ -5,10 +5,7 @@ on:
     types: [created]
 
 permissions:
-  contents: write
-  pull-requests: write
-  issues: write
-  id-token: write
+  contents: read
 
 jobs:
   authorize:
@@ -16,6 +13,7 @@ jobs:
       !github.event.issue.pull_request &&
       contains(github.event.comment.body, '/claude fix')
     runs-on: ubuntu-latest
+    permissions: {}
     steps:
       - name: Check team membership
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
@@ -39,6 +37,8 @@ jobs:
   acknowledge:
     needs: authorize
     runs-on: ubuntu-latest
+    permissions:
+      issues: write
     steps:
       - name: Add eyes reaction to comment
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
@@ -54,6 +54,11 @@ jobs:
   claude-fix:
     needs: acknowledge
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      id-token: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: anthropics/claude-code-action@be7b93b1907a4abad570368f3c74b6fe3807510b # v1

@@ -1297,9 +1297,7 @@ resume:
 * ``num_workers`` and ``world_size`` must match between save and restore (a
   hard requirement of ``StatefulDataLoader``).
 
-Non-indexed pipelines fall back to Lhotse's ``_fast_forward()`` replay (O(N)
-in batches consumed before the checkpoint) and require ``num_workers`` only to
-be consistent for replay-based restore — not exact restore.
+Every input, including ``noise_path``, must be indexed; otherwise the dataloader raises an error.
 
 For the iterator graph contract itself, see Lhotse's
 `indexed manifests guide <https://lhotse.readthedocs.io/en/latest/indexed-manifests.html>`_.
@@ -1307,28 +1305,13 @@ For the iterator graph contract itself, see Lhotse's
 Blends
 ^^^^^^
 
-A weighted blend (``input_cfg`` with ``weight`` entries or nested groups, or a
-weighted ``manifest_filepath`` / ``shar_path`` list) multiplexes its sources.
-The dataloader checks two blend rules when it's built and raises a
-``ValueError`` before training starts if a rule is broken:
-
-* With ``use_stateful_dataloader: true`` and ``use_bucketing: true``, either
-  every source in the blend is indexed or none is. A blend of indexed and
-  streamed sources can't be checkpointed by the bucketing sampler. This is easy
-  to hit by accident: when ``indexed`` is left unset (``null``), a ``lhotse``
-  ``cuts_path`` source uses its ``.idx`` file if one exists, while ``nemo``
-  sources stream. The same applies to ``noise_path``: indexed sources mixed
-  with a streamed noise manifest can't be checkpointed either, so give a Lhotse
-  JSONL noise manifest an ``.idx`` file too (``lhotse index jsonl``). Set
-  ``indexed: true`` and build indexes for every source and for the noise
-  (recommended), set ``indexed: false``, or disable bucketing (also remove
-  ``bucket_duration_bins`` and ``bucket_batch_size``, which turn it back on).
-* An iterable blend of indexed sources that's split into more than one shard
-  (``num_workers > 1``, or more than one data-parallel rank) can't use
-  ``shard_seed: randomized``, because each shard would pick sources with its
-  own RNG and skew the blend weights. Set an integer ``shard_seed``. Each shard
-  reads a disjoint slice of every indexed source, so an integer seed doesn't
-  duplicate data across workers or ranks.
+An iterable blend of indexed sources (``input_cfg`` with ``weight`` entries,
+or a weighted ``manifest_filepath`` / ``shar_path`` list) can't use
+``shard_seed: randomized`` when it's read by more than one shard
+(``num_workers > 1`` or more than one rank): each shard would pick sources with
+its own RNG and skew the blend weights. The dataloader raises a ``ValueError``.
+Set an integer ``shard_seed``. It doesn't duplicate data, because each shard
+reads its own slice of every index.
 
 Pre-computing bucket duration bins
 ------------------------------------
@@ -1627,8 +1610,9 @@ blended tarred/Shar noise), which used to fail on the first batch with an "infin
 stream; this bug fix applies with or without ``use_stateful_dataloader``. With ``use_stateful_dataloader=True``, the
 noise shards are shuffled with the data's ``shard_seed`` unless ``noise_path`` sets its own, so with an integer
 ``shard_seed`` the mixed audio is reproducible and identical after a resume. Without it, the noise keeps its own
-default ``shard_seed`` (``"trng"``), as before. ``rir_path`` reverb draws from
-a generator that is saved with the sampler state, and it is restored exactly as well.
+default ``shard_seed`` (``"trng"``), as before. With ``use_stateful_dataloader=True``,
+``noise_path`` must be one indexed source (shards are fine; blends and ``max_open_streams`` are not).
+``rir_path`` reverb draws from a generator that is saved with the sampler state, and it is restored exactly as well.
 
 Random transforms applied to the ``CutSet`` itself (``.map(...)`` in a data type parser) can't keep a checkpointed
 generator. They can seed a generator from the cut ID instead, e.g. ``random.Random(f"{seed}:{cut.id}")``, so the
@@ -1894,8 +1878,7 @@ The most common foot-guns when standing up a NeMo Lhotse recipe:
 
 4. **Mismatched** ``num_workers`` / ``world_size`` **on resume.** Exact
    per-worker resume with ``StatefulDataLoader`` requires both to match
-   between save and restore. Replay-based restore with the regular
-   ``DataLoader`` is more lenient.
+   between save and restore.
 
 5. ``indexed: true`` **is incompatible with** ``extra_fields`` **and**
    ``slice_length`` on ``nemo`` / ``nemo_tarred``. Both expand or rewrite

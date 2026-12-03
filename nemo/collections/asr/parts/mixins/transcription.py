@@ -449,7 +449,7 @@ class TranscriptionMixin(ABC):
     @torch.inference_mode()
     def _transcribe_chunked_generator(self, audio, config):
         """Batch independent read intervals and emit each complete utterance in input order."""
-        if isinstance(audio, DataLoader):
+        if is_dataloader(audio):
             raise ValueError('Planned chunking requires files, a manifest, or waveforms, not an external DataLoader.')
         trcfg = copy.deepcopy(config)
         if isinstance(trcfg.chunking, (dict, DictConfig)):

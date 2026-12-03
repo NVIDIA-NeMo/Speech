@@ -28,6 +28,7 @@ from lightning.pytorch.trainer import call
 from lightning.pytorch.utilities import rank_zero_info
 
 from nemo.collections.common.callbacks import EMA
+from nemo.lightning.callback_group import CallbackGroup
 from nemo.utils import logging
 from nemo.utils.app_state import AppState
 from nemo.utils.callbacks.dist_ckpt_io import AsyncFinalizableCheckpointIO
@@ -209,13 +210,6 @@ class NeMoModelCheckpoint(ModelCheckpoint):
 
         self.last_model_path = trainer.strategy.broadcast(self.last_model_path)
 
-    def on_load_checkpoint(self, trainer, pl_module, checkpoint: Dict[str, Any]) -> None:
-        """
-        Fix the train batch progress of checkpoints saved from ``on_train_batch_end`` (Lightning<2.5).
-        """
-        super().on_load_checkpoint(trainer, pl_module, checkpoint)
-        _complete_batch_saved_on_train_batch_end(trainer, checkpoint)
-
     def on_save_checkpoint(self, trainer, pl_module, checkpoint):
         """
         Save the checkpoint.
@@ -258,6 +252,28 @@ class NeMoModelCheckpoint(ModelCheckpoint):
             logging.info(f'Removing old .nemo backup {backup_path}')
             get_filesystem(backup_path).rm(backup_path)
         return output
+
+    def on_validation_end(self, trainer, pl_module):
+        # Lightning 2.6.0 stopped refreshing last when top-k does not improve; preserve NeMo's prior behavior.
+        refresh_last = (
+            self.save_last is True
+            and not self._should_skip_saving_checkpoint(trainer)
+            and not self._should_save_on_train_epoch_end(trainer)
+        )
+        super().on_validation_end(trainer, pl_module)
+        if refresh_last and self._last_global_step_saved != trainer.global_step:
+            self._save_last_checkpoint(trainer, self._monitor_candidates(trainer))
+
+    def on_train_epoch_end(self, trainer, pl_module):
+        # Lightning 2.6.0 stopped refreshing last when top-k does not improve; preserve NeMo's prior behavior.
+        refresh_last = (
+            self.save_last is True
+            and not self._should_skip_saving_checkpoint(trainer)
+            and self._should_save_on_train_epoch_end(trainer)
+        )
+        super().on_train_epoch_end(trainer, pl_module)
+        if refresh_last and self._last_global_step_saved != trainer.global_step:
+            self._save_last_checkpoint(trainer, self._monitor_candidates(trainer))
 
     def on_train_end(self, trainer, pl_module):
         """
@@ -548,6 +564,19 @@ class NeMoModelCheckpoint(ModelCheckpoint):
         return trainer.strategy.broadcast(exists)
 
     def _save_checkpoint(self, trainer: 'lightning.pytorch.Trainer', filepath: str) -> None:  # noqa: F821
+        group = CallbackGroup.get_instance()
+        group.on_save_checkpoint_start(trainer.global_step, async_save=self.async_save)
+        try:
+            self._save_checkpoint_with_lifecycle(trainer, filepath)
+        except Exception:
+            group.on_save_checkpoint_failure(trainer.global_step)
+            raise
+        finally:
+            group.on_save_checkpoint_end()
+
+    def _save_checkpoint_with_lifecycle(
+        self, trainer: 'lightning.pytorch.Trainer', filepath: str  # noqa: F821
+    ) -> None:
         # barrier_after=True, so all ranks continue after the unfinished checkpoint marker is placed.
         # if anything goes wrong during checkpointing, we should be able to detect that data is incomplete.
         self.set_checkpoint_unfinished_marker(filepath, barrier_after=True)
@@ -565,6 +594,7 @@ class NeMoModelCheckpoint(ModelCheckpoint):
                     rank_zero_info(f"Saving EMA weights to separate checkpoint {filepath}")
                 super()._save_checkpoint(trainer, filepath)
             self.remove_checkpoint_unfinished_marker(filepath, barrier_before=True)
+            CallbackGroup.get_instance().on_save_checkpoint_success(trainer.global_step)
         else:
             # Async save passed the finalization function to checkpoint_io,
             # sync save calls the finalization function immediately after save.
@@ -580,6 +610,10 @@ class NeMoModelCheckpoint(ModelCheckpoint):
                 storage_options = None
             logging.info(f'Checkpoint save for step {trainer.global_step} started at {time.time()}.')
             trainer.save_checkpoint(filepath, self.save_weights_only, storage_options=storage_options)
+            # Lightning uses these to schedule subsequent saves in this hook.
+            # Async completion may happen several steps later and must not rewind them.
+            self._last_global_step_saved = trainer.global_step
+            self._last_checkpoint_saved = filepath
             if self.async_save:
                 logging.info(f'Scheduled async checkpoint save for {filepath}')
             else:
@@ -595,9 +629,6 @@ class NeMoModelCheckpoint(ModelCheckpoint):
 
         def _cb():
             logging.debug(f'Finalize callback called for step {global_step}, filepath {filepath}')
-            self._last_global_step_saved = global_step
-            self._last_checkpoint_saved = filepath
-
             # notify loggers
             if trainer.is_global_zero:
                 for logger in trainer.loggers:
@@ -606,6 +637,7 @@ class NeMoModelCheckpoint(ModelCheckpoint):
             # barrier_before=True, so all ranks synchronize before removing the unfinished checkpoint marker
             # we don't want to remove the marker until all checkpointing is done.
             self.remove_checkpoint_unfinished_marker(filepath, barrier_before=True)
+            CallbackGroup.get_instance().on_save_checkpoint_success(global_step)
 
             if not self.async_save:
                 return
@@ -746,41 +778,3 @@ class NeMoModelCheckpoint(ModelCheckpoint):
             raise ValueError(f"{self.__class__}.dirpath is None.")
         dirpath = Path(self.dirpath).absolute()
         return dirpath in previous.parents
-
-
-def _complete_batch_saved_on_train_batch_end(
-    trainer: "lightning.pytorch.Trainer", checkpoint: Dict[str, Any]  # noqa: F821
-) -> None:
-    """Count the batch that was in flight when the checkpoint was saved as completed.
-
-    ``ModelCheckpoint(every_n_train_steps=...)`` saves from ``on_train_batch_end``, after the optimizer step but
-    before Lightning increments ``batch_progress.completed``. Lightning<2.5 resets ``ready`` to ``completed`` on
-    restart, so the resumed epoch runs one extra batch. With a stateful dataloader that batch is new data, so every
-    later epoch boundary lands one batch later than in the uninterrupted run (and the sampler's next epoch, or the
-    batches DataLoader workers drop at the boundary, differ). Lightning>=2.5 detects this checkpoint state itself
-    (``restarted_on_train_batch_end``); we apply the same correction to the checkpoint before the loops load it.
-
-    A checkpoint saved on the last batch of an epoch is left unchanged: Lightning<2.5 keeps a restarted epoch open
-    until validation has run, so it reads one extra batch there regardless of this correction.
-    """
-    epoch_loop = trainer.fit_loop.epoch_loop
-    if hasattr(epoch_loop, "restarted_on_train_batch_end"):
-        return
-    fit_loop_state = checkpoint.get("loops", {}).get("fit_loop", {})
-    batch_progress = fit_loop_state.get("epoch_loop.batch_progress")
-    if not batch_progress or batch_progress.get("is_last_batch", False):
-        return
-    total, current = batch_progress["total"], batch_progress["current"]
-    saved_on_train_batch_end = (
-        total["started"] == total["ready"]
-        and total["processed"] == total["started"]
-        and total["completed"] == total["processed"] - 1
-    )
-    if not saved_on_train_batch_end:
-        return
-    total["completed"] += 1
-    current["completed"] += 1
-    # The logger step counter is also incremented after on_train_batch_end; mirror Lightning>=2.5.
-    epoch_loop_state = fit_loop_state.get("epoch_loop.state_dict")
-    if epoch_loop_state is not None and current["ready"] % trainer.accumulate_grad_batches == 0:
-        epoch_loop_state["_batches_that_stepped"] = epoch_loop_state.get("_batches_that_stepped", 0) + 1

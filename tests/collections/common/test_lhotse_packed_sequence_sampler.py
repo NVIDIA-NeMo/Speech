@@ -19,6 +19,7 @@ import pytest
 from lhotse import CutSet, SupervisionSegment
 from lhotse.dataset import DynamicBucketingSampler, DynamicCutSampler
 from lhotse.dataset.iterable_dataset import IdentityDataset, IterableDatasetWrapper
+from lhotse.dataset.sampling.base import TimeConstraint
 from lhotse.indexing import create_jsonl_index
 from lhotse.lazy import LazyIndexedManifestIterator
 from lhotse.testing.dummies import dummy_cut
@@ -34,6 +35,8 @@ from nemo.collections.common.data.lhotse.dataloader import (
     tokenize_with_prompt,
 )
 from nemo.collections.common.data.lhotse.packed_sequence_sampler import (
+    ExactTokenBatcher,
+    PackedSequenceDynamicBucketer,
     PackedSequenceDynamicBucketingSampler,
     PackedSequenceDynamicCutSampler,
     _fit_output_cap,
@@ -786,6 +789,45 @@ def test_packed_sequence_config_accepts_output_token_cap(tmp_path):
 
     assert sampler.constraint.batch_output_tokens == 20
     assert sampler.constraint._internal.batch_output_tokens == 20
+
+
+class TestPackedSamplerConstraintType:
+    @pytest.mark.unit
+    @pytest.mark.parametrize("bucketed", [False, True])
+    @pytest.mark.parametrize(
+        "constraint",
+        [TimeConstraint(max_duration=10.0), PackedTokenConstraint(batch_tokens=10, batch_output_tokens=9)],
+        ids=lambda constraint: type(constraint).__name__,
+    )
+    def test_sampler_rejects_other_constraint_types(self, constraint, bucketed):
+        expected = f"requires a MultimodalSamplingConstraint, got {type(constraint).__name__}"
+        with pytest.raises(TypeError, match=expected):
+            if bucketed:
+                PackedSequenceDynamicBucketingSampler(_make_cuts(), constraint=constraint, duration_bins=[100])
+            else:
+                PackedSequenceDynamicCutSampler(_make_cuts(), constraint=constraint)
+
+    @pytest.mark.unit
+    def test_batcher_and_bucketer_reject_other_constraint_types(self):
+        expected = "requires a MultimodalSamplingConstraint, got TimeConstraint"
+        with pytest.raises(TypeError, match=expected):
+            ExactTokenBatcher(_make_cuts(), max_duration=10.0, packing_buffer_size=4)
+        with pytest.raises(TypeError, match=expected):
+            PackedSequenceDynamicBucketer(
+                _make_cuts(), duration_bins=[100], world_size=1, max_duration=10.0, packing_buffer_size=4
+            )
+
+    @pytest.mark.unit
+    def test_config_without_multimodal_sampling_is_rejected_at_construction(self, tmp_path):
+        cuts_path = tmp_path / "cuts.jsonl"
+        _make_cuts().to_file(cuts_path)
+        config = make_structured_with_schema_warnings(
+            OmegaConf.create(
+                {"cuts_path": str(cuts_path), "batch_duration": 10.0, "use_packed_sequence_sampling": True}
+            )
+        )
+        with pytest.raises(TypeError, match="requires a MultimodalSamplingConstraint, got TimeConstraint"):
+            get_lhotse_sampler_from_config(config, global_rank=0, world_size=1)
 
 
 def _make_cuts_with_text(durations, texts):

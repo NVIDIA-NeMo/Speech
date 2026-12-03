@@ -141,6 +141,7 @@ class ExactTokenBatcher(DurationBatcher):
 
     def __init__(self, *args, packing_buffer_size: int, **kwargs):
         super().__init__(*args, **kwargs)
+        _check_constraint_type(self.constraint)
         if packing_buffer_size <= 0:
             raise ValueError(
                 "packing_buffer_size must be a positive packing-buffer size " f"(got {packing_buffer_size})"
@@ -178,21 +179,11 @@ class ExactTokenBatcher(DurationBatcher):
         return integer_length
 
     def _measure_budget_length(self, example_or_tuple) -> int:
-        measured = self._measured_example(example_or_tuple)
-        measure_packing_length = getattr(self.constraint, "measure_packing_length", None)
-        return (
-            measure_packing_length(measured)
-            if callable(measure_packing_length)
-            else self._measure_integer_length(example_or_tuple)
-        )
+        return self.constraint.measure_packing_length(self._measured_example(example_or_tuple))
 
     def _limits(self) -> tuple[int, int | None]:
-        batch_tokens = getattr(self.constraint, "batch_tokens", None)
-        max_examples = getattr(self.constraint, "batch_size", None)
-        if batch_tokens is None:
-            internal = getattr(self.constraint, "_internal", None)
-            batch_tokens = getattr(internal, "batch_tokens", None)
-            max_examples = getattr(internal, "max_examples", max_examples)
+        batch_tokens = self.constraint.batch_tokens
+        max_examples = self.constraint.batch_size
         if batch_tokens is None:
             raise ValueError("Packed sequence sampling requires batch_tokens to define the exact token cap.")
         batch_tokens = int(batch_tokens)
@@ -240,10 +231,7 @@ class ExactTokenBatcher(DurationBatcher):
             batch_tokens - anchor_budget,
             max_items=remaining_items,
         )
-        if (
-            isinstance(self.constraint, MultimodalSamplingConstraint)
-            and self.constraint.batch_output_tokens is not None
-        ):
+        if self.constraint.batch_output_tokens is not None:
             output_lengths = [self.constraint.measure_output_length(self._measured_example(ex)) for ex in pool]
             tail_indices = _fit_output_cap(
                 tail_indices,
@@ -289,6 +277,7 @@ class PackedSequenceDynamicBucketer(DynamicBucketer):
 
     def __init__(self, *args, packing_buffer_size: int, **kwargs):
         super().__init__(*args, **kwargs)
+        _check_constraint_type(self.constraint)
         if packing_buffer_size <= 0:
             raise ValueError(f"packing_buffer_size must be positive (got {packing_buffer_size})")
         self.packing_buffer_size = packing_buffer_size
@@ -316,26 +305,15 @@ class PackedSequenceDynamicBucketer(DynamicBucketer):
         return integer_length
 
     def _measure_budget_length(self, example_or_tuple) -> int:
-        measured = self._measured_example(example_or_tuple)
-        measure_packing_length = getattr(self.constraint, "measure_packing_length", None)
-        return (
-            measure_packing_length(measured)
-            if callable(measure_packing_length)
-            else self._measure_integer_length(example_or_tuple)
-        )
+        return self.constraint.measure_packing_length(self._measured_example(example_or_tuple))
 
     def _limits(self, anchor_length: int | None = None) -> tuple[int, int | None]:
-        batch_tokens = getattr(self.constraint, "batch_tokens", None)
-        max_examples = getattr(self.constraint, "batch_size", None)
-        if batch_tokens is None:
-            internal = getattr(self.constraint, "_internal", None)
-            batch_tokens = getattr(internal, "batch_tokens", None)
-            max_examples = getattr(internal, "max_examples", max_examples)
+        batch_tokens = self.constraint.batch_tokens
+        max_examples = self.constraint.batch_size
         if batch_tokens is None:
             raise ValueError("Packed sequence sampling requires batch_tokens to define the exact token cap.")
-        per_bucket_limit = getattr(self.constraint, "max_examples_for_length", None)
-        if anchor_length is not None and callable(per_bucket_limit):
-            bucket_max_examples = per_bucket_limit(anchor_length)
+        if anchor_length is not None:
+            bucket_max_examples = self.constraint.max_examples_for_length(anchor_length)
             if bucket_max_examples is not None:
                 max_examples = bucket_max_examples if max_examples is None else min(max_examples, bucket_max_examples)
         batch_tokens = int(batch_tokens)
@@ -389,10 +367,7 @@ class PackedSequenceDynamicBucketer(DynamicBucketer):
             batch_tokens - budget_lengths[0],
             max_items=remaining_items,
         )
-        if (
-            isinstance(self.constraint, MultimodalSamplingConstraint)
-            and self.constraint.batch_output_tokens is not None
-        ):
+        if self.constraint.batch_output_tokens is not None:
             output_lengths = [self.constraint.measure_output_length(self._measured_example(ex)) for ex in candidates]
             tail_selection = _fit_output_cap(
                 tail_selection,
@@ -507,6 +482,7 @@ class PackedSequenceDynamicBucketingSampler(DynamicBucketingSampler):
         if packing_buffer_size <= 0:
             raise ValueError(f"packing_buffer_size must be positive (got {packing_buffer_size})")
         super().__init__(*args, **kwargs)
+        _check_constraint_type(self.constraint)
         self.packing_buffer_size = packing_buffer_size
 
     def state_dict(self) -> dict[str, Any]:
@@ -595,6 +571,7 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
             shuffle_buffer_size=shuffle_buffer_size,
             **kwargs,
         )
+        _check_constraint_type(self.constraint)
         self.packing_buffer_size = packing_buffer_size
         self._batcher = None
         self._restored_packing_buffer_tokens = []
@@ -689,3 +666,11 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
         if self._inject_restored_packing_buffer:
             self._batcher.reuse_cuts_buffer.extend(self._restore_packing_buffer())
         self.cuts_iter = iter(self._batcher)
+
+
+def _check_constraint_type(constraint: Any) -> None:
+    if not isinstance(constraint, MultimodalSamplingConstraint):
+        raise TypeError(
+            "Packed sequence sampling requires a MultimodalSamplingConstraint, "
+            f"got {type(constraint).__name__}: {constraint!r}"
+        )

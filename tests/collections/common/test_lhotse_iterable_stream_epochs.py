@@ -19,7 +19,10 @@ Lightning calls ``iter()`` on the train loader at every epoch boundary, includin
 batch counter, so a batch the workers produced but nobody consumed shows up as a gap in the counter.
 """
 
+import os
 import pickle
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -27,6 +30,7 @@ import lightning.pytorch as pl
 import pytest
 import torch
 from lhotse import CutSet
+from lhotse.indexing import create_jsonl_index
 from lhotse.testing.dummies import DummyManifest
 
 from nemo.collections.common.data.lhotse.dataloader import _LhotseDataLoader, get_lhotse_dataloader_from_config
@@ -43,6 +47,7 @@ NUM_CUTS, BATCH_SIZE = 60, 3
 def cuts_path(tmp_path_factory):
     path = tmp_path_factory.mktemp("iterable_stream") / "cuts.jsonl"
     DummyManifest(CutSet, begin_id=0, end_id=NUM_CUTS).to_jsonl(path)
+    create_jsonl_index(path)
     return path
 
 
@@ -56,9 +61,10 @@ def test_dataloader_does_not_drop_batches_at_epoch_boundaries(cuts_path, use_sta
     # The stream is finite: the next iter() continues it to the end ...
     consumed.extend(dloader)
     _assert_no_gaps(consumed)
-    # ... every cut is seen once per worker (each worker reads its own shuffled copy here) ...
+    # ... every cut is seen exactly once (indexed inputs are partitioned across workers) ...
+    cut_ids = [cut_id for batch in consumed for cut_id in batch["cut_ids"]]
+    assert sorted(cut_ids) == sorted(set(cut_ids)) and len(cut_ids) == NUM_CUTS
     num_batches_per_pass = len(consumed)
-    assert num_batches_per_pass == NUM_WORKERS * NUM_CUTS // BATCH_SIZE
     # ... and once it has ended, iter() starts a new pass.
     assert len(list(dloader)) == num_batches_per_pass
 
@@ -104,6 +110,13 @@ def test_iterable_dataloader_is_picklable(cuts_path, use_stateful_dataloader):
     assert type(restored) is type(dloader)
     expected = next(iter(_make_dataloader(cuts_path, use_stateful_dataloader, num_workers=0)))
     assert next(iter(restored))["cut_ids"] == expected["cut_ids"]
+
+
+@pytest.mark.unit
+def test_dataloader_import_does_not_import_torchdata_subclass():
+    module = "nemo.collections.common.data.lhotse._stateful_dataloader"
+    code = f"import sys, nemo.collections.common.data.lhotse.dataloader; assert {module!r} not in sys.modules"
+    subprocess.run([sys.executable, "-c", code], check=True, env={**os.environ, "PYTHONPATH": ":".join(sys.path)})
 
 
 class _UnequalWorkerStream(torch.utils.data.IterableDataset):
@@ -175,6 +188,7 @@ def _fit(root: Path, cuts_path: Path, ckpt_path: Path | None = None) -> list[tup
 def _make_dataloader(cuts_path: Path, use_stateful_dataloader: bool, num_workers: int = NUM_WORKERS):
     config = {
         "cuts_path": str(cuts_path),
+        "indexed": True,
         "batch_size": BATCH_SIZE,
         "shuffle": True,
         "seed": 0,

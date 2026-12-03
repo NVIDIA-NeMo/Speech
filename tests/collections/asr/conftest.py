@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import random
 from dataclasses import dataclass
 from typing import Optional, Type
 
@@ -427,3 +428,13 @@ def cache_aware_model_cfg():
             },
         }
     )
+
+
+@pytest.fixture
+def restore_global_rng_state():
+    """Restore the global ``random``, ``np.random`` and ``torch`` generators after a test that seeds them."""
+    python_state, numpy_state, torch_state = random.getstate(), np.random.get_state(), torch.get_rng_state()
+    yield
+    random.setstate(python_state)
+    np.random.set_state(numpy_state)
+    torch.set_rng_state(torch_state)

@@ -11,10 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Dataloader pieces that keep an iterable Lhotse stream alive across Lightning epochs.
+"""Dataloaders that keep an iterable Lhotse stream alive across Lightning epochs.
 
-Shared by the plain loader in ``dataloader.py`` and the stateful loader in ``_stateful_dataloader.py``. This module
-depends only on torch, so both can import it without importing each other.
+Depends only on torch, so ``dataloader.py`` and ``_stateful_dataloader.py`` can both import it.
 """
 
 import torch
@@ -24,16 +23,11 @@ from torch.utils.data.dataloader import _DatasetKind, _MultiProcessingDataLoader
 class _ContinueIterableStreamMixin:
     """Make ``iter(loader)`` continue the live iterator of an iterable-style dataset.
 
-    Lightning calls ``iter()`` on the train loader at every epoch boundary, including the boundaries set by
-    ``limit_train_batches`` (speechlm2 uses them as an epoch length over an infinite Lhotse stream). A stock
-    ``DataLoader`` with persistent workers then resets its iterator, which discards the
-    ``prefetch_factor * num_workers`` batches the workers had already read from the stream, so that data is
-    skipped at every boundary. Here ``iter()`` returns the existing iterator until the consumer has seen it raise
-    ``StopIteration`` (the iterator's ``_finished`` flag, which torchdata's iterators set and
-    :class:`_LhotseDataLoader`'s iterators mirror). Only then, i.e. at the end of a finite stream, does the next
-    ``iter()`` start a new pass. Workers that have reported the end of their stream are not enough: the iterator
-    may still hold their buffered batches. Map-style datasets keep the stock behavior: each ``iter()`` starts a
-    new epoch of the sampler.
+    Lightning calls ``iter()`` at every epoch boundary, including those set by ``limit_train_batches``. A stock
+    ``DataLoader`` with persistent workers then resets its iterator and drops the batches the workers already
+    prefetched. Here ``iter()`` returns the live iterator until the consumer has seen it raise ``StopIteration``
+    (its ``_finished`` flag). Only then does ``iter()`` start a new pass. Map-style datasets keep the stock
+    behavior.
     """
 
     def __iter__(self):

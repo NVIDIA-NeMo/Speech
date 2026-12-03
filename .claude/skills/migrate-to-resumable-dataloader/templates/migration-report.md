@@ -71,7 +71,7 @@ unsupported `extra_fields`, `slice_length`, or mixed indexed/non-indexed chains.
 
 | entry | reason | upstream fix |
 |---|---|---|
-| `<source>` | gzip JSONL missing dependency/indexes | install `lhotse[gzip]`; build `.idx` and `.gzidx` without changing the source |
+| `<source>` | gzip JSONL without `lhotse[gzip]` or `.gzidx` | install `lhotse[gzip]`; build `.idx` and `.gzidx` |
 | `<source>` | compressed tar | unpack as seekable tar |
 | `<source>` | unsupported `extra_fields` | preprocess fields into the manifest |
 
@@ -120,9 +120,8 @@ _(full diff inline)_
 +    indexed: true
 ```
 
-Keep gzip paths; prepare `.idx` and `.gzidx` and install `lhotse[gzip]` in both
-build and runtime environments. Record whether loose sidecars or a supported
-v4 pack with embedded gzip seek data will be used.
+Keep gzip paths. Install `lhotse[gzip]` and build `.idx` plus `.gzidx`. Note
+whether loose sidecars or a pack will be used.
 
 _(full diff inline)_
 

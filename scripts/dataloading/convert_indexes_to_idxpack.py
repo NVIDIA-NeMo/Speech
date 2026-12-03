@@ -741,16 +741,11 @@ def _native_tar_routing_signature(data: Mapping, *, path: str, row_index: int) -
     return "audio", nemo_tar_audio_member_name(audio_filepath)
 
 
-def _packed_gzip_index_info(pack: IndexPack, path: str):
-    lookup = getattr(pack, "gzip_index_info", None)
-    return lookup(path) if lookup is not None else None
-
-
 def _iter_packed_manifest_shard_rows(collection, shard_index: int):
     path = collection.path_for_shard(shard_index)
     row_count = collection.shard_length(shard_index)
     row_index = 0
-    gzip_info = _packed_gzip_index_info(collection.pack, path)
+    gzip_info = collection.pack.gzip_index_info(path)
     with _open_data_path(path) if gzip_info is None else nullcontext() as source:
         while row_index < row_count:
             first = collection.locate_in_shard(shard_index, row_index)
@@ -811,7 +806,7 @@ def _compare_native_tar_route_signatures(
     for shard_index, (source_manifest_path, target_manifest_path) in enumerate(
         zip(source_spec.manifest_paths, target_spec.manifest_paths, strict=True)
     ):
-        gzip_info = _packed_gzip_index_info(source_manifest_collection.pack, source_manifest_path)
+        gzip_info = source_manifest_collection.pack.gzip_index_info(source_manifest_path)
         source_size = gzip_info[0] if gzip_info else source_manifest_collection.source_size_for_shard(shard_index)
         current_source_size = int(_source_identity(source_manifest_path)["size_bytes"])
         if source_size != current_source_size:

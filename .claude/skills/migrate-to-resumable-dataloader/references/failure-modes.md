@@ -6,21 +6,15 @@ against the user's checkout before citing them in a report.
 
 ## §1 - Unsupported compression or missing gzip support
 
-**Signature**: an indexed reader rejects compressed tar or non-gzip compressed
-JSONL, or gzip JSONL raises an `ImportError` for `indexed_gzip` or an error about
-missing `.gzidx`.
+**Signature**: an indexed reader rejects a compressed tar or non-gzip JSONL, or
+gzip JSONL fails with an `ImportError` for `indexed_gzip` or a missing `.gzidx`.
 
-**Trigger**: an unsupported compression format, an older Lhotse version, a
-missing optional gzip dependency, or an incomplete gzip sidecar pair.
+**Trigger**: unsupported compression, missing `lhotse[gzip]`, or a missing
+`.gzidx` sidecar.
 
-**Fix**: keep `.jsonl.gz`/line-delimited `.json.gz` sources compressed when the
-installed Lhotse supports gzip indexing. Install `lhotse[gzip]` in both build
-and runtime environments and build `<source>.idx` plus `<source>.gzidx` in the
-same index mirror. The offsets refer to the uncompressed stream; `.gzidx`
-provides gzip seek checkpoints. Stage both sidecars for loose reads. Supported
-v4 packs embed these checkpoints and can be read without the loose sidecars.
-Compressed tar and other JSONL compression formats still require unpacking or
-conversion; remote gzip requires a seekable backend.
+**Fix**: keep gzip JSONL as is. Install `lhotse[gzip]` for index builds and
+training, and build `.idx` plus `.gzidx` in the same mirror. Unpack compressed
+tars and convert other compressed JSONL. Remote gzip needs a seekable backend.
 
 ## §2 - `extra_fields` or `slice_length` on indexed NeMo entries
 
@@ -199,7 +193,7 @@ that destination exactly.
 the checkpointed main-thread state.
 
 **Fix**: set `concurrent_bucketing: false` for resumable training so only the
-checkpointed path advances the iterator.
+checkpointed path advances the iterator. Lhotse 2.0 does this automatically for indexed inputs.
 
 ## §18 - Iterable mode partitions when partition signal is missing or wrong
 

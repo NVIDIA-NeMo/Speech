@@ -246,7 +246,7 @@ def _write_field_shar(root, *, compress, audio_format, array_format, include_cut
 def test_indexed_shar_long_unicode_cut_ids(tmp_path, compress):
     pytest.importorskip("indexed_gzip")
     root = tmp_path / "shar"
-    _write_field_shar(root, compress=compress, audio_format="flac", array_format="lilcom", long_ids=True)
+    _write_field_shar(root, compress=compress, audio_format="flac", array_format="numpy", long_ids=True)
     create_shar_index(root)
     expected = {cut.id: _shar_payloads(cut) for cut in CutSet.from_shar(in_dir=root, indexed=False)}
     cuts, _ = read_cutset_from_config(
@@ -266,7 +266,7 @@ def test_indexed_shar_fields_added_without_rewriting_cuts(tmp_path, compress):
     with SharWriter(root, fields={}, shard_size=3, compress_jsonl=compress) as writer:
         for cut in DummyManifest(CutSet, begin_id=0, end_id=4):
             writer.write(fastcopy(cut, recording=None, features=None, custom=None))
-    _write_field_shar(root, compress=compress, audio_format="flac", array_format="lilcom", include_cuts=False)
+    _write_field_shar(root, compress=compress, audio_format="flac", array_format="numpy", include_cuts=False)
     create_shar_index(root)
     expected = {cut.id: _shar_payloads(cut) for cut in CutSet.from_shar(in_dir=root, indexed=False)}
     config = OmegaConf.create({"shar_path": str(root), "indexed": True, "force_finite": True, "shard_seed": 0})
@@ -357,7 +357,7 @@ def test_shar_ais_index_builder_and_loading(tmp_path, monkeypatch, compress, see
     from lhotse.serialization import AIStoreIOBackend, BuiltinIOBackend, CompositeIOBackend, GzipIOBackend
 
     root = tmp_path / "shar"
-    paths = _write_field_shar(root, compress=compress, audio_format="flac", array_format="lilcom")
+    paths = _write_field_shar(root, compress=compress, audio_format="flac", array_format="numpy")
     reference = CutSet.from_shar(in_dir=root, indexed=False)
     expected = {cut.id: _shar_payloads(cut) for cut in reference}
     objects = {}

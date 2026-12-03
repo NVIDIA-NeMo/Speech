@@ -13,15 +13,14 @@ storage backend, and resume topology all interact.
 ## Core concepts
 
 - Indexed sources need `.idx` sidecars for random access into JSONL, tar, and
-  supported Shar-style data. Gzip JSONL (`.jsonl.gz` or line-delimited `.json.gz`)
-  additionally needs `<source>.gzidx` and Lhotse's optional `indexed_gzip`
-  dependency in both the index-build and training environments. Build these
-  once per blend/source set.
+  supported Shar-style data. Gzip JSONL also needs a `.gzidx` sidecar and
+  `lhotse[gzip]` installed where you build indexes and where you train. Build
+  these once per blend/source set.
 - For datasets with very many shards, an optional dataset-level `.idxpack`
   combines existing sidecars into one memory-mapped catalog. Prefer one pack
   per independently configured outer `input_cfg`; do not create one global
-  pack for an entire mixture. Gzip JSONL selects pack version 4, which embeds
-  the `.gzidx` contents; packed reads need no loose sidecars.
+  pack for an entire mixture. Gzip JSONL packs (version 4) embed the `.gzidx`
+  data and need no loose sidecars.
 - `use_stateful_dataloader: true` lets Lightning checkpoint the dataloader
   iterator state, but only if seeds, worker counts, and distributed topology are
   stable across chunks.
@@ -84,19 +83,12 @@ Run every relevant check in:
 Each finding should include severity, field/path, current value, recommended
 value, and a short rationale.
 
-For gzip JSONL migration, preserve existing `.jsonl.gz` paths, enable `indexed`,
-and prepare both `.idx` and `.gzidx` with `build_indexes.py`. Install
-`lhotse[gzip]` in the build and training environments and verify their Lhotse
-versions support gzip indexing. Shar writers with `create_index=True` create
-both sidecars automatically when that dependency is available. Keep tar shards
-uncompressed and verify a seekable backend for remote gzip sources.
+For gzip JSONL: keep the `.jsonl.gz` paths, set `indexed: true`, install
+`lhotse[gzip]`, and build `.idx` plus `.gzidx` with `build_indexes.py`. Remote
+gzip sources need a seekable backend.
 
-NeMo's `lhotse_shar` adapter currently uses loose sidecars; the idxpack converter
-does not support that adapter. For supported pack adapters, convert after
-building both sidecars and validate the resulting v4 pack. Gzip pack sources
-must be local and keep their recorded paths; moving them requires rebuilding
-the pack. Keep unsupported pack adapters
-on loose sidecars, using the converter's supported-type checks.
+Gzip idxpacks (version 4) need local sources and can't be relocated; rebuild
+the pack when source paths change.
 
 Severities:
 
@@ -136,8 +128,7 @@ Use `templates/pre-flight-checklist.md` when present. Required steps:
   `input_cfg` entry and output filename explicitly.
 - Verify `indexes_root` points at the same stable mirror used by the runtime, or
   that explicit node-local index staging populates it before training starts.
-  Stage both sidecars for loose gzip reads; packed reads need only the pack
-  and source files, with `indexed_gzip` available at runtime.
+  For gzip JSONL, stage `.gzidx` too (not needed with a pack).
 - If AIStore is in play: verify `aistore` SDK availability, `AIS_ENDPOINT`, and
   whether `USE_AIS_GET_BATCH` or `USE_AIS_INDIVIDUAL_GETS` is required.
 - Verify one invariant seed across resumable chunks.

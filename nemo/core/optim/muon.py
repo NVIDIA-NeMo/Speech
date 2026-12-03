@@ -98,6 +98,7 @@ class Muon(Optimizer):
 
     Muon supports sharded ``DTensor`` parameters (e.g. FSDP2) with ``Shard`` and ``Replicate`` placements,
     including uneven shards; their update equals the update of the unsharded parameter.
+    A state saved with other placements on the same device mesh loads and continues as if never resharded.
 
     Args:
         params: iterable of parameters or of parameter-group dicts
@@ -388,6 +389,7 @@ def _muon_update(
 ) -> None:
     if 'momentum_buffer' not in state:
         state['momentum_buffer'] = torch.zeros_like(param)
+    _align_state(state, param, ('momentum_buffer',))
     buf = state['momentum_buffer']
     buf.mul_(momentum).add_(grad)
     update = grad.add(buf, alpha=momentum) if nesterov else buf
@@ -425,6 +427,7 @@ def _muon_update_foreach(
     for param, state in zip(params, states):
         if 'momentum_buffer' not in state:
             state['momentum_buffer'] = torch.zeros_like(param)
+        _align_state(state, param, ('momentum_buffer',))
     # the arithmetic runs on the local shards of sharded parameters; `layouts` keeps their global shapes
     layouts = params
     bufs = [_local(state['momentum_buffer'], param) for param, state in zip(params, states)]
@@ -482,6 +485,7 @@ def _adamw_update(
         state['step'] = _initial_step(param, capturable)
         state['exp_avg'] = torch.zeros_like(param)
         state['exp_avg_sq'] = torch.zeros_like(param)
+    _align_state(state, param, ('exp_avg', 'exp_avg_sq'))
     state['step'] += 1
     step = state['step']
     beta1, beta2 = betas
@@ -517,6 +521,7 @@ def _adamw_update_foreach(
             state['step'] = _initial_step(param, capturable)
             state['exp_avg'] = torch.zeros_like(param)
             state['exp_avg_sq'] = torch.zeros_like(param)
+        _align_state(state, param, ('exp_avg', 'exp_avg_sq'))
     beta1, beta2 = betas
     # the step count differs between parameters after a step without a gradient: one batch per Python count
     if capturable:
@@ -588,11 +593,28 @@ def _local(tensor: torch.Tensor, param: torch.Tensor) -> torch.Tensor:
     # the local shard of `tensor` in the layout of the sharded `param`; tensors of other parameters as they are
     if not isinstance(param, DTensor):
         return tensor
+    return _aligned(tensor, param).to_local()
+
+
+def _align_state(state: Dict[str, Any], param: torch.Tensor, keys: Sequence[str]) -> None:
+    # a state restored from another layout is stored converted: the updates of a converted copy would be lost
+    if isinstance(param, DTensor):
+        for key in keys:
+            state[key] = _aligned(state[key], param)
+
+
+def _aligned(tensor: torch.Tensor, param: DTensor) -> DTensor:
+    # `tensor` in the placements of `param`, e.g. a state saved from replicated parameters, loaded into sharded ones
     if not isinstance(tensor, DTensor):
         raise TypeError(f"The gradient and the state of a DTensor parameter must be DTensors, got {type(tensor)}")
-    if tensor.device_mesh != param.device_mesh or tensor.placements != param.placements:
+    if tensor.device_mesh != param.device_mesh:
+        raise ValueError(
+            f"The gradient and the state of a DTensor parameter must be on its device mesh {param.device_mesh}, "
+            f"got {tensor.device_mesh}"
+        )
+    if tensor.placements != param.placements:
         tensor = tensor.redistribute(param.device_mesh, param.placements)
-    return tensor.to_local()
+    return tensor
 
 
 def _full_matrices(shards: torch.Tensor, param: DTensor) -> torch.Tensor:

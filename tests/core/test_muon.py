@@ -305,6 +305,12 @@ class TestMuon:
         # FSDP2-style sharding over two CPU ranks: every rank's shard of the update equals the unsharded update
         torch.multiprocessing.spawn(_sharded_worker, args=(2, _free_port(), foreach, tensor_rate), nprocs=2, join=True)
 
+    @pytest.mark.unit
+    @pytest.mark.parametrize('foreach', [False, True])
+    def test_state_restored_into_another_layout_keeps_accumulating(self, foreach):
+        # a state saved with replicated parameters loads into sharded ones (and back); training continues as unsharded
+        torch.multiprocessing.spawn(_relayout_worker, args=(2, _free_port(), foreach), nprocs=2, join=True)
+
 
 def _layered_parameters(seed: int = 0) -> torch.nn.ParameterDict:
     """Parameters in repeated shapes of both orientations, as the layers of one model have them."""
@@ -995,5 +1001,99 @@ def _sharded_worker(rank: int, world_size: int, port: int, foreach: bool, tensor
         strided.grad = torch.ones_like(strided)
         with pytest.raises(ValueError, match="Shard and Replicate"):
             optimizer({'filter': strided}).step()
+    finally:
+        dist.destroy_process_group()
+
+
+def _relayout_worker(rank: int, world_size: int, port: int, foreach: bool) -> None:
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
+
+    dist.init_process_group('gloo', init_method=f'tcp://127.0.0.1:{port}', rank=rank, world_size=world_size)
+    try:
+        mesh = init_device_mesh('cpu', (world_size,))
+        generator = torch.Generator().manual_seed(0)
+        shapes = {
+            'even': (48, 32),  # Muon
+            'uneven': (49, 32),  # Muon, uneven row shards
+            'embedding': (49, 16),  # AdamW by the group option
+            'bias': (49,),  # AdamW
+        }
+        full = {name: torch.randn(*shape, generator=generator) for name, shape in shapes.items()}
+        grads = [{name: torch.randn(*shape, generator=generator) for name, shape in shapes.items()} for _ in range(5)]
+
+        def optimizer(params):
+            return Muon(
+                [
+                    {'params': [params[name] for name in ('even', 'uneven', 'bias')]},
+                    {'params': [params['embedding']], 'use_muon': False},
+                ],
+                lr=LR,
+                weight_decay=WEIGHT_DECAY,
+                foreach=foreach,
+            )
+
+        def run(opt, params, step_grads, placements=None):
+            for grad in step_grads:
+                for name, param in params.items():
+                    param.grad = (
+                        grad[name].clone() if placements is None else distribute_tensor(grad[name], mesh, placements)
+                    )
+                opt.step()
+
+        def full_tensor(tensor):
+            return tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
+
+        for saved, loaded in (([Replicate()], [Shard(0)]), ([Shard(0)], [Replicate()])):
+            reference = {name: torch.nn.Parameter(tensor.clone()) for name, tensor in full.items()}
+            opt_ref = optimizer(reference)
+            run(opt_ref, reference, grads)
+
+            before = {
+                name: torch.nn.Parameter(distribute_tensor(tensor, mesh, saved)) for name, tensor in full.items()
+            }
+            opt_before = optimizer(before)
+            run(opt_before, before, grads[:2], saved)
+            after = {
+                name: torch.nn.Parameter(distribute_tensor(param.detach().full_tensor(), mesh, loaded))
+                for name, param in before.items()
+            }
+            opt_after = optimizer(after)
+            opt_after.load_state_dict(copy.deepcopy(opt_before.state_dict()))
+            run(opt_after, after, grads[2:], loaded)
+
+            for name, param in after.items():
+                msg = f'{saved} -> {loaded}: {name}'
+                torch.testing.assert_close(
+                    param.detach().full_tensor(), reference[name].detach(), rtol=0, atol=0, msg=msg
+                )
+                state, state_ref = opt_after.state[param], opt_ref.state[reference[name]]
+                assert state.keys() == state_ref.keys(), msg
+                for key, value in state.items():
+                    if key != 'step':
+                        # the persisted buffers take the parameter's layout
+                        assert value.placements == param.placements, msg
+                    torch.testing.assert_close(full_tensor(value), state_ref[key], rtol=0, atol=0, msg=f'{msg} {key}')
+
+        # a state on another device mesh is not converted
+        other_mesh = init_device_mesh('cpu', (1, world_size))
+        params = {
+            name: torch.nn.Parameter(distribute_tensor(tensor, mesh, [Shard(0)])) for name, tensor in full.items()
+        }
+        opt = optimizer(params)
+        run(opt, params, grads[:1], [Shard(0)])
+        moved = {
+            name: torch.nn.Parameter(
+                distribute_tensor(param.detach().full_tensor(), other_mesh, [Replicate(), Shard(0)])
+            )
+            for name, param in params.items()
+        }
+        opt_moved = optimizer(moved)
+        opt_moved.load_state_dict(copy.deepcopy(opt.state_dict()))
+        for name, param in moved.items():
+            param.grad = distribute_tensor(grads[1][name], other_mesh, [Replicate(), Shard(0)])
+        with pytest.raises(ValueError, match="device mesh"):
+            opt_moved.step()
     finally:
         dist.destroy_process_group()

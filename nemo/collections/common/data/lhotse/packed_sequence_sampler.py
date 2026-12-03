@@ -671,6 +671,11 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
 def _check_constraint_type(constraint: Any) -> None:
     if not isinstance(constraint, MultimodalSamplingConstraint):
         raise TypeError(
-            "Packed sequence sampling requires a MultimodalSamplingConstraint, "
-            f"got {type(constraint).__name__}: {constraint!r}"
+            "Packed sequence sampling (use_packed_sequence_sampling) requires a MultimodalSamplingConstraint "
+            f"(use_multimodal_sampling), got {constraint!r}"
+        )
+    if not constraint.use_packed_sequence_sampling or constraint.batch_tokens is None:
+        raise ValueError(
+            "Packed sequence sampling requires use_packed_sequence_sampling=True and batch_tokens, "
+            f"got {constraint!r}"
         )

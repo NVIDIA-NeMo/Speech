@@ -1295,7 +1295,7 @@ def determine_sampling_constraint(
             )
     if config.batch_output_tokens is not None and not isinstance(constraint, MultimodalSamplingConstraint):
         raise ValueError(
-            f"batch_output_tokens={config.batch_output_tokens} needs packed sequence sampling "
+            f"batch_output_tokens={config.batch_output_tokens} requires packed sequence sampling "
             "(use_multimodal_sampling=True and use_packed_sequence_sampling=True, no two-dimensional buckets), "
             f"but this configuration selects {type(constraint).__name__}."
         )

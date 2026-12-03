@@ -732,7 +732,7 @@ To enable bucketing, set ``batch_size: null`` and use the following options:
   batching. Use this option only when the dataset and model preserve a
   padding-free representation through the expensive model path.
 
-* ``batch_output_tokens`` (packed sequence sampling only, any other sampler configuration raises) is a second cap of a packed batch
+* ``batch_output_tokens`` (packed sequence sampling only; setting it in any other configuration raises an error) is a second cap of a packed batch
   on the total number of output tokens, for encoder-decoder models whose decoder activations and loss grow with the targets:
   the ``answer_ids`` of cuts tokenized with a ``prompt_format``,
   the supervision ``tokens`` of cuts tokenized without one,

@@ -800,7 +800,7 @@ class TestPackedSamplerConstraintType:
         ids=lambda constraint: type(constraint).__name__,
     )
     def test_sampler_rejects_other_constraint_types(self, constraint, bucketed):
-        expected = f"requires a MultimodalSamplingConstraint, got {type(constraint).__name__}"
+        expected = f"requires a MultimodalSamplingConstraint .*, got {type(constraint).__name__}"
         with pytest.raises(TypeError, match=expected):
             if bucketed:
                 PackedSequenceDynamicBucketingSampler(_make_cuts(), constraint=constraint, duration_bins=[100])
@@ -808,8 +808,19 @@ class TestPackedSamplerConstraintType:
                 PackedSequenceDynamicCutSampler(_make_cuts(), constraint=constraint)
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("bucketed", [False, True])
+    @pytest.mark.parametrize("options", [{"batch_tokens": 10}, {"use_packed_sequence_sampling": True}])
+    def test_sampler_rejects_constraint_without_packed_token_budget(self, options, bucketed):
+        constraint = MultimodalSamplingConstraint(token_equivalent_duration=1.0, **options)
+        with pytest.raises(ValueError, match="requires use_packed_sequence_sampling=True and batch_tokens"):
+            if bucketed:
+                PackedSequenceDynamicBucketingSampler(_make_cuts(), constraint=constraint, duration_bins=[100])
+            else:
+                PackedSequenceDynamicCutSampler(_make_cuts(), constraint=constraint)
+
+    @pytest.mark.unit
     def test_batcher_and_bucketer_reject_other_constraint_types(self):
-        expected = "requires a MultimodalSamplingConstraint, got TimeConstraint"
+        expected = "requires a MultimodalSamplingConstraint .*, got TimeConstraint"
         with pytest.raises(TypeError, match=expected):
             ExactTokenBatcher(_make_cuts(), max_duration=10.0, packing_buffer_size=4)
         with pytest.raises(TypeError, match=expected):
@@ -826,15 +837,16 @@ class TestPackedSamplerConstraintType:
                 {"cuts_path": str(cuts_path), "batch_duration": 10.0, "use_packed_sequence_sampling": True}
             )
         )
-        with pytest.raises(TypeError, match="requires a MultimodalSamplingConstraint, got TimeConstraint"):
+        with pytest.raises(TypeError, match="requires a MultimodalSamplingConstraint .*, got TimeConstraint"):
             get_lhotse_sampler_from_config(config, global_rank=0, world_size=1)
 
     @pytest.mark.unit
     @pytest.mark.parametrize(
         "options",
         [
-            {"batch_duration": 10.0},
+            {"batch_duration": 10.0, "use_packed_sequence_sampling": False},
             {"batch_duration": 10.0, "use_bucketing": True, "num_buckets": 1, "bucket_duration_bins": [100.0]},
+            {"bucket_duration_bins": [100.0], "bucket_batch_size": [2]},
             {
                 "use_multimodal_sampling": True,
                 "token_equivalent_duration": 1.0,
@@ -843,7 +855,7 @@ class TestPackedSamplerConstraintType:
                 "bucket_batch_size": [2, 1],
             },
         ],
-        ids=["duration", "duration-buckets", "two-dimensional-buckets"],
+        ids=["duration", "duration-buckets", "fixed-bucket-sizes", "two-dimensional-buckets"],
     )
     def test_output_token_cap_without_packed_sampler_raises(self, tmp_path, options):
         cuts_path = tmp_path / "cuts.jsonl"
@@ -859,7 +871,7 @@ class TestPackedSamplerConstraintType:
                 }
             )
         )
-        with pytest.raises(ValueError, match="batch_output_tokens=9 needs packed sequence sampling"):
+        with pytest.raises(ValueError, match="batch_output_tokens=9 requires packed sequence sampling"):
             get_lhotse_sampler_from_config(config, global_rank=0, world_size=1, tokenizer=object())
 
 

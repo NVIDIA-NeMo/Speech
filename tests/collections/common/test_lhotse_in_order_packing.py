@@ -466,6 +466,38 @@ def test_legacy_shuffle_buffer_size_does_not_select_in_order_fill(tmp_path, size
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("size", "use_packed_sequence_sampling"),
+    [
+        ("7", True),
+        ("7", False),
+        ("${oc.env:NEMO_TEST_LEGACY_BUFFER_SIZE,7}", True),
+        ("${oc.env:NEMO_TEST_LEGACY_BUFFER_SIZE,7}", False),
+        # without packed sampling, the sampler itself reads the option and cannot resolve this key
+        ("${legacy_size}", True),
+    ],
+)
+def test_legacy_shuffle_buffer_size_is_read_as_the_schema_converts_it(
+    tmp_path, monkeypatch, size, use_packed_sequence_sampling
+):
+    monkeypatch.delenv("NEMO_TEST_LEGACY_BUFFER_SIZE", raising=False)
+    cuts_path = tmp_path / "cuts.jsonl"
+    _make_cuts((7.0, 4.0, 6.0, 3.0)).to_file(cuts_path)
+
+    # `legacy_size` is a key outside the schema, which an interpolation may still point to
+    config = _config(
+        cuts_path,
+        shuffle_buffer_size=size,
+        legacy_size=7,
+        use_packed_sequence_sampling=use_packed_sequence_sampling,
+    )
+
+    assert config.packing_buffer_size == 7
+    sampler, _ = get_lhotse_sampler_from_config(config, global_rank=0, world_size=1, tokenizer=object())
+    assert len(list(sampler)) > 0
+
+
+@pytest.mark.unit
 def test_in_order_fill_through_dataloader_with_tokenized_output_cap(tmp_path):
     text_path = tmp_path / "text.txt"
     text_path.write_text("a short answer\na much longer answer with many more words in it\n" * 4)

@@ -61,6 +61,7 @@ from nemo.collections.speechlm2.parts.ctc_timestamp_utils import (
     get_ctc_timestamp_aligner,
     merge_prepared_batches,
 )
+from nemo.core.classes.mixins import AccessMixin
 from nemo.core.utils.optional_libs import TRITON_AVAILABLE
 from nemo.utils import logging
 from tests.collections.asr.ctc_timestamp_test_utils import search_streams
@@ -2044,6 +2045,33 @@ def test_packed_diarization_head_matches_padded_forward_infer(pre_ln, dtype, tol
     encoder = _dense_head_pe_encoder(
         pre_ln=pre_ln, adapters=variant == "adapters", mask_future=variant == "causal"
     ).to(dtype)
+    _assert_packed_head_matches_padded(encoder, dtype, tolerance, adapter_grads=variant == "adapters")
+
+
+@pytest.mark.unit
+def test_packed_diarization_head_trains_adapters_whose_l2_loss_is_not_computed():
+    """Adapters with ``l2_lambda`` above zero train sequence-packed when the ``compute_adapter_loss`` access setting
+    turns their loss off, matching the padded head; with the loss on, the packed head refuses them."""
+    torch.manual_seed(0)
+    encoder = _dense_head_pe_encoder(adapters=True).double()
+    layers = encoder.diarization_model.transformer_encoder.layers
+    for layer in layers:
+        for name in ("speaker_linear", "speaker_attention"):
+            layer.adapter_layer[name].adapter_strategy.l2_lambda = 0.1
+    encoder.diarization_model.train()
+    embeddings = pack_encoder_output(torch.randn(2, 5, _DIAR_FC_D_MODEL, dtype=torch.float64), torch.tensor([5, 3]))
+    with pytest.raises(NotImplementedError, match="adapter 'speaker_linear'.*l2_lambda"):
+        encoder._diarization_head_packed(embeddings)
+
+    AccessMixin.update_access_cfg({"compute_adapter_loss": False})
+    try:
+        _assert_packed_head_matches_padded(encoder, torch.float64, 1e-12, adapter_grads=True)
+    finally:
+        layers[0].adapter_layer["speaker_linear"].access_cfg.pop("compute_adapter_loss", None)
+
+
+def _assert_packed_head_matches_padded(encoder, dtype, tolerance, adapter_grads=False):
+    """Packed head outputs and gradients over ``_HEAD_LENGTHS`` equal those of the padded head."""
     embeddings = pack_encoder_output(torch.randn(len(_HEAD_LENGTHS), 11, _DIAR_FC_D_MODEL, dtype=dtype), _HEAD_LENGTHS)
     inputs = embeddings.data.clone().requires_grad_()
     upstream = torch.randn(int(_HEAD_LENGTHS.sum()), _N_SPK, dtype=dtype)
@@ -2058,7 +2086,7 @@ def test_packed_diarization_head_matches_padded_forward_infer(pre_ln, dtype, tol
     torch.testing.assert_close(packed.data, padded, **close)
     torch.testing.assert_close(packed_grads[0], padded_grads[0], **close)
     assert packed_grads[1].keys() == padded_grads[1].keys() and len(padded_grads[1]) > 0
-    if variant == "adapters":
+    if adapter_grads:
         assert any("adapter_layer.speaker_attention" in name for name in packed_grads[1])
         assert any("adapter_layer.speaker_linear" in name for name in packed_grads[1])
     for name, grad in padded_grads[1].items():

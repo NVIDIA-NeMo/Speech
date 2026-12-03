@@ -157,8 +157,8 @@ class TransformerEncoderBlock(nn.Module, AttentionAdapterModuleMixin):
         """The block over token-flat states, each sequence attending only to itself.
 
         Enabled adapters run at the same places as in ``forward``, attention adapters within the sequences.
-        In training mode an adapter with an auxiliary L2 loss (``l2_lambda`` above zero) is refused:
-        that loss averages over padded batch rows.
+        An adapter whose strategy computes an auxiliary L2 loss is refused: that loss averages over padded
+        batch rows.
 
         Args:
             encoder_states: shape ``(T_total, hidden_size)``.
@@ -168,15 +168,17 @@ class TransformerEncoderBlock(nn.Module, AttentionAdapterModuleMixin):
         Returns:
             The output states, shape ``(T_total, hidden_size)``.
         """
-        if self.training:
-            for name in self.get_enabled_adapters():
-                strategy = self.adapter_layer[name].adapter_strategy
-                if isinstance(strategy, ResidualAddAdapterStrategy) and strategy.l2_lambda > 0.0:
-                    raise NotImplementedError(
-                        f"The auxiliary L2 loss of the adapter {name!r} (l2_lambda={strategy.l2_lambda}) averages "
-                        "over padded batch rows and has no sequence-packed form: set l2_lambda: 0 on its "
-                        "adapter_strategy."
-                    )
+        for name in self.get_enabled_adapters():
+            adapter = self.adapter_layer[name]
+            strategy = adapter.adapter_strategy
+            if isinstance(strategy, ResidualAddAdapterStrategy) and strategy.computes_auxiliary_loss(
+                adapter, module=self
+            ):
+                raise NotImplementedError(
+                    f"The auxiliary L2 loss of the adapter {name!r} (l2_lambda={strategy.l2_lambda}) averages "
+                    "over padded batch rows and has no sequence-packed form: set l2_lambda: 0 on its "
+                    "adapter_strategy."
+                )
         # the residual adds are in place like in the padded blocks
         if self.pre_ln:
             residual = encoder_states

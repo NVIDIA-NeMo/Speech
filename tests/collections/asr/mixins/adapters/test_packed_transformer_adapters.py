@@ -27,7 +27,7 @@ from nemo.collections.asr.parts.submodules.adapters.multi_head_attention_adapter
 )
 from nemo.collections.asr.parts.submodules.packed_attention import PackedAttentionContext
 from nemo.collections.common.parts import adapter_modules
-from nemo.core.classes.mixins import adapter_mixin_strategies
+from nemo.core.classes.mixins import AccessMixin, adapter_mixin_strategies
 
 HIDDEN = 16
 # adapter kind, adapter options
@@ -83,7 +83,7 @@ def _packed_forward(encoder: TransformerEncoderAdapter, states: torch.Tensor, le
 
 
 def _gradients(module: torch.nn.Module, inputs: torch.Tensor, loss: torch.Tensor) -> dict[str, torch.Tensor]:
-    names, parameters = zip(*module.named_parameters())
+    names, parameters = zip(*(item for item in module.named_parameters() if item[1].requires_grad))
     gradients = torch.autograd.grad(loss, (inputs,) + parameters)
     return dict(zip(("input",) + names, gradients))
 
@@ -237,6 +237,36 @@ class TestPackedTransformerAdapters:
         torch.testing.assert_close(
             _packed_forward(encoder, states, LENGTHS), _padded_forward(encoder, states, LENGTHS)
         )
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("kind", ["linear", "mha"])
+    @pytest.mark.parametrize("loss_off", ["access_cfg", "frozen"])
+    def test_auxiliary_l2_loss_that_the_strategy_skips_runs_in_training(self, kind, loss_off):
+        """With ``l2_lambda`` above zero the strategy computes no loss for an adapter when the
+        ``compute_adapter_loss`` access setting is off or the adapter is frozen: the packed form runs."""
+        torch.manual_seed(5)
+        encoder = _encoder()
+        states = torch.randn(len(LENGTHS), 9, HIDDEN, dtype=torch.float64, requires_grad=True)
+        without_adapter = _packed_forward(encoder.double().train(), states, LENGTHS).detach()
+        _add_adapter(encoder, "adapter_0", kind)
+        for layer in encoder.layers:
+            layer.adapter_layer["adapter_0"].adapter_strategy.l2_lambda = 0.1
+            if loss_off == "frozen":
+                layer.adapter_layer["adapter_0"].requires_grad_(False)
+        encoder.double().train()
+        if loss_off == "access_cfg":
+            AccessMixin.update_access_cfg({"compute_adapter_loss": False})
+        try:
+            packed = _packed_forward(encoder, states, LENGTHS)
+            padded = _padded_forward(encoder, states, LENGTHS)
+            packed_grads = _gradients(encoder, states, packed.square().sum())
+            padded_grads = _gradients(encoder, states, padded.square().sum())
+        finally:
+            encoder.layers[0].adapter_layer["adapter_0"].access_cfg.pop("compute_adapter_loss", None)
+        torch.testing.assert_close(packed, padded)
+        assert (packed - without_adapter).abs().max() > 1e-3
+        for name, gradient in packed_grads.items():
+            torch.testing.assert_close(gradient, padded_grads[name], msg=name)
 
     @pytest.mark.unit
     @pytest.mark.parametrize("kind", ["linear", "mha"])

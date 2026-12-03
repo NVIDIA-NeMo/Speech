@@ -1166,8 +1166,8 @@ def test_packed_sequence_sampler_rejects_single_example_over_budget():
 
 
 def test_packed_sequence_sampler_rejects_invalid_buffer_size():
-    with pytest.raises(ValueError, match="positive packing-buffer size"):
-        _make_sampler(_make_cuts(), packing_buffer_size=0)
+    with pytest.raises(ValueError, match="packing_buffer_size must be an integer"):
+        _make_sampler(_make_cuts(), packing_buffer_size=None)
 
 
 @pytest.mark.parametrize("use_bucketing", [False, True])

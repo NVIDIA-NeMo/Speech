@@ -743,20 +743,21 @@ To enable bucketing, set ``batch_size: null`` and use the following options:
   It needs tokenized examples, so pass a tokenizer with ``pretokenize: true`` (with or without ``prompt_format``);
   an untokenized example raises, and so does a single example above the cap, which ``max_tokens`` filters beforehand.
 
-* ``packing_policy: sequential`` (packed sequence sampling without bucketing only)
-  fills each batch in reading order and closes it before the first example that would exceed
+* ``packing_buffer_size: 0`` (or less; packed sequence sampling without bucketing only)
+  disables the best-fit pool:
+  each batch is filled in reading order and closed before the first example that would exceed
   ``batch_tokens``, ``batch_output_tokens`` or ``batch_size``.
-  The default ``best_fit`` may reorder examples to fill ``batch_tokens`` more closely.
-  It costs more sampling time per batch, noticeably so when ``batch_tokens`` counts audio samples.
+  This leaves more of ``batch_tokens`` empty than the best fit
+  unless the budget is much larger than the longest example.
   Unlike the sampler without ``use_packed_sequence_sampling``, which also batches in order,
   it counts the sum of lengths and never exceeds a cap.
-  A checkpoint resumes only under the policy it was saved with.
+  A checkpoint resumes with the ``packing_buffer_size`` it was saved with.
 
   .. code-block:: yaml
 
       use_multimodal_sampling: true
       use_packed_sequence_sampling: true
-      packing_policy: sequential
+      packing_buffer_size: 0
       batch_tokens: 60000
       batch_output_tokens: 30000
       batch_size: 1000

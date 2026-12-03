@@ -65,12 +65,11 @@ def _make_cuts(durations, token_counts=None):
 
 def _make_sampler(
     *cuts,
-    packing_policy="sequential",
     batch_tokens=10,
     batch_output_tokens=None,
     batch_size=None,
     quadratic_factor=None,
-    packing_buffer_size=4,
+    packing_buffer_size=0,
     drop_last=False,
     estimator=SECONDS_ESTIMATOR,
 ):
@@ -86,7 +85,6 @@ def _make_sampler(
             use_packed_sequence_sampling=True,
         ),
         packing_buffer_size=packing_buffer_size,
-        packing_policy=packing_policy,
         drop_last=drop_last,
         seed=0,
     )
@@ -159,7 +157,7 @@ def _config(cuts_path, **overrides):
 
 
 @pytest.mark.unit
-def test_sequential_policy_closes_batch_before_first_example_over_budget(tmp_path):
+def test_in_order_fill_closes_batch_before_first_example_over_budget(tmp_path):
     cuts_path = tmp_path / "cuts.jsonl"
     _make_cuts((7.0, 4.0, 6.0, 3.0)).to_file(cuts_path)
 
@@ -170,7 +168,7 @@ def test_sequential_policy_closes_batch_before_first_example_over_budget(tmp_pat
 
 
 @pytest.mark.unit
-def test_best_fit_policy_stays_the_default(tmp_path):
+def test_best_fit_stays_the_default(tmp_path):
     cuts_path = tmp_path / "cuts.jsonl"
     _make_cuts((7.0, 4.0, 6.0, 3.0)).to_file(cuts_path)
 
@@ -181,12 +179,11 @@ def test_best_fit_policy_stays_the_default(tmp_path):
             batch_tokens=10,
             use_packed_sequence_sampling=True,
         ),
-        packing_buffer_size=4,
     )
 
-    assert sampler.packing_policy == "best_fit"
+    assert sampler.packing_buffer_size > 0
     assert _batch_ids(list(sampler)) == _ids([[0, 3], [1, 2]])
-    explicit = _make_sampler(CutSet.from_jsonl_lazy(cuts_path), packing_policy="best_fit")
+    explicit = _make_sampler(CutSet.from_jsonl_lazy(cuts_path), packing_buffer_size=4)
     assert _batch_ids(list(explicit)) == _ids([[0, 3], [1, 2]])
 
 
@@ -203,8 +200,8 @@ def test_best_fit_policy_stays_the_default(tmp_path):
         (80, 25, 5, 30.0),
     ],
 )
-@pytest.mark.parametrize("packing_buffer_size", [1, 4, 64])
-def test_sequential_policy_matches_in_order_reference(
+@pytest.mark.parametrize("packing_buffer_size", [0, -1])
+def test_in_order_fill_matches_in_order_reference(
     tmp_path, batch_tokens, batch_output_tokens, batch_size, quadratic_factor, packing_buffer_size
 ):
     rng = random.Random(7)
@@ -228,7 +225,7 @@ def test_sequential_policy_matches_in_order_reference(
 
 
 @pytest.mark.unit
-def test_sequential_policy_at_sample_budgets(tmp_path):
+def test_in_order_fill_at_sample_budgets(tmp_path):
     # budgets in audio samples and target tokens, as a packed encoder-decoder training sets them
     rng = random.Random(11)
     durations = [rng.randint(1600, 640000) / SAMPLE_RATE for _ in range(400)]
@@ -250,7 +247,7 @@ def test_sequential_policy_at_sample_budgets(tmp_path):
 
 
 @pytest.mark.unit
-def test_sequential_policy_fills_a_budget_exactly(tmp_path):
+def test_in_order_fill_fills_a_budget_exactly(tmp_path):
     cuts_path = tmp_path / "cuts.jsonl"
     _make_cuts((6.0, 4.0, 5.0, 5.0, 1.0), (3, 3, 2, 4, 1)).to_file(cuts_path)
 
@@ -263,7 +260,7 @@ def test_sequential_policy_fills_a_budget_exactly(tmp_path):
 
 
 @pytest.mark.unit
-def test_sequential_policy_tuple_inputs(tmp_path):
+def test_in_order_fill_tuple_inputs(tmp_path):
     first_path = tmp_path / "first.jsonl"
     second_path = tmp_path / "second.jsonl"
     _make_cuts((7.0, 4.0, 6.0, 3.0)).to_file(first_path)
@@ -278,7 +275,7 @@ def test_sequential_policy_tuple_inputs(tmp_path):
 
 @pytest.mark.unit
 @pytest.mark.parametrize(("drop_last", "num_batches"), [(False, 3), (True, 2)])
-def test_sequential_policy_drop_last(tmp_path, drop_last, num_batches):
+def test_in_order_fill_drop_last(tmp_path, drop_last, num_batches):
     cuts_path = tmp_path / "cuts.jsonl"
     _make_cuts((5.0, 5.0, 4.0, 4.0, 5.0, 1.0)).to_file(cuts_path)
 
@@ -288,7 +285,7 @@ def test_sequential_policy_drop_last(tmp_path, drop_last, num_batches):
 
 
 @pytest.mark.unit
-def test_sequential_policy_rejects_single_example_over_budget(tmp_path):
+def test_in_order_fill_rejects_single_example_over_budget(tmp_path):
     cuts_path = tmp_path / "cuts.jsonl"
     _make_cuts((4.0, 11.0, 4.0)).to_file(cuts_path)
     iterator = iter(_make_sampler(CutSet.from_jsonl_lazy(cuts_path)))
@@ -299,7 +296,7 @@ def test_sequential_policy_rejects_single_example_over_budget(tmp_path):
 
 
 @pytest.mark.unit
-def test_sequential_policy_rejects_single_example_over_output_cap(tmp_path):
+def test_in_order_fill_rejects_single_example_over_output_cap(tmp_path):
     cuts_path = tmp_path / "cuts.jsonl"
     _make_cuts((4.0, 4.0), (2, 12)).to_file(cuts_path)
     iterator = iter(_make_sampler(CutSet.from_jsonl_lazy(cuts_path), batch_output_tokens=10))
@@ -310,7 +307,7 @@ def test_sequential_policy_rejects_single_example_over_output_cap(tmp_path):
 
 
 @pytest.mark.unit
-def test_sequential_policy_resume_keeps_the_deferred_example(tmp_path):
+def test_in_order_fill_resume_keeps_the_deferred_example(tmp_path):
     cuts_path = tmp_path / "cuts.jsonl"
     _make_cuts((7.0, 4.0, 6.0, 3.0, 2.0)).to_file(cuts_path)
     create_jsonl_index(cuts_path)
@@ -333,8 +330,8 @@ def test_sequential_policy_resume_keeps_the_deferred_example(tmp_path):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(("saved_policy", "first_batch"), [("sequential", [0]), ("best_fit", [0, 3])])
-def test_resume_under_another_policy_raises(tmp_path, saved_policy, first_batch):
+@pytest.mark.parametrize(("saved_size", "other_size"), [(0, 4), (4, 0)])
+def test_resume_continues_with_the_saved_buffer_size(tmp_path, saved_size, other_size):
     cuts_path = tmp_path / "cuts.jsonl"
     _make_cuts((7.0, 4.0, 6.0, 3.0, 2.0, 5.0)).to_file(cuts_path)
     create_jsonl_index(cuts_path)
@@ -342,25 +339,23 @@ def test_resume_under_another_policy_raises(tmp_path, saved_policy, first_batch)
     def make_source():
         return CutSet(LazyIndexedManifestIterator(cuts_path))
 
-    sampler = _make_sampler(make_source(), packing_policy=saved_policy, packing_buffer_size=4)
+    sampler = _make_sampler(make_source(), packing_buffer_size=saved_size)
     iterator = iter(sampler)
-    assert _batch_ids([next(iterator)]) == _ids([first_batch])
+    assert _batch_ids([next(iterator)]) == _ids([[0] if saved_size == 0 else [0, 3]])
     state = sampler.state_dict()
-    # a best-fit state stays loadable by a version without the option
-    assert state.get("packing_policy") == (None if saved_policy == "best_fit" else saved_policy)
+    remaining = _batch_ids(_drain(iterator))
 
-    other_policy = "best_fit" if saved_policy == "sequential" else "sequential"
-    resumed = _make_sampler(make_source(), packing_policy=other_policy, packing_buffer_size=2)
-    with pytest.raises(ValueError, match=f"saved with packing_policy='{saved_policy}'"):
-        resumed.load_state_dict(deepcopy(state))
+    # the saved buffer size replaces the configured one, as it does between two pool sizes
+    resumed = _make_sampler(make_source(), packing_buffer_size=other_size)
+    resumed.load_state_dict(deepcopy(state))
 
-    # the rejected state left the sampler as configured
-    assert (resumed.packing_policy, resumed.packing_buffer_size) == (other_policy, 2)
+    assert resumed.packing_buffer_size == saved_size
+    assert _batch_ids(_drain(iter(resumed))) == remaining
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("length", [0, 2.5])
-def test_sequential_policy_rejects_invalid_length_of_a_later_example(tmp_path, length):
+def test_in_order_fill_rejects_invalid_length_of_a_later_example(tmp_path, length):
     class Constraint(MultimodalSamplingConstraint):
         def measure_length(self, example):
             return length if example.id == "dummy-mono-cut-0001" else 3
@@ -370,7 +365,7 @@ def test_sequential_policy_rejects_invalid_length_of_a_later_example(tmp_path, l
     sampler = PackedSequenceDynamicCutSampler(
         CutSet.from_jsonl_lazy(cuts_path),
         constraint=Constraint(token_equivalent_duration=1.0, batch_tokens=10, use_packed_sequence_sampling=True),
-        packing_policy="sequential",
+        packing_buffer_size=0,
     )
 
     with pytest.raises(ValueError, match="Packed sequence sampling requires (positive|integer) token lengths"):
@@ -391,35 +386,13 @@ def test_sequential_policy_rejects_invalid_length_of_a_later_example(tmp_path, l
         ),
     ],
 )
-def test_sequential_policy_rejects_unsupported_constraints(constraint):
-    with pytest.raises(ValueError, match="packing_policy='sequential' requires a MultimodalSamplingConstraint"):
-        PackedSequenceDynamicCutSampler(_make_cuts((1.0,)), constraint=constraint, packing_policy="sequential")
+def test_in_order_fill_rejects_unsupported_constraints(constraint):
+    with pytest.raises(ValueError, match="packing_buffer_size=0 disables the pool.*requires a MultimodalSampling"):
+        PackedSequenceDynamicCutSampler(_make_cuts((1.0,)), constraint=constraint, packing_buffer_size=0)
 
 
 @pytest.mark.unit
-def test_top_level_packing_policy_is_rejected_in_multi_config(tmp_path):
-    cuts_path = tmp_path / "cuts.jsonl"
-    _make_cuts((7.0, 4.0, 6.0, 3.0)).to_file(cuts_path)
-    sub_config = OmegaConf.to_container(_config(cuts_path))
-    config = {
-        "multi_config": True,
-        "packing_policy": "sequential",
-        "seed": 0,
-        "shard_seed": 0,
-        "shuffle": False,
-        "num_workers": 0,
-        "first": sub_config,
-        "second": sub_config,
-    }
-
-    with pytest.raises(ValueError, match="packing_policy is not shared by the sub-configs"):
-        get_lhotse_dataloader_from_config(
-            config, global_rank=0, world_size=1, dataset=IdentityDataset(), tokenizer=object()
-        )
-
-
-@pytest.mark.unit
-def test_sequential_policy_through_dataloader_with_tokenized_output_cap(tmp_path):
+def test_in_order_fill_through_dataloader_with_tokenized_output_cap(tmp_path):
     text_path = tmp_path / "text.txt"
     text_path.write_text("a short answer\na much longer answer with many more words in it\n" * 4)
     create_spt_model(
@@ -447,7 +420,7 @@ def test_sequential_policy_through_dataloader_with_tokenized_output_cap(tmp_path
 
     def make_dataloader(batch_output_tokens):
         return get_lhotse_dataloader_from_config(
-            _config(cuts_path, packing_policy="sequential", pretokenize=True, batch_output_tokens=batch_output_tokens),
+            _config(cuts_path, packing_buffer_size=0, pretokenize=True, batch_output_tokens=batch_output_tokens),
             global_rank=0,
             world_size=1,
             dataset=IdentityDataset(),
@@ -467,43 +440,32 @@ def test_sequential_policy_through_dataloader_with_tokenized_output_cap(tmp_path
 
 
 @pytest.mark.unit
-def test_sequential_policy_from_config(tmp_path):
+def test_in_order_fill_from_config(tmp_path):
     cuts_path = tmp_path / "cuts.jsonl"
     _make_cuts((7.0, 4.0, 6.0, 3.0)).to_file(cuts_path)
 
     sampler, _ = get_lhotse_sampler_from_config(
-        _config(cuts_path, packing_policy="sequential"), global_rank=0, world_size=1, tokenizer=object()
+        _config(cuts_path, packing_buffer_size=0), global_rank=0, world_size=1, tokenizer=object()
     )
 
     assert type(sampler) is PackedSequenceDynamicCutSampler
-    assert sampler.packing_policy == "sequential"
+    assert sampler.packing_buffer_size == 0
     assert _batch_ids(list(sampler)) == _ids([[0], [1, 2], [3]])
 
     default, _ = get_lhotse_sampler_from_config(_config(cuts_path), global_rank=0, world_size=1, tokenizer=object())
-    assert default.packing_policy == "best_fit"
+    assert default.packing_buffer_size > 0
     assert _batch_ids(list(default)) == _ids([[0, 3], [1, 2]])
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    ("overrides", "message"),
-    [
-        ({"packing_policy": "in_order"}, "packing_policy must be one of"),
-        (
-            {"packing_policy": "sequential", "use_bucketing": True, "bucket_duration_bins": [5.0]},
-            "packing_policy='sequential': only 'best_fit' is available",
-        ),
-        (
-            {"packing_policy": "sequential", "use_packed_sequence_sampling": False},
-            "packing_policy='sequential': only 'best_fit' is available",
-        ),
-    ],
-)
-def test_packing_policy_rejects_unsupported_configurations(tmp_path, overrides, message):
+def test_in_order_fill_is_rejected_with_bucketing(tmp_path):
     cuts_path = tmp_path / "cuts.jsonl"
     _make_cuts((7.0, 4.0, 6.0, 3.0)).to_file(cuts_path)
 
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ValueError, match="packing_buffer_size must be positive"):
         get_lhotse_sampler_from_config(
-            _config(cuts_path, **overrides), global_rank=0, world_size=1, tokenizer=object()
+            _config(cuts_path, packing_buffer_size=0, use_bucketing=True, bucket_duration_bins=[5.0]),
+            global_rank=0,
+            world_size=1,
+            tokenizer=object(),
         )

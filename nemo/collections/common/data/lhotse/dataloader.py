@@ -131,9 +131,8 @@ class LhotseDataLoadingConfig:
     # total occupancy across all buckets.
     # Explicit legacy shuffle_buffer_size values are copied here during schema
     # merge; otherwise packed sampling uses DEFAULT_PACKING_BUFFER_SIZE candidates.
+    # Without bucketing, 0 or less disables the pool: each batch is then filled in reading order.
     packing_buffer_size: int | None = None
-    # Packed sampling without bucketing: "best_fit", or "sequential" to fill each batch in reading order.
-    packing_policy: str = "best_fit"
     concurrent_bucketing: bool = True  # fetches data in a background thread
     bucketing_2d_strict_mode: bool = True  # reduces padding by discarding significant outliers
     #   d. Other Lhotse sampling options.
@@ -767,11 +766,6 @@ def get_lhotse_dataloader_from_multi_config(
             "filter_duration_bins is not shared by the sub-configs of a multi_config setup; "
             "set it in each sub-config it should apply to."
         )
-    if top_level_config.get("packing_policy", "best_fit") != "best_fit":
-        raise ValueError(
-            "packing_policy is not shared by the sub-configs of a multi_config setup; "
-            "set it in each sub-config it should apply to."
-        )
 
     shared_opts = gather_shared_opts()
     dataset = configure_dataset_audio_loading(dataset, shared_opts.fault_tolerant_audio_loading)
@@ -1066,11 +1060,6 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
     )
 
     # 3. The sampler.
-    if config.packing_policy != "best_fit" and (config.use_bucketing or not config.use_packed_sequence_sampling):
-        raise ValueError(
-            f"packing_policy={config.packing_policy!r}: only 'best_fit' is available "
-            "with bucketing or without use_packed_sequence_sampling."
-        )
     if config.use_bucketing:
         # Bucketing. Some differences from NeMo's native bucketing:
         #    - we can tweak the number of buckets and bucket duration bins using the configuration
@@ -1123,7 +1112,6 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
             if packing_buffer_size is None:
                 packing_buffer_size = DEFAULT_PACKING_BUFFER_SIZE
             sampler_kwargs["packing_buffer_size"] = packing_buffer_size
-            sampler_kwargs["packing_policy"] = config.packing_policy
         else:
             sampler_kwargs["shuffle_buffer_size"] = config.shuffle_buffer_size
         sampler = sampler_cls(

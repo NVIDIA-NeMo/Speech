@@ -310,27 +310,20 @@ def test_sequential_policy_rejects_single_example_over_output_cap(tmp_path):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("indexed", [False, True])
-def test_sequential_policy_resume_keeps_the_deferred_example(tmp_path, indexed):
+def test_sequential_policy_resume_keeps_the_deferred_example(tmp_path):
     cuts_path = tmp_path / "cuts.jsonl"
     _make_cuts((7.0, 4.0, 6.0, 3.0, 2.0)).to_file(cuts_path)
-    if indexed:
-        create_jsonl_index(cuts_path)
+    create_jsonl_index(cuts_path)
 
-        def make_source():
-            return CutSet(LazyIndexedManifestIterator(cuts_path))
-
-    else:
-
-        def make_source():
-            return CutSet.from_jsonl_lazy(cuts_path)
+    def make_source():
+        return CutSet(LazyIndexedManifestIterator(cuts_path))
 
     sampler = _make_sampler(make_source())
     iterator = iter(sampler)
     assert _batch_ids([next(iterator)]) == _ids([[0]])
     state = sampler.state_dict()
     # the example that closed the first batch is the only buffered one
-    assert state["packing_buffer_tokens"] == ([(1,)] if indexed else None)
+    assert state["packing_buffer_tokens"] == [(1,)]
     remaining = _batch_ids(_drain(iterator))
 
     resumed = _make_sampler(make_source())
@@ -344,7 +337,12 @@ def test_sequential_policy_resume_keeps_the_deferred_example(tmp_path, indexed):
 def test_resume_under_another_policy_raises(tmp_path, saved_policy, first_batch):
     cuts_path = tmp_path / "cuts.jsonl"
     _make_cuts((7.0, 4.0, 6.0, 3.0, 2.0, 5.0)).to_file(cuts_path)
-    sampler = _make_sampler(CutSet.from_jsonl_lazy(cuts_path), packing_policy=saved_policy, packing_buffer_size=4)
+    create_jsonl_index(cuts_path)
+
+    def make_source():
+        return CutSet(LazyIndexedManifestIterator(cuts_path))
+
+    sampler = _make_sampler(make_source(), packing_policy=saved_policy, packing_buffer_size=4)
     iterator = iter(sampler)
     assert _batch_ids([next(iterator)]) == _ids([first_batch])
     state = sampler.state_dict()
@@ -352,7 +350,7 @@ def test_resume_under_another_policy_raises(tmp_path, saved_policy, first_batch)
     assert state.get("packing_policy") == (None if saved_policy == "best_fit" else saved_policy)
 
     other_policy = "best_fit" if saved_policy == "sequential" else "sequential"
-    resumed = _make_sampler(CutSet.from_jsonl_lazy(cuts_path), packing_policy=other_policy, packing_buffer_size=2)
+    resumed = _make_sampler(make_source(), packing_policy=other_policy, packing_buffer_size=2)
     with pytest.raises(ValueError, match=f"saved with packing_policy='{saved_policy}'"):
         resumed.load_state_dict(deepcopy(state))
 

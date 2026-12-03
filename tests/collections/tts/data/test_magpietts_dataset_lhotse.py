@@ -831,10 +831,11 @@ def _g2p_loader_cuts(dataset_class, num_cuts=6):
     return CutSet.from_cuts(fastcopy(template, id=f"g2p-{i}") for i in range(num_cuts))
 
 
-def _g2p_loader(dataset_class, mode):
+def _g2p_loader(dataset_class, mode, tmp_path):
     from unittest.mock import patch
 
     from nemo.collections.common.data.lhotse import get_lhotse_dataloader_from_config
+    from tests.collections.common.lhotse_indexed import as_indexed_cutset
 
     kwargs = _dataset_kwargs()
     kwargs.update(
@@ -871,7 +872,7 @@ def _g2p_loader(dataset_class, mode):
     # Note: the tokenizer is not set here; the dataset builds it lazily on its first read.
     with patch(
         "nemo.collections.common.data.lhotse.dataloader.read_cutset_from_config",
-        return_value=(_g2p_loader_cuts(dataset_class), False),
+        return_value=(as_indexed_cutset(_g2p_loader_cuts(dataset_class), tmp_path), False),
     ):
         return get_lhotse_dataloader_from_config(config, global_rank=0, world_size=1, dataset=dataset_class(**kwargs))
 
@@ -883,10 +884,10 @@ def _summarize_g2p_batch(batch):
 @pytest.mark.parametrize("restore_into", ["fresh_loader", "initialized_loader"])
 @pytest.mark.parametrize("mode", ["map", "iterable"])
 @pytest.mark.parametrize("dataset_class", [MagpieTTSLhotseDataset, MagpieTTSLhotseMultiturnDataset])
-def test_stateful_loader_restores_lazily_built_g2p_draws(dataset_class, mode, restore_into):
+def test_stateful_loader_restores_lazily_built_g2p_draws(dataset_class, mode, restore_into, tmp_path):
     torch.manual_seed(0)
-    uninterrupted = [_summarize_g2p_batch(batch) for batch in _g2p_loader(dataset_class, mode)]
-    loader = _g2p_loader(dataset_class, mode)
+    uninterrupted = [_summarize_g2p_batch(batch) for batch in _g2p_loader(dataset_class, mode, tmp_path)]
+    loader = _g2p_loader(dataset_class, mode, tmp_path)
     it = iter(loader)
     _ = next(it)
     state = loader.state_dict()
@@ -896,10 +897,10 @@ def test_stateful_loader_restores_lazily_built_g2p_draws(dataset_class, mode, re
     torch.manual_seed(1234)
     if restore_into == "fresh_loader":
         # The checkpoint is restored before the dataset has built its tokenizer.
-        resumed_loader = _g2p_loader(dataset_class, mode)
+        resumed_loader = _g2p_loader(dataset_class, mode, tmp_path)
     else:
         # The checkpoint is restored into a loader whose dataset already built (and bound) its tokenizer.
-        resumed_loader = _g2p_loader(dataset_class, mode)
+        resumed_loader = _g2p_loader(dataset_class, mode, tmp_path)
         _ = next(iter(resumed_loader))
     resumed_loader.load_state_dict(state)
     resumed = [_summarize_g2p_batch(batch) for batch in resumed_loader]

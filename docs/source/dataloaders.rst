@@ -1780,9 +1780,9 @@ optional ``lang``):
     pq.write_table(table, "shard_000.parquet")  # row-group stats kept by default
 
 The ``audio`` column must hold encoded audio bytes (or a struct with a
-``bytes`` field) and ``text`` must hold strings. Malformed rows always raise:
-a missing ``audio`` or ``text`` column, null or non-bytes audio, non-string
-text, or a negative or non-numeric ``duration``. Audio that fails to decode
+``bytes`` field). ``text`` is optional: a missing column or a null value gives
+no transcript. Malformed rows always raise: a missing ``audio`` column, null or
+non-bytes audio, or text that is not a string. Audio that fails to decode
 follows ``fault_tolerant_audio_loading``: ``true`` (default) skips the row with
 a warning, ``false`` raises. Random access by row index always raises.
 

@@ -731,6 +731,9 @@ To enable bucketing, set ``batch_size: null`` and use the following options:
   ``batch_tokens`` so an individual over-budget example is filtered before
   batching. Use this option only when the dataset and model preserve a
   padding-free representation through the expensive model path.
+  The size of that pool is ``packing_buffer_size`` (default 1024).
+  Without bucketing, a ``batch_size`` below it makes the selection of each batch far more expensive in time and host memory,
+  and a warning reports it; leave ``batch_size`` unset, or set it to at least ``packing_buffer_size``.
 
 * ``batch_output_tokens`` (packed sequence sampling only) is a second cap of a packed batch
   on the total number of output tokens, for encoder-decoder models whose decoder activations and loss grow with the targets:

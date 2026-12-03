@@ -14,7 +14,6 @@
 # limitations under the License.
 
 import io
-from decimal import Decimal
 
 import numpy as np
 import pandas as pd
@@ -201,22 +200,11 @@ def test_parquet_corrupt_audio_skipped_when_fault_tolerant(parquet_with_corrupt_
 @pytest.mark.parametrize(
     "make_columns,match",
     [
-        (
-            lambda: {"audio": pa.array([None], type=pa.binary())},
-            r"audio column 'audio' holds NoneType, expected bytes",
-        ),
+        (lambda: {"audio": pa.array([None], type=pa.binary())}, r"audio column 'audio' is null"),
         (lambda: {"audio": pa.array([1], type=pa.int64())}, r"audio column 'audio' holds int, expected bytes"),
-        (lambda: {"text": pa.array([None], type=pa.string())}, r"text column 'text' holds NoneType, expected str"),
-        (lambda: {"duration": [-1.0]}, r"duration column 'duration' holds -1.0, expected a non-negative number"),
-        (lambda: {"duration": [float("nan")]}, r"duration column 'duration' holds nan"),
-        (
-            lambda: {"duration": pa.array([Decimal("-0.10")], type=pa.decimal128(8, 2))},
-            r"holds Decimal\('-0.10'\)",
-        ),
-        (lambda: {"duration": ["0.1"]}, r"duration column 'duration' holds '0.1'"),
-        (lambda: {"duration": [True]}, r"duration column 'duration' holds True"),
+        (lambda: {"text": pa.array([1], type=pa.int64())}, r"text column 'text' holds int, expected str"),
     ],
-    ids=["null_audio", "int_audio", "null_text", "negative", "nan", "negative_decimal", "string", "bool"],
+    ids=["null_audio", "int_audio", "int_text"],
 )
 def test_parquet_malformed_row_always_raises(tmp_path, indexed, fault_tolerant, make_columns, match):
     # Row-level problems are not audio-decoding failures, so fault-tolerant audio loading never skips them.
@@ -236,35 +224,55 @@ def test_parquet_malformed_row_always_raises(tmp_path, indexed, fault_tolerant, 
 @pytest.mark.parametrize("indexed", [False, True])
 @pytest.mark.parametrize("fault_tolerant", [False, True])
 @pytest.mark.parametrize(
-    "make_duration",
-    [
-        lambda: pa.array([Decimal("0.10")], type=pa.decimal128(8, 2)),
-        lambda: pa.array([0], type=pa.int64()),
-        lambda: pa.array([0.1], type=pa.float64()),
-        lambda: pa.array([0.0], type=pa.float32()),
-        lambda: None,
-    ],
-    ids=["decimal", "int_zero", "float", "float32_zero", "omitted"],
+    "duration",
+    [0.1, -1.0, None, float("nan"), float("inf"), "0.1"],
+    ids=["valid", "negative", "null", "nan", "inf", "string"],
 )
-def test_parquet_valid_duration_values_are_accepted(tmp_path, indexed, fault_tolerant, make_duration):
-    # The cut duration always comes from the decoded audio; the duration column is only validated metadata.
-    duration = make_duration()
-    path = tmp_path / "valid_duration.parquet"
+def test_parquet_duration_column_is_not_validated(tmp_path, indexed, fault_tolerant, duration):
+    # The cut duration comes from the decoded audio; the duration column is only copied into ``cut.custom``.
+    path = tmp_path / "duration.parquet"
     buf = io.BytesIO()
     sf.write(buf, np.zeros(1600, dtype=np.float32), 16000, format='WAV')
-    table = {"audio": [buf.getvalue()], "text": ["x"]}
-    if duration is not None:
-        table["duration"] = duration
-    pq.write_table(pa.table(table), path)
+    pq.write_table(pa.table({"audio": [buf.getvalue()], "text": ["x"], "duration": [duration]}), path)
     it = _parquet_iterator(str(path), indexed=indexed, fault_tolerant_audio_loading=fault_tolerant)
-    cuts = list(it) if not indexed else [it[0]]
-    assert len(cuts) == 1
-    cut = cuts[0]
+    (cut,) = list(it)
     assert cut.duration == pytest.approx(0.1)
     assert cut.supervisions[0].duration == pytest.approx(0.1)
-    assert cut.load_audio().shape == (1, 1600)
-    if duration is not None:
-        assert cut.custom["duration"] == duration[0].as_py()
+    assert "duration" in cut.custom
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(not HAVE_PARQUET, reason="PyArrow required for this test")
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize("with_column", [False, True])
+def test_parquet_text_is_optional(tmp_path, indexed, with_column):
+    # Audio-only data loads; a missing text column or a null text value gives text=None.
+    path = tmp_path / "audio_only.parquet"
+    buf = io.BytesIO()
+    sf.write(buf, np.zeros(1600, dtype=np.float32), 16000, format='WAV')
+    table = {"audio": [buf.getvalue()] * 2}
+    if with_column:
+        table["text"] = pa.array(["x", None], type=pa.string())
+    pq.write_table(pa.table(table), path)
+    cuts = list(_parquet_iterator(str(path), indexed=indexed))
+    expected = ["x", None] if with_column else [None, None]
+    assert [c.supervisions[0].text for c in cuts] == expected
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(not HAVE_PARQUET, reason="PyArrow required for this test")
+@pytest.mark.parametrize("null", [None, float("nan"), pd.NA], ids=["none", "nan", "pd_na"])
+def test_parquet_null_cells_do_not_depend_on_pandas_version(tmp_path, null):
+    # Pandas 2 reads a null string or binary cell as None, pandas 3 as NaN.
+    path = tmp_path / "x.parquet"
+    buf = io.BytesIO()
+    sf.write(buf, np.zeros(1600, dtype=np.float32), 16000, format='WAV')
+    pq.write_table(pa.table({"audio": [buf.getvalue()], "text": ["x"]}), path)
+    it = _parquet_iterator(str(path))
+    cut = it._build_cut_from_row({"audio": buf.getvalue(), "text": null}, fallback_idx=0)
+    assert cut.supervisions[0].text is None
+    with pytest.raises(ParquetRowError, match=r"audio column 'audio' is null"):
+        it._build_cut_from_row({"audio": null, "text": "x"}, fallback_idx=0)
 
 
 @pytest.mark.unit
@@ -325,7 +333,7 @@ def test_parquet_loader_audio_policy(tmp_path, indexed, policy, malformed, monke
     )
     if malformed or policy is False:
         error = nemo_adapters.ParquetRowError if malformed else nemo_adapters.ParquetAudioDecodeError
-        reason = "audio column 'audio' holds NoneType" if malformed else "audio failed to decode"
+        reason = "audio column 'audio' is null" if malformed else "audio failed to decode"
         with pytest.raises(error, match=r"row 1 \(id='corrupt'\).*loader_policy\.parquet.*" + reason):
             list(loader)
     else:
@@ -342,27 +350,22 @@ def test_parquet_loader_audio_policy(tmp_path, indexed, policy, malformed, monke
 @pytest.mark.unit
 @pytest.mark.skipif(not HAVE_PARQUET, reason="PyArrow required for this test")
 @pytest.mark.parametrize("indexed", [False, True])
-@pytest.mark.parametrize("field", ["audio", "text"])
-def test_parquet_missing_column_raises_even_when_fault_tolerant(parquet_with_corrupt_row, indexed, field):
-    with pytest.raises(ParquetRowError, match=f"has no {field} column '{field}_col'"):
+def test_parquet_missing_audio_column_raises_even_when_fault_tolerant(parquet_with_corrupt_row, indexed):
+    with pytest.raises(ParquetRowError, match="has no audio column 'audio_col'"):
         list(
             _parquet_iterator(
-                parquet_with_corrupt_row,
-                **{f"{field}_field": f"{field}_col"},
-                indexed=indexed,
-                fault_tolerant_audio_loading=True,
+                parquet_with_corrupt_row, audio_field="audio_col", indexed=indexed, fault_tolerant_audio_loading=True
             )
         )
 
 
 @pytest.mark.unit
 @pytest.mark.skipif(not HAVE_PARQUET, reason="PyArrow required for this test")
-@pytest.mark.parametrize("field", ["audio", "text"])
-def test_parquet_missing_column_raises_on_every_metadata_query(parquet_with_corrupt_row, field):
-    # A failed schema check must not leave cached metadata behind that lets later queries bypass it.
-    it = _parquet_iterator(parquet_with_corrupt_row, **{f"{field}_field": f"{field}_col"}, indexed=False)
+def test_parquet_missing_audio_column_raises_on_every_metadata_query(parquet_with_corrupt_row):
+    # A failed schema check must not cache metadata that lets later queries skip it.
+    it = _parquet_iterator(parquet_with_corrupt_row, audio_field="audio_col", indexed=False)
     for _ in range(2):
-        with pytest.raises(ParquetRowError, match=f"has no {field} column '{field}_col'"):
+        with pytest.raises(ParquetRowError, match="has no audio column 'audio_col'"):
             len(it)
 
 

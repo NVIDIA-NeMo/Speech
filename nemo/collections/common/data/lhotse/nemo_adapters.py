@@ -16,14 +16,12 @@
 """Lhotse adapters for NeMo datasets including Parquet support."""
 
 import bisect
-import numbers
 import os
 import random
 import re
 import tarfile
 from collections.abc import Mapping, Sequence
 from contextlib import closing
-from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
 from typing import Generator, Iterable, List, Literal, Union
@@ -1567,6 +1565,8 @@ class LazyParquetIterator(IteratorNode):
             True skips the row with a warning. Malformed rows always raise
             :class:`ParquetRowError`. Random access (``__getitem__``) always raises.
 
+    A missing text column or a null text value gives a supervision with ``text=None``.
+
     Indexed mode reads one row group at a time on demand and caches the most
     recently used row group, so unshuffled or locality-friendly access patterns
     avoid repeated decompression.
@@ -1656,12 +1656,11 @@ class LazyParquetIterator(IteratorNode):
         raise IndexError(f"index {idx} out of range for parquet file with {self._total_rows} rows")
 
     def _check_required_columns(self, column_names: list[str]) -> None:
-        for kind, field in (("audio", self.audio_field), ("text", self.text_field)):
-            if field not in column_names:
-                raise ParquetRowError(
-                    f"Parquet file {self.path} has no {kind} column '{field}' (columns: {list(column_names)}). "
-                    f"Set '{kind}_field' to the {kind} column."
-                )
+        if self.audio_field not in column_names:
+            raise ParquetRowError(
+                f"Parquet file {self.path} has no audio column '{self.audio_field}' (columns: {list(column_names)}). "
+                "Set 'audio_field' to the audio column."
+            )
 
     def _build_cut_from_row(self, row: dict, fallback_idx: int, row_idx: int | None = None) -> Cut:
         """Build a Cut from a row.
@@ -1677,6 +1676,10 @@ class LazyParquetIterator(IteratorNode):
             audio_bytes = audio_data["bytes"]
         else:
             audio_bytes = audio_data
+        if _is_null(audio_bytes):
+            raise ParquetRowError(
+                self._row_error_message(row_idx, row_id, f"audio column '{self.audio_field}' is null")
+            )
         if not isinstance(audio_bytes, bytes):
             raise ParquetRowError(
                 self._row_error_message(
@@ -1687,29 +1690,16 @@ class LazyParquetIterator(IteratorNode):
                 )
             )
 
+        # A missing text column or a null value means no transcript.
         text = row.get(self.text_field)
-        if not isinstance(text, str):
+        if _is_null(text):
+            text = None
+        elif not isinstance(text, str):
             raise ParquetRowError(
                 self._row_error_message(
                     row_idx, row_id, f"text column '{self.text_field}' holds {type(text).__name__}, expected str"
                 )
             )
-        if self.duration_field in row:
-            duration = row[self.duration_field]
-            # Arrow decimals arrive as ``Decimal``, which is not ``numbers.Real``.
-            if (
-                isinstance(duration, bool)
-                or not isinstance(duration, (numbers.Real, Decimal))
-                or (isinstance(duration, Decimal) and duration.is_nan())
-                or not duration >= 0
-            ):
-                raise ParquetRowError(
-                    self._row_error_message(
-                        row_idx,
-                        row_id,
-                        f"duration column '{self.duration_field}' holds {duration!r}, expected a non-negative number",
-                    )
-                )
         language = row.get(self.lang_field, None)
         try:
             recording = Recording.from_bytes(data=audio_bytes, recording_id=row_id)
@@ -1967,3 +1957,17 @@ def _resolve_indexed_shard_seed(shard_seed, used: bool) -> int:
             "This warning is shown once per process."
         )
     return 0
+
+
+def _is_null(value) -> bool:
+    """Whether a Parquet cell is null. Pandas may give None, NaN or pd.NA depending on its version."""
+    import pandas as pd  # pyarrow's to_pandas() already requires pandas.
+
+    if value is None:
+        return True
+    if not pd.api.types.is_scalar(value):
+        return False
+    try:
+        return bool(pd.isna(value))
+    except (TypeError, ValueError):
+        return False

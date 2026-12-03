@@ -861,9 +861,9 @@ class EncDecMaskedTokenPredModel(SpeechEncDecSelfSupervisedModel):
             self.log(f"codebook_coverage_cb{n}", codebook_coverage[n].float())
             self.log(f"cumul_codebook_coverage_cb{n}", cumulative_codebook_coverage[n].float())
             self.log(f"cumul_codebook_entropy_cb{n}", cumulative_codebook_entropy[n].float())
-        self.log(f"codebook_coverage_avg", codebook_coverage.mean().float())
-        self.log(f"cumul_codebook_coverage_avg", cumulative_codebook_coverage.mean().float())
-        self.log(f"cumul_codebook_entropy_avg", cumulative_codebook_entropy.mean().float())
+        self.log("codebook_coverage_avg", codebook_coverage.mean().float())
+        self.log("cumul_codebook_coverage_avg", cumulative_codebook_coverage.mean().float())
+        self.log("cumul_codebook_entropy_avg", cumulative_codebook_entropy.mean().float())
 
     def _maybe_log_codebook_coverage(self, tokens, target_lengths, batch_idx):
         if not self.cfg.get("log_codebook_coverage", False):

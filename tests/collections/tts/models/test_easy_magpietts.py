@@ -668,11 +668,12 @@ def test_multiturn_lhotse_dataloader_omits_alignment_prior():
 
 
 @pytest.mark.parametrize("mode", ["map", "iterable"])
-def test_multiturn_lhotse_dataloader_resumes_random_context_slices(mode):
+def test_multiturn_lhotse_dataloader_resumes_random_context_slices(mode, tmp_path):
     """The multiturn loader must expose the dataset RNG to StatefulDataLoader so resumed batches match exactly."""
     from lhotse import CutSet
     from lhotse.utils import fastcopy
 
+    from tests.collections.common.lhotse_indexed import as_indexed_cutset
     from tests.collections.tts.data.test_magpietts_dataset_lhotse import _cached_codes, _memory_temporal_array
 
     with torch.device('cpu'):
@@ -697,7 +698,7 @@ def test_multiturn_lhotse_dataloader_resumes_random_context_slices(mode):
             # 40 codec frames of distinguishable context, so each read slices a random duration and offset.
             cut.context_codes = _memory_temporal_array(_cached_codes(num_frames=40, offset=i))
             cuts.append(cut)
-        cuts = CutSet.from_cuts(cuts)
+        cuts = as_indexed_cutset(CutSet.from_cuts(cuts), tmp_path)
         dataset_cfg = OmegaConf.create(
             {
                 'use_lhotse': True,

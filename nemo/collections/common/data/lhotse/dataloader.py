@@ -38,8 +38,14 @@ from lhotse.dataset import (
     make_worker_init_fn,
 )
 from lhotse.dataset.dataloading import resolve_seed
-from lhotse.dataset.sampling.base import CutSampler, SamplingConstraint, TimeConstraint
-from lhotse.lazy import IteratorNode, LazyFlattener, supports_graph_restore
+from lhotse.dataset.sampling.base import CutSampler, SamplingConstraint, TimeConstraint, has_graph_restorable_sources
+from lhotse.lazy import (
+    IteratorNode,
+    LazyFlattener,
+    LazyInfiniteApproximateMultiplexer,
+    LazyIteratorMultiplexer,
+    supports_graph_restore,
+)
 from lhotse.utils import fix_random_seed
 from omegaconf import DictConfig, OmegaConf
 
@@ -954,8 +960,16 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
         # With use_stateful_dataloader, the noise shards are shuffled with the data's shard_seed (unless noise_path
         # sets its own), so the noise order, and therefore the mixed audio, is reproducible and replayed exactly on
         # resume. Without it, the noise keeps its own default shard_seed, as before.
+        # A stateful loader also reads the noise once: the mixer draws indexed noise by random index, and only finite
+        # indexed noise lets Lhotse checkpoint the mixed cuts.
         noise_shard_seed = config.shard_seed if config.use_stateful_dataloader else None
-        noise = guess_parse_cutset(config.noise_path, shard_seed=noise_shard_seed)
+        if config.use_stateful_dataloader and _sets_max_open_streams(config.noise_path):
+            raise ValueError(_STATEFUL_NOISE_BLEND_ERROR)
+        noise = guess_parse_cutset(
+            config.noise_path, shard_seed=noise_shard_seed, force_finite=config.use_stateful_dataloader
+        )
+        if config.use_stateful_dataloader and _has_multiplexer(noise):
+            raise ValueError(_STATEFUL_NOISE_BLEND_ERROR)
         # make sure the noise is resampled to the same sample rate as the audio cuts
         noise = _mixable_noise(noise.resample(config.sample_rate))
         # preserve_id="left": a noisy cut keeps its source cut's ID. Otherwise Lhotse draws the ID from a
@@ -1108,6 +1122,15 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
             rank=0 if use_iterable_dataset else global_rank,
             world_size=1 if use_iterable_dataset else world_size,
             **sampler_kwargs,
+        )
+
+    # Lhotse 2.0 checkpoints samplers only over indexed lazy inputs. Fail here, before
+    # dataloader workers start, rather than at the first checkpoint save.
+    if config.use_stateful_dataloader and not has_graph_restorable_sources(sampler.cuts):
+        raise ValueError(
+            "use_stateful_dataloader=True requires indexed lazy inputs. Set indexed: true and build indexes "
+            "for every source, including noise_path, with scripts/dataloading/build_indexes.py, "
+            "or set use_stateful_dataloader: false for non-resumable streaming."
         )
 
     if use_iterable_dataset:
@@ -1609,6 +1632,32 @@ def _find_fixed_order_sources(node, randomized: bool, int_seed_origin: Optional[
     elif int_seed_origin is not None and not randomized:
         found.append(int_seed_origin)
     return found
+
+
+_STATEFUL_NOISE_BLEND_ERROR = (
+    "use_stateful_dataloader=True supports noise_path with a single indexed noise source: Lhotse cannot checkpoint "
+    "noise mixing from a blend of sources (several shar_path entries or input_cfg entries, or max_open_streams). "
+    "Merge the noise into one indexed manifest or Shar, or set use_stateful_dataloader: false."
+)
+
+
+def _sets_max_open_streams(noise_path) -> bool:
+    return isinstance(noise_path, (dict, DictConfig)) and noise_path.get("max_open_streams") is not None
+
+
+def _has_multiplexer(node) -> bool:
+    """Whether a CutSet graph interleaves (multiplexes) more than one source anywhere.
+
+    Concatenated sources, such as the manifest shards of one NeMo source (``LazyIteratorChain``), are not a blend.
+    """
+    if isinstance(node, CutSet):
+        node = node.data
+    if not isinstance(node, IteratorNode):
+        return False
+    children = list(node.iter_children())
+    if isinstance(node, (LazyIteratorMultiplexer, LazyInfiniteApproximateMultiplexer)) and len(children) > 1:
+        return True
+    return any(_has_multiplexer(child) for child in children)
 
 
 def _mixable_noise(noise: CutSet) -> CutSet:

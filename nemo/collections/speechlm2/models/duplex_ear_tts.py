@@ -539,8 +539,7 @@ class DuplexEARTTS(LightningModule, HFHubMixin):
         }
 
     def training_step(self, dataloader_iter):
-        # ``dataloader_iter`` signature -> Lightning selects ``_DataLoaderIterDataFetcher`` (no prefetch), which is
-        # required for exact checkpoint resumption with a stateful dataloader. See ``read_batch`` docstring.
+        # Taking ``dataloader_iter`` stops Lightning from prefetching, so a stateful dataloader resumes exactly.
         batch, batch_idx = read_batch(dataloader_iter, self)
         return self._training_step_batch(batch, batch_idx)
 
@@ -579,8 +578,7 @@ class DuplexEARTTS(LightningModule, HFHubMixin):
             **loss_dict,
         }
 
-        # batch_size kwarg is required by Lightning when training_step uses
-        # the ``dataloader_iter`` signature (it can't auto-infer otherwise).
+        # Lightning can't infer batch_size in ``dataloader_iter`` mode.
         self.log_dict(ans, on_step=True, batch_size=B)
         return ans
 
@@ -646,8 +644,7 @@ class DuplexEARTTS(LightningModule, HFHubMixin):
         weight_mean = sum_w / total_w_params if total_w_params > 0 else 0.0
 
         # direct float logging avoids device sync penalty
-        # batch_size=1: each statistic is one model-level observation per epoch, and Lightning requires an
-        # explicit batch_size with the ``dataloader_iter`` training_step signature.
+        # Lightning needs batch_size in ``dataloader_iter`` mode; each statistic is one value per epoch.
         self.log("weights/L2", weight_l2, on_epoch=True, sync_dist=True, batch_size=1)
         self.log("weights/RMS", weight_rms, on_epoch=True, sync_dist=True, batch_size=1)
         self.log("weights/max_abs", max_abs_w, on_epoch=True, sync_dist=True, batch_size=1)

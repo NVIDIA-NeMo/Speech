@@ -340,8 +340,7 @@ class DuplexSTTModel(LightningModule, HFHubMixin):
         return ans
 
     def training_step(self, dataloader_iter):
-        # ``dataloader_iter`` signature -> Lightning selects ``_DataLoaderIterDataFetcher`` (no prefetch), which is
-        # required for exact checkpoint resumption with a stateful dataloader. See ``read_batch`` docstring.
+        # Taking ``dataloader_iter`` stops Lightning from prefetching, so a stateful dataloader resumes exactly.
         batch, batch_idx = read_batch(dataloader_iter, self)
         return self._training_step_batch(batch, batch_idx)
 
@@ -451,8 +450,7 @@ class DuplexSTTModel(LightningModule, HFHubMixin):
         res["loss"] = (1.0 - self.cfg.get('text_to_text_loss_weight', 0.0)) * res.get(
             "audio_loss", 0.0
         ) + self.cfg.get('text_to_text_loss_weight', 0.0) * res.get("text_to_text_loss", 0.0)
-        # batch_size kwarg is required by Lightning when training_step uses
-        # the ``dataloader_iter`` signature (it can't auto-infer otherwise).
+        # Lightning can't infer batch_size in ``dataloader_iter`` mode.
         self.log_dict(res, on_step=True, batch_size=batch_size)
 
         return res

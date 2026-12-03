@@ -290,8 +290,7 @@ class DuplexS2SSpeechDecoderModel(LightningModule, HFHubMixin):
         }
 
     def training_step(self, dataloader_iter):
-        # ``dataloader_iter`` signature -> Lightning selects ``_DataLoaderIterDataFetcher`` (no prefetch), which is
-        # required for exact checkpoint resumption with a stateful dataloader. See ``read_batch`` docstring.
+        # Taking ``dataloader_iter`` stops Lightning from prefetching, so a stateful dataloader resumes exactly.
         batch, batch_idx = read_batch(dataloader_iter, self)
         return self._training_step_batch(batch, batch_idx)
 
@@ -335,8 +334,7 @@ class DuplexS2SSpeechDecoderModel(LightningModule, HFHubMixin):
             "num_frames": num_frames.to(torch.float32),  # avoid warning
             "padding_ratio": num_frames / (B * T),
         }
-        # batch_size kwarg is required by Lightning when training_step uses
-        # the ``dataloader_iter`` signature (it can't auto-infer otherwise).
+        # Lightning can't infer batch_size in ``dataloader_iter`` mode.
         self.log_dict(ans, on_step=True, batch_size=B)
         return ans
 

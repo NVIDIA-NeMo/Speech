@@ -218,8 +218,7 @@ class SALM(LightningModule, HFHubMixin):
         }
 
     def training_step(self, dataloader_iter):
-        # ``dataloader_iter`` signature -> Lightning selects ``_DataLoaderIterDataFetcher`` (no prefetch), which is
-        # required for exact checkpoint resumption with a stateful dataloader. See ``read_batch`` docstring.
+        # Taking ``dataloader_iter`` stops Lightning from prefetching, so a stateful dataloader resumes exactly.
         batch, batch_idx = read_batch(dataloader_iter, self)
         return self._training_step_batch(batch, batch_idx)
 
@@ -258,8 +257,7 @@ class SALM(LightningModule, HFHubMixin):
             "target_to_input_ratio": num_frames / (B * T),
             "padding_ratio": (batch["input_ids"] != self.text_pad_id).long().sum() / batch["input_ids"].numel(),
         }
-        # batch_size kwarg is required by Lightning when training_step uses
-        # the ``dataloader_iter`` signature (it can't auto-infer otherwise).
+        # Lightning can't infer batch_size in ``dataloader_iter`` mode.
         self.log("loss", loss, on_step=True, prog_bar=True, batch_size=B)
         self.log_dict({k: v for k, v in ans.items() if k != "loss"}, on_step=True, batch_size=B)
         return ans

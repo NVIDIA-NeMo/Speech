@@ -96,7 +96,7 @@ def test_unsized_iterable_limit_is_kept(dataset_cls, limit):
 @pytest.mark.unit
 @pytest.mark.parametrize("stage", ["train", "val"])
 def test_sized_iterable_without_batch_size_raises_actionable_error(stage):
-    with pytest.raises(ValueError, match=f"limit_{stage}_batches.*no 'batch_size'"):
+    with pytest.raises(ValueError, match=f"limit_{stage}_batches=.* needs 'batch_size'"):
         _set_limit(_SizedIterableDataset(100), batch_size=None, stage=stage)
     # An int limit doesn't need batch_size.
     trainer = _set_limit(_SizedIterableDataset(100), batch_size=None, stage=stage, **{f"limit_{stage}_batches": 5})

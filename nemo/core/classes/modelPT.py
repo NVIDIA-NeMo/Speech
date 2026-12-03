@@ -2151,29 +2151,26 @@ class ModelPT(LightningModule, Model):
         self, dataloader: Optional[torch.utils.data.DataLoader], batch_size: Optional[int], stage: str = "train"
     ) -> None:
         """
-        Convert a float ``trainer.limit_{stage}_batches`` into a number of batches for a sized ``IterableDataset``.
+        Convert a float ``trainer.limit_{stage}_batches`` into a batch count for a sized ``IterableDataset``.
 
-        The ``len()`` of a dataloader over a NeMo tarred ``IterableDataset`` is the number of samples rather than the
-        number of batches, which breaks the progress bar and epoch length. When ``limit_{stage}_batches`` is a float
-        (including the default 1.0), it is replaced by ``int(limit * ceil(len(dataset) / world_size / batch_size))``.
-        An int limit is assumed to be set deliberately and is kept.
+        A NeMo tarred dataset's ``len()`` counts samples, not batches. A float limit (default 1.0) becomes
+        ``int(limit * ceil(len(dataset) / world_size / batch_size))``. An int limit is kept.
 
-        Datasets without a length are left alone, and Lightning then treats the epoch length as unknown. This covers
-        datasets with no ``__len__`` (``TypeError``, e.g. Lhotse's ``IterableDatasetWrapper``) and those whose
-        ``__len__`` raises ``NotImplementedError`` (e.g. Hugging Face streaming datasets). Other errors propagate.
+        A dataset without a length (no ``__len__``, or ``__len__`` raises ``NotImplementedError``) is left alone;
+        Lightning then treats the epoch length as unknown.
 
         Args:
-            dataloader: The dataloader that was just set up; ``None`` or a map-style dataset is a no-op.
-            batch_size: The number of samples per batch, as configured for this dataloader.
-            stage: ``"train"`` or ``"val"``, selecting ``trainer.limit_train_batches`` or ``limit_val_batches``.
+            dataloader: The dataloader just set up; ``None`` or a map-style dataset is a no-op.
+            batch_size: Samples per batch for this dataloader.
+            stage: ``"train"`` or ``"val"``.
         """
         dataset = getattr(dataloader, 'dataset', None)
         if not isinstance(dataset, torch.utils.data.IterableDataset):
             return
         if self._trainer is None:
             logging.warning(
-                "Model Trainer was not set before constructing the dataset, incorrect number of "
-                f"{stage} batches will be used. Please set the trainer and rebuild the dataset."
+                f"No trainer is set, so the number of {stage} batches may be wrong. "
+                "Set the trainer and rebuild the dataset."
             )
             return
         attr = f"limit_{stage}_batches"
@@ -2184,14 +2181,12 @@ class ModelPT(LightningModule, Model):
             num_samples = len(dataset)
         except (TypeError, NotImplementedError):
             logging.info(
-                f"The {stage} dataset ({type(dataset).__name__}) has no length; "
-                f"keeping trainer.{attr}={limit} and letting Lightning treat the epoch length as unknown."
+                f"The {stage} dataset ({type(dataset).__name__}) has no length; keeping trainer.{attr}={limit}."
             )
             return
         if batch_size is None:
             raise ValueError(
-                f"Cannot convert trainer.{attr}={limit} into a number of batches for the sized {stage} dataset "
-                f"({type(dataset).__name__}): its config has no 'batch_size'. Set 'batch_size' in the {stage} "
-                f"dataset config, or set trainer.{attr} to an integer number of batches."
+                f"trainer.{attr}={limit} needs 'batch_size' in the {stage} dataset config. "
+                f"Set 'batch_size', or set trainer.{attr} to an integer."
             )
         setattr(self._trainer, attr, int(limit * math.ceil((num_samples / self.world_size) / batch_size)))

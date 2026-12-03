@@ -485,7 +485,7 @@ class TestEncDecCTCModel:
     def test_setup_training_data_lhotse_iterable_with_float_limit_train_batches(
         self, asr_model, tmp_path, limit_train_batches
     ):
-        # Lhotse's IterableDatasetWrapper has no length; setup used to crash calling len() on it.
+        # Lhotse's iterable dataset wrapper has no length, so setup must not call len() on it.
         cuts_path = tmp_path / "cuts.jsonl.gz"
         cuts = DummyManifest(CutSet, begin_id=0, end_id=4, with_data=True)
         for cut in cuts:

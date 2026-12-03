@@ -829,6 +829,39 @@ class TestPackedSamplerConstraintType:
         with pytest.raises(TypeError, match="requires a MultimodalSamplingConstraint, got TimeConstraint"):
             get_lhotse_sampler_from_config(config, global_rank=0, world_size=1)
 
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "options",
+        [
+            {"batch_duration": 10.0},
+            {"batch_duration": 10.0, "use_bucketing": True, "num_buckets": 1, "bucket_duration_bins": [100.0]},
+            {
+                "use_multimodal_sampling": True,
+                "token_equivalent_duration": 1.0,
+                "batch_tokens": 10,
+                "bucket_duration_bins": [[5, 10], [10, 20]],
+                "bucket_batch_size": [2, 1],
+            },
+        ],
+        ids=["duration", "duration-buckets", "two-dimensional-buckets"],
+    )
+    def test_output_token_cap_without_packed_sampler_raises(self, tmp_path, options):
+        cuts_path = tmp_path / "cuts.jsonl"
+        _make_cuts().to_file(cuts_path)
+        config = make_structured_with_schema_warnings(
+            OmegaConf.create(
+                {
+                    "cuts_path": str(cuts_path),
+                    "pretokenize": False,
+                    "use_packed_sequence_sampling": True,
+                    "batch_output_tokens": 9,
+                    **options,
+                }
+            )
+        )
+        with pytest.raises(ValueError, match="batch_output_tokens=9 needs packed sequence sampling"):
+            get_lhotse_sampler_from_config(config, global_rank=0, world_size=1, tokenizer=object())
+
 
 def _make_cuts_with_text(durations, texts):
     """Cuts whose single supervision carries ``texts[i]``, for tokenization with a prompt format."""

@@ -766,6 +766,15 @@ def get_lhotse_dataloader_from_multi_config(
             "filter_duration_bins is not shared by the sub-configs of a multi_config setup; "
             "set it in each sub-config it should apply to."
         )
+    # read through the schema, which converts the value as it does for a sub-config
+    parent_schema = OmegaConf.structured(LhotseDataLoadingConfig)
+    parent_schema.packing_buffer_size = top_level_config.get("packing_buffer_size")
+    parent_packing_buffer_size = parent_schema.packing_buffer_size
+    if parent_packing_buffer_size is not None and parent_packing_buffer_size <= 0:
+        raise ValueError(
+            f"packing_buffer_size={parent_packing_buffer_size} is not shared by the sub-configs of a multi_config "
+            "setup; set it in each sub-config that should fill its batches in reading order."
+        )
 
     shared_opts = gather_shared_opts()
     dataset = configure_dataset_audio_loading(dataset, shared_opts.fault_tolerant_audio_loading)
@@ -1060,6 +1069,16 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
     )
 
     # 3. The sampler.
+    if (
+        config.use_bucketing
+        and config.use_packed_sequence_sampling
+        and config.packing_buffer_size is not None
+        and config.packing_buffer_size <= 0
+    ):
+        raise ValueError(
+            f"packing_buffer_size={config.packing_buffer_size} fills packed batches in reading order, "
+            "which is not available with bucketing; set a positive size or disable bucketing."
+        )
     if config.use_bucketing:
         # Bucketing. Some differences from NeMo's native bucketing:
         #    - we can tweak the number of buckets and bucket duration bins using the configuration

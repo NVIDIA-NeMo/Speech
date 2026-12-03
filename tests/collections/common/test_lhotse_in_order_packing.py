@@ -532,14 +532,72 @@ def test_in_order_fill_from_config(tmp_path):
 
 
 @pytest.mark.unit
-def test_in_order_fill_is_rejected_with_bucketing(tmp_path):
+@pytest.mark.parametrize("size", [0, -1])
+@pytest.mark.parametrize(
+    "bucketing",
+    [
+        {"use_bucketing": True, "bucket_duration_bins": [5.0]},
+        {"bucket_duration_bins": [5.0]},
+        {"use_bucketing": True, "bucket_duration_bins": [[5, 5], [10, 10]], "bucket_batch_size": [2, 2]},
+        {"bucket_duration_bins": [[5, 5], [10, 10]], "bucket_batch_size": [2, 2]},
+    ],
+)
+def test_in_order_fill_is_rejected_with_bucketing(tmp_path, size, bucketing):
     cuts_path = tmp_path / "cuts.jsonl"
     _make_cuts((7.0, 4.0, 6.0, 3.0)).to_file(cuts_path)
 
-    with pytest.raises(ValueError, match="packing_buffer_size must be positive"):
+    with pytest.raises(ValueError, match=f"packing_buffer_size={size} fills.*not available with bucketing"):
         get_lhotse_sampler_from_config(
-            _config(cuts_path, packing_buffer_size=0, use_bucketing=True, bucket_duration_bins=[5.0]),
+            _config(cuts_path, packing_buffer_size=size, **bucketing),
             global_rank=0,
             world_size=1,
             tokenizer=object(),
         )
+
+
+def _multi_config(cuts_path, parent, first, second):
+    return {
+        "multi_config": True,
+        "seed": 0,
+        "shard_seed": 0,
+        "shuffle": False,
+        "num_workers": 0,
+        **parent,
+        "first": OmegaConf.to_container(_config(cuts_path, **first)),
+        "second": OmegaConf.to_container(_config(cuts_path, **second)),
+    }
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("size", [0, -1, "0"])
+def test_parent_level_in_order_fill_is_rejected_in_multi_config(tmp_path, size):
+    cuts_path = tmp_path / "cuts.jsonl"
+    _make_cuts((7.0, 4.0, 6.0, 3.0)).to_file(cuts_path)
+
+    with pytest.raises(ValueError, match=f"packing_buffer_size={size} is not shared by the sub-configs"):
+        get_lhotse_dataloader_from_config(
+            _multi_config(cuts_path, {"packing_buffer_size": size}, {}, {}),
+            global_rank=0,
+            world_size=1,
+            dataset=IdentityDataset(),
+            tokenizer=object(),
+        )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("parent", [{}, {"packing_buffer_size": None}, {"packing_buffer_size": "4"}])
+def test_multi_config_children_keep_their_own_buffer_size(tmp_path, parent):
+    cuts_path = tmp_path / "cuts.jsonl"
+    _make_cuts((7.0, 4.0, 6.0, 3.0)).to_file(cuts_path)
+
+    dataloader = get_lhotse_dataloader_from_config(
+        _multi_config(cuts_path, parent, {"packing_buffer_size": 0}, {"packing_buffer_size": 4}),
+        global_rank=0,
+        world_size=1,
+        dataset=IdentityDataset(),
+        tokenizer=object(),
+    )
+
+    # the in-order child starts with [0], the best-fit child with [0, 3]
+    first_batches = sorted([cut.id for cut in batch] for batch in list(dataloader)[:2])
+    assert first_batches == sorted(_ids([[0], [0, 3]]))

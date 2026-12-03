@@ -127,7 +127,8 @@ While reviewing:
 - **Tests**
   - A bug fix or behavior change needs a test that fails without the change. Run it against the base and PR revisions
     to confirm the regression coverage.
-  - The only exception is a trivial, obviously correct change off important paths. Name the exception in the summary.
+  - Exceptions are trivial, obviously correct changes off important paths and changes confined to `.github/workflows/`. Name the applicable exception in the summary.
+  - Workflow-only changes do not require committed regression tests. Validate syntax, run targeted command checks where practical, and report the results. Missing committed tests alone is not a blocking finding for these changes.
   - A change that preserves behavior needs no new test.
   - Test through the real path, such as `get_lhotse_dataloader_from_config`, with collation of at least two items.
   - New scripts and model paths get a functional test with a local `.nemo` and CI data.
@@ -329,7 +330,7 @@ maintainer needs to make.
 ## Severity
 
 - **Blocking:** wrong results, data loss, broken checkpoints or public APIs, an untested behavior change outside the
-  trivial exception under Tests, an optional dependency that breaks import, a missing DCO sign-off, or anything under
+  exceptions under Tests, an optional dependency that breaks import, a missing DCO sign-off, or anything under
   "Never approve".
 - **Should fix:** any other principle violation, including findings from Checks.
 - **Nitpick:** wording or readability not covered by the mandatory writing rules above. Label it optional.

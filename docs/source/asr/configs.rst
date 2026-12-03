@@ -436,6 +436,28 @@ specify the tokenizer if you want to use sub-word encoding instead of character-
 The encoder section includes the details about the Conformer-CTC encoder architecture. You may find more information in the
 config files and also :ref:`nemo.collections.asr.modules.ConformerEncoder <conformer-encoder-api>`.
 
+With ``fused_qkv: true`` in the ``self_attn`` block, each attention layer holds its query, key and value projections as one weight matrix.
+The layer computes the same function, and the weights of a checkpoint of either layout load into a model of the other.
+An optimizer that updates each weight matrix as a whole, such as ``muon`` (see :ref:`optimizers-label`), then updates the three as one matrix.
+For ``muon`` its ``3 * d_model`` rows must stay below ``adam_dim_threshold``.
+The block names the attention class of the chosen ``self_attention_model`` (``rel_pos``, ``abs_pos`` or ``rope``; local attention has no fused form):
+
+.. code-block:: yaml
+
+    model:
+      encoder:
+        _target_: nemo.collections.asr.modules.ConformerEncoder
+        self_attention_model: rel_pos
+        self_attn:
+          _target_: nemo.collections.asr.parts.submodules.multi_head_attention.RelPositionMultiHeadAttention
+          _partial_: true
+          fused_qkv: true
+
+``model.change_attention_model(self_attn=...)`` with the same block converts a loaded model in place.
+The optimizer state does not carry over between the layouts.
+The ``include`` and ``exclude`` filters of a partial initialization match the checkpoint's parameter names,
+so a fused projection is loaded or skipped as a whole.
+
 
 Conformer-Transducer
 ~~~~~~~~~~~~~~~~~~~~

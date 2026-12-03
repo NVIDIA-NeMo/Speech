@@ -1966,11 +1966,4 @@ def _is_null(value) -> bool:
     """Whether a Parquet cell is null. Pandas may give None, NaN or pd.NA depending on its version."""
     import pandas as pd  # pyarrow's to_pandas() already requires pandas.
 
-    if value is None:
-        return True
-    if not pd.api.types.is_scalar(value):
-        return False
-    try:
-        return bool(pd.isna(value))
-    except (TypeError, ValueError):
-        return False
+    return value is None or (pd.api.types.is_scalar(value) and bool(pd.isna(value)))

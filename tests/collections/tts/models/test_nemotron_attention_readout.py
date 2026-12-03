@@ -34,6 +34,13 @@ def test_readout_defaults_preserve_the_tts_random_generator_state():
         loss_weight=0.1,
         query_chunk_size=128,
         use_qk_adapters=False,
+        use_attended_values=False,
+        use_attention_composition=False,
+        composition_num_routes=4,
+        use_context_conditioning=False,
+        context_hidden_size=32,
+        use_language_conditioning=False,
+        languages=[],
         query_hidden_size=144,
         key_hidden_size=16,
     )
@@ -57,6 +64,174 @@ def test_loading_frozen_readout_teacher_preserves_tts_random_generator_and_cache
         assert model._get_timestamp_teacher() is teacher
     assert load.call_count == 1
     assert not teacher.calls
+
+
+@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
+def test_readout_text_context_pools_only_actual_context_text_and_detaches_it(dtype):
+    context = torch.arange(42, dtype=torch.float32).reshape(2, 7, 3).to(dtype).requires_grad_()
+    lengths, text_lengths = torch.tensor([5, 7]), torch.tensor([2, 0])
+    pooled = NemotronTTSBase._readout_text_context(context, lengths, text_lengths)
+    expected = torch.stack((context[0, 3:5].detach().float().mean(0), torch.zeros(3)))
+    torch.testing.assert_close(pooled, expected)
+    assert pooled.dtype == torch.float32 and not pooled.requires_grad
+    changed = context.detach().clone()
+    changed[0, :3] = -1000
+    changed[0, 5:] = 1000
+    changed[1] = 1000
+    torch.testing.assert_close(NemotronTTSBase._readout_text_context(changed, lengths, text_lengths), pooled)
+
+
+def test_composed_readout_uses_detached_context_text_without_a_language_registry():
+    model = _readout_model(use_attention_composition=True, use_context_conditioning=True)
+    with (
+        patch(MAPPING, side_effect=_anchors),
+        patch.object(
+            model.attention_readout, 'prepare_request', wraps=model.attention_readout.prepare_request
+        ) as prepare,
+    ):
+        output = model.process_batch(**_inputs(model), timestamp_batch=_batch(), mode='val')
+    request = prepare.call_args.args[0]
+    assert request.text_context.shape == (1, model.cfg.embedding_dim)
+    assert not request.text_context.requires_grad
+    assert model.attention_readout.languages == ()
+    output.attention_readout_loss.backward()
+    assert any(
+        parameter.grad is not None and torch.isfinite(parameter.grad).all()
+        for name, parameter in model.attention_readout.named_parameters()
+        if 'context_' in name
+    )
+    assert all(
+        parameter.grad is None
+        for name, parameter in model.named_parameters()
+        if not name.startswith('attention_readout.')
+    )
+
+
+def test_composed_readout_phoneme_positions_use_consumed_inputs_delays_and_response_bounds():
+    model = _readout_model(use_attention_composition=True)
+    model.phoneme_tokenizer = SimpleNamespace(pad=0, bos_token_id=1, eos_token_id=2)
+    model.phoneme_stacking_factor = 1
+    tokens = torch.tensor([[[1, 4, 0, 2, 1, 5, 6, 2]]])
+    targets = [
+        dict(batch_index=0, turn_index=i, start_frame=start, end_frame=end)
+        for i, (start, end) in enumerate(((0, 4), (4, 8)))
+    ]
+    positions = model._readout_phoneme_positions(targets, tokens, torch.tensor([7]), torch.tensor([9]))
+    assert positions[0, 0].tolist() == [10]
+    assert positions[0, 1].tolist() == [14, 15]
+    assert model._readout_phoneme_positions(targets, tokens, torch.tensor([8]), torch.tensor([9]), dropped=True) == {}
+
+
+def test_composed_readout_maps_two_stacked_phoneme_turns_from_the_original_loader_clock():
+    model = _readout_model(use_attention_composition=True)
+    _enable_test_phonemes(model)
+    model.phoneme_stacking_factor = 2
+    raw = torch.tensor([[[1, 4, 5, 2, 0, 0, 1, 6, 7, 2, 0, 0]]])
+    tokens, lengths = model.stack_codes(raw, torch.tensor([12]), 1, 2, 2, 1)
+    targets = [
+        dict(batch_index=0, turn_index=i, start_frame=start, end_frame=end)
+        for i, (start, end) in enumerate(((0, 6), (6, 12)))
+    ]
+    assert model._phoneme_content_mask(tokens).nonzero()[:, 1].tolist() == [1, 4]
+    positions = model._readout_phoneme_positions(targets, tokens, lengths, torch.tensor([9]))
+    assert positions[0, 0].tolist() == [10]
+    assert positions[0, 1].tolist() == [13]
+
+
+def test_composed_readout_excludes_phoneme_stacks_crossing_a_response_boundary():
+    model = _readout_model(use_attention_composition=True)
+    _enable_test_phonemes(model)
+    model.phoneme_stacking_factor = 2
+    raw = torch.tensor([[[1, 4, 5, 6, 7, 2]]])
+    tokens, lengths = model.stack_codes(raw, torch.tensor([6]), 1, 2, 2, 1)
+    targets = [
+        dict(batch_index=0, turn_index=i, start_frame=start, end_frame=end)
+        for i, (start, end) in enumerate(((0, 2), (2, 6)))
+    ]
+    positions = model._readout_phoneme_positions(targets, tokens, lengths, torch.tensor([9]))
+    assert positions[0, 0].numel() == 0
+    assert positions[0, 1].tolist() == [11]
+
+
+@pytest.mark.parametrize('corruption_mode', [None, 'repeat_skip'])
+def test_composed_readout_training_passes_actual_phoneme_inputs_to_the_attention_request(corruption_mode):
+    model = _readout_model(use_attention_composition=True)
+    _enable_test_phonemes(model)
+    inputs = _inputs(model)
+    inputs.update(phoneme_tokens=torch.tensor([[1, 4, 5, 0, 2]]), phoneme_tokens_lens=torch.tensor([5]))
+    original = model.prepare_phoneme_channel_embeddings
+
+    def prepare(*args, **kwargs):
+        result = list(original(*args, **kwargs))
+        result[-1] = corruption_mode
+        return tuple(result)
+
+    with (
+        patch(MAPPING, side_effect=_anchors),
+        patch.object(model, 'prepare_phoneme_channel_embeddings', side_effect=prepare),
+        patch.object(model, 'forward', wraps=model.forward) as forward,
+        patch.object(model, '_readout_phoneme_positions', wraps=model._readout_phoneme_positions) as positions,
+    ):
+        output = model.process_batch(**inputs, timestamp_batch=_batch(), mode='val')
+    request = forward.call_args.kwargs['attention_readout']
+    delay = int(positions.call_args.args[3][0])
+    assert len(request.turns) == 1
+    if corruption_mode == 'repeat_skip':
+        assert request.turns[0].intermediate_positions is None
+    else:
+        assert request.turns[0].intermediate_positions.tolist() == [delay + 1, delay + 2]
+    layers = sum(layer.block_type == 'attention' for layer in model.decoder.layers)
+    assert model.attention_readout.num_channels == layers * model.decoder.config.num_attention_heads + 4 * (layers - 1)
+    output.attention_readout_loss.backward()
+    assert all(parameter.grad is not None for parameter in model.attention_readout.parameters())
+
+
+@pytest.mark.parametrize('input_token,expected', [(0, False), (1, False), (2, False), (4, True)])
+def test_streaming_composition_marks_the_phoneme_actually_consumed_before_predictions(input_token, expected):
+    model = _readout_model(use_attention_composition=True)
+    _enable_test_phonemes(model)
+    model.configure_timestamps(enabled=True)
+    state = _init_stream(model)
+    with torch.inference_mode():
+        state.context_position.copy_(state.full_context_lens)
+        state.turn_text_tokens_seen.fill_(20)
+        state.text_tokens_seen.fill_(20)
+        state.phoneme_steps.fill_(1)
+        state.phoneme_stream_ended.zero_()
+        state.phoneme_eos_detected.zero_()
+        state.finished.zero_()
+        state.last_phoneme_tokens = torch.full((2, 1), input_token)
+        _, _, needs_phoneme, _ = model._prepare_streaming_input(state, None, False)
+    assert needs_phoneme.all()
+    assert state.timestamp_phoneme_input.tolist() == [expected, expected]
+    assert state.last_phoneme_tokens.eq(input_token).all()
+
+
+def test_four_route_streaming_composition_warms_its_cache_before_audio_and_resets_only_alignment_state():
+    model = _readout_model(use_attention_composition=True, use_context_conditioning=True)
+    _enable_test_phonemes(model)
+    model.configure_timestamps(enabled=True)
+    state = _init_stream(model)
+    state.config.training_mode = TrainingMode('streaming', 0, 4, 0)
+    codes = torch.zeros(2, model.num_audio_codebooks * model.frame_stacking_factor, dtype=torch.long)
+    warmed_before_audio = False
+    with (
+        patch.object(model, '_predict_phoneme_tokens', return_value=torch.full((2, 1), 4)),
+        patch.object(model, '_predict_audio_codes', return_value=(codes, codes)),
+    ):
+        for token in range(7, 13):
+            previous_length = state.cache_seq_len
+            state, audio_codes, _ = model.streaming_step(state, torch.full((2,), token))
+            assert state.cache_seq_len == previous_length + 1
+            warmed_before_audio |= bool(state.timestamp_session._composition_cache) and audio_codes is None
+    assert warmed_before_audio and state.timestamp_session._composition_cache
+    layers = sum(layer.block_type == 'attention' for layer in model.decoder.layers)
+    assert model.attention_readout.num_channels == layers * model.decoder.config.num_attention_heads + 4 * (layers - 1)
+    cache, length = state.past_key_values, state.cache_seq_len
+    model.reset_timestamp_turn(state)
+    assert not state.timestamp_session._composition_cache
+    assert state.past_key_values is cache and state.cache_seq_len == length
+    assert not model._timestamp_teacher.calls
 
 
 @pytest.mark.parametrize('detach_inputs', [True, False])
@@ -92,10 +267,14 @@ def test_readout_loss_gradient_isolation_is_configurable_for_all_backbone_attent
             assert parameter.grad.flatten(1).abs().sum(-1).gt(0).all()
 
 
-@pytest.mark.parametrize('qk_adapters', [False, True])
+@pytest.mark.parametrize('qk_adapters,use_attended_values', [(False, False), (True, False), (False, True)])
 @pytest.mark.parametrize('freeze_tts', [False, True])
-def test_bf16_true_readout_retains_finite_fp32_loss_and_detached_backbone(qk_adapters, freeze_tts):
-    model = _readout_model(qk_adapters=qk_adapters, freeze_tts=freeze_tts).to(dtype=torch.bfloat16)
+def test_bf16_true_readout_retains_finite_fp32_loss_and_detached_backbone(
+    qk_adapters, use_attended_values, freeze_tts
+):
+    model = _readout_model(qk_adapters=qk_adapters, use_attended_values=use_attended_values, freeze_tts=freeze_tts).to(
+        dtype=torch.bfloat16
+    )
     with patch(MAPPING, side_effect=_anchors):
         output = model.process_batch(**_inputs(model), timestamp_batch=_batch(), mode='val')
     assert output.attention_readout_loss.dtype == torch.float32 and torch.isfinite(output.attention_readout_loss)
@@ -452,6 +631,60 @@ def test_dense_readout_targets_recover_packed_turns_and_apply_context_and_speech
     assert all(turn.band_width is None for turn in request.turns)
 
 
+@pytest.mark.parametrize('freeze_tts', [False, True])
+def test_language_conditioned_readout_keeps_singleturn_language_and_detached_tts_gradients(freeze_tts):
+    model = _readout_model(
+        use_attended_values=True,
+        use_language_conditioning=True,
+        languages=['en', 'pt'],
+        freeze_tts=freeze_tts,
+    ).to(dtype=torch.bfloat16)
+    batch = _batch()
+    batch['languages'] = ['pt-BR']
+    with (
+        patch(MAPPING, side_effect=_anchors),
+        patch.object(model, 'forward', wraps=model.forward) as forward,
+        patch.object(model.attention_readout, 'forward', wraps=model.attention_readout.forward) as readout,
+    ):
+        output = model.process_batch(**_inputs(model), timestamp_batch=batch, mode='val')
+    request = forward.call_args.kwargs['attention_readout']
+    assert all(turn.language == 'pt-BR' for turn in request.turns)
+    assert readout.call_args.kwargs['request'] is request
+    assert output.attention_readout_loss.dtype == torch.float32
+    assert torch.isfinite(output.attention_readout_loss)
+    (output.loss if freeze_tts else output.attention_readout_loss).backward()
+    assert any(_nonzero(parameter.grad) for parameter in model.attention_readout.parameters())
+    assert all(
+        parameter.grad is None
+        for name, parameter in model.named_parameters()
+        if not name.startswith('attention_readout.')
+    )
+
+
+def test_packed_readout_languages_use_turn_metadata_then_sample_fallback():
+    model = _readout_model(
+        multiturn=True, use_attended_values=True, use_language_conditioning=True, languages=['en', 'pt']
+    )
+    turns = []
+    inputs = _inputs(model)
+    inputs.update(
+        text=_packed_text(model, timestamp_turns=turns, fractional=True),
+        text_lens=torch.tensor([15]),
+        audio_codes=torch.zeros(1, 2, 15, dtype=torch.long),
+        audio_codes_lens=torch.tensor([15]),
+        context_text_tokens=torch.empty(1, 0, dtype=torch.long),
+        context_text_tokens_lens=torch.tensor([0]),
+    )
+    turns[0]['language'] = 'en'
+    turns[1].pop('language', None)
+    batch = dict(audio=torch.zeros(1, 120), audio_lens=torch.tensor([120]), timestamp_turns=[turns], languages=['pt'])
+    with patch(MAPPING, side_effect=_anchors), patch.object(model, 'forward', wraps=model.forward) as forward:
+        model.process_batch(**inputs, timestamp_batch=batch, mode='val')
+    request = forward.call_args.kwargs['attention_readout']
+    assert [turn.language for turn in request.turns] == ['en', 'pt']
+    assert model._timestamp_teacher.calls[0]['languages'] == ['en', 'pt']
+
+
 @pytest.mark.parametrize('reason', ['teacher', 'mapping', 'cropped', 'dropout'])
 @pytest.mark.parametrize('qk_adapters', [False, True])
 @pytest.mark.parametrize('freeze_tts', [False, True])
@@ -507,10 +740,12 @@ def test_disabled_readout_invokes_neither_teacher_nor_readout_capture():
 
 
 @pytest.mark.parametrize('use_cfg', [False, True])
-@pytest.mark.parametrize('qk_adapters', [False, True])
-def test_passive_streaming_readout_returns_incremental_frames_without_asr_or_audio_changes(use_cfg, qk_adapters):
+@pytest.mark.parametrize('qk_adapters,use_attended_values', [(False, False), (True, False), (False, True)])
+def test_passive_streaming_readout_returns_incremental_frames_without_asr_or_audio_changes(
+    use_cfg, qk_adapters, use_attended_values
+):
     baseline = _readout_model(enabled=False).eval()
-    observed = _readout_model(qk_adapters=qk_adapters).eval()
+    observed = _readout_model(qk_adapters=qk_adapters, use_attended_values=use_attended_values).eval()
     with torch.no_grad():
         for adapter in observed.attention_readout.qk_adapters:
             adapter.query_up.normal_(std=0.02)
@@ -536,12 +771,48 @@ def test_passive_streaming_readout_returns_incremental_frames_without_asr_or_aud
             if results[0][1] is not None:
                 torch.testing.assert_close(results[1][1], results[0][1], atol=0, rtol=0)
     assert readout.call_count > 0
-    assert (prepare.call_count > 0) is qk_adapters
+    assert prepare.call_count > 0
     frames = observed.drain_timestamp_frames(states[1])
     assert frames and all(frame['batch_index'] < 2 for frame in frames)
     assert observed.drain_timestamp_frames(states[1]) == []
     assert all(frame['end'] >= frame['start'] for frame in frames)
     assert not observed._timestamp_teacher.calls
+
+
+def test_streaming_readout_languages_are_retained_and_can_change_without_resetting_the_cache():
+    model = _readout_model(use_attended_values=True, use_language_conditioning=True, languages=['en', 'pt']).eval()
+    model.configure_timestamps(enabled=True)
+    state = model.streaming_init(
+        context_text_tokens=torch.tensor([[3, 4], [5, 6]]),
+        context_text_tokens_lens=torch.tensor([2, 2]),
+        context_audio_codes=torch.zeros(2, 2, 2, dtype=torch.long),
+        context_audio_codes_lens=torch.tensor([2, 2]),
+        languages=['en', 'pt'],
+    )
+    with patch.object(model.attention_readout, 'forward', wraps=model.attention_readout.forward) as readout:
+        for token in (7, 8, 9):
+            state, *_ = model.streaming_step(state, torch.full((2,), token))
+        request = readout.call_args.kwargs['request']
+        assert {turn.batch_index: turn.language for turn in request.turns} == {0: 'en', 1: 'pt'}
+        cache = state.past_key_values
+        length = state.cache_seq_len
+        state, *_ = model.streaming_step(state, torch.full((2,), 10), languages=['pt', 'en'])
+        request = readout.call_args.kwargs['request']
+        assert {turn.batch_index: turn.language for turn in request.turns} == {0: 'pt', 1: 'en'}
+        assert state.past_key_values is cache and state.cache_seq_len == length + 1
+        state, *_ = model.streaming_step(state, torch.full((2,), 11))
+        assert state.timestamp_languages == ('pt', 'en')
+    assert not model._timestamp_teacher.calls
+
+
+@pytest.mark.parametrize('languages', ['en', [], ['en'], ['en', 1]])
+def test_streaming_readout_language_updates_require_one_optional_code_per_batch_row(languages):
+    state = SimpleNamespace(config=SimpleNamespace(batch_size=2), timestamp_languages=('en', 'pt'))
+    with pytest.raises(ValueError, match='one language code'):
+        NemotronTTSBase._set_timestamp_languages(state, languages)
+    assert state.timestamp_languages == ('en', 'pt')
+    NemotronTTSBase._set_timestamp_languages(state, None)
+    assert state.timestamp_languages == ('en', 'pt')
 
 
 @pytest.mark.parametrize('freeze_tts', [False, True])
@@ -572,6 +843,20 @@ def test_policy_scoring_and_unrecorded_streaming_do_not_capture_readout_features
         ('query_chunk_size', -1),
         ('use_qk_adapters', 'true'),
         ('use_qk_adapters', 1),
+        ('use_attended_values', 'true'),
+        ('use_attended_values', 1),
+        ('use_attention_composition', 'true'),
+        ('use_attention_composition', 1),
+        ('composition_num_routes', 0),
+        ('composition_num_routes', True),
+        ('use_context_conditioning', 'true'),
+        ('use_context_conditioning', 1),
+        ('context_hidden_size', 0),
+        ('context_hidden_size', True),
+        ('use_language_conditioning', 'true'),
+        ('use_language_conditioning', 1),
+        ('languages', 'en'),
+        ('languages', 1),
         ('query_hidden_size', 0),
         ('query_hidden_size', True),
         ('key_hidden_size', -1),
@@ -679,7 +964,20 @@ def test_readout_waveform_requirements_are_available_before_modelpt_constructs_d
         assert dataset.call_args.kwargs['load_cached_codes_if_available'] is False
 
 
-def _readout_model(*, enabled=True, detach_inputs=True, multiturn=False, qk_adapters=False, freeze_tts=False):
+def _readout_model(
+    *,
+    enabled=True,
+    detach_inputs=True,
+    multiturn=False,
+    qk_adapters=False,
+    freeze_tts=False,
+    use_attended_values=False,
+    use_attention_composition=False,
+    composition_num_routes=4,
+    use_context_conditioning=False,
+    use_language_conditioning=False,
+    languages=None,
+):
     model = _anchor_model(enabled=False, multiturn=multiturn)
     model.use_attention_readout = enabled
     model._init_attention_readout(
@@ -692,6 +990,12 @@ def _readout_model(*, enabled=True, detach_inputs=True, multiturn=False, qk_adap
                     loss_weight=0.2,
                     query_chunk_size=2,
                     use_qk_adapters=qk_adapters,
+                    use_attended_values=use_attended_values,
+                    use_attention_composition=use_attention_composition,
+                    composition_num_routes=composition_num_routes,
+                    use_context_conditioning=use_context_conditioning,
+                    use_language_conditioning=use_language_conditioning,
+                    languages=[] if languages is None else languages,
                     query_hidden_size=8,
                     key_hidden_size=4,
                 )
@@ -711,6 +1015,15 @@ def _target_rows(turns):
             assert query not in rows
             rows[query] = (start, end)
     return rows
+
+
+def _enable_test_phonemes(model):
+    model.phoneme_tokenizer = SimpleNamespace(pad=0, bos_token_id=1, eos_token_id=2, vocab_size=16)
+    model.phoneme_stacking_factor = 1
+    model.phoneme_vocab_size = 16
+    model.phoneme_loss_weight = 0.1
+    model.phoneme_embeddings = torch.nn.ModuleList([torch.nn.Embedding(16, model.cfg.embedding_dim)])
+    model.phoneme_final_proj = torch.nn.Linear(model.cfg.hidden_dim, 16)
 
 
 def _nonzero(value):

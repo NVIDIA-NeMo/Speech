@@ -1037,6 +1037,7 @@ class NemotronHAttention(nn.Module):
                 attention_mask=causal_mask,
                 cache_position=cache_position,
                 layer_index=self.attention_index,
+                attended_values=attn_output,
             )
         if attention_observer is not None:
             attention_observer(query_states, key_states, attention_mask=causal_mask, cache_position=cache_position)
@@ -1131,17 +1132,6 @@ class NemotronHFlashAttention2(NemotronHAttention):
             key_states = key_states.to(target_dtype)
             value_states = value_states.to(target_dtype)
 
-        readout_features = None
-        if attention_readout is not None:
-            readout_features = collect_attention_readout(
-                query_states.transpose(1, 2),
-                key_states,
-                attention_readout,
-                attention_mask=attention_mask,
-                cache_position=cache_position,
-                sliding_window=getattr(self.config, 'sliding_window', None),
-                layer_index=self.attention_index,
-            )
         if attention_observer is not None:
             attention_observer(
                 query_states.transpose(1, 2),
@@ -1166,6 +1156,19 @@ class NemotronHFlashAttention2(NemotronHAttention):
             use_top_left_mask=self._flash_attn_uses_top_left_mask,
             **_FLASH_ATTN_FORWARD_KWARGS,
         )
+
+        readout_features = None
+        if attention_readout is not None:
+            readout_features = collect_attention_readout(
+                query_states.transpose(1, 2),
+                key_states.transpose(1, 2),
+                attention_readout,
+                attention_mask=attention_mask,
+                cache_position=cache_position,
+                sliding_window=getattr(self.config, 'sliding_window', None),
+                layer_index=self.attention_index,
+                attended_values=attn_output.transpose(1, 2),
+            )
 
         alignment_loss = None
         if attention_alignment is not None:
@@ -1710,7 +1713,11 @@ class NemotronHModel(nn.Module):
         attention_alignment_loss = torch.stack(alignment_losses).mean() if alignment_losses else None
         readout_features = (
             tuple(
-                torch.cat([layer[index] for layer in readout_layers], dim=0)
+                (
+                    tuple(layer[index] for layer in readout_layers)
+                    if attention_readout.use_attention_composition
+                    else torch.cat([layer[index] for layer in readout_layers], dim=0)
+                )
                 for index in range(len(attention_readout.turns))
             )
             if attention_readout is not None

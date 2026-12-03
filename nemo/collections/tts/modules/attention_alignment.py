@@ -18,7 +18,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -49,6 +49,8 @@ class AttentionAlignmentTurn:
     token_indices: torch.Tensor
     token_end_indices: torch.Tensor | None = None
     band_width: float | None = None
+    language: str | None = None
+    intermediate_positions: torch.Tensor | None = None
 
 
 @dataclass
@@ -128,6 +130,13 @@ class AttentionReadoutRequest:
     detach_inputs: bool = True
     query_chunk_size: int = 128
     qk_adapters: tuple = ()
+    use_attention_composition: bool = False
+    composition_head_weights: tuple = ()
+    composition_cache: dict | None = None
+    text_context: torch.Tensor | None = None
+    context_biases: torch.Tensor | None = None
+    composition_path_weights: tuple = ()
+    composition_layer_weights: tuple = ()
 
     def __post_init__(self):
         if type(self.detach_inputs) is not bool:
@@ -136,10 +145,21 @@ class AttentionReadoutRequest:
             raise ValueError('query_chunk_size must be a positive integer')
         if not isinstance(self.qk_adapters, tuple):
             raise ValueError('qk_adapters must be a tuple of per-layer adapters')
+        if type(self.use_attention_composition) is not bool:
+            raise ValueError('use_attention_composition must be a boolean')
+        if self.composition_cache is not None and not isinstance(self.composition_cache, dict):
+            raise ValueError('composition_cache must be a dictionary or null')
 
 
 def collect_attention_readout(
-    query, key, request, attention_mask=None, cache_position=None, sliding_window=None, layer_index=0
+    query,
+    key,
+    request,
+    attention_mask=None,
+    cache_position=None,
+    sliding_window=None,
+    layer_index=0,
+    attended_values=None,
 ):
     """Return per-turn ``[heads, queries, text occurrences + blank]`` probabilities.
 
@@ -148,6 +168,7 @@ def collect_attention_readout(
     Detachment happens before Q/K arithmetic and blocks only auxiliary gradients.
     Optional residual adapters project queries and all physical keys in a
     separate alignment branch; repeated turns reuse the projected sample keys.
+    Context adapters also consume native per-head attention outputs, before any prior.
     """
     if query.ndim != 4 or key.ndim != 4 or query.shape[:2] != key.shape[:2] or query.size(-1) != key.size(-1):
         raise ValueError('Expected expanded Q/K [batch, heads, queries/keys, head_dim]')
@@ -159,11 +180,15 @@ def collect_attention_readout(
         raise ValueError('sliding_window must be a positive integer or null')
     if request.detach_inputs:
         query, key = query.detach(), key.detach()
+        if attended_values is not None:
+            attended_values = attended_values.detach()
     adapter = None
     if request.qk_adapters:
         if type(layer_index) is not int or not 0 <= layer_index < len(request.qk_adapters):
             raise ValueError('Readout adapter index exceeds the attention-layer count')
         adapter = request.qk_adapters[layer_index]
+        if adapter.use_attended_values and (attended_values is None or attended_values.shape != query.shape):
+            raise ValueError('Context readout requires attended_values matching the query shape')
     projected_keys = {}
     positions = (
         torch.arange(key.size(2) - query.size(2), key.size(2), device=query.device)
@@ -174,7 +199,7 @@ def collect_attention_readout(
         raise ValueError('cache_position must identify each query in increasing physical order')
     heads = torch.arange(query.size(1), device=query.device)
     result = []
-    for turn in request.turns:
+    for turn_index, turn in enumerate(request.turns):
         if type(turn.batch_index) is not int or not 0 <= turn.batch_index < query.size(0):
             raise ValueError('Attention readout batch index is out of range')
         if any(
@@ -204,9 +229,19 @@ def collect_attention_readout(
             )
             q, k = query[turn.batch_index].index_select(1, selected), key[turn.batch_index]
             if adapter is not None:
-                if turn.batch_index not in projected_keys:
-                    projected_keys[turn.batch_index] = adapter.project_key(k)
-                q, k = adapter.project_query(q), projected_keys[turn.batch_index]
+                cache_key = (
+                    (turn.batch_index, adapter.language_index(turn.language))
+                    if adapter.use_language_conditioning
+                    else turn.batch_index
+                )
+                if cache_key not in projected_keys:
+                    projected_keys[cache_key] = adapter.project_key(k, language=turn.language)
+                context = (
+                    attended_values[turn.batch_index].index_select(1, selected)
+                    if adapter.use_attended_values
+                    else None
+                )
+                q, k = adapter.project_query(q, context, language=turn.language), projected_keys[cache_key]
             args = (q, k, absolute, keys, mask, sliding_window)
             evidence = (
                 checkpoint(_attention_readout_chunk, *args, use_reentrant=False)
@@ -216,8 +251,24 @@ def collect_attention_readout(
             if attention_mask is not None and attention_mask.ndim == 2:
                 evidence = evidence * attention_mask[turn.batch_index, absolute].bool()[None, :, None]
             chunks.append(evidence)
+        direct = torch.cat(chunks, dim=1) if chunks else query.new_zeros(query.size(1), 0, keys.numel() + 1).float()
         result.append(
-            torch.cat(chunks, dim=1) if chunks else query.new_zeros(query.size(1), 0, keys.numel() + 1).float()
+            _collect_attention_composition(
+                query[turn.batch_index],
+                key[turn.batch_index],
+                positions,
+                rows,
+                keys,
+                turn.intermediate_positions,
+                request,
+                turn_index,
+                layer_index,
+                attention_mask,
+                sliding_window,
+                direct,
+            )
+            if request.use_attention_composition
+            else direct
         )
     return tuple(result)
 
@@ -235,6 +286,14 @@ class AttentionReadout(nn.Module):
         head_dim=None,
         query_hidden_size=144,
         key_hidden_size=16,
+        use_attended_values=False,
+        use_language_conditioning=False,
+        languages=(),
+        use_attention_composition=False,
+        use_context_conditioning=False,
+        context_dim=None,
+        context_hidden_size=32,
+        composition_num_routes=4,
     ):
         super().__init__()
         for name, value in (
@@ -242,12 +301,29 @@ class AttentionReadout(nn.Module):
             ('num_heads', num_heads),
             ('hidden_size', hidden_size),
             ('query_chunk_size', query_chunk_size),
+            ('composition_num_routes', composition_num_routes),
         ):
             if type(value) is not int or value < 1:
                 raise ValueError(f'{name} must be a positive integer')
-        if type(qk_adapters) is not bool:
-            raise ValueError('qk_adapters must be a boolean')
-        if qk_adapters:
+        for name, value in (
+            ('qk_adapters', qk_adapters),
+            ('use_attended_values', use_attended_values),
+            ('use_language_conditioning', use_language_conditioning),
+            ('use_attention_composition', use_attention_composition),
+            ('use_context_conditioning', use_context_conditioning),
+        ):
+            if type(value) is not bool:
+                raise ValueError(f'{name} must be a boolean')
+        if use_language_conditioning and not (use_attended_values or use_attention_composition):
+            raise ValueError(
+                'Language-conditioned readout requires use_attended_values=true or use_attention_composition=true'
+            )
+        self.use_language_conditioning = use_language_conditioning
+        self.languages = _readout_languages(languages)
+        if use_language_conditioning and not self.languages:
+            raise ValueError('Language-conditioned readout requires at least one configured language')
+        self.language_to_id = {language: index + 1 for index, language in enumerate(self.languages)}
+        if qk_adapters or use_attended_values:
             for name, value in (
                 ('head_dim', head_dim),
                 ('query_hidden_size', query_hidden_size),
@@ -255,7 +331,15 @@ class AttentionReadout(nn.Module):
             ):
                 if type(value) is not int or value < 1:
                     raise ValueError(f'{name} must be a positive integer with Q/K adapters')
-        self.num_channels = num_layers * num_heads
+        if use_attention_composition and num_layers < 2:
+            raise ValueError('Attention composition requires at least two backbone attention layers')
+        self.num_layers, self.num_heads = num_layers, num_heads
+        self.use_attention_composition = use_attention_composition
+        self.use_context_conditioning = use_context_conditioning
+        self.composition_num_routes = composition_num_routes
+        self.num_channels = num_layers * num_heads + (
+            (num_layers - 1) * composition_num_routes if use_attention_composition else 0
+        )
         self.query_chunk_size = query_chunk_size
         self.mixture_logits = nn.Parameter(torch.zeros(self.num_channels))
         self.down = nn.Linear(self.num_channels, hidden_size, bias=False)
@@ -265,20 +349,124 @@ class AttentionReadout(nn.Module):
         self.blank_bias = nn.Parameter(torch.zeros(()))
         self.qk_adapters = (
             nn.ModuleList(
-                _AttentionReadoutQKAdapter(num_heads, head_dim, query_hidden_size, key_hidden_size)
+                _AttentionReadoutQKAdapter(
+                    num_heads,
+                    head_dim,
+                    query_hidden_size,
+                    key_hidden_size,
+                    use_attended_values=use_attended_values,
+                    use_language_conditioning=use_language_conditioning,
+                    languages=self.languages,
+                )
                 for _ in range(num_layers)
             )
-            if qk_adapters
+            if qk_adapters or use_attended_values
             else nn.ModuleList()
         )
+        if use_language_conditioning:
+            self.language_mixture_logits = nn.Embedding(len(self.languages) + 1, self.num_channels)
+            nn.init.zeros_(self.language_mixture_logits.weight)
+        if use_attention_composition:
+            self.composition_head_logits = nn.Parameter(torch.zeros(num_layers, 2, composition_num_routes, num_heads))
+            if composition_num_routes > 1:
+                nn.init.normal_(self.composition_head_logits, std=0.01)
+            if num_layers > 2:
+                self.composition_path_logits = nn.Parameter(torch.zeros(num_layers - 2, composition_num_routes))
+                self.composition_layer_logits = nn.Parameter(
+                    torch.zeros(num_layers - 2, composition_num_routes, num_layers - 1)
+                )
+            if use_language_conditioning:
+                self.composition_language_logits = nn.Embedding(
+                    len(self.languages) + 1, 2 * num_layers * composition_num_routes * num_heads
+                )
+                nn.init.zeros_(self.composition_language_logits.weight)
+        if use_context_conditioning:
+            for name, value in (('context_dim', context_dim), ('context_hidden_size', context_hidden_size)):
+                if type(value) is not int or value < 1:
+                    raise ValueError(f'{name} must be positive with context-conditioned readout')
+            output_size = self.num_channels + (
+                composition_num_routes * (2 * num_layers * num_heads + max(num_layers - 2, 0) * num_layers)
+                if use_attention_composition
+                else 0
+            )
+            self.context_down = nn.Linear(context_dim, context_hidden_size)
+            self.context_up = nn.Linear(context_hidden_size, output_size, bias=False)
+            nn.init.zeros_(self.context_up.weight)
 
     def prepare_request(self, request):
         """Bind the registered alignment adapters without changing the caller's request."""
-        return replace(request, qk_adapters=tuple(self.qk_adapters)) if self.qk_adapters else request
+        if not self.qk_adapters and not self.use_attention_composition and not self.use_context_conditioning:
+            return request
+        context = None
+        if self.use_context_conditioning:
+            context = request.text_context
+            if (
+                not isinstance(context, torch.Tensor)
+                or context.ndim != 2
+                or context.size(-1) != self.context_down.in_features
+            ):
+                raise ValueError(
+                    'Context-conditioned readout requires pooled context text embeddings [batch, embedding]'
+                )
+            if any(turn.batch_index >= context.size(0) for turn in request.turns):
+                raise ValueError('Context text embeddings must cover every requested conditional batch row')
+            if request.detach_inputs:
+                context = context.detach()
+            with torch.autocast(device_type=context.device.type, enabled=False):
+                hidden = F.silu(
+                    F.linear(context.float(), self.context_down.weight.float(), self.context_down.bias.float())
+                )
+                context = F.linear(hidden, self.context_up.weight.float())
+        weights, paths, layers = [], [], []
+        if self.use_attention_composition:
+            for turn in request.turns:
+                logits = self.composition_head_logits.float()
+                if self.use_language_conditioning:
+                    logits = logits + self.composition_language_logits.weight[
+                        self.language_index(turn.language)
+                    ].float().reshape_as(logits)
+                if context is not None:
+                    offset = self.num_channels
+                    logits = logits + context[turn.batch_index, offset : offset + logits.numel()].reshape_as(logits)
+                weights.append(logits.softmax(-1))
+                if self.num_layers > 2:
+                    path = self.composition_path_logits.float()
+                    layer = self.composition_layer_logits.float()
+                    if context is not None:
+                        offset = self.num_channels + logits.numel()
+                        path = path + context[turn.batch_index, offset : offset + path.numel()].reshape_as(path)
+                        layer = layer + context[turn.batch_index, offset + path.numel() :].reshape_as(layer)
+                    paths.append(path.sigmoid())
+                    layers.append(
+                        tuple(layer[index, :, : index + 2].softmax(-1) for index in range(self.num_layers - 2))
+                    )
+        return replace(
+            request,
+            qk_adapters=tuple(self.qk_adapters),
+            use_attention_composition=self.use_attention_composition,
+            composition_head_weights=tuple(weights),
+            context_biases=context,
+            composition_path_weights=tuple(paths),
+            composition_layer_weights=tuple(layers),
+        )
 
-    def forward(self, features):
+    def language_index(self, language):
+        """Resolve a configured language code, falling back to the shared unknown row."""
+        return _readout_language_index(language, self.language_to_id)
+
+    def forward(self, features, request=None):
+        if self.use_context_conditioning and (request is None or request.context_biases is None):
+            raise ValueError('Prepare a context-conditioned request before readout fusion')
+        if (
+            (self.use_language_conditioning or self.use_context_conditioning)
+            and request is not None
+            and len(request.turns) != len(features)
+        ):
+            raise ValueError('Each conditioned readout turn requires one feature matrix')
         outputs = []
-        for evidence in features:
+        for index, evidence in enumerate(features):
+            if self.use_attention_composition:
+                evidence = self._compose_turn(evidence, request, index)
             if evidence.ndim != 3 or evidence.size(0) != self.num_channels:
                 raise ValueError('Readout evidence must have shape [layers * heads, queries, text + blank]')
             chunks = []
@@ -287,19 +475,158 @@ class AttentionReadout(nn.Module):
                 use_checkpoint = torch.is_grad_enabled() and (
                     rows.requires_grad or any(parameter.requires_grad for parameter in self.parameters())
                 )
+                language_index = (
+                    self.language_index(request.turns[index].language)
+                    if self.use_language_conditioning and request is not None
+                    else 0
+                )
+                context = (
+                    request.context_biases[request.turns[index].batch_index, : self.num_channels]
+                    if self.use_context_conditioning
+                    else None
+                )
                 chunks.append(
-                    checkpoint(self._fuse_chunk, rows, use_reentrant=False)
+                    checkpoint(self._fuse_chunk, rows, language_index, context, use_reentrant=False)
                     if use_checkpoint
-                    else self._fuse_chunk(rows)
+                    else self._fuse_chunk(rows, language_index, context)
                 )
             outputs.append(torch.cat(chunks) if chunks else evidence.new_zeros(0, evidence.size(-1)).float())
         return tuple(outputs)
 
-    def _fuse_chunk(self, evidence):
+    def _compose_turn(self, layers, request, turn_index):
+        """Compose ordered native position-attention paths through phoneme input rows."""
+        if len(layers) != self.num_layers or any(
+            not isinstance(layer, _AttentionCompositionFeatures) for layer in layers
+        ):
+            raise ValueError('Attention composition requires one native evidence packet per backbone layer')
+        first = layers[0]
+        cached = None
+        cache = request.composition_cache if request is not None else None
+        if cache is not None:
+            if torch.is_grad_enabled():
+                raise ValueError('Streaming composition caches require inference without gradients')
+            turn = request.turns[turn_index]
+            cache_key = (turn.batch_index, int(turn.key_positions[0]) if turn.key_positions.numel() else -1)
+            language = self.language_index(turn.language)
+            cached = cache.get(cache_key)
+            if cached is None or cached['language'] != language or cached.get('routes') != self.composition_num_routes:
+                cached = dict(language=language, routes=self.composition_num_routes, layers=[None] * self.num_layers)
+                cache[cache_key] = cached
+        previous, composed = [], []
+        for index, packet in enumerate(layers):
+            if index:
+                if index == 1:
+                    lower = previous[0]
+                else:
+                    weights = (
+                        request.composition_layer_weights[turn_index][index - 2]
+                        if request is not None and request.composition_layer_weights
+                        else self.composition_layer_logits[index - 2, :, :index].float().softmax(-1)
+                    )
+                    lower = sum(weights[:, ordinal, None, None] * values for ordinal, values in enumerate(previous))
+                gate = None
+                if index + 1 < self.num_layers:
+                    gate = (
+                        request.composition_path_weights[turn_index][index - 1]
+                        if request is not None and request.composition_path_weights
+                        else self.composition_path_logits[index - 1].float().sigmoid()
+                    )
+            else:
+                lower, gate = None, None
+            routes, indirect = self._composition_routes(packet, lower, gate)
+            if index:
+                composed.append(indirect)
+                if index + 1 == self.num_layers:
+                    continue
+            pmap = _cached_composition_rows(
+                cached['layers'][index] if cached is not None else None,
+                first.intermediate_positions,
+                first.text_positions,
+                routes,
+            )
+            if packet.queries.numel() and first.intermediate_positions.numel():
+                selected = torch.searchsorted(packet.queries, first.intermediate_positions)
+                available = selected < packet.queries.numel()
+                available &= (
+                    packet.queries[selected.clamp_max(packet.queries.numel() - 1)] == first.intermediate_positions
+                )
+                positions = torch.nonzero(available, as_tuple=False).flatten()
+                pmap = pmap.index_copy(1, positions, routes.index_select(1, selected[available]))
+            previous.append(pmap)
+            if cached is not None:
+                cached['layers'][index] = (
+                    first.intermediate_positions.detach(),
+                    first.text_positions.detach(),
+                    pmap.detach(),
+                )
+        return torch.cat([packet.direct for packet in layers] + composed, dim=0)
+
+    def _composition_routes(self, packet, lower, gate):
+        routes, composed = [], []
+        indices = torch.searchsorted(packet.positions, packet.queries)
+        heads = torch.arange(packet.query.size(0), device=packet.query.device)
+        for start in range(0, packet.queries.numel(), self.query_chunk_size):
+            end = start + self.query_chunk_size
+            selected, absolute = indices[start:end], packet.queries[start:end]
+            mask = (
+                torch.ones(1, 1, packet.key.size(1), dtype=torch.bool, device=packet.query.device)
+                if packet.attention_mask is None
+                else _select_attention_mask(
+                    packet.attention_mask, packet.batch_index, heads, selected, packet.key.size(1)
+                )
+            )
+            audio = packet.audio_indices[(packet.audio_indices >= start) & (packet.audio_indices < end)] - start
+            valid = (
+                packet.attention_mask[packet.batch_index, absolute].bool()
+                if packet.attention_mask is not None and packet.attention_mask.ndim == 2
+                else torch.ones(absolute.numel(), device=absolute.device, dtype=torch.bool)
+            )
+            args = (
+                packet.query.index_select(1, selected),
+                packet.key,
+                absolute,
+                packet.text_positions,
+                packet.intermediate_positions,
+                mask,
+                packet.sliding_window,
+                packet.weights,
+                lower,
+                gate,
+                audio,
+                valid,
+            )
+            values = (
+                checkpoint(_attention_composition_chunk, *args, use_reentrant=False)
+                if torch.is_grad_enabled()
+                and any(isinstance(value, torch.Tensor) and value.requires_grad for value in args)
+                else _attention_composition_chunk(*args)
+            )
+            routes.append(values[0])
+            if lower is not None:
+                composed.append(values[1])
+        return (
+            (
+                torch.cat(routes, dim=1)
+                if routes
+                else packet.query.new_zeros(self.composition_num_routes, 0, packet.text_positions.numel()).float()
+            ),
+            (
+                torch.cat(composed, dim=1)
+                if composed
+                else packet.query.new_zeros(self.composition_num_routes, 0, packet.text_positions.numel() + 1).float()
+            ),
+        )
+
+    def _fuse_chunk(self, evidence, language_index=0, context=None):
         with torch.autocast(device_type=evidence.device.type, enabled=False):
             evidence = evidence.float()
             visible = evidence.sum(0) > 0
-            mixture = (self.mixture_logits.float().softmax(0)[:, None, None] * evidence).sum(0)
+            logits = self.mixture_logits.float()
+            if self.use_language_conditioning:
+                logits = logits + self.language_mixture_logits.weight[language_index].float()
+            if context is not None:
+                logits = logits + context.float()
+            mixture = (logits.softmax(0)[:, None, None] * evidence).sum(0)
             values = F.layer_norm(evidence.permute(1, 2, 0), (self.num_channels,))
             residual = F.linear(F.silu(F.linear(values, self.down.weight.float())), self.up.weight.float()).squeeze(-1)
             scores = mixture.clamp_min(torch.finfo(torch.float32).tiny).log()
@@ -1402,6 +1729,7 @@ class StreamingTimestampSession:
         self._frame_counts = [0] * batch_size
         self._raw_attention = None
         self._uses_readout = False
+        self._composition_cache = {}
 
     def begin_step(self) -> None:
         """Clear the previous query before a new decoding step begins."""
@@ -1425,8 +1753,12 @@ class StreamingTimestampSession:
     def reset_turn(self, row: int) -> None:
         """Finalize a response and start its next source-token sequence."""
         self._validate_row(row)
+        for key in tuple(self._composition_cache):
+            if key[0] == row:
+                del self._composition_cache[key]
         turn = self._turns[row][-1]
         if not turn['keys'] and not turn['has_audio']:
+            turn['phonemes'].clear()
             return
         self._finish_turn(row)
         self._turns[row].append(self._new_turn(turn['turn_index'] + 1))
@@ -1435,10 +1767,29 @@ class StreamingTimestampSession:
         """Return the current response ordinal for each conditional batch row."""
         return [turns[-1]['turn_index'] for turns in self._turns]
 
-    def make_readout_request(self, query_position: int) -> AttentionReadoutRequest | None:
+    def register_phoneme(self, row: int, key_position: int) -> None:
+        """Register a physical decoder position carrying a consumed phoneme input."""
+        self._validate_row(row)
+        turn = self._turns[row][-1]
+        if turn['finalized'] or type(key_position) is not int or key_position < 0:
+            raise ValueError('Phoneme positions must belong to an active timestamp turn')
+        if turn['phonemes'] and key_position <= turn['phonemes'][-1]:
+            raise ValueError('Phoneme positions must increase within each timestamp turn')
+        turn['phonemes'].append(key_position)
+
+    def make_readout_request(
+        self, query_position: int, languages: Sequence[str | None] | None = None
+    ) -> AttentionReadoutRequest | None:
         """Observe the current physical query for registered conditional rows."""
         if type(query_position) is not int or query_position < 0:
             raise ValueError('query_position must be a nonnegative integer')
+        if languages is not None and (
+            not isinstance(languages, Sequence)
+            or isinstance(languages, str)
+            or len(languages) != self.batch_size
+            or any(language is not None and not isinstance(language, str) for language in languages)
+        ):
+            raise ValueError('Timestamp languages must contain one language string or null per batch row')
         turns = []
         for row, history in enumerate(self._turns):
             keys = history[-1]['keys']
@@ -1451,9 +1802,11 @@ class StreamingTimestampSession:
                     key_positions=torch.tensor(keys),
                     token_indices=torch.zeros(1, dtype=torch.long),
                     token_end_indices=torch.ones(1, dtype=torch.long),
+                    language=languages[row] if languages is not None else None,
+                    intermediate_positions=torch.tensor(history[-1]['phonemes'], dtype=torch.long),
                 )
             )
-        return AttentionReadoutRequest(turns) if turns else None
+        return AttentionReadoutRequest(turns, composition_cache=self._composition_cache) if turns else None
 
     def observe_readout(self, request: AttentionReadoutRequest, probabilities) -> None:
         """Feed fused native-key probabilities into the existing streaming tracker."""
@@ -1644,6 +1997,7 @@ class StreamingTimestampSession:
             tracker=AttentionTimestampTracker(record_frames=True, **settings),
             keys=[],
             ids=[],
+            phonemes=[],
             finalized=False,
             has_audio=False,
         )
@@ -1691,24 +2045,239 @@ class StreamingTimestampSession:
             raise ValueError('Audio intervals must be nonoverlapping and ordered')
 
 
+class _AttentionCompositionFeatures(NamedTuple):
+    """Lazy native Q/K evidence; dense intermediate attention maps are never retained."""
+
+    direct: torch.Tensor
+    query: torch.Tensor
+    key: torch.Tensor
+    positions: torch.Tensor
+    queries: torch.Tensor
+    audio_indices: torch.Tensor
+    text_positions: torch.Tensor
+    intermediate_positions: torch.Tensor
+    weights: torch.Tensor
+    attention_mask: torch.Tensor | None
+    batch_index: int
+    sliding_window: int | None
+
+
+def _collect_attention_composition(
+    query,
+    key,
+    positions,
+    rows,
+    text_keys,
+    intermediates,
+    request,
+    turn_index,
+    layer_index,
+    attention_mask,
+    sliding_window,
+    direct,
+):
+    if len(request.composition_head_weights) != len(request.turns):
+        raise ValueError('Prepare the readout request before collecting composed attention')
+    if intermediates is not None and (
+        not isinstance(intermediates, torch.Tensor) or intermediates.dtype not in (torch.int32, torch.int64)
+    ):
+        raise ValueError('Intermediate phoneme positions must be a 1D integer tensor')
+    intermediates = (
+        torch.empty(0, device=query.device, dtype=torch.long)
+        if intermediates is None
+        else intermediates.to(query.device).long()
+    )
+    if intermediates.ndim != 1 or torch.any(intermediates < 0) or torch.any(intermediates >= key.size(1)):
+        raise ValueError('Intermediate phoneme positions must be within the physical key cache')
+    if torch.any(intermediates[1:] <= intermediates[:-1]):
+        raise ValueError('Intermediate phoneme positions must be distinct and increasing')
+    available = torch.searchsorted(positions, intermediates)
+    present = available < positions.numel()
+    present &= positions[available.clamp_max(positions.numel() - 1)] == intermediates
+    queries = torch.unique(torch.cat((rows, intermediates[present])), sorted=True)
+    if torch.any(rows[1:] <= rows[:-1]):
+        raise ValueError('Composed attention query positions must be distinct and increasing')
+    weights = request.composition_head_weights[turn_index][layer_index].to(query.device)
+    return _AttentionCompositionFeatures(
+        direct,
+        query,
+        key,
+        positions,
+        queries,
+        torch.searchsorted(queries, rows),
+        text_keys,
+        intermediates,
+        weights,
+        attention_mask,
+        request.turns[turn_index].batch_index,
+        sliding_window,
+    )
+
+
+def _attention_composition_chunk(
+    query,
+    key,
+    rows,
+    text_keys,
+    intermediates,
+    mask,
+    sliding_window,
+    weights,
+    lower,
+    gate,
+    audio,
+    row_valid,
+):
+    with torch.autocast(device_type=query.device.type, enabled=False):
+        scores = query.float() @ key.float().transpose(-1, -2) / math.sqrt(query.size(-1))
+        key_positions = torch.arange(key.size(1), device=query.device)[None, None, :]
+        visible = (key_positions <= rows[None, :, None]) & _mask_visibility(mask)
+        if sliding_window is not None:
+            visible &= key_positions > rows[None, :, None] - sliding_window
+        if mask.dtype != torch.bool:
+            scores = scores + mask.float()
+        valid = visible.any(-1, keepdim=True)
+        probabilities = scores.masked_fill(~visible, -torch.inf).masked_fill(~valid, 0.0).softmax(-1)
+        probabilities = probabilities.masked_fill(~visible, 0.0)
+        text = (
+            torch.einsum('hqt,rh->rqt', probabilities.index_select(-1, text_keys), weights[0].float())
+            * row_valid[None, :, None]
+            if lower is None or gate is not None
+            else probabilities.new_zeros(weights.size(1), 0, text_keys.numel())
+        )
+        if lower is None:
+            return text, text.new_zeros(text.size(0), 0, text.size(-1) + 1)
+        phonemes = torch.einsum('hqp,rh->rqp', probabilities.index_select(-1, intermediates), weights[1].float())
+        indirect = (phonemes @ lower) * row_valid[None, :, None]
+        routes = text if gate is None else (1.0 - gate[:, None, None]) * text + gate[:, None, None] * indirect
+        selected = indirect.index_select(1, audio)
+        valid_rows = row_valid & (probabilities.sum((0, 2)) > 0)
+        blank = (1.0 - selected.sum(-1, keepdim=True)).clamp_min(0.0) * valid_rows[None, audio, None]
+        return routes, torch.cat((selected, blank), dim=-1)
+
+
+def _cached_composition_rows(cached, positions, keys, prototype):
+    result = prototype.new_zeros(prototype.size(0), positions.numel(), keys.numel())
+    if cached is None or not positions.numel() or not keys.numel():
+        return result
+    old_positions, old_keys, rows = cached
+    old_positions, old_keys = old_positions.to(positions.device), old_keys.to(keys.device)
+    selected_rows, selected_keys = torch.searchsorted(positions, old_positions), torch.searchsorted(keys, old_keys)
+    valid_rows = selected_rows < positions.numel()
+    valid_rows &= positions[selected_rows.clamp_max(positions.numel() - 1)] == old_positions
+    valid_keys = selected_keys < keys.numel()
+    valid_keys &= keys[selected_keys.clamp_max(keys.numel() - 1)] == old_keys
+    result[:, selected_rows[valid_rows, None], selected_keys[None, valid_keys]] = rows[:, valid_rows][
+        :, :, valid_keys
+    ].to(result)
+    return result
+
+
+def _readout_languages(languages):
+    if isinstance(languages, str) or not isinstance(languages, Sequence):
+        raise ValueError('Readout languages must be a sequence of distinct nonempty language codes')
+    codes = []
+    for language in languages:
+        if not isinstance(language, str) or not language.strip():
+            raise ValueError('Readout languages must be distinct nonempty language codes')
+        codes.append(language.strip().lower().replace('_', '-'))
+    if len(set(codes)) != len(codes):
+        raise ValueError('Readout language codes must be distinct after normalization')
+    return tuple(sorted(codes))
+
+
+def _readout_language_index(language, language_to_id):
+    if language is None:
+        return 0
+    if not isinstance(language, str):
+        raise ValueError('Readout turn language must be a string or null')
+    code = language.strip().lower().replace('_', '-')
+    return language_to_id.get(code, language_to_id.get(code.split('-')[0], 0))
+
+
 class _AttentionReadoutQKAdapter(nn.Module):
-    """Independent residual projections for every query head and its expanded keys."""
+    """Residual alignment projections, optionally mixing heads with retrieved context."""
 
-    def __init__(self, num_heads, head_dim, query_hidden_size, key_hidden_size):
+    def __init__(
+        self,
+        num_heads,
+        head_dim,
+        query_hidden_size,
+        key_hidden_size,
+        use_attended_values=False,
+        use_language_conditioning=False,
+        languages=(),
+    ):
         super().__init__()
-        self.query_down = nn.Parameter(torch.empty(num_heads, head_dim, query_hidden_size))
-        self.query_up = nn.Parameter(torch.zeros(num_heads, query_hidden_size, head_dim))
-        self.key_down = nn.Parameter(torch.empty(num_heads, head_dim, key_hidden_size))
-        self.key_up = nn.Parameter(torch.zeros(num_heads, key_hidden_size, head_dim))
-        bound = 1.0 / math.sqrt(head_dim)
-        nn.init.uniform_(self.query_down, -bound, bound)
-        nn.init.uniform_(self.key_down, -bound, bound)
+        self.use_attended_values = use_attended_values
+        self.use_language_conditioning = use_language_conditioning
+        self.language_to_id = {language: index + 1 for index, language in enumerate(languages)}
+        self.num_heads, self.head_dim = num_heads, head_dim
+        query_shape = (
+            (2 * num_heads * head_dim, query_hidden_size)
+            if use_attended_values
+            else (num_heads, head_dim, query_hidden_size)
+        )
+        key_shape = (
+            (num_heads * head_dim, key_hidden_size) if use_attended_values else (num_heads, head_dim, key_hidden_size)
+        )
+        self.query_down = nn.Parameter(torch.empty(query_shape))
+        self.query_up = nn.Parameter(
+            torch.zeros(query_hidden_size, num_heads * head_dim)
+            if use_attended_values
+            else torch.zeros(num_heads, query_hidden_size, head_dim)
+        )
+        self.key_down = nn.Parameter(torch.empty(key_shape))
+        self.key_up = nn.Parameter(
+            torch.zeros(key_hidden_size, num_heads * head_dim)
+            if use_attended_values
+            else torch.zeros(num_heads, key_hidden_size, head_dim)
+        )
+        for parameter in (self.query_down, self.key_down):
+            bound = 1.0 / math.sqrt(parameter.size(0) if use_attended_values else head_dim)
+            nn.init.uniform_(parameter, -bound, bound)
 
-    def project_query(self, values):
+        if use_language_conditioning:
+            # Separate Q, K, and retrieved-context projections for each native head.
+            self.source_down = nn.Parameter(torch.empty(3, num_heads, head_dim, key_hidden_size))
+            self.source_up = nn.Parameter(torch.zeros(3, num_heads, key_hidden_size, head_dim))
+            nn.init.uniform_(self.source_down, -1.0 / math.sqrt(head_dim), 1.0 / math.sqrt(head_dim))
+            self.language_gates = nn.Embedding(len(languages) + 1, num_heads)
+            nn.init.zeros_(self.language_gates.weight)
+
+    def language_index(self, language):
+        return _readout_language_index(language, self.language_to_id)
+
+    def project_query(self, values, attended_values=None, language=None):
+        if self.use_attended_values:
+            if attended_values is None or attended_values.shape != values.shape:
+                raise ValueError('Context readout requires attended values for each query head')
+            if self.use_language_conditioning:
+                values = self._project_source(values, 0, language)
+                attended_values = self._project_source(attended_values, 2, language)
+            return self._project_cross_head(values, self.query_down, self.query_up, attended_values)
         return self._project(values, self.query_down, self.query_up)
 
-    def project_key(self, values):
+    def project_key(self, values, language=None):
+        if self.use_attended_values:
+            if self.use_language_conditioning:
+                values = self._project_source(values, 1, language)
+            return self._project_cross_head(values, self.key_down, self.key_up)
         return self._project(values, self.key_down, self.key_up)
+
+    def _project_source(self, values, source_index, language):
+        values = self._project(values, self.source_down[source_index], self.source_up[source_index])
+        with torch.autocast(device_type=values.device.type, enabled=False):
+            gates = 2.0 * self.language_gates.weight[self.language_index(language)].float().sigmoid()
+            return values * gates[:, None, None]
+
+    def _project_cross_head(self, values, down, up, context=None):
+        if values.ndim != 3 or values.size(0) != self.num_heads or values.size(-1) != self.head_dim:
+            raise ValueError('Readout adapter expects [heads, positions, head_dim]')
+        args = (values, down, up, context)
+        if torch.is_grad_enabled() and any(value is not None and value.requires_grad for value in args):
+            return checkpoint(self._project_cross_head_residual, *args, use_reentrant=False)
+        return self._project_cross_head_residual(*args)
 
     def _project(self, values, down, up):
         if values.ndim != 3 or values.size(0) != down.size(0) or values.size(-1) != down.size(1):
@@ -1723,6 +2292,15 @@ class _AttentionReadoutQKAdapter(nn.Module):
             values = values.float()
             hidden = F.layer_norm(values, (values.size(-1),)) @ down.float()
             return values + F.silu(hidden) @ up.float()
+
+    @staticmethod
+    def _project_cross_head_residual(values, down, up, context):
+        with torch.autocast(device_type=values.device.type, enabled=False):
+            source = values if context is None else torch.cat((values, context), dim=-1)
+            source = source.float().transpose(0, 1).flatten(1)
+            hidden = F.layer_norm(source, (source.size(-1),)) @ down.float()
+            residual = (F.silu(hidden) @ up.float()).reshape(values.size(1), values.size(0), values.size(2))
+            return values.float() + residual.transpose(0, 1)
 
 
 def _attention_readout_chunk(query, key, rows, text_keys, mask, sliding_window):

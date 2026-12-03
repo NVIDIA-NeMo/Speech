@@ -620,8 +620,10 @@ def test_multiturn_streaming_init_matches_model_api(model_type, use_local_transf
         inspect.signature(model_class.streaming_init).bind(None, **kwargs)
         if model_type == "v2":
             assert "use_local_transformer" not in kwargs
+            assert kwargs["languages"] == ["en"]
         else:
             assert kwargs["use_local_transformer"] is use_local_transformer
+            assert "languages" not in kwargs
         raise StreamingInitialized
 
     codes = torch.zeros(1, 1, 1, dtype=torch.long)

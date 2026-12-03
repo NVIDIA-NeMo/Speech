@@ -20,8 +20,295 @@ from nemo.collections.tts.modules.attention_alignment import (
 pytestmark = pytest.mark.unit
 
 
-def _request(rows=(1, 3), keys=(0, 2), starts=(0, 1), ends=(1, 2), detach=True, chunk=128):
-    turn = AttentionAlignmentTurn(0, torch.tensor(rows), torch.tensor(keys), torch.tensor(starts), torch.tensor(ends))
+def _composed_head(layers=2, chunk=128):
+    head = AttentionReadout(
+        layers, 2, 8, query_chunk_size=chunk, use_attention_composition=True, composition_num_routes=1
+    )
+    with torch.no_grad():
+        head.composition_head_logits[:, 0] = torch.tensor([30.0, -30.0])
+        head.composition_head_logits[:, 1] = torch.tensor([-30.0, 30.0])
+        head.mixture_logits.fill_(-30)
+        head.mixture_logits[-1] = 30
+    return head
+
+
+def _routing_qk(routes, length=6):
+    key = torch.eye(length)[None, None].expand(1, 2, -1, -1).clone() * (80 * length**0.5)
+    query = torch.zeros_like(key)
+    for head in range(2):
+        for row in range(length):
+            query[0, head, row, routes.get((head, row), row)] = 1
+    return query, key
+
+
+def _composition_request(head, rows, phones, keys=(0, 1), cache=None, detach=True, context=None):
+    turn = AttentionAlignmentTurn(
+        0,
+        torch.tensor(rows),
+        torch.tensor(keys),
+        torch.zeros(len(rows), dtype=torch.long),
+        intermediate_positions=torch.tensor(phones, dtype=torch.long),
+    )
+    return head.prepare_request(
+        AttentionReadoutRequest(
+            [turn],
+            detach_inputs=detach,
+            query_chunk_size=head.query_chunk_size,
+            composition_cache=cache,
+            text_context=context,
+        )
+    )
+
+
+def _collect_composed(qks, request, positions=None):
+    layers = [
+        collect_attention_readout(q, k, request, layer_index=index, cache_position=positions)[0]
+        for index, (q, k) in enumerate(qks)
+    ]
+    return (tuple(layers),)
+
+
+@pytest.mark.parametrize('chunk', [1, 128])
+def test_composition_recovers_alignment_with_no_direct_speech_to_text_attention(chunk):
+    head = _composed_head(chunk=chunk)
+    qks = [_routing_qk({(0, 2): 0, (0, 3): 1}), _routing_qk({(1, 4): 2, (1, 5): 3})]
+    request = _composition_request(head, (4, 5), (2, 3))
+    features = _collect_composed(qks, request)
+    assert all(packet.direct[..., :-1].max() < 1e-20 for packet in features[0])
+    values = head(features, request)[0]
+    torch.testing.assert_close(values[:, :-1], torch.eye(2), atol=1e-6, rtol=0)
+    assert values[:, -1].max() < 1e-6
+
+
+def test_composition_recovers_three_hops_and_keeps_unexplained_mass_as_blank():
+    head = _composed_head(layers=3)
+    with torch.no_grad():
+        head.composition_path_logits.fill_(30)
+    qks = [
+        _routing_qk({(0, 2): 0, (0, 3): 1}, 8),
+        _routing_qk({(1, 4): 2, (1, 5): 3}, 8),
+        _routing_qk({(1, 6): 4, (1, 7): 5}, 8),
+    ]
+    request = _composition_request(head, (6, 7), (2, 3, 4, 5))
+    features = _collect_composed(qks, request)
+    channels = head._compose_turn(features[0], request, 0)
+    assert channels[:-1, :, :-1].max() < 1e-20
+    torch.testing.assert_close(channels[-1, :, :-1], 0.5 * torch.eye(2), atol=1e-6, rtol=0)
+    torch.testing.assert_close(channels[-1, :, -1], torch.full((2,), 0.5), atol=1e-6, rtol=0)
+    with torch.no_grad():
+        head.composition_layer_logits[0] = torch.tensor([-30.0, 30.0])
+    request = head.prepare_request(request)
+    selected = head._compose_turn(features[0], request, 0)
+    torch.testing.assert_close(selected[-1, :, :-1], torch.eye(2), atol=1e-6, rtol=0)
+    assert selected[-1, :, -1].max() < 1e-6
+
+
+def test_composed_streaming_matches_full_sequence_and_resets_its_intermediate_cache():
+    head = _composed_head()
+    qks = [_routing_qk({(0, 2): 0, (0, 3): 1}), _routing_qk({(1, 4): 2, (1, 5): 3})]
+    full_request = _composition_request(head, (4, 5), (2, 3))
+    session = StreamingTimestampSession(1, 0.08, 1)
+    with torch.no_grad():
+        expected = head(_collect_composed(qks, full_request), full_request)[0]
+        observed = []
+        for position in range(6):
+            if position < 2:
+                session.register_text(0, position, 10 + position)
+            if position in (2, 3):
+                session.register_phoneme(0, position)
+            request = head.prepare_request(session.make_readout_request(position))
+            step = [(q[:, :, position : position + 1], k[:, :, : position + 1]) for q, k in qks]
+            values = head(_collect_composed(step, request, torch.tensor([position])), request)[0]
+            if position >= 4:
+                observed.append(values)
+        torch.testing.assert_close(torch.cat(observed), expected, atol=1e-6, rtol=0)
+    assert session._composition_cache
+    session.reset_turn(0)
+    assert not session._composition_cache
+    request = session.make_readout_request(6)
+    assert request is None
+
+
+def test_streaming_composition_does_not_assign_future_text_to_a_cached_phoneme_row():
+    head = _composed_head()
+    qks = [_routing_qk({(0, 1): 0}), _routing_qk({(1, 4): 1})]
+    session = StreamingTimestampSession(1, 0.08, 1)
+    with torch.no_grad():
+        for position in range(5):
+            if position in (0, 3):
+                session.register_text(0, position, 10 + position)
+            if position == 1:
+                session.register_phoneme(0, position)
+            request = head.prepare_request(session.make_readout_request(position))
+            step = [(q[:, :, position : position + 1], k[:, :, : position + 1]) for q, k in qks]
+            values = head(_collect_composed(step, request, torch.tensor([position])), request)[0]
+    assert values[0, 0] > 0.99 and values[0, 1] < 1e-20
+
+
+@pytest.mark.parametrize('detach', [False, True])
+def test_composed_maps_train_head_mixtures_while_respecting_detachment(detach):
+    torch.manual_seed(83)
+    head = AttentionReadout(3, 2, 8, use_attention_composition=True)
+    qks = [
+        (torch.randn(1, 2, 6, 4, requires_grad=True), torch.randn(1, 2, 6, 4, requires_grad=True)) for _ in range(3)
+    ]
+    request = _composition_request(head, (4, 5), (2, 3), detach=detach)
+    loss, _ = attention_readout_loss(head(_collect_composed(qks, request), request), request)
+    loss.backward()
+    assert all(parameter.grad is not None and torch.isfinite(parameter.grad).all() for parameter in head.parameters())
+    for q, k in qks:
+        assert (q.grad is None) is detach and (k.grad is None) is detach
+
+
+def test_composition_collects_native_maps_even_when_qk_adapters_are_enabled():
+    torch.manual_seed(84)
+    head = AttentionReadout(
+        2, 2, 8, use_attention_composition=True, qk_adapters=True, head_dim=4, query_hidden_size=4, key_hidden_size=4
+    )
+    q, k = torch.randn(1, 2, 6, 4), torch.randn(1, 2, 6, 4)
+    request = _composition_request(head, (4, 5), (2, 3))
+    before = collect_attention_readout(q, k, request, layer_index=0)[0]
+    with torch.no_grad():
+        head.qk_adapters[0].query_up.normal_(std=3)
+        head.qk_adapters[0].key_up.normal_(std=3)
+    after = collect_attention_readout(q, k, request, layer_index=0)[0]
+    assert not torch.allclose(before.direct, after.direct)
+    torch.testing.assert_close(
+        head._composition_routes(before, None, None)[0], head._composition_routes(after, None, None)[0], rtol=0, atol=0
+    )
+
+
+@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize('detach', [False, True])
+def test_context_prefix_routes_composition_without_a_language_registry(dtype, detach):
+    torch.manual_seed(85)
+    head = AttentionReadout(
+        3, 2, 8, use_attention_composition=True, use_context_conditioning=True, context_dim=5, context_hidden_size=4
+    ).to(dtype)
+    with torch.no_grad():
+        head.context_up.weight.normal_(std=0.2)
+    context = torch.randn(1, 5, dtype=dtype, requires_grad=True)
+    qks = [
+        (
+            torch.randn(1, 2, 6, 4, dtype=dtype, requires_grad=True),
+            torch.randn(1, 2, 6, 4, dtype=dtype, requires_grad=True),
+        )
+        for _ in range(3)
+    ]
+    request = _composition_request(head, (4, 5), (2, 3), detach=detach, context=context)
+    other = _composition_request(head, (4, 5), (2, 3), detach=detach, context=-context)
+    assert head.languages == () and not head.language_to_id
+    assert not torch.allclose(request.composition_head_weights[0], other.composition_head_weights[0])
+    assert not torch.allclose(request.composition_layer_weights[0][0], other.composition_layer_weights[0][0])
+    probabilities = head(_collect_composed(qks, request), request)
+    loss, _ = attention_readout_loss(probabilities, request)
+    loss.backward()
+    assert all(parameter.grad is not None and torch.isfinite(parameter.grad).all() for parameter in head.parameters())
+    assert (context.grad is None) is detach
+    for query, key in qks:
+        assert (query.grad is None) is detach and (key.grad is None) is detach
+
+
+def test_context_conditioning_starts_neutral_and_requires_the_actual_prefix_embedding():
+    torch.manual_seed(86)
+    baseline = AttentionReadout(2, 2, 8, use_attention_composition=True)
+    conditioned = AttentionReadout(
+        2, 2, 8, use_attention_composition=True, use_context_conditioning=True, context_dim=5
+    )
+    conditioned.load_state_dict(baseline.state_dict(), strict=False)
+    qks = [(torch.randn(1, 2, 6, 4), torch.randn(1, 2, 6, 4)) for _ in range(2)]
+    base_request = _composition_request(baseline, (4, 5), (2, 3))
+    request = _composition_request(conditioned, (4, 5), (2, 3), context=torch.randn(1, 5))
+    torch.testing.assert_close(
+        conditioned(_collect_composed(qks, request), request)[0],
+        baseline(_collect_composed(qks, base_request), base_request)[0],
+        rtol=0,
+        atol=0,
+    )
+    with pytest.raises(ValueError, match='context text embeddings'):
+        _composition_request(conditioned, (4, 5), (2, 3))
+
+
+@pytest.mark.parametrize('window,expected', [(None, [7 / 60, 7 / 60, 23 / 30]), (3, [1 / 9, 2 / 9, 2 / 3])])
+def test_composition_preserves_full_key_mass_and_sliding_visibility(window, expected):
+    head = _composed_head()
+    query = torch.zeros(1, 2, 5, 4)
+    request = _composition_request(head, (4,), (2, 3))
+    packets = [
+        collect_attention_readout(query, query, request, layer_index=index, sliding_window=window)[0]
+        for index in range(2)
+    ]
+    values = head((tuple(packets),), request)[0]
+    torch.testing.assert_close(values, torch.tensor([expected]), atol=1e-6, rtol=0)
+
+
+def test_composed_paths_cannot_retrieve_future_keys_through_a_future_phoneme():
+    torch.manual_seed(87)
+    head = _composed_head()
+    qks = [(torch.randn(1, 2, 6, 4), torch.randn(1, 2, 6, 4)) for _ in range(2)]
+    request = _composition_request(head, (4,), (2, 3, 5), keys=(0, 1, 5))
+    before = head(_collect_composed(qks, request), request)[0]
+    for query, key in qks:
+        query[:, :, 5] = 100 * torch.randn_like(query[:, :, 5])
+        key[:, :, 5] = 100 * torch.randn_like(key[:, :, 5])
+    after = head(_collect_composed(qks, request), request)[0]
+    torch.testing.assert_close(after, before, atol=0, rtol=0)
+    assert after[0, 2] == 0
+
+
+def test_independent_composition_routes_recover_simultaneous_head_pairs_lost_by_a_single_mixture():
+    qks = [
+        _routing_qk({(0, 2): 0, (1, 2): 1}),
+        _routing_qk({(0, 4): 2, (0, 5): 3, (1, 4): 3, (1, 5): 2}),
+    ]
+    single = AttentionReadout(2, 2, 8, use_attention_composition=True, composition_num_routes=1)
+    bank = AttentionReadout(2, 2, 8, use_attention_composition=True, composition_num_routes=2)
+    with torch.no_grad():
+        single.composition_head_logits.zero_()
+        bank.composition_head_logits.fill_(-30)
+        for route in range(2):
+            bank.composition_head_logits[0, 0, route, route] = 30
+            bank.composition_head_logits[1, 1, route, route] = 30
+        for head in (single, bank):
+            head.mixture_logits.fill_(-30)
+            head.mixture_logits[-head.composition_num_routes :] = 0
+            head.blank_bias.fill_(-20)
+    one_request = _composition_request(single, (4, 5), (2, 3))
+    bank_request = _composition_request(bank, (4, 5), (2, 3))
+    one_features = _collect_composed(qks, one_request)
+    bank_features = _collect_composed(qks, bank_request)
+    one = single(one_features, one_request)[0]
+    many = bank(bank_features, bank_request)[0]
+    torch.testing.assert_close(one[0], one[1], atol=0, rtol=0)
+    torch.testing.assert_close(one[:, :-1], torch.full((2, 2), 0.5), atol=1e-6, rtol=0)
+    assert many.argmax(-1).tolist() == [0, 1]
+    assert many[torch.arange(2), torch.arange(2)].min() > 0.99
+    routes = bank._compose_turn(bank_features[0], bank_request, 0)[-2:]
+    torch.testing.assert_close(routes[0, :, :-1], torch.tensor([[1.0, 0.0], [0.0, 0.0]]), atol=1e-6, rtol=0)
+    torch.testing.assert_close(routes[1, :, :-1], torch.tensor([[0.0, 0.0], [0.0, 1.0]]), atol=1e-6, rtol=0)
+
+
+@pytest.mark.parametrize('routes', [0, -1, True, 1.5])
+def test_composition_route_count_requires_a_positive_integer(routes):
+    with pytest.raises(ValueError, match='composition_num_routes'):
+        AttentionReadout(2, 2, 8, use_attention_composition=True, composition_num_routes=routes)
+
+
+def test_multiple_routes_start_with_distinct_head_mixtures_and_disabled_layout_is_unchanged():
+    torch.manual_seed(88)
+    head = AttentionReadout(3, 2, 8, use_attention_composition=True)
+    assert head.composition_num_routes == 4
+    assert not torch.equal(head.composition_head_logits[:, :, 0], head.composition_head_logits[:, :, 1])
+    first = AttentionReadout(3, 2, 8, composition_num_routes=1)
+    second = AttentionReadout(3, 2, 8, composition_num_routes=4)
+    second.load_state_dict(first.state_dict(), strict=True)
+    assert first.state_dict().keys() == second.state_dict().keys()
+
+
+def _request(rows=(1, 3), keys=(0, 2), starts=(0, 1), ends=(1, 2), detach=True, chunk=128, language=None):
+    turn = AttentionAlignmentTurn(
+        0, torch.tensor(rows), torch.tensor(keys), torch.tensor(starts), torch.tensor(ends), language=language
+    )
     return AttentionReadoutRequest([turn], detach_inputs=detach, query_chunk_size=chunk)
 
 
@@ -376,3 +663,357 @@ def test_qk_adapter_layer_selection_is_checked():
         collect_attention_readout(
             torch.zeros(1, 2, 4, 4), torch.zeros(1, 2, 4, 4), head.prepare_request(_request()), layer_index=1
         )
+
+
+@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize('qk_adapters', [False, True])
+def test_attended_value_adapters_initialize_to_native_attention_without_changing_inputs(dtype, qk_adapters):
+    torch.manual_seed(20)
+    q, k, context = [torch.randn(1, 2, 4, 4).to(dtype) for _ in range(3)]
+    originals = [value.clone() for value in (q, k, context)]
+    head = AttentionReadout(
+        1,
+        2,
+        8,
+        qk_adapters=qk_adapters,
+        use_attended_values=True,
+        head_dim=4,
+        query_hidden_size=8,
+        key_hidden_size=3,
+    ).to(dtype)
+    request = _request(chunk=1)
+    expected = collect_attention_readout(q, k, request)[0]
+    observed = collect_attention_readout(q, k, head.prepare_request(request), attended_values=context)[0]
+    torch.testing.assert_close(observed, expected, atol=0, rtol=0)
+    assert len(head.qk_adapters) == 1 and observed.requires_grad
+    for actual, original in zip((q, k, context), originals):
+        torch.testing.assert_close(actual, original, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize('detach', [False, True])
+def test_attended_value_adapters_isolate_all_backbone_inputs_and_train_in_true_precision(dtype, detach):
+    torch.manual_seed(21)
+    head = AttentionReadout(1, 2, 8, use_attended_values=True, head_dim=4, query_hidden_size=8, key_hidden_size=3).to(
+        dtype
+    )
+    with torch.no_grad():
+        head.qk_adapters[0].query_up.normal_(std=0.03)
+        head.qk_adapters[0].key_up.normal_(std=0.03)
+    q, k, context = [torch.randn(1, 2, 4, 4).to(dtype).requires_grad_() for _ in range(3)]
+    request = head.prepare_request(_request(detach=detach, chunk=1))
+    features = collect_attention_readout(q, k, request, attended_values=context)
+    loss, metrics = attention_readout_loss(head(features), request)
+    assert loss.dtype == torch.float32 and torch.isfinite(loss) and metrics['valid_frames'] == 2
+    loss.backward()
+    for value in (q, k, context):
+        assert (value.grad is None) is detach
+        if not detach:
+            assert torch.isfinite(value.grad).all() and value.grad.abs().sum() > 0
+    for parameter in head.qk_adapters.parameters():
+        assert parameter.grad is not None and torch.isfinite(parameter.grad).all()
+
+
+def test_attended_value_adapter_query_can_use_a_different_native_attention_head():
+    torch.manual_seed(22)
+    head = AttentionReadout(1, 2, 8, use_attended_values=True, head_dim=4, query_hidden_size=8, key_hidden_size=3)
+    with torch.no_grad():
+        head.qk_adapters[0].query_up.normal_(std=0.03)
+    q, k, context = [torch.randn(1, 2, 4, 4).requires_grad_() for _ in range(3)]
+    request = head.prepare_request(_request(detach=False))
+    evidence = collect_attention_readout(q, k, request, attended_values=context)[0]
+    evidence[0].square().sum().backward()
+    assert context.grad[:, 1].abs().sum() > 0
+    assert torch.isfinite(context.grad).all()
+
+
+def test_attended_value_adapters_can_learn_an_indirect_path_with_uninformative_direct_queries():
+    torch.manual_seed(23)
+    q = torch.zeros(1, 1, 4, 2, requires_grad=True)
+    k = torch.tensor([[[[1.0, 0.0], [-1.0, 0.0], [0.0, 0.0], [0.0, 0.0]]]], requires_grad=True)
+    values = torch.tensor([[[[1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [-7.0, 0.0]]]], requires_grad=True)
+    causal = torch.ones(4, 4, dtype=torch.bool).tril()
+    context = (q @ k.transpose(-1, -2)).masked_fill(~causal, -torch.inf).softmax(-1) @ values
+    head = AttentionReadout(1, 1, 8, use_attended_values=True, head_dim=2, query_hidden_size=8, key_hidden_size=4)
+    for name, parameter in head.named_parameters():
+        parameter.requires_grad_(name.startswith('qk_adapters.'))
+    request = head.prepare_request(_request((2, 3), (0, 1)))
+    optimizer = torch.optim.Adam(head.qk_adapters.parameters(), lr=0.08)
+    losses = []
+    for _ in range(25):
+        optimizer.zero_grad()
+        output = head(collect_attention_readout(q, k, request, attended_values=context))
+        loss, _ = attention_readout_loss(output, request)
+        losses.append(loss.item())
+        loss.backward()
+        optimizer.step()
+    assert losses[-1] < losses[0] * 0.5
+    assert output[0].argmax(-1).tolist() == [0, 1]
+    assert all(value.grad is None for value in (q, k, values))
+    native = collect_attention_readout(q, k, _request((2, 3), (0, 1)))[0]
+    torch.testing.assert_close(native[0, :, 0], native[0, :, 1], atol=0, rtol=0)
+
+
+def test_attended_value_query_chunks_preserve_probabilities_and_all_gradients():
+    torch.manual_seed(24)
+    first = AttentionReadout(1, 2, 8, use_attended_values=True, head_dim=4, query_hidden_size=8, key_hidden_size=3)
+    with torch.no_grad():
+        first.qk_adapters[0].query_up.normal_(std=0.03)
+        first.qk_adapters[0].key_up.normal_(std=0.03)
+    second = deepcopy(first)
+    inputs = [torch.randn(1, 2, 4, 4) for _ in range(3)]
+    outputs, input_gradients = [], []
+    for head, chunk in ((first, 128), (second, 1)):
+        head.query_chunk_size = chunk
+        q, k, context = [value.clone().requires_grad_() for value in inputs]
+        request = head.prepare_request(_request(detach=False, chunk=chunk))
+        probabilities = head(collect_attention_readout(q, k, request, attended_values=context))
+        attention_readout_loss(probabilities, request)[0].backward()
+        outputs.append(probabilities[0])
+        input_gradients.append([value.grad for value in (q, k, context)])
+    torch.testing.assert_close(*outputs, atol=1e-6, rtol=1e-6)
+    for actual, expected in zip(second.parameters(), first.parameters()):
+        assert actual.grad is not None and expected.grad is not None
+        torch.testing.assert_close(actual.grad, expected.grad, atol=1e-6, rtol=1e-5)
+    for actual, expected in zip(*input_gradients):
+        torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
+
+
+@pytest.mark.parametrize('shape', [None, (1, 2, 4, 3), (1, 2, 3, 4), (2, 2, 4, 4)])
+def test_attended_value_collector_requires_matching_query_context(shape):
+    head = AttentionReadout(1, 2, 8, use_attended_values=True, head_dim=4)
+    q, k = torch.zeros(1, 2, 4, 4), torch.zeros(1, 2, 4, 4)
+    context = None if shape is None else torch.zeros(shape)
+    with pytest.raises(ValueError):
+        collect_attention_readout(q, k, head.prepare_request(_request()), attended_values=context)
+
+
+def test_disabled_language_conditioning_preserves_checkpoint_and_ignores_turn_language():
+    torch.manual_seed(25)
+    original = AttentionReadout(1, 2, 8, use_attended_values=True, head_dim=4)
+    restored = AttentionReadout(
+        1, 2, 8, use_attended_values=True, head_dim=4, use_language_conditioning=False, languages=('en', 'pt')
+    )
+    restored.load_state_dict(original.state_dict(), strict=True)
+    assert set(restored.state_dict()) == set(original.state_dict())
+    q, k, context = [torch.randn(1, 2, 4, 4) for _ in range(3)]
+    with torch.no_grad():
+        original.qk_adapters[0].query_up.normal_(std=0.03)
+        original.qk_adapters[0].key_up.normal_(std=0.03)
+    restored.load_state_dict(original.state_dict(), strict=True)
+    expected = original(
+        collect_attention_readout(q, k, original.prepare_request(_request()), attended_values=context)
+    )[0]
+    for language in ('en', 'pt', None, 'unknown'):
+        observed = restored(
+            collect_attention_readout(
+                q, k, restored.prepare_request(_request(language=language)), attended_values=context
+            )
+        )[0]
+        torch.testing.assert_close(observed, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
+def test_language_head_initialization_preserves_native_attention(dtype):
+    torch.manual_seed(26)
+    head = _language_head().to(dtype)
+    q, k, context = [torch.randn(1, 2, 4, 4).to(dtype) for _ in range(3)]
+    expected = collect_attention_readout(q, k, _request())[0]
+    for language in ('en', 'pt', None, 'unknown'):
+        result = collect_attention_readout(
+            q, k, head.prepare_request(_request(language=language)), attended_values=context
+        )[0]
+        torch.testing.assert_close(result, expected, atol=0, rtol=0)
+
+
+def test_language_specific_source_gate_blocks_a_head_before_cross_head_mixing():
+    torch.manual_seed(27)
+    head = _language_head()
+    adapter = head.qk_adapters[0]
+    with torch.no_grad():
+        adapter.source_up.normal_(std=0.2)
+        adapter.query_up.normal_(std=0.2)
+        adapter.key_up.normal_(std=0.2)
+        adapter.language_gates.weight[adapter.language_index('en')] = torch.tensor([0.0, -1000.0])
+    inputs = [torch.randn(1, 2, 4, 4) for _ in range(3)]
+    changed = [value.clone() for value in inputs]
+    for value in changed:
+        value[:, 1] = torch.randn_like(value[:, 1]) * 50
+    outputs = {}
+    for language in ('en', 'pt'):
+        request = head.prepare_request(_request(language=language))
+        outputs[language] = [
+            collect_attention_readout(q, k, request, attended_values=context)[0] for q, k, context in (inputs, changed)
+        ]
+    torch.testing.assert_close(*outputs['en'], atol=0, rtol=0)
+    assert not torch.allclose(*outputs['pt'])
+
+
+def test_language_key_cache_is_separate_for_different_turn_languages():
+    torch.manual_seed(28)
+    head = _language_head()
+    adapter = head.qk_adapters[0]
+    with torch.no_grad():
+        for parameter in adapter.parameters():
+            parameter.normal_(std=0.3)
+    q, k, context = [torch.randn(1, 2, 4, 4) for _ in range(3)]
+    turns = [deepcopy(_request(language=language).turns[0]) for language in ('en', 'pt', 'en')]
+    request = head.prepare_request(AttentionReadoutRequest(turns, query_chunk_size=1))
+    with patch.object(adapter, 'project_key', wraps=adapter.project_key) as project:
+        together = collect_attention_readout(q, k, request, attended_values=context)
+    assert project.call_count == 2
+    for turn, actual in zip(turns, together):
+        single = head.prepare_request(AttentionReadoutRequest([turn], query_chunk_size=1))
+        expected = collect_attention_readout(q, k, single, attended_values=context)[0]
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    assert not torch.allclose(together[0], together[1])
+    torch.testing.assert_close(together[0], together[2], atol=0, rtol=0)
+
+
+def test_language_aliases_and_unknown_languages_use_stable_shared_routes_after_restore():
+    torch.manual_seed(29)
+    head = _language_head()
+    with torch.no_grad():
+        for parameter in head.qk_adapters.parameters():
+            parameter.normal_(std=0.3)
+    restored = _language_head(languages=('pt', 'en'))
+    restored.load_state_dict(head.state_dict(), strict=True)
+    q, k, context = [torch.randn(1, 2, 4, 4) for _ in range(3)]
+    for first, second in (('en', 'EN-us'), ('pt', 'pt_BR'), (None, 'unknown')):
+        expected = collect_attention_readout(
+            q, k, head.prepare_request(_request(language=first)), attended_values=context
+        )[0]
+        actual = collect_attention_readout(
+            q, k, restored.prepare_request(_request(language=second)), attended_values=context
+        )[0]
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize('detach', [False, True])
+@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
+def test_language_conditioning_trains_shared_projections_and_gates_with_optional_detachment(detach, dtype):
+    torch.manual_seed(30)
+    head = _language_head().to(dtype)
+    with torch.no_grad():
+        for adapter in head.qk_adapters:
+            adapter.source_up.normal_(std=0.03)
+            adapter.query_up.normal_(std=0.03)
+            adapter.key_up.normal_(std=0.03)
+    inputs = [torch.randn(1, 2, 4, 4).to(dtype).requires_grad_() for _ in range(3)]
+    request = head.prepare_request(_request(detach=detach, language='pt', chunk=1))
+    probabilities = head(collect_attention_readout(inputs[0], inputs[1], request, attended_values=inputs[2]), request)
+    loss, _ = attention_readout_loss(probabilities, request)
+    assert loss.dtype == torch.float32 and torch.isfinite(loss)
+    loss.backward()
+    for value in inputs:
+        assert (value.grad is None) is detach
+        if not detach:
+            assert torch.isfinite(value.grad).all() and value.grad.abs().sum() > 0
+    adapter = head.qk_adapters[0]
+    for parameter in adapter.parameters():
+        assert parameter.grad is not None and torch.isfinite(parameter.grad).all()
+    assert adapter.source_up.grad.abs().sum() > 0
+    assert adapter.source_down.grad.abs().sum() > 0
+    gate_gradient = adapter.language_gates.weight.grad
+    assert gate_gradient[adapter.language_index('pt')].abs().sum() > 0
+    assert gate_gradient[adapter.language_index('en')].eq(0).all()
+    assert gate_gradient[adapter.language_index(None)].eq(0).all()
+    mixture_gradient = head.language_mixture_logits.weight.grad
+    assert mixture_gradient[adapter.language_index('pt')].abs().sum() > 0
+    assert mixture_gradient[adapter.language_index('en')].eq(0).all()
+
+
+def test_language_conditioned_query_chunks_preserve_probabilities_and_gradients():
+    torch.manual_seed(31)
+    first = _language_head()
+    with torch.no_grad():
+        for parameter in first.qk_adapters.parameters():
+            parameter.normal_(std=0.1)
+    second = deepcopy(first)
+    inputs = [torch.randn(1, 2, 4, 4) for _ in range(3)]
+    outputs, gradients = [], []
+    for head, chunk in ((first, 128), (second, 1)):
+        head.query_chunk_size = chunk
+        q, k, context = [value.clone().requires_grad_() for value in inputs]
+        request = head.prepare_request(_request(detach=False, language='pt', chunk=chunk))
+        probabilities = head(collect_attention_readout(q, k, request, attended_values=context), request)
+        attention_readout_loss(probabilities, request)[0].backward()
+        outputs.append(probabilities[0])
+        gradients.append([value.grad for value in (q, k, context)])
+    torch.testing.assert_close(*outputs, atol=1e-6, rtol=1e-6)
+    for actual, expected in zip(second.parameters(), first.parameters()):
+        assert actual.grad is not None and expected.grad is not None
+        torch.testing.assert_close(actual.grad, expected.grad, atol=1e-6, rtol=1e-5)
+    for actual, expected in zip(*gradients):
+        torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
+
+
+def test_language_conditioned_readout_preserves_padding_causality_and_nontext_mass():
+    torch.manual_seed(32)
+    head = _language_head()
+    with torch.no_grad():
+        for parameter in head.qk_adapters.parameters():
+            parameter.normal_(std=0.1)
+    q, k, context = [torch.randn(1, 2, 6, 4) for _ in range(3)]
+    request = head.prepare_request(_request((1, 3), (0, 2, 5), language='pt'))
+    mask = torch.tensor([[True, True, False, True, True, True]])
+    full = collect_attention_readout(q, k, request, attention_mask=mask, attended_values=context)[0]
+    cached = collect_attention_readout(
+        q[:, :, [1, 3]],
+        k,
+        request,
+        attention_mask=mask,
+        cache_position=torch.tensor([1, 3]),
+        attended_values=context[:, :, [1, 3]],
+    )[0]
+    torch.testing.assert_close(cached, full, atol=1e-6, rtol=1e-6)
+    assert full[:, :, 1:3].eq(0).all()
+    assert full[:, :, -1].gt(0).all()
+    for value in (q, k, context):
+        value[:, :, 4:] = torch.randn_like(value[:, :, 4:]) * 100
+    changed = collect_attention_readout(q, k, request, attention_mask=mask, attended_values=context)[0]
+    torch.testing.assert_close(changed, full, atol=0, rtol=0)
+
+
+def test_language_specific_fusion_selects_complementary_heads_for_each_turn():
+    head = _language_head()
+    adapter = head.qk_adapters[0]
+    with torch.no_grad():
+        head.language_mixture_logits.weight[adapter.language_index('en')] = torch.tensor([20.0, -20.0])
+        head.language_mixture_logits.weight[adapter.language_index('pt')] = torch.tensor([-20.0, 20.0])
+    evidence = torch.tensor([[[0.9, 0.05, 0.05]], [[0.05, 0.9, 0.05]]])
+    turns = [_request((3,), (0, 1), (0,), (1,), language=language).turns[0] for language in ('en', 'pt')]
+    request = head.prepare_request(AttentionReadoutRequest(turns))
+    result = head((evidence, evidence), request)
+    assert [values.argmax(-1).item() for values in result] == [0, 1]
+    torch.testing.assert_close(result[0][:, 0], result[1][:, 1], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize('languages', ['en', (None,), ('',), ('pt_BR', 'pt-br')])
+def test_language_configuration_requires_unambiguous_nonempty_codes(languages):
+    with pytest.raises(ValueError, match='language'):
+        _language_head(languages)
+
+
+def test_language_conditioning_requires_attended_values():
+    with pytest.raises(ValueError, match='use_attended_values'):
+        AttentionReadout(1, 2, use_language_conditioning=True, languages=('en',))
+
+
+def test_language_conditioning_requires_at_least_one_configured_language():
+    with pytest.raises(ValueError, match='configured language'):
+        AttentionReadout(1, 2, head_dim=4, use_attended_values=True, use_language_conditioning=True)
+
+
+def _language_head(languages=('en', 'pt')):
+    return AttentionReadout(
+        1,
+        2,
+        8,
+        use_attended_values=True,
+        use_language_conditioning=True,
+        languages=languages,
+        head_dim=4,
+        query_hidden_size=8,
+        key_hidden_size=3,
+    )

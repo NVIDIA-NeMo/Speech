@@ -18,7 +18,7 @@ import random
 import tempfile
 import time
 from collections import Counter
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -27,7 +27,7 @@ import numpy as np
 import soundfile as sf
 import torch
 from lightning.pytorch import Trainer
-from omegaconf import DictConfig, open_dict
+from omegaconf import DictConfig, ListConfig, open_dict
 from torch import nn
 
 from nemo.collections.audio.parts.utils.transforms import resample
@@ -173,11 +173,15 @@ class StreamingState:
 
     gt_phoneme_embeddings: Optional[torch.Tensor] = None  # (B, T', E) pre-computed GT embeddings
     gt_phoneme_lens: Optional[torch.Tensor] = None  # (B,) lengths after stacking
+    gt_phoneme_content: Optional[torch.Tensor] = None
     gt_audio_embeddings: Optional[torch.Tensor] = None  # (B, T', E) pre-computed GT audio embeddings
     gt_audio_lens: Optional[torch.Tensor] = None  # (B,) lengths after stacking
     acoustic_codes_predictor_cache: Optional[List] = None
     timestamp_session: Optional[StreamingTimestampSession] = None
     timestamp_turn_counters: Optional[torch.Tensor] = None
+    timestamp_languages: Optional[Tuple[Optional[str], ...]] = None
+    timestamp_text_context: Optional[torch.Tensor] = None
+    timestamp_phoneme_input: Optional[torch.Tensor] = None
     all_aligned_text_predictions: Optional[List[torch.Tensor]] = None
     all_timestamp_predictions: Optional[List[torch.Tensor]] = None
     all_ctc_timestamp_predictions: Optional[List[torch.Tensor]] = None
@@ -690,6 +694,13 @@ class NemotronTTSBase(ModelPT):
             loss_weight=0.1,
             query_chunk_size=128,
             use_qk_adapters=False,
+            use_attended_values=False,
+            use_attention_composition=False,
+            composition_num_routes=4,
+            use_context_conditioning=False,
+            context_hidden_size=32,
+            use_language_conditioning=False,
+            languages=[],
             query_hidden_size=144,
             key_hidden_size=16,
         )
@@ -697,10 +708,26 @@ class NemotronTTSBase(ModelPT):
         if unknown:
             raise ValueError(f'Unknown attention_readout options: {sorted(unknown)}')
         settings = {**defaults, **self.attention_readout_config}
-        for name in ('detach_inputs', 'use_qk_adapters'):
+        for name in (
+            'detach_inputs',
+            'use_qk_adapters',
+            'use_attended_values',
+            'use_attention_composition',
+            'use_context_conditioning',
+            'use_language_conditioning',
+        ):
             if type(settings[name]) is not bool:
                 raise ValueError(f'attention_readout.{name} must be a boolean')
-        for name in ('hidden_size', 'query_chunk_size', 'query_hidden_size', 'key_hidden_size'):
+        if not isinstance(settings['languages'], (list, tuple, ListConfig)):
+            raise ValueError('attention_readout.languages must be a list of language codes')
+        for name in (
+            'hidden_size',
+            'query_chunk_size',
+            'query_hidden_size',
+            'key_hidden_size',
+            'context_hidden_size',
+            'composition_num_routes',
+        ):
             if type(settings[name]) is not int or settings[name] < 1:
                 raise ValueError(f'attention_readout.{name} must be a positive integer')
         weight = settings['loss_weight']
@@ -718,9 +745,17 @@ class NemotronTTSBase(ModelPT):
                 settings['hidden_size'],
                 query_chunk_size=settings['query_chunk_size'],
                 qk_adapters=settings['use_qk_adapters'],
-                head_dim=self.decoder.config.head_dim if settings['use_qk_adapters'] else None,
+                head_dim=self.decoder.config.head_dim,
                 query_hidden_size=settings['query_hidden_size'],
                 key_hidden_size=settings['key_hidden_size'],
+                use_attended_values=settings['use_attended_values'],
+                use_attention_composition=settings['use_attention_composition'],
+                composition_num_routes=settings['composition_num_routes'],
+                use_context_conditioning=settings['use_context_conditioning'],
+                context_dim=self.cfg.embedding_dim if settings['use_context_conditioning'] else None,
+                context_hidden_size=settings['context_hidden_size'],
+                use_language_conditioning=settings['use_language_conditioning'],
+                languages=tuple(settings['languages']),
             )
 
     def _init_ctc_timestamp_head(self):
@@ -1616,6 +1651,42 @@ class NemotronTTSBase(ModelPT):
             with torch.inference_mode():
                 state.timestamp_turn_counters[row] = 0
 
+    @staticmethod
+    def _set_timestamp_languages(state, languages):
+        """Update per-row readout languages without changing synthesis conditioning."""
+        if languages is None:
+            return
+        if (
+            not isinstance(languages, (list, tuple))
+            or len(languages) != state.config.batch_size
+            or any(language is not None and not isinstance(language, str) for language in languages)
+        ):
+            raise ValueError('languages must contain one language code or None per batch item')
+        state.timestamp_languages = tuple(languages)
+
+    def _phoneme_content_mask(self, tokens):
+        """Identify stacked positions containing an actually embedded content phoneme."""
+        controls = {getattr(self.phoneme_tokenizer, name, None) for name in ('pad', 'bos_token_id', 'eos_token_id')}
+        valid = torch.ones_like(tokens, dtype=torch.bool)
+        for control in controls - {None}:
+            valid &= tokens.ne(control)
+        content = valid.any(dim=1)
+        pad = getattr(self.phoneme_tokenizer, 'pad', None)
+        if self.cfg.get('use_multiturn_dataset', False) and pad is not None:
+            content &= tokens[:, 0].ne(pad)
+        return content
+
+    @staticmethod
+    def _readout_text_context(context, context_lens, text_lens):
+        """Pool the known text suffix of the packed speaker/context prefix."""
+        positions = torch.arange(context.size(1), device=context.device)[None]
+        ends = context_lens.to(context.device)[:, None]
+        starts = ends - text_lens.to(context.device)[:, None]
+        mask = (positions >= starts) & (positions < ends)
+        with torch.autocast(device_type=context.device.type, enabled=False):
+            values = context.detach().float().masked_fill(~mask[:, :, None], 0.0)
+            return values.sum(1) / mask.sum(1, keepdim=True).clamp_min(1)
+
     def _prepare_timestamp_step(self, state, text_tokens, needs_context, force_dropout_text):
         session = state.timestamp_session
         if session is None:
@@ -2076,6 +2147,7 @@ class NemotronTTSBase(ModelPT):
         use_inference_mode: bool = True,
         precomputed_context_audio_embedding: Optional[torch.Tensor] = None,
         precomputed_context_audio_embedding_lens: Optional[torch.Tensor] = None,
+        languages: Optional[Sequence[Optional[str]]] = None,
     ) -> StreamingState:
         """
         Initialize streaming TTS inference state.
@@ -2119,6 +2191,7 @@ class NemotronTTSBase(ModelPT):
             precomputed_context_audio_embedding: Optional speaker-encoded context audio embeddings (B, T', E).
                 Context text and task embeddings are still computed normally.
             precomputed_context_audio_embedding_lens: Valid precomputed audio embedding lengths (B,).
+            languages: Optional per-item language codes for the alignment readout.
 
         Returns:
             StreamingState: Initial state for streaming inference.
@@ -2153,6 +2226,12 @@ class NemotronTTSBase(ModelPT):
             )
 
             # Store full context embedding and lens before any CFG manipulation
+            timestamp_text_context = (
+                self._readout_text_context(context_embedding, context_lens, context_text_tokens_lens)
+                if getattr(self, 'use_attention_readout', False)
+                and getattr(self, 'attention_readout_config', {}).get('use_context_conditioning', False)
+                else None
+            )
             full_context_embedding = context_embedding.clone()  # (B, T_max, E)
             full_context_lens = context_lens.clone()  # (B,)
 
@@ -2190,6 +2269,7 @@ class NemotronTTSBase(ModelPT):
             # Process GT phoneme tokens if provided (for teacher forcing)
             gt_phoneme_embeddings = None
             gt_phoneme_lens = None
+            gt_phoneme_content = None
             if gt_phoneme_tokens is not None and gt_phoneme_tokens_lens is not None:
                 gt_phoneme_expanded = gt_phoneme_tokens.unsqueeze(1)  # (B, 1, L)
                 gt_phoneme_stacked, gt_phoneme_lens = self.stack_codes(
@@ -2201,6 +2281,10 @@ class NemotronTTSBase(ModelPT):
                     1,
                 )
                 gt_phoneme_embeddings = self.embed_phoneme_tokens(gt_phoneme_stacked)  # (B, T', E)
+                if getattr(self, 'use_attention_readout', False) and getattr(self, 'attention_readout_config', {}).get(
+                    'use_attention_composition', False
+                ):
+                    gt_phoneme_content = self._phoneme_content_mask(gt_phoneme_stacked)
 
                 if self.cfg.get("use_multiturn_dataset", False):
                     phoneme_pad_id = getattr(self.phoneme_tokenizer, "pad", -1)
@@ -2257,6 +2341,8 @@ class NemotronTTSBase(ModelPT):
                 phoneme_prediction_end_idx=torch.full((batch_size,), -1, dtype=torch.long, device=device),
                 gt_phoneme_embeddings=gt_phoneme_embeddings,
                 gt_phoneme_lens=gt_phoneme_lens,
+                gt_phoneme_content=gt_phoneme_content,
+                timestamp_text_context=timestamp_text_context,
                 gt_audio_embeddings=gt_audio_embeddings,
                 gt_audio_lens=gt_audio_lens_state,
                 all_aligned_text_predictions=[] if getattr(self, 'use_aligned_text_head', False) else None,
@@ -2266,6 +2352,7 @@ class NemotronTTSBase(ModelPT):
                 all_tts_ctc_predictions=[] if getattr(self, 'use_tts_ctc_head', False) else None,
                 all_tts_ctc_probabilities=[] if getattr(self, 'use_tts_ctc_head', False) else None,
             )
+            self._set_timestamp_languages(state, languages)
             if self.timestamp_config['enabled']:
                 state.timestamp_session = StreamingTimestampSession(
                     batch_size=batch_size,
@@ -2292,6 +2379,7 @@ class NemotronTTSBase(ModelPT):
         use_inference_mode: bool = True,
         prefill_like_is_last_step: bool = False,
         timestamp_text_warmup: bool = False,
+        languages: Optional[Sequence[Optional[str]]] = None,
     ) -> Tuple[StreamingState, Optional[torch.Tensor], Optional[torch.Tensor]]:
         """
         Perform one streaming inference step with batch support.
@@ -2317,6 +2405,7 @@ class NemotronTTSBase(ModelPT):
             prefill_like_is_last_step: Whether this is the final prefill-like step.
                 When enabled together with the corresponding model configuration,
                 the next audio input uses the user-speaking-end token.
+            languages: Optional per-item readout language updates, retained for subsequent steps.
 
         Returns:
             Tuple of:
@@ -2332,6 +2421,7 @@ class NemotronTTSBase(ModelPT):
         grad_ctx = torch.inference_mode if use_inference_mode else torch.no_grad
         with grad_ctx():
             device = state.config.device
+            self._set_timestamp_languages(state, languages)
 
             if state.timestamp_session is not None:
                 state.timestamp_session.begin_step()
@@ -2356,10 +2446,21 @@ class NemotronTTSBase(ModelPT):
                 and state.timestamp_session is not None
                 and not force_dropout_text
             )
+            if (
+                use_readout
+                and state.timestamp_phoneme_input is not None
+                and (not prefill_like_step or timestamp_text_warmup)
+            ):
+                for row in state.timestamp_phoneme_input.nonzero(as_tuple=True)[0].tolist():
+                    state.timestamp_session.register_phoneme(row, state.cache_seq_len)
             readout_request = (
-                state.timestamp_session.make_readout_request(state.cache_seq_len) if use_readout else None
+                state.timestamp_session.make_readout_request(state.cache_seq_len, state.timestamp_languages)
+                if use_readout
+                else None
             )
-            if readout_request is not None and self.attention_readout_config.get('use_qk_adapters', False):
+            if readout_request is not None:
+                if state.timestamp_text_context is not None:
+                    readout_request = replace(readout_request, text_context=state.timestamp_text_context)
                 readout_request = self.attention_readout.prepare_request(readout_request)
             transformer_out = self.forward(
                 inputs_embeds=next_input,
@@ -2378,7 +2479,9 @@ class NemotronTTSBase(ModelPT):
                 **({'attention_readout': readout_request} if readout_request is not None else {}),
             )
             if readout_request is not None:
-                probabilities = self.attention_readout(transformer_out.attention_readout_features)
+                probabilities = self.attention_readout(
+                    transformer_out.attention_readout_features, request=readout_request
+                )
                 state.timestamp_session.observe_readout(readout_request, probabilities)
 
             state.last_hidden = transformer_out.last_hidden_state
@@ -2519,6 +2622,14 @@ class NemotronTTSBase(ModelPT):
         batch_size = state.config.batch_size
         streaming_speech_delay = state.config.training_mode.streaming_speech_delay
         streaming_phonemes_delay = state.config.training_mode.streaming_phonemes_delay
+        record_phonemes = (
+            state.timestamp_session is not None
+            and getattr(self, 'use_attention_readout', False)
+            and getattr(self, 'attention_readout_config', {}).get('use_attention_composition', False)
+        )
+        state.timestamp_phoneme_input = (
+            torch.zeros(batch_size, dtype=torch.bool, device=device) if record_phonemes else None
+        )
 
         # Determine phases per batch item
         needs_context = state.context_position < state.full_context_lens  # (B,) bool
@@ -2585,6 +2696,9 @@ class NemotronTTSBase(ModelPT):
                     )  # (B, 1, E)
                     phoneme_mask = (needs_phoneme & within_gt_len).view(batch_size, 1, 1).float()
                     phoneme_emb = phoneme_emb + gt_emb * phoneme_mask
+                    if record_phonemes and state.gt_phoneme_content is not None:
+                        content = state.gt_phoneme_content[torch.arange(batch_size, device=device), positions]
+                        state.timestamp_phoneme_input |= needs_phoneme & within_gt_len & content & ~state.finished
                 else:
                     first_phoneme_step = needs_phoneme & (state.phoneme_steps == 0)
                     has_last_phoneme = needs_phoneme & (~first_phoneme_step) & (state.last_phoneme_tokens is not None)
@@ -2617,6 +2731,9 @@ class NemotronTTSBase(ModelPT):
                                 )
                         last_mask = has_last_phoneme.view(batch_size, 1, 1).float()
                         phoneme_emb = phoneme_emb + last_phoneme_emb * last_mask
+                        if record_phonemes:
+                            content = self._phoneme_content_mask(last_phoneme_tokens.unsqueeze(2)).squeeze(1)
+                            state.timestamp_phoneme_input |= has_last_phoneme & content & ~state.finished
 
                     state.phoneme_stream_ended = state.phoneme_stream_ended | state.phoneme_eos_detected
 
@@ -3202,6 +3319,7 @@ class NemotronTTSBase(ModelPT):
                 use_inference_mode=use_inference_mode,
                 precomputed_context_audio_embedding=precomputed_context_audio_embedding,
                 precomputed_context_audio_embedding_lens=precomputed_context_audio_embedding_lens,
+                languages=batch.get('languages'),
             )
 
             time_to_first_prediction = None

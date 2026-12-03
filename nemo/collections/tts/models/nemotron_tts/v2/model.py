@@ -566,6 +566,7 @@ class NemotronTTSModel(NemotronTTSBase):
                             turn_index=batch['timestamp_turns'][sample].index(turn) if turn is not None else 0,
                             words=record.get('words', []),
                             error=record.get('error'),
+                            language=languages[turn_index],
                             audio_start_seconds=offset,
                             audio_duration=waveforms[turn_index].numel() / sample_rate,
                         )
@@ -775,6 +776,8 @@ class NemotronTTSModel(NemotronTTSBase):
         agent_mask=None,
         dropout_conditioning=False,
         for_readout=False,
+        phoneme_positions=None,
+        text_context=None,
     ):
         """Anchor selected attention queries to native word spans on the audio clock."""
         settings = self.attention_readout_config if for_readout else self.asr_word_start_attention_config
@@ -892,6 +895,10 @@ class NemotronTTSModel(NemotronTTSBase):
                     key_positions=(target['key_positions'] + contexts[sample]).to(device),
                     token_indices=torch.tensor(starts, device=device, dtype=torch.long),
                     token_end_indices=torch.tensor(ends, device=device, dtype=torch.long),
+                    language=records[(sample, target['turn_index'])].get('language') if for_readout else None,
+                    intermediate_positions=(
+                        (phoneme_positions or {}).get((sample, target['turn_index'])) if for_readout else None
+                    ),
                     **(
                         {'band_width': mask['start_band_width' if at_start else 'band_width']}
                         if use_mask and not for_readout
@@ -903,12 +910,18 @@ class NemotronTTSModel(NemotronTTSBase):
                 metrics['anchors' if at_start else 'interior_frames'] += len(queries)
         if for_readout:
             request = (
-                AttentionReadoutRequest(turns, settings['detach_inputs'], settings['query_chunk_size'])
+                AttentionReadoutRequest(
+                    turns, settings['detach_inputs'], settings['query_chunk_size'], text_context=text_context
+                )
                 if turns
                 else None
             )
-            if request is not None and settings.get('use_qk_adapters', False):
+            if request is not None:
                 request = self.attention_readout.prepare_request(request)
+            if settings.get('use_language_conditioning', False):
+                metrics['unknown_language_turns'] = sum(
+                    self.attention_readout.language_index(turn.language) == 0 for turn in turns
+                )
             return request, metrics
         guidance = (
             AttentionAlignmentGuidance(
@@ -922,6 +935,27 @@ class NemotronTTSModel(NemotronTTSBase):
             else None
         )
         return guidance, metrics
+
+    def _readout_phoneme_positions(self, targets, tokens, lengths, delay, dropped=False):
+        """Map consumed phoneme content to each response's physical decoder positions."""
+        if dropped or tokens is None or lengths is None or self.phoneme_tokenizer is None:
+            return {}
+        content = self._phoneme_content_mask(tokens)
+        raw_positions = torch.arange(tokens.size(-1), device=tokens.device)
+        lengths, offsets = lengths.detach().cpu().tolist(), delay.detach().cpu().tolist()
+        stacking = self.phoneme_stacking_factor
+        prefix = int(tokens[0, :, 0].eq(self.phoneme_tokenizer.bos_token_id).all()) if tokens.size(-1) else 0
+        source_starts = prefix + (raw_positions - prefix) * stacking
+        source_ends = source_starts + stacking
+        if prefix:
+            source_starts[0], source_ends[0] = 0, 1
+        result = {}
+        for target in targets:
+            sample = target['batch_index']
+            valid = content[sample] & (raw_positions < lengths[sample])
+            valid &= (source_starts >= target['start_frame']) & (source_ends <= target['end_frame'])
+            result[sample, target['turn_index']] = raw_positions[valid] + offsets[sample]
+        return result
 
     def _attach_tts_ctc_word_intervals(self, targets, word_targets):
         """Map teacher word times onto the existing target occurrences and audio grid."""
@@ -1280,6 +1314,7 @@ class NemotronTTSModel(NemotronTTSBase):
                     token_ends=turn.token_end_indices.detach().cpu()[selected].tolist(),
                     probabilities=compact.detach().float().cpu().tolist(),
                     detach_inputs=request.detach_inputs,
+                    language=turn.language,
                 )
             )
         return records
@@ -2427,6 +2462,12 @@ class NemotronTTSModel(NemotronTTSBase):
             )
         )
 
+        readout_text_context = (
+            self._readout_text_context(context_embedding, context_lens, context_text_tokens_lens)
+            if use_readout and self.attention_readout_config.get('use_context_conditioning', False)
+            else None
+        )
+
         # 2. Compute delays for each channel based on mode
         # Text channel delay: always context_lens
         text_delay = context_lens.clone()
@@ -2695,6 +2736,15 @@ class NemotronTTSModel(NemotronTTSBase):
         # 8. Forward pass through transformer
         readout_request = readout_metrics = readout_loss = readout_diagnostics = None
         if use_readout:
+            phoneme_positions = None
+            if self.attention_readout_config.get('use_attention_composition', False):
+                phoneme_positions = self._readout_phoneme_positions(
+                    tts_ctc_targets,
+                    phoneme_tokens_stacked,
+                    phoneme_tokens_lens_stacked,
+                    phoneme_delay,
+                    dropped=dropout_complete_phoneme_channel or phoneme_corruption_mode == 'repeat_skip',
+                )
             readout_request, readout_metrics = self._prepare_asr_word_start_attention(
                 tts_ctc_targets,
                 word_targets,
@@ -2705,6 +2755,8 @@ class NemotronTTSModel(NemotronTTSBase):
                 agent_mask,
                 dropout_conditioning=dropout_text_input or dropout_conditional_input,
                 for_readout=True,
+                phoneme_positions=phoneme_positions,
+                text_context=readout_text_context,
             )
         transformer_out = self.forward(
             inputs_embeds=full_embedding,
@@ -2743,8 +2795,11 @@ class NemotronTTSModel(NemotronTTSBase):
             readout_loss = sum(parameter.float().sum() * 0.0 for parameter in self.attention_readout.parameters())
             readout_metrics.update(valid_frames=0, accuracy=0.0, text_mass=0.0)
             if readout_request is not None:
-                probabilities = self.attention_readout(transformer_out.attention_readout_features)
-                readout_loss, observed_metrics = attention_readout_loss(probabilities, readout_request)
+                probabilities = self.attention_readout(
+                    transformer_out.attention_readout_features, request=readout_request
+                )
+                observed_loss, observed_metrics = attention_readout_loss(probabilities, readout_request)
+                readout_loss = readout_loss + observed_loss
                 readout_metrics.update(observed_metrics)
                 if return_attention_readout_diagnostics:
                     readout_diagnostics = self._collect_attention_readout_diagnostics(

@@ -1392,7 +1392,9 @@ class EasyMagpieMultiturnUserAudioInferenceRunner(BaseInferenceRunner):
             params = self.config.model_inference_parameters
             is_v2 = model.cfg.get("model_type") == "v2"
             streaming_init_kwargs = {}
-            if not is_v2:
+            if is_v2:
+                streaming_init_kwargs["languages"] = languages
+            else:
                 streaming_init_kwargs["use_local_transformer"] = self.config.use_local_transformer
             state = model.streaming_init(
                 context_audio_codes=codes,

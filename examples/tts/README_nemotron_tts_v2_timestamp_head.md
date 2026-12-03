@@ -21,7 +21,7 @@ pointwise residual MLP can refine the mixture. Its output indexes native input
 BPE occurrences and a blank class. Prefix, audio-history, and other non-input
 keys contribute to blank. Attention is normalized over the complete visible
 key sequence before gathering input positions, with causal and padding masks
-preserved. The branch has no value projection or feedback into synthesis.
+preserved. The readout does not feed its predictions into synthesis.
 
 `detach_inputs=true` stops the readout loss at its attention inputs. The readout
 parameters train, while ordinary TTS losses continue to update the backbone.
@@ -125,6 +125,140 @@ Its three additional controls are `ATTENTION_READOUT_USE_QK_ADAPTERS`,
 `VAL_CHECK_INTERVAL` can shorten pilot validation while its production default
 remains 10,000 steps. Existing recipes, experiment names, and pins are unchanged.
 
+### Readout with retrieved context
+
+Enable cross-head adapters that use the native attention output (`A @ V`) as
+additional query context:
+
+```bash
+++model.use_attention_readout=true \
+++model.attention_readout.use_attended_values=true \
+++model.attention_readout.detach_inputs=true \
+++model.attention_readout.query_hidden_size=144 \
+++model.attention_readout.key_hidden_size=144
+```
+
+`use_attended_values` defaults to `false`. When enabled, it selects residual
+adapters whose query input concatenates Q and the native attention output across
+all query heads in each backbone attention layer. The key adapters also mix
+heads. The existing fuser combines the resulting distributions across layers
+and heads. This exposes retrieved information from intermediate positions,
+including phoneme-rich history, even when direct speech-to-text attention is
+weak. Text, phoneme, and audio channels are summed at each physical position;
+this module learns a readout from their representations rather than multiplying
+separate channel-specific attention matrices.
+
+The attention output is captured before any alignment prior or output
+projection. Detachment covers Q, K, and the retrieved context. All adapter
+output projections start at zero. With three backbone attention layers, 12 heads,
+128-dimensional heads, and query/key/fusion widths of 144, this readout has
+3,323,126 parameters. Setting `use_qk_adapters` is optional for this mode.
+
+The same ASR word-span targets, validation alignment figures, causal masks,
+blank handling, and streaming timestamp APIs are reused. No additional temporal
+cache or lookahead is required. Inline-phoneme turns without matching native BPE
+positions remain excluded from training supervision. Recoverable alignment and
+timestamp accuracy must be evaluated for each checkpoint.
+
+### Composed attention paths
+
+Use native backbone attention maps to learn direct and phoneme-mediated routes:
+
+```bash
+++model.use_attention_readout=true \
+++model.attention_readout.use_attention_composition=true \
+++model.attention_readout.use_context_conditioning=true \
+++model.attention_readout.detach_inputs=true
+```
+
+`use_attention_composition` defaults to `false`. Each layer learns head mixtures
+for text evidence and phoneme-associated positions. A later layer's attention to
+phoneme positions is matrix-multiplied by the earlier layers' phoneme-to-text
+evidence. The three backbone attention layers support direct, two-hop, and
+three-hop routes. Their composed maps join the native head maps in the existing
+readout fuser and use the same ASR word-span loss and validation figures.
+
+`composition_num_routes` defaults to 4. Each route learns independent head
+mixtures and lower-layer path mixtures, allowing several different alignments
+to coexist. Set it to 1 for the single-route reference or 8 for a larger route
+bank. More routes add small routing/fusion parameter matrices and increase the
+composed-map computation and cache approximately in proportion to the route
+count; native Q/K attention scores are still computed once per chunk. The fuser
+receives `layers * heads + routes * (layers - 1)` evidence channels.
+
+`use_context_conditioning` also defaults to `false`. It pools only the actual
+context-text portion of the known speaker/style prefix, using its lengths to
+exclude speaker audio, task tokens, and padding. The existing context-text
+language tag can then select different head mixtures and composed routes. The
+pooled representation is detached before the trainable readout projection; it
+does not create a language registry or require a `languages` configuration.
+`context_hidden_size` controls this small projection and defaults to 32.
+
+Text, phoneme, and audio embeddings share physical decoder positions. Training
+therefore uses the actually consumed phoneme inputs, after stacking and
+corruption, with the context prefix and phoneme delay applied once. PAD, BOS,
+EOS, dropped channels, and other responses are excluded as intermediates.
+Stacks spanning a response boundary are excluded conservatively. Repeat/skip
+phoneme-corruption batches use direct-map supervision because their phoneme
+ownership can move across response boundaries; the TTS corruption itself is
+unchanged.
+Composition follows increasing backbone-layer order and preserves the full-key
+attention denominator; unexplained probability remains in the blank channel.
+
+Streaming caches earlier-layer phoneme-to-text rows as each valid phoneme input
+is consumed, including steps before audio generation. The cache is local to the
+timestamp session and resets with each response. Newly registered text keys are
+zero-padded in earlier cached rows, so past queries cannot acquire future text.
+There is no additional audio lookahead. `use_qk_adapters` and
+`use_attended_values` remain optional; the composed paths use native maps even
+when those representation adapters are enabled.
+
+### Language-conditioned head selection
+
+Enable per-head projections and language-dependent source-head gates in the
+retrieved-context readout:
+
+```bash
+++model.use_attention_readout=true \
+++model.attention_readout.use_attended_values=true \
+++model.attention_readout.use_language_conditioning=true \
+'++model.attention_readout.languages=[en,pt,es]' \
+++model.attention_readout.detach_inputs=true
+```
+
+`use_language_conditioning` defaults to `false` and requires either
+`use_attended_values=true` or `use_attention_composition=true`. Language gates
+select contributions from individual backbone heads
+before the cross-head adapter combines their projected features. The projections
+are shared across languages; the gates are learned separately for each language.
+The fusion also learns language-dependent weights for the readout channels.
+These gates and weights operate in the alignment branch.
+
+Training uses each ground-truth turn's language, falling back to its sample's
+language. Codes are normalized to lowercase with hyphens; regional codes fall
+back to a configured base language, and missing or unrecognized codes use a
+shared unknown-language entry. This explicit-language mode retains its configured
+registry for checkpoint compatibility. For routing from the existing context
+text and its language tag without maintaining that list, use
+`use_context_conditioning=true` instead. The `unknown_language_turns` metric
+counts supervised readout turns whose language is absent from an explicitly
+enabled language registry.
+
+`infer_batch` uses `batch['languages']`. Streaming callers can supply languages
+when initializing the batch and update them when the response language changes:
+
+```python
+state = model.streaming_init(..., languages=["en", "pt"])
+state, audio_codes, phonemes = model.streaming_step(state, next_text_token)
+# The update persists for subsequent steps in the same streaming state.
+state, audio_codes, phonemes = model.streaming_step(state, next_text_token, languages=["es", "pt"])
+events = model.drain_timestamp_events(state)
+```
+
+Language routing works with `detach_inputs` and `freeze_tts`. The existing
+ASR word-span supervision, alignment figures, and frame/event timestamp APIs
+continue to apply.
+
 ### Train only the readout
 
 To add alignment to a converged TTS checkpoint, enable the readout and freeze the
@@ -135,7 +269,7 @@ existing model with one additional parameter:
 ++model.attention_readout.freeze_tts=true
 ```
 
-`freeze_tts` defaults to `false` and works with either readout variant. When
+`freeze_tts` defaults to `false` and works with every readout variant. When
 enabled, only the attention readout, including its optional Q/K adapters and
 fusion, has trainable parameters. Existing TTS modules stay in evaluation mode
 through training-mode changes, keeping dropout disabled and running statistics

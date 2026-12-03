@@ -211,6 +211,26 @@ def test_register_defaults_vllm_workers_to_spawn(monkeypatch, preset, expected):
 
 
 @pytest.mark.skipif(not _HAS_CONFIG, reason="SpeechLM vLLM plugin not available")
+def test_patched_override_forwards_native_hook_arguments(monkeypatch):
+    """vLLM 0.33 calls the hook with ``transformers_mtp_overrides``; unrelated configs must pass it through."""
+    from nemo.collections.speechlm2.vllm import salm as salm_module
+
+    native_calls = []
+
+    def _recording_native(cfg, *args, **kwargs):
+        native_calls.append((cfg, args, kwargs))
+        return cfg
+
+    monkeypatch.setattr(salm_module, "_ORIGINAL_VLLM_HF_CONFIG_OVERRIDE", _recording_native)
+    hf_cfg = SimpleNamespace(model_type="unrelated")
+    overrides = {"n_predict": 2}
+    result = salm_module._nemo_speechlm_mtp_hf_config_override(hf_cfg, transformers_mtp_overrides=overrides)
+
+    assert result is hf_cfg
+    assert native_calls == [(hf_cfg, (), {"transformers_mtp_overrides": overrides})]
+
+
+@pytest.mark.skipif(not _HAS_CONFIG, reason="SpeechLM vLLM plugin not available")
 def test_dflash_alias_registration_supports_class_backed_registry():
     class NativeModel:
         pass
@@ -1015,7 +1035,10 @@ class TestAudioProcessing:
         model._uses_pe_encoder = True
         return model
 
-    def test_independent_speaker_encoder_mount_reconstructs_dual_encoder(self, monkeypatch, tmp_path):
+    @pytest.mark.parametrize("fallback_option, allowed", [({}, False), ({"allow_padded_fallback": True}, True)])
+    def test_independent_speaker_encoder_mount_reconstructs_dual_encoder(
+        self, monkeypatch, tmp_path, fallback_option, allowed
+    ):
         import torch
 
         from nemo.collections.speechlm2.modules.perception import IdentityConnector, IndependentDualEncoder
@@ -1058,6 +1081,7 @@ class TestAudioProcessing:
                 "frozen": True,
                 "chunk_size_seconds": 120.0,
                 "asr_chunk_size_seconds": None,
+                **fallback_option,
             },
         )
 
@@ -1069,6 +1093,7 @@ class TestAudioProcessing:
         assert perception.encoder.asr_chunk_size_seconds is None
         assert perception.encoder.auxiliary_chunk_size_seconds == 120.0
         assert perception.encoder.freeze_auxiliary is True
+        assert perception.encoder.allow_padded_fallback is allowed
         assert all(not parameter.requires_grad for parameter in speaker.parameters())
         assert perception.proj.in_features == 8
         assert perception.proj.out_features == 7

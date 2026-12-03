@@ -106,9 +106,9 @@ def _assert_bufferer_clean(bufferer: BatchedCacheFeatureBufferer) -> None:
     assert bufferer.slotidx2streamidx == {}
     # compare with the configured fill value, not 0, so log-mel fill semantics stay intact
     assert torch.all(bufferer.feature_buffer == bufferer.ZERO_LEVEL_SPEC_DB_VAL)
-    for audio_bufferer in bufferer.audio_bufferers:
-        assert torch.count_nonzero(audio_bufferer.sample_buffer) == 0
-        assert audio_bufferer.left_padding == audio_bufferer.buffer_size
+    audio_bufferer = bufferer.audio_bufferer
+    assert torch.count_nonzero(audio_bufferer.buffer) == 0
+    assert torch.all(audio_bufferer.left_padding == audio_bufferer.buffer_size)
 
 
 def _make_context_manager(num_slots: int = NUM_SLOTS) -> CacheAwareContextManager:
@@ -258,7 +258,7 @@ def test_teardown_outside_inference_mode_after_inference_mode_setup():
         context_manager.cache_last_channel_len[1] = 2
     # make sure the test really exercises inference tensors
     assert bufferer.feature_buffer.is_inference()
-    assert bufferer.audio_bufferers[0].sample_buffer.is_inference()
+    assert bufferer.audio_bufferer.buffer.is_inference()
     assert context_manager.cache_last_channel.is_inference()
     channel = context_manager.cache_last_channel
     channel_ptr = channel.data_ptr()

@@ -290,7 +290,6 @@ def get_full_path(
             if data_dir is None:
                 data_dir = os.path.dirname(manifest_file)
 
-            # assume audio_file path is relative to data_dir
             audio_file_path = os.path.join(data_dir, audio_file)
 
             if is_datastore_path(audio_file_path):

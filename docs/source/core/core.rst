@@ -849,18 +849,16 @@ Profiling
 NeMo offers users two options for profiling: Nsys and CUDA memory profiling. These two options allow users
 to debug performance issues as well as memory issues such as memory leaks.
 
-``start_step`` and ``end_step`` count training batches from the start of training, across epochs and resumes
-(with gradient accumulation, each micro-batch is one training batch). The profiler records batches
-``start_step`` to ``end_step``, both included. If training resumes after ``start_step``, profiling starts at the
-first batch inside the window, if any.
+``start_step`` and ``end_step`` are training batch numbers, counted from the start of training across epochs and
+resumes. Each gradient accumulation micro-batch counts as one batch. Both ends are inclusive.
 
 To enable Nsys profiling, add the following options to the model config:
 
 .. code-block:: yaml
 
     nsys_profile: False
-        start_step: 10  # Training batch to start profiling at (counted from the start of training, across epochs)
-        end_step: 10 # Training batch to end profiling after (inclusive)
+        start_step: 10  # First training batch to profile
+        end_step: 10 # Last training batch to profile
         ranks: [0] # Global rank IDs to profile
         gen_shape: False # Generate model and kernel details including input shapes
 
@@ -880,8 +878,8 @@ To enable CUDA memory profiling, add the following options to the model config:
 
     memory_profile:
         enabled: True
-        start_step: 10  # Training batch to start profiling at (counted from the start of training, across epochs)
-        end_step: 10 # Training batch to end profiling after (inclusive)
+        start_step: 10  # First training batch to profile
+        end_step: 10 # Last training batch to profile
         rank: 0 # Global rank ID to profile
         output_path: None # Path to store the profile output file
 

@@ -1299,27 +1299,20 @@ resume:
 
 Every input, including ``noise_path``, must be indexed; otherwise the dataloader raises an error.
 
-Training resumes at exactly the next batch after the checkpointed step. By
-default, Lightning reads one batch ahead of ``training_step(batch, batch_idx)``,
-so the saved loader state would already include that batch and the resumed run
-would skip it. To prevent this, when the train dataloader that ``trainer.fit``
-uses is stateful (the model's own, or one passed as ``train_dataloaders=`` or
-by a datamodule), a ``ModelPT`` model (ASR, TTS, audio) replaces its
-``training_step`` at fit setup with a ``training_step(dataloader_iter)``
-adapter, which makes Lightning skip the prefetch. The adapter reads one batch
-per training batch with ``nemo.core.utils.lightning_utils.read_batch`` and
-calls the model's own ``training_step(batch[, batch_idx])``; models don't need
-changes. Optimizers that evaluate the training closure several times per batch
-(e.g. LBFGS) get the same batch each time. In this mode, ``self.log`` calls
-without ``batch_size`` during training get the size of the current batch when
-the value is aggregated as an epoch mean (as Lightning does by default), and
-must pass ``batch_size`` explicitly if they log such a value before the batch is
-read (e.g. in ``on_train_batch_start``). Lightning's usual caveats for the
-``dataloader_iter`` mode apply: ``on_train_batch_start`` hooks get the previous
-batch (``None`` at the first step) instead of the upcoming one, and step timings
-include data loading. Models whose ``training_step`` already takes
-``dataloader_iter`` (e.g. ``SALMAutomodel``) and non-stateful dataloaders are
-unchanged.
+Training resumes at exactly the next batch after the checkpoint. Lightning
+normally reads one batch ahead, so the saved state would already include that
+batch and the resumed run would skip it. To prevent this, when the train
+dataloader is stateful, ``ModelPT`` models (ASR, TTS, audio) run
+``training_step`` through a ``training_step(dataloader_iter)`` adapter, which
+turns off Lightning's prefetch. Models need no changes. Side effects:
+
+* ``on_train_batch_start`` gets the previous batch (``None`` at the first step);
+* step timings include data loading;
+* ``self.log`` of an epoch mean before the batch is read (e.g. in
+  ``on_train_batch_start``) needs an explicit ``batch_size``.
+
+Models whose ``training_step`` already takes ``dataloader_iter`` (e.g.
+``SALMAutomodel``) are unchanged.
 
 For the iterator graph contract itself, see Lhotse's
 `indexed manifests guide <https://lhotse.readthedocs.io/en/latest/indexed-manifests.html>`_.

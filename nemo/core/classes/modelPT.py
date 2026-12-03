@@ -977,12 +977,8 @@ class ModelPT(LightningModule, Model):
             CallbackGroup.get_instance().update_config(nemo_version='v1', trainer=self._trainer)
 
     def log(self, *args, **kwargs) -> None:
-        """Lightning's ``LightningModule.log``; also called by ``log_dict``.
-
-        When ``training_step`` reads its own batches from a stateful train dataloader (see
-        :meth:`_select_training_step_flavor`), Lightning can't infer ``batch_size`` and raises if it's missing.
-        In that case, a missing ``batch_size`` is filled in the way Lightning's default fetcher would infer it.
-        See :meth:`_inferred_log_batch_size`.
+        """``LightningModule.log`` that fills in a missing ``batch_size`` when ``training_step`` reads its own
+        batches (see :meth:`_select_training_step_flavor`); Lightning can't infer it then.
         """
         log = super().log
         trainer = self._trainer
@@ -1927,8 +1923,8 @@ class ModelPT(LightningModule, Model):
         To use, add the following optoins to the model config:
         ## Nsys profiling options
         nsys_profile: False
-            start_step: 10  # Training batch to start profiling at (counted from the start of training, across epochs)
-            end_step: 10 # Training batch to end profiling after (inclusive)
+            start_step: 10  # First training batch to profile
+            end_step: 10 # Last training batch to profile
             ranks: [0] # Global rank IDs to profile
             gen_shape: False # Generate model and kernel details including input shapes
         And then wrap the model training script with:
@@ -1941,8 +1937,8 @@ class ModelPT(LightningModule, Model):
         ## CUDA memory profiling options
         memory_profile:
             enabled: True
-            start_step: 10  # Training batch to start profiling at (counted from the start of training, across epochs)
-            end_step: 10 # Training batch to end profiling after (inclusive)
+            start_step: 10  # First training batch to profile
+            end_step: 10 # Last training batch to profile
             rank: 0 # Global rank ID to profile
             output_path: None # Path to store the profile output file
         """
@@ -2179,19 +2175,12 @@ class ModelPT(LightningModule, Model):
             return OmegaConf.create(optim_config)
 
     def _select_training_step_flavor(self) -> None:
-        """Make Lightning fetch training batches without prefetching when the train dataloader is stateful.
+        """Turn off Lightning's batch prefetch when the train dataloader is stateful.
 
-        For the default ``training_step(batch, batch_idx)`` signature, Lightning's ``_PrefetchDataFetcher`` reads
-        one batch ahead of the step being run. A stateful dataloader then checkpoints a state that already includes
-        the prefetched batch, and resuming from a mid-epoch checkpoint skips that batch.
-
-        Lightning selects ``_DataLoaderIterDataFetcher``, which doesn't prefetch, when ``training_step`` has the
-        ``training_step(dataloader_iter)`` signature. When the dataloader that this fit trains on is stateful, we
-        shadow this instance's ``training_step`` with such an adapter. It reads one batch per Lightning training
-        batch with :func:`nemo.core.utils.lightning_utils.read_batch` and runs the model's own
-        ``training_step(batch[, batch_idx])``. Models whose ``training_step`` already takes ``dataloader_iter`` and
-        non-stateful dataloaders are unchanged. This runs in ``setup(stage='fit')``, before Lightning selects the
-        data fetcher.
+        With prefetch, a checkpoint's loader state already includes the next batch, so a resumed run skips it.
+        Lightning doesn't prefetch for ``training_step(dataloader_iter)``, so this replaces the instance's
+        ``training_step`` with such an adapter that calls the model's own ``training_step(batch[, batch_idx])``.
+        Runs in ``setup(stage='fit')``, before Lightning picks its data fetcher.
         """
         self._dataloader_iter_train_batch = None
         self._dataloader_iter_train_batch_size = None
@@ -2202,8 +2191,7 @@ class ModelPT(LightningModule, Model):
             if is_param_in_hook_signature(self.training_step, "dataloader_iter", explicit=True):
                 return
             logging.info(
-                "The train dataloader is stateful: training_step will read its own batches (no prefetch) "
-                "so that a mid-epoch checkpoint resumes at exactly the next batch."
+                "Stateful train dataloader: turning off batch prefetch so a checkpoint resumes at the next batch."
             )
             self._batch_training_step = self.training_step
             # Same check Lightning uses to decide whether to pass ``batch_idx`` to ``training_step``.
@@ -2216,11 +2204,8 @@ class ModelPT(LightningModule, Model):
             del self._batch_training_step_takes_idx
 
     def _active_fit_train_dataloaders(self) -> Any:
-        """The train dataloader(s) that the current ``trainer.fit`` iterates and checkpoints.
-
-        That's the model's own ``train_dataloader()``, unless ``train_dataloaders=`` or a datamodule was passed to
-        ``trainer.fit``.
-        """
+        """The train dataloader(s) of the current ``trainer.fit``: the model's own, the datamodule's, or
+        ``train_dataloaders=``."""
         source = getattr(self.trainer.fit_loop, '_data_source', None)
         instance = getattr(source, 'instance', None)
         if instance is None or instance is self:
@@ -2235,16 +2220,14 @@ class ModelPT(LightningModule, Model):
         return '_batch_training_step' in self.__dict__
 
     def _train_batch_counter(self) -> int:
-        """Lightning's running count of training batches; it is incremented once per training batch."""
+        """Lightning's running count of training batches."""
         return self.trainer.fit_loop.epoch_loop.batch_progress.total.ready
 
     def _inferred_log_batch_size(self, log_args: dict) -> int:
-        """``batch_size`` for a ``self.log`` call during training when ``training_step`` reads its own batches.
+        """``batch_size`` for a training ``self.log`` call, inferred as Lightning does.
 
-        Lightning's default fetcher infers the size from the current batch only when the logged value is
-        aggregated as an epoch mean; otherwise the size is unused and Lightning uses 1. We do the same. If the
-        value is aggregated as an epoch mean but the current batch hasn't been read yet (e.g. in
-        ``on_train_batch_start``), its size is unknown, so we raise and ask for an explicit ``batch_size``.
+        Only an epoch mean needs the size of the current batch; other values get 1. Raises if the batch hasn't been
+        read yet (e.g. in ``on_train_batch_start``).
         """
         from lightning.pytorch.trainer.connectors.logger_connector.fx_validator import _FxValidator
         from torchmetrics import Metric
@@ -2262,9 +2245,8 @@ class ModelPT(LightningModule, Model):
             return 1
         if self._dataloader_iter_train_batch is None or self._dataloader_iter_train_batch[0] != progress.ready:
             raise MisconfigurationException(
-                f"self.log({log_args['name']!r}, ...) aggregates an epoch mean, which needs the current batch size, "
-                f"but training_step hasn't read the current batch yet (in {self._current_fx_name}). "
-                "Pass batch_size= explicitly."
+                f"self.log({log_args['name']!r}, ...) in {self._current_fx_name} needs the batch size, "
+                "but the batch isn't read yet. Pass batch_size= explicitly."
             )
         if self._dataloader_iter_train_batch_size is None:
             self._dataloader_iter_train_batch_size = extract_batch_size(self._dataloader_iter_train_batch[1])
@@ -2277,8 +2259,7 @@ _LIGHTNING_LOG_SIGNATURE = inspect.signature(LightningModule.log)
 def _training_step_from_dataloader_iter(self: ModelPT, dataloader_iter: Iterator) -> Any:
     """``training_step(dataloader_iter)`` adapter installed by ``ModelPT._select_training_step_flavor``.
 
-    Reads one batch per Lightning training batch. Optimizers such as LBFGS can run the training closure, and so
-    this step, several times for one training batch; those calls reuse the batch that was already read.
+    Reads one batch per training batch. Repeated calls for the same batch (e.g. LBFGS closures) reuse it.
     """
     counter = self._train_batch_counter()
     if self._dataloader_iter_train_batch is not None and self._dataloader_iter_train_batch[0] == counter:
@@ -2293,11 +2274,7 @@ def _training_step_from_dataloader_iter(self: ModelPT, dataloader_iter: Iterator
 
 
 def _has_stateful_dataloader(dataloaders: Any) -> bool:
-    """Whether any of ``dataloaders`` has ``state_dict``/``load_state_dict``.
-
-    That is the criterion Lightning uses to save a dataloader's state in checkpoints; it covers torchdata's
-    ``StatefulDataLoader`` and NeMo's ``_PerRankStatefulDataLoader``.
-    """
+    """Whether any of ``dataloaders`` has ``state_dict`` and ``load_state_dict``, as Lightning checks."""
     if dataloaders is None:
         return False
     if not isinstance(dataloaders, CombinedLoader):

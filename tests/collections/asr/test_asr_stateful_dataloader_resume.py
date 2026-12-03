@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 from lhotse import CutSet
+from lhotse.indexing import create_jsonl_index
 from lhotse.testing.dummies import dummy_cut, dummy_recording, dummy_supervision
 from lightning.pytorch import Trainer
 from lightning.pytorch.callbacks import ModelCheckpoint
@@ -34,11 +35,7 @@ TOTAL = 6  # == NUM_CUTS // BATCH_SIZE: both phases stay within the first epoch
 
 
 def _record_training_batches(model: EncDecCTCModel) -> EncDecCTCModel:
-    """Wrap the model's ``training_step`` so it records the transcripts of every training batch, in order.
-
-    Wrapping the instance attribute (rather than overriding the method in a subclass) mirrors how ``ModelPT``
-    itself wraps ``training_step``, so the stateful-dataloader adapter picks up the recording step.
-    """
+    """Wrap the instance's ``training_step`` to record each batch's transcripts, in order."""
     model.seen_batches = []
     batch_training_step = model.training_step
 
@@ -56,7 +53,7 @@ def _record_training_batches(model: EncDecCTCModel) -> EncDecCTCModel:
 @pytest.fixture(scope="module")
 def cuts_path(tmp_path_factory) -> str:
     root = tmp_path_factory.mktemp("stateful_resume")
-    path = root / "cuts.jsonl.gz"
+    path = root / "cuts.jsonl"
     CutSet(
         [
             dummy_cut(
@@ -67,6 +64,7 @@ def cuts_path(tmp_path_factory) -> str:
             for i in range(NUM_CUTS)
         ]
     ).save_audios(root / "audio").to_file(path)
+    create_jsonl_index(path)  # stateful loaders need indexed inputs
     return str(path)
 
 
@@ -128,6 +126,7 @@ def _model_config(cuts_path: str, stateful: bool):
                 "num_workers": 0,
                 "force_map_dataset": True,
                 "use_stateful_dataloader": stateful,
+                "indexed": True,
             },
             "preprocessor": {"_target_": "nemo.collections.asr.modules.AudioToMelSpectrogramPreprocessor"},
             "encoder": {

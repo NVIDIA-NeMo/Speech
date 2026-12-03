@@ -14,9 +14,7 @@
 # limitations under the License.
 """ModelPT's no-prefetch ``training_step(dataloader_iter)`` adapter for stateful train dataloaders.
 
-The tiny model trains on an unknown-length (iterable) dataset of integer sample ids, so Lightning's default fetcher
-would read one batch ahead. Training steps are assigned as instance attributes, the way ``ModelPT`` itself wraps
-``training_step``.
+The tiny model trains on an iterable dataset of integer sample ids, so Lightning would prefetch by default.
 """
 
 import inspect

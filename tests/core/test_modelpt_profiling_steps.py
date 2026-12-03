@@ -14,10 +14,8 @@
 # limitations under the License.
 """ModelPT's nsys / CUDA memory profiling windows count training batches, not the hook's ``batch_idx``.
 
-With a stateful train dataloader, ModelPT trains with ``training_step(dataloader_iter)``. Lightning then passes
-``on_train_batch_start`` the previous step's ``batch_idx``. ``batch_idx`` also restarts every epoch, and
-``trainer.global_step`` counts optimizer updates, which can advance several times in one training batch with
-manual optimization. The window therefore follows Lightning's running count of training batches.
+``batch_idx`` restarts every epoch and lags by one with ``training_step(dataloader_iter)``; ``global_step`` counts
+optimizer updates. Neither counts training batches.
 """
 
 from types import SimpleNamespace

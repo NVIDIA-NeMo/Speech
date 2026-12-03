@@ -1295,9 +1295,8 @@ resume:
 * ``set_epoch`` is a no-op while restored state is pending, so the resumed run
   continues the same epoch instead of starting a new one;
 * ``num_workers`` and ``world_size`` must match between save and restore (a
-  hard requirement of ``StatefulDataLoader``). NeMo records both in the saved
-  dataloader state and raises a ``RuntimeError`` naming the saved and current
-  values when they differ.
+  hard requirement of ``StatefulDataLoader``). NeMo raises a clear error if
+  they differ.
 
 Every input, including ``noise_path``, must be indexed; otherwise the dataloader raises an error.
 

@@ -245,6 +245,7 @@ class TestTranscriptionMixin:
         """A world-size-1 ``use_stateful_dataloader`` Lhotse loader is a prebuilt loader for ``transcribe()``."""
         pytest.importorskip("torchdata.stateful_dataloader")
         from lhotse import CutSet
+        from lhotse.indexing import create_jsonl_index
         from lhotse.testing.dummies import dummy_cut
 
         from nemo.collections.common.data.lhotse import get_lhotse_dataloader_from_config
@@ -255,8 +256,10 @@ class TestTranscriptionMixin:
 
         cuts_path = tmp_path / "cuts.jsonl"
         CutSet.from_cuts([dummy_cut(0, duration=1.0), dummy_cut(1, duration=2.0)]).to_file(cuts_path)
+        create_jsonl_index(cuts_path)
         config = {
             "cuts_path": str(cuts_path),
+            "indexed": True,
             "batch_size": 2,
             "num_workers": 0,
             "shuffle": False,

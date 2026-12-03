@@ -65,7 +65,7 @@ def _make_loader(cuts_path, num_workers: int, iterable: bool):
             "shard_seed": 0,
             "drop_last": True,
             "use_stateful_dataloader": True,
-            "indexed": iterable,
+            "indexed": True,
             "force_iterable_dataset": iterable,
             "force_map_dataset": not iterable,
             "force_finite": True,
@@ -146,7 +146,8 @@ def test_stateful_resume_rejects_num_workers_change(
 
     resumed = _make_loader(cuts_path, resumed_workers, iterable)
     with pytest.raises(
-        RuntimeError, match=rf"saved with num_workers={saved_workers}.*current run has num_workers={resumed_workers}"
+        RuntimeError,
+        match=rf"checkpoint used num_workers={saved_workers}, this run uses num_workers={resumed_workers}",
     ):
         resumed.load_state_dict(_maybe_legacy(state, legacy_bare_state))
     # The error is raised in load_state_dict, before torchdata receives the state or iteration starts.

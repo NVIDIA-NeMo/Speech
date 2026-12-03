@@ -405,13 +405,12 @@ def _build_dataloader(
     so that resume picks up at the exact next batch via ``state_dict()`` / ``load_state_dict()``.
 
     A stateful loader is always wrapped in :class:`_PerRankStatefulDataLoader`
-    (with ``dp_world_size=1`` when it is not given). The wrapper all-gathers each rank's
+    (``dp_world_size=1`` by default). The wrapper all-gathers each rank's
     local state at save time and scatters back the right entry at load time,
     so Lightning's automatic ``FitLoop`` save-and-restore of
     ``CombinedLoader._state_dicts()`` doesn't broadcast rank-0's iterator
     state to every rank (which would corrupt per-shard partitioning — see
-    the 2026-05-14 post-mortem). It also records ``num_workers`` and rejects a
-    resume with a different data-loading topology before ``StatefulDataLoader`` fails.
+    the 2026-05-14 post-mortem). It also rejects a resume with a different ``num_workers``.
     """
     if use_stateful_dataloader:
         return _PerRankStatefulDataLoader(
@@ -438,11 +437,8 @@ class _PerRankStatefulDataLoader:
     rest of the ranks get SIGTERMed via ``srun --kill-on-bad-exit=1``. (See
     ``agent-debug-workspace/0909-en-only-id2-4node-postfix/DIAGNOSIS_ORD_vs_IAD.md``.)
 
-    Each per-rank entry also records ``num_workers``. ``StatefulDataLoader`` can only
-    restore a state saved with the same ``num_workers`` (and the per-rank list requires the
-    same ``dp_world_size``), so ``load_state_dict`` validates both up front and raises a
-    clear error instead of torchdata's late assertion, which Lightning otherwise masks with
-    "Please call `iter(combined_loader)` first".
+    Each per-rank entry also records ``num_workers``. ``StatefulDataLoader`` needs the same
+    ``num_workers`` on resume, so ``load_state_dict`` checks it and raises a clear error.
 
     The fix turns ``state_dict()`` into a per-rank gather and
     ``load_state_dict(state)`` into a per-rank scatter. The serialised payload
@@ -497,19 +493,12 @@ class _PerRankStatefulDataLoader:
         if not state_dict:
             return
         if "train_dataloader_per_rank" not in state_dict and self._dp_world_size == 1:
-            # Single-GPU checkpoints saved before this wrapper was used for world size 1 contain
-            # a bare ``StatefulDataLoader`` state. With one rank there is no rank-0 broadcast to
-            # corrupt, so it is safe to apply after validating the worker topology.
+            # Older single-GPU checkpoints hold a bare ``StatefulDataLoader`` state. It is safe to load with one rank.
             self._check_num_workers(_stateful_dataloader_state_num_workers(state_dict))
             self._inner.load_state_dict(state_dict)
             return
-        # Under multi-rank training we exclusively support the per-rank wire
-        # format produced by our own ``state_dict()``. Anything else — a bare
-        # inner state, a rank-0-only StatefulDataLoader payload (the shape
-        # Lightning's FitLoop used to broadcast and silently corrupt resume),
-        # an old DataModule key — must fail loudly so any partial-rollforward
-        # or checkpoint-format mismatch is caught at load time rather than
-        # producing wrong data several minutes into training.
+        # Multi-rank runs accept only the per-rank format from ``state_dict()``. Anything else (a bare
+        # inner state, a rank-0-only payload, an old DataModule key) fails here, not with wrong data later.
         if "train_dataloader_per_rank" not in state_dict:
             raise RuntimeError(
                 "PerRankStatefulDataLoader.load_state_dict: state must use "
@@ -544,7 +533,7 @@ class _PerRankStatefulDataLoader:
                 f"dp_world_size={saved_world}) loaded on (dp_rank={self._dp_rank}, "
                 f"dp_world_size={self._dp_world_size})."
             )
-        # Checkpoints written before ``num_workers`` was recorded: infer it from the inner state.
+        # Older entries have no ``num_workers``; infer it from the inner state.
         saved_num_workers = entry.get("num_workers", _stateful_dataloader_state_num_workers(entry["state"]))
         self._check_num_workers(saved_num_workers)
         self._inner.load_state_dict(entry["state"])
@@ -552,10 +541,8 @@ class _PerRankStatefulDataLoader:
     def _check_num_workers(self, saved_num_workers: Optional[int]) -> None:
         if saved_num_workers is not None and saved_num_workers != self._num_workers:
             raise RuntimeError(
-                f"Cannot restore the stateful dataloader: the checkpoint was saved with "
-                f"num_workers={saved_num_workers}, but the current run has num_workers={self._num_workers}. "
-                f"StatefulDataLoader (use_stateful_dataloader=true) requires num_workers to match between "
-                f"save and resume; set num_workers={saved_num_workers} to resume from this checkpoint."
+                f"Cannot resume the stateful dataloader: the checkpoint used num_workers={saved_num_workers}, "
+                f"this run uses num_workers={self._num_workers}. Set num_workers={saved_num_workers} to resume."
             )
 
     # Forward everything else to the inner StatefulDataLoader so Lightning's
@@ -574,12 +561,7 @@ class _PerRankStatefulDataLoader:
 
 
 def _stateful_dataloader_state_num_workers(state: Any) -> Optional[int]:
-    """Infer ``num_workers`` from a ``StatefulDataLoader.state_dict()`` payload.
-
-    torchdata's multiprocess iterator stores it in ``_snapshot._main_snapshot._num_workers``; the
-    single-process iterator stores ``_num_yielded`` and no snapshot. Returns ``None`` when the layout
-    is unrecognised (e.g. an un-iterated loader), so the caller skips validation.
-    """
+    """Return ``num_workers`` from a ``StatefulDataLoader.state_dict()``, or ``None`` if unknown."""
     if not isinstance(state, dict):
         return None
     snapshot = state.get("_snapshot")

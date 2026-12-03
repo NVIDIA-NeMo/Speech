@@ -47,15 +47,10 @@ def move_data_to_device(inputs: Any, device: Union[str, torch.device], non_block
 
 
 def is_dataloader(obj: Any) -> bool:
-    """Return True if ``obj`` is a prebuilt dataloader that can be iterated over directly.
-
-    Besides ``torch.utils.data.DataLoader``, this recognises the stateful Lhotse loader wrapper
-    returned by ``get_lhotse_dataloader_from_config(..., use_stateful_dataloader=True)``, which
-    delegates to an inner ``StatefulDataLoader`` instead of subclassing it.
-    """
+    """Return True if ``obj`` is a ``DataLoader`` or NeMo's stateful Lhotse dataloader."""
     if isinstance(obj, torch.utils.data.DataLoader):
         return True
-    # Lhotse is optional for this module: without it, the stateful Lhotse wrapper cannot exist.
+    # Without Lhotse, the stateful Lhotse dataloader cannot exist.
     if not is_module_available("lhotse"):
         return False
     from nemo.collections.common.data.lhotse.dataloader import _PerRankStatefulDataLoader

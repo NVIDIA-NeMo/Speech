@@ -197,7 +197,7 @@ def test_load_rejects_num_workers_mismatch(saved, current):
 
     dst = _new_wrapper(dp_rank=0, dp_world_size=1, num_workers=current)
     with pytest.raises(
-        RuntimeError, match=rf"num_workers={saved}.*num_workers={current}.*requires num_workers to match"
+        RuntimeError, match=rf"num_workers={saved}, this run uses num_workers={current}. Set num_workers={saved}"
     ):
         dst.load_state_dict(sd)
     assert dst._inner.load_calls == []

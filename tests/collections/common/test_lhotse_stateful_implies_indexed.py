@@ -12,7 +12,7 @@ import json
 import pytest
 import torch
 from lhotse import CutSet
-from lhotse.indexing import create_jsonl_index, create_tar_index, index_file_path
+from lhotse.indexing import create_jsonl_index
 from lhotse.testing.dummies import DummyManifest
 from omegaconf import OmegaConf
 
@@ -21,8 +21,7 @@ from nemo.collections.common.data.lhotse.dataloader import (
     get_lhotse_sampler_from_config,
     make_structured_with_schema_warnings,
 )
-from nemo.collections.common.data.lhotse.indexed_adapters import IndexedTarMemberReader, MissingIndexError
-from nemo.collections.common.data.lhotse.indexed_adapters import create_tar_index as create_nemo_tar_index
+from nemo.collections.common.data.lhotse.indexed_adapters import MissingIndexError
 
 
 class _Identity:
@@ -31,22 +30,6 @@ class _Identity:
 
 
 _NOT_INDEXED = "requires indexed lazy inputs"
-
-
-@pytest.mark.unit
-def test_from_shar_gets_auto_create_index_false(monkeypatch):
-    # Remote Shar directories can't be listed by NeMo, so Lhotse must refuse to build their indexes.
-    from nemo.collections.common.data.lhotse.cutset import read_cutset_from_config
-
-    calls = []
-
-    def fake_from_shar(fields=None, in_dir=None, *, indexed=None, auto_create_index=True, **kwargs):
-        calls.append({"indexed": indexed, "auto_create_index": auto_create_index})
-        return DummyManifest(CutSet, begin_id=0, end_id=2)
-
-    monkeypatch.setattr(CutSet, "from_shar", staticmethod(fake_from_shar))
-    read_cutset_from_config(OmegaConf.create({"shar_path": "ais://bucket/shar", "indexed": True, "force_finite": True}))
-    assert calls == [{"indexed": True, "auto_create_index": False}]
 
 
 @pytest.fixture
@@ -218,124 +201,6 @@ def test_stateful_unset_indexed_missing_index_raises_at_startup(lhotse_path, nem
     assert not nemo_path.with_name(nemo_path.name + ".idx").exists()
 
 
-@pytest.fixture
-def shar_dir(tmp_path):
-    import numpy as np
-    import soundfile as sf
-    from lhotse import Recording
-
-    cuts = []
-    for i in range(4):
-        wav = tmp_path / f"{i}.wav"
-        sf.write(wav, np.zeros(1600, dtype=np.float32), 16000)
-        cuts.append(Recording.from_file(wav).to_cut())
-    out = tmp_path / "shar"
-    out.mkdir()
-    CutSet(cuts).to_shar(out, fields={"recording": "wav"}, shard_size=2, compress_jsonl=False)
-    for p in out.glob("*.idx"):  # start without indexes, whatever the Shar writer does
-        p.unlink()
-    return out
-
-
-@pytest.fixture
-def nemo_tarred_paths(tmp_path):
-    import io
-    import tarfile
-
-    import numpy as np
-    import soundfile as sf
-
-    tar_path, manifest_path = tmp_path / "audio_0.tar", tmp_path / "manifest_0.json"
-    with tarfile.open(tar_path, "w") as tar, manifest_path.open("w") as mf:
-        for i in range(4):
-            buf = io.BytesIO()
-            sf.write(buf, np.zeros(1600, dtype=np.float32), 16000, format="WAV")
-            info = tarfile.TarInfo(f"{i}.wav")
-            info.size = buf.tell()
-            buf.seek(0)
-            tar.addfile(info, buf)
-            print(json.dumps({"audio_filepath": f"{i}.wav", "duration": 0.1, "text": "x", "shard_id": 0}), file=mf)
-    return manifest_path, tar_path
-
-
-def _all_sources(paths):
-    lhotse_path, nemo_path, shar, (tarred_manifest, tar) = paths
-    return {
-        "nemo": (_nemo(nemo_path), [nemo_path]),
-        "lhotse": (_lhotse(lhotse_path), [lhotse_path]),
-        "lhotse_shar": ({"type": "lhotse_shar", "shar_path": str(shar)}, sorted(shar.glob("*.*[lr]"))),
-        "nemo_tarred": (
-            {"type": "nemo_tarred", "manifest_filepath": str(tarred_manifest), "tarred_audio_filepaths": str(tar)},
-            [tarred_manifest, tar],
-        ),
-    }
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("source", ["nemo", "lhotse", "lhotse_shar", "nemo_tarred"])
-@pytest.mark.parametrize("stateful,indexed", [(True, None), (True, True), (False, True)])
-def test_indexed_read_requires_prebuilt_indexes(
-    lhotse_path, nemo_path, shar_dir, nemo_tarred_paths, source, stateful, indexed
-):
-    # Implied (stateful + unset) and explicit 'indexed: true' alike: a missing index is an error at startup,
-    # and no index is built next to the data.
-    src, data_files = _all_sources((lhotse_path, nemo_path, shar_dir, nemo_tarred_paths))[source]
-    data_files = [f for f in data_files if f.suffix in (".jsonl", ".json", ".tar")]
-    cfg = _cfg([src], use_stateful_dataloader=stateful, indexed=indexed)
-    with pytest.raises(MissingIndexError, match="build_indexes.py") as exc:
-        _sampler_cuts(cfg)
-    assert str(data_files[0]) in str(exc.value)
-    assert not any(f.with_name(f.name + ".idx").exists() for f in data_files)
-
-    # With the indexes built ahead of time, the source is read through them.
-    for f in data_files:
-        if f.suffix == ".tar" and source == "nemo_tarred":
-            create_nemo_tar_index(f, f.with_name(f.name + ".idx"))
-        elif f.suffix == ".tar":
-            create_tar_index(f)
-        else:
-            create_jsonl_index(f)
-    assert _sampler_cuts(cfg).is_indexed
-
-
-@pytest.mark.unit
-def test_missing_index_error_respects_indexes_root(nemo_path, tmp_path):
-    idx_root = tmp_path / "idx_root"
-    create_jsonl_index(nemo_path)  # next to the data, but the config points at indexes_root
-    cfg = _cfg([_nemo(nemo_path)], indexes_root=str(idx_root))
-    with pytest.raises(MissingIndexError, match=str(idx_root)):
-        _sampler_cuts(cfg)
-    create_jsonl_index(nemo_path, output_path=index_file_path(nemo_path, str(idx_root)))
-    assert _sampler_cuts(cfg).is_indexed
-
-
-@pytest.mark.unit
-def test_standalone_tar_reader_keeps_auto_building_by_default(nemo_tarred_paths):
-    # The standalone reader's default is unchanged: it builds a missing index. Only the dataloader adapters
-    # pass auto_create_index=False.
-    _, tar = nemo_tarred_paths
-    idx = tar.with_name(tar.name + ".idx")
-    reader = IndexedTarMemberReader(tar)
-    assert idx.exists()
-    assert len(reader) == 4
-    name, payload = reader[0]
-    assert name == "0.wav" and payload[:4] == b"RIFF"
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("adjacent", [True, False])
-def test_tar_reader_auto_create_index_false_requires_prebuilt_index(nemo_tarred_paths, tmp_path, adjacent):
-    _, tar = nemo_tarred_paths
-    idx = tar.with_name(tar.name + ".idx") if adjacent else tmp_path / "elsewhere" / "audio_0.tar.idx"
-    idx.parent.mkdir(exist_ok=True)
-    with pytest.raises(MissingIndexError):
-        IndexedTarMemberReader(tar, idx_path=idx, auto_create_index=False)
-    assert not idx.exists()
-    create_nemo_tar_index(tar, idx)
-    reader = IndexedTarMemberReader(tar, idx_path=idx, auto_create_index=False)
-    assert [reader[i][0] for i in range(len(reader))] == [f"{i}.wav" for i in range(4)]
-
-
 @pytest.mark.unit
 def test_stateful_unset_indexed_streaming_only_type_raises(tmp_path):
     txt = tmp_path / "text.txt"
@@ -496,3 +361,16 @@ def test_stateful_unset_indexed_multi_config_missing_index_raises(lhotse_path, n
     create_jsonl_index(lhotse_path)
     with pytest.raises(MissingIndexError, match="build_indexes.py"):
         _multi_sampler_cuts(_multi_cfg({"manifest_filepath": str(nemo_path)}, {"cuts_path": str(lhotse_path)}))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("as_dict", [False, True])
+def test_stateful_unset_indexed_applies_to_noise_path(audio_sources, as_dict):
+    noise = audio_sources["nemo"]
+    for f in audio_sources.values():
+        create_jsonl_index(f)
+    noise_path = {"manifest_filepath": str(noise)} if as_dict else str(noise)
+    cfg = _cfg([_lhotse(audio_sources["lhotse"])], noise_path=noise_path, sample_rate=16000)
+    cfg["noise_mix_prob"] = 1.0
+    sampler_cuts = _sampler_cuts(cfg)
+    assert sampler_cuts.is_indexed

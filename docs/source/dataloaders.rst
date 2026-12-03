@@ -972,8 +972,8 @@ top-level flag covers every nested ``input_cfg`` group. You can still override
 it per-source if needed.
 
 With ``use_stateful_dataloader: true``, an unset (or ``null``) ``indexed`` means
-``true`` for every source, including nested ``input_cfg`` groups and
-``multi_config`` sub-configs. Without it, an unset ``indexed`` is auto-detected
+``true`` for every source, including nested ``input_cfg`` groups,
+``multi_config`` sub-configs and ``noise_path``. Without it, an unset ``indexed`` is auto-detected
 per source: a ``lhotse`` ``cuts_path`` uses its ``.idx`` file if one exists, and
 other source types stream.
 

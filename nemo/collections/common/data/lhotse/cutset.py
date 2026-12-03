@@ -1987,6 +1987,7 @@ def guess_parse_cutset(
     inp: Union[str, dict, omegaconf.DictConfig],
     shard_seed: Union[int, str, None] = None,
     force_finite: bool = False,
+    use_stateful_dataloader: bool = False,
 ) -> CutSet:
     """
     Utility function that supports opening a CutSet from:
@@ -2002,6 +2003,8 @@ def guess_parse_cutset(
     (the default is ``"trng"``, which makes the shard order differ between runs).
 
     ``force_finite=True`` reads the inputs once instead of repeating them indefinitely, whatever ``inp`` sets.
+
+    ``use_stateful_dataloader=True`` makes an unset ``indexed`` mean ``True``, as in the main data config.
     """
     from nemo.collections.common.data.lhotse.dataloader import make_structured_with_schema_warnings
 
@@ -2013,6 +2016,8 @@ def guess_parse_cutset(
             config = make_structured_with_schema_warnings(OmegaConf.from_dotlist(dotlist))
             if force_finite:
                 config.force_finite = True
+            if use_stateful_dataloader:
+                config.use_stateful_dataloader = True
             cuts, _ = read_cutset_from_config(config)
             return cuts
         except Exception as e:
@@ -2033,6 +2038,8 @@ def guess_parse_cutset(
             config.shard_seed = shard_seed
         if force_finite:
             config.force_finite = True
+        if use_stateful_dataloader:
+            config.use_stateful_dataloader = True
         cuts, _ = read_cutset_from_config(config)
         return cuts
     else:

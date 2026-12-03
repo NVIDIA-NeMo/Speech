@@ -189,9 +189,10 @@ def noise_cuts_path(tmp_path):
 
 @pytest.mark.unit
 def test_indexed_blend_with_streamed_noise_names_the_mixer(lhotse_cuts_paths, noise_cuts_path):
-    # Every data source is indexed but the noise JSONL has no .idx: the error must name the mixer and noise_path.
+    # Every data source is indexed but the noise streams: the error must name the mixer and noise_path.
     create_jsonl_index(lhotse_cuts_paths["b"])
-    cfg = _blend(_lhotse_sources(lhotse_cuts_paths), indexed=True, noise_path=str(noise_cuts_path))
+    noise_path = {"cuts_path": str(noise_cuts_path), "indexed": False}
+    cfg = _blend(_lhotse_sources(lhotse_cuts_paths), indexed=True, noise_path=noise_path)
     with pytest.raises(ValueError, match="LazyCutMixer") as exc:
         _build_loader(cfg)
     assert "because noise_path is not indexed" in str(exc.value)

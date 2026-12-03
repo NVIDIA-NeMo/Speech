@@ -968,7 +968,10 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
         if config.use_stateful_dataloader and _sets_max_open_streams(config.noise_path):
             raise ValueError(_STATEFUL_NOISE_BLEND_ERROR)
         noise = guess_parse_cutset(
-            config.noise_path, shard_seed=noise_shard_seed, force_finite=config.use_stateful_dataloader
+            config.noise_path,
+            shard_seed=noise_shard_seed,
+            force_finite=config.use_stateful_dataloader,
+            use_stateful_dataloader=config.use_stateful_dataloader,
         )
         if config.use_stateful_dataloader and _has_multiplexer(noise):
             raise ValueError(_STATEFUL_NOISE_BLEND_ERROR)

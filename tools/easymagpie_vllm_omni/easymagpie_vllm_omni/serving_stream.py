@@ -16,11 +16,13 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import copy
 import json
 from contextlib import aclosing
 from typing import Any, cast
 
+from easymagpie_vllm_omni.timestamps import TIMESTAMP_OUTPUT_KEY, WordTimestampLattice, timestamp_text
 from fastapi import WebSocket, WebSocketDisconnect
 from vllm.engine.protocol import StreamingInput
 from vllm.logger import init_logger
@@ -251,11 +253,6 @@ class EasyMagpieStreamingSpeechHandler(OmniStreamingSpeechHandler):
                     "Incremental EasyMagpie input requires stream_audio=true and response_format='pcm'.",
                 )
                 return
-            if config.word_timestamps:
-                await self._send_error(
-                    websocket, "word_timestamps is not supported with incremental EasyMagpie input."
-                )
-                return
             adapter = self._speech_service._get_tts_adapter()
             if adapter is None or not hasattr(adapter, "build_streaming_spec"):
                 await self._send_error(websocket, "EasyMagpie incremental serving adapter is unavailable.")
@@ -270,6 +267,15 @@ class EasyMagpieStreamingSpeechHandler(OmniStreamingSpeechHandler):
                 stream=True,
             )
             spec = adapter.build_streaming_spec(request)
+            timestamps_enabled = bool(config.word_timestamps)
+            if timestamps_enabled and not getattr(spec, "word_timestamps", False):
+                await self._send_error(websocket, "This EasyMagpie model was converted without a timestamp adapter.")
+                return
+            language = getattr(config, "language", None)
+            if timestamps_enabled and language and language.lower() not in {"english", "en", "en-us", "en-gb"}:
+                await self._send_error(websocket, "The EasyMagpie timestamp prototype supports English text.")
+                return
+            lattice = None
             text_encoder = spec.tokenizer.incremental_encoder()
             sampling_params_list = list(self._speech_service.engine_client.default_sampling_params_list)
             sampling_params_list = coerce_param_message_types(sampling_params_list, is_streaming=True)
@@ -289,32 +295,91 @@ class EasyMagpieStreamingSpeechHandler(OmniStreamingSpeechHandler):
                 sampling_params_list=sampling_params_list,
                 # Stage 0 is marked final_output only to expose pacing deltas;
                 # completion must still be governed solely by stage-1 audio.
-                output_modalities=["audio"],
+                output_modalities=["latent", "audio"] if timestamps_enabled else ["audio"],
             )
 
             async def observed_generator():
+                nonlocal lattice
                 async for output in generator:
                     input_stream.observe_output(output)
+                    if timestamps_enabled and getattr(output, "stage_id", None) == 0:
+                        for item in getattr(output, "outputs", None) or ():
+                            mm = getattr(item, "multimodal_output", None)
+                            rows = mm.get(TIMESTAMP_OUTPUT_KEY) if mm else None
+                            if rows is not None and lattice is not None:
+                                try:
+                                    lattice.observe(rows)
+                                except ValueError:
+                                    logger.warning(
+                                        "Incomplete EasyMagpie timestamp rows for %s", request_id, exc_info=True
+                                    )
+                                    lattice = None
+                        continue
                     yield output
 
-            await websocket.send_json(
-                {
-                    "type": "audio.start",
+            sample_rate = spec.sample_rate
+            start_payload = {
+                "type": "audio.start",
+                "sentence_index": 0,
+                "sentence_text": "",
+                "format": "pcm",
+                "sample_rate": sample_rate,
+            }
+            if timestamps_enabled:
+                start_payload["word_timestamps"] = True
+            await websocket.send_json(start_payload)
+
+            total_bytes = 0
+            chunk_id = 0
+
+            def audio_ms(nbytes: int) -> int:
+                return round(1000 * nbytes / (2 * sample_rate))
+
+            async def send_chunk(chunk: bytes, timestamps=None, timestamp_status=None) -> None:
+                nonlocal total_bytes, chunk_id
+                start_ms = audio_ms(total_bytes)
+                total_bytes += len(chunk)
+                payload = {
+                    "type": "audio.chunk",
+                    "utterance_index": 0,
                     "sentence_index": 0,
-                    "sentence_text": "",
-                    "format": "pcm",
-                    "sample_rate": spec.sample_rate,
+                    "chunk_id": chunk_id,
+                    "chunk_start_ms": start_ms if chunk else 0,
+                    "chunk_end_ms": audio_ms(total_bytes),
+                    "sample_rate": sample_rate,
+                    "channels": 1,
+                    "audio_b64": base64.b64encode(chunk).decode("ascii"),
+                    "timestamps": timestamps,
                 }
-            )
+                if timestamp_status is not None:
+                    payload["timestamp_status"] = timestamp_status
+                await websocket.send_json(payload)
+                chunk_id += 1
+
+            async def send_snapshot() -> None:
+                await websocket.send_json(
+                    {
+                        "type": "audio.timestamps",
+                        "sentence_index": 0,
+                        "provisional": True,
+                        "version": len(lattice.back) if lattice else 0,
+                        "generated_ms": round(lattice.ends[-1]) if lattice and lattice.ends else 0,
+                        "delivered_ms": audio_ms(total_bytes),
+                        "timestamps": lattice.snapshot(final=False) if lattice else [],
+                    }
+                )
 
             async def send_audio() -> int:
-                total_bytes = 0
+                nonlocal total_bytes
                 async with aclosing(
                     self._speech_service._generate_pcm_chunks(observed_generator(), request_id)
                 ) as chunks:
                     async for chunk in chunks:
-                        total_bytes += len(chunk)
-                        await websocket.send_bytes(chunk)
+                        if timestamps_enabled:
+                            await send_chunk(chunk)
+                        else:
+                            total_bytes += len(chunk)
+                            await websocket.send_bytes(chunk)
                 return total_bytes
 
             audio_task = asyncio.create_task(send_audio())
@@ -339,6 +404,9 @@ class EasyMagpieStreamingSpeechHandler(OmniStreamingSpeechHandler):
 
                 msg_type = msg.get("type")
                 if msg_type == "input.tokens":
+                    if timestamps_enabled:
+                        await self._send_error(websocket, "Word timestamps require a single plain input.text message.")
+                        continue
                     tokens = msg.get("tokens")
                     text_vocab_size = int(spec.tokenizer.text_vocab_size)
                     if (
@@ -372,7 +440,28 @@ class EasyMagpieStreamingSpeechHandler(OmniStreamingSpeechHandler):
                     if not isinstance(text, str):
                         await self._send_error(websocket, "input.text requires a string value")
                         continue
-                    tokens = text_encoder.push(text)
+                    if timestamps_enabled:
+                        if text_parts:
+                            await self._send_error(
+                                websocket, "Word timestamps require a single plain input.text message."
+                            )
+                            continue
+                        try:
+                            tokens, words, ownership = timestamp_text(spec.tokenizer, text)
+                        except ValueError as error:
+                            await self._send_error(websocket, str(error))
+                            continue
+                        if len(tokens) < spec.text_prefill_num:
+                            await self._send_error(
+                                websocket, "Timestamp text is shorter than the model's text prefill."
+                            )
+                            continue
+                        lattice = WordTimestampLattice(words, spec.frame_ms, spec.frame_stacking)
+                        input_stream.prefill_prompt["additional_information"].update(
+                            easy_timestamps=True, timestamp_words=len(words), timestamp_token_map=ownership
+                        )
+                    else:
+                        tokens = text_encoder.push(text)
                     text_parts.append(text)
                     if tokens:
                         await input_stream.put_tokens(tokens)
@@ -387,10 +476,45 @@ class EasyMagpieStreamingSpeechHandler(OmniStreamingSpeechHandler):
                         return
                     await input_stream.finish()
                     break
+                elif msg_type == "timestamps.request" and timestamps_enabled:
+                    await send_snapshot()
                 else:
                     await self._send_error(websocket, f"Unknown message type: {msg_type}")
 
-            total_bytes = await audio_task
+            if timestamps_enabled:
+                while not audio_task.done():
+                    receive = asyncio.create_task(websocket.receive_text())
+                    try:
+                        done, _ = await asyncio.wait(
+                            (audio_task, receive),
+                            return_when=asyncio.FIRST_COMPLETED,
+                            timeout=self._idle_timeout,
+                        )
+                        if audio_task in done:
+                            break
+                        if receive not in done:
+                            raise asyncio.TimeoutError()
+                        msg = await self._parse_message(websocket, receive.result())
+                        if msg is not None and msg.get("type") == "timestamps.request":
+                            await send_snapshot()
+                        elif msg is not None:
+                            await self._send_error(websocket, "Only timestamps.request is accepted after input.done.")
+                    finally:
+                        if not receive.done():
+                            receive.cancel()
+                        await asyncio.gather(receive, return_exceptions=True)
+            await audio_task
+            if timestamps_enabled:
+                aligned = (
+                    lattice is not None
+                    and lattice.reaches_final_word
+                    and abs(lattice.ends[-1] - audio_ms(total_bytes)) <= 1
+                )
+                await send_chunk(
+                    b"",
+                    lattice.snapshot(final=True) if aligned else None,
+                    "complete" if aligned else "incomplete",
+                )
             await websocket.send_json(
                 {
                     "type": "audio.done",

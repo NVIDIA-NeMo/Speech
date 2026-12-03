@@ -61,10 +61,12 @@ import os
 import subprocess
 import sys
 from math import prod
+from pathlib import Path
 
 import torch
 import tqdm
 from easymagpie_vllm_omni.config import EasyMagpieOmniArch
+from easymagpie_vllm_omni.timestamp_weights import export_timestamp_adapter
 from omegaconf import OmegaConf
 from safetensors.torch import load_file, save_file
 
@@ -146,6 +148,10 @@ def parse_args():
     )
     parser.add_argument("--codec_model_path", required=True, help="Path to the audio codec .nemo checkpoint.")
     parser.add_argument("--outdir", required=True, help="Output directory for the vLLM model.")
+    parser.add_argument(
+        "--timestamp-adapter",
+        help="Joint timestamp readout .pt file. Defaults to a <checkpoint-stem>.timestamps.pt sibling if present.",
+    )
     parser.add_argument(
         "--phoneme_tokenizer_path",
         default=None,
@@ -239,7 +245,7 @@ def precompute_text_embeddings(model, batch_size: int) -> torch.Tensor:
         end = min(start + batch_size, vocab_size)
         ids = torch.arange(start, end, dtype=torch.long, device=device).unsqueeze(0)  # (1, n)
         lens = torch.tensor([end - start], dtype=torch.long, device=device)
-        embeds = model.embed_text_tokens(ids, text_lens=lens, disable_cas_embedding=False)  # (1, n, E)
+        embeds = model.embed_text_tokens(ids, text_lens=lens)  # (1, n, E)
         table[start:end] = embeds.squeeze(0).to(torch.float32)
     return table.cpu()
 
@@ -744,6 +750,13 @@ def convert(args) -> None:
     )
     if encoder_path is not None:
         configure_codec_reference_speaker_encoder(args.outdir, config)
+    timestamp_adapter = getattr(args, "timestamp_adapter", None)
+    if timestamp_adapter is None:
+        candidate = Path(args.nemo_file or args.checkpoint_file).with_suffix(".timestamps.pt")
+        if candidate.is_file():
+            timestamp_adapter = candidate
+    if timestamp_adapter is not None:
+        export_timestamp_adapter(timestamp_adapter, args.outdir, config)
     with open(os.path.join(args.outdir, "config.json"), "w") as f:
         json.dump(config, f, indent=2)
     logging.info("Saved config.json")

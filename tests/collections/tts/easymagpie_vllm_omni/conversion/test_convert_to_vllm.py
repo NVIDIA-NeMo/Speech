@@ -34,9 +34,14 @@ class _FakeEmbeddingModel(torch.nn.Module):
         self.interruption_token_id = 13
         self.cfg = types.SimpleNamespace(embedding_dim=2)
 
-    def embed_text_tokens(self, ids, text_lens, disable_cas_embedding):
+    def embed_text_tokens(self, ids, text_lens, disable_cas_embedding=False):
         del text_lens, disable_cas_embedding
         return ids.unsqueeze(-1).expand(-1, -1, self.cfg.embedding_dim).float()
+
+
+class _FakeV2EmbeddingModel(_FakeEmbeddingModel):
+    def embed_text_tokens(self, ids, text_lens):
+        return super().embed_text_tokens(ids, text_lens)
 
 
 def _fake_reference_speaker_encoder():
@@ -67,6 +72,13 @@ def test_precompute_text_embeddings_uses_explicit_cas_only_vocabulary_size():
 
     assert table.shape == (20, 2)
     torch.testing.assert_close(table[-1], torch.tensor([19.0, 19.0]))
+
+
+def test_precompute_text_embeddings_supports_v2_embedding_signature():
+    table = converter.precompute_text_embeddings(_FakeV2EmbeddingModel(), batch_size=8)
+
+    assert table.shape == (14, 2)
+    torch.testing.assert_close(table[-1], torch.tensor([13.0, 13.0]))
 
 
 def test_audio_encoder_bundling_is_explicit_opt_in(monkeypatch):

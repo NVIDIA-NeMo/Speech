@@ -19,6 +19,7 @@ import json
 import logging
 from copy import copy
 from dataclasses import dataclass
+from math import prod
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable
@@ -55,6 +56,9 @@ class EasyMagpieStreamingSpec:
     text_eos_id: int
     sample_rate: int
     text_prefill_num: int
+    word_timestamps: bool = False
+    frame_ms: float = 80.0
+    frame_stacking: int = 2
 
 
 def _build_adapter_cls() -> type:
@@ -235,10 +239,19 @@ def _build_adapter_cls() -> type:
             text_eos_id, text_prefill_num = self._text_stream_metadata()
 
             sample_rate = 22050
+            frame_ms = 80.0
+            arch = self._arch()
             codec_config_path = model_path / "codec_native" / "config.json"
             if codec_config_path.exists():
                 codec_config = json.loads(codec_config_path.read_text())
                 sample_rate = int(codec_config.get("output_sample_rate", sample_rate))
+                if "pre_upsample_rates" in codec_config and "resblock_upsample_rates" in codec_config:
+                    frame_samples = (
+                        prod(codec_config["pre_upsample_rates"])
+                        * prod(codec_config["resblock_upsample_rates"])
+                        * arch.frame_stacking_factor
+                    )
+                    frame_ms = 1000 * frame_samples / sample_rate
 
             return EasyMagpieStreamingSpec(
                 prefill_prompt={
@@ -255,6 +268,9 @@ def _build_adapter_cls() -> type:
                 text_eos_id=text_eos_id,
                 sample_rate=sample_rate,
                 text_prefill_num=text_prefill_num,
+                word_timestamps=bool(self._model_config().get("enable_word_timestamps", False)),
+                frame_ms=frame_ms,
+                frame_stacking=arch.frame_stacking_factor,
             )
 
     return EasyMagpieTTSAdapter

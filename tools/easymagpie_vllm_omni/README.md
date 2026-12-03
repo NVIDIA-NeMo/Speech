@@ -190,6 +190,44 @@ curl -X POST http://localhost:8091/v1/audio/speech \
 See the [`server_request.ipynb`](../../tutorials/tts/easymagpie_vllm_omni/server_request.ipynb) tutorial for examples
 of both serving APIs.
 
+#### EasyMagpie v2 word timestamps
+
+Pass `--timestamp-adapter /path/to/joint.pt` to the checkpoint converter. The
+converter also looks for `<checkpoint-stem>.timestamps.pt` next to the source
+checkpoint. It validates the adapter and the backbone's attention layout, writes
+`timestamps/adapter.safetensors`, and sets `enable_word_timestamps` in
+`config.json`. Use adapter weights trained for the checkpoint being converted.
+
+On `/v1/audio/speech/stream`, send
+`{"type":"session.config","stream_audio":true,"response_format":"pcm","word_timestamps":true}`
+with your `voice`. Send the full English text in one `input.text` message and
+finish text input with `input.done`. Timestamp sessions support up to 128
+word occurrences in plain text. The deployment uses TP=1 and PP=1 with prefix
+caching disabled.
+
+Stage 0 independently scores the selected backbone heads. It emits one
+blank-and-word probability row per audio frame. The WebSocket handler advances
+a request-local monotonic Viterbi lattice and streams PCM in base64
+`audio.chunk` events. A final `audio.chunk` has an empty `audio_b64` string and
+an array of `{word, start_ms, end_ms}` timestamps before `audio.done`. If a
+complete alignment is unavailable, the final chunk carries
+`timestamp_status: "incomplete"` and `timestamps: null`.
+
+The client can send `{"type":"timestamps.request"}` while synthesis is in
+progress. The `audio.timestamps` reply contains a provisional path, an
+emission-count `version`, and both the generated and PCM-delivered offsets.
+The best path can change as new frames arrive. The opt-in event needs no
+additional HTTP request. The default WebSocket and HTTP retain their existing
+audio formats.
+
+The prototype records selected Q/K projections in fixed buffers during the
+backbone's decode graph. The additional readout runs after graph replay on the
+visible prefix. Its per-request K and reader buffers use the configured context
+limit, and the Omni latent payload can contain repeated history across output
+updates. The WebSocket deduplicates rows by frame index.
+
+#### Zero-shot HTTP requests
+
 For zero-shot TTS, omit `voice` and send `ref_audio` as an HTTP(S) URL, a base64
 data URL, or a `file://` URI. Local files must be under the server's
 `--allowed-local-media-path`. EasyMagpie does not require `ref_text`. The audio

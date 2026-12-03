@@ -14,7 +14,6 @@
 # limitations under the License.
 
 import pathlib
-import random
 import re
 import unicodedata
 from collections import defaultdict
@@ -129,7 +128,6 @@ class IpaG2p(BaseG2p):
         self.phoneme_probability = phoneme_probability
         self.locale = locale
         self.latin_charset_version = latin_charset_version
-        self._rng = random.Random()
 
         word_chars = WORD_CHARS_ALL if latin_charset_version == 1 else WORD_CHARS_EXTENDED
         self.CHAR_REGEX = re.compile(fr"[{word_chars}\d]")
@@ -428,7 +426,7 @@ class IpaG2p(BaseG2p):
             return list(word), True
 
         # Keep graphemes of a word with a probability.
-        if self.phoneme_probability is not None and self._rng.random() > self.phoneme_probability:
+        if self.phoneme_probability is not None and self.rng.random() > self.phoneme_probability:
             return self._prepend_prefix_for_one_word(word), True
 
         # Heteronyms

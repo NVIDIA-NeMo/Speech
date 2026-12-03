@@ -29,6 +29,7 @@ import pytest
 import torch
 from omegaconf import OmegaConf
 from safetensors.torch import load_file
+from torch.distributed.checkpoint import save as save_dcp
 
 _TO_HF_PATH = Path(__file__).parents[3] / "examples" / "speechlm2" / "to_hf.py"
 _spec = importlib.util.spec_from_file_location("to_hf_for_test", _TO_HF_PATH)
@@ -379,6 +380,142 @@ def test_save_hf_checkpoint_writes_llm_backbone_config(tmp_path):
     assert _FakeExportModel.cfg["dtype"] == "bf16"
 
 
+@pytest.mark.parametrize("mtp_layers", [0, 1])
+def test_nemotron_backbone_export_preserves_portable_topology(tmp_path, mtp_layers):
+    from transformers import AutoConfig, NemotronHConfig
+
+    blocks = ["mamba", "moe", "attention", "mlp"]
+    config = NemotronHConfig(
+        layers_block_type=blocks,
+        mtp_layers_block_type=["attention", "moe"],
+        num_nextn_predict_layers=mtp_layers,
+        architectures=["NemotronHForCausalLM"],
+    )
+    before = config.to_dict()
+    model = SimpleNamespace(llm=SimpleNamespace(config=config))
+
+    to_hf.save_llm_backbone_config(model, tmp_path)
+
+    backbone_dir = tmp_path / "llm_backbone"
+    saved = json.loads((backbone_dir / "config.json").read_text())
+    assert saved["layers_block_type"] == blocks
+    assert saved["mtp_layers_block_type"] == ["attention", "moe"]
+    assert saved["num_nextn_predict_layers"] == mtp_layers
+    assert config.to_dict() == before
+    reloaded = AutoConfig.from_pretrained(backbone_dir, local_files_only=True)
+    assert reloaded.hybrid_override_pattern == "ME*-"
+    assert reloaded.mtp_hybrid_override_pattern == "*E"
+    assert reloaded.num_nextn_predict_layers == mtp_layers
+    assert tuple(reloaded.time_step_limit) == tuple(config.time_step_limit)
+
+    # The serving wrapper must embed the same portable config, not the live one.
+    _seed_output_dir(tmp_path)
+    tokenizer = _FakeTokenizer(vocab_tokens=("a", AUDIO_TOKEN))
+    with patch("transformers.AutoTokenizer.from_pretrained", return_value=tokenizer):
+        to_hf.prepare_for_vllm(str(tmp_path), _FakeExportModel.cfg)
+    wrapper = json.loads((tmp_path / "config.json").read_text())
+    assert wrapper["llm_config"] == saved
+
+
+_REMOTE_NEMOTRON_CONFIG_CODE = '''
+from transformers import PretrainedConfig
+
+
+class RemoteNemotronHConfig(PretrainedConfig):
+    model_type = "nemotron_h"
+
+    def __init__(self, layers_block_type=("mamba", "attention"), vocab_size=100, **kwargs):
+        self.layers_block_type = list(layers_block_type)
+        self.vocab_size = vocab_size
+        super().__init__(**kwargs)
+'''
+
+
+@pytest.mark.parametrize("trust_remote_code", [True, False])
+def test_nemotron_remote_code_backbone_export_is_reloadable(tmp_path, trust_remote_code):
+    """A Nemotron-H backbone export must reload whether training used the remote or the native config class.
+
+    With ``trust_remote_code=False`` (the SALMAutomodel default) the native Transformers class is used, but it
+    keeps the source ``auto_map``; the export must not advertise remote code it does not ship.
+    """
+    from transformers import AutoConfig
+
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    (src_dir / "configuration_nemotron_h.py").write_text(_REMOTE_NEMOTRON_CONFIG_CODE)
+    (src_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "nemotron_h",
+                "architectures": ["NemotronHForCausalLM"],
+                "auto_map": {"AutoConfig": "configuration_nemotron_h.RemoteNemotronHConfig"},
+                "layers_block_type": ["mamba", "attention"],
+                "vocab_size": 100,
+            }
+        )
+    )
+    config = AutoConfig.from_pretrained(src_dir, trust_remote_code=trust_remote_code)
+    model = SimpleNamespace(llm=SimpleNamespace(config=config))
+    output_dir = tmp_path / "out"
+
+    to_hf.save_llm_backbone_config(model, output_dir)
+
+    backbone_dir = output_dir / "llm_backbone"
+    saved = json.loads((backbone_dir / "config.json").read_text())
+    assert saved["layers_block_type"] == ["mamba", "attention"]
+    # vLLM prep reloads the exported backbone config with trust_remote_code=True.
+    reloaded = AutoConfig.from_pretrained(backbone_dir, trust_remote_code=True)
+    assert type(reloaded).__name__ == type(config).__name__
+    assert type(reloaded).__module__.startswith("transformers_modules.") == trust_remote_code
+    # Newer native classes normalize the portable on-disk names in memory; compare in-memory topologies.
+    assert reloaded.layers_block_type == config.layers_block_type
+    if trust_remote_code:
+        assert (backbone_dir / "configuration_nemotron_h.py").exists()
+    else:
+        # The native class wrote config.json; the source ``auto_map`` would point at code it was not saved with.
+        assert "auto_map" not in saved
+
+    # vLLM prep (which also writes the tokenizer) must succeed on this export.
+    _seed_output_dir(output_dir)
+    with patch("transformers.AutoTokenizer.from_pretrained", return_value=_FakeTokenizer()):
+        to_hf.prepare_for_vllm(str(output_dir), {"pretrained_llm": "fake-model", "audio_locator_tag": AUDIO_TOKEN})
+    assert (output_dir / "tokenizer_config.json").exists()
+
+
+def test_try_prepare_for_vllm_raises_when_backbone_export_has_no_tokenizer(tmp_path):
+    """A failed prep must not exit cleanly with a bundled backbone config but no tokenizer to load it with."""
+    output_dir = _seed_output_dir(tmp_path)
+    (output_dir / "llm_backbone").mkdir()
+    (output_dir / "llm_backbone" / "config.json").write_text(json.dumps({"model_type": "nemotron_h"}))
+
+    with patch.object(to_hf, "_detect_vllm_architecture", side_effect=ValueError("cannot load backbone config")):
+        with pytest.raises(RuntimeError, match="no tokenizer was written"):
+            to_hf._try_prepare_for_vllm(
+                str(output_dir), {"pretrained_llm": "fake-model", "audio_locator_tag": AUDIO_TOKEN}
+            )
+
+    # An explicit tokenizer_path keeps the HF-only export loadable: the HF loader only redirects the
+    # backbone config, so prep failure stays a warning.
+    with patch.object(to_hf, "_detect_vllm_architecture", side_effect=ValueError("cannot load backbone config")):
+        to_hf._try_prepare_for_vllm(
+            str(output_dir),
+            {"pretrained_llm": "fake-model", "audio_locator_tag": AUDIO_TOKEN, "tokenizer_path": "fake-tokenizer"},
+        )
+    assert not (output_dir / "tokenizer_config.json").exists()
+
+    # Non-SALM exports (e.g. DuplexSTTModel / DuplexS2SModel) have no audio_locator_tag and are not vLLM
+    # targets: prep is skipped with a warning, as before, even with a bundled backbone and no tokenizer.
+    to_hf._try_prepare_for_vllm(str(output_dir), {"pretrained_llm": "fake-model"})
+    assert not (output_dir / "tokenizer_config.json").exists()
+
+    # Without a bundled backbone config, the HF-only export stays loadable and prep failure is a warning.
+    (output_dir / "llm_backbone" / "config.json").unlink()
+    with patch.object(to_hf, "_detect_vllm_architecture", side_effect=ValueError("cannot load backbone config")):
+        to_hf._try_prepare_for_vllm(
+            str(output_dir), {"pretrained_llm": "fake-model", "audio_locator_tag": AUDIO_TOKEN}
+        )
+
+
 def test_save_hf_checkpoint_accepts_bf16_export_dtype(tmp_path):
     cfg = to_hf.HfExportConfig(
         class_path="fake.Class",
@@ -450,12 +587,14 @@ def test_hf_export_config_embeds_portable_phpee_architecture():
         speaker_feature_mode="thresholded",
         speaker_activity_threshold=0.5,
         spk_kernel_scale=1.0,
+        allow_padded_fallback=True,
     )
     model = SimpleNamespace(cfg=original_cfg, perception=SimpleNamespace(encoder=pe_encoder))
 
     exported = to_hf._hf_export_config(model, "bfloat16")
 
     assert exported["pe_encoder_path"] is None
+    assert exported["pe_encoder_config"]["allow_padded_fallback"] is True
     assert exported["pe_encoder_config"]["target"] == "ParallelExpertEncoderPT"
     assert exported["pe_encoder_config"]["speaker_feature_config_version"] == 1
     assert exported["pe_encoder_config"]["speaker_feature_mode"] == "thresholded"
@@ -476,7 +615,8 @@ def test_hf_export_config_embeds_portable_phpee_architecture():
     assert exported["pe_encoder_config"]["chunk_size_seconds"] == 30.0
 
 
-def test_hf_export_config_embeds_portable_independent_dual_architecture():
+@pytest.mark.parametrize("allowed", [False, True])
+def test_hf_export_config_embeds_portable_independent_dual_architecture(allowed):
     original_cfg = {
         "speaker_encoder": {"path": "/models/speaker-transformer", "frozen": True},
     }
@@ -485,6 +625,7 @@ def test_hf_export_config_embeds_portable_independent_dual_architecture():
         freeze_auxiliary=True,
         auxiliary_chunk_size_seconds=120.0,
         asr_chunk_size_seconds=None,
+        allow_padded_fallback=allowed,
     )
     model = SimpleNamespace(cfg=original_cfg, perception=SimpleNamespace(encoder=dual))
 
@@ -495,6 +636,7 @@ def test_hf_export_config_embeds_portable_independent_dual_architecture():
         "frozen": True,
         "chunk_size_seconds": 120.0,
         "asr_chunk_size_seconds": None,
+        "allow_padded_fallback": allowed,
     }
     assert "path" not in exported["speaker_encoder"]
     assert original_cfg == {"speaker_encoder": {"path": "/models/speaker-transformer", "frozen": True}}
@@ -570,6 +712,17 @@ def test_detect_vllm_architecture_returns_model_embedding_vocab():
     assert vocab_size == 151936
 
 
+def test_detect_vllm_architecture_names_transcribe():
+    """A ParallelExpertEncoder on a NemotronH backbone exports under its dedicated architecture name."""
+    backbone = SimpleNamespace(architectures=["NemotronHForCausalLM"], vocab_size=131072)
+    with patch("transformers.AutoConfig.from_pretrained", return_value=backbone):
+        architecture, _ = to_hf._detect_vllm_architecture(
+            {"pretrained_llm": "fake-model", "pe_encoder_path": "/models/pee.nemo"}
+        )
+
+    assert architecture == "Nemotron3_5TranscribeForConditionalGeneration"
+
+
 @pytest.mark.parametrize("vocab_size", [None, True, 0, -1])
 def test_detect_vllm_architecture_rejects_invalid_model_vocab(vocab_size):
     backbone = SimpleNamespace(architectures=["Qwen2ForCausalLM"], vocab_size=vocab_size)
@@ -609,12 +762,14 @@ def _run_prepare(
 
 
 def test_prepare_for_vllm_patches_config_json(tmp_path):
-    """config.json gets model metadata without persisting token-index fields."""
+    """config.json persists the resolved audio ID without legacy token-index fields."""
     output_dir = _run_prepare(tmp_path, _FakeTokenizer())
     cfg = json.loads((output_dir / "config.json").read_text())
     assert cfg["model_type"] == "nemo_speechlm"
     assert cfg["architectures"] == ["NeMoSpeechLMForConditionalGeneration"]
     assert cfg["audio_locator_tag"] == AUDIO_TOKEN
+    assert cfg["audio_token_id"] == 0
+    assert cfg["speechlm_runtime_added_token_ids"] == [0]
     assert "audio_token_index" not in cfg
     assert "image_token_index" not in cfg
     # Original LLM fields are preserved.
@@ -675,7 +830,9 @@ def test_prepare_for_vllm_adds_audio_token_to_vocab(tmp_path):
 def test_prepare_for_vllm_skips_add_if_audio_token_already_in_vocab(tmp_path):
     """Avoid re-adding a token that was already present in the backbone vocab."""
     fake_tok = _FakeTokenizer(vocab_tokens=["<|im_start|>", "<|im_end|>", AUDIO_TOKEN])
-    _run_prepare(tmp_path, fake_tok)
+    output_dir = _run_prepare(tmp_path, fake_tok)
+    cfg = json.loads((output_dir / "config.json").read_text())
+    assert cfg["speechlm_runtime_added_token_ids"] == []
     assert fake_tok.add_special_tokens_calls == []
 
 
@@ -699,11 +856,13 @@ def test_prepare_for_vllm_accepts_audio_token_inside_non_boundary_embedding_row(
     tmp_path,
 ):
     """Qwen-style reserved rows may put the audio token below the model-vocab boundary."""
-    fake_tok = _FakeTokenizer(vocab_tokens=["<pad>", AUDIO_TOKEN, "<extra>"])
+    fake_tok = _FakeTokenizer(vocab_tokens=["<pad>"])
 
     output_dir = _run_prepare(tmp_path, fake_tok, backbone_vocab_size=100)
 
     cfg = json.loads((output_dir / "config.json").read_text())
+    assert cfg["audio_token_id"] == fake_tok.get_vocab()[AUDIO_TOKEN] == 1
+    assert cfg["speechlm_runtime_added_token_ids"] == [1]
     assert "audio_token_index" not in cfg
     assert "image_token_index" not in cfg
 
@@ -886,6 +1045,92 @@ def test_prepare_for_vllm_publication_failure_rolls_back_all_artifacts(tmp_path)
     assert list(output_dir.parent.glob(f".{output_dir.name}-vllm-*")) == []
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("training_ep_size", [1, 8])
+def test_single_rank_automodel_dcp_preserves_weights_at_their_export_dtype(
+    tmp_path, monkeypatch, mocker, training_ep_size
+):
+    checkpoint = tmp_path / "step=4.ckpt"
+    original = {"llm.A_log": torch.tensor([0.1234567]), "llm.weight": torch.tensor([-0.3456789])}
+    save_dcp({"state_dict": original}, checkpoint_id=checkpoint)
+    config = tmp_path / "training.yaml"
+    strategy_config = {
+        "_target_": "nemo.collections.speechlm2.parts.parallel.AutomodelParallelStrategy",
+        "tp_size": 1,
+        "cp_size": 1,
+        "pp_size": 1,
+        "ep_size": training_ep_size,
+    }
+    OmegaConf.save({"model": {}, "trainer": {"strategy": strategy_config}}, config)
+    cfg = to_hf.HfExportConfig(
+        class_path="nemo.collections.speechlm2.models.SALMAutomodel",
+        ckpt_path=str(checkpoint),
+        ckpt_config=str(config),
+        output_dir=str(tmp_path / "export"),
+    )
+    monkeypatch.setenv("RANK", "0")
+    dist = mocker.patch.object(to_hf, "dist")
+    dist.is_initialized.return_value = True
+    dist.get_world_size.return_value = 1
+    build_mesh = mocker.patch.object(to_hf, "setup_distributed_from_config")
+    mocker.patch.object(to_hf, "_try_prepare_for_vllm")
+    model = torch.nn.Module()
+    model.cfg = {}
+    model.llm = torch.nn.Module()
+    model.llm.A_log = torch.nn.Parameter(torch.zeros(1))
+    model.llm.weight = torch.nn.Parameter(torch.zeros(1))
+    model.llm.state_dict_adapter = SimpleNamespace(forced_hf_dtype_mapping=lambda _: {"llm.A_log": "F32"})
+    construct_model = mocker.Mock(return_value=model)
+    mocker.patch.object(to_hf, "import_class_by_path", return_value=construct_model)
+
+    to_hf.main(cfg)
+
+    build_mesh.assert_not_called()
+    assert construct_model.call_args.args[0]["init_configure_model"] is True
+    exported = load_file(Path(cfg.output_dir) / "model.safetensors")
+    torch.testing.assert_close(exported["llm.A_log"], original["llm.A_log"], rtol=0, atol=0)
+    torch.testing.assert_close(exported["llm.weight"], original["llm.weight"].to(torch.bfloat16), rtol=0, atol=0)
+
+
+@pytest.mark.unit
+def test_multi_rank_automodel_dcp_configures_the_conversion_mesh(tmp_path, monkeypatch, mocker):
+    checkpoint = tmp_path / "step=4.ckpt"
+    checkpoint.mkdir()
+    config = tmp_path / "training.yaml"
+    strategy_config = {
+        "_target_": "nemo.collections.speechlm2.parts.parallel.AutomodelParallelStrategy",
+        "ep_size": 8,
+    }
+    OmegaConf.save({"model": {}, "trainer": {"strategy": strategy_config}}, config)
+    cfg = to_hf.HfExportConfig(
+        class_path="nemo.collections.speechlm2.models.SALMAutomodel",
+        ckpt_path=str(checkpoint),
+        ckpt_config=str(config),
+        output_dir=str(tmp_path / "export"),
+    )
+    monkeypatch.setenv("RANK", "0")
+    dist = mocker.patch.object(to_hf, "dist")
+    dist.is_initialized.return_value = True
+    dist.get_rank.return_value = 0
+    dist.get_world_size.return_value = 8
+    model = mocker.Mock()
+    construct_model = mocker.Mock(return_value=model)
+    mocker.patch.object(to_hf, "import_class_by_path", return_value=construct_model)
+    build_mesh = mocker.patch.object(to_hf, "setup_distributed_from_config")
+    mocker.patch.object(to_hf, "load_checkpoint")
+    state = {"llm.A_log": torch.tensor([0.1234567])}
+    mocker.patch.object(to_hf, "consolidate_state_dict", return_value=state)
+    save_hf_checkpoint = mocker.patch.object(to_hf, "save_hf_checkpoint")
+    mocker.patch.object(to_hf, "_try_prepare_for_vllm")
+
+    to_hf.main(cfg)
+
+    build_mesh.assert_called_once_with(strategy_config)
+    assert construct_model.call_args.args[0]["init_configure_model"] is False
+    model.configure_model.assert_called_once_with(distributed_setup=build_mesh.return_value.distributed_setup)
+    save_hf_checkpoint.assert_called_once_with(model, state, cfg)
+
+
 def test_adapt_strategy_collapses_incompatible_hsdp_replicate_axis() -> None:
     original = {
         "dp_size": None,
@@ -927,3 +1172,54 @@ def test_adapt_strategy_preserves_compatible_hsdp_replicate_axis() -> None:
     }
     adapted = to_hf._adapt_strategy_for_conversion_world(original, world_size=8)
     assert adapted["dp_replicate_size"] == 2
+
+
+def test_vllm_publication_stays_inside_the_output_mount(tmp_path):
+    # A parent directory can be on the container overlay while output_dir is
+    # a writable bind mount; rename must keep both endpoints in that mount.
+    real_replace = Path.replace
+    publication_targets = []
+
+    def require_same_output_mount(source, target):
+        target = Path(target)
+        assert target.parent in source.parents
+        publication_targets.append(target.name)
+        return real_replace(source, target)
+
+    with patch.object(Path, "replace", new=require_same_output_mount):
+        output_dir = _run_prepare(tmp_path, _FakeTokenizer(vocab_tokens=[AUDIO_TOKEN]))
+    assert "tokenizer.json" in publication_targets
+    assert publication_targets[-1] == "config.json"
+    assert list(output_dir.glob(".*-vllm-*")) == []
+
+
+def test_save_hf_checkpoint_preserves_frozen_ctc_storage_and_metadata(tmp_path):
+    from safetensors import safe_open
+
+    model = _FakeExportModel()
+    metadata = {
+        'ctc_timestamp_format': 'nemo_ctc_timestamp_artifact_v1',
+        'ctc_timestamp_decoder_config': '{}',
+        'ctc_timestamp_tokenizer_config': '{}',
+    }
+    model.ctc_timestamp = SimpleNamespace(artifact_metadata=metadata)
+    state = {
+        'ordinary_weight': torch.ones(1),
+        'ctc_timestamp.decoder.weight': torch.tensor([1.000123], dtype=torch.float32),
+        'ctc_timestamp.tokenizer.model_proto': torch.tensor([0, 1, 127, 128, 255], dtype=torch.uint8),
+    }
+    cfg = to_hf.HfExportConfig(
+        class_path='fake.Class',
+        ckpt_path='fake.ckpt',
+        ckpt_config='fake.yaml',
+        output_dir=str(tmp_path),
+        dtype='bfloat16',
+    )
+    to_hf.save_hf_checkpoint(model, state, cfg)
+    exported = load_file(tmp_path / 'model.safetensors')
+    with safe_open(tmp_path / 'model.safetensors', framework='pt') as handle:
+        assert handle.metadata() == metadata
+    for name in ('ctc_timestamp.decoder.weight', 'ctc_timestamp.tokenizer.model_proto'):
+        assert exported[name].dtype == state[name].dtype
+        assert torch.equal(exported[name], state[name].cpu())
+    assert exported['ordinary_weight'].dtype == torch.bfloat16

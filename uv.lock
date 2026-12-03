@@ -3476,7 +3476,7 @@ wheels = [
 
 [[package]]
 name = "lhotse"
-version = "2.0.0"
+version = "2.0.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "audioread" },
@@ -3496,9 +3496,9 @@ dependencies = [
     { name = "torch", version = "2.14.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'linux' and extra != 'extra-12-nemo-toolkit-cu12' and extra != 'extra-12-nemo-toolkit-cu13') or (extra == 'extra-12-nemo-toolkit-all' and extra == 'extra-12-nemo-toolkit-vllm') or (extra == 'extra-12-nemo-toolkit-compiled' and extra == 'extra-12-nemo-toolkit-compiled-a100') or (extra == 'extra-12-nemo-toolkit-compiled' and extra == 'extra-12-nemo-toolkit-vllm') or (extra == 'extra-12-nemo-toolkit-compiled-a100' and extra == 'extra-12-nemo-toolkit-vllm') or (extra == 'extra-12-nemo-toolkit-cu12' and extra == 'extra-12-nemo-toolkit-cu13') or (extra == 'extra-12-nemo-toolkit-cu12' and extra == 'extra-12-nemo-toolkit-vllm') or (extra == 'extra-12-nemo-toolkit-cu13' and extra == 'extra-12-nemo-toolkit-vllm') or (extra == 'extra-12-nemo-toolkit-speechlm2' and extra == 'extra-12-nemo-toolkit-vllm') or (extra == 'extra-12-nemo-toolkit-speechlm2-only' and extra == 'extra-12-nemo-toolkit-vllm')" },
     { name = "tqdm" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/56/ab/2f2128888b9d481bd8b2618425a7d5bba252acaaaf6e2eeb69054b975246/lhotse-2.0.0.tar.gz", hash = "sha256:9f435ac037cab866e7596e09db6b7ffd490c6cfcf4a8119c7c45eb3d1027fb6a", size = 794491, upload-time = "2026-12-02T15:27:54.507Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/32/90/c49e923ce4f3c02b4870325885059767bd945d8a124cb6169f19ce04e284/lhotse-2.0.1.tar.gz", hash = "sha256:156f3b745b47509d07e36ed9881a50ce310ccf62e9806de44a2a55bf73d312df", size = 795093, upload-time = "2026-12-03T14:58:41.362468Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/08/a5/9a4e3795e2c4063a18f7f313d6073d6fb24b42f6c11badbe92c2e2ba3180/lhotse-2.0.0-py3-none-any.whl", hash = "sha256:c9b5beb9e72d5b3b7aec3d4c1d5af73b82fd81ad16400e731f9bb2baa171aafc", size = 1018594, upload-time = "2026-12-02T15:27:53.073Z" },
+    { url = "https://files.pythonhosted.org/packages/75/31/b4fa789f605c8c1f738358516c15778b898586d5844d670da3912094ad76/lhotse-2.0.1-py3-none-any.whl", hash = "sha256:140c38ad706d8b2e0aa846867a64f1954e0fdf67eff76e70571eeec4438a8895", size = 1019004, upload-time = "2026-12-03T14:58:39.321215Z" },
 ]
 
 [[package]]
@@ -4921,12 +4921,12 @@ requires-dist = [
     { name = "kaldialign", marker = "extra == 'asr-only'" },
     { name = "kaldialign", marker = "extra == 'speechlm2'" },
     { name = "kaldialign", marker = "extra == 'tts'" },
-    { name = "lhotse", marker = "extra == 'all'", specifier = "==2.0.0" },
-    { name = "lhotse", marker = "extra == 'asr'", specifier = "==2.0.0" },
-    { name = "lhotse", marker = "extra == 'asr-only'", specifier = "==2.0.0" },
-    { name = "lhotse", marker = "extra == 'audio'", specifier = "==2.0.0" },
-    { name = "lhotse", marker = "extra == 'speechlm2'", specifier = "==2.0.0" },
-    { name = "lhotse", marker = "extra == 'tts'", specifier = "==2.0.0" },
+    { name = "lhotse", marker = "extra == 'all'", specifier = "==2.0.1" },
+    { name = "lhotse", marker = "extra == 'asr'", specifier = "==2.0.1" },
+    { name = "lhotse", marker = "extra == 'asr-only'", specifier = "==2.0.1" },
+    { name = "lhotse", marker = "extra == 'audio'", specifier = "==2.0.1" },
+    { name = "lhotse", marker = "extra == 'speechlm2'", specifier = "==2.0.1" },
+    { name = "lhotse", marker = "extra == 'tts'", specifier = "==2.0.1" },
     { name = "librosa", marker = "extra == 'all'" },
     { name = "librosa", marker = "extra == 'all'", specifier = ">=0.10.0" },
     { name = "librosa", marker = "extra == 'all'", specifier = ">=0.10.1" },

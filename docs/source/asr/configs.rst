@@ -519,12 +519,13 @@ frame and every utterance its own; the positional-embedding and attention dropou
       dropout_broadcast: true
 
 The option changes the training (another dropout pattern, not a speedup of the same one) and is off by default.
-Independent of the option, training on CUDA with Triton installed draws the feed-forward dropout masks inside the
-fused activation-dropout kernel (for the activations the kernel implements), so an existing training config gets
-other random masks than before for the same seed.
 It holds on the padded and on the sequence-packed forward (``forward_sequence_packed``), where every token takes
 the mask of its utterance. A custom feed-forward block used with the option must accept the ``dropout_broadcast``
 argument and, on the packed forward, the ``context`` argument of ``ConformerFeedForward.forward``.
+
+Independent of the option, training on CUDA with Triton installed draws the feed-forward dropout masks inside the
+fused activation-dropout kernel (for the activations the kernel implements), so an existing training config gets
+other random masks than before for the same seed.
 
 
 Conformer-Transducer

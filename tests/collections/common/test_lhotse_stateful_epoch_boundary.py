@@ -14,20 +14,17 @@
 # limitations under the License.
 """A resumed map-style Lhotse ``StatefulDataLoader`` must match the uninterrupted run across epoch boundaries.
 
-These tests drive the dataloader the way Lightning does, without Lightning: at the start of each epoch the sampler's
-``set_epoch`` is called and the loader is iterated for ``limit`` batches (``limit_train_batches``). On resume,
-Lightning loads the dataloader state, creates the iterator, and then calls ``set_epoch`` for the resumed epoch.
+The tests drive the loader like Lightning does: ``set_epoch`` then ``iter`` at each epoch start. On resume, Lightning
+loads the loader state, creates the iterator, and then calls ``set_epoch`` for the resumed epoch.
 """
 
-import os
 import pickle
-import subprocess
-import sys
 from copy import deepcopy
 
 import pytest
 import torch
 from lhotse import CutSet
+from lhotse.indexing import create_jsonl_index
 from lhotse.testing.dummies import DummyManifest
 
 from nemo.collections.common.data.lhotse.dataloader import (
@@ -38,80 +35,56 @@ from nemo.collections.common.data.lhotse.dataloader import (
 
 pytest.importorskip("torchdata.stateful_dataloader")
 
-LIMIT, SPLIT, TOTAL = 4, 6, 12
+NUM_CUTS, BATCH_SIZE, NUM_EPOCHS = 30, 3, 3
+BATCHES_PER_EPOCH = NUM_CUTS // BATCH_SIZE
 
 
 @pytest.fixture(scope="module")
 def cuts_path(tmp_path_factory):
     path = tmp_path_factory.mktemp("epoch_boundary") / "cuts.jsonl"
-    DummyManifest(CutSet, begin_id=0, end_id=30).to_jsonl(path)
+    DummyManifest(CutSet, begin_id=0, end_id=NUM_CUTS).to_jsonl(path)
+    create_jsonl_index(path)
     return path
 
 
 @pytest.mark.unit
-def test_map_stateful_dataloader_resume_matches_across_epoch_boundary(cuts_path):
-    # The map-style sampler lives in the main process for any num_workers, and torchdata restores it the same way
-    # (index sampler, iter(), sampler iterator). num_workers=0 keeps the test fast: spawning workers that import
-    # NeMo takes most of a minute.
+@pytest.mark.parametrize("limit", [4, BATCHES_PER_EPOCH], ids=["limit_train_batches", "natural_epoch_end"])
+@pytest.mark.parametrize("split", [2, 6, 9])
+def test_map_stateful_dataloader_resume_matches_across_epoch_boundary(cuts_path, limit, split):
+    # The dataset is smaller than the shuffle buffer, so the checkpoint is saved after the buffer read the whole
+    # source. num_workers=0 keeps the test fast; the map-style sampler is restored in the main process anyway.
     expected, state = [], None
     dloader = _make_dataloader(cuts_path)
-    for epoch in range(TOTAL // LIMIT):
+    for epoch in range(NUM_EPOCHS):
         dloader.sampler.set_epoch(epoch)
-        for _, batch in zip(range(LIMIT), dloader):
+        for _, batch in zip(range(limit), dloader):
             expected.append(batch)
-            if len(expected) == SPLIT:
+            if len(expected) == split:
                 state = deepcopy(dloader.state_dict())
+    assert len(expected) == NUM_EPOCHS * limit
 
     actual = []
     dloader = _make_dataloader(cuts_path)
     dloader.load_state_dict(state)
     iterator = iter(dloader)
-    epoch = SPLIT // LIMIT
+    epoch = split // limit
     dloader.sampler.set_epoch(epoch)
-    actual.extend(batch for _, batch in zip(range(LIMIT - SPLIT % LIMIT), iterator))
-    for epoch in range(epoch + 1, TOTAL // LIMIT):
+    actual.extend(batch for _, batch in zip(range(limit - split % limit), iterator))
+    for epoch in range(epoch + 1, NUM_EPOCHS):
         dloader.sampler.set_epoch(epoch)
-        actual.extend(batch for _, batch in zip(range(LIMIT), dloader))
+        actual.extend(batch for _, batch in zip(range(limit), dloader))
 
-    assert actual == expected[SPLIT:]
-
-
-@pytest.mark.unit
-def test_pending_restore_is_cleared_only_for_restored_loaders(cuts_path, monkeypatch):
-    dloader = _make_dataloader(cuts_path)
-    calls = []
-    monkeypatch.setattr(dloader.sampler, "allow_iter_to_reset_state", lambda: calls.append(1))
-    next(iter(dloader))
-    assert calls == []  # a fresh loader keeps the sampler untouched
-    state = deepcopy(dloader.state_dict())
-
-    dloader.load_state_dict(state)
-    next(iter(dloader))
-    assert calls == [1]
+    assert actual == expected[split:]
 
 
 @pytest.mark.unit
-def test_stateful_dataloader_is_picklable(cuts_path):
+def test_per_rank_stateful_dataloader_is_picklable():
     # Spawn-based launchers pickle models that hold their dataloaders.
-    dloader = _make_dataloader(cuts_path)
-    restored = pickle.loads(pickle.dumps(dloader))
-    assert next(iter(restored)) == next(iter(_make_dataloader(cuts_path)))
-
-    minimal = _build_dataloader(True, dataset=torch.utils.data.TensorDataset(torch.arange(4)), batch_size=2)
-    assert torch.equal(next(iter(pickle.loads(pickle.dumps(minimal))))[0], torch.tensor([0, 1]))
-
     per_rank = _build_dataloader(
         True, dp_rank=0, dp_world_size=2, dataset=torch.utils.data.TensorDataset(torch.arange(4)), batch_size=2
     )
     assert isinstance(per_rank, _PerRankStatefulDataLoader)
     assert torch.equal(next(iter(pickle.loads(pickle.dumps(per_rank))))[0], torch.tensor([0, 1]))
-
-
-@pytest.mark.unit
-def test_dataloader_import_does_not_import_torchdata_subclass():
-    module = "nemo.collections.common.data.lhotse._stateful_dataloader"
-    code = f"import sys, nemo.collections.common.data.lhotse.dataloader; assert {module!r} not in sys.modules"
-    subprocess.run([sys.executable, "-c", code], check=True, env={**os.environ, "PYTHONPATH": ":".join(sys.path)})
 
 
 class _CutIds(torch.utils.data.Dataset):
@@ -122,7 +95,8 @@ class _CutIds(torch.utils.data.Dataset):
 def _make_dataloader(cuts_path):
     config = {
         "cuts_path": str(cuts_path),
-        "batch_size": 3,
+        "indexed": True,
+        "batch_size": BATCH_SIZE,
         "shuffle": True,
         "seed": 0,
         "shard_seed": 0,

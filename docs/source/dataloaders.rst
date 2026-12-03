@@ -743,31 +743,26 @@ To enable bucketing, set ``batch_size: null`` and use the following options:
   It needs tokenized examples, so pass a tokenizer with ``pretokenize: true`` (with or without ``prompt_format``);
   an untokenized example raises, and so does a single example above the cap, which ``max_tokens`` filters beforehand.
 
-* ``dp_balanced_packing: true`` (packed sequence sampling only) balances the work of each training step across
-  data-parallel ranks. Every rank reads the same example stream and packs one global step of ``world_size`` batches,
-  one per rank, under every packed-batch cap (``batch_tokens`` with ``quadratic_factor``, ``batch_output_tokens``,
-  ``batch_size``). With ``dp_balance_quadratic_factor`` (default ``72000``), the batches are then rebalanced towards
-  an equal compute cost ``n + n^2 / dp_balance_quadratic_factor`` per example of ``n`` tokens, so ranks that draw long
-  examples receive fewer tokens; ``null`` keeps token-balanced batches. This cost target is soft and never relaxes a
-  hard cap. Each rank keeps and loads only its own batch, and no communication is needed. The setup raises a
-  ``ValueError`` unless all of the following hold:
+* ``dp_balanced_packing: true`` balances each training step across data-parallel ranks (packed sequence sampling
+  only). Every rank reads the same stream, packs one batch per rank for the step, and keeps its own batch. Batches
+  respect every packed-batch cap (``batch_tokens``, ``quadratic_factor``, ``batch_output_tokens``, ``batch_size``).
 
-  * the dataset is iterable (``force_iterable_dataset: true``, or tarred / Shar / indexed input) and bucketing is off,
-    including bucketing enabled implicitly by ``bucket_duration_bins`` or ``bucket_batch_size``;
-  * ``shard_seed`` is an integer or ``"randomized"`` at the loader level and in every ``input_cfg`` entry that
-    overrides it; ``"trng"`` (the default) gives each rank a different stream, and so does ``"randomized"`` with
-    ``num_workers: 0``, so that case requires an integer;
-  * ``truncate_offset_type`` is not ``random`` when ``truncate_duration`` is set;
-  * with ``multi_config: true``, both options are set at the top level only.
+  ``dp_balance_quadratic_factor`` (default ``72000``) then evens out the compute cost ``n + n^2 / factor`` per
+  example of ``n`` tokens, so a rank with long examples gets fewer tokens. ``null`` balances tokens only.
 
-  Every rank must also use the same ``num_workers`` and ``seed``. Each example of the stream goes to exactly one rank.
-  When a finite stream ends, all ranks stop after the same step: a partial last step still gives every rank a batch
-  (with ``drop_last: true`` it is dropped unless every batch is full). With ``drop_last: false``, the last step takes
-  every remaining example that fits under the hard caps, ignoring the cost target; only examples that fit in no batch
-  of the last step are dropped, with a warning. Every dataloading worker packs whole global steps, so the sampler's
-  CPU cost grows with ``world_size``; a larger ``packing_buffer_size`` improves the fill.
-  ``scripts/dataloading/benchmark_dp_balanced_packing.py`` measures sampler time, retained examples and per-rank layer
-  compute with the option off and on for given world sizes. A complete example:
+  Requirements (checked at setup):
+
+  * an iterable dataset and no bucketing (including bucketing implied by ``bucket_duration_bins`` or
+    ``bucket_batch_size``);
+  * ``shard_seed`` set to an integer, or to ``"randomized"`` with ``num_workers > 0``, everywhere in ``input_cfg``;
+  * no ``truncate_offset_type: random``;
+  * with ``multi_config: true``, both options set at the top level only;
+  * the same ``num_workers`` and ``seed`` on every rank.
+
+  A finite stream ends on all ranks at the same step. With ``drop_last: false``, the last step keeps every example
+  that fits; the rest is dropped with a warning. Each worker packs the whole step, so sampler CPU cost grows with
+  ``world_size``. ``use_stateful_dataloader: true`` needs indexed inputs, as for any stateful loader.
+  ``scripts/dataloading/benchmark_dp_balanced_packing.py`` compares the option off and on. Example:
 
   .. code-block:: yaml
 
@@ -1341,9 +1336,7 @@ resume:
 * ``num_workers`` and ``world_size`` must match between save and restore (a
   hard requirement of ``StatefulDataLoader``).
 
-Non-indexed pipelines fall back to Lhotse's ``_fast_forward()`` replay (O(N)
-in batches consumed before the checkpoint) and require ``num_workers`` only to
-be consistent for replay-based restore — not exact restore.
+Every input, including ``noise_path``, must be indexed; otherwise the dataloader raises an error.
 
 For the iterator graph contract itself, see Lhotse's
 `indexed manifests guide <https://lhotse.readthedocs.io/en/latest/indexed-manifests.html>`_.
@@ -1584,10 +1577,8 @@ Other, more exotic configurations:
    item above for how indexed ``nemo`` sources treat string seeds). Single-process loading (``num_workers <= 1`` on one rank) and map-style loading also still accept an integer
    ``shard_seed``.
 
-   With ``dp_balanced_packing: true``, every rank intentionally reads the same stream, so this check counts only the
-   dataloading workers of one rank (``max(num_workers, 1) > 1``): an integer ``shard_seed`` is accepted on any number
-   of ranks with ``num_workers: 0`` or ``1``, or with indexed sources. ``"trng"`` is rejected there instead (see
-   ``dp_balanced_packing`` above).
+   With ``dp_balanced_packing: true``, all ranks read the same stream by design, so this check counts only one
+   rank's workers. ``"trng"`` is rejected instead (see ``dp_balanced_packing``).
 
 * With ``seed="trng"``, the base random seed itself will be drawn using a TRNG. It will be different on each GPU training process. This setting is not recommended.
 
@@ -1650,8 +1641,9 @@ blended tarred/Shar noise), which used to fail on the first batch with an "infin
 stream; this bug fix applies with or without ``use_stateful_dataloader``. With ``use_stateful_dataloader=True``, the
 noise shards are shuffled with the data's ``shard_seed`` unless ``noise_path`` sets its own, so with an integer
 ``shard_seed`` the mixed audio is reproducible and identical after a resume. Without it, the noise keeps its own
-default ``shard_seed`` (``"trng"``), as before. ``rir_path`` reverb draws from
-a generator that is saved with the sampler state, and it is restored exactly as well.
+default ``shard_seed`` (``"trng"``), as before. With ``use_stateful_dataloader=True``,
+``noise_path`` must be one indexed source (shards are fine; blends and ``max_open_streams`` are not).
+``rir_path`` reverb draws from a generator that is saved with the sampler state, and it is restored exactly as well.
 
 Random transforms applied to the ``CutSet`` itself (``.map(...)`` in a data type parser) can't keep a checkpointed
 generator. They can seed a generator from the cut ID instead, e.g. ``random.Random(f"{seed}:{cut.id}")``, so the
@@ -1917,8 +1909,7 @@ The most common foot-guns when standing up a NeMo Lhotse recipe:
 
 4. **Mismatched** ``num_workers`` / ``world_size`` **on resume.** Exact
    per-worker resume with ``StatefulDataLoader`` requires both to match
-   between save and restore. Replay-based restore with the regular
-   ``DataLoader`` is more lenient.
+   between save and restore.
 
 5. ``indexed: true`` **is incompatible with** ``extra_fields`` **and**
    ``slice_length`` on ``nemo`` / ``nemo_tarred``. Both expand or rewrite

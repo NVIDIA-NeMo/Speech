@@ -38,8 +38,14 @@ from lhotse.dataset import (
     make_worker_init_fn,
 )
 from lhotse.dataset.dataloading import resolve_seed
-from lhotse.dataset.sampling.base import CutSampler, SamplingConstraint, TimeConstraint
-from lhotse.lazy import IteratorNode, LazyFlattener, supports_graph_restore
+from lhotse.dataset.sampling.base import CutSampler, SamplingConstraint, TimeConstraint, has_graph_restorable_sources
+from lhotse.lazy import (
+    IteratorNode,
+    LazyFlattener,
+    LazyInfiniteApproximateMultiplexer,
+    LazyIteratorMultiplexer,
+    supports_graph_restore,
+)
 from lhotse.utils import fix_random_seed
 from omegaconf import DictConfig, OmegaConf
 
@@ -346,16 +352,10 @@ class LhotseDataLoadingConfig:
     # within the current epoch via the standard PyTorch state_dict / load_state_dict protocol.
     use_stateful_dataloader: bool = False
 
-    # DP-balanced packing (packed sequence sampling without bucketing, iterable datasets only). Every data-parallel
-    # rank reads the SAME example stream and packs one global step of ``world_size`` bins under every packed-batch cap
-    # (``batch_tokens`` with ``quadratic_factor``, ``batch_output_tokens``, ``batch_size``). The bins are then
-    # re-balanced in compute cost ``n + n^2 / dp_balance_quadratic_factor`` per document of ``n`` tokens (a soft
-    # target; ``null`` keeps the token-balanced bins), and each rank keeps its own bin and loads data only for it.
-    # Requirements (checked at setup): ``shard_seed`` must be an integer, or ``"randomized"`` with ``num_workers > 0``,
-    # everywhere in ``input_cfg``; every rank must use the same ``num_workers`` and ``seed``; random-offset truncation
-    # is rejected. A finite stream ends on all ranks together; with ``drop_last=False`` only examples that fit in no
-    # batch of the last step are dropped.
-    # Every worker packs the whole global step, so the sampler's CPU cost grows with the data-parallel world size.
+    # DP-balanced packing: every data-parallel rank reads the same stream, packs one batch per rank for each step,
+    # and keeps its own. Needs packed sequence sampling, no bucketing, an iterable dataset and a deterministic
+    # shard_seed; see docs/source/dataloaders.rst.
+    # dp_balance_quadratic_factor evens out the cost n + n^2 / factor per example of n tokens; null balances tokens.
     dp_balanced_packing: bool = False
     dp_balance_quadratic_factor: Optional[float] = 72000.0
 
@@ -674,7 +674,7 @@ def get_lhotse_dataloader_from_single_config(
         # We use lhotse's own worker_init_fn which leverages information such as rank, world_size,
         # worker_id, etc. to set a different random seed for each (node, worker) combination.
         # This together with infinite datasets removes the need to split data across nodes/workers.
-        # DP-balanced packing replicates the data stream on every rank (each rank then keeps its own bin).
+        # With DP-balanced packing, every rank reads the same stream.
         stream_rank, stream_world = (0, 1) if config.dp_balanced_packing else (global_rank, world_size)
         _maybe_init_main_process_for_iterable(config.num_workers, stream_rank, stream_world, config.seed)
         dloader_kwargs = dict(
@@ -751,7 +751,7 @@ def get_lhotse_dataloader_from_multi_config(
             "force_finite",
             "use_stateful_dataloader",
             "fault_tolerant_audio_loading",
-            # DP-balanced packing replicates the data stream on every rank: a loader-wide setting.
+            # DP-balanced packing is loader-wide: every rank reads the same stream.
             "dp_balanced_packing",
             "dp_balance_quadratic_factor",
             # Indexed dataloading flags must propagate too — otherwise a
@@ -794,8 +794,8 @@ def get_lhotse_dataloader_from_multi_config(
         for k in ("dp_balanced_packing", "dp_balance_quadratic_factor"):
             if k in config and config[k] != shared_opts[k]:
                 raise ValueError(
-                    f"{k}={config[k]} in the multi_config sub-config '{name}' conflicts with the loader-wide value "
-                    f"{shared_opts[k]}: set {k} at the top level of a multi_config setup only."
+                    f"{k}={config[k]} in sub-config '{name}' conflicts with the loader-wide value {shared_opts[k]}. "
+                    f"Set {k} at the top level only."
                 )
         try:
             expanded_config = make_structured_with_schema_warnings(config)
@@ -844,7 +844,7 @@ def get_lhotse_dataloader_from_multi_config(
         # We use lhotse's own worker_init_fn which leverages information such as rank, world_size,
         # worker_id, etc. to set a different random seed for each (node, worker) combination.
         # This together with infinite datasets removes the need to split data across nodes/workers.
-        # DP-balanced packing replicates the data stream on every rank (each rank then keeps its own bin).
+        # With DP-balanced packing, every rank reads the same stream.
         stream_rank, stream_world = (0, 1) if shared_opts.dp_balanced_packing else (global_rank, world_size)
         _maybe_init_main_process_for_iterable(shared_opts.num_workers, stream_rank, stream_world, shared_opts.seed)
         dloader_kwargs = dict(
@@ -982,8 +982,16 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
         # With use_stateful_dataloader, the noise shards are shuffled with the data's shard_seed (unless noise_path
         # sets its own), so the noise order, and therefore the mixed audio, is reproducible and replayed exactly on
         # resume. Without it, the noise keeps its own default shard_seed, as before.
+        # A stateful loader also reads the noise once: the mixer draws indexed noise by random index, and only finite
+        # indexed noise lets Lhotse checkpoint the mixed cuts.
         noise_shard_seed = config.shard_seed if config.use_stateful_dataloader else None
-        noise = guess_parse_cutset(config.noise_path, shard_seed=noise_shard_seed)
+        if config.use_stateful_dataloader and _sets_max_open_streams(config.noise_path):
+            raise ValueError(_STATEFUL_NOISE_BLEND_ERROR)
+        noise = guess_parse_cutset(
+            config.noise_path, shard_seed=noise_shard_seed, force_finite=config.use_stateful_dataloader
+        )
+        if config.use_stateful_dataloader and _has_multiplexer(noise):
+            raise ValueError(_STATEFUL_NOISE_BLEND_ERROR)
         # make sure the noise is resampled to the same sample rate as the audio cuts
         noise = _mixable_noise(noise.resample(config.sample_rate))
         # preserve_id="left": a noisy cut keeps its source cut's ID. Otherwise Lhotse draws the ID from a
@@ -1144,10 +1152,19 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
             **sampler_kwargs,
         )
 
+    # Lhotse 2.0 checkpoints samplers only over indexed lazy inputs. Fail here, before
+    # dataloader workers start, rather than at the first checkpoint save.
+    if config.use_stateful_dataloader and not has_graph_restorable_sources(sampler.cuts):
+        raise ValueError(
+            "use_stateful_dataloader=True requires indexed lazy inputs. Set indexed: true and build indexes "
+            "for every source, including noise_path, with scripts/dataloading/build_indexes.py, "
+            "or set use_stateful_dataloader: false for non-resumable streaming."
+        )
+
     if use_iterable_dataset:
         # Validate after sampler selection: whether the sampler shuffles depends on the selected class
         # (e.g. PackedSequenceDynamicCutSampler never shuffles), not only on ``config.shuffle``.
-        # DP-balanced packing replicates the data stream on every rank by design, so only the workers count.
+        # With DP-balanced packing, ranks share one stream by design: count only the workers.
         _validate_iterable_shard_seed(
             config,
             source_cuts,
@@ -1565,44 +1582,37 @@ def _cut_text_into_windows(cut, num_tokens: int, tokenizer) -> list:
 
 
 def _validate_dp_balanced_packing(config: DictConfig, cuts: CutSet, use_iterable_dataset: bool) -> None:
-    """Reject configurations under which DP-balanced packing would duplicate or skip examples across ranks.
-
-    Every rank must read the identical example stream and pack it the same way, so the packed, non-bucketing sampler
-    must run in the dataloading workers, every seed that orders the stream must be deterministic, and no transform
-    before the sampler may draw from the global RNG (rank-local dataset code advances it differently on each rank).
-    """
+    """Raise if DP-balanced packing could give ranks different streams (and duplicate or skip examples)."""
     if config.use_bucketing:
         raise ValueError(
-            "dp_balanced_packing requires use_bucketing=false (bucketing is enabled explicitly or by "
-            "bucket_duration_bins / bucket_batch_size)"
+            "dp_balanced_packing requires use_bucketing=false. Also remove bucket_duration_bins and bucket_batch_size."
         )
     if not config.use_packed_sequence_sampling:
         raise ValueError("dp_balanced_packing requires use_packed_sequence_sampling=true")
     if not use_iterable_dataset:
-        raise ValueError("dp_balanced_packing requires an iterable dataset (sampler in the dataloading workers)")
+        raise ValueError("dp_balanced_packing requires an iterable dataset. Set force_iterable_dataset=true.")
     factor = config.dp_balance_quadratic_factor
     if factor is not None and factor <= 0:
         raise ValueError(f"dp_balance_quadratic_factor must be positive or null (got {factor})")
-    # "randomized" resolves to a per-worker seed shared by all ranks, but without workers it reads the global RNG.
+    # Without workers, "randomized" reads the rank-local global RNG.
     rank_divergent_seeds = {"trng"} if config.num_workers > 0 else {"trng", "randomized"}
     supported = "an integer or 'randomized'" if config.num_workers > 0 else "an integer (with num_workers=0)"
     shard_seed = config.shard_seed
     if not _is_int_seed(shard_seed) and (not isinstance(shard_seed, str) or shard_seed in rank_divergent_seeds):
         raise ValueError(
-            f"dp_balanced_packing requires shard_seed to be {supported} (got {shard_seed!r}): every rank must read "
-            "the identical example stream."
+            f"dp_balanced_packing requires shard_seed to be {supported} (got {shard_seed!r}), "
+            "so every rank reads the same stream."
         )
     offending = _find_seeded_nodes(cuts, rank_divergent_seeds, found=[])
     if offending:
         raise ValueError(
-            f"dp_balanced_packing requires shard_seed to be {supported} everywhere in the input, but "
-            f"{', '.join(sorted(set(offending)))} would give each rank a different example stream. Fix every "
-            "input_cfg entry that overrides shard_seed."
+            f"dp_balanced_packing requires shard_seed to be {supported} in every input_cfg entry "
+            f"(found {', '.join(sorted(set(offending)))})."
         )
     if config.truncate_duration is not None and config.truncate_offset_type == "random":
         raise ValueError(
-            "dp_balanced_packing does not support truncate_offset_type='random': random truncation draws from the "
-            "global RNG, which rank-local dataset code advances differently on each rank. Use 'start' or 'end'."
+            "dp_balanced_packing does not support truncate_offset_type='random' (ranks would diverge). "
+            "Use 'start' or 'end'."
         )
 
 
@@ -1691,8 +1701,34 @@ def _find_fixed_order_sources(node, randomized: bool, int_seed_origin: Optional[
     return found
 
 
+_STATEFUL_NOISE_BLEND_ERROR = (
+    "use_stateful_dataloader=True supports noise_path with a single indexed noise source: Lhotse cannot checkpoint "
+    "noise mixing from a blend of sources (several shar_path entries or input_cfg entries, or max_open_streams). "
+    "Merge the noise into one indexed manifest or Shar, or set use_stateful_dataloader: false."
+)
+
+
+def _sets_max_open_streams(noise_path) -> bool:
+    return isinstance(noise_path, (dict, DictConfig)) and noise_path.get("max_open_streams") is not None
+
+
+def _has_multiplexer(node) -> bool:
+    """Whether a CutSet graph interleaves (multiplexes) more than one source anywhere.
+
+    Concatenated sources, such as the manifest shards of one NeMo source (``LazyIteratorChain``), are not a blend.
+    """
+    if isinstance(node, CutSet):
+        node = node.data
+    if not isinstance(node, IteratorNode):
+        return False
+    children = list(node.iter_children())
+    if isinstance(node, (LazyIteratorMultiplexer, LazyInfiniteApproximateMultiplexer)) and len(children) > 1:
+        return True
+    return any(_has_multiplexer(child) for child in children)
+
+
 def _find_seeded_nodes(node, seeds: set[str], found: list) -> list:
-    """Collect the reader-graph nodes (sources, blends, shard shufflers) whose seed is one of the string ``seeds``."""
+    """Return the reader-graph nodes whose seed is one of ``seeds``."""
     if hasattr(node, "data") and not callable(getattr(node, "data")):
         node = node.data  # unwrap CutSet
     for attr in ("shard_seed", "seed"):
@@ -1700,9 +1736,7 @@ def _find_seeded_nodes(node, seeds: set[str], found: list) -> list:
         if isinstance(value, str) and value in seeds:
             found.append(f"{type(node).__name__}({attr}={value!r})")
     if isinstance(node, IteratorNode):
-        sources = getattr(node, "sources", None)
-        children = list(sources) if isinstance(sources, (list, tuple)) else [getattr(node, "source", None)]
-        for child in children:
+        for child in node.iter_children():
             if isinstance(child, (IteratorNode, CutSet)):
                 _find_seeded_nodes(child, seeds, found=found)
     return found

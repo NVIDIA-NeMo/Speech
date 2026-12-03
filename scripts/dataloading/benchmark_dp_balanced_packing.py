@@ -13,23 +13,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """
-Measure ``dp_balanced_packing`` against ordinary packed sampling on the same input and hard caps.
+Compare ``dp_balanced_packing`` with ordinary packed sampling on the same input and caps.
 
-For every data-parallel world size and mode, the script builds one Lhotse dataloader per rank through
-``get_lhotse_dataloader_from_config`` (indexed JSONL input, ``num_workers=0``) and reports:
+For each world size and mode, builds one dataloader per rank (indexed JSONL, ``num_workers=0``) and reports:
 
-* ``retained``: examples emitted in the steps that every rank reaches, out of the input. Ranks of ordinary packing
-  may end at different steps; synchronous training stops at the shortest rank, so only those steps count.
-* ``sampler ms/step``: measured wall time per step of one rank's dataloader iteration (sampling and collation).
-  With DP-balanced packing every rank packs the whole global step, so this grows with the world size.
-* ``compute s`` and ``tokens/s``: measured CPU wall time of one transformer layer (causal attention per document and
-  an MLP over all tokens) on every rank's batch. A step lasts as long as its slowest rank, so ``compute s`` sums the
-  per-step maximum, and ``tokens/s`` divides the retained tokens by it plus the sampler time.
-* ``rank imbalance``: the mean over steps of the slowest rank's compute time divided by the mean rank's.
+* ``retained``: examples emitted in the steps every rank reaches (training stops at the shortest rank).
+* ``sampler ms/step``: wall time per step of one rank's loader. Grows with world size under DP-balanced packing.
+* ``compute s`` / ``tokens/s``: CPU time of one transformer layer on each rank's batch, summing the slowest rank per
+  step; ``tokens/s`` also counts sampler time.
+* ``rank imbalance``: mean over steps of slowest-rank time / mean-rank time.
 
-The ranks run one after another in this process, so the numbers measure the per-rank work, not a distributed run
-or GPU kernels. ``--dp-balance-quadratic-factor`` defaults to the ratio of per-token MLP work to per-token-pair
-attention work of the measured layer, which is what the balancing cost ``n + n^2 / q`` assumes.
+Ranks run one after another in this process: this measures per-rank work, not a distributed GPU run.
+``--dp-balance-quadratic-factor`` defaults to the measured layer's MLP-to-attention cost ratio.
 
 Example::
 

@@ -289,20 +289,16 @@ class ExactTokenBatcher(DurationBatcher):
         return self._detuplify(examples)
 
     def _collect_dp_balanced_batch(self):
-        """Pack one global step of ``dp_world_size`` bins (one per DP rank) under every hard cap, balance them in
-        attention cost, and return this rank's bin.
+        """Pack one step of ``dp_world_size`` bins (one per rank), balance them, and return this rank's bin.
 
-        Every rank runs this on the identical example stream (the data stream is replicated, not partitioned), so the
-        bins agree across ranks without communication and each rank loads only its own bin's data. Each bin keeps
-        one of the ``dp_world_size`` oldest examples, so every rank gets data and no example waits indefinitely.
-        Examples that do not make it into a bin stay in the packing buffer for the next step.
+        All ranks read the same stream, so they compute the same bins without communication. Each bin starts with
+        one of the oldest examples, so no example waits forever. Unused examples stay buffered for the next step.
         """
         batch_tokens, max_examples = self._limits()
         output_cap = self._output_cap()
         world = self.dp_world_size
         self._fill_packing_buffer()
-        # The pool must hold enough budget for every rank's bin (plus slack for the best-fit): keep reading past
-        # packing_buffer_size until it does (or the source ends).
+        # Read past packing_buffer_size until the pool can fill every rank's bin, with some slack.
         pool_budget = sum(self._measure_budget_length(example) for example in self.reuse_cuts_buffer)
         while (pool_budget < 1.25 * world * batch_tokens or len(self.reuse_cuts_buffer) < world) and not (
             self._source_exhausted
@@ -316,13 +312,12 @@ class ExactTokenBatcher(DurationBatcher):
             pool_budget += self._measure_budget_length(example)
         pool = list(self.reuse_cuts_buffer)
         if len(pool) < world:
-            # The end of a finite stream: fewer examples than ranks are left, so no global step can give every rank
-            # a batch. All ranks stop together; the remainder is dropped and reported.
+            # Fewer examples than ranks are left: all ranks stop together and drop the rest.
             if pool:
                 if not self.drop_last:
                     logging.warning(
-                        f"DP-balanced packing drops the last {len(pool)} example(s) of a finite stream: fewer than "
-                        f"dp_world_size={world} remain, so not every rank can receive a batch."
+                        f"DP-balanced packing drops the last {len(pool)} example(s): fewer than "
+                        f"dp_world_size={world} remain."
                     )
                 self._discard(pool)
                 self.reuse_cuts_buffer.clear()
@@ -352,7 +347,7 @@ class ExactTokenBatcher(DurationBatcher):
             chosen.extend(picked)
             taken = set(picked)
             available = [index for index in available if index not in taken]
-        # The token partition already fits every hard cap: the last step falls back to it when balancing strands examples.
+        # Keep the token plan: the last step may fall back to it.
         token_bins, token_available = [list(chosen) for chosen in bins], list(available)
         if self.dp_balance_quadratic_factor:
             _balance_bins(
@@ -367,12 +362,14 @@ class ExactTokenBatcher(DurationBatcher):
                 pool=available,
             )
         if self._source_exhausted and not self.drop_last and 0 < len(available) < world:
-            # The last global step: fewer examples than ranks would be left over and dropped, so place them now.
+            # Last step: place the leftovers now, or they are dropped.
             caps = dict(capacity=batch_tokens, output_cap=output_cap, max_examples=max_examples)
             _place_final_remainder(bins, available, budgets, outputs, **caps)
-            if available and len(token_available) < world:
-                _place_final_remainder(token_bins, token_available, budgets, outputs, **caps)
-                if len(token_available) < len(available):
+            if available:
+                # Fall back to the token plan if it strands fewer examples or leaves enough for one more step.
+                if len(token_available) < world:
+                    _place_final_remainder(token_bins, token_available, budgets, outputs, **caps)
+                if len(token_available) < len(available) or len(token_available) >= world:
                     bins, available = token_bins, token_available
 
         bin_examples = [[pool[index] for index in sorted(chosen)] for chosen in bins]
@@ -640,28 +637,11 @@ class PackedSequenceDynamicBucketingSampler(DynamicBucketingSampler):
         self.packing_buffer_size = packing_buffer_size
 
     def state_dict(self) -> dict[str, Any]:
-        bucketer = getattr(self, "_bucketer", None)
-        producer_was_live = bool(
-            bucketer is not None
-            and bucketer.concurrent
-            and bucketer._producer_thread is not None
-            and bucketer._producer_thread.is_alive()
-            and not bucketer._source_exhausted
-        )
-        if producer_was_live:
-            # Freeze both the source iterator and bucket queues before the
-            # parent snapshots cuts_state followed by bucketer_state.
-            bucketer._source_exhausted = True
-            bucketer._producer_thread.join()
-            bucketer._producer_thread = None
-            bucketer._source_exhausted = False
-        try:
-            state = super().state_dict()
-            state["packing_buffer_size"] = self.packing_buffer_size
-            return state
-        finally:
-            if producer_was_live:
-                bucketer._start_data_producer_thread()
+        # Lhotse disables concurrent bucketing for the indexed inputs that can be
+        # checkpointed, so no producer thread mutates the queues being saved.
+        state = super().state_dict()
+        state["packing_buffer_size"] = self.packing_buffer_size
+        return state
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         packing_buffer_size = state_dict.pop("packing_buffer_size", self.packing_buffer_size)
@@ -670,14 +650,9 @@ class PackedSequenceDynamicBucketingSampler(DynamicBucketingSampler):
         self.packing_buffer_size = packing_buffer_size
         super().load_state_dict(state_dict)
 
-    def __iter__(self) -> "PackedSequenceDynamicBucketingSampler":
-        if getattr(self, "_needs_fast_forward", False):
-            self._needs_fast_forward = False
-            self._fast_forward()
-            return self
-        if self._just_restored_state:
-            return self
-
+    def _initialize_epoch_iterator(self) -> None:
+        # Lhotse's __iter__ and checkpoint restore both build the epoch here; the
+        # restore then loads the saved bucket queues into this packed bucketer.
         seed = resolve_seed(self.seed)
         self.rng = random.Random(seed + self.epoch)
         if self.sync_buckets:
@@ -688,11 +663,6 @@ class PackedSequenceDynamicBucketingSampler(DynamicBucketingSampler):
             bucket_rng = random.Random(bucket_rng_seed)
         else:
             bucket_rng = None
-        if getattr(self, "_skip_diagnostics_reset_once", False):
-            self._skip_diagnostics_reset_once = False
-        else:
-            self.diagnostics.reset_current_epoch()
-
         restore_sources = [resolve_iterator_source(source) for source in self.cuts]
         source_iterators = [iter(source) for source in restore_sources]
         filtered_examples = Filter(
@@ -719,7 +689,6 @@ class PackedSequenceDynamicBucketingSampler(DynamicBucketingSampler):
             packing_buffer_size=self.packing_buffer_size,
         )
         self.cuts_iter = iter(self._bucketer)
-        return self
 
 
 def _balance_bins(
@@ -734,15 +703,11 @@ def _balance_bins(
     quadratic_factor: float,
     pool: list[int],
 ) -> None:
-    """Re-partition the examples of ``bins`` so the step's largest per-bin compute cost ``sum(n + n^2 / q)`` is small.
+    """Rebalance ``bins`` so the costliest bin's cost ``sum(n + n^2 / q)`` is small. Mutates ``bins`` and ``pool``.
 
-    Bin ``k`` keeps its first example (its anchor), so every bin makes progress whatever the cost target. The step
-    lasts as long as its costliest bin, so the bins aim at a soft, common cost target ``max(largest example cost,
-    mean bin cost)``: LPT places the other examples in decreasing cost into the cheapest bin that stays within the
-    target and every hard cap (``capacity`` on the effective ``budgets``, ``output_cap`` on ``outputs``,
-    ``max_examples``); examples that fit nowhere return to ``pool`` (indices of unused examples); finally the bins are
-    topped up from ``pool`` by exact best-fit, cheapest bin first, up to the target (short examples cost ~ their
-    token count). A bin holding a long example therefore holds fewer tokens. Mutates ``bins`` and ``pool``.
+    Each bin keeps its first example (anchor). The other examples go, costliest first, to the cheapest bin that stays
+    under a soft target ``max(largest example cost, mean bin cost)`` and every hard cap. Examples that fit nowhere
+    go back to ``pool``. Finally, bins are topped up from ``pool`` by best fit up to the target.
     """
 
     def cost(index):
@@ -805,11 +770,10 @@ def _place_final_remainder(
     output_cap: int | None,
     max_examples: int | None,
 ) -> None:
-    """Place the ``remainder`` of the last global step into ``bins`` under every hard cap, ignoring the cost target.
+    """Place the last step's ``remainder`` into ``bins`` under every hard cap, ignoring the cost target.
 
-    The remainder is first added to the existing bins (least-filled first). Whatever still does not fit triggers a
-    re-partition of the whole step by worst-fit, then best-fit decreasing, kept only if it places every example and
-    leaves no bin empty. Examples that fit in no bin stay in ``remainder``. Mutates ``bins`` and ``remainder``.
+    Tries the existing bins first (least filled first), then re-packs the whole step (worst fit, then best fit
+    decreasing), keeping a re-pack only if it places everything with no empty bin. Mutates ``bins`` and ``remainder``.
     """
 
     def fits(chosen, index):
@@ -939,9 +903,6 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
         self._restored_legacy_examples = []
         self._inject_restored_packing_buffer = False
 
-    def _uses_indexed_restore(self) -> bool:
-        return bool(self.cuts) and all(getattr(source, "has_constant_time_access", False) for source in self.cuts)
-
     @staticmethod
     def _capture_packing_buffer_tokens(buffer) -> list[tuple[Any, ...]]:
         saved = []
@@ -961,14 +922,10 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
         state["packing_buffer_size"] = self.packing_buffer_size
         if self.dp_world_size > 1:
             state["dp_world_size"] = self.dp_world_size
-        if self._uses_indexed_restore():
-            if self._batcher is not None:
-                state["packing_buffer_tokens"] = self._capture_packing_buffer_tokens(self._batcher.reuse_cuts_buffer)
-            else:
-                state["packing_buffer_tokens"] = list(self._restored_packing_buffer_tokens)
+        if self._batcher is not None:
+            state["packing_buffer_tokens"] = self._capture_packing_buffer_tokens(self._batcher.reuse_cuts_buffer)
         else:
-            # Replay restoration deterministically rebuilds the post-filter pool.
-            state["packing_buffer_tokens"] = None
+            state["packing_buffer_tokens"] = list(self._restored_packing_buffer_tokens)
         return state
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
@@ -980,11 +937,10 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
         self.packing_buffer_size = packing_buffer_size
         dp_world_size = state_dict.pop("dp_world_size", 1)
         if dp_world_size != self.dp_world_size:
-            # DP-balanced packing replays one shared stream split into dp_world_size bins per step: a different
-            # world size would desynchronize the ranks (and reuse or skip examples).
+            # Another world size would split the shared stream differently and repeat or skip examples.
             raise ValueError(
                 f"Cannot resume a packed sampler state saved with dp_world_size={dp_world_size} "
-                f"with dp_world_size={self.dp_world_size}"
+                f"with dp_world_size={self.dp_world_size}. Resume with the same number of ranks."
             )
         tokens = state_dict.pop("packing_buffer_tokens", None)
         self._restored_packing_buffer_tokens = [] if tokens is None else list(tokens)
@@ -998,12 +954,12 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
         self._restored_packing_buffer_tokens = []
         self._restored_legacy_examples = []
 
-    def _fast_forward(self):
-        # Indexed restoration resumes each source after all buffered candidates;
-        # reconstruct them by immutable graph token. O(N) replay rebuilds the pool.
-        self._inject_restored_packing_buffer = self._uses_indexed_restore()
+    def _restore_iteration_state(self, pending: dict[str, Any]) -> None:
+        # Restored sources resume after every buffered candidate; rebuild the
+        # packing pool from the saved graph tokens before the first batch.
+        self._inject_restored_packing_buffer = True
         try:
-            super()._fast_forward()
+            super()._restore_iteration_state(pending)
         finally:
             self._inject_restored_packing_buffer = False
         self._restored_packing_buffer_tokens = []
@@ -1024,9 +980,7 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
         restored.extend(self._restored_legacy_examples)
         return restored
 
-    def _initialize_epoch_iterator(self, *, rebuild_sources: bool) -> None:
-        if rebuild_sources or self._active_cuts is None:
-            self._active_cuts = self._make_epoch_sources()
+    def _initialize_epoch_iterator(self) -> None:
         source_iterators = [iter(resolve_iterator_source(source)) for source in self._active_cuts]
         filtered_examples = Filter(
             iterator=zip(*source_iterators),

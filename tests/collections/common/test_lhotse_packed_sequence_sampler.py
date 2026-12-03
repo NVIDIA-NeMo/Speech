@@ -31,6 +31,7 @@ from omegaconf import OmegaConf
 from nemo.collections.common.data.lhotse.audio_token_estimator import AudioTokenEstimator
 from nemo.collections.common.data.lhotse.dataloader import (
     _auto_detect_bucketing_and_validate_batch_size,
+    get_lhotse_dataloader_from_config,
     get_lhotse_sampler_from_config,
     make_structured_with_schema_warnings,
     tokenize_with_prompt,
@@ -632,50 +633,34 @@ def test_bucketed_packed_sampler_indexed_resume_preserves_arbitrary_queue_remova
     assert actual_remaining == expected_remaining == [["dummy-mono-cut-0001", "dummy-mono-cut-0002"]]
 
 
-def test_bucketed_packed_sampler_indexed_concurrent_resume_restarts_and_cleans_producer(
-    tmp_path,
-):
+def test_bucketed_packed_sampler_indexed_input_disables_concurrency_and_resumes_exactly(tmp_path):
     cuts_path = tmp_path / "cuts.jsonl"
     _make_cuts((5.0,) * 20).to_file(cuts_path)
     create_jsonl_index(cuts_path)
 
-    def make_source():
-        return CutSet(LazyIndexedManifestIterator(cuts_path))
+    def make_sampler():
+        return _make_bucketed_sampler(
+            CutSet(LazyIndexedManifestIterator(cuts_path)),
+            buffer_size=8,
+            packing_buffer_size=4,
+            concurrent=True,
+        )
 
-    sampler = _make_bucketed_sampler(
-        make_source(),
-        buffer_size=8,
-        packing_buffer_size=4,
-        concurrent=True,
-    )
+    sampler = make_sampler()
+    # Lhotse turns concurrent bucketing off for checkpointable (indexed) inputs.
+    assert not sampler.concurrent
     iterator = iter(sampler)
     next(iterator)
-
-    original_bucketer = sampler._bucketer
-    assert original_bucketer._producer_thread is not None
-    assert original_bucketer._producer_thread.is_alive()
+    assert sampler._bucketer._producer_thread is None
     state = sampler.state_dict()
-    assert original_bucketer._producer_thread is not None
-    assert original_bucketer._producer_thread.is_alive() or original_bucketer._source_exhausted
     expected_remaining = _batch_ids(_drain(iterator))
 
-    resumed = _make_bucketed_sampler(
-        make_source(),
-        buffer_size=8,
-        packing_buffer_size=4,
-        concurrent=True,
-    )
+    resumed = make_sampler()
     resumed.load_state_dict(deepcopy(state))
-    resumed_iterator = iter(resumed)
-    first_resumed_batch = next(resumed_iterator)
-
-    restored_bucketer = resumed._bucketer
-    assert restored_bucketer._producer_thread is not None
-    assert restored_bucketer._producer_thread.is_alive() or restored_bucketer._source_exhausted
-    actual_remaining = _batch_ids([first_resumed_batch, *_drain(resumed_iterator)])
+    actual_remaining = _batch_ids(_drain(iter(resumed)))
 
     assert actual_remaining == expected_remaining
-    assert restored_bucketer._producer_thread is None
+    assert resumed._bucketer._producer_thread is None
 
 
 def test_packed_sequence_sampler_backfills_and_enforces_exact_token_cap(tmp_path):
@@ -1018,30 +1003,20 @@ def test_packed_sequence_config_accepts_batch_size_cap(tmp_path):
     assert all(len(batch) <= 2 for batch in sampler)
 
 
-@pytest.mark.parametrize("indexed", [False, True])
-def test_packed_sequence_sampler_resume_preserves_packing_buffer(tmp_path, indexed):
+def test_packed_sequence_sampler_resume_preserves_packing_buffer(tmp_path):
     cuts_path = tmp_path / "cuts.jsonl"
     _make_cuts().to_file(cuts_path)
-    if indexed:
-        create_jsonl_index(cuts_path)
+    create_jsonl_index(cuts_path)
 
-        def make_source():
-            return CutSet(LazyIndexedManifestIterator(cuts_path))
-
-    else:
-
-        def make_source():
-            return CutSet.from_jsonl_lazy(cuts_path)
+    def make_source():
+        return CutSet(LazyIndexedManifestIterator(cuts_path))
 
     sampler = _make_sampler(make_source())
     iterator = iter(sampler)
     assert _batch_ids([next(iterator)]) == [["dummy-mono-cut-0000", "dummy-mono-cut-0003"]]
     state = sampler.state_dict()
     assert state["packing_buffer_size"] == 4
-    if indexed:
-        assert state["packing_buffer_tokens"] == [(1,), (2,)]
-    else:
-        assert state["packing_buffer_tokens"] is None
+    assert state["packing_buffer_tokens"] == [(1,), (2,)]
     expected_remaining = _batch_ids(_drain(iterator))
 
     resumed = _make_sampler(make_source(), packing_buffer_size=1)
@@ -1050,6 +1025,44 @@ def test_packed_sequence_sampler_resume_preserves_packing_buffer(tmp_path, index
 
     assert resumed.packing_buffer_size == 4
     assert actual_remaining == expected_remaining == [["dummy-mono-cut-0001", "dummy-mono-cut-0002"]]
+
+
+def test_packed_sequence_sampler_streaming_input_cannot_be_checkpointed(tmp_path):
+    cuts_path = tmp_path / "cuts.jsonl"
+    _make_cuts().to_file(cuts_path)
+    sampler = _make_sampler(CutSet.from_jsonl_lazy(cuts_path))
+    next(iter(sampler))
+    with pytest.raises(RuntimeError, match="checkpointing requires indexed lazy inputs"):
+        sampler.state_dict()
+
+
+@pytest.mark.parametrize("make_sampler", [_make_sampler, _make_bucketed_sampler], ids=["packed", "bucketed"])
+def test_indexed_packed_sampler_pending_roundtrip_and_next_epoch(tmp_path, make_sampler):
+    cuts_path = tmp_path / "cuts.jsonl"
+    _make_cuts((7.0, 4.0, 6.0, 3.0) * 20).to_file(cuts_path)
+    create_jsonl_index(cuts_path)
+
+    def make():
+        return make_sampler(CutSet(LazyIndexedManifestIterator(cuts_path)), packing_buffer_size=8)
+
+    original = make()
+    iterator = iter(original)
+    prefix = _batch_ids([next(iterator) for _ in range(3)])
+    checkpoint = deepcopy(original.state_dict())
+    expected = _batch_ids(_drain(iterator))
+    assert prefix and expected
+
+    # A loaded state saved again before its first batch keeps the pending continuation.
+    pending = make()
+    pending.load_state_dict(deepcopy(checkpoint))
+    checkpoint_again = deepcopy(pending.state_dict())
+    resumed = make()
+    resumed.load_state_dict(checkpoint_again)
+    assert _batch_ids(_drain(iter(resumed))) == expected
+
+    original.set_epoch(1)
+    resumed.set_epoch(1)
+    assert _batch_ids(_drain(iter(resumed))) == _batch_ids(_drain(iter(original)))
 
 
 def test_packed_sequence_sampler_indexed_state_contains_only_origin_tokens(tmp_path):
@@ -1259,20 +1272,13 @@ def test_dp_balanced_packing_grows_pool_beyond_buffer_size():
     assert all(sum(c.duration for c in batch) == 100 for step in zip(*streams) for batch in step)
 
 
-@pytest.mark.parametrize("indexed", [False, True])
-def test_dp_balanced_packing_resume_reproduces_the_remaining_batches(tmp_path, indexed):
+def test_dp_balanced_packing_resume_reproduces_the_remaining_batches(tmp_path):
     cuts_path = tmp_path / "cuts.jsonl"
     _make_cuts(_dp_durations(n=2000)).to_file(cuts_path)
-    if indexed:
-        create_jsonl_index(cuts_path)
+    create_jsonl_index(cuts_path)
 
-        def make_source():
-            return CutSet(LazyIndexedManifestIterator(cuts_path))
-
-    else:
-
-        def make_source():
-            return CutSet.from_jsonl_lazy(cuts_path)
+    def make_source():
+        return CutSet(LazyIndexedManifestIterator(cuts_path))
 
     world, consumed = 4, 3
     expected, resumed = [], []
@@ -1366,15 +1372,16 @@ def test_dp_balanced_packing_rejects_invalid_rank():
         _make_dp_sampler(_make_cuts(), rank=2, world=2, quadratic_factor=None)
 
 
-def test_dp_balanced_packing_rejects_resume_with_a_different_world_size():
-    sampler = _make_dp_sampler(_make_cuts([5.0] * 400), rank=0, world=4, quadratic_factor=None)
+def test_dp_balanced_packing_rejects_resume_with_a_different_world_size(tmp_path):
+    cuts = CutSet(LazyIndexedManifestIterator(_write_uniform_cuts(tmp_path / "cuts.jsonl", 400, index=True)))
+    sampler = _make_dp_sampler(cuts, rank=0, world=4, quadratic_factor=None)
     iterator = iter(sampler)
     next(iterator)
     state = sampler.state_dict()
     assert state["dp_world_size"] == 4
 
     with pytest.raises(ValueError, match="dp_world_size=4 with dp_world_size=2"):
-        _make_dp_sampler(_make_cuts([5.0] * 400), rank=0, world=2, quadratic_factor=None).load_state_dict(state)
+        _make_dp_sampler(cuts, rank=0, world=2, quadratic_factor=None).load_state_dict(state)
 
 
 def test_dp_balanced_packing_dataloader_gives_each_rank_its_own_bin_of_a_shared_stream(tmp_path, monkeypatch):
@@ -1405,6 +1412,48 @@ def test_dp_balanced_packing_dataloader_gives_each_rank_its_own_bin_of_a_shared_
         assert all(ids) and sum(map(len, ids)) == len(set().union(*ids))  # disjoint bins of one shared step
         assert not set().union(*ids) & seen
         seen |= set().union(*ids)
+
+
+@pytest.mark.parametrize("num_workers", [0, 2])
+def test_dp_balanced_packing_stateful_dataloader_resumes_every_rank(tmp_path, _clean_worker_env, num_workers):
+    pytest.importorskip("torchdata.stateful_dataloader")
+    cuts_path = tmp_path / "stream.jsonl"
+    _make_cuts(_dp_durations(n=1000)).to_file(cuts_path)
+    create_jsonl_index(cuts_path)
+    config = OmegaConf.to_container(
+        _dp_config(
+            tmp_path,
+            cuts_path=str(cuts_path),
+            batch_tokens=100,
+            indexed=True,
+            use_stateful_dataloader=True,
+            num_workers=num_workers,
+        )
+    )
+    world, consumed = 2, 4
+
+    def make_loader(rank):
+        return get_lhotse_dataloader_from_config(
+            deepcopy(config), global_rank=rank, world_size=world, dataset=IdentityDataset(), tokenizer=object()
+        )
+
+    expected = [_batch_ids(list(make_loader(rank))) for rank in range(world)]
+    prefixes, per_rank = [], []
+    for rank in range(world):
+        loader = make_loader(rank)
+        iterator = iter(loader)
+        prefixes.append(_batch_ids([next(iterator) for _ in range(consumed)]))
+        # Without torch.distributed, each rank's state holds only its own entry: gather them by hand.
+        per_rank.extend(deepcopy(loader.state_dict()["train_dataloader_per_rank"]))
+        del iterator, loader
+    resumed = []
+    for rank in range(world):
+        loader = make_loader(rank)
+        loader.load_state_dict({"train_dataloader_per_rank": per_rank})
+        resumed.append(prefixes[rank] + _batch_ids(list(loader)))
+
+    assert resumed == expected
+    _assert_shared_stream_steps(resumed)
 
 
 def _cut_index(cut):
@@ -1643,6 +1692,7 @@ def test_dp_balanced_packing_finite_tail(tmp_path, _clean_worker_env, durations,
         ([1.0, 1.0, 10.0], 3),  # fits only after re-partitioning the last step: [10] and [1, 1]
         ([5.0, 6.0, 2.0, 4.0, 3.0], 5),  # the token partition [5, 2, 3] / [6, 4] keeps all five
         ([6.0, 5.0, 4.0, 3.0, 2.0], 5),  # only best-fit decreasing places all five: [6, 4] / [5, 3, 2]
+        ([3.0, 8.0, 3.0, 7.0, 3.0], 5),  # the token plan [3, 7] / [8] leaves [3, 3] for one more step
         ([10.0, 10.0, 10.0], 2),  # the third example fits in no bin of the last step and is dropped
     ],
 )
@@ -1817,3 +1867,23 @@ def test_dp_balanced_packing_benchmark_reports_measured_and_retained_numbers(_cl
         assert row["steps"] > 0 and row["compute_s"] > 0 and row["tokens_per_s"] > 0 and row["sampler_s_per_step"] > 0
     assert all(row["retained"] == 40 for row in rows[1:])  # DP-balanced packing keeps every example here
     assert format_rows(rows).count("\n") == len(rows) + 1
+
+
+@pytest.mark.parametrize("use_bucketing", [False, True])
+def test_stateful_streaming_inputs_rejected_before_worker_start(tmp_path, use_bucketing):
+    cuts_path = tmp_path / "cuts.jsonl"
+    _make_cuts().to_file(cuts_path)
+    config = {
+        "cuts_path": str(cuts_path),
+        "batch_size": 2,
+        "use_bucketing": use_bucketing,
+        "bucket_duration_bins": [5.0] if use_bucketing else None,
+        "num_buckets": 2,
+        "indexed": False,
+        "use_stateful_dataloader": True,
+        "num_workers": 0,
+        "shard_seed": 0,
+        "seed": 0,
+    }
+    with pytest.raises(ValueError, match="use_stateful_dataloader.*indexed"):
+        get_lhotse_dataloader_from_config(config, global_rank=0, world_size=1, dataset=IdentityDataset())

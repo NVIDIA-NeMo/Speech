@@ -2390,40 +2390,65 @@ if NUMBA_AVAILABLE:
 
     @jit(nopython=True, nogil=True, cache=True)
     def _ctc_banded_forward_compiled(logp, labels, positions, activity_prior, has_prior, starts, width, can_skip):
-        """:func:`_ctc_banded_forward_numpy`, compiled, with the same arithmetic and tie order."""
+        """
+        :func:`_ctc_banded_forward_numpy`, compiled, with the same arithmetic and tie order.
+
+        The loop over the band is written so that the compiler can vectorize it: the previous frame is
+        padded with two ``-inf`` slots on each side, so no neighbor needs a bounds test; the scores of the
+        band's labels are gathered in a pass of their own; and every array is sliced at the band first, so
+        each index in the loop is the plain loop counter.
+        """
         frames = positions.shape[0]
-        previous = np.full(width, -np.inf, np.float32)
-        current = np.empty(width, np.float32)
+        neg = np.float32(-np.inf)
         pointers = np.zeros((frames, width), np.uint8)
+        # v[j + 2] is the score of band slot j in the previous frame; the -inf slots stand for states outside it.
+        v = np.full(width + 4, neg, np.float32)
+        vn = np.full(width + 4, neg, np.float32)
+        # Same type as the scores, so that sums round exactly as in the NumPy version.
+        e = np.empty(width, logp.dtype)
         first = positions[0]
         for j in range(min(2, width)):
-            previous[j] = logp[first, labels[j]]
+            x = logp[first, labels[j]]
             if has_prior and labels[j] != 0:
-                previous[j] = previous[j] + activity_prior[first]
+                x = x + activity_prior[first]
+            v[j + 2] = x
         for t in range(1, frames):
             start = starts[t]
             delta = start - starts[t - 1]
             position = positions[t]
+            row = logp[position]
+            # Views that start at the band (and at the shifted previous frame), so that every index below is a
+            # plain loop counter: Numba then needs no negative-index handling and the loop can be vectorized.
+            lab = labels[start : start + width]
+            cs = can_skip[start : start + width]
             for j in range(width):
-                # previous[k] is state start + j - (number of states moved) in the previous frame's band.
-                k = j + delta
-                best = previous[k] if k < width else np.float32(-np.inf)
+                e[j] = row[lab[j]]
+            ptr = pointers[t]
+            # prev[j + 2] is stay, prev[j + 1] is step, prev[j] is skip.
+            prev = v[delta : delta + width + 2]
+            out = vn[2 : width + 2]
+            for j in range(width):
+                best = prev[j + 2]
                 move = 0
-                one = previous[k - 1] if 0 <= k - 1 < width else np.float32(-np.inf)
+                one = prev[j + 1]
                 if one > best:
                     best = one
                     move = 1
-                two = previous[k - 2] if 0 <= k - 2 < width else np.float32(-np.inf)
-                if two > best and can_skip[start + j]:
+                two = prev[j] if cs[j] else neg
+                if two > best:
                     best = two
                     move = 2
-                pointers[t, j] = move
-                label = labels[start + j]
-                current[j] = best + logp[position, label]
-                if has_prior and label != 0:
-                    current[j] = current[j] + activity_prior[position]
-            previous, current = current, previous
-        return previous, pointers
+                out[j] = best + e[j]
+                ptr[j] = move
+            if has_prior:
+                prior = activity_prior[position]
+                for j in range(width):
+                    if lab[j] != 0:
+                        out[j] = out[j] + prior
+            tmp = v
+            v = vn
+            vn = tmp
+        return v[2 : width + 2].copy(), pointers
 
 
 def _ctc_banded_backtrace(previous, pointers, starts, states):

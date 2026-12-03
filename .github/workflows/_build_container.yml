@@ -25,18 +25,22 @@ on:
         value: ${{ jobs.build.outputs.image }}
 
 permissions:
-  id-token: write
   contents: read
 
 jobs:
   pre-flight:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       build_args: ${{ steps.manifest.outputs.BUILD_ARGS }}
       cache-from: ${{ steps.cache_from.outputs.LAST_PRS }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Get last merged PR
         id: cache_from
@@ -44,6 +48,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO_OWNER: ${{ github.repository_owner }}
           REPO_NAME: ${{ github.event.repository.name }}
+          REGISTRY: ${{ inputs.registry }}
+          IMAGE_NAME: ${{ inputs.image-name }}
         run: |
           LAST_PRS=$(gh api graphql -f owner="$REPO_OWNER" -f name="$REPO_NAME" -f query='
             query($owner: String!, $name: String!) {
@@ -55,7 +61,7 @@ jobs:
                 }
               }
             }' | jq -r '.data.repository.pullRequests.nodes[].number' | while read -r number; do
-              echo "type=registry,ref=${{ inputs.registry }}/nemo-speech:${{ inputs.image-name }}-buildcache-$number,mode=max"
+              echo "type=registry,ref=${REGISTRY}/nemo-speech:${IMAGE_NAME}-buildcache-$number,mode=max"
             done)
 
           echo "LAST_PRS<<EOF" | tee -a $GITHUB_OUTPUT
@@ -65,35 +71,48 @@ jobs:
   build:
     runs-on: ${{ inputs.runner }}
     needs: [pre-flight]
+    permissions:
+      contents: read
+      id-token: write
     outputs:
       image: ${{ steps.image-tag.outputs.image }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Compute image tag
         id: image-tag
+        env:
+          REGISTRY: ${{ inputs.registry }}
+          IMAGE_NAME: ${{ inputs.image-name }}
         run: |
-          echo "image=${{ inputs.registry }}/nemo-speech:${{ inputs.image-name }}-${{ github.run_id }}" | tee -a $GITHUB_OUTPUT
+          echo "image=${REGISTRY}/nemo-speech:${IMAGE_NAME}-${{ github.run_id }}" | tee -a $GITHUB_OUTPUT
 
       - name: Compute cache keys
         id: cache-keys
+        env:
+          REGISTRY: ${{ inputs.registry }}
+          IMAGE_NAME: ${{ inputs.image-name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           PR_NUMBER="${{ github.event.pull_request.number }}"
           # copy-pr-bot pushes PRs to `pull-request/<number>` branches; key their cache by PR number
           # so that it matches the `buildcache-<number>` refs read through `cache-from`.
-          if [[ -z "$PR_NUMBER" && "${{ github.ref }}" =~ ^refs/heads/pull-request/([0-9]+)$ ]]; then
+          if [[ -z "$PR_NUMBER" && "$REF" =~ ^refs/heads/pull-request/([0-9]+)$ ]]; then
             PR_NUMBER="${BASH_REMATCH[1]}"
           fi
           echo "pr-number=${PR_NUMBER:-0}" | tee -a $GITHUB_OUTPUT
-          if [[ "${{ github.ref }}" == "refs/heads/main" ]]; then
+          if [[ "$REF" == "refs/heads/main" ]]; then
             KEY="main"
           elif [[ -n "$PR_NUMBER" ]]; then
             KEY="$PR_NUMBER"
           else
-            KEY=$(echo "${{ github.ref_name }}" | tr '/' '-' | tr -cd '[:alnum:]._-')
+            KEY=$(echo "$REF_NAME" | tr '/' '-' | tr -cd '[:alnum:]._-')
           fi
-          echo "cache-to=type=registry,ref=${{ inputs.registry }}/nemo-speech:${{ inputs.image-name }}-buildcache-${KEY},mode=max" | tee -a $GITHUB_OUTPUT
+          echo "cache-to=type=registry,ref=${REGISTRY}/nemo-speech:${IMAGE_NAME}-buildcache-${KEY},mode=max" | tee -a $GITHUB_OUTPUT
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3

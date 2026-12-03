@@ -29,6 +29,7 @@ from nemo.collections.audio.models.enhancement import PredictiveAudioToAudioMode
 
 @pytest.fixture(params=["nemo_manifest", "lhotse_cuts"])
 def mock_dataset_config(tmp_path, request):
+    # Tiny training fixtures do not benefit from worker-process startup.
     num_files = 8
     num_samples = 16000
 
@@ -54,7 +55,7 @@ def mock_dataset_config(tmp_path, request):
                 'cuts_path': str(tmp_path / "cuts.jsonl"),
                 'use_lhotse': True,
                 'batch_size': 2,
-                'num_workers': 1,
+                'num_workers': 0,
             }
     elif request.param == "nemo_manifest":
         with (tmp_path / "small_manifest.jsonl").open("w") as f:
@@ -72,7 +73,7 @@ def mock_dataset_config(tmp_path, request):
             'target_key': 'clean_filepath',
             'use_lhotse': False,
             'batch_size': 2,
-            'num_workers': 1,
+            'num_workers': 0,
         }
     else:
         raise NotImplementedError(f"Dataset type {request.param} not implemented")
@@ -825,6 +826,31 @@ class TestPredictiveModelTransformerUNet:
         model, trainer = predictive_model_transformer_unet_with_trainer_and_mock_dataset
         model = model.train()
         trainer.fit(model)
+        assert trainer.global_step == trainer.max_steps
+        assert 'val_loss' in trainer.callback_metrics
+
+    @pytest.mark.unit
+    def test_dataloader_workers(self, predictive_model_transformer_unet, mock_dataset_config):
+        """Single-process and worker loaders must return the same training data."""
+        model = predictive_model_transformer_unet
+        batches = []
+        for num_workers in (0, 1):
+            config = DictConfig({**mock_dataset_config, 'num_workers': num_workers, 'shuffle': False})
+            dataloader = model._setup_dataloader_from_config(config)
+            batches.append(list(dataloader))
+        assert len(batches[0]) == len(batches[1]) == 4
+        for single_process, worker in zip(*batches):
+            if isinstance(single_process, dict):
+                assert single_process.keys() == worker.keys()
+                for key, value in single_process.items():
+                    if isinstance(value, torch.Tensor):
+                        assert torch.equal(value, worker[key]), key
+                    else:
+                        assert value == worker[key], key
+            else:
+                assert len(single_process) == len(worker)
+                for expected, actual in zip(single_process, worker):
+                    assert torch.equal(expected, actual)
 
 
 class TestPredictiveModelConformerUNet:

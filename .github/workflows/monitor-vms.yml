@@ -9,6 +9,7 @@ jobs:
   pre-flight:
     runs-on: ubuntu-latest
     if: github.repository_owner == 'NVIDIA'
+    permissions: {}
     outputs:
       list-of-vms: ${{ steps.main.outputs.main }}
     environment: main
@@ -43,6 +44,7 @@ jobs:
 
   maintenance:
     needs: pre-flight
+    permissions: {}
     strategy:
       fail-fast: false
       matrix:
@@ -51,4 +53,7 @@ jobs:
     with:
       vm: ${{ matrix.vm }}
       n_gpus: ${{ matrix.n_gpus }}
-    secrets: inherit  # pragma: allowlist secret
+    secrets:
+      SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK }}
+      SLACK_WEBHOOK_ADMIN: ${{ secrets.SLACK_WEBHOOK_ADMIN }}
+      VM_KEY: ${{ secrets.VM_KEY }}

@@ -32,6 +32,7 @@ from nemo.collections.common.prompts import PromptFormatter
 from nemo.collections.common.tokenizers import AutoTokenizer
 from nemo.collections.speechlm2.data.salm_dataset import left_collate_vectors
 from nemo.collections.speechlm2.models.salm import _resolve_audios_in_prompt, replace_placeholders_and_build_targets
+from nemo.collections.speechlm2.one_logger import SALMThroughputPolicy
 from nemo.collections.speechlm2.parts.automodel_lora import ensure_lora_trainable, make_peft_config, maybe_install_lora
 from nemo.collections.speechlm2.parts.encoder_chunking import encode_audio_with_optional_chunking
 from nemo.collections.speechlm2.parts.gc import GarbageCollectionManager
@@ -54,9 +55,13 @@ from nemo.collections.speechlm2.parts.pretrained import (
 )
 from nemo.core.neural_types import AudioSignal, LabelsType, LengthsType, MaskType, NeuralType
 from nemo.core.utils.lightning_utils import read_batch
+from nemo.lightning.callback_group import with_model_init_callbacks
+from nemo.lightning.speech_throughput import register_throughput_policy
 from nemo.utils import logging, logging_mode
 
 
+@register_throughput_policy(SALMThroughputPolicy)
+@with_model_init_callbacks
 class SALMAutomodel(LightningModule, HFHubMixin):
     def __init__(self, cfg) -> None:
         assert isinstance(cfg, dict), (
@@ -228,16 +233,9 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         passed through Automodel's positional per-depth embedding contract.
         These values are absent for the BSHD path.
         """
-        # input_embeds: (B, T, H) for BSHD or (T_total, H) for THD packed
-        # (the THD shape mirrors Automodel's _shard_thd_chunk_for_te output —
-        # the model squeezes 3D inputs internally when qkv_format=="thd", so
-        # passing 2D directly skips that hop)
+        # The embeddings already contain the audio and text inputs. Automodel
+        # accepts input_ids=None for both padded BSHD and packed THD inputs.
         llm_input_ids = None
-        if llm_kwargs.get("qkv_format") == "thd":
-            # Automodel's THD preprocessor still squeezes input_ids even when
-            # inputs_embeds carries the real token/audio embeddings.
-            seq_len = input_embeds.shape[0] if input_embeds.ndim == 2 else input_embeds.shape[1]
-            llm_input_ids = torch.zeros((1, seq_len), device=input_embeds.device, dtype=torch.long)
 
         mtp_embed_inputs = tuple(llm_kwargs.pop("mtp_embed_inputs", ()))
         llm_positional_args = (llm_input_ids, *mtp_embed_inputs) if mtp_embed_inputs else ()
@@ -432,9 +430,13 @@ class SALMAutomodel(LightningModule, HFHubMixin):
             placeholder_id=self.audio_locator_tag_id,
             replacements=audio_embs,
             target_ids=target_ids_full,
+            # Automodel's padded-batch kernels (TE padding attention, Mamba) assume right padding.
+            padding_side="right",
         )
         input_embs = input_embs[:, :-1]
-        attention_mask = attention_mask[:, :-1]
+        # A position is a real input only if it has a next token: this drops each row's last token,
+        # which is not always in the last column when rows are right-padded.
+        attention_mask = attention_mask[:, :-1] & attention_mask[:, 1:]
         target_ids = target_ids[:, 1:]
 
         # BSHD path runs only when CP is inactive (the fit-start validator
@@ -485,7 +487,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         """
         import os
 
-        from nemo.collections.speechlm2.parts.parallel import validate_parallelism_compatibility
+        from nemo.collections.speechlm2.parts.parallel import installed_version, validate_parallelism_compatibility
 
         cp_size = 1
         tp_size = 1
@@ -508,6 +510,8 @@ class SALMAutomodel(LightningModule, HFHubMixin):
             nvte_fused_attn=nvte_fused_attn,
             device_capability=device_capability,
             check_backward=check_backward,
+            te_version=installed_version("transformer-engine"),
+            flash_attn_4_version=installed_version("flash-attn-4"),
         )
         mtp_cfg = self.cfg.get("mtp", None)
         mtp_enabled = mtp_cfg is not None and bool(mtp_cfg.get("enabled", False))
@@ -786,7 +790,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         )
 
     def _record_training_stats(self, batch: dict, inputs: dict) -> None:
-        # Counters consumed by TrainingStatsCallback. In BSHD, the attention mask
+        # Exact work counters consumed by training telemetry callbacks. In BSHD, the attention mask
         # counts every real LLM input position. In THD, packed input metadata must
         # come from pre-CP sequence lengths so CP/TP-local tensor shapes do not
         # over- or under-count the global batch.
@@ -794,12 +798,9 @@ class SALMAutomodel(LightningModule, HFHubMixin):
             num_tokens = inputs["attention_mask"].long().sum()
         else:
             num_tokens = inputs["num_tokens"]
-        num_examples = inputs.get("num_examples", batch["input_ids"].shape[0])
-        if torch.is_tensor(num_tokens):
-            num_tokens = num_tokens.detach().cpu().item()
-        if torch.is_tensor(num_examples):
-            num_examples = num_examples.detach().cpu().item()
-        self._last_batch_num_tokens = int(num_tokens)
+        text_cu_seqlens = batch.get("text_cu_seqlens")
+        num_examples = batch["input_ids"].shape[0] if text_cu_seqlens is None else text_cu_seqlens.numel() - 1
+        self._last_batch_num_tokens = num_tokens.detach() if torch.is_tensor(num_tokens) else int(num_tokens)
         self._last_batch_num_examples = int(num_examples)
 
     def on_validation_epoch_start(self) -> None:

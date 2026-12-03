@@ -25,6 +25,7 @@ from huggingface_hub import snapshot_download
 from huggingface_hub.errors import LocalEntryNotFoundError
 from lhotse import CutSet, SupervisionSegment
 from lhotse.array import Array, TemporalArray
+from lhotse.audio import AudioLoadingError
 from lhotse.testing.dummies import dummy_cut, dummy_recording
 from omegaconf import OmegaConf
 
@@ -560,6 +561,57 @@ class TestMagpieTTSLhotseDatasets:
         )
         assert context_audio_codes is None
         torch.testing.assert_close(context_audio, torch.from_numpy(expected))
+
+    def test_multiturn_empty_target_turn_codes_raise_with_cut_id(self):
+        dataset = MagpieTTSLhotseMultiturnDataset(**_multiturn_dataset_kwargs())
+        cut = _multiturn_fallback_cut(with_target_codes=True)
+        cut.custom["target_codes"] = _memory_temporal_array(_cached_codes(num_frames=1))
+
+        with pytest.raises(ValueError, match=rf"cut '{cut.id}'.*target turn has no codes"):
+            dataset._load_context_audio_or_codes(cut, context_text=None)
+
+    @pytest.mark.parametrize("with_target_codes", [False, True])
+    def test_multiturn_missing_output_turn_raises_with_cut_id(self, with_target_codes):
+        dataset = MagpieTTSLhotseMultiturnDataset(**_multiturn_dataset_kwargs())
+        cut = _multiturn_fallback_cut(with_target_codes)
+        cut.supervisions[0].speaker = "user"
+
+        with pytest.raises(ValueError, match=rf"cut '{cut.id}'.*no eligible output turn"):
+            dataset._load_context_audio_or_codes(cut, context_text=None)
+
+    def test_multiturn_missing_target_audio_raises_with_cut_id(self):
+        dataset = MagpieTTSLhotseMultiturnDataset(**_multiturn_dataset_kwargs())
+        cut = _multiturn_fallback_cut(with_target_codes=False)
+        del cut.custom["target_audio"]
+
+        with pytest.raises(ValueError, match=rf"cut '{cut.id}'.*missing target_audio"):
+            dataset._load_context_audio_or_codes(cut, context_text=None)
+
+    def test_multiturn_unreadable_target_audio_raises_with_cut_id(self, monkeypatch):
+        dataset = MagpieTTSLhotseMultiturnDataset(**_multiturn_dataset_kwargs())
+        cut = _multiturn_fallback_cut(with_target_codes=False)
+
+        def fail_to_load(self, name):
+            raise AudioLoadingError("Cannot read recording")
+
+        monkeypatch.setattr(type(cut), "load_custom", fail_to_load)
+        with pytest.raises(ValueError, match=rf"cut '{cut.id}'.*cannot load target_audio") as exc:
+            dataset._load_context_audio_or_codes(cut, context_text=None)
+        assert isinstance(exc.value.__cause__, AudioLoadingError)
+
+    @pytest.mark.parametrize("with_target_codes", [False, True])
+    def test_multiturn_text_context_keeps_audio_placeholder(self, with_target_codes):
+        dataset = MagpieTTSLhotseMultiturnDataset(**_multiturn_dataset_kwargs())
+        cut = _multiturn_fallback_cut(with_target_codes)
+
+        audio, codes = dataset._load_context_audio_or_codes(cut, context_text="text prompt")
+
+        if with_target_codes:
+            assert audio is None
+            assert codes.shape == (0, NUM_AUDIO_CODEBOOKS)
+        else:
+            assert codes is None
+            torch.testing.assert_close(audio, torch.zeros(CODEC_MODEL_SAMPLES_PER_FRAME))
 
 
 def _dataset_with_fake_tokenizers(dataset_class):

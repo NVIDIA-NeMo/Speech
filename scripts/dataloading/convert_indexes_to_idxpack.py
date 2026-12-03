@@ -21,9 +21,8 @@ dataset-level ``.idxpack``.
 The input YAML may contain nested groups and transform wrappers. This initial
 integration packs the formats consumed by the indexed runtime: native NeMo
 manifests/tars, Nemotron text JSONL/tars, and ShareGPT/multimodal-conversation
-JSONL manifests. Lhotse Shar (``lhotse_shar``) entries are packed by Lhotse's
-``write_shar_index_pack``: one pack holds every Shar source (directory or
-per-field mapping) of the input_cfg, which then must not mix other types.
+JSONL manifests. ``lhotse_shar`` entries are packed by Lhotse's
+``write_shar_index_pack``; that input_cfg must hold only ``lhotse_shar`` entries.
 Native NeMo conversion reads indexed manifest rows and tar headers once to
 embed an exact row-to-member ordinal map; it never reads audio payloads. Other
 collections are copied directly from existing ``.idx`` files, normally from
@@ -67,6 +66,7 @@ import click
 from lhotse.index_pack import IndexPack, IndexPackArraySpec, IndexPackCollectionSpec, write_index_pack
 from lhotse.indexing import index_file_path
 from lhotse.serialization import decode_json_line
+from lhotse.shar.index_pack import write_shar_index_pack
 from omegaconf import DictConfig, ListConfig
 from scripts.dataloading._sharegpt_route_cli import ensure_sharegpt_route
 from scripts.dataloading._sharegpt_route_config import discover_sharegpt_route_specs
@@ -1555,8 +1555,7 @@ def discover_pack_collections(
 ) -> list[IndexPackCollectionSpec]:
     """Discover ordered, runtime-addressable collections in one input_cfg.
 
-    ``lhotse_shar`` entries are not collections of this pack layout: their sources are appended to ``shar_sources``
-    and packed with Lhotse's :func:`lhotse.shar.index_pack.write_shar_index_pack`.
+    ``lhotse_shar`` sources go to ``shar_sources`` instead; Lhotse's ``write_shar_index_pack`` packs them.
     """
     if collections is None:
         collections = []
@@ -1617,9 +1616,7 @@ def discover_pack_collections(
     if typ == "lhotse_shar":
         if shar_sources is None:
             raise ValueError(
-                "lhotse_shar entries are packed by write_shar_index_pack and cannot be rebound, relocated or "
-                "otherwise inspected as collections of an existing pack. Rebuild the pack from the new paths with "
-                "convert_indexes_to_idxpack.py."
+                "lhotse_shar packs can't be rebound or relocated. Rebuild the pack with convert_indexes_to_idxpack.py."
             )
         shar_sources.extend(_shar_sources(entry.get("shar_path")))
         return collections
@@ -2205,7 +2202,7 @@ def main(
 
 
 def _shar_sources(shar_path) -> list:
-    """Shar sources of one ``lhotse_shar`` entry, spelled as the dataloader passes them to ``CutSet.from_shar``."""
+    """Shar sources of one ``lhotse_shar`` entry, as the dataloader passes them to ``CutSet.from_shar``."""
     if isinstance(shar_path, (str, Path)):
         return [str(shar_path)]
     if isinstance(shar_path, (Mapping, DictConfig)):
@@ -2219,14 +2216,8 @@ def _shar_sources(shar_path) -> list:
 def _write_shar_index_pack(shar_sources, *, other_collections, output, indexes_root, overwrite, dry_run) -> None:
     if other_collections:
         raise NotImplementedError(
-            "lhotse_shar entries are packed on their own: move them to a separate input_cfg and pack it separately."
+            "lhotse_shar entries can't share a pack with other types. Move them to a separate input_cfg."
         )
-    try:
-        from lhotse.shar.index_pack import write_shar_index_pack
-    except ImportError as e:
-        raise RuntimeError(
-            "Packing lhotse_shar requires a Lhotse version with Shar index-pack support (lhotse.shar.index_pack)."
-        ) from e
     click.echo(f"Discovered {len(shar_sources)} Lhotse Shar sources.")
     if dry_run:
         for source in shar_sources:

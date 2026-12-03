@@ -18,7 +18,6 @@ Full dataloader plumbing for packed ``lhotse_shar`` sources mixed with ``nemo_ta
 The blend is built through ``get_lhotse_dataloader_from_config`` with indexed, stateful, multi-worker loading, and is
 compared against a run of the same configuration that reads loose sidecars only.
 """
-import importlib.util
 import io
 import json
 import os
@@ -42,11 +41,6 @@ from scripts.dataloading.convert_indexes_to_idxpack import main as convert_main
 
 from nemo.collections.common.data.lhotse import get_lhotse_dataloader_from_config
 from nemo.collections.common.data.lhotse.cutset import read_dataset_config
-
-pytestmark = pytest.mark.skipif(
-    importlib.util.find_spec("lhotse.shar.index_pack") is None,
-    reason="requires a Lhotse version with Shar index-pack support",
-)
 
 SR = 16000
 N_SHAR = {"a": 13, "b": 9, "c": 7, "d": 11, "e": 5, "f": 10}  # cuts per Shar set
@@ -299,7 +293,7 @@ def test_packed_blend_does_not_open_shar_sidecars(blend, tmp_path):
 
 @pytest.mark.parametrize("num_workers", [0, 2])
 def test_state_dict_resume_is_exact(blend, num_workers):
-    torchdata = pytest.importorskip("torchdata.stateful_dataloader")
+    pytest.importorskip("torchdata.stateful_dataloader")
     full = _drain(blend.loader(packed=True, num_workers=num_workers))
     assert len(full) > 6
 
@@ -331,21 +325,16 @@ def test_resume_across_packed_and_sidecar_runs(blend):
 
 
 def _open_shar_fds(blend) -> int:
-    roots = tuple(str(d) for d in blend.shar.values())
-    count = 0
-    for fd in os.listdir("/proc/self/fd"):
-        try:
-            target = os.readlink(f"/proc/self/fd/{fd}")
-        except OSError:
-            continue
-        if target.startswith(roots) and target.endswith((".tar", ".jsonl")):
-            count += 1
-    return count
+    import psutil
+
+    roots = tuple(os.path.realpath(d) for d in blend.shar.values())
+    return sum(f.path.startswith(roots) and f.path.endswith((".tar", ".jsonl")) for f in psutil.Process().open_files())
 
 
 @pytest.mark.parametrize("max_open_files", [1, 2, 4])
 def test_open_file_descriptors_of_packed_shar_are_bounded(blend, max_open_files):
     """The Shar shard files held open through the pack stay within ``index_pack_max_open_files``."""
+    pytest.importorskip("psutil")
     shar_only = [
         {"type": "group", "weight": 1.0, "input_cfg": deepcopy(blend.shar_entries), "index_pack": "shar.idxpack"}
     ]

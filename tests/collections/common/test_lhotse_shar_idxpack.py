@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Index packs for ``lhotse_shar`` entries (directory, list of directories, per-field mapping)."""
-import importlib.util
 
 import numpy as np
 import pytest
@@ -26,11 +25,6 @@ from omegaconf import OmegaConf
 from scripts.dataloading.convert_indexes_to_idxpack import main
 
 from nemo.collections.common.data.lhotse.cutset import read_dataset_config
-
-requires_shar_index_pack = pytest.mark.skipif(
-    importlib.util.find_spec("lhotse.shar.index_pack") is None,
-    reason="requires a Lhotse version with Shar index-pack support",
-)
 
 
 def _make_shar(root, name, n=11, shard_size=4, seed=0):
@@ -113,7 +107,6 @@ def shar_dirs(tmp_path):
     return _make_shar(tmp_path, "a"), _make_shar(tmp_path, "b", n=7, seed=1)
 
 
-@requires_shar_index_pack
 def test_single_directory(tmp_path, shar_dirs):
     a, _ = shar_dirs
     entry = {"type": "lhotse_shar", "shar_path": str(a)}
@@ -126,7 +119,6 @@ def test_single_directory(tmp_path, shar_dirs):
     assert len(expected) == 11
 
 
-@requires_shar_index_pack
 @pytest.mark.parametrize("weighted", [False, True])
 def test_list_of_directories_share_one_pack(tmp_path, shar_dirs, weighted):
     a, b = shar_dirs
@@ -141,7 +133,6 @@ def test_list_of_directories_share_one_pack(tmp_path, shar_dirs, weighted):
     assert len(expected) == 18
 
 
-@requires_shar_index_pack
 def test_per_field_mapping(tmp_path, shar_dirs):
     a, _ = shar_dirs
     entry = {
@@ -168,7 +159,6 @@ def test_metadata_only_ignores_the_pack(tmp_path, shar_dirs):
     assert sorted(c.id for c in cuts) == sorted(f"a-{i}" for i in range(11))
 
 
-@requires_shar_index_pack
 def test_requires_indexed_and_existing_pack(tmp_path, shar_dirs):
     a, _ = shar_dirs
     entry = {"type": "lhotse_shar", "shar_path": str(a), "index_pack": "x.idxpack"}
@@ -178,7 +168,6 @@ def test_requires_indexed_and_existing_pack(tmp_path, shar_dirs):
         _read(tmp_path, entry, index_pack_root=str(tmp_path))
 
 
-@requires_shar_index_pack
 def test_converter_rejects_shar_mixed_with_other_types(tmp_path, shar_dirs):
     a, _ = shar_dirs
     manifest = tmp_path / "m.jsonl"
@@ -190,31 +179,6 @@ def test_converter_rejects_shar_mixed_with_other_types(tmp_path, shar_dirs):
     _, result = _convert(tmp_path, entries)
     assert result.exit_code != 0
     assert "separate input_cfg" in str(result.exception)
-
-
-requires_no_shar_index_pack = pytest.mark.skipif(
-    importlib.util.find_spec("lhotse.shar.index_pack") is not None,
-    reason="covers the behavior with a Lhotse version without Shar index-pack support",
-)
-
-
-@requires_no_shar_index_pack
-def test_declared_pack_without_lhotse_support_raises_clear_error(tmp_path, shar_dirs):
-    a, _ = shar_dirs
-    pack = tmp_path / "x.idxpack"
-    pack.write_bytes(b"")
-    for shar_path in (str(a), [str(a)], {"cuts": [str(p) for p in sorted(a.glob("cuts.*.jsonl"))]}):
-        entry = {"type": "lhotse_shar", "shar_path": shar_path, "index_pack": str(pack)}
-        with pytest.raises(RuntimeError, match="requires a Lhotse version with Shar index-pack support"):
-            _read(tmp_path, entry)
-
-
-@requires_no_shar_index_pack
-def test_converter_without_lhotse_support_raises_clear_error(tmp_path, shar_dirs):
-    a, _ = shar_dirs
-    _, result = _convert(tmp_path, [{"type": "lhotse_shar", "shar_path": str(a)}])
-    assert result.exit_code != 0
-    assert "requires a Lhotse version with Shar index-pack support" in str(result.exception)
 
 
 @pytest.mark.parametrize("indexed", [False, True])
@@ -243,7 +207,6 @@ def test_plain_shar_configs_do_not_use_a_pack(tmp_path, shar_dirs, indexed):
         assert all(c.recording.sources[0].type == "memory" for c in cuts)
 
 
-@requires_shar_index_pack
 def test_rebind_of_a_shar_pack_is_refused_with_a_clear_message(tmp_path, shar_dirs):
     from scripts.dataloading.rebind_idxpack_collections import main as rebind_main
 

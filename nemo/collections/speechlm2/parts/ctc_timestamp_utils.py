@@ -2408,10 +2408,10 @@ if NUMBA_AVAILABLE:
         e = np.empty(width, logp.dtype)
         first = positions[0]
         for j in range(min(2, width)):
-            x = logp[first, labels[j]]
+            # Stored as float32 before the prior is added, as in every later frame.
+            v[j + 2] = logp[first, labels[j]]
             if has_prior and labels[j] != 0:
-                x = x + activity_prior[first]
-            v[j + 2] = x
+                v[j + 2] = v[j + 2] + activity_prior[first]
         for t in range(1, frames):
             start = starts[t]
             delta = start - starts[t - 1]

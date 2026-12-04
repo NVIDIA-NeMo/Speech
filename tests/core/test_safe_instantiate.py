@@ -13,6 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
+import re
+import sys
+import textwrap
 from unittest.mock import patch
 
 import pytest
@@ -24,7 +28,15 @@ from torch.distributed.fsdp import MixedPrecisionPolicy
 
 from nemo.collections.common.tokenizers.text_to_speech.tts_tokenizers import BaseTokenizer
 from nemo.collections.tts.g2p.models.base import BaseG2p
-from nemo.core.classes.common import _is_target_allowed, safe_instantiate
+from nemo.constants import NEMO_ENV_ALLOWED_TARGET_PREFIXES
+from nemo.core.classes import common
+from nemo.core.classes.common import (
+    Serialization,
+    UnsafeTargetError,
+    _is_target_allowed,
+    add_allowed_target_prefixes,
+    safe_instantiate,
+)
 from nemo.utils.decorators import experimental
 
 
@@ -171,3 +183,277 @@ def test_safe_instantiate_allows_experimental_asr_transformer_encoder():
 
     assert _is_target_allowed("nemo.collections.asr.modules.transformer_encoder.TransformerEncoder") is True
     assert _is_target_allowed("nemo.collections.asr.modules.TransformerEncoder") is True
+
+
+@pytest.fixture
+def external_package(tmp_path, monkeypatch):
+    """Provide packages outside NeMo's allow-list for testing target opt-in and namespace isolation."""
+    (tmp_path / "trusted_blocks").mkdir()
+    (tmp_path / "trusted_blocks" / "__init__.py").write_text(
+        textwrap.dedent(
+            """
+            import functools
+            import os
+            import torch
+            from torch.nn import Linear
+
+            from nemo.utils.decorators import experimental
+            from trusted_blocks.layers import Scale, scale
+
+
+            @experimental
+            class ExperimentalScale(Scale):
+                pass
+
+
+            @functools.lru_cache
+            def cached_scale(factor: float = 2.0):
+                return Scale(factor)
+
+
+            def self_wrapped_scale(factor: float = 2.0):
+                return Scale(factor)
+
+
+            self_wrapped_scale.__wrapped__ = self_wrapped_scale
+            partial_scale = functools.partial(scale)
+            """
+        )
+    )
+    (tmp_path / "trusted_blocks" / "layers.py").write_text(
+        textwrap.dedent(
+            """
+            import torch
+
+
+            class Scale(torch.nn.Module):
+                def __init__(self, factor: float = 2.0):
+                    super().__init__()
+                    self.factor = factor
+
+                def forward(self, x):
+                    return x * self.factor
+
+
+            def scale(factor: float = 2.0):
+                return Scale(factor)
+
+
+            class Plain:
+                pass
+
+
+            class FromConfig:
+                def __init__(self, cfg):
+                    self.cfg = cfg
+            """
+        )
+    )
+    (tmp_path / "trusted_blocks_other.py").write_text(
+        textwrap.dedent(
+            """
+            import torch
+
+
+            class Scale(torch.nn.Module):
+                pass
+            """
+        )
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(common, "_ADDED_TARGET_PREFIXES", set())
+    monkeypatch.delenv(NEMO_ENV_ALLOWED_TARGET_PREFIXES, raising=False)
+    yield "trusted_blocks"
+    for name in [name for name in sys.modules if name.startswith("trusted_blocks")]:
+        del sys.modules[name]
+
+
+@pytest.mark.unit
+def test_external_target_is_blocked_by_default(external_package):
+    assert _is_target_allowed("trusted_blocks.Scale") is False
+    assert _is_target_allowed("trusted_blocks.layers.scale") is False
+
+    with pytest.raises(UnsafeTargetError, match="NEMO_ALLOWED_TARGET_PREFIXES") as excinfo:
+        safe_instantiate(DictConfig({"_target_": "trusted_blocks.Scale"}))
+    assert "Instantiation of unsafe target 'trusted_blocks.Scale' is blocked" in str(excinfo.value)
+    assert "add_allowed_target_prefixes" in str(excinfo.value)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "target",
+    [
+        "trusted_blocks.Scale",
+        "trusted_blocks.layers.Scale",
+        "trusted_blocks.scale",
+        "trusted_blocks.layers.scale",
+    ],
+)
+def test_added_prefix_allows_classes_and_functions(external_package, target):
+    add_allowed_target_prefixes(external_package)
+
+    assert _is_target_allowed(target) is True
+    obj = safe_instantiate(DictConfig({"_target_": target, "factor": 3.0}))
+    assert type(obj).__name__ == "Scale"
+    assert obj.factor == 3.0
+
+
+@pytest.mark.unit
+def test_added_prefix_allows_a_partial_section(external_package):
+    """The form a parent module builds a configurable block from: `_partial_: true`, the parent fills the rest."""
+    add_allowed_target_prefixes("trusted_blocks.")
+
+    partial = safe_instantiate(DictConfig({"_target_": "trusted_blocks.Scale", "_partial_": True}))
+    assert isinstance(partial, functools.partial)
+    assert partial(factor=5.0).factor == 5.0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "target",
+    ["trusted_blocks.ExperimentalScale", "trusted_blocks.cached_scale", "trusted_blocks.self_wrapped_scale"],
+)
+def test_added_prefix_allows_decorated_classes_and_functions(external_package, target):
+    add_allowed_target_prefixes(external_package)
+
+    obj = safe_instantiate(DictConfig({"_target_": target, "factor": 3.0}))
+    assert isinstance(obj, torch.nn.Module)
+    assert obj.factor == 3.0
+
+
+@pytest.mark.unit
+def test_added_prefix_allows_a_block_nested_in_a_builtin_target(external_package):
+    config = DictConfig(
+        {"_target_": "torch.nn.Sequential", "_args_": [{"_target_": "trusted_blocks.Scale", "factor": 3.0}]}
+    )
+    with pytest.raises(UnsafeTargetError, match="Instantiation of unsafe target 'trusted_blocks.Scale' is blocked"):
+        safe_instantiate(config)
+
+    add_allowed_target_prefixes(external_package)
+
+    module = safe_instantiate(config)
+    assert isinstance(module, torch.nn.Sequential)
+    assert module[0].factor == 3.0
+
+
+class MockSerialization(Serialization):
+    def __init__(self, cfg):
+        self.cfg = cfg
+
+
+@pytest.mark.unit
+def test_added_prefix_allows_the_legacy_target_key(external_package):
+    config = DictConfig({"target": "trusted_blocks.layers.FromConfig"})
+    with pytest.raises(UnsafeTargetError, match="Instantiation of unsafe target"):
+        MockSerialization.from_config_dict(config)
+
+    add_allowed_target_prefixes(external_package)
+
+    assert type(MockSerialization.from_config_dict(config)).__name__ == "FromConfig"
+
+
+@pytest.mark.unit
+def test_added_prefix_allows_plain_classes_defined_in_the_package(external_package):
+    add_allowed_target_prefixes(external_package)
+
+    assert _is_target_allowed("trusted_blocks.layers.Plain") is True
+
+
+@pytest.mark.unit
+def test_added_prefix_can_be_a_submodule(external_package):
+    add_allowed_target_prefixes("trusted_blocks.layers")
+
+    assert _is_target_allowed("trusted_blocks.layers.Scale") is True
+    # the target itself must lie under the prefix, not only the object it resolves to
+    assert _is_target_allowed("trusted_blocks.Scale") is False
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "target",
+    [
+        "trusted_blocks.os.system",
+        "trusted_blocks.torch.nn.Linear",
+        "trusted_blocks.layers.torch.save",
+        "trusted_blocks.Linear",
+        "trusted_blocks.partial_scale",
+        "trusted_blocks",
+        "trusted_blocks.layers",
+        "trusted_blocks.missing",
+        "trusted_blocks_other.Scale",
+    ],
+)
+def test_added_prefix_does_not_leak_out_of_the_package(external_package, target):
+    """Blocked: an attribute path out of the package, a name from elsewhere, a module, a missing name, a sibling."""
+    add_allowed_target_prefixes(external_package)
+
+    assert _is_target_allowed(target) is False
+    with pytest.raises(UnsafeTargetError):
+        safe_instantiate(DictConfig({"_target_": target}))
+
+
+@pytest.mark.unit
+def test_refused_target_under_an_added_prefix_is_not_told_to_add_the_prefix(external_package):
+    add_allowed_target_prefixes(external_package)
+
+    with pytest.raises(UnsafeTargetError, match="does not resolve to a class or function") as excinfo:
+        safe_instantiate(DictConfig({"_target_": "trusted_blocks.Linear"}))
+    assert NEMO_ENV_ALLOWED_TARGET_PREFIXES not in str(excinfo.value)
+
+
+@pytest.mark.unit
+def test_class_path_as_prefix_is_refused_with_the_reason(external_package):
+    add_allowed_target_prefixes("trusted_blocks.layers.Scale")
+
+    with pytest.raises(UnsafeTargetError, match="a prefix names a module, not a class"):
+        safe_instantiate(DictConfig({"_target_": "trusted_blocks.layers.Scale"}))
+
+
+@pytest.mark.unit
+def test_added_prefixes_from_the_environment(external_package, monkeypatch):
+    monkeypatch.setenv(NEMO_ENV_ALLOWED_TARGET_PREFIXES, " some_other_package, trusted_blocks. ")
+
+    assert safe_instantiate(DictConfig({"_target_": "trusted_blocks.Scale", "factor": 3.0})).factor == 3.0
+    assert _is_target_allowed("trusted_blocks_other.Scale") is False
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("prefix", ["", " ", ".", "my-blocks", "my..blocks", "os.system()"])
+def test_add_allowed_target_prefixes_rejects_invalid_prefixes(external_package, prefix):
+    with pytest.raises(ValueError, match=re.escape(f"Invalid module prefix {prefix!r}")):
+        add_allowed_target_prefixes("trusted_blocks", prefix)
+    assert _is_target_allowed("trusted_blocks.Scale") is False
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("prefix", [None, ["trusted_blocks"], b"trusted_blocks"])
+def test_add_allowed_target_prefixes_rejects_non_strings(external_package, prefix):
+    with pytest.raises(TypeError, match="must be a string"):
+        add_allowed_target_prefixes("trusted_blocks", prefix)
+    assert _is_target_allowed("trusted_blocks.Scale") is False
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("target", ["trusted_blocks.Scale", "torch.nn.Linear"])
+def test_invalid_prefix_in_the_environment_fails_every_check(external_package, monkeypatch, target):
+    monkeypatch.setenv(NEMO_ENV_ALLOWED_TARGET_PREFIXES, "trusted_blocks,my-blocks")
+
+    with pytest.raises(UnsafeTargetError, match="Invalid module prefix 'my-blocks' in NEMO_ALLOWED_TARGET_PREFIXES"):
+        safe_instantiate(DictConfig({"_target_": target}))
+
+
+@pytest.mark.unit
+def test_invalid_prefix_in_the_environment_fails_the_legacy_target_key(external_package, monkeypatch):
+    """The legacy path falls back to the calling class when the target class cannot be built."""
+    monkeypatch.setenv(NEMO_ENV_ALLOWED_TARGET_PREFIXES, "my-blocks")
+
+    with pytest.raises(UnsafeTargetError, match="Invalid module prefix 'my-blocks'"):
+        MockSerialization.from_config_dict(DictConfig({"target": "trusted_blocks.layers.FromConfig"}))
+
+
+@pytest.mark.unit
+def test_added_prefix_leaves_the_builtin_allow_list_unchanged(external_package):
+    add_allowed_target_prefixes(external_package)
+
+    assert _is_target_allowed("torch.nn.Linear") is True
+    assert _is_target_allowed("subprocess.Popen") is False

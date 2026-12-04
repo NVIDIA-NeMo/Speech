@@ -131,6 +131,7 @@ class LhotseDataLoadingConfig:
     # total occupancy across all buckets.
     # Explicit legacy shuffle_buffer_size values are copied here during schema
     # merge; otherwise packed sampling uses DEFAULT_PACKING_BUFFER_SIZE candidates.
+    # Without bucketing, 0 or less disables the pool: each batch is then filled in reading order.
     packing_buffer_size: int | None = None
     concurrent_bucketing: bool = True  # fetches data in a background thread
     bucketing_2d_strict_mode: bool = True  # reduces padding by discarding significant outliers
@@ -765,6 +766,15 @@ def get_lhotse_dataloader_from_multi_config(
             "filter_duration_bins is not shared by the sub-configs of a multi_config setup; "
             "set it in each sub-config it should apply to."
         )
+    # read through the schema, which converts the value as it does for a sub-config
+    parent_schema = OmegaConf.structured(LhotseDataLoadingConfig)
+    parent_schema.packing_buffer_size = top_level_config.get("packing_buffer_size")
+    parent_packing_buffer_size = parent_schema.packing_buffer_size
+    if parent_packing_buffer_size is not None and parent_packing_buffer_size <= 0:
+        raise ValueError(
+            f"packing_buffer_size={parent_packing_buffer_size} is not shared by the sub-configs of a multi_config "
+            "setup; set it in each sub-config that should fill its batches in reading order."
+        )
 
     shared_opts = gather_shared_opts()
     dataset = configure_dataset_audio_loading(dataset, shared_opts.fault_tolerant_audio_loading)
@@ -1059,6 +1069,16 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
     )
 
     # 3. The sampler.
+    if (
+        config.use_bucketing
+        and config.use_packed_sequence_sampling
+        and config.packing_buffer_size is not None
+        and config.packing_buffer_size <= 0
+    ):
+        raise ValueError(
+            f"packing_buffer_size={config.packing_buffer_size} fills packed batches in reading order, "
+            "which is not available with bucketing; set a positive size or disable bucketing."
+        )
     if config.use_bucketing:
         # Bucketing. Some differences from NeMo's native bucketing:
         #    - we can tweak the number of buckets and bucket duration bins using the configuration
@@ -1394,11 +1414,16 @@ def make_structured_with_schema_warnings(config: Union[DictConfig, dict]) -> Dic
 
     config = OmegaConf.merge(default, config)
     if legacy_packing_buffer_size is not None:
+        # the assignment converts the value by the schema
         config.packing_buffer_size = legacy_packing_buffer_size
-        logging.info(
-            "Treating explicitly configured shuffle_buffer_size=%s as packing_buffer_size for compatibility.",
-            legacy_packing_buffer_size,
-        )
+        if config.packing_buffer_size > 0:
+            logging.info(
+                "Treating explicitly configured shuffle_buffer_size=%s as packing_buffer_size for compatibility.",
+                legacy_packing_buffer_size,
+            )
+        else:
+            # A non-positive packing_buffer_size selects another batching rule, which the legacy option never meant.
+            config.packing_buffer_size = None
 
     if config.get("tarred_random_access", False):
         logging.warning(

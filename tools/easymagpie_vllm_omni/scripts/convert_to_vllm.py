@@ -55,12 +55,15 @@ Example::
 from __future__ import annotations
 
 import argparse
+import hashlib
+import inspect
 import json
 import logging
 import os
 import subprocess
 import sys
 from math import prod
+from pathlib import Path
 
 import torch
 import tqdm
@@ -503,6 +506,42 @@ def build_config(
     return config
 
 
+def export_attention_readout(model, outdir: str | Path) -> dict:
+    """Save the trained passive readout separately from the sampled TTS model."""
+    if not getattr(model, 'use_attention_readout', False):
+        return {}
+    head = getattr(model, 'attention_readout', None)
+    if not isinstance(head, torch.nn.Module):
+        raise ValueError('The checkpoint enables attention_readout but has no trained readout module')
+    settings = OmegaConf.to_container(OmegaConf.create(model.attention_readout_config), resolve=True)
+    arguments = inspect.signature(type(head).__init__).parameters
+    constructor = {name: settings[name] for name in arguments if name in settings}
+    constructor.update(
+        num_layers=head.num_layers,
+        num_heads=head.num_heads,
+        hidden_size=head.down.out_features,
+        query_chunk_size=head.query_chunk_size,
+        qk_adapters=settings.get('use_qk_adapters', False),
+        head_dim=int(model.decoder.config.head_dim),
+        context_dim=head.context_down.in_features if head.use_context_conditioning else None,
+    )
+    state = {
+        name: value.detach()
+        .to(device='cpu', dtype=torch.float32 if value.is_floating_point() else value.dtype)
+        .contiguous()
+        for name, value in head.state_dict().items()
+    }
+    if not state:
+        raise ValueError('The checkpoint attention_readout has no weights')
+    destination = Path(outdir) / 'attention_readout.safetensors'
+    save_file(state, str(destination), metadata={'format': 'pt'})
+    return {
+        'attention_readout_config': constructor,
+        'attention_readout_file': destination.name,
+        'attention_readout_sha256': hashlib.sha256(destination.read_bytes()).hexdigest(),
+    }
+
+
 def select_weights(state_dict: dict, hidden_dim: int, dtype: torch.dtype) -> dict:
     """Select + rename checkpoint weights into the vLLM ``load_weights`` layout."""
     weights: dict = {}
@@ -751,14 +790,16 @@ def convert(args) -> None:
     if encoder_path is not None:
         configure_codec_reference_speaker_encoder(args.outdir, config)
     if config['acoustic_predictor_type'] == 'acoustic_codes_predictor':
-        import inspect
-
         from easymagpie_vllm_omni.timestamps import bundle_timestamp_runtime
 
         from nemo.collections.tts.modules import attention_alignment
 
         config.update(bundle_timestamp_runtime(args.outdir, inspect.getsourcefile(attention_alignment)))
         config['timestamp_config'] = dict(model.timestamp_config, enabled=False)
+        config['timestamp_frame_seconds'] = float(model.codec_model_samples_per_frame / model.sample_rate)
+        phoneme_pad = getattr(getattr(model, 'phoneme_tokenizer', None), 'pad', None)
+        config['timestamp_phoneme_pad_id'] = None if phoneme_pad is None else int(phoneme_pad)
+        config.update(export_attention_readout(model, args.outdir))
         config['text_bos_id'] = int(model.bos_id)
         config['text_pad_id'] = int(model.pad_id)
     with open(os.path.join(args.outdir, "config.json"), "w") as f:

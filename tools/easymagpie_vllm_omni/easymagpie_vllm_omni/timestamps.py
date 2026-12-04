@@ -42,6 +42,31 @@ def load_timestamp_runtime(model_path: str | Path):
     return _load_runtime(str(source.resolve()), digest)
 
 
+def load_attention_readout(model_path: str | Path, device):
+    """Restore the exported passive readout in FP32 without changing sampling RNGs."""
+    import torch
+    from safetensors.torch import load_file
+
+    model_path = Path(model_path)
+    config = json.loads((model_path / 'config.json').read_text())
+    settings = config.get('attention_readout_config')
+    if settings is None:
+        return None
+    if not isinstance(settings, dict) or not settings:
+        raise ValueError('attention_readout_config must contain the exported readout constructor settings')
+    name = config.get('attention_readout_file')
+    if not isinstance(name, str) or Path(name).name != name:
+        raise ValueError('The enabled attention readout requires its exported weight file')
+    source = model_path / name
+    if hashlib.sha256(source.read_bytes()).hexdigest() != config.get('attention_readout_sha256'):
+        raise ValueError('The attention readout weights do not match their exported SHA256')
+    runtime = load_timestamp_runtime(model_path)
+    with torch.random.fork_rng(devices=[]), torch.device('cpu'):
+        readout = runtime.AttentionReadout(**settings).float()
+    readout.load_state_dict(load_file(str(source), device='cpu'), strict=True)
+    return readout.to(device=device, dtype=torch.float32).eval().requires_grad_(False)
+
+
 def pack_alignment_packet(value: dict[str, Any]):
     """Return a compact length-prefixed CPU uint8 tensor for the pinned Omni wire contract."""
     import torch
@@ -115,6 +140,10 @@ class StreamingAlignmentDecoder:
         self._stacking = int(config.get('frame_stacking_factor', 1))
         self._frame_step_seconds: float | None = None
         self._attention_block: int | None = None
+        self._alignment_source: str | None = None
+        self._attention_blocks: tuple[int, ...] | None = None
+        self._attention_heads_per_layer: int | None = None
+        self._readout_config = config.get('attention_readout_config') or {}
         self._audio_eos: bool | None = None
         self._closed = False
         if text is not None:
@@ -202,6 +231,21 @@ class StreamingAlignmentDecoder:
         if sequence != self._last_sequence + 1:
             raise ValueError('An alignment observation was lost or reordered')
         self._last_sequence = sequence
+        source = packet.get('source', 'attention')
+        if source not in ('attention', 'attention_readout'):
+            raise ValueError('Unknown alignment observation source')
+        if self._alignment_source is None:
+            self._alignment_source = source
+        if source != self._alignment_source:
+            raise ValueError('The alignment observation source changed within a stream')
+        if source == 'attention_readout':
+            blocks = tuple(packet.get('attention_blocks', ()))
+            heads = packet.get('attention_heads_per_layer')
+            if self._attention_blocks is None:
+                self._attention_blocks = blocks
+                self._attention_heads_per_layer = heads
+            if blocks != self._attention_blocks or heads != self._attention_heads_per_layer:
+                raise ValueError('The readout attention sources changed within a stream')
         if 'audio_eos' in packet:
             self._audio_eos = bool(self._audio_eos or packet['audio_eos'])
         block = packet.get('attention_block')
@@ -263,7 +307,7 @@ class StreamingAlignmentDecoder:
                 self.frames.append(frame)
         tokens = {str(self.registrations[i]['input_token_index']): self._token_record(i) for i in sorted(changed)}
         characters = self._characters({int(index) for index in tokens})
-        return {
+        result = {
             'type': 'alignment.delta',
             'schema_version': 1,
             'sequence': sequence,
@@ -273,6 +317,14 @@ class StreamingAlignmentDecoder:
             'token_timestamps': tokens,
             'character_timestamps': characters,
         }
+        if source == 'attention_readout':
+            result.update(
+                source=source,
+                attention_blocks=list(self._attention_blocks),
+                attention_heads_per_layer=self._attention_heads_per_layer,
+                readout_type=self._readout_config.get('readout_type', 'pointwise'),
+            )
+        return result
 
     def append_token_ids(self, token_ids: list[int]) -> None:
         """Append raw-token input; retain null character offsets if decoding is not losslessly reversible."""
@@ -322,10 +374,11 @@ class StreamingAlignmentDecoder:
                     'partially_aligned': any(c['start'] is None for c in covered),
                 }
             )
-        return {
+        source = self._alignment_source or ('attention_readout' if self._readout_config else 'attention')
+        result = {
             'type': 'alignment.done',
             'schema_version': 1,
-            'source': 'attention',
+            'source': source,
             'causal': True,
             'timings_are_estimates': True,
             'character_times_inherit_token_intervals': True,
@@ -348,6 +401,16 @@ class StreamingAlignmentDecoder:
             'frames': self.frames,
             'events': self.tracker.drain_events(),
         }
+        if source == 'attention_readout':
+            result.update(
+                attention_layer=None,
+                attention_head=None,
+                attention_block=None,
+                attention_blocks=list(self._attention_blocks or ()),
+                attention_heads_per_layer=self._attention_heads_per_layer,
+                readout_type=self._readout_config.get('readout_type', 'pointwise'),
+            )
+        return result
 
     def _label(self, registration):
         index = int(registration['input_token_index'])

@@ -1,14 +1,14 @@
 # V2 streaming attention timestamps
 
-This opt-in path follows NeMo's `AttentionTimestampTracker`: it observes head
-zero in the middle **full-attention layer of the main backbone**, applies the
-same causal monotonic decoder, and preserves missing/forced/provisional states.
+This opt-in path follows NeMo's `AttentionTimestampTracker`, applies the same
+causal monotonic decoder, and preserves missing/forced/provisional states.
 The acoustic predictor's separate attention layers do not participate.
 
-Use a V2 checkpoint trained with the corresponding attention-alignment loss.
-These timestamps use the selected native attention head. Checkpoints trained
-with the auxiliary `attention_readout` Q/K adapters need a separate readout
-export and serving integration to use those learned alignment parameters.
+V2 checkpoints trained with `use_attention_readout=true` export their trained
+readout. Timestamp recording automatically uses it, including `causal_encoder`,
+context-text conditioning and composed phoneme paths across backbone heads.
+Checkpoints without a trained readout use the selected native attention head
+(by default, head zero in the middle full-attention layer of the main backbone).
 The observer does not modify attention outputs, weights or the acoustic sampler.
 Without the opt-in, no attention observations are collected or emitted.
 The original model forward and CUDA-graph settings are preserved. Request
@@ -17,8 +17,11 @@ bookkeeping and posterior extraction run in the output hook after graph replay.
 ## Export and enable
 
 Use the regular `scripts/convert_to_vllm.py` export command. V2 exports now
-include a SHA256-checked copy of NeMo's standalone timestamp tracker and its
-settings. Serving still does not import the NeMo package.
+include a SHA256-checked copy of NeMo's standalone alignment runtime and its
+settings. Trained readouts also include `attention_readout.safetensors`, its
+SHA256 and constructor configuration. These small weights load strictly in
+FP32 while the TTS model retains its configured serving precision. Serving
+does not import the NeMo package or load the ASR teacher.
 
 Add this field to **stage 0** of the regular deployment YAML:
 
@@ -27,9 +30,23 @@ hf_overrides:
   easymagpie_timestamps: true
 ```
 
-Keep any existing `hf_overrides` fields. This version supports a known speaker,
-CFG off, tensor/pipeline parallel size one, and prefix caching disabled. Text can
-arrive incrementally for a single spoken turn.
+Keep any existing `hf_overrides` fields. Use tensor/pipeline parallel size one
+and prefix caching disabled. The existing endpoints support a known speaker
+and one spoken response per request; text may arrive incrementally. The trained
+readout observes conditional requests when using the existing paired CFG path.
+It does not change the configured CFG scale or acoustic sampling. Attended-value
+readout adapters are currently unsupported.
+
+For the `causal_encoder_l2_k3_r4` experiment, the readout combines all backbone
+heads with four composition routes. Its two kernel-three causal layers consume
+the current and four preceding physical decoder positions without future audio.
+Context-text pooling excludes speaker/task rows. Consumed phoneme positions and
+pre-audio text warmup are observed before audio timestamp packets are emitted.
+Each request owns its key history, composition cache and encoder cache; completion
+or cancellation releases them. Their memory grows with sequence length and
+concurrency; account for this when selecting `max_model_len` and `max_num_seqs`.
+The original selected-head observer is retained
+for exports without readout weights.
 
 ## Complete-text request, streaming response
 
@@ -109,7 +126,9 @@ converted model path, `EasyMagpieTextTokenizer`, and the supplied text; call
 `finalize(audio_duration_seconds)` after consuming audio. Use DELTA output mode
 to drain observations instead of retransmitting accumulated history.
 
-The export bundles the exact native path decoder; the GPU worker retains only
-the selected head's key history and streams text-key probabilities normalized
-over **all** causal keys. It does not materialize full multi-head attention maps
-or run an ASR/forced-alignment model.
+The export bundles the exact native path decoder. The selected-head observer
+retains that head's key history; the trained readout retains grouped keys from
+each backbone attention layer and computes its native alignment evidence in
+bounded query chunks. Text-key probabilities preserve their nontext/blank mass.
+Readout packets identify `source=attention_readout`, participating backbone
+blocks and readout type. The same online token/frame/character interfaces apply.

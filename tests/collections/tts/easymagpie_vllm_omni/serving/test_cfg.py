@@ -53,6 +53,21 @@ def test_longform_predictor_consumes_query_metadata_once(prefill):
     assert model._cfg_query_info == {}
 
 
+def test_longform_predictor_skips_tensor_reads_without_cfg_metadata():
+    class CaptureTensor:
+        def nonzero(self):
+            raise AssertionError("CFG-free CUDA capture must not read the prediction mask")
+
+        def __getitem__(self, index):
+            raise AssertionError("CFG-free CUDA capture must not read cache positions")
+
+    model = EasyMagpieTTSForConditionalGeneration.__new__(EasyMagpieTTSForConditionalGeneration)
+    nn.Module.__init__(model)
+    model._cfg_query_info = {}
+    assert model._take_cfg_pairs(CaptureTensor(), CaptureTensor()) == []
+    assert model._cfg_query_info == {}
+
+
 def test_cfg_companion_preserves_token_and_audio_lengths_without_mutating_parent():
     prompt = dict(
         prompt_token_ids=[0, 0, 1],

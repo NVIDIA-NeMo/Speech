@@ -327,10 +327,7 @@ class EasyMagpieTTSForConditionalGeneration(
         # again. Raw-reference embeddings are owned by vLLM's multimodal cache.
         self._prefill_cache: dict[tuple, torch.Tensor] = {}
         self._timestamp_observer = None
-        if bool(getattr(hf_config, 'easymagpie_timestamps', False)):
-            from easymagpie_vllm_omni.timestamp_observer import V2TimestampObserver
-
-            self._timestamp_observer = V2TimestampObserver(self, vllm_config)
+        self._timestamp_phoneme_pad_id = getattr(hf_config, 'timestamp_phoneme_pad_id', None)
         if arch.longform:
             from weakref import WeakMethod
 
@@ -351,6 +348,11 @@ class EasyMagpieTTSForConditionalGeneration(
                 raise ValueError("cfg_unk_token_id is outside the exported text embedding table")
             self._cfg_query_info = {}
             self.code_predictor.cfg_pair_provider = WeakMethod(self._take_cfg_pairs)
+
+        if bool(getattr(hf_config, 'easymagpie_timestamps', False)):
+            from easymagpie_vllm_omni.timestamp_observer import V2TimestampObserver
+
+            self._timestamp_observer = V2TimestampObserver(self, vllm_config)
 
     # ------------------------------------------------------------------
     # Embedding helpers
@@ -985,8 +987,40 @@ class EasyMagpieTTSForConditionalGeneration(
                 if self.has_phoneme:
                     self._dec_phoneme_valid[start] = 0
         if observer is not None:
-            observer.register_query(input_ids, info_dict, result[2], start)
+            readout_inputs = (
+                self._timestamp_readout_inputs(info_dict, start, result[2])
+                if getattr(observer, 'readout', None) is not None
+                and info_dict.get('return_timestamps')
+                and role != 'uncond'
+                else {}
+            )
+            observer.register_query(input_ids, info_dict, result[2], start, **readout_inputs)
         return result
+
+    def _timestamp_readout_inputs(self, info_dict, start, update):
+        """Snapshot the context prefix and consumed phoneme before prediction overwrites feedback."""
+        offset = int(info_dict['_omni_num_computed_tokens'])
+        values = dict(phoneme_positions=(), text_start_position=update.get('_timestamp_text_start_position'))
+        readout = self._timestamp_observer.readout
+        if offset == 0 and readout.use_context_conditioning:
+            ids = self._encode_context_text(
+                info_dict.get('context_text') or _DEFAULT_CONTEXT_TEXT, self._combined_embeddings.device
+            )
+            rows = self.text_embedding(ids).detach().float()
+            values['text_context'] = (
+                rows.mean(0, keepdim=True) if rows.size(0) else rows.new_zeros((1, self.embedding_dim))
+            )
+        if not info_dict['_omni_is_prefill'] and self.has_phoneme and bool(self._dec_phoneme_valid[start]):
+            tokens = self._dec_phoneme_tokens[start]
+            pad = getattr(self, '_timestamp_phoneme_pad_id', None)
+            content = tokens.ne(self.phoneme_bos_id) & tokens.ne(self.phoneme_eos_id)
+            if pad is not None:
+                content &= tokens.ne(pad)
+                if self.arch.use_multiturn_dataset:
+                    content &= tokens[0].ne(pad)
+            if bool(content.any()):
+                values['phoneme_positions'] = (offset,)
+        return values
 
     @staticmethod
     def _batch_slot_offset(input_ids_view: torch.Tensor, fallback: int) -> int:
@@ -1129,6 +1163,13 @@ class EasyMagpieTTSForConditionalGeneration(
                 take[low - offset : high - offset] = history[low - conditioning_len : high - conditioning_len]
 
         info_update: dict[str, Any] = {"decode_offset": decode_offset}
+        observer = getattr(self, '_timestamp_observer', None)
+        if info_dict.get('return_timestamps') and getattr(observer, 'readout', None) is not None:
+            info_update['_timestamp_text_start_position'] = (
+                prompt_len
+                if conditioning_len == 0
+                else prompt_len - user_prefill_steps if has_user_audio else conditioning_len
+            )
         if uses_raw_reference and conditioning_len > 0:
             info_update.update(
                 speaker_reference_prefilled=True,
@@ -2019,7 +2060,7 @@ class EasyMagpieTTSForConditionalGeneration(
         from easymagpie_vllm_omni.cfg import collect_cfg_pairs
 
         try:
-            if predict is None:
+            if predict is None or not self._cfg_query_info:
                 return []
             pairs = collect_cfg_pairs(self._cfg_query_info, predict.nonzero().flatten().tolist())
             for cond, uncond, _ in pairs:

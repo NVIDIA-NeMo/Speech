@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+import hashlib
 import json
 import math
 import os
@@ -11,6 +12,7 @@ import torch
 from easymagpie_vllm_omni.timestamps import (
     StreamingAlignmentDecoder,
     bundle_timestamp_runtime,
+    load_attention_readout,
     load_timestamp_runtime,
     pack_alignment_packet,
     unpack_alignment_packets,
@@ -159,6 +161,110 @@ def test_corrupt_exported_runtime_is_rejected(model):
     runtime.write_text(runtime.read_text() + '\n# changed\n')
     with pytest.raises(ValueError, match='SHA256'):
         load_timestamp_runtime(model)
+
+
+def _readout_artifact(model):
+    from safetensors.torch import save_file
+
+    settings = dict(
+        num_layers=3,
+        num_heads=2,
+        hidden_size=8,
+        readout_type='causal_encoder',
+        encoder_layers=2,
+        encoder_kernel_size=3,
+        use_attention_composition=True,
+        composition_num_routes=4,
+        use_context_conditioning=True,
+        context_dim=6,
+        context_hidden_size=4,
+    )
+    head = load_timestamp_runtime(model).AttentionReadout(**settings)
+    with torch.no_grad():
+        head.up.weight.normal_(std=0.05)
+    path = model / 'attention_readout.safetensors'
+    save_file(head.state_dict(), str(path))
+    config = json.loads((model / 'config.json').read_text())
+    config.update(
+        attention_readout_config=settings,
+        attention_readout_file=path.name,
+        attention_readout_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+    )
+    (model / 'config.json').write_text(json.dumps(config))
+    return head, path
+
+
+def test_readout_loader_preserves_rng_and_restores_frozen_fp32_weights(model):
+    original, _ = _readout_artifact(model)
+    before = torch.random.get_rng_state()
+    restored = load_attention_readout(model, 'cpu')
+    assert torch.equal(torch.random.get_rng_state(), before)
+    assert not restored.training
+    assert restored.readout_type == 'causal_encoder'
+    assert restored.encoder_receptive_field == 4
+    assert restored.num_channels == 14
+    assert all(parameter.dtype == torch.float32 and not parameter.requires_grad for parameter in restored.parameters())
+    assert restored.state_dict().keys() == original.state_dict().keys()
+    for name, value in original.state_dict().items():
+        torch.testing.assert_close(restored.state_dict()[name], value, rtol=0, atol=0)
+
+
+def test_readout_loader_is_optional_for_existing_artifacts(model, monkeypatch):
+    import easymagpie_vllm_omni.timestamps as timestamps
+
+    monkeypatch.setattr(timestamps, 'load_timestamp_runtime', lambda *_: pytest.fail('No readout was configured'))
+    assert load_attention_readout(model, 'cpu') is None
+
+
+@pytest.mark.parametrize('failure', ['missing', 'corrupt', 'shape'])
+def test_readout_loader_rejects_incomplete_or_incompatible_weights(model, failure):
+    from safetensors.torch import save_file
+
+    head, path = _readout_artifact(model)
+    if failure == 'missing':
+        path.unlink()
+        error, match = FileNotFoundError, 'attention_readout'
+    elif failure == 'corrupt':
+        path.write_bytes(path.read_bytes() + b'changed')
+        error, match = ValueError, 'SHA256'
+    else:
+        state = head.state_dict()
+        del state['encoder.0.temporal.weight']
+        save_file(state, str(path))
+        config = json.loads((model / 'config.json').read_text())
+        config['attention_readout_sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
+        (model / 'config.json').write_text(json.dumps(config))
+        error, match = RuntimeError, 'Missing key'
+    with pytest.raises(error, match=match):
+        load_attention_readout(model, 'cpu')
+
+
+def test_readout_decoder_reports_all_attention_sources(model, tokenizer):
+    _readout_artifact(model)
+    decoder = StreamingAlignmentDecoder(model, tokenizer, 'ab')
+    packet = observation(0, [0.8], [registration(0, ord('a'))])
+    packet.update(
+        source='attention_readout', attention_block=None, attention_blocks=[4, 12, 20], attention_heads_per_layer=12
+    )
+    delta = decoder.update(packet)
+    assert delta['source'] == 'attention_readout'
+    assert delta['readout_type'] == 'causal_encoder'
+    assert delta['attention_blocks'] == [4, 12, 20]
+    final = decoder.finalize(0.08)
+    assert final['source'] == 'attention_readout'
+    assert final['attention_layer'] is final['attention_head'] is final['attention_block'] is None
+    assert final['attention_blocks'] == [4, 12, 20]
+    assert final['attention_heads_per_layer'] == 12
+    assert final['token_timestamps']['0']['token_id'] == ord('a')
+
+
+def test_alignment_decoder_rejects_source_changes(model, tokenizer):
+    decoder = StreamingAlignmentDecoder(model, tokenizer, 'a')
+    decoder.update(observation(0, [0.8], [registration(0, ord('a'))]))
+    packet = observation(1, [0.8])
+    packet.update(source='attention_readout', attention_blocks=[4, 12, 20], attention_heads_per_layer=12)
+    with pytest.raises(ValueError, match='source changed'):
+        decoder.update(packet)
 
 
 def test_truncated_wire_packet_is_rejected():

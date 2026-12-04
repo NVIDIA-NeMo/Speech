@@ -14,6 +14,7 @@
 # limitations under the License.
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import types
@@ -22,6 +23,7 @@ from pathlib import Path
 import convert_to_vllm as converter  # noqa: E402
 import pytest
 import torch
+from easymagpie_vllm_omni.timestamps import bundle_timestamp_runtime, load_attention_readout, load_timestamp_runtime
 from omegaconf import OmegaConf
 
 
@@ -37,6 +39,69 @@ class _FakeEmbeddingModel(torch.nn.Module):
     def embed_text_tokens(self, ids, text_lens, is_multiturn=False):
         del text_lens, is_multiturn
         return ids.unsqueeze(-1).expand(-1, -1, self.cfg.embedding_dim).float()
+
+
+def test_export_readout_is_optional_and_does_not_create_weights(tmp_path):
+    assert converter.export_attention_readout(types.SimpleNamespace(), tmp_path) == {}
+    assert not (tmp_path / 'attention_readout.safetensors').exists()
+
+
+def test_export_enabled_readout_requires_a_trained_module(tmp_path):
+    with pytest.raises(ValueError, match='no trained readout'):
+        converter.export_attention_readout(types.SimpleNamespace(use_attention_readout=True), tmp_path)
+
+
+def test_export_readout_roundtrip_preserves_fp32_weights_and_native_constructor(tmp_path):
+    from safetensors.torch import load_file
+
+    repo = Path(__file__).resolve().parents[5]
+    config = bundle_timestamp_runtime(tmp_path, repo / 'nemo/collections/tts/modules/attention_alignment.py')
+    (tmp_path / 'config.json').write_text(json.dumps(config))
+    settings = dict(
+        hidden_size=8,
+        readout_type='causal_encoder',
+        encoder_layers=2,
+        encoder_kernel_size=3,
+        use_attention_composition=True,
+        composition_num_routes=4,
+        use_context_conditioning=True,
+        context_hidden_size=4,
+        languages=OmegaConf.create(['en', 'pt']),
+        detach_inputs=True,
+        freeze_tts=False,
+        loss_weight=0.1,
+    )
+    constructor = {
+        name: value for name, value in settings.items() if name not in ('detach_inputs', 'freeze_tts', 'loss_weight')
+    }
+    head = load_timestamp_runtime(tmp_path).AttentionReadout(3, 2, context_dim=6, **constructor).bfloat16()
+    model = types.SimpleNamespace(
+        use_attention_readout=True,
+        attention_readout=head,
+        attention_readout_config=settings,
+        decoder=types.SimpleNamespace(config=types.SimpleNamespace(head_dim=4)),
+    )
+    original = {name: value.detach().clone() for name, value in head.state_dict().items()}
+    metadata = converter.export_attention_readout(model, tmp_path)
+    config.update(metadata)
+    (tmp_path / 'config.json').write_text(json.dumps(config))
+    assert metadata['attention_readout_file'] == 'attention_readout.safetensors'
+    path = tmp_path / metadata['attention_readout_file']
+    assert metadata['attention_readout_sha256'] == hashlib.sha256(path.read_bytes()).hexdigest()
+    arguments = metadata['attention_readout_config']
+    assert arguments['num_layers'] == 3 and arguments['num_heads'] == 2
+    assert arguments['head_dim'] == 4 and arguments['context_dim'] == 6
+    assert arguments['readout_type'] == 'causal_encoder' and arguments['composition_num_routes'] == 4
+    assert arguments['languages'] == ['en', 'pt'] and isinstance(arguments['languages'], list)
+    assert not any(name in arguments for name in ('detach_inputs', 'freeze_tts', 'loss_weight'))
+    stored = load_file(str(path))
+    restored = load_attention_readout(tmp_path, 'cpu')
+    assert stored.keys() == original.keys() == restored.state_dict().keys()
+    for name, value in original.items():
+        assert stored[name].dtype == torch.float32
+        torch.testing.assert_close(stored[name], value.float(), rtol=0, atol=0)
+        torch.testing.assert_close(restored.state_dict()[name], value.float(), rtol=0, atol=0)
+        torch.testing.assert_close(head.state_dict()[name], value, rtol=0, atol=0)
 
 
 def _fake_reference_speaker_encoder():

@@ -105,8 +105,10 @@ class TestBNR2Model:
         expected.loss.use_asr_loss = False
         model = maxine_inference_model_fixture
         actual = dict(model.to_config_dict())
-        assert actual.pop("target") == f"{BNR2.__module__}.{BNR2.__name__}"
-        assert actual.pop("nemo_version")
+        target = actual.pop("target")
+        nemo_version = actual.pop("nemo_version")
+        assert target == f"{BNR2.__module__}.{BNR2.__name__}"
+        assert nemo_version
         assert actual == expected
         assert model.loss.use_asr_loss is False
         assert not hasattr(model.loss, "asr_model")

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import copy
 import inspect
+import math
 import os
 import pathlib
 import types
@@ -2173,6 +2174,50 @@ class ModelPT(LightningModule, Model):
             return copy.deepcopy(optim_config)
         else:
             return OmegaConf.create(optim_config)
+
+    def _set_limit_batches_for_iterable_dataset(
+        self, dataloader: Optional[torch.utils.data.DataLoader], batch_size: Optional[int], stage: str = "train"
+    ) -> None:
+        """
+        Convert a float ``trainer.limit_{stage}_batches`` into a batch count for a sized ``IterableDataset``.
+
+        A NeMo tarred dataset's ``len()`` counts samples, not batches. A float limit (default 1.0) becomes
+        ``int(limit * ceil(len(dataset) / world_size / batch_size))``. An int limit is kept.
+
+        A dataset without a length (no ``__len__``, or ``__len__`` raises ``NotImplementedError``) is left alone;
+        Lightning then treats the epoch length as unknown.
+
+        Args:
+            dataloader: The dataloader just set up; ``None`` or a map-style dataset is a no-op.
+            batch_size: Samples per batch for this dataloader.
+            stage: ``"train"`` or ``"val"``.
+        """
+        dataset = getattr(dataloader, 'dataset', None)
+        if not isinstance(dataset, torch.utils.data.IterableDataset):
+            return
+        if self._trainer is None:
+            logging.warning(
+                f"No trainer is set, so the number of {stage} batches may be wrong. "
+                "Set the trainer and rebuild the dataset."
+            )
+            return
+        attr = f"limit_{stage}_batches"
+        limit = getattr(self._trainer, attr)
+        if not isinstance(limit, float):
+            return
+        try:
+            num_samples = len(dataset)
+        except (TypeError, NotImplementedError):
+            logging.info(
+                f"The {stage} dataset ({type(dataset).__name__}) has no length; keeping trainer.{attr}={limit}."
+            )
+            return
+        if batch_size is None:
+            raise ValueError(
+                f"trainer.{attr}={limit} needs 'batch_size' in the {stage} dataset config. "
+                f"Set 'batch_size', or set trainer.{attr} to an integer."
+            )
+        setattr(self._trainer, attr, int(limit * math.ceil((num_samples / self.world_size) / batch_size)))
 
     def _select_training_step_flavor(self) -> None:
         """Turn off Lightning's batch prefetch when the train dataloader is stateful.

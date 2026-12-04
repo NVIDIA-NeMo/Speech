@@ -23,11 +23,14 @@ from nemo.collections.asr.modules.audio_preprocessing import AudioToMelSpectrogr
 from nemo.collections.asr.parts.packed_sequence import (
     PackedCapacity,
     PackedEncoderActivations,
+    lengths_to_cu_seqlens,
     packed_slot_layout,
     unpack_encoder_output,
 )
 from nemo.collections.asr.parts.submodules.batchnorm import replace_bn_with_fused_bn_all
+from nemo.collections.asr.parts.submodules.conformer_modules import packed_depthwise_conv_kernel_available
 from nemo.collections.asr.parts.submodules.packed_attention import PackedAttentionContext
+from nemo.core.utils.optional_libs import TRITON_AVAILABLE
 
 SAMPLE_RATE = 16_000
 
@@ -338,3 +341,74 @@ class TestPackedCapacityMode:
         assert from_lengths.bounded and from_lengths.cu_seqlens.tolist() == cu_seqlens.tolist()
         with pytest.raises(ValueError):
             PackedAttentionContext.from_lengths(lengths, total_capacity=12)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not (torch.cuda.is_available() and TRITON_AVAILABLE), reason="requires CUDA and Triton")
+class TestPackedCapacityModeCuda:
+    """Bounded against dynamic on CUDA, where the Triton kernels run."""
+
+    # feature frames per utterance, and the encoder frames after the 4x subsampling
+    CASES = {
+        "several": ([128, 3, 50], [32, 1, 13]),
+        "single_frame": ([3], [1]),
+        "empty": ([], []),
+    }
+
+    @staticmethod
+    def _features(lengths, slots, rows):
+        """Dynamic features and the same content in a buffer of ``rows`` frames and ``slots`` utterances."""
+        generator = torch.Generator().manual_seed(5)
+        longest = max(lengths, default=0)
+        lengths = torch.tensor(lengths, dtype=torch.int64)
+        data = torch.randn(int(lengths.sum()), 16, generator=generator)
+        dynamic = PackedEncoderActivations(
+            data.cuda(), lengths.cuda(), lengths_to_cu_seqlens(lengths).cuda(), max_seqlen=longest
+        )
+        buffer = torch.full((rows, 16), 1e3)  # the slack rows hold no zeros
+        buffer[: data.shape[0]] = data
+        slot_lengths = torch.zeros(slots, dtype=torch.int64)
+        slot_lengths[: lengths.numel()] = lengths
+        bounded = PackedEncoderActivations(
+            buffer.cuda(),
+            slot_lengths.cuda(),
+            lengths_to_cu_seqlens(slot_lengths).cuda(),
+            max_seqlen=160,
+            bounded=True,
+        )
+        return dynamic, bounded
+
+    @pytest.mark.parametrize("case", list(CASES))
+    def test_bounded_equals_dynamic(self, case):
+        lengths, encoder_lengths = self.CASES[case]
+        dynamic, bounded = self._features(lengths, slots=5, rows=256)
+        torch.manual_seed(6)
+        encoder_a = _encoder().cuda().train()
+        encoder_b = _encoder().cuda().train()
+        encoder_b.load_state_dict(encoder_a.state_dict())
+        norm_state = {k: v.clone() for k, v in encoder_b.named_buffers() if "batch_norm" in k}
+        assert norm_state and packed_depthwise_conv_kernel_available(bounded.data)
+
+        dyn_encoded = encoder_a.forward_sequence_packed(dynamic)
+        encoded = encoder_b.forward_sequence_packed(bounded)
+        valid = sum(encoder_lengths)
+        assert dyn_encoded.lengths.tolist() == encoder_lengths
+        assert encoded.lengths.tolist() == encoder_lengths + [0] * (5 - len(lengths))
+        assert encoded.data.shape[0] > valid and torch.isfinite(encoded.data).all()
+        torch.testing.assert_close(encoded.data[:valid], dyn_encoded.data, atol=1e-5, rtol=1e-4)
+
+        weights = torch.randn(valid, 16, device="cuda")
+        (dyn_encoded.data * weights).sum().backward()
+        (encoded.data[:valid] * weights).sum().backward()
+        difference, norm = 0.0, 0.0
+        for (name, parameter), (_, reference) in zip(encoder_b.named_parameters(), encoder_a.named_parameters()):
+            assert parameter.grad is not None and torch.isfinite(parameter.grad).all(), name
+            difference += float((parameter.grad - reference.grad).double().square().sum())
+            norm += float(reference.grad.double().square().sum())
+        # summed over all parameters: some gradients (the depthwise bias before the batch norm) are rounding noise
+        assert difference <= 1e-8 * norm, (difference, norm)
+        # up to one frame the bounded form keeps its running statistics, the dynamic one counts the batch
+        expected = dict(encoder_a.named_buffers()) if valid > 1 else norm_state
+        for name, buffer in encoder_b.named_buffers():
+            if "batch_norm" in name:
+                torch.testing.assert_close(buffer, expected[name], atol=1e-6, rtol=1e-4, msg=name)

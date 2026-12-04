@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import gc
 import importlib.util
 import io
@@ -3252,6 +3253,48 @@ def test_capture_restores_garbage_collection_after_warmup_failure(gc_enabled: bo
     try:
         with pytest.raises(ValueError, match="warmup failed"):
             capture_cuda_graph(fail_warmup)
+        assert gc.isenabled() == gc_enabled
+    finally:
+        (gc.enable if previous else gc.disable)()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("gc_enabled", [False, True])
+@pytest.mark.parametrize("inner_failure_at", [1, 2])
+def test_nested_capture_failure_keeps_outer_garbage_collection_paused(monkeypatch, gc_enabled, inner_failure_at):
+    """An inner warmup or capture failure must not enable collection inside the outer capture."""
+    stream = SimpleNamespace(wait_stream=lambda other: None)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda: stream)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+    monkeypatch.setattr(torch.cuda, "stream", lambda other: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", object)
+    monkeypatch.setattr(torch.cuda, "graph", lambda graph, pool=None: contextlib.nullcontext())
+    monkeypatch.setattr(
+        "nemo.collections.common.parts.optional_cuda_graphs._unlimited_block_splitting", contextlib.nullcontext
+    )
+    previous = gc.isenabled()
+    (gc.enable if gc_enabled else gc.disable)()
+    outer_calls = []
+
+    def outer():
+        assert not gc.isenabled()
+        inner_calls = 0
+
+        def inner():
+            nonlocal inner_calls
+            assert not gc.isenabled()
+            inner_calls += 1
+            if inner_calls == inner_failure_at:
+                raise ValueError("inner capture failed")
+
+        with pytest.raises(ValueError, match="inner capture failed"):
+            capture_cuda_graph(inner)
+        assert not gc.isenabled()
+        outer_calls.append(inner_calls)
+
+    try:
+        capture_cuda_graph(outer)
+        assert outer_calls == [inner_failure_at, inner_failure_at]
         assert gc.isenabled() == gc_enabled
     finally:
         (gc.enable if previous else gc.disable)()

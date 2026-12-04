@@ -98,6 +98,7 @@ class Muon(Optimizer):
 
     Muon supports sharded ``DTensor`` parameters (e.g. FSDP2) with ``Shard`` and ``Replicate`` placements,
     including uneven shards; their update equals the update of the unsharded parameter.
+    Every rank orthogonalizes the whole matrices, so the Muon step does not get cheaper with more ranks.
     A state saved with other placements on the same device mesh loads and continues as if never resharded.
 
     Args:
@@ -442,13 +443,20 @@ def _muon_update_foreach(
     batches: Dict[Tuple[Any, ...], List[int]] = {}
     for index, layout in enumerate(layouts):
         rows, columns = layout.size(0), math.prod(layout.shape[1:])
-        sharding = (layout.device_mesh, layout.placements) if isinstance(layout, DTensor) else None
+        # shards are gathered in their parameter's own shape, so one batch of them needs one whole shape
+        sharding = (layout.device_mesh, layout.placements, layout.shape) if isinstance(layout, DTensor) else None
         batches.setdefault((layout.device, layout.dtype, rows, columns, sharding), []).append(index)
     for (_, _, rows, columns, sharding), indices in batches.items():
-        source = grads if nesterov else bufs
-        update = torch.stack([source[index] for index in indices])
+
+        def stacked(tensors: List[torch.Tensor]) -> torch.Tensor:
+            # whole tensors of different shapes (e.g. (d, d) and (d, d, 1)) share a batch as (rows, columns)
+            if sharding is not None:
+                return torch.stack([tensors[index] for index in indices])
+            return torch.stack([tensors[index].reshape(rows, columns) for index in indices])
+
+        update = stacked(grads if nesterov else bufs)
         if nesterov:
-            update.add_(torch.stack([bufs[index] for index in indices]), alpha=momentum)
+            update.add_(stacked(bufs), alpha=momentum)
         layout = layouts[indices[0]]
         if sharding is not None:
             # the whole matrices in bfloat16, the iteration's precision; every rank keeps its own shards below
@@ -638,6 +646,7 @@ def _full_matrices(shards: torch.Tensor, param: DTensor) -> torch.Tensor:
 
 def _local_part(full: torch.Tensor, param: DTensor) -> torch.Tensor:
     # the slice of the whole tensor (or of a stack of them, in front) that the local shard of `param` holds
+    # a private torch helper, but torch has no public API for the slice that an uneven shard holds
     shape, offset = compute_local_shape_and_global_offset(param.shape, param.device_mesh, param.placements)
     return full[(..., *(slice(start, start + size) for start, size in zip(offset, shape)))]
 

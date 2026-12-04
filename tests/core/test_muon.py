@@ -406,6 +406,21 @@ class TestMuonForeach:
             assert not torch.equal(param, _layered_parameters()[name]), name
 
     @pytest.mark.unit
+    def test_foreach_batches_a_matrix_with_a_filter_of_the_same_flattened_shape(self):
+        # a (16, 16) matrix and a pointwise (16, 16, 1) filter are orthogonalized together as (16, 16)
+        def run(foreach):
+            generator = torch.Generator().manual_seed(0)
+            linear = torch.nn.Parameter(torch.randn(16, 16, generator=generator))
+            pointwise = torch.nn.Parameter(torch.randn(16, 16, 1, generator=generator))
+            for param in (linear, pointwise):
+                param.grad = torch.randn(param.shape, generator=generator)
+            Muon([{'params': [linear, pointwise], 'use_muon': True}], lr=LR, foreach=foreach).step()
+            return linear.detach(), pointwise.detach()
+
+        for loop, batched in zip(run(foreach=False), run(foreach=True)):
+            torch.testing.assert_close(batched, loop)
+
+    @pytest.mark.unit
     def test_foreach_without_nesterov_and_without_decay(self):
         loop_params = _layered_parameters()
         foreach_params = _layered_parameters()
@@ -954,6 +969,7 @@ def _sharded_worker(rank: int, world_size: int, port: int, foreach: bool, tensor
             'plain': ((16, 16), None),  # Muon, not a DTensor, in the same parameter group
             'bias': ((49,), [Shard(0)]),  # AdamW
             'filter': ((9, 4, 3), [Shard(0)]),  # Muon when forced, orthogonalized as (9, 12)
+            'flat': ((9, 12), [Shard(0)]),  # Muon when forced, the filter's (rows, columns) in the same group
         }
         full = {name: torch.randn(*shape, generator=generator) for name, (shape, _) in layouts.items()}
         grads = [
@@ -965,10 +981,11 @@ def _sharded_worker(rank: int, world_size: int, port: int, foreach: bool, tensor
             return tensor.clone() if placements is None else distribute_tensor(tensor.clone(), mesh, placements)
 
         def optimizer(params):
-            others = [param for name, param in params.items() if name != 'filter']
+            forced = [param for name, param in params.items() if name in ('filter', 'flat')]
+            others = [param for name, param in params.items() if name not in ('filter', 'flat')]
             rate = torch.tensor(LR, dtype=torch.float64) if tensor_rate else LR
             return Muon(
-                [{'params': others}, {'params': [params['filter']], 'use_muon': True}],
+                [{'params': others}, {'params': forced, 'use_muon': True}],
                 lr=rate,
                 scale_mode='rms',
                 weight_decay=WEIGHT_DECAY,

@@ -88,6 +88,8 @@ from nemo.utils import logging
 # Candidates considered by packed best-fit batching when packing_buffer_size is unset.
 # Smaller buffers find fewer exact fits and leave more of each token budget empty.
 DEFAULT_PACKING_BUFFER_SIZE = 1024
+# Estimated memory of selecting one batch above which a batch_size below the packing buffer is reported.
+_PACKING_SEARCH_WARNING_BYTES = 2**30
 
 
 @dataclass
@@ -1111,6 +1113,22 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
             if packing_buffer_size is None:
                 packing_buffer_size = DEFAULT_PACKING_BUFFER_SIZE
             sampler_kwargs["packing_buffer_size"] = packing_buffer_size
+            if (
+                config.batch_size is not None
+                and config.batch_tokens is not None
+                and config.batch_size < packing_buffer_size
+            ):
+                # With batch_size below the buffer, the best-fit search also tracks the number of examples.
+                search_bytes = packing_buffer_size * (config.batch_size - 1) * config.batch_tokens // 8
+                if search_bytes > _PACKING_SEARCH_WARNING_BYTES:
+                    logging.warning(
+                        f"batch_size={config.batch_size} is below packing_buffer_size={packing_buffer_size}: "
+                        f"with batch_tokens={config.batch_tokens}, selecting each batch is slow "
+                        f"and may take up to an estimated {search_bytes / 2**30:.1f} GiB of host memory. "
+                        "batch_size=null, or a batch_size of at least packing_buffer_size, avoids that; "
+                        "so does a packing_buffer_size of at most batch_size, with fewer candidates per batch. "
+                        "Each of these changes which examples share a batch."
+                    )
         else:
             sampler_kwargs["shuffle_buffer_size"] = config.shuffle_buffer_size
         sampler = sampler_cls(

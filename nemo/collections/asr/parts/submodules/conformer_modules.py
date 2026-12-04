@@ -21,6 +21,7 @@ from torch.nn import LayerNorm
 from nemo.collections.asr.parts.packed_sequence import PackedSlotLayout
 from nemo.collections.asr.parts.submodules.adapters.attention_adapter_mixin import AttentionAdapterModuleMixin
 from nemo.collections.asr.parts.submodules.batchnorm import FusedBatchNorm1d
+from nemo.collections.asr.parts.submodules.broadcast_dropout import BroadcastDropout
 from nemo.collections.asr.parts.submodules.causal_convs import CausalConv1D
 from nemo.collections.asr.parts.submodules.multi_head_attention import (
     MultiHeadAttention,
@@ -33,8 +34,22 @@ from nemo.collections.asr.parts.utils.activations import Swish
 from nemo.collections.common.parts.utils import ModuleBlock, activation_registry, block_binds, build_module
 from nemo.core.classes.mixins import AccessMixin
 from nemo.core.classes.mixins.adapter_mixin_strategies import ResidualAddAdapterStrategy
+from nemo.core.utils.optional_libs import TRITON_AVAILABLE
 
-__all__ = ['ConformerConvolution', 'ConformerFeedForward', 'ConformerLayer', 'build_self_attention']
+if TRITON_AVAILABLE:
+    from nemo.collections.asr.parts.triton.activation_dropout import (
+        ACTIVATION_DROPOUT_DTYPES,
+        activation_dropout_linear,
+        fused_activation_name,
+    )
+
+__all__ = [
+    'ConformerConvolution',
+    'ConformerFeedForward',
+    'ConformerLayer',
+    'apply_dropout',
+    'build_self_attention',
+]
 
 
 def build_self_attention(
@@ -150,6 +165,10 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
         conv_kernel_size (int): kernel size for depthwise convolution in convolution module
         dropout (float): dropout probabilities for linear layers
         dropout_att (float): dropout probabilities for attention distributions
+        dropout_broadcast (bool): draw the masks of the feed-forward and residual dropouts once per sequence
+            over the feature axis and share them over the sequence's positions (`BroadcastDropout`),
+            instead of a mask per element; the attention dropout stays per element.
+            Defaults to False.
         use_bias (bool): Apply bias to all Linear and Conv1d layers from each ConformerLayer to improve activation flow and stabilize training of huge models.
             Defaults to True.
         feed_forward: block of both feed-forward modules, default `ConformerFeedForward`;
@@ -185,6 +204,8 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
         conv: ModuleBlock | None = None,
         self_attn: ModuleBlock | None = None,
         norm: ModuleBlock | None = None,
+        *,
+        dropout_broadcast=False,
     ):
         super(ConformerLayer, self).__init__()
 
@@ -198,10 +219,14 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
 
         norm = norm or LayerNorm
         feed_forward = feed_forward or ConformerFeedForward
+        ff_defaults = dict(d_model=d_model, d_ff=d_ff, dropout=dropout, use_bias=use_bias)
+        if dropout_broadcast:
+            # passed only when set, so a feed-forward block without the argument keeps working with the default
+            ff_defaults['dropout_broadcast'] = True
 
         # first feed forward module
         self.norm_feed_forward1 = build_module(norm, normalized_shape=d_model)
-        self.feed_forward1 = build_module(feed_forward, d_model=d_model, d_ff=d_ff, dropout=dropout, use_bias=use_bias)
+        self.feed_forward1 = build_module(feed_forward, **ff_defaults)
 
         # convolution module
         self.norm_conv = build_module(norm, normalized_shape=d_model)
@@ -239,9 +264,9 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
 
         # second feed forward module
         self.norm_feed_forward2 = build_module(norm, normalized_shape=d_model)
-        self.feed_forward2 = build_module(feed_forward, d_model=d_model, d_ff=d_ff, dropout=dropout, use_bias=use_bias)
+        self.feed_forward2 = build_module(feed_forward, **ff_defaults)
 
-        self.dropout = nn.Dropout(dropout)
+        self.dropout = BroadcastDropout(dropout) if dropout_broadcast else nn.Dropout(dropout)
         self.norm_out = build_module(norm, normalized_shape=d_model)
 
     def forward(self, x, att_mask=None, pos_emb=None, pad_mask=None, cache_last_channel=None, cache_last_time=None):
@@ -352,12 +377,12 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
 
         residual = x
         x = self.norm_feed_forward1(x)
-        x = self.feed_forward1(x)
-        residual = residual + self.dropout(x) * self.fc_factor
+        x = self._feed_forward_packed(self.feed_forward1, x, attention_context)
+        residual = residual + apply_dropout(self.dropout, x, attention_context) * self.fc_factor
 
         x = self.norm_self_att(residual)
         x = self.self_attn.forward_packed(x, attention_context, pos_emb=pos_emb)
-        residual = residual + self.dropout(x)
+        residual = residual + apply_dropout(self.dropout, x, attention_context)
 
         if self.is_adapter_available():
             pack_input = {
@@ -370,17 +395,32 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
 
         x = self.norm_conv(residual)
         x = self.conv.forward_packed(x, conv_layout)
-        residual = residual + self.dropout(x)
+        residual = residual + apply_dropout(self.dropout, x, attention_context)
 
         x = self.norm_feed_forward2(residual)
-        x = self.feed_forward2(x)
-        residual = residual + self.dropout(x) * self.fc_factor
+        x = self._feed_forward_packed(self.feed_forward2, x, attention_context)
+        residual = residual + apply_dropout(self.dropout, x, attention_context) * self.fc_factor
 
         x = self.norm_out(residual)
         if self.is_adapter_available():
             pack_input = {'x': x, 'loc': 'post'}
             x = self.forward_enabled_adapters(pack_input)['x']
         return x
+
+    def _feed_forward_packed(
+        self, feed_forward: nn.Module, x: torch.Tensor, context: PackedAttentionContext
+    ) -> torch.Tensor:
+        """Run a feed-forward block on packed states, with their packing where a broadcast dropout needs it.
+
+        That is with the layer's option, or for a block with a `BroadcastDropout` among its modules,
+        which therefore has to accept ``context``;
+        any other block receives the states alone, so one without the argument keeps working.
+        """
+        if isinstance(self.dropout, BroadcastDropout) or any(
+            isinstance(module, BroadcastDropout) for module in feed_forward.modules()
+        ):
+            return feed_forward(x, context=context)
+        return feed_forward(x)
 
     def sequence_packed_adapters_unsupported_reason(self) -> str | None:
         """Why ``forward_packed`` cannot run the enabled adapters of this layer, or None when it can.
@@ -701,9 +741,28 @@ class ConformerFeedForward(nn.Module):
         activation: the activation module, or its name in the activation registry
             (`swish`, `relu`, `gelu`, `squared_relu`, ...); default `Swish`
         use_bias: bias in both linear layers
+        dropout_broadcast: one dropout mask of width ``d_ff`` per sequence, shared by its positions
+            (`BroadcastDropout`), instead of a mask per element; default False.
+            Sequence-packed states ``(T_total, d_model)`` then need the packing ``context`` in ``forward``.
+
+    In training with dropout on CUDA, the activation, the dropout and the second linear layer run fused
+    (:mod:`nemo.collections.asr.parts.triton.activation_dropout`) for the activations the kernel implements:
+    the pre-activation is the one tensor of width ``d_ff`` saved for the backward,
+    instead of the activation output, the mask and the second linear layer's input.
+    The other activations, a replaced ``dropout`` or ``linear2`` module, a hook on ``activation``, ``dropout``
+    or ``linear2`` (the fused path does not call the three modules), evaluation (also of the dropout alone)
+    and other devices run the modules one after the other.
     """
 
-    def __init__(self, d_model, d_ff, dropout, activation: nn.Module | str = Swish(), use_bias=True):
+    def __init__(
+        self,
+        d_model,
+        d_ff,
+        dropout,
+        activation: nn.Module | str = Swish(),
+        use_bias=True,
+        dropout_broadcast: bool = False,
+    ):
         super(ConformerFeedForward, self).__init__()
         self.d_model = d_model
         self.d_ff = d_ff
@@ -712,15 +771,51 @@ class ConformerFeedForward(nn.Module):
         if isinstance(activation, str):
             activation = activation_registry[activation]()
         self.activation = activation
-        self.dropout = nn.Dropout(p=dropout)
+        self.dropout = BroadcastDropout(dropout) if dropout_broadcast else nn.Dropout(p=dropout)
         self.linear2 = nn.Linear(d_ff, d_model, bias=self.use_bias)
 
-    def forward(self, x):
+    def forward(self, x, context: PackedAttentionContext | None = None):
+        """
+        Args:
+            x: states ``(..., d_model)``; with ``dropout_broadcast`` padded states ``(..., T, d_model)``
+                or sequence-packed states ``(T_total, d_model)`` with their ``context``
+            context: the packing of sequence-packed states, read by the broadcast dropout only
+        """
         x = self.linear1(x)
+        fused_activation = self._fused_activation(x)
+        if fused_activation is not None:
+            broadcast = isinstance(self.dropout, BroadcastDropout)
+            packed = broadcast and context is not None
+            return activation_dropout_linear(
+                x,
+                fused_activation,
+                self.dropout.p,
+                self.linear2.weight,
+                self.linear2.bias,
+                broadcast=broadcast,
+                sequence_ids=context.sequence_ids if packed else None,
+                num_sequences=context.lengths.numel() if packed else None,
+            )
         x = self.activation(x)
-        x = self.dropout(x)
+        x = apply_dropout(self.dropout, x, context)
         x = self.linear2(x)
         return x
+
+    def _fused_activation(self, hidden: torch.Tensor) -> str | None:
+        """The kernel's name of the activation when the fused path applies to this hidden, else None."""
+        if not (TRITON_AVAILABLE and self.training and hidden.is_cuda and hidden.dtype in ACTIVATION_DROPOUT_DTYPES):
+            return None
+        # the fused path stands in for the plain modules only, not for a replaced dropout or linear layer
+        if type(self.dropout) not in (nn.Dropout, BroadcastDropout):
+            return None
+        if not (self.dropout.training and 0.0 < self.dropout.p < 1.0):
+            return None
+        if type(self.linear2) is not nn.Linear:
+            return None
+        # the fused path does not call the three modules, so their hooks would not run
+        if _has_hooks(self.activation) or _has_hooks(self.dropout) or _has_hooks(self.linear2):
+            return None
+        return fused_activation_name(self.activation)
 
     def reset_parameters_ff(self):
         ffn1_max = self.d_model**-0.5
@@ -731,6 +826,31 @@ class ConformerFeedForward(nn.Module):
             if self.use_bias:
                 nn.init.uniform_(self.linear1.bias, -ffn1_max, ffn1_max)
                 nn.init.uniform_(self.linear2.bias, -ffn2_max, ffn2_max)
+
+
+def _has_hooks(module: nn.Module) -> bool:
+    """Whether calling the module runs any hook, of the module or global: the condition of ``nn.Module.__call__``."""
+    module_hooks = torch.nn.modules.module
+    return bool(
+        module._forward_hooks
+        or module._forward_pre_hooks
+        or module._backward_hooks
+        or module._backward_pre_hooks
+        or module_hooks._global_forward_hooks
+        or module_hooks._global_forward_pre_hooks
+        or module_hooks._global_backward_hooks
+        or module_hooks._global_backward_pre_hooks
+    )
+
+
+def apply_dropout(dropout: nn.Module, x: torch.Tensor, context: PackedAttentionContext | None) -> torch.Tensor:
+    """Apply a dropout module to states, passing the packing of sequence-packed states to a `BroadcastDropout`.
+
+    ``torch.nn.Dropout`` and other modules take the states alone.
+    """
+    if isinstance(dropout, BroadcastDropout):
+        return dropout(x, context)
+    return dropout(x)
 
 
 class _UtteranceValuePerToken(torch.autograd.Function):

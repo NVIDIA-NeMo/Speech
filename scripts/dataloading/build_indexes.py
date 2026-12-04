@@ -395,11 +395,14 @@ def discover(
         # Untyped source (``cuts_path``, ``shar_path``, ``manifest_filepath``, ``input_cfg``) or a wrapper
         # such as a full dataloader config: index its sources, then walk its other values.
         _discover_keys(entry, jobs, indexes_root, data_blend_dir)
-        if isinstance(noise := entry.get("noise_path"), (str, Path)):
-            # The loader reads a string noise_path without indexes_root.
+        # The loader reads noise_path without the parent's indexes_root; a dict may set its own.
+        noise = entry.get("noise_path")
+        if isinstance(noise, (str, Path)):
             _discover_keys(_noise_path_source(noise), jobs, None, data_blend_dir)
+        elif noise is not None:
+            discover(noise, jobs, None, data_blend_dir=data_blend_dir)
         for key, v in entry.items():
-            if key not in _SOURCE_KEYS:
+            if key not in _SOURCE_KEYS and key != "noise_path":
                 discover(v, jobs, indexes_root, data_blend_dir=data_blend_dir)
         return
 

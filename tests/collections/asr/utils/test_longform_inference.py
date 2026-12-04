@@ -931,7 +931,11 @@ def _aed_config(**kwargs):
     from nemo.collections.asr.models.aed_multitask_models import MultiTaskTranscriptionConfig
 
     return MultiTaskTranscriptionConfig(
-        chunking=ChunkingConfig(chunk_size=0.4, context_size=0.1), verbose=False, batch_size=2, **kwargs
+        chunking=ChunkingConfig(chunk_size=0.4, context_size=0.1),
+        verbose=False,
+        batch_size=2,
+        num_workers=0,
+        **kwargs,
     )
 
 
@@ -977,6 +981,7 @@ def test_aed_adapter_accepts_wrapped_and_unset_prompt_languages():
         chunking=ChunkingConfig(chunk_size=0.4, context_size=0.1),
         prompt={'source_lang': '<|de|>', 'target_lang': None},
         verbose=False,
+        num_workers=0,
     )
     result = _AlignedAEDModel().transcribe(torch.ones(11), override_config=config)[0]
     assert result.text.split() == ['ja'] * 11

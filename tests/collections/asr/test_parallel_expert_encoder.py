@@ -3222,8 +3222,8 @@ def test_capture_survives_garbage_collection_of_leaked_graphs():
     del leaked_graph, leaked
 
     def churn_allocations_while_capturing():
+        assert not gc.isenabled()
         if torch.cuda.is_current_stream_capturing():
-            assert not gc.isenabled()
             for _ in range(100_000):
                 cycle = []
                 cycle.append(cycle)
@@ -3233,6 +3233,55 @@ def test_capture_survives_garbage_collection_of_leaked_graphs():
     assert gc.isenabled()
     graph.replay()
     torch.testing.assert_close(out, x * 2)
+
+
+@pytest.mark.unit
+@pytest.mark.gpu
+@pytest.mark.parametrize("gc_enabled", [False, True])
+def test_capture_restores_garbage_collection_after_warmup_failure(gc_enabled: bool):
+    """A failed warmup must restore the caller's garbage-collection setting."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    previous = gc.isenabled()
+    (gc.enable if gc_enabled else gc.disable)()
+
+    def fail_warmup():
+        assert not gc.isenabled()
+        raise ValueError("warmup failed")
+
+    try:
+        with pytest.raises(ValueError, match="warmup failed"):
+            capture_cuda_graph(fail_warmup)
+        assert gc.isenabled() == gc_enabled
+    finally:
+        (gc.enable if previous else gc.disable)()
+
+
+@pytest.mark.unit
+@pytest.mark.gpu
+@pytest.mark.parametrize("capture_fails", [False, True])
+@pytest.mark.parametrize("gc_enabled", [False, True])
+def test_encoder_capture_restores_garbage_collection(monkeypatch, capture_fails: bool, gc_enabled: bool):
+    """The whole capture sequence defers collection and restores it on success or failure."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    runner, _, _ = _long_audio_runner(long_audio=False)
+    observed = []
+
+    def capture(n_feat, dtype):
+        observed.append(gc.isenabled())
+        if capture_fails:
+            raise ValueError("capture failed")
+
+    monkeypatch.setattr(runner, "_capture_all", capture)
+    previous = gc.isenabled()
+    (gc.enable if gc_enabled else gc.disable)()
+    try:
+        assert runner._capture_or_disable(_MEL_FEATURES, torch.float32) == (not capture_fails)
+        assert observed == [False]
+        assert gc.isenabled() == gc_enabled
+    finally:
+        (gc.enable if previous else gc.disable)()
 
 
 @pytest.mark.unit

@@ -101,24 +101,23 @@ def capture_cuda_graph(fn: Callable[[], Any], pool=None) -> tuple[torch.cuda.CUD
     Capture ``fn()`` into a CUDA graph and return the graph with the outputs of the captured call.
 
     ``fn`` first runs once eagerly on a side stream, so lazy initialization (compilation, autotuning, library
-    workspaces) happens outside the capture, and garbage collection is paused during the capture. Every replay of the
-    graph rewrites the returned outputs in place.
+    workspaces) happens outside the capture. Garbage collection is paused through warmup and capture. Each replay
+    rewrites the returned outputs in place.
 
     Args:
         fn: Callable to capture; it reads its inputs from tensors that callers update before each replay.
         pool: Optional memory pool handle shared with other graphs (``torch.cuda.graph_pool_handle()``).
     """
-    side = torch.cuda.Stream()
-    side.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(side):
-        fn()
-    torch.cuda.current_stream().wait_stream(side)
-    graph = torch.cuda.CUDAGraph()
-    # A garbage collection during the capture can destroy unreachable CUDAGraph objects, and destroying a graph while
-    # another one is being captured invalidates the capture.
+    # Graph destruction can release a shared pool while side-stream work still uses it.
     gc_was_enabled = gc.isenabled()
     gc.disable()
     try:
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            fn()
+        torch.cuda.current_stream().wait_stream(side)
+        graph = torch.cuda.CUDAGraph()
         with _unlimited_block_splitting(), torch.cuda.graph(graph, pool=pool):
             outputs = fn()
     finally:

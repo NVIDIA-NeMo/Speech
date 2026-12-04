@@ -169,13 +169,26 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         avoid triggering FSDP2 pre-forward hooks (which lazily initialize the
         child before the root LLM module, causing a ``RuntimeError``).
 
-        When the weight is a sharded ``DTensor`` (FSDP2), we ``full_tensor()``
-        it first to all-gather the complete embedding table — the same operation
-        FSDP2 performs inside the LLM's forward pass.
+        A sharded ``DTensor`` weight (FSDP2) is gathered whole first. FSDP2 does not reduce the gradient of a
+        weight read outside the LLM's forward, so the gather combines the data-parallel ranks' gradients itself,
+        as for the LM head in fused linear cross-entropy.
         """
         weight = self.embed_tokens.weight
         if isinstance(weight, DTensor):
-            weight = weight.full_tensor()
+            dp_group = self._get_moe_dp_group()
+            dp_size = dp_group.size() if dp_group is not None else 1
+            if dp_size > 1 and dp_size == weight.device_mesh.size():
+                from nemo_automodel.components.loss.linear_ce_base import LinearCrossEntropy
+
+                weight = LinearCrossEntropy.materialize_lm_weight(weight, grad_reduce_group=dp_group)
+            elif dp_size > 1 and weight.requires_grad and torch.is_grad_enabled():
+                raise NotImplementedError(
+                    "Training the LLM's input embedding needs its weight sharded over the data-parallel ranks only "
+                    f"(data-parallel size {dp_size}, weight mesh size {weight.device_mesh.size()}). Freeze the "
+                    "embedding or train without tensor parallelism."
+                )
+            else:
+                weight = weight.full_tensor()
         return torch.nn.functional.embedding(input_ids, weight)
 
     def _lm_head_weight(self) -> torch.Tensor:

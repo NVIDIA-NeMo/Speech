@@ -45,8 +45,8 @@ from nemo.collections.asr.parts.turbo_transducer.rnnt_consistency import Consist
 from nemo.collections.asr.parts.utils.asr_batching import get_semi_sorted_batch_sampler
 from nemo.collections.asr.parts.utils.longform_inference import (
     ChunkingConfig,
+    join_chunk_words,
     resolve_chunking,
-    select_chunk_words,
     words_to_hypothesis,
 )
 from nemo.collections.asr.parts.utils.rnnt_utils import Hypothesis
@@ -1141,8 +1141,7 @@ class EncDecRNNTModel(ASRModel, ASRModuleMixin, RNNTRestartMixin, ExportableEncD
             outputs['encoded'], outputs['encoded_len'], return_hypotheses=True
         )
         hyps = process_timestamp_outputs(hyps, self.encoder.subsampling_factor, self.cfg.preprocessor.window_stride)
-        sample_rate = int(self.cfg.sample_rate)
-        return [select_chunk_words(hyp.timestamp['word'], chunk, sample_rate) for hyp, chunk in zip(hyps, chunks)]
+        return [hyp.timestamp['word'] for hyp in hyps]
 
     def _transcribe_chunk_finalize(self, parts, chunks, frame_samples, trcfg):
         decoding = self._transcribe_chunk_decoding(trcfg)
@@ -1151,7 +1150,7 @@ class EncDecRNNTModel(ASRModel, ASRModuleMixin, RNNTRestartMixin, ExportableEncD
         else:
             label_ids = {label: i for i, label in decoding.labels_map.items()}
             text_to_ids = lambda text: [label_ids[c] for c in text if c in label_ids]
-        words = [word for part in parts for word in part]
+        words = join_chunk_words(parts, chunks, int(self.cfg.sample_rate))
         frame_seconds = frame_samples / self.cfg.sample_rate
         return words_to_hypothesis(words, text_to_ids, frame_seconds, trcfg.timestamps, decoding.segment_seperators)
 

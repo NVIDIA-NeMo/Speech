@@ -158,7 +158,9 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         conv_kernel_size (int): the size of the convolutions in the convolutional modules
             Defaults to 31.
         conv_norm_type (str): the type of the normalization in the convolutional modules
-            Defaults to 'batch_norm'.
+            Defaults to 'batch_norm', whose training statistics include the padded frames of the batch;
+            'masked_batch_norm' takes them from the valid frames only and uses the same checkpoint state;
+            the trainer's `sync_batchnorm` and the batch norm freeze of adapter fine-tuning do not reach it.
         conv_context_size (list): it can be"causal" or a list of two integers
             while `conv_context_size[0]+conv_context_size[1]+1==conv_kernel_size`.
             `None` means `[(conv_kernel_size-1)//2`, `(conv_kernel_size-1)//2]`, and 'causal' means

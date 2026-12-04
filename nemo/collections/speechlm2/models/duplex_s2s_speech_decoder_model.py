@@ -45,6 +45,7 @@ from nemo.collections.speechlm2.parts.precision import fp32_precision
 from nemo.collections.speechlm2.parts.pretrained import load_pretrained_hf, setup_audio_codec, setup_speech_encoder
 from nemo.collections.speechlm2.parts.text_utils import tokens_to_str
 from nemo.core.neural_types import AudioSignal, LabelsType, LengthsType, NeuralType
+from nemo.core.utils.lightning_utils import read_batch
 from nemo.lightning.callback_group import with_model_init_callbacks
 from nemo.lightning.speech_throughput import register_throughput_policy
 from nemo.utils import logging
@@ -288,7 +289,12 @@ class DuplexS2SSpeechDecoderModel(LightningModule, HFHubMixin):
             "loss_mask": loss_mask,
         }
 
-    def training_step(self, batch: dict, batch_idx: int):
+    def training_step(self, dataloader_iter):
+        # Taking ``dataloader_iter`` stops Lightning from prefetching, so a stateful dataloader resumes exactly.
+        batch, batch_idx = read_batch(dataloader_iter, self)
+        return self._training_step_batch(batch, batch_idx)
+
+    def _training_step_batch(self, batch: dict, batch_idx: int):
         for m in (self.perception.preprocessor, self.perception.encoder, self.llm, self.speech_generation):
             if is_frozen(m):
                 m.eval()
@@ -328,7 +334,8 @@ class DuplexS2SSpeechDecoderModel(LightningModule, HFHubMixin):
             "num_frames": num_frames.to(torch.float32),  # avoid warning
             "padding_ratio": num_frames / (B * T),
         }
-        self.log_dict(ans, on_step=True)
+        # Lightning can't infer batch_size in ``dataloader_iter`` mode.
+        self.log_dict(ans, on_step=True, batch_size=B)
         return ans
 
     def on_train_epoch_start(self) -> None:

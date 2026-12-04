@@ -49,7 +49,11 @@ model:
   # ranks run a single loop; gradients flow through the last loop only. Inference uses the config's
   # n_recurrent_loops (2), or the loop count a server overrides.
   automodel_kwargs:
-    loop_schedule: {max_loops: 4, one_loop_rank_fraction: 0.1, sampler: hash}
+    loop_schedule:
+      _target_: nemo_automodel.components.models.dory.LoopSchedule
+      max_loops: 4
+      one_loop_rank_fraction: 0.1
+      sampler: hash
     truncation_depth: 1
     # Ranks run different loop counts, so the recurrent block (blocks 16-55) must live in the root FSDP unit.
     fsdp_root_layers: 16-55

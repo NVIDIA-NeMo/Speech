@@ -564,7 +564,7 @@ def read_share_gpt_webdataset_as_conversation(config) -> tuple[CutSet, bool]:
 
 def _resolve_shar_inputs(path: Union[str, Path], only_metadata: bool) -> dict:
     if only_metadata:
-        return dict(fields={"cuts": sorted(Path(path).glob("cuts.*"))})
+        return dict(fields={"cuts": sorted(p for p in Path(path).glob("cuts.*") if p.suffix != ".idx")})
     else:
         return dict(in_dir=path)
 
@@ -884,7 +884,8 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
 
         indexes_root = config.get("indexes_root", None)
         from_file_kwargs = {"indexed": config.get("indexed", None)}
-        if from_file_kwargs["indexed"]:
+        # Lhotse reads indexed when indexed=None and an index path is given.
+        if from_file_kwargs["indexed"] or (from_file_kwargs["indexed"] is None and indexes_root is not None):
             require_prebuilt_indexes([path], indexes_root)
         if indexes_root is not None:
             from_file_kwargs["index_path"] = index_file_path(path, indexes_root)

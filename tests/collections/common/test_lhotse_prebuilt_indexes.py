@@ -203,3 +203,53 @@ def test_tar_reader_auto_create_index_false_requires_prebuilt_index(nemo_tarred_
     create_nemo_tar_index(tar, idx)
     reader = IndexedTarMemberReader(tar, idx_path=idx, auto_create_index=False)
     assert [reader[i][0] for i in range(len(reader))] == [f"{i}.wav" for i in range(4)]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("form", ["scalar", "list", "weighted"])
+def test_metadata_only_shar_reads_prebuilt_indexes(shar_dir, form):
+    from nemo.collections.common.data.lhotse.cutset import read_cutset_from_config
+
+    shar_path = {"scalar": str(shar_dir), "list": [str(shar_dir)], "weighted": [[str(shar_dir), 1.0]]}[form]
+    cfg = OmegaConf.create(
+        {"shar_path": shar_path, "metadata_only": True, "indexed": True, "force_finite": True, "shard_seed": 0}
+    )
+    with pytest.raises(MissingIndexError):
+        read_cutset_from_config(cfg)
+
+    for f in shar_dir.glob("cuts.*.jsonl"):
+        create_jsonl_index(f)
+    cuts, _ = read_cutset_from_config(cfg)
+    assert sorted(c.id for c in cuts) == sorted(c.id for c in CutSet.from_shar(in_dir=shar_dir))
+    assert not list(shar_dir.glob("*.idx.idx"))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("indexed", ["omitted", None])
+def test_cuts_path_with_indexes_root_requires_prebuilt_index(lhotse_path, tmp_path, indexed):
+    # Lhotse reads indexed when indexed is unset and an index path is given.
+    from nemo.collections.common.data.lhotse.cutset import read_cutset_from_config
+
+    idx_root = tmp_path / "idx_root"
+    cfg = {"cuts_path": str(lhotse_path), "indexes_root": str(idx_root)}
+    if indexed != "omitted":
+        cfg["indexed"] = indexed
+    cfg = OmegaConf.create(cfg)
+    with pytest.raises(MissingIndexError):
+        read_cutset_from_config(cfg)
+    assert not idx_root.exists() and not lhotse_path.with_name(lhotse_path.name + ".idx").exists()
+
+    create_jsonl_index(lhotse_path, output_path=index_file_path(lhotse_path, str(idx_root)))
+    cuts, _ = read_cutset_from_config(cfg)
+    assert cuts.is_indexed and len(cuts) == 20
+
+
+@pytest.mark.unit
+def test_cuts_path_indexed_false_streams_without_index(lhotse_path, tmp_path):
+    from nemo.collections.common.data.lhotse.cutset import read_cutset_from_config
+
+    idx_root = tmp_path / "idx_root"
+    cfg = OmegaConf.create({"cuts_path": str(lhotse_path), "indexes_root": str(idx_root), "indexed": False})
+    cuts, _ = read_cutset_from_config(cfg)
+    assert not cuts.is_indexed and len(list(cuts)) == 20
+    assert not idx_root.exists()

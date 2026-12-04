@@ -241,6 +241,11 @@ _TRANSFORM_TYPES = frozenset(
     }
 )
 
+# Keys handled by ``_discover_keys``.
+_SOURCE_KEYS = frozenset(
+    {"cuts_path", "shar_path", "manifest_filepath", "tarred_audio_filepaths", "paths", "input_cfg"}
+)
+
 # Types that index nothing on their own.
 _NO_INDEX_TYPES = frozenset({"txt", "txt_pair", "parquet", "multi_speaker_simulator"})
 
@@ -387,9 +392,15 @@ def discover(
 
     typ = entry.get("type")
     if typ is None:
-        # Top-level wrapper (``input_cfg: [...]``) — recurse into every value.
-        for v in entry.values():
-            discover(v, jobs, indexes_root, data_blend_dir=data_blend_dir)
+        # Untyped source (``cuts_path``, ``shar_path``, ``manifest_filepath``, ``input_cfg``) or a wrapper
+        # such as a full dataloader config: index its sources, then walk its other values.
+        _discover_keys(entry, jobs, indexes_root, data_blend_dir)
+        if isinstance(noise := entry.get("noise_path"), (str, Path)):
+            # The loader reads a string noise_path without indexes_root.
+            _discover_keys(_noise_path_source(noise), jobs, None, data_blend_dir)
+        for key, v in entry.items():
+            if key not in _SOURCE_KEYS:
+                discover(v, jobs, indexes_root, data_blend_dir=data_blend_dir)
         return
 
     if typ in _NO_INDEX_TYPES:
@@ -468,6 +479,16 @@ def discover(
 
     # Unknown type — nothing to do.
     return
+
+
+def _noise_path_source(noise_path) -> dict:
+    """Map a string ``noise_path`` to its source key, like ``guess_parse_cutset()`` does."""
+    noise_path = str(noise_path)
+    if noise_path.endswith(".yaml"):
+        return {"input_cfg": noise_path}
+    if noise_path.endswith((".jsonl", ".jsonl.gz")):
+        return {"cuts_path": noise_path}
+    return {"manifest_filepath": noise_path}
 
 
 def _discover_shar(shar_path, jobs: list[IndexJob], indexes_root: Optional[str]) -> None:

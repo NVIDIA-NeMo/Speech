@@ -102,6 +102,53 @@ def test_build_indexes_covers_nemo_sft_jsonl(tmp_path, use_indexes_root):
     assert len(list(NeMoSFTJsonlAdapter(paths=str(data), indexed=False))) == 2
 
 
+@pytest.mark.parametrize("source", ["manifest_filepath", "cuts_path", "shar_path", "noise_dict", "noise_str"])
+def test_build_indexes_covers_untyped_configs(tmp_path, source):
+    # The loader accepts configs without ``type``; the builder must find their indexes too.
+    from lhotse import CutSet
+    from lhotse.testing.dummies import DummyManifest
+
+    from nemo.collections.common.data.lhotse.cutset import guess_parse_cutset, read_cutset_from_config
+    from nemo.collections.common.data.lhotse.indexed_adapters import MissingIndexError
+
+    cuts = DummyManifest(CutSet, begin_id=0, end_id=2, with_data=False)
+    lhotse_path = tmp_path / "cuts.jsonl"
+    cuts.to_file(lhotse_path)
+    nemo_path = tmp_path / "manifest.json"
+    nemo_path.write_text("".join(json.dumps({"audio_filepath": f"{i}.wav", "duration": 1.0}) + "\n" for i in range(2)))
+    shar_dir = tmp_path / "shar"
+    shar_dir.mkdir()
+    (shar_dir / "cuts.000000.jsonl").write_text(lhotse_path.read_text())
+
+    data = {"manifest_filepath": nemo_path, "cuts_path": lhotse_path, "shar_path": shar_dir}
+    if source.startswith("noise"):
+        noise = {"cuts_path": str(lhotse_path), "indexed": True} if source == "noise_dict" else str(lhotse_path)
+        config = {"manifest_filepath": str(nemo_path), "noise_path": noise}
+
+        def load():
+            loaded = guess_parse_cutset(noise, force_finite=True)
+            assert loaded.is_indexed
+            return loaded
+
+    else:
+        config = {source: str(data[source]), "indexed": True, "force_finite": True, "shard_seed": 0}
+        if source == "shar_path":
+            config["metadata_only"] = True
+
+        def load():
+            return read_cutset_from_config(OmegaConf.create(config))[0]
+
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump(config))
+    if source != "noise_str":  # a string noise_path streams until its index exists
+        with pytest.raises(RuntimeError if source == "noise_dict" else MissingIndexError):
+            load()
+
+    result = CliRunner().invoke(build_indexes.main, ["--executor", "thread", str(config_path)])
+    assert result.exit_code == 0, result.output
+    assert len(load()) == 2
+
+
 def _write_nested_data_blend(tmp_path: Path) -> tuple[Path, Path, Path]:
     blend_dir = tmp_path / "blend"
     blend_dir.mkdir()

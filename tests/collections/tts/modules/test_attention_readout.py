@@ -20,6 +20,186 @@ from nemo.collections.tts.modules.attention_alignment import (
 pytestmark = pytest.mark.unit
 
 
+def _causal_head(chunk=128, **kwargs):
+    head = AttentionReadout(2, 2, 8, query_chunk_size=chunk, readout_type='causal_encoder', **kwargs)
+    with torch.no_grad():
+        head.up.weight.normal_(std=0.3)
+    return head
+
+
+def _encoder_request(rows, keys=(0, 1), observations=None, cache=None, context=None, detach=True):
+    turn = AttentionAlignmentTurn(
+        0,
+        torch.tensor(rows),
+        torch.tensor(keys),
+        torch.zeros(len(rows), dtype=torch.long),
+        observation_positions=None if observations is None else torch.tensor(observations),
+    )
+    return AttentionReadoutRequest([turn], encoder_cache=cache, text_context=context, detach_inputs=detach)
+
+
+def _encoder_evidence(positions, keys=(0, 1)):
+    values = torch.randn(4, len(positions), len(keys) + 1).softmax(-1)
+    visible = torch.cat(
+        (torch.tensor(keys)[None] <= torch.tensor(positions)[:, None], torch.ones(len(positions), 1).bool()), dim=1
+    )
+    values = values * visible
+    return values / values.sum(-1, keepdim=True)
+
+
+def test_pointwise_default_keeps_the_original_parameters_and_outputs():
+    head = AttentionReadout(2, 2, 8)
+    explicit = AttentionReadout(2, 2, 8, readout_type='pointwise')
+    explicit.load_state_dict(head.state_dict(), strict=True)
+    values = _encoder_evidence(range(4, 10))
+    torch.testing.assert_close(head((values,))[0], explicit((values,))[0], rtol=0, atol=0)
+    assert not any(key.startswith('encoder.') for key in head.state_dict())
+
+
+@pytest.mark.parametrize('options', [dict(readout_type='future'), dict(encoder_layers=0), dict(encoder_kernel_size=0)])
+def test_causal_encoder_configuration_is_validated(options):
+    with pytest.raises(ValueError):
+        AttentionReadout(2, 2, 8, **options)
+
+
+def test_causal_encoder_uses_history_without_future_frames_or_teacher_targets():
+    torch.manual_seed(101)
+    head = _causal_head()
+    evidence = _encoder_evidence(range(4, 13))
+    request = _encoder_request(range(4, 13))
+    expected = head((evidence,), request)[0]
+    changed = evidence.clone()
+    changed[:, 5:] = _encoder_evidence(range(9, 13))
+    observed = head((changed,), request)[0]
+    torch.testing.assert_close(observed[:5], expected[:5], rtol=0, atol=0)
+    assert not torch.allclose(observed[5:], expected[5:])
+    changed = evidence.clone()
+    changed[:, 0] = changed[:, 0].flip(-1)
+    observed = head((changed,), request)[0]
+    assert not torch.allclose(observed[1:3], expected[1:3])
+    torch.testing.assert_close(observed[head.encoder_receptive_field + 1 :], expected[5:], rtol=0, atol=0)
+    request.turns[0].token_indices.fill_(1)
+    torch.testing.assert_close(head((evidence,), request)[0], expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize('chunk', [1, 3, 128])
+def test_causal_encoder_keeps_dense_unsupervised_history_and_chunk_gradients(chunk):
+    torch.manual_seed(102)
+    reference = _causal_head()
+    head = _causal_head(chunk)
+    head.load_state_dict(reference.state_dict())
+    evidence = _encoder_evidence(range(4, 16)).requires_grad_()
+    copy = evidence.detach().clone().requires_grad_()
+    full_request = _encoder_request(range(4, 16))
+    sparse_request = _encoder_request((7, 15), observations=range(4, 16))
+    expected = reference((evidence,), full_request)[0][[3, 11]]
+    actual = head((copy,), sparse_request)[0]
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+    expected[:, 0].sum().backward()
+    actual[:, 0].sum().backward()
+    torch.testing.assert_close(copy.grad, evidence.grad, rtol=1e-4, atol=1e-6)
+    assert copy.grad[:, 2].abs().sum() > 0
+    for (_, first), (_, second) in zip(reference.named_parameters(), head.named_parameters()):
+        if first.grad is not None:
+            torch.testing.assert_close(second.grad, first.grad, rtol=1e-4, atol=1e-6)
+
+
+def test_causal_encoder_preserves_absolute_gaps_and_bounds_streaming_history():
+    torch.manual_seed(103)
+    head = _causal_head(chunk=2)
+    full = _encoder_evidence(range(10, 17))
+    full[:, 2:5] = 0
+    rows = (10, 11, 15, 16)
+    indices = [0, 1, 5, 6]
+    expected = head((full,), _encoder_request(range(10, 17)))[0][indices]
+    actual = head((full[:, indices],), _encoder_request(rows))[0]
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+    cache = {}
+    with torch.no_grad():
+        observed = torch.cat(
+            [
+                head((full[:, index : index + 1],), _encoder_request((row,), cache=cache))[0]
+                for row, index in zip(rows, indices)
+            ]
+        )
+        torch.testing.assert_close(observed, expected, rtol=1e-5, atol=1e-6)
+        late = _encoder_evidence((10**9,))
+        actual = head((late,), _encoder_request((10**9,), cache=cache))[0]
+        expected = head((late,), _encoder_request((10**9,)))[0]
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+    assert next(iter(cache.values()))['values'].size(1) <= head.encoder_receptive_field
+
+
+def test_causal_streaming_matches_full_with_new_text_keys_context_and_blank_history():
+    torch.manual_seed(104)
+    head = _causal_head(use_context_conditioning=True, context_dim=5)
+    with torch.no_grad():
+        head.context_up.weight.normal_(std=0.2)
+    context = torch.randn(1, 5)
+    keys = (0, 3, 6)
+    evidence = _encoder_evidence(range(9), keys)
+    cache = {}
+    with torch.no_grad():
+        request = head.prepare_request(_encoder_request(range(9), keys, context=context))
+        expected = head((evidence,), request)[0]
+        for position in range(9):
+            available = tuple(key for key in keys if key <= position)
+            columns = list(range(len(available))) + [-1]
+            request = head.prepare_request(_encoder_request((position,), available, cache=cache, context=context))
+            actual = head((evidence[:, position : position + 1, columns],), request)[0]
+            torch.testing.assert_close(actual[0], expected[position, columns], rtol=1e-5, atol=1e-6)
+            assert expected[position, len(available) : -1].sum() == 0
+
+
+def test_causal_encoder_can_recover_native_zero_text_mass_but_cannot_see_future_keys():
+    head = _causal_head()
+    evidence = torch.zeros(4, 3, 4)
+    evidence[..., -1] = 1
+    request = _encoder_request((2, 3, 4), keys=(0, 3, 5))
+    values = head((evidence,), request)[0]
+    assert torch.all(values[:, 0] > 0)
+    assert values[0, 1] == 0 and values[1, 1] > 0
+    assert torch.all(values[:, 2] == 0)
+    torch.testing.assert_close(values.sum(-1), torch.ones(3))
+
+
+@pytest.mark.parametrize('detach', [False, True])
+@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
+def test_causal_encoder_and_context_train_while_respecting_backbone_detachment(detach, dtype):
+    torch.manual_seed(105)
+    head = _causal_head(use_context_conditioning=True, context_dim=5).to(dtype)
+    context = torch.randn(1, 5, dtype=dtype, requires_grad=True)
+    request = head.prepare_request(_encoder_request((5, 7), observations=range(8), context=context, detach=detach))
+    qks = [
+        (
+            torch.randn(1, 2, 8, 4, dtype=dtype, requires_grad=True),
+            torch.randn(1, 2, 8, 4, dtype=dtype, requires_grad=True),
+        )
+        for _ in range(2)
+    ]
+    features = torch.cat([collect_attention_readout(q, k, request)[0] for q, k in qks])
+    loss, _ = attention_readout_loss(head((features,), request), request)
+    loss.backward()
+    assert all(parameter.grad is not None and torch.isfinite(parameter.grad).all() for parameter in head.parameters())
+    assert (context.grad is None) is detach
+    assert all((tensor.grad is None) is detach for pair in qks for tensor in pair)
+
+
+def test_causal_encoder_streaming_cache_is_inference_only_and_resets_between_responses():
+    head = _causal_head()
+    session = StreamingTimestampSession(1, 0.08, 1)
+    session.register_text(0, 0, 10)
+    request = session.make_readout_request(0)
+    evidence = torch.full((4, 1, 2), 0.5)
+    with pytest.raises(ValueError, match='without gradients'):
+        head((evidence,), request)
+    with torch.no_grad():
+        head((evidence,), request)
+    assert session._encoder_cache
+    session.reset_turn(0)
+    assert not session._encoder_cache
+
+
 def _composed_head(layers=2, chunk=128):
     head = AttentionReadout(
         layers, 2, 8, query_chunk_size=chunk, use_attention_composition=True, composition_num_routes=1

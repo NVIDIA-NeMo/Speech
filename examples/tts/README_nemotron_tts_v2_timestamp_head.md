@@ -213,6 +213,33 @@ There is no additional audio lookahead. `use_qk_adapters` and
 `use_attended_values` remain optional; the composed paths use native maps even
 when those representation adapters are enabled.
 
+### Causal encoder readout
+
+Select a causal temporal encoder to learn from sequences of native and composed
+attention evidence:
+
+```bash
+++model.use_attention_readout=true \
+++model.attention_readout.use_attention_composition=true \
+++model.attention_readout.use_context_conditioning=true \
+++model.attention_readout.readout_type=causal_encoder \
+++model.attention_readout.encoder_layers=2 \
+++model.attention_readout.encoder_kernel_size=3 \
+++model.attention_readout.detach_inputs=true
+```
+
+`readout_type` defaults to `pointwise`, preserving the existing readout. The
+`causal_encoder` variant combines evidence from the current and preceding
+readout queries. `encoder_layers` and `encoder_kernel_size` control its temporal
+capacity, and `hidden_size` controls its width. It reuses the context-text
+conditioning, composition routes, ASR word-span loss, and validation figures.
+
+Streaming inference retains the encoder history in the timestamp session and
+clears it when the response is reset. It requires no future audio. Use the
+existing `drain_timestamp_frames` and `drain_timestamp_events` APIs to consume
+incremental results. The ASR teacher supplies training and validation targets;
+streaming inference runs the readout from the TTS model's attention evidence.
+
 ### Language-conditioned head selection
 
 Enable per-head projections and language-dependent source-head gates in the

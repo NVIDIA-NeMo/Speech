@@ -900,6 +900,17 @@ class NemotronTTSModel(NemotronTTSBase):
                         (phoneme_positions or {}).get((sample, target['turn_index'])) if for_readout else None
                     ),
                     **(
+                        {
+                            'observation_positions': torch.arange(
+                                int(target['key_positions'][0]) + contexts[sample],
+                                target['end_frame'] + delays[sample],
+                                device=device,
+                            )
+                        }
+                        if for_readout and settings.get('readout_type', 'pointwise') == 'causal_encoder'
+                        else {}
+                    ),
+                    **(
                         {'band_width': mask['start_band_width' if at_start else 'band_width']}
                         if use_mask and not for_readout
                         else {}

@@ -41,6 +41,8 @@ class AttentionAlignmentTurn:
     mass on the word, leaving its distribution among BPE keys unrestricted.
     An optional ``band_width`` adds Gaussian falloff outside that span and
     permits a soft forward prior using the same unnormalized band weights.
+    ``observation_positions`` optionally includes unsupervised frames consumed
+    by the causal readout before selecting ``query_positions`` for its output.
     """
 
     batch_index: int
@@ -51,6 +53,7 @@ class AttentionAlignmentTurn:
     band_width: float | None = None
     language: str | None = None
     intermediate_positions: torch.Tensor | None = None
+    observation_positions: torch.Tensor | None = None
 
 
 @dataclass
@@ -137,6 +140,7 @@ class AttentionReadoutRequest:
     context_biases: torch.Tensor | None = None
     composition_path_weights: tuple = ()
     composition_layer_weights: tuple = ()
+    encoder_cache: dict | None = None
 
     def __post_init__(self):
         if type(self.detach_inputs) is not bool:
@@ -149,6 +153,8 @@ class AttentionReadoutRequest:
             raise ValueError('use_attention_composition must be a boolean')
         if self.composition_cache is not None and not isinstance(self.composition_cache, dict):
             raise ValueError('composition_cache must be a dictionary or null')
+        if self.encoder_cache is not None and not isinstance(self.encoder_cache, dict):
+            raise ValueError('encoder_cache must be a dictionary or null')
 
 
 def collect_attention_readout(
@@ -207,7 +213,12 @@ def collect_attention_readout(
             for field in (turn.query_positions, turn.key_positions)
         ):
             raise ValueError('Attention readout positions must be 1D integer tensors')
-        rows = turn.query_positions.to(query.device).long()
+        observed = turn.query_positions if turn.observation_positions is None else turn.observation_positions
+        if observed.ndim != 1 or observed.dtype not in (torch.int32, torch.int64):
+            raise ValueError('Attention readout observations must be a 1D integer tensor')
+        rows = observed.to(query.device).long()
+        if torch.any(rows[1:] <= rows[:-1]):
+            raise ValueError('Attention readout observations must be distinct and increasing')
         keys = turn.key_positions.to(query.device).long()
         if rows.ndim != 1 or keys.ndim != 1 or torch.any(keys < 0) or torch.any(keys >= key.size(2)):
             raise ValueError('Attention readout positions must be 1D and keys within the physical cache')
@@ -294,6 +305,9 @@ class AttentionReadout(nn.Module):
         context_dim=None,
         context_hidden_size=32,
         composition_num_routes=4,
+        readout_type='pointwise',
+        encoder_layers=2,
+        encoder_kernel_size=3,
     ):
         super().__init__()
         for name, value in (
@@ -302,9 +316,15 @@ class AttentionReadout(nn.Module):
             ('hidden_size', hidden_size),
             ('query_chunk_size', query_chunk_size),
             ('composition_num_routes', composition_num_routes),
+            ('encoder_layers', encoder_layers),
+            ('encoder_kernel_size', encoder_kernel_size),
         ):
             if type(value) is not int or value < 1:
                 raise ValueError(f'{name} must be a positive integer')
+        if readout_type not in ('pointwise', 'causal_encoder'):
+            raise ValueError('readout_type must be pointwise or causal_encoder')
+        self.readout_type = readout_type
+        self.encoder_receptive_field = encoder_layers * (encoder_kernel_size - 1)
         for name, value in (
             ('qk_adapters', qk_adapters),
             ('use_attended_values', use_attended_values),
@@ -345,6 +365,17 @@ class AttentionReadout(nn.Module):
         self.down = nn.Linear(self.num_channels, hidden_size, bias=False)
         self.up = nn.Linear(hidden_size, 1, bias=False)
         nn.init.zeros_(self.up.weight)
+        if readout_type == 'causal_encoder':
+            self.encoder = nn.ModuleList(
+                nn.ModuleDict(
+                    dict(
+                        norm=nn.LayerNorm(hidden_size),
+                        context=nn.Linear(hidden_size, hidden_size, bias=False),
+                        temporal=nn.Conv1d(hidden_size, hidden_size, encoder_kernel_size, groups=hidden_size),
+                    )
+                )
+                for _ in range(encoder_layers)
+            )
         self.log_temperature = nn.Parameter(torch.zeros(()))
         self.blank_bias = nn.Parameter(torch.zeros(()))
         self.qk_adapters = (
@@ -469,29 +500,135 @@ class AttentionReadout(nn.Module):
                 evidence = self._compose_turn(evidence, request, index)
             if evidence.ndim != 3 or evidence.size(0) != self.num_channels:
                 raise ValueError('Readout evidence must have shape [layers * heads, queries, text + blank]')
+            turn = request.turns[index] if request is not None else None
+            language_index = self.language_index(turn.language) if self.use_language_conditioning and turn else 0
+            context = (
+                request.context_biases[turn.batch_index, : self.num_channels]
+                if self.use_context_conditioning
+                else None
+            )
+            if self.readout_type == 'causal_encoder':
+                values = self._encode_turn(
+                    evidence, turn, request.encoder_cache if request else None, language_index, context
+                )
+                outputs.append(self._select_queries(values, turn))
+                continue
             chunks = []
             for start in range(0, evidence.size(1), self.query_chunk_size):
                 rows = evidence[:, start : start + self.query_chunk_size]
                 use_checkpoint = torch.is_grad_enabled() and (
                     rows.requires_grad or any(parameter.requires_grad for parameter in self.parameters())
                 )
-                language_index = (
-                    self.language_index(request.turns[index].language)
-                    if self.use_language_conditioning and request is not None
-                    else 0
-                )
-                context = (
-                    request.context_biases[request.turns[index].batch_index, : self.num_channels]
-                    if self.use_context_conditioning
-                    else None
-                )
                 chunks.append(
                     checkpoint(self._fuse_chunk, rows, language_index, context, use_reentrant=False)
                     if use_checkpoint
                     else self._fuse_chunk(rows, language_index, context)
                 )
-            outputs.append(torch.cat(chunks) if chunks else evidence.new_zeros(0, evidence.size(-1)).float())
+            values = torch.cat(chunks) if chunks else evidence.new_zeros(0, evidence.size(-1)).float()
+            outputs.append(self._select_queries(values, turn))
         return tuple(outputs)
+
+    @staticmethod
+    def _select_queries(values, turn):
+        if turn is None or turn.observation_positions is None:
+            return values
+        observed = turn.observation_positions.to(values.device)
+        queries = turn.query_positions.to(values.device)
+        indices = torch.searchsorted(observed, queries)
+        if observed.numel() != values.size(0) or (queries.numel() and not observed.numel()):
+            raise ValueError('Readout observations must cover every output query')
+        if torch.any(indices >= observed.numel()) or torch.any(
+            observed[indices.clamp_max(observed.numel() - 1)] != queries
+        ):
+            raise ValueError('Readout observations must cover every output query')
+        return values.index_select(0, indices)
+
+    def _encode_turn(self, evidence, turn, cache, language_index, context):
+        """Advance a causal encoder on physical positions, retaining only its receptive field."""
+        positions = (
+            torch.arange(evidence.size(1), device=evidence.device)
+            if turn is None
+            else (turn.query_positions if turn.observation_positions is None else turn.observation_positions).to(
+                evidence.device
+            )
+        )
+        if (
+            positions.numel() != evidence.size(1)
+            or torch.any(positions < 0)
+            or torch.any(positions[1:] <= positions[:-1])
+        ):
+            raise ValueError('Causal readout observations must identify each frame in increasing physical order')
+        if not positions.numel():
+            return evidence.new_zeros(0, evidence.size(-1)).float()
+        keys = (
+            torch.arange(evidence.size(-1) - 1, device=evidence.device)
+            if turn is None
+            else turn.key_positions.to(evidence.device)
+        )
+        if keys.numel() + 1 != evidence.size(-1):
+            raise ValueError('Causal readout text keys must match its evidence columns')
+        cache_key, cached = None, None
+        if cache is not None:
+            if torch.is_grad_enabled():
+                raise ValueError('Streaming encoder caches require inference without gradients')
+            cache_key = (turn.batch_index, int(keys[0]) if keys.numel() else -1)
+            cached = cache.get(cache_key)
+        history = evidence[:, :0]
+        history_positions = positions[:0]
+        if cached is not None:
+            if positions[0] <= cached['last_position']:
+                raise ValueError('Causal readout observations must follow the cached positions')
+            previous_keys, previous_values = cached['keys'].to(keys.device), cached['values'].to(evidence.device)
+            matches = torch.searchsorted(keys, previous_keys)
+            valid = matches < keys.numel()
+            if keys.numel():
+                valid &= keys[matches.clamp_max(keys.numel() - 1)] == previous_keys
+            history = evidence.new_zeros(evidence.size(0), previous_values.size(1), evidence.size(-1))
+            history[..., -1] = previous_values[..., -1]
+            history = history.index_copy(2, matches[valid], previous_values[..., :-1][..., valid])
+            history_positions = cached['positions'].to(positions.device)
+        receptive = self.encoder_receptive_field
+        chunks, start = [], 0
+        while start < positions.numel():
+            end = int(torch.searchsorted(positions, positions[start] + self.query_chunk_size))
+            origin = positions[start] - receptive
+            absolute = torch.cat((history_positions, positions[start:end]))
+            values = torch.cat((history, evidence[:, start:end]), dim=1)
+            available = absolute >= origin
+            length = int(positions[end - 1] - origin + 1)
+            dense = evidence.new_zeros(evidence.size(0), length, evidence.size(-1)).index_copy(
+                1, (absolute[available] - origin).long(), values[:, available]
+            )
+            physical = torch.arange(length, device=evidence.device) + origin
+            visible = (
+                torch.cat(
+                    (keys[None] <= physical[:, None], torch.ones(length, 1, device=evidence.device, dtype=torch.bool)),
+                    dim=-1,
+                )
+                & (dense.sum(0).sum(-1) > 0)[:, None]
+            )
+            use_checkpoint = torch.is_grad_enabled() and (
+                dense.requires_grad or any(parameter.requires_grad for parameter in self.parameters())
+            )
+            probabilities = (
+                checkpoint(self._fuse_chunk, dense, language_index, context, visible, use_reentrant=False)
+                if use_checkpoint
+                else self._fuse_chunk(dense, language_index, context, visible)
+            )
+            chunks.append(probabilities.index_select(0, (positions[start:end] - origin).long()))
+            history = dense[:, -receptive:] if receptive else dense[:, :0]
+            history_positions = torch.arange(
+                positions[end - 1] + 1 - history.size(1), positions[end - 1] + 1, device=positions.device
+            )
+            start = end
+        if cache is not None:
+            cache[cache_key] = dict(
+                keys=keys.detach(),
+                positions=history_positions.detach(),
+                values=history.detach(),
+                last_position=positions[-1].detach(),
+            )
+        return torch.cat(chunks)
 
     def _compose_turn(self, layers, request, turn_index):
         """Compose ordered native position-attention paths through phoneme input rows."""
@@ -617,10 +754,11 @@ class AttentionReadout(nn.Module):
             ),
         )
 
-    def _fuse_chunk(self, evidence, language_index=0, context=None):
+    def _fuse_chunk(self, evidence, language_index=0, context=None, visible=None):
         with torch.autocast(device_type=evidence.device.type, enabled=False):
             evidence = evidence.float()
-            visible = evidence.sum(0) > 0
+            if visible is None:
+                visible = evidence.sum(0) > 0
             logits = self.mixture_logits.float()
             if self.use_language_conditioning:
                 logits = logits + self.language_mixture_logits.weight[language_index].float()
@@ -628,8 +766,27 @@ class AttentionReadout(nn.Module):
                 logits = logits + context.float()
             mixture = (logits.softmax(0)[:, None, None] * evidence).sum(0)
             values = F.layer_norm(evidence.permute(1, 2, 0), (self.num_channels,))
-            residual = F.linear(F.silu(F.linear(values, self.down.weight.float())), self.up.weight.float()).squeeze(-1)
-            scores = mixture.clamp_min(torch.finfo(torch.float32).tiny).log()
+            hidden = F.silu(F.linear(values, self.down.weight.float()))
+            if self.readout_type == 'causal_encoder':
+                conditioning = logits - self.mixture_logits.float()
+                hidden = (hidden + F.linear(conditioning, self.down.weight.float())) * visible[..., None]
+                for block in self.encoder:
+                    norm = block['norm']
+                    normalized = F.layer_norm(hidden, (hidden.size(-1),), norm.weight.float(), norm.bias.float())
+                    pooled = (normalized * visible[..., None]).sum(1) / visible.sum(1).clamp_min(1)[:, None]
+                    normalized = normalized + F.linear(pooled, block['context'].weight.float())[:, None]
+                    normalized = normalized.masked_fill(~visible[..., None], 0.0).permute(1, 2, 0)
+                    conv = block['temporal']
+                    update = F.conv1d(
+                        F.pad(normalized, (conv.kernel_size[0] - 1, 0)),
+                        conv.weight.float(),
+                        conv.bias.float(),
+                        groups=conv.groups,
+                    ).permute(2, 0, 1)
+                    hidden = (hidden + F.silu(update)) * visible[..., None]
+            residual = F.linear(hidden, self.up.weight.float()).squeeze(-1)
+            floor = 1e-6 if self.readout_type == 'causal_encoder' else torch.finfo(torch.float32).tiny
+            scores = mixture.clamp_min(floor).log()
             scores = scores / self.log_temperature.float().clamp(-2.3, 2.3).exp() + residual
             scores = torch.cat((scores[:, :-1], scores[:, -1:] + self.blank_bias.float()), dim=-1)
             valid = visible.any(-1, keepdim=True)
@@ -1730,6 +1887,7 @@ class StreamingTimestampSession:
         self._raw_attention = None
         self._uses_readout = False
         self._composition_cache = {}
+        self._encoder_cache = {}
 
     def begin_step(self) -> None:
         """Clear the previous query before a new decoding step begins."""
@@ -1753,9 +1911,10 @@ class StreamingTimestampSession:
     def reset_turn(self, row: int) -> None:
         """Finalize a response and start its next source-token sequence."""
         self._validate_row(row)
-        for key in tuple(self._composition_cache):
-            if key[0] == row:
-                del self._composition_cache[key]
+        for cache in (self._composition_cache, self._encoder_cache):
+            for key in tuple(cache):
+                if key[0] == row:
+                    del cache[key]
         turn = self._turns[row][-1]
         if not turn['keys'] and not turn['has_audio']:
             turn['phonemes'].clear()
@@ -1806,7 +1965,13 @@ class StreamingTimestampSession:
                     intermediate_positions=torch.tensor(history[-1]['phonemes'], dtype=torch.long),
                 )
             )
-        return AttentionReadoutRequest(turns, composition_cache=self._composition_cache) if turns else None
+        return (
+            AttentionReadoutRequest(
+                turns, composition_cache=self._composition_cache, encoder_cache=self._encoder_cache
+            )
+            if turns
+            else None
+        )
 
     def observe_readout(self, request: AttentionReadoutRequest, probabilities) -> None:
         """Feed fused native-key probabilities into the existing streaming tracker."""

@@ -31,6 +31,9 @@ def test_readout_defaults_preserve_the_tts_random_generator_state():
         detach_inputs=True,
         freeze_tts=False,
         hidden_size=144,
+        readout_type='pointwise',
+        encoder_layers=2,
+        encoder_kernel_size=3,
         loss_weight=0.1,
         query_chunk_size=128,
         use_qk_adapters=False,
@@ -81,8 +84,9 @@ def test_readout_text_context_pools_only_actual_context_text_and_detaches_it(dty
     torch.testing.assert_close(NemotronTTSBase._readout_text_context(changed, lengths, text_lengths), pooled)
 
 
-def test_composed_readout_uses_detached_context_text_without_a_language_registry():
-    model = _readout_model(use_attention_composition=True, use_context_conditioning=True)
+@pytest.mark.parametrize('readout_type', ['pointwise', 'causal_encoder'])
+def test_composed_readout_uses_detached_context_text_without_a_language_registry(readout_type):
+    model = _readout_model(use_attention_composition=True, use_context_conditioning=True, readout_type=readout_type)
     with (
         patch(MAPPING, side_effect=_anchors),
         patch.object(
@@ -154,8 +158,11 @@ def test_composed_readout_excludes_phoneme_stacks_crossing_a_response_boundary()
 
 
 @pytest.mark.parametrize('corruption_mode', [None, 'repeat_skip'])
-def test_composed_readout_training_passes_actual_phoneme_inputs_to_the_attention_request(corruption_mode):
-    model = _readout_model(use_attention_composition=True)
+@pytest.mark.parametrize('readout_type', ['pointwise', 'causal_encoder'])
+def test_composed_readout_training_passes_actual_phoneme_inputs_to_the_attention_request(
+    corruption_mode, readout_type
+):
+    model = _readout_model(use_attention_composition=True, readout_type=readout_type)
     _enable_test_phonemes(model)
     inputs = _inputs(model)
     inputs.update(phoneme_tokens=torch.tensor([[1, 4, 5, 0, 2]]), phoneme_tokens_lens=torch.tensor([5]))
@@ -603,8 +610,11 @@ def test_activation_checkpointing_keeps_explicit_readout_features_and_gradients(
 
 
 @pytest.mark.parametrize('text_mode,delay', [('streaming', 1), ('full', 16)])
-def test_dense_readout_targets_recover_packed_turns_and_apply_context_and_speech_delay_once(text_mode, delay):
-    model = _readout_model(multiturn=True)
+@pytest.mark.parametrize('readout_type', ['pointwise', 'causal_encoder'])
+def test_dense_readout_targets_recover_packed_turns_and_apply_context_and_speech_delay_once(
+    text_mode, delay, readout_type
+):
+    model = _readout_model(multiturn=True, readout_type=readout_type)
     turns = []
     inputs = _inputs(model)
     inputs.update(
@@ -629,6 +639,59 @@ def test_dense_readout_targets_recover_packed_turns_and_apply_context_and_speech
     assert set(_target_rows(request.turns)) == expected
     assert {tuple(turn.key_positions.tolist()) for turn in request.turns} == {(3, 4), (10, 11)}
     assert all(turn.band_width is None for turn in request.turns)
+    for turn in request.turns:
+        if readout_type == 'causal_encoder':
+            assert turn.observation_positions.tolist() == list(
+                range(int(turn.key_positions[0]), int(turn.query_positions[-1]) + 1)
+            )
+        else:
+            assert turn.observation_positions is None
+
+
+def test_causal_readout_observation_grid_does_not_depend_on_teacher_spans_or_loss_masks():
+    model = _readout_model(readout_type='causal_encoder')
+    target = dict(
+        batch_index=0,
+        turn_index=0,
+        start_frame=3,
+        end_frame=12,
+        key_positions=torch.tensor([1, 2, 4, 5]),
+        reference_text='alpha beta',
+        token_ids=torch.tensor([7, 8, 9, 10]),
+        audio_start_seconds=0.24,
+        audio_duration=0.72,
+    )
+    records = [dict(batch_index=0, turn_index=0, words=['alpha', 'beta'])]
+    masks = [torch.ones(1, 16, dtype=torch.bool) for _ in range(3)]
+    masks[1][:, 5:7] = False
+    requests = []
+    for mask, boundary in zip(masks, (8, 8, 10)):
+        mapping = dict(
+            error=None,
+            collision_count=0,
+            merged_word_groups=0,
+            anchors=[
+                dict(frame_index=3, token_start=0, token_end=2),
+                dict(frame_index=boundary, token_start=2, token_end=4),
+            ],
+        )
+        with patch(MAPPING, return_value=mapping):
+            request, _ = model._prepare_asr_word_start_attention(
+                [target],
+                records,
+                torch.tensor([5]),
+                torch.tensor([9]),
+                torch.zeros(1, 2, 16, dtype=torch.long),
+                torch.tensor([16]),
+                mask,
+                for_readout=True,
+            )
+        requests.append(request.turns[0])
+    for turn in requests:
+        assert turn.observation_positions.tolist() == list(range(6, 21))
+    assert requests[0].query_positions.tolist() == list(range(12, 21))
+    assert requests[1].query_positions.tolist() == [12, 13, 16, 17, 18, 19, 20]
+    assert not torch.equal(requests[0].token_indices, requests[2].token_indices)
 
 
 @pytest.mark.parametrize('freeze_tts', [False, True])
@@ -840,6 +903,12 @@ def test_policy_scoring_and_unrecorded_streaming_do_not_capture_readout_features
         ('freeze_tts', 1),
         ('hidden_size', 0),
         ('hidden_size', True),
+        ('readout_type', 'unknown'),
+        ('readout_type', True),
+        ('encoder_layers', 0),
+        ('encoder_layers', True),
+        ('encoder_kernel_size', 0),
+        ('encoder_kernel_size', True),
         ('query_chunk_size', -1),
         ('use_qk_adapters', 'true'),
         ('use_qk_adapters', 1),
@@ -971,6 +1040,9 @@ def _readout_model(
     multiturn=False,
     qk_adapters=False,
     freeze_tts=False,
+    readout_type='pointwise',
+    encoder_layers=2,
+    encoder_kernel_size=3,
     use_attended_values=False,
     use_attention_composition=False,
     composition_num_routes=4,
@@ -986,6 +1058,9 @@ def _readout_model(
                 attention_readout=dict(
                     detach_inputs=detach_inputs,
                     freeze_tts=freeze_tts,
+                    readout_type=readout_type,
+                    encoder_layers=encoder_layers,
+                    encoder_kernel_size=encoder_kernel_size,
                     hidden_size=8,
                     loss_weight=0.2,
                     query_chunk_size=2,

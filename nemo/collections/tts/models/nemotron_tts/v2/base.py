@@ -691,6 +691,9 @@ class NemotronTTSBase(ModelPT):
             detach_inputs=True,
             freeze_tts=False,
             hidden_size=144,
+            readout_type='pointwise',
+            encoder_layers=2,
+            encoder_kernel_size=3,
             loss_weight=0.1,
             query_chunk_size=128,
             use_qk_adapters=False,
@@ -708,6 +711,8 @@ class NemotronTTSBase(ModelPT):
         if unknown:
             raise ValueError(f'Unknown attention_readout options: {sorted(unknown)}')
         settings = {**defaults, **self.attention_readout_config}
+        if settings['readout_type'] not in ('pointwise', 'causal_encoder'):
+            raise ValueError('attention_readout.readout_type must be pointwise or causal_encoder')
         for name in (
             'detach_inputs',
             'use_qk_adapters',
@@ -727,6 +732,8 @@ class NemotronTTSBase(ModelPT):
             'key_hidden_size',
             'context_hidden_size',
             'composition_num_routes',
+            'encoder_layers',
+            'encoder_kernel_size',
         ):
             if type(settings[name]) is not int or settings[name] < 1:
                 raise ValueError(f'attention_readout.{name} must be a positive integer')
@@ -756,6 +763,9 @@ class NemotronTTSBase(ModelPT):
                 context_hidden_size=settings['context_hidden_size'],
                 use_language_conditioning=settings['use_language_conditioning'],
                 languages=tuple(settings['languages']),
+                readout_type=settings['readout_type'],
+                encoder_layers=settings['encoder_layers'],
+                encoder_kernel_size=settings['encoder_kernel_size'],
             )
 
     def _init_ctc_timestamp_head(self):

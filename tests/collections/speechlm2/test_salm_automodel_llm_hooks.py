@@ -151,6 +151,19 @@ def test_automodel_kwargs_reach_the_loader(monkeypatch):
     assert type(kwargs["loop_schedule"]) is dict  # a plain container, not DictConfig
 
 
+def test_automodel_kwargs_target_builds_a_typed_automodel_config(monkeypatch):
+    common = pytest.importorskip("nemo_automodel.components.models.common")
+    target = "nemo_automodel.components.models.common.BackendConfig"
+    kwargs = _configure_with(monkeypatch, automodel_kwargs={"typed": {"_target_": target, "attn": "sdpa"}})
+    assert isinstance(kwargs["typed"], common.BackendConfig)
+    assert kwargs["typed"].attn == "sdpa"
+
+
+def test_automodel_kwargs_reject_targets_outside_the_allowlist(monkeypatch):
+    with pytest.raises(ValueError, match="unsafe target 'os.system'"):
+        _configure_with(monkeypatch, automodel_kwargs={"typed": {"_target_": "os.system", "command": "true"}})
+
+
 def test_automodel_kwargs_cannot_override_what_salm_sets(monkeypatch):
     with pytest.raises(ValueError, match="trust_remote_code"):
         _configure_with(monkeypatch, automodel_kwargs={"trust_remote_code": True})

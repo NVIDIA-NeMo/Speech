@@ -53,6 +53,7 @@ from nemo.collections.speechlm2.parts.pretrained import (
     setup_speech_encoder,
     update_perception_output_dim,
 )
+from nemo.core.classes.common import safe_instantiate
 from nemo.core.neural_types import AudioSignal, LabelsType, LengthsType, MaskType, NeuralType
 from nemo.core.utils.lightning_utils import read_batch
 from nemo.lightning.callback_group import with_model_init_callbacks
@@ -1620,7 +1621,11 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         if extra_automodel_kwargs:
             # Extra NeMoAutoModelForCausalLM arguments, e.g. a native Automodel LLM's constructor options or HF config
             # fields; Automodel routes each key. Keys this class sets from its own config cannot be overridden here.
-            extra_automodel_kwargs = OmegaConf.to_container(extra_automodel_kwargs, resolve=True)
+            # A value with `_target_` becomes that typed object; Automodel's model classes resolve only after this
+            # import.
+            from nemo_automodel import NeMoAutoModelForCausalLM  # noqa: F401
+
+            extra_automodel_kwargs = safe_instantiate(extra_automodel_kwargs, _convert_="all")
             reserved = set(automodel_kwargs) | {"pretrained_weights", "dtype", "trust_remote_code"}
             clash = sorted(reserved & set(extra_automodel_kwargs))
             if clash:

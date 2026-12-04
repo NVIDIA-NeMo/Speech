@@ -78,6 +78,7 @@ ALLOWED_TARGET_PREFIXES = [
     "lightning.pytorch.accelerators.",
     "omegaconf.",
     "megatron.",
+    "nemo_automodel.components.",
 ]
 
 ALLOWED_CALLABLE_PREFIXES = [
@@ -168,6 +169,9 @@ def _is_target_allowed(target: str) -> bool:
     if isinstance(obj, type):
         if target.startswith("nemo.core.config.") and is_dataclass(obj):
             return True
+        if target.startswith("nemo_automodel."):
+            # NeMo Automodel's typed config objects (e.g. a model's training schedule) hold settings only
+            return is_dataclass(obj)
 
         from nemo.core.classes.modelPT import ModelPT
 

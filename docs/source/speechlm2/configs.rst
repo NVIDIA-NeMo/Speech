@@ -208,8 +208,12 @@ stragglers.
       # Extra keyword arguments for NeMoAutoModelForCausalLM.from_pretrained / from_config. Automodel passes the
       # arguments a native LLM implementation's constructor declares to it, and applies keys that name HF config
       # fields as config overrides. Keys SALMAutomodel sets itself (e.g. dtype, backend, freeze_config) raise.
+      # A value with `_target_` is built as that object; only NeMo Automodel dataclasses are allowed.
       automodel_kwargs:
         truncation_depth: 1
+        loop_schedule:
+          _target_: nemo_automodel.components.models.dory.LoopSchedule
+          max_loops: 3
 
 An LLM may also implement the optional training hooks of
 ``nemo.collections.speechlm2.parts.llm_hooks.LLMTrainingHooks``: ``on_train_step_start(step, dp_group)``

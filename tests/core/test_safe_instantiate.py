@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
 from unittest.mock import patch
 
 import pytest
@@ -113,6 +114,21 @@ def test_safe_instantiate_allows_only_flashoptim_optimizers(target_type, allowed
     # The speechlm2 Automodel recipes (e.g. examples/speechlm2/conf/salm_automodel.yaml) use flashoptim.FlashAdamW.
     with patch("hydra.utils.get_class", return_value=target_type):
         assert _is_target_allowed("flashoptim.FlashAdamW") is allowed
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "target_type,allowed",
+    [
+        (dataclasses.make_dataclass("LoopSchedule", [("max_loops", int)]), True),
+        (type("Module", (torch.nn.Module,), {}), False),
+        (type("NotADataclass", (), {}), False),
+    ],
+)
+def test_safe_instantiate_allows_only_automodel_dataclasses(target_type, allowed):
+    # SALMAutomodel's model.automodel_kwargs build NeMo Automodel's typed config objects, e.g. a LoopSchedule.
+    with patch("hydra.utils.get_class", return_value=target_type):
+        assert _is_target_allowed("nemo_automodel.components.models.dory.LoopSchedule") is allowed
 
 
 @pytest.mark.unit

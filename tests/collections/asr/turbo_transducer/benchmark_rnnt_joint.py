@@ -19,6 +19,7 @@ Usage:
     python benchmark_rnnt_joint.py --joint standard --loss turbo_rnnt --dtype bfloat16
     python benchmark_rnnt_joint.py --joint fused_vocab --loss turbo_rnnt --dtype bfloat16
     python benchmark_rnnt_joint.py --joint fused_vocab --dtype bf16-mixed
+    python benchmark_rnnt_joint.py --joint fused_vocab --workload medium --vocab-size 8192 --dtype bf16-mixed
     python benchmark_rnnt_joint.py --joint fused_vocab --dtype bf16-mixed --pruning-range-size 8
     python benchmark_rnnt_joint.py --joint fused_vocab --pruning-range-size 8 --pruning-type two_pass
     python benchmark_rnnt_joint.py --joint fused_vocab --dtype bf16-mixed --mm-full-precision
@@ -41,8 +42,8 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 import torch
-import torch.nn.functional as F
 
 from nemo.collections.asr.losses.rnnt import RNNTLoss
 from nemo.collections.asr.modules.rnnt import RNNTJoint
@@ -50,12 +51,7 @@ from nemo.collections.asr.parts.turbo_transducer.rnnt_consistency import (
     ConsistencyRNNTLoss,
     rnnt_logprobs_with_consistency,
 )
-from nemo.collections.asr.parts.turbo_transducer.rnnt_joint_fused_vocab import (
-    rnnt_joint_fused_vocab,
-    rnnt_joint_fused_vocab_with_consistency,
-)
 from nemo.collections.asr.parts.turbo_transducer.rnnt_loss_triton import rnnt_loss_from_logprobs_triton
-from nemo.collections.asr.parts.turbo_transducer.rnnt_pruning import rnnt_pruning_range_starts
 
 STANDARD_BACKEND_LABEL = "-"
 
@@ -66,6 +62,13 @@ VALID_DTYPES = ("float32", "fp32", "bfloat16", "bf16", "bfloat16-mixed", "bf16-m
 VALID_BACKWARD_MODES = ('auto', 'atomic', 'chunked')
 VALID_PRUNING_TYPES = ('backward', 'two_pass')
 CONSISTENCY_LOSS_WEIGHT = 0.2
+
+# The workloads were obtained by 2D bucketing English Granary and Longform TED-LIUM 3 to 30 buckets
+WORKLOADS = {
+    "short": ((47, 69), (29, 50)),
+    "medium": ((227, 244), (40, 96)),
+    "long": ((851, 885), (325, 458)),
+}
 
 
 @dataclass
@@ -93,6 +96,9 @@ class BenchmarkResults:
     pruning_type: str = '-'
     backward_mode: str = 'auto'
     with_consistency: bool = False
+    workload: str = "rectangular"
+    valid_rows: int = 0
+    padding_pct: float = 0.0
 
 
 def supports_consistency(joint: str, joint_backend: str | None) -> bool:
@@ -130,15 +136,16 @@ def _normalize_joint_backend(joint: str, joint_backend: str | None) -> str:
     return joint_backend
 
 
-def _create_standard_joint(
+def _create_joint(
     hidden_dim: int,
     vocab_size: int,
     dropout_p: float,
     fused_batch_size: int,
     device: torch.device,
     dtype: torch.dtype,
+    turbo_kernel=None,
 ) -> RNNTJoint:
-    """Create NeMo's standard Joint over already-projected benchmark inputs."""
+    """Create NeMo's Joint over already-projected benchmark inputs."""
     joint_module = RNNTJoint(
         jointnet={
             'encoder_hidden': hidden_dim,
@@ -149,6 +156,7 @@ def _create_standard_joint(
         },
         num_classes=vocab_size - 1,
         log_softmax=False,
+        turbo_kernel=turbo_kernel,
         fuse_loss_wer=fused_batch_size > 0,
         fused_batch_size=fused_batch_size if fused_batch_size > 0 else None,
     )
@@ -181,6 +189,7 @@ def run_benchmark(
     backward_mode: str | None = None,
     with_consistency: bool = False,
     pruning_type: str = "backward",
+    workload: str | None = None,
 ) -> BenchmarkResults:
     """Benchmark Joint+loss. Mixed precision uses BF16 projected inputs, FP32 parameters and forward autocast.
 
@@ -195,6 +204,25 @@ def run_benchmark(
     the full lattice is used for both pruning types, as in ``RNNTJoint.forward_for_loss``.
     ``with_consistency`` treats ``batch_size`` as a double batch and adds the consistency loss.
     """
+    if with_consistency and batch_size % 2:
+        raise ValueError(f"Consistency loss requires an even (double) batch size, got {batch_size}")
+    if workload is None:
+        lengths = [(max_time, max_targets)] * batch_size
+    else:
+        low, high = np.array(WORKLOADS[workload]).T
+        mode = (low[0], high[1]) if workload == "medium" else (high[0], low[1])
+        num_utterances = batch_size // 2 if with_consistency else batch_size
+        num_draws = num_utterances - 2 if num_utterances >= 2 else num_utterances
+        draws = np.random.default_rng(42).triangular(low, mode, high, size=(num_draws, 2))
+        if num_utterances >= 2:
+            draws = np.vstack((low, draws, high))
+        lengths = draws.round().astype(int).tolist()
+        if with_consistency:
+            lengths = lengths * 2
+        max_time, max_targets = map(max, zip(*lengths))
+
+    valid_rows = sum(t * (u + 1) for t, u in lengths)
+
     dtype = get_dtype(dtype) if isinstance(dtype, str) else dtype
     mixed_precision = dtype == "bfloat16-mixed"
     dtype_str = "bfloat16-mixed" if mixed_precision else str(dtype).removeprefix("torch.")
@@ -231,12 +259,9 @@ def run_benchmark(
             raise ValueError(f"Invalid pruning_type={pruning_type!r}. Expected one of {VALID_PRUNING_TYPES}.")
     # as in `RNNTJoint.forward_for_loss`: a range covering all target positions has nothing to prune (full lattice)
     pruning_is_applied = pruning_range_size is not None and pruning_range_size < max_targets + 1
-    two_pass_pruning = pruning_is_applied and pruning_type == "two_pass"
     if with_consistency:
         if not supports_consistency(joint, joint_backend):
             raise ValueError(f"Consistency loss is not supported for joint={joint!r}, backend={joint_backend!r}")
-        if batch_size % 2 != 0:
-            raise ValueError(f"Consistency loss requires an even (double) batch size, got {batch_size}")
         if fused_batch_size > 0:
             raise ValueError("Consistency loss is not supported with fused_batch_size")
 
@@ -252,27 +277,27 @@ def run_benchmark(
     pred_proj = torch.randn(
         batch_size, max_target_plus_1, hidden_dim, device=device, dtype=activation_dtype, requires_grad=True
     )
-    standard_joint = None
-    if joint == "standard":
-        standard_joint = _create_standard_joint(
-            hidden_dim=hidden_dim,
-            vocab_size=vocab_size,
-            dropout_p=dropout_p,
-            fused_batch_size=fused_batch_size,
-            device=device,
-            dtype=parameter_dtype,
+    turbo_kernel = None
+    if joint == "fused_vocab":
+        turbo_kernel = dict(
+            type=joint,
+            backend=joint_backend,
+            backward_mode=backward_mode,
+            mm_full_precision=mm_full_precision,
+            use_high_precision_mm=use_high_precision_mm,
         )
-        linear = standard_joint.joint_net[-1]
-    else:
-        linear = torch.nn.Linear(hidden_dim, vocab_size, device=device, dtype=parameter_dtype)
-        linear.weight = torch.nn.Parameter(torch.rand(vocab_size, hidden_dim, device=device, dtype=parameter_dtype))
+        if pruning_is_applied:
+            turbo_kernel["pruning"] = dict(type=pruning_type, range_size=pruning_range_size)
+    joint_module = _create_joint(
+        hidden_dim, vocab_size, dropout_p, fused_batch_size, device, parameter_dtype, turbo_kernel
+    )
+    linear = joint_module.joint_net[-1]
     targets = torch.randint(0, blank_id, (batch_size, max_targets), device=device, dtype=torch.long)
     half_batch_size = batch_size // 2
     if with_consistency:
         # teacher and student passes of the same utterances
         targets[half_batch_size:] = targets[:half_batch_size]
-    src_lengths = torch.full([batch_size], max_time, device=device, dtype=torch.long)
-    tgt_lengths = torch.full([batch_size], max_targets, device=device, dtype=torch.long)
+    src_lengths, tgt_lengths = (torch.tensor(values, device=device, dtype=torch.long) for values in zip(*lengths))
 
     torch.cuda.synchronize()
     input_memory = torch.cuda.memory_allocated() - baseline_before_inputs
@@ -287,9 +312,9 @@ def run_benchmark(
             reduction='sum',
         )
         if fused_batch_size > 0:
-            standard_joint.set_loss(loss_module)
+            joint_module.set_loss(loss_module)
             # Required by RNNTJoint's fused path, but unused when compute_wer=False.
-            standard_joint.set_wer(object())
+            joint_module.set_wer(object())
     consistency_loss_module = (
         ConsistencyRNNTLoss(symmetrical=True, reduction='mean_volume', backend='triton') if with_consistency else None
     )
@@ -304,7 +329,7 @@ def run_benchmark(
 
     def run_fwd_standard() -> torch.Tensor:
         if fused_batch_size > 0:
-            loss_value, _, _, _ = standard_joint(
+            loss_value, _, _, _ = joint_module(
                 encoder_outputs=enc_proj.transpose(1, 2),
                 decoder_outputs=pred_proj.transpose(1, 2),
                 encoder_lengths=src_lengths,
@@ -313,7 +338,7 @@ def run_benchmark(
             )
             return loss_value
 
-        logits = standard_joint(encoder_outputs=enc_proj.transpose(1, 2), decoder_outputs=pred_proj.transpose(1, 2))
+        logits = joint_module(encoder_outputs=enc_proj.transpose(1, 2), decoder_outputs=pred_proj.transpose(1, 2))
         if with_consistency and loss_module.supports_logprobs_input:
             # one autograd function (and one gradient buffer) for the RNN-T log-probs and the consistency KL
             loss_inputs = rnnt_logprobs_with_consistency(
@@ -347,46 +372,15 @@ def run_benchmark(
         return loss_value + CONSISTENCY_LOSS_WEIGHT * consistency_loss_value
 
     def run_fwd_fused_vocab() -> torch.Tensor:
-        kernel_kwargs = dict(
-            targets=targets,
-            tgt_lengths=tgt_lengths,
-            src_lengths=src_lengths,
-            weight=linear.weight,
-            bias=linear.bias,
-            blank_id=blank_id,
-            backend=joint_backend,
-            backward_mode=backward_mode,
-            mm_full_precision=mm_full_precision,
-            use_high_precision_mm=use_high_precision_mm,
+        target_logprobs, blank_logprobs, consistency_kl, _ = joint_module.forward_for_loss(
+            enc_proj.transpose(1, 2),
+            pred_proj.transpose(1, 2),
+            src_lengths,
+            targets,
+            tgt_lengths,
+            compute_consistency=with_consistency,
+            current_step=0,
         )
-        if two_pass_pruning:
-            # first pass: full lattice without gradient and dropout => pruning ranges
-            with torch.no_grad():
-                joint_hidden = (enc_proj.unsqueeze(2) + pred_proj.unsqueeze(1)).relu_()
-                target_logprobs, blank_logprobs = rnnt_joint_fused_vocab(joint_hidden=joint_hidden, **kernel_kwargs)
-                del joint_hidden
-                pruning_range_starts, _ = rnnt_pruning_range_starts(
-                    target_logprobs, blank_logprobs, src_lengths, tgt_lengths, pruning_range_size, with_consistency
-                )
-            # second pass: Joint for the pruning ranges (shared by the halves of the double batch)
-            target_indices = pruning_range_starts.long().repeat(batch_size // pruning_range_starts.shape[0], 1)
-            target_indices = target_indices.unsqueeze(-1) + torch.arange(pruning_range_size, device=device)
-            pred_ranges = pred_proj[torch.arange(batch_size, device=device)[:, None, None], target_indices]
-            joint_hidden = enc_proj.unsqueeze(2) + pred_ranges
-            kernel_kwargs["pruning_range_starts"] = pruning_range_starts
-        else:
-            joint_hidden = enc_proj.unsqueeze(2) + pred_proj.unsqueeze(1)
-            if pruning_is_applied:
-                kernel_kwargs["backward_pruning_range_size"] = pruning_range_size
-        joint_hidden.relu_()
-        if dropout_p > 0.0:
-            joint_hidden = F.dropout(joint_hidden, p=dropout_p, training=True)
-        if with_consistency:
-            target_logprobs, blank_logprobs, consistency_kl = rnnt_joint_fused_vocab_with_consistency(
-                joint_hidden=joint_hidden, **kernel_kwargs, consistency_symmetrical=consistency_loss_module.symmetrical
-            )
-        else:
-            target_logprobs, blank_logprobs = rnnt_joint_fused_vocab(joint_hidden=joint_hidden, **kernel_kwargs)
         loss_batch = rnnt_loss_from_logprobs_triton(
             target_logprobs=target_logprobs,
             blank_logprobs=blank_logprobs,
@@ -501,6 +495,9 @@ def run_benchmark(
         max_target_plus_1=max_target_plus_1,
         hidden_dim=hidden_dim,
         vocab_size=vocab_size,
+        workload=workload or "rectangular",
+        valid_rows=valid_rows,
+        padding_pct=100 * (1 - valid_rows / (batch_size * max_time * max_target_plus_1)),
         input_memory_gb=input_memory / (1024**3),
         forward_memory_gb=forward_memory / (1024**3),
         backward_peak_memory_gb=backward_peak_memory / (1024**3),
@@ -538,6 +535,9 @@ def _fmt_str(value: str) -> str:
 
 
 TABLE_COLUMNS: tuple[tuple[str, str, callable], ...] = (
+    ("Workload", "workload", _fmt_str),
+    ("Valid Rows", "valid_rows", _fmt_int),
+    ("Padding %", "padding_pct", lambda value: f"{value:.1f}"),
     ("Vocab", "vocab_size", _fmt_int),
     ("Joint", "joint", _fmt_str),
     ("Joint Backend", "joint_backend", _fmt_str),
@@ -649,6 +649,13 @@ def main():
         choices=VALID_DTYPES,
         help='Mixed precision uses FP32 parameters and BF16 forward autocast (default: bfloat16)',
     )
+    parser.add_argument(
+        '--workload',
+        choices=WORKLOADS,
+        help='Generate lengths for --batch-size utterances using the workload ranges. Overrides '
+        '--max-time and --max-targets. '
+        'Consistency pairs each utterance with a second copy.',
+    )
     parser.add_argument('--batch-size', type=int, default=64)
     parser.add_argument(
         '--fused-batch-size',
@@ -704,7 +711,6 @@ def main():
     dtype = get_dtype(args.dtype)
 
     torch.manual_seed(42)
-    dropout_p = 0.0 if args.no_dropout else 0.2
 
     result = run_benchmark(
         joint=args.joint,
@@ -719,7 +725,8 @@ def main():
         vocab_size=args.vocab_size,
         max_targets=args.max_targets,
         forward_only=args.forward_only,
-        dropout_p=dropout_p,
+        dropout_p=0.0 if args.no_dropout else None,
+        workload=args.workload,
         fused_batch_size=args.fused_batch_size,
         mm_full_precision=args.mm_full_precision,
         use_high_precision_mm=args.use_high_precision_mm,

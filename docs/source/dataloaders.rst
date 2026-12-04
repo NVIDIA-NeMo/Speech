@@ -1294,6 +1294,8 @@ resume:
   position 0);
 * ``set_epoch`` is a no-op while restored state is pending, so the resumed run
   continues the same epoch instead of starting a new one;
+* later epochs match an uninterrupted run, whether they end naturally or at
+  ``limit_train_batches``;
 * ``num_workers`` and ``world_size`` must match between save and restore (a
   hard requirement of ``StatefulDataLoader``).
 

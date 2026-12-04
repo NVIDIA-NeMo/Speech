@@ -15,7 +15,6 @@
 
 import abc
 import contextlib
-import gc
 import math
 from typing import Any, Callable, Optional
 
@@ -23,6 +22,7 @@ import torch
 import torch.nn as nn
 
 from nemo.utils import logging
+from nemo.utils.gc_utils import disable_gc
 
 
 class WithOptionalCudaGraphs(abc.ABC):
@@ -109,9 +109,7 @@ def capture_cuda_graph(fn: Callable[[], Any], pool=None) -> tuple[torch.cuda.CUD
         pool: Optional memory pool handle shared with other graphs (``torch.cuda.graph_pool_handle()``).
     """
     # Graph destruction can release a shared pool while side-stream work still uses it.
-    gc_was_enabled = gc.isenabled()
-    gc.disable()
-    try:
+    with disable_gc():
         side = torch.cuda.Stream()
         side.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(side):
@@ -120,9 +118,6 @@ def capture_cuda_graph(fn: Callable[[], Any], pool=None) -> tuple[torch.cuda.CUD
         graph = torch.cuda.CUDAGraph()
         with _unlimited_block_splitting(), torch.cuda.graph(graph, pool=pool):
             outputs = fn()
-    finally:
-        if gc_was_enabled:
-            gc.enable()
     return graph, outputs
 
 

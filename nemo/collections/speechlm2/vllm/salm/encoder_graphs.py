@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import gc
 import logging
 import math
 
@@ -39,6 +38,7 @@ from torch import nn
 
 from nemo.collections.asr.modules.online_encoder_graphs import OnlineGraphs
 from nemo.collections.common.parts.optional_cuda_graphs import SharedGraphBuffers, capture_cuda_graph, copy_padded_rows
+from nemo.utils.gc_utils import disable_gc
 
 logger = logging.getLogger(__name__)
 
@@ -332,9 +332,7 @@ class EncoderGraphRunner:
     def _capture_or_disable(self, n_feat: int, dtype: torch.dtype) -> bool:
         """Capture every graph at the first call; on failure, encode eagerly from now on and return False."""
         # Keep graph pools alive across the whole sequence, including eager replays between captures.
-        gc_was_enabled = gc.isenabled()
-        gc.disable()
-        try:
+        with disable_gc():
             try:
                 with _compile_limit_for_capture():
                     self._capture_all(n_feat, dtype)
@@ -349,9 +347,6 @@ class EncoderGraphRunner:
                 self._disable_long_audio()
                 torch.cuda.empty_cache()
                 return False
-        finally:
-            if gc_was_enabled:
-                gc.enable()
 
     def _call_short(self, processed: torch.Tensor, processed_len: torch.Tensor, return_ctc_timestamp_inputs: bool):
         """Replay the whole-forward graphs for rows up to ``max_frames``; returns embeddings and CTC inputs."""

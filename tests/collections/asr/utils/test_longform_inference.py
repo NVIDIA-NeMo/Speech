@@ -790,8 +790,11 @@ class _FramewiseRNNTModel(_ConstantRNNTModel):
 
 @pytest.mark.unit
 @pytest.mark.parametrize('gc_enabled', [False, True])
-def test_tdt_graph_reinitialization_defers_collection_and_restores_after_failure(monkeypatch, gc_enabled):
-    model = _FramewiseRNNTModel('tdt', 'greedy_batch')
+@pytest.mark.parametrize('model_type', ['rnnt', 'tdt'])
+def test_transducer_graph_reinitialization_defers_collection_and_restores_after_failure(
+    monkeypatch, gc_enabled, model_type
+):
+    model = _FramewiseRNNTModel(model_type, 'greedy_batch')
     computer = model.decoding.decoding.decoding_computer
     computer.cuda_graphs_mode = computer.CudaGraphsMode.FULL_GRAPH
     observed = []

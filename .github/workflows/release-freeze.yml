@@ -68,9 +68,11 @@ jobs:
           ref: ${{ inputs.dry-run == true && inputs.freeze-commit || needs.code-freeze.outputs.release-branch }}
 
       - name: Pin branch name in Notebooks
+        env:
+          RELEASE_BRANCH: ${{ needs.code-freeze.outputs.release-branch }}
         run: |
           cd ${{ github.run_id }}
-          find tutorials -type f -name "*.ipynb" -exec sed -i "s/BRANCH = 'main'/BRANCH = '${{ needs.code-freeze.outputs.release-branch }}'/g" {} +
+          find tutorials -type f -name "*.ipynb" -exec sed -i "s/BRANCH = 'main'/BRANCH = '${RELEASE_BRANCH}'/g" {} +
 
       - name: Show status
         run: |

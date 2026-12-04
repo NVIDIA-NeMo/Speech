@@ -73,6 +73,10 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         self.cfg = DictConfig(cfg)
         self.audio_locator_tag = self.cfg.audio_locator_tag
 
+        # Importing Automodel registers its config classes with HF AutoConfig, including model types that
+        # Transformers lacks; the tokenizer below reads the LLM's config.json through AutoConfig.
+        from nemo_automodel import NeMoAutoModelForCausalLM  # noqa: F401
+
         tokenizer_src = self.cfg.get("tokenizer_path", None) or self.cfg.pretrained_llm
         self.tokenizer = AutoTokenizer(
             tokenizer_src,
@@ -153,10 +157,10 @@ class SALMAutomodel(LightningModule, HFHubMixin):
 
     @property
     def embed_tokens(self):
-        """Navigate to the LLM's embedding layer (kept inside the LLM)."""
+        """The LLM's input embedding layer (kept inside the LLM)."""
         if self.llm is None:
             return None
-        return self.llm.model.embed_tokens
+        return self.llm.get_input_embeddings()
 
     def _embed_tokens(self, input_ids: torch.Tensor) -> torch.Tensor:
         """Embed token IDs using the LLM's embedding table.
@@ -174,27 +178,34 @@ class SALMAutomodel(LightningModule, HFHubMixin):
             weight = weight.full_tensor()
         return torch.nn.functional.embedding(input_ids, weight)
 
-    def _materialize_lm_weights(self, with_mtp: bool, dp_group) -> tuple[Tensor | None, Tensor | None]:
-        """LM-head weights materialized for the fused main CE and the fused MTP loss: ``(main, mtp)``.
+    def _lm_head_weight(self) -> torch.Tensor:
+        """The LM head's logit weight ``W`` (``logits = hidden @ W.T``), for fused linear CE.
 
-        When both losses are fused they share one gather, so their gradients accumulate into one reduce-scatter.
-        With a separate parameter storage dtype a fused MTP loss also gets the gathered weight when the main loss is
-        eager. The stored weight is gathered first (its gradient is reduced in the storage dtype) and then cast to the
-        compute dtype. ``None`` lets a loss read the head weight itself.
+        A head whose logits are not a plain projection by its ``weight`` (e.g. a learned per-token logit scale)
+        provides ``W`` as ``logits_weight()`` (see parts/llm_hooks.py).
+        """
+        lm_head = self.llm.get_output_embeddings() if hasattr(self.llm, "get_output_embeddings") else None
+        if lm_head is None:
+            lm_head = self.llm.lm_head
+        return lm_head.logits_weight() if hasattr(lm_head, "logits_weight") else lm_head.weight
+
+    def _materialize_lm_weights(self, with_mtp: bool, dp_group) -> tuple[Tensor | None, Tensor | None]:
+        """LM-head logit weights materialized for the fused main CE and the fused MTP loss: ``(main, mtp)``.
+
+        When both losses are fused they share one materialization, so their gradients accumulate into one
+        reduce-scatter. With eager main CE (the LM head is applied inside the forward) a fused MTP loss still gets
+        the head's logit weight. With a separate parameter storage dtype, the stored weight is gathered first (its
+        gradient is reduced in the storage dtype) and then cast to the compute dtype. ``None`` lets a loss use its
+        own default.
         """
         main_materialize = getattr(getattr(self, "_fused_linear_cross_entropy", None), "materialize_lm_weight", None)
         mtp_materialize = getattr(getattr(self, "_mtp_loss_fn", None), "materialize_lm_weight", None)
         if not with_mtp or not callable(mtp_materialize):
             return None, None
-        lm_head = self.llm.get_output_embeddings() if hasattr(self.llm, "get_output_embeddings") else None
-        if lm_head is None:
-            lm_head = self.llm.lm_head
         if callable(main_materialize):
-            shared = self._in_compute_dtype(main_materialize(lm_head.weight, grad_reduce_group=dp_group))
+            shared = self._in_compute_dtype(main_materialize(self._lm_head_weight(), grad_reduce_group=dp_group))
             return shared, shared
-        if getattr(self, "_weight_compute_dtype", None) is None:
-            return None, None
-        return None, self._in_compute_dtype(mtp_materialize(lm_head.weight, grad_reduce_group=dp_group))
+        return None, self._in_compute_dtype(mtp_materialize(self._lm_head_weight(), grad_reduce_group=dp_group))
 
     def _in_compute_dtype(self, weight: torch.Tensor) -> torch.Tensor:
         """Cast a weight that is read outside its module's forward to the compute dtype.
@@ -500,8 +511,11 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         self._garbage_collection.on_fit_start()
 
     def optimizer_step(self, epoch, batch_idx, optimizer, optimizer_closure=None) -> None:
-        """Run configured manual GC after each completed optimizer step."""
+        """Run the LLM's optional ``on_optimizer_step`` hook and configured manual GC after each optimizer step."""
         super().optimizer_step(epoch, batch_idx, optimizer, optimizer_closure)
+        llm = getattr(self, "llm", None)
+        if hasattr(llm, "on_optimizer_step"):  # see parts/llm_hooks.py
+            llm.on_optimizer_step(getattr(optimizer, "optimizer", optimizer))  # unwrap LightningOptimizer
         self._garbage_collection.on_optimizer_step()
 
     def on_validation_start(self) -> None:
@@ -562,6 +576,20 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         batch, batch_idx = read_batch(dataloader_iter, self)
         return self._training_step_batch(batch, batch_idx)
 
+    def _llm_train_step_start(self) -> None:
+        """Run the LLM's optional ``on_train_step_start`` hook (see parts/llm_hooks.py) and log its metrics."""
+        llm = getattr(self, "llm", None)
+        if not hasattr(llm, "on_train_step_start"):
+            return
+        if self._trainer is not None:
+            step = int(self.trainer.global_step)
+        else:  # outside a trainer (e.g. tests): count the calls
+            step = getattr(self, "_llm_hook_step", 0)
+            self._llm_hook_step = step + 1
+        metrics = llm.on_train_step_start(step, self._get_moe_dp_group())
+        for name, value in (metrics or {}).items():
+            self.log(name, float(value), on_step=True, on_epoch=False, batch_size=1)
+
     def _compute_training_cross_entropy_sum(
         self,
         forward_outputs: dict[str, Tensor],
@@ -581,10 +609,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
             if hidden_states is None:
                 raise RuntimeError("Fused linear CE requires final hidden states from forward().")
             if lm_weight is None:
-                lm_head = self.llm.get_output_embeddings() if hasattr(self.llm, "get_output_embeddings") else None
-                if lm_head is None:
-                    lm_head = self.llm.lm_head
-                lm_weight = lm_head.weight
+                lm_weight = self._lm_head_weight()
                 if getattr(self, "_weight_compute_dtype", None) is not None:
                     # Gather the stored weight first (gradient reduction in the storage dtype), then cast.
                     materialize = getattr(fused_linear_cross_entropy, "materialize_lm_weight", None)
@@ -615,6 +640,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
                 m.eval()
 
         self._log_training_batch_debug(batch, batch_idx)
+        self._llm_train_step_start()
         if batch is None:
             batch = self._build_empty_training_batch()
         inputs = self.prepare_inputs(batch)
@@ -1631,6 +1657,17 @@ class SALMAutomodel(LightningModule, HFHubMixin):
             automodel_kwargs["freeze_config"] = parse_freeze_config(
                 OmegaConf.to_container(self.cfg.automodel_freeze_config, resolve=True)
             )
+
+        extra_automodel_kwargs = self.cfg.get("automodel_kwargs", None)
+        if extra_automodel_kwargs:
+            # Extra NeMoAutoModelForCausalLM arguments, e.g. a native Automodel LLM's constructor options or HF config
+            # fields; Automodel routes each key. Keys this class sets from its own config cannot be overridden here.
+            extra_automodel_kwargs = OmegaConf.to_container(extra_automodel_kwargs, resolve=True)
+            reserved = set(automodel_kwargs) | {"pretrained_weights", "dtype", "trust_remote_code"}
+            clash = sorted(reserved & set(extra_automodel_kwargs))
+            if clash:
+                raise ValueError(f"model.automodel_kwargs cannot set {clash}: SALMAutomodel sets them itself.")
+            automodel_kwargs.update(extra_automodel_kwargs)
 
         self.llm = load_pretrained_automodel_llm(
             self.cfg.pretrained_llm,

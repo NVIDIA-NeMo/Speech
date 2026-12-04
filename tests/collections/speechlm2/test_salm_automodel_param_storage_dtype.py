@@ -326,7 +326,7 @@ def _run_weight_paths(rank, world_size, init_file):
                 _mtp_loss_fn=_FusedCE(coeff) if mtp_fused else None,
                 llm=SimpleNamespace(get_output_embeddings=lambda: SimpleNamespace(weight=weight)),
             )
-            for name in ("_in_compute_dtype", "_materialize_lm_weights"):
+            for name in ("_in_compute_dtype", "_lm_head_weight", "_materialize_lm_weights"):
                 setattr(h, name, types.MethodType(getattr(salm_module.SALMAutomodel, name), h))
             return h, weight
 

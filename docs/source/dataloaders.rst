@@ -1297,9 +1297,22 @@ resume:
 * ``num_workers`` and ``world_size`` must match between save and restore (a
   hard requirement of ``StatefulDataLoader``).
 
-Non-indexed pipelines fall back to Lhotse's ``_fast_forward()`` replay (O(N)
-in batches consumed before the checkpoint) and require ``num_workers`` only to
-be consistent for replay-based restore — not exact restore.
+Every input, including ``noise_path``, must be indexed; otherwise the dataloader raises an error.
+
+Training resumes at exactly the next batch after the checkpoint. Lightning
+normally reads one batch ahead, so the saved state would already include that
+batch and the resumed run would skip it. To prevent this, when the train
+dataloader is stateful, ``ModelPT`` models (ASR, TTS, audio) run
+``training_step`` through a ``training_step(dataloader_iter)`` adapter, which
+turns off Lightning's prefetch. Models need no changes. Side effects:
+
+* ``on_train_batch_start`` gets the previous batch (``None`` at the first step);
+* step timings include data loading;
+* ``self.log`` of an epoch mean before the batch is read (e.g. in
+  ``on_train_batch_start``) needs an explicit ``batch_size``.
+
+Models whose ``training_step`` already takes ``dataloader_iter`` (e.g.
+``SALMAutomodel``) are unchanged.
 
 For the iterator graph contract itself, see Lhotse's
 `indexed manifests guide <https://lhotse.readthedocs.io/en/latest/indexed-manifests.html>`_.
@@ -1601,8 +1614,9 @@ blended tarred/Shar noise), which used to fail on the first batch with an "infin
 stream; this bug fix applies with or without ``use_stateful_dataloader``. With ``use_stateful_dataloader=True``, the
 noise shards are shuffled with the data's ``shard_seed`` unless ``noise_path`` sets its own, so with an integer
 ``shard_seed`` the mixed audio is reproducible and identical after a resume. Without it, the noise keeps its own
-default ``shard_seed`` (``"trng"``), as before. ``rir_path`` reverb draws from
-a generator that is saved with the sampler state, and it is restored exactly as well.
+default ``shard_seed`` (``"trng"``), as before. With ``use_stateful_dataloader=True``,
+``noise_path`` must be one indexed source (shards are fine; blends and ``max_open_streams`` are not).
+``rir_path`` reverb draws from a generator that is saved with the sampler state, and it is restored exactly as well.
 
 Random transforms applied to the ``CutSet`` itself (``.map(...)`` in a data type parser) can't keep a checkpointed
 generator. They can seed a generator from the cut ID instead, e.g. ``random.Random(f"{seed}:{cut.id}")``, so the
@@ -1868,8 +1882,7 @@ The most common foot-guns when standing up a NeMo Lhotse recipe:
 
 4. **Mismatched** ``num_workers`` / ``world_size`` **on resume.** Exact
    per-worker resume with ``StatefulDataLoader`` requires both to match
-   between save and restore. Replay-based restore with the regular
-   ``DataLoader`` is more lenient.
+   between save and restore.
 
 5. ``indexed: true`` **is incompatible with** ``extra_fields`` **and**
    ``slice_length`` on ``nemo`` / ``nemo_tarred``. Both expand or rewrite

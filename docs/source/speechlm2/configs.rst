@@ -167,6 +167,16 @@ Note the differences from the SALM configuration:
   and diarization branches after feature stacking; set the data audio-token
   estimator's ``chunk_size_seconds`` to ``null`` because this does not change the
   total encoder-token count.
+* A ``ParallelExpertEncoder`` under ``packed_encoder_sequences: true`` and the independent speaker encoder
+  (``speaker_encoder``, which always runs its two encoders sequence-packed)
+  raise an error with the encoder's reason for a branch encoder whose configuration has no sequence-packed form.
+  Set ``allow_padded_fallback: true`` to run such a branch on the padded batch and re-pack its output instead;
+  that is slower than the packed form and logs one warning with the reason. The option is set
+  under ``pe_encoder_overrides`` for a ``ParallelExpertEncoder`` bundle (a local ``.nemo`` file as ``pe_encoder_path``),
+  inside ``pe_encoder_config`` for an inline one,
+  and under ``speaker_encoder`` for the independent speaker encoder.
+  A config, bundle or exported model without the key refuses the fallback, in training and in serving.
+  The Sortformer modules after the diarization encoder of a ``ParallelExpertEncoder`` always run padded.
 
 SALMAutomodel-Specific Options
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -189,6 +199,23 @@ one distributed rank delaying all peers at the next collective. The cadence is
 counted in optimizer steps, so gradient accumulation does not increase the
 collection frequency. Leave it ``null`` unless profiling shows GC-related rank
 stragglers.
+
+**Extra Automodel arguments and LLM training hooks:**
+
+.. code-block:: yaml
+
+    model:
+      # Extra keyword arguments for NeMoAutoModelForCausalLM.from_pretrained / from_config. Automodel passes the
+      # arguments a native LLM implementation's constructor declares to it, and applies keys that name HF config
+      # fields as config overrides. Keys SALMAutomodel sets itself (e.g. dtype, backend, freeze_config) raise.
+      automodel_kwargs:
+        truncation_depth: 1
+
+An LLM may also implement the optional training hooks of
+``nemo.collections.speechlm2.parts.llm_hooks.LLMTrainingHooks``: ``on_train_step_start(step, dp_group)``
+runs before every training micro-batch (its returned metrics are logged per step) and
+``on_optimizer_step(optimizer)`` runs after every optimizer step. ``SALMAutomodel`` calls the hooks the
+LLM defines and nothing else, so LLMs without them are unaffected.
 
 **MoE training:**
 

@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import gc
 import inspect
 from types import SimpleNamespace
 
@@ -785,6 +786,30 @@ class _FramewiseRNNTModel(_ConstantRNNTModel):
         with torch.no_grad():
             for parameter in [*self.decoder.parameters(), *self.joint.parameters()]:
                 parameter.copy_(torch.randn(parameter.shape, generator=generator))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('gc_enabled', [False, True])
+def test_tdt_graph_reinitialization_defers_collection_and_restores_after_failure(monkeypatch, gc_enabled):
+    model = _FramewiseRNNTModel('tdt', 'greedy_batch')
+    computer = model.decoding.decoding.decoding_computer
+    computer.cuda_graphs_mode = computer.CudaGraphsMode.FULL_GRAPH
+    observed = []
+
+    def fail_reinitialize(encoder_output):
+        observed.append(gc.isenabled())
+        raise ValueError('capture failed')
+
+    monkeypatch.setattr(computer, '_graph_reinitialize', fail_reinitialize)
+    previous = gc.isenabled()
+    (gc.enable if gc_enabled else gc.disable)()
+    try:
+        with pytest.raises(ValueError, match='capture failed'):
+            computer.cuda_graphs_impl(torch.zeros(1, 4, 1), torch.tensor([4]))
+        assert observed == [False]
+        assert gc.isenabled() == gc_enabled
+    finally:
+        (gc.enable if previous else gc.disable)()
 
 
 @pytest.mark.unit

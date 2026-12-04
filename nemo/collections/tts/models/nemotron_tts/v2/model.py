@@ -156,6 +156,7 @@ class ProcessBatchOutput:
     asr_word_start_attention_loss: Optional[torch.Tensor] = None
     asr_word_start_attention_metrics: Optional[dict] = None
     attention_readout_loss: Optional[torch.Tensor] = None
+    attention_readout_boundary_loss: Optional[torch.Tensor] = None
     attention_readout_metrics: Optional[dict] = None
     attention_readout_diagnostics: Optional[List[dict]] = None
 
@@ -889,7 +890,7 @@ class NemotronTTSModel(NemotronTTSBase):
             )
             if for_readout:
                 metrics['anchors' if at_start else 'interior_frames'] += 1
-        turns, word_mask_widths, word_mask_spans = [], [], []
+        turns, word_mask_widths, word_mask_spans, start_labels = [], [], [], []
         for (index, at_start), values in grouped.items():
             target = targets[index]
             sample = target['batch_index']
@@ -933,6 +934,8 @@ class NemotronTTSModel(NemotronTTSBase):
                         dtype=torch.float32,
                     )
                 )
+            if for_readout and settings.get('boundary_head', {}).get('enabled', False):
+                start_labels.append(torch.tensor(onsets, device=device, dtype=torch.bool))
             if not for_readout:
                 metrics['anchors' if at_start else 'interior_frames'] += len(queries)
         if for_readout:
@@ -944,6 +947,7 @@ class NemotronTTSModel(NemotronTTSBase):
                     text_context=text_context,
                     word_mask_widths=tuple(word_mask_widths),
                     word_mask_spans=tuple(word_mask_spans),
+                    start_labels=tuple(start_labels),
                 )
                 if turns
                 else None
@@ -1311,10 +1315,42 @@ class NemotronTTSModel(NemotronTTSBase):
             sync_dist=mode != 'train',
         )
 
-    def _collect_attention_readout_diagnostics(self, request, probabilities, targets, context_lens, audio_delay):
+    def _compute_attention_readout_boundary_loss(self, request, features):
+        """Supervise actual word onsets on the readout's already delayed query grid."""
+        head = self.attention_readout.boundary_head
+        loss = sum(parameter.float().sum() * 0.0 for parameter in self.attention_readout.parameters())
+        logits = tuple(head(values.to(head.projection[1].weight.dtype)) for values in features)
+        true_positive = predicted_count = target_count = valid_count = loss.detach()
+        if logits:
+            predictions = torch.cat(logits)
+            targets = torch.cat(request.start_labels)
+            loss = loss + head.compute_loss(predictions, targets.long())
+            selected = predictions.detach() >= 0
+            true_positive = (selected & targets).sum()
+            predicted_count, target_count, valid_count = selected.sum(), targets.sum(), targets.numel()
+        precision = true_positive.float() / torch.as_tensor(predicted_count, device=loss.device).clamp_min(1)
+        recall = true_positive.float() / torch.as_tensor(target_count, device=loss.device).clamp_min(1)
+        return (
+            loss,
+            dict(
+                boundary_bce_loss=loss.detach(),
+                boundary_precision=precision,
+                boundary_recall=recall,
+                boundary_f1=2 * precision * recall / (precision + recall).clamp_min(torch.finfo(torch.float32).tiny),
+                boundary_true_positives=true_positive,
+                boundary_predicted_starts=predicted_count,
+                boundary_target_starts=target_count,
+                boundary_valid_frames=valid_count,
+            ),
+            logits,
+        )
+
+    def _collect_attention_readout_diagnostics(
+        self, request, probabilities, targets, context_lens, audio_delay, boundary_logits=()
+    ):
         """Keep bounded native occurrence probabilities for teacher-forced validation."""
         records = []
-        for turn, values in list(zip(request.turns, probabilities))[:3]:
+        for index, (turn, values) in enumerate(list(zip(request.turns, probabilities))[:3]):
             sample = turn.batch_index
             target = next(
                 item
@@ -1349,6 +1385,17 @@ class NemotronTTSModel(NemotronTTSBase):
                     language=turn.language,
                 )
             )
+            if boundary_logits:
+                records[-1].update(
+                    start_probabilities=boundary_logits[index]
+                    .index_select(0, rows)
+                    .detach()
+                    .float()
+                    .sigmoid()
+                    .cpu()
+                    .tolist(),
+                    start_targets=request.start_labels[index].index_select(0, rows).detach().cpu().tolist(),
+                )
         return records
 
     def _log_attention_readout_examples(self, output):
@@ -1373,7 +1420,10 @@ class NemotronTTSModel(NemotronTTSBase):
                 teacher[row] = 0.0
                 teacher[row, first : min(end, len(tokens))] = 1.0
                 predicted[row] = values
-            figure, axes = plt.subplots(1, 2, figsize=(14, 6), constrained_layout=True)
+            has_boundaries = 'start_probabilities' in diagnostic
+            figure, axes = plt.subplots(
+                1, 3 if has_boundaries else 2, figsize=(19 if has_boundaries else 14, 6), constrained_layout=True
+            )
             for axis, matrix, title in zip(
                 axes, (teacher, predicted), ('ASR word spans', 'All-layer attention readout')
             ):
@@ -1396,6 +1446,22 @@ class NemotronTTSModel(NemotronTTSBase):
                     ha='right',
                 )
                 axis.set(title=title, xlabel='Input BPE occurrence', ylabel='Audio time within turn (s)')
+            if has_boundaries:
+                times = (np.asarray(diagnostic['frame_indices']) - diagnostic['start_frame']) * diagnostic[
+                    'frame_seconds'
+                ]
+                axis = axes[2]
+                axis.plot(diagnostic['start_probabilities'], times, label='Predicted START')
+                axis.step(diagnostic['start_targets'], times, where='mid', label='ASR START')
+                axis.axvline(0.5, color='gray', linestyle='--')
+                axis.set(
+                    title='Word-start probability',
+                    xlabel='Probability',
+                    ylabel='Audio time within turn (s)',
+                    xlim=(-0.05, 1.05),
+                    ylim=(0, length * diagnostic['frame_seconds']),
+                )
+                axis.legend()
             stem = f"sample_{diagnostic['batch_index']}_turn_{diagnostic['turn_index']}"
             try:
                 figure.savefig(os.path.join(directory, f'{stem}.png'), dpi=150)
@@ -2766,7 +2832,7 @@ class NemotronTTSModel(NemotronTTSBase):
             )
 
         # 8. Forward pass through transformer
-        readout_request = readout_metrics = readout_loss = readout_diagnostics = None
+        readout_request = readout_metrics = readout_loss = readout_diagnostics = readout_boundary_loss = None
         if use_readout:
             phoneme_positions = None
             if self.attention_readout_config.get('use_attention_composition', False):
@@ -2826,10 +2892,25 @@ class NemotronTTSModel(NemotronTTSBase):
         if use_readout:
             readout_loss = sum(parameter.float().sum() * 0.0 for parameter in self.attention_readout.parameters())
             readout_metrics.update(valid_frames=0, accuracy=0.0, text_mass=0.0)
+            boundary_settings = self.attention_readout_config.get('boundary_head', {})
+            use_readout_boundaries = boundary_settings.get('enabled', False)
+            boundary_logits = ()
+            if use_readout_boundaries and readout_request is None:
+                readout_boundary_loss, boundary_metrics, _ = self._compute_attention_readout_boundary_loss(None, ())
+                readout_metrics.update(boundary_metrics)
             if readout_request is not None:
-                probabilities = self.attention_readout(
-                    transformer_out.attention_readout_features, request=readout_request
-                )
+                if use_readout_boundaries:
+                    probabilities, features = self.attention_readout(
+                        transformer_out.attention_readout_features, request=readout_request, return_features=True
+                    )
+                    readout_boundary_loss, boundary_metrics, boundary_logits = (
+                        self._compute_attention_readout_boundary_loss(readout_request, features)
+                    )
+                    readout_metrics.update(boundary_metrics)
+                else:
+                    probabilities = self.attention_readout(
+                        transformer_out.attention_readout_features, request=readout_request
+                    )
                 observed_loss, observed_metrics = attention_readout_loss(probabilities, readout_request)
                 readout_loss = readout_loss + observed_loss
                 readout_metrics.update(observed_metrics)
@@ -2840,8 +2921,11 @@ class NemotronTTSModel(NemotronTTSBase):
                         tts_ctc_targets,
                         context_lens,
                         audio_delay,
+                        boundary_logits=boundary_logits,
                     )
             loss = loss + self.attention_readout_config['loss_weight'] * readout_loss
+            if use_readout_boundaries:
+                loss = loss + boundary_settings['loss_weight'] * readout_boundary_loss
         word_start_loss = None
         if use_word_start_attention:
             word_start_loss = getattr(transformer_out, 'attention_alignment_loss', None)
@@ -3063,6 +3147,8 @@ class NemotronTTSModel(NemotronTTSBase):
 
         if use_readout and self.attention_readout_config.get('freeze_tts', False):
             loss = self.attention_readout_config['loss_weight'] * readout_loss
+            if readout_boundary_loss is not None:
+                loss = loss + self.attention_readout_config['boundary_head']['loss_weight'] * readout_boundary_loss
 
         return ProcessBatchOutput(
             loss=loss,
@@ -3099,6 +3185,7 @@ class NemotronTTSModel(NemotronTTSBase):
             asr_word_start_attention_loss=word_start_loss,
             asr_word_start_attention_metrics=word_start_metrics,
             attention_readout_loss=readout_loss,
+            attention_readout_boundary_loss=readout_boundary_loss,
             attention_readout_metrics=readout_metrics,
             attention_readout_diagnostics=readout_diagnostics,
         )

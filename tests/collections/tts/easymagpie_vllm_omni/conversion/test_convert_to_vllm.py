@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -102,6 +103,73 @@ def test_export_readout_roundtrip_preserves_fp32_weights_and_native_constructor(
         torch.testing.assert_close(stored[name], value.float(), rtol=0, atol=0)
         torch.testing.assert_close(restored.state_dict()[name], value.float(), rtol=0, atol=0)
         torch.testing.assert_close(head.state_dict()[name], value, rtol=0, atol=0)
+
+
+def test_boundary_readout_export_runs_without_nemo_and_preserves_features_and_bce(tmp_path):
+    from nemo.collections.tts.modules.attention_alignment import AttentionReadout
+
+    repo = Path(__file__).resolve().parents[5]
+    config = bundle_timestamp_runtime(
+        tmp_path,
+        repo / 'nemo/collections/tts/modules/attention_alignment.py',
+        timestamp_head_source=repo / 'nemo/collections/tts/modules/nemotron_tts/v2/timestamp_head.py',
+    )
+    settings = dict(
+        hidden_size=8,
+        readout_type='causal_encoder',
+        boundary_head=dict(enabled=True, projection_size=4, pos_weight=3.0, loss_weight=0.1),
+    )
+    head = AttentionReadout(1, 2, **settings).float().eval()
+    model = types.SimpleNamespace(
+        use_attention_readout=True,
+        attention_readout=head,
+        attention_readout_config=settings,
+        decoder=types.SimpleNamespace(config=types.SimpleNamespace(head_dim=4)),
+    )
+    config.update(converter.export_attention_readout(model, tmp_path))
+    (tmp_path / 'config.json').write_text(json.dumps(config))
+    evidence = torch.arange(70, dtype=torch.float32).reshape(2, 7, 5).softmax(-1)
+    labels = torch.tensor([1, 0, 0, 1, 0, 1, 0])
+    with torch.inference_mode():
+        probabilities, pooled = head((evidence,), return_features=True)
+        logits = head.boundary_head(pooled[0])
+        loss = head.boundary_head.compute_loss(logits, labels)
+    torch.save(dict(evidence=evidence, labels=labels), tmp_path / 'inputs.pt')
+    script = """
+import builtins, sys, torch
+original_import = builtins.__import__
+def guarded_import(name, *args, **kwargs):
+    if name == 'nemo' or name.startswith('nemo.'):
+        raise AssertionError('Serving must not import NeMo')
+    return original_import(name, *args, **kwargs)
+builtins.__import__ = guarded_import
+sys.path.insert(0, sys.argv[2])
+from easymagpie_vllm_omni.timestamps import load_attention_readout
+head = load_attention_readout(sys.argv[1], 'cpu')
+inputs = torch.load(sys.argv[1] + '/inputs.pt', weights_only=True)
+with torch.inference_mode():
+    probabilities, pooled = head((inputs['evidence'],), return_features=True)
+    logits = head.boundary_head(pooled[0])
+    loss = head.boundary_head.compute_loss(logits, inputs['labels'])
+torch.save(dict(probabilities=probabilities[0], pooled=pooled[0], logits=logits, loss=loss),
+           sys.argv[1] + '/observed.pt')
+"""
+    completed = subprocess.run(
+        [sys.executable, '-c', script, str(tmp_path), str(repo / 'tools/easymagpie_vllm_omni')],
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stderr
+    observed = torch.load(tmp_path / 'observed.pt', weights_only=True)
+    for name, expected in dict(probabilities=probabilities[0], pooled=pooled[0], logits=logits, loss=loss).items():
+        assert observed[name].dtype == torch.float32
+        torch.testing.assert_close(observed[name], expected, rtol=0, atol=0)
+
+
+def test_timestamp_bundle_without_boundary_source_preserves_original_bytes(tmp_path):
+    source = Path(__file__).resolve().parents[5] / 'nemo/collections/tts/modules/attention_alignment.py'
+    metadata = bundle_timestamp_runtime(tmp_path, source)
+    assert (tmp_path / metadata['timestamp_runtime_file']).read_bytes() == source.read_bytes()
 
 
 def _fake_reference_speaker_encoder():

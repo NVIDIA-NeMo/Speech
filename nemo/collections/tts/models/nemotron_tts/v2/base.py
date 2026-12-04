@@ -709,6 +709,7 @@ class NemotronTTSBase(ModelPT):
             word_mask=dict(
                 enabled=False, start_band_width=0.5, band_width=1.0, look_back_tokens=1, look_ahead_tokens=1
             ),
+            boundary_head=dict(enabled=False, projection_size=128, pos_weight=3.0, loss_weight=0.1),
         )
         unknown = self.attention_readout_config.keys() - defaults.keys()
         if unknown:
@@ -736,6 +737,31 @@ class NemotronTTSBase(ModelPT):
             if type(word_mask[name]) is not int or word_mask[name] < 0:
                 raise ValueError(f'attention_readout.word_mask.{name} must be a nonnegative integer')
         settings['word_mask'] = word_mask
+        boundary = settings['boundary_head']
+        if not isinstance(boundary, (dict, DictConfig)):
+            raise ValueError('attention_readout.boundary_head must be a mapping')
+        unknown = boundary.keys() - defaults['boundary_head'].keys()
+        if unknown:
+            raise ValueError(f'Unknown attention_readout.boundary_head options: {sorted(unknown)}')
+        boundary = {**defaults['boundary_head'], **boundary}
+        if type(boundary['enabled']) is not bool:
+            raise ValueError('attention_readout.boundary_head.enabled must be a boolean')
+        if type(boundary['projection_size']) is not int or boundary['projection_size'] < 1:
+            raise ValueError('attention_readout.boundary_head.projection_size must be a positive integer')
+        for name in ('pos_weight', 'loss_weight'):
+            value = boundary[name]
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value < 0
+                or (name == 'pos_weight' and value == 0)
+            ):
+                raise ValueError(
+                    f'attention_readout.boundary_head.{name} must be finite and '
+                    f'{"positive" if name == "pos_weight" else "nonnegative"}'
+                )
+        settings['boundary_head'] = boundary
         if settings['readout_type'] not in ('pointwise', 'causal_encoder'):
             raise ValueError('attention_readout.readout_type must be pointwise or causal_encoder')
         for name in (
@@ -765,8 +791,8 @@ class NemotronTTSBase(ModelPT):
         weight = settings['loss_weight']
         if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not math.isfinite(weight) or weight < 0:
             raise ValueError('attention_readout.loss_weight must be finite and nonnegative')
-        if freeze_tts and weight == 0:
-            raise ValueError('attention_readout.freeze_tts requires a positive attention_readout.loss_weight')
+        if freeze_tts and weight == 0 and not (boundary['enabled'] and boundary['loss_weight'] > 0):
+            raise ValueError('attention_readout.freeze_tts requires a positive readout or boundary loss weight')
         layers = sum(kind == 'attention' for kind in self.decoder.config.layers_block_type)
         self.attention_readout_config = settings
         # Auxiliary initialization must not change the TTS initialization/dropout RNG sequence.
@@ -791,6 +817,7 @@ class NemotronTTSBase(ModelPT):
                 readout_type=settings['readout_type'],
                 encoder_layers=settings['encoder_layers'],
                 encoder_kernel_size=settings['encoder_kernel_size'],
+                boundary_head=boundary,
             )
 
     def _init_ctc_timestamp_head(self):

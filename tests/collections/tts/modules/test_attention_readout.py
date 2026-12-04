@@ -49,6 +49,144 @@ def _encoder_evidence(positions, keys=(0, 1)):
     return values / values.sum(-1, keepdim=True)
 
 
+def test_boundary_head_is_optional_and_does_not_change_existing_readout_parameters_or_rng():
+    torch.manual_seed(221)
+    head = _causal_head()
+    expected_state = torch.random.get_rng_state()
+    torch.manual_seed(221)
+    disabled = _causal_head(boundary_head=dict(enabled=False))
+    assert torch.equal(torch.random.get_rng_state(), expected_state)
+    assert not hasattr(disabled, 'boundary_head')
+    assert head.state_dict().keys() == disabled.state_dict().keys()
+    for name, value in head.state_dict().items():
+        torch.testing.assert_close(disabled.state_dict()[name], value, rtol=0, atol=0)
+    torch.manual_seed(221)
+    enabled = AttentionReadout(2, 2, 8, readout_type='causal_encoder', boundary_head=dict(enabled=True))
+    for name, value in enabled.state_dict().items():
+        if not name.startswith('boundary_head.') and name != 'up.weight':
+            torch.testing.assert_close(value, head.state_dict()[name], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize('readout_type', ['pointwise', 'causal_encoder'])
+def test_optional_boundary_features_preserve_probabilities_and_have_finite_empty_outputs(readout_type):
+    head = AttentionReadout(2, 2, 8, readout_type=readout_type)
+    evidence = _encoder_evidence(range(4, 11))
+    request = _encoder_request((4, 7, 10), observations=range(4, 11))
+    expected = head((evidence,), request)[0]
+    probabilities, pooled = head((evidence,), request, return_features=True)
+    torch.testing.assert_close(probabilities[0], expected, rtol=0, atol=0)
+    assert pooled[0].shape == (3, 8) and torch.isfinite(pooled[0]).all()
+    assert head((), return_features=True) == ((), ())
+    empty = evidence[:, :0]
+    probabilities, pooled = head((empty,), return_features=True)
+    assert probabilities[0].shape == (0, 3) and pooled[0].shape == (0, 8)
+
+
+@pytest.mark.parametrize('chunk', [1, 3, 128])
+def test_boundary_features_match_sparse_full_and_streaming_queries_without_future_leakage(chunk):
+    torch.manual_seed(222)
+    head = _causal_head(chunk=chunk, boundary_head=dict(enabled=True))
+    evidence = _encoder_evidence(range(4, 13))
+    request = _encoder_request((4, 8, 12), observations=range(4, 13))
+    expected, expected_features = head((evidence,), request, return_features=True)
+    changed = evidence.clone()
+    changed[:, 5:] = _encoder_evidence(range(9, 13))
+    probabilities, features = head((changed,), request, return_features=True)
+    torch.testing.assert_close(probabilities[0][:2], expected[0][:2], rtol=0, atol=0)
+    torch.testing.assert_close(features[0][:2], expected_features[0][:2], rtol=0, atol=0)
+    cache, rows, pooled = {}, [], []
+    with torch.no_grad():
+        for index, position in enumerate(range(4, 13)):
+            values, hidden = head(
+                (evidence[:, index : index + 1],),
+                _encoder_request((position,), cache=cache),
+                return_features=True,
+            )
+            if position in (4, 8, 12):
+                rows.append(values[0])
+                pooled.append(hidden[0])
+        torch.testing.assert_close(torch.cat(rows), expected[0], rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(torch.cat(pooled), expected_features[0], rtol=1e-5, atol=1e-6)
+        expected_logits = head.boundary_head(expected_features[0])
+        actual_logits = head.boundary_head(torch.cat(pooled))
+        torch.testing.assert_close(actual_logits, expected_logits, rtol=1e-5, atol=1e-6)
+
+
+def test_boundary_streaming_features_preserve_future_key_visibility_and_context():
+    torch.manual_seed(224)
+    head = _causal_head(
+        use_context_conditioning=True, context_dim=5, boundary_head=dict(enabled=True, projection_size=5)
+    )
+    with torch.no_grad():
+        head.context_up.weight.normal_(std=0.2)
+    context, keys = torch.randn(1, 5), (0, 3, 6)
+    evidence = _encoder_evidence(range(9), keys)
+    cache = {}
+    with torch.no_grad():
+        request = head.prepare_request(_encoder_request(range(9), keys, context=context))
+        expected, hidden = head((evidence,), request, return_features=True)
+        for position in range(9):
+            available = tuple(key for key in keys if key <= position)
+            columns = list(range(len(available))) + [-1]
+            request = head.prepare_request(_encoder_request((position,), available, cache=cache, context=context))
+            actual, pooled = head((evidence[:, position : position + 1, columns],), request, return_features=True)
+            torch.testing.assert_close(actual[0][0], expected[0][position, columns], rtol=1e-5, atol=1e-6)
+            torch.testing.assert_close(pooled[0][0], hidden[0][position], rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
+def test_boundary_bce_trains_readout_and_projection_without_backbone_gradients(dtype):
+    torch.manual_seed(223)
+    head = _causal_head(boundary_head=dict(enabled=True, projection_size=5)).to(dtype)
+    qks = [
+        (
+            torch.randn(1, 2, 8, 4, dtype=dtype, requires_grad=True),
+            torch.randn(1, 2, 8, 4, dtype=dtype, requires_grad=True),
+        )
+        for _ in range(2)
+    ]
+    request = _encoder_request((4, 5, 6, 7), observations=range(8))
+    request = replace(request, start_labels=(torch.tensor([True, False, False, True]),))
+    evidence = torch.cat([collect_attention_readout(q, k, request)[0] for q, k in qks])
+    probabilities, features = head((evidence,), request, return_features=True)
+    logits = head.boundary_head(features[0].to(dtype))
+    loss = head.boundary_head.compute_loss(logits, request.start_labels[0])
+    assert loss.dtype == torch.float32 and torch.isfinite(loss)
+    loss.backward()
+    assert all(value.grad is None for pair in qks for value in pair)
+    assert all(parameter.grad is not None and torch.isfinite(parameter.grad).all() for parameter in head.parameters())
+    assert head.down.weight.grad.abs().sum() > 0
+    assert head.encoder[0]['temporal'].weight.grad.abs().sum() > 0
+    assert head.boundary_head.projection[1].weight.grad.abs().sum() > 0
+    torch.testing.assert_close(probabilities[0].sum(-1), torch.ones(4), rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    'labels',
+    [[], (torch.ones(2),), (torch.tensor([True]),), (torch.ones(2, 1, dtype=torch.bool),), (True,)],
+)
+def test_boundary_start_labels_must_match_supervised_queries(labels):
+    request = _encoder_request((4, 5))
+    with pytest.raises(ValueError, match='START labels'):
+        replace(request, start_labels=labels)
+
+
+@pytest.mark.parametrize(
+    'options',
+    [
+        'enabled',
+        dict(enabled=1),
+        dict(enabled=True, projection_size=True),
+        dict(enabled=True, pos_weight=0),
+        dict(enabled=True, loss_weight=float('nan')),
+        dict(enabled=True, extra=True),
+    ],
+)
+def test_boundary_projection_configuration_is_validated(options):
+    with pytest.raises(ValueError, match='boundary_head'):
+        _causal_head(boundary_head=options)
+
+
 def test_pointwise_default_keeps_the_original_parameters_and_outputs():
     head = AttentionReadout(2, 2, 8)
     explicit = AttentionReadout(2, 2, 8, readout_type='pointwise')

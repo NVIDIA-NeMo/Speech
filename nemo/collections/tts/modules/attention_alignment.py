@@ -143,6 +143,7 @@ class AttentionReadoutRequest:
     encoder_cache: dict | None = None
     word_mask_widths: tuple = ()
     word_mask_spans: tuple = ()
+    start_labels: tuple = ()
 
     def __post_init__(self):
         if type(self.detach_inputs) is not bool:
@@ -157,6 +158,18 @@ class AttentionReadoutRequest:
             raise ValueError('composition_cache must be a dictionary or null')
         if self.encoder_cache is not None and not isinstance(self.encoder_cache, dict):
             raise ValueError('encoder_cache must be a dictionary or null')
+        if not isinstance(self.start_labels, tuple) or (
+            self.start_labels and len(self.start_labels) != len(self.turns)
+        ):
+            raise ValueError('START labels must be empty or contain one tensor per turn')
+        for labels, turn in zip(self.start_labels, self.turns):
+            if (
+                not isinstance(labels, torch.Tensor)
+                or labels.dtype != torch.bool
+                or labels.ndim != 1
+                or labels.shape != turn.query_positions.shape
+            ):
+                raise ValueError('START labels must be boolean tensors matching supervised query rows')
         if not isinstance(self.word_mask_widths, tuple) or not isinstance(self.word_mask_spans, tuple):
             raise ValueError('Word-mask widths and spans must be tuples')
         if bool(self.word_mask_widths) != bool(self.word_mask_spans) or (
@@ -337,6 +350,7 @@ class AttentionReadout(nn.Module):
         readout_type='pointwise',
         encoder_layers=2,
         encoder_kernel_size=3,
+        boundary_head=None,
     ):
         super().__init__()
         for name, value in (
@@ -452,6 +466,34 @@ class AttentionReadout(nn.Module):
             self.context_down = nn.Linear(context_dim, context_hidden_size)
             self.context_up = nn.Linear(context_hidden_size, output_size, bias=False)
             nn.init.zeros_(self.context_up.weight)
+        if boundary_head is not None and not isinstance(boundary_head, Mapping):
+            raise ValueError('boundary_head must be a mapping or null')
+        boundary_head = {} if boundary_head is None else dict(boundary_head)
+        if boundary_head.keys() - {'enabled', 'projection_size', 'pos_weight', 'loss_weight'}:
+            raise ValueError('Unknown boundary_head options')
+        if type(boundary_head.get('enabled', False)) is not bool:
+            raise ValueError('boundary_head.enabled must be a boolean')
+        if type(boundary_head.get('projection_size', 128)) is not int or boundary_head.get('projection_size', 128) < 1:
+            raise ValueError('boundary_head.projection_size must be a positive integer')
+        for name, default in (('pos_weight', 3.0), ('loss_weight', 0.1)):
+            value = boundary_head.get(name, default)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value < 0
+                or (name == 'pos_weight' and value == 0)
+            ):
+                condition = 'positive' if name == 'pos_weight' else 'nonnegative'
+                raise ValueError(f'boundary_head.{name} must be finite and {condition}')
+        if boundary_head.get('enabled', False):
+            from nemo.collections.tts.modules.nemotron_tts.v2.timestamp_head import TimestampHead
+
+            self.boundary_head = TimestampHead(
+                hidden_size,
+                projection_size=boundary_head.get('projection_size', 128),
+                pos_weight=boundary_head.get('pos_weight', 3.0),
+            )
 
     def prepare_request(self, request):
         """Bind the registered alignment adapters without changing the caller's request."""
@@ -514,7 +556,8 @@ class AttentionReadout(nn.Module):
         """Resolve a configured language code, falling back to the shared unknown row."""
         return _readout_language_index(language, self.language_to_id)
 
-    def forward(self, features, request=None):
+    def forward(self, features, request=None, return_features=False):
+        """Fuse attention, optionally returning causal posterior-pooled hidden states."""
         if self.use_context_conditioning and (request is None or request.context_biases is None):
             raise ValueError('Prepare a context-conditioned request before readout fusion')
         if (
@@ -523,7 +566,7 @@ class AttentionReadout(nn.Module):
             and len(request.turns) != len(features)
         ):
             raise ValueError('Each conditioned readout turn requires one feature matrix')
-        outputs = []
+        outputs, pooled_outputs = [], []
         for index, evidence in enumerate(features):
             if self.use_attention_composition:
                 evidence = self._compose_turn(evidence, request, index)
@@ -538,24 +581,41 @@ class AttentionReadout(nn.Module):
             )
             if self.readout_type == 'causal_encoder':
                 values = self._encode_turn(
-                    evidence, turn, request.encoder_cache if request else None, language_index, context
+                    evidence,
+                    turn,
+                    request.encoder_cache if request else None,
+                    language_index,
+                    context,
+                    return_features,
                 )
-                outputs.append(self._select_queries(values, turn))
-                continue
-            chunks = []
-            for start in range(0, evidence.size(1), self.query_chunk_size):
-                rows = evidence[:, start : start + self.query_chunk_size]
-                use_checkpoint = torch.is_grad_enabled() and (
-                    rows.requires_grad or any(parameter.requires_grad for parameter in self.parameters())
-                )
-                chunks.append(
-                    checkpoint(self._fuse_chunk, rows, language_index, context, use_reentrant=False)
-                    if use_checkpoint
-                    else self._fuse_chunk(rows, language_index, context)
-                )
-            values = torch.cat(chunks) if chunks else evidence.new_zeros(0, evidence.size(-1)).float()
+            else:
+                chunks = []
+                for start in range(0, evidence.size(1), self.query_chunk_size):
+                    rows = evidence[:, start : start + self.query_chunk_size]
+                    use_checkpoint = torch.is_grad_enabled() and (
+                        rows.requires_grad or any(parameter.requires_grad for parameter in self.parameters())
+                    )
+                    chunks.append(
+                        checkpoint(
+                            self._fuse_chunk, rows, language_index, context, None, return_features, use_reentrant=False
+                        )
+                        if use_checkpoint
+                        else self._fuse_chunk(rows, language_index, context, return_features=return_features)
+                    )
+                values = self._concatenate_chunks(chunks, evidence, return_features)
+            if return_features:
+                values, pooled = values
+                pooled_outputs.append(self._select_queries(pooled, turn))
             outputs.append(self._select_queries(values, turn))
-        return tuple(outputs)
+        return (tuple(outputs), tuple(pooled_outputs)) if return_features else tuple(outputs)
+
+    def _concatenate_chunks(self, chunks, evidence, return_features):
+        if chunks:
+            return tuple(torch.cat(parts) for parts in zip(*chunks)) if return_features else torch.cat(chunks)
+        empty = evidence.new_zeros(0, evidence.size(-1)).float()
+        if return_features:
+            return empty, evidence.new_zeros(0, self.down.out_features).float()
+        return empty
 
     @staticmethod
     def _select_queries(values, turn):
@@ -572,7 +632,7 @@ class AttentionReadout(nn.Module):
             raise ValueError('Readout observations must cover every output query')
         return values.index_select(0, indices)
 
-    def _encode_turn(self, evidence, turn, cache, language_index, context):
+    def _encode_turn(self, evidence, turn, cache, language_index, context, return_features=False):
         """Advance a causal encoder on physical positions, retaining only its receptive field."""
         positions = (
             torch.arange(evidence.size(1), device=evidence.device)
@@ -588,7 +648,7 @@ class AttentionReadout(nn.Module):
         ):
             raise ValueError('Causal readout observations must identify each frame in increasing physical order')
         if not positions.numel():
-            return evidence.new_zeros(0, evidence.size(-1)).float()
+            return self._concatenate_chunks([], evidence, return_features)
         keys = (
             torch.arange(evidence.size(-1) - 1, device=evidence.device)
             if turn is None
@@ -640,11 +700,18 @@ class AttentionReadout(nn.Module):
                 dense.requires_grad or any(parameter.requires_grad for parameter in self.parameters())
             )
             probabilities = (
-                checkpoint(self._fuse_chunk, dense, language_index, context, visible, use_reentrant=False)
+                checkpoint(
+                    self._fuse_chunk, dense, language_index, context, visible, return_features, use_reentrant=False
+                )
                 if use_checkpoint
-                else self._fuse_chunk(dense, language_index, context, visible)
+                else self._fuse_chunk(dense, language_index, context, visible, return_features)
             )
-            chunks.append(probabilities.index_select(0, (positions[start:end] - origin).long()))
+            rows = (positions[start:end] - origin).long()
+            chunks.append(
+                tuple(part.index_select(0, rows) for part in probabilities)
+                if return_features
+                else probabilities.index_select(0, rows)
+            )
             history = dense[:, -receptive:] if receptive else dense[:, :0]
             history_positions = torch.arange(
                 positions[end - 1] + 1 - history.size(1), positions[end - 1] + 1, device=positions.device
@@ -657,7 +724,7 @@ class AttentionReadout(nn.Module):
                 values=history.detach(),
                 last_position=positions[-1].detach(),
             )
-        return torch.cat(chunks)
+        return self._concatenate_chunks(chunks, evidence, return_features)
 
     def _compose_turn(self, layers, request, turn_index):
         """Compose ordered native position-attention paths through phoneme input rows."""
@@ -783,7 +850,7 @@ class AttentionReadout(nn.Module):
             ),
         )
 
-    def _fuse_chunk(self, evidence, language_index=0, context=None, visible=None):
+    def _fuse_chunk(self, evidence, language_index=0, context=None, visible=None, return_features=False):
         with torch.autocast(device_type=evidence.device.type, enabled=False):
             evidence = evidence.float()
             if visible is None:
@@ -820,7 +887,10 @@ class AttentionReadout(nn.Module):
             scores = torch.cat((scores[:, :-1], scores[:, -1:] + self.blank_bias.float()), dim=-1)
             valid = visible.any(-1, keepdim=True)
             scores = scores.masked_fill(~visible, -torch.inf).masked_fill(~valid, 0.0)
-            return scores.softmax(-1).masked_fill(~visible, 0.0)
+            probabilities = scores.softmax(-1).masked_fill(~visible, 0.0)
+            if return_features:
+                return probabilities, (hidden * probabilities[..., None]).sum(1)
+            return probabilities
 
 
 def attention_readout_loss(probabilities, request):

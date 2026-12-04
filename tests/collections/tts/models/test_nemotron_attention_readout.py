@@ -47,6 +47,7 @@ def test_readout_defaults_preserve_the_tts_random_generator_state():
         query_hidden_size=144,
         key_hidden_size=16,
         word_mask=dict(enabled=False, start_band_width=0.5, band_width=1.0, look_back_tokens=1, look_ahead_tokens=1),
+        boundary_head=dict(enabled=False, projection_size=128, pos_weight=3.0, loss_weight=0.1),
     )
     assert any(parameter.requires_grad for parameter in model.attention_readout.parameters())
 
@@ -387,8 +388,13 @@ def test_constructor_freezes_training_modules_created_after_the_base_model():
 
 
 @pytest.mark.parametrize('qk_adapters', [False, True])
-def test_detached_readout_preserves_tts_predictions_and_normal_training_gradients_exactly(qk_adapters):
-    baseline, observed = _readout_model(enabled=False), _readout_model(qk_adapters=qk_adapters)
+@pytest.mark.parametrize('boundary_enabled', [False, True])
+def test_detached_readout_preserves_tts_predictions_and_normal_training_gradients_exactly(
+    qk_adapters, boundary_enabled
+):
+    baseline, observed = _readout_model(enabled=False), _readout_model(
+        qk_adapters=qk_adapters, boundary_head=dict(enabled=boundary_enabled)
+    )
     torch.manual_seed(31)
     expected = baseline.process_batch(**_inputs(baseline), mode='val')
     torch.manual_seed(31)
@@ -703,10 +709,11 @@ def test_activation_checkpointing_keeps_explicit_readout_features_and_gradients(
 
 @pytest.mark.parametrize('text_mode,delay', [('streaming', 1), ('full', 16)])
 @pytest.mark.parametrize('readout_type', ['pointwise', 'causal_encoder'])
+@pytest.mark.parametrize('boundary_enabled', [False, True])
 def test_dense_readout_targets_recover_packed_turns_and_apply_context_and_speech_delay_once(
-    text_mode, delay, readout_type
+    text_mode, delay, readout_type, boundary_enabled
 ):
-    model = _readout_model(multiturn=True, readout_type=readout_type)
+    model = _readout_model(multiturn=True, readout_type=readout_type, boundary_head=dict(enabled=boundary_enabled))
     turns = []
     inputs = _inputs(model)
     inputs.update(
@@ -731,6 +738,19 @@ def test_dense_readout_targets_recover_packed_turns_and_apply_context_and_speech
     assert set(_target_rows(request.turns)) == expected
     assert {tuple(turn.key_positions.tolist()) for turn in request.turns} == {(3, 4), (10, 11)}
     assert all(turn.band_width is None for turn in request.turns)
+    if boundary_enabled:
+        expected_onsets = {
+            anchor['frame_index'] + delay
+            for call in mapping.call_args_list
+            for anchor in _anchors(*call.args, **call.kwargs)['anchors']
+        }
+        assert {
+            int(query)
+            for turn, labels in zip(request.turns, request.start_labels)
+            for query in turn.query_positions[labels]
+        } == expected_onsets & expected
+    else:
+        assert request.start_labels == ()
     for turn in request.turns:
         if readout_type == 'causal_encoder':
             assert turn.observation_positions.tolist() == list(
@@ -1147,6 +1167,214 @@ def test_readout_waveform_requirements_are_available_before_modelpt_constructs_d
         assert dataset.call_args.kwargs['load_cached_codes_if_available'] is False
 
 
+@pytest.mark.parametrize('word_mask', [False, True])
+def test_readout_boundary_head_reuses_teacher_onsets_without_eos_or_tts_feedback(word_mask):
+    baseline = _readout_model(readout_type='causal_encoder', word_mask=dict(enabled=word_mask))
+    model = _readout_model(
+        readout_type='causal_encoder', word_mask=dict(enabled=word_mask), boundary_head=dict(enabled=True)
+    )
+    with patch(MAPPING, side_effect=_anchors):
+        expected = baseline.process_batch(**_inputs(baseline), timestamp_batch=_batch(), mode='val')
+    with patch(MAPPING, side_effect=_anchors), patch.object(model, 'forward', wraps=model.forward) as forward:
+        actual = model.process_batch(
+            **_inputs(model), timestamp_batch=_batch(), mode='val', return_attention_readout_diagnostics=True
+        )
+    request = forward.call_args.kwargs['attention_readout']
+    assert request.start_labels[0].tolist() == [True, False, False, False, True, False, False, False]
+    assert len(model._timestamp_teacher.calls) == 1
+    assert not model.use_timestamp_head
+    assert 'attention_alignment' not in forward.call_args.kwargs
+    torch.testing.assert_close(actual.logits, expected.logits, atol=0, rtol=0)
+    torch.testing.assert_close(actual.attention_readout_loss, expected.attention_readout_loss, atol=0, rtol=0)
+    torch.testing.assert_close(actual.loss, expected.loss + 0.1 * actual.attention_readout_boundary_loss)
+    diagnostic = actual.attention_readout_diagnostics[0]
+    assert diagnostic['start_targets'] == request.start_labels[0].tolist()
+    assert len(diagnostic['start_probabilities']) == len(diagnostic['frame_indices']) == 8
+    assert all(0 <= value <= 1 for value in diagnostic['start_probabilities'])
+    assert actual.attention_readout_metrics['boundary_target_starts'] == 2
+    assert actual.attention_readout_metrics['boundary_valid_frames'] == 8
+
+
+@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize('freeze_tts', [False, True])
+def test_boundary_bce_trains_readout_and_head_with_detached_tts_in_true_precision(dtype, freeze_tts):
+    model = _readout_model(
+        readout_type='causal_encoder',
+        use_attention_composition=True,
+        use_context_conditioning=True,
+        freeze_tts=freeze_tts,
+        boundary_head=dict(enabled=True, loss_weight=0.4),
+    ).to(dtype=dtype)
+    with patch(MAPPING, side_effect=_anchors):
+        output = model.process_batch(**_inputs(model), timestamp_batch=_batch(), mode='val')
+    boundary = output.attention_readout_boundary_loss
+    assert boundary.dtype == torch.float32 and torch.isfinite(boundary)
+    if freeze_tts:
+        torch.testing.assert_close(output.loss, 0.2 * output.attention_readout_loss + 0.4 * boundary)
+    boundary.backward()
+    assert _nonzero(model.attention_readout.down.weight.grad)
+    assert all(
+        parameter.grad is not None and torch.isfinite(parameter.grad).all()
+        for parameter in model.attention_readout.parameters()
+    )
+    assert any(_nonzero(parameter.grad) for parameter in model.attention_readout.boundary_head.parameters())
+    assert all(
+        parameter.grad is None
+        for name, parameter in model.named_parameters()
+        if not name.startswith('attention_readout.')
+    )
+
+
+def test_boundary_labels_preserve_leading_silence_and_do_not_shift_filtered_onsets():
+    model = _readout_model(readout_type='causal_encoder', boundary_head=dict(enabled=True))
+    target = dict(
+        batch_index=0,
+        turn_index=0,
+        start_frame=3,
+        end_frame=12,
+        key_positions=torch.tensor([1, 2]),
+        reference_text='alpha beta',
+        token_ids=torch.tensor([7, 8]),
+        audio_start_seconds=0.24,
+        audio_duration=0.72,
+    )
+    record = dict(batch_index=0, turn_index=0, words=['alpha', 'beta'])
+    mapping = dict(
+        error=None,
+        collision_count=0,
+        merged_word_groups=0,
+        anchors=[
+            dict(frame_index=5, token_start=0, token_end=1),
+            dict(frame_index=8, token_start=1, token_end=2),
+        ],
+    )
+    for invalid_frame in (None, 5):
+        eligible = torch.ones(1, 16, dtype=torch.bool)
+        if invalid_frame is not None:
+            eligible[0, invalid_frame] = False
+        with patch(MAPPING, return_value=mapping):
+            request, _ = model._prepare_asr_word_start_attention(
+                [target],
+                [record],
+                torch.tensor([5]),
+                torch.tensor([9]),
+                torch.zeros(1, 2, 16, dtype=torch.long),
+                torch.tensor([16]),
+                eligible,
+                for_readout=True,
+            )
+        turn, labels = request.turns[0], request.start_labels[0]
+        physical = turn.query_positions - 9
+        assert physical[labels].tolist() == ([5, 8] if invalid_frame is None else [8])
+        assert not labels[physical < 5].any()
+        assert 12 not in physical.tolist()
+
+
+@pytest.mark.parametrize('freeze_tts', [False, True])
+def test_boundary_head_without_teacher_supervision_has_finite_ddp_connected_zero(freeze_tts):
+    model = _readout_model(freeze_tts=freeze_tts, boundary_head=dict(enabled=True))
+    model._timestamp_teacher.forward = lambda *args, **kwargs: [dict(words=[], error='teacher_failed')]
+    output = model.process_batch(**_inputs(model), timestamp_batch=_batch(), mode='val')
+    assert output.attention_readout_boundary_loss == 0
+    assert output.attention_readout_boundary_loss.requires_grad
+    assert output.attention_readout_metrics['boundary_valid_frames'] == 0
+    assert output.attention_readout_metrics['boundary_f1'] == 0
+    if freeze_tts:
+        assert output.loss == 0
+    output.attention_readout_boundary_loss.backward()
+    assert all(
+        parameter.grad is not None and not parameter.grad.any() for parameter in model.attention_readout.parameters()
+    )
+    assert all(
+        parameter.grad is None
+        for name, parameter in model.named_parameters()
+        if not name.startswith('attention_readout.')
+    )
+
+
+def test_boundary_bce_and_metrics_use_start_events_without_changing_word_position():
+    model = _readout_model(boundary_head=dict(enabled=True))
+    turn = AttentionAlignmentTurn(0, torch.arange(4), torch.arange(2), torch.tensor([0, 0, 1, 1]))
+    labels = torch.tensor([False, True, False, True])
+    request = AttentionReadoutRequest([turn], start_labels=(labels,))
+    logits = torch.tensor([-1.0, 1.0, 1.0, -1.0], requires_grad=True)
+    with patch.object(model.attention_readout.boundary_head, 'forward', return_value=logits):
+        loss, metrics, captured = model._compute_attention_readout_boundary_loss(request, (torch.zeros(4, 8),))
+    torch.testing.assert_close(loss, model.attention_readout.boundary_head.compute_loss(logits, labels.long()))
+    assert metrics['boundary_precision'] == metrics['boundary_recall'] == metrics['boundary_f1'] == 0.5
+    assert metrics['boundary_true_positives'] == 1
+    assert metrics['boundary_predicted_starts'] == metrics['boundary_target_starts'] == 2
+    assert captured == (logits,)
+    assert turn.token_indices.tolist() == [0, 0, 1, 1]
+
+
+def test_boundary_validation_figure_uses_start_frame_times_and_saves_the_probabilities(tmp_path):
+    import json
+
+    model = _readout_model(readout_type='causal_encoder', boundary_head=dict(enabled=True))
+    with patch(MAPPING, side_effect=_anchors):
+        output = model.process_batch(
+            **_inputs(model), timestamp_batch=_batch(), mode='val', return_attention_readout_diagnostics=True
+        )
+    model._trainer = SimpleNamespace(log_dir=str(tmp_path), global_step=0)
+    figures = []
+    with patch(
+        'nemo.collections.tts.models.nemotron_tts.v2.model.wandb.Image',
+        side_effect=lambda figure, **kwargs: figures.append(figure) or 'boundary_image',
+    ):
+        assert model._log_attention_readout_examples(output)['AttentionReadout/Alignment_0'] == 'boundary_image'
+    assert len(figures[0].axes) == 3
+    target_line = figures[0].axes[2].lines[1]
+    assert target_line.get_xdata().tolist() == [True, False, False, False, True, False, False, False]
+    torch.testing.assert_close(torch.as_tensor(target_line.get_ydata()), torch.arange(8, dtype=torch.float64) * 0.08)
+    artifact = json.loads(next(tmp_path.rglob('sample_0_turn_0.json')).read_text())
+    assert artifact['start_targets'] == output.attention_readout_diagnostics[0]['start_targets']
+    assert artifact['start_probabilities'] == output.attention_readout_diagnostics[0]['start_probabilities']
+
+
+@pytest.mark.parametrize(
+    'options',
+    [
+        None,
+        [],
+        False,
+        {'enabled': 1},
+        {'projection_size': 0},
+        {'projection_size': True},
+        {'pos_weight': 0},
+        {'pos_weight': float('nan')},
+        {'pos_weight': '3.0'},
+        {'loss_weight': -1},
+        {'loss_weight': float('inf')},
+        {'loss_weight': True},
+        {'unknown': True},
+    ],
+)
+def test_readout_rejects_invalid_boundary_configuration(options):
+    model = _anchor_model(enabled=False)
+    model.use_attention_readout = True
+    with pytest.raises(ValueError, match='boundary_head'):
+        model._init_attention_readout(OmegaConf.create(dict(attention_readout=dict(boundary_head=options))))
+
+
+def test_frozen_tts_can_train_only_the_auxiliary_boundary_objective():
+    model = _anchor_model(enabled=False)
+    model.use_attention_readout = True
+    model._init_attention_readout(
+        OmegaConf.create(
+            dict(
+                attention_readout=dict(
+                    freeze_tts=True,
+                    loss_weight=0.0,
+                    boundary_head=dict(enabled=True, loss_weight=0.1),
+                )
+            )
+        )
+    )
+    assert model.attention_readout_config['loss_weight'] == 0
+    assert model.attention_readout_config['boundary_head']['enabled']
+
+
 def _readout_model(
     *,
     enabled=True,
@@ -1164,6 +1392,7 @@ def _readout_model(
     use_language_conditioning=False,
     languages=None,
     word_mask=None,
+    boundary_head=None,
 ):
     model = _anchor_model(enabled=False, multiturn=multiturn)
     model.use_attention_readout = enabled
@@ -1189,6 +1418,7 @@ def _readout_model(
                     query_hidden_size=8,
                     key_hidden_size=4,
                     word_mask={} if word_mask is None else word_mask,
+                    boundary_head={} if boundary_head is None else boundary_head,
                 )
             )
         )

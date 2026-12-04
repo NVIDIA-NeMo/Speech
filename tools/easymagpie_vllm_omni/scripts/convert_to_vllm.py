@@ -794,7 +794,16 @@ def convert(args) -> None:
 
         from nemo.collections.tts.modules import attention_alignment
 
-        config.update(bundle_timestamp_runtime(args.outdir, inspect.getsourcefile(attention_alignment)))
+        boundary_head = getattr(getattr(model, 'attention_readout', None), 'boundary_head', None)
+        config.update(
+            bundle_timestamp_runtime(
+                args.outdir,
+                inspect.getsourcefile(attention_alignment),
+                timestamp_head_source=(
+                    inspect.getsourcefile(type(boundary_head)) if boundary_head is not None else None
+                ),
+            )
+        )
         config['timestamp_config'] = dict(model.timestamp_config, enabled=False)
         config['timestamp_frame_seconds'] = float(model.codec_model_samples_per_frame / model.sample_rate)
         phoneme_pad = getattr(getattr(model, 'phoneme_tokenizer', None), 'pad', None)

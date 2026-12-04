@@ -85,6 +85,41 @@ scales this loss. All BPEs inside a word share full target weight, so this does
 not impose an ordering among that word's BPEs or guarantee a monotonic path.
 Reported accuracy still uses the original word span.
 
+### Readout START/CONTINUE head
+
+Add a binary word-onset prediction to the readout with:
+
+```bash
+++model.attention_readout.detach_inputs=true \
+++model.attention_readout.boundary_head.enabled=true \
+++model.attention_readout.boundary_head.projection_size=128 \
+++model.attention_readout.boundary_head.pos_weight=3.0 \
+++model.attention_readout.boundary_head.loss_weight=0.1
+```
+
+`boundary_head.enabled` defaults to `false`. The head reuses `TimestampHead` and
+its FP32 weighted binary cross-entropy. It receives posterior-weighted hidden
+features from the readout's causal encoder. With a 144-dimensional readout and
+a 128-dimensional projection, it adds 18,977 parameters. Its loss is added as
+`boundary_head.loss_weight * BCE`, separately from the weighted word-span loss.
+
+START is `1` at each quantized ASR word onset; CONTINUE is `0` on other valid
+audio frames, including leading silence. The target uses the same ASR pass,
+word-to-BPE mapping, utterance offsets, and speech delay as readout supervision.
+EOS is excluded. These differ from the existing TTS timestamp head's word-END
+targets, which also mark EOS. Starts sharing one audio frame are merged by the
+existing mapper and counted in the readout collision metrics.
+
+With detached inputs, the boundary loss trains the readout and its new head while
+TTS trains through its own losses. The word-position distribution remains available
+alongside the binary prediction. Validation logs START precision/recall/F1 and
+adds a START-probability panel to the readout alignment figure. The head's features
+use current and past frames; requesting them retains the causal encoder's existing
+streaming cache. No additional lookahead is introduced.
+
+The word-mask loss and boundary head can be enabled independently or together.
+For an isolated boundary-head comparison, leave `word_mask.enabled=false`.
+
 ### Aligned BPE prediction head
 
 Enable the factorized BPE output head independently of attention supervision:

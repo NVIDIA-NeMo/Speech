@@ -8,6 +8,7 @@ independent sub-token acoustic boundaries. Every mapping is occurrence-indexed.
 """
 from __future__ import annotations
 
+import ast
 import hashlib
 import importlib.util
 import json
@@ -20,9 +21,47 @@ from pathlib import Path
 from typing import Any
 
 
-def bundle_timestamp_runtime(outdir: str | Path, native_module_path: str | Path) -> dict[str, str]:
+def bundle_timestamp_runtime(
+    outdir: str | Path, native_module_path: str | Path, timestamp_head_source: str | Path | None = None
+) -> dict[str, str]:
     """Copy the standalone native tracker into a converted artifact, with integrity metadata."""
     data = Path(native_module_path).read_bytes()
+    if timestamp_head_source is not None:
+        source = data.decode('utf-8')
+        imports = [
+            node
+            for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.ImportFrom)
+            and node.module == 'nemo.collections.tts.modules.nemotron_tts.v2.timestamp_head'
+            and [alias.name for alias in node.names] == ['TimestampHead']
+        ]
+        if len(imports) != 1:
+            raise ValueError('The native readout must have one TimestampHead import to bundle')
+        lines = source.splitlines(keepends=True)
+        node = imports[0]
+        lines[node.lineno - 1 : node.end_lineno] = []
+        head_source = Path(timestamp_head_source).read_text(encoding='utf-8')
+        definitions = {
+            node.name: ast.get_source_segment(head_source, node)
+            for node in ast.parse(head_source).body
+            if isinstance(node, ast.ClassDef)
+        }
+        constants = [
+            ast.get_source_segment(head_source, node)
+            for node in ast.parse(head_source).body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == 'IGNORE_INDEX' for target in node.targets)
+        ]
+        if 'TimestampHead' not in definitions or len(constants) != 1:
+            raise ValueError('TimestampHead source must define its class and IGNORE_INDEX')
+        data = (
+            ''.join(lines)
+            + '\n\nfrom typing import Optional\n\n'
+            + constants[0]
+            + '\n\n'
+            + definitions['TimestampHead']
+            + '\n'
+        ).encode('utf-8')
     destination = Path(outdir) / 'attention_timestamp_runtime.py'
     destination.write_bytes(data)
     return {'timestamp_runtime_file': destination.name, 'timestamp_runtime_sha256': hashlib.sha256(data).hexdigest()}

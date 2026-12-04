@@ -222,7 +222,7 @@ class TestExpManager:
         assert isinstance(test_trainer.logger, pl.loggers.WandbLogger)
 
     @pytest.mark.unit
-    @pytest.mark.parametrize('kwargs', [None, {"name": "test", "project": "test", "api_key": "unused"}])
+    @pytest.mark.parametrize('kwargs', [None, {"name": "test", "project": "test", "api_key": ""}])
     def test_trainer_neptune_logger(self, tmp_path, kwargs):
         trainer = pl.Trainer(accelerator='cpu', logger=False, enable_checkpointing=False)
         with pytest.raises(ValueError, match='create_neptune_logger.*Lightning'):

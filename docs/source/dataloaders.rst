@@ -1302,6 +1302,21 @@ resume:
 
 Every input, including ``noise_path``, must be indexed; otherwise the dataloader raises an error.
 
+Training resumes at exactly the next batch after the checkpoint. Lightning
+normally reads one batch ahead, so the saved state would already include that
+batch and the resumed run would skip it. To prevent this, when the train
+dataloader is stateful, ``ModelPT`` models (ASR, TTS, audio) run
+``training_step`` through a ``training_step(dataloader_iter)`` adapter, which
+turns off Lightning's prefetch. Models need no changes. Side effects:
+
+* ``on_train_batch_start`` gets the previous batch (``None`` at the first step);
+* step timings include data loading;
+* ``self.log`` of an epoch mean before the batch is read (e.g. in
+  ``on_train_batch_start``) needs an explicit ``batch_size``.
+
+Models whose ``training_step`` already takes ``dataloader_iter`` (e.g.
+``SALMAutomodel``) are unchanged.
+
 For the iterator graph contract itself, see Lhotse's
 `indexed manifests guide <https://lhotse.readthedocs.io/en/latest/indexed-manifests.html>`_.
 

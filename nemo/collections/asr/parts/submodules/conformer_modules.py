@@ -798,6 +798,7 @@ def _masked_batch_norm(norm: nn.BatchNorm1d, x: torch.Tensor, valid: torch.Tenso
     The semantics of ``torch.nn.functional.batch_norm`` in training: the batch is normalized by the biased
     variance of the counted rows, the running variance moves towards the unbiased one; no host read, so the
     update runs under CUDA-graph capture (the cumulative-average momentum uses the device counter).
+    One counted row or none updates the state as ``ConformerConvolution.forward_packed`` does without slack rows.
     """
     values = x.float() if x.dtype in (torch.float16, torch.bfloat16) else x
     mask = valid.unsqueeze(1)
@@ -807,16 +808,15 @@ def _masked_batch_norm(norm: nn.BatchNorm1d, x: torch.Tensor, valid: torch.Tenso
     var = torch.where(mask, values - mean, 0.0).square().sum(dim=0) / safe_count
     if norm.track_running_stats:
         with torch.no_grad():
-            # the unbiased estimate needs two rows; fewer leave the running statistics as they are
-            valid = count > 1
-            norm.num_batches_tracked += valid.to(torch.long)
+            # every batch counts; the running mean needs one row, the unbiased variance two
+            norm.num_batches_tracked += 1
             if norm.momentum is None:
-                momentum = 1.0 / norm.num_batches_tracked.clamp_min(1).to(values.dtype)
+                momentum = 1.0 / norm.num_batches_tracked.to(values.dtype)
             else:
                 momentum = norm.momentum
             unbiased = var * (count / (count - 1).clamp_min(1.0))
-            norm.running_mean += torch.where(valid, (mean.detach() - norm.running_mean) * momentum, 0.0)
-            norm.running_var += torch.where(valid, (unbiased.detach() - norm.running_var) * momentum, 0.0)
+            norm.running_mean += torch.where(count > 0, (mean.detach() - norm.running_mean) * momentum, 0.0)
+            norm.running_var += torch.where(count > 1, (unbiased.detach() - norm.running_var) * momentum, 0.0)
     out = (values - mean) * torch.rsqrt(var + norm.eps)
     if norm.affine:
         out = out * norm.weight + norm.bias

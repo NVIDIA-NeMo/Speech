@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from copy import deepcopy
+from dataclasses import replace
 from unittest.mock import patch
 
 import pytest
@@ -12,6 +13,7 @@ from nemo.collections.tts.modules.attention_alignment import (
     AttentionReadout,
     AttentionReadoutRequest,
     StreamingTimestampSession,
+    _alignment_chunk,
     attention_readout_loss,
     build_token_timestamps,
     collect_attention_readout,
@@ -165,11 +167,19 @@ def test_causal_encoder_can_recover_native_zero_text_mass_but_cannot_see_future_
 
 @pytest.mark.parametrize('detach', [False, True])
 @pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
-def test_causal_encoder_and_context_train_while_respecting_backbone_detachment(detach, dtype):
+@pytest.mark.parametrize('word_mask', [False, True])
+def test_causal_encoder_and_context_train_while_respecting_backbone_detachment(detach, dtype, word_mask):
     torch.manual_seed(105)
     head = _causal_head(use_context_conditioning=True, context_dim=5).to(dtype)
     context = torch.randn(1, 5, dtype=dtype, requires_grad=True)
-    request = head.prepare_request(_encoder_request((5, 7), observations=range(8), context=context, detach=detach))
+    request = _encoder_request((5, 7), observations=range(8), context=context, detach=detach)
+    if word_mask:
+        request = replace(
+            request,
+            word_mask_widths=(torch.tensor([0.5, 1.0]),),
+            word_mask_spans=(torch.tensor([[0, 1], [0, 2]]),),
+        )
+    request = head.prepare_request(request)
     qks = [
         (
             torch.randn(1, 2, 8, 4, dtype=dtype, requires_grad=True),
@@ -629,6 +639,143 @@ def test_zero_target_mass_is_penalized_and_unseen_targets_are_excluded():
     future = _request((1,), (0, 2), (1,), (2,))
     loss, metrics = attention_readout_loss((values[:1],), future)
     assert metrics['valid_frames'] == 0 and loss == 0
+
+
+def test_disabled_word_mask_keeps_hard_span_loss_and_gradients_exact():
+    torch.manual_seed(106)
+    values = torch.randn(2, 3).softmax(-1).requires_grad_()
+    reference = values.detach().clone().requires_grad_()
+    loss, _ = attention_readout_loss((values,), replace(_request(), word_mask_widths=()))
+    mass = (reference[:, :-1] * torch.eye(2, dtype=torch.bool)).sum(-1)
+    expected = (reference.sum() * 0.0 - mass.log().sum()) / 2
+    torch.testing.assert_close(loss, expected, rtol=0, atol=0)
+    loss.backward()
+    expected.backward()
+    torch.testing.assert_close(values.grad, reference.grad, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize('starts,ends,width', [((1, 1), (3, 3), 0.5), ((0, 0), (4, 4), 1.0)])
+def test_readout_word_mask_matches_legacy_zero_prior_loss_and_qk_gradients(starts, ends, width):
+    torch.manual_seed(107)
+    q = torch.randn(1, 1, 2, 4, requires_grad=True)
+    k = torch.randn(1, 1, 8, 4, requires_grad=True)
+    reference_q, reference_k = q.detach().clone().requires_grad_(), k.detach().clone().requires_grad_()
+    request = replace(
+        _request((5, 7), (0, 2, 4, 6), starts, ends, detach=False),
+        word_mask_widths=(torch.full((2,), width),),
+        word_mask_spans=(torch.tensor(list(zip(starts, ends))),),
+    )
+    turn = request.turns[0]
+    evidence = collect_attention_readout(q, k, request, cache_position=turn.query_positions)[0][0]
+    actual, _ = attention_readout_loss((evidence,), request)
+    total, _, count = _alignment_chunk(
+        reference_q[0],
+        reference_k[0],
+        reference_k[0],
+        turn.query_positions,
+        turn.key_positions,
+        turn.token_indices,
+        torch.ones(1, 2, 8, dtype=torch.bool),
+        prior_strength=0.0,
+        band_width=1.0,
+        dropout_p=0.0,
+        look_back_tokens=0,
+        look_ahead_tokens=0,
+        token_ends=turn.token_end_indices,
+        token_band_width=width,
+    )
+    expected = total / count
+    torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-6)
+    actual.backward()
+    expected.backward()
+    torch.testing.assert_close(q.grad, reference_q.grad, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(k.grad, reference_k.grad, atol=1e-6, rtol=1e-5)
+
+
+def test_mixed_word_mask_widths_use_unnormalized_bands_without_changing_readout_probabilities():
+    request = _request((5, 6, 7), tuple(range(5)), (1, 1, 2), (3, 3, 4))
+    widths = torch.tensor([0.5, 1.0, 0.5], requires_grad=True)
+    masked = replace(
+        request,
+        word_mask_widths=(widths,),
+        word_mask_spans=(torch.tensor([[1, 3], [0, 4], [2, 4]]),),
+    )
+    evidence = torch.full((1, 3, 6), 1 / 6)
+    head = AttentionReadout(1, 1, 8)
+    probabilities = head((evidence,), request)
+    observed = head((evidence,), masked)
+    torch.testing.assert_close(observed[0], probabilities[0], rtol=0, atol=0)
+    loss, metrics = attention_readout_loss(observed, masked)
+    distances = torch.tensor([[1.0, 0, 0, 1, 2], [0, 0, 0, 0, 1], [2, 1, 0, 0, 1]])
+    weights = torch.exp(-0.5 * (distances / widths.detach()[:, None]).square())
+    expected = -((probabilities[0][:, :-1] * weights).sum(-1)).log().mean()
+    torch.testing.assert_close(loss, expected)
+    strict_loss, strict_metrics = attention_readout_loss(probabilities, request)
+    assert loss < strict_loss
+    for key in metrics:
+        torch.testing.assert_close(metrics[key], strict_metrics[key], rtol=0, atol=0)
+    loss.backward()
+    assert widths.grad is None
+    assert head.up.weight.grad is not None
+
+
+def test_word_mask_keeps_blank_penalized_and_skips_future_or_empty_rows_with_finite_gradients():
+    values = torch.tensor([[0.0, 0.0, 1.0], [0.0, 0.0, 0.0], [0.2, 0.0, 0.8]], requires_grad=True)
+    request = replace(
+        _request((1, 3, 5), (0, 6), (0, 0, 1), (1, 1, 2)),
+        word_mask_widths=(torch.tensor([0.5, 1.0, 0.5]),),
+        word_mask_spans=(torch.tensor([[0, 1], [0, 1], [0, 2]]),),
+    )
+    loss, metrics = attention_readout_loss((values,), request)
+    assert metrics['valid_frames'] == 1 and loss > 80
+    loss.backward()
+    assert torch.isfinite(values.grad).all() and values.grad[1:].eq(0).all()
+    skipped = replace(
+        _request((3, 5), (0, 6), (0, 1), (1, 2)),
+        word_mask_widths=(torch.tensor([1.0, 0.5]),),
+        word_mask_spans=(torch.tensor([[0, 1], [0, 2]]),),
+    )
+    loss, metrics = attention_readout_loss((values[1:],), skipped)
+    assert metrics['valid_frames'] == 0 and loss == 0 and torch.isfinite(loss)
+
+
+@pytest.mark.parametrize(
+    'widths',
+    [
+        None,
+        [torch.ones(2)],
+        (torch.ones(2), torch.ones(2)),
+        (1.0,),
+        (torch.ones(1),),
+        (torch.ones(2, 1),),
+        (torch.tensor([True, True]),),
+        (torch.ones(2, dtype=torch.complex64),),
+        (torch.tensor([1.0, 0.0]),),
+        (torch.tensor([1.0, -1.0]),),
+        (torch.tensor([1.0, float('nan')]),),
+        (torch.tensor([1.0, float('inf')]),),
+    ],
+)
+def test_word_mask_widths_require_one_finite_positive_value_per_supervised_row(widths):
+    with pytest.raises(ValueError, match='[Ww]ord.mask'):
+        replace(_request(), word_mask_widths=widths, word_mask_spans=(torch.tensor([[0, 1], [1, 2]]),))
+
+
+@pytest.mark.parametrize(
+    'spans',
+    [
+        (),
+        [torch.tensor([[0, 1], [1, 2]])],
+        (torch.tensor([[0, 1]]),),
+        (torch.tensor([[0.0, 1.0], [1.0, 2.0]]),),
+        (torch.tensor([[-1, 1], [1, 2]]),),
+        (torch.tensor([[1, 1], [1, 2]]),),
+        (torch.tensor([[0, 1], [1, 3]]),),
+    ],
+)
+def test_word_mask_spans_require_paired_valid_native_text_ranges(spans):
+    with pytest.raises(ValueError, match='Word.mask'):
+        replace(_request(), word_mask_widths=(torch.ones(2),), word_mask_spans=spans)
 
 
 def test_streaming_session_reuses_existing_frame_events_and_preserves_readout_source():

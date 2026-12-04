@@ -46,6 +46,45 @@ codec. The text encoder, flow, projection, and speaker encoder remain trainable.
 Logs include `aligner_nll`, `attention_alignment_loss`, valid-turn/causal-frame
 fractions, and the fraction of tokens assigned one frame.
 
+### Readout word-mask loss
+
+For an attention-readout recipe, enable a soft word-band target with:
+
+```bash
+++model.attention_readout.word_mask.enabled=true \
+++model.attention_readout.word_mask.start_band_width=0.5 \
+++model.attention_readout.word_mask.band_width=1.0 \
+++model.attention_readout.word_mask.look_back_tokens=1 \
+++model.attention_readout.word_mask.look_ahead_tokens=1
+```
+
+`word_mask.enabled` defaults to `false`, preserving the strict word-span loss.
+This option changes only readout supervision; it adds no forward attention prior
+or schedule. With `attention_readout.detach_inputs=true`, the readout learns from
+detached evidence while TTS continues training through its own objectives. Keep
+`use_attention_alignment=false` and `use_asr_word_start_attention=false` for a
+readout-only experiment.
+
+At each ASR-labelled word onset, the flat target band covers that word's full BPE
+span. Interior frames widen the band by the configured backward/forward token
+counts. Outside this band, target weight falls off as a Gaussian, with standard
+deviation `start_band_width` at word onsets and `band_width` elsewhere. Widths and
+distances count input BPE occurrences, not seconds or vocabulary IDs.
+
+For band $J_t$, distance $d(i,J_t)$ to its nearest token, and valid frames $V$:
+
+$$
+w_{ti}=\exp\!\left(-\frac{d(i,J_t)^2}{2\sigma_t^2}\right),\qquad
+L_{\mathrm{readout}}=-\frac{1}{|V|}\sum_{t\in V}
+\log\sum_{i\in\mathrm{visible\ text}}p_{ti}w_{ti}.
+$$
+
+The Gaussian weights are unnormalized; blank has zero target weight and remains
+in the prediction denominator. The existing `attention_readout.loss_weight`
+scales this loss. All BPEs inside a word share full target weight, so this does
+not impose an ordering among that word's BPEs or guarantee a monotonic path.
+Reported accuracy still uses the original word span.
+
 ### Aligned BPE prediction head
 
 Enable the factorized BPE output head independently of attention supervision:

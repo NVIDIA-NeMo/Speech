@@ -46,6 +46,7 @@ def test_readout_defaults_preserve_the_tts_random_generator_state():
         languages=[],
         query_hidden_size=144,
         key_hidden_size=16,
+        word_mask=dict(enabled=False, start_band_width=0.5, band_width=1.0, look_back_tokens=1, look_ahead_tokens=1),
     )
     assert any(parameter.requires_grad for parameter in model.attention_readout.parameters())
 
@@ -504,6 +505,7 @@ def test_readout_uses_all_main_heads_dense_word_spans_and_one_frozen_teacher_wit
     }
     assert all(turn.key_positions.tolist() == [3, 4] for turn in request.turns)
     assert all(turn.band_width is None for turn in request.turns)
+    assert request.word_mask_widths == request.word_mask_spans == ()
     channels = sum(layer.block_type == 'attention' for layer in model.decoder.layers)
     channels *= model.decoder.config.num_attention_heads
     features = readout.call_args.args[0]
@@ -524,6 +526,96 @@ def test_readout_uses_all_main_heads_dense_word_spans_and_one_frozen_teacher_wit
     assert not any(
         hasattr(model, name)
         for name in ('text_aligner', 'ctc_timestamp_head', 'tts_ctc_head', 'timestamp_head', 'aligned_text_head')
+    )
+
+
+@pytest.mark.parametrize('enabled', [False, True])
+def test_readout_word_mask_preserves_teacher_spans_and_reuses_legacy_expansion_after_filters(enabled):
+    model = _readout_model(readout_type='causal_encoder', word_mask=dict(enabled=enabled))
+    mask = dict(
+        enabled=True,
+        start_band_width=0.5,
+        band_width=1.0,
+        look_back_tokens=int(enabled),
+        look_ahead_tokens=int(enabled),
+    )
+    model.use_asr_word_start_attention = True
+    model._init_asr_word_start_attention(OmegaConf.create(dict(asr_word_start_attention=dict(mask=mask))))
+    target = dict(
+        batch_index=0,
+        turn_index=0,
+        start_frame=2,
+        end_frame=12,
+        key_positions=torch.arange(5),
+        token_ids=torch.arange(7, 12),
+        reference_text='alpha beta',
+        audio_start_seconds=0.16,
+        audio_duration=0.8,
+    )
+    records = [dict(batch_index=0, turn_index=0, words=['alpha', 'beta'])]
+    mapping = dict(
+        error=None,
+        collision_count=0,
+        merged_word_groups=0,
+        anchors=[
+            dict(frame_index=4, token_start=0, token_end=2),
+            dict(frame_index=8, token_start=2, token_end=5),
+        ],
+    )
+    codes = torch.zeros(1, 2, 14, dtype=torch.long)
+    codes[:, :, 10] = model.audio_eos_id
+    agent_mask = torch.ones(1, 14, dtype=torch.bool)
+    agent_mask[:, 6] = False
+    arguments = ([target], records, torch.tensor([6]), torch.tensor([3]), codes, torch.tensor([14]))
+    with patch(MAPPING, return_value=mapping):
+        request, metrics = model._prepare_asr_word_start_attention(*arguments, agent_mask=agent_mask, for_readout=True)
+        legacy, _ = model._prepare_asr_word_start_attention(*arguments, agent_mask=agent_mask)
+    assert len(request.turns) == 1
+    turn = request.turns[0]
+    queries = [6, 7, 8, 10, 11, 12, 14]
+    strict = [(0, 2)] * 4 + [(2, 5)] * 3
+    assert turn.query_positions.tolist() == queries
+    assert _target_rows(request.turns) == dict(zip(queries, strict))
+    assert turn.key_positions.tolist() == [6, 7, 8, 9, 10]
+    assert turn.observation_positions.tolist() == list(range(6, 15))
+    assert turn.band_width is None and request.detach_inputs
+    assert metrics['skipped_causal_anchors'] == 1
+    assert metrics['skipped_non_audio_anchors'] == 2
+    assert metrics['anchors'] == 2 and metrics['interior_frames'] == 5
+    if enabled:
+        spans = [(0, 3), (0, 2), (0, 3), (0, 3), (2, 5), (1, 5), (1, 5)]
+        assert request.word_mask_spans[0].tolist() == [list(span) for span in spans]
+        torch.testing.assert_close(request.word_mask_widths[0], torch.tensor([1.0, 0.5, 1.0, 1.0, 0.5, 1.0, 1.0]))
+        assert request.word_mask_widths[0].dtype == torch.float32
+        assert _target_rows(legacy.turns) == dict(zip(queries, spans))
+        legacy_widths = {int(query): item.band_width for item in legacy.turns for query in item.query_positions}
+        assert request.word_mask_widths[0].tolist() == [legacy_widths[query] for query in queries]
+    else:
+        assert request.word_mask_widths == request.word_mask_spans == ()
+        assert _target_rows(legacy.turns) == dict(zip(queries, strict))
+
+
+@pytest.mark.parametrize('readout_type', ['pointwise', 'causal_encoder'])
+def test_readout_word_mask_only_supervises_the_detached_auxiliary_head(readout_type):
+    model = _readout_model(qk_adapters=True, readout_type=readout_type, word_mask=dict(enabled=True))
+    with (
+        patch(MAPPING, side_effect=_anchors),
+        patch.object(model, 'forward', wraps=model.forward) as forward,
+    ):
+        output = model.process_batch(**_inputs(model), timestamp_batch=_batch(), mode='val')
+    assert 'attention_alignment' not in forward.call_args.kwargs
+    request = forward.call_args.kwargs['attention_readout']
+    assert len(request.turns) == len(request.word_mask_widths) == len(request.word_mask_spans) == 1
+    assert request.turns[0].token_indices.tolist() == [0] * 4 + [1] * 4
+    assert request.turns[0].token_end_indices.tolist() == [1] * 4 + [2] * 4
+    assert request.word_mask_spans[0].tolist() == [[0, 1]] + [[0, 2]] * 3 + [[1, 2]] + [[0, 2]] * 3
+    assert request.word_mask_widths[0].tolist() == [0.5, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 1.0]
+    output.attention_readout_loss.backward()
+    assert any(_nonzero(parameter.grad) for parameter in model.attention_readout.parameters())
+    assert all(
+        parameter.grad is None
+        for name, parameter in model.named_parameters()
+        if not name.startswith('attention_readout.')
     )
 
 
@@ -933,6 +1025,28 @@ def test_policy_scoring_and_unrecorded_streaming_do_not_capture_readout_features
         ('loss_weight', -0.1),
         ('loss_weight', float('nan')),
         ('loss_weight', True),
+        ('word_mask', None),
+        ('word_mask', False),
+        ('word_mask', []),
+        ('word_mask', {'enabled': 1}),
+        ('word_mask', {'enabled': 'true'}),
+        ('word_mask', {'start_band_width': 0}),
+        ('word_mask', {'start_band_width': True}),
+        ('word_mask', {'start_band_width': float('nan')}),
+        ('word_mask', {'start_band_width': float('inf')}),
+        ('word_mask', {'band_width': -1.0}),
+        ('word_mask', {'band_width': False}),
+        ('word_mask', {'band_width': '1.0'}),
+        ('word_mask', {'look_back_tokens': -1}),
+        ('word_mask', {'look_back_tokens': 1.0}),
+        ('word_mask', {'look_back_tokens': True}),
+        ('word_mask', {'look_ahead_tokens': -1}),
+        ('word_mask', {'look_ahead_tokens': False}),
+        ('word_mask', {'look_ahead_tokens': '1'}),
+        ('word_mask', {'enabled': False, 'prior_strength': 0.0}),
+        ('word_mask', {'prior_anneal_steps': 1000}),
+        ('word_mask', {'start_step': 10000}),
+        ('word_mask', {'ramp_steps': 1000}),
         ('unknown', 1),
     ],
 )
@@ -1049,6 +1163,7 @@ def _readout_model(
     use_context_conditioning=False,
     use_language_conditioning=False,
     languages=None,
+    word_mask=None,
 ):
     model = _anchor_model(enabled=False, multiturn=multiturn)
     model.use_attention_readout = enabled
@@ -1073,6 +1188,7 @@ def _readout_model(
                     languages=[] if languages is None else languages,
                     query_hidden_size=8,
                     key_hidden_size=4,
+                    word_mask={} if word_mask is None else word_mask,
                 )
             )
         )

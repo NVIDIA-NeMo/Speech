@@ -706,11 +706,36 @@ class NemotronTTSBase(ModelPT):
             languages=[],
             query_hidden_size=144,
             key_hidden_size=16,
+            word_mask=dict(
+                enabled=False, start_band_width=0.5, band_width=1.0, look_back_tokens=1, look_ahead_tokens=1
+            ),
         )
         unknown = self.attention_readout_config.keys() - defaults.keys()
         if unknown:
             raise ValueError(f'Unknown attention_readout options: {sorted(unknown)}')
         settings = {**defaults, **self.attention_readout_config}
+        word_mask = settings['word_mask']
+        if not isinstance(word_mask, (dict, DictConfig)):
+            raise ValueError('attention_readout.word_mask must be a mapping')
+        unknown = word_mask.keys() - defaults['word_mask'].keys()
+        if unknown:
+            raise ValueError(f'Unknown attention_readout.word_mask options: {sorted(unknown)}')
+        word_mask = {**defaults['word_mask'], **word_mask}
+        if type(word_mask['enabled']) is not bool:
+            raise ValueError('attention_readout.word_mask.enabled must be a boolean')
+        for name in ('start_band_width', 'band_width'):
+            value = word_mask[name]
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value <= 0
+            ):
+                raise ValueError(f'attention_readout.word_mask.{name} must be finite and positive')
+        for name in ('look_back_tokens', 'look_ahead_tokens'):
+            if type(word_mask[name]) is not int or word_mask[name] < 0:
+                raise ValueError(f'attention_readout.word_mask.{name} must be a nonnegative integer')
+        settings['word_mask'] = word_mask
         if settings['readout_type'] not in ('pointwise', 'causal_encoder'):
             raise ValueError('attention_readout.readout_type must be pointwise or causal_encoder')
         for name in (

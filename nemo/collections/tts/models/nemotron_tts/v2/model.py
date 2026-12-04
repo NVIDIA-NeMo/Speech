@@ -781,7 +781,12 @@ class NemotronTTSModel(NemotronTTSBase):
     ):
         """Anchor selected attention queries to native word spans on the audio clock."""
         settings = self.attention_readout_config if for_readout else self.asr_word_start_attention_config
-        mask = dict(look_back_tokens=0, look_ahead_tokens=0) if for_readout else settings.get('mask') or {}
+        word_mask = (settings.get('word_mask') or {}) if for_readout else {}
+        use_readout_mask = for_readout and word_mask.get('enabled', False)
+        if for_readout:
+            mask = word_mask if use_readout_mask else dict(look_back_tokens=0, look_ahead_tokens=0)
+        else:
+            mask = settings.get('mask') or {}
         use_mask = for_readout or mask.get('enabled', False)
         loss_scale, prior_strength = (
             alignment_schedule(mask, self.global_step) if use_mask and not for_readout else (1.0, 0.0)
@@ -870,23 +875,25 @@ class NemotronTTSModel(NemotronTTSBase):
                     right = (
                         min(keys.numel(), end + mask.get('look_ahead_tokens', 1)) if use_mask and not at_start else end
                     )
-                    candidates.append((index, sample, query, left, right, at_start))
+                    candidates.append((index, sample, query, left, right, at_start, first, end))
                 if not use_mask and not target['start_frame'] <= onset < target['end_frame']:
                     metrics['skipped_non_audio_anchors'] += 1
-        counts = Counter((sample, query) for _, sample, query, _, _, _ in candidates)
+        counts = Counter((sample, query) for _, sample, query, *_ in candidates)
         grouped = {}
-        for index, sample, query, first, end, at_start in candidates:
+        for index, sample, query, left, right, at_start, first, end in candidates:
             if counts[sample, query] > 1:
                 metrics['overlapping_anchors'] += 1
                 continue
-            grouped.setdefault((index, True if for_readout else at_start), []).append((query, first, end))
+            grouped.setdefault((index, True if for_readout else at_start), []).append(
+                (query, first if for_readout else left, end if for_readout else right, at_start, left, right)
+            )
             if for_readout:
                 metrics['anchors' if at_start else 'interior_frames'] += 1
-        turns = []
+        turns, word_mask_widths, word_mask_spans = [], [], []
         for (index, at_start), values in grouped.items():
             target = targets[index]
             sample = target['batch_index']
-            queries, starts, ends = zip(*sorted(values))
+            queries, starts, ends, onsets, lefts, rights = zip(*sorted(values))
             device = audio_targets.device
             turns.append(
                 AttentionAlignmentTurn(
@@ -917,12 +924,26 @@ class NemotronTTSModel(NemotronTTSBase):
                     ),
                 )
             )
+            if use_readout_mask:
+                word_mask_spans.append(torch.tensor(list(zip(lefts, rights)), device=device, dtype=torch.long))
+                word_mask_widths.append(
+                    torch.tensor(
+                        [mask['start_band_width' if onset else 'band_width'] for onset in onsets],
+                        device=device,
+                        dtype=torch.float32,
+                    )
+                )
             if not for_readout:
                 metrics['anchors' if at_start else 'interior_frames'] += len(queries)
         if for_readout:
             request = (
                 AttentionReadoutRequest(
-                    turns, settings['detach_inputs'], settings['query_chunk_size'], text_context=text_context
+                    turns,
+                    settings['detach_inputs'],
+                    settings['query_chunk_size'],
+                    text_context=text_context,
+                    word_mask_widths=tuple(word_mask_widths),
+                    word_mask_spans=tuple(word_mask_spans),
                 )
                 if turns
                 else None

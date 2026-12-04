@@ -141,6 +141,8 @@ class AttentionReadoutRequest:
     composition_path_weights: tuple = ()
     composition_layer_weights: tuple = ()
     encoder_cache: dict | None = None
+    word_mask_widths: tuple = ()
+    word_mask_spans: tuple = ()
 
     def __post_init__(self):
         if type(self.detach_inputs) is not bool:
@@ -155,6 +157,33 @@ class AttentionReadoutRequest:
             raise ValueError('composition_cache must be a dictionary or null')
         if self.encoder_cache is not None and not isinstance(self.encoder_cache, dict):
             raise ValueError('encoder_cache must be a dictionary or null')
+        if not isinstance(self.word_mask_widths, tuple) or not isinstance(self.word_mask_spans, tuple):
+            raise ValueError('Word-mask widths and spans must be tuples')
+        if bool(self.word_mask_widths) != bool(self.word_mask_spans) or (
+            self.word_mask_widths
+            and (len(self.word_mask_widths) != len(self.turns) or len(self.word_mask_spans) != len(self.turns))
+        ):
+            raise ValueError('Word-mask widths and spans must be empty or contain one tensor per turn')
+        for widths, spans, turn in zip(self.word_mask_widths, self.word_mask_spans, self.turns):
+            if (
+                not isinstance(widths, torch.Tensor)
+                or widths.shape != turn.query_positions.shape
+                or widths.ndim != 1
+                or widths.dtype == torch.bool
+                or widths.is_complex()
+                or not torch.isfinite(widths).all()
+                or not (widths > 0).all()
+            ):
+                raise ValueError('Word-mask widths must be finite positive tensors matching supervised query rows')
+            if (
+                not isinstance(spans, torch.Tensor)
+                or spans.shape != (turn.query_positions.numel(), 2)
+                or spans.dtype not in (torch.int32, torch.int64)
+                or torch.any(spans[:, 0] < 0)
+                or torch.any(spans[:, 1] <= spans[:, 0])
+                or torch.any(spans[:, 1] > turn.key_positions.numel())
+            ):
+                raise ValueError('Word-mask spans must identify nonempty native text ranges for supervised query rows')
 
 
 def collect_attention_readout(
@@ -795,12 +824,12 @@ class AttentionReadout(nn.Module):
 
 
 def attention_readout_loss(probabilities, request):
-    """Word-span NLL on fused native occurrences; blank stays in the denominator."""
+    """Word-span or soft word-band NLL; blank stays in the denominator."""
     if len(probabilities) != len(request.turns):
         raise ValueError('Each readout turn requires one probability matrix')
     prototype = probabilities[0] if probabilities else torch.zeros(())
     total, count, correct, text_mass = (prototype.sum() * 0.0 for _ in range(4))
-    for values, turn in zip(probabilities, request.turns):
+    for turn_index, (values, turn) in enumerate(zip(probabilities, request.turns)):
         starts = turn.token_indices.to(values.device).long()
         ends = starts + 1 if turn.token_end_indices is None else turn.token_end_indices.to(values.device).long()
         if values.ndim != 2 or values.shape != (starts.numel(), turn.key_positions.numel() + 1):
@@ -809,7 +838,14 @@ def attention_readout_loss(probabilities, request):
             raise ValueError('Readout targets must identify nonempty native text spans')
         indices = torch.arange(values.size(-1) - 1, device=values.device)[None]
         spans = (indices >= starts[:, None]) & (indices < ends[:, None])
-        mass = (values[:, :-1] * spans).sum(-1)
+        if request.word_mask_widths:
+            loss_spans = request.word_mask_spans[turn_index].to(device=values.device)
+            weights = _word_span_log_weights(
+                indices, loss_spans[:, 0], loss_spans[:, 1], request.word_mask_widths[turn_index]
+            ).exp()
+            mass = (values[:, :-1] * weights).sum(-1)
+        else:
+            mass = (values[:, :-1] * spans).sum(-1)
         causal = turn.key_positions.to(values.device)[None] <= turn.query_positions.to(values.device)[:, None]
         valid = (values.sum(-1) > 0) & (causal & spans).any(-1)
         total = total - mass.clamp_min(torch.finfo(torch.float32).tiny).log().masked_fill(~valid, 0.0).sum()
@@ -2468,6 +2504,14 @@ class _AttentionReadoutQKAdapter(nn.Module):
             return values.float() + residual.transpose(0, 1)
 
 
+def _word_span_log_weights(indices, starts, ends, band_width):
+    """Keep a flat word span with Gaussian falloff over neighboring text occurrences."""
+    distance = (starts[:, None] - indices).clamp_min(0) + (indices - ends[:, None] + 1).clamp_min(0)
+    if isinstance(band_width, torch.Tensor):
+        band_width = band_width.detach().to(device=distance.device, dtype=torch.float32)[:, None]
+    return -0.5 * (distance.float() / band_width).square()
+
+
 def _attention_readout_chunk(query, key, rows, text_keys, mask, sliding_window):
     with torch.autocast(device_type=query.device.type, enabled=False):
         scores = query.float() @ key.float().transpose(-1, -2) / math.sqrt(query.size(-1))
@@ -2536,8 +2580,7 @@ def _alignment_chunk(
             if token_band_width is None:
                 word_scores = word_scores.masked_fill(~target_visible, -torch.inf)
             else:
-                distance = (centers[:, None] - indices).clamp_min(0) + (indices - token_ends[:, None] + 1).clamp_min(0)
-                log_weights = -0.5 * (distance.float() / token_band_width).square()
+                log_weights = _word_span_log_weights(indices, centers, token_ends, token_band_width)
                 word_scores = (word_scores + log_weights[None]).masked_fill(~text_visible, -torch.inf)
             word_scores = word_scores.masked_fill(~valid[..., None], 0.0)
             losses = safe_scores.logsumexp(dim=-1) - word_scores.logsumexp(dim=-1)

@@ -109,9 +109,12 @@ def _reward_asr_cfg_from_legacy_options(cfg: DictConfig) -> Dict:
     return reward_asr_cfg
 
 
-class EasyMagpieTTSModelOnlinePO(EasyMagpieTTSModel):
+class OnlinePreferenceOptimizationMixin:
     """
-    EasyMagpie-TTS online preference optimization model (GRPO / DR-GRPO).
+    EasyMagpie-TTS online preference optimization mixin (GRPO / DR-GRPO).
+
+    Shared across v1 (:class:`EasyMagpieTTSModelOnlinePO`) and v2
+    (:class:`~nemo.collections.tts.models.nemotron_tts.v2.post_training.NemotronTTSModelOnlinePO`).
 
     Training flow:
     1. Sample multiple generations per prompt.
@@ -134,14 +137,25 @@ class EasyMagpieTTSModelOnlinePO(EasyMagpieTTSModel):
         with open_dict(ref_model_cfg):
             ref_model_cfg.train_ds = None
             ref_model_cfg.validation_ds = None
+            ref_model_cfg.run_val_inference = False
+            ref_model_cfg.use_utmos = False
 
         self.reference_free = self.cfg.get('reference_free', False)
         if not self.reference_free:
-            self._reference_model = EasyMagpieTTSModel(cfg=ref_model_cfg)
-            logging.info("Loading EasyMagpie reference model from checkpoint")
-            self._reference_model.load_state_dict(
-                torch.load(cfg.reference_model_ckpt_path, map_location="cpu")['state_dict']
-            )
+            self._reference_model = self._create_reference_model(ref_model_cfg)
+            logging.info("Loading reference model from checkpoint")
+            ref_ckpt_path = cfg.get('reference_model_ckpt_path') or cfg.get('pretrained_model')
+            if not ref_ckpt_path:
+                raise ValueError(
+                    "reference_free=false requires reference_model_ckpt_path (init_from_ptl_ckpt) or pretrained_model."
+                )
+            if str(ref_ckpt_path).endswith('.nemo'):
+                self._reference_model.restore_from_pretrained_checkpoint(ref_ckpt_path)
+            else:
+                self._reference_model.load_state_dict(
+                    torch.load(ref_ckpt_path, map_location="cpu")['state_dict'],
+                    strict=False,
+                )
             self._reference_model.freeze()
             self._reference_model._no_state_dict = True
             logging.info("Reference model loaded and frozen")
@@ -173,7 +187,7 @@ class EasyMagpieTTSModelOnlinePO(EasyMagpieTTSModel):
         self.phoneme_po_loss_weight = self.cfg.get('phoneme_po_loss_weight', 0.0)
         if self.phoneme_po_loss_weight < 0.0:
             raise ValueError(f"phoneme_po_loss_weight must be non-negative, got {self.phoneme_po_loss_weight}.")
-        train_dataset_cfg = self.cfg.get("train_ds", {}).get("dataset", {})
+        train_dataset_cfg = (self.cfg.get("train_ds") or {}).get("dataset") or {}
         challenging_text_end_prob = float(train_dataset_cfg.get("challenging_text_end_prob", 0.0))
         if challenging_text_end_prob > 0.0 and float(self.cfg.get("gt_phoneme_input_prob", 0.0)) > 0.0:
             raise ValueError(
@@ -187,11 +201,11 @@ class EasyMagpieTTSModelOnlinePO(EasyMagpieTTSModel):
             raise ValueError(f"rollout_cfg_mode must be one of ['off', 'alternate'], got {self.rollout_cfg_mode!r}.")
         self.inference_cfg_scale = float(self.cfg.get('inference_cfg_scale', 2.5))
         if self.audio_sampling_topk <= 0:
-            self.audio_sampling_topk = self.num_all_tokens_per_codebook
-        if self.audio_sampling_topk > self.num_all_tokens_per_codebook:
+            self.audio_sampling_topk = self._audio_sampling_vocab_size()
+        if self.audio_sampling_topk > self._audio_sampling_vocab_size():
             raise ValueError(
                 f"inference_topk={self.audio_sampling_topk} exceeds "
-                f"num_all_tokens_per_codebook={self.num_all_tokens_per_codebook}."
+                f"audio_sampling_vocab_size={self._audio_sampling_vocab_size()}."
             )
         self.phoneme_sampling_temperature = float(
             self.cfg.get('inference_phoneme_temperature', self.audio_sampling_temperature)
@@ -264,6 +278,22 @@ class EasyMagpieTTSModelOnlinePO(EasyMagpieTTSModel):
 
         if self.trainer is not None and str(self.trainer.precision) in ("32", "32-true"):
             self.decoder.float()
+
+    def _create_reference_model(self, cfg: DictConfig):
+        """Construct the architecture used by the frozen reference policy."""
+        return EasyMagpieTTSModel(cfg=cfg)
+
+    def _audio_sampling_vocab_size(self) -> int:
+        """Return the active audio output vocabulary size for rollout top-k bounds."""
+        return self.num_all_tokens_per_codebook
+
+    def _prepare_rollout_batch(self, output, batch: Dict, phoneme_input_type: str) -> None:
+        """Hook to attach model-specific sampled rollout tensors to the repeated batch."""
+        return
+
+    def _streaming_init_extra_kwargs(self, use_local_transformer_for_inference: bool) -> Dict:
+        """Model-specific kwargs forwarded to :meth:`streaming_init`."""
+        return {"use_local_transformer": use_local_transformer_for_inference}
 
     def _get_trainable_module_groups(self) -> Dict[str, List[torch.nn.Parameter]]:
         """Return a dict mapping module-group name → list of trainable parameters."""
@@ -655,6 +685,7 @@ class EasyMagpieTTSModelOnlinePO(EasyMagpieTTSModel):
             self.frame_stacking_factor,
             self.num_audio_codebooks,
         )
+        audio_codes_target = audio_codes[:, :, 1:].transpose(1, 2).contiguous()  # (B, L-1, C*S)
         audio_codes = audio_codes[:, :, :-1]
         audio_codes_lens = audio_codes_lens - 1
         turn_embeddings = self.embed_audio_tokens(audio_codes)
@@ -665,8 +696,15 @@ class EasyMagpieTTSModelOnlinePO(EasyMagpieTTSModel):
         if offset > 0:
             prefix = turn_embeddings.new_zeros(turn_embeddings.size(0), offset, turn_embeddings.size(2))
             turn_embeddings = torch.cat([prefix, turn_embeddings], dim=1)
+            target_prefix = audio_codes_target.new_full(
+                (audio_codes_target.size(0), offset, audio_codes_target.size(2)),
+                self.mask_token_id,
+            )
+            audio_codes_target = torch.cat([target_prefix, audio_codes_target], dim=1)
         state.gt_audio_embeddings = turn_embeddings
         state.gt_audio_lens = audio_codes_lens + offset
+        if hasattr(state, "gt_audio_codes_target"):
+            state.gt_audio_codes_target = audio_codes_target
 
     def _prepare_user_turn_embedding(self, audio: torch.Tensor, audio_lens: torch.Tensor) -> torch.Tensor:
         """Codec-encode one user turn for timeline-aligned speech conditioning.
@@ -853,6 +891,11 @@ class EasyMagpieTTSModelOnlinePO(EasyMagpieTTSModel):
         context_text = batch["context_text_tokens"].repeat_interleave(num_generations, dim=0)
         context_text_lens = batch["context_text_tokens_lens"].repeat_interleave(num_generations, dim=0)
 
+        extra_init_kwargs = getattr(
+            self,
+            "_streaming_init_extra_kwargs",
+            lambda use_lt: {"use_local_transformer": use_lt},
+        )(use_local_transformer_for_inference)
         state = self.streaming_init(
             context_audio_codes=context_codes,
             context_audio_codes_lens=context_lens,
@@ -860,7 +903,6 @@ class EasyMagpieTTSModelOnlinePO(EasyMagpieTTSModel):
             context_text_tokens_lens=context_text_lens,
             use_cfg=False,
             cfg_scale=1.0,
-            use_local_transformer=use_local_transformer_for_inference,
             temperature=self.audio_sampling_temperature,
             topk=self.audio_sampling_topk,
             phoneme_temperature=self.phoneme_sampling_temperature,
@@ -868,6 +910,7 @@ class EasyMagpieTTSModelOnlinePO(EasyMagpieTTSModel):
             phoneme_input_type="gt",
             phoneme_sampling_method="argmax",
             use_inference_mode=True,
+            **extra_init_kwargs,
         )
 
         turns = batch["turn_metadata"][0]
@@ -887,8 +930,11 @@ class EasyMagpieTTSModelOnlinePO(EasyMagpieTTSModel):
 
             self._reset_streaming_turn_state(state)
             turn_text, turn_text_lens = self._encode_turn_text(str(turn["text"]), num_generations)
-            turn_phonemes, turn_phoneme_lens = self._encode_turn_phonemes(str(turn.get("ipa", "")), num_generations)
-            self._set_gt_turn_phonemes(state, turn_phonemes, turn_phoneme_lens)
+            if self.phoneme_tokenizer is not None:
+                turn_phonemes, turn_phoneme_lens = self._encode_turn_phonemes(
+                    str(turn.get("ipa", "")), num_generations
+                )
+                self._set_gt_turn_phonemes(state, turn_phonemes, turn_phoneme_lens)
 
             user_audio = batch["user_audio_turn_splitted"][user_turn_row : user_turn_row + 1]
             user_audio_lens = batch["user_audio_turn_splitted_lens"][user_turn_row : user_turn_row + 1]
@@ -925,6 +971,8 @@ class EasyMagpieTTSModelOnlinePO(EasyMagpieTTSModel):
             else:
                 state.gt_audio_embeddings = None
                 state.gt_audio_lens = None
+                if hasattr(state, "gt_audio_codes_target"):
+                    state.gt_audio_codes_target = None
                 max_steps = min(self.max_decoder_steps, turn_steps)
                 target_seen = True
 
@@ -933,6 +981,8 @@ class EasyMagpieTTSModelOnlinePO(EasyMagpieTTSModel):
                 break
             state.gt_audio_embeddings = None
             state.gt_audio_lens = None
+            if hasattr(state, "gt_audio_codes_target"):
+                state.gt_audio_codes_target = None
             state.all_predictions = []
 
         if not target_seen:
@@ -1560,6 +1610,7 @@ class EasyMagpieTTSModelOnlinePO(EasyMagpieTTSModel):
 
             use_cfg = rollout_cfg_mode == 'alternate' and int(self.global_step) % 2 == 1
             output = run_inference(batch_repeated, use_cfg=use_cfg)
+            self._prepare_rollout_batch(output, batch_repeated, phoneme_input_type)
             rollout_cfg_mask = torch.full(
                 (len(batch_repeated['raw_texts']),),
                 fill_value=use_cfg,
@@ -1845,6 +1896,7 @@ class EasyMagpieTTSModelOnlinePO(EasyMagpieTTSModel):
             ('text', 'text_lens'),
             ('context_text_tokens', 'context_text_tokens_lens'),
             ('audio_codes', 'audio_codes_lens'),
+            ('_po_audio_codes_stacked', '_po_audio_codes_lens'),
             ('context_audio_codes', 'context_audio_codes_lens'),
             ('phoneme_tokens', 'phoneme_tokens_lens'),
             ('context_audio', 'context_audio_lens'),
@@ -1895,9 +1947,10 @@ class EasyMagpieTTSModelOnlinePO(EasyMagpieTTSModel):
         predicted_codes = generated_codes_and_metrics['predicted_codes']
         predicted_codes_lens = generated_codes_and_metrics['predicted_codes_lens']
         predicted_codes = predicted_codes[:, :, : predicted_codes_lens.max()]
-        predicted_codes = self._codec_converter.convert_new_to_original(
-            audio_tokens=predicted_codes, audio_lens=predicted_codes_lens
-        )
+        if self._codec_converter is not None:
+            predicted_codes = self._codec_converter.convert_new_to_original(
+                audio_tokens=predicted_codes, audio_lens=predicted_codes_lens
+            )
         if self.multiturn_grpo_enabled:
             target_turn = generated_codes_and_metrics.get("multiturn_target")
             if target_turn is None:
@@ -2396,3 +2449,7 @@ class EasyMagpieTTSModelOnlinePO(EasyMagpieTTSModel):
     def teardown(self, stage: str) -> None:
         self._reward_asr_router.close()
         super().teardown(stage)
+
+
+class EasyMagpieTTSModelOnlinePO(OnlinePreferenceOptimizationMixin, EasyMagpieTTSModel):
+    """EasyMagpie-TTS v1 online preference optimization model (GRPO / DR-GRPO)."""

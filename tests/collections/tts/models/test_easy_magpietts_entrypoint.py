@@ -17,7 +17,12 @@ import pytest
 from examples.tts.easy_magpietts import _select_model_class
 from omegaconf import OmegaConf
 
-from nemo.collections.tts.models import EasyMagpieTTSModel, NemotronTTSModel
+from nemo.collections.tts.models import (
+    EasyMagpieTTSModel,
+    EasyMagpieTTSModelOnlinePO,
+    NemotronTTSModel,
+    NemotronTTSModelOnlinePO,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -26,11 +31,14 @@ def test_select_v2_model():
     model_cfg = OmegaConf.create({"model_type": "v2"})
 
     assert _select_model_class(model_cfg) is NemotronTTSModel
+    assert _select_model_class(model_cfg, mode="onlinepo_train") is NemotronTTSModelOnlinePO
 
 
 def test_select_v1_model():
     assert _select_model_class(OmegaConf.create({})) is EasyMagpieTTSModel
     assert _select_model_class(OmegaConf.create({"model_type": "v1"})) is EasyMagpieTTSModel
+    assert _select_model_class(OmegaConf.create({}), mode="onlinepo_train") is EasyMagpieTTSModelOnlinePO
+    assert _select_model_class(OmegaConf.create({"model_type": "v1"}), mode="onlinepo_train") is EasyMagpieTTSModelOnlinePO
 
 
 def test_reject_unknown_model_type():

@@ -568,6 +568,85 @@ async def test_input_stream_close_ends_input_after_the_engine_ends_the_utterance
     assert stream.finished
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish_reason", ["stop", "length"])
+@pytest.mark.parametrize("input_done", [False, True])
+async def test_input_stream_ends_after_acoustic_eos_in_a_text_segment(finish_reason: str, input_done: bool) -> None:
+    """Acoustic EOS inside a text segment ends the utterance; no later segment may reach the engine.
+
+    Stage 0 makes the request terminal at acoustic EOS. A text, EOS or tail update submitted after that is never
+    answered by the engine, so pacing must stop at the EOS output instead of waiting for the request to close.
+
+    Args:
+        finish_reason: Stop status of the EOS output. vLLM reports a length stop when EOS is the segment's last frame.
+        input_done: Whether the client sent input.done before Stage 0 reached EOS.
+    """
+    stream = EasyMagpieInputStream(
+        prefill_prompt={"prompt_token_ids": [0], "additional_information": {"speaker_id": "eng", "use_cfg": True}},
+        sampling_params=SamplingParams(max_tokens=32, stop_token_ids=[1], output_kind=RequestOutputKind.DELTA),
+        text_eos_id=99,
+        max_new_tokens=32,
+        pace_timeout_s=30.0,
+    )
+    await stream.put_tokens([10, 11])
+    await stream.put_tokens([12])
+    if input_done:
+        await stream.finish()
+    inputs = stream.inputs()
+    await anext(inputs)
+    stream.observe_output(
+        SimpleNamespace(stage_id=0, outputs=[SimpleNamespace(token_ids=[0, 1], finish_reason=finish_reason)])
+    )
+
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(anext(inputs), 1)
+    assert stream.input_done is input_done
+
+
+@pytest.mark.asyncio
+async def test_input_stream_ends_when_the_eos_output_carries_no_frame() -> None:
+    """The stop status may arrive in an output after the delta that carried the EOS frame."""
+    stream = EasyMagpieInputStream(
+        prefill_prompt={"prompt_token_ids": [0]},
+        sampling_params=SamplingParams(max_tokens=32, stop_token_ids=[1], output_kind=RequestOutputKind.DELTA),
+        text_eos_id=99,
+        max_new_tokens=32,
+        pace_timeout_s=30.0,
+    )
+    await stream.put_tokens([10, 11])
+    await stream.put_tokens([12])
+    inputs = stream.inputs()
+    await anext(inputs)
+    stream.observe_output(SimpleNamespace(stage_id=0, outputs=[SimpleNamespace(token_ids=[0, 1], finish_reason=None)]))
+    stream.observe_output(SimpleNamespace(stage_id=0, outputs=[SimpleNamespace(token_ids=[], finish_reason="stop")]))
+
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(anext(inputs), 1)
+
+
+@pytest.mark.asyncio
+async def test_input_stream_continues_after_a_segment_pause_without_acoustic_eos() -> None:
+    """A segment limit without the stop token is a pause; the next text segment follows."""
+    stream = EasyMagpieInputStream(
+        prefill_prompt={"prompt_token_ids": [0]},
+        sampling_params=SamplingParams(max_tokens=32, stop_token_ids=[1], output_kind=RequestOutputKind.DELTA),
+        text_eos_id=99,
+        max_new_tokens=32,
+        pace_timeout_s=30.0,
+    )
+    await stream.put_tokens([10, 11])
+    await stream.put_tokens([12])
+    inputs = stream.inputs()
+    await anext(inputs)
+    stream.observe_output(
+        SimpleNamespace(stage_id=0, outputs=[SimpleNamespace(token_ids=[0, 0], finish_reason="length")])
+    )
+
+    next_input = await asyncio.wait_for(anext(inputs), 1)
+    assert next_input.prompt["additional_information"] == {"text_token": [12], "text_token_start": 2}
+    assert not stream.input_done
+
+
 def test_two_stage_pipeline_exposes_lm_progress_for_stream_pacing():
     from easymagpie_vllm_omni.pipeline import EASYMAGPIE_PIPELINE
 

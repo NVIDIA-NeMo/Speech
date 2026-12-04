@@ -741,6 +741,12 @@ def _reference_packed_attention(
         if dropout_p > 0.0:
             weights = torch.nn.functional.dropout(weights, p=dropout_p, training=True)
         outputs.append(torch.matmul(weights, vi).transpose(0, 1))
+    if not outputs and q.shape[0] > 0:
+        # a bounded batch without utterances: zeros that keep the gradient edges (empty-slice sums)
+        anchor = q[:0].sum() + k[:0].sum() + v[:0].sum()
+        if rel_pos_bias is not None:
+            anchor = anchor + rel_pos_bias[:0].sum()
+        return torch.zeros_like(v) + anchor.to(v.dtype)
     return _rows_to_buffer(torch.cat(outputs, dim=0) if outputs else q.new_zeros((0,) + q.shape[1:]), context, q)
 
 

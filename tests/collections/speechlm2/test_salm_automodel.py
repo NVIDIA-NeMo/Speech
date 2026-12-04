@@ -915,6 +915,9 @@ class _AutomodelChunkingTestLLM(torch.nn.Module):
         with torch.no_grad():
             self.model.embed_tokens.weight.zero_()
 
+    def get_input_embeddings(self):
+        return self.model.embed_tokens
+
     def generate(self, **kwargs):
         self.generate_kwargs = kwargs
         batch_size = kwargs["inputs_embeds"].shape[0]

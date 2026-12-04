@@ -40,6 +40,7 @@ from nemo.core.classes.common import Model, safe_instantiate
 from nemo.core.classes.module import NeuralModule
 from nemo.core.connectors.save_restore_connector import SaveRestoreConnector
 from nemo.core.optim import prepare_lr_scheduler
+from nemo.core.optim.param_axes import apply_param_axes
 from nemo.core.optim.param_groups import apply_param_group_rules
 from nemo.core.utils.lightning_utils import read_batch
 from nemo.lightning.callback_group import (
@@ -667,6 +668,10 @@ class ModelPT(LightningModule, Model):
                         param_names: ["*.bias"]
                         weight_decay: 0.0
 
+        With ``optim_param_axes: true`` in the model config,
+        the groups are split further so that each parameter carries its declared axes as the option ``param_axes``,
+        for optimizers that read them; see :func:`nemo.core.optim.param_axes.apply_param_axes`.
+
         Args:
             optim_config: A dictionary containing the following keys:
 
@@ -689,6 +694,9 @@ class ModelPT(LightningModule, Model):
         if self._optimizer_param_groups is not None and self.cfg.get("optim_param_group_rules"):
             rules = OmegaConf.to_container(self.cfg.optim_param_group_rules, resolve=True)
             self._optimizer_param_groups = apply_param_group_rules(self, self._optimizer_param_groups, rules)
+
+        if self._optimizer_param_groups is not None and self.cfg.get("optim_param_axes"):
+            self._optimizer_param_groups = apply_param_axes(self, self._optimizer_param_groups)
 
         # Make copy of the config so it can be modified later
         optim_config = self._optim_config_copy(optim_config)

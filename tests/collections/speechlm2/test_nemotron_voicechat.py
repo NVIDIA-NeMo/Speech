@@ -148,6 +148,7 @@ def create_model(
                 "backbone_model_class": None,
                 "backbone_config_class": None,
                 "backbone_config": {
+                    "vocab_size": 8,  # The native text embeddings are replaced before use.
                     "hidden_size": 1152,
                     "intermediate_size": 4608,
                     "num_hidden_layers": 1,
@@ -168,6 +169,7 @@ def create_model(
                     "backbone_config": {
                         "is_encoder_decoder": False,
                         "encoder": {
+                            "vocab_size": 8,  # The native text embeddings are replaced before use.
                             "hidden_size": 1152,
                             "intermediate_size": 4608,
                             "num_hidden_layers": 1,

@@ -187,6 +187,7 @@ test_eartts_config = {
             "backbone_model_class": None,
             "backbone_config_class": None,
             "backbone_config": {
+                "vocab_size": 8,  # The native text embeddings are replaced before use.
                 "hidden_size": 1152,
                 "intermediate_size": 4608,
                 "num_hidden_layers": 1,
@@ -207,6 +208,7 @@ test_eartts_config = {
                 "backbone_config": {
                     "is_encoder_decoder": False,
                     "encoder": {
+                        "vocab_size": 8,  # The native text embeddings are replaced before use.
                         "hidden_size": 1152,
                         "intermediate_size": 4608,
                         "num_hidden_layers": 1,
@@ -289,6 +291,22 @@ test_eartts_config = {
 # set CI cached path
 if os.path.exists("/home/TestData/nvidia--NVIDIA-Nemotron-Nano-9B-v2/"):
     test_eartts_config["model"]["pretrained_lm_name"] = "/home/TestData/nvidia--NVIDIA-Nemotron-Nano-9B-v2/"
+
+
+@pytest.mark.unit
+def test_tts_backbones_do_not_allocate_unused_full_vocabulary_embeddings():
+    from transformers import AutoConfig
+
+    config = test_eartts_config["model"]["tts_config"]
+    backbone = AutoConfig.for_model(config["backbone_type"], **config["backbone_config"])
+    char_backbone = AutoConfig.for_model(
+        config["cas_config"]["backbone_type"], **config["cas_config"]["backbone_config"]
+    ).encoder
+    for native_config in (backbone, char_backbone):
+        assert native_config.vocab_size == 8
+        assert native_config.hidden_size == 1152
+        assert native_config.num_hidden_layers == 1
+        assert native_config.num_attention_heads == 16
 
 
 @pytest.mark.gpu

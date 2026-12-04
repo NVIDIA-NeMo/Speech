@@ -56,16 +56,38 @@ def audio_and_texts(test_data_dir):
     return filepaths, reference_texts
 
 
+@pytest.fixture
+def confidence_model(request, model_name):
+    fixtures = {"ctc": "fast_conformer_ctc_model", "rnnt": "fast_conformer_transducer_model"}
+    return request.getfixturevalue(fixtures[model_name])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    'model_name, expected_fixture',
+    [('ctc', 'fast_conformer_ctc_model'), ('rnnt', 'fast_conformer_transducer_model')],
+)
+def test_confidence_model_requests_only_selected_fixture(model_name, expected_fixture):
+    requested = []
+    sentinel = object()
+
+    class RecordingRequest:
+        def getfixturevalue(self, name):
+            requested.append(name)
+            return sentinel
+
+    assert confidence_model.__wrapped__(RecordingRequest(), model_name) is sentinel
+    assert requested == [expected_fixture]
+
+
 class TestASRConfidenceBenchmark:
     @pytest.mark.integration
     @pytest.mark.with_downloads
     @pytest.mark.parametrize('model_name', ("ctc", "rnnt"))
     @pytest.mark.parametrize('target_level', ("token", "word"))
     @pytest.mark.gpu
-    def test_run_confidence_benchmark(
-        self, model_name, target_level, audio_and_texts, fast_conformer_ctc_model, fast_conformer_transducer_model
-    ):
-        model = fast_conformer_ctc_model if model_name == "ctc" else fast_conformer_transducer_model
+    def test_run_confidence_benchmark(self, model_name, target_level, audio_and_texts, confidence_model):
+        model = confidence_model
         assert isinstance(model, ASRModel)
         filepaths, reference_texts = audio_and_texts
         confidence_cfg = (
@@ -98,9 +120,9 @@ class TestASRConfidenceBenchmark:
     @pytest.mark.with_downloads
     @pytest.mark.parametrize('model_name', ("ctc", "rnnt"))
     @pytest.mark.gpu
-    def test_deprecated_config_args(self, model_name, fast_conformer_ctc_model, fast_conformer_transducer_model):
+    def test_deprecated_config_args(self, model_name, confidence_model):
         assert ConfidenceConfig().method_cfg.alpha == 0.33, "default `alpha` is supposed to be 0.33"
-        model = fast_conformer_ctc_model if model_name == "ctc" else fast_conformer_transducer_model
+        model = confidence_model
         assert isinstance(model, ASRModel)
 
         conf = OmegaConf.create({"temperature": 0.5})

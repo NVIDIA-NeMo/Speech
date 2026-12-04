@@ -320,6 +320,13 @@ class TestTemplateCleanup(unittest.TestCase):
                     ],
                 )
 
+    def test_mirror_push_keeps_the_existing_zero_label_exclusion(self) -> None:
+        run = TemplateRun({"DF_OUTPUT": "header\n/dev/test 400 0 0 100% /"})
+        self.addCleanup(run.cleanup)
+        context = caller(**{"github.event.pull_request.number || 0": "0"})
+        self.assertEqual(run.step("Docker system cleanup", context), 0)
+        self.assertIn("label!=nemo.pr_number=0", run.docker_calls()[-1])
+
     def test_unavailable_measurements_keep_cleanup(self) -> None:
         """Failed or malformed measurements must never suppress cleanup."""
         for extra_env in (

@@ -289,7 +289,7 @@ and the TL;DR of the finding format, and a link to the first thread of the findi
 otherwise it quotes the first line of that finding. It leaves out "How it fails" and the fix, which the first thread
 has. Post one short form per new argument. When a later reply brings no new argument, do not post the finding again.
 
-A finding that stands keeps its severity, and a blocking one still gives Request changes. That the author made a
+A finding that stands keeps its severity, and a blocking one still blocks the PR. That the author made a
 choice on purpose changes how the finding is reported, not whether it blocks.
 
 A reply decides a finding only when the service marks its writer as a maintainer and the writer is not the PR author.
@@ -359,8 +359,7 @@ metrics on a released checkpoint.
 A core maintainer's PR is generally accepted. Severe changes in it are still flagged, as a heads-up that names the
 risk. Do not hold the PR for a decision the author already made.
 
-A maintainer decision alone never gives Request changes. Use Comment and name the decision. Request changes only for a
-blocking finding.
+A maintainer decision is not a blocking finding. Post it as a Comment and name the decision.
 
 ## Severity
 
@@ -395,9 +394,9 @@ inline comment.
 - Keep your investigation, ruled-out alternatives, and objections nobody raised out of the visible text.
 - Use plain words for a reader who is not a native English speaker. Do not invent names for mechanisms; use the real
   code names.
-- Choose the review state:
-  - **Request changes** when there is any blocking finding.
+- Choose the review state. Never use GitHub's "request changes" state.
   - **Approve** only when the review is complete, nothing blocks, and no maintainer decision is needed for this
     author's tier.
-  - **Comment** otherwise: only non-blocking findings, a needed maintainer decision, a severe-change heads-up on a
-    core maintainer's PR, or an incomplete review. Say which one in the summary.
+  - **Comment** otherwise. A blocking finding does not change the state: start the summary with "Blocking:" and list
+    each blocking finding. Also say whether the Comment is for non-blocking findings, a needed maintainer decision, a
+    severe-change heads-up on a core maintainer's PR, or an incomplete review.

@@ -25,7 +25,7 @@ from omegaconf import DictConfig, OmegaConf
 
 from nemo.collections.asr.models import EncDecCTCModel
 from nemo.collections.asr.modules import transformer_encoder_utils
-from nemo.collections.asr.modules.conformer_encoder import ConformerEncoder
+from nemo.collections.asr.modules.conformer_encoder import ConformerEncoder, ConformerEncoderAdapter
 from nemo.collections.asr.parts.packed_sequence import (
     PackedEncoderActivations,
     pack_encoder_output,
@@ -33,6 +33,7 @@ from nemo.collections.asr.parts.packed_sequence import (
     unpack_encoder_output,
 )
 from nemo.collections.asr.parts.submodules import packed_attention as packed_attention_module
+from nemo.collections.asr.parts.submodules.adapters import multi_head_attention_adapter_module
 from nemo.collections.asr.parts.submodules.conformer_modules import (
     ConformerConvolution,
     ConformerFeedForward,
@@ -45,6 +46,7 @@ from nemo.collections.asr.parts.submodules.multi_head_attention import (
 )
 from nemo.collections.asr.parts.submodules.subsampling import ConvSubsampling
 from nemo.collections.asr.parts.utils.streaming_utils import CacheAwareStreamingAudioBuffer
+from nemo.collections.common.parts import adapter_modules
 from nemo.core.utils.optional_libs import TRITON_AVAILABLE
 
 
@@ -1551,6 +1553,273 @@ class TestPackedFastConformerSmoke:
                 stack.fuse_triton = fused
         assert errors[False] < 1e-4, errors
         assert errors.get(True, 0.0) < 5e-2, errors
+
+
+class _WrappedLayerNorm(torch.nn.Module):
+    """A norm block around a layer norm, with a parameter of its own."""
+
+    def __init__(self, normalized_shape, eps=1e-6):
+        super().__init__()
+        self.norm = torch.nn.LayerNorm(normalized_shape, eps=eps)
+        self.scale = torch.nn.Parameter(torch.ones(()))
+
+    def forward(self, x):
+        return self.norm(x) * self.scale
+
+
+class TestConformerLayerAutocastResidual:
+    """The opt-in autocast-dtype residual stream of `ConformerLayer`."""
+
+    @staticmethod
+    def _run(encoder, features, lengths, device_type, dtype=torch.bfloat16, packed=False):
+        # the dtypes every layer norm of the stream receives and returns
+        norm_dtypes = set()
+        hooks = [
+            norm.register_forward_hook(lambda _, inputs, output: norm_dtypes.add((inputs[0].dtype, output.dtype)))
+            for layer in encoder.layers
+            for norm in (
+                layer.norm_feed_forward1,
+                layer.norm_self_att,
+                layer.norm_conv,
+                layer.norm_feed_forward2,
+                layer.norm_out,
+            )
+        ]
+        with torch.autocast(device_type, dtype=dtype):
+            if packed:
+                activations = encoder.forward_sequence_packed(features, lengths)
+                out, out_lengths = activations.data, activations.lengths
+            else:
+                out, out_lengths = encoder(audio_signal=features, length=lengths)
+        for hook in hooks:
+            hook.remove()
+        return out, out_lengths, norm_dtypes
+
+    @staticmethod
+    def _encoders(**overrides):
+        """The same small encoder twice, with the float32 stream and with the option, in training mode."""
+        torch.manual_seed(0)
+        reference = _composed_encoder(dropout=0.0, **overrides).train()
+        encoder = _composed_encoder(dropout=0.0, autocast_residual=True, **overrides).train()
+        encoder.load_state_dict(reference.state_dict())
+        return reference, encoder
+
+    @staticmethod
+    def _valid_mask(out, out_lengths):
+        """The frames of a padded (B, D, T) output inside the output lengths, as a float mask."""
+        return (torch.arange(out.shape[-1], device=out.device)[None, None, :] < out_lengths[:, None, None]).float()
+
+    @staticmethod
+    def _readout_loss(out):
+        """A loss whose gradient reaches every parameter (the mean square of a norm output nearly does not)."""
+        generator = torch.Generator().manual_seed(7)
+        readout = torch.randn(out.shape[-2:], generator=generator).to(out.device)
+        return (out.float() * readout).sum()
+
+    @staticmethod
+    def _assert_gradients_close(encoder, reference, tolerance):
+        """The option's parameter gradients within a relative L2 distance of the default's, as a whole and each.
+
+        A parameter whose gradient is nearly zero by construction (a convolution bias before a batch norm)
+        holds rounding noise under autocast and is measured against one percent of the whole gradient's norm.
+        """
+        reference_grads = dict(reference.named_parameters())
+        whole = torch.cat([p.grad.flatten() for p in reference.parameters()]).norm()
+        total_distance = 0.0
+        for name, parameter in encoder.named_parameters():
+            expected = reference_grads[name].grad
+            assert parameter.grad is not None and parameter.grad.dtype == torch.float32, name
+            distance = (parameter.grad - expected).norm()
+            total_distance += float(distance) ** 2
+            assert distance <= tolerance * expected.norm() + 1e-2 * whole, (name, float(distance / whole))
+        assert total_distance**0.5 <= tolerance * whole
+
+    @pytest.mark.unit
+    def test_option_reaches_every_layer_and_defaults_to_off(self):
+        reference, encoder = self._encoders()
+        assert all(layer.autocast_residual is False for layer in reference.layers)
+        assert all(layer.autocast_residual is True for layer in encoder.layers)
+        assert ConformerEncoder(feat_in=8, n_layers=1, d_model=16, n_heads=2).layers[0].autocast_residual is False
+
+    @pytest.mark.unit
+    def test_without_autocast_the_option_changes_nothing(self):
+        reference, encoder = self._encoders()
+        features, lengths = torch.randn(2, 8, 40), torch.tensor([40, 25])
+        expected = reference(audio_signal=features, length=lengths)[0]
+        out = encoder(audio_signal=features, length=lengths)[0]
+        assert out.dtype == torch.float32
+        torch.testing.assert_close(out, expected, atol=0.0, rtol=0.0)
+        expected.square().mean().backward()
+        out.square().mean().backward()
+        for (name, parameter), (_, reference_parameter) in zip(
+            encoder.named_parameters(), reference.named_parameters()
+        ):
+            torch.testing.assert_close(parameter.grad, reference_parameter.grad, atol=0.0, rtol=0.0, msg=name)
+
+    @pytest.mark.unit
+    def test_cpu_autocast_matches_the_default(self):
+        # CPU autocast leaves layer norms in the input dtype, so the float32 stream is bfloat16 there as well
+        reference, encoder = self._encoders()
+        features, lengths = torch.randn(2, 8, 40), torch.tensor([40, 25])
+        expected, _, _ = self._run(reference, features, lengths, "cpu")
+        out, _, _ = self._run(encoder, features, lengths, "cpu")
+        assert out.dtype == expected.dtype == torch.bfloat16
+        torch.testing.assert_close(out, expected, atol=0.1, rtol=0.1)
+        self._readout_loss(expected).backward()
+        self._readout_loss(out).backward()
+        self._assert_gradients_close(encoder, reference, tolerance=0.1)
+
+    @pytest.mark.run_only_on('GPU')
+    @pytest.mark.unit
+    @pytest.mark.skipif(not torch._dynamo.is_dynamo_supported(), reason="requires Dynamo")
+    def test_compiles_with_the_option(self):
+        torch.manual_seed(0)
+        layer = ConformerLayer(d_model=16, d_ff=32, n_heads=2, conv_kernel_size=5, dropout=0.0, autocast_residual=True)
+        layer = layer.cuda()
+        x = torch.randn(2, 20, 16, device="cuda")
+        pos_emb = torch.randn(1, 39, 16, device="cuda")
+        # a float32 layer input joins the stream in the autocast dtype
+        first_norm_inputs = []
+        hook = layer.norm_feed_forward1.register_forward_pre_hook(
+            lambda _, inputs: first_norm_inputs.append(inputs[0].dtype)
+        )
+        try:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                eager = layer(x, pos_emb=pos_emb)
+                hook.remove()
+                assert first_norm_inputs == [torch.bfloat16]
+                out = torch.compile(layer, fullgraph=True)(x, pos_emb=pos_emb)
+            assert out.dtype == torch.bfloat16
+            # compiled kernels round differently than the eager ones; the default layer differs by as much
+            assert (out.float() - eager.float()).norm() <= 0.1 * eager.float().norm()
+            out.float().square().mean().backward()
+            assert all(p.grad is not None for p in layer.parameters())
+        finally:
+            torch._dynamo.reset()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.run_only_on('GPU'))])
+    def test_packed_matches_padded_in_eval(self, device):
+        # in evaluation the batch norms use their stored statistics, so the packed forward is the padded one;
+        # CUDA autocast is where the option changes the computation, CPU autocast keeps the stream's dtype anyway
+        torch.manual_seed(9)
+        padded_encoder = _packed_encoder(d_model=32, n_heads=2, autocast_residual=True).to(device).eval()
+        packed_encoder = copy.deepcopy(padded_encoder)
+        lengths = torch.tensor([300, 7, 150], device=device)
+        features = _packed_test_features(lengths, dtype=torch.float32, device=device)
+        padded_out, padded_lengths, _ = self._run(padded_encoder, features, lengths, device)
+        packed_out, packed_lengths, _ = self._run(packed_encoder, features, lengths, device, packed=True)
+        assert packed_lengths.tolist() == padded_lengths.tolist()
+        padded_valid = _valid_frames(padded_out, padded_lengths).float()
+        torch.testing.assert_close(packed_out.float(), padded_valid, atol=5e-2, rtol=5e-2)
+        generator = torch.Generator().manual_seed(7)
+        readout = torch.randn(padded_valid.shape, generator=generator).to(device)
+        (padded_valid * readout).sum().backward()
+        (packed_out.float() * readout).sum().backward()
+        self._assert_gradients_close(packed_encoder, padded_encoder, tolerance=0.1)
+
+    @pytest.mark.run_only_on('GPU')
+    @pytest.mark.unit
+    def test_branches_receive_the_stream_dtype(self, monkeypatch):
+        # the output of every norm is cast back to the stream, so no branch receives autocast's float32
+        _, encoder = self._encoders()
+        encoder.cuda()
+        seen = []
+
+        def record(module, args, kwargs):
+            seen.append((args[0] if args else kwargs["query"]).dtype)
+
+        def recording(forward_packed):
+            return lambda x, *args, **kwargs: seen.append(x.dtype) or forward_packed(x, *args, **kwargs)
+
+        for layer in encoder.layers:
+            for branch in (layer.feed_forward1, layer.self_attn, layer.conv, layer.feed_forward2):
+                branch.register_forward_pre_hook(record, with_kwargs=True)
+            for branch in (layer.self_attn, layer.conv):
+                monkeypatch.setattr(branch, "forward_packed", recording(branch.forward_packed))
+        features, lengths = torch.randn(2, 8, 40, device="cuda"), torch.tensor([40, 25], device="cuda")
+        for packed in (False, True):
+            seen.clear()
+            self._run(encoder, features, lengths, "cuda", packed=packed)
+            assert len(seen) == 4 * len(encoder.layers) and set(seen) == {torch.bfloat16}
+
+    @pytest.mark.run_only_on('GPU')
+    @pytest.mark.unit
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    @pytest.mark.parametrize("norm", [torch.nn.LayerNorm, torch.nn.RMSNorm, _WrappedLayerNorm])
+    def test_cuda_autocast_stream(self, dtype, norm):
+        reference, encoder = self._encoders(norm=functools.partial(norm, eps=1e-6))
+        reference.cuda()
+        encoder.cuda()
+        features, lengths = torch.randn(2, 8, 40, device="cuda"), torch.tensor([40, 25], device="cuda")
+        expected, _, reference_dtypes = self._run(reference, features, lengths, "cuda", dtype)
+        out, out_lengths, dtypes = self._run(encoder, features, lengths, "cuda", dtype)
+        packed, _, packed_dtypes = self._run(encoder, features, lengths, "cuda", dtype, packed=True)
+        # the float32 stream: CUDA autocast runs the layer norms in float32, and the stream follows them
+        assert expected.dtype == torch.float32 and (torch.float32, torch.float32) in reference_dtypes
+        # the autocast-dtype stream: every norm block, whatever its class, reads it and still computes in float32
+        assert out.dtype == dtype and packed.dtype == dtype
+        assert dtypes == {(dtype, torch.float32)} and packed_dtypes == {(dtype, torch.float32)}
+        valid = self._valid_mask(out, out_lengths)
+        torch.testing.assert_close(out.float() * valid, expected * valid, atol=0.1, rtol=0.1)
+        self._readout_loss(expected * valid).backward()
+        self._readout_loss(out.float() * valid).backward()
+        self._assert_gradients_close(encoder, reference, tolerance=0.1)
+        # in training mode the packed form's batch norms see the valid frames only, so its values are checked
+        # for finiteness here and against the padded form in evaluation by test_packed_matches_padded_in_eval
+        assert torch.isfinite(packed).all()
+        self._readout_loss(packed).backward()
+        assert all(torch.isfinite(p.grad).all() for p in encoder.parameters())
+
+    @pytest.mark.run_only_on('GPU')
+    @pytest.mark.unit
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    @pytest.mark.parametrize("adapter", ["linear_pre", "linear_post", "mha"])
+    def test_adapters_keep_the_stream_in_the_autocast_dtype(self, dtype, adapter):
+        """An adapter's output joins the stream in its dtype, so the option neither stops nor fails after it.
+
+        The linear adapter after the norm and the attention adapter under float16 return float32 (the cells that
+        failed before the fix); the linear adapter before the norm and the attention adapter under bfloat16 return
+        the autocast dtype already and serve as controls.
+        The padded and the sequence-packed forward both run.
+        """
+        options = dict(
+            feat_in=8,
+            n_layers=2,
+            d_model=16,
+            n_heads=2,
+            subsampling_factor=4,
+            xscaling=False,
+            dropout=0.0,
+            dropout_pre_encoder=0.0,
+            dropout_emb=0.0,
+        )
+        encoders = []
+        for autocast_residual in (False, True):
+            torch.manual_seed(0)
+            encoder = ConformerEncoderAdapter(autocast_residual=autocast_residual, **options)
+            if adapter == "mha":
+                cfg = multi_head_attention_adapter_module.RelPositionMultiHeadAttentionAdapterConfig(
+                    n_head=2, n_feat=16
+                )
+            else:
+                cfg = adapter_modules.LinearAdapterConfig(in_features=16, dim=8, norm_position=adapter.split("_")[1])
+            encoder.add_adapter("a", cfg=cfg)
+            encoder.set_enabled_adapters(enabled=True)
+            encoders.append(encoder.cuda().train())
+        reference, encoder = encoders
+        encoder.load_state_dict(reference.state_dict())
+        features, lengths = torch.randn(2, 8, 40, device="cuda"), torch.tensor([40, 25], device="cuda")
+        expected, _, _ = self._run(reference, features, lengths, "cuda", dtype)
+        out, out_lengths, _ = self._run(encoder, features, lengths, "cuda", dtype)
+        packed, _, _ = self._run(encoder, features, lengths, "cuda", dtype, packed=True)
+        assert expected.dtype == torch.float32 and out.dtype == dtype and packed.dtype == dtype
+        valid = self._valid_mask(out, out_lengths)
+        torch.testing.assert_close(out.float() * valid, expected * valid, atol=0.1, rtol=0.1)
+        for states in (out * valid, packed):
+            encoder.zero_grad()
+            self._readout_loss(states).backward()
+            assert all(torch.isfinite(p.grad).all() for p in encoder.parameters() if p.grad is not None)
 
 
 class TestCacheAwareTraining:

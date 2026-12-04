@@ -158,6 +158,16 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
         conv: block of the convolution module, default `ConformerConvolution`
         self_attn: block of the self-attention, default the attention class of `self_attention_model`
         norm: block of every layer norm, default `torch.nn.LayerNorm`
+        autocast_residual: under autocast, keep the residual stream in the autocast dtype instead of float32;
+            default False, the float32 stream. The layer norms run under autocast as before (in float32 on
+            CUDA), from the stream in the autocast dtype, and their output is cast back to it, like the output
+            of a branch or an adapter of another dtype. A compiled training step then keeps the norm inputs in
+            the autocast dtype for the backward instead of float32; an eager step saves nothing and keeps
+            slightly more. With the option the layer returns the autocast dtype instead of float32 (so do the
+            encoder's output, its InterCTC captures and the ``save_encoder_tensors`` capture) and the residual
+            additions are rounded to that dtype; streaming caches keep the dtype of the cache they came in with.
+            Meant for bfloat16: float16's range may overflow a stream that float32 carries.
+            Without autocast the option has no effect.
     """
 
     def __init__(
@@ -185,9 +195,11 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
         conv: ModuleBlock | None = None,
         self_attn: ModuleBlock | None = None,
         norm: ModuleBlock | None = None,
+        autocast_residual: bool = False,
     ):
         super(ConformerLayer, self).__init__()
 
+        self.autocast_residual = autocast_residual
         self.use_pytorch_sdpa = use_pytorch_sdpa
         if use_pytorch_sdpa_backends is None:
             use_pytorch_sdpa_backends = []
@@ -258,12 +270,15 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
             cache_last_channel (torch.tensor) : next cache for MHA layers (B, T_cache, d_model)
             cache_last_time (torch.tensor) : next cache for convolutional layers (B, d_model, T_cache)
         """
+        dtype = self._residual_dtype(x)
+        if dtype is not None:
+            x = x.to(dtype)
         residual = x
-        x = self.norm_feed_forward1(x)
+        x = self._to_stream_dtype(self.norm_feed_forward1(x), dtype)
         x = self.feed_forward1(x)
-        residual = residual + self.dropout(x) * self.fc_factor
+        residual = residual + self.dropout(self._to_stream_dtype(x, dtype)) * self.fc_factor
 
-        x = self.norm_self_att(residual)
+        x = self._to_stream_dtype(self.norm_self_att(residual), dtype)
         if self.self_attention_model == 'rel_pos':
             x = self.self_attn(query=x, key=x, value=x, mask=att_mask, pos_emb=pos_emb, cache=cache_last_channel)
         elif self.self_attention_model == 'rel_pos_local_attn':
@@ -278,7 +293,7 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
         if x is not None and cache_last_channel is not None:
             (x, cache_last_channel) = x
 
-        residual = residual + self.dropout(x)
+        residual = residual + self.dropout(self._to_stream_dtype(x, dtype))
 
         if self.is_adapter_available():
             # Call the MHA adapters
@@ -289,19 +304,19 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
                 'pos_emb': pos_emb,
             }
             pack_input = self.forward_enabled_adapters(pack_input)
-            residual = pack_input['x']
+            residual = self._to_stream_dtype(pack_input['x'], dtype)
 
-        x = self.norm_conv(residual)
+        x = self._to_stream_dtype(self.norm_conv(residual), dtype)
         x = self.conv(x, pad_mask=pad_mask, cache=cache_last_time)
         if cache_last_time is not None:
             (x, cache_last_time) = x
-        residual = residual + self.dropout(x)
+        residual = residual + self.dropout(self._to_stream_dtype(x, dtype))
 
-        x = self.norm_feed_forward2(residual)
+        x = self._to_stream_dtype(self.norm_feed_forward2(residual), dtype)
         x = self.feed_forward2(x)
-        residual = residual + self.dropout(x) * self.fc_factor
+        residual = residual + self.dropout(self._to_stream_dtype(x, dtype)) * self.fc_factor
 
-        x = self.norm_out(residual)
+        x = self._to_stream_dtype(self.norm_out(residual), dtype)
 
         if self.is_adapter_available():
             # Call the adapters
@@ -310,7 +325,7 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
                 'loc': 'post',
             }
             pack_input = self.forward_enabled_adapters(pack_input)
-            x = pack_input['x']
+            x = self._to_stream_dtype(pack_input['x'], dtype)
 
         if self.is_access_enabled(getattr(self, "model_guid", None)) and self.access_cfg.get(
             'save_encoder_tensors', False
@@ -350,14 +365,17 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
         if reason is not None:
             raise NotImplementedError(reason)
 
+        dtype = self._residual_dtype(x)
+        if dtype is not None:
+            x = x.to(dtype)
         residual = x
-        x = self.norm_feed_forward1(x)
+        x = self._to_stream_dtype(self.norm_feed_forward1(x), dtype)
         x = self.feed_forward1(x)
-        residual = residual + self.dropout(x) * self.fc_factor
+        residual = residual + self.dropout(self._to_stream_dtype(x, dtype)) * self.fc_factor
 
-        x = self.norm_self_att(residual)
+        x = self._to_stream_dtype(self.norm_self_att(residual), dtype)
         x = self.self_attn.forward_packed(x, attention_context, pos_emb=pos_emb)
-        residual = residual + self.dropout(x)
+        residual = residual + self.dropout(self._to_stream_dtype(x, dtype))
 
         if self.is_adapter_available():
             pack_input = {
@@ -366,21 +384,38 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
                 'pos_emb': pos_emb,
                 'attention_context': attention_context,
             }
-            residual = self.forward_enabled_adapters(pack_input)['x']
+            residual = self._to_stream_dtype(self.forward_enabled_adapters(pack_input)['x'], dtype)
 
-        x = self.norm_conv(residual)
+        x = self._to_stream_dtype(self.norm_conv(residual), dtype)
         x = self.conv.forward_packed(x, conv_layout)
-        residual = residual + self.dropout(x)
+        residual = residual + self.dropout(self._to_stream_dtype(x, dtype))
 
-        x = self.norm_feed_forward2(residual)
+        x = self._to_stream_dtype(self.norm_feed_forward2(residual), dtype)
         x = self.feed_forward2(x)
-        residual = residual + self.dropout(x) * self.fc_factor
+        residual = residual + self.dropout(self._to_stream_dtype(x, dtype)) * self.fc_factor
 
-        x = self.norm_out(residual)
+        x = self._to_stream_dtype(self.norm_out(residual), dtype)
         if self.is_adapter_available():
             pack_input = {'x': x, 'loc': 'post'}
-            x = self.forward_enabled_adapters(pack_input)['x']
+            x = self._to_stream_dtype(self.forward_enabled_adapters(pack_input)['x'], dtype)
         return x
+
+    def _residual_dtype(self, x: torch.Tensor) -> torch.dtype | None:
+        """The autocast dtype the residual stream follows with ``autocast_residual``, else None for the float32 stream."""
+        if not self.autocast_residual or not torch.amp.is_autocast_available(x.device.type):
+            return None
+        if torch.is_autocast_enabled(x.device.type):
+            return torch.get_autocast_dtype(x.device.type)
+        return None
+
+    @staticmethod
+    def _to_stream_dtype(x: torch.Tensor, dtype: torch.dtype | None) -> torch.Tensor:
+        """Cast a tensor of the layer to the dtype of the residual stream; no cast without ``autocast_residual``.
+
+        A layer norm, a branch or an adapter may return another dtype than the stream's
+        (autocast runs the norms in float32, the attention avoids float16 autocast), which would promote the stream.
+        """
+        return x if dtype is None else x.to(dtype)
 
     def sequence_packed_adapters_unsupported_reason(self) -> str | None:
         """Why ``forward_packed`` cannot run the enabled adapters of this layer, or None when it can.

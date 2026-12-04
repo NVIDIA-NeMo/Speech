@@ -510,6 +510,24 @@ Conformer-Transducer
 
 Please refer to the model page of :ref:`Conformer-Transducer <Conformer-Transducer_model>` for more information on this model.
 
+Residual stream precision under autocast
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``autocast_residual: true`` in the encoder section keeps the residual stream of every Conformer layer in the
+autocast dtype under CUDA mixed precision (``trainer.precision: bf16-mixed``), where it is float32 by default.
+This can reduce the activation memory of a compiled training step; an eager step gains nothing.
+The option changes the numerical results, and the encoder output, the InterCTC captures and the
+``save_encoder_tensors`` capture come in the autocast dtype instead of float32, so a training with it is a
+different run and the default is off. Without autocast the option has no effect, and CPU autocast keeps the
+stream in the autocast dtype with or without it. Under float16 autocast a large residual can overflow where
+float32 does not.
+
+.. code-block:: yaml
+
+    encoder:
+      _target_: nemo.collections.asr.modules.ConformerEncoder
+      autocast_residual: true
+
 
 Streaming Transformer
 ~~~~~~~~~~~~~~~~~~~~~

@@ -102,7 +102,9 @@ def test_build_indexes_covers_nemo_sft_jsonl(tmp_path, use_indexes_root):
     assert len(list(NeMoSFTJsonlAdapter(paths=str(data), indexed=False))) == 2
 
 
-@pytest.mark.parametrize("source", ["manifest_filepath", "cuts_path", "shar_path", "noise_dict", "noise_str"])
+@pytest.mark.parametrize(
+    "source", ["manifest_filepath", "cuts_path", "shar_path", "noise_dict", "noise_dict_parent_root", "noise_str"]
+)
 def test_build_indexes_covers_untyped_configs(tmp_path, source):
     # The loader accepts configs without ``type``; the builder must find their indexes too.
     from lhotse import CutSet
@@ -122,8 +124,10 @@ def test_build_indexes_covers_untyped_configs(tmp_path, source):
 
     data = {"manifest_filepath": nemo_path, "cuts_path": lhotse_path, "shar_path": shar_dir}
     if source.startswith("noise"):
-        noise = {"cuts_path": str(lhotse_path), "indexed": True} if source == "noise_dict" else str(lhotse_path)
+        noise = {"cuts_path": str(lhotse_path), "indexed": True} if source != "noise_str" else str(lhotse_path)
         config = {"manifest_filepath": str(nemo_path), "noise_path": noise}
+        if source == "noise_dict_parent_root":  # noise ignores the parent's root
+            config["indexes_root"] = str(tmp_path / "indexes")
 
         def load():
             loaded = guess_parse_cutset(noise, force_finite=True)
@@ -141,7 +145,7 @@ def test_build_indexes_covers_untyped_configs(tmp_path, source):
     config_path = tmp_path / "config.yaml"
     config_path.write_text(yaml.safe_dump(config))
     if source != "noise_str":  # a string noise_path streams until its index exists
-        with pytest.raises(RuntimeError if source == "noise_dict" else MissingIndexError):
+        with pytest.raises(RuntimeError if source.startswith("noise_dict") else MissingIndexError):
             load()
 
     result = CliRunner().invoke(build_indexes.main, ["--executor", "thread", str(config_path)])

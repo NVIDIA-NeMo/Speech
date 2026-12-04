@@ -151,7 +151,7 @@ def test_storage_dtype_does_not_apply_without_a_trainer(monkeypatch):
     model, loaded, _ = _configure(monkeypatch, with_trainer=False, with_mesh=False)
 
     assert loaded["dtype"] == torch.bfloat16
-    assert getattr(model, "_weight_compute_dtype", None) is None
+    assert model._weight_compute_dtype is None
 
 
 @pytest.mark.skipif(

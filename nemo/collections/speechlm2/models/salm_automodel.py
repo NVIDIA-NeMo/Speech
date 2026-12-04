@@ -63,6 +63,9 @@ from nemo.utils import logging, logging_mode
 @register_throughput_policy(SALMThroughputPolicy)
 @with_model_init_callbacks
 class SALMAutomodel(LightningModule, HFHubMixin):
+    # Compute dtype of weights stored in another dtype (``trainer.strategy.param_storage_dtype``); None otherwise.
+    _weight_compute_dtype: torch.dtype | None = None
+
     def __init__(self, cfg) -> None:
         assert isinstance(cfg, dict), (
             "You must pass the config to SALMAutomodel as a Python dict to support hyperparameter serialization "
@@ -97,6 +100,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
 
         self._use_fsdp = False
         self._use_tp = False
+        self._weight_compute_dtype = None
         self._garbage_collection = GarbageCollectionManager(self.cfg.get("gc_every_steps", None))
         self._fused_linear_cross_entropy = None
         cross_entropy_backend = str(self.cfg.get("cross_entropy_backend", "eager"))
@@ -215,7 +219,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         cross-entropy are read directly, so they get the same cast here. The cast keeps a sharded (``DTensor``)
         weight's placements, and gradients flow back to the stored dtype.
         """
-        dtype = getattr(self, "_weight_compute_dtype", None)
+        dtype = self._weight_compute_dtype
         return weight if dtype is None or weight.dtype == dtype else weight.to(dtype)
 
     @property
@@ -610,7 +614,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
                 raise RuntimeError("Fused linear CE requires final hidden states from forward().")
             if lm_weight is None:
                 lm_weight = self._lm_head_weight()
-                if getattr(self, "_weight_compute_dtype", None) is not None:
+                if self._weight_compute_dtype is not None:
                     # Gather the stored weight first (gradient reduction in the storage dtype), then cast.
                     materialize = getattr(fused_linear_cross_entropy, "materialize_lm_weight", None)
                     if callable(materialize):

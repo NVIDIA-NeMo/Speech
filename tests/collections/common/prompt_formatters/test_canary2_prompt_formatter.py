@@ -13,7 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from nemo.collections.common.prompts.canary2 import Canary2PromptFormatter
+import pytest
+
+from nemo.collections.common.prompts.canary2 import Canary2PromptFormatter, map_manifest_values_to_special_tokens
 
 
 def test_canary2_prompt_formatter_training(canary2_tokenizer):
@@ -104,4 +106,39 @@ def test_canary2_prompt_formatter_inference_prefix(canary2_tokenizer):
     # fmt: off
     assert ans["input_ids"].tolist() == ans["context_ids"].tolist()
     assert canary2_tokenizer.ids_to_text(ans["input_ids"].tolist()) == '<|startofcontext|><|startoftranscript|><|emo:undefined|><|en|><|en|><|pnc|><|noitn|><|notimestamp|><|nodiarize|> TEST'
+    # fmt: on
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("slot", ["pnc", "itn", "timestamp", "diarize"])
+@pytest.mark.parametrize(
+    "value,enabled", [("Yes", True), ("yes", True), ("True", True), ("1", True), ("No", False), ("false", False)]
+)
+def test_canary2_maps_flag_slot_values(slot, value, enabled):
+    mapped = map_manifest_values_to_special_tokens({slot: value})
+    assert mapped[slot] == (f"<|{slot}|>" if enabled else f"<|no{slot}|>")
+
+
+@pytest.mark.unit
+def test_canary2_prompt_formatter_maps_capitalized_yes(canary2_tokenizer):
+    formatter = Canary2PromptFormatter(canary2_tokenizer)
+    ans = formatter.encode_dialog(
+        [
+            {
+                "role": "user",
+                "slots": {
+                    "decodercontext": "",
+                    "emotion": "<|emo:undefined|>",
+                    "source_lang": "en",
+                    "target_lang": "en",
+                    "pnc": "Yes",
+                    "itn": "No",
+                    "timestamp": "No",
+                    "diarize": "No",
+                },
+            },
+        ]
+    )
+    # fmt: off
+    assert canary2_tokenizer.ids_to_text(ans["input_ids"].tolist()) == '<|startofcontext|><|startoftranscript|><|emo:undefined|><|en|><|en|><|pnc|><|noitn|><|notimestamp|><|nodiarize|>'
     # fmt: on

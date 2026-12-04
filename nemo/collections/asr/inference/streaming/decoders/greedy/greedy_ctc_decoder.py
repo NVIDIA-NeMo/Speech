@@ -52,8 +52,8 @@ class CTCGreedyDecoder(GreedyDecoder):
         self, log_probs: torch.Tensor, compute_confidence: bool = True
     ) -> tuple[list[list[int]], list[list[float]] | None]:
         """
-        Greedy labels and confidences of a whole batch, computed where the log probabilities are
-        and moved to the host with one copy, instead of copying every stream's [T, V] matrix.
+        Greedy labels and confidences of a whole batch, computed where the log probabilities are.
+        Only the [B, T] labels and confidences are copied to the host, not every stream's [T, V] matrix.
         Args:
             log_probs (torch.Tensor): log probabilities of shape (B, T, V)
             compute_confidence (bool): compute confidence or not
@@ -90,7 +90,8 @@ class CTCGreedyDecoder(GreedyDecoder):
             dict: output dictionary containing tokens, timesteps, and confidences
         """
 
-        compute_confidence = compute_confidence and self.conf_func is not None
+        # precomputed confidences need no confidence function
+        compute_confidence = compute_confidence and (confidences is not None or self.conf_func is not None)
 
         if log_probs is not None and log_probs.dim() != 2:
             raise ValueError("log_probs must be 2D tensor")
@@ -145,8 +146,8 @@ class ClippedCTCGreedyDecoder:
         self, log_probs: torch.Tensor, compute_confidence: bool = True
     ) -> tuple[list[list[int]], list[list[float]] | None]:
         """
-        Greedy labels and confidences of a whole batch of log probabilities of shape (B, T, V), with one
-        device-to-host copy. Pass row `i` of each result as `labels` and `confidences` when decoding stream `i`.
+        Greedy labels and confidences of a whole batch of log probabilities of shape (B, T, V).
+        Pass row `i` of each result as `labels` and `confidences` when decoding stream `i`.
         """
         return self.greedy_decoder.batched_labels_and_confidences(log_probs, compute_confidence)
 
@@ -227,6 +228,8 @@ class ClippedCTCGreedyDecoder:
 
         # clip the output within the clip range [clip_start, clip_end)
         timesteps = all_output["timesteps"]
+        # the decoder returns no confidences when it has neither a confidence function nor precomputed ones
+        compute_confidence = compute_confidence and len(all_output["confidences"]) == len(timesteps)
         i = 0
         while i < len(timesteps):
             if start_idx <= timesteps[i] < end_idx:

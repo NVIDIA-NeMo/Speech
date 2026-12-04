@@ -19,7 +19,10 @@ from functools import partial
 import pytest
 import torch
 
-from nemo.collections.asr.inference.streaming.decoders.greedy.greedy_ctc_decoder import ClippedCTCGreedyDecoder
+from nemo.collections.asr.inference.streaming.decoders.greedy.greedy_ctc_decoder import (
+    ClippedCTCGreedyDecoder,
+    CTCGreedyDecoder,
+)
 from nemo.collections.asr.inference.streaming.endpointing.greedy.greedy_ctc_endpointing import CTCGreedyEndpointing
 from nemo.collections.asr.parts.utils.asr_confidence_utils import get_confidence_measure_bank
 
@@ -97,3 +100,30 @@ def test_precomputed_labels_clip_the_last_request_to_the_whole_buffer():
     # The last request starts at frame 3 and reads to the end of the 12 frame buffer
     assert last[0]["tokens"] == [3, 4, 2, 3] and last[0]["timesteps"] == [3, 5, 8, 10]
     assert last[4] == 12  # end index
+
+
+# tokens are emitted at frames 0, 3, 5 and 6; frame 1 repeats frame 0 and frame 7 repeats frame 6
+SPARSE_LABELS = [0, 0, BLANK, 1, BLANK, 1, 2, 2]
+SPARSE_CONFIDENCES = [0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2]
+
+
+@pytest.mark.unit
+def test_precomputed_confidences_are_returned_by_a_decoder_without_a_confidence_function():
+    out = CTCGreedyDecoder(VOCAB)(None, labels=SPARSE_LABELS, confidences=SPARSE_CONFIDENCES)
+    assert out["tokens"] == [0, 1, 1, 2]
+    assert out["confidences"] == [0.9, 0.6, 0.4, 0.3]
+    clipped = ClippedCTCGreedyDecoder(VOCAB, tokens_per_frame=3)(
+        None, 2, 6, is_last=False, is_start=True, labels=SPARSE_LABELS, confidences=SPARSE_CONFIDENCES
+    )[0]
+    assert clipped["tokens"] == [1, 1] and clipped["timesteps"] == [3, 5]
+    assert clipped["confidences"] == [0.6, 0.4]
+
+
+@pytest.mark.unit
+def test_a_decoder_without_a_confidence_function_or_precomputed_confidences_returns_no_confidences():
+    decoder = ClippedCTCGreedyDecoder(VOCAB, tokens_per_frame=3)
+    log_probs = _log_probs([SPARSE_LABELS])[0]
+    for kwargs in ({}, {"labels": SPARSE_LABELS}):
+        clipped = decoder(log_probs, 2, 6, is_last=False, is_start=True, **kwargs)[0]
+        assert clipped["tokens"] == [1, 1] and clipped["timesteps"] == [3, 5]
+        assert clipped["confidences"] == []

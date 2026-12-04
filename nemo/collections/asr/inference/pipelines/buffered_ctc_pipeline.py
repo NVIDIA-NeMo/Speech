@@ -313,7 +313,7 @@ class BufferedCTCPipeline(BasePipeline):
         postponed_requests = [(ridx, request.stream_id) for ridx, request in enumerate(requests)]
         next_postponed_requests = []
 
-        # Labels and confidences of the whole batch come to the host in one copy, not one [T, V] matrix per stream
+        # Only the [B, T] labels and confidences of the batch come to the host, not one [T, V] matrix per stream
         all_labels, all_confidences = self.greedy_ctc_decoder.batched_labels_and_confidences(log_probs)
         num_frames = log_probs.shape[1]
 

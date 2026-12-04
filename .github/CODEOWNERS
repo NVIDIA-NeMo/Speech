@@ -62,18 +62,18 @@ uv.lock @ko3n1g @chtruong814 @kajalj22 @balasaajay
 /tests/collections/speechlm2/test_duplex_*.py @pzelasko @Edresson
 
 # Lhotse dataloading
-/nemo/collections/common/data/ @pzelasko
-/tests/collections/common/data/ @pzelasko
-/tests/collections/common/test_lhotse_dataloading_duplex.py @pzelasko
-/scripts/dataloading/ @pzelasko
+/nemo/collections/common/data/ @pzelasko @albertz
+/tests/collections/common/data/ @pzelasko @albertz
+/tests/collections/common/test_lhotse_dataloading_duplex.py @pzelasko @albertz
+/scripts/dataloading/ @pzelasko @albertz
 
 # Audio
-/nemo/collections/audio/ @racoiaws
-/examples/audio/ @racoiaws
-/tutorials/audio/ @racoiaws
-/docs/source/audio/ @racoiaws
-/tests/collections/audio/ @racoiaws
-/scripts/audio_to_audio/ @racoiaws
+/nemo/collections/audio/ @racoiaws @anteju
+/examples/audio/ @racoiaws @anteju
+/tutorials/audio/ @racoiaws @anteju
+/docs/source/audio/ @racoiaws @anteju
+/tests/collections/audio/ @racoiaws @anteju
+/scripts/audio_to_audio/ @racoiaws @anteju
 
 # Tools
 /tools/asr_evaluator/ @stevehuang52 @pzelasko

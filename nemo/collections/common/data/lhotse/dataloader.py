@@ -38,8 +38,14 @@ from lhotse.dataset import (
     make_worker_init_fn,
 )
 from lhotse.dataset.dataloading import resolve_seed
-from lhotse.dataset.sampling.base import CutSampler, SamplingConstraint, TimeConstraint
-from lhotse.lazy import IteratorNode, LazyFlattener, supports_graph_restore
+from lhotse.dataset.sampling.base import CutSampler, SamplingConstraint, TimeConstraint, has_graph_restorable_sources
+from lhotse.lazy import (
+    IteratorNode,
+    LazyFlattener,
+    LazyInfiniteApproximateMultiplexer,
+    LazyIteratorMultiplexer,
+    supports_graph_restore,
+)
 from lhotse.utils import fix_random_seed
 from omegaconf import DictConfig, OmegaConf
 
@@ -398,26 +404,21 @@ def _build_dataloader(
     Construct a DataLoader, optionally using ``torchdata.stateful_dataloader.StatefulDataLoader``
     so that resume picks up at the exact next batch via ``state_dict()`` / ``load_state_dict()``.
 
-    When ``dp_rank`` / ``dp_world_size`` are provided AND we're building a
-    stateful loader under multi-rank training, wrap ``StatefulDataLoader`` in
-    :class:`_PerRankStatefulDataLoader`. The wrapper all-gathers each rank's
+    A stateful loader is always wrapped in :class:`_PerRankStatefulDataLoader`
+    (``dp_world_size=1`` by default). The wrapper all-gathers each rank's
     local state at save time and scatters back the right entry at load time,
     so Lightning's automatic ``FitLoop`` save-and-restore of
     ``CombinedLoader._state_dicts()`` doesn't broadcast rank-0's iterator
     state to every rank (which would corrupt per-shard partitioning — see
-    the 2026-05-14 post-mortem).
+    the 2026-05-14 post-mortem). It also rejects a resume with a different ``num_workers``.
     """
     if use_stateful_dataloader:
-        from torchdata.stateful_dataloader import StatefulDataLoader
-
-        if dp_world_size is not None and dp_world_size > 1:
-            return _PerRankStatefulDataLoader(
-                dp_rank=dp_rank if dp_rank is not None else 0,
-                dp_world_size=dp_world_size,
-                dp_group=dp_group,
-                **kwargs,
-            )
-        return StatefulDataLoader(**kwargs)
+        return _PerRankStatefulDataLoader(
+            dp_rank=dp_rank if dp_rank is not None else 0,
+            dp_world_size=dp_world_size if dp_world_size is not None else 1,
+            dp_group=dp_group,
+            **kwargs,
+        )
     return torch.utils.data.DataLoader(**kwargs)
 
 
@@ -435,6 +436,9 @@ class _PerRankStatefulDataLoader:
     112, the iterator's first ``iterate()`` call raises ValueError, and the
     rest of the ranks get SIGTERMed via ``srun --kill-on-bad-exit=1``. (See
     ``agent-debug-workspace/0909-en-only-id2-4node-postfix/DIAGNOSIS_ORD_vs_IAD.md``.)
+
+    Each per-rank entry also records ``num_workers``. ``StatefulDataLoader`` needs the same
+    ``num_workers`` on resume, so ``load_state_dict`` checks it and raises a clear error.
 
     The fix turns ``state_dict()`` into a per-rank gather and
     ``load_state_dict(state)`` into a per-rank scatter. The serialised payload
@@ -467,6 +471,7 @@ class _PerRankStatefulDataLoader:
         self._dp_rank = int(dp_rank)
         self._dp_world_size = int(dp_world_size)
         self._dp_group = dp_group
+        self._num_workers = int(kwargs.get("num_workers", 0))
         self._inner = StatefulDataLoader(**kwargs)
 
     def state_dict(self) -> dict:
@@ -474,6 +479,7 @@ class _PerRankStatefulDataLoader:
         tagged = {
             "dp_rank": self._dp_rank,
             "dp_world_size": self._dp_world_size,
+            "num_workers": self._num_workers,
             "state": local_state,
         }
         if self._dp_world_size <= 1 or not (torch.distributed.is_available() and torch.distributed.is_initialized()):
@@ -486,13 +492,13 @@ class _PerRankStatefulDataLoader:
     def load_state_dict(self, state_dict: dict) -> None:
         if not state_dict:
             return
-        # We exclusively support the per-rank wire format produced by our
-        # own ``state_dict()``. Anything else — a bare inner state, a
-        # rank-0-only StatefulDataLoader payload (the shape Lightning's
-        # FitLoop used to broadcast and silently corrupt resume), an old
-        # DataModule key — must fail loudly so any partial-rollforward or
-        # checkpoint-format mismatch is caught at load time rather than
-        # producing wrong data several minutes into training.
+        if "train_dataloader_per_rank" not in state_dict and self._dp_world_size == 1:
+            # Older single-GPU checkpoints hold a bare ``StatefulDataLoader`` state. It is safe to load with one rank.
+            self._check_num_workers(_stateful_dataloader_state_num_workers(state_dict))
+            self._inner.load_state_dict(state_dict)
+            return
+        # Multi-rank runs accept only the per-rank format from ``state_dict()``. Anything else (a bare
+        # inner state, a rank-0-only payload, an old DataModule key) fails here, not with wrong data later.
         if "train_dataloader_per_rank" not in state_dict:
             raise RuntimeError(
                 "PerRankStatefulDataLoader.load_state_dict: state must use "
@@ -527,7 +533,17 @@ class _PerRankStatefulDataLoader:
                 f"dp_world_size={saved_world}) loaded on (dp_rank={self._dp_rank}, "
                 f"dp_world_size={self._dp_world_size})."
             )
+        # Older entries have no ``num_workers``; infer it from the inner state.
+        saved_num_workers = entry.get("num_workers", _stateful_dataloader_state_num_workers(entry["state"]))
+        self._check_num_workers(saved_num_workers)
         self._inner.load_state_dict(entry["state"])
+
+    def _check_num_workers(self, saved_num_workers: Optional[int]) -> None:
+        if saved_num_workers is not None and saved_num_workers != self._num_workers:
+            raise RuntimeError(
+                f"Cannot resume the stateful dataloader: the checkpoint used num_workers={saved_num_workers}, "
+                f"this run uses num_workers={self._num_workers}. Set num_workers={saved_num_workers} to resume."
+            )
 
     # Forward everything else to the inner StatefulDataLoader so Lightning's
     # iterator-management, ``flattened``-discovery and friends keep working.
@@ -542,6 +558,24 @@ class _PerRankStatefulDataLoader:
 
     def __len__(self):
         return len(self._inner)
+
+
+def _stateful_dataloader_state_num_workers(state: Any) -> Optional[int]:
+    """Return ``num_workers`` from a ``StatefulDataLoader.state_dict()``, or ``None`` if unknown."""
+    if not isinstance(state, dict):
+        return None
+    snapshot = state.get("_snapshot")
+    if isinstance(snapshot, dict):
+        main_snapshot = snapshot.get("_main_snapshot")
+        if isinstance(main_snapshot, dict) and isinstance(main_snapshot.get("_num_workers"), int):
+            return main_snapshot["_num_workers"]
+        worker_snapshots = snapshot.get("_worker_snapshots")
+        if isinstance(worker_snapshots, dict):
+            return len(worker_snapshots)
+        return None
+    if "_num_yielded" in state:
+        return 0
+    return None
 
 
 def _maybe_init_main_process_for_iterable(num_workers: int, global_rank: int, world_size: int, seed: int) -> None:
@@ -954,8 +988,16 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
         # With use_stateful_dataloader, the noise shards are shuffled with the data's shard_seed (unless noise_path
         # sets its own), so the noise order, and therefore the mixed audio, is reproducible and replayed exactly on
         # resume. Without it, the noise keeps its own default shard_seed, as before.
+        # A stateful loader also reads the noise once: the mixer draws indexed noise by random index, and only finite
+        # indexed noise lets Lhotse checkpoint the mixed cuts.
         noise_shard_seed = config.shard_seed if config.use_stateful_dataloader else None
-        noise = guess_parse_cutset(config.noise_path, shard_seed=noise_shard_seed)
+        if config.use_stateful_dataloader and _sets_max_open_streams(config.noise_path):
+            raise ValueError(_STATEFUL_NOISE_BLEND_ERROR)
+        noise = guess_parse_cutset(
+            config.noise_path, shard_seed=noise_shard_seed, force_finite=config.use_stateful_dataloader
+        )
+        if config.use_stateful_dataloader and _has_multiplexer(noise):
+            raise ValueError(_STATEFUL_NOISE_BLEND_ERROR)
         # make sure the noise is resampled to the same sample rate as the audio cuts
         noise = _mixable_noise(noise.resample(config.sample_rate))
         # preserve_id="left": a noisy cut keeps its source cut's ID. Otherwise Lhotse draws the ID from a
@@ -1108,6 +1150,15 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
             rank=0 if use_iterable_dataset else global_rank,
             world_size=1 if use_iterable_dataset else world_size,
             **sampler_kwargs,
+        )
+
+    # Lhotse 2.0 checkpoints samplers only over indexed lazy inputs. Fail here, before
+    # dataloader workers start, rather than at the first checkpoint save.
+    if config.use_stateful_dataloader and not has_graph_restorable_sources(sampler.cuts):
+        raise ValueError(
+            "use_stateful_dataloader=True requires indexed lazy inputs. Set indexed: true and build indexes "
+            "for every source, including noise_path, with scripts/dataloading/build_indexes.py, "
+            "or set use_stateful_dataloader: false for non-resumable streaming."
         )
 
     if use_iterable_dataset:
@@ -1609,6 +1660,32 @@ def _find_fixed_order_sources(node, randomized: bool, int_seed_origin: Optional[
     elif int_seed_origin is not None and not randomized:
         found.append(int_seed_origin)
     return found
+
+
+_STATEFUL_NOISE_BLEND_ERROR = (
+    "use_stateful_dataloader=True supports noise_path with a single indexed noise source: Lhotse cannot checkpoint "
+    "noise mixing from a blend of sources (several shar_path entries or input_cfg entries, or max_open_streams). "
+    "Merge the noise into one indexed manifest or Shar, or set use_stateful_dataloader: false."
+)
+
+
+def _sets_max_open_streams(noise_path) -> bool:
+    return isinstance(noise_path, (dict, DictConfig)) and noise_path.get("max_open_streams") is not None
+
+
+def _has_multiplexer(node) -> bool:
+    """Whether a CutSet graph interleaves (multiplexes) more than one source anywhere.
+
+    Concatenated sources, such as the manifest shards of one NeMo source (``LazyIteratorChain``), are not a blend.
+    """
+    if isinstance(node, CutSet):
+        node = node.data
+    if not isinstance(node, IteratorNode):
+        return False
+    children = list(node.iter_children())
+    if isinstance(node, (LazyIteratorMultiplexer, LazyInfiniteApproximateMultiplexer)) and len(children) > 1:
+        return True
+    return any(_has_multiplexer(child) for child in children)
 
 
 def _mixable_noise(noise: CutSet) -> CutSet:

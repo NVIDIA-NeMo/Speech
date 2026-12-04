@@ -157,6 +157,52 @@ and ``time_*`` parameters).
 
 You can use any combination of ``Cutout``, frequency/time ``SpecAugment``, or neither of them.
 
+Length-following SpecAugment
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Setting ``time_masks_per_frames`` selects a second mask policy, in which the number of time masks follows the length of each utterance.
+``time_masks`` then counts masks per ``time_masks_per_frames`` frames:
+an utterance of ``L`` frames gets up to ``time_masks * max(L // time_masks_per_frames, 2)`` time masks, and never more than ``L``.
+The number of masks is drawn per utterance between ``min_time_masks`` and that maximum, and between ``min_freq_masks`` and ``freq_masks`` for frequency masks.
+Every mask starts at a distinct position, is 1 to ``time_width`` or ``freq_width`` wide, and is cut off at the end of the utterance or of the frequency axis.
+The width does not shrink with the utterance, so very short utterances can lose most of their frames.
+
+``mask_schedule`` changes the mask counts of this policy during training.
+Each stage gives a ``step`` and the counts (``freq_masks``, ``time_masks``, ``min_freq_masks``, ``min_time_masks``) that change from that step on.
+A count that a stage leaves out keeps its value of the stage before, and before the first stage the counts given outside the schedule apply.
+
+.. code-block:: yaml
+
+  model:
+    ...
+    spec_augment:
+      _target_: nemo.collections.asr.modules.SpectrogramAugmentation
+      freq_width: 16             # Frequency masks of 1 to 16 bins
+      time_width: 20             # Time masks of 1 to 20 frames
+      time_masks_per_frames: 100 # Count time masks per 100 frames
+      mask_schedule:             # No masks before step 1000
+        - step: 1000             # 0 to 2 frequency masks; up to 1 time mask per 100 frames
+          freq_masks: 2
+          time_masks: 1
+        - step: 2000             # 1 to 3 frequency masks; at least 1 time mask, up to 2 per 100 frames
+          freq_masks: 3
+          min_freq_masks: 1
+          time_masks: 2
+          min_time_masks: 1
+        - step: 3000             # 2 to 5 frequency masks; at least 2 time masks, up to 4 per 100 frames
+          freq_masks: 5
+          min_freq_masks: 2
+          time_masks: 4
+          min_time_masks: 2
+
+The ``step`` is the trainer's global step, which counts optimizer steps, not batches.
+The models derived from ``ASRModel``, such as the CTC, transducer and attention encoder-decoder models, pass it to the augmentation.
+Other models, such as the self-supervised, speaker, speech classification, Sortformer and SpeechLM models, do not:
+their training code has to call ``SpectrogramAugmentation.set_num_updates(step)`` before every training step, and the training raises an error if it never does.
+
+The policy needs an integer ``time_width`` and does not run with ``use_numba_spec_augment: true`` or ``use_vectorized_spec_augment: false``.
+With the short-recording cap of SpeechLM, a short recording gets at most one time mask, whatever ``min_time_masks`` says.
+
 You can also add audio augmentation pipelines via an ``augmentor`` section in ``train_ds``.
 
 .. caution::
@@ -435,6 +481,28 @@ specify the tokenizer if you want to use sub-word encoding instead of character-
 
 The encoder section includes the details about the Conformer-CTC encoder architecture. You may find more information in the
 config files and also :ref:`nemo.collections.asr.modules.ConformerEncoder <conformer-encoder-api>`.
+
+With ``fused_qkv: true`` in the ``self_attn`` block, each attention layer holds its query, key and value projections as one weight matrix.
+The layer computes the same function, and the weights of a checkpoint of either layout load into a model of the other.
+An optimizer that updates each weight matrix as a whole, such as ``muon`` (see :ref:`optimizers-label`), then updates the three as one matrix.
+For ``muon`` its ``3 * d_model`` rows must stay below ``adam_dim_threshold``.
+The block names the attention class of the chosen ``self_attention_model`` (``rel_pos``, ``abs_pos`` or ``rope``; local attention has no fused form):
+
+.. code-block:: yaml
+
+    model:
+      encoder:
+        _target_: nemo.collections.asr.modules.ConformerEncoder
+        self_attention_model: rel_pos
+        self_attn:
+          _target_: nemo.collections.asr.parts.submodules.multi_head_attention.RelPositionMultiHeadAttention
+          _partial_: true
+          fused_qkv: true
+
+``model.change_attention_model(self_attn=...)`` with the same block converts a loaded model in place.
+The optimizer state does not carry over between the layouts.
+The ``include`` and ``exclude`` filters of a partial initialization match the checkpoint's parameter names,
+so a fused projection is loaded or skipped as a whole.
 
 
 Conformer-Transducer

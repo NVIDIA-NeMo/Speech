@@ -143,6 +143,41 @@ MoE as the LLM backbone, with Expert Parallelism across 8 GPUs:
         # tp_size: 1
         # dp_size: null  # inferred
 
+Parameter storage dtype
+^^^^^^^^^^^^^^^^^^^^^^^
+
+By default the parameters are stored in the compute dtype (bfloat16 with
+``trainer.precision: bf16-automodel``). ``trainer.strategy.param_storage_dtype``
+stores the LLM and perception parameters, and their gradients, in another dtype
+while forward and backward still run in bfloat16:
+
+.. code-block:: yaml
+
+    trainer:
+      precision: bf16-automodel
+      strategy:
+        _target_: nemo.collections.speechlm2.parts.parallel.AutomodelParallelStrategy
+        param_storage_dtype: float32
+
+Use it with optimizers that update the parameters in place without a separate
+higher-precision master copy (for example ``nemo.core.optim.muon.Muon``): with
+bfloat16 storage, small updates are lost to rounding.
+
+* Requires ``trainer.precision: bf16-automodel``, an FSDP2 ``distributed_config``
+  whose ``mp_policy.param_dtype`` is bfloat16 (the default), and more than one
+  data-parallel rank (on a single rank the LLM is not FSDP2-sharded, so nothing
+  would cast its parameters).
+  Any other precision (``bf16-true``, ``bf16-mixed``, ``bf16-flash``) or a
+  non-FSDP2 ``distributed_config`` raises an error instead of silently storing
+  bfloat16 parameters.
+* Works with ``model.perception_freeze_config``: frozen perception parameters are
+  stored in the compute dtype, trainable ones in ``param_storage_dtype``. Sharded
+  parameters keep their data- and tensor-parallel placements through the cast.
+* Applies to training only. Checkpoints keep the stored dtype; exported Hugging
+  Face checkpoints and inference loading use the dtype requested at export or load time.
+* Memory: parameters, gradients and optimizer states take the size of the storage dtype
+  (twice the bfloat16 size for float32).
+
 NeMo Automodel applies MoE-specific optimizations automatically when an MoE model
 is detected:
 

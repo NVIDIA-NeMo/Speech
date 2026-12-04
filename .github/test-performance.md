@@ -56,6 +56,20 @@ The final inference job waits 684 seconds for a runner. It then spends 149.504
 seconds pulling its image. Queue time, build, startup and final aggregation belong
 in the end-to-end measurement. They are outside the CSV's test-phase totals.
 
+## SALM decoder fixtures
+
+The base and multilayer ASR decoder tests share small, genuine Hugging Face and
+NeMo checkpoints. The multilayer case uses five width-eight Conformer layers,
+four intermediate captures and the final encoder output. The connector projects
+all five outputs into a width-32 Llama. Both fixtures enforce a three-million
+parameter ceiling and retain real checkpoint loading, training and generation.
+
+The existing dataset and generation assertions stay intact. Additional checks
+verify finite validation loss and accuracy, final-output parity, and gradients
+through every connector input. The repository tokenizer assets are still required.
+Small-checkpoint diagnostics do not replace native CPU/GPU CI or measure the
+released checkpoints' recognition quality.
+
 ## Validation still required
 
 The inventory identifies expensive work, not a completed root-cause profile for

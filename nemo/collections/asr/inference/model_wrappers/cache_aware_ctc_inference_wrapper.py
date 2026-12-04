@@ -111,8 +111,9 @@ class CacheAwareCTCInferenceWrapper(CacheAwareASRInferenceWrapper):
             return_tail_result: (bool) whether to return tail result or not.
             keep_all_outputs_mask: (Tensor | None) bool vector of shape [B] for a batch that mixes last and non-last
                 chunks; keep_all_outputs is ignored when it is given. The encoder then keeps every output of every
-                stream, no output is trimmed here and there is no tail result: the caller keeps the first
-                `non_final_frames` frames of the streams that are not last, see there.
+                stream. The left context is still dropped here, the right context is not and there is no tail
+                result: the caller keeps the first `non_final_frames` frames of the streams that are not last,
+                see there.
         Returns:
             (tuple[Tensor, Tensor | None, CacheAwareContext]) log probabilities, tail log probabilities and new context.
         """

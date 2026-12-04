@@ -277,10 +277,10 @@ reply that says its writer is a maintainer. Never repeat a disputed finding in f
 - **The reply's claim about the code is false.** The finding stands. Post a short form with the code that refutes the
   claim.
 - **The facts are agreed, and the author made the choice on purpose.** Examples are a changed default, a compatibility
-  break that the description states, or a design trade-off. If the finding is only a maintainer decision that the
-  author's tier does not require, drop it. Otherwise the finding stands, and a maintainer has to decide. Post a
-  short form with the author's argument and your reason for the finding in one sentence each, and the decision the
-  maintainer needs to make.
+  break that the description states, or a design trade-off. If the finding is only a maintainer decision, do not post
+  it inline. When the author's tier requires the decision, name it once in the summary with the author's argument and
+  the decision needed; otherwise drop it. For any other finding, it stands. Post a short form with the author's
+  argument and your reason for the finding in one sentence each, and the decision the maintainer needs to make.
 - **Anything else,** such as a claim you cannot verify, or a promise of a later fix. The finding stands.
   Post a short form that says what would confirm the claim.
 
@@ -303,15 +303,16 @@ link to its first thread, or its file and first line when there is no link.
 ## Approval guardrails
 
 Approve additive work: placed per the collection layout, opt-in, built on existing code, and tested and documented.
-Map every changed path, default, signature, and serialized name against the PR description. Routine changes (below)
-are also approved.
+Map every changed path, default, signature, and serialized name against the PR description. Routine changes from core
+maintainers and internal developers (below) are also approved.
 
 **Never approve.** Each of these is blocking:
 
 - Changes the description does not explain.
 - Broken released checkpoints, such as renamed keys, classes, or import paths, or changed tokenizer IDs. A back-compat
   path tested against an old artifact is the only exception.
-- A change to the default computation of a shared module that is not opt-in.
+- A change to the default computation of a shared module that is not opt-in, unless the description states it (see
+  "Severe").
 - Model-specific names or constants in shared code.
 - Swallowed failures, silent fallbacks, or overridden user configuration.
 - Tests weakened to get CI passing.
@@ -324,7 +325,8 @@ are also approved.
 A maintainer decision is not a defect. Ask for one only when the change falls under "Severe" or "Ordinary" below and
 the author's tier requires it. Name the trigger and the decision once, in the summary.
 
-**Routine changes need no decision, from any author.** Approve them when the review is complete and nothing blocks:
+**Routine changes need no decision, but only from core maintainers and internal developers.** A community PR is never
+routine. Approve a routine change when the review is complete and nothing blocks:
 
 - A dependency bump within the supported range, with the lockfile consistent and the install checks passing.
 - A cherry-pick of a change already merged to `main`.
@@ -332,16 +334,16 @@ the author's tier requires it. Name the trigger and the decision once, in the su
 - A change to CI or the build that only fixes or speeds up a job and touches no credentials, permissions, or
   publishing.
 - A refactor or speed-up that keeps behavior identical and has tests showing it.
-- A removal of code that has no users, shown by a search of the repository.
+- A removal of internal code that has no users, shown by a search of the repository. A public API is never unused.
 
-**Severe: flag for every author.** Do not approve. Name the decision and ask for evidence, such as before-and-after
-metrics on a released checkpoint.
+**Severe: flag for every author.** A severe change is deliberate and stated in the PR description. Do not approve.
+Name the decision and ask for evidence, such as before-and-after metrics on a released checkpoint. If the description
+does not state it, or it breaks released checkpoints, it is a blocking finding under "Never approve" instead.
 
 - An existing model's defaults, numerics, or outputs change.
 - A public contract is removed or made stricter, so existing user code or configs stop working.
-- Released checkpoints, saved files, or data formats stop loading.
 - CI credentials, permissions, publishing, or other security controls change.
-- Third-party code is added without a license check.
+- Third-party code is added.
 
 **Ordinary: depends on the author's tier.**
 
@@ -352,12 +354,12 @@ metrics on a released checkpoint.
 
 | Author tier | Ordinary changes |
 |---|---|
-| Core maintainer | No decision. Mention it in the summary only if it has a concrete risk to workflows or compatibility. |
-| Internal developer | Decision needed only if the risk is concrete, such as a behavior change for other users. Otherwise approve. |
-| Community | Decision needed, and always for dependency, build, CI, and third-party changes. |
+| Core maintainer | No decision. Mention it only if it risks workflows or compatibility. |
+| Internal developer | Decision only if the risk is concrete, such as a behavior change for other users. |
+| Community | Decision needed. |
 
-A core maintainer's PR is generally accepted. Severe changes in it are still flagged, as a heads-up that names the
-risk. Do not hold the PR for a decision the author already made.
+A core maintainer's PR is generally accepted. Severe changes in it are still flagged in a Comment that names the risk.
+Do not ask another maintainer to decide.
 
 A maintainer decision is not a blocking finding. Post it as a Comment and name the decision.
 
@@ -395,8 +397,8 @@ inline comment.
 - Use plain words for a reader who is not a native English speaker. Do not invent names for mechanisms; use the real
   code names.
 - Choose the review state. Never use GitHub's "request changes" state.
-  - **Approve** only when the review is complete, nothing blocks, and no maintainer decision is needed for this
-    author's tier.
+  - **Approve** only when the review is complete, nothing blocks, no severe change applies, and no maintainer
+    decision is needed for this author's tier.
   - **Comment** otherwise. A blocking finding does not change the state: start the summary with "Blocking:" and list
     each blocking finding. Also say whether the Comment is for non-blocking findings, a needed maintainer decision, a
     severe-change heads-up on a core maintainer's PR, or an incomplete review.

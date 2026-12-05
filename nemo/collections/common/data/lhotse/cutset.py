@@ -558,7 +558,9 @@ def read_share_gpt_webdataset_as_conversation(config) -> tuple[CutSet, bool]:
 
 def _resolve_shar_inputs(path: Union[str, Path], only_metadata: bool) -> dict:
     if only_metadata:
-        return dict(fields={"cuts": sorted(p for p in Path(path).glob("cuts.*") if p.suffix != ".idx")})
+        # Skip index files next to the shards.
+        cuts = [p for p in Path(path).glob("cuts.*") if not p.name.endswith((".idx", ".gzidx", ".idxpack"))]
+        return dict(fields={"cuts": sorted(cuts)})
     else:
         return dict(in_dir=path)
 
@@ -780,8 +782,20 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
         indexes_root = config.get("indexes_root", None)
         if config.get("cuts_path") is not None:
             warnings.warn("Note: lhotse.cuts_path will be ignored because lhotse.shar_path was provided.")
+        # One pack per outer entry; metadata-only reads don't need it.
+        index_pack = None if metadata_only else _resolve_index_pack(config)
+        pack_kwargs = {}
+        if index_pack is not None:
+            pack_kwargs = dict(
+                index_pack=index_pack,
+                index_pack_max_open_files=config.get("index_pack_max_open_files", 32),
+            )
+            # The pack replaces loose sidecars, so indexes_root doesn't apply.
+            indexes_root = None
+        # Lhotse checks the pack itself; loose sidecars are checked here.
+        require_sidecars = indexed and index_pack is None
         if isinstance(config.shar_path, (str, Path)):
-            if indexed:
+            if require_sidecars:
                 _require_prebuilt_shar_indexes(_resolve_shar_inputs(config.shar_path, metadata_only), indexes_root)
             cuts = CutSet.from_shar(
                 **_resolve_shar_inputs(config.shar_path, metadata_only),
@@ -791,6 +805,7 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
                 indexed=indexed,
                 indexes_root=indexes_root,
                 auto_create_index=False,
+                **pack_kwargs,
             )
             if not metadata_only and not force_finite:
                 cuts = cuts.repeat(preserve_id=True)
@@ -802,7 +817,7 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
             for item in config.shar_path:
                 if isinstance(item, (str, Path)):
                     path = item
-                    if indexed:
+                    if require_sidecars:
                         _require_prebuilt_shar_indexes(_resolve_shar_inputs(path, metadata_only), indexes_root)
                     cs = CutSet.from_shar(
                         **_resolve_shar_inputs(path, metadata_only),
@@ -812,6 +827,7 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
                         indexed=indexed,
                         indexes_root=indexes_root,
                         auto_create_index=False,
+                        **pack_kwargs,
                     )
                     weight = len(cs)
                 else:
@@ -822,7 +838,7 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
                         f"We got: '{item}'"
                     )
                     path, weight = item
-                    if indexed:
+                    if require_sidecars:
                         _require_prebuilt_shar_indexes(_resolve_shar_inputs(path, metadata_only), indexes_root)
                     cs = CutSet.from_shar(
                         **_resolve_shar_inputs(path, metadata_only),
@@ -832,6 +848,7 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
                         indexed=indexed,
                         indexes_root=indexes_root,
                         auto_create_index=False,
+                        **pack_kwargs,
                     )
                 cutsets.append(cs)
                 weights.append(weight)
@@ -851,7 +868,7 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
             )
             if metadata_only:
                 fields = {"cuts": fields["cuts"]}
-            if indexed:
+            if require_sidecars:
                 _require_prebuilt_shar_indexes({"fields": fields}, indexes_root)
             cuts = CutSet.from_shar(
                 fields=fields,
@@ -861,6 +878,7 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
                 indexed=indexed,
                 indexes_root=indexes_root,
                 auto_create_index=False,
+                **pack_kwargs,
             )
             if not metadata_only and not force_finite:
                 cuts = cuts.repeat(preserve_id=True)

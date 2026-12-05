@@ -54,7 +54,7 @@ from nemo.collections.speechlm2.parts.pretrained import (
     update_perception_output_dim,
 )
 from nemo.core.neural_types import AudioSignal, LabelsType, LengthsType, MaskType, NeuralType
-from nemo.core.utils.lightning_utils import read_batch
+from nemo.core.utils.lightning_utils import read_ahead_on_partial_accumulation, read_batch
 from nemo.lightning.callback_group import with_model_init_callbacks
 from nemo.lightning.speech_throughput import register_throughput_policy
 from nemo.utils import logging, logging_mode
@@ -555,6 +555,9 @@ class SALMAutomodel(LightningModule, HFHubMixin):
                 "and fused MTP loss cannot materialize a TP-sharded LM-head weight with a DP-only "
                 "gradient-reduction group."
             )
+
+    def on_train_batch_start(self, batch, batch_idx):
+        read_ahead_on_partial_accumulation(self)
 
     def training_step(self, dataloader_iter):
         # ``dataloader_iter`` signature → Lightning selects

@@ -41,7 +41,7 @@ from nemo.core.classes.module import NeuralModule
 from nemo.core.connectors.save_restore_connector import SaveRestoreConnector
 from nemo.core.optim import prepare_lr_scheduler
 from nemo.core.optim.param_groups import apply_param_group_rules
-from nemo.core.utils.lightning_utils import read_batch
+from nemo.core.utils.lightning_utils import read_ahead_on_partial_accumulation, read_batch
 from nemo.lightning.callback_group import (
     CallbackGroup,
     callback_context,
@@ -2026,6 +2026,8 @@ class ModelPT(LightningModule, Model):
         https://lightning.ai/docs/pytorch/stable/common/hooks.html
         We use it here to enable profiling and dynamic freezing.
         """
+        if self._reads_own_train_batches():
+            read_ahead_on_partial_accumulation(self)
         if self.device.type == 'cuda':
             if hasattr(self, '_chakra_profile_enabled'):
                 if self._chakra_profile_enabled and not self._chakra_profile_in_progress:

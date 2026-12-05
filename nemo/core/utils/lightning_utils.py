@@ -13,9 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Helpers for working with PyTorch Lightning's ``training_step``."""
+import collections
 from typing import Any, Iterator, Tuple
 
 import lightning.pytorch as pl
+from lightning.pytorch.loops.fetchers import _DataLoaderIterDataFetcher
 
 
 def read_batch(dataloader_iter: Iterator, model: pl.LightningModule) -> Tuple[Any, int]:
@@ -38,6 +40,8 @@ def read_batch(dataloader_iter: Iterator, model: pl.LightningModule) -> Tuple[An
     or preemption was already signaled, the helper saves ``last.ckpt`` and
     exits before another sample is consumed.
 
+    Batches read ahead by :func:`read_ahead_on_partial_accumulation` come first.
+
     Args:
         dataloader_iter: The iterator passed by Lightning into a
             ``training_step(self, dataloader_iter)`` (an instance of
@@ -49,13 +53,46 @@ def read_batch(dataloader_iter: Iterator, model: pl.LightningModule) -> Tuple[An
         ``(batch, batch_idx)`` — batch is already converted to the right
         precision and moved to the model's device, ready for forward.
     """
+    fetcher = getattr(dataloader_iter, "data_fetcher", None)
+    read_ahead = getattr(fetcher, _READ_AHEAD_ATTR, None)
+    if read_ahead:
+        return _serve_read_ahead(fetcher, read_ahead)
+    _check_shutdown_before_next_batch(model.trainer)
+    return _next_converted_batch(dataloader_iter, model)
+
+
+def read_ahead_on_partial_accumulation(model: pl.LightningModule) -> None:
+    """Make Lightning step the optimizer on the epoch's last batch when gradients are accumulated.
+
+    Call it from ``on_train_batch_start`` of a model whose ``training_step(dataloader_iter)`` reads batches with
+    :func:`read_batch`. Without prefetch, Lightning can't see the last batch, so a final partial accumulation never
+    gets an optimizer step. Before a batch that doesn't complete an accumulation, this reads that batch and tries the
+    next one; :func:`read_batch` then returns them in order. Checkpoints stay exact after every optimizer step.
+    """
     trainer = model.trainer
-    _check_shutdown_before_next_batch(trainer)
-    batch, batch_idx, dataloader_idx = next(dataloader_iter)
-    batch = trainer.precision_plugin.convert_input(batch)
-    batch = model._on_before_batch_transfer(batch, dataloader_idx=dataloader_idx)
-    batch = trainer.strategy.batch_to_device(batch, dataloader_idx=dataloader_idx)
-    return batch, batch_idx
+    epoch_loop = trainer.fit_loop.epoch_loop
+    fetcher = trainer.fit_loop._data_fetcher
+    if (
+        trainer.accumulate_grad_batches == 1
+        or not model.automatic_optimization
+        or not isinstance(fetcher, _DataLoaderIterDataFetcher)
+        or epoch_loop._accumulated_batches_reached()  # Lightning steps after this batch anyway.
+    ):
+        return
+    read_ahead = getattr(fetcher, _READ_AHEAD_ATTR, None)
+    if read_ahead is None:
+        read_ahead = collections.deque()
+        setattr(fetcher, _READ_AHEAD_ATTR, read_ahead)
+    current_raw = (fetcher._batch, fetcher._batch_idx, fetcher._dataloader_idx)
+    try:
+        if not read_ahead:  # The current batch: read it as read_batch would.
+            _check_shutdown_before_next_batch(trainer)
+            read_ahead.append(_read_with_raw(fetcher, model))
+        read_ahead.append(_read_with_raw(fetcher, model))  # The next batch. None left: the current one is last.
+    except StopIteration:
+        if len(read_ahead) == 1:
+            epoch_loop.batch_progress.is_last_batch = True
+    fetcher._batch, fetcher._batch_idx, fetcher._dataloader_idx = current_raw
 
 
 def _check_shutdown_before_next_batch(trainer: pl.Trainer) -> None:
@@ -152,3 +189,29 @@ def _force_fire_stateless_timer(trainer: pl.Trainer) -> None:
         if isinstance(cb, StatelessTimer):
             cb._check_time_remaining(trainer)
             return
+
+
+_READ_AHEAD_ATTR = "_nemo_read_ahead"
+
+
+def _next_converted_batch(dataloader_iter: Iterator, model: pl.LightningModule) -> Tuple[Any, int]:
+    """Pull the next batch and convert it like ``_PrefetchDataFetcher`` would."""
+    trainer = model.trainer
+    batch, batch_idx, dataloader_idx = next(dataloader_iter)
+    batch = trainer.precision_plugin.convert_input(batch)
+    batch = model._on_before_batch_transfer(batch, dataloader_idx=dataloader_idx)
+    batch = trainer.strategy.batch_to_device(batch, dataloader_idx=dataloader_idx)
+    return batch, batch_idx
+
+
+def _read_with_raw(fetcher: _DataLoaderIterDataFetcher, model: pl.LightningModule) -> tuple:
+    """Read one batch ahead, keeping the raw values Lightning shows to ``on_train_batch_end``."""
+    batch, batch_idx = _next_converted_batch(fetcher.iterator_wrapper, model)
+    return batch, batch_idx, (fetcher._batch, fetcher._batch_idx, fetcher._dataloader_idx)
+
+
+def _serve_read_ahead(fetcher: _DataLoaderIterDataFetcher, read_ahead: collections.deque) -> Tuple[Any, int]:
+    """Return the oldest batch read ahead and show it to Lightning as the current batch."""
+    batch, batch_idx, raw = read_ahead.popleft()
+    fetcher._batch, fetcher._batch_idx, fetcher._dataloader_idx = raw
+    return batch, batch_idx

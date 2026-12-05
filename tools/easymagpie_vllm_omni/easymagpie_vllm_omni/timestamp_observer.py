@@ -39,6 +39,7 @@ class V2TimestampObserver:
         if self.readout is None and getattr(model, '_cfg_enabled', False):
             raise ValueError('Selected-head V2 attention timestamps currently require CFG off')
         settings = config.get('timestamp_config') or {}
+        self.blank_threshold = settings.get('blank_threshold') if self.readout is not None else None
         blocks = [
             (i, layer.mixer)
             for i, layer in enumerate(model.backbone.layers)
@@ -206,7 +207,11 @@ class V2TimestampObserver:
         readouts = {}
         if self.readout is not None:
             for index, query in active:
-                values = self._readout_query(query)
+                values = (
+                    self._readout_query(query, include_blank=True)
+                    if self.blank_threshold is not None
+                    else self._readout_query(query)
+                )
                 if values is not None:
                     readouts[index] = values
         audio_queries = [(i, q) for i, q in active if not q[4] and q[5] >= self.model.speech_delay]
@@ -230,6 +235,9 @@ class V2TimestampObserver:
                 probabilities = readouts.get(packet_index)
                 if probabilities is None:
                     continue
+                if self.blank_threshold is not None:
+                    blank_probability = float(probabilities[-1].detach().cpu())
+                    probabilities = probabilities[:-1]
             else:
                 q = self._query[start + length - 1].float().reshape(1, -1)
                 k = state.keys[: state.key_length].float()
@@ -258,6 +266,8 @@ class V2TimestampObserver:
                     attention_heads_per_layer=self.readout.num_heads,
                     readout_type=self.readout.readout_type,
                 )
+                if self.blank_threshold is not None:
+                    packet['blank_probability'] = blank_probability
             self.output_packets[packet_index] = pack_alignment_packet(packet)
             state.pending_registrations = []
             state.sequence += 1
@@ -265,7 +275,7 @@ class V2TimestampObserver:
             if eos:
                 state.closed = True
 
-    def _readout_query(self, query):
+    def _readout_query(self, query, include_blank=False):
         request_id, start, length, offset, *_ = query
         state = self._states[request_id]
         if not state.positions:
@@ -304,7 +314,8 @@ class V2TimestampObserver:
                 self.runtime.collect_attention_readout(q, k, request, cache_position=positions, layer_index=index)[0]
             )
         evidence = tuple(layers) if self.readout.use_attention_composition else torch.cat(layers, dim=0)
-        return self.readout((evidence,), request=request)[0][-1, :-1]
+        probabilities = self.readout((evidence,), request=request)[0][-1]
+        return probabilities if include_blank else probabilities[:-1]
 
     def discard_requests(self, request_ids):
         """Release K history on completion, cancellation and generation-cap termination."""

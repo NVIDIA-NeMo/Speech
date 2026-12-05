@@ -120,6 +120,57 @@ streaming cache. No additional lookahead is introduced.
 The word-mask loss and boundary head can be enabled independently or together.
 For an isolated boundary-head comparison, leave `word_mask.enabled=false`.
 
+### Blank-aware monotonic readout
+
+To supervise word starts, word ends, and intervening silence on the detached
+readout, use:
+
+```bash
+++model.attention_readout.detach_inputs=true \
+++model.attention_readout.word_mask.enabled=false \
+++model.attention_readout.blank_alignment.enabled=true \
+++model.attention_readout.blank_alignment.boundary_tolerance_frames=1 \
+++model.attention_readout.blank_alignment.min_silence_frames=3 \
+++model.attention_readout.blank_alignment.monotonic_loss_weight=1.0 \
+++model.timestamp_config.blank_threshold=0.5
+```
+
+`blank_alignment.enabled` defaults to `false`. This is an alternative to the
+word-mask objective and requires detached inputs. It reuses the existing ASR
+teacher and the readout's final blank column, adding no prediction parameters.
+The START head can be configured independently.
+
+Targets use the teacher's preserved `ctc_start` and `ctc_end`, rather than public
+intervals that extend to the next word's start. Starts and ends have a tolerance
+band, measured in decoder query positions. Only sufficiently long gaps outside
+the guarded word intervals receive confident blank targets; uncertain boundary
+frames remain flexible. ASR CTC blank emissions inside a word are not silence
+targets. BPEs spanning multiple words retain the existing grouped-word mapping.
+
+The objective combines frame-level word/blank supervision with a CTC forward sum
+over ordered word occurrences. Each word emission sums its native BPE span; an
+OTHER class retains probability excluded by the time masks. The monotonic term
+is normalized by the valid audio-frame count and scaled by
+`monotonic_loss_weight`; `attention_readout.loss_weight` scales the combined loss.
+Infeasible paths are counted and skipped with a finite, differentiable zero.
+The validation figure shows speech spans and explicit blank regions alongside
+the predicted alignment; blank precision, recall, and F1 are logged separately.
+
+For timestamp extraction, `timestamp_config.blank_threshold` defaults to `null`,
+preserving existing checkpoints. A configured threshold enables explicit blank
+decisions from the readout. Enabling `blank_alignment` selects `0.5` when the
+setting was omitted; an explicit value, including `null`, is preserved. Blank
+frames have `status="blank"`, a null
+`token_index`, and `blank_probability`. They close the active span and retain
+alignment progress, suppressing forced progress during silence. Frame and event
+updates continue through the existing `drain_timestamp_frames` and
+`drain_timestamp_events` APIs, including vLLM timestamp packets.
+
+This adds no audio lookahead. A word end is finalized when a following blank or
+next-token observation arrives. Boundaries remain estimates at the audio-frame
+resolution; monotonic extraction can still miss a word when its evidence is
+absent. Evaluate word-boundary timing and missed words as well as the loss.
+
 ### Aligned BPE prediction head
 
 Enable the factorized BPE output head independently of attention supervision:

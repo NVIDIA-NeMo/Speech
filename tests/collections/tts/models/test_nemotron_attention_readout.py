@@ -48,6 +48,9 @@ def test_readout_defaults_preserve_the_tts_random_generator_state():
         key_hidden_size=16,
         word_mask=dict(enabled=False, start_band_width=0.5, band_width=1.0, look_back_tokens=1, look_ahead_tokens=1),
         boundary_head=dict(enabled=False, projection_size=128, pos_weight=3.0, loss_weight=0.1),
+        blank_alignment=dict(
+            enabled=False, boundary_tolerance_frames=1.0, min_silence_frames=3, monotonic_loss_weight=1.0
+        ),
     )
     assert any(parameter.requires_grad for parameter in model.attention_readout.parameters())
 
@@ -1375,6 +1378,229 @@ def test_frozen_tts_can_train_only_the_auxiliary_boundary_objective():
     assert model.attention_readout_config['boundary_head']['enabled']
 
 
+def test_blank_readout_reuses_raw_ctc_ends_and_keeps_leading_internal_and_trailing_silence():
+    model = _readout_model(blank_alignment=dict(enabled=True, boundary_tolerance_frames=0, min_silence_frames=1))
+    target = dict(
+        batch_index=0,
+        turn_index=0,
+        start_frame=3,
+        end_frame=12,
+        key_positions=torch.tensor([1, 2]),
+        reference_text='alpha beta',
+        token_ids=torch.tensor([7, 8]),
+        audio_start_seconds=0.24,
+        audio_duration=0.72,
+    )
+    words = [
+        dict(word='alpha', start=0.0, end=0.48, ctc_start=0.16, ctc_end=0.32),
+        dict(word='beta', start=0.48, end=0.72, ctc_start=0.48, ctc_end=0.64),
+    ]
+    record = dict(batch_index=0, turn_index=0, words=words)
+    mapping = dict(
+        error=None,
+        merged_word_groups=0,
+        segments=[
+            dict(token_start=0, token_end=1, start=0.16, end=0.32),
+            dict(token_start=1, token_end=2, start=0.48, end=0.64),
+        ],
+    )
+    with patch(
+        'nemo.collections.tts.models.nemotron_tts.v2.model.map_tts_ctc_word_intervals', return_value=mapping
+    ) as mapped:
+        request, metrics = model._prepare_asr_word_start_attention(
+            [target],
+            [record],
+            torch.tensor([5]),
+            torch.tensor([9]),
+            torch.zeros(1, 2, 16, dtype=torch.long),
+            torch.tensor([16]),
+            for_readout=True,
+        )
+    turn = request.turns[0]
+    assert turn.query_positions.tolist() == list(range(12, 21))
+    torch.testing.assert_close(request.blank_alignment[0].word_times, torch.tensor([[14.0, 16.0], [18.0, 20.0]]))
+    assert request.blank_alignment[0].word_spans.tolist() == [[0, 1], [1, 2]]
+    raw = mapped.call_args.args[3]
+    assert [(word['start'], word['end']) for word in raw] == [(0.16, 0.32), (0.48, 0.64)]
+    assert [(word['start'], word['end']) for word in words] == [(0.0, 0.48), (0.48, 0.72)]
+    assert metrics['mapping_failed_turns'] == 0
+    from nemo.collections.tts.modules.attention_alignment import build_blank_alignment_targets
+
+    labels = build_blank_alignment_targets(turn, request.blank_alignment[0])['frame_targets']
+    assert labels.tolist() == [0, 0, 1, 1, 0, 0, 2, 2, 0]
+
+
+@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize('freeze_tts', [False, True])
+def test_blank_readout_loss_is_finite_and_isolated_from_synthesis_in_true_precision(dtype, freeze_tts):
+    model = _readout_model(
+        readout_type='causal_encoder',
+        use_attention_composition=True,
+        use_context_conditioning=True,
+        freeze_tts=freeze_tts,
+        blank_alignment=dict(enabled=True, boundary_tolerance_frames=0, min_silence_frames=1),
+    ).to(dtype=dtype)
+    _add_raw_word_bounds(model)
+    with patch(
+        'nemo.collections.tts.models.nemotron_tts.v2.model.map_tts_ctc_word_intervals', side_effect=_raw_word_mapping
+    ):
+        output = model.process_batch(
+            **_inputs(model), timestamp_batch=_batch(), mode='val', return_attention_readout_diagnostics=True
+        )
+    assert output.attention_readout_loss.dtype == torch.float32
+    assert torch.isfinite(output.attention_readout_loss)
+    assert len(model._timestamp_teacher.calls) == 1
+    assert output.attention_readout_diagnostics[0]['alignment_targets'] == [0, 1, 1, 0, 0, 2, 2, 0]
+    if freeze_tts:
+        torch.testing.assert_close(output.loss, 0.2 * output.attention_readout_loss)
+    output.attention_readout_loss.backward()
+    assert any(_nonzero(parameter.grad) for parameter in model.attention_readout.parameters())
+    assert all(
+        parameter.grad is not None and torch.isfinite(parameter.grad).all()
+        for parameter in model.attention_readout.parameters()
+    )
+    assert all(
+        parameter.grad is None
+        for name, parameter in model.named_parameters()
+        if not name.startswith('attention_readout.')
+    )
+
+
+def test_blank_readout_preserves_audio_predictions_and_synthesis_gradients_exactly():
+    baseline = _readout_model(enabled=False)
+    model = _readout_model(
+        readout_type='causal_encoder',
+        blank_alignment=dict(enabled=True, boundary_tolerance_frames=0, min_silence_frames=1),
+    )
+    _add_raw_word_bounds(model)
+    expected = baseline.process_batch(**_inputs(baseline), mode='val')
+    with patch(
+        'nemo.collections.tts.models.nemotron_tts.v2.model.map_tts_ctc_word_intervals', side_effect=_raw_word_mapping
+    ):
+        actual = model.process_batch(**_inputs(model), timestamp_batch=_batch(), mode='val')
+    torch.testing.assert_close(actual.logits, expected.logits, atol=0, rtol=0)
+    expected.loss.backward()
+    actual.loss.backward()
+    observed = dict(model.named_parameters())
+    for name, parameter in baseline.named_parameters():
+        if parameter.grad is None:
+            assert observed[name].grad is None
+        else:
+            torch.testing.assert_close(observed[name].grad, parameter.grad, atol=0, rtol=0, msg=name)
+
+
+def test_blank_readout_validation_plot_and_json_identify_blank_and_uncertain_frames(tmp_path):
+    import json
+
+    model = _readout_model(
+        readout_type='causal_encoder',
+        blank_alignment=dict(enabled=True, boundary_tolerance_frames=0, min_silence_frames=1),
+    )
+    _add_raw_word_bounds(model)
+    with patch(
+        'nemo.collections.tts.models.nemotron_tts.v2.model.map_tts_ctc_word_intervals', side_effect=_raw_word_mapping
+    ):
+        output = model.process_batch(
+            **_inputs(model), timestamp_batch=_batch(), mode='val', return_attention_readout_diagnostics=True
+        )
+    model._trainer = SimpleNamespace(log_dir=str(tmp_path), global_step=0)
+    figures = []
+    with patch(
+        'nemo.collections.tts.models.nemotron_tts.v2.model.wandb.Image',
+        side_effect=lambda figure, **kwargs: figures.append(figure) or 'blank_image',
+    ):
+        assert model._log_attention_readout_examples(output)['AttentionReadout/Alignment_0'] == 'blank_image'
+    matrix = figures[0].axes[0].images[0].get_array()
+    assert matrix[:, -1].tolist() == [1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0]
+    artifact = json.loads(next(tmp_path.rglob('sample_0_turn_0.json')).read_text())
+    assert artifact['alignment_targets'] == [0, 1, 1, 0, 0, 2, 2, 0]
+    assert artifact['word_end_seconds'] == pytest.approx([0.24, 0.56])
+
+
+def test_blank_readout_skips_missing_raw_boundaries_and_keeps_ddp_connected_zero():
+    model = _readout_model(blank_alignment=dict(enabled=True))
+    model._timestamp_teacher.forward = lambda *args, **kwargs: [
+        dict(error=None, words=[dict(word='ground truth transcript', start=0.0, end=0.64)])
+    ]
+    output = model.process_batch(**_inputs(model), timestamp_batch=_batch(), mode='val')
+    assert output.attention_readout_loss == 0 and output.attention_readout_loss.requires_grad
+    assert output.attention_readout_metrics['mapping_failed_turns'] == 1
+    output.attention_readout_loss.backward()
+    assert all(
+        parameter.grad is not None and not parameter.grad.any() for parameter in model.attention_readout.parameters()
+    )
+
+
+@pytest.mark.parametrize(
+    'options',
+    [
+        None,
+        [],
+        False,
+        {'enabled': 1},
+        {'min_silence_frames': 0},
+        {'min_silence_frames': True},
+        {'boundary_tolerance_frames': -1},
+        {'boundary_tolerance_frames': float('nan')},
+        {'monotonic_loss_weight': float('inf')},
+        {'monotonic_loss_weight': True},
+        {'unknown': 1},
+    ],
+)
+def test_blank_readout_validates_configuration(options):
+    model = _anchor_model(enabled=False)
+    model.use_attention_readout = True
+    with pytest.raises(ValueError, match='blank_alignment'):
+        model._init_attention_readout(OmegaConf.create(dict(attention_readout=dict(blank_alignment=options))))
+
+
+@pytest.mark.parametrize('options', [dict(detach_inputs=False), dict(word_mask=dict(enabled=True))])
+def test_blank_readout_requires_detachment_and_an_unambiguous_loss_mode(options):
+    with pytest.raises(ValueError, match='blank_alignment'):
+        _readout_model(blank_alignment=dict(enabled=True), **options)
+
+
+@pytest.mark.parametrize('explicit,expected', [('unset', 0.5), (None, None), (0.7, 0.7)])
+def test_blank_readout_defaults_the_streaming_blank_threshold_without_overwriting_an_explicit_value(
+    explicit, expected
+):
+    model = _anchor_model(enabled=False)
+    model.use_attention_readout = True
+    cfg = dict(attention_readout=dict(blank_alignment=dict(enabled=True)))
+    if explicit != 'unset':
+        cfg['timestamp_config'] = dict(blank_threshold=explicit)
+        model.timestamp_config['blank_threshold'] = explicit
+    model._init_attention_readout(OmegaConf.create(cfg))
+    assert model.timestamp_config['blank_threshold'] == expected
+
+
+def _add_raw_word_bounds(model):
+    original = model._timestamp_teacher.forward
+
+    def forward(*args, **kwargs):
+        records = original(*args, **kwargs)
+        for record in records:
+            record['words'] = [
+                dict(word='first', start=0.0, end=0.4, ctc_start=0.08, ctc_end=0.24),
+                dict(word='turn', start=0.4, end=0.64, ctc_start=0.4, ctc_end=0.56),
+            ]
+        return records
+
+    model._timestamp_teacher.forward = forward
+
+
+def _raw_word_mapping(tokenizer, text, ids, words, duration):
+    return dict(
+        error=None,
+        token_coverage=1.0,
+        merged_word_groups=0,
+        segments=[
+            dict(token_start=index, token_end=index + 1, start=word['start'], end=word['end'])
+            for index, word in enumerate(words)
+        ],
+    )
+
+
 def _readout_model(
     *,
     enabled=True,
@@ -1393,6 +1619,7 @@ def _readout_model(
     languages=None,
     word_mask=None,
     boundary_head=None,
+    blank_alignment=None,
 ):
     model = _anchor_model(enabled=False, multiturn=multiturn)
     model.use_attention_readout = enabled
@@ -1419,6 +1646,7 @@ def _readout_model(
                     key_hidden_size=4,
                     word_mask={} if word_mask is None else word_mask,
                     boundary_head={} if boundary_head is None else boundary_head,
+                    blank_alignment={} if blank_alignment is None else blank_alignment,
                 )
             )
         )

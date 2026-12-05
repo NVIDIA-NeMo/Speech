@@ -710,6 +710,9 @@ class NemotronTTSBase(ModelPT):
                 enabled=False, start_band_width=0.5, band_width=1.0, look_back_tokens=1, look_ahead_tokens=1
             ),
             boundary_head=dict(enabled=False, projection_size=128, pos_weight=3.0, loss_weight=0.1),
+            blank_alignment=dict(
+                enabled=False, boundary_tolerance_frames=1.0, min_silence_frames=3, monotonic_loss_weight=1.0
+            ),
         )
         unknown = self.attention_readout_config.keys() - defaults.keys()
         if unknown:
@@ -762,6 +765,30 @@ class NemotronTTSBase(ModelPT):
                     f'{"positive" if name == "pos_weight" else "nonnegative"}'
                 )
         settings['boundary_head'] = boundary
+        blank = settings['blank_alignment']
+        if not isinstance(blank, (dict, DictConfig)):
+            raise ValueError('attention_readout.blank_alignment must be a mapping')
+        unknown = blank.keys() - defaults['blank_alignment'].keys()
+        if unknown:
+            raise ValueError(f'Unknown attention_readout.blank_alignment options: {sorted(unknown)}')
+        blank = {**defaults['blank_alignment'], **blank}
+        if type(blank['enabled']) is not bool:
+            raise ValueError('attention_readout.blank_alignment.enabled must be a boolean')
+        for name in ('boundary_tolerance_frames', 'monotonic_loss_weight'):
+            value = blank[name]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                raise ValueError(f'attention_readout.blank_alignment.{name} must be finite and nonnegative')
+        if type(blank['min_silence_frames']) is not int or blank['min_silence_frames'] < 1:
+            raise ValueError('attention_readout.blank_alignment.min_silence_frames must be a positive integer')
+        if blank['enabled'] and settings['detach_inputs'] is not True:
+            raise ValueError('attention_readout.blank_alignment requires detach_inputs=true')
+        if blank['enabled'] and word_mask['enabled']:
+            raise ValueError('attention_readout.blank_alignment and word_mask are alternative loss modes')
+        settings['blank_alignment'] = blank
+        if blank['enabled'] and 'blank_threshold' not in (cfg.get('timestamp_config') or {}):
+            self.timestamp_config = resolve_timestamp_config(
+                dict(getattr(self, 'timestamp_config', {}), blank_threshold=0.5)
+            )
         if settings['readout_type'] not in ('pointwise', 'causal_encoder'):
             raise ValueError('attention_readout.readout_type must be pointwise or causal_encoder')
         for name in (

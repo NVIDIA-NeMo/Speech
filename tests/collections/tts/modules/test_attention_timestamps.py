@@ -11,6 +11,68 @@ from nemo.collections.tts.modules.attention_alignment import AttentionTimestampT
 pytestmark = pytest.mark.unit
 
 
+def test_explicit_blank_holds_progress_for_a_hundred_seconds_and_ends_the_previous_span():
+    tracker = _tracker([10, 11, 12], confirmation_frames=1, record_frames=True, blank_threshold=0.5)
+    tracker.update([0.05, 0.05, 0.0], blank_probability=0.9, start=0, end=0.08)
+    tracker.update([0.8, 0.05, 0.05], blank_probability=0.1, start=0.08, end=0.16)
+    peaks = (tracker._path_decoder._peak_text_mass, tracker._path_decoder._peak_current_support)
+    for step in range(2, 1252):
+        tracker.update([0.05, 0.3, 0.05], blank_probability=0.6, start=step * 0.08, end=(step + 1) * 0.08)
+    assert tracker._path_decoder._last_index == 0
+    assert (tracker._path_decoder._peak_text_mass, tracker._path_decoder._peak_current_support) == peaks
+    assert tracker.snapshot()[0]['end'] == pytest.approx(0.16)
+    events = tracker.drain_events()
+    assert events[-1]['event'] == 'end' and events[-1]['emitted_at'] == pytest.approx(0.24)
+    tracker.update([0.0, 0.9, 0.0], blank_probability=0.1, start=100.16, end=100.24)
+    tracker.update([0.01, 0.01, 0.0], blank_probability=0.98, start=100.24, end=100.32)
+    records = tracker.finalize(100.32)
+    assert [value for r in records[:2] for value in (r['start'], r['end'])] == pytest.approx(
+        [0.08, 0.16, 100.16, 100.24]
+    )
+    assert records[2]['start'] is None and all(not r['forced'] for r in records)
+    frames = tracker.drain_frames()
+    blanks = [frame for frame in frames if frame['status'] == 'blank']
+    assert len(blanks) == 1252
+    assert all(frame['token_index'] is None and frame['token_id'] is None and not frame['forced'] for frame in blanks)
+    assert all(frame['blank_probability'] >= 0.5 for frame in blanks)
+
+
+def test_blank_chunking_is_identical_to_individual_frames_and_default_none_is_legacy():
+    rows = [[0.8, 0.1], [0.05, 0.05], [0.0, 0.9]]
+    starts, ends, blanks = [0.0, 0.08, 0.16], [0.08, 0.16, 0.24], [0.1, 0.9, 0.1]
+    chunked, individual = (_tracker([10, 11], record_frames=True, blank_threshold=0.5) for _ in range(2))
+    chunked.update_many(rows, starts=starts, ends=ends, blank_probabilities=blanks)
+    for row, start, end, blank in zip(rows, starts, ends, blanks):
+        individual.update(row, start=start, end=end, blank_probability=blank)
+    assert chunked.drain_frames() == individual.drain_frames()
+    assert chunked.drain_events() == individual.drain_events()
+    legacy, disabled = (_tracker([10, 11], record_frames=True) for _ in range(2))
+    legacy.update_many(rows, starts=starts, ends=ends)
+    disabled.update_many(rows, starts=starts, ends=ends, blank_probabilities=blanks)
+    assert legacy.drain_frames() == disabled.drain_frames()
+    assert legacy.drain_events() == disabled.drain_events()
+
+
+@pytest.mark.parametrize('value', [True, -0.1, 1.1, float('nan'), float('inf')])
+def test_invalid_blank_values_are_rejected_without_consuming_a_frame(value):
+    tracker = _tracker([10], record_frames=True, blank_threshold=0.5)
+    with pytest.raises(ValueError, match='blank_probability'):
+        tracker.update([0.0], blank_probability=value, start=0, end=0.08)
+    assert tracker._input_end is None and not tracker.drain_frames()
+    with pytest.raises(ValueError, match='blank_threshold'):
+        AttentionTimestampTracker(blank_threshold=value)
+
+
+def test_blank_distribution_validation_does_not_consume_or_renormalize_probabilities():
+    tracker = _tracker([10], record_frames=True, blank_threshold=0.5)
+    with pytest.raises(ValueError, match='sum to at most one'):
+        tracker.update([0.8], blank_probability=0.8, start=0, end=0.08)
+    tracker.update([0.2], blank_probability=0.8, start=0, end=0.08)
+    assert tracker.drain_frames()[0]['text_attention_mass'] == pytest.approx(0.2)
+    with pytest.raises(ValueError, match='Blank probabilities'):
+        tracker.update_many([[0.1]], starts=[0.08], ends=[0.16], blank_probabilities=[])
+
+
 @pytest.mark.parametrize(
     'settings,rejected',
     [

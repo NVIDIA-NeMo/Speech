@@ -11,6 +11,7 @@ import torch
 
 from nemo.collections.tts.modules.attention_alignment import (
     StreamingTimestampSession,
+    build_token_timestamps,
     resolve_timestamp_config,
     save_token_timestamps,
 )
@@ -27,10 +28,61 @@ pytestmark = pytest.mark.unit
 def test_recording_defaults_are_disabled_and_configuration_rejects_guidance_options():
     config = resolve_timestamp_config()
     assert not config['enabled'] and config['layer'] == 'middle'
+    assert config['blank_threshold'] is None
     assert 'lookahead_frames' not in config
     for option in ('lookahead_frames', 'prior_epsilon', 'enabled_guidance'):
         with pytest.raises(ValueError, match='Unknown'):
             resolve_timestamp_config({option: 1})
+
+
+def test_readout_blank_frames_are_batch_local_crop_safely_and_clear_on_turn_reset():
+    session = StreamingTimestampSession(2, 0.04, 2, {'confirmation_frames': 1, 'blank_threshold': 0.5})
+    for row, keys in enumerate(((1, 3), (2, 4))):
+        for index, key in enumerate(keys):
+            session.register_text(row, key, 10 * (row + 1) + index)
+    session.observe_readout(
+        session.make_readout_request(10), (torch.tensor([[0.05, 0.05, 0.9]]), torch.tensor([[0.9, 0.0, 0.1]]))
+    )
+    session.observe_audio([True, True], frame_start=6)
+    frames = session.drain_frames()
+    assert [frame['status'] for frame in frames] == ['blank', 'aligned']
+    assert frames[0]['token_index'] is None and frames[0]['text_key_position'] is None
+    assert frames[0]['blank_probability'] == pytest.approx(0.9)
+    assert [event['batch_index'] for event in session.drain_events()] == [1]
+    session.begin_step()
+    assert session._raw_blank is None
+    session.observe_readout(
+        session.make_readout_request(11), (torch.tensor([[0.9, 0.0, 0.1]]), torch.tensor([[0.05, 0.05, 0.9]]))
+    )
+    session.observe_audio([True, True], frame_start=8, valid_frames=[2, 1])
+    frames = session.drain_frames()
+    assert [frame['status'] for frame in frames] == ['aligned', 'blank']
+    assert frames[1]['valid_codec_frames'] == 1 and frames[1]['end'] == pytest.approx(0.12)
+    assert session.snapshots()[1]['timestamps'][0]['end'] == pytest.approx(0.08)
+    trace = session.snapshots()[0]
+    clipped = build_token_timestamps(trace, end_time=0.1)
+    assert clipped['frames'][0]['status'] == 'blank' and clipped['frames'][0]['token_index'] is None
+    assert clipped['frames'][0]['blank_probability'] == pytest.approx(0.9)
+    assert clipped['timestamps'][0]['start'] == pytest.approx(0.08)
+    session.observe_readout(
+        session.make_readout_request(12), (torch.tensor([[0.05, 0.05, 0.9]]), torch.tensor([[0.05, 0.05, 0.9]]))
+    )
+    session.reset_turn(0)
+    assert session._raw_blank[0] is None and session._raw_blank[1] == pytest.approx(0.9)
+    session.register_text(0, 9, 77)
+    session.observe_audio([True, True], frame_start=10)
+    frames = session.drain_frames()
+    assert [(frame['turn_index'], frame['status']) for frame in frames] == [(1, 'unaligned'), (0, 'blank')]
+
+
+def test_readout_blank_does_not_leak_into_a_later_selected_head_observation():
+    session = StreamingTimestampSession(1, 0.04, 2, {'confirmation_frames': 1, 'blank_threshold': 0.5})
+    session.register_text(0, 0, 10)
+    session.observe_readout(session.make_readout_request(1), (torch.tensor([[0.01, 0.99]]),))
+    session.observe_attention(torch.ones(1, 1, 1, 1), torch.ones(1, 1, 1, 1))
+    session.observe_audio([True], frame_start=0)
+    frame = session.drain_frames()[0]
+    assert frame['status'] == 'aligned' and 'blank_probability' not in frame
 
 
 def test_first_audio_frame_has_live_events_and_confidence_uses_the_full_key_distribution():

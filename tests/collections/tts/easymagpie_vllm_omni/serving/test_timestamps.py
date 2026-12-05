@@ -80,6 +80,91 @@ def test_streaming_delta_is_available_before_final_audio(model, tokenizer):
     assert '1' not in delta['token_timestamps']
 
 
+def test_readout_blank_wire_packets_match_native_frames_and_close_spans_before_silence(model, tokenizer):
+    config = json.loads((model / 'config.json').read_text())
+    config.update(frame_stacking_factor=2, timestamp_config={'confirmation_frames': 1, 'blank_threshold': 0.5})
+    (model / 'config.json').write_text(json.dumps(config))
+    runtime = load_timestamp_runtime(model)
+    native = runtime.StreamingTimestampSession(1, 0.04, 2, config['timestamp_config'])
+    decoder = StreamingAlignmentDecoder(model, tokenizer, 'ab')
+    native.register_text(0, 1, ord('a'), 'a')
+    native.register_text(0, 3, ord('b'), 'b')
+    probabilities = [[0.05, 0.05, 0.9], [0.9, 0.0, 0.1], [0.05, 0.05, 0.9], [0.0, 0.9, 0.1], [0.01, 0.01, 0.98]]
+    for step, values in enumerate(probabilities):
+        count = 1 if step == len(probabilities) - 1 else 2
+        native.begin_step()
+        native.observe_readout(native.make_readout_request(10 + step), (torch.tensor([values]),))
+        native.observe_audio([True], frame_start=5 + 2 * step, valid_frames=[count])
+        packet = observation(
+            step,
+            values[:-1],
+            [registration(0, 97, 1), registration(1, 98, 3)] if step == 0 else [],
+            start=2 * step,
+            count=count,
+        )
+        packet.update(
+            codec_frame_seconds=0.04,
+            source='attention_readout',
+            attention_blocks=[4, 12, 20],
+            attention_heads_per_layer=2,
+            blank_probability=values[-1],
+        )
+        packed = pack_alignment_packet(packet)
+        packet = unpack_alignment_packets(SimpleNamespace(multimodal_output={'alignment': packed}))[0]
+        delta = decoder.update(packet)
+        assert delta['frames'][0]['blank_probability'] == pytest.approx(values[-1])
+        if step in (0, 2, 4):
+            assert delta['frames'][0]['status'] == 'blank'
+            assert delta['frames'][0]['token_index'] is None
+            assert delta['frames'][0]['text_key_position'] is None
+    final = decoder.finalize(0.36)
+    expected = native.snapshots(finalize=True)[0]
+    for actual, reference in zip(final['frames'], expected['frames']):
+        for name in ('token_index', 'token_id', 'status', 'text_key_position', 'forced'):
+            assert actual[name] == reference[name]
+        for name in ('start', 'end', 'blank_probability'):
+            assert actual[name] == pytest.approx(reference[name])
+    assert [final['token_timestamps'][str(i)]['start'] for i in (0, 1)] == pytest.approx([0.08, 0.24])
+    assert [final['token_timestamps'][str(i)]['end'] for i in (0, 1)] == pytest.approx([0.16, 0.32])
+    assert final['frames'][-1]['valid_codec_frames'] == 1
+
+
+@pytest.mark.parametrize('blank_threshold', [None, 0.5])
+def test_v2_observer_transports_blank_only_when_enabled_and_excludes_cfg_unconditional_rows(blank_threshold):
+    from easymagpie_vllm_omni.timestamp_observer import V2TimestampObserver, _RequestState
+
+    observer = V2TimestampObserver.__new__(V2TimestampObserver)
+    observer.model = SimpleNamespace(
+        speech_delay=0,
+        audio_eos_id=99,
+        arch=SimpleNamespace(num_audio_codebooks=1),
+        _out_codes=torch.tensor([[3], [4]]),
+    )
+    observer.readout = SimpleNamespace(num_heads=2, readout_type='causal_encoder')
+    observer.blank_threshold = blank_threshold
+    observer.block_index = observer.head = None
+    observer.blocks = [(4, None), (12, None), (20, None)]
+    observer.stacking = 1
+    observer.codec_frame_seconds = 0.08
+    observer.max_len = 4
+    observer._key = (torch.ones(2, 1, 1),)
+    observer._states = {'a': _RequestState(keys=(torch.empty(4, 1, 1),), positions=[0])}
+    observer._queries = [('a', 0, 1, 0, False, 0, True), ('unconditional', 1, 1, 0, False, 0, False)]
+    observer._readout_query = lambda query, include_blank=False: torch.tensor(
+        [0.05, 0.95] if include_blank else [0.05]
+    )
+    before, codes = torch.random.get_rng_state(), observer.model._out_codes.clone()
+    observer.finish_forward()
+    assert torch.equal(torch.random.get_rng_state(), before) and torch.equal(observer.model._out_codes, codes)
+    assert observer.output_packets[1].numel() == 0
+    packet = unpack_alignment_packets(SimpleNamespace(multimodal_output={'alignment': observer.output_packets[0]}))[0]
+    assert packet['probabilities'] == pytest.approx([0.05])
+    if blank_threshold is None:
+        assert 'blank_probability' not in packet
+    else:
+        assert packet['blank_probability'] == pytest.approx(0.95)
+
+
 def test_missing_occurrences_keep_null_times(model, tokenizer):
     decoder = StreamingAlignmentDecoder(model, tokenizer, 'abc')
     decoder.update(observation(0, [0.9], [registration(0, ord('a'))]))

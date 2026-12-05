@@ -16,6 +16,7 @@ import json
 import math
 import os
 import random
+from bisect import bisect_right
 from collections import Counter
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -53,7 +54,9 @@ from nemo.collections.tts.modules.attention_alignment import (
     AttentionAlignmentGuidance,
     AttentionAlignmentTurn,
     AttentionReadoutRequest,
+    BlankAlignmentTargets,
     attention_readout_loss,
+    build_blank_alignment_targets,
     plot_aligned_text_head_alignment,
 )
 from nemo.collections.tts.modules.magpietts_modules import (
@@ -784,6 +787,8 @@ class NemotronTTSModel(NemotronTTSBase):
         settings = self.attention_readout_config if for_readout else self.asr_word_start_attention_config
         word_mask = (settings.get('word_mask') or {}) if for_readout else {}
         use_readout_mask = for_readout and word_mask.get('enabled', False)
+        blank_settings = (settings.get('blank_alignment') or {}) if for_readout else {}
+        use_blank_alignment = blank_settings.get('enabled', False)
         if for_readout:
             mask = word_mask if use_readout_mask else dict(look_back_tokens=0, look_ahead_tokens=0)
         else:
@@ -823,7 +828,7 @@ class NemotronTTSModel(NemotronTTSBase):
             metrics['candidate_frames'] = int(real_audio.sum())
         audio_valid = real_audio.tolist()
         interval = self.codec_model_samples_per_frame / self.sample_rate
-        candidates = []
+        candidates, blank_targets = [], {}
         for index, target in enumerate(targets):
             sample = target['batch_index']
             if not target.get('complete_turn', True) or target['end_frame'] > min(lengths[sample], real_audio.size(1)):
@@ -836,6 +841,56 @@ class NemotronTTSModel(NemotronTTSBase):
             record = records.get((sample, target['turn_index']))
             if record is None or record.get('error') or not record.get('words'):
                 metrics['teacher_failed_turns'] += 1
+                continue
+            if use_blank_alignment:
+                try:
+                    raw_words = [dict(word, start=word['ctc_start'], end=word['ctc_end']) for word in record['words']]
+                except (KeyError, TypeError):
+                    metrics['mapping_failed_turns'] += 1
+                    continue
+                mapping = map_tts_ctc_word_intervals(
+                    self.tts_ctc_tokenizer,
+                    target['reference_text'],
+                    target['token_ids'],
+                    raw_words,
+                    record.get('audio_duration', target['audio_duration']),
+                )
+                if mapping['error']:
+                    metrics['mapping_failed_turns'] += 1
+                    continue
+                segments = mapping['segments']
+                metrics['merged_word_groups'] += mapping['merged_word_groups']
+                offset = record.get('audio_start_seconds', target['audio_start_seconds'])
+                times = [
+                    (
+                        (offset + segment['start']) / interval + delays[sample],
+                        (offset + segment['end']) / interval + delays[sample],
+                    )
+                    for segment in segments
+                ]
+                spans = [(segment['token_start'], segment['token_end']) for segment in segments]
+                blank_targets[index] = BlankAlignmentTargets(
+                    word_spans=torch.tensor(spans, device=audio_targets.device, dtype=torch.long),
+                    word_times=torch.tensor(times, device=audio_targets.device, dtype=torch.float32),
+                    **{
+                        key: blank_settings[key]
+                        for key in ('boundary_tolerance_frames', 'min_silence_frames', 'monotonic_loss_weight')
+                    },
+                )
+                starts = [start for start, _ in times]
+                onsets = {math.floor(start + 0.5 + 4 * math.ulp(start + 0.5)) for start in starts}
+                keys = (positions + contexts[sample]).tolist()
+                for frame in range(target['start_frame'], target['end_frame']):
+                    if not audio_valid[sample][frame]:
+                        metrics['skipped_non_audio_anchors'] += 1
+                        continue
+                    query = frame + delays[sample]
+                    ordinal = max(0, bisect_right(starts, query) - 1)
+                    first, end = spans[ordinal]
+                    if times[ordinal][0] <= query < times[ordinal][1] and min(keys[first:end]) > query:
+                        metrics['skipped_causal_anchors'] += 1
+                        continue
+                    candidates.append((index, sample, query, first, end, query in onsets, first, end))
                 continue
             mapping = map_asr_word_start_anchors(
                 self.tts_ctc_tokenizer,
@@ -890,7 +945,7 @@ class NemotronTTSModel(NemotronTTSBase):
             )
             if for_readout:
                 metrics['anchors' if at_start else 'interior_frames'] += 1
-        turns, word_mask_widths, word_mask_spans, start_labels = [], [], [], []
+        turns, word_mask_widths, word_mask_spans, start_labels, blank_alignment = [], [], [], [], []
         for (index, at_start), values in grouped.items():
             target = targets[index]
             sample = target['batch_index']
@@ -910,7 +965,11 @@ class NemotronTTSModel(NemotronTTSBase):
                     **(
                         {
                             'observation_positions': torch.arange(
-                                int(target['key_positions'][0]) + contexts[sample],
+                                (
+                                    min(int(target['key_positions'][0]) + contexts[sample], min(queries))
+                                    if use_blank_alignment
+                                    else int(target['key_positions'][0]) + contexts[sample]
+                                ),
                                 target['end_frame'] + delays[sample],
                                 device=device,
                             )
@@ -936,6 +995,8 @@ class NemotronTTSModel(NemotronTTSBase):
                 )
             if for_readout and settings.get('boundary_head', {}).get('enabled', False):
                 start_labels.append(torch.tensor(onsets, device=device, dtype=torch.bool))
+            if use_blank_alignment:
+                blank_alignment.append(blank_targets[index])
             if not for_readout:
                 metrics['anchors' if at_start else 'interior_frames'] += len(queries)
         if for_readout:
@@ -948,6 +1009,7 @@ class NemotronTTSModel(NemotronTTSBase):
                     word_mask_widths=tuple(word_mask_widths),
                     word_mask_spans=tuple(word_mask_spans),
                     start_labels=tuple(start_labels),
+                    blank_alignment=tuple(blank_alignment),
                 )
                 if turns
                 else None
@@ -1385,6 +1447,29 @@ class NemotronTTSModel(NemotronTTSBase):
                     language=turn.language,
                 )
             )
+            if request.blank_alignment:
+                blank_target = request.blank_alignment[index]
+                labels = build_blank_alignment_targets(turn, blank_target)['frame_targets'].index_select(0, rows)
+                spans = blank_target.word_spans.to(labels.device).index_select(0, (labels - 1).clamp_min(0))
+                records[-1].update(
+                    alignment_targets=labels.detach().cpu().tolist(),
+                    token_starts=spans[:, 0].detach().cpu().tolist(),
+                    token_ends=spans[:, 1].detach().cpu().tolist(),
+                    word_start_seconds=(
+                        (blank_target.word_times[:, 0] - int(audio_delay[sample]) - target['start_frame'])
+                        * records[-1]['frame_seconds']
+                    )
+                    .detach()
+                    .cpu()
+                    .tolist(),
+                    word_end_seconds=(
+                        (blank_target.word_times[:, 1] - int(audio_delay[sample]) - target['start_frame'])
+                        * records[-1]['frame_seconds']
+                    )
+                    .detach()
+                    .cpu()
+                    .tolist(),
+                )
             if boundary_logits:
                 records[-1].update(
                     start_probabilities=boundary_logits[index]
@@ -1410,15 +1495,23 @@ class NemotronTTSModel(NemotronTTSBase):
             length = diagnostic['end_frame'] - diagnostic['start_frame']
             teacher = np.full((length, len(tokens) + 1), np.nan)
             predicted = teacher.copy()
-            for frame, first, end, values in zip(
-                diagnostic['frame_indices'],
-                diagnostic['token_starts'],
-                diagnostic['token_ends'],
-                diagnostic['probabilities'],
+            for ordinal, (frame, first, end, values) in enumerate(
+                zip(
+                    diagnostic['frame_indices'],
+                    diagnostic['token_starts'],
+                    diagnostic['token_ends'],
+                    diagnostic['probabilities'],
+                )
             ):
                 row = frame - diagnostic['start_frame']
                 teacher[row] = 0.0
-                teacher[row, first : min(end, len(tokens))] = 1.0
+                label = diagnostic.get('alignment_targets', [1] * len(diagnostic['frame_indices']))[ordinal]
+                if label > 0:
+                    teacher[row, first : min(end, len(tokens))] = 1.0
+                elif label == 0:
+                    teacher[row, -1] = 1.0
+                else:
+                    teacher[row] = np.nan
                 predicted[row] = values
             has_boundaries = 'start_probabilities' in diagnostic
             figure, axes = plt.subplots(

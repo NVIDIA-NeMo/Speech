@@ -126,6 +126,50 @@ class AttentionAlignmentGuidance:
 
 
 @dataclass
+class BlankAlignmentTargets:
+    """Ordered native BPE spans and speech bounds on the physical query timeline.
+
+    ``word_times`` retain native ASR speech bounds, before any convention that
+    assigns inter-word pauses to neighboring words. Times count decoder positions;
+    a query at ``q`` observes the interval ``[q, q + 1)``. Silence and word-boundary
+    tolerance therefore use the same clock as the delayed audio queries.
+    """
+
+    word_spans: torch.Tensor
+    word_times: torch.Tensor
+    boundary_tolerance_frames: float = 1.0
+    min_silence_frames: int = 3
+    monotonic_loss_weight: float = 1.0
+
+    def __post_init__(self):
+        spans, times = self.word_spans, self.word_times
+        if (
+            not isinstance(spans, torch.Tensor)
+            or spans.ndim != 2
+            or spans.size(-1) != 2
+            or spans.dtype not in (torch.int32, torch.int64)
+            or torch.any(spans[:, 0] < 0)
+            or torch.any(spans[:, 1] <= spans[:, 0])
+            or torch.any(spans[1:, 0] < spans[:-1, 1])
+        ):
+            raise ValueError('Blank-alignment word spans must be ordered, disjoint, nonempty native text ranges')
+        if (
+            not isinstance(times, torch.Tensor)
+            or times.shape != spans.shape
+            or not times.is_floating_point()
+            or not torch.isfinite(times).all()
+            or torch.any(times[:, 1] <= times[:, 0])
+        ):
+            raise ValueError('Blank-alignment word times must be finite increasing speech bounds matching word spans')
+        for name in ('boundary_tolerance_frames', 'monotonic_loss_weight'):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                raise ValueError(f'Blank-alignment {name} must be finite and nonnegative')
+        if type(self.min_silence_frames) is not int or self.min_silence_frames < 1:
+            raise ValueError('Blank-alignment min_silence_frames must be a positive integer')
+
+
+@dataclass
 class AttentionReadoutRequest:
     """Native text occurrences to observe without changing synthesis attention."""
 
@@ -144,6 +188,7 @@ class AttentionReadoutRequest:
     word_mask_widths: tuple = ()
     word_mask_spans: tuple = ()
     start_labels: tuple = ()
+    blank_alignment: tuple = ()
 
     def __post_init__(self):
         if type(self.detach_inputs) is not bool:
@@ -158,6 +203,17 @@ class AttentionReadoutRequest:
             raise ValueError('composition_cache must be a dictionary or null')
         if self.encoder_cache is not None and not isinstance(self.encoder_cache, dict):
             raise ValueError('encoder_cache must be a dictionary or null')
+        if not isinstance(self.blank_alignment, tuple) or (
+            self.blank_alignment and len(self.blank_alignment) != len(self.turns)
+        ):
+            raise ValueError('Blank alignment must be empty or contain one target object per turn')
+        for targets, turn in zip(self.blank_alignment, self.turns):
+            if not isinstance(targets, BlankAlignmentTargets):
+                raise ValueError('Blank alignment requires BlankAlignmentTargets objects')
+            if torch.any(targets.word_spans[:, 1] > turn.key_positions.numel()):
+                raise ValueError('Blank-alignment word spans exceed the native text count')
+            if turn.query_positions.ndim != 1 or torch.any(turn.query_positions[1:] <= turn.query_positions[:-1]):
+                raise ValueError('Blank-alignment queries must be in increasing physical order')
         if not isinstance(self.start_labels, tuple) or (
             self.start_labels and len(self.start_labels) != len(self.turns)
         ):
@@ -894,9 +950,11 @@ class AttentionReadout(nn.Module):
 
 
 def attention_readout_loss(probabilities, request):
-    """Word-span or soft word-band NLL; blank stays in the denominator."""
+    """Word-span, soft word-band, or blank-aware ordered-alignment loss."""
     if len(probabilities) != len(request.turns):
         raise ValueError('Each readout turn requires one probability matrix')
+    if request.blank_alignment:
+        return _blank_alignment_loss(probabilities, request)
     prototype = probabilities[0] if probabilities else torch.zeros(())
     total, count, correct, text_mass = (prototype.sum() * 0.0 for _ in range(4))
     for turn_index, (values, turn) in enumerate(zip(probabilities, request.turns)):
@@ -928,6 +986,53 @@ def attention_readout_loss(probabilities, request):
         valid_frames=count.detach(),
         accuracy=(correct / denominator).detach(),
         text_mass=(text_mass / denominator).detach(),
+    )
+
+
+def build_blank_alignment_targets(turn, targets):
+    """Build allowed word/blank masks and unambiguous labels for speech frames.
+
+    Labels are blank=0, ordered word occurrences=1..N, and -100 near uncertain
+    boundaries. Short pauses accept either blank or the preceding word. A long
+    pause's interior receives a positive blank target after guarding speech ends.
+    """
+    positions = turn.query_positions
+    times = targets.word_times.to(device=positions.device, dtype=torch.float64)
+    rows, words = positions.numel(), times.size(0)
+    centers = positions.double()[:, None] + 0.5
+    tolerance = targets.boundary_tolerance_frames
+    if not words or not rows:
+        blank = torch.ones(rows, device=positions.device, dtype=torch.bool)
+        return dict(
+            word_mask=torch.zeros(rows, words, device=positions.device, dtype=torch.bool),
+            blank_mask=blank,
+            confident_blank=blank,
+            frame_targets=torch.zeros(rows, device=positions.device, dtype=torch.long),
+        )
+    starts, ends = times[:, 0], times[:, 1]
+    word_mask = (centers >= starts - tolerance) & (centers < ends + tolerance)
+    interiors = (centers >= starts + tolerance) & (centers < ends - tolerance)
+    left = torch.cat((positions[:1].double(), ends))
+    right = torch.cat((starts, positions[-1:].double() + 1))
+    left_guard = torch.full_like(left, tolerance)
+    left_guard[0] = 0
+    right_guard = torch.full_like(right, tolerance)
+    right_guard[-1] = 0
+    gaps = (centers >= left) & (centers < right)
+    long_gaps = right - left >= targets.min_silence_frames
+    confident_blank = (gaps & long_gaps[None] & (centers >= left + left_guard) & (centers < right - right_guard)).any(
+        -1
+    )
+    short_gap = (gaps & ~long_gaps[None]).any(-1)
+    owner = torch.searchsorted(starts.contiguous(), centers[:, 0], right=True).sub(1).clamp(0, words - 1)
+    word_mask |= short_gap[:, None] & F.one_hot(owner, words).bool()
+    word_mask &= ~confident_blank[:, None]
+    labels = torch.full((rows,), -100, device=positions.device, dtype=torch.long)
+    confident_word = interiors.any(-1) & ~confident_blank
+    labels[confident_word] = interiors.long().argmax(-1)[confident_word] + 1
+    labels[confident_blank] = 0
+    return dict(
+        word_mask=word_mask, blank_mask=~interiors.any(-1), confident_blank=confident_blank, frame_targets=labels
     )
 
 
@@ -1084,6 +1189,8 @@ class AttentionTimestampTracker:
             zero-evidence positions to stay unaligned instead of stalling.
         record_frames: Enqueue one instantaneous alignment record per observed
             audio query for ``drain_frames``. Drain this queue regularly.
+        blank_threshold: Minimum explicit blank probability to hold alignment
+            progress during silence. ``None`` preserves text-only decoding.
 
     ``update`` returns newly generated events and also enqueues them for
     ``drain_events``. Clients should use either delivery mechanism, not both.
@@ -1103,6 +1210,7 @@ class AttentionTimestampTracker:
         progress_threshold: float = 0.5,
         skip_penalty: float = 6.0,
         record_frames: bool = False,
+        blank_threshold: float | None = None,
     ) -> None:
         self.confirmation_frames = _index(confirmation_frames, 'confirmation_frames', minimum=1)
         self.min_confidence = _probability_setting(min_confidence, 'min_confidence')
@@ -1126,6 +1234,7 @@ class AttentionTimestampTracker:
             min_confidence=self.min_confidence,
             min_text_mass=self.min_text_mass,
             min_margin=self.min_margin,
+            blank_threshold=blank_threshold,
         )
         self._tokens = {}
         self._current = None
@@ -1168,6 +1277,7 @@ class AttentionTimestampTracker:
         start: float,
         end: float,
         token_indices: Iterable[int] | None = None,
+        blank_probability: float | None = None,
     ) -> list[dict]:
         """Observe one query covering ``[start, end)`` on the audio clock.
 
@@ -1194,6 +1304,12 @@ class AttentionTimestampTracker:
             indices = [_index(index, 'token_indices') for index in token_indices]
         if len(values) != len(indices) or len(set(indices)) != len(indices):
             raise ValueError('probabilities and distinct token_indices must have matching lengths')
+        if blank_probability is not None:
+            blank_probability = _probability_setting(blank_probability, 'blank_probability')
+            if all(math.isfinite(value) and 0 <= value <= 1 for value in values) and (
+                math.fsum(values) + blank_probability > 1 + 1e-5
+            ):
+                raise ValueError('Text and blank probabilities must sum to at most one')
         if end == start:
             return []
         event_start = len(self._events)
@@ -1204,6 +1320,7 @@ class AttentionTimestampTracker:
             token_indices=[index for _, index in visible] if visible else [],
             start=start,
             end=end,
+            blank_probability=blank_probability,
         )
         assignments = self._consume_decisions(decisions)
         if self.record_frames:
@@ -1217,6 +1334,7 @@ class AttentionTimestampTracker:
         starts: Iterable[float],
         ends: Iterable[float],
         token_indices: Iterable[int] | None = None,
+        blank_probabilities: Iterable[float] | None = None,
     ) -> list[dict]:
         """Consume a chunk of queries with the same registered text-key mapping.
 
@@ -1227,10 +1345,13 @@ class AttentionTimestampTracker:
         rows, starts, ends = list(probabilities), list(starts), list(ends)
         if len(rows) != len(starts) or len(rows) != len(ends):
             raise ValueError('Attention rows, starts and ends must have matching lengths')
+        blanks = [None] * len(rows) if blank_probabilities is None else list(blank_probabilities)
+        if len(blanks) != len(rows):
+            raise ValueError('Blank probabilities must match attention rows')
         token_indices = None if token_indices is None else list(token_indices)
         events = []
-        for row, start, end in zip(rows, starts, ends):
-            events.extend(self.update(row, start=start, end=end, token_indices=token_indices))
+        for row, start, end, blank in zip(rows, starts, ends, blanks):
+            events.extend(self.update(row, start=start, end=end, token_indices=token_indices, blank_probability=blank))
         return events
 
     def snapshot(self) -> list[dict]:
@@ -1367,11 +1488,15 @@ class AttentionTimestampTracker:
                         decision['emitted_at'],
                         decision['margin'],
                         decision['text_attention_mass'],
+                        blank_probability=decision.get('blank_probability'),
+                        blank=decision.get('blank', False),
                     )
                 )
         return assignments
 
-    def _frame_assignment(self, candidate, start, end, emitted_at, margin, text_mass):
+    def _frame_assignment(
+        self, candidate, start, end, emitted_at, margin, text_mass, blank_probability=None, blank=False
+    ):
         index = candidate[0] if candidate is not None else None
         token = self._tokens[index] if index is not None else None
         probability = candidate[1] if candidate is not None else None
@@ -1390,7 +1515,8 @@ class AttentionTimestampTracker:
             'forced': forced,
             'text_attention_mass': text_mass,
             'margin': margin if candidate is not None else None,
-            'status': 'aligned' if candidate is not None else 'unaligned',
+            'status': 'blank' if blank else 'aligned' if candidate is not None else 'unaligned',
+            **({'blank_probability': blank_probability} if blank_probability is not None else {}),
         }
 
     def _record_frame(self, assignments, start, end):
@@ -1504,6 +1630,7 @@ class StreamingAttentionPathDecoder:
         min_confidence: float = 0.0,
         min_text_mass: float = 0.0,
         min_margin: float = 0.0,
+        blank_threshold: float | None = None,
     ) -> None:
         self.skip_penalty = _nonnegative_setting(skip_penalty, 'skip_penalty')
         if not isinstance(force_progress, bool):
@@ -1513,6 +1640,9 @@ class StreamingAttentionPathDecoder:
         self.min_confidence = _probability_setting(min_confidence, 'min_confidence')
         self.min_text_mass = _probability_setting(min_text_mass, 'min_text_mass')
         self.min_margin = _probability_setting(min_margin, 'min_margin')
+        self.blank_threshold = (
+            None if blank_threshold is None else _probability_setting(blank_threshold, 'blank_threshold')
+        )
         self._known_indices = set()
         self._last_index = None
         self._peak_current_support = 0.0
@@ -1527,6 +1657,7 @@ class StreamingAttentionPathDecoder:
         start: float,
         end: float,
         token_indices: Iterable[int] | None = None,
+        blank_probability: float | None = None,
     ) -> list[dict]:
         if self._duration is not None:
             raise ValueError('The attention path is already finalized')
@@ -1539,6 +1670,14 @@ class StreamingAttentionPathDecoder:
         )
         if len(values) != len(indices) or len(set(indices)) != len(indices):
             raise ValueError('probabilities and distinct token_indices must have matching lengths')
+        if blank_probability is not None:
+            blank_probability = _probability_setting(blank_probability, 'blank_probability')
+            if all(math.isfinite(value) and 0 <= value <= 1 for value in values) and (
+                math.fsum(values) + blank_probability > 1 + 1e-5
+            ):
+                raise ValueError('Text and blank probabilities must sum to at most one')
+        if self.blank_threshold is None:
+            blank_probability = None
         if end == start:
             return []
         self._last_end = end
@@ -1550,6 +1689,12 @@ class StreamingAttentionPathDecoder:
         observed = dict(zip(indices, values)) if valid else {}
         self._known_indices.update(observed)
         text_mass = math.fsum(observed.values())
+        if (
+            blank_probability is not None
+            and blank_probability >= self.blank_threshold
+            and blank_probability >= max(observed.values(), default=0.0)
+        ):
+            return [self._decision(None, observed, start, end, end, blank_probability=blank_probability, blank=True)]
         eligible = {
             index for index, probability in observed.items() if probability > 0 and probability >= self.min_confidence
         }
@@ -1566,7 +1711,7 @@ class StreamingAttentionPathDecoder:
         current_rank = ranks[self._last_index] if self._last_index is not None else -1
         emissions = {index: observed[index] for index in eligible if ranks[index] >= current_rank}
         if not emissions:
-            return [self._decision(None, observed, start, end, end)]
+            return [self._decision(None, observed, start, end, end, blank_probability=blank_probability)]
         selected = max(
             emissions,
             key=lambda index: (
@@ -1606,6 +1751,7 @@ class StreamingAttentionPathDecoder:
                 end if offset == len(assigned) - 1 else start + (offset + 1) * step,
                 end,
                 forced=forced,
+                blank_probability=blank_probability,
             )
             for offset, index in enumerate(assigned)
         ]
@@ -1626,7 +1772,7 @@ class StreamingAttentionPathDecoder:
         return []
 
     @staticmethod
-    def _decision(index, probabilities, start, end, emitted_at, forced=False):
+    def _decision(index, probabilities, start, end, emitted_at, forced=False, blank_probability=None, blank=False):
         probability = probabilities.get(index, 0.0) if index is not None else 0.0
         alternatives = [p for key, p in probabilities.items() if key != index]
         return {
@@ -1638,6 +1784,7 @@ class StreamingAttentionPathDecoder:
             'start': start,
             'end': end,
             'emitted_at': emitted_at,
+            **({'blank_probability': blank_probability, 'blank': blank} if blank_probability is not None else {}),
         }
 
 
@@ -1932,6 +2079,7 @@ def resolve_timestamp_config(config: Mapping[str, Any] | None = None) -> dict[st
         progress_threshold=0.5,
         skip_penalty=6.0,
         retain_frame_history=True,
+        blank_threshold=None,
     )
     if config is not None and not isinstance(config, Mapping):
         raise ValueError('timestamp_config must be a mapping')
@@ -1991,6 +2139,7 @@ class StreamingTimestampSession:
         self._frame_history = [[] for _ in range(batch_size)]
         self._frame_counts = [0] * batch_size
         self._raw_attention = None
+        self._raw_blank = None
         self._uses_readout = False
         self._composition_cache = {}
         self._encoder_cache = {}
@@ -1998,6 +2147,7 @@ class StreamingTimestampSession:
     def begin_step(self) -> None:
         """Clear the previous query before a new decoding step begins."""
         self._raw_attention = None
+        self._raw_blank = None
 
     def register_text(self, row: int, key_position: int, token_id: int, token: str | None = None) -> None:
         """Register a source token occurrence at its current decoder key position."""
@@ -2017,6 +2167,8 @@ class StreamingTimestampSession:
     def reset_turn(self, row: int) -> None:
         """Finalize a response and start its next source-token sequence."""
         self._validate_row(row)
+        if self._raw_blank is not None:
+            self._raw_blank[row] = None
         for cache in (self._composition_cache, self._encoder_cache):
             for key in tuple(cache):
                 if key[0] == row:
@@ -2085,12 +2237,16 @@ class StreamingTimestampSession:
             raise ValueError('Each timestamp readout turn requires one probability matrix')
         length = max((int(turn.key_positions.max()) + 1 for turn in request.turns), default=0)
         raw = torch.zeros(self.batch_size, length)
+        blanks = [None] * self.batch_size if self.config['blank_threshold'] is not None else None
         for turn, values in zip(request.turns, probabilities):
             self._validate_row(turn.batch_index)
             if values.shape != (1, turn.key_positions.numel() + 1):
                 raise ValueError('Streaming readout must contain one current query and a final blank class')
             raw[turn.batch_index, turn.key_positions.cpu()] = values[0, :-1].detach().float().cpu()
+            if blanks is not None:
+                blanks[turn.batch_index] = float(values[0, -1].detach().float().cpu())
         self._raw_attention = raw
+        self._raw_blank = blanks
         self._uses_readout = True
 
     def observe_attention(
@@ -2106,6 +2262,7 @@ class StreamingTimestampSession:
         text attention is never renormalized independently of other channels.
         """
         head = self.config['head']
+        self._raw_blank = None
         if head >= query.size(1):
             raise ValueError('timestamp_config.head is outside the main-backbone attention heads')
         q = query[: self.batch_size, head, -1:, :].detach().float()
@@ -2152,6 +2309,7 @@ class StreamingTimestampSession:
         for row, count in intervals:
             self.observe_row(row, frame_start, count)
         self._raw_attention = None
+        self._raw_blank = None
 
     def observe_row(self, row: int, frame_start: int, valid_frames: int) -> None:
         """Record one emitted audio interval on the absolute unstacked codec grid."""
@@ -2171,6 +2329,7 @@ class StreamingTimestampSession:
             token_indices=[index for index, _ in positions],
             start=(frame_start - self._origins[row]) * self.codec_frame_seconds,
             end=(self._ends[row] - self._origins[row]) * self.codec_frame_seconds,
+            **({'blank_probability': self._raw_blank[row]} if self._raw_blank is not None else {}),
         )
         self._collect(row, turn)
         for record in turn['tracker'].drain_frames():
@@ -3188,3 +3347,90 @@ if triton is not None:
         numerator = tl.load(Norm + tl.num_programs(0) + pid)
         gradient = (tl.exp(score - denominator) - tl.exp(weighted - numerator)) * tl.load(GradLoss)
         tl.store(GradS + pid * K + offsets, tl.where(valid, gradient, 0.0), offsets < K)
+
+
+def _blank_alignment_loss(probabilities, request):
+    prototype = probabilities[0] if probabilities else torch.zeros(())
+    zero = prototype.sum() * 0.0
+    frame_sum = monotonic_sum = weighted_monotonic_sum = count = correct = text_mass = zero
+    true_blank = predicted_blank = target_blank = blank_frames = invalid_paths = zero
+    for values, turn, targets in zip(probabilities, request.turns, request.blank_alignment):
+        if values.shape != (turn.query_positions.numel(), turn.key_positions.numel() + 1):
+            raise ValueError('Readout probabilities must match requested query and text counts')
+        masks = build_blank_alignment_targets(turn, targets)
+        masks = {key: value.to(values.device) for key, value in masks.items()}
+        spans = targets.word_spans.to(device=values.device, dtype=torch.long)
+        prefix = F.pad(values[:, :-1].float().cumsum(-1), (1, 0))
+        words = (prefix[:, spans[:, 1]] - prefix[:, spans[:, 0]]).clamp_min(0)
+        visible = (
+            turn.key_positions.to(values.device)[spans[:, 0]][None] <= turn.query_positions.to(values.device)[:, None]
+        )
+        valid = (values.sum(-1) > 0) & (masks['blank_mask'] | (masks['word_mask'] & visible).any(-1))
+        selected_words = words * masks['word_mask']
+        selected_blank = values[:, -1:].float() * masks['blank_mask'][:, None]
+        selected = torch.cat((selected_blank, selected_words), -1)
+        mass = selected.sum(-1)
+        frame_sum = frame_sum - mass.clamp_min(torch.finfo(torch.float32).tiny).log().masked_fill(~valid, 0).sum()
+        count = count + valid.sum()
+        raw = torch.cat((values[:, -1:].float(), words), -1)
+        prediction = raw.detach().argmax(-1)
+        allowed = torch.cat((masks['blank_mask'][:, None], masks['word_mask']), -1)
+        correct = correct + (allowed.gather(-1, prediction[:, None]).squeeze(-1) & valid).sum()
+        text_mass = text_mass + values[:, :-1].sum(-1).masked_fill(~valid, 0).sum()
+        labelled = (masks['frame_targets'] >= 0) & valid
+        target = masks['frame_targets'] == 0
+        predicted = prediction == 0
+        true_blank = true_blank + (target & predicted & labelled).sum()
+        predicted_blank = predicted_blank + (predicted & labelled).sum()
+        target_blank = target_blank + (target & labelled).sum()
+        blank_frames = blank_frames + labelled.sum()
+        # OTHER retains excluded temporal-window mass rather than renormalizing it away.
+        other = (values.sum(-1, keepdim=True).float() - selected.sum(-1, keepdim=True)).clamp_min(0)
+        coarse = torch.cat((selected, other), -1)[valid]
+        monotonic, invalid = _blank_alignment_forward_sum(coarse, spans.size(0))
+        monotonic_sum = monotonic_sum + monotonic
+        weighted_monotonic_sum = weighted_monotonic_sum + targets.monotonic_loss_weight * monotonic
+        invalid_paths = invalid_paths + invalid
+    denominator = count.clamp_min(1)
+    precision = true_blank / predicted_blank.clamp_min(1)
+    recall = true_blank / target_blank.clamp_min(1)
+    return (frame_sum + weighted_monotonic_sum) / denominator, dict(
+        valid_frames=count.detach(),
+        accuracy=(correct / denominator).detach(),
+        text_mass=(text_mass / denominator).detach(),
+        frame_loss=(frame_sum / denominator).detach(),
+        monotonic_loss=(monotonic_sum / denominator).detach(),
+        monotonic_loss_weighted=(weighted_monotonic_sum / denominator).detach(),
+        invalid_paths=invalid_paths.detach(),
+        blank_precision=precision.detach(),
+        blank_recall=recall.detach(),
+        blank_f1=(2 * precision * recall / (precision + recall).clamp_min(torch.finfo(torch.float32).tiny)).detach(),
+        blank_true_positives=true_blank.detach(),
+        blank_predicted_frames=predicted_blank.detach(),
+        blank_target_frames=target_blank.detach(),
+        blank_supervised_frames=blank_frames.detach(),
+    )
+
+
+def _blank_alignment_forward_sum(probabilities, words):
+    """Score ordered occurrence paths; a detached hard-mask probe rejects bad timing.
+
+    The differentiable CTC pass uses a normalized numerical floor, preventing
+    undefined gradients at exact-zero emissions. Mask-infeasible turns contribute
+    finite graph-connected zero and are counted, rather than aborting training.
+    """
+    frames = probabilities.size(0)
+    if not frames:
+        return probabilities.sum() * 0.0, probabilities.new_tensor(float(words > 0))
+    probabilities = probabilities / probabilities.sum(-1, keepdim=True).clamp_min(torch.finfo(torch.float32).tiny)
+    labels = torch.arange(1, words + 1, device=probabilities.device)
+    lengths = torch.tensor([frames], dtype=torch.long)
+    target_lengths = torch.tensor([words], dtype=torch.long)
+    with torch.no_grad():
+        hard = probabilities.detach().log()[:, None]
+        feasible = torch.isfinite(
+            F.ctc_loss(hard, labels, lengths, target_lengths, blank=0, reduction='sum', zero_infinity=False)
+        )
+    safe = F.log_softmax(probabilities.clamp_min(torch.finfo(torch.float32).tiny).log(), -1)[:, None]
+    loss = F.ctc_loss(safe, labels, lengths, target_lengths, blank=0, reduction='sum', zero_infinity=True)
+    return torch.where(feasible, loss, safe.sum() * 0.0), (~feasible).to(probabilities.dtype)

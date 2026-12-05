@@ -12,14 +12,209 @@ from nemo.collections.tts.modules.attention_alignment import (
     AttentionAlignmentTurn,
     AttentionReadout,
     AttentionReadoutRequest,
+    BlankAlignmentTargets,
     StreamingTimestampSession,
     _alignment_chunk,
     attention_readout_loss,
+    build_blank_alignment_targets,
     build_token_timestamps,
     collect_attention_readout,
 )
 
 pytestmark = pytest.mark.unit
+
+
+def _blank_request(queries=range(20), spans=((0, 2), (2, 4)), times=((3.0, 7.0), (13.0, 17.0)), **settings):
+    queries = torch.tensor(list(queries), dtype=torch.long)
+    count = max((end for _, end in spans), default=0)
+    turn = AttentionAlignmentTurn(0, queries, torch.arange(count), torch.zeros_like(queries))
+    targets = BlankAlignmentTargets(
+        torch.tensor(spans, dtype=torch.long).reshape(-1, 2),
+        torch.tensor(times, dtype=torch.float64).reshape(-1, 2),
+        **settings,
+    )
+    return AttentionReadoutRequest([turn], blank_alignment=(targets,))
+
+
+def test_blank_targets_preserve_raw_speech_bounds_and_guard_long_pauses():
+    request = _blank_request()
+    masks = build_blank_alignment_targets(request.turns[0], request.blank_alignment[0])
+    assert masks['confident_blank'].nonzero().flatten().tolist() == [0, 1, 8, 9, 10, 11, 18, 19]
+    assert (masks['frame_targets'] == 1).nonzero().flatten().tolist() == [4, 5]
+    assert (masks['frame_targets'] == 2).nonzero().flatten().tolist() == [14, 15]
+    assert not masks['word_mask'][8:12].any()
+    assert not masks['blank_mask'][[4, 5, 14, 15]].any()
+    assert masks['frame_targets'][[2, 3, 6, 7, 12, 13, 16, 17]].eq(-100).all()
+
+
+def test_blank_targets_keep_short_gaps_ambiguous_and_respect_the_delayed_grid():
+    request = _blank_request(queries=range(10), times=((1.0, 4.0), (6.0, 9.0)))
+    turn, targets = request.turns[0], request.blank_alignment[0]
+    expected = build_blank_alignment_targets(turn, targets)
+    assert not expected['confident_blank'].any()
+    assert expected['word_mask'][4:6, 0].all() and expected['blank_mask'][4:6].all()
+    shifted_turn = replace(turn, query_positions=turn.query_positions + 100)
+    shifted_targets = replace(targets, word_times=targets.word_times + 100)
+    actual = build_blank_alignment_targets(shifted_turn, shifted_targets)
+    for name, values in expected.items():
+        torch.testing.assert_close(actual[name], values, rtol=0, atol=0)
+
+
+def test_blank_and_monotonic_losses_penalize_advancing_during_a_long_silence():
+    request = _blank_request()
+    masks = build_blank_alignment_targets(request.turns[0], request.blank_alignment[0])
+    probabilities = torch.full((20, 5), 0.01)
+    probabilities[torch.arange(20), torch.where(torch.arange(20) < 10, 0, 2)] = 0.96
+    probabilities[masks['confident_blank']] = torch.tensor([0.01, 0.01, 0.01, 0.01, 0.96])
+    good_loss, metrics = attention_readout_loss((probabilities,), request)
+    assert metrics['blank_precision'] == metrics['blank_recall'] == metrics['blank_f1'] == 1
+    assert metrics['blank_target_frames'] == 8 and metrics['invalid_paths'] == 0
+    wrong = probabilities.clone()
+    wrong[8:12] = torch.tensor([0.01, 0.01, 0.96, 0.01, 0.01])
+    logits = wrong.log().requires_grad_()
+    bad_loss, bad_metrics = attention_readout_loss((logits.softmax(-1),), request)
+    assert bad_loss > good_loss and bad_metrics['monotonic_loss'] > metrics['monotonic_loss']
+    bad_loss.backward()
+    assert torch.isfinite(logits.grad).all()
+    assert logits.grad[8:12, -1].lt(0).all()
+    assert logits.grad[8:12, 2].gt(0).all()
+
+
+def test_blank_loss_retains_other_mass_in_the_monotonic_normalization():
+    request = _blank_request(queries=[0], spans=((0, 1),), times=((0.0, 1.0),), boundary_tolerance_frames=0)
+    request.turns[0].key_positions = torch.tensor([0, 1])
+    values = torch.tensor([[0.25, 0.5, 0.25]], requires_grad=True)
+    loss, metrics = attention_readout_loss((values,), request)
+    expected = -values[0, 0].log()
+    torch.testing.assert_close(metrics['frame_loss'], expected.detach())
+    torch.testing.assert_close(metrics['monotonic_loss'], expected.detach())
+    torch.testing.assert_close(loss, 2 * expected)
+    loss.backward()
+    assert torch.isfinite(values.grad).all()
+
+
+def test_monotonic_classes_distinguish_repeated_word_occurrences_without_extra_blank_frames():
+    request = _blank_request(
+        queries=[0, 1], spans=((0, 1), (1, 2)), times=((0.0, 1.0), (1.0, 2.0)), boundary_tolerance_frames=0
+    )
+    values = torch.tensor([[0.98, 0.01, 0.01], [0.01, 0.98, 0.01]], requires_grad=True)
+    loss, metrics = attention_readout_loss((values,), request)
+    assert metrics['invalid_paths'] == 0 and loss < 0.1
+    loss.backward()
+    assert torch.isfinite(values.grad).all()
+
+
+def test_blank_word_groups_leave_the_distribution_inside_each_bpe_span_flexible():
+    request = _blank_request(queries=[0, 1], times=((0.0, 1.0), (1.0, 2.0)), boundary_tolerance_frames=0)
+    request.turns[0].query_positions += 5
+    request.blank_alignment[0].word_times += 5
+    first = torch.tensor([[0.95, 0.02, 0.01, 0.01, 0.01], [0.01, 0.01, 0.95, 0.02, 0.01]])
+    second = first[:, [1, 0, 3, 2, 4]]
+    expected, _ = attention_readout_loss((first,), request)
+    actual, _ = attention_readout_loss((second,), request)
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+
+
+def test_long_blank_intervals_have_finite_loss_and_gradients():
+    request = _blank_request(queries=range(412), times=((0.0, 4.0), (404.0, 408.0)))
+    values = torch.full((412, 5), 0.01)
+    values[:, -1] = 0.96
+    values[:4] = torch.tensor([0.96, 0.01, 0.01, 0.01, 0.01])
+    values[404:408] = torch.tensor([0.01, 0.01, 0.96, 0.01, 0.01])
+    values.requires_grad_()
+    loss, metrics = attention_readout_loss((values,), request)
+    assert torch.isfinite(loss) and metrics['blank_target_frames'] > 390 and metrics['invalid_paths'] == 0
+    loss.backward()
+    assert torch.isfinite(values.grad).all()
+
+
+@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
+def test_blank_alignment_trains_the_readout_with_detached_backbone_inputs(dtype):
+    torch.manual_seed(226)
+    head = _causal_head().to(dtype)
+    inputs = [
+        (
+            torch.randn(1, 2, 12, 4, dtype=dtype, requires_grad=True),
+            torch.randn(1, 2, 12, 4, dtype=dtype, requires_grad=True),
+        )
+        for _ in range(2)
+    ]
+    request = _encoder_request(range(4, 12), observations=range(12))
+    targets = BlankAlignmentTargets(
+        torch.tensor([[0, 1], [1, 2]]), torch.tensor([[4.0, 5.0], [10.0, 12.0]]), boundary_tolerance_frames=0
+    )
+    request = replace(request, blank_alignment=(targets,))
+    evidence = torch.cat([collect_attention_readout(q, k, request)[0] for q, k in inputs])
+    probabilities = head((evidence,), request)
+    loss, metrics = attention_readout_loss(probabilities, request)
+    assert loss.dtype == torch.float32 and torch.isfinite(loss) and metrics['invalid_paths'] == 0
+    loss.backward()
+    assert all(value.grad is None for pair in inputs for value in pair)
+    assert all(parameter.grad is not None and torch.isfinite(parameter.grad).all() for parameter in head.parameters())
+    assert head.up.weight.grad.abs().sum() > 0
+    assert head.blank_bias.grad.abs() > 0
+
+
+@pytest.mark.parametrize('kind', ['outside_window', 'too_few_frames', 'unobserved'])
+def test_impossible_blank_alignment_paths_are_reported_with_finite_gradients(kind):
+    request = _blank_request(queries=[0] if kind == 'too_few_frames' else range(5))
+    if kind == 'outside_window':
+        request.blank_alignment[0].word_times += 100
+    values = (
+        torch.zeros(len(request.turns[0].query_positions), 5)
+        if kind == 'unobserved'
+        else torch.full((len(request.turns[0].query_positions), 5), 0.2)
+    )
+    values.requires_grad_()
+    loss, metrics = attention_readout_loss((values,), request)
+    assert torch.isfinite(loss) and metrics['invalid_paths'] == 1
+    assert metrics['monotonic_loss'] == 0
+    loss.backward()
+    assert torch.isfinite(values.grad).all()
+
+
+def test_blank_alignment_handles_empty_words_empty_observations_and_exact_zero_emissions():
+    empty_words = _blank_request(queries=range(4), spans=(), times=())
+    values = torch.ones(4, 1, requires_grad=True)
+    loss, metrics = attention_readout_loss((values,), empty_words)
+    assert loss == 0 and metrics['blank_recall'] == 1 and metrics['invalid_paths'] == 0
+    loss.backward()
+    assert torch.isfinite(values.grad).all()
+    empty_rows = _blank_request(queries=[])
+    empty = torch.zeros(0, 5, requires_grad=True)
+    loss, metrics = attention_readout_loss((empty,), empty_rows)
+    assert loss == 0 and metrics['valid_frames'] == 0 and metrics['invalid_paths'] == 1
+    loss.backward()
+    assert empty.grad is not None
+
+
+def test_disabled_blank_alignment_preserves_original_span_loss_and_gradients_exactly():
+    turn = AttentionAlignmentTurn(0, torch.tensor([5, 6]), torch.arange(4), torch.tensor([0, 2]), torch.tensor([2, 4]))
+    request = AttentionReadoutRequest([turn])
+    first = torch.tensor([[0.2, 0.3, 0.1, 0.1, 0.3], [0.1, 0.1, 0.2, 0.3, 0.3]], requires_grad=True)
+    second = first.detach().clone().requires_grad_()
+    expected = -(first[0, :2].sum().log() + first[1, 2:4].sum().log()) / 2
+    actual, _ = attention_readout_loss((second,), replace(request, blank_alignment=()))
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    expected.backward()
+    actual.backward()
+    torch.testing.assert_close(first.grad, second.grad, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    'setting,value',
+    [
+        ('boundary_tolerance_frames', -1),
+        ('boundary_tolerance_frames', True),
+        ('min_silence_frames', 0),
+        ('min_silence_frames', 1.5),
+        ('monotonic_loss_weight', float('nan')),
+        ('monotonic_loss_weight', -1),
+    ],
+)
+def test_blank_alignment_target_settings_are_validated(setting, value):
+    with pytest.raises(ValueError, match='Blank-alignment'):
+        _blank_request(**{setting: value})
 
 
 def _causal_head(chunk=128, **kwargs):

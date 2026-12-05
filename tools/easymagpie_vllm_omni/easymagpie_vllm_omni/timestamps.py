@@ -318,6 +318,7 @@ class StreamingAlignmentDecoder:
                 token_indices=packet['token_indices'],
                 start=self._codec_frames * seconds,
                 end=(self._codec_frames + count) * seconds,
+                **({'blank_probability': packet['blank_probability']} if 'blank_probability' in packet else {}),
             )
             self._codec_frames += count
         events = self.tracker.drain_events()

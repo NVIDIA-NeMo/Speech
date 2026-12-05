@@ -45,6 +45,11 @@ from nemo.collections.asr.inference.utils.pipeline_utils import (
 from nemo.collections.asr.inference.utils.progressbar import ProgressBar
 from nemo.collections.asr.inference.utils.text_segment import TextSegment
 from nemo.collections.asr.parts.utils.prompt_language_utils import resolve_prompt_index
+from nemo.collections.asr.parts.utils.streaming_utils import (
+    samples_to_frames,
+    seconds_to_samples,
+    window_stride_to_samples,
+)
 from nemo.collections.common.tokenizers.tokenizer_spec import TokenizerSpec
 
 if TYPE_CHECKING:
@@ -408,33 +413,50 @@ class BasePipeline(PipelineInterface):
         self.nmt_model = nmt_model
         self.nmt_enabled = nmt_model is not None
 
-    def init_buffer_size_in_samples(self) -> None:
+    def init_exact_frame_sizes(self, whole_frames: bool) -> None:
         """
-        Initialize the audio buffer size in samples for buffered streaming.
-        With exact frame counts, contexts that are whole model frames give a buffer of whole model frames, and the
-        feature buffer length matches the audio buffer.
+        Initialize the buffered streaming sizes for exact frame counts.
+        A context of n whole model frames gives exactly n frames, and a partial frame is rounded up.
+        Args:
+            whole_frames: (bool) Whether to round every context up to whole model frames.
         """
         check_existance_of_required_attributes(
             self,
             [
-                'exact_frame_counts',
                 'sample_rate',
                 'window_stride',
-                'buffer_size_in_secs',
+                'subsampling_factor',
                 'left_padding_size',
                 'chunk_size',
                 'right_padding_size',
             ],
         )
-        if not self.exact_frame_counts:
-            self.buffer_size_in_samples = int(self.buffer_size_in_secs * self.sample_rate)
-            return
-        # Summing the contexts in seconds can land below a whole sample (0.08 + 0.56 + 0.72 s is 21759.99... samples).
-        self.buffer_size_in_samples = sum(
-            round(size_in_secs * self.sample_rate)
+        hop_length = window_stride_to_samples(self.window_stride, self.sample_rate)
+        self.samples_per_frame = hop_length * self.subsampling_factor
+        left, chunk, right = (
+            seconds_to_samples(size_in_secs, self.sample_rate)
             for size_in_secs in (self.left_padding_size, self.chunk_size, self.right_padding_size)
         )
-        self.expected_feature_buffer_len = self.buffer_size_in_samples // round(self.window_stride * self.sample_rate)
+        if whole_frames:
+            left, chunk, right = (
+                samples_to_frames(num_samples, self.samples_per_frame) * self.samples_per_frame
+                for num_samples in (left, chunk, right)
+            )
+
+        self.tokens_per_left_padding = samples_to_frames(left, self.samples_per_frame)
+        self.tokens_per_frame = samples_to_frames(chunk, self.samples_per_frame)
+        self.tokens_per_right_padding = samples_to_frames(right, self.samples_per_frame)
+        self.mid_delay = samples_to_frames(chunk + right, self.samples_per_frame)
+        self.tokens_per_left_padding_float = left / self.samples_per_frame
+        self.tokens_per_frame_float = chunk / self.samples_per_frame
+        self.tokens_per_right_padding_float = right / self.samples_per_frame
+
+        self.left_padding_size = left / self.sample_rate
+        self.chunk_size = chunk / self.sample_rate
+        self.right_padding_size = right / self.sample_rate
+        self.buffer_size_in_samples = left + chunk + right
+        self.buffer_size_in_secs = self.buffer_size_in_samples / self.sample_rate
+        self.expected_feature_buffer_len = self.buffer_size_in_samples // hop_length
 
     def padding_samples_to_frames(self, num_samples: int | Tensor) -> int:
         """
@@ -445,7 +467,7 @@ class BasePipeline(PipelineInterface):
             (int) Number of model frames.
         """
         if self.exact_frame_counts:
-            return int(num_samples) // round(self.model_stride_in_secs * self.sample_rate)
+            return int(num_samples) // self.samples_per_frame
         return int(num_samples / self.sample_rate / self.model_stride_in_secs)
 
     def init_bufferer_for_buffered_streaming(self) -> None:

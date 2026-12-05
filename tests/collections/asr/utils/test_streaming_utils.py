@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import math
 from types import SimpleNamespace
 
 import pytest
@@ -22,7 +21,12 @@ import torch
 from nemo.collections.asr.models import EncDecCTCModel
 from nemo.collections.asr.parts.preprocessing.features import ZERO_LEVEL_SPEC_DB_VAL
 from nemo.collections.asr.parts.utils import streaming_utils
-from nemo.collections.asr.parts.utils.streaming_utils import CacheAwareStreamingAudioBuffer, ceil_seconds_to_frames
+from nemo.collections.asr.parts.utils.streaming_utils import (
+    CacheAwareStreamingAudioBuffer,
+    samples_to_frames,
+    seconds_to_samples,
+    window_stride_to_samples,
+)
 
 
 def _make_streaming_buffer(stream_lengths, pre_encode_cache_size=3):
@@ -160,9 +164,14 @@ def test_diar_view_normalization_uses_real_ragged_lengths(
     assert diar_normalization_lengths == list(expected_diar_normalization_lengths)
 
 
-class TestCeilSecondsToFrames:
-    # The stride of an 8x subsampling model with a 10 ms window stride, computed as get_model_stride() does.
-    MODEL_STRIDE_IN_SECS = 0.01 * 8
+class TestExactFrameCounts:
+    # An 8x subsampling model with a 10 ms window stride at 16 kHz.
+    SAMPLE_RATE = 16000
+    SUBSAMPLING_FACTOR = 8
+
+    def _frames(self, seconds: float) -> int:
+        samples_per_frame = window_stride_to_samples(0.01, self.SAMPLE_RATE) * self.SUBSAMPLING_FACTOR
+        return samples_to_frames(seconds_to_samples(seconds, self.SAMPLE_RATE), samples_per_frame)
 
     @pytest.mark.unit
     @pytest.mark.parametrize(
@@ -170,22 +179,28 @@ class TestCeilSecondsToFrames:
         [(0.0, 0), (0.08, 1), (0.56, 7), (1.12, 14), (2.24, 28), (4.48, 56), (5.6, 70), (8.88, 111)],
     )
     def test_whole_frames_give_exactly_that_many_frames(self, seconds, expected_frames):
-        assert ceil_seconds_to_frames(seconds, self.MODEL_STRIDE_IN_SECS, exact_frame_counts=True) == expected_frames
+        assert self._frames(seconds) == expected_frames
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("seconds", [0.0, 0.08, 0.56, 1.12, 2.24, 4.48, 5.6, 8.88])
-    def test_without_exact_frame_counts_matches_ceil(self, seconds):
-        expected_frames = math.ceil(seconds / self.MODEL_STRIDE_IN_SECS)
-        assert ceil_seconds_to_frames(seconds, self.MODEL_STRIDE_IN_SECS, exact_frame_counts=False) == expected_frames
-
-    @pytest.mark.unit
-    @pytest.mark.parametrize("exact_frame_counts", [False, True])
     @pytest.mark.parametrize("seconds, expected_frames", [(0.001, 1), (0.081, 2), (0.5, 7), (0.57, 8)])
-    def test_partial_frame_rounds_up(self, seconds, expected_frames, exact_frame_counts):
-        assert ceil_seconds_to_frames(seconds, self.MODEL_STRIDE_IN_SECS, exact_frame_counts) == expected_frames
+    def test_partial_frame_rounds_up(self, seconds, expected_frames):
+        assert self._frames(seconds) == expected_frames
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("offset_in_frames, expected_frames", [(1e-9, 7), (-1e-9, 7), (1e-5, 8)])
-    def test_only_offsets_within_tolerance_count_as_whole_frames(self, offset_in_frames, expected_frames):
-        seconds = (7 + offset_in_frames) * self.MODEL_STRIDE_IN_SECS
-        assert ceil_seconds_to_frames(seconds, self.MODEL_STRIDE_IN_SECS, exact_frame_counts=True) == expected_frames
+    def test_contexts_add_up_to_whole_samples(self):
+        # 0.08 + 0.56 + 0.72 s is 21759.99... samples when summed in seconds.
+        assert sum(seconds_to_samples(seconds, self.SAMPLE_RATE) for seconds in (0.08, 0.56, 0.72)) == 21760
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "window_stride, sample_rate, expected_samples",
+        [(0.01, 16000, 160), (0.01, 8000, 80), (0.0125, 16000, 200), (0.03, 16000, 480), (0.01, 44100, 441)],
+    )
+    def test_window_stride_in_whole_samples(self, window_stride, sample_rate, expected_samples):
+        assert window_stride_to_samples(window_stride, sample_rate) == expected_samples
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("window_stride, sample_rate", [(0.01, 22050), (0.0125, 44100)])
+    def test_window_stride_of_partial_samples_raises(self, window_stride, sample_rate):
+        with pytest.raises(ValueError, match="not a whole number of samples"):
+            window_stride_to_samples(window_stride, sample_rate)

@@ -36,6 +36,7 @@ def _buffered_pipeline(
     right_padding_size: float,
     stateful: bool | None = None,
     exact_frame_counts: bool | None = None,
+    sample_rate: int | None = None,
 ):
     cfg = OmegaConf.load(CONFIG_DIR / f"buffered_{decoding_type}.yaml")
     cfg.asr.model_name = HYBRID_MODEL
@@ -46,6 +47,8 @@ def _buffered_pipeline(
     cfg.streaming.right_padding_size = right_padding_size
     if stateful is not None:
         cfg.streaming.stateful = stateful
+    if sample_rate is not None:
+        cfg.streaming.sample_rate = sample_rate
     if exact_frame_counts is None:
         # A configuration written before the option existed.
         del cfg.streaming.exact_frame_counts
@@ -111,6 +114,23 @@ def test_shipped_contexts_keep_their_frame_counts(decoding_type, stateful, exact
     assert cfg.exact_frame_counts is False
     assert (pipeline.tokens_per_frame, pipeline.mid_delay) == (60, 80)
     assert pipeline.expected_feature_buffer_len == 800
+
+
+@pytest.mark.with_downloads
+@pytest.mark.unit
+@pytest.mark.parametrize("decoding_type, stateful", PIPELINES)
+def test_exact_frame_counts_reject_a_window_stride_of_partial_samples(decoding_type, stateful):
+    # A 10 ms window stride is 220.5 samples at 22.05 kHz.
+    with pytest.raises(ValueError, match="not a whole number of samples"):
+        _buffered_pipeline(
+            decoding_type,
+            left_padding_size=5.6,
+            chunk_size=0.56,
+            right_padding_size=0.56,
+            stateful=stateful,
+            exact_frame_counts=True,
+            sample_rate=22050,
+        )
 
 
 @pytest.mark.with_downloads

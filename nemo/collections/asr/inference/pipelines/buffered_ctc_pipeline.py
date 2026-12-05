@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 import torch
@@ -37,7 +38,6 @@ from nemo.collections.asr.inference.utils.pipeline_utils import (
     normalize_features,
     normalize_log_probs,
 )
-from nemo.collections.asr.parts.utils.streaming_utils import ceil_seconds_to_frames
 
 if TYPE_CHECKING:
     from nemo.collections.asr.inference.itn.inverse_normalizer import AlignmentPreservingInverseNormalizer
@@ -87,14 +87,17 @@ class BufferedCTCPipeline(BasePipeline):
         self.chunk_size = cfg.streaming.chunk_size
         self.left_padding_size = cfg.streaming.left_padding_size
         self.right_padding_size = cfg.streaming.right_padding_size
-        self.buffer_size_in_secs = self.chunk_size + self.left_padding_size + self.right_padding_size
-        self.expected_feature_buffer_len = int(self.buffer_size_in_secs / self.window_stride)
-        self.tokens_per_frame_float = self.chunk_size / self.model_stride_in_secs
-        stride, exact = self.model_stride_in_secs, self.exact_frame_counts
-        self.tokens_per_frame = ceil_seconds_to_frames(self.chunk_size, stride, exact)
-        self.initial_delay = (self.left_padding_size + self.right_padding_size) / self.model_stride_in_secs
-        self.mid_delay = ceil_seconds_to_frames(self.chunk_size + self.right_padding_size, stride, exact)
-        self.init_buffer_size_in_samples()
+        if self.exact_frame_counts:
+            self.init_exact_frame_sizes(whole_frames=False)
+            self.initial_delay = self.tokens_per_left_padding_float + self.tokens_per_right_padding_float
+        else:
+            self.buffer_size_in_secs = self.chunk_size + self.left_padding_size + self.right_padding_size
+            self.expected_feature_buffer_len = int(self.buffer_size_in_secs / self.window_stride)
+            self.tokens_per_frame_float = self.chunk_size / self.model_stride_in_secs
+            self.tokens_per_frame = math.ceil(self.tokens_per_frame_float)
+            self.initial_delay = (self.left_padding_size + self.right_padding_size) / self.model_stride_in_secs
+            self.mid_delay = math.ceil((self.chunk_size + self.right_padding_size) / self.model_stride_in_secs)
+            self.buffer_size_in_samples = int(self.buffer_size_in_secs * self.sample_rate)
 
         self.stop_history_eou_in_milliseconds = cfg.endpointing.stop_history_eou
         self.residue_tokens_at_end = cfg.endpointing.residue_tokens_at_end

@@ -1812,6 +1812,13 @@ optional ``lang``):
     })
     pq.write_table(table, "shard_000.parquet")  # row-group stats kept by default
 
+The ``audio`` column must hold encoded audio bytes (or a struct with a
+``bytes`` field). ``text`` is optional: a missing column or a null value gives
+no transcript. Malformed rows always raise: a missing ``audio`` column, null or
+non-bytes audio, or text that is not a string. Audio that fails to decode
+follows ``fault_tolerant_audio_loading``: ``true`` (default) skips the row with
+a warning, ``false`` raises. Random access by row index always raises.
+
 Once your manifests are written, build the indexed sidecars in one shot::
 
     python scripts/dataloading/build_indexes.py path/to/input_cfg.yaml
@@ -1939,6 +1946,8 @@ The two failure policies are independent and loader-wide:
 * ``fault_tolerant_audio_loading`` defaults to ``true`` and drops examples whose
   audio cannot be read, fetched, or decoded so training can continue past a
   small number of corrupt files. Set it to ``false`` for fail-fast diagnostics.
+  It also covers Parquet audio that fails to decode; malformed Parquet rows
+  always raise.
 
 For example, strict manifest/tar alignment with fault-tolerant audio loading is
 the default. To tolerate filtered JSONL manifests while still failing on a bad

@@ -37,6 +37,7 @@ import soundfile
 from cytoolz import groupby
 from lhotse import AudioSource, MonoCut, Recording, SupervisionSegment
 from lhotse.audio.backend import LibsndfileBackend
+from lhotse.audio.utils import AudioLoadingError
 from lhotse.cut import Cut
 from lhotse.dataset.dataloading import resolve_seed
 from lhotse.lazy import LazyIteratorChain, LazyJsonlIterator
@@ -1581,6 +1582,12 @@ class LazyParquetIterator(IteratorNode):
         indexed (bool): When True, enable O(1) random access via row-group lookup
             and graph-token checkpointing. Requires the parquet file to expose
             row-group statistics (the default for files written by pyarrow/pandas).
+        fault_tolerant_audio_loading (bool): What to do with a row whose audio
+            fails to decode. False (default) raises :class:`ParquetAudioDecodeError`;
+            True skips the row with a warning. Malformed rows always raise
+            :class:`ParquetRowError`. Random access (``__getitem__``) always raises.
+
+    A missing text column or a null text value gives a supervision with ``text=None``.
 
     Indexed mode reads one row group at a time on demand and caches the most
     recently used row group, so unshuffled or locality-friendly access patterns
@@ -1596,6 +1603,7 @@ class LazyParquetIterator(IteratorNode):
         lang_field: str = "lang",
         sampling_rate: int = 16000,
         indexed: bool = False,
+        fault_tolerant_audio_loading: bool = False,
     ) -> None:
         # SAFETY CHECK: Ensure pyarrow is actually installed
         if not HAVE_PYARROW:
@@ -1610,6 +1618,7 @@ class LazyParquetIterator(IteratorNode):
         self.lang_field = lang_field
         self.sampling_rate = sampling_rate
         self.indexed = indexed
+        self.fault_tolerant_audio_loading = fault_tolerant_audio_loading
         self._row_group_offsets: list[int] | None = None
         self._num_row_groups: int | None = None
         self._total_rows: int | None = None
@@ -1639,11 +1648,15 @@ class LazyParquetIterator(IteratorNode):
                 offsets = [0]
                 for i in range(parquet_file.num_row_groups):
                     offsets.append(offsets[-1] + parquet_file.metadata.row_group(i).num_rows)
-                self._row_group_offsets = offsets
-                self._num_row_groups = parquet_file.num_row_groups
-                self._total_rows = offsets[-1]
+                num_row_groups = parquet_file.num_row_groups
+                column_names = parquet_file.schema_arrow.names
         except Exception as e:
             raise RuntimeError(f"Failed to open Parquet file: {self.path}") from e
+        # Cache only after validation, so an invalid file fails on every call.
+        self._check_required_columns(column_names)
+        self._row_group_offsets = offsets
+        self._num_row_groups = num_row_groups
+        self._total_rows = offsets[-1]
 
     def _load_row_group(self, rg_idx: int) -> list[dict]:
         if self._cached_row_group_idx == rg_idx and self._cached_row_group is not None:
@@ -1664,24 +1677,58 @@ class LazyParquetIterator(IteratorNode):
                 return rg_idx, idx - offsets[rg_idx]
         raise IndexError(f"index {idx} out of range for parquet file with {self._total_rows} rows")
 
-    def _build_cut_from_row(self, row: dict, fallback_idx: int) -> Cut | None:
+    def _check_required_columns(self, column_names: list[str]) -> None:
+        if self.audio_field not in column_names:
+            raise ParquetRowError(
+                f"Parquet file {self.path} has no audio column '{self.audio_field}' (columns: {list(column_names)}). "
+                "Set 'audio_field' to the audio column."
+            )
+
+    def _build_cut_from_row(self, row: dict, fallback_idx: int, row_idx: int | None = None) -> Cut:
+        """Build a Cut from a row.
+
+        Raises :class:`ParquetRowError` for a malformed row and :class:`ParquetAudioDecodeError` for audio
+        that fails to decode. ``fallback_idx`` names the cut when the row has no ``id``. ``row_idx`` is the
+        row's position in the file, used in errors (defaults to ``fallback_idx``).
+        """
+        row_idx = fallback_idx if row_idx is None else row_idx
+        row_id = str(row.get("id", f"{Path(self.path).stem}_{fallback_idx}"))
         audio_data = row.get(self.audio_field)
         if isinstance(audio_data, dict) and "bytes" in audio_data:
             audio_bytes = audio_data["bytes"]
-        elif isinstance(audio_data, bytes):
-            audio_bytes = audio_data
         else:
-            logging.warning(f"Skipping row {fallback_idx}: Audio column '{self.audio_field}' format unrecognized.")
-            return None
+            audio_bytes = audio_data
+        if _is_null(audio_bytes):
+            raise ParquetRowError(
+                self._row_error_message(row_idx, row_id, f"audio column '{self.audio_field}' is null")
+            )
+        if not isinstance(audio_bytes, bytes):
+            raise ParquetRowError(
+                self._row_error_message(
+                    row_idx,
+                    row_id,
+                    f"audio column '{self.audio_field}' holds {type(audio_bytes).__name__}, "
+                    "expected bytes or a struct with 'bytes'",
+                )
+            )
 
-        text = row.get(self.text_field, "")
+        # A missing text column or a null value means no transcript.
+        text = row.get(self.text_field)
+        if _is_null(text):
+            text = None
+        elif not isinstance(text, str):
+            raise ParquetRowError(
+                self._row_error_message(
+                    row_idx, row_id, f"text column '{self.text_field}' holds {type(text).__name__}, expected str"
+                )
+            )
         language = row.get(self.lang_field, None)
-        row_id = str(row.get("id", f"{Path(self.path).stem}_{fallback_idx}"))
         try:
             recording = Recording.from_bytes(data=audio_bytes, recording_id=row_id)
-        except (RuntimeError, ValueError, TypeError) as e:
-            logging.warning(f"Skipping row {row_id}: Failed to decode audio bytes. {e}")
-            return None
+        except (AudioLoadingError, RuntimeError, ValueError, TypeError) as e:
+            raise ParquetAudioDecodeError(
+                self._row_error_message(row_idx, row_id, f"audio failed to decode ({type(e).__name__}: {e})")
+            ) from e
         cut = recording.to_cut()
         cut.supervisions.append(
             SupervisionSegment(
@@ -1697,6 +1744,26 @@ class LazyParquetIterator(IteratorNode):
         cut.custom = {k: v for k, v in row.items() if k != self.audio_field}
         return cut
 
+    def _row_error_message(self, row_idx: int, row_id: str, reason: str) -> str:
+        return f"Cannot load row {row_idx} (id={row_id!r}) of Parquet file {self.path}: {reason}."
+
+    def _try_build_cut(self, row: dict, fallback_idx: int, row_idx: int) -> Cut | None:
+        """Build a Cut, or return None for undecodable audio if fault_tolerant_audio_loading is set."""
+        try:
+            return self._build_cut_from_row(row, fallback_idx=fallback_idx, row_idx=row_idx)
+        except ParquetAudioDecodeError as e:
+            if not self.fault_tolerant_audio_loading:
+                raise
+            logging.warning(f"Skipping row (fault_tolerant_audio_loading=true): {e}")
+            return None
+
+    def _warn_skipped_rows(self, num_skipped: int, num_seen: int) -> None:
+        if num_skipped > 0:
+            logging.warning(
+                f"Skipped {num_skipped} of {num_seen} rows with undecodable audio in {self.path} "
+                "(fault_tolerant_audio_loading=true)."
+            )
+
     def __getitem__(self, token):
         self._ensure_row_group_offsets()
         idx = int(normalize_graph_token(token))
@@ -1706,9 +1773,8 @@ class LazyParquetIterator(IteratorNode):
             raise IndexError(f"index {token} out of range for parquet file with {self._total_rows} rows")
         rg_idx, local_idx = self._resolve_row_group(idx)
         rows = self._load_row_group(rg_idx)
+        # Random access cannot skip a row, so a bad row always raises.
         cut = self._build_cut_from_row(rows[local_idx], fallback_idx=idx)
-        if cut is None:
-            raise IndexError(f"Row {idx} in {self.path} is not decodable; cannot satisfy random-access __getitem__.")
         return attach_graph_origin(cut, idx)
 
     def __len__(self) -> int:
@@ -1732,14 +1798,20 @@ class LazyParquetIterator(IteratorNode):
             yield from self._iter_streaming()
 
     def _iter_indexed(self) -> Generator[Cut, None, None]:
-        for global_idx in self._iter_state.iterate(self._total_rows):
-            rg_idx, local_idx = self._resolve_row_group(global_idx)
-            rows = self._load_row_group(rg_idx)
-            cut = self._build_cut_from_row(rows[local_idx], fallback_idx=global_idx)
-            if cut is None:
-                continue
-            attach_graph_origin(cut, global_idx)
-            yield cut
+        num_seen = num_skipped = 0
+        try:
+            for global_idx in self._iter_state.iterate(self._total_rows):
+                rg_idx, local_idx = self._resolve_row_group(global_idx)
+                rows = self._load_row_group(rg_idx)
+                num_seen += 1
+                cut = self._try_build_cut(rows[local_idx], fallback_idx=global_idx, row_idx=global_idx)
+                if cut is None:
+                    num_skipped += 1
+                    continue
+                attach_graph_origin(cut, global_idx)
+                yield cut
+        finally:
+            self._warn_skipped_rows(num_skipped, num_seen)
 
     def _iter_streaming(self) -> Generator[Cut, None, None]:
         # Open Parquet file in streaming mode inside __iter__
@@ -1749,15 +1821,33 @@ class LazyParquetIterator(IteratorNode):
         except Exception as e:
             raise RuntimeError(f"Failed to open Parquet file: {self.path}") from e
 
-        # Stream batches to keep memory usage low
-        for batch in parquet_file.iter_batches():
-            df = batch.to_pandas()
+        self._check_required_columns(parquet_file.schema_arrow.names)
 
-            for idx, row in df.iterrows():
-                cut = self._build_cut_from_row(row, fallback_idx=idx)
-                if cut is None:
-                    continue
-                yield cut
+        # Stream batches to keep memory usage low
+        num_seen = num_skipped = 0
+        try:
+            for batch in parquet_file.iter_batches():
+                df = batch.to_pandas()
+
+                for idx, row in df.iterrows():
+                    # ``idx`` restarts in every batch; ``row_idx`` is the position in the file.
+                    row_idx = num_seen
+                    num_seen += 1
+                    cut = self._try_build_cut(row, fallback_idx=idx, row_idx=row_idx)
+                    if cut is None:
+                        num_skipped += 1
+                        continue
+                    yield cut
+        finally:
+            self._warn_skipped_rows(num_skipped, num_seen)
+
+
+class ParquetRowError(ValueError):
+    """A Parquet file or row is malformed. Always raised."""
+
+
+class ParquetAudioDecodeError(RuntimeError):
+    """A Parquet row's audio fails to decode. Skipped if fault_tolerant_audio_loading is set."""
 
 
 # ---------------------------------------------------------------------------
@@ -1889,3 +1979,10 @@ def _resolve_indexed_shard_seed(shard_seed, used: bool) -> int:
             "This warning is shown once per process."
         )
     return 0
+
+
+def _is_null(value) -> bool:
+    """Whether a Parquet cell is null. Pandas may give None, NaN or pd.NA depending on its version."""
+    import pandas as pd  # pyarrow's to_pandas() already requires pandas.
+
+    return value is None or (pd.api.types.is_scalar(value) and bool(pd.isna(value)))

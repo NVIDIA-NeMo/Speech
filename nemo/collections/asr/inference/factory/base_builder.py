@@ -125,6 +125,17 @@ class BaseBuilder:
             "use_amp": cfg.asr.use_amp,
             "decoding_cfg": decoding_cfg,
         }
+        if cfg.asr.get("compile_encoder", False):
+            if asr_decoding_type is ASRDecodingType.SALM:
+                raise ValueError("asr.compile_encoder is not supported for the SALM pipeline")
+            if pipeline_type is PipelineType.CACHE_AWARE and cfg.asr.get("use_cuda_graphs", False):
+                raise ValueError(
+                    "asr.compile_encoder and asr.use_cuda_graphs cannot be combined: the CUDA-graph step replaces "
+                    "the encoder body that would be compiled"
+                )
+            model_params["compile_encoder"] = True
+        if cfg.asr.get("compile_cache_dir", None) is not None:
+            model_params["compile_cache_dir"] = cfg.asr.compile_cache_dir
         match (asr_decoding_type, pipeline_type):
             case (ASRDecodingType.CTC, PipelineType.BUFFERED):
                 asr_class = CTCInferenceWrapper

@@ -14,6 +14,7 @@
 # limitations under the License.
 
 
+import os
 import re
 from functools import partial, wraps
 from typing import Iterable
@@ -23,6 +24,7 @@ from omegaconf import DictConfig, open_dict
 from torch import Tensor
 
 from nemo.collections.asr.inference.utils.constants import BIG_EPSILON, SENTENCEPIECE_UNDERSCORE, SMALL_EPSILON
+from nemo.collections.asr.parts.mixins.streaming import StreamingEncoder
 from nemo.collections.asr.parts.preprocessing.features import normalize_batch
 from nemo.collections.asr.parts.utils.asr_confidence_utils import (
     get_confidence_aggregation_bank,
@@ -412,3 +414,39 @@ def filter_tokens_from_greedy_output(
     output["last_token"] = tokens[-1] if tokens else None
     output["last_token_idx"] = timesteps[-1] if timesteps else None
     return output, labels
+
+
+def set_compile_cache_dir(cache_dir: str) -> None:
+    """Make torch.compile store its compiled artifacts in cache_dir and reuse them in later runs.
+    It must be called before the first compiled call.
+    Args:
+        cache_dir: (str) Directory for the inductor and Triton caches, created if it does not exist.
+    """
+    cache_dir = os.path.abspath(os.path.expanduser(cache_dir))
+    os.makedirs(cache_dir, exist_ok=True)
+    os.environ["TORCHINDUCTOR_CACHE_DIR"] = cache_dir
+    os.environ["TRITON_CACHE_DIR"] = os.path.join(cache_dir, "triton")
+
+
+def compile_encoder_body(encoder) -> None:
+    """Compile the body of a cache-aware encoder with ``torch.compile``.
+    The batch size may change between calls; the feature length of a chunk must stay the same.
+    Args:
+        encoder: The encoder whose ``forward_internal`` is replaced by the compiled one. Its streaming step must be
+            the one of ``StreamingEncoder``, which runs ``forward_internal``.
+    """
+    if not hasattr(encoder, "forward_internal"):
+        raise ValueError("compile_encoder is set, but the encoder has no forward_internal to compile")
+    if getattr(type(encoder), "cache_aware_stream_step", None) is not StreamingEncoder.cache_aware_stream_step:
+        raise ValueError(
+            f"compile_encoder is set, but the streaming step of {type(encoder).__name__} does not run "
+            "forward_internal, so the compiled body would never be called"
+        )
+    compiled = torch.compile(encoder.forward_internal, dynamic=True)
+
+    def forward_internal(audio_signal, length, bypass_pre_encode=False, **kwargs):
+        if not bypass_pre_encode:
+            torch._dynamo.mark_static(audio_signal, 2)
+        return compiled(audio_signal, length, bypass_pre_encode=bypass_pre_encode, **kwargs)
+
+    encoder.forward_internal = forward_internal

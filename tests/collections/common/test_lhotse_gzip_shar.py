@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 import torch
 from lhotse import CutSet, fastcopy
-from lhotse.indexing import create_shar_index, index_exists
+from lhotse.indexing import create_shar_index, create_tar_index, index_exists
 from lhotse.shar.writers import SharWriter
 from lhotse.testing.dummies import DummyManifest, dummy_in_memory_features
 from omegaconf import OmegaConf
@@ -23,6 +23,7 @@ from scripts.dataloading import build_indexes
 
 from nemo.collections.common.data.lhotse import get_lhotse_dataloader_from_config
 from nemo.collections.common.data.lhotse.cutset import read_cutset_from_config
+from nemo.collections.common.data.lhotse.indexed_adapters import MissingIndexError
 
 
 class _Identity(torch.utils.data.Dataset):
@@ -114,6 +115,21 @@ def test_gzip_shar_metadata_only_excludes_sidecars(gzip_shar):
     assert sorted(cut.id for cut in cuts) == sorted(expected_ids)
 
 
+@pytest.mark.parametrize("declaration", ["directory", "fields"])
+def test_gzip_shar_requires_prebuilt_cuts_indexes(tmp_path, declaration):
+    root = tmp_path / "shar"
+    _write_shar(root, create_index=False)
+    for tar in root.glob("recording.*.tar"):
+        create_tar_index(tar)
+    cuts = sorted(root.glob("cuts.*.jsonl.gz"))
+    np.array([0], dtype="<u8").tofile(f"{cuts[0]}.idx")  # .idx without .gzidx is incomplete
+    shar_path = str(root) if declaration == "directory" else _fields(root)
+    config = OmegaConf.create({"shar_path": shar_path, "indexed": True, "force_finite": True, "shard_seed": 0})
+    with pytest.raises(MissingIndexError, match=r"Missing 3 index") as err:
+        read_cutset_from_config(config)
+    assert all(str(path) in str(err.value) for path in cuts)
+
+
 def test_streaming_shar_metadata_only_preserves_bzip2(tmp_path):
     expected = list(DummyManifest(CutSet, begin_id=0, end_id=2))
     path = tmp_path / "cuts.000000.jsonl.bz2"
@@ -146,10 +162,10 @@ def test_gzip_shar_exact_restore_through_nemo_config(gzip_shar):
 
 
 @pytest.mark.parametrize("num_workers", [0, 2])
-def test_automatically_indexed_gzip_shar_stateful_dataloader_resume(tmp_path, num_workers):
+def test_writer_indexed_gzip_shar_stateful_dataloader_resume(tmp_path, num_workers):
     pytest.importorskip("torchdata.stateful_dataloader")
     pytest.importorskip("indexed_gzip")
-    indexed_root = tmp_path / "auto-indexed"
+    indexed_root = tmp_path / "writer-indexed"
     expected_ids = _write_shar(indexed_root, create_index=True)
     assert all(index_exists(path) for path in indexed_root.glob("cuts.*.jsonl.gz"))
     config = OmegaConf.create(

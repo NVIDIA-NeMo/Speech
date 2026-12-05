@@ -983,8 +983,8 @@ pre-built ``.idx`` sidecar next to each data file (or under ``indexes_root``):
 * ``nemo`` / ``nemo_tarred`` — JSONL manifest gets ``manifest.json.idx``;
   every audio tar in ``tarred_audio_filepaths`` gets ``shard.tar.idx``.
 * ``lhotse`` (plain) — ``cuts.jsonl`` gets ``cuts.jsonl.idx``.
-* ``lhotse_shar`` — every uncompressed ``cuts.<NNNNNN>.jsonl`` and field tar
-  inside the Shar dir.
+* ``lhotse_shar`` — every plain or gzip cuts shard, custom JSONL field shard,
+  and uncompressed field tar inside the Shar dir.
 * ``parquet`` — no sidecar required, but the file must expose row-group
   statistics (the default for files written by pyarrow / pandas).
 * ``txt_jsonl`` — every file in ``paths``.
@@ -1000,9 +1000,10 @@ Two caveats to be aware of:
   on ``nemo``/``nemo_tarred``: those features mutate or expand cuts in a way
   that has no stable index. Pre-process the manifest offline if you need them
   in an indexed pipeline.
-* Only **uncompressed** files can be indexed (no ``.jsonl.gz``,
-  ``.tar.gz``, etc.) and only files on a backend that supports indexed reads
-  (local FS, S3-compatible object stores, AIStore).
+* JSONL can be plain or gzip (``.jsonl.gz`` or line-delimited ``.json.gz``).
+  Gzip needs ``lhotse[gzip]`` and a ``.gzidx`` sidecar next to the ``.idx``.
+  Tars must be uncompressed. Sources must support seeks (local files or
+  AIStore).
 
 Lazy URL-backed ``nemo_tarred`` rows (indexed loading and AIS GetBatch) must
 also provide trusted source sampling-rate metadata.  Put ``sampling_rate`` (or
@@ -1050,6 +1051,9 @@ Two ways, which differ for tar files:
    Pass ``--indexes-root /path/to/mirror`` to write the sidecars to a
    separate directory tree that mirrors the data files' layout instead of
    placing them next to the data — see :ref:`lhotse-indexes-root` below.
+   For gzip JSONL it writes both ``<source>.idx`` and ``<source>.gzidx``
+   (needs ``lhotse[gzip]``). In Shar dirs it indexes gzip cuts and custom
+   JSONL fields too.
 
    For ``nemo``/``nemo_tarred`` entries the script also writes **route
    sidecars** when manifest row ``i`` can't be read positionally from tar
@@ -1086,6 +1090,10 @@ combines the existing sidecar payloads and ordered shard catalog for one
 dataset into one immutable file. Lhotse opens the pack through a single
 read-only memory map and faults in offset pages on demand; it does not preload
 the offset payload into Python or NumPy memory.
+
+Gzip JSONL packs use format version 4 and embed the ``.gzidx`` data, so they
+need no loose sidecars. They can't be relocated: rebuild the pack when the
+source paths change.
 
 Build loose sidecars first, then convert each independently configured dataset
 to its own pack. Most sidecars are copied directly. For paired native NeMo
@@ -1901,9 +1909,9 @@ The most common foot-guns when standing up a NeMo Lhotse recipe:
    ``limit_train_batches`` for the periodic validation cadence) training
    never completes the first "epoch". Always set both.
 
-3. **Compressed inputs cannot be indexed.** ``.jsonl.gz`` and ``.tar.gz``
-   work for streaming, but ``indexed: true`` requires uncompressed,
-   seekable files. Re-extract or re-write before building ``.idx``.
+3. **Only gzip JSONL can be indexed among compressed inputs.** ``.tar.gz``
+   and other formats work for streaming only. Unpack them before building
+   ``.idx``. Gzip JSONL needs ``lhotse[gzip]``.
 
 4. **Mismatched** ``num_workers`` / ``world_size`` **on resume.** Exact
    per-worker resume with ``StatefulDataLoader`` requires both to match

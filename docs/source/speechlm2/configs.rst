@@ -200,6 +200,23 @@ counted in optimizer steps, so gradient accumulation does not increase the
 collection frequency. Leave it ``null`` unless profiling shows GC-related rank
 stragglers.
 
+**Extra Automodel arguments and LLM training hooks:**
+
+.. code-block:: yaml
+
+    model:
+      # Extra keyword arguments for NeMoAutoModelForCausalLM.from_pretrained / from_config. Automodel passes the
+      # arguments a native LLM implementation's constructor declares to it, and applies keys that name HF config
+      # fields as config overrides. Keys SALMAutomodel sets itself (e.g. dtype, backend, freeze_config) raise.
+      automodel_kwargs:
+        truncation_depth: 1
+
+An LLM may also implement the optional training hooks of
+``nemo.collections.speechlm2.parts.llm_hooks.LLMTrainingHooks``: ``on_train_step_start(step, dp_group)``
+runs before every training micro-batch (its returned metrics are logged per step) and
+``on_optimizer_step(optimizer)`` runs after every optimizer step. ``SALMAutomodel`` calls the hooks the
+LLM defines and nothing else, so LLMs without them are unaffected.
+
 **MoE training:**
 
 .. code-block:: yaml

@@ -98,6 +98,8 @@ Numba, DALI, or another library must be marked by hand. For a test parametrized 
 
 A bug fix comes with a test that fails without the fix, and a behavior change with tests for the new behavior and its edge cases.
 
+Changes confined to `.github/workflows/` do not require committed regression tests. Validate workflow syntax, run targeted command checks where practical, and record the results in the PR description. Missing committed tests alone is not a blocking finding for these changes.
+
 - Prioritize reusing existing tests to cover a bug fix. If only necessary, create new tests.
 - Put the test in the directory that mirrors the source (``tests/collections/<collection>/``), and do not repeat tests that another
   file of the same module already has. Use ``pytest.mark.parametrize`` for variants of one test.

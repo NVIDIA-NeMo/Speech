@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 import random
 from collections.abc import Sequence
 from itertools import islice
@@ -38,32 +39,48 @@ def _select_best_fit_indices(lengths: Sequence[int], capacity: int, max_items: i
     if not lengths or capacity == 0 or max_items == 0:
         return []
 
-    mask = (1 << (capacity + 1)) - 1
-
     if max_items is None or max_items >= len(lengths):
-        # Prefix reachability makes reconstruction deterministic: when the
-        # target was already reachable without the current (later) item, skip
-        # it. Consequently equal-quality solutions favor earlier candidates.
-        prefixes = [1]
-        for length in lengths:
-            reachable = prefixes[-1]
-            prefixes.append(reachable | ((reachable << length) & mask))
+        # Empty and oversized items are never selected, and a common divisor only scales the search.
+        candidates = [index for index, length in enumerate(lengths) if 0 < length <= capacity]
+        if not candidates:
+            return []
+        divisor = math.gcd(*(lengths[index] for index in candidates))
+        lengths = [int(lengths[index]) // divisor for index in candidates]
+        capacity = int(capacity) // divisor
 
-        target = prefixes[-1].bit_length() - 1
-        selected = []
-        for index in range(len(lengths) - 1, -1, -1):
-            if (prefixes[index] >> target) & 1:
-                continue
-            selected.append(index)
-            target -= lengths[index]
-        selected.reverse()
-        return selected
+        # A window of a few example lengths decides most pools at a fraction of the cost of the full search below.
+        selected = None
+        window = max(lengths)
+        while selected is None and window < capacity:
+            selected = _select_within_window(lengths, capacity, window)
+            window *= 4
+
+        if selected is None:
+            # Prefix reachability makes reconstruction deterministic: when the
+            # target was already reachable without the current (later) item, skip
+            # it. Consequently equal-quality solutions favor earlier candidates.
+            mask = (1 << (capacity + 1)) - 1
+            prefixes = [1]
+            for length in lengths:
+                reachable = prefixes[-1]
+                prefixes.append(reachable | ((reachable << length) & mask))
+
+            target = prefixes[-1].bit_length() - 1
+            selected = []
+            for index in range(len(lengths) - 1, -1, -1):
+                if (prefixes[index] >> target) & 1:
+                    continue
+                selected.append(index)
+                target -= lengths[index]
+            selected.reverse()
+        return [candidates[position] for position in selected]
 
     max_items = min(max_items, len(lengths))
     if max_items < 0:
         raise ValueError(f"max_items must be non-negative (got {max_items})")
 
     # Count-aware reachability is only needed when batch_size is configured.
+    mask = (1 << (capacity + 1)) - 1
     layers = [1] + [0] * max_items
     prefixes = [tuple(layers)]
     for item_index, length in enumerate(lengths):
@@ -84,6 +101,39 @@ def _select_best_fit_indices(lengths: Sequence[int], capacity: int, max_items: i
         selected.append(index)
         target -= lengths[index]
         count -= 1
+    selected.reverse()
+    return selected
+
+
+def _select_within_window(lengths: Sequence[int], capacity: int, window: int) -> list[int] | None:
+    """Best-fit selection as in the full search, or ``None`` when ``window`` is too small to decide.
+
+    Tracks the totals that a prefix leaves out, up to ``window``, instead of the totals it reaches.
+    ``lengths`` are positive and at most ``capacity``.
+    """
+    mask = (1 << (window + 1)) - 1
+    prefixes = [1]
+    excess = -capacity
+    for length in lengths:
+        prefixes.append(prefixes[-1] | ((prefixes[-1] << length) & mask))
+        excess += length
+        if excess > window:
+            return None
+        if excess >= 0 and (prefixes[-1] >> excess) & 1:
+            break
+    else:
+        excess = max(excess, 0)
+        left_out = prefixes[-1] >> excess
+        if not left_out:
+            return None
+        excess += (left_out & -left_out).bit_length() - 1
+    selected = []
+    for index in range(len(prefixes) - 2, -1, -1):
+        # As in the full search, a later item is left out whenever the earlier ones allow it.
+        if excess >= lengths[index] and (prefixes[index] >> (excess - lengths[index])) & 1:
+            excess -= lengths[index]
+        else:
+            selected.append(index)
     selected.reverse()
     return selected
 

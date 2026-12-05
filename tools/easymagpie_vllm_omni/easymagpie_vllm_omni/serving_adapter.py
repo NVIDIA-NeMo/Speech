@@ -12,11 +12,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""``/v1/audio/speech`` support for EasyMagpieTTS on vLLM-Omni 0.24+."""
+"""``/v1/audio/speech`` support for EasyMagpieTTS on vLLM-Omni 0.32."""
 from __future__ import annotations
 
 import json
 import logging
+from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -65,6 +66,7 @@ def _build_adapter_cls() -> type:
 
         name = MODEL_TYPE
         stage_keys = frozenset({_TALKER_STAGE})
+        model_archs = frozenset({_TALKER_ARCH})
 
         def __init__(self, ctx: Any) -> None:
             super().__init__(ctx)
@@ -168,13 +170,17 @@ def _build_adapter_cls() -> type:
         ) -> "PreparedRequest":
             del sampling_params_list, has_inline_ref_audio
             extra = request.extra_params or {}
+            top_k = extra.get("top_k", extra.get("topk", _DEFAULT_TOP_K))
+            if top_k != _DEFAULT_TOP_K and self._arch().acoustic_predictor_type == "acoustic_codes_predictor":
+                raise ValueError(f"Can't set top_k per request for EasyMagpie v2 (fixed at {_DEFAULT_TOP_K}).")
+            context_text = extra.get("context_text") or _DEFAULT_CONTEXT_TEXT
             text_eos_id, text_prefill_num = self._text_stream_metadata()
             text_tokens = self._model_tokenizer().encode(request.input, add_special_tokens=False)
             text_tokens.append(text_eos_id)
 
             prompt = {
                 "additional_information": {
-                    "context_text": extra.get("context_text", _DEFAULT_CONTEXT_TEXT),
+                    "context_text": context_text,
                     "text_tokens": text_tokens,
                     "prefill_text_tokens": text_tokens[:text_prefill_num],
                     "text_prefill_num": text_prefill_num,
@@ -185,18 +191,21 @@ def _build_adapter_cls() -> type:
             ref_audio = request.ref_audio
             if ref_audio is None:
                 speaker_id = (request.voice or _DEFAULT_SPEAKER).strip()
-                prompt["prompt_token_ids"] = [0] * (self._prompt_len(speaker_id) + text_prefill_num)
+                prompt_len = self._prompt_len(speaker_id)
+                if context_text != _DEFAULT_CONTEXT_TEXT:
+                    tokenize = self._tokenize()
+                    prompt_len += len(tokenize(context_text)) - len(tokenize(_DEFAULT_CONTEXT_TEXT))
+                prompt["prompt_token_ids"] = [0] * (prompt_len + text_prefill_num)
                 prompt["additional_information"]["speaker_id"] = speaker_id
                 return PreparedRequest(prompt=prompt, tts_params={}, model_type=MODEL_TYPE)
 
             arch = self._arch()
             arch.ensure_reference_audio_available()
-            waveform, sample_rate = await self.ctx.server._resolve_ref_audio(ref_audio)
+            waveform, sample_rate, _ = await self.ctx.server._resolve_ref_audio_array(ref_audio)
             if sample_rate != arch.codec_input_sample_rate:
                 raise ValueError(
                     f"EasyMagpie reference audio must be {arch.codec_input_sample_rate} Hz; received {sample_rate} Hz"
                 )
-            context_text = prompt["additional_information"]["context_text"]
             context_len = len(self._tokenize()(context_text))
             task_len = int(arch.num_task_embeddings > 0)
             prompt["prompt_token_ids"] = (
@@ -204,6 +213,20 @@ def _build_adapter_cls() -> type:
             )
             prompt["multi_modal_data"] = {"audio": [(waveform, sample_rate)]}
             return PreparedRequest(prompt=prompt, tts_params={}, model_type=MODEL_TYPE)
+
+        def apply_sampling_overrides(
+            self,
+            sampling_params_list: list,
+            request: OpenAICreateSpeechRequest,
+            prompt: dict[str, Any] | None = None,
+            request_id: str | None = None,
+        ) -> list:
+            if request.max_new_tokens is None:
+                return sampling_params_list
+            params = list(sampling_params_list)
+            params[0] = copy(params[0])
+            params[0].max_tokens = request.max_new_tokens
+            return params
 
         def build_streaming_spec(self, request: OpenAICreateSpeechRequest) -> EasyMagpieStreamingSpec:
             """Build the speaker prefill and tokenizer metadata without complete text."""
@@ -245,30 +268,6 @@ def _register_adapter() -> None:
     tts_adapters.register_tts_adapter(_build_adapter_cls())
 
 
-def _patch_detection() -> None:
-    from vllm_omni.entrypoints.openai import serving_speech as ss
-
-    ss._TTS_MODEL_STAGES.add(_TALKER_STAGE)
-
-    detect = ss.OmniOpenAIServingSpeech._detect_tts_model_type
-    if getattr(detect, "_easymagpie_patched", False):
-        return
-    _orig_detect = detect
-
-    def _detect_tts_model_type(self):
-        stage = getattr(self, "_tts_stage", None)
-        if stage is not None:
-            engine_args = getattr(stage, "engine_args", None)
-            model_stage = getattr(engine_args, "model_stage", None)
-            model_arch = getattr(engine_args, "model_arch", None)
-            if model_stage == _TALKER_STAGE or model_arch == _TALKER_ARCH:
-                return MODEL_TYPE
-        return _orig_detect(self)
-
-    _detect_tts_model_type._easymagpie_patched = True
-    ss.OmniOpenAIServingSpeech._detect_tts_model_type = _detect_tts_model_type
-
-
 def _patch_streaming_handler() -> None:
     """Select the EasyMagpie-aware handler when API state is initialized."""
     from easymagpie_vllm_omni.serving_stream import EasyMagpieStreamingSpeechHandler
@@ -284,7 +283,6 @@ def apply_serving_patches(force: bool = False) -> None:
     if not force and _SERVING_MODULE not in sys.modules:
         return
     try:
-        _patch_detection()
         _register_adapter()
         _patch_streaming_handler()
         logger.info(

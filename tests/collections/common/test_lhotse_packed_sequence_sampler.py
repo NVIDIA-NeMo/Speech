@@ -12,8 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import itertools
 import math
 import random
+import tracemalloc
 from copy import deepcopy
 from itertools import islice
 from types import SimpleNamespace
@@ -318,6 +320,61 @@ def test_best_fit_subset_is_exact_and_prefers_earlier_candidates():
     assert _select_best_fit_indices([5, 3, 2], capacity=5) == [0]
     assert _select_best_fit_indices([4, 3, 2], capacity=5) == [1, 2]
     assert _select_best_fit_indices([3, 2, 2], capacity=4, max_items=1) == [0]
+
+
+def _best_fit_by_enumeration(lengths, capacity, max_items=None):
+    """The best-fit rule over all subsets: the largest total, then later items left out first."""
+    largest_size = len(lengths) if max_items is None else min(max_items, len(lengths))
+    subsets = [
+        subset
+        for size in range(largest_size + 1)
+        for subset in itertools.combinations(range(len(lengths)), size)
+        if sum(lengths[index] for index in subset) <= capacity
+    ]
+
+    def total(subset):
+        return sum(lengths[index] for index in subset)
+
+    def lateness(subset):
+        return sum(1 << index for index in subset)
+
+    if max_items is not None and max_items < len(lengths):
+        # An item limit below the number of items prefers fewer items before earlier ones.
+        return list(min(subsets, key=lambda subset: (-total(subset), len(subset), lateness(subset))))
+    return list(min(subsets, key=lambda subset: (-total(subset), lateness(subset))))
+
+
+def test_best_fit_subset_matches_enumeration():
+    rng = random.Random(0)
+    for _ in range(300):
+        lengths = [rng.randint(0, 12) * rng.choice((1, 1, 160)) for _ in range(rng.randint(0, 9))]
+        capacity = rng.choice((0, rng.randint(0, 40), rng.randint(0, 4000), sum(lengths) + 1))
+        for max_items in (None, 0, 1, 2, len(lengths)):
+            expected = _best_fit_by_enumeration(lengths, capacity, max_items)
+            assert _select_best_fit_indices(lengths, capacity, max_items=max_items) == expected
+    # No prefix of these items reaches a total near the capacity with few items left out.
+    lengths = [10] + [7] * 12
+    assert _select_best_fit_indices(lengths, capacity=55) == _best_fit_by_enumeration(lengths, capacity=55)
+
+
+@pytest.mark.parametrize("grid, capacity", [(1, 8_000_000), (160, 8_000_037)], ids=["samples", "10ms-grid"])
+def test_best_fit_subset_memory_stays_small_for_sample_budgets(grid, capacity):
+    # 64 utterances of 0.1 to 40 s at 16 kHz, 500 s of audio per batch.
+    rng = random.Random(0)
+    lengths = [rng.randint(1_600 // grid, 640_000 // grid) * grid for _ in range(64)]
+
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    tracemalloc.reset_peak()
+    before = tracemalloc.get_traced_memory()[0]
+    selected = _select_best_fit_indices(lengths, capacity)
+    peak = tracemalloc.get_traced_memory()[1] - before
+    if not was_tracing:
+        tracemalloc.stop()
+
+    assert sum(lengths[index] for index in selected) == capacity - capacity % grid
+    assert peak < 16 * 2**20
 
 
 def test_packed_fixed_bucket_config_selects_packed_sampler_and_preserves_caps(tmp_path):

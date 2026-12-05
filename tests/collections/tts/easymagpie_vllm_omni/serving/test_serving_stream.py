@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from easymagpie_vllm_omni.serving_adapter import _build_adapter_cls
@@ -104,17 +105,36 @@ async def test_input_stream_accumulates_tokens_until_first_prefill_is_complete()
     assert chunks[0].sampling_params.max_tokens == 2
 
 
+@pytest.mark.parametrize("max_new_tokens", [None, 7])
+def test_http_sampling_override_does_not_mutate_stage_defaults(max_new_tokens):
+    adapter = _build_adapter_cls()(SimpleNamespace(engine_client=None))
+    defaults = [SamplingParams(max_tokens=64), SamplingParams(max_tokens=32)]
+
+    params = adapter.apply_sampling_overrides(defaults, SimpleNamespace(max_new_tokens=max_new_tokens))
+
+    assert params[1] is defaults[1]
+    assert [item.max_tokens for item in defaults] == [64, 32]
+    if max_new_tokens is None:
+        assert params is defaults
+    else:
+        assert params is not defaults
+        assert params[0] is not defaults[0]
+        assert params[0].max_tokens == max_new_tokens
+
+
 @pytest.mark.asyncio
-async def test_http_adapter_folds_four_text_positions_into_prefill():
+@pytest.mark.parametrize(("extra_params", "prompt_len"), [(None, 6), ({"context_text": "[EN] Station."}, 8)])
+async def test_http_adapter_folds_four_text_positions_into_prefill(extra_params, prompt_len):
     adapter = _build_adapter_cls()(SimpleNamespace(engine_client=None))
     adapter._prompt_len = lambda _speaker_id: 2
+    adapter._tokenize = lambda: lambda text: [1] if text == "[EN]" else [1, 2, 3]
     adapter._text_stream_metadata = lambda: (99, 4)
     adapter._model_tokenizer = lambda: SimpleNamespace(encode=lambda *_args, **_kwargs: [10, 11, 12, 13, 14])
     request = SimpleNamespace(
         input="hello",
         voice="eng",
         ref_audio=None,
-        extra_params=None,
+        extra_params=extra_params,
     )
 
     prepared = await adapter.build(
@@ -125,23 +145,37 @@ async def test_http_adapter_folds_four_text_positions_into_prefill():
 
     prompt = prepared.prompt
     info = prompt["additional_information"]
-    assert len(prompt["prompt_token_ids"]) == 6
+    assert len(prompt["prompt_token_ids"]) == prompt_len
     assert info["text_tokens"] == [10, 11, 12, 13, 14, 99]
     assert info["prefill_text_tokens"] == [10, 11, 12, 13]
     assert info["text_prefill_num"] == 4
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["top_k", "topk"])
+async def test_v2_http_adapter_rejects_non_default_top_k(key):
+    adapter = _build_adapter_cls()(SimpleNamespace(engine_client=None))
+    adapter._arch = lambda: SimpleNamespace(acoustic_predictor_type="acoustic_codes_predictor")
+    request = SimpleNamespace(input="hello", voice="eng", ref_audio=None, extra_params={key: 1})
+    with pytest.raises(ValueError, match="Can't set top_k per request.*fixed at 80"):
+        await adapter.build(request, sampling_params_list=[], has_inline_ref_audio=False)
+
+
+@pytest.mark.asyncio
 async def test_http_adapter_builds_zero_shot_prompt_from_reference_audio():
+    import numpy as np
+
+    waveform = np.array([0.25, -0.5], dtype=np.float32)
+
     class FakeServer:
         @staticmethod
         def _validate_ref_audio_format(ref_audio):
             return None
 
         @staticmethod
-        async def _resolve_ref_audio(ref_audio):
+        async def _resolve_ref_audio_array(ref_audio):
             assert ref_audio == "data:audio/wav;base64,AAAA"
-            return [0.25, -0.5], 16000
+            return waveform, 16000, "reference-cache-key"
 
     adapter = _build_adapter_cls()(SimpleNamespace(engine_client=None, server=FakeServer()))
     adapter._arch = lambda: SimpleNamespace(
@@ -165,7 +199,7 @@ async def test_http_adapter_builds_zero_shot_prompt_from_reference_audio():
 
     assert prepared.prompt == {
         "prompt_token_ids": [0, 7, 0, 0, 0, 0, 0],
-        "multi_modal_data": {"audio": [([0.25, -0.5], 16000)]},
+        "multi_modal_data": {"audio": [(waveform, 16000)]},
         "additional_information": {
             "context_text": "[EN]",
             "text_tokens": [10, 11, 12, 13, 99],
@@ -330,6 +364,38 @@ def test_two_stage_pipeline_exposes_lm_progress_for_stream_pacing():
     assert lm_stage.final_output is True
     assert lm_stage.final_output_type == "latent"
     assert lm_stage.scheduler_cls == "easymagpie_vllm_omni.scheduler.EasyMagpieARAsyncScheduler"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("message", "error", "model"),
+    [
+        ({"type": "input.text", "text": "Hello"}, "First message must be session.config", None),
+        ({"type": "session.config", "max_new_tokens": 0}, "Invalid session config", None),
+        ({"type": "session.config", "model": "bad-model"}, "Unknown speech model", "bad-model"),
+    ],
+)
+async def test_websocket_handshake_rejects_invalid_config_before_generation(message, error, model):
+    websocket = SimpleNamespace(
+        accept=AsyncMock(),
+        receive_text=AsyncMock(return_value=json.dumps(message)),
+        send_json=AsyncMock(),
+    )
+    check_model = AsyncMock(return_value="Unknown speech model")
+    handler = EasyMagpieStreamingSpeechHandler(SimpleNamespace(_tts_model_type="easymagpie", _check_model=check_model))
+
+    await handler.handle_session(websocket)
+
+    websocket.accept.assert_awaited_once()
+    websocket.send_json.assert_awaited_once()
+    payload = websocket.send_json.await_args.args[0]
+    assert payload["type"] == "error"
+    assert error in payload["message"]
+    if model is None:
+        check_model.assert_not_awaited()
+    else:
+        check_model.assert_awaited_once()
+        assert check_model.await_args.args[0].model == model
 
 
 @pytest.mark.asyncio

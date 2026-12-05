@@ -1531,6 +1531,72 @@ def test_blank_readout_skips_missing_raw_boundaries_and_keeps_ddp_connected_zero
     )
 
 
+@pytest.mark.parametrize('objective', ['span', 'word_mask', 'boundary', 'blank', 'blank_boundary'])
+@pytest.mark.parametrize('reason', ['teacher', 'mapping', 'cropped', 'dropout'])
+@pytest.mark.parametrize('language_conditioning', [False, True])
+def test_readout_logging_has_the_same_metric_schema_with_and_without_targets(objective, reason, language_conditioning):
+    blank = objective.startswith('blank')
+    model = _readout_model(
+        use_attention_composition=language_conditioning,
+        word_mask=dict(enabled=objective == 'word_mask'),
+        boundary_head=dict(enabled='boundary' in objective),
+        blank_alignment=dict(enabled=blank),
+        use_language_conditioning=language_conditioning,
+        languages=['en', 'pt'],
+    )
+    _add_raw_word_bounds(model)
+    batch = _batch()
+    batch['languages'] = ['en']
+    mapping_path = 'nemo.collections.tts.models.nemotron_tts.v2.model.map_tts_ctc_word_intervals' if blank else MAPPING
+    mapping = _raw_word_mapping if blank else _anchors
+    with patch(mapping_path, side_effect=mapping):
+        supervised = model.process_batch(**_inputs(model), timestamp_batch=batch, mode='val')
+    assert supervised.attention_readout_metrics['valid_frames'] > 0
+    prepare = model._prepare_asr_word_start_attention
+    if reason == 'teacher':
+        model._timestamp_teacher.forward = lambda *args, **kwargs: [dict(words=[], error='teacher_failed')]
+
+    def targets(*args, **kwargs):
+        if reason == 'cropped':
+            args[0][0]['complete_turn'] = False
+        if reason == 'dropout':
+            kwargs['dropout_conditioning'] = True
+        return prepare(*args, **kwargs)
+
+    failed_mapping = dict(
+        error='input_token_mismatch', anchors=[], segments=[], collision_count=0, merged_word_groups=0
+    )
+    with (
+        patch(mapping_path, side_effect=None if reason == 'mapping' else mapping, return_value=failed_mapping),
+        patch.object(model, '_prepare_asr_word_start_attention', side_effect=targets),
+    ):
+        missing = model.process_batch(**_inputs(model), timestamp_batch=batch, mode='val')
+    assert missing.attention_readout_metrics['valid_frames'] == 0
+    assert tuple(supervised.attention_readout_metrics) == tuple(missing.attention_readout_metrics)
+    missing.attention_readout_metrics = dict(reversed(list(missing.attention_readout_metrics.items())))
+    reduced = []
+
+    def reduce(values, reduce_op):
+        assert reduce_op == 'mean'
+        reduced.append(values)
+        return values
+
+    model._trainer = SimpleNamespace(strategy=SimpleNamespace(reduce=reduce))
+    with patch.object(model, 'log_dict') as log:
+        for output in (supervised, missing):
+            model._log_attention_supervision_losses(
+                output.attention_readout_loss, output.attention_readout_metrics, 'train', 1, 'attention_readout'
+            )
+    assert reduced[0].shape == reduced[1].shape
+    assert tuple(log.call_args_list[0].args[0]) == tuple(log.call_args_list[1].args[0])
+    for output, packed, call in zip((supervised, missing), reduced, log.call_args_list):
+        expected = {'loss': output.attention_readout_loss.detach(), **output.attention_readout_metrics}
+        for key, value in zip(call.args[0], packed):
+            torch.testing.assert_close(
+                value, torch.as_tensor(expected[key.removeprefix('train/attention_readout_')]).float()
+            )
+
+
 @pytest.mark.parametrize(
     'options',
     [

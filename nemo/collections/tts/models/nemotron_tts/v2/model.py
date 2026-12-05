@@ -814,6 +814,8 @@ class NemotronTTSModel(NemotronTTSBase):
             metrics.update(interior_frames=0, loss_scale=loss_scale, prior_strength=prior_strength)
         if for_readout:
             metrics['candidate_frames'] = 0
+            if settings.get('use_language_conditioning', False):
+                metrics['unknown_language_turns'] = 0
         if dropout_conditioning:
             return None, metrics
         records = {(item['batch_index'], item['turn_index']): item for item in word_targets}
@@ -1365,7 +1367,7 @@ class NemotronTTSModel(NemotronTTSBase):
     def _log_attention_supervision_losses(self, loss, metrics, mode, batch_size, prefix):
         if loss is None:
             return
-        values = {'loss': loss.detach(), **metrics}
+        values = dict(sorted({'loss': loss.detach(), **metrics}.items()))
         packed = torch.stack([torch.as_tensor(value, device=self.device).float() for value in values.values()])
         if mode == 'train' and getattr(self, '_trainer', None) is not None:
             packed = self.trainer.strategy.reduce(packed, reduce_op='mean')
@@ -2985,6 +2987,25 @@ class NemotronTTSModel(NemotronTTSBase):
         if use_readout:
             readout_loss = sum(parameter.float().sum() * 0.0 for parameter in self.attention_readout.parameters())
             readout_metrics.update(valid_frames=0, accuracy=0.0, text_mass=0.0)
+            if self.attention_readout_config.get('blank_alignment', {}).get('enabled', False):
+                readout_metrics.update(
+                    dict.fromkeys(
+                        (
+                            'frame_loss',
+                            'monotonic_loss',
+                            'monotonic_loss_weighted',
+                            'invalid_paths',
+                            'blank_precision',
+                            'blank_recall',
+                            'blank_f1',
+                            'blank_true_positives',
+                            'blank_predicted_frames',
+                            'blank_target_frames',
+                            'blank_supervised_frames',
+                        ),
+                        0.0,
+                    )
+                )
             boundary_settings = self.attention_readout_config.get('boundary_head', {})
             use_readout_boundaries = boundary_settings.get('enabled', False)
             boundary_logits = ()

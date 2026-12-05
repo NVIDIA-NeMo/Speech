@@ -13,9 +13,11 @@
 # limitations under the License.
 
 import itertools
+import math
 import random
 import tracemalloc
 from copy import deepcopy
+from itertools import islice
 from types import SimpleNamespace
 
 import pytest
@@ -1226,6 +1228,702 @@ def test_packed_sequence_sampler_rejects_single_example_over_budget():
 def test_packed_sequence_sampler_rejects_invalid_buffer_size():
     with pytest.raises(ValueError, match="positive packing-buffer size"):
         _make_sampler(_make_cuts(), packing_buffer_size=0)
+
+
+def _make_dp_sampler(cuts, rank, world, quadratic_factor, batch_tokens=100, buffer=64):
+    return PackedSequenceDynamicCutSampler(
+        cuts,
+        constraint=MultimodalSamplingConstraint(
+            token_equivalent_duration=1.0,
+            audio_token_estimator=AudioTokenEstimator.from_config(
+                {"preprocessor": {"n_fft": 16000, "hop_length": 16000, "stft_pad_amount": 8000}, "subsampling": []},
+                sample_rate=16000,
+            ),
+            batch_tokens=batch_tokens,
+            measure_total_length=False,
+            use_packed_sequence_sampling=True,
+        ),
+        shuffle=False,
+        packing_buffer_size=buffer,
+        seed=0,
+        dp_rank=rank,
+        dp_world_size=world,
+        dp_balance_quadratic_factor=quadratic_factor,
+    )
+
+
+def _dp_durations(n=2000, seed=1):
+
+    rng = random.Random(seed)
+    # Cap of 100 tokens (1 token per second): mostly short documents and ~3% long ones, like 20-60k-token documents
+    # at a 131k-token cap.
+    return [
+        float(rng.choice([1, 1, 2, 2, 3, 4])) if rng.random() > 0.03 else float(rng.randint(15, 45)) for _ in range(n)
+    ]
+
+
+def _dp_steps(quadratic_factor, world=8, n=2000, seed=1):
+    durations = _dp_durations(n, seed)
+    streams = [
+        list(_make_dp_sampler(_make_cuts(durations), r, world, quadratic_factor, buffer=512)) for r in range(world)
+    ]
+    assert len({len(s) for s in streams}) == 1  # lockstep: every rank yields the same number of steps
+    return list(zip(*streams))
+
+
+def _bin_cost(batch, quadratic_factor=55.0):
+    return sum(c.duration + c.duration**2 / quadratic_factor for c in batch)
+
+
+@pytest.mark.parametrize("quadratic_factor", [None, 55.0])
+def test_dp_balanced_packing_partitions_one_global_step_per_rank(quadratic_factor):
+    seen = set()
+    for step in _dp_steps(quadratic_factor):
+        ids = [{c.id for c in batch} for batch in step]
+        assert all(ids)  # every rank gets data
+        assert sum(len(i) for i in ids) == len(set().union(*ids))  # disjoint bins within a step
+        assert all(sum(c.duration for c in batch) <= 100 for batch in step)  # token cap (1 token per second)
+        step_ids = set().union(*ids)
+        assert not step_ids & seen  # no example is used twice
+        seen |= step_ids
+    assert len(seen) > 1800
+
+
+def test_dp_balanced_packing_fills_every_rank_to_the_token_cap():
+    # Without the cost re-balancing, every rank's bin is filled to (nearly) the full token budget, so the per-rank
+    # token totals of a step differ by a few tokens at most (the end of the finite stream excepted).
+    steps = _dp_steps(None)[:-2]
+    totals = [[sum(c.duration for c in batch) for batch in step] for step in steps]
+    assert min(min(t) for t in totals) >= 95
+    assert sum(max(t) - min(t) for t in totals) / len(totals) <= 2
+
+
+def test_dp_balanced_packing_balances_the_per_rank_compute_cost():
+    # The step lasts as long as its costliest rank: the cost re-balancing brings the max / mean per-rank cost of a
+    # step close to 1 (it is ~1.1 for token-balanced bins when long documents are present).
+    def imbalance(steps):
+        ratios = [max(map(_bin_cost, step)) / (sum(map(_bin_cost, step)) / len(step)) for step in steps]
+        return sum(ratios) / len(ratios)
+
+    plain, balanced = imbalance(_dp_steps(None)[:-2]), imbalance(_dp_steps(55.0)[:-2])
+    assert balanced < 1.05 < plain
+
+
+def test_dp_balanced_packing_raises_tokens_per_modeled_step_cost():
+    # A cost-model proxy, not a throughput measurement: tokens divided by the summed cost of each step's costliest
+    # rank under the same cost model (n + n^2 / 55 per document) that the balancing optimizes.
+    def tokens_per_modeled_cost(steps):
+        tokens = sum(c.duration for step in steps for batch in step for c in batch)
+        return tokens / sum(max(map(_bin_cost, step)) for step in steps)
+
+    plain, balanced = tokens_per_modeled_cost(_dp_steps(None)), tokens_per_modeled_cost(_dp_steps(55.0))
+    assert balanced > 1.08 * plain
+
+
+def test_dp_balanced_packing_grows_pool_beyond_buffer_size():
+    # A tiny packing_buffer_size cannot hold world * batch_tokens; the pool must grow instead of ending the stream.
+    durations = [5.0] * 400
+    world = 4
+    streams = [list(_make_dp_sampler(_make_cuts(durations), r, world, None, buffer=8)) for r in range(world)]
+    assert len(streams[0]) >= 4 and len({len(s) for s in streams}) == 1
+    assert all(sum(c.duration for c in batch) == 100 for step in zip(*streams) for batch in step)
+
+
+def test_dp_balanced_packing_resume_reproduces_the_remaining_batches(tmp_path):
+    cuts_path = tmp_path / "cuts.jsonl"
+    _make_cuts(_dp_durations(n=2000)).to_file(cuts_path)
+    create_jsonl_index(cuts_path)
+
+    def make_source():
+        return CutSet(LazyIndexedManifestIterator(cuts_path))
+
+    world, consumed = 4, 3
+    expected, resumed = [], []
+    for rank in range(world):
+        sampler = _make_dp_sampler(make_source(), rank, world, 55.0, buffer=128)
+        iterator = iter(sampler)
+        for _ in range(consumed):
+            next(iterator)
+        state = sampler.state_dict()
+        expected.append(_batch_ids(_drain(iterator)))
+
+        restored = _make_dp_sampler(make_source(), rank, world, 55.0, buffer=128)
+        restored.load_state_dict(deepcopy(state))
+        resumed.append(_batch_ids(_drain(iter(restored))))
+
+    assert resumed == expected
+    assert len({len(r) for r in resumed}) == 1 and len(resumed[0]) > 0  # ranks stay in lockstep after resume
+    for step in zip(*resumed):  # and keep disjoint bins
+        ids = [set(batch) for batch in step]
+        assert sum(map(len, ids)) == len(set().union(*ids))
+
+
+def _dp_config(tmp_path, **overrides):
+    cuts_path = tmp_path / "cuts.jsonl"
+    _make_cuts().to_file(cuts_path)
+    options = {
+        "cuts_path": str(cuts_path),
+        "force_finite": True,
+        "force_iterable_dataset": True,
+        "num_workers": 0,
+        "use_multimodal_sampling": True,
+        "pretokenize": False,
+        "batch_tokens": 10,
+        "token_equivalent_duration": 1.0,
+        "audio_token_estimator": {
+            "preprocessor": {"n_fft": 16000, "hop_length": 16000, "stft_pad_amount": 8000},
+            "subsampling": [],
+        },
+        "use_packed_sequence_sampling": True,
+        "use_bucketing": False,
+        "measure_total_length": False,
+        "seed": 0,
+        "shard_seed": 0,
+        "dp_balanced_packing": True,
+        "dp_balance_quadratic_factor": 1000.0,
+    }
+    options.update(overrides)
+    return make_structured_with_schema_warnings(OmegaConf.create(options))
+
+
+def test_dp_balanced_packing_config_passes_the_dp_rank_to_the_sampler(tmp_path):
+    # An integer shard_seed on a non-indexed source is accepted on 8 ranks: the replicated stream is intended.
+    sampler, use_iterable_dataset = get_lhotse_sampler_from_config(
+        _dp_config(tmp_path), global_rank=3, world_size=8, tokenizer=object()
+    )
+
+    assert use_iterable_dataset
+    assert type(sampler) is PackedSequenceDynamicCutSampler
+    assert (sampler.dp_rank, sampler.dp_world_size, sampler.dp_balance_quadratic_factor) == (3, 8, 1000.0)
+    # The data stream itself is replicated: the sampler does not shard it by rank.
+    assert (sampler.rank, sampler.world_size) == (0, 1)
+
+
+def test_dp_balanced_packing_is_off_by_default(tmp_path):
+    sampler, _ = get_lhotse_sampler_from_config(
+        _dp_config(tmp_path, dp_balanced_packing=False, shard_seed="randomized"),
+        global_rank=3,
+        world_size=8,
+        tokenizer=object(),
+    )
+
+    assert (sampler.dp_rank, sampler.dp_world_size) == (0, 1)
+
+
+@pytest.mark.parametrize(
+    "overrides, match",
+    [
+        ({"force_iterable_dataset": False, "force_map_dataset": True}, "requires an iterable dataset"),
+        ({"use_packed_sequence_sampling": False}, "requires use_packed_sequence_sampling"),
+    ],
+)
+def test_dp_balanced_packing_rejects_unsupported_configs(tmp_path, overrides, match):
+    with pytest.raises(ValueError, match=match):
+        get_lhotse_sampler_from_config(
+            _dp_config(tmp_path, **overrides), global_rank=0, world_size=2, tokenizer=object()
+        )
+
+
+def test_dp_balanced_packing_rejects_invalid_rank():
+    with pytest.raises(ValueError, match="dp_rank must be in"):
+        _make_dp_sampler(_make_cuts(), rank=2, world=2, quadratic_factor=None)
+
+
+def test_dp_balanced_packing_rejects_resume_with_a_different_world_size(tmp_path):
+    cuts = CutSet(LazyIndexedManifestIterator(_write_uniform_cuts(tmp_path / "cuts.jsonl", 400, index=True)))
+    sampler = _make_dp_sampler(cuts, rank=0, world=4, quadratic_factor=None)
+    iterator = iter(sampler)
+    next(iterator)
+    state = sampler.state_dict()
+    assert state["dp_world_size"] == 4
+
+    with pytest.raises(ValueError, match="dp_world_size=4 with dp_world_size=2"):
+        _make_dp_sampler(cuts, rank=0, world=2, quadratic_factor=None).load_state_dict(state)
+
+
+def test_dp_balanced_packing_dataloader_gives_each_rank_its_own_bin_of_a_shared_stream(tmp_path, monkeypatch):
+    import os
+
+    from nemo.collections.common.data.lhotse.dataloader import get_lhotse_dataloader_from_config
+
+    for name in ("RANK", "WORLD_SIZE", "LHOTSE_PROCESS_SEED"):
+        monkeypatch.delenv(name, raising=False)
+
+    cuts_path = tmp_path / "stream.jsonl"
+    _make_cuts([1.0, 2.0, 3.0, 4.0, 5.0] * 20).to_file(cuts_path)
+    config = OmegaConf.to_container(_dp_config(tmp_path, cuts_path=str(cuts_path), batch_tokens=20, shuffle=True))
+    world = 3
+    streams = []
+    for rank in range(world):
+        loader = get_lhotse_dataloader_from_config(
+            config, global_rank=rank, world_size=world, dataset=IdentityDataset(), tokenizer=object()
+        )
+        # The data stream is replicated: every rank's (main-process) iterator is seeded and partitioned as rank 0 of 1.
+        assert (os.environ["RANK"], os.environ["WORLD_SIZE"], os.environ["LHOTSE_PROCESS_SEED"]) == ("0", "1", "0")
+        streams.append([[cut.id for cut in batch] for batch in loader])
+
+    assert len({len(s) for s in streams}) == 1 and len(streams[0]) >= 5  # lockstep
+    seen = set()
+    for step in zip(*streams):
+        ids = [set(batch) for batch in step]
+        assert all(ids) and sum(map(len, ids)) == len(set().union(*ids))  # disjoint bins of one shared step
+        assert not set().union(*ids) & seen
+        seen |= set().union(*ids)
+
+
+@pytest.mark.parametrize("num_workers", [0, 2])
+def test_dp_balanced_packing_stateful_dataloader_resumes_every_rank(tmp_path, _clean_worker_env, num_workers):
+    pytest.importorskip("torchdata.stateful_dataloader")
+    cuts_path = tmp_path / "stream.jsonl"
+    _make_cuts(_dp_durations(n=1000)).to_file(cuts_path)
+    create_jsonl_index(cuts_path)
+    config = OmegaConf.to_container(
+        _dp_config(
+            tmp_path,
+            cuts_path=str(cuts_path),
+            batch_tokens=100,
+            indexed=True,
+            use_stateful_dataloader=True,
+            num_workers=num_workers,
+        )
+    )
+    world, consumed = 2, 4
+
+    def make_loader(rank):
+        return get_lhotse_dataloader_from_config(
+            deepcopy(config), global_rank=rank, world_size=world, dataset=IdentityDataset(), tokenizer=object()
+        )
+
+    expected = [_batch_ids(list(make_loader(rank))) for rank in range(world)]
+    prefixes, per_rank = [], []
+    for rank in range(world):
+        loader = make_loader(rank)
+        iterator = iter(loader)
+        prefixes.append(_batch_ids([next(iterator) for _ in range(consumed)]))
+        # Without torch.distributed, each rank's state holds only its own entry: gather them by hand.
+        per_rank.extend(deepcopy(loader.state_dict()["train_dataloader_per_rank"]))
+        del iterator, loader
+    resumed = []
+    for rank in range(world):
+        loader = make_loader(rank)
+        loader.load_state_dict({"train_dataloader_per_rank": per_rank})
+        resumed.append(prefixes[rank] + _batch_ids(list(loader)))
+
+    assert resumed == expected
+    _assert_shared_stream_steps(resumed)
+
+
+def _cut_index(cut):
+    return int(cut.id.rsplit("-", 1)[-1])
+
+
+def _assert_shared_stream_steps(streams):
+    """Every rank yields the same number of batches, and each step's batches are disjoint and never repeated."""
+    assert len({len(stream) for stream in streams}) == 1  # lockstep
+    seen = set()
+    for step in zip(*streams):
+        ids = [set(batch) for batch in step]
+        assert all(ids)
+        union = set().union(*ids)
+        assert sum(map(len, ids)) == len(union)
+        assert not union & seen
+        seen |= union
+    return seen
+
+
+def _load_rank_streams(config, world, dataset=None, key=lambda cut: cut.id):
+    from nemo.collections.common.data.lhotse.dataloader import get_lhotse_dataloader_from_config
+
+    streams = []
+    for rank in range(world):
+        loader = get_lhotse_dataloader_from_config(
+            deepcopy(config),
+            global_rank=rank,
+            world_size=world,
+            dataset=dataset if dataset is not None else IdentityDataset(),
+            tokenizer=object(),
+        )
+        streams.append([[key(cut) for cut in batch] for batch in loader])
+    return streams
+
+
+@pytest.fixture
+def _clean_worker_env(monkeypatch):
+    from lhotse.dataset.dataloading import LHOTSE_PROCESS_SEED, LHOTSE_USE_WORKER_PARTITION
+
+    for name in ("RANK", "WORLD_SIZE", LHOTSE_PROCESS_SEED, LHOTSE_USE_WORKER_PARTITION):
+        monkeypatch.delenv(name, raising=False)
+
+
+def _write_uniform_cuts(path, count, begin=0, duration=5.0, index=False):
+    CutSet.from_cuts(dummy_cut(begin + i, duration=duration) for i in range(count)).to_file(path)
+    if index:
+        create_jsonl_index(path)
+    return str(path)
+
+
+def _two_source_dp_config(tmp_path, **overrides):
+    first = _write_uniform_cuts(tmp_path / "first.jsonl", 150)
+    second = _write_uniform_cuts(tmp_path / "second.jsonl", 150, begin=1000)
+    config = OmegaConf.to_container(_dp_config(tmp_path, dp_balance_quadratic_factor=None))
+    del config["cuts_path"]
+    config["input_cfg"] = [
+        {"type": "lhotse", "cuts_path": first, "weight": 1.0},
+        {"type": "lhotse", "cuts_path": second, "weight": 1.0},
+    ]
+    config.update(overrides)
+    return config
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"shard_seed": "trng"},
+        {"shard_seed": "randomized"},  # without workers, "randomized" reads the rank-local global RNG
+        {"shard_seed": "randomized", "num_workers": 2, "nested_shard_seed": "trng"},
+        {"shard_seed": 7, "nested_shard_seed": "trng"},
+    ],
+)
+def test_dp_balanced_packing_rejects_rank_divergent_stream_seeds(tmp_path, _clean_worker_env, overrides):
+    overrides = dict(overrides)
+    nested = overrides.pop("nested_shard_seed", None)
+    config = _two_source_dp_config(tmp_path, **overrides)
+    if nested is not None:
+        # The nested group's blend of both sources is seeded with the nested value.
+        config["input_cfg"] = [{"type": "group", "shard_seed": nested, "input_cfg": config["input_cfg"]}]
+    with pytest.raises(ValueError, match="dp_balanced_packing requires shard_seed"):
+        _load_rank_streams(config, world=3)
+
+
+def test_dp_balanced_packing_with_the_default_shard_seed_is_rejected(tmp_path, _clean_worker_env):
+    config = _two_source_dp_config(tmp_path)
+    del config["shard_seed"]  # the default is "trng"
+    with pytest.raises(ValueError, match="dp_balanced_packing requires shard_seed"):
+        _load_rank_streams(config, world=3)
+
+
+@pytest.mark.parametrize("shard_seed, num_workers", [(7, 0), ("randomized", 2)])
+def test_dp_balanced_packing_two_source_blend_gives_disjoint_bins(
+    tmp_path, _clean_worker_env, shard_seed, num_workers
+):
+    config = _two_source_dp_config(tmp_path, shard_seed=shard_seed, num_workers=num_workers)
+    streams = _load_rank_streams(config, world=3)
+    if num_workers == 0:
+        seen = _assert_shared_stream_steps(streams)
+        assert len(seen) == 300  # every example of both sources exactly once
+    else:
+        # Non-indexed sources are read whole by every worker; each worker's steps still split one shared stream.
+        assert len({len(stream) for stream in streams}) == 1
+        for step in zip(*streams):
+            ids = [set(batch) for batch in step]
+            assert all(ids) and sum(map(len, ids)) == len(set().union(*ids))
+
+
+def _multi_config(tmp_path, sampler_fusion, num_workers, top=None, children=None):
+    child = {
+        "use_multimodal_sampling": True,
+        "pretokenize": False,
+        "batch_tokens": 10,
+        "token_equivalent_duration": 1.0,
+        "audio_token_estimator": {
+            "preprocessor": {"n_fft": 16000, "hop_length": 16000, "stft_pad_amount": 8000},
+            "subsampling": [],
+        },
+        "use_packed_sequence_sampling": True,
+        "use_bucketing": False,
+        "measure_total_length": False,
+        "force_iterable_dataset": True,
+    }
+    config = {
+        "multi_config": True,
+        "seed": 0,
+        "shard_seed": 0,
+        "shuffle": False,
+        "indexed": True,
+        "force_finite": True,
+        "num_workers": num_workers,
+        "sampler_fusion": sampler_fusion,
+        "a": {**child, "cuts_path": _write_uniform_cuts(tmp_path / "a.jsonl", 150, index=True)},
+        "b": {**child, "cuts_path": _write_uniform_cuts(tmp_path / "b.jsonl", 150, begin=1000, index=True)},
+    }
+    if sampler_fusion == "randomized_round_robin":
+        config["sampler_weights"] = {"a": 1.0, "b": 1.0}
+    config.update(top or {})
+    for name, options in (children or {}).items():
+        config[name].update(options)
+    return config
+
+
+@pytest.mark.parametrize("num_workers", [0, 2])
+@pytest.mark.parametrize("sampler_fusion", ["round_robin", "randomized_round_robin", "zip"])
+def test_dp_balanced_packing_multi_config_uses_the_top_level_options(
+    tmp_path, _clean_worker_env, sampler_fusion, num_workers
+):
+    from nemo.collections.common.data.lhotse.dataloader import get_lhotse_dataloader_from_config
+
+    config = _multi_config(
+        tmp_path,
+        sampler_fusion,
+        num_workers,
+        top={"dp_balanced_packing": True, "dp_balance_quadratic_factor": 55.0},
+    )
+    world = 3
+    loader = get_lhotse_dataloader_from_config(
+        deepcopy(config), global_rank=2, world_size=world, dataset=IdentityDataset(), tokenizer=object()
+    )
+    for sampler in loader.dataset.sampler.samplers:
+        assert (sampler.dp_rank, sampler.dp_world_size, sampler.dp_balance_quadratic_factor) == (2, world, 55.0)
+
+    seen = _assert_shared_stream_steps(_load_rank_streams(config, world))
+    # The indexed sources are partitioned by dataloading worker only, never a second time by rank.
+    assert seen == {f"dummy-mono-cut-{i:04d}" for i in [*range(150), *range(1000, 1150)]}
+
+
+@pytest.mark.parametrize(
+    "top, child",
+    [
+        ({}, {"dp_balanced_packing": True}),
+        ({"dp_balanced_packing": True}, {"dp_balanced_packing": False}),
+        ({"dp_balanced_packing": True}, {"dp_balance_quadratic_factor": 55.0}),
+    ],
+)
+def test_dp_balanced_packing_multi_config_rejects_conflicting_sub_configs(tmp_path, _clean_worker_env, top, child):
+    from nemo.collections.common.data.lhotse.dataloader import get_lhotse_dataloader_from_config
+
+    config = _multi_config(tmp_path, "round_robin", 0, top=top, children={"a": child})
+    with pytest.raises(ValueError, match="conflicts with the loader-wide value"):
+        get_lhotse_dataloader_from_config(
+            config, global_rank=0, world_size=2, dataset=IdentityDataset(), tokenizer=object()
+        )
+
+
+@pytest.mark.parametrize("dp_balance_quadratic_factor", [None, 1000.0])
+@pytest.mark.parametrize("cap", ["quadratic_factor", "batch_output_tokens"])
+def test_dp_balanced_packing_enforces_effective_and_output_token_caps(
+    tmp_path, _clean_worker_env, cap, dp_balance_quadratic_factor
+):
+    cuts_path = tmp_path / "caps.jsonl"
+    # Six 5-token examples, each with 6 output tokens: any pair breaks either cap below, so every bin is a singleton.
+    _make_cuts_with_tokens([5.0] * 6, [6] * 6).to_file(cuts_path)
+    overrides = {"quadratic_factor": 10.0} if cap == "quadratic_factor" else {"batch_output_tokens": 8}
+    config = OmegaConf.to_container(
+        _dp_config(
+            tmp_path, cuts_path=str(cuts_path), dp_balance_quadratic_factor=dp_balance_quadratic_factor, **overrides
+        )
+    )
+    streams = _load_rank_streams(config, world=2, key=lambda cut: cut)
+
+    ids = _assert_shared_stream_steps([[[cut.id for cut in batch] for batch in stream] for stream in streams])
+    assert len(ids) == 6
+    for batch in (batch for stream in streams for batch in stream):
+        assert sum(math.ceil(c.duration + c.duration**2 / 10.0) for c in batch) <= 10 or cap != "quadratic_factor"
+        assert sum(len(c.supervisions[0].tokens) for c in batch) <= 8 or cap != "batch_output_tokens"
+        assert len(batch) == 1
+
+
+@pytest.mark.parametrize(
+    "durations, drop_last, expected_ids",
+    [
+        ([1.0] * 4, False, 4),  # a partial last step still gives every rank a batch
+        ([1.0] * 4, True, 0),  # with drop_last, a partial last step is dropped on every rank
+        ([5.0] * 8, True, 8),  # full last steps are kept
+    ],
+)
+def test_dp_balanced_packing_finite_tail(tmp_path, _clean_worker_env, durations, drop_last, expected_ids):
+    cuts_path = tmp_path / "tail.jsonl"
+    _make_cuts(durations).to_file(cuts_path)
+    config = OmegaConf.to_container(_dp_config(tmp_path, cuts_path=str(cuts_path), drop_last=drop_last))
+
+    streams = _load_rank_streams(config, world=2)
+
+    seen = _assert_shared_stream_steps(streams)
+    assert len(seen) == expected_ids
+
+
+@pytest.mark.parametrize("dp_balance_quadratic_factor", [None, 55.0, 72000.0])
+@pytest.mark.parametrize(
+    "durations, expected_ids",
+    [
+        ([1.0, 1.0, 4.0], 3),  # the cost target defers the 4-token example; it must join the last step
+        ([1.0, 1.0, 6.0, 3.0], 4),
+        ([1.0, 1.0, 10.0], 3),  # fits only after re-partitioning the last step: [10] and [1, 1]
+        ([5.0, 6.0, 2.0, 4.0, 3.0], 5),  # the token partition [5, 2, 3] / [6, 4] keeps all five
+        ([6.0, 5.0, 4.0, 3.0, 2.0], 5),  # only best-fit decreasing places all five: [6, 4] / [5, 3, 2]
+        ([3.0, 8.0, 3.0, 7.0, 3.0], 5),  # the token plan [3, 7] / [8] leaves [3, 3] for one more step
+        ([10.0, 10.0, 10.0], 2),  # the third example fits in no bin of the last step and is dropped
+    ],
+)
+def test_dp_balanced_packing_finite_tail_keeps_examples_that_fit(
+    tmp_path, _clean_worker_env, durations, expected_ids, dp_balance_quadratic_factor
+):
+    cuts_path = tmp_path / "tail.jsonl"
+    _make_cuts(durations).to_file(cuts_path)
+    config = OmegaConf.to_container(
+        _dp_config(tmp_path, cuts_path=str(cuts_path), dp_balance_quadratic_factor=dp_balance_quadratic_factor)
+    )
+
+    streams = _load_rank_streams(config, world=2, key=lambda cut: cut)
+
+    seen = _assert_shared_stream_steps([[[cut.id for cut in batch] for batch in stream] for stream in streams])
+    assert len(seen) == expected_ids
+    assert all(sum(cut.duration for cut in batch) <= 10 for stream in streams for batch in stream)
+
+
+@pytest.mark.parametrize(
+    "output_tokens, expected_ids",
+    [
+        ([6, 1, 3], 3),  # the remainder joins the bin whose output tokens leave room for it
+        ([6, 6, 3], 2),  # any pair exceeds batch_output_tokens=8, so the remainder is dropped
+    ],
+)
+def test_dp_balanced_packing_finite_tail_respects_the_output_token_cap(
+    tmp_path, _clean_worker_env, output_tokens, expected_ids
+):
+    cuts_path = tmp_path / "tail.jsonl"
+    _make_cuts_with_tokens([1.0, 1.0, 4.0], output_tokens).to_file(cuts_path)
+    config = OmegaConf.to_container(
+        _dp_config(tmp_path, cuts_path=str(cuts_path), batch_output_tokens=8, dp_balance_quadratic_factor=55.0)
+    )
+
+    streams = _load_rank_streams(config, world=2, key=lambda cut: cut)
+
+    seen = _assert_shared_stream_steps([[[cut.id for cut in batch] for batch in stream] for stream in streams])
+    assert len(seen) == expected_ids
+    for batch in (batch for stream in streams for batch in stream):
+        assert sum(len(cut.supervisions[0].tokens) for cut in batch) <= 8
+        assert sum(cut.duration for cut in batch) <= 10
+
+
+@pytest.mark.parametrize("drop_last", [False, True])
+def test_dp_balanced_packing_fewer_examples_than_ranks_stops_every_rank(drop_last):
+    world = 4
+    streams, discarded = [], []
+    for rank in range(world):
+        sampler = _make_dp_sampler(_make_cuts([1.0, 2.0, 3.0]), rank, world, 55.0)
+        sampler.drop_last = drop_last
+        streams.append(list(sampler))
+        discarded.append(sampler.diagnostics.discarded_cuts)
+    assert streams == [[]] * world
+    assert discarded == [3] * world
+
+
+@pytest.mark.parametrize("quadratic_factor", [55.0, 72000.0])
+def test_dp_balanced_packing_never_starves_the_oldest_example(quadratic_factor):
+    # A continuing stream where cost balancing prefers 6+3 pairs: the leading 1-token example must not be deferred.
+    durations = [1.0] + [6.0, 3.0] * 400
+    world, steps = 2, 100
+    streams = [
+        list(
+            islice(
+                _make_dp_sampler(_make_cuts(durations), rank, world, quadratic_factor, batch_tokens=10, buffer=8),
+                steps,
+            )
+        )
+        for rank in range(world)
+    ]
+    assert [len(stream) for stream in streams] == [steps] * world
+    emitted = set()
+    for step in zip(*streams):
+        indices = [{_cut_index(cut) for cut in batch} for batch in step]
+        union = set().union(*indices)
+        assert sum(map(len, indices)) == len(union) and not union & emitted
+        assert all(sum(cut.duration for cut in batch) <= 10 for batch in step)
+        # Bounded waiting: the oldest example not yet emitted is emitted in this step.
+        assert min(set(range(len(durations))) - emitted) in union
+        emitted |= union
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"use_packed_sequence_sampling": False, "use_bucketing": True, "num_buckets": 2},
+        {"use_bucketing": True, "num_buckets": 2},
+        {"bucket_duration_bins": [5, 10]},  # enables bucketing indirectly
+        {"use_bucketing": True, "num_buckets": 2, "use_multimodal_sampling": False, "batch_duration": 10.0},
+    ],
+)
+def test_dp_balanced_packing_rejects_bucketing(tmp_path, overrides):
+    with pytest.raises(ValueError, match="requires use_bucketing=false"):
+        get_lhotse_sampler_from_config(
+            _dp_config(tmp_path, **overrides), global_rank=0, world_size=3, tokenizer=object()
+        )
+
+
+class _GlobalRngDrawingDataset(IdentityDataset):
+    """Draws from the global RNG once per cut of the rank's own bin, like datasets without checkpointed RNG."""
+
+    def __getitem__(self, cuts):
+        for _ in cuts:
+            random.random()
+        return super().__getitem__(cuts)
+
+
+def test_dp_balanced_packing_rejects_random_truncation(tmp_path):
+    with pytest.raises(ValueError, match="truncate_offset_type='random'"):
+        get_lhotse_sampler_from_config(
+            _dp_config(tmp_path, truncate_duration=3.0, truncate_offset_type="random"),
+            global_rank=0,
+            world_size=3,
+            tokenizer=object(),
+        )
+
+
+def test_dp_balanced_packing_fixed_truncation_keeps_a_shared_stream(tmp_path, _clean_worker_env):
+    cuts_path = tmp_path / "long.jsonl"
+    _make_cuts([8.0, 7.0, 6.0, 8.0, 5.0] * 12).to_file(cuts_path)
+    config = OmegaConf.to_container(
+        _dp_config(tmp_path, cuts_path=str(cuts_path), truncate_duration=3.0, truncate_offset_type="start")
+    )
+    streams = _load_rank_streams(config, world=3, dataset=_GlobalRngDrawingDataset(), key=lambda c: c.recording_id)
+    assert len(_assert_shared_stream_steps(streams)) == 60
+
+
+def test_dp_balanced_packing_documented_example_builds(tmp_path, _clean_worker_env):
+    from nemo.collections.common.data.lhotse.dataloader import get_lhotse_dataloader_from_config
+
+    # The train_ds example of dp_balanced_packing in docs/source/dataloaders.rst, with small sizes and test inputs.
+    input_cfg = tmp_path / "input_cfg.yaml"
+    OmegaConf.save(
+        [{"type": "lhotse", "cuts_path": _write_uniform_cuts(tmp_path / "cuts.jsonl", 40), "weight": 1.0}], input_cfg
+    )
+    config = {
+        "input_cfg": str(input_cfg),
+        "force_iterable_dataset": True,
+        "num_workers": 4,
+        "seed": 42,
+        "shard_seed": "randomized",
+        "use_multimodal_sampling": True,
+        "audio_token_estimator": {
+            "preprocessor": {"n_fft": 16000, "hop_length": 16000, "stft_pad_amount": 8000},
+            "subsampling": [],
+        },
+        "use_packed_sequence_sampling": True,
+        "use_bucketing": False,
+        "batch_tokens": 64,
+        "max_tokens": 64,
+        "packing_buffer_size": 1024,
+        "dp_balanced_packing": True,
+        "dp_balance_quadratic_factor": 72000,
+    }
+    for rank in range(2):
+        loader = get_lhotse_dataloader_from_config(
+            config, global_rank=rank, world_size=2, dataset=IdentityDataset(), tokenizer=object()
+        )
+        sampler = loader.dataset.sampler
+        assert (sampler.dp_rank, sampler.dp_world_size, sampler.dp_balance_quadratic_factor) == (rank, 2, 72000)
+
+
+def test_dp_balanced_packing_benchmark_reports_measured_and_retained_numbers(_clean_worker_env):
+    from scripts.dataloading.benchmark_dp_balanced_packing import format_rows, run_benchmark
+
+    rows = run_benchmark(world_sizes=[2], num_examples=40, batch_tokens=256, hidden=32, heads=2, threads=1)
+
+    assert [row["mode"] for row in rows] == ["off", "dp, tokens", "dp, q=256"]
+    for row in rows:
+        assert 0 < row["retained"] <= row["examples"] == 40
+        assert row["steps"] > 0 and row["compute_s"] > 0 and row["tokens_per_s"] > 0 and row["sampler_s_per_step"] > 0
+    assert all(row["retained"] == 40 for row in rows[1:])  # DP-balanced packing keeps every example here
+    assert format_rows(rows).count("\n") == len(rows) + 1
 
 
 @pytest.mark.parametrize("use_bucketing", [False, True])

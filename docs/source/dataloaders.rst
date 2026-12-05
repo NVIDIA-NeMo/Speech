@@ -744,6 +744,45 @@ To enable bucketing, set ``batch_size: null`` and use the following options:
   It needs tokenized examples, so pass a tokenizer with ``pretokenize: true`` (with or without ``prompt_format``);
   an untokenized example raises, and so does a single example above the cap, which ``max_tokens`` filters beforehand.
 
+* ``dp_balanced_packing: true`` balances each training step across data-parallel ranks (packed sequence sampling
+  only). Every rank reads the same stream, packs one batch per rank for the step, and keeps its own batch. Batches
+  respect every packed-batch cap (``batch_tokens``, ``quadratic_factor``, ``batch_output_tokens``, ``batch_size``).
+
+  ``dp_balance_quadratic_factor`` (default ``72000``) then evens out the compute cost ``n + n^2 / factor`` per
+  example of ``n`` tokens, so a rank with long examples gets fewer tokens. ``null`` balances tokens only.
+
+  Requirements (checked at setup):
+
+  * an iterable dataset and no bucketing (including bucketing implied by ``bucket_duration_bins`` or
+    ``bucket_batch_size``);
+  * ``shard_seed`` set to an integer, or to ``"randomized"`` with ``num_workers > 0``, everywhere in ``input_cfg``;
+  * no ``truncate_offset_type: random``;
+  * with ``multi_config: true``, both options set at the top level only;
+  * the same ``num_workers`` and ``seed`` on every rank.
+
+  A finite stream ends on all ranks at the same step. With ``drop_last: false``, the last step keeps every example
+  that fits; the rest is dropped with a warning. Each worker packs the whole step, so sampler CPU cost grows with
+  ``world_size``. ``use_stateful_dataloader: true`` needs indexed inputs, as for any stateful loader.
+  ``scripts/dataloading/benchmark_dp_balanced_packing.py`` compares the option off and on. Example:
+
+  .. code-block:: yaml
+
+      train_ds:
+        input_cfg: /path/to/input_cfg.yaml  # indexed sources, or randomized shard shuffling with workers
+        force_iterable_dataset: true
+        num_workers: 4
+        seed: 42
+        shard_seed: "randomized"
+        use_multimodal_sampling: true
+        # audio inputs also need audio_token_estimator (see "Packed sequence sampling contract")
+        use_packed_sequence_sampling: true
+        use_bucketing: false
+        batch_tokens: 65536
+        max_tokens: 65536
+        packing_buffer_size: 1024
+        dp_balanced_packing: true
+        dp_balance_quadratic_factor: 72000
+
 * (non-oomptimizer-only) ``quadratic_factor`` is a quadratic penalty to equalize the GPU memory usage between buckets of short and long sequence lengths for models with quadratic memory usage. It is only a heuristic and may not be as efficient as using OOMptimizer.
 
 **Joint dataloading of text/audio/multimodal data.** The key strength of this approach is that we can easily combine audio datasets and text datasets,
@@ -1570,6 +1609,9 @@ Other, more exotic configurations:
    ranks and workers, so they accept an integer ``shard_seed`` (and indexed weighted blends require one; see the
    item above for how indexed ``nemo`` sources treat string seeds). Single-process loading (``num_workers <= 1`` on one rank) and map-style loading also still accept an integer
    ``shard_seed``.
+
+   With ``dp_balanced_packing: true``, all ranks read the same stream by design, so this check counts only one
+   rank's workers. ``"trng"`` is rejected instead (see ``dp_balanced_packing``).
 
 * With ``seed="trng"``, the base random seed itself will be drawn using a TRNG. It will be different on each GPU training process. This setting is not recommended.
 

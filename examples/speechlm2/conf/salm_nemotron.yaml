@@ -166,6 +166,8 @@ data:
     min_tokens: 2
     min_duration: 0.1
     packing_buffer_size: 1024
+    # dp_balanced_packing: true  # balance packed batches across DP ranks; needs an int or randomized shard_seed
+    # dp_balance_quadratic_factor: 72000  # cost n + n^2/factor per example for that balance
     use_bucketing: false  # packing already removes padding
     token_equivalent_duration: 0.08
     audio_token_estimator: &audio_token_estimator  # must mirror the encoder front end

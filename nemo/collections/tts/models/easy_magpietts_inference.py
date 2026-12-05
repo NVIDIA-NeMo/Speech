@@ -1537,7 +1537,7 @@ class EasyMagpieTTSInferenceModel(ModelPT):
     def _sample_audio_codes(
         self,
         last_hidden: torch.Tensor,
-        all_code_logits_t: torch.Tensor,
+        all_code_logits_t: Optional[torch.Tensor],
         temperature: float,
         topk: int,
         use_local_transformer_for_inference: bool,
@@ -2318,17 +2318,22 @@ class EasyMagpieTTSInferenceModel(ModelPT):
         actual_batch_size = state.config.batch_size
         last_hidden = state.last_hidden
 
-        # Compute audio logits
-        last_hidden_audio = self.audio_out_projection(last_hidden[:, -1, :])
-        all_code_logits_t = self.final_proj(last_hidden_audio)
+        all_code_logits_t = None
+        use_local_ar = (
+            not self.training
+            and state.config.use_local_transformer
+            and self.local_transformer_type == LocalTransformerType.AR
+        )
+        if not use_local_ar:
+            last_hidden_audio = self.audio_out_projection(last_hidden[:, -1, :])
+            all_code_logits_t = self.final_proj(last_hidden_audio)
 
-        # Apply CFG if enabled
-        if state.config.use_cfg:
-            conditional_logits = all_code_logits_t[:actual_batch_size]
-            unconditional_logits = all_code_logits_t[actual_batch_size:]
-            all_code_logits_t = (
-                state.config.cfg_scale * conditional_logits + (1.0 - state.config.cfg_scale) * unconditional_logits
-            )
+            if state.config.use_cfg:
+                conditional_logits = all_code_logits_t[:actual_batch_size]
+                unconditional_logits = all_code_logits_t[actual_batch_size:]
+                all_code_logits_t = (
+                    state.config.cfg_scale * conditional_logits + (1.0 - state.config.cfg_scale) * unconditional_logits
+                )
 
         # Sample audio codes
         audio_codes_next, all_codes_next_argmax = self._sample_audio_codes(

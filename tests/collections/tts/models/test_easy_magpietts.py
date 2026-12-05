@@ -30,7 +30,7 @@ from nemo.collections.tts.data.text_to_speech_dataset_lhotse_multiturn import Ma
 from nemo.collections.tts.models import AudioCodecModel
 from nemo.collections.tts.models.easy_magpietts import EasyMagpieTTSModel
 from nemo.collections.tts.models.easy_magpietts_inference import EasyModelInferenceParameters, TrainingMode
-from nemo.collections.tts.modules.magpietts_modules import FeatureMasking
+from nemo.collections.tts.modules.magpietts_modules import FeatureMasking, LocalTransformerType
 from tests.collections.tts.data.test_magpietts_dataset_lhotse import _multiturn_cutset
 from tests.collections.tts.models.test_audio_codec import create_codec_config
 
@@ -166,6 +166,83 @@ def _make_easy_magpie_model(cfg=None):
 @pytest.fixture()
 def model():
     return _make_easy_magpie_model()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("frame_stacking_factor", [1, 2])
+def test_local_audio_prediction_preserves_codes_rng_and_head_selection(frame_stacking_factor):
+    cfg = tiny_easy_magpie_cfg(
+        {
+            "local_transformer_type": "autoregressive",
+            "local_transformer_hidden_dim": 32,
+            "local_transformer_n_layers": 1,
+            "local_transformer_n_heads": 4,
+            "frame_stacking_factor": frame_stacking_factor,
+        }
+    )
+    model = _make_easy_magpie_model(cfg)
+    head_calls = []
+    hook = model.final_proj.register_forward_hook(lambda *args: head_calls.append(1))
+    try:
+        with torch.inference_mode():
+            for training in (False, True):
+                model.train(training)
+                for use_cfg in (False, True):
+                    for temperature in (0.0, 0.6):
+                        for use_local in (False, True):
+                            state = SimpleNamespace(
+                                config=SimpleNamespace(
+                                    batch_size=2,
+                                    use_cfg=use_cfg,
+                                    cfg_scale=2.5,
+                                    temperature=temperature,
+                                    topk=8,
+                                    use_local_transformer=use_local,
+                                ),
+                                last_hidden=torch.randn(4 if use_cfg else 2, 3, 32, device=model.device),
+                            )
+                            initial_rng = torch.get_rng_state()
+                            initial_cuda_rng = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else []
+                            logits = model.final_proj(model.audio_out_projection(state.last_hidden[:, -1, :]))
+                            if use_cfg:
+                                logits = 2.5 * logits[:2] + (1.0 - 2.5) * logits[2:]
+                            expected = model._sample_audio_codes(
+                                last_hidden=state.last_hidden,
+                                all_code_logits_t=logits,
+                                temperature=temperature,
+                                topk=8,
+                                use_local_transformer_for_inference=use_local,
+                                use_cfg=use_cfg,
+                                cfg_scale=2.5,
+                            )
+                            expected_rng = torch.get_rng_state()
+                            expected_cuda_rng = torch.cuda.get_rng_state_all() if initial_cuda_rng else []
+                            torch.set_rng_state(initial_rng)
+                            if initial_cuda_rng:
+                                torch.cuda.set_rng_state_all(initial_cuda_rng)
+                            head_calls.clear()
+                            actual = model._predict_audio_codes(state)
+                            assert all(torch.equal(a, b) for a, b in zip(actual, expected))
+                            assert torch.equal(torch.get_rng_state(), expected_rng)
+                            if initial_cuda_rng:
+                                assert all(
+                                    torch.equal(a, b)
+                                    for a, b in zip(torch.cuda.get_rng_state_all(), expected_cuda_rng)
+                                )
+                            assert len(head_calls) == (0 if use_local and not training else 1)
+                            if use_local:
+                                assert actual[0] is actual[1]
+                                assert actual[0].shape == (2, model.num_audio_codebooks * model.frame_stacking_factor)
+            model.eval()
+            for kind in (LocalTransformerType.NO_LT, LocalTransformerType.MASKGIT):
+                model.local_transformer_type = kind
+                state.config.use_local_transformer = True
+                head_calls.clear()
+                with pytest.raises(ValueError, match="Local transformer inference requested"):
+                    model._predict_audio_codes(state)
+                assert head_calls == [1]
+    finally:
+        hook.remove()
 
 
 def _padded_token_tensor(model, texts):

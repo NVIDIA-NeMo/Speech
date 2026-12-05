@@ -14,7 +14,10 @@
 # limitations under the License.
 import io
 import json
+import pickle
 import struct
+import subprocess
+import sys
 import tarfile
 from concurrent.futures import Future
 from pathlib import Path
@@ -52,6 +55,39 @@ from nemo.collections.common.data.lhotse.nemo_tar_routing import (
     nemo_tar_ordinal_map_source_spec,
     nemo_tar_shard_map_collection_key,
 )
+
+
+def test_route_reuse_worker_import_avoids_training_modules():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import runpy, sys; import nemo._idxpack_route_reuse; "
+            "assert not any(name.startswith('nemo.collections.common') for name in sys.modules); "
+            "assert 'scripts.dataloading.convert_indexes_to_idxpack' not in sys.modules; "
+            "runpy.run_path('scripts/dataloading/convert_indexes_to_idxpack.py', run_name='__mp_main__'); "
+            "assert not any(name.startswith('nemo.collections.common') for name in sys.modules); "
+            "assert 'scripts.dataloading.convert_indexes_to_idxpack' not in sys.modules",
+        ],
+        cwd=Path(__file__).resolve().parents[3],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_route_map_spec_keeps_converter_pickle_identity():
+    spec = converter.NativeTarOrdinalMapSpec(
+        manifest_source_spec="manifest.jsonl",
+        tar_source_spec="audio.tar",
+        manifest_paths=("manifest.jsonl",),
+        tar_paths=("audio.tar",),
+    )
+    restored = pickle.loads(pickle.dumps(spec))
+    assert type(restored) is converter.NativeTarOrdinalMapSpec
+    assert restored == spec
+    assert type(restored).__module__ == "scripts.dataloading.convert_indexes_to_idxpack"
 
 
 def _make_native_tar_dataset(tmp_path):

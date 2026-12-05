@@ -19,6 +19,7 @@ import numpy as np
 from lhotse.indexing import read_index
 from lhotse.serialization import decode_json_line
 
+from nemo import _idxpack_route_io as _route_io
 from nemo.collections.common.data.lhotse.indexed_adapters import (
     IndexedTarMemberReader,
     _open_data_path,
@@ -123,20 +124,12 @@ class NativeTarShardMapInputSnapshot:
 
 def manifest_entry_is_explicitly_skipped(data: Mapping) -> bool:
     """Return whether a manifest row carries a truthy canonical skip marker."""
-    if bool(data.get("_skipme", False)):
-        return True
-    custom = data.get("custom")
-    return isinstance(custom, Mapping) and bool(custom.get("_skipme", False))
+    return _route_io.manifest_entry_is_explicitly_skipped(data, mapping_type=Mapping)
 
 
 def nemo_tar_audio_member_name(audio_filepath: str) -> str:
     """Normalize a NeMo tarred-manifest audio path to its actual tar member."""
-    if not isinstance(audio_filepath, str) or not audio_filepath:
-        raise ValueError(f"audio_filepath must be a non-empty string, got {audio_filepath!r}")
-    match = _OFFSET_PATTERN.match(audio_filepath)
-    if match is None:
-        return audio_filepath
-    return match.group("stem") + (match.group("ext") or "")
+    return _route_io.nemo_tar_audio_member_name(audio_filepath, offset_pattern=_OFFSET_PATTERN)
 
 
 def nemo_tar_ordinal_map_source_spec(manifest_source_spec, tar_source_spec) -> dict:
@@ -754,55 +747,21 @@ def _write_nemo_tar_ordinal_map_shard_task(
 
 
 def _iter_indexed_manifest_rows(path: str, index_path: str | Path):
-    offsets = read_index(index_path)
-    if len(offsets) < 1 or int(offsets[0]) != 0:
-        raise ValueError(f"Native NeMo manifest index must begin at byte zero: {index_path}")
-    if len(offsets) > 1 and (offsets[1:] <= offsets[:-1]).any():
-        raise ValueError(f"Native NeMo manifest index must contain strictly increasing offsets: {index_path}")
-
-    row_index = 0
-    row_count = len(offsets) - 1
-    with _open_data_path(path) as source:
-        while row_index < row_count:
-            batch_start = int(offsets[row_index])
-            batch_end_index = row_index + 1
-            while (
-                batch_end_index < row_count
-                and int(offsets[batch_end_index + 1]) - batch_start <= _MANIFEST_BATCH_BYTES
-            ):
-                batch_end_index += 1
-            batch_end = int(offsets[batch_end_index])
-            source.seek(batch_start)
-            raw = source.read(batch_end - batch_start)
-            if len(raw) != batch_end - batch_start:
-                raise EOFError(
-                    f"Short indexed manifest read from {path!r}: requested "
-                    f"[{batch_start}, {batch_end}), received {len(raw)} bytes"
-                )
-            while row_index < batch_end_index:
-                start = int(offsets[row_index]) - batch_start
-                end = int(offsets[row_index + 1]) - batch_start
-                try:
-                    encoded = raw[start:end].decode("utf-8")
-                    data = decode_json_line(encoded)
-                except (UnicodeDecodeError, json.JSONDecodeError) as ex:
-                    raise ValueError(f"Malformed JSON at indexed row {row_index} in {path!r}: {ex}") from ex
-                if not isinstance(data, Mapping):
-                    raise ValueError(
-                        f"Native NeMo indexed row {row_index} in {path!r} must be a JSON object, "
-                        f"got {type(data).__name__}"
-                    )
-                yield data
-                row_index += 1
+    yield from _route_io._iter_indexed_manifest_rows(
+        path,
+        index_path,
+        open_data_path=_open_data_path,
+        read_index=read_index,
+        decode_json_line=decode_json_line,
+        batch_bytes=_MANIFEST_BATCH_BYTES,
+        mapping_type=Mapping,
+    )
 
 
 def _source_identity(path: str):
-    resolved_path = _resolve_data_path(path)
-    metadata = indexed_source_metadata(resolved_path)
-    if metadata.get("object_identity") is None:
-        stat = Path(resolved_path).stat()
-        return {**metadata, "device": stat.st_dev, "inode": stat.st_ino}
-    return metadata
+    return _route_io._source_identity(
+        path, resolve_data_path=_resolve_data_path, source_metadata=indexed_source_metadata
+    )
 
 
 def _file_identity(path: str | Path) -> tuple[int, int, int, int]:

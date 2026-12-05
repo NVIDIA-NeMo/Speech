@@ -1316,10 +1316,15 @@ turns off Lightning's prefetch. Models need no changes. Side effects:
 * ``on_train_batch_start`` gets the previous batch (``None`` at the first step);
 * step timings include data loading;
 * ``self.log`` of an epoch mean before the batch is read (e.g. in
-  ``on_train_batch_start``) needs an explicit ``batch_size``.
+  ``on_train_batch_start``) needs an explicit ``batch_size``;
+* with ``accumulate_grad_batches > 1``, a batch inside an accumulation reads the
+  next batch early, so the epoch's last partial accumulation still gets an
+  optimizer step. Checkpoints are exact after each optimizer step.
 
 Models whose ``training_step`` already takes ``dataloader_iter`` (e.g.
-``SALMAutomodel``) are unchanged.
+``SALMAutomodel``) are unchanged. To get the same last optimizer step, read
+batches with ``read_batch`` and call ``read_ahead_on_partial_accumulation`` in
+``on_train_batch_start`` (both in ``nemo.core.utils.lightning_utils``).
 
 For the iterator graph contract itself, see Lhotse's
 `indexed manifests guide <https://lhotse.readthedocs.io/en/latest/indexed-manifests.html>`_.

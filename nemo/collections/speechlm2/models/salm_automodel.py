@@ -54,7 +54,7 @@ from nemo.collections.speechlm2.parts.pretrained import (
     update_perception_output_dim,
 )
 from nemo.core.neural_types import AudioSignal, LabelsType, LengthsType, MaskType, NeuralType
-from nemo.core.utils.lightning_utils import read_batch
+from nemo.core.utils.lightning_utils import read_ahead_on_partial_accumulation, read_batch
 from nemo.lightning.callback_group import with_model_init_callbacks
 from nemo.lightning.speech_throughput import register_throughput_policy
 from nemo.utils import logging, logging_mode
@@ -556,6 +556,9 @@ class SALMAutomodel(LightningModule, HFHubMixin):
                 "gradient-reduction group."
             )
 
+    def on_train_batch_start(self, batch, batch_idx):
+        read_ahead_on_partial_accumulation(self)
+
     def training_step(self, dataloader_iter):
         # ``dataloader_iter`` signature → Lightning selects
         # ``_DataLoaderIterDataFetcher`` (no prefetch) which is required for
@@ -1025,7 +1028,11 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         if acc <= 1:
             return
         batch_idx = getattr(self, '_current_batch_idx', 0)
-        is_final = (batch_idx + 1) % acc == 0 or (batch_idx + 1) == self.trainer.num_training_batches
+        is_final = (
+            (batch_idx + 1) % acc == 0
+            or (batch_idx + 1) == self.trainer.num_training_batches
+            or self.trainer.fit_loop.epoch_loop.batch_progress.is_last_batch  # see read_ahead_on_partial_accumulation
+        )
         if is_final:
             self.llm.prepare_for_final_backward()
         else:

@@ -100,6 +100,7 @@ class _ProfilingStub(SimpleNamespace):
                 global_step=0, fit_loop=SimpleNamespace(epoch_loop=SimpleNamespace(batch_progress=progress))
             ),
             _nsys_profile_enabled=True,
+            _reads_own_train_batches=lambda: False,
             _nsys_profile_started=False,
             _nsys_profile_complete=False,
             _nsys_profile_start_step=start,

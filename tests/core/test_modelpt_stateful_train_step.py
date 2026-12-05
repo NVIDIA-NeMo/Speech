@@ -150,6 +150,40 @@ def test_gradient_accumulation_reads_one_batch_per_micro_batch():
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("num_batches", [1, 2, 3, 5])
+@pytest.mark.parametrize("max_epochs", [1, 2])
+@pytest.mark.parametrize("accumulate", [2, 3])
+@pytest.mark.parametrize("length", ["unsized", "sized", "limited"])
+def test_final_partial_accumulation_gets_an_optimizer_step(num_batches, max_epochs, accumulate, length):
+    # Same micro-batches and optimizer steps as a prefetching loader, including the epoch's last partial step.
+    n = num_batches * BATCH_SIZE
+    fit_kwargs = dict(max_epochs=max_epochs, accumulate_grad_batches=accumulate)
+    if length == "limited":  # Lightning knows the epoch length from limit_train_batches.
+        n, fit_kwargs["limit_train_batches"] = NUM_SAMPLES, num_batches
+    seen = {}
+    for name, make_dl in (("stateful", _stateful), ("plain", _plain)):
+        dl = make_dl(n)
+        if length == "sized":  # Lightning knows the epoch length from len(dataloader).
+            dl = type(dl)(torch.arange(n), batch_size=BATCH_SIZE)
+        model = _TinyModel(dl)
+        _fit(model, None, callbacks=[_BatchEndIds(model)], **fit_kwargs)
+        seen[name] = (model.calls, model.batch_end_ids, model.trainer.global_step)
+    assert seen["stateful"] == seen["plain"]
+    assert seen["stateful"][2] == max_epochs * -(-num_batches // accumulate)
+
+
+@pytest.mark.unit
+def test_resume_with_gradient_accumulation_continues_at_next_batch(tmp_path):
+    def fit(ckpt_dir, ckpt_path=None):
+        return _fit(_TinyModel(_stateful()), ckpt_dir, ckpt_path=ckpt_path, max_steps=TOTAL, accumulate_grad_batches=2)
+
+    full = [ids for _, ids in fit(tmp_path / "a").calls]
+    ckpt = next((tmp_path / "a").glob(f"*step={SPLIT}.ckpt"))
+    resumed = [ids for _, ids in fit(tmp_path / "b", str(ckpt)).calls]
+    assert resumed == full[2 * SPLIT :]
+
+
+@pytest.mark.unit
 def test_manual_optimization_with_two_updates_reads_one_batch(tmp_path):
     model = _fit(_TinyModel(_stateful(), step='manual', optimizer='two'), None, max_steps=4)
     assert [ids for _, ids in model.calls] == [[0, 1], [0, 1], [2, 3], [2, 3]]
@@ -258,6 +292,16 @@ class _DataModule(pl.LightningDataModule):
         return _stateful()
 
 
+class _BatchEndIds(pl.Callback):
+    """Records the batch Lightning passes to ``on_train_batch_end``."""
+
+    def __init__(self, model):
+        model.batch_end_ids = []
+
+    def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
+        pl_module.batch_end_ids.append(_ids(batch))
+
+
 def _ids(batch) -> list:
     if isinstance(batch, (list, tuple)):  # CombinedLoader of a list yields a list of batches
         (batch,) = batch
@@ -265,7 +309,12 @@ def _ids(batch) -> list:
 
 
 def _fit(model: _TinyModel, ckpt_dir, ckpt_path=None, **kwargs) -> _TinyModel:
-    trainer_kwargs = {k: kwargs.pop(k) for k in ('max_steps', 'max_epochs', 'accumulate_grad_batches') if k in kwargs}
+    trainer_kwargs = {
+        k: kwargs.pop(k)
+        for k in ('max_steps', 'max_epochs', 'accumulate_grad_batches', 'limit_train_batches')
+        if k in kwargs
+    }
+    extra_callbacks = kwargs.pop('callbacks', [])
     trainer = pl.Trainer(
         accelerator='cpu',
         devices=1,
@@ -275,9 +324,8 @@ def _fit(model: _TinyModel, ckpt_dir, ckpt_path=None, **kwargs) -> _TinyModel:
         enable_model_summary=False,
         limit_val_batches=0,
         num_sanity_val_steps=0,
-        callbacks=(
-            [ModelCheckpoint(dirpath=ckpt_dir, every_n_train_steps=SPLIT, save_top_k=-1)] if ckpt_dir else None
-        ),
+        callbacks=([ModelCheckpoint(dirpath=ckpt_dir, every_n_train_steps=SPLIT, save_top_k=-1)] if ckpt_dir else [])
+        + extra_callbacks,
         **trainer_kwargs,
     )
     trainer.fit(model, ckpt_path=ckpt_path, **kwargs)

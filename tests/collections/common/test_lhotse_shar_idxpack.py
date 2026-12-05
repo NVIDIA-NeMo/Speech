@@ -152,7 +152,7 @@ def test_per_field_mapping(tmp_path, shar_dirs):
 
 
 def test_metadata_only_ignores_the_pack(tmp_path, shar_dirs):
-    # Also a regression test: the cuts glob must skip the .idx sidecars that sit next to the shards.
+    # The cuts glob must skip the index files next to the shards.
     a, _ = shar_dirs
     entry = {"type": "lhotse_shar", "shar_path": str(a), "index_pack": str(tmp_path / "missing.idxpack")}
     cuts = _read(tmp_path, entry, metadata_only=True)

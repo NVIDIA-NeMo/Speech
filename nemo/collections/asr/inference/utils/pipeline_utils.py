@@ -24,6 +24,7 @@ from omegaconf import DictConfig, open_dict
 from torch import Tensor
 
 from nemo.collections.asr.inference.utils.constants import BIG_EPSILON, SENTENCEPIECE_UNDERSCORE, SMALL_EPSILON
+from nemo.collections.asr.parts.mixins.streaming import StreamingEncoder
 from nemo.collections.asr.parts.preprocessing.features import normalize_batch
 from nemo.collections.asr.parts.utils.asr_confidence_utils import (
     get_confidence_aggregation_bank,
@@ -428,15 +429,19 @@ def set_compile_cache_dir(cache_dir: str) -> None:
 
 
 def compile_encoder_body(encoder) -> None:
-    """Compile the body of a cache-aware encoder with ``torch.compile``, as one graph so that inductor can fuse
-    across layer boundaries. The batch width stays dynamic, since it shrinks as streams finish, but the feature
-    length of a chunk is fixed by the bufferer, so that dimension is pinned: left symbolic, the subsampling output
-    length becomes an expression the shape solver cannot divide by.
+    """Compile the body of a cache-aware encoder with ``torch.compile``.
+    The batch size may change between calls; the feature length of a chunk must stay the same.
     Args:
-        encoder: The encoder whose ``forward_internal`` is replaced by the compiled one.
+        encoder: The encoder whose ``forward_internal`` is replaced by the compiled one. Its streaming step must be
+            the one of ``StreamingEncoder``, which runs ``forward_internal``.
     """
     if not hasattr(encoder, "forward_internal"):
         raise ValueError("compile_encoder is set, but the encoder has no forward_internal to compile")
+    if getattr(type(encoder), "cache_aware_stream_step", None) is not StreamingEncoder.cache_aware_stream_step:
+        raise ValueError(
+            f"compile_encoder is set, but the streaming step of {type(encoder).__name__} does not run "
+            "forward_internal, so the compiled body would never be called"
+        )
     compiled = torch.compile(encoder.forward_internal, dynamic=True)
 
     def forward_internal(audio_signal, length, bypass_pre_encode=False, **kwargs):

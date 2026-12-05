@@ -32,12 +32,18 @@ from nemo.collections.asr.inference.model_wrappers.cache_aware_rnnt_inference_wr
 )
 from nemo.collections.asr.inference.model_wrappers.ctc_inference_wrapper import CTCInferenceWrapper
 from nemo.collections.asr.inference.model_wrappers.rnnt_inference_wrapper import RNNTInferenceWrapper
+from nemo.collections.asr.inference.utils.pipeline_utils import compile_encoder_body
+from nemo.collections.asr.modules.conformer_encoder import ConformerEncoder
+from nemo.collections.asr.modules.transformer_encoder import StreamingTransformerEncoder
+from nemo.collections.asr.parts.mixins.streaming import StreamingEncoder
 
 BUFFERED = [CTCInferenceWrapper, RNNTInferenceWrapper]
 CACHE_AWARE = [CacheAwareCTCInferenceWrapper, CacheAwareRNNTInferenceWrapper]
 
 
 class _Encoder:
+    cache_aware_stream_step = StreamingEncoder.cache_aware_stream_step
+
     def forward_internal(self, audio_signal, length, bypass_pre_encode=False, **kwargs):
         return ("eager", audio_signal, length, bypass_pre_encode, kwargs)
 
@@ -167,6 +173,22 @@ def test_cache_aware_encoder_without_a_body_cannot_be_compiled(compile_calls, wr
 
 
 @pytest.mark.unit
+def test_only_an_encoder_whose_streaming_step_runs_the_body_can_have_it_compiled(compile_calls):
+    # built without __init__: only the class decides, and no weights are needed
+    transformer = object.__new__(getattr(StreamingTransformerEncoder, "__wrapped__", StreamingTransformerEncoder))
+    eager_body = transformer.forward_internal
+    with pytest.raises(ValueError, match="streaming step of StreamingTransformerEncoder"):
+        compile_encoder_body(transformer)
+    assert compile_calls == [] and transformer.forward_internal == eager_body
+
+    conformer = object.__new__(getattr(ConformerEncoder, "__wrapped__", ConformerEncoder))
+    eager_body = conformer.forward_internal
+    compile_encoder_body(conformer)
+    assert [call["target"] for call in compile_calls] == [eager_body]
+    assert conformer.forward_internal != eager_body
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("wrapper_class", CACHE_AWARE)
 def test_compile_and_encoder_cuda_graphs_cannot_be_combined(compile_calls, wrapper_class):
     wrapper = _build(wrapper_class, [], compile_encoder=True)
@@ -233,6 +255,45 @@ def test_builder_rejects_compile_for_the_salm_pipeline():
 
     with pytest.raises(ValueError, match="SALM"):
         BaseBuilder._build_asr(cfg, decoding_cfg=None)
+
+
+def _record_wrappers(monkeypatch):
+    built = []
+    for name in ["CTCInferenceWrapper", "CacheAwareCTCInferenceWrapper", "CacheAwareRNNTInferenceWrapper"]:
+        monkeypatch.setattr(
+            f"nemo.collections.asr.inference.factory.base_builder.{name}",
+            lambda name=name, **kwargs: built.append((name, kwargs.get("compile_encoder", False))),
+        )
+    return built
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("decoding_type", ["ctc", "rnnt"])
+def test_builder_rejects_compile_with_encoder_cuda_graphs_before_the_model_is_built(monkeypatch, decoding_type):
+    built = _record_wrappers(monkeypatch)
+    cfg = _builder_cfg(decoding_type, "cache_aware", compile_encoder=True, use_cuda_graphs=True)
+
+    with pytest.raises(ValueError, match="asr.use_cuda_graphs cannot be combined"):
+        BaseBuilder._build_asr(cfg, decoding_cfg=None)
+
+    assert built == []
+
+
+@pytest.mark.unit
+def test_builder_accepts_each_of_compile_and_encoder_cuda_graphs_alone(monkeypatch):
+    built = _record_wrappers(monkeypatch)
+
+    BaseBuilder._build_asr(_builder_cfg("ctc", "cache_aware", compile_encoder=True), decoding_cfg=None)
+    BaseBuilder._build_asr(_builder_cfg("rnnt", "cache_aware", use_cuda_graphs=True), decoding_cfg=None)
+    # the buffered pipelines have no encoder CUDA-graph step, so the flag does not conflict there
+    cfg = _builder_cfg("ctc", "buffered", compile_encoder=True, use_cuda_graphs=True)
+    BaseBuilder._build_asr(cfg, decoding_cfg=None)
+
+    assert built == [
+        ("CacheAwareCTCInferenceWrapper", True),
+        ("CacheAwareRNNTInferenceWrapper", False),
+        ("CTCInferenceWrapper", True),
+    ]
 
 
 _COMPILE_TWICE = """

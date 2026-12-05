@@ -207,6 +207,9 @@ class LazyNeMoIterator(IteratorNode):
 
             from lhotse.indexing import index_file_path
 
+            from nemo.collections.common.data.lhotse.indexed_adapters import require_prebuilt_indexes
+
+            require_prebuilt_indexes(paths, indexes_root)
             seed = _resolve_indexed_shard_seed(shard_seed, used=shuffle_shards and len(paths) > 1)
             indexed_sources = [
                 LazyIndexedManifestIterator(
@@ -215,6 +218,7 @@ class LazyNeMoIterator(IteratorNode):
                     decode=GraphOriginDict,
                     skip_decode_errors=False,
                     decode_error_callback=_warn_malformed_indexed_manifest_record,
+                    auto_create_index=False,
                 )
                 for p in paths
             ]
@@ -298,11 +302,13 @@ class LazyNeMoIterator(IteratorNode):
         sampling_rate = data.pop("sampling_rate", None)
         if sampling_rate is None:
             sampling_rate = data.pop("sample_rate", None)
+        num_channels = data.pop("num_channels", None)
         cut = self._create_cut(
             audio_path=audio_path,
             offset=offset,
             duration=duration,
             sampling_rate=sampling_rate,
+            num_channels=num_channels,
         )
         cut.supervisions.append(
             SupervisionSegment(
@@ -324,9 +330,12 @@ class LazyNeMoIterator(IteratorNode):
         offset: float,
         duration: float,
         sampling_rate: int | None = None,
+        num_channels: int | None = None,
     ) -> Cut:
+        if num_channels is None:
+            num_channels = 1  # default to single channel if not specified
         if not self.metadata_only:
-            recording = self._create_recording(audio_path, duration, sampling_rate)
+            recording = self._create_recording(audio_path, duration, sampling_rate, num_channels)
             cut = recording.to_cut()
             if offset is not None:
                 cut = cut.truncate(offset=offset, duration=duration, preserve_id=True)
@@ -346,7 +355,7 @@ class LazyNeMoIterator(IteratorNode):
                 supervisions=[],
                 recording=Recording(
                     id=audio_path,
-                    sources=[AudioSource(type="dummy", channels=[0], source="")],
+                    sources=[AudioSource(type="dummy", channels=list(range(num_channels)), source="")],
                     sampling_rate=sr,
                     duration=offset + duration,
                     num_samples=compute_num_samples(offset + duration, sr),
@@ -359,18 +368,17 @@ class LazyNeMoIterator(IteratorNode):
         audio_path: str,
         duration: float,
         sampling_rate: int | None = None,
+        num_channels: int = 1,
     ) -> Recording:
         if sampling_rate is not None:
-            # TODO(pzelasko): It will only work with single-channel audio in the current shape.
-
             source_type = "url" if is_datastore_path(audio_path) else "file"
             return Recording(
                 id=audio_path,
-                sources=[AudioSource(type=source_type, channels=[0], source=audio_path)],
+                sources=[AudioSource(type=source_type, channels=list(range(num_channels)), source=audio_path)],
                 sampling_rate=sampling_rate,
                 num_samples=compute_num_samples(duration, sampling_rate),
                 duration=duration,
-                channel_ids=[0],
+                channel_ids=list(range(num_channels)),
             )
         else:
             return Recording.from_file(audio_path)
@@ -694,7 +702,10 @@ class LazyNeMoTarredIterator(IteratorNode):
         """Build per-shard IndexedJsonlReaders + audio-tar index for indexed/random access."""
         from lhotse.indexing import IndexedJsonlReader, index_file_path
 
-        from nemo.collections.common.data.lhotse.indexed_adapters import IndexedTarMemberReader
+        from nemo.collections.common.data.lhotse.indexed_adapters import (
+            IndexedTarMemberReader,
+            require_prebuilt_indexes,
+        )
 
         if self.extra_fields:
             raise ValueError(
@@ -705,13 +716,22 @@ class LazyNeMoTarredIterator(IteratorNode):
         if self.slice_length is not None:
             raise ValueError("LazyNeMoTarredIterator(indexed=True) does not support 'slice_length'.")
 
+        # Check every index up front so that the error lists all missing files at once.
+        if len(self.paths) == 1:
+            required = [self.paths[0]]
+        else:
+            required = list(dict.fromkeys(self._shard_key_to_manifest_path[sid] for sid in self.shard_id_to_tar_path))
+        if not self.use_ais_get_batch:
+            required += list(self.shard_id_to_tar_path.values())
+        require_prebuilt_indexes(required, self.indexes_root)
+
         # In USE_AIS_GET_BATCH mode we never open the tar files locally — audio is
         # fetched lazily via URL/file AudioSource by AudioSamples (typically batched).
         self._tar_readers: dict[ShardKey, IndexedTarMemberReader] = {}
         if not self.use_ais_get_batch:
             for sid, tar_path in self.shard_id_to_tar_path.items():
                 self._tar_readers[sid] = IndexedTarMemberReader(
-                    tar_path, idx_path=index_file_path(tar_path, self.indexes_root)
+                    tar_path, idx_path=index_file_path(tar_path, self.indexes_root), auto_create_index=False
                 )
         # Tar position in ``self.tar_paths`` order -> shard key (used by aggregate route sidecars).
         self._tar_position_keys: list[ShardKey] = list(self.shard_id_to_tar_path.keys())
@@ -728,7 +748,7 @@ class LazyNeMoTarredIterator(IteratorNode):
             self._manifest_keys: list = [None]
             self._manifest_paths = {None: manifest_path}
             self._cuts_readers[None] = IndexedJsonlReader(
-                manifest_path, index_path=index_file_path(manifest_path, self.indexes_root)
+                manifest_path, index_path=index_file_path(manifest_path, self.indexes_root), auto_create_index=False
             )
             self._init_aggregate_tar_routes(manifest_path, len(self._cuts_readers[None]))
         else:
@@ -744,7 +764,9 @@ class LazyNeMoTarredIterator(IteratorNode):
             for sid in self._manifest_keys:
                 manifest_path = self._manifest_paths[sid]
                 self._cuts_readers[sid] = IndexedJsonlReader(
-                    manifest_path, index_path=index_file_path(manifest_path, self.indexes_root)
+                    manifest_path,
+                    index_path=index_file_path(manifest_path, self.indexes_root),
+                    auto_create_index=False,
                 )
                 if not self.use_ais_get_batch:
                     self._tar_ordinal_routes[sid] = self._load_shard_tar_route(sid, len(self._cuts_readers[sid]))

@@ -153,13 +153,20 @@ def test_gradient_accumulation_reads_one_batch_per_micro_batch():
 @pytest.mark.parametrize("num_batches", [1, 2, 3, 5])
 @pytest.mark.parametrize("max_epochs", [1, 2])
 @pytest.mark.parametrize("accumulate", [2, 3])
-def test_final_partial_accumulation_gets_an_optimizer_step(num_batches, max_epochs, accumulate):
+@pytest.mark.parametrize("length", ["unsized", "sized", "limited"])
+def test_final_partial_accumulation_gets_an_optimizer_step(num_batches, max_epochs, accumulate, length):
     # Same micro-batches and optimizer steps as a prefetching loader, including the epoch's last partial step.
     n = num_batches * BATCH_SIZE
+    fit_kwargs = dict(max_epochs=max_epochs, accumulate_grad_batches=accumulate)
+    if length == "limited":  # Lightning knows the epoch length from limit_train_batches.
+        n, fit_kwargs["limit_train_batches"] = NUM_SAMPLES, num_batches
     seen = {}
     for name, make_dl in (("stateful", _stateful), ("plain", _plain)):
-        model = _TinyModel(make_dl(n))
-        _fit(model, None, max_epochs=max_epochs, accumulate_grad_batches=accumulate, callbacks=[_BatchEndIds(model)])
+        dl = make_dl(n)
+        if length == "sized":  # Lightning knows the epoch length from len(dataloader).
+            dl = type(dl)(torch.arange(n), batch_size=BATCH_SIZE)
+        model = _TinyModel(dl)
+        _fit(model, None, callbacks=[_BatchEndIds(model)], **fit_kwargs)
         seen[name] = (model.calls, model.batch_end_ids, model.trainer.global_step)
     assert seen["stateful"] == seen["plain"]
     assert seen["stateful"][2] == max_epochs * -(-num_batches // accumulate)
@@ -302,7 +309,11 @@ def _ids(batch) -> list:
 
 
 def _fit(model: _TinyModel, ckpt_dir, ckpt_path=None, **kwargs) -> _TinyModel:
-    trainer_kwargs = {k: kwargs.pop(k) for k in ('max_steps', 'max_epochs', 'accumulate_grad_batches') if k in kwargs}
+    trainer_kwargs = {
+        k: kwargs.pop(k)
+        for k in ('max_steps', 'max_epochs', 'accumulate_grad_batches', 'limit_train_batches')
+        if k in kwargs
+    }
     extra_callbacks = kwargs.pop('callbacks', [])
     trainer = pl.Trainer(
         accelerator='cpu',

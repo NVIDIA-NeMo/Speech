@@ -1028,7 +1028,11 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         if acc <= 1:
             return
         batch_idx = getattr(self, '_current_batch_idx', 0)
-        is_final = (batch_idx + 1) % acc == 0 or (batch_idx + 1) == self.trainer.num_training_batches
+        is_final = (
+            (batch_idx + 1) % acc == 0
+            or (batch_idx + 1) == self.trainer.num_training_batches
+            or self.trainer.fit_loop.epoch_loop.batch_progress.is_last_batch  # see read_ahead_on_partial_accumulation
+        )
         if is_final:
             self.llm.prepare_for_final_backward()
         else:

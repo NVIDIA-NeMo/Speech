@@ -14,6 +14,7 @@
 # limitations under the License.
 """Helpers for working with PyTorch Lightning's ``training_step``."""
 import collections
+import math
 from typing import Any, Iterator, Tuple
 
 import lightning.pytorch as pl
@@ -74,6 +75,7 @@ def read_ahead_on_partial_accumulation(model: pl.LightningModule) -> None:
     fetcher = trainer.fit_loop._data_fetcher
     if (
         trainer.accumulate_grad_batches == 1
+        or math.isfinite(trainer.num_training_batches)  # Lightning knows the last batch.
         or not model.automatic_optimization
         or not isinstance(fetcher, _DataLoaderIterDataFetcher)
         or epoch_loop._accumulated_batches_reached()  # Lightning steps after this batch anyway.

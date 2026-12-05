@@ -15,6 +15,7 @@
 import inspect
 import os
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -923,3 +924,23 @@ class _AutomodelChunkingTestLLM(torch.nn.Module):
         batch_size = kwargs["inputs_embeds"].shape[0]
         max_new_tokens = kwargs["max_new_tokens"]
         return torch.zeros((batch_size, max_new_tokens), dtype=torch.long, device=kwargs["inputs_embeds"].device)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("is_last_batch", [False, True])
+def test_salm_automodel_fsdp_sync_syncs_on_last_batch_of_unsized_epoch(is_last_batch):
+    # An unsized epoch's last batch can end an accumulation early (see read_ahead_on_partial_accumulation).
+    calls = []
+    llm = SimpleNamespace(
+        prepare_for_final_backward=lambda: calls.append("final"),
+        prepare_for_grad_accumulation=lambda: calls.append("accumulate"),
+    )
+    progress = SimpleNamespace(is_last_batch=is_last_batch)
+    trainer = SimpleNamespace(
+        accumulate_grad_batches=2,
+        num_training_batches=float("inf"),
+        fit_loop=SimpleNamespace(epoch_loop=SimpleNamespace(batch_progress=progress)),
+    )
+    model = SimpleNamespace(_use_fsdp=True, llm=llm, _trainer=trainer, trainer=trainer, _current_batch_idx=0)
+    SALMAutomodel._setup_moe_fsdp_sync(model)
+    assert calls == ["final" if is_last_batch else "accumulate"]

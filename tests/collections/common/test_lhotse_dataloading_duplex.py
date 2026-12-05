@@ -29,6 +29,10 @@ from nemo.collections.common.data.lhotse import get_lhotse_dataloader_from_confi
 from nemo.collections.common.data.lhotse.cutset import read_cutset_from_config
 
 
+# Mix one complete fixture cycle instead of converting 10,000 repeated cuts before batch 1.
+_SHUFFLE_BUFFER_SIZE = 5
+
+
 class Identity(torch.utils.data.Dataset):
     """Dummy dataset class to return the raw CutSet for testing dataloader output."""
 
@@ -160,6 +164,15 @@ def regular_duplex_s2s_format(tmp_path_factory) -> Path:
     return p
 
 
+@pytest.mark.parametrize(
+    "fixture_name", ["cutset_shar_s2s_overlap_path", "cutset_shar_magpietts_path", "regular_duplex_s2s_format"]
+)
+def test_duplex_shuffle_buffer_covers_fixture(fixture_name, request):
+    config = OmegaConf.create({"shar_path": str(request.getfixturevalue(fixture_name)), "force_finite": True})
+    cuts, _ = read_cutset_from_config(config)
+    assert len(list(cuts)) == _SHUFFLE_BUFFER_SIZE
+
+
 def test_data_input_cfg_s2s_overlap(cutset_shar_s2s_overlap_path):
     config = OmegaConf.create(
         {
@@ -179,6 +192,7 @@ def test_data_input_cfg_s2s_overlap(cutset_shar_s2s_overlap_path):
             "shuffle": True,
             "num_workers": 0,
             "batch_size": 2,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             "seed": 0,
             "shard_seed": 0,
         }
@@ -224,6 +238,7 @@ def test_data_input_cfg_magpietts(cutset_shar_magpietts_path):
             "shuffle": True,
             "num_workers": 0,
             "batch_size": 2,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             "seed": 0,
             "shard_seed": 0,
         }
@@ -270,6 +285,7 @@ def test_data_input_cfg_reverse_role(regular_duplex_s2s_format):
             "shuffle": True,
             "num_workers": 0,
             "batch_size": 2,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             "seed": 0,
             "shard_seed": 0,
         }
@@ -321,6 +337,7 @@ def test_data_input_cfg_reverse_role_multi_config_with_workers(regular_duplex_s2
                     },
                 ],
                 "batch_size": 2,
+                "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             },
             "reverse_b": {
                 "input_cfg": [
@@ -336,6 +353,7 @@ def test_data_input_cfg_reverse_role_multi_config_with_workers(regular_duplex_s2
                     },
                 ],
                 "batch_size": 2,
+                "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             },
         }
     )

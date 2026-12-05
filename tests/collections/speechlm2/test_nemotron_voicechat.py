@@ -24,6 +24,8 @@ from nemo.collections.common.data.utils import move_data_to_device
 from nemo.collections.speechlm2 import DuplexSTTDataset
 from nemo.collections.speechlm2.models import NemotronVoiceChat
 
+from tests.collections.speechlm2._salm_test_utils import create_duplex_llm_config
+
 # Run on CUDA when available, without leaking the default device to other test modules (see conftest.py).
 pytestmark = pytest.mark.usefixtures("cuda_default_device")
 
@@ -39,6 +41,7 @@ target_sample_rate = 22050
 
 
 def create_model(
+    tiny_llm_config,
     predict_user_text=False,
     force_use_noise_augmentation=False,
     old_noise_prob=0.0,
@@ -148,6 +151,7 @@ def create_model(
                 "backbone_model_class": None,
                 "backbone_config_class": None,
                 "backbone_config": {
+                    "vocab_size": 8,  # The native text embeddings are replaced before use.
                     "hidden_size": 1152,
                     "intermediate_size": 4608,
                     "num_hidden_layers": 1,
@@ -168,6 +172,7 @@ def create_model(
                     "backbone_config": {
                         "is_encoder_decoder": False,
                         "encoder": {
+                            "vocab_size": 8,  # The native text embeddings are replaced before use.
                             "hidden_size": 1152,
                             "intermediate_size": 4608,
                             "num_hidden_layers": 1,
@@ -225,15 +230,24 @@ def create_model(
             "explicit_log_dir": "/tmp/test_nemotron_voicechat_logs",
         },
     }
+    test_stt_cfg["model"]["tokenizer_path"] = pretrained_llm
+    test_stt_cfg["model"]["pretrained_llm"] = str(tiny_llm_config)
+    test_stt_cfg["model"]["perception"]["output_dim"] = 32
     model = NemotronVoiceChat(test_config)
+    assert sum(p.numel() for p in model.stt_model.llm.parameters()) < 3_000_000
     if torch.cuda.is_available():
         model.to("cuda")
     return model
 
 
 @pytest.fixture(scope="module")
-def model(cuda_default_device):
-    return create_model(predict_user_text=False)
+def tiny_llm_config(tmp_path_factory):
+    return create_duplex_llm_config(tmp_path_factory.mktemp("duplex-llm"), pretrained_llm)
+
+
+@pytest.fixture(scope="module")
+def model(cuda_default_device, tiny_llm_config):
+    return create_model(tiny_llm_config, predict_user_text=False)
 
 
 @pytest.fixture(scope="module")

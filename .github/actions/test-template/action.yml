@@ -76,8 +76,25 @@ runs:
 
     - name: Docker system cleanup
       shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
       run: |
-        docker system prune -af --filter "until=24h" --filter "label!=nemo.pr_number=${{ github.event.pull_request.number || 0 }}" --force || true
+        # Keep enough space for a cold image pull and test outputs without evicting a healthy cache.
+        reserve_kib=$((100 * 1024 * 1024))
+        available_kib=""
+        if docker_root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null) && [[ -n "$docker_root" && -n "$IMAGE" ]]; then
+          # The runner and daemon need not share a filesystem, even at the same path.
+          available_kib=$(docker run --rm --pull=never --network=none --read-only \
+            --cap-drop=ALL --security-opt=no-new-privileges \
+            --mount "type=bind,source=$docker_root,target=/docker-data,readonly" \
+            --entrypoint df "$IMAGE" -Pk -- /docker-data | awk 'NR == 2 {print $4}') || available_kib=""
+        fi
+        echo "Docker data filesystem available: ${available_kib:-unknown} KiB; cleanup threshold: ${reserve_kib} KiB."
+        if [[ "$available_kib" =~ ^[0-9]+$ ]] && (( available_kib >= reserve_kib )); then
+          echo "Docker has at least 100 GiB available; keeping cached images."
+        else
+          docker system prune -af --filter "until=24h" --filter "label!=nemo.pr_number=${{ github.event.pull_request.number || 0 }}" --force || true
+        fi
 
     - name: Docker pull image
       shell: bash

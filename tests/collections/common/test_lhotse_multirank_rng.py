@@ -18,12 +18,16 @@ from pathlib import Path
 
 import pytest
 from lhotse import CutSet
+from lhotse.dataset.sampling.dynamic_bucketing import estimate_duration_buckets
 from lhotse.serialization import load_jsonl, save_to_jsonl
 from lhotse.shar.writers import JsonlShardWriter, TarWriter
 from lhotse.testing.dummies import DummyManifest
 from omegaconf import OmegaConf
 
 from nemo.collections.common.data.lhotse.dataloader import get_lhotse_dataloader_from_config
+
+# Every cut in the RNG fixture lasts one second.
+_BUCKET_DURATION_BINS = [1.0]
 
 
 class _Identity:
@@ -82,6 +86,14 @@ def nemo_tarred_manifest_path(nemo_manifest_path: Path) -> tuple[str, str]:
     return f"{root}/manifest__OP_0..4_CL_.jsonl", f"{root}/audios__OP_0..4_CL_.tar"
 
 
+@pytest.mark.unit
+def test_rng_bucket_boundaries_match_fixture(cutset_path):
+    cuts = list(CutSet.from_file(cutset_path))
+    assert len(cuts) == 10
+    assert {cut.duration for cut in cuts} == {1.0}
+    assert estimate_duration_buckets(cuts, num_buckets=2) == _BUCKET_DURATION_BINS
+
+
 def test_dataloader_multiple_ranks_deterministic_rng(nemo_tarred_manifest_path: tuple[str, str]):
     json_mft, tar_mft = nemo_tarred_manifest_path
     config = OmegaConf.create(
@@ -96,6 +108,7 @@ def test_dataloader_multiple_ranks_deterministic_rng(nemo_tarred_manifest_path: 
             "use_bucketing": True,
             "concurrent_bucketing": False,
             "num_buckets": 2,
+            "bucket_duration_bins": _BUCKET_DURATION_BINS,
             "drop_last": False,
             "batch_duration": 4.0,  # seconds
             "quadratic_duration": 15.0,  # seconds
@@ -160,6 +173,7 @@ def test_dataloader_multiple_ranks_trng(nemo_tarred_manifest_path: tuple[str, st
             "use_bucketing": True,
             "concurrent_bucketing": False,
             "num_buckets": 2,
+            "bucket_duration_bins": _BUCKET_DURATION_BINS,
             "drop_last": False,
             "batch_duration": 4.0,  # seconds
             "quadratic_duration": 15.0,  # seconds

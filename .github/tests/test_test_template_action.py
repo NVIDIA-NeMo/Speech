@@ -31,6 +31,28 @@ RECORDER = r"""#!/bin/bash
 calls="$CALLS"
 record="$calls/$(printf '%04d' "$(find "$calls" -type f | wc -l)")"
 printf '%s\0' "$RECORD_AS" "$@" > "$record"
+if [[ "$RECORD_AS" == docker && "$1" == info ]]; then
+  printf '%s\n' "${DOCKER_ROOT-/var/lib/docker}"
+  exit "${DOCKER_INFO_EXIT:-0}"
+fi
+if [[ "$RECORD_AS" == docker && "$1" == system ]]; then
+  exit "${DOCKER_PRUNE_EXIT:-0}"
+fi
+if [[ "$RECORD_AS" == docker && "$1" == pull ]]; then
+  exit "${DOCKER_PULL_EXIT:-0}"
+fi
+if [[ "$RECORD_AS" == docker && "$1" == run && " $* " == *" --entrypoint df "* ]]; then
+  [[ "${PROBE_IMAGE_CACHED:-true}" == true && "${DOCKER_ROOT_EXISTS:-true}" == true ]] || exit 125
+  [[ "${DOCKER_MOUNT_EXIT:-0}" == 0 ]] || exit "$DOCKER_MOUNT_EXIT"
+  printf '%s\n' "${DF_OUTPUT-Filesystem 1024-blocks Used Available Capacity Mounted on
+/dev/test 209715200 104857600 104857600 50% /docker-data}"
+  exit "${DF_EXIT:-0}"
+fi
+if [[ "$RECORD_AS" == df ]]; then
+  printf '%s\n' "${LOCAL_DF_OUTPUT-Filesystem 1024-blocks Used Available Capacity Mounted on
+/dev/runner 209715200 104857600 104857600 50% /}"
+  exit "${LOCAL_DF_EXIT:-0}"
+fi
 if [[ "$RECORD_AS" == docker && "$1" == exec ]]; then
   shift
   while [[ "$1" == -* ]]; do shift; done
@@ -48,6 +70,7 @@ def caller(**overrides: str) -> dict[str, str]:
     context = {
         "github.run_id": RUN_ID,
         "github.event_name": "push",
+        "github.event.pull_request.number || 0": "0",
         "steps.uuid.outputs.id": WORKDIR_ID,
         "inputs.runner": RUNNER,
         "inputs.image": IMAGE,
@@ -74,6 +97,8 @@ def install_recorders(workdir: Path) -> tuple[Path, Path]:
         directory.mkdir()
         (directory / name).write_text(RECORDER)
         (directory / name).chmod(0o755)
+    (outer / "df").write_text('#!/bin/bash\nRECORD_AS=df exec "$(dirname "$0")/docker" "$@"\n')
+    (outer / "df").chmod(0o755)
     return outer, inner
 
 
@@ -155,6 +180,28 @@ def expected_calls(workdir: Path, context: dict[str, str], hf_offline: str = "0"
         run,
         ["docker", "exec", "-t", container, "bash", "-c", body],
         ["inner-bash", f"tests/{context['inputs.test_dir']}/{context['inputs.script']}.sh"],
+    ]
+
+
+def expected_probe_call(root: str = "/var/lib/docker", image: str = IMAGE) -> list[str]:
+    """Pin the offline, read-only command that measures the daemon's filesystem."""
+    return [
+        "docker",
+        "run",
+        "--rm",
+        "--pull=never",
+        "--network=none",
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--mount",
+        f"type=bind,source={root},target=/docker-data,readonly",
+        "--entrypoint",
+        "df",
+        image,
+        "-Pk",
+        "--",
+        "/docker-data",
     ]
 
 
@@ -260,6 +307,194 @@ class TestTemplateInputs(unittest.TestCase):
                     self.assertFalse(sentinel.exists())
                     self.assertFalse((run.workdir / RUN_ID / "job.sh").exists())
                     self.assertEqual(run.output.read_text(), "")
+
+
+class TestTemplateCleanup(unittest.TestCase):
+    """Preserve disk-pressure cleanup without evicting a healthy Docker cache."""
+
+    def cleanup_calls(self, **extra_env: str) -> list[list[str]]:
+        """Run cleanup with recorded disk measurements and return its commands."""
+        run = TemplateRun(extra_env)
+        self.addCleanup(run.cleanup)
+        self.assertEqual(run.step("Docker system cleanup", caller()), 0)
+        return run.docker_calls()
+
+    def test_sufficient_space_keeps_cached_images(self) -> None:
+        """The 100 GiB boundary and larger filesystems require no pruning."""
+        for available in (104857600, 209715200):
+            with self.subTest(available=available):
+                calls = self.cleanup_calls(DF_OUTPUT=f"header\n/dev/test 400000000 0 {available} 0% /")
+                self.assertEqual(
+                    calls,
+                    [["docker", "info", "--format", "{{.DockerRootDir}}"], expected_probe_call()],
+                )
+
+    def test_low_space_preserves_cleanup_filters(self) -> None:
+        """A filesystem below the reserve keeps the existing cleanup policy."""
+        for available in (0, 104857599):
+            with self.subTest(available=available):
+                calls = self.cleanup_calls(DF_OUTPUT=f"header\n/dev/test 400000000 0 {available} 0% /")
+                self.assertEqual(
+                    calls[-1],
+                    [
+                        "docker",
+                        "system",
+                        "prune",
+                        "-af",
+                        "--filter",
+                        "until=24h",
+                        "--filter",
+                        "label!=nemo.pr_number=0",
+                        "--force",
+                    ],
+                )
+
+    def test_mirror_push_keeps_the_existing_zero_label_exclusion(self) -> None:
+        run = TemplateRun({"DF_OUTPUT": "header\n/dev/test 400 0 0 100% /"})
+        self.addCleanup(run.cleanup)
+        context = caller(**{"github.event.pull_request.number || 0": "0"})
+        self.assertEqual(run.step("Docker system cleanup", context), 0)
+        self.assertIn("label!=nemo.pr_number=0", run.docker_calls()[-1])
+
+    def test_unavailable_measurements_keep_cleanup(self) -> None:
+        """Failed or malformed measurements must never suppress cleanup."""
+        for extra_env in (
+            {"DOCKER_INFO_EXIT": "1"},
+            {"DOCKER_ROOT": ""},
+            {"DF_EXIT": "1"},
+            {"DF_OUTPUT": ""},
+            {"DF_OUTPUT": "header"},
+            {"DF_OUTPUT": "header\n/dev/test 400 0 invalid 0% /"},
+            {"DF_OUTPUT": "header\n/dev/test 400 0 -104857600 0% /"},
+            {"DF_OUTPUT": "header\n/dev/test 400 0 104857600.0 0% /"},
+            {"PROBE_IMAGE_CACHED": "false"},
+            {"DOCKER_ROOT_EXISTS": "false"},
+            {"DOCKER_MOUNT_EXIT": "125"},
+            {"DF_EXIT": "127"},
+            {"DF_EXIT": "42", "DF_OUTPUT": "header\n/dev/test 400000000 0 209715200 0% /"},
+        ):
+            with self.subTest(extra_env=extra_env):
+                calls = self.cleanup_calls(**extra_env)
+                self.assertEqual(calls[-1][:3], ["docker", "system", "prune"])
+
+    def test_docker_root_is_a_literal_argument(self) -> None:
+        """Spaces and shell metacharacters in the Docker path stay literal."""
+        root = "/data/docker space;$(false)"
+        calls = self.cleanup_calls(DOCKER_ROOT=root)
+        self.assertEqual(calls[1], expected_probe_call(root))
+        self.assertEqual(len(calls), 2)
+
+    def test_daemon_root_need_not_exist_on_runner(self) -> None:
+        """An absent runner path must not hide healthy daemon-side free space."""
+        run = TemplateRun({"LOCAL_DF_EXIT": "1"})
+        self.addCleanup(run.cleanup)
+        root = str(run.workdir / "daemon-only-root")
+        run.env["DOCKER_ROOT"] = root
+        self.assertFalse(Path(root).exists())
+        self.assertEqual(run.step("Docker system cleanup", caller()), 0)
+        self.assertEqual(
+            run.docker_calls(),
+            [["docker", "info", "--format", "{{.DockerRootDir}}"], expected_probe_call(root)],
+        )
+
+    def test_same_runner_path_does_not_override_daemon_pressure(self) -> None:
+        """A healthy runner filesystem cannot suppress cleanup on a full daemon filesystem."""
+        run = TemplateRun({"DF_OUTPUT": "header\n/dev/daemon 400000000 0 104857599 0% /docker-data"})
+        self.addCleanup(run.cleanup)
+        root = str(run.workdir)
+        run.env["DOCKER_ROOT"] = root
+        self.assertTrue(Path(root).is_dir())
+        self.assertEqual(run.step("Docker system cleanup", caller()), 0)
+        calls = run.docker_calls()
+        self.assertEqual(calls[1], expected_probe_call(root))
+        self.assertEqual(calls[-1][:3], ["docker", "system", "prune"])
+        self.assertFalse(any(call[0] == "df" for call in calls))
+
+    def test_selected_image_is_bound_to_cleanup(self) -> None:
+        """Cleanup uses the selected cached image with the pinned security arguments."""
+        image = IMAGE + "-alternate"
+        run = TemplateRun()
+        self.addCleanup(run.cleanup)
+        self.assertEqual(STEPS["Docker system cleanup"]["env"]["IMAGE"], "${{ inputs.image }}")
+        self.assertEqual(run.step("Docker system cleanup", caller(**{"inputs.image": image})), 0)
+        self.assertEqual(run.docker_calls()[1], expected_probe_call(image=image))
+        self.assertEqual(len(run.docker_calls()), 2)
+
+    def test_probe_image_is_a_literal_argument(self) -> None:
+        """Image input cannot inject a shell command into cleanup."""
+        run = TemplateRun()
+        self.addCleanup(run.cleanup)
+        sentinel = run.workdir / "sentinel"
+        image = f"image space;$(touch {sentinel})"
+        self.assertEqual(run.step("Docker system cleanup", caller(**{"inputs.image": image})), 0)
+        self.assertEqual(run.docker_calls()[1], expected_probe_call(image=image))
+        self.assertFalse(sentinel.exists())
+
+    def test_missing_root_or_image_input_does_not_probe(self) -> None:
+        """Unknown roots and empty image inputs go straight to best-effort cleanup."""
+        for extra_env, context in (
+            ({"DOCKER_INFO_EXIT": "1"}, caller()),
+            ({"DOCKER_ROOT": ""}, caller()),
+            ({}, caller(**{"inputs.image": ""})),
+        ):
+            with self.subTest(extra_env=extra_env, image=context["inputs.image"]):
+                run = TemplateRun(extra_env)
+                self.addCleanup(run.cleanup)
+                self.assertEqual(run.step("Docker system cleanup", context), 0)
+                calls = run.docker_calls()
+                self.assertEqual(calls[0], ["docker", "info", "--format", "{{.DockerRootDir}}"])
+                self.assertEqual(calls[-1][:3], ["docker", "system", "prune"])
+                self.assertEqual(len(calls), 2)
+
+    def test_low_space_keeps_the_current_pr_exclusion(self) -> None:
+        """The disk check must not change which pull request's images are protected."""
+        run = TemplateRun({"DF_OUTPUT": "header\n/dev/test 400 0 0 100% /"})
+        self.addCleanup(run.cleanup)
+        context = caller(**{"github.event.pull_request.number || 0": "123"})
+        self.assertEqual(run.step("Docker system cleanup", context), 0)
+        self.assertIn("label!=nemo.pr_number=123", run.docker_calls()[-1])
+
+    def test_pull_runs_after_cleanup_or_cache_reuse(self) -> None:
+        """Both disk paths still pull the exact requested image."""
+        for extra_env in (
+            {},
+            {"DF_EXIT": "1", "DOCKER_PRUNE_EXIT": "1"},
+            {"PROBE_IMAGE_CACHED": "false"},
+            {"DOCKER_ROOT_EXISTS": "false"},
+            {"DOCKER_MOUNT_EXIT": "125"},
+            {"DF_OUTPUT": ""},
+            {"DF_OUTPUT": "header\n/dev/test 400 0 invalid 0% /"},
+            {"DOCKER_ROOT": ""},
+        ):
+            with self.subTest(extra_env=extra_env):
+                run = TemplateRun(extra_env)
+                self.addCleanup(run.cleanup)
+                self.assertEqual(run.step("Docker system cleanup", caller()), 0)
+                self.assertEqual(run.step("Docker pull image", caller()), 0)
+                self.assertEqual(run.docker_calls()[-1], ["docker", "pull", IMAGE])
+
+    def test_failed_pull_is_not_hidden_by_cleanup(self) -> None:
+        """Both disk paths propagate the image pull's failure."""
+        for extra_env in (
+            {},
+            {"DF_EXIT": "1", "DOCKER_PRUNE_EXIT": "1"},
+            {"PROBE_IMAGE_CACHED": "false"},
+            {"DOCKER_ROOT_EXISTS": "false"},
+            {"DOCKER_MOUNT_EXIT": "125"},
+            {"DF_OUTPUT": ""},
+            {"DF_OUTPUT": "header\n/dev/test 400 0 invalid 0% /"},
+            {"DOCKER_ROOT": ""},
+        ):
+            with self.subTest(extra_env=extra_env):
+                run = TemplateRun(dict(extra_env, DOCKER_PULL_EXIT="42"))
+                self.addCleanup(run.cleanup)
+                self.assertEqual(run.step("Docker system cleanup", caller()), 0)
+                self.assertEqual(run.step("Docker pull image", caller()), 42)
+
+    def test_pruning_remains_best_effort(self) -> None:
+        """A failed cleanup still allows the image pull to report its own result."""
+        calls = self.cleanup_calls(DF_EXIT="1", DOCKER_PRUNE_EXIT="1")
+        self.assertEqual(calls[-1][:3], ["docker", "system", "prune"])
 
 
 if __name__ == "__main__":

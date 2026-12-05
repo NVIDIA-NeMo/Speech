@@ -572,15 +572,20 @@ def _make_automodel_cfg(**overrides):
 def test_salm_init_from_checkpoint(tmp_path):
     from nemo.collections.speechlm2.models import SALM
 
+    model_overrides = {
+        "pretrained_llm": _make_checkpoint_llm_directory(tmp_path, _resolve_pretrained_salm()["pretrained_llm"]),
+        "perception": {**SALM_PERCEPTION_CFG, "output_dim": 32},
+    }
+
     # Create source model and save checkpoint
-    model1 = SALM(_make_salm_cfg())
+    model1 = SALM(_make_salm_cfg(**model_overrides))
     expected_sd = {k: v.clone().cpu() for k, v in model1.state_dict().items()}
     ckpt_path = str(tmp_path / "source.ckpt")
     _save_ckpt(model1, ckpt_path)
     del model1
 
     # Create target model — init_from_checkpoint overrides the random init
-    model2 = SALM(_make_salm_cfg(init_from_checkpoint=ckpt_path))
+    model2 = SALM(_make_salm_cfg(**model_overrides, init_from_checkpoint=ckpt_path))
     _assert_state_dicts_equal(model2.state_dict(), expected_sd)
 
 
@@ -603,3 +608,64 @@ def test_salm_automodel_init_from_checkpoint(tmp_path):
     model2 = SALMAutomodel(_make_automodel_cfg(init_from_checkpoint=ckpt_path))
     model2.configure_model()
     _assert_state_dicts_equal(model2.state_dict(), expected_sd)
+
+
+def test_salm_checkpoint_llm_fixture(tmp_path):
+    from transformers import AutoConfig, AutoTokenizer
+
+    pretrained_llm = _resolve_pretrained_salm()["pretrained_llm"]
+    original = AutoConfig.from_pretrained(pretrained_llm)
+    directory = _make_checkpoint_llm_directory(tmp_path, pretrained_llm)
+    actual = AutoConfig.from_pretrained(directory)
+    assert actual.model_type == original.model_type
+    assert actual.hidden_size == 32
+    assert actual.intermediate_size == 64
+    assert actual.num_hidden_layers == 2
+    assert actual.num_attention_heads == 4
+    assert actual.num_key_value_heads == 2
+    assert actual.head_dim == 8
+    original_values = original.to_dict()
+    actual_values = actual.to_dict()
+    for name in (
+        "hidden_size",
+        "intermediate_size",
+        "num_hidden_layers",
+        "num_attention_heads",
+        "num_key_value_heads",
+        "head_dim",
+        "_name_or_path",
+    ):
+        original_values.pop(name)
+        actual_values.pop(name)
+    assert actual_values == original_values
+
+    original_tokenizer = AutoTokenizer.from_pretrained(pretrained_llm, use_fast=True)
+    actual_tokenizer = AutoTokenizer.from_pretrained(directory, use_fast=True)
+    assert actual_tokenizer.get_vocab() == original_tokenizer.get_vocab()
+    assert actual_tokenizer.get_added_vocab() == original_tokenizer.get_added_vocab()
+    assert actual_tokenizer.all_special_ids == original_tokenizer.all_special_ids
+    assert actual_tokenizer.chat_template == original_tokenizer.chat_template
+    for text in ("checkpoint fixture", "Hello <|audioplaceholder|> world", "café 世界"):
+        assert actual_tokenizer(text)["input_ids"] == original_tokenizer(text)["input_ids"]
+
+
+def _make_checkpoint_llm_directory(tmp_path, pretrained_llm):
+    """Keep checkpoint coverage on a small real LLM with its authentic tokenizer."""
+    from transformers import AutoConfig, AutoTokenizer
+
+    original = AutoConfig.from_pretrained(pretrained_llm)
+    values = original.to_dict()
+    values.update(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+    )
+    config = type(original).from_dict(values)
+    directory = tmp_path / "checkpoint-llm"
+    config.save_pretrained(directory)
+    tokenizer = AutoTokenizer.from_pretrained(pretrained_llm, use_fast=True)
+    tokenizer.save_pretrained(directory)
+    return str(directory)

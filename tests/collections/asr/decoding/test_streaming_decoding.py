@@ -14,6 +14,8 @@
 # limitations under the License.
 
 import copy
+import importlib
+import inspect
 from typing import Optional
 
 import pytest
@@ -99,10 +101,9 @@ def get_batch_encoder_outputs_from_records(records, model, device):
 @pytest.mark.parametrize("max_symbols", [10])
 @pytest.mark.gpu
 def test_label_looping_streaming_batched_state(
+    request,
     tmp_path_factory,
     an4_val_manifest_corrected,
-    stt_en_fastconformer_transducer_large,
-    stt_en_fastconformer_tdt_large,
     device: torch.device,
     use_cuda_graph_decoder: bool,
     is_tdt: bool,
@@ -111,7 +112,9 @@ def test_label_looping_streaming_batched_state(
     max_symbols: int,
 ):
     """Test streaming decoding with batched state"""
-    model = stt_en_fastconformer_tdt_large if is_tdt else stt_en_fastconformer_transducer_large
+    model = request.getfixturevalue(
+        "stt_en_fastconformer_tdt_large" if is_tdt else "stt_en_fastconformer_transducer_large"
+    )
     model.eval()
     model.to(device=device)
 
@@ -172,10 +175,9 @@ def test_label_looping_streaming_batched_state(
 @pytest.mark.parametrize("max_symbols", [10])
 @pytest.mark.gpu
 def test_label_looping_streaming_partial_hypotheses(
+    request,
     tmp_path_factory,
     an4_val_manifest_corrected,
-    stt_en_fastconformer_transducer_large,
-    stt_en_fastconformer_tdt_large,
     device: torch.device,
     use_cuda_graph_decoder: bool,
     is_tdt: bool,
@@ -184,7 +186,9 @@ def test_label_looping_streaming_partial_hypotheses(
     max_symbols: int,
 ):
     """Test streaming decoding with partial hypotheses"""
-    model = stt_en_fastconformer_tdt_large if is_tdt else stt_en_fastconformer_transducer_large
+    model = request.getfixturevalue(
+        "stt_en_fastconformer_tdt_large" if is_tdt else "stt_en_fastconformer_transducer_large"
+    )
     model.eval()
     model.to(device=device)
 
@@ -239,10 +243,9 @@ def test_label_looping_streaming_partial_hypotheses(
 @pytest.mark.parametrize("max_symbols", [10])
 @pytest.mark.gpu
 def test_label_looping_continuous_streaming_batched_state(
+    request,
     tmp_path_factory,
     an4_val_manifest_corrected,
-    stt_en_fastconformer_transducer_large,
-    stt_en_fastconformer_tdt_large,
     device: torch.device,
     use_cuda_graph_decoder: bool,
     is_tdt: bool,
@@ -251,7 +254,9 @@ def test_label_looping_continuous_streaming_batched_state(
     max_symbols: int,
 ):
     """Test streaming continuos decoding with partial hypotheses"""
-    model = stt_en_fastconformer_tdt_large if is_tdt else stt_en_fastconformer_transducer_large
+    model = request.getfixturevalue(
+        "stt_en_fastconformer_tdt_large" if is_tdt else "stt_en_fastconformer_transducer_large"
+    )
     model.eval()
     model.to(device=device)
 
@@ -363,10 +368,9 @@ def test_label_looping_continuous_streaming_batched_state(
 @pytest.mark.parametrize("max_symbols", [10])
 @pytest.mark.gpu
 def test_label_looping_continuous_streaming_partial_hypotheses(
+    request,
     tmp_path_factory,
     an4_val_manifest_corrected,
-    stt_en_fastconformer_transducer_large,
-    stt_en_fastconformer_tdt_large,
     device: torch.device,
     use_cuda_graph_decoder: bool,
     is_tdt: bool,
@@ -375,7 +379,9 @@ def test_label_looping_continuous_streaming_partial_hypotheses(
     max_symbols: int,
 ):
     """Test streaming continuos decoding with partial hypotheses"""
-    model = stt_en_fastconformer_tdt_large if is_tdt else stt_en_fastconformer_transducer_large
+    model = request.getfixturevalue(
+        "stt_en_fastconformer_tdt_large" if is_tdt else "stt_en_fastconformer_transducer_large"
+    )
     model.to(device=device)
 
     decoding_cfg = copy.deepcopy(model.cfg.decoding)
@@ -486,10 +492,9 @@ def test_label_looping_continuous_streaming_partial_hypotheses(
 @pytest.mark.parametrize("batch_size", [4])
 @pytest.mark.parametrize("max_symbols", [10])
 def test_label_looping_streaming_boosting_with_ref_transcripts(
+    request,
     tmp_path_factory,
     an4_val_manifest_corrected,
-    stt_en_fastconformer_transducer_large,
-    stt_en_fastconformer_tdt_large,
     device: torch.device,
     use_cuda_graph_decoder: bool,
     is_tdt: bool,
@@ -507,7 +512,9 @@ def test_label_looping_streaming_boosting_with_ref_transcripts(
     This test specifically validates the fix for TDT streaming boosting where
     fusion states were incorrectly updated using `active_mask` instead of `found_labels_mask`.
     """
-    model = stt_en_fastconformer_tdt_large if is_tdt else stt_en_fastconformer_transducer_large
+    model = request.getfixturevalue(
+        "stt_en_fastconformer_tdt_large" if is_tdt else "stt_en_fastconformer_transducer_large"
+    )
     model.eval()
     model.to(device=device)
 
@@ -612,3 +619,56 @@ def test_label_looping_streaming_boosting_with_ref_transcripts(
             if ref != boosted
         )
     )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("is_tdt", [False, True])
+@pytest.mark.parametrize(
+    "module_name,test_name",
+    [
+        ("test_batched_beam_decoding", "TestTransducerCudaGraphBeamDecoding.test_stated_stateless"),
+        ("test_batched_beam_decoding", "TestTransducerCudaGraphBeamDecoding.test_stated_stateless_bf16"),
+        ("test_cuda_graph_rnnt_greedy_decoding", "test_loop_labels_cuda_graph_ddp_mixed_precision"),
+        ("test_streaming_decoding", "test_label_looping_streaming_batched_state"),
+        ("test_streaming_decoding", "test_label_looping_streaming_partial_hypotheses"),
+        ("test_streaming_decoding", "test_label_looping_continuous_streaming_batched_state"),
+        ("test_streaming_decoding", "test_label_looping_continuous_streaming_partial_hypotheses"),
+        ("test_streaming_decoding", "test_label_looping_streaming_boosting_with_ref_transcripts"),
+        ("test_streaming_beam_decoding", "test_malsd_streaming_batched_state"),
+        ("test_streaming_beam_decoding", "test_malsd_streaming_batched_state_with_word_boosting"),
+        ("test_streaming_beam_decoding", "test_malsd_streaming_boosting_with_ref_transcripts"),
+    ],
+)
+def test_decoding_requests_only_selected_model(module_name, test_name, is_tdt):
+    function = importlib.import_module(f"tests.collections.asr.decoding.{module_name}")
+    for name in test_name.split("."):
+        function = getattr(function, name)
+    parameters = inspect.signature(function).parameters
+    assert "rnnt_model" not in parameters and "tdt_model" not in parameters
+    assert "stt_en_fastconformer_tdt_large" not in parameters
+    assert "stt_en_fastconformer_transducer_large" not in parameters
+    if module_name == "test_batched_beam_decoding":
+        expected = "tdt_model" if is_tdt else "rnnt_model"
+    else:
+        expected = "stt_en_fastconformer_tdt_large" if is_tdt else "stt_en_fastconformer_transducer_large"
+    requested = []
+
+    class SelectedModelRequested(Exception):
+        pass
+
+    class Request:
+        def getfixturevalue(self, name):
+            requested.append(name)
+            raise SelectedModelRequested
+
+    arguments = {name: None for name in parameters}
+    arguments.update(request=Request())
+    if "is_tdt" in parameters:
+        arguments["is_tdt"] = is_tdt
+    if "model_type" in parameters:
+        arguments["model_type"] = "tdt" if is_tdt else "rnnt"
+    if "force_mode" in parameters:
+        arguments["force_mode"] = "no_graphs"
+    with pytest.raises(SelectedModelRequested):
+        function(**arguments)
+    assert requested == [expected]

@@ -26,6 +26,7 @@ from lhotse import CutSet, MonoCut, NumpyFilesWriter, Recording, compute_num_sam
 from lhotse.audio import AudioLoadingError
 from lhotse.cut import Cut, MixedCut, PaddingCut
 from lhotse.dataset import RoundRobinSampler, ZipSampler
+from lhotse.dataset.sampling.dynamic_bucketing import estimate_duration_buckets
 from lhotse.shar import JsonlShardWriter
 from lhotse.testing.dummies import dummy_recording
 from lhotse.testing.random import deterministic_rng
@@ -36,6 +37,9 @@ from nemo.collections.common.data.lhotse import get_lhotse_dataloader_from_confi
 from nemo.collections.common.data.lhotse.text_adapters import SourceTargetTextExample, TextExample
 from nemo.collections.common.tokenizers.sentencepiece_tokenizer import SentencePieceTokenizer, create_spt_model
 from nemo.utils.dependency import is_module_available
+
+# These input-format fixtures contain only one-second cuts.
+_BUCKET_DURATION_BINS = [1.0]
 
 
 @pytest.fixture(scope="session")
@@ -469,6 +473,7 @@ def test_dataloader_from_lhotse_shar_cuts(cutset_shar_path: Path):
             "use_bucketing": True,
             "concurrent_bucketing": False,
             "num_buckets": 2,
+            "bucket_duration_bins": _BUCKET_DURATION_BINS,
             "drop_last": False,
             "batch_duration": 4.0,  # seconds
             "quadratic_duration": 15.0,  # seconds
@@ -652,6 +657,7 @@ def test_dataloader_from_tarred_nemo_manifest(nemo_tarred_manifest_path: tuple[s
             "use_bucketing": True,
             "concurrent_bucketing": False,
             "num_buckets": 2,
+            "bucket_duration_bins": _BUCKET_DURATION_BINS,
             "drop_last": False,
             "batch_duration": 4.0,  # seconds
             "quadratic_duration": 15.0,  # seconds
@@ -700,6 +706,7 @@ def test_dataloader_from_tarred_nemo_manifest_weighted_combination(nemo_tarred_m
             "use_bucketing": True,
             "concurrent_bucketing": False,
             "num_buckets": 2,
+            "bucket_duration_bins": _BUCKET_DURATION_BINS,
             "drop_last": False,
             "batch_duration": 4.0,  # seconds
             "quadratic_duration": 15.0,  # seconds
@@ -733,6 +740,7 @@ def test_dataloader_from_tarred_nemo_manifest_multi(nemo_tarred_manifest_path_mu
             "use_bucketing": True,
             "concurrent_bucketing": False,
             "num_buckets": 2,
+            "bucket_duration_bins": _BUCKET_DURATION_BINS,
             "drop_last": False,
             "batch_duration": 4.0,  # seconds
             "quadratic_duration": 15.0,  # seconds
@@ -781,6 +789,7 @@ def test_dataloader_from_tarred_nemo_manifest_multi_max_open_streams(nemo_tarred
             "use_bucketing": True,
             "concurrent_bucketing": False,
             "num_buckets": 2,
+            "bucket_duration_bins": _BUCKET_DURATION_BINS,
             "max_open_streams": 1,
             "drop_last": False,
             "batch_duration": 4.0,  # seconds
@@ -873,6 +882,7 @@ def test_dataloader_from_lhotse_shar_cuts_combine_datasets_unweighted(
             "use_bucketing": True,
             "concurrent_bucketing": False,
             "num_buckets": 2,
+            "bucket_duration_bins": _BUCKET_DURATION_BINS,
             "drop_last": False,
             "batch_duration": 4.0,  # seconds
             "quadratic_duration": 15.0,  # seconds
@@ -926,6 +936,7 @@ def test_dataloader_from_lhotse_shar_cuts_combine_datasets_weighted(
             "use_bucketing": True,
             "concurrent_bucketing": False,
             "num_buckets": 2,
+            "bucket_duration_bins": _BUCKET_DURATION_BINS,
             "drop_last": False,
             "batch_duration": 4.0,  # seconds
             "quadratic_duration": 15.0,  # seconds
@@ -3491,3 +3502,11 @@ def test_prefetch_factor_reaches_dataloader(cutset_path, multi_config, num_worke
     loader = get_lhotse_dataloader_from_config(config, global_rank=0, world_size=1, dataset=Identity())
     assert loader.num_workers == num_workers
     assert loader.prefetch_factor == expected
+
+
+@pytest.mark.unit
+def test_stream_bucket_boundaries_match_fixture(cutset_path):
+    cuts = list(CutSet.from_file(cutset_path))
+    assert len(cuts) == 10
+    assert {cut.duration for cut in cuts} == {1.0}
+    assert estimate_duration_buckets(cuts, num_buckets=2) == _BUCKET_DURATION_BINS

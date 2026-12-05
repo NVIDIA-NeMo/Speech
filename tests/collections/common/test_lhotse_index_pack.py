@@ -21,6 +21,7 @@ import sys
 import tarfile
 from concurrent.futures import Future
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -784,6 +785,67 @@ def test_converter_reuses_authenticated_route_when_only_nonrouting_fields_change
         b"D",
         b"B",
     ]
+
+
+def test_converter_parallel_route_reuse_selects_shared_workers(tmp_path, monkeypatch):
+    source_map = converter.NativeTarOrdinalMapSpec(
+        manifest_source_spec="source.jsonl",
+        tar_source_spec="audio.tar",
+        manifest_paths=("source.jsonl",),
+        tar_paths=("audio.tar",),
+    )
+    target_map = converter.NativeTarOrdinalMapSpec(
+        manifest_source_spec="target.jsonl",
+        tar_source_spec="audio.tar",
+        manifest_paths=("target.jsonl",),
+        tar_paths=("audio.tar",),
+    )
+    tasks = [
+        converter._NativeTarRouteReuseTask(
+            map_index=index,
+            source_map=source_map,
+            target_map=target_map,
+            indexes_root=tmp_path / "indexes",
+            output_paths=(tmp_path / f"route-{index}.bin",),
+        )
+        for index in range(2)
+    ]
+    pool_calls = []
+
+    class RecordingPool:
+        def __init__(self, *, max_workers, mp_context, initializer, initargs):
+            pool_calls.append((max_workers, mp_context.get_start_method(), initializer, initargs))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def submit(self, function, task):
+            assert function is converter._route_reuse.reuse_route_worker
+            assert task[1:] == (
+                IndexPackCollectionSpec(
+                    role="manifest", kind=converter.JSONL, source_spec="source.jsonl", paths=("source.jsonl",)
+                ).key,
+                source_map.key,
+                source_map.manifest_paths,
+                source_map.tar_paths,
+                target_map.manifest_paths,
+                target_map.tar_paths,
+                str(tmp_path / "indexes"),
+                (str(tmp_path / f"route-{task[0]}.bin"),),
+            )
+            future = Future()
+            future.set_result((task[0], None, "routing mismatch"))
+            return future
+
+    monkeypatch.setattr(converter, "ProcessPoolExecutor", RecordingPool)
+    source_pack = SimpleNamespace(path=tmp_path / "source.idxpack")
+    results = list(converter._iter_native_tar_route_reuse_results(source_pack, tasks, workers=4))
+
+    assert pool_calls == [(2, "spawn", converter._route_reuse.initialize_route_reuse_worker, (str(source_pack.path),))]
+    assert sorted(results) == [(0, None, "routing mismatch"), (1, None, "routing mismatch")]
 
 
 def test_converter_parallel_reuses_authenticated_routes(tmp_path):

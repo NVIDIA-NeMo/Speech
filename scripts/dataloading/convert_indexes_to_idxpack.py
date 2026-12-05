@@ -798,9 +798,6 @@ def _empty_validation_summary() -> IndexPackRecordValidationSummary:
     )
 
 
-_NATIVE_TAR_ROUTE_REUSE_WORKER_PACK: IndexPack | None = None
-
-
 @dataclass(frozen=True)
 class _NativeTarRouteReuseTask:
     map_index: int
@@ -808,12 +805,6 @@ class _NativeTarRouteReuseTask:
     target_map: NativeTarOrdinalMapSpec
     indexes_root: object
     output_paths: tuple[Path, ...]
-
-
-def _initialize_native_tar_route_reuse_worker(source_pack_path: str) -> None:
-    global _NATIVE_TAR_ROUTE_REUSE_WORKER_PACK
-    _NATIVE_TAR_ROUTE_REUSE_WORKER_PACK = IndexPack(source_pack_path)
-    _NATIVE_TAR_ROUTE_REUSE_WORKER_PACK._ensure_open()
 
 
 def _reuse_native_tar_ordinal_map_with_pack(
@@ -845,14 +836,6 @@ def _reuse_native_tar_ordinal_map_with_pack(
         return task.map_index, None, str(error)
     _copy_packed_array_shards(source_route, task.output_paths)
     return task.map_index, summary, None
-
-
-def _reuse_native_tar_ordinal_map_worker(
-    task: _NativeTarRouteReuseTask,
-) -> tuple[int, IndexPackRecordValidationSummary | None, str | None]:
-    if _NATIVE_TAR_ROUTE_REUSE_WORKER_PACK is None:
-        raise RuntimeError("Native-tar route reuse worker was not initialized")
-    return _reuse_native_tar_ordinal_map_with_pack(_NATIVE_TAR_ROUTE_REUSE_WORKER_PACK, task)
 
 
 def _iter_native_tar_route_reuse_results(

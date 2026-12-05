@@ -42,7 +42,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import json
 import logging
 import os
 import re
@@ -55,7 +54,6 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from itertools import zip_longest
 from multiprocessing import get_context
 from pathlib import Path
 from typing import Optional
@@ -164,6 +162,8 @@ def _log_progress(stage: str, *, total: int | None = None) -> Iterator[Callable[
 
 @dataclass(frozen=True)
 class NativeTarOrdinalMapSpec:
+    """Describe the manifests and tar shards covered by one ordinal map."""
+
     manifest_source_spec: object
     tar_source_spec: object
     manifest_paths: tuple[str, ...]
@@ -1320,9 +1320,11 @@ def _write_native_tar_ordinal_map_shard_task(
 ) -> tuple[int, int, NativeTarOrdinalMapBuildSummary]:
     """Process-pool entry point for one globally scheduled native-tar shard."""
     if __name__ == "__mp_main__":
-        from scripts.dataloading.convert_indexes_to_idxpack import _write_native_tar_ordinal_map_shard_task
-
-        return _write_native_tar_ordinal_map_shard_task(task)
+        from nemo.collections.common.data.lhotse.nemo_tar_routing import (
+            write_nemo_tar_ordinal_map_shard as write_shard,
+        )
+    else:
+        write_shard = write_nemo_tar_ordinal_map_shard
 
     (
         map_index,
@@ -1334,7 +1336,7 @@ def _write_native_tar_ordinal_map_shard_task(
         tar_index_path,
         sentinel_override,
     ) = task
-    summary = write_nemo_tar_ordinal_map_shard(
+    summary = write_shard(
         output_path,
         manifest_path=manifest_path,
         manifest_index_path=manifest_index_path,

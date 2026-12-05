@@ -62,12 +62,16 @@ def test_route_reuse_worker_import_avoids_training_modules():
         [
             sys.executable,
             "-c",
-            "import runpy, sys; import nemo._idxpack_route_reuse; "
-            "assert not any(name.startswith('nemo.collections.common') for name in sys.modules); "
-            "assert 'scripts.dataloading.convert_indexes_to_idxpack' not in sys.modules; "
-            "runpy.run_path('scripts/dataloading/convert_indexes_to_idxpack.py', run_name='__mp_main__'); "
-            "assert not any(name.startswith('nemo.collections.common') for name in sys.modules); "
-            "assert 'scripts.dataloading.convert_indexes_to_idxpack' not in sys.modules",
+            "\n".join(
+                [
+                    "import runpy, sys; import nemo._idxpack_route_reuse",
+                    "assert not any(name.startswith('nemo.collections.common') for name in sys.modules)",
+                    "assert 'scripts.dataloading.convert_indexes_to_idxpack' not in sys.modules",
+                    "runpy.run_path('scripts/dataloading/convert_indexes_to_idxpack.py', run_name='__mp_main__')",
+                    "assert not any(name.startswith('nemo.collections.common') for name in sys.modules)",
+                    "assert 'scripts.dataloading.convert_indexes_to_idxpack' not in sys.modules",
+                ]
+            ),
         ],
         cwd=Path(__file__).resolve().parents[3],
         capture_output=True,

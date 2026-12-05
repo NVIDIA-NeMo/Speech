@@ -1324,6 +1324,17 @@ Models whose ``training_step`` already takes ``dataloader_iter`` (e.g.
 For the iterator graph contract itself, see Lhotse's
 `indexed manifests guide <https://lhotse.readthedocs.io/en/latest/indexed-manifests.html>`_.
 
+Blends
+^^^^^^
+
+An iterable blend of indexed sources (``input_cfg`` with ``weight`` entries,
+or a weighted ``manifest_filepath`` / ``shar_path`` list) can't use
+``shard_seed: randomized`` when it's read by more than one shard
+(``num_workers > 1`` or more than one rank): each shard would pick sources with
+its own RNG and skew the blend weights. The dataloader raises a ``ValueError``.
+Set an integer ``shard_seed``. It doesn't duplicate data, because each shard
+reads its own slice of every index.
+
 Pre-computing bucket duration bins
 ------------------------------------
 

@@ -1152,14 +1152,8 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
             **sampler_kwargs,
         )
 
-    # Lhotse 2.0 checkpoints samplers only over indexed lazy inputs. Fail here, before
-    # dataloader workers start, rather than at the first checkpoint save.
-    if config.use_stateful_dataloader and not has_graph_restorable_sources(sampler.cuts):
-        raise ValueError(
-            "use_stateful_dataloader=True requires indexed lazy inputs. Set indexed: true and build indexes "
-            "for every source, including noise_path, with scripts/dataloading/build_indexes.py, "
-            "or set use_stateful_dataloader: false for non-resumable streaming."
-        )
+    if config.use_stateful_dataloader:
+        _require_restorable_sources(sampler.cuts)
 
     if use_iterable_dataset:
         # Validate after sampler selection: whether the sampler shuffles depends on the selected class
@@ -1167,6 +1161,7 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
         _validate_iterable_shard_seed(
             config, source_cuts, world_size, sampler_shuffles=bool(getattr(sampler, "shuffle", False))
         )
+        _validate_indexed_blend_shard_seed(config, sampler.cuts, world_size)
 
     if config.concatenate_samples:
         # Cut concatenation will produce longer samples out of shorter samples
@@ -1577,6 +1572,48 @@ def _cut_text_into_windows(cut, num_tokens: int, tokenizer) -> list:
     return ans
 
 
+def _require_restorable_sources(sources) -> None:
+    """Raise, naming the parts that aren't indexed, unless every input is indexed (so the sampler can be
+    checkpointed). Runs before workers start, not at the first checkpoint save."""
+    if has_graph_restorable_sources(sources):
+        return
+    # Lowest parts that aren't indexed: a streaming reader, or a node over indexed inputs (e.g. the noise mixer).
+    blockers = sorted(
+        {
+            type(n).__name__
+            for n, children in _iter_cut_graph(sources)
+            if not _is_restorable(n) and all(_is_restorable(c) for c in children)
+        }
+    )
+    hint = ""
+    if "LazyCutMixer" in blockers:
+        hint = " LazyCutMixer is not indexed because noise_path is not indexed."
+    raise ValueError(
+        f"use_stateful_dataloader=True requires indexed lazy inputs, but {', '.join(blockers) or 'the input'} "
+        f"is not indexed.{hint} Set indexed: true and build indexes for every source, including noise_path, with "
+        "scripts/dataloading/build_indexes.py, or set use_stateful_dataloader: false for non-resumable streaming."
+    )
+
+
+def _validate_indexed_blend_shard_seed(config: DictConfig, cuts, world_size: int) -> None:
+    """Reject shard_seed='randomized' for a blend of indexed sources read by more than one iterable shard.
+
+    Lhotse rejects it too, but only once iteration starts and in its own terms.
+    """
+    num_shards = world_size * max(config.num_workers, 1)
+    if num_shards <= 1 or not any(
+        isinstance(n, LazyIteratorMultiplexer) and n.seed == "randomized" and n.is_indexed
+        for n, _ in _iter_cut_graph(cuts if isinstance(cuts, (list, tuple)) else [cuts])
+    ):
+        return
+    raise ValueError(
+        f"shard_seed='randomized' skews the weights of a blend of indexed sources read by {num_shards} shards "
+        f"(world_size={world_size} x num_workers={config.num_workers}). Set an integer shard_seed "
+        f"(e.g. 'shard_seed: {config.seed}'). It doesn't duplicate data: each shard reads its own slice of "
+        "every index."
+    )
+
+
 def _validate_iterable_shard_seed(config: DictConfig, cuts: CutSet, world_size: int, sampler_shuffles: bool) -> None:
     """Reject integer shard seeds that make every worker of a non-indexed iterable pipeline yield the same stream.
 
@@ -1635,8 +1672,7 @@ def _find_fixed_order_sources(node, randomized: bool, int_seed_origin: Optional[
     manifest, so such a source is conservatively treated as randomized (the check may miss it, but never rejects a
     randomized source).
     """
-    if hasattr(node, "data") and not callable(getattr(node, "data")):
-        node = node.data  # unwrap CutSet
+    node = _unwrap_cut_graph_node(node)
     if getattr(node, "is_indexed", False):
         return found
     seed = getattr(node, "shard_seed", getattr(node, "seed", None))
@@ -1646,13 +1682,10 @@ def _find_fixed_order_sources(node, randomized: bool, int_seed_origin: Optional[
         randomized = randomized or isinstance(seed, str)
         if _is_int_seed(seed):
             int_seed_origin = f"{type(node).__name__}(seed={seed})"
-    children = []
-    if isinstance(node, IteratorNode):
-        sources = getattr(node, "sources", None)
-        children = list(sources) if isinstance(sources, (list, tuple)) else [getattr(node, "source", None)]
-        weights = getattr(node, "weights", None)
-        if isinstance(weights, (list, tuple)) and len(weights) == len(children):
-            children = [c for c, w in zip(children, weights) if w > 0]
+    children = _cut_graph_children(node)
+    weights = getattr(node, "weights", None)
+    if isinstance(weights, (list, tuple)) and len(weights) == len(children):
+        children = [c for c, w in zip(children, weights) if w > 0]
     children = [c for c in children if isinstance(c, (IteratorNode, CutSet))]
     if children:
         for child in children:
@@ -1660,6 +1693,42 @@ def _find_fixed_order_sources(node, randomized: bool, int_seed_origin: Optional[
     elif int_seed_origin is not None and not randomized:
         found.append(int_seed_origin)
     return found
+
+
+def _iter_cut_graph(roots):
+    """Yield ``(node, children)`` for each node of the lazy-iterator graph below ``roots``, depth-first.
+
+    ``CutSet`` wrappers are unwrapped. A node without children is a data reader.
+    """
+    stack = list(reversed(list(roots)))
+    while stack:
+        node = _unwrap_cut_graph_node(stack.pop())
+        children = [_unwrap_cut_graph_node(c) for c in _cut_graph_children(node)]
+        yield node, children
+        stack.extend(reversed(children))
+
+
+def _unwrap_cut_graph_node(node):
+    """Return the lazy iterator behind a ``CutSet`` (its ``.data``), or ``node`` itself."""
+    if hasattr(node, "data") and not callable(getattr(node, "data")):
+        return node.data
+    return node
+
+
+def _cut_graph_children(node) -> list:
+    """A node's ``sources`` (blends, chains) or its ``source`` (filters, mappers, mixers). A mixer's noise isn't
+    a child."""
+    if not isinstance(node, IteratorNode):
+        return []
+    sources = getattr(node, "sources", None)
+    if isinstance(sources, (list, tuple)) and sources:
+        return list(sources)
+    source = getattr(node, "source", None)
+    return [source] if source is not None and not callable(source) else []
+
+
+def _is_restorable(node) -> bool:
+    return bool(getattr(node, "has_constant_time_access", False))
 
 
 _STATEFUL_NOISE_BLEND_ERROR = (
@@ -1673,19 +1742,12 @@ def _sets_max_open_streams(noise_path) -> bool:
     return isinstance(noise_path, (dict, DictConfig)) and noise_path.get("max_open_streams") is not None
 
 
-def _has_multiplexer(node) -> bool:
-    """Whether a CutSet graph interleaves (multiplexes) more than one source anywhere.
-
-    Concatenated sources, such as the manifest shards of one NeMo source (``LazyIteratorChain``), are not a blend.
-    """
-    if isinstance(node, CutSet):
-        node = node.data
-    if not isinstance(node, IteratorNode):
-        return False
-    children = list(node.iter_children())
-    if isinstance(node, (LazyIteratorMultiplexer, LazyInfiniteApproximateMultiplexer)) and len(children) > 1:
-        return True
-    return any(_has_multiplexer(child) for child in children)
+def _has_multiplexer(cuts) -> bool:
+    """Whether a CutSet graph interleaves more than one source. Concatenated shards of one source are not a blend."""
+    return any(
+        isinstance(n, (LazyIteratorMultiplexer, LazyInfiniteApproximateMultiplexer)) and len(children) > 1
+        for n, children in _iter_cut_graph([cuts])
+    )
 
 
 def _mixable_noise(noise: CutSet) -> CutSet:

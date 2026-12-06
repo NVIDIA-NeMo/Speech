@@ -83,11 +83,39 @@ runs:
         reserve_kib=$((100 * 1024 * 1024))
         available_kib=""
         if docker_root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null) && [[ -n "$docker_root" && -n "$IMAGE" ]]; then
-          # The runner and daemon need not share a filesystem, even at the same path.
-          available_kib=$(docker run --rm --pull=never --network=none --read-only \
-            --cap-drop=ALL --security-opt=no-new-privileges \
-            --mount "type=bind,source=$docker_root,target=/docker-data,readonly" \
-            --entrypoint df "$IMAGE" -Pk -- /docker-data | awk 'NR == 2 {print $4}') || available_kib=""
+          probe_image_id=$(docker image inspect --format '{{.Id}}' -- "$IMAGE" 2>/dev/null) || probe_image_id=""
+          if [[ ! "$probe_image_id" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            probe_image_id=""
+            image_repository="$IMAGE"
+            if [[ "$image_repository" == *@* ]]; then
+              image_digest="${image_repository#*@}"
+              image_repository="${image_repository%@*}"
+              [[ "$image_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || image_repository=""
+            fi
+            if [[ "${image_repository##*/}" == *:* ]]; then
+              image_tag="${image_repository##*:}"
+              image_repository="${image_repository%:*}"
+              [[ "$image_tag" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]] || image_repository=""
+            fi
+            if [[ "$image_repository" =~ ^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._/-]+$ && "$image_repository" != */ && "$image_repository" != *//* ]] && \
+                local_images=$(docker image ls --no-trunc --format '{{.Repository}}\t{{.Tag}}\t{{.ID}}' 2>/dev/null); then
+              # A prior image from this CI repository can probe before the new image is pulled.
+              probe_image_id=$(while IFS=$'\t' read -r repository tag image_id extra; do
+                if [[ "$repository" == "$image_repository" && "$tag" =~ ^nemo_container-[0-9]+$ && \
+                    "$image_id" =~ ^sha256:[0-9a-f]{64}$ && -z "$extra" ]]; then
+                  printf '%s\n' "$image_id"
+                fi
+              done <<< "$local_images" | LC_ALL=C sort -u | sed -n '1p') || probe_image_id=""
+            fi
+          fi
+          if [[ "$probe_image_id" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Docker filesystem probe image: $probe_image_id"
+            # The runner and daemon need not share a filesystem, even at the same path.
+            available_kib=$(docker run --rm --pull=never --network=none --read-only \
+              --cap-drop=ALL --security-opt=no-new-privileges \
+              --mount "type=bind,source=$docker_root,target=/docker-data,readonly" \
+              --entrypoint df "$probe_image_id" -Pk -- /docker-data | awk 'NR == 2 {print $4}') || available_kib=""
+          fi
         fi
         echo "Docker data filesystem available: ${available_kib:-unknown} KiB; cleanup threshold: ${reserve_kib} KiB."
         if [[ "$available_kib" =~ ^[0-9]+$ ]] && (( available_kib >= reserve_kib )); then

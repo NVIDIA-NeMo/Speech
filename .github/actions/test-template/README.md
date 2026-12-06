@@ -9,12 +9,15 @@ PR mirror push, uses `label!=nemo.pr_number=0` because its payload has no pull
 request number. Cleanup stays best effort; image-pull failures still fail the job.
 
 The capacity check uses the Docker daemon's data filesystem rather than the
-runner's filesystem. It requires the selected CI image to be cached locally,
-provide `df` and support a read-only mount of the daemon's data directory.
+runner's filesystem. It prefers the requested image when cached locally.
+Otherwise, it uses one cached CI image from the exact same repository. The local
+CI cache must be trusted. The probe image must provide `df` and support a
+read-only mount of the daemon's data directory.
 The probe has no network access, pulls no image and runs with a read-only
-filesystem and dropped capabilities. If the image, directory or mount is
-unavailable, or the probe fails or returns an invalid measurement, cleanup runs.
-The selected image is still pulled after every cleanup decision.
+filesystem and dropped capabilities. It uses an immutable local image ID.
+If no eligible image exists, the directory or mount is unavailable, or the probe
+fails or returns an invalid measurement, cleanup runs.
+The requested image is still pulled after every cleanup decision.
 
 Test selection, test-container arguments, timeouts and coverage collection are unchanged.
 The disk check applies to CPU and GPU jobs that use this action. Runner dispatch

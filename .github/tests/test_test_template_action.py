@@ -24,6 +24,8 @@ RUN_ID = "46543168893"
 WORKDIR_ID = "e93f68ed-f545-42e4-af48-fb1567d54516"
 RUNNER = "nemo-ci-aws-gpu-x2-zt6cp-runner-ltsdh"
 IMAGE = "registry.example.com/nemo-speech:nemo_container-46543168893"
+PROBE_ID = "sha256:" + "b" * 64
+CACHED_ID = "sha256:" + "a" * 64
 DATA_PATH = "/data/TestData"
 BODY = '    bash tests/{0}/{1}.sh &&     echo "Finished successfully." || echo "Did not finish."'
 
@@ -35,6 +37,15 @@ if [[ "$RECORD_AS" == docker && "$1" == info ]]; then
   printf '%s\n' "${DOCKER_ROOT-/var/lib/docker}"
   exit "${DOCKER_INFO_EXIT:-0}"
 fi
+if [[ "$RECORD_AS" == docker && "$1" == image && "$2" == inspect ]]; then
+  [[ "${PROBE_IMAGE_CACHED:-true}" == true ]] || exit 1
+  printf '%s\n' "${DOCKER_INSPECT_OUTPUT-sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}"
+  exit "${DOCKER_INSPECT_EXIT:-0}"
+fi
+if [[ "$RECORD_AS" == docker && "$1" == image && "$2" == ls ]]; then
+  printf '%s\n' "${DOCKER_IMAGES_OUTPUT-}"
+  exit "${DOCKER_IMAGES_EXIT:-0}"
+fi
 if [[ "$RECORD_AS" == docker && "$1" == system ]]; then
   exit "${DOCKER_PRUNE_EXIT:-0}"
 fi
@@ -42,7 +53,10 @@ if [[ "$RECORD_AS" == docker && "$1" == pull ]]; then
   exit "${DOCKER_PULL_EXIT:-0}"
 fi
 if [[ "$RECORD_AS" == docker && "$1" == run && " $* " == *" --entrypoint df "* ]]; then
-  [[ "${PROBE_IMAGE_CACHED:-true}" == true && "${DOCKER_ROOT_EXISTS:-true}" == true ]] || exit 125
+  [[ "${DOCKER_ROOT_EXISTS:-true}" == true && "${PROBE_RUN_EXIT:-0}" == 0 ]] || exit 125
+  if [[ "${PROBE_IMAGE_CACHED:-true}" != true ]]; then
+    [[ -n "${FALLBACK_IMAGE_ID-}" && " $* " == *" $FALLBACK_IMAGE_ID "* ]] || exit 125
+  fi
   [[ "${DOCKER_MOUNT_EXIT:-0}" == 0 ]] || exit "$DOCKER_MOUNT_EXIT"
   printf '%s\n' "${DF_OUTPUT-Filesystem 1024-blocks Used Available Capacity Mounted on
 /dev/test 209715200 104857600 104857600 50% /docker-data}"
@@ -183,7 +197,12 @@ def expected_calls(workdir: Path, context: dict[str, str], hf_offline: str = "0"
     ]
 
 
-def expected_probe_call(root: str = "/var/lib/docker", image: str = IMAGE) -> list[str]:
+def expected_inspect_call(image: str = IMAGE) -> list[str]:
+    """Pin local image resolution without allowing an implicit pull."""
+    return ["docker", "image", "inspect", "--format", "{{.Id}}", "--", image]
+
+
+def expected_probe_call(root: str = "/var/lib/docker", image: str = PROBE_ID) -> list[str]:
     """Pin the offline, read-only command that measures the daemon's filesystem."""
     return [
         "docker",
@@ -319,6 +338,199 @@ class TestTemplateCleanup(unittest.TestCase):
         self.assertEqual(run.step("Docker system cleanup", caller()), 0)
         return run.docker_calls()
 
+    def test_uncached_requested_image_uses_local_ci_image(self) -> None:
+        """A cached CI image can measure space before the requested image is pulled."""
+        run = TemplateRun(
+            {
+                "PROBE_IMAGE_CACHED": "false",
+                "FALLBACK_IMAGE_ID": CACHED_ID,
+                "DOCKER_IMAGES_OUTPUT": f"registry.example.com/nemo-speech\tnemo_container-123\t{CACHED_ID}",
+            }
+        )
+        self.addCleanup(run.cleanup)
+        self.assertEqual(run.step("Docker system cleanup", caller()), 0)
+        calls = run.docker_calls()
+        self.assertFalse(any(call[1:3] == ["system", "prune"] for call in calls))
+        self.assertIn(expected_probe_call(image=CACHED_ID), calls)
+        self.assertIn(
+            ["docker", "image", "ls", "--no-trunc", "--format", r"{{.Repository}}\t{{.Tag}}\t{{.ID}}"], calls
+        )
+        self.assertFalse(any(call[1] == "pull" for call in calls))
+        self.assertEqual(run.step("Docker pull image", caller()), 0)
+        self.assertEqual(run.docker_calls()[-1], ["docker", "pull", IMAGE])
+
+    def test_cached_requested_image_is_preferred_by_full_id(self) -> None:
+        """A locally resolved image needs no inventory lookup and cannot change through retagging."""
+        calls = self.cleanup_calls(
+            DOCKER_IMAGES_OUTPUT=f"registry.example.com/nemo-speech\tnemo_container-1\t{CACHED_ID}"
+        )
+        self.assertEqual(
+            calls,
+            [["docker", "info", "--format", "{{.DockerRootDir}}"], expected_inspect_call(), expected_probe_call()],
+        )
+
+    def test_fallback_selection_is_deterministic_and_repository_scoped(self) -> None:
+        """Inventory ordering, duplicate tags and neighboring repositories cannot redirect the probe."""
+        rows = [
+            f"registry.example.com/nemo-speech\tnemo_container-123\t{PROBE_ID}",
+            f"registry.example.com/nemo-speech\tnemo_container-456\t{CACHED_ID}",
+            f"registry.example.com/nemo-speech\tnemo_container-789\t{CACHED_ID}",
+            f"registry.example.com/nemo-speech-extra\tnemo_container-1\t{'sha256:' + '0' * 64}",
+            f"registry.example.com/other/nemo-speech\tnemo_container-1\t{'sha256:' + '0' * 64}",
+            f"other.example.com/nemo-speech\tnemo_container-1\t{'sha256:' + '0' * 64}",
+            f"registry.example.com:5000/nemo-speech\tnemo_container-1\t{'sha256:' + '0' * 64}",
+            f"registry.example.com/nemo-speech\tlatest\t{'sha256:' + '0' * 64}",
+            "registry.example.com/nemo-speech\tnemo_container-1\tsha256:1234",
+            f"registry.example.com/nemo-speech\tnemo_container-1\t{CACHED_ID}\textra",
+            "<none>\t<none>\tsha256:1234",
+        ]
+        for inventory in (rows, list(reversed(rows)), rows[3:] + rows[:3]):
+            with self.subTest(inventory=inventory):
+                calls = self.cleanup_calls(
+                    PROBE_IMAGE_CACHED="false",
+                    FALLBACK_IMAGE_ID=CACHED_ID,
+                    DOCKER_IMAGES_OUTPUT="\n".join(inventory),
+                )
+                self.assertEqual(calls[-1], expected_probe_call(image=CACHED_ID))
+                self.assertEqual(sum(call[1] == "run" for call in calls), 1)
+                self.assertFalse(any(call[1:3] == ["system", "prune"] for call in calls))
+
+    def test_fallback_reference_forms_preserve_registry_port(self) -> None:
+        """Tag and digest suffixes do not truncate the repository's registry port."""
+        repository = "registry.example.com:5000/team/nemo-speech"
+        digest = "sha256:" + "c" * 64
+        for image in (repository, repository + ":tag", repository + "@" + digest, repository + ":tag@" + digest):
+            with self.subTest(image=image):
+                run = TemplateRun(
+                    {
+                        "PROBE_IMAGE_CACHED": "false",
+                        "FALLBACK_IMAGE_ID": CACHED_ID,
+                        "DOCKER_IMAGES_OUTPUT": f"{repository}\tnemo_container-1\t{CACHED_ID}",
+                    }
+                )
+                self.addCleanup(run.cleanup)
+                context = caller(**{"inputs.image": image})
+                self.assertEqual(run.step("Docker system cleanup", context), 0)
+                self.assertEqual(run.docker_calls()[-1], expected_probe_call(image=CACHED_ID))
+                self.assertEqual(run.step("Docker pull image", context), 0)
+                self.assertEqual(run.docker_calls()[-1], ["docker", "pull", image])
+
+    def test_invalid_fallback_references_keep_cleanup(self) -> None:
+        """Unresolvable IDs and malformed references cannot invent an inventory repository."""
+        for image in (
+            CACHED_ID,
+            IMAGE + "@sha256:bad",
+            IMAGE + "@sha256:" + "c" * 64 + "@extra",
+            "repo",
+            "host//repo:tag",
+            "host/repo/:tag",
+            "host/repo:bad tag",
+        ):
+            with self.subTest(image=image):
+                run = TemplateRun({"PROBE_IMAGE_CACHED": "false"})
+                self.addCleanup(run.cleanup)
+                self.assertEqual(run.step("Docker system cleanup", caller(**{"inputs.image": image})), 0)
+                self.assertEqual(run.docker_calls()[-1][:3], ["docker", "system", "prune"])
+                self.assertFalse(any(call[1:3] == ["image", "ls"] or call[1] == "run" for call in run.docker_calls()))
+
+    def test_unavailable_image_selection_preserves_cleanup(self) -> None:
+        """Failed inspection or inventory never supplies a valid probe by accident."""
+        inventory = f"registry.example.com/nemo-speech\tnemo_container-1\t{CACHED_ID}"
+        for extra_env in (
+            {"DOCKER_INSPECT_EXIT": "1"},
+            {"DOCKER_INSPECT_OUTPUT": ""},
+            {"DOCKER_INSPECT_OUTPUT": "sha256:1234"},
+            {"DOCKER_INSPECT_OUTPUT": PROBE_ID + "\n" + CACHED_ID},
+            {"PROBE_IMAGE_CACHED": "false", "DOCKER_IMAGES_EXIT": "1", "DOCKER_IMAGES_OUTPUT": inventory},
+            {"PROBE_IMAGE_CACHED": "false", "DOCKER_IMAGES_OUTPUT": ""},
+            {
+                "PROBE_IMAGE_CACHED": "false",
+                "DOCKER_IMAGES_OUTPUT": inventory,
+                "FALLBACK_IMAGE_ID": CACHED_ID,
+                "PROBE_RUN_EXIT": "125",
+            },
+        ):
+            with self.subTest(extra_env=extra_env):
+                calls = self.cleanup_calls(**extra_env)
+                self.assertEqual(calls[-1][:3], ["docker", "system", "prune"])
+                self.assertFalse(any(call[1] == "pull" for call in calls))
+
+    def test_fallback_retains_capacity_boundary_and_prune_filters(self) -> None:
+        """Selecting a prior image changes neither the reserve nor either retention filter."""
+        for available in (0, 104857599, 104857600, 209715200):
+            for pr in ("0", "123"):
+                with self.subTest(available=available, pr=pr):
+                    run = TemplateRun(
+                        {
+                            "PROBE_IMAGE_CACHED": "false",
+                            "FALLBACK_IMAGE_ID": CACHED_ID,
+                            "DOCKER_IMAGES_OUTPUT": f"registry.example.com/nemo-speech\tnemo_container-1\t{CACHED_ID}",
+                            "DF_OUTPUT": f"header\n/dev/test 400000000 0 {available} 0% /docker-data",
+                        }
+                    )
+                    self.addCleanup(run.cleanup)
+                    context = caller(**{"github.event.pull_request.number || 0": pr})
+                    self.assertEqual(run.step("Docker system cleanup", context), 0)
+                    calls = run.docker_calls()
+                    self.assertIn(expected_probe_call(image=CACHED_ID), calls)
+                    if available < 104857600:
+                        self.assertEqual(
+                            calls[-1],
+                            [
+                                "docker",
+                                "system",
+                                "prune",
+                                "-af",
+                                "--filter",
+                                "until=24h",
+                                "--filter",
+                                f"label!=nemo.pr_number={pr}",
+                                "--force",
+                            ],
+                        )
+                    else:
+                        self.assertFalse(any(call[1:3] == ["system", "prune"] for call in calls))
+
+    def test_fallback_probe_failure_and_pull_failure_stay_independent(self) -> None:
+        """Missing tools, deletion races and numeric error output keep the conservative fallback."""
+        for extra_env in (
+            {},
+            {"DF_EXIT": "1"},
+            {"DF_EXIT": "127"},
+            {"DOCKER_MOUNT_EXIT": "125"},
+            {"DOCKER_ROOT_EXISTS": "false"},
+            {"PROBE_RUN_EXIT": "125"},
+        ):
+            with self.subTest(extra_env=extra_env):
+                run = TemplateRun(
+                    {
+                        "PROBE_IMAGE_CACHED": "false",
+                        "FALLBACK_IMAGE_ID": CACHED_ID,
+                        "DOCKER_IMAGES_OUTPUT": f"registry.example.com/nemo-speech\tnemo_container-1\t{CACHED_ID}",
+                        "DOCKER_PULL_EXIT": "42",
+                        "DOCKER_PRUNE_EXIT": "1",
+                        **extra_env,
+                    }
+                )
+                self.addCleanup(run.cleanup)
+                self.assertEqual(run.step("Docker system cleanup", caller()), 0)
+                calls = run.docker_calls()
+                self.assertIn(expected_probe_call(image=CACHED_ID), calls)
+                self.assertEqual(any(call[1:3] == ["system", "prune"] for call in calls), bool(extra_env))
+                self.assertEqual(run.step("Docker pull image", caller()), 42)
+                self.assertEqual(run.docker_calls()[-1], ["docker", "pull", IMAGE])
+
+    def test_unavailable_literal_image_does_not_execute_shell(self) -> None:
+        """Failed local resolution keeps metacharacters as data and falls back safely."""
+        run = TemplateRun({"PROBE_IMAGE_CACHED": "false"})
+        self.addCleanup(run.cleanup)
+        sentinel = run.workdir / "sentinel"
+        image = f"image space;$(touch {sentinel})"
+        self.assertEqual(run.step("Docker system cleanup", caller(**{"inputs.image": image})), 0)
+        self.assertIn(expected_inspect_call(image), run.docker_calls())
+        self.assertEqual(run.docker_calls()[-1][:3], ["docker", "system", "prune"])
+        self.assertFalse(sentinel.exists())
+
     def test_sufficient_space_keeps_cached_images(self) -> None:
         """The 100 GiB boundary and larger filesystems require no pruning."""
         for available in (104857600, 209715200):
@@ -326,7 +538,11 @@ class TestTemplateCleanup(unittest.TestCase):
                 calls = self.cleanup_calls(DF_OUTPUT=f"header\n/dev/test 400000000 0 {available} 0% /")
                 self.assertEqual(
                     calls,
-                    [["docker", "info", "--format", "{{.DockerRootDir}}"], expected_probe_call()],
+                    [
+                        ["docker", "info", "--format", "{{.DockerRootDir}}"],
+                        expected_inspect_call(),
+                        expected_probe_call(),
+                    ],
                 )
 
     def test_low_space_preserves_cleanup_filters(self) -> None:
@@ -381,8 +597,8 @@ class TestTemplateCleanup(unittest.TestCase):
         """Spaces and shell metacharacters in the Docker path stay literal."""
         root = "/data/docker space;$(false)"
         calls = self.cleanup_calls(DOCKER_ROOT=root)
-        self.assertEqual(calls[1], expected_probe_call(root))
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[2], expected_probe_call(root))
+        self.assertEqual(len(calls), 3)
 
     def test_daemon_root_need_not_exist_on_runner(self) -> None:
         """An absent runner path must not hide healthy daemon-side free space."""
@@ -394,7 +610,7 @@ class TestTemplateCleanup(unittest.TestCase):
         self.assertEqual(run.step("Docker system cleanup", caller()), 0)
         self.assertEqual(
             run.docker_calls(),
-            [["docker", "info", "--format", "{{.DockerRootDir}}"], expected_probe_call(root)],
+            [["docker", "info", "--format", "{{.DockerRootDir}}"], expected_inspect_call(), expected_probe_call(root)],
         )
 
     def test_same_runner_path_does_not_override_daemon_pressure(self) -> None:
@@ -406,7 +622,7 @@ class TestTemplateCleanup(unittest.TestCase):
         self.assertTrue(Path(root).is_dir())
         self.assertEqual(run.step("Docker system cleanup", caller()), 0)
         calls = run.docker_calls()
-        self.assertEqual(calls[1], expected_probe_call(root))
+        self.assertEqual(calls[2], expected_probe_call(root))
         self.assertEqual(calls[-1][:3], ["docker", "system", "prune"])
         self.assertFalse(any(call[0] == "df" for call in calls))
 
@@ -417,8 +633,9 @@ class TestTemplateCleanup(unittest.TestCase):
         self.addCleanup(run.cleanup)
         self.assertEqual(STEPS["Docker system cleanup"]["env"]["IMAGE"], "${{ inputs.image }}")
         self.assertEqual(run.step("Docker system cleanup", caller(**{"inputs.image": image})), 0)
-        self.assertEqual(run.docker_calls()[1], expected_probe_call(image=image))
-        self.assertEqual(len(run.docker_calls()), 2)
+        self.assertEqual(run.docker_calls()[1], expected_inspect_call(image))
+        self.assertEqual(run.docker_calls()[2], expected_probe_call())
+        self.assertEqual(len(run.docker_calls()), 3)
 
     def test_probe_image_is_a_literal_argument(self) -> None:
         """Image input cannot inject a shell command into cleanup."""
@@ -427,7 +644,8 @@ class TestTemplateCleanup(unittest.TestCase):
         sentinel = run.workdir / "sentinel"
         image = f"image space;$(touch {sentinel})"
         self.assertEqual(run.step("Docker system cleanup", caller(**{"inputs.image": image})), 0)
-        self.assertEqual(run.docker_calls()[1], expected_probe_call(image=image))
+        self.assertEqual(run.docker_calls()[1], expected_inspect_call(image))
+        self.assertEqual(run.docker_calls()[2], expected_probe_call())
         self.assertFalse(sentinel.exists())
 
     def test_missing_root_or_image_input_does_not_probe(self) -> None:

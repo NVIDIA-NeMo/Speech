@@ -40,7 +40,7 @@ def main(argv=None):
     torch.cuda.manual_seed_all(args.seed)
     model, checkpoint_name = loader_module.load_easy_magpie_model(
         loader_module.ModelLoadConfig(
-            nemo_file=str(args.checkpoint),
+            nemo_file=str(args.checkpoint.resolve()),
             codecmodel_path=str(args.codec),
             phoneme_tokenizer_path=str(args.tokenizer),
             disable_cas_for_context_text=True,

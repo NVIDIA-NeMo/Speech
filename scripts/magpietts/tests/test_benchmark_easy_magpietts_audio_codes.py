@@ -62,6 +62,25 @@ class AudioCodeBenchmarkTest(unittest.TestCase):
         self.assertEqual(args.batch_size, 2)
         self.assertEqual(args.label, 'tiny')
 
+    def test_relative_nvidia_checkpoint_is_passed_as_an_existing_absolute_local_file(self) -> None:
+        """Relative checkpoint names reach the loader as existing absolute paths."""
+        with tempfile.TemporaryDirectory() as directory, contextlib.chdir(directory):
+            root = Path('.')
+            _local_assets(root)
+            checkpoint = root / 'nvidia' / 'local.nemo'
+            checkpoint.parent.mkdir()
+            (root / 'checkpoint.nemo').rename(checkpoint)
+            arguments = _arguments(root)
+            arguments[arguments.index('--checkpoint') + 1] = str(checkpoint)
+            with _mock_runtime(self.benchmark) as loader:
+                self.benchmark.main(arguments)
+            loader.assert_called_once()
+            loaded_checkpoint = Path(loader.call_args.args[0]['nemo_file'])
+            self.assertTrue(loaded_checkpoint.is_absolute())
+            self.assertTrue(loaded_checkpoint.is_file())
+            self.assertEqual(loaded_checkpoint, checkpoint.resolve())
+            self.assertFalse(str(loaded_checkpoint).startswith('nvidia/'))
+
     def test_invalid_measurement_options(self):
         for option, value in (
             ('--warmup', '-1'),

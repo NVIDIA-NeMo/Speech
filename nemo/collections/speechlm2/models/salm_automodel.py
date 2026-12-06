@@ -23,7 +23,7 @@ import torch.distributed as dist
 from lightning import LightningModule
 from omegaconf import DictConfig, OmegaConf
 from torch import Tensor
-from torch.distributed.fsdp import fully_shard, register_fsdp_forward_method
+from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard, register_fsdp_forward_method
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor.parallel import loss_parallel
 from transformers import GenerationConfig
@@ -63,6 +63,9 @@ from nemo.utils import logging, logging_mode
 @register_throughput_policy(SALMThroughputPolicy)
 @with_model_init_callbacks
 class SALMAutomodel(LightningModule, HFHubMixin):
+    # Compute dtype of weights stored in another dtype (``trainer.strategy.param_storage_dtype``); None otherwise.
+    _weight_compute_dtype: torch.dtype | None = None
+
     def __init__(self, cfg) -> None:
         assert isinstance(cfg, dict), (
             "You must pass the config to SALMAutomodel as a Python dict to support hyperparameter serialization "
@@ -97,6 +100,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
 
         self._use_fsdp = False
         self._use_tp = False
+        self._weight_compute_dtype = None
         self._garbage_collection = GarbageCollectionManager(self.cfg.get("gc_every_steps", None))
         self._fused_linear_cross_entropy = None
         cross_entropy_backend = str(self.cfg.get("cross_entropy_backend", "eager"))
@@ -173,7 +177,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         it first to all-gather the complete embedding table — the same operation
         FSDP2 performs inside the LLM's forward pass.
         """
-        weight = self.embed_tokens.weight
+        weight = self._in_compute_dtype(self.embed_tokens.weight)
         if isinstance(weight, DTensor):
             weight = weight.full_tensor()
         return torch.nn.functional.embedding(input_ids, weight)
@@ -194,16 +198,29 @@ class SALMAutomodel(LightningModule, HFHubMixin):
 
         When both losses are fused they share one materialization, so their gradients accumulate into one
         reduce-scatter. With eager main CE (the LM head is applied inside the forward) a fused MTP loss still gets
-        the head's logit weight. ``None`` lets a loss use its own default.
+        the head's logit weight. With a separate parameter storage dtype, the stored weight is gathered first (its
+        gradient is reduced in the storage dtype) and then cast to the compute dtype. ``None`` lets a loss use its
+        own default.
         """
         main_materialize = getattr(getattr(self, "_fused_linear_cross_entropy", None), "materialize_lm_weight", None)
         mtp_materialize = getattr(getattr(self, "_mtp_loss_fn", None), "materialize_lm_weight", None)
         if not with_mtp or not callable(mtp_materialize):
             return None, None
         if callable(main_materialize):
-            shared = main_materialize(self._lm_head_weight(), grad_reduce_group=dp_group)
+            shared = self._in_compute_dtype(main_materialize(self._lm_head_weight(), grad_reduce_group=dp_group))
             return shared, shared
-        return None, mtp_materialize(self._lm_head_weight(), grad_reduce_group=dp_group)
+        return None, self._in_compute_dtype(mtp_materialize(self._lm_head_weight(), grad_reduce_group=dp_group))
+
+    def _in_compute_dtype(self, weight: torch.Tensor) -> torch.Tensor:
+        """Cast a weight that is read outside its module's forward to the compute dtype.
+
+        With ``trainer.strategy.param_storage_dtype``, parameters are stored in another dtype than the compute dtype
+        and cast to it inside their module's forward. The embedding table and the LM head weight used by the fused
+        cross-entropy are read directly, so they get the same cast here. The cast keeps a sharded (``DTensor``)
+        weight's placements, and gradients flow back to the stored dtype.
+        """
+        dtype = self._weight_compute_dtype
+        return weight if dtype is None or weight.dtype == dtype else weight.to(dtype)
 
     @property
     def text_vocab_size(self):
@@ -597,6 +614,12 @@ class SALMAutomodel(LightningModule, HFHubMixin):
                 raise RuntimeError("Fused linear CE requires final hidden states from forward().")
             if lm_weight is None:
                 lm_weight = self._lm_head_weight()
+                if self._weight_compute_dtype is not None:
+                    # Gather the stored weight first (gradient reduction in the storage dtype), then cast.
+                    materialize = getattr(fused_linear_cross_entropy, "materialize_lm_weight", None)
+                    if callable(materialize):
+                        lm_weight = materialize(lm_weight, grad_reduce_group=dp_group)
+                    lm_weight = self._in_compute_dtype(lm_weight)
             loss_sum = fused_linear_cross_entropy(
                 hidden_states,
                 target_ids,
@@ -1506,6 +1529,29 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         elif hasattr(self.cfg, 'torch_dtype') and self.cfg.torch_dtype is not None:
             td = self.cfg.torch_dtype
             dtype = getattr(torch, td) if isinstance(td, str) else td
+        # ``trainer.strategy.param_storage_dtype`` (e.g. float32) stores the parameters in another dtype than the
+        # compute dtype above; FSDP2's mixed-precision policies cast them for computation. The strategy validates
+        # the precision and FSDP2 settings this requires. Without a trainer (inference, export) it does not apply.
+        storage_dtype = dtype
+        if self._trainer is not None:
+            storage_dtype = getattr(self._trainer.strategy, "param_storage_dtype", None) or dtype
+        separate_storage = storage_dtype != dtype
+        if separate_storage and (device_mesh is None or not _llm_is_fsdp2_sharded(device_mesh)):
+            # Without FSDP2 sharding (e.g. one rank) Automodel applies no mixed-precision policy to the LLM, so its
+            # parameters would compute in the storage dtype.
+            raise ValueError(
+                "trainer.strategy.param_storage_dtype needs the LLM sharded by FSDP2 (more than one data-parallel "
+                "rank under AutomodelParallelStrategy); it is not supported on a single rank."
+            )
+        if separate_storage:
+            if perception_mixed_precision is None:
+                llm_policy = getattr(getattr(self._trainer.strategy, "distributed_config", None), "mp_policy", None)
+                perception_mixed_precision = MixedPrecisionPolicy(
+                    param_dtype=dtype,
+                    reduce_dtype=getattr(llm_policy, "reduce_dtype", None) or torch.float32,
+                    cast_forward_inputs=False,
+                )
+            self._weight_compute_dtype = dtype
 
         if activation_checkpointing_perception is None and self._trainer is not None:
             activation_checkpointing_perception = getattr(
@@ -1630,7 +1676,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         self.llm = load_pretrained_automodel_llm(
             self.cfg.pretrained_llm,
             pretrained_weights=pretrained_llm_weights,
-            dtype=dtype,
+            dtype=storage_dtype,
             trust_remote_code=self.cfg.get("trust_remote_code", False),
             **automodel_kwargs,
         )
@@ -1674,7 +1720,15 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         # Without an explicit freeze policy, preserve the existing SFT defaults.
         perception_freeze_config = self.cfg.get("perception_freeze_config")
         if perception_freeze_config is None:
-            if dtype != torch.float32 and device_mesh is not None:
+            if separate_storage:
+                # Parameters keep the storage dtype; floating buffers (e.g. mel filterbanks) are not cast by FSDP2,
+                # so they take the compute dtype directly.
+                self.perception.to(dtype=storage_dtype)
+                for module in self.perception.modules():
+                    for name, buffer in module._buffers.items():
+                        if buffer is not None and buffer.is_floating_point():
+                            module._buffers[name] = buffer.to(dtype=dtype)
+            elif dtype != torch.float32 and device_mesh is not None:
                 self.perception.to(dtype=dtype)
         else:
             from nemo_automodel.components.models.common.utils import prepare_frozen_parameters_for_sharding
@@ -1682,7 +1736,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
 
             # The perception constructor uses FP32. Apply the same storage/compute
             # separation as the backbone before FSDP captures parameter identities.
-            self.perception.to(dtype=dtype)
+            self.perception.to(dtype=storage_dtype)
             apply_parameter_freezing(self.perception, OmegaConf.to_container(perception_freeze_config, resolve=True))
             compute_dtype = perception_mixed_precision.param_dtype if perception_mixed_precision is not None else None
             prepare_frozen_parameters_for_sharding(self.perception, compute_dtype)
@@ -1715,7 +1769,9 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         else:
             fsdp_mesh = device_mesh["dp"]
 
-        if fsdp_mesh.size() > 1:
+        # With a separate storage dtype the perception is FSDP2-wrapped even on one rank: its mixed-precision policy
+        # casts the stored parameters to the compute dtype.
+        if fsdp_mesh.size() > 1 or separate_storage:
             self._use_fsdp = True
             self.perception = _fully_shard_perception(
                 self.perception,
@@ -1861,3 +1917,10 @@ def _fully_shard_perception(
     perception = fully_shard(perception, mesh=mesh, **kwargs)
     register_fsdp_forward_method(perception, "forward_sequence_packed")
     return perception
+
+
+def _llm_is_fsdp2_sharded(device_mesh) -> bool:
+    """Whether Automodel shards the LLM with FSDP2 (and so applies its mixed-precision policy) on this mesh."""
+    from nemo_automodel.components.distributed.fsdp2 import fsdp2_sharding_enabled
+
+    return fsdp2_sharding_enabled(device_mesh)

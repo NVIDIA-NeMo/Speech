@@ -1357,6 +1357,7 @@ def test_extended_data_input_cfg_yaml_path(tmp_path, cutset_shar_path, nemo_tarr
             "input_cfg": input_cfg,
             "sample_rate": 16000,
             "shuffle": True,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             "num_workers": 0,
             "batch_size": 32,
             "seed": 0,
@@ -1365,6 +1366,8 @@ def test_extended_data_input_cfg_yaml_path(tmp_path, cutset_shar_path, nemo_tarr
     )
 
     dl = get_lhotse_dataloader_from_config(config=config, global_rank=0, world_size=1, dataset=Identity())
+
+    assert dl.dataset.sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE
 
     batch = next(iter(dl))
     assert isinstance(batch, lhotse.CutSet)
@@ -1552,6 +1555,7 @@ def test_text_file_pairs_input(txt_en_path, txt_es_path, questions_path):
                 },
             ],
             "shuffle": True,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             "num_workers": 0,
             "batch_size": 4,
             "seed": 0,
@@ -1561,6 +1565,8 @@ def test_text_file_pairs_input(txt_en_path, txt_es_path, questions_path):
 
     # Note: this test does not need to pass a tokenizer because we use static batch sizes
     dl = get_lhotse_dataloader_from_config(config=config, global_rank=0, world_size=1, dataset=Identity())
+
+    assert dl.dataset.sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE
 
     # Note: we use islice here because the dataloader will be infinite.
     batches = [batch for batch in islice(dl, 2)]
@@ -1610,6 +1616,7 @@ def test_text_file_pairs_shards_input(txt_pair_paths_shards: tuple[str, str], qu
                 },
             ],
             "shuffle": True,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             "num_workers": 0,
             "batch_size": 4,
             "seed": 0,
@@ -1619,6 +1626,8 @@ def test_text_file_pairs_shards_input(txt_pair_paths_shards: tuple[str, str], qu
 
     # Note: this test does not need to pass a tokenizer because we use static batch sizes
     dl = get_lhotse_dataloader_from_config(config=config, global_rank=0, world_size=1, dataset=Identity())
+
+    assert dl.dataset.sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE
 
     # Note: we use islice here because the dataloader will be infinite.
     batches = [batch for batch in islice(dl, 2)]
@@ -1679,6 +1688,7 @@ def test_multimodal_text_audio_dataloading(
                 },
             ],
             "shuffle": True,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             "num_workers": 0,
             "use_multimodal_sampling": True,
             "prompt_format": "plain",
@@ -1703,6 +1713,8 @@ def test_multimodal_text_audio_dataloading(
         dataset=Identity(),
         tokenizer=en_es_tokenizer,
     )
+
+    assert dl.dataset.sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE
 
     b = next(iter(dl))
     assert isinstance(b, lhotse.CutSet)
@@ -3163,6 +3175,7 @@ def test_dataloader_reweight_temperature_intermediate_value(
             "reweight_temperature": [0.5],
             "sample_rate": 16000,
             "shuffle": True,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             "use_lhotse": True,
             "num_workers": 0,
             "batch_size": 4,
@@ -3174,6 +3187,8 @@ def test_dataloader_reweight_temperature_intermediate_value(
     dl = get_lhotse_dataloader_from_config(
         config=config, global_rank=0, world_size=1, dataset=UnsupervisedAudioDataset()
     )
+
+    assert dl.dataset.sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE
 
     # Sample multiple batches and count occurrences
     dataset_counts = Counter()
@@ -3253,6 +3268,7 @@ def test_dataloader_reweight_temperature_nested_groups(
             "reweight_temperature": [1.0, 0.0],  # Level 1: preserve, Level 2: equalize
             "sample_rate": 16000,
             "shuffle": True,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             "use_lhotse": True,
             "num_workers": 0,
             "batch_size": 4,
@@ -3262,6 +3278,8 @@ def test_dataloader_reweight_temperature_nested_groups(
     )
 
     dl = get_lhotse_dataloader_from_config(config=config, global_rank=0, world_size=1, dataset=Identity())
+
+    assert dl.dataset.sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE
 
     # Sample multiple batches and count occurrences using tags dataset_name
     group_counts = Counter()
@@ -3317,6 +3335,7 @@ def test_dataloader_reweight_temperature_three_datasets(
             "reweight_temperature": [0.0],  # Equalize all three
             "sample_rate": 16000,
             "shuffle": True,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             "use_lhotse": True,
             "num_workers": 0,
             "batch_size": 6,
@@ -3326,6 +3345,8 @@ def test_dataloader_reweight_temperature_three_datasets(
     )
 
     dl = get_lhotse_dataloader_from_config(config=config, global_rank=0, world_size=1, dataset=Identity())
+
+    assert dl.dataset.sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE
 
     # Sample multiple batches and count occurrences using the dataset_name tag
     dataset_counts = Counter()
@@ -3412,6 +3433,7 @@ def test_dataloader_reweight_temperature_deeply_nested(
             "reweight_temperature": [1.0, 0.5, 0.0],  # Level 1: preserve, Level 2: intermediate, Level 3: equalize
             "sample_rate": 16000,
             "shuffle": True,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             "use_lhotse": True,
             "num_workers": 0,
             "batch_size": 4,
@@ -3423,6 +3445,8 @@ def test_dataloader_reweight_temperature_deeply_nested(
     dl = get_lhotse_dataloader_from_config(
         config=config, global_rank=0, world_size=1, dataset=UnsupervisedAudioDataset()
     )
+
+    assert dl.dataset.sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE
 
     # Sample multiple batches and just verify it works without errors
     # The exact distribution is complex to calculate, so we just ensure the dataloader runs
@@ -3476,6 +3500,7 @@ def test_dataloader_reweight_temperature_mixed_leaf_and_group(
             "reweight_temperature": [1.0, 0.0],  # 2 levels: level 1 preserves, level 2 equalizes
             "sample_rate": 16000,
             "shuffle": True,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             "use_lhotse": True,
             "num_workers": 0,
             "batch_size": 4,
@@ -3485,6 +3510,8 @@ def test_dataloader_reweight_temperature_mixed_leaf_and_group(
     )
 
     dl = get_lhotse_dataloader_from_config(config=config, global_rank=0, world_size=1, dataset=Identity())
+
+    assert dl.dataset.sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE
 
     # Sample multiple batches and count occurrences
     dataset_counts = Counter()
@@ -3533,9 +3560,17 @@ def test_stream_bucket_boundaries_match_fixture(cutset_path):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("source_type", ["nemo_tarred", "lhotse_shar", "txt_pair"])
+@pytest.mark.parametrize(
+    "source_type", ["nemo_tarred", "lhotse_shar", "lhotse_shar_other", "txt_pair", "txt_pair_plain"]
+)
 def test_stream_shuffle_buffer_covers_fixture(
-    source_type, nemo_tarred_manifest_path_multi, cutset_shar_path, txt_pair_paths_shards
+    source_type,
+    nemo_tarred_manifest_path_multi,
+    cutset_shar_path,
+    cutset_shar_path_other,
+    txt_pair_paths_shards,
+    txt_en_path,
+    txt_es_path,
 ):
     if source_type == "nemo_tarred":
         source = {
@@ -3544,15 +3579,15 @@ def test_stream_shuffle_buffer_covers_fixture(
             "tarred_audio_filepaths": nemo_tarred_manifest_path_multi[1],
         }
         expected_size = 10
-    elif source_type == "lhotse_shar":
-        source = {"type": source_type, "shar_path": str(cutset_shar_path)}
+    elif source_type in ("lhotse_shar", "lhotse_shar_other"):
+        shar_path = cutset_shar_path if source_type == "lhotse_shar" else cutset_shar_path_other
+        source = {"type": "lhotse_shar", "shar_path": str(shar_path)}
         expected_size = 10
     else:
-        source = {
-            "type": source_type,
-            "source_paths": txt_pair_paths_shards[0],
-            "target_paths": txt_pair_paths_shards[1],
-        }
+        source_paths, target_paths = (
+            (txt_en_path, txt_es_path) if source_type == "txt_pair_plain" else txt_pair_paths_shards
+        )
+        source = {"type": "txt_pair", "source_paths": source_paths, "target_paths": target_paths}
         expected_size = 2
     config = OmegaConf.create({"input_cfg": [source], "force_finite": True, "shuffle": False, "shard_seed": 0})
     cuts, _ = cutset_module.read_cutset_from_config(config)

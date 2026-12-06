@@ -40,6 +40,8 @@ from nemo.utils.dependency import is_module_available
 
 # These input-format fixtures contain only one-second cuts.
 _BUCKET_DURATION_BINS = [1.0]
+# Keep the shuffle reservoir large enough for each finite input fixture.
+_SHUFFLE_BUFFER_SIZE = 10
 
 
 @pytest.fixture(scope="session")
@@ -1287,12 +1289,15 @@ def test_extended_data_input_cfg_subgroup(cutset_shar_path, nemo_tarred_manifest
             "shuffle": True,
             "num_workers": 0,
             "batch_size": 32,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             "seed": 0,
             "shard_seed": 0,
         }
     )
 
     dl = get_lhotse_dataloader_from_config(config=config, global_rank=0, world_size=1, dataset=Identity())
+
+    assert dl.dataset.sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE
 
     # Sample 100 mini-batches and test statistical properties
     group_occurrences = Counter()
@@ -1754,6 +1759,7 @@ def test_multimodal_text_audio_dataloading_zip_strategy(
                 ],
                 "prompt_format": "plain",
                 "use_multimodal_sampling": True,
+                "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
                 "batch_tokens": BT,
                 # How to set token equivalent duration in actual training?
                 #   assuming fbank frames: 0.01 is the base due to frame shift;
@@ -1780,6 +1786,7 @@ def test_multimodal_text_audio_dataloading_zip_strategy(
                     },
                 ],
                 "use_multimodal_sampling": True,
+                "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
                 "prompt_format": "plain",
                 "batch_tokens": 64,
                 # How to set token equivalent duration in actual training?
@@ -1803,6 +1810,9 @@ def test_multimodal_text_audio_dataloading_zip_strategy(
     )
 
     assert isinstance(dl.dataset.sampler, ZipSampler)
+
+    assert len(dl.dataset.sampler.samplers) == 2
+    assert all(sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE for sampler in dl.dataset.sampler.samplers)
 
     # Note: we use islice here because the dataloader will be infinite.
     batches = [batch for batch in islice(dl, 2)]
@@ -1881,6 +1891,7 @@ def test_multimodal_text_audio_dataloading_round_robin_strategy(
                     },
                 ],
                 "use_multimodal_sampling": True,
+                "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
                 "prompt_format": "plain",
                 "batch_tokens": BT,
                 # How to set token equivalent duration in actual training?
@@ -1909,6 +1920,7 @@ def test_multimodal_text_audio_dataloading_round_robin_strategy(
                 ],
                 "prompt_format": "plain",
                 "use_multimodal_sampling": True,
+                "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
                 "batch_tokens": BT,
                 # How to set token equivalent duration in actual training?
                 #   assuming fbank frames: 0.01 is the base due to frame shift;
@@ -1931,6 +1943,9 @@ def test_multimodal_text_audio_dataloading_round_robin_strategy(
     )
 
     assert isinstance(dl.dataset.sampler, RoundRobinSampler)
+
+    assert len(dl.dataset.sampler.samplers) == 2
+    assert all(sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE for sampler in dl.dataset.sampler.samplers)
 
     # Note: we use islice here because the dataloader will be infinite.
     batches = [batch for batch in islice(dl, 2)]
@@ -1998,6 +2013,7 @@ def test_multimodal_text_audio_dataloading_randomized_round_robin_strategy(
                     },
                 ],
                 "use_multimodal_sampling": True,
+                "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
                 "prompt_format": "plain",
                 "batch_tokens": BT,
                 # How to set token equivalent duration in actual training?
@@ -2026,6 +2042,7 @@ def test_multimodal_text_audio_dataloading_randomized_round_robin_strategy(
                 ],
                 "prompt_format": "plain",
                 "use_multimodal_sampling": True,
+                "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
                 "batch_tokens": BT,
                 # How to set token equivalent duration in actual training?
                 #   assuming fbank frames: 0.01 is the base due to frame shift;
@@ -2048,6 +2065,9 @@ def test_multimodal_text_audio_dataloading_randomized_round_robin_strategy(
     )
 
     assert isinstance(dl.dataset.sampler, RoundRobinSampler)
+
+    assert len(dl.dataset.sampler.samplers) == 2
+    assert all(sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE for sampler in dl.dataset.sampler.samplers)
 
     # Note: we use islice here because the dataloader will be infinite.
     batches = [batch for batch in islice(dl, 2)]
@@ -3510,3 +3530,31 @@ def test_stream_bucket_boundaries_match_fixture(cutset_path):
     assert len(cuts) == 10
     assert {cut.duration for cut in cuts} == {1.0}
     assert estimate_duration_buckets(cuts, num_buckets=2) == _BUCKET_DURATION_BINS
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("source_type", ["nemo_tarred", "lhotse_shar", "txt_pair"])
+def test_stream_shuffle_buffer_covers_fixture(
+    source_type, nemo_tarred_manifest_path_multi, cutset_shar_path, txt_pair_paths_shards
+):
+    if source_type == "nemo_tarred":
+        source = {
+            "type": source_type,
+            "manifest_filepath": nemo_tarred_manifest_path_multi[0],
+            "tarred_audio_filepaths": nemo_tarred_manifest_path_multi[1],
+        }
+        expected_size = 10
+    elif source_type == "lhotse_shar":
+        source = {"type": source_type, "shar_path": str(cutset_shar_path)}
+        expected_size = 10
+    else:
+        source = {
+            "type": source_type,
+            "source_paths": txt_pair_paths_shards[0],
+            "target_paths": txt_pair_paths_shards[1],
+        }
+        expected_size = 2
+    config = OmegaConf.create({"input_cfg": [source], "force_finite": True, "shuffle": False, "shard_seed": 0})
+    cuts, _ = cutset_module.read_cutset_from_config(config)
+    assert len(list(cuts)) == expected_size
+    assert expected_size <= _SHUFFLE_BUFFER_SIZE

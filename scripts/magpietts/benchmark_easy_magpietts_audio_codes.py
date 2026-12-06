@@ -25,8 +25,8 @@ def main(argv=None):
     import torch
     from omegaconf import OmegaConf
 
-    from nemo.collections.tts.modules.magpietts_inference.utils import ModelLoadConfig, load_easy_magpie_model
-    from nemo.collections.tts.modules.magpietts_modules import LocalTransformerType
+    import nemo.collections.tts.modules.magpietts_inference.utils as loader_module
+    import nemo.collections.tts.modules.magpietts_modules as sampling_module
 
     device = torch.device(args.device)
     if not torch.cuda.is_available():
@@ -38,8 +38,8 @@ def main(argv=None):
     _preflight_config(cfg, args, assets)
     torch.manual_seed(args.seed)
     torch.cuda.manual_seed_all(args.seed)
-    model, checkpoint_name = load_easy_magpie_model(
-        ModelLoadConfig(
+    model, checkpoint_name = loader_module.load_easy_magpie_model(
+        loader_module.ModelLoadConfig(
             nemo_file=str(args.checkpoint),
             codecmodel_path=str(args.codec),
             phoneme_tokenizer_path=str(args.tokenizer),
@@ -48,7 +48,7 @@ def main(argv=None):
         device=str(device),
     )
     model.eval().float()
-    if model.local_transformer_type != LocalTransformerType.AR:
+    if model.local_transformer_type != sampling_module.LocalTransformerType.AR:
         raise ValueError('The checkpoint must have an autoregressive local transformer.')
     hidden = _hidden_states(args, model, torch, device)
     state = _prediction_state(args, model, hidden, torch, device)
@@ -131,7 +131,9 @@ def main(argv=None):
         'blocks': blocks,
         'summary_microseconds_per_call': _summary([block['microseconds_per_call'] for block in blocks]),
     }
-    args.output.write_text(json.dumps(report, indent=2, allow_nan=False) + '\n')
+    report_text = json.dumps(report, indent=2, allow_nan=False) + '\n'
+    with args.output.open('x') as stream:
+        stream.write(report_text)
     print(json.dumps({'output': str(args.output), 'summary': report['summary_microseconds_per_call']}))
 
 
@@ -171,6 +173,8 @@ def _parse_args(argv):
 
 
 def _validate_assets(args):
+    if os.path.lexists(args.output):
+        raise FileExistsError(f'Output must not overwrite an existing path: {args.output}')
     assets = {}
     for name in ('checkpoint', 'codec', 'tokenizer', 'hidden_states'):
         path = getattr(args, name)
@@ -181,8 +185,6 @@ def _validate_assets(args):
         assets[name] = _file_metadata(path)
     if not args.output.parent.is_dir():
         raise FileNotFoundError(f'Output directory must exist: {args.output.parent}')
-    if args.output.resolve() in [getattr(args, key).resolve() for key in assets]:
-        raise ValueError('Output must not overwrite an input asset.')
     return assets
 
 

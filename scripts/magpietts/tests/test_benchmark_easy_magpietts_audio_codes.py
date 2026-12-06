@@ -4,6 +4,7 @@
 """Run with unittest discovery; these tests import neither NeMo nor PyTorch."""
 
 import ast
+import builtins
 import contextlib
 import hashlib
 import importlib.util
@@ -15,6 +16,8 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 
 class AudioCodeBenchmarkTest(unittest.TestCase):
@@ -36,6 +39,12 @@ class AudioCodeBenchmarkTest(unittest.TestCase):
         help_result = subprocess.run([sys.executable, str(self.script), '--help'], capture_output=True, text=True)
         self.assertEqual(help_result.returncode, 0, help_result.stderr)
         self.assertIn('--hidden-states', help_result.stdout)
+
+    def test_dependency_modules_use_one_import_style(self):
+        tree = ast.parse(self.script.read_text())
+        modules = {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
+        from_modules = {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
+        self.assertEqual(modules & from_modules, set())
 
     def test_production_defaults(self):
         args = self.benchmark._parse_args(_arguments())
@@ -97,8 +106,131 @@ class AudioCodeBenchmarkTest(unittest.TestCase):
             self.assertEqual(assets['checkpoint']['sha256'], hashlib.sha256(b'local asset').hexdigest())
             self.assertEqual(assets['checkpoint']['size_bytes'], 11)
             args.output = args.checkpoint
-            with self.assertRaisesRegex(ValueError, 'overwrite'):
+            with self.assertRaisesRegex(FileExistsError, 'overwrite'):
                 self.benchmark._validate_assets(args)
+
+    def test_main_preserves_dictionary_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _local_assets(root)
+            dictionary = root / 'dictionary.txt'
+            original = b'word  W ER D\n'
+            dictionary.write_bytes(original)
+            cfg = {'text_tokenizers': {'g2p': {'phoneme_dict': str(dictionary)}}}
+
+            def preflight_dictionary(config, args, assets):
+                path = Path(config['text_tokenizers']['g2p']['phoneme_dict'])
+                assets[str(path)] = self.benchmark._file_metadata(path)
+
+            with (
+                _mock_runtime(self.benchmark) as loader,
+                patch.object(self.benchmark, '_checkpoint_config', return_value=cfg),
+                patch.object(self.benchmark, '_preflight_config', side_effect=preflight_dictionary),
+            ):
+                try:
+                    self.benchmark.main(_arguments(root) + ['--output', str(dictionary)])
+                except FileExistsError as error:
+                    rejection = error
+                else:
+                    rejection = None
+            self.assertEqual(dictionary.read_bytes(), original)
+            self.assertIsInstance(rejection, FileExistsError)
+            loader.assert_not_called()
+
+    def test_main_preserves_checkpoint_hardlink_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _local_assets(root)
+            checkpoint = root / 'checkpoint.nemo'
+            original = checkpoint.read_bytes()
+            output = root / 'checkpoint-alias.json'
+            output.hardlink_to(checkpoint)
+            with _mock_runtime(self.benchmark) as loader:
+                try:
+                    self.benchmark.main(_arguments(root) + ['--output', str(output)])
+                except FileExistsError as error:
+                    rejection = error
+                else:
+                    rejection = None
+            self.assertEqual(checkpoint.read_bytes(), original)
+            self.assertEqual(output.read_bytes(), original)
+            self.assertTrue(output.samefile(checkpoint))
+            self.assertIsInstance(rejection, FileExistsError)
+            loader.assert_not_called()
+
+    def test_existing_outputs_are_rejected_before_asset_reads_and_runtime_imports(self):
+        for kind in ('report', 'dictionary', 'hardlink', 'symlink', 'broken_symlink', 'directory'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                _local_assets(root)
+                output = root / 'report.json'
+                target = root / 'checkpoint.nemo'
+                _existing_output(output, target, kind)
+                original_import = builtins.__import__
+
+                def import_without_runtime(name, *args, **kwargs):
+                    if name.split('.')[0] in ('torch', 'omegaconf', 'nemo'):
+                        raise AssertionError('Runtime import before rejection')
+                    return original_import(name, *args, **kwargs)
+
+                with (
+                    patch.object(self.benchmark, '_file_metadata') as metadata,
+                    patch.object(self.benchmark, '_require_offline') as offline,
+                    patch('builtins.__import__', side_effect=import_without_runtime),
+                ):
+                    with self.assertRaisesRegex(FileExistsError, 'overwrite'):
+                        self.benchmark.main(_arguments(root))
+                metadata.assert_not_called()
+                offline.assert_not_called()
+                self.assertTrue(output.exists() or output.is_symlink())
+                self.assertEqual(target.read_bytes(), b'local asset')
+                if output.is_symlink():
+                    self.assertEqual(output.readlink(), root / 'missing' if kind == 'broken_symlink' else target)
+                elif output.is_file():
+                    self.assertEqual(output.read_bytes(), b'local asset' if kind == 'hardlink' else b'existing data')
+                else:
+                    self.assertEqual(list(output.iterdir()), [])
+
+    def test_late_output_creation_cannot_overwrite_or_remove_existing_paths(self):
+        for kind in ('report', 'hardlink', 'symlink', 'broken_symlink', 'directory'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                _local_assets(root)
+                output = root / 'report.json'
+                target = root / 'checkpoint.nemo'
+
+                def create_output(*args):
+                    _existing_output(output, target, kind)
+                    return {}
+
+                with _mock_runtime(self.benchmark, runtime_metadata=create_output) as loader:
+                    with self.assertRaises(FileExistsError):
+                        self.benchmark.main(_arguments(root))
+                loader.assert_called_once()
+                self.assertTrue(output.exists() or output.is_symlink())
+                self.assertEqual(target.read_bytes(), b'local asset')
+                if output.is_symlink():
+                    self.assertEqual(output.readlink(), root / 'missing' if kind == 'broken_symlink' else target)
+                    if kind == 'broken_symlink':
+                        self.assertFalse((root / 'missing').exists())
+                elif output.is_file():
+                    self.assertEqual(output.read_bytes(), b'local asset' if kind == 'hardlink' else b'existing data')
+                else:
+                    self.assertEqual(list(output.iterdir()), [])
+
+    def test_new_report_is_valid_json(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _local_assets(root)
+            with _mock_runtime(self.benchmark) as loader:
+                self.benchmark.main(_arguments(root))
+            loader.assert_called_once()
+            report = json.loads((root / 'report.json').read_text())
+            self.assertEqual(report['schema_version'], 1)
+            self.assertEqual(report['assets']['checkpoint']['sha256'], hashlib.sha256(b'local asset').hexdigest())
+            self.assertEqual(len(report['blocks']), 1)
+            self.assertTrue(report['blocks'][0]['all_returns_alias'])
+            self.assertEqual(report['blocks'][0]['rng_before'], report['blocks'][0]['rng_after'])
 
     def test_optional_hidden_states_must_exist(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -193,6 +325,96 @@ class AudioCodeBenchmarkTest(unittest.TestCase):
         result = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Network access is disabled', result.stderr)
+
+
+@contextlib.contextmanager
+def _mock_runtime(benchmark, runtime_metadata=None):
+    local_ar = SimpleNamespace(value='autoregressive')
+    model = Mock(
+        cfg=SimpleNamespace(hidden_dim=2),
+        local_transformer_type=local_ar,
+        training=False,
+        audio_embedding_dim=2,
+        num_audio_codebooks=1,
+        frame_stacking_factor=1,
+        num_all_tokens_per_codebook=8,
+        final_proj=SimpleNamespace(weight=SimpleNamespace(shape=(2, 2))),
+    )
+    model.eval.return_value.float.return_value = model
+    model.parameters.return_value = []
+    codes = object()
+    model._predict_audio_codes.return_value = codes, codes
+    loader = Mock(return_value=(model, 'local'))
+    modules = {
+        'torch': SimpleNamespace(
+            device=lambda value: SimpleNamespace(index=0),
+            cuda=Mock(is_available=Mock(return_value=True)),
+            manual_seed=Mock(),
+            inference_mode=contextlib.nullcontext,
+        ),
+        'omegaconf': SimpleNamespace(OmegaConf=SimpleNamespace(to_container=lambda *args, **kwargs: {})),
+        'nemo.collections.tts.modules.magpietts_inference.utils': SimpleNamespace(
+            ModelLoadConfig=lambda **kwargs: kwargs, load_easy_magpie_model=loader
+        ),
+        'nemo.collections.tts.modules.magpietts_modules': SimpleNamespace(
+            LocalTransformerType=SimpleNamespace(AR=local_ar)
+        ),
+    }
+    # Dotted module imports need the package attributes as well as sys.modules entries.
+    for name in tuple(modules):
+        parts = name.split('.')
+        for index in range(1, len(parts)):
+            parent = '.'.join(parts[:index])
+            child = '.'.join(parts[: index + 1])
+            modules.setdefault(parent, SimpleNamespace())
+            modules.setdefault(child, SimpleNamespace())
+            setattr(modules[parent], parts[index], modules[child])
+    state = SimpleNamespace(
+        config=SimpleNamespace(use_cfg=True, cfg_scale=2.5, temperature=0.6, topk=80, use_local_transformer=True)
+    )
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(patch.dict(sys.modules, modules))
+        stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        replacements = {
+            '_require_offline': Mock(),
+            '_checkpoint_config': Mock(return_value={}),
+            '_preflight_config': Mock(),
+            '_hidden_states': Mock(return_value=object()),
+            '_prediction_state': Mock(return_value=state),
+            '_capture_rng': Mock(return_value=(b'cpu', [b'cuda'])),
+            '_restore_rng': Mock(),
+            '_rng_metadata': Mock(return_value={'cpu': 'cpu', 'cuda': ['cuda']}),
+            '_tensor_metadata': Mock(return_value={'shape': [1], 'dtype': 'float32', 'sha256': 'codes'}),
+            '_source_metadata': Mock(return_value={}),
+            '_runtime_metadata': Mock(side_effect=runtime_metadata, return_value={}),
+        }
+        for name, replacement in replacements.items():
+            stack.enter_context(patch.object(benchmark, name, replacement))
+        parse_args = benchmark._parse_args
+
+        def one_iteration(argv):
+            return parse_args(argv + ['--warmup', '0', '--iterations', '1', '--repeats', '1'])
+
+        stack.enter_context(patch.object(benchmark, '_parse_args', side_effect=one_iteration))
+        yield loader
+
+
+def _local_assets(root):
+    for name in ('checkpoint.nemo', 'codec.nemo', 'tokenizer.json'):
+        (root / name).write_bytes(b'local asset')
+
+
+def _existing_output(output, target, kind):
+    if kind == 'hardlink':
+        output.hardlink_to(target)
+    elif kind == 'symlink':
+        output.symlink_to(target)
+    elif kind == 'broken_symlink':
+        output.symlink_to(output.parent / 'missing')
+    elif kind == 'directory':
+        output.mkdir()
+    else:
+        output.write_bytes(b'existing data')
 
 
 class _JsonConfig:

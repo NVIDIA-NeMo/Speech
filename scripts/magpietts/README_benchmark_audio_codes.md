@@ -24,8 +24,11 @@ create random replacement models or download assets.
 All Hugging Face configs and text tokenizers referenced by the checkpoint must
 already be cached or resolve to local directories. The script checks these before
 loading model weights, enables offline loading and refuses Python network access.
-Missing assets fail the run. The output directory must exist. Use only trusted
-checkpoint and tensor files.
+Missing assets fail the run. The output directory must exist. Choose a fresh report
+path for each run. The script refuses to overwrite any existing path, including
+input assets, reports, hardlinks, symlinks and directories. A path created during
+the run also makes report creation fail without replacing that path. Use only
+trusted checkpoint and tensor files.
 
 By default, a seeded FP32 standard-normal tensor supplies one decoder time step.
 To replay a captured hidden state, pass `--hidden-states /data/hidden.pt`. Save one

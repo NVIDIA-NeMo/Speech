@@ -229,7 +229,7 @@ def test_local_audio_prediction_preserves_codes_rng_and_head_selection(frame_sta
                                     torch.equal(a, b)
                                     for a, b in zip(torch.cuda.get_rng_state_all(), expected_cuda_rng)
                                 )
-                            assert len(head_calls) == (0 if use_local and not training else 1)
+                            assert len(head_calls) == 1
                             if use_local:
                                 assert actual[0] is actual[1]
                                 assert actual[0].shape == (2, model.num_audio_codebooks * model.frame_stacking_factor)

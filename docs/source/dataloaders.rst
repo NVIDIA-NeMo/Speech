@@ -376,16 +376,18 @@ Some other Lhotse related arguments we support:
     When ``batch_duration`` is not set, it acts as a static batch size.
 * ``seed`` sets a random seed for the shuffle buffer.
 
-* ``indexed`` (default ``False``) opts the dataloader into Lhotse's indexed-manifest
+* ``indexed`` (default unset) opts the dataloader into Lhotse's indexed-manifest
   path, giving every adapter O(1) random access and graph-token-based exact restore.
   Requires ``.idx`` sidecars next to every JSONL/tar file (or under
-  ``indexes_root``), built before training. See
+  ``indexes_root``), built before training. When unset, it's ``true`` with
+  ``use_stateful_dataloader: true`` and auto-detected per source otherwise. See
   :ref:`indexed-resumable-dataloading` below.
 
 * ``use_stateful_dataloader`` (default ``False``) swaps PyTorch's
   ``DataLoader`` for ``torchdata.stateful_dataloader.StatefulDataLoader`` so
   that per-worker iterator state is captured in checkpoints and restored
-  exactly on resume. Pair with ``indexed: true`` for full O(1) restore.
+  exactly on resume. Every input must be indexed; an unset ``indexed`` means
+  ``true``.
 
 The full and always up-to-date list of supported options can be found in ``LhotseDataLoadingConfig`` class.
 
@@ -969,6 +971,12 @@ When set at the top level, ``indexed: true`` is propagated by
 top-level flag covers every nested ``input_cfg`` group. You can still override
 it per-source if needed.
 
+With ``use_stateful_dataloader: true``, an unset (or ``null``) ``indexed`` means
+``true`` for every source, including nested ``input_cfg`` groups,
+``multi_config`` sub-configs and ``noise_path``. Without it, an unset ``indexed`` is auto-detected
+per source: a ``lhotse`` ``cuts_path`` uses its ``.idx`` file if one exists, and
+other source types stream.
+
 Build indexes before training with ``python scripts/dataloading/build_indexes.py
 <input_cfg>`` (add ``--indexes-root`` if you train with ``indexes_root``). NeMo
 never builds them at startup: a missing index raises ``MissingIndexError``, which
@@ -1301,8 +1309,7 @@ resume:
 * ``set_epoch`` is a no-op while restored state is pending, so the resumed run
   continues the same epoch instead of starting a new one;
 * ``num_workers`` and ``world_size`` must match between save and restore (a
-  hard requirement of ``StatefulDataLoader``). NeMo raises a clear error if
-  they differ.
+  hard requirement of ``StatefulDataLoader``).
 
 Every input, including ``noise_path``, must be indexed; otherwise the dataloader raises an error.
 

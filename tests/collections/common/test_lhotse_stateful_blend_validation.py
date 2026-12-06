@@ -100,15 +100,17 @@ _NO_BUCKETING = {"use_bucketing": False, "bucket_duration_bins": None, "batch_si
 @pytest.mark.unit
 @pytest.mark.parametrize("overrides", [{}, _NO_BUCKETING])
 def test_stateful_blend_of_indexed_and_streamed_lhotse_sources_raises(lhotse_cuts_paths, overrides):
-    # 'indexed' is unset, so cuts_a.jsonl (has .idx) is indexed and cuts_b.jsonl is streamed.
+    # cuts_a.jsonl (has .idx) is indexed; cuts_b.jsonl opts out and streams.
+    sources = _lhotse_sources(lhotse_cuts_paths)
+    sources[1]["indexed"] = False
     with pytest.raises(ValueError, match="requires indexed lazy inputs, but LazyJsonlIterator is not indexed"):
-        _build_loader(_blend(_lhotse_sources(lhotse_cuts_paths), **overrides))
+        _build_loader(_blend(sources, **overrides))
 
 
 @pytest.mark.unit
 def test_stateful_blend_of_nemo_and_indexed_lhotse_sources_raises(lhotse_cuts_paths, nemo_manifest_path):
     sources = [
-        {"type": "nemo", "manifest_filepath": str(nemo_manifest_path)},
+        {"type": "nemo", "manifest_filepath": str(nemo_manifest_path), "indexed": False},
         {"type": "lhotse", "cuts_path": str(lhotse_cuts_paths["a"])},
     ]
     with pytest.raises(ValueError, match="LazyJsonlIterator is not indexed") as exc:
@@ -187,9 +189,10 @@ def noise_cuts_path(tmp_path):
 
 @pytest.mark.unit
 def test_indexed_blend_with_streamed_noise_names_the_mixer(lhotse_cuts_paths, noise_cuts_path):
-    # Every data source is indexed but the noise JSONL has no .idx: the error must name the mixer and noise_path.
+    # Every data source is indexed but the noise streams: the error must name the mixer and noise_path.
     create_jsonl_index(lhotse_cuts_paths["b"])
-    cfg = _blend(_lhotse_sources(lhotse_cuts_paths), indexed=True, noise_path=str(noise_cuts_path))
+    noise_path = {"cuts_path": str(noise_cuts_path), "indexed": False}
+    cfg = _blend(_lhotse_sources(lhotse_cuts_paths), indexed=True, noise_path=noise_path)
     with pytest.raises(ValueError, match="LazyCutMixer") as exc:
         _build_loader(cfg)
     assert "because noise_path is not indexed" in str(exc.value)

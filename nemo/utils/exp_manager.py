@@ -1498,6 +1498,12 @@ class StatelessTimer(Timer):
         self._update_slurm_time_offset()
         super().on_train_start(trainer, pl_module)
 
+    def on_train_batch_end(self, trainer: lightning.pytorch.Trainer, *args: Any, **kwargs: Any) -> None:
+        """Check the time limit only after an optimizer step."""
+        if _in_partial_accumulation(trainer):
+            return
+        super().on_train_batch_end(trainer, *args, **kwargs)
+
     def _check_time_remaining(self, trainer: lightning.pytorch.Trainer) -> None:
         """_check_time_remaining"""
         super()._check_time_remaining(trainer)
@@ -1583,6 +1589,22 @@ def _describe_batch_progress(trainer: lightning.pytorch.Trainer) -> Dict[str, An
         "total_completed": getattr(batch_progress.total, "completed", None),
         "is_last_batch": getattr(batch_progress, "is_last_batch", None),
     }
+
+
+def _in_partial_accumulation(trainer: lightning.pytorch.Trainer, at_batch_end: bool = True) -> bool:
+    """Return True while gradients are accumulated but the optimizer hasn't stepped yet.
+
+    A checkpoint saved then loses those gradients, so shutdown saves wait for the optimizer step.
+    Use ``at_batch_end=False`` before the current batch runs.
+    """
+    accumulate = getattr(trainer, "accumulate_grad_batches", 1)
+    if accumulate == 1:
+        return False
+    epoch_loop = trainer.fit_loop.epoch_loop
+    if at_batch_end:
+        return epoch_loop._should_accumulate()
+    # Did the previous batch end an accumulation?
+    return (epoch_loop.batch_progress.current.ready - 1) % accumulate != 0
 
 
 def _flush_in_flight_batch_progress(trainer: lightning.pytorch.Trainer) -> None:

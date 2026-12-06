@@ -1319,7 +1319,9 @@ turns off Lightning's prefetch. Models need no changes. Side effects:
   ``on_train_batch_start``) needs an explicit ``batch_size``;
 * with ``accumulate_grad_batches > 1``, a batch inside an accumulation reads the
   next batch early, so the epoch's last partial accumulation still gets an
-  optimizer step. Checkpoints are exact after each optimizer step.
+  optimizer step. Preemption and ``max_time_per_run`` save after the current
+  accumulation's optimizer step, so no batch is lost. Other mid-accumulation
+  saves (e.g. ``train_time_interval``) skip at most one accumulation.
 
 Models whose ``training_step`` already takes ``dataloader_iter`` (e.g.
 ``SALMAutomodel``) are unchanged. To get the same last optimizer step, read

@@ -23,7 +23,7 @@ from nemo.utils import logging
 
 class PreemptionCallback(Callback):
     """
-    PreemptionCallback class creates a callback that checks for preemption during training at the end of every step.
+    PreemptionCallback class creates a callback that checks for preemption during training after every optimizer step.
     Upon preemption the callback provides a function to gracefully exit the training immediately and also saves the
     current state in a checkpoint as *last.ckpt.
     (to be able to start from the same step without wasting any compute while resuming the next time).
@@ -89,8 +89,10 @@ class PreemptionCallback(Callback):
             self.release()
 
     def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx: int):
-        """Check for preemption after each batch and, if signaled, save a last checkpoint and exit."""
-        if self.preemption_enabled:
+        """Check for preemption after each optimizer step and, if signaled, save a last checkpoint and exit."""
+        from nemo.utils.exp_manager import _in_partial_accumulation
+
+        if self.preemption_enabled and not _in_partial_accumulation(trainer):
             # check if the job was preempted at the end of every training step/iteration
             # NOTE: "self.interrupted" is a property which triggers a
             # distributed broadcast of "_interrupted" flag from rank 0 to all other

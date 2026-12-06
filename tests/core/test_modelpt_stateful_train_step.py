@@ -18,6 +18,7 @@ The tiny model trains on an iterable dataset of integer sample ids, so Lightning
 """
 
 import inspect
+from datetime import timedelta
 from pathlib import Path
 
 import lightning.pytorch as pl
@@ -30,6 +31,8 @@ from omegaconf import OmegaConf
 from torchdata.stateful_dataloader import StatefulDataLoader
 
 from nemo.core.classes.modelPT import ModelPT, _has_stateful_dataloader
+from nemo.utils.callbacks.preemption import PreemptionCallback
+from nemo.utils.exp_manager import StatelessTimer
 
 NUM_SAMPLES = 20
 BATCH_SIZE = 2
@@ -184,6 +187,29 @@ def test_resume_with_gradient_accumulation_continues_at_next_batch(tmp_path):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("shutdown", ["preemption", "timer"])
+@pytest.mark.parametrize("accumulate,at_call", [(2, 1), (2, 2), (3, 1), (3, 2)])
+@pytest.mark.parametrize("sized", [False, True])
+def test_shutdown_mid_accumulation_saves_after_the_optimizer_step(tmp_path, shutdown, accumulate, at_call, sized):
+    # A shutdown signal during an accumulation saves after its optimizer step; resume loses no batch.
+    def make_dl():
+        return StatefulDataLoader(torch.arange(NUM_SAMPLES), batch_size=BATCH_SIZE) if sized else _stateful()
+
+    def fit(ckpt_dir, ckpt_path=None, callbacks=()):
+        model = _TinyModel(make_dl())
+        kwargs = dict(max_steps=TOTAL, accumulate_grad_batches=accumulate, callbacks=list(callbacks))
+        return _fit(model, ckpt_dir, ckpt_path=ckpt_path, **kwargs)
+
+    full = [ids for _, ids in fit(None).calls]
+    stopper = _FakePreemption(at_call) if shutdown == "preemption" else _FakeTimeout(at_call)
+    stopped = fit(tmp_path / "a", callbacks=[stopper])
+    assert stopped.trainer.global_step == 1
+    assert len(stopped.calls) == accumulate
+    resumed = [ids for _, ids in fit(tmp_path / "b", ckpt_path=str(tmp_path / "a" / "last.ckpt")).calls]
+    assert resumed == full[accumulate:]
+
+
+@pytest.mark.unit
 def test_manual_optimization_with_two_updates_reads_one_batch(tmp_path):
     model = _fit(_TinyModel(_stateful(), step='manual', optimizer='two'), None, max_steps=4)
     assert [ids for _, ids in model.calls] == [[0, 1], [0, 1], [2, 3], [2, 3]]
@@ -302,6 +328,40 @@ class _BatchEndIds(pl.Callback):
         pl_module.batch_end_ids.append(_ids(batch))
 
 
+class _FakePreemption(PreemptionCallback):
+    """Reports a preemption signal once ``training_step`` ran ``at_call`` times."""
+
+    def __init__(self, at_call: int):
+        super().__init__(checkpoint_callback=None)
+        self.at_call = at_call
+        self.preemption_enabled = True
+
+    def on_train_start(self, trainer, pl_module):
+        self.model = pl_module
+
+    def on_train_end(self, trainer, pl_module):
+        pass
+
+    @property
+    def interrupted(self):
+        return len(self.model.calls) >= self.at_call
+
+
+class _FakeTimeout(StatelessTimer):
+    """Reports the time limit as reached once ``training_step`` ran ``at_call`` times."""
+
+    def __init__(self, at_call: int):
+        super().__init__(duration=timedelta(hours=1))
+        self.at_call = at_call
+
+    def setup(self, trainer, pl_module, stage):
+        self.model = pl_module
+        super().setup(trainer, pl_module, stage)
+
+    def time_elapsed(self, stage=None) -> float:
+        return 2 * 3600.0 if len(self.model.calls) >= self.at_call else 0.0
+
+
 def _ids(batch) -> list:
     if isinstance(batch, (list, tuple)):  # CombinedLoader of a list yields a list of batches
         (batch,) = batch
@@ -324,7 +384,11 @@ def _fit(model: _TinyModel, ckpt_dir, ckpt_path=None, **kwargs) -> _TinyModel:
         enable_model_summary=False,
         limit_val_batches=0,
         num_sanity_val_steps=0,
-        callbacks=([ModelCheckpoint(dirpath=ckpt_dir, every_n_train_steps=SPLIT, save_top_k=-1)] if ckpt_dir else [])
+        callbacks=(
+            [ModelCheckpoint(dirpath=ckpt_dir, every_n_train_steps=SPLIT, save_top_k=-1, save_last=True)]
+            if ckpt_dir
+            else []
+        )
         + extra_callbacks,
         **trainer_kwargs,
     )

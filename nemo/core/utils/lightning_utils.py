@@ -68,7 +68,7 @@ def read_ahead_on_partial_accumulation(model: pl.LightningModule) -> None:
     Call it from ``on_train_batch_start`` of a model whose ``training_step(dataloader_iter)`` reads batches with
     :func:`read_batch`. Without prefetch, Lightning can't see the last batch, so a final partial accumulation never
     gets an optimizer step. Before a batch that doesn't complete an accumulation, this reads that batch and tries the
-    next one; :func:`read_batch` then returns them in order. Checkpoints stay exact after every optimizer step.
+    next one; :func:`read_batch` then returns them in order.
     """
     trainer = model.trainer
     epoch_loop = trainer.fit_loop.epoch_loop
@@ -98,10 +98,17 @@ def read_ahead_on_partial_accumulation(model: pl.LightningModule) -> None:
 
 
 def _check_shutdown_before_next_batch(trainer: pl.Trainer) -> None:
-    """Handle pending shutdown before advancing a stateful ``dataloader_iter``."""
+    """Handle pending shutdown before advancing a stateful ``dataloader_iter``.
+
+    Preemption and timer saves wait for the optimizer step, so accumulated gradients aren't lost.
+    """
+    from nemo.utils.exp_manager import _in_partial_accumulation
+
     _log_read_batch_shutdown_guards_once(trainer)
-    _force_fire_preemption_callback(trainer)
     _save_and_exit_if_lightning_received_sigterm(trainer)
+    if _in_partial_accumulation(trainer, at_batch_end=False):
+        return
+    _force_fire_preemption_callback(trainer)
     _force_fire_stateless_timer(trainer)
 
 

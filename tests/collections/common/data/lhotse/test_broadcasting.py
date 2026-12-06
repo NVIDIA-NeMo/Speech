@@ -408,7 +408,7 @@ def _broadcast_worker_loop(rank, world_size, connection):
             gc.collect()
             state.restore(environment, directory)
             connection.send(("result", sequence, rank, result.take()))
-    except BaseException:
+    except Exception:
         connection.send(("error", sequence, rank, traceback.format_exc()))
     finally:
         connection.close()
@@ -1020,3 +1020,29 @@ def test_broadcast_worker_recreates_group_mesh_and_loader_per_request(monkeypatc
     assert meshes[0] is not meshes[1]
     assert loaders[0][0] is not loaders[1][0]
     assert active == []
+
+
+@pytest.mark.parametrize("error_type", [RuntimeError, SystemExit, KeyboardInterrupt])
+def test_broadcast_worker_loop_reports_errors_but_propagates_process_control(monkeypatch, error_type):
+    messages, closed = [], []
+    error = error_type("broadcast worker failed")
+    environment, directory = dict(os.environ), os.getcwd()
+
+    def target(rank, world_size, port, result):
+        raise error
+
+    requests = iter([(1, target, 41001, environment, directory)])
+    connection = SimpleNamespace(recv=lambda: next(requests), send=messages.append, close=lambda: closed.append(True))
+    state = SimpleNamespace(restore=lambda environment, directory: None)
+    monkeypatch.setattr(sys.modules[__name__], "_BroadcastWorkerState", lambda: state)
+    if issubclass(error_type, Exception):
+        _broadcast_worker_loop(0, 2, connection)
+        assert [message[0] for message in messages] == ["ready", "error"]
+        assert messages[1][1:3] == (1, 0)
+        assert "RuntimeError: broadcast worker failed" in messages[1][3]
+    else:
+        with pytest.raises(error_type) as caught:
+            _broadcast_worker_loop(0, 2, connection)
+        assert caught.value is error
+        assert messages == [("ready", 0, 0, None)]
+    assert closed == [True]

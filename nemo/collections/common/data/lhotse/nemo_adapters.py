@@ -1587,6 +1587,9 @@ class LazyParquetIterator(IteratorNode):
             True skips the row with a warning. Malformed rows always raise
             :class:`ParquetRowError`. Random access (``__getitem__``) always raises.
 
+    A row with no ``id`` (missing column or null value) gets the cut ID
+    ``<file stem>_<row index>`` in both streaming and indexed mode.
+
     A missing text column or a null text value gives a supervision with ``text=None``.
 
     Indexed mode reads one row group at a time on demand and caches the most
@@ -1684,15 +1687,15 @@ class LazyParquetIterator(IteratorNode):
                 "Set 'audio_field' to the audio column."
             )
 
-    def _build_cut_from_row(self, row: dict, fallback_idx: int, row_idx: int | None = None) -> Cut:
+    def _build_cut_from_row(self, row: dict, row_idx: int) -> Cut:
         """Build a Cut from a row.
 
         Raises :class:`ParquetRowError` for a malformed row and :class:`ParquetAudioDecodeError` for audio
-        that fails to decode. ``fallback_idx`` names the cut when the row has no ``id``. ``row_idx`` is the
-        row's position in the file, used in errors (defaults to ``fallback_idx``).
+        that fails to decode. ``row_idx`` is the row's position in the file. It names the cut when the row
+        has no ``id``, the same way in streaming and indexed mode.
         """
-        row_idx = fallback_idx if row_idx is None else row_idx
-        row_id = str(row.get("id", f"{Path(self.path).stem}_{fallback_idx}"))
+        row_id = row.get("id")
+        row_id = f"{Path(self.path).stem}_{row_idx}" if _is_null(row_id) else str(row_id)
         audio_data = row.get(self.audio_field)
         if isinstance(audio_data, dict) and "bytes" in audio_data:
             audio_bytes = audio_data["bytes"]
@@ -1747,10 +1750,10 @@ class LazyParquetIterator(IteratorNode):
     def _row_error_message(self, row_idx: int, row_id: str, reason: str) -> str:
         return f"Cannot load row {row_idx} (id={row_id!r}) of Parquet file {self.path}: {reason}."
 
-    def _try_build_cut(self, row: dict, fallback_idx: int, row_idx: int) -> Cut | None:
+    def _try_build_cut(self, row: dict, row_idx: int) -> Cut | None:
         """Build a Cut, or return None for undecodable audio if fault_tolerant_audio_loading is set."""
         try:
-            return self._build_cut_from_row(row, fallback_idx=fallback_idx, row_idx=row_idx)
+            return self._build_cut_from_row(row, row_idx=row_idx)
         except ParquetAudioDecodeError as e:
             if not self.fault_tolerant_audio_loading:
                 raise
@@ -1774,7 +1777,7 @@ class LazyParquetIterator(IteratorNode):
         rg_idx, local_idx = self._resolve_row_group(idx)
         rows = self._load_row_group(rg_idx)
         # Random access cannot skip a row, so a bad row always raises.
-        cut = self._build_cut_from_row(rows[local_idx], fallback_idx=idx)
+        cut = self._build_cut_from_row(rows[local_idx], row_idx=idx)
         return attach_graph_origin(cut, idx)
 
     def __len__(self) -> int:
@@ -1804,7 +1807,7 @@ class LazyParquetIterator(IteratorNode):
                 rg_idx, local_idx = self._resolve_row_group(global_idx)
                 rows = self._load_row_group(rg_idx)
                 num_seen += 1
-                cut = self._try_build_cut(rows[local_idx], fallback_idx=global_idx, row_idx=global_idx)
+                cut = self._try_build_cut(rows[local_idx], row_idx=global_idx)
                 if cut is None:
                     num_skipped += 1
                     continue
@@ -1829,11 +1832,11 @@ class LazyParquetIterator(IteratorNode):
             for batch in parquet_file.iter_batches():
                 df = batch.to_pandas()
 
-                for idx, row in df.iterrows():
-                    # ``idx`` restarts in every batch; ``row_idx`` is the position in the file.
+                for _, row in df.iterrows():
+                    # Count rows across batches: the pandas index restarts in every batch.
                     row_idx = num_seen
                     num_seen += 1
-                    cut = self._try_build_cut(row, fallback_idx=idx, row_idx=row_idx)
+                    cut = self._try_build_cut(row, row_idx=row_idx)
                     if cut is None:
                         num_skipped += 1
                         continue

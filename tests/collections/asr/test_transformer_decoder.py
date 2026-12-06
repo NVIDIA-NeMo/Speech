@@ -25,6 +25,7 @@ from omegaconf import DictConfig
 
 from nemo.collections.asr.modules.transformer.transformer import TransformerDecoderNM
 from nemo.collections.asr.modules.transformer.transformer_decoders import TransformerDecoderKeyValueCache
+from nemo.collections.asr.modules.transformer.transformer_encoders import TransformerEncoder
 from nemo.collections.asr.modules.transformer.transformer_modules import (
     FixedPositionalEncoding,
     GatedPositionWiseFF,
@@ -636,3 +637,162 @@ class TestPackedTransformerDecoder:
                 reference.norm(),
                 largest,
             )
+
+
+def _padded_encoder_reference(encoder, states, lengths):
+    """The padded forward of ``encoder``: outputs at the valid positions of every sequence."""
+    mask = (torch.arange(states.shape[1], device=states.device)[None, :] < lengths[:, None]).to(torch.int64)
+    return _valid_rows(encoder(encoder_states=states, encoder_mask=mask), lengths)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("form", ["bidirectional", "causal", "cross"])
+@pytest.mark.parametrize("surplus", ["queries", "keys", "values"])
+def test_packed_attention_rejects_rows_that_differ_from_the_context(form, surplus):
+    """Every form of ``MultiHeadAttention.forward_packed`` refuses inputs whose rows the contexts do not describe."""
+    attention = MultiHeadAttention(16, 2).eval()
+    query_context = PackedAttentionContext.from_lengths(torch.tensor([2, 3]))
+    key_context = query_context if form != "cross" else PackedAttentionContext.from_lengths(torch.tensor([4, 1]))
+    inputs = {name: torch.randn(5, 16) for name in ("queries", "keys", "values")}
+    inputs[surplus] = torch.randn(6, 16)
+    with pytest.raises(ValueError, match="rows"):
+        attention.forward_packed(
+            **inputs, query_context=query_context, key_context=key_context, causal=form == "causal"
+        )
+
+
+@pytest.mark.unit
+def test_packed_cross_attention_takes_unequal_query_and_key_lengths():
+    attention = MultiHeadAttention(16, 2).eval()
+    query_context = PackedAttentionContext.from_lengths(torch.tensor([2, 3]))
+    key_context = PackedAttentionContext.from_lengths(torch.tensor([4, 1]))
+    output, _ = attention.forward_packed(
+        torch.randn(5, 16), torch.randn(5, 16), torch.randn(5, 16), query_context, key_context
+    )
+    assert output.shape == (5, 16)
+
+
+class TestPackedTransformerEncoder:
+    """Sequence-packed forward of the encoder of ``modules.transformer`` against its padded forward."""
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("pre_ln", [True, False])
+    @pytest.mark.parametrize("mask_future", [False, True])
+    @pytest.mark.parametrize("dtype, tolerance", [(torch.float64, 1e-12), (torch.float32, 1e-6)])
+    def test_matches_padded_forward_and_gradients(self, pre_ln, mask_future, dtype, tolerance):
+        torch.manual_seed(0)
+        encoder = TransformerEncoder(
+            num_layers=2,
+            hidden_size=16,
+            inner_size=24,
+            num_attention_heads=4,
+            mask_future=mask_future,
+            pre_ln=pre_ln,
+        ).to(dtype)
+        for parameter in encoder.parameters():
+            parameter.data.normal_(0, 0.3)
+        # unequal lengths, a sequence of one token and an empty one, in the middle of the batch
+        lengths = torch.tensor([9, 1, 0, 4, 9])
+        states = torch.randn(len(lengths), 9, 16, dtype=dtype, requires_grad=True)
+        upstream = torch.randn(int(lengths.sum()), 16, dtype=dtype)
+
+        padded = _padded_encoder_reference(encoder, states, lengths)
+        (padded * upstream).sum().backward()
+        reference_grads = {name: p.grad.clone() for name, p in encoder.named_parameters()}
+        reference_input_grad = _valid_rows(states.grad, lengths).clone()
+        encoder.zero_grad()
+
+        packed_states = pack_encoder_output(states.detach(), lengths)
+        inputs = packed_states.data.clone().requires_grad_()
+        packed = encoder.forward_packed(inputs, PackedAttentionContext(packed_states))
+        (packed * upstream).sum().backward()
+
+        close = dict(atol=tolerance, rtol=tolerance)
+        torch.testing.assert_close(packed, padded, **close)
+        torch.testing.assert_close(inputs.grad, reference_input_grad, **close)
+        for name, parameter in encoder.named_parameters():
+            torch.testing.assert_close(parameter.grad, reference_grads[name], msg=name, **close)
+
+    @pytest.mark.unit
+    def test_half_precision_self_attention_matches_padded_on_cpu(self):
+        """Rows of 40 through identity projections: the packed self-attention pre-scales like the padded one."""
+        attention = MultiHeadAttention(64, 1, use_bias=False).half().eval()
+        for net in (attention.query_net, attention.key_net, attention.value_net, attention.out_projection):
+            net.weight.data.copy_(torch.eye(64, dtype=torch.float16))
+        x = torch.full((1, 2, 64), 40.0, dtype=torch.float16)
+        padded, _ = attention(x, x, x, None)
+        context = PackedAttentionContext.from_lengths(torch.tensor([2]))
+        packed, _ = attention.forward_packed(x[0], x[0], x[0], context, context)
+        assert torch.isfinite(packed).all()
+        torch.testing.assert_close(packed, padded[0])
+
+    @pytest.mark.unit
+    def test_cross_attention_with_unequal_query_and_key_lengths_matches_padded(self):
+        torch.manual_seed(0)
+        attention = MultiHeadAttention(16, 2).double().eval()
+        query_lengths, key_lengths = torch.tensor([2, 1]), torch.tensor([4, 3])
+        queries = torch.randn(2, 2, 16, dtype=torch.float64)
+        keys = torch.randn(2, 4, 16, dtype=torch.float64)
+        key_mask = (torch.arange(4)[None, :] < key_lengths[:, None]).to(torch.float64)
+        padded, _ = attention(queries, keys, keys, ((1 - key_mask) * -10000.0)[:, None, None, :])
+        packed_keys = pack_encoder_output(keys, key_lengths)
+        packed, _ = attention.forward_packed(
+            pack_encoder_output(queries, query_lengths).data,
+            packed_keys.data,
+            packed_keys.data,
+            PackedAttentionContext.from_lengths(query_lengths),
+            PackedAttentionContext(packed_keys),
+        )
+        torch.testing.assert_close(packed, _valid_rows(padded, query_lengths))
+
+    @pytest.mark.unit
+    def test_rejects_other_diagonals(self):
+        encoder = TransformerEncoder(num_layers=1, hidden_size=16, inner_size=24, num_attention_heads=2)
+        context = PackedAttentionContext.from_lengths(torch.tensor([3]))
+        encoder.diag = 7
+        with pytest.raises(ValueError, match="diagonal 7"):
+            encoder.forward_packed(torch.randn(3, 16), context)
+
+    @pytest.mark.unit
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+    @pytest.mark.parametrize("autocast", [True, False])
+    @pytest.mark.parametrize("mask_future", [False, True])
+    def test_matches_padded_forward_on_cuda(self, autocast, mask_future):
+        """Variable-length FlashAttention under bfloat16 autocast; in float32 FlexAttention,
+        and memory-efficient attention for causal attention."""
+        torch.manual_seed(0)
+        encoder = TransformerEncoder(
+            num_layers=2, hidden_size=64, inner_size=96, num_attention_heads=4, mask_future=mask_future
+        ).cuda()
+        lengths = torch.tensor([150, 1, 37, 0, 90], device="cuda")
+        states = torch.randn(len(lengths), 150, 64, device="cuda")
+        packed_states = pack_encoder_output(states, lengths)
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
+            padded = _padded_encoder_reference(encoder, states, lengths)
+            packed = encoder.forward_packed(packed_states.data, PackedAttentionContext(packed_states))
+        tolerance = 3e-2 if autocast else 1e-4
+        torch.testing.assert_close(packed.float(), padded.float(), atol=tolerance, rtol=tolerance)
+
+    @pytest.mark.unit
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+    @pytest.mark.parametrize("autocast", [False, True], ids=["fp32", "bf16"])
+    def test_trains_with_attention_dropout_on_cuda(self, autocast):
+        """Attention dropout in training mode, also where FlashAttention does not run (float32, head width 4)."""
+        torch.manual_seed(0)
+        encoder = TransformerEncoder(
+            num_layers=2, hidden_size=16, inner_size=24, num_attention_heads=4, attn_score_dropout=0.5
+        )
+        encoder = encoder.cuda().train()
+        lengths = torch.tensor([40, 1, 0, 17], device="cuda")
+        packed_states = pack_encoder_output(torch.randn(len(lengths), 40, 16, device="cuda"), lengths)
+        inputs = packed_states.data.clone().requires_grad_()
+        context = PackedAttentionContext(packed_states)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
+            first = encoder.forward_packed(inputs, context)
+            second = encoder.forward_packed(inputs, context)
+        first.float().sum().backward()
+        assert (first - second).abs().max() > 0
+        assert torch.isfinite(inputs.grad).all() and inputs.grad.abs().max() > 0
+        assert torch.isfinite(first).all()

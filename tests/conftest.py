@@ -277,10 +277,6 @@ def pytest_configure(config):
     )
     config.addinivalue_line(
         "markers",
-        "gpu: the test exercises CUDA code; GPU unit-test CI jobs run only tests with this marker",
-    )
-    config.addinivalue_line(
-        "markers",
         "nightly: runs the nightly test for QA.",
     )
     # Test dir and archive filepath.

@@ -176,7 +176,13 @@ Note the differences from the SALM configuration:
   inside ``pe_encoder_config`` for an inline one,
   and under ``speaker_encoder`` for the independent speaker encoder.
   A config, bundle or exported model without the key refuses the fallback, in training and in serving.
-  The Sortformer modules after the diarization encoder of a ``ParallelExpertEncoder`` always run padded.
+* The Sortformer head after the diarization encoder of a ``ParallelExpertEncoder`` always runs sequence-packed,
+  every utterance as if it were alone in its batch, so its memory grows with the total number of frames.
+  This includes its Transformer layers with enabled adapters and attention dropout.
+  A high-resolution head (10 ms output) now gives the last output frame of an utterance shorter than the longest
+  of its batch as for a batch of one: the padded head read the padded states there, so that frame depended on
+  the batch. The Transformer layers of the head choose their attention backend like ``abs_pos`` attention (see
+  "Packed encoder sequences" below).
 
 SALMAutomodel-Specific Options
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -321,8 +327,9 @@ backend per branch, device and precision:
   any value up to ``1.0``). Without Triton it runs FlexAttention, which computes in
   float32 and has no attention dropout.
 * ``abs_pos`` and ``rope`` attention (Transformer) run variable-length
-  FlashAttention in float16 or bfloat16, with attention dropout; otherwise
-  FlexAttention, without it.
+  FlashAttention in float16 or bfloat16. Otherwise they run FlexAttention when
+  attention dropout is off, and variable-length memory-efficient attention when it
+  is on, so they keep their attention dropout in every dtype.
 * ``packed_rel_pos_attention: flex`` on a ``ConformerEncoder`` (the
   ``asr_encoder_cfg``, or the ``encoder`` of the ``diarization_model_cfg``) selects
   FlexAttention for ``rel_pos`` attention, the backend of packed runs before the

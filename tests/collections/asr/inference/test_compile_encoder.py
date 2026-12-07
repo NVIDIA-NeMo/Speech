@@ -154,6 +154,65 @@ def test_compiled_cache_aware_body_pins_the_feature_length_and_passes_the_cache_
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("wrapper_class", BUFFERED)
+def test_buffered_wrappers_pass_the_compile_kwargs_unchanged(compile_calls, wrapper_class):
+    kwargs = {"mode": "max-autotune", "fullgraph": True}
+    _build(wrapper_class, EVENTS, compile_encoder=True, compile_kwargs=kwargs)
+
+    assert [call["kwargs"] for call in compile_calls] == [{"mode": "max-autotune", "fullgraph": True}]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "kwargs, expected",
+    [
+        ({"mode": "reduce-overhead"}, {"dynamic": True, "mode": "reduce-overhead"}),
+        ({"dynamic": False, "fullgraph": True}, {"dynamic": False, "fullgraph": True}),
+    ],
+)
+def test_cache_aware_body_keeps_dynamic_batch_unless_the_compile_kwargs_override_it(compile_calls, kwargs, expected):
+    _build(CacheAwareRNNTInferenceWrapper, EVENTS, compile_encoder=True, compile_kwargs=kwargs)
+
+    assert [call["kwargs"] for call in compile_calls] == [expected]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("wrapper_class", BUFFERED + CACHE_AWARE)
+def test_compile_kwargs_without_compile_is_an_error_before_the_model_is_loaded(compile_calls, wrapper_class):
+    events = []
+    with pytest.raises(ValueError, match="compile_kwargs"):
+        _build(wrapper_class, events, compile_encoder=False, compile_kwargs={"mode": "max-autotune"})
+
+    assert events == []
+
+
+class _BreakingEncoder(torch.nn.Module):
+    cache_aware_stream_step = StreamingEncoder.cache_aware_stream_step
+
+    def forward_internal(self, audio_signal, length, bypass_pre_encode=False):
+        doubled = audio_signal * 2
+        torch._dynamo.graph_break()
+        return doubled + 1, length
+
+
+@pytest.mark.unit
+def test_compile_kwargs_take_effect_in_the_real_compile_of_the_encoder_body():
+    audio, length = torch.ones(2, 3, 4), torch.tensor([4, 4])
+
+    torch._dynamo.reset()
+    split = _BreakingEncoder()
+    compile_encoder_body(split, {"backend": "eager"})
+    out, out_length = split.forward_internal(audio, length)
+    assert torch.equal(out, torch.full((2, 3, 4), 3.0)) and out_length is length
+
+    torch._dynamo.reset()  # the frames compiled above would be reused, since both encoders share the code
+    single = _BreakingEncoder()
+    compile_encoder_body(single, {"backend": "eager", "fullgraph": True})
+    with pytest.raises(torch._dynamo.exc.Unsupported):
+        single.forward_internal(audio, length)
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("wrapper_class", CACHE_AWARE)
 def test_cache_aware_encoder_without_a_body_cannot_be_compiled(compile_calls, wrapper_class):
     class _Wrapper(wrapper_class):
@@ -219,7 +278,7 @@ def _builder_cfg(decoding_type, pipeline_type, **asr_cfg):
         ("rnnt", "cache_aware", "CacheAwareRNNTInferenceWrapper"),
     ],
 )
-def test_builder_passes_both_compile_options_to_every_wrapper(monkeypatch, decoding_type, pipeline_type, wrapper_name):
+def test_builder_passes_the_compile_options_to_every_wrapper(monkeypatch, decoding_type, pipeline_type, wrapper_name):
     seen = {}
 
     class _Wrapper:
@@ -227,11 +286,21 @@ def test_builder_passes_both_compile_options_to_every_wrapper(monkeypatch, decod
             seen.update(kwargs)
 
     monkeypatch.setattr(f"nemo.collections.asr.inference.factory.base_builder.{wrapper_name}", _Wrapper)
-    cfg = _builder_cfg(decoding_type, pipeline_type, compile_encoder=True, compile_cache_dir="/some/dir")
+    compile_kwargs = {"mode": "max-autotune", "options": {"epilogue_fusion": True}}
+    cfg = _builder_cfg(
+        decoding_type,
+        pipeline_type,
+        compile_encoder=True,
+        compile_cache_dir="/some/dir",
+        compile_kwargs=compile_kwargs,
+    )
 
     BaseBuilder._build_asr(cfg, decoding_cfg=None)
 
     assert seen["compile_encoder"] is True and seen["compile_cache_dir"] == "/some/dir"
+    # plain containers, since torch.compile does not take an OmegaConf node as options
+    assert seen["compile_kwargs"] == {"mode": "max-autotune", "options": {"epilogue_fusion": True}}
+    assert type(seen["compile_kwargs"]) is dict and type(seen["compile_kwargs"]["options"]) is dict
 
 
 @pytest.mark.unit
@@ -244,9 +313,9 @@ def test_builder_leaves_the_options_out_when_compile_is_off(monkeypatch):
 
     monkeypatch.setattr("nemo.collections.asr.inference.factory.base_builder.CTCInferenceWrapper", _Wrapper)
 
-    BaseBuilder._build_asr(_builder_cfg("ctc", "buffered"), decoding_cfg=None)
+    BaseBuilder._build_asr(_builder_cfg("ctc", "buffered", compile_kwargs=None), decoding_cfg=None)
 
-    assert "compile_encoder" not in seen and "compile_cache_dir" not in seen
+    assert not {"compile_encoder", "compile_cache_dir", "compile_kwargs"} & set(seen)
 
 
 @pytest.mark.unit

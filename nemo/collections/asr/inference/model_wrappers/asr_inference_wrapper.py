@@ -64,6 +64,7 @@ class ASRInferenceWrapper:
         use_amp: bool = True,
         compile_encoder: bool = False,
         compile_cache_dir: str | None = None,
+        compile_kwargs: dict | None = None,
     ):
         """
         Initialize the ASR inference wrapper.
@@ -79,6 +80,8 @@ class ASRInferenceWrapper:
                 decoded text can differ from eager in a few transcripts.
             compile_cache_dir: (str | None) Directory where the compiled artifacts are stored and reused by later
                 runs, so the encoder is not compiled twice. Requires compile_encoder.
+            compile_kwargs: (dict | None) Keyword arguments passed to torch.compile, such as mode, fullgraph or
+                options. Requires compile_encoder.
         """
 
         self.decoding_cfg = decoding_cfg
@@ -87,7 +90,10 @@ class ASRInferenceWrapper:
         self.use_amp = use_amp
         if compile_cache_dir is not None and not compile_encoder:
             raise ValueError("compile_cache_dir is set but compile_encoder is false, so nothing would be cached")
+        if compile_kwargs and not compile_encoder:
+            raise ValueError("compile_kwargs is set but compile_encoder is false, so nothing would be compiled")
         self.compile_encoder = compile_encoder
+        self.compile_kwargs = dict(compile_kwargs or {})
         self.compile_cache_dir = compile_cache_dir
         self.asr_model = self.load_model(model_name, self.device)
         self.asr_model_cfg = self.asr_model._cfg
@@ -106,9 +112,9 @@ class ASRInferenceWrapper:
             if self.compile_cache_dir is not None:
                 set_compile_cache_dir(self.compile_cache_dir)
             if self.compiles_encoder_body:
-                compile_encoder_body(self.asr_model.encoder)
+                compile_encoder_body(self.asr_model.encoder, self.compile_kwargs)
             else:
-                self.asr_model.encoder = torch.compile(self.asr_model.encoder)
+                self.asr_model.encoder = torch.compile(self.asr_model.encoder, **self.compile_kwargs)
 
     @staticmethod
     def load_model(model_name: str, map_location: torch.device) -> ASRModel:

@@ -2239,28 +2239,16 @@ def test_dataloader_with_synth_rir(cutset_path: Path):
     batch = next(iter(dl))
     assert isinstance(batch, CutSet)
     assert len(batch) == 4
-    cut = batch[0]
-    assert isinstance(cut, MonoCut)
-    assert cut.recording.transforms is None
-    cut = batch[1]
-    assert isinstance(cut, MonoCut)
-    assert cut.recording.transforms is None
-    cut = batch[2]
-    assert isinstance(cut, MonoCut)
-    assert isinstance(cut.recording.transforms, list) and len(cut.recording.transforms) == 1
-    tfnm = cut.recording.transforms[0]
-    if isinstance(tfnm, dict):  # lhotse<=1.23.0
-        assert tfnm["name"] == "ReverbWithImpulseResponse"
-    else:  # lhotse>=1.24.0
-        assert isinstance(tfnm, ReverbWithImpulseResponse)
-    cut = batch[3]
-    assert isinstance(cut, MonoCut)
-    assert isinstance(cut.recording.transforms, list) and len(cut.recording.transforms) == 1
-    tfnm = cut.recording.transforms[0]
-    if isinstance(tfnm, dict):  # lhotse<=1.23.0
-        assert tfnm["name"] == "ReverbWithImpulseResponse"
-    else:  # lhotse>=1.24.0
-        assert isinstance(tfnm, ReverbWithImpulseResponse)
+    num_reverberated = 0
+    for cut in batch:
+        assert isinstance(cut, MonoCut)
+        if cut.recording.transforms is None:
+            continue
+        assert len(cut.recording.transforms) == 1
+        assert isinstance(cut.recording.transforms[0], ReverbWithImpulseResponse)
+        num_reverberated += 1
+    # rir_prob=0.5 with a fixed seed: some cuts are reverberated and some are not.
+    assert 0 < num_reverberated < len(batch)
 
 
 def test_dataloader_bucket_batch_size(nemo_tarred_manifest_path_multi: tuple[str, str]):

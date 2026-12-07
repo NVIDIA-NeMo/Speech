@@ -115,7 +115,7 @@ asr-only = [
     "braceexpand",
     "einops",
     "kaldialign",
-    "lhotse==2.0.0a6",
+    "lhotse==2.0.1",
     "librosa>=0.10.1",
     "packaging",
     "sacrebleu",
@@ -138,7 +138,7 @@ tts = [
     "pyopenjtalk",
     "braceexpand",
     "kaldialign",
-    "lhotse==2.0.0a6",
+    "lhotse==2.0.1",
     "librosa>=0.10.1",
     "packaging",
     "sacrebleu",
@@ -161,7 +161,7 @@ tts = [
 
 audio = [
     "einops",
-    "lhotse==2.0.0a6",
+    "lhotse==2.0.1",
     "librosa>=0.10.0",
     "matplotlib",
     "pesq; (platform_machine != 'x86_64' or platform_system != 'Darwin')",
@@ -213,7 +213,7 @@ all = [
     "sentencepiece<1.0.0",
     "braceexpand",
     "kaldialign",
-    "lhotse==2.0.0a6",
+    "lhotse==2.0.1",
     "librosa>=0.10.1",
     "packaging",
     "sacrebleu",
@@ -297,7 +297,7 @@ asr = [
     "braceexpand",
     "einops",
     "kaldialign",
-    "lhotse==2.0.0a6",
+    "lhotse==2.0.1",
     "librosa>=0.10.1",
     "packaging",
     "sacrebleu",
@@ -326,7 +326,7 @@ speechlm2 = [
     "braceexpand",
     "einops",
     "kaldialign",
-    "lhotse==2.0.0a6",
+    "lhotse==2.0.1",
     "librosa>=0.10.1",
     "packaging",
     "sacrebleu",
@@ -427,6 +427,7 @@ norecursedirs = [
 # markers to select tests, use `pytest --markers` to see all available markers, `pytest -m "<marker>"` to select tests
 markers = [
     "unit: marks unit test, i.e. testing a single, well isolated functionality (deselect with '-m \"not unit\"')",
+    "gpu: the test exercises CUDA code; GPU unit-test CI jobs run only tests with this marker",
     "integration: marks test checking the elements when integrated into subsystems (deselect with '-m \"not integration\"')",
     "system: marks test working at the highest integration level (deselect with '-m \"not system\"')",
     "acceptance: marks test checking whether the developed product/model passes the user defined acceptance criteria (deselect with '-m \"not acceptance\"')",
@@ -464,6 +465,7 @@ conflicts = [
     ],
 ]
 override-dependencies = [
+    "certifi>=2026.10.18",
     "black>=26.10.1",
     "anyio>=4.14.2",
     "dnspython>=2.9.2",

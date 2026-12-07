@@ -54,6 +54,7 @@ def _host(embed_tokens, dp_group) -> SimpleNamespace:
     """The parts of SALMAutomodel that ``_embed_tokens`` uses."""
     host = SimpleNamespace(embed_tokens=embed_tokens, _get_moe_dp_group=lambda: dp_group, _weight_compute_dtype=None)
     host._in_compute_dtype = types.MethodType(SALMAutomodel._in_compute_dtype, host)
+    host._gather_embedding_weight = types.MethodType(SALMAutomodel._gather_embedding_weight, host)
     host._embed_tokens = types.MethodType(SALMAutomodel._embed_tokens, host)
     return host
 
@@ -173,6 +174,42 @@ def test_a_rank_with_only_audio_still_joins_the_embedding_gradient_reduction(pac
     mp.spawn(_run_audio_only_rank, args=(port, packed), nprocs=WORLD, join=True)
 
 
+def _run_tensor_parallel(rank, port, style):
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import fully_shard
+    from torch.distributed.tensor import Replicate
+    from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel, parallelize_module
+
+    dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2 * WORLD)
+    try:
+        expected_embed, expected_proj = _reference_grads()
+        torch.manual_seed(0)
+        model = _TinyLLM()
+        mesh = init_device_mesh("cpu", (WORLD, 2), mesh_dim_names=("dp", "tp"))
+        plan = RowwiseParallel(input_layouts=Replicate()) if style == "rowwise" else ColwiseParallel()
+        parallelize_module(model, mesh["tp"], {"embed": plan})
+        fully_shard(model, mesh=mesh["dp"])
+        host = _host(model.embed, mesh["dp"].get_group())
+        dp_rank = mesh["dp"].get_local_rank()
+
+        # the two tensor-parallel ranks of a data-parallel rank embed the same tokens
+        (_loss(model, host._embed_tokens(_ids(dp_rank))) * WORLD).backward()
+
+        torch.testing.assert_close(model.embed.weight.grad.full_tensor(), expected_embed)
+        torch.testing.assert_close(model.proj.weight.grad.full_tensor(), expected_proj)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("style", ["rowwise", "colwise"])
+def test_embedding_gradient_with_tensor_parallelism(style):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    mp.spawn(_run_tensor_parallel, args=(port, style), nprocs=2 * WORLD, join=True)
+
+
 def _run_mismatched_mesh(rank, port):
     from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.tensor import Replicate, distribute_tensor
@@ -185,7 +222,7 @@ def _run_mismatched_mesh(rank, port):
         two_ranks = SimpleNamespace(size=lambda: 2)
         host = _host(SimpleNamespace(weight=weight), two_ranks)
 
-        with pytest.raises(NotImplementedError, match="data-parallel ranks only"):
+        with pytest.raises(NotImplementedError, match="sharded over all data-parallel ranks"):
             host._embed_tokens(_ids(0))
         # a frozen embedding or a forward without gradients needs no reduction
         with torch.no_grad():

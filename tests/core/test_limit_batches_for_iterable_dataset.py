@@ -86,11 +86,12 @@ def test_sized_iterable_int_limit_is_kept():
 
 @pytest.mark.unit
 @pytest.mark.parametrize("dataset_cls", [_UnsizedIterableDataset, _NotImplementedLenIterableDataset])
-@pytest.mark.parametrize("limit", [1.0, 3])
-def test_unsized_iterable_limit_is_kept(dataset_cls, limit):
-    trainer = _set_limit(dataset_cls(), batch_size=None, limit_train_batches=limit)
-    assert trainer.limit_train_batches == limit
-    assert type(trainer.limit_train_batches) is type(limit)
+@pytest.mark.parametrize("limit", [1.0, 0.0, 3])
+@pytest.mark.parametrize("stage", ["train", "val"])
+def test_unsized_iterable_limit_is_kept(dataset_cls, limit, stage):
+    trainer = _set_limit(dataset_cls(), batch_size=None, stage=stage, **{f"limit_{stage}_batches": limit})
+    assert getattr(trainer, f"limit_{stage}_batches") == limit
+    assert type(getattr(trainer, f"limit_{stage}_batches")) is type(limit)
 
 
 @pytest.mark.unit

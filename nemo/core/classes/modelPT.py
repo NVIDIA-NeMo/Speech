@@ -2185,7 +2185,7 @@ class ModelPT(LightningModule, Model):
         ``int(limit * ceil(len(dataset) / world_size / batch_size))``. An int limit is kept.
 
         A dataset without a length (no ``__len__``, or ``__len__`` raises ``NotImplementedError``) keeps ``1.0``
-        (epoch length unknown) or an int. Any other float raises, since Lightning can't take a fraction of it.
+        (epoch length unknown), ``0.0`` (stage off) or an int. Any other float raises, since Lightning can't take a fraction of it.
 
         Args:
             dataloader: The dataloader just set up; ``None`` or a map-style dataset is a no-op.
@@ -2208,10 +2208,10 @@ class ModelPT(LightningModule, Model):
         try:
             num_samples = len(dataset)
         except (TypeError, NotImplementedError):
-            if limit != 1.0:
+            if limit not in (0.0, 1.0):  # 0.0 turns the stage off.
                 raise ValueError(
                     f"trainer.{attr}={limit} is a fraction, but the {stage} dataset ({type(dataset).__name__}) "
-                    f"has no length. Set trainer.{attr} to 1.0 or to an integer number of batches."
+                    f"has no length. Set trainer.{attr} to 1.0, 0.0 or an integer number of batches."
                 ) from None
             return
         if batch_size is None:

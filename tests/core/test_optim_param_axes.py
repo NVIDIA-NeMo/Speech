@@ -77,6 +77,49 @@ def _updates(optimizer: Muon) -> Dict[int, str]:
     return {id(param): 'muon' if 'momentum_buffer' in state else 'adamw' for param, state in optimizer.state.items()}
 
 
+def _free_port() -> int:
+    import socket
+
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
+def _sharded_worker(rank: int, world_size: int, port: int) -> None:
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import Shard, distribute_tensor
+
+    dist.init_process_group('gloo', init_method=f'tcp://127.0.0.1:{port}', rank=rank, world_size=world_size)
+    try:
+        mesh = init_device_mesh('cpu', (world_size,))
+        generator = torch.Generator().manual_seed(0)
+        full = torch.randn(3 * DIM, DIM, generator=generator)
+        grad = torch.randn(3 * DIM, DIM, generator=generator)
+        for foreach in (True, False):
+            sharded = torch.nn.Parameter(distribute_tensor(full.clone(), mesh, [Shard(0)]))
+            plain = torch.nn.Parameter(full.clone())
+            with pytest.raises(ValueError, match='does not support sharded DTensor parameters'):
+                Muon([{'params': [sharded], 'param_axes': FUSED_AXES}], split_blocks=True, foreach=foreach)
+            optimizer = Muon([{'params': [plain], 'param_axes': FUSED_AXES}], split_blocks=True, foreach=foreach)
+            with pytest.raises(ValueError, match='does not support sharded DTensor parameters'):
+                optimizer.add_param_group({'params': [sharded], 'param_axes': FUSED_AXES})
+            assert len(optimizer.param_groups) == 1
+            # without split_blocks the declared axes select a sharded parameter by role, as one whole matrix
+            options = dict(select_by_role=True, foreach=foreach, lr=0.05)
+            optimizers = [
+                Muon([{'params': [param], 'param_axes': FUSED_AXES}], **options) for param in (sharded, plain)
+            ]
+            sharded.grad = distribute_tensor(grad.clone(), mesh, [Shard(0)])
+            plain.grad = grad.clone()
+            for optimizer in optimizers:
+                optimizer.step()
+            assert torch.allclose(sharded.detach().full_tensor(), plain.detach(), atol=1e-6)
+            assert not torch.equal(plain.detach(), full)
+    finally:
+        dist.destroy_process_group()
+
+
 class TestParamAxes:
     @pytest.mark.unit
     def test_check_returns_nested_tuples(self):
@@ -445,6 +488,11 @@ class TestMuonParamAxes:
     def test_config_dataclass(self):
         params = config.MuonParams(lr=0.02)
         assert (params.split_blocks, params.select_by_role) == (False, False)
+
+    @pytest.mark.unit
+    def test_split_blocks_refuses_sharded_parameters(self):
+        # FSDP2-style sharding over two CPU ranks; the declared axes still select a sharded parameter by role
+        torch.multiprocessing.spawn(_sharded_worker, args=(2, _free_port()), nprocs=2, join=True)
 
     @pytest.mark.unit
     def test_loaded_state_keeps_the_execution_options(self):

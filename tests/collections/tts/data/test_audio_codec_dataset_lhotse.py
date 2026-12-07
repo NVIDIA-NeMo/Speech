@@ -22,10 +22,11 @@ import pytest
 import soundfile as sf
 import torch
 from lhotse import CutSet
-from lhotse.dataset import SimpleCutSampler
+from lhotse.dataset import DynamicCutSampler
 from torchdata.stateful_dataloader import StatefulDataLoader
 
 from nemo.collections.tts.data.audio_codec_dataset_lhotse import AudioCodecLhotseDataset
+from tests.collections.common.lhotse_indexed import as_indexed_cutset
 
 
 SOURCE_SAMPLE_RATE = 16000
@@ -209,10 +210,13 @@ class TestAudioCodecLhotseDataset:
         assert not torch.equal(first, second)
 
     @pytest.mark.unit
-    def test_stateful_dataloader_resume_reproduces_segments(self, cutset):
+    def test_stateful_dataloader_resume_reproduces_segments(self, cutset, tmp_path):
+        # Lhotse checkpoints samplers only over indexed lazy inputs.
+        indexed_cutset = as_indexed_cutset(cutset, tmp_path)
+
         def make_loader():
             dataset = _checkpointed_dataset()
-            sampler = SimpleCutSampler(cutset, max_cuts=1, shuffle=True, seed=0)
+            sampler = DynamicCutSampler(indexed_cutset, max_cuts=1, shuffle=True, seed=0)
             return StatefulDataLoader(dataset, sampler=sampler, batch_size=None, num_workers=0)
 
         torch.manual_seed(0)

@@ -247,7 +247,7 @@ class MuonParams(OptimizerParams):
         nesterov: apply the momentum buffer in Nesterov form
         ns_steps: number of Newton-Schulz iterations
         weight_decay: decoupled weight decay
-        scale_mode: shape factor of the orthogonalized update, ``'fan_in'``, ``'fan_out'`` or ``'none'``
+        scale_mode: shape factor of the orthogonalized update, ``'fan_in'``, ``'fan_out'``, ``'rms'`` or ``'none'``
         adam_betas: coefficients of the AdamW moving averages
         adam_eps: term added to the AdamW denominator
         adam_lr_ratio: the AdamW learning rate is ``lr * adam_lr_ratio``

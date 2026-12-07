@@ -2022,6 +2022,13 @@ audio payload, configure:
 **Filtering.** ``max_cer``, ``min_context_speaker_similarity``, ``keep``,
 ``custom_field_filter``.
 
+The length and quality filters (``min_duration``, ``max_duration``, ``min_tps``, ``max_tps``,
+``filter_duration_bins``, ``min_tokens``, ``max_tokens``, ``min_tpt``, ``max_tpt``, ``keep``, ``max_cer``,
+``min_context_speaker_similarity`` and the speaker exclusion) see the cuts before noise mixing,
+so a cut they drop is never mixed.
+The cut transforms ``perturb_speed``, ``truncate_duration``, ``cut_into_windows_duration`` and ``pad_min_duration``
+change durations; when any of them is enabled, the filters run after the transforms and after noise mixing.
+
 ``custom_field_filter`` selects examples by their custom fields (``cut.custom``).
 For a mixed cut, each field comes from the first unmuted data track that has it,
 as with attribute access on the cut (``cut.verified``),
@@ -2102,8 +2109,8 @@ How ``custom_field_filter`` relates to the other ways to drop examples by their 
   so a corrupt member still raises there unless ``fault_tolerant_audio_loading`` is set.
 * ``keep`` applies the same equality rule to the fixed cut field ``validation_status``,
   but the two options are not interchangeable.
-  ``keep`` looks at mono cuts only and runs later in the pipeline, after padding with ``pad_min_duration``,
-  which turns a short cut into a mixed cut that ``keep`` lets pass.
+  ``keep`` looks at mono cuts only and runs later in the pipeline.
+  With ``pad_min_duration`` it runs after padding, which turns a short cut into a mixed cut that ``keep`` lets pass.
   ``custom_field_filter: {validation_status: pass}`` runs first and also covers mixed cuts and text examples,
   so it drops such a cut.
 * ``max_cer`` and ``min_context_speaker_similarity`` read fields of the first supervision,

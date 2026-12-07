@@ -984,6 +984,12 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
                 tokenizer = TokenizerWrapper(tokenizer)
             cuts = cuts.map(partial(tokenize, tokenizer=tokenizer), apply_fn=None)
 
+    # Filters see clean cuts: Lhotse's noise mixer cannot mix a cut shorter than 50 ms, and several filters skip
+    # mixed cuts. Cut transforms below change durations, so with any of them enabled the filters stay after them.
+    filter_before_augmentation = not _cut_transforms_enabled(config)
+    if filter_before_augmentation:
+        cuts = _filter_cuts(cuts, config, tokenizer, audio_token_estimator)
+
     # 2. Optional augmentations.
     # 2.a. Noise mixing.
     if config.noise_path is not None:
@@ -1045,41 +1051,8 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
     if config.pad_min_duration is not None:
         cuts = cuts.pad(duration=config.pad_min_duration, direction=config.pad_direction, preserve_id=True)
 
-    # Duration filtering, same as native NeMo dataloaders.
-    # We can filter after the augmentations because they are applied only when calling load_audio().
-    cuts = cuts.filter(DurationFilter(config.min_duration, config.max_duration))
-    cuts = cuts.filter(
-        TokenCountFilter(
-            config.min_tokens,
-            config.max_tokens,
-            measure_total_length=config.measure_total_length,
-            audio_token_estimator=audio_token_estimator,
-        )
-    )
-
-    # validation status filtering
-    cuts = cuts.filter(ValidationStatusFilter(config.keep))
-    # Exclude cuts that contain known test speakers.
-    cuts = cuts.filter(
-        SpeakerFilter(
-            resolve_excluded_speaker_ids(config.excluded_speaker_ids), speaker_fields=config.speaker_filter_fields
-        )
-    )
-    # CER filtering, same as native NeMo dataloaders.
-    cuts = cuts.filter(CERFilter(config.max_cer))
-    # Context speaker similarity filtering, same as native NeMo dataloaders.
-    cuts = cuts.filter(ContextSpeakerSimilarityFilter(config.min_context_speaker_similarity))
-
-    if tokenizer is not None and config.pretokenize:
-        cuts = cuts.filter(TokenPerSecondFilter(config.min_tps, config.max_tps))
-        cuts = cuts.filter(TokenPerTokenFilter(config.min_tpt, config.max_tpt))
-    if config.filter_duration_bins is not None:
-        cuts = cuts.filter(
-            DurationTokenBinsFilter(
-                config.filter_duration_bins,
-                max_tps=config.max_tps if isinstance(config.max_tps, Sequence) else None,
-            )
-        )
+    if not filter_before_augmentation:
+        cuts = _filter_cuts(cuts, config, tokenizer, audio_token_estimator)
 
     # Select the strategy customizing Lhotse sampler behaviour.
     # Provides support for dynamic batch sizes, multimodal dataloading, 2D bucketing, etc.
@@ -1784,3 +1757,52 @@ class _StreamingNoise(IteratorNode):
 
     def __iter__(self):
         yield from self.source
+
+
+def _cut_transforms_enabled(config: DictConfig) -> bool:
+    """Whether the config enables a cut transform that changes cut durations or supervisions."""
+    return bool(
+        config.perturb_speed
+        or config.truncate_duration is not None
+        or config.cut_into_windows_duration is not None
+        or config.pad_min_duration is not None
+    )
+
+
+def _filter_cuts(cuts: CutSet, config: DictConfig, tokenizer, audio_token_estimator) -> CutSet:
+    """Apply the length, quality and speaker filters of the config."""
+    # Duration filtering, same as native NeMo dataloaders.
+    cuts = cuts.filter(DurationFilter(config.min_duration, config.max_duration))
+    cuts = cuts.filter(
+        TokenCountFilter(
+            config.min_tokens,
+            config.max_tokens,
+            measure_total_length=config.measure_total_length,
+            audio_token_estimator=audio_token_estimator,
+        )
+    )
+
+    # validation status filtering
+    cuts = cuts.filter(ValidationStatusFilter(config.keep))
+    # Exclude cuts that contain known test speakers.
+    cuts = cuts.filter(
+        SpeakerFilter(
+            resolve_excluded_speaker_ids(config.excluded_speaker_ids), speaker_fields=config.speaker_filter_fields
+        )
+    )
+    # CER filtering, same as native NeMo dataloaders.
+    cuts = cuts.filter(CERFilter(config.max_cer))
+    # Context speaker similarity filtering, same as native NeMo dataloaders.
+    cuts = cuts.filter(ContextSpeakerSimilarityFilter(config.min_context_speaker_similarity))
+
+    if tokenizer is not None and config.pretokenize:
+        cuts = cuts.filter(TokenPerSecondFilter(config.min_tps, config.max_tps))
+        cuts = cuts.filter(TokenPerTokenFilter(config.min_tpt, config.max_tpt))
+    if config.filter_duration_bins is not None:
+        cuts = cuts.filter(
+            DurationTokenBinsFilter(
+                config.filter_duration_bins,
+                max_tps=config.max_tps if isinstance(config.max_tps, Sequence) else None,
+            )
+        )
+    return cuts

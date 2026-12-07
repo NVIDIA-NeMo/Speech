@@ -29,6 +29,7 @@ from lhotse.dataset import RoundRobinSampler, ZipSampler
 from lhotse.shar import JsonlShardWriter
 from lhotse.testing.dummies import dummy_recording
 from lhotse.testing.random import deterministic_rng
+from lhotse.utils import fastcopy
 from omegaconf import OmegaConf
 
 from nemo.collections.common.data.lhotse import cutset as cutset_module
@@ -2215,6 +2216,108 @@ def test_dataloader_with_noise_cut_ids_are_deterministic_across_resume(tmp_path:
     dl.load_state_dict(state)
     rest = [batch_ids(b) for b in dl]
     assert first + rest == ref
+
+
+def _write_cuts_with_short_and_failed_cut(tmp_path: Path, indexed: bool = False) -> Path:
+    """Ten 1 s cuts plus a 20 ms cut ("short") and a 1 s cut with validation_status "fail" ("failed")."""
+    from lhotse.testing.dummies import DummyManifest
+
+    cuts = DummyManifest(CutSet, begin_id=0, end_id=11, with_data=True)
+    for c in cuts:
+        c.features = None
+        c.custom = None
+        c.supervisions[0].custom = None
+    cuts = cuts.save_audios(tmp_path / "audio").to_eager()
+    short = cuts[0].truncate(duration=0.02).with_id("short")
+    failed = fastcopy(cuts[1], id="failed", custom={"validation_status": "fail"})
+    cuts = CutSet([short, failed, *cuts.subset(last=9)])
+    cuts_path = tmp_path / "cuts.jsonl"
+    cuts.to_file(cuts_path)
+    if indexed:
+        from lhotse.indexing import create_jsonl_index
+
+        create_jsonl_index(cuts_path)
+    return cuts_path
+
+
+@pytest.mark.unit
+def test_dataloader_with_noise_filters_cuts_before_mixing(tmp_path: Path):
+    # Noise mixing a cut shorter than 50 ms fails inside Lhotse's mixer.
+    # The filters run first, so such a cut and a cut failing `keep` are dropped instead.
+    cuts_path = _write_cuts_with_short_and_failed_cut(tmp_path)
+    config = OmegaConf.create(
+        {
+            "cuts_path": str(cuts_path),
+            "noise_path": str(cuts_path),
+            "noise_mix_prob": 1.0,
+            "noise_snr": [-5.0, 5.0],
+            "min_duration": 0.1,
+            "batch_size": 3,
+            "seed": 0,
+            "shard_seed": 0,
+            "force_finite": True,
+        }
+    )
+    dl = get_lhotse_dataloader_from_config(config=config, global_rank=0, world_size=1, dataset=Identity())
+    cuts = [c for batch in dl for c in batch]
+    assert all(isinstance(c, MixedCut) for c in cuts)
+    assert sorted(c.id for c in cuts) == sorted(f"dummy-mono-cut-{i:04d}" for i in range(2, 11))
+
+
+@pytest.mark.unit
+def test_dataloader_with_noise_filters_cuts_before_mixing_stateful_resume(tmp_path: Path):
+    cuts_path = _write_cuts_with_short_and_failed_cut(tmp_path, indexed=True)
+    config = OmegaConf.create(
+        {
+            "input_cfg": [{"type": "lhotse", "cuts_path": str(cuts_path)}],
+            "noise_path": str(cuts_path),
+            "noise_mix_prob": 1.0,
+            "noise_snr": [-5.0, 5.0],
+            "min_duration": 0.1,
+            "batch_size": 3,
+            "seed": 0,
+            "shard_seed": 0,
+            "force_finite": True,
+            "force_iterable_dataset": True,
+            "use_stateful_dataloader": True,
+            "indexed": True,
+        }
+    )
+
+    def make_dl():
+        return get_lhotse_dataloader_from_config(config=config, global_rank=0, world_size=1, dataset=Identity())
+
+    ref = [[c.id for c in b] for b in make_dl()]
+    assert sorted(cid for b in ref for cid in b) == sorted(f"dummy-mono-cut-{i:04d}" for i in range(2, 11))
+
+    dl = make_dl()
+    it = iter(dl)
+    first = [[c.id for c in next(it)]]
+    state = dl.state_dict()
+    dl = make_dl()
+    dl.load_state_dict(state)
+    assert first + [[c.id for c in b] for b in dl] == ref
+
+
+@pytest.mark.unit
+def test_dataloader_with_noise_and_padding_keeps_filters_after_padding(tmp_path: Path):
+    # Padding changes durations, so the filters stay after it: the 20 ms cut is padded to 1 s and kept.
+    cuts_path = _write_cuts_with_short_and_failed_cut(tmp_path)
+    config = OmegaConf.create(
+        {
+            "cuts_path": str(cuts_path),
+            "pad_min_duration": 1.0,
+            "min_duration": 0.1,
+            "batch_size": 3,
+            "seed": 0,
+            "shard_seed": 0,
+            "force_finite": True,
+        }
+    )
+    dl = get_lhotse_dataloader_from_config(config=config, global_rank=0, world_size=1, dataset=Identity())
+    cuts = {c.id: c for batch in dl for c in batch}
+    assert "short" in cuts
+    assert cuts["short"].duration == pytest.approx(1.0)
 
 
 def test_dataloader_with_synth_rir(cutset_path: Path):

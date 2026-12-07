@@ -1301,8 +1301,8 @@ The :ref:`unified streaming and offline transducer <Unified-RNNT_model>`
 (``EncDecUnifiedRNNTBPEModel``) trains one set of weights for both decoding modes. It requires a
 :ref:`StreamingTransformerEncoder <streaming-transformer-encoder-api>`; when the streaming view is
 trained the encoder must use ``att_context_style: chunked_limited``, and its ``att_context_size``
-pairs are the streaming contexts sampled per batch. The offline view runs the same encoder with full
-attention.
+pairs (or ``unified.streaming_contexts``, below) are the streaming contexts sampled per batch. The
+offline view runs the same encoder with full attention.
 
 Both views come from one preprocessor pass, so the preprocessor must not normalize
 (``normalize: "NA"``): the model normalizes the offline view itself and leaves the streaming view
@@ -1326,6 +1326,16 @@ raw, which is what a live stream delivers. The loss and WER are computed per vie
       offline_feature_normalize: per_feature
       share_spec_augment: true          # mask both views of a dual step identically
       val_chunk_sizes: [1]              # extra streaming chunk sizes (encoder frames) to validate at
+      streaming_contexts:               # shorthand for encoder.att_context_size, in encoder frames
+        left: 56
+        chunk_sizes: [14, 7, 4, 2, 1]
+
+``streaming_contexts`` gives every chunk size the same left context and writes the pairs to
+``encoder.att_context_size`` as ``[left, chunk - 1]``. The example expands to
+``[[56, 13], [56, 6], [56, 3], [56, 1], [56, 0]]``; the first chunk size is the inference default.
+Inference tools such as ``set_default_att_context_size`` and the ``att_context_size`` script option
+still take the pair, for example ``[56, 3]`` for a chunk of 4 frames. Setting both forms raises unless
+they agree.
 
 * ``dual`` runs both views in every step. Their encoder outputs are stacked into one double batch,
   so the joint and the loss run once over both views.

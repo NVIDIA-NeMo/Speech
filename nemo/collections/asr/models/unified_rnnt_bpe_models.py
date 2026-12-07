@@ -35,7 +35,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 from lightning.pytorch import Trainer
-from omegaconf import DictConfig, ListConfig
+from omegaconf import DictConfig, ListConfig, OmegaConf, open_dict
 
 from nemo.collections.asr.data.audio_to_text_dali import DALIOutputs
 from nemo.collections.asr.models.rnnt_bpe_models import EncDecRNNTBPEModel
@@ -81,10 +81,13 @@ class EncDecUnifiedRNNTBPEModel(LanguageConditionedModelMixin, EncDecRNNTBPEMode
             offline_feature_normalize: per_feature
             share_spec_augment: true          # mask both views of a dual step identically
             val_chunk_sizes: []               # extra streaming chunk sizes (encoder frames) to report at validation
+            streaming_contexts: null          # e.g. {left: 56, chunk_sizes: [14, 7, 4, 2, 1]}, in encoder frames
 
     The encoder must be a :class:`~nemo.collections.asr.modules.transformer_encoder.StreamingTransformerEncoder`.
     When the streaming mode is enabled it must use ``att_context_style: chunked_limited``; its ``att_context_size``
     pairs are the streaming contexts sampled in training. The offline view runs the same encoder with full attention.
+    ``unified.streaming_contexts`` is a shorthand for those pairs: each chunk size becomes ``[left, chunk - 1]``, and
+    the first one is the inference default.
 
     ``hybrid`` costs what a plain RNN-T step costs. Drawing the offline view with probability alpha has the same
     expected gradient as dual's convex combination, so a hybrid run is a drop-in pre-training stage for a dual
@@ -98,6 +101,7 @@ class EncDecUnifiedRNNTBPEModel(LanguageConditionedModelMixin, EncDecRNNTBPEMode
     """
 
     def __init__(self, cfg: DictConfig, trainer: Trainer = None):
+        _expand_streaming_contexts(cfg)
         super().__init__(cfg=cfg, trainer=trainer)
 
         unified = self.cfg.get('unified') or {}
@@ -586,6 +590,42 @@ class EncDecUnifiedRNNTBPEModel(LanguageConditionedModelMixin, EncDecRNNTBPEMode
             denom = torch.stack([x[f'{name}_denom'] for x in outputs]).sum()
             tensorboard_logs[f'{prefix}_wer' if key is None else f'{prefix}_wer_{key}'] = num.float() / denom
         return {**logs, 'log': tensorboard_logs}
+
+
+def _expand_streaming_contexts(cfg: DictConfig) -> None:
+    """Write ``unified.streaming_contexts`` to ``encoder.att_context_size`` as ``[left, chunk - 1]`` pairs.
+
+    A config may give both only if they agree, which is how a saved model's config reads back.
+    """
+    contexts = (cfg.get('unified') or {}).get('streaming_contexts')
+    if contexts is None:
+        return
+    unknown = set(contexts.keys()) - {'left', 'chunk_sizes'}
+    if unknown or 'left' not in contexts or not contexts.get('chunk_sizes'):
+        raise ValueError(
+            "unified.streaming_contexts must be {left: <frames>, chunk_sizes: [<frames>, ...]}, "
+            f"got {OmegaConf.to_container(contexts) if isinstance(contexts, DictConfig) else contexts}."
+        )
+    left = int(contexts['left'])
+    chunk_sizes = [int(chunk) for chunk in contexts['chunk_sizes']]
+    if left < 0 or any(chunk < 1 for chunk in chunk_sizes):
+        raise ValueError(
+            f"unified.streaming_contexts needs left >= 0 and chunk sizes >= 1, got left={left}, "
+            f"chunk_sizes={chunk_sizes}."
+        )
+    pairs = [[left, chunk - 1] for chunk in chunk_sizes]
+    configured = cfg.encoder.get('att_context_size')
+    if configured is not None:
+        configured = OmegaConf.to_container(configured) if isinstance(configured, ListConfig) else configured
+        if configured and not isinstance(configured[0], (list, tuple)):
+            configured = [configured]
+        if [[int(v) for v in pair] for pair in configured] != pairs:
+            raise ValueError(
+                f"unified.streaming_contexts expands to encoder.att_context_size={pairs}, but the encoder sets "
+                f"{configured}. Set only one of them."
+            )
+    with open_dict(cfg):
+        cfg.encoder.att_context_size = pairs
 
 
 def _unpack_batch(batch):

@@ -2,7 +2,7 @@
 # both cache-aware streaming and offline decoding.
 #
 # The encoder, prediction network and joint are shared. Streaming and offline are two views of the same network:
-#   streaming: chunked_limited attention, one encoder.att_context_size pair sampled per batch, raw features
+#   streaming: chunked_limited attention, one unified.streaming_contexts chunk size sampled per batch, raw features
 #   offline:   full attention, per-utterance feature normalization applied by the model
 # The encoder is also conditioned on the utterance language (see model_defaults.language_dictionary), with the
 # language-agnostic 'auto' prompt mixed into training so one model serves both cases.
@@ -114,6 +114,12 @@ model:
 
   unified:
     mode: dual # streaming | offline | dual | hybrid
+    # Streaming contexts in encoder frames: every chunk size sees `left` frames of history. One is sampled per
+    # streaming batch; the first is the inference default (switch it with encoder.set_default_att_context_size,
+    # which takes the [left, chunk - 1] pair, e.g. [56, 3] for chunk 4).
+    streaming_contexts:
+      left: 56
+      chunk_sizes: [14, 7, 4, 2, 1]
     # dual: both views every step, loss = (1 - offline_loss_weight) * streaming + offline_loss_weight * offline
     #   + consistency_loss_weight * consistency.
     # hybrid: one view per step, offline with probability offline_mode_prob (null: offline_loss_weight). It costs
@@ -130,7 +136,7 @@ model:
     offline_feature_normalize: per_feature
     share_spec_augment: true # mask both views of a dual step identically
     # Extra streaming chunk sizes (encoder frames) to validate at, each logged as val_wer_streaming_c<chunk>.
-    # Streaming validation otherwise runs only at the first encoder.att_context_size pair.
+    # Streaming validation otherwise runs only at the first of streaming_contexts.chunk_sizes.
     val_chunk_sizes: [1]
 
   train_ds:
@@ -230,10 +236,8 @@ model:
     rope_base: 10000.0
     rotary_fraction: 1.0
     pos_emb_max_len: 5000
-    # Streaming contexts [left, right] in encoder frames; under chunked_limited the chunk is right + 1 frames. One pair
-    # is sampled per streaming batch; the first is the inference default (switch it with set_default_att_context_size).
-    # The offline view runs with full attention whatever is set here.
-    att_context_size: [[56, 13], [56, 6], [56, 3], [56, 1], [56, 0]]
+    # The streaming contexts come from model.unified.streaming_contexts, which writes them here as [left, chunk - 1]
+    # pairs. The offline view runs with full attention.
     att_context_style: chunked_limited
     pre_encode_cache_size: ${model.encoder.subsampling_factor}
     # Language conditioning: a learned per-language bias on the encoder output, initialized to zero. num_languages must

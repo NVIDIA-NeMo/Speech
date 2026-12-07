@@ -1983,3 +1983,185 @@ class TestFinalNorm:
         torch.testing.assert_close(
             normalized.final_norm(streamed_raw.transpose(1, 2)).transpose(1, 2), streamed_normalized
         )
+
+
+class TestStreamingTransformerEncoderLanguageConditioning:
+    """Opt-in output language bias and per-call attention context of ``StreamingTransformerEncoder``."""
+
+    LANGUAGE_KEYS = {"language_embedding.weight", "output_language_proj.weight", "output_language_proj.bias"}
+
+    @staticmethod
+    def _encoder(num_languages=0, auto_language_id=None, **kwargs):
+        torch.manual_seed(0)
+        config = {
+            "feat_in": 32,
+            "d_model": 64,
+            "n_heads": 4,
+            "n_layers": 2,
+            "drop_rate": 0.0,
+            "dropout_pre_encoder": 0.0,
+            "dropout_emb": 0.0,
+            "self_attention_model": "rope",
+            "subsampling_factor": 4,
+            "att_context_style": "chunked_limited",
+            "att_context_size": [[8, 3], [8, 1]],
+        }
+        config.update(kwargs)
+        return StreamingTransformerEncoder(num_languages=num_languages, auto_language_id=auto_language_id, **config)
+
+    @classmethod
+    def _conditioned(cls, **kwargs):
+        enc = cls._encoder(num_languages=6, auto_language_id=5, language_embed_dim=16, **kwargs)
+        with torch.no_grad():
+            enc.output_language_proj.weight.normal_()
+            enc.output_language_proj.bias.normal_()
+        return enc.eval()
+
+    @pytest.mark.unit
+    def test_disabled_by_default_and_state_dict_unchanged(self):
+        enc = self._encoder()
+        assert not enc.use_language_conditioning
+        assert enc.output_language_proj is None
+        assert not self.LANGUAGE_KEYS & set(enc.state_dict())
+        x = torch.randn(1, 32, 32)
+        with pytest.raises(ValueError, match="no language conditioning"):
+            enc(audio_signal=x, length=torch.tensor([32]), language_ids=torch.tensor([0]))
+        with pytest.raises(ValueError, match="no language conditioning"):
+            enc.set_inference_language(0)
+
+    @pytest.mark.unit
+    def test_zero_initialized_conditioning_is_identity(self):
+        plain = self._encoder().eval()
+        conditioned = self._encoder(num_languages=6, auto_language_id=5).eval()
+        assert self.LANGUAGE_KEYS <= set(conditioned.state_dict())
+        missing, unexpected = conditioned.load_state_dict(plain.state_dict(), strict=False)
+        assert set(missing) == self.LANGUAGE_KEYS and not unexpected
+
+        x = torch.randn(2, 32, 32)
+        lengths = torch.tensor([32, 24])
+        with torch.no_grad():
+            expected, _ = plain(audio_signal=x, length=lengths)
+            out, _ = conditioned(audio_signal=x, length=lengths, language_ids=torch.tensor([0, 3]))
+        torch.testing.assert_close(out, expected)
+
+    @pytest.mark.unit
+    def test_language_bias_is_added_per_sample(self):
+        enc = self._conditioned()
+        x = torch.randn(1, 32, 32).expand(2, -1, -1)
+        lengths = torch.tensor([32, 32])
+        language_ids = torch.tensor([1, 4])
+        with torch.no_grad():
+            out, _ = enc(audio_signal=x, length=lengths, language_ids=language_ids)
+            bias = enc.output_language_proj(enc.language_embedding(language_ids))
+            unbiased = out - bias.unsqueeze(-1)
+        torch.testing.assert_close(unbiased[0], unbiased[1])
+        assert not torch.allclose(out[0], out[1])
+
+    @pytest.mark.unit
+    def test_missing_language_ids_use_inference_language_then_auto(self):
+        enc = self._conditioned()
+        x = torch.randn(1, 32, 32)
+        lengths = torch.tensor([32])
+        with torch.no_grad():
+            auto, _ = enc(audio_signal=x, length=lengths, language_ids=torch.tensor([5]))
+            german, _ = enc(audio_signal=x, length=lengths, language_ids=torch.tensor([2]))
+            torch.testing.assert_close(enc(audio_signal=x, length=lengths)[0], auto)
+            enc.set_inference_language(2)
+            torch.testing.assert_close(enc(audio_signal=x, length=lengths)[0], german)
+            enc.set_inference_language(None)
+            torch.testing.assert_close(enc(audio_signal=x, length=lengths)[0], auto)
+
+    @pytest.mark.unit
+    def test_invalid_language_ids_raise(self):
+        enc = self._conditioned()
+        x = torch.randn(2, 32, 32)
+        lengths = torch.tensor([32, 32])
+        with pytest.raises(ValueError, match="must be in"):
+            enc(audio_signal=x, length=lengths, language_ids=torch.tensor([0, 6]))
+        with pytest.raises(ValueError, match="one entry per batch element"):
+            enc(audio_signal=x, length=lengths, language_ids=torch.tensor([0]))
+        with pytest.raises(ValueError, match="must be in"):
+            enc.set_inference_language(-1)
+
+    @pytest.mark.unit
+    def test_invalid_language_configuration_raises(self):
+        with pytest.raises(ValueError, match="auto_language_id is required"):
+            self._encoder(num_languages=6)
+        with pytest.raises(ValueError, match="num_languages=0"):
+            self._encoder(auto_language_id=0)
+        with pytest.raises(ValueError, match="auto_language_id must be in"):
+            self._encoder(num_languages=6, auto_language_id=6)
+
+    @pytest.mark.unit
+    def test_streaming_matches_full_forward_with_language(self):
+        enc = self._conditioned()
+        enc.set_inference_language(3)
+        chunk, n_chunks = 4, 5
+        x = torch.randn(1, 32, chunk * 4 * n_chunks)
+        with torch.no_grad():
+            full, _ = enc(audio_signal=x, length=torch.tensor([x.shape[2]]), language_ids=torch.tensor([3]))
+            streamed, _ = TestStreamingTransformerEncoder._stream_sequence(enc, x, chunk * 4, n_chunks, 1, False)
+        torch.testing.assert_close(streamed, full, rtol=1e-5, atol=1e-5)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("sam", ["rope", "rel_pos"])
+    def test_whole_utterance_stream_step_matches_streaming(self, sam):
+        """``compare_vs_offline`` feeds a whole utterance through the stream step without a cache."""
+        enc = self._conditioned(self_attention_model=sam)
+        enc.set_inference_language(3)
+        chunk, n_chunks = 4, 5
+        x = torch.randn(2, 32, chunk * 4 * n_chunks)
+        lengths = torch.tensor([x.shape[2]] * 2)
+        with torch.no_grad():
+            whole, whole_len, *_ = enc.cache_aware_stream_step(processed_signal=x, processed_signal_length=lengths)
+            streamed, _ = TestStreamingTransformerEncoder._stream_sequence(enc, x, chunk * 4, n_chunks, 2, False)
+            enc.train()
+            whole_train, *_ = enc.cache_aware_stream_step(processed_signal=x, processed_signal_length=lengths)
+        torch.testing.assert_close(whole, streamed, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(whole_train, whole)
+        assert whole_len.tolist() == [chunk * n_chunks] * 2
+
+    @pytest.mark.unit
+    def test_export_forward_bakes_inference_language(self):
+        enc = self._conditioned()
+        enc.set_inference_language(1)
+        x = torch.randn(2, 32, 32)
+        lengths = torch.tensor([32, 20])
+        with torch.no_grad():
+            expected, _ = enc(audio_signal=x, length=lengths, language_ids=torch.tensor([1, 1]))
+            exported, _ = enc.forward_for_export(x, lengths)
+        torch.testing.assert_close(exported, expected)
+
+    @pytest.mark.unit
+    def test_sequence_packed_forward_rejects_language_conditioning(self):
+        enc = self._conditioned()
+        with pytest.raises(NotImplementedError, match="language conditioning"):
+            enc.forward_sequence_packed(torch.randn(1, 32, 32), torch.tensor([32]))
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("training", [False, True])
+    def test_per_call_att_context_size_overrides_configured_context(self, training):
+        enc = self._encoder()
+        reference = self._encoder()
+        reference.load_state_dict(enc.state_dict())
+        reference.eval()
+        enc.train(training)
+        x = torch.randn(2, 32, 64)
+        lengths = torch.tensor([64, 40])
+        with torch.no_grad():
+            reference.set_default_att_context_size([-1, -1])
+            full, _ = reference(audio_signal=x, length=lengths)
+            reference.set_default_att_context_size([8, 1])
+            chunked, _ = reference(audio_signal=x, length=lengths)
+            out_full, _ = enc(audio_signal=x, length=lengths, att_context_size=[-1, -1])
+            out_chunked, _ = enc(audio_signal=x, length=lengths, att_context_size=[8, 1])
+        torch.testing.assert_close(out_full, full)
+        torch.testing.assert_close(out_chunked, chunked)
+        assert enc._att_context_size_override is None
+        assert enc.att_context_size == [8, 3]
+
+    @pytest.mark.unit
+    def test_per_call_att_context_size_must_be_a_pair(self):
+        enc = self._encoder()
+        with pytest.raises(ValueError, match="pair"):
+            enc(audio_signal=torch.randn(1, 32, 32), length=torch.tensor([32]), att_context_size=[8, 1, 0])

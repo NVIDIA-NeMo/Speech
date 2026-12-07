@@ -105,13 +105,13 @@ def test_buffered_wrappers_compile_the_whole_encoder_after_the_post_init(compile
 
 @pytest.mark.unit
 @pytest.mark.parametrize("wrapper_class", CACHE_AWARE)
-def test_cache_aware_wrappers_compile_the_encoder_body_with_dynamic_batch(compile_calls, tmp_path, wrapper_class):
+def test_cache_aware_wrappers_compile_the_encoder_body(compile_calls, tmp_path, wrapper_class):
     wrapper = _build(wrapper_class, EVENTS, compile_encoder=True, compile_cache_dir=str(tmp_path / "cache"))
 
     assert EVENTS == ["load_model", "post_init", "compile"]
     assert len(compile_calls) == 1
     assert compile_calls[0]["target"].__func__ is _Encoder.forward_internal  # the body, not the whole encoder
-    assert compile_calls[0]["kwargs"] == {"dynamic": True}
+    assert compile_calls[0]["kwargs"] == {}  # nothing is added in the code, dynamic comes from the config
     assert compile_calls[0]["cache_dir"] == str(tmp_path / "cache")
     assert isinstance(wrapper.asr_model.encoder, _Encoder)
 
@@ -163,17 +163,12 @@ def test_buffered_wrappers_pass_the_compile_kwargs_unchanged(compile_calls, wrap
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "kwargs, expected",
-    [
-        ({"mode": "reduce-overhead"}, {"dynamic": True, "mode": "reduce-overhead"}),
-        ({"dynamic": False, "fullgraph": True}, {"dynamic": False, "fullgraph": True}),
-    ],
-)
-def test_cache_aware_body_keeps_dynamic_batch_unless_the_compile_kwargs_override_it(compile_calls, kwargs, expected):
-    _build(CacheAwareRNNTInferenceWrapper, EVENTS, compile_encoder=True, compile_kwargs=kwargs)
+@pytest.mark.parametrize("wrapper_class", CACHE_AWARE)
+def test_cache_aware_wrappers_pass_the_compile_kwargs_unchanged(compile_calls, wrapper_class):
+    kwargs = {"dynamic": True, "mode": "reduce-overhead"}
+    _build(wrapper_class, EVENTS, compile_encoder=True, compile_kwargs=kwargs)
 
-    assert [call["kwargs"] for call in compile_calls] == [expected]
+    assert [call["kwargs"] for call in compile_calls] == [{"dynamic": True, "mode": "reduce-overhead"}]
 
 
 @pytest.mark.unit
@@ -313,9 +308,38 @@ def test_builder_leaves_the_options_out_when_compile_is_off(monkeypatch):
 
     monkeypatch.setattr("nemo.collections.asr.inference.factory.base_builder.CTCInferenceWrapper", _Wrapper)
 
-    BaseBuilder._build_asr(_builder_cfg("ctc", "buffered", compile_kwargs=None), decoding_cfg=None)
+    # compile_kwargs alone is not an error: the cache-aware configs ship it with compile_encoder off
+    BaseBuilder._build_asr(_builder_cfg("ctc", "buffered", compile_kwargs={"dynamic": True}), decoding_cfg=None)
 
     assert not {"compile_encoder", "compile_cache_dir", "compile_kwargs"} & set(seen)
+
+
+CONFIG_DIR = os.path.join(os.path.dirname(__file__), *[".."] * 4, "examples", "asr", "conf", "asr_streaming_inference")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "config_name, wrapper_name, expected",
+    [
+        ("cache_aware_ctc.yaml", "CacheAwareCTCInferenceWrapper", {"dynamic": True}),
+        ("cache_aware_rnnt.yaml", "CacheAwareRNNTInferenceWrapper", {"dynamic": True}),
+        ("buffered_ctc.yaml", "CTCInferenceWrapper", None),
+        ("buffered_rnnt.yaml", "RNNTInferenceWrapper", None),
+    ],
+)
+def test_shipped_configs_compile_the_cache_aware_encoder_for_a_changing_batch(
+    monkeypatch, config_name, wrapper_name, expected
+):
+    seen = {}
+    monkeypatch.setattr(
+        f"nemo.collections.asr.inference.factory.base_builder.{wrapper_name}", lambda **kwargs: seen.update(kwargs)
+    )
+    cfg = OmegaConf.load(os.path.join(CONFIG_DIR, config_name))
+    cfg.asr.compile_encoder = True
+
+    BaseBuilder._build_asr(cfg, decoding_cfg=None)
+
+    assert seen.get("compile_kwargs") == expected
 
 
 @pytest.mark.unit

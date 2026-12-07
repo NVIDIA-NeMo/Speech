@@ -430,11 +430,12 @@ def set_compile_cache_dir(cache_dir: str) -> None:
 
 def compile_encoder_body(encoder, compile_kwargs: dict | None = None) -> None:
     """Compile the body of a cache-aware encoder with ``torch.compile``.
-    The batch size may change between calls; the feature length of a chunk must stay the same.
+    The feature length of a chunk must stay the same between calls.
     Args:
         encoder: The encoder whose ``forward_internal`` is replaced by the compiled one. Its streaming step must be
             the one of ``StreamingEncoder``, which runs ``forward_internal``.
-        compile_kwargs: (dict | None) Keyword arguments for ``torch.compile``. ``dynamic`` is true unless given here.
+        compile_kwargs: (dict | None) Keyword arguments for ``torch.compile``. Set ``dynamic`` to true when the
+            batch size changes between calls.
     """
     if not hasattr(encoder, "forward_internal"):
         raise ValueError("compile_encoder is set, but the encoder has no forward_internal to compile")
@@ -443,7 +444,7 @@ def compile_encoder_body(encoder, compile_kwargs: dict | None = None) -> None:
             f"compile_encoder is set, but the streaming step of {type(encoder).__name__} does not run "
             "forward_internal, so the compiled body would never be called"
         )
-    compiled = torch.compile(encoder.forward_internal, **{"dynamic": True, **(compile_kwargs or {})})
+    compiled = torch.compile(encoder.forward_internal, **(compile_kwargs or {}))
 
     def forward_internal(audio_signal, length, bypass_pre_encode=False, **kwargs):
         if not bypass_pre_encode:

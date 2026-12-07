@@ -134,10 +134,11 @@ class BaseBuilder:
                     "the encoder body that would be compiled"
                 )
             model_params["compile_encoder"] = True
+            # the configs ship compile_kwargs, so they are read only when the encoder is compiled
+            if cfg.asr.get("compile_kwargs", None):
+                model_params["compile_kwargs"] = OmegaConf.to_container(cfg.asr.compile_kwargs, resolve=True)
         if cfg.asr.get("compile_cache_dir", None) is not None:
             model_params["compile_cache_dir"] = cfg.asr.compile_cache_dir
-        if cfg.asr.get("compile_kwargs", None):
-            model_params["compile_kwargs"] = OmegaConf.to_container(cfg.asr.compile_kwargs, resolve=True)
         match (asr_decoding_type, pipeline_type):
             case (ASRDecodingType.CTC, PipelineType.BUFFERED):
                 asr_class = CTCInferenceWrapper

@@ -9,7 +9,7 @@ asr:
   use_amp: false                               # Enable Automatic Mixed Precision
   compile_encoder: false                       # Compile the encoder with torch.compile (slow first calls, so warm up)
   compile_cache_dir: null                      # Directory to store and reuse compiled artifacts, requires compile_encoder
-  compile_kwargs: null                         # Keyword arguments for torch.compile, e.g. {mode: max-autotune}, requires compile_encoder
+  compile_kwargs: null                         # Keyword arguments for torch.compile, e.g. {mode: max-autotune}, used when compile_encoder is true
 
 
 # ==========================================

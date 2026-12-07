@@ -4,7 +4,6 @@
 import hashlib
 import json
 import os
-import pstats
 import re
 import subprocess
 import sys
@@ -23,7 +22,7 @@ def test_easy_magpie_audio_code_benchmark_with_local_assets(
     root = Path(__file__).resolve().parents[4]
     script = root / 'scripts/magpietts/benchmark_easy_magpietts_audio_codes.py'
     output = tmp_path / 'benchmark.json'
-    profile = tmp_path / 'calls.pstats'
+    calls_report = tmp_path / 'calls.json'
     assets = easy_magpie_benchmark_assets
     environment = os.environ.copy()
     environment.update(
@@ -33,10 +32,8 @@ def test_easy_magpie_audio_code_benchmark_with_local_assets(
     result = subprocess.run(
         [
             sys.executable,
-            '-m',
-            'cProfile',
-            '-o',
-            str(profile),
+            str(Path(__file__).with_name('_easy_magpietts_benchmark_observer.py')),
+            str(calls_report),
             str(script),
             '--checkpoint',
             str(assets['checkpoint']),
@@ -66,13 +63,17 @@ def test_easy_magpie_audio_code_benchmark_with_local_assets(
         timeout=240,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    predictor = root / 'nemo/collections/tts/models/easy_magpietts_inference.py'
-    calls = [
-        counts[1]
-        for (filename, _, function), counts in pstats.Stats(str(profile)).stats.items()
-        if Path(filename) == predictor and function == '_predict_audio_codes'
-    ]
-    assert calls == [3]
+    observed = json.loads(calls_report.read_text())
+    assert observed['calls'] == 3
+    assert observed['observer'] == {
+        'global_events': 0,
+        'local_events': 0,
+        'callback_removed': True,
+        'tool_released': True,
+        'argv_restored': True,
+        'profile_unchanged': True,
+        'trace_unchanged': True,
+    }
     report = json.loads(output.read_text())
     _assert_benchmark_report(report, root, script, assets)
 

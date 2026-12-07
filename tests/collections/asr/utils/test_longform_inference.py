@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import gc
 import inspect
 from types import SimpleNamespace
 
@@ -788,6 +789,33 @@ class _FramewiseRNNTModel(_ConstantRNNTModel):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize('gc_enabled', [False, True])
+@pytest.mark.parametrize('model_type', ['rnnt', 'tdt'])
+def test_transducer_graph_reinitialization_defers_collection_and_restores_after_failure(
+    monkeypatch, gc_enabled, model_type
+):
+    model = _FramewiseRNNTModel(model_type, 'greedy_batch')
+    computer = model.decoding.decoding.decoding_computer
+    computer.cuda_graphs_mode = computer.CudaGraphsMode.FULL_GRAPH
+    observed = []
+
+    def fail_reinitialize(encoder_output):
+        observed.append(gc.isenabled())
+        raise ValueError('capture failed')
+
+    monkeypatch.setattr(computer, '_graph_reinitialize', fail_reinitialize)
+    previous = gc.isenabled()
+    (gc.enable if gc_enabled else gc.disable)()
+    try:
+        with pytest.raises(ValueError, match='capture failed'):
+            computer.cuda_graphs_impl(torch.zeros(1, 4, 1), torch.tensor([4]))
+        assert observed == [False]
+        assert gc.isenabled() == gc_enabled
+    finally:
+        (gc.enable if previous else gc.disable)()
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize('model_type', ['rnnt', 'tdt'])
 @pytest.mark.parametrize('strategy', ['greedy_batch', 'malsd_batch'])
 @pytest.mark.parametrize(
@@ -931,7 +959,11 @@ def _aed_config(**kwargs):
     from nemo.collections.asr.models.aed_multitask_models import MultiTaskTranscriptionConfig
 
     return MultiTaskTranscriptionConfig(
-        chunking=ChunkingConfig(chunk_size=0.4, context_size=0.1), verbose=False, batch_size=2, **kwargs
+        chunking=ChunkingConfig(chunk_size=0.4, context_size=0.1),
+        verbose=False,
+        batch_size=2,
+        num_workers=0,
+        **kwargs,
     )
 
 
@@ -977,6 +1009,7 @@ def test_aed_adapter_accepts_wrapped_and_unset_prompt_languages():
         chunking=ChunkingConfig(chunk_size=0.4, context_size=0.1),
         prompt={'source_lang': '<|de|>', 'target_lang': None},
         verbose=False,
+        num_workers=0,
     )
     result = _AlignedAEDModel().transcribe(torch.ones(11), override_config=config)[0]
     assert result.text.split() == ['ja'] * 11

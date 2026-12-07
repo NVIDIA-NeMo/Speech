@@ -490,6 +490,460 @@ class TestPackedAttentionKernelShapes:
             assert compiled_itself(q, q, q).shape == q.shape
 
 
+_CPU_AND_CUDA = [
+    "cpu",
+    pytest.param(
+        "cuda",
+        marks=[pytest.mark.gpu, pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")],
+    ),
+]
+
+
+class TestPackedAttentionArguments:
+    """Every backend of ``packed_attention`` accepts and rejects the same calls, before the dispatch."""
+
+    @staticmethod
+    def _inputs(device, dtype, lengths, with_bias):
+        context = PackedAttentionContext.from_lengths(torch.tensor(lengths, device=device))
+        q, k, v = (torch.randn(context.total_tokens, 2, 16, device=device, dtype=dtype) for _ in range(3))
+        bias = None
+        if with_bias:
+            bias = torch.randn(context.total_tokens, 2, max(2 * context.max_seqlen - 1, 1), device=device, dtype=dtype)
+        return q, k, v, context, bias
+
+    # float32 without a bias runs FlexAttention on CUDA, the half types variable-length FlashAttention where available
+    @pytest.mark.unit
+    @pytest.mark.parametrize("device", _CPU_AND_CUDA)
+    @pytest.mark.parametrize(
+        "dtype, with_bias",
+        [(torch.float32, False), (torch.bfloat16, False), (torch.float16, False), (torch.float32, True)],
+        ids=["fp32", "bf16", "fp16", "fp32_rel_pos_bias"],
+    )
+    @pytest.mark.parametrize("lengths", [[5, 0, 3], [0, 0]], ids=["tokens", "empty"])
+    @pytest.mark.parametrize(
+        "argument, match",
+        [
+            ({"dropout_p": -0.1}, "dropout_p must be in"),
+            ({"dropout_p": 1.5}, "dropout_p must be in"),
+            ({"dropout_p": float("nan")}, "dropout_p must be in"),
+            ({"scale": float("inf")}, "scale must be finite"),
+            ({"scale": float("-inf")}, "scale must be finite"),
+            ({"scale": float("nan")}, "scale must be finite"),
+        ],
+        ids=lambda value: "_".join(f"{k}_{v}" for k, v in value.items()) if isinstance(value, dict) else "",
+    )
+    def test_scalar_arguments_are_checked_before_the_dispatch(
+        self, device, dtype, with_bias, lengths, argument, match
+    ):
+        q, k, v, context, bias = self._inputs(device, dtype, lengths, with_bias)
+        with pytest.raises(ValueError, match=match):
+            packed_attention(q, k, v, context, rel_pos_bias=bias, **argument)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("device", _CPU_AND_CUDA)
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+    @pytest.mark.parametrize("dropout_p", [0.0, 1.0], ids=["no_dropout", "full_dropout"])
+    @pytest.mark.parametrize("lengths", [[5, 0, 3], [0, 0]], ids=["tokens", "empty"])
+    @pytest.mark.parametrize(
+        "name, shape, match",
+        [
+            ("q", (9, 2, 16), "q, k and v must share one shape"),
+            ("qkv", (9, 2, 16), "q, k and v must share one shape"),
+            ("qkv", (7, 2, 16), "q, k and v must share one shape"),
+            ("qkv", (8, 32), "q, k and v must share one shape"),
+            ("k", (9, 2, 16), "q, k and v must share one shape"),
+            ("k", (7, 2, 16), "q, k and v must share one shape"),
+            ("k", (8, 3, 16), "q, k and v must share one shape"),
+            ("v", (8, 2, 8), "q, k and v must share one shape"),
+            ("rel_pos_bias", (9, 2, 9), "rel_pos_bias must have shape"),
+            ("rel_pos_bias", (8, 3, 9), "rel_pos_bias must have shape"),
+            ("rel_pos_bias", (8, 2, 8), "rel_pos_bias must have shape"),
+            ("rel_pos_bias", (8, 2, 7), "rel_pos_bias must have shape|The position term covers 7 relative positions"),
+            ("rel_pos_bias", (8, 2, 10), "rel_pos_bias must have shape"),
+            ("rel_pos_bias", (8, 2, 9, 1), "rel_pos_bias must have shape"),
+            ("rel_pos_bias", (16, 9), "rel_pos_bias must have shape"),
+        ],
+        ids=lambda value: "x".join(map(str, value)) if isinstance(value, tuple) else str(value).split(" must")[0],
+    )
+    def test_shapes_must_match_the_context(self, device, dtype, dropout_p, lengths, name, shape, match):
+        q, k, v, context, bias = self._inputs(device, dtype, lengths, with_bias=True)
+        tensors = {"q": q, "k": k, "v": v, "rel_pos_bias": bias}
+        for key in ("q", "k", "v") if name == "qkv" else (name,):
+            tensors[key] = torch.zeros(shape, device=device, dtype=dtype)
+        with pytest.raises(ValueError, match=match):
+            packed_attention(
+                tensors["q"],
+                tensors["k"],
+                tensors["v"],
+                context,
+                rel_pos_bias=tensors["rel_pos_bias"],
+                dropout_p=dropout_p,
+            )
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("device", _CPU_AND_CUDA)
+    @pytest.mark.parametrize("dropout_p", [0.0, 1.0], ids=["no_dropout", "full_dropout"])
+    @pytest.mark.parametrize("lengths", [[5, 0, 3], [0, 0]], ids=["tokens", "empty"])
+    @pytest.mark.parametrize(
+        "name, shape, match",
+        [
+            ("pos_query", (1, 2, 16), "pos_query must have the shape"),
+            ("pos_query", (8, 2, 8), "pos_query must have the shape"),
+            ("pos_emb", (9, 3, 16), "pos_query must have the shape"),
+            ("pos_emb", (9, 2, 8), "pos_query must have the shape"),
+            ("pos_emb", (10, 2, 16), "pos_query must have the shape"),
+            ("pos_emb", (7, 2, 16), "The position term covers 7 relative positions"),
+            ("pos_emb", (9, 32), "pos_query must have the shape"),
+        ],
+        ids=lambda value: "x".join(map(str, value)) if isinstance(value, tuple) else str(value).split(" must")[0],
+    )
+    def test_position_factors_must_match_the_queries(self, device, dropout_p, lengths, name, shape, match):
+        """The same refusal with and without the full-dropout answer, which reads none of the values."""
+        q, k, v, context, _ = self._inputs(device, torch.float32, lengths, with_bias=False)
+        tensors = {"pos_query": torch.zeros_like(q), "pos_emb": torch.zeros(9, 2, 16, device=device)}
+        tensors[name] = torch.zeros(shape, device=device)
+        if context.total_tokens == 0 and shape == (7, 2, 16):
+            # an empty batch needs the relative position zero alone, so seven rows are enough for it
+            assert packed_attention(q, k, v, context, dropout_p=dropout_p, **tensors).shape == q.shape
+            return
+        with pytest.raises(ValueError, match=match):
+            packed_attention(q, k, v, context, dropout_p=dropout_p, **tensors)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("device", _CPU_AND_CUDA)
+    @pytest.mark.parametrize("dropout_p", [0.0, 1.0], ids=["no_dropout", "full_dropout"])
+    @pytest.mark.parametrize("lengths", [[5, 0, 3], [0, 0]], ids=["tokens", "empty"])
+    @pytest.mark.parametrize("name", ["q", "k", "v"])
+    def test_queries_keys_and_values_must_share_one_dtype(self, device, dropout_p, lengths, name):
+        q, k, v, context, _ = self._inputs(device, torch.float32, lengths, with_bias=False)
+        tensors = {"q": q, "k": k, "v": v}
+        tensors[name] = tensors[name].double()
+        with pytest.raises(ValueError, match="q, k and v must share one dtype"):
+            packed_attention(tensors["q"], tensors["k"], tensors["v"], context, dropout_p=dropout_p)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("device", _CPU_AND_CUDA)
+    @pytest.mark.parametrize("dropout_p", [0.0, 1.0], ids=["no_dropout", "full_dropout"])
+    @pytest.mark.parametrize("lengths", [[5, 0, 3], [0, 0]], ids=["tokens", "empty"])
+    @pytest.mark.parametrize("names", [("pos_query",), ("pos_emb",), ("pos_query", "pos_emb")], ids="+".join)
+    @pytest.mark.parametrize(
+        "dtype, other",
+        [
+            (torch.float32, torch.float64),
+            (torch.float64, torch.float32),
+            (torch.bfloat16, torch.float32),
+            (torch.float32, torch.float16),
+        ],
+        ids=["fp32_fp64", "fp64_fp32", "bf16_fp32", "fp32_fp16"],
+    )
+    def test_position_factors_must_have_the_dtype_of_the_queries(
+        self, device, dropout_p, lengths, names, dtype, other
+    ):
+        q, k, v, context, _ = self._inputs(device, dtype, lengths, with_bias=False)
+        factors = {
+            "pos_query": torch.zeros_like(q),
+            "pos_emb": torch.zeros(9, 2, 16, device=device, dtype=dtype),
+        }
+        for name in names:
+            factors[name] = factors[name].to(other)
+        with pytest.raises(ValueError, match="pos_query and pos_emb must have the dtype"):
+            packed_attention(q, k, v, context, dropout_p=dropout_p, **factors)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("device", _CPU_AND_CUDA)
+    @pytest.mark.parametrize("dropout_p", [0.0, 1.0], ids=["no_dropout", "full_dropout"])
+    @pytest.mark.parametrize(
+        "dtype, other",
+        [
+            (torch.float32, torch.float64),
+            (torch.float64, torch.float32),
+            (torch.bfloat16, torch.float32),
+            (torch.float16, torch.float32),
+            (torch.float32, torch.bfloat16),
+        ],
+        ids=["fp32_fp64", "fp64_fp32", "bf16_fp32", "fp16_fp32", "fp32_bf16"],
+    )
+    @pytest.mark.parametrize("scale", [None, 0.3, -0.3], ids=["default_scale", "scale_0.3", "scale_-0.3"])
+    def test_bias_of_another_float_dtype_is_taken_on_every_backend(self, device, dropout_p, dtype, other, scale):
+        """The bias may come in another floating-point dtype: the result of a float64 computation on its values."""
+        q, k, v, context, bias = self._inputs(device, dtype, [5, 0, 3], with_bias=True)
+        bias = bias.to(other)
+        expected = packed_attention(
+            q.double(), k.double(), v.double(), context, rel_pos_bias=bias.double(), dropout_p=dropout_p, scale=scale
+        )
+        out = packed_attention(q, k, v, context, rel_pos_bias=bias, dropout_p=dropout_p, scale=scale)
+        assert out.dtype == dtype
+        tolerance = 0.0 if dropout_p == 1.0 else {torch.float64: 1e-12, torch.float32: 1e-5}.get(dtype, 3e-2)
+        torch.testing.assert_close(out.double(), expected, rtol=0.0, atol=tolerance)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("device", _CPU_AND_CUDA)
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+    def test_wider_bias_is_not_rounded_to_the_queries(self, device, dtype):
+        """A float32 bias beyond the float16 range and with steps below the bfloat16 spacing keeps its values."""
+        context = PackedAttentionContext.from_lengths(torch.tensor([4], device=device))
+        q = torch.zeros(4, 1, 16, device=device, dtype=dtype)
+        v = torch.eye(4, 16, device=device, dtype=dtype).view(4, 1, 16)
+        bias = torch.full((4, 1, 7), -1e4, device=device)
+        bias[:, :, 3] = 1e6
+        out = packed_attention(q, q, v, context, rel_pos_bias=bias, scale=1.0)
+        torch.testing.assert_close(out.float(), v.float(), rtol=0.0, atol=1e-3)
+        bias[:, :, 2], bias[:, :, 3], bias[:, :, 4] = 257.0, 256.0, 258.0
+        out = packed_attention(q, q, v, context, rel_pos_bias=bias, scale=1.0)
+        expected = packed_attention(q.double(), q.double(), v.double(), context, rel_pos_bias=bias.double(), scale=1.0)
+        torch.testing.assert_close(out.double(), expected, rtol=0.0, atol=1e-2)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("device", _CPU_AND_CUDA)
+    @pytest.mark.parametrize("dropout_p", [0.0, 1.0], ids=["no_dropout", "full_dropout"])
+    @pytest.mark.parametrize("lengths", [[5, 0, 3], [0, 0]], ids=["tokens", "empty"])
+    def test_bias_must_have_a_float_dtype(self, device, dropout_p, lengths):
+        q, k, v, context, bias = self._inputs(device, torch.float32, lengths, with_bias=True)
+        with pytest.raises(ValueError, match="rel_pos_bias must have a floating-point dtype"):
+            packed_attention(q, k, v, context, rel_pos_bias=bias.long(), dropout_p=dropout_p)
+
+    @pytest.mark.unit
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+    @pytest.mark.parametrize("dropout_p", [0.0, 1.0], ids=["no_dropout", "full_dropout"])
+    @pytest.mark.parametrize("lengths", [[5, 0, 3], [0, 0]], ids=["tokens", "empty"])
+    @pytest.mark.parametrize("name", ["k", "v", "rel_pos_bias", "pos_query", "pos_emb"])
+    def test_every_tensor_must_be_on_the_device_of_the_context(self, dropout_p, lengths, name):
+        q, k, v, context, bias = self._inputs("cuda", torch.float32, lengths, with_bias=True)
+        tensors = {"k": k, "v": v}
+        if name == "rel_pos_bias":
+            tensors[name] = bias
+        elif name.startswith("pos_"):
+            tensors.update(pos_query=torch.zeros_like(q), pos_emb=torch.zeros(9, 2, 16, device="cuda"))
+        tensors[name] = tensors[name].cpu()
+        with pytest.raises(ValueError, match=f"{name} is on cpu, the context on cuda"):
+            packed_attention(q, context=context, dropout_p=dropout_p, **tensors)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("device", _CPU_AND_CUDA)
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16], ids=["fp32", "bf16", "fp16"])
+    @pytest.mark.parametrize("position", [None, "rel_pos_bias", "factors"], ids=["no_bias", "rel_pos_bias", "factors"])
+    # a scale of -1 is in the two-token test below: over 16-wide heads its scores are too sharp for a bfloat16 comparison
+    @pytest.mark.parametrize("scale", [0.0, -0.0, -0.1, -0.3], ids=["0", "minus_0", "minus_0.1", "minus_0.3"])
+    def test_zero_and_negative_scales_match_dense_attention(self, device, dtype, position, scale):
+        """A finite scale that is not positive is a valid computation: uniform weights, or the scores turned around.
+
+        Outputs and input gradients against the dense float64 computation, on the reference path and on the
+        CUDA backends (FlashAttention in the half types, FlexAttention and the relative-position kernel).
+        """
+        torch.manual_seed(0)
+        q, k, v, context, _ = self._inputs(device, dtype, [5, 0, 3], with_bias=False)
+        extra = {}
+        if position == "rel_pos_bias":
+            extra["rel_pos_bias"] = torch.randn(8, 2, 9, device=device, dtype=dtype)
+        elif position == "factors":
+            extra["pos_query"] = torch.randn(8, 2, 16, device=device, dtype=dtype)
+            extra["pos_emb"] = torch.randn(9, 2, 16, device=device, dtype=dtype)
+
+        def run(dtype, device):
+            inputs = [t.detach().to(device, dtype).requires_grad_() for t in (q, k, v)]
+            others = {name: t.detach().to(device, dtype).requires_grad_() for name, t in extra.items()}
+            out = packed_attention(
+                *inputs, PackedAttentionContext.from_lengths(context.lengths.to(device)), scale=scale, **others
+            )
+            out.float().square().sum().backward()
+            return [out] + [t.grad for t in inputs] + [t.grad for t in others.values()]
+
+        actual = run(dtype, device)
+        expected = run(torch.float64, "cpu")
+        assert actual[0].dtype == dtype
+        tolerance = 1e-4 if dtype == torch.float32 else 5e-2
+        for value, reference in zip(actual, expected):
+            torch.testing.assert_close(value.double().cpu(), reference, rtol=tolerance, atol=tolerance)
+        if scale == 0.0 and position is None:
+            # uniform weights: every token gets the mean of its utterance's values
+            for start, end in context.sequence_slices:
+                mean = v[start:end].double().mean(0, keepdim=True).expand(end - start, -1, -1)
+                torch.testing.assert_close(actual[0][start:end].double(), mean, rtol=tolerance, atol=tolerance)
+
+    @pytest.mark.unit
+    def test_zero_and_negative_scales_keep_the_values_of_the_base(self):
+        """The two-token case of the review: ``[1.5, 1.5]`` for scale 0, about ``[1.269, 1.119]`` for scale -1."""
+        context = PackedAttentionContext.from_lengths(torch.tensor([2]))
+        x = torch.tensor([1.0, 2.0]).view(2, 1, 1)
+        assert torch.equal(packed_attention(x, x, x, context, scale=0.0).flatten(), torch.tensor([1.5, 1.5]))
+        torch.testing.assert_close(
+            packed_attention(x, x, x, context, scale=-1.0).flatten(), torch.tensor([1.2689, 1.1192]), atol=1e-4, rtol=0
+        )
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("lengths", [[5, 0, 3], [0, 0]], ids=["tokens", "empty"])
+    def test_scale_tensor_with_a_gradient_is_rejected(self, lengths):
+        """The scale is read as a number, which would drop the gradient of a tensor without a word."""
+        q, k, v, context, _ = self._inputs("cpu", torch.float32, lengths, with_bias=False)
+        with pytest.raises(ValueError, match="must not require a gradient"):
+            packed_attention(q, k, v, context, scale=torch.tensor(0.5, requires_grad=True))
+
+    @pytest.mark.unit
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+    @pytest.mark.parametrize("devices", [("cpu", "cuda"), ("cuda", "cpu")], ids=["cuda_context", "cpu_context"])
+    @pytest.mark.parametrize("lengths", [[5, 0, 3], [0, 0]], ids=["tokens", "empty"])
+    def test_context_must_be_on_the_device_of_the_queries(self, devices, lengths):
+        q, k, v, _, _ = self._inputs(devices[0], torch.float32, lengths, with_bias=False)
+        context = PackedAttentionContext.from_lengths(torch.tensor(lengths, device=devices[1]))
+        with pytest.raises(ValueError, match="the context on"):
+            packed_attention(q, k, v, context)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("device", _CPU_AND_CUDA)
+    @pytest.mark.parametrize("with_bias", [False, True], ids=["no_bias", "rel_pos_bias"])
+    @pytest.mark.parametrize("scale", [0.07, 1, torch.tensor(0.6)], ids=["0.07", "int_1", "tensor_0.6"])
+    def test_explicit_scale_matches_dense_attention(self, device, with_bias, scale):
+        """An accepted scale reaches the scores and the bias alike; float32 runs FlexAttention on CUDA."""
+        torch.manual_seed(0)
+        lengths = [5, 0, 3]
+        q, k, v, context, bias = self._inputs(device, torch.float32, lengths, with_bias)
+
+        def dense(q, k, v, bias):
+            outputs = []
+            for start, end in context.sequence_slices:
+                scores = torch.einsum("ihd,jhd->hij", q[start:end], k[start:end])
+                if bias is not None:
+                    positions = torch.arange(end - start, device=q.device)
+                    index = (bias.shape[-1] - 1) // 2 - positions[:, None] + positions[None, :]
+                    scores = scores + bias[start:end].gather(2, index[:, None, :].expand(-1, 2, -1)).transpose(0, 1)
+                weights = torch.softmax(scores * float(scale), dim=-1)
+                outputs.append(torch.einsum("hij,jhd->ihd", weights, v[start:end]))
+            return torch.cat(outputs)
+
+        def run(function, dtype):
+            inputs = [t.detach().to(dtype).requires_grad_() for t in (q, k, v)]
+            bias_input = None if bias is None else bias.detach().to(dtype).requires_grad_()
+            out = function(*inputs, bias_input)
+            out.square().sum().backward()
+            grads = [t.grad for t in inputs] + ([] if bias is None else [bias_input.grad])
+            return [out] + grads
+
+        actual = run(lambda q, k, v, bias: packed_attention(q, k, v, context, rel_pos_bias=bias, scale=scale), q.dtype)
+        expected = run(dense, torch.float64)
+        for value, reference in zip(actual, expected):
+            torch.testing.assert_close(value.double(), reference, rtol=1e-4, atol=1e-5)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("with_bias", [False, True], ids=["no_bias", "zero_bias"])
+    def test_reference_path_float16_gradient_stays_finite(self, with_bias):
+        """A query gradient that fits in float16 while an intermediate of the backward pass does not."""
+        context = PackedAttentionContext.from_lengths(torch.tensor([2]))
+        q = torch.zeros(2, 1, 16, dtype=torch.float64)
+        k = torch.zeros(2, 1, 16, dtype=torch.float64)
+        k[1, 0, 0] = 65504.0
+        v = torch.zeros(2, 1, 16, dtype=torch.float64)
+        v[:, 0, 0] = torch.tensor([-6.0, 6.0], dtype=torch.float64)
+
+        def run(dtype):
+            inputs = [t.to(dtype).requires_grad_() for t in (q, k, v)]
+            bias = torch.zeros(2, 1, 3, dtype=dtype) if with_bias else None
+            out = packed_attention(*inputs, context, rel_pos_bias=bias)
+            out.float().sum().backward()
+            return out, [t.grad for t in inputs]
+
+        out, grads = run(torch.float16)
+        reference, reference_grads = run(torch.float64)
+        assert out.dtype == torch.float16 and all(grad.dtype == torch.float16 for grad in grads)
+        torch.testing.assert_close(out.double(), reference, rtol=0.0, atol=1e-6)
+        assert reference_grads[0][:, 0, 0].tolist() == pytest.approx([49128.0, 49128.0])
+        for grad, reference_grad in zip(grads, reference_grads):
+            assert torch.isfinite(grad).all()
+            torch.testing.assert_close(grad.double(), reference_grad, rtol=1e-3, atol=1e-3)
+
+    @pytest.mark.unit
+    def test_reference_path_stays_finite_in_float16(self):
+        """Products of queries and keys beyond the float16 range whose scaled scores are in range.
+
+        The softmax saturates on such scores, so this checks that nothing overflows, not the scale.
+        """
+        torch.manual_seed(0)
+        context = PackedAttentionContext.from_lengths(torch.tensor([5, 0, 3]))
+        q = torch.randn(context.total_tokens, 2, 16, dtype=torch.float64) * 72.0
+        v = torch.randn(context.total_tokens, 2, 16, dtype=torch.float64)
+        largest_product = q.square().sum(-1).max()
+        assert largest_product > torch.finfo(torch.float16).max > 0.25 * largest_product + 100
+
+        def run(dtype):
+            inputs = [t.to(dtype).requires_grad_() for t in (q, v)]
+            # keys equal to the queries: every token's product with itself is a sum of squares
+            out = packed_attention(inputs[0], inputs[0], inputs[1], context)
+            out.float().sum().backward()
+            return out, [t.grad for t in inputs]
+
+        out, grads = run(torch.float16)
+        reference, _ = run(torch.float64)
+        assert out.dtype == torch.float16 and all(torch.isfinite(grad).all() for grad in grads)
+        torch.testing.assert_close(out.double(), reference, rtol=2e-3, atol=2e-3)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("device", _CPU_AND_CUDA)
+    @pytest.mark.parametrize(
+        "dtype, with_bias",
+        [(torch.float32, False), (torch.bfloat16, False), (torch.float16, False), (torch.float32, True)],
+        ids=["fp32", "bf16", "fp16", "fp32_rel_pos_bias"],
+    )
+    @pytest.mark.parametrize("lengths", [[5, 0, 3], [0, 0]], ids=["tokens", "empty"])
+    def test_full_dropout_gives_zeros_on_every_backend(self, device, dtype, with_bias, lengths):
+        """``dropout_p=1.0`` drops every weight: zeros with zero gradients, whatever the backend would do with it."""
+        torch.manual_seed(0)
+        q, k, v, context, bias = self._inputs(device, dtype, lengths, with_bias)
+        # values whose sum is beyond the float16 range must not turn the zeros into NaN
+        inputs = [(t * 3000.0).requires_grad_() for t in (q, k, v)] + ([] if bias is None else [bias.requires_grad_()])
+        out = packed_attention(*inputs[:3], context, rel_pos_bias=bias, dropout_p=1.0)
+        assert out.dtype == dtype and torch.equal(out, torch.zeros_like(q))
+        grads = torch.autograd.grad(out.float().sum(), inputs)
+        assert all(not grad.any() for grad in grads)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("with_bias", [False, True], ids=["no_bias", "zero_rel_pos_bias"])
+    def test_reference_path_scale_above_one_stays_finite_in_float16(self, with_bias):
+        """A scale above one must not push a representable query beyond the float16 range."""
+        context = PackedAttentionContext.from_lengths(torch.tensor([2]))
+        q = torch.tensor([32768.0, 32768.0], dtype=torch.float64).view(2, 1, 1)
+        k = torch.tensor([0.0, 2.0**-15], dtype=torch.float64).view(2, 1, 1)
+        v = torch.tensor([0.0, 1.0], dtype=torch.float64).view(2, 1, 1)
+
+        def run(dtype):
+            inputs = [t.to(dtype).requires_grad_() for t in (q, k, v)]
+            bias = torch.zeros(2, 1, 3, dtype=dtype) if with_bias else None
+            out = packed_attention(*inputs, context, rel_pos_bias=bias, scale=4.0)
+            out.float().sum().backward()
+            return out, [t.grad for t in inputs]
+
+        out, grads = run(torch.float16)
+        reference, _ = run(torch.float64)
+        assert out.dtype == torch.float16 and all(torch.isfinite(grad).all() for grad in grads)
+        torch.testing.assert_close(out.double(), reference, rtol=2e-3, atol=2e-3)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("device", _CPU_AND_CUDA)
+    def test_context_from_lengths_accepts_integer_lengths(self, device):
+        reference = PackedAttentionContext.from_lengths(torch.tensor([3, 0, 2], device=device))
+        context = PackedAttentionContext.from_lengths(torch.tensor([3, 0, 2], dtype=torch.int32, device=device))
+        assert context.lengths.dtype == torch.int64 and torch.equal(context.cu_seqlens, reference.cu_seqlens)
+        empty = PackedAttentionContext.from_lengths(torch.zeros(0, dtype=torch.int64, device=device))
+        assert empty.total_tokens == 0 and empty.max_seqlen == 0 and empty.cu_seqlens.tolist() == [0]
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("device", _CPU_AND_CUDA)
+    @pytest.mark.parametrize(
+        "lengths, error, match",
+        [
+            ([2.7, 3.2], TypeError, "integer dtype"),
+            ([True, False], TypeError, "integer dtype"),
+            ([3, -1, 2], ValueError, "must not be negative"),
+            ([[3, 2]], ValueError, "must have shape"),
+            ([2**31 - 1, 1], ValueError, "at most"),
+        ],
+        ids=["float", "bool", "negative", "two_dims", "beyond_int32"],
+    )
+    def test_context_from_lengths_rejects_other_lengths(self, device, lengths, error, match):
+        with pytest.raises(error, match=match):
+            PackedAttentionContext.from_lengths(torch.tensor(lengths, device=device))
+
+
 class TestPackedRelPositionAttention:
     @pytest.mark.unit
     def test_matches_padded(self):
@@ -660,12 +1114,37 @@ class TestPackedCrossAttention:
 
     @pytest.mark.unit
     @pytest.mark.parametrize("device", ["cpu", _cuda_param()])
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16], ids=["fp32", "bf16", "fp16"])
+    @pytest.mark.parametrize("causal", [False, True], ids=["full", "causal"])
+    def test_full_dropout_gives_zeros_on_every_backend(self, device, dtype, causal):
+        """``dropout_p=1.0`` drops every weight: zeros with zero gradients to q, k and v, whatever the backend
+        would do with it; the inputs are still checked against their contexts."""
+        query_context = PackedAttentionContext.from_lengths(torch.tensor([5, 0, 3], device=device))
+        key_context = (
+            query_context if causal else PackedAttentionContext.from_lengths(torch.tensor([2, 1, 4], device=device))
+        )
+        q = torch.randn(8, 2, 64, device=device, dtype=dtype, requires_grad=True)
+        k, v = (
+            torch.randn(key_context.total_tokens, 2, 64, device=device, dtype=dtype, requires_grad=True) for _ in "kv"
+        )
+        # values whose sum is beyond the float16 range must not turn the zeros into NaN
+        out = packed_cross_attention(
+            q * 3000.0, k * 3000.0, v * 3000.0, query_context, key_context, causal=causal, dropout_p=1.0
+        )
+        assert out.dtype == dtype and torch.equal(out, torch.zeros_like(q))
+        grads = torch.autograd.grad(out.float().sum(), (q, k, v))
+        assert all(not grad.any() for grad in grads)
+        with pytest.raises(ValueError, match="rows"):
+            packed_cross_attention(q[:5], k, v, query_context, key_context, causal=causal, dropout_p=1.0)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("device", ["cpu", _cuda_param()])
     def test_scalar_arguments_are_checked_before_the_dispatch(self, device):
-        """The same ranges on both backends: dropout in [0, 1), a positive finite scale; the boundaries run."""
+        """The same ranges on both backends: dropout in [0, 1], a positive finite scale; the boundaries run."""
         dtype = torch.bfloat16 if device == "cuda" else torch.float32
         context = PackedAttentionContext.from_lengths(torch.tensor([5, 3], device=device))
         x = torch.randn(8, 2, 64, device=device, dtype=dtype)
-        for dropout_p in (1.0, -0.1, float("nan")):
+        for dropout_p in (1.5, -0.1, float("nan")):
             with pytest.raises(ValueError, match="dropout_p"):
                 packed_cross_attention(x, x, x, context, context, dropout_p=dropout_p)
         for scale in (-0.125, 0.0, float("nan"), float("inf")):
@@ -684,15 +1163,25 @@ class TestPackedCrossAttention:
     @pytest.mark.unit
     @pytest.mark.gpu
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-    def test_rejects_cuda_inputs_outside_flash_attention(self):
-        """No silent fall-back to the dense per-sequence attention on CUDA: float32 and an odd head width."""
+    def test_cuda_inputs_outside_flash_attention_run_memory_efficient_attention(self, monkeypatch):
+        """float32 and a head width FlashAttention does not take run the memory-efficient kernel, not the dense one."""
+        calls = []
+        efficient = packed_attention_module._efficient_packed_attention
+
+        def spy(*args, **kwargs):
+            calls.append(kwargs["causal"])
+            return efficient(*args, **kwargs)
+
+        monkeypatch.setattr(packed_attention_module, "_efficient_packed_attention", spy)
+        monkeypatch.setattr(packed_attention_module, "_reference_packed_cross_attention", None)
         context = PackedAttentionContext.from_lengths(torch.tensor([3, 2], device="cuda"))
         x = torch.randn(context.total_tokens, 2, 64, device="cuda")
-        with pytest.raises(NotImplementedError, match="FlashAttention only"):
-            packed_cross_attention(x, x, x, context, context)
         narrow = torch.randn(context.total_tokens, 2, 12, device="cuda", dtype=torch.bfloat16)
-        with pytest.raises(NotImplementedError, match="FlashAttention only"):
-            packed_cross_attention(narrow, narrow, narrow, context, context)
+        for inputs in (x, narrow):
+            for causal in (False, True):
+                out = packed_cross_attention(inputs, inputs, inputs, context, context, causal=causal)
+                assert out.shape == inputs.shape and torch.isfinite(out).all()
+        assert calls == [False, True, False, True]
 
     @staticmethod
     def _skip_without_flash_attention(dtype):
@@ -750,6 +1239,107 @@ class TestPackedCrossAttention:
         torch.testing.assert_close(without[0], without[1])
         assert not torch.allclose(with_dropout[0], with_dropout[1])
         assert not torch.allclose(with_dropout[0], without[0])
+
+
+def _efficient_reference(q, k, v, query_context, key_context, causal, scale):
+    """The dense float64 reference of packed cross attention."""
+    return packed_attention_module._reference_packed_cross_attention(
+        q.double(), k.double(), v.double(), query_context, key_context, causal=causal, dropout_p=0.0, scale=scale
+    )
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+class TestPackedMemoryEfficientAttention:
+    """Variable-length memory-efficient attention, the CUDA path where FlashAttention does not run."""
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "dtype, tolerance", [(torch.float32, 2e-5), (torch.float16, 2e-3), (torch.bfloat16, 2e-2)], ids=str
+    )
+    @pytest.mark.parametrize("head_dim", [2, 12, 64])
+    @pytest.mark.parametrize("causal", [False, True], ids=["cross", "causal"])
+    def test_matches_the_dense_reference(self, dtype, tolerance, head_dim, causal):
+        """Outputs and input gradients; queries without keys, keys without queries and empty sequences included,
+        and head widths the kernel does not take as they are."""
+        torch.manual_seed(0)
+        query_lengths = torch.tensor([5, 0, 13, 3, 4, 0], device="cuda")
+        key_lengths = query_lengths if causal else torch.tensor([9, 4, 0, 30, 1, 0], device="cuda")
+        query_context = PackedAttentionContext.from_lengths(query_lengths)
+        key_context = query_context if causal else PackedAttentionContext.from_lengths(key_lengths)
+        q = torch.randn(query_context.total_tokens, 2, head_dim, device="cuda", dtype=dtype, requires_grad=True)
+        k, v = (
+            torch.randn(key_context.total_tokens, 2, head_dim, device="cuda", dtype=dtype, requires_grad=True)
+            for _ in range(2)
+        )
+        scale = head_dim**-0.5
+        out = packed_attention_module._efficient_packed_attention(
+            q, k, v, query_context, key_context, causal=causal, dropout_p=0.0, scale=scale
+        )
+        reference = _efficient_reference(q, k, v, query_context, key_context, causal, scale)
+        torch.testing.assert_close(out.double(), reference, atol=tolerance, rtol=tolerance)
+        upstream = torch.randn_like(reference)
+        gradients = torch.autograd.grad((out.double() * upstream).sum(), (q, k, v))
+        reference_gradients = torch.autograd.grad((reference * upstream).sum(), (q, k, v))
+        for gradient, reference_gradient in zip(gradients, reference_gradients):
+            torch.testing.assert_close(gradient.double(), reference_gradient.double(), atol=tolerance * 5, rtol=0.05)
+
+    @pytest.mark.unit
+    def test_without_attended_sequences_keeps_gradient_edges(self):
+        """Queries whose sequences have no keys get a zero context, connected to q, k and v."""
+        query_context = PackedAttentionContext.from_lengths(torch.tensor([3, 0], device="cuda"))
+        key_context = PackedAttentionContext.from_lengths(torch.tensor([0, 2], device="cuda"))
+        q = torch.randn(3, 2, 8, device="cuda", requires_grad=True)
+        k, v = (torch.randn(2, 2, 8, device="cuda", requires_grad=True) for _ in range(2))
+        out = packed_attention_module._efficient_packed_attention(
+            q, k, v, query_context, key_context, causal=False, dropout_p=0.0, scale=0.5
+        )
+        assert torch.equal(out, torch.zeros_like(q))
+        gradients = torch.autograd.grad(out.sum(), (q, k, v))
+        assert all(not gradient.any() for gradient in gradients)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("head_dim", [6, 16])
+    def test_packed_attention_with_dropout_outside_flash_attention(self, monkeypatch, head_dim):
+        """float32 with dropout runs memory-efficient attention: draws differ, their mean approaches the output
+        without dropout, and gradients flow; without dropout FlexAttention keeps the numerics of earlier versions."""
+        torch.manual_seed(0)
+        calls = []
+        efficient = packed_attention_module._efficient_packed_attention
+
+        def spy(*args, **kwargs):
+            calls.append(kwargs["dropout_p"])
+            return efficient(*args, **kwargs)
+
+        monkeypatch.setattr(packed_attention_module, "_efficient_packed_attention", spy)
+        context = PackedAttentionContext.from_lengths(torch.tensor([7, 0, 1, 5], device="cuda"))
+        q, k, v = (torch.randn(context.total_tokens, 2, head_dim, device="cuda", requires_grad=True) for _ in range(3))
+        without_dropout = packed_attention(q, k, v, context)
+        assert calls == []
+        reference = packed_attention_module._reference_packed_attention(
+            q, k, v, context, rel_pos_bias=None, dropout_p=0.0, scale=head_dim**-0.5
+        )
+        torch.testing.assert_close(without_dropout, reference, atol=1e-5, rtol=1e-5)
+        draws = torch.stack([packed_attention(q, k, v, context, dropout_p=0.3) for _ in range(1000)])
+        assert calls == [0.3] * 1000
+        assert (draws[0] - draws[1]).abs().max() > 1e-3
+        torch.testing.assert_close(draws.mean(0), without_dropout, atol=0.1, rtol=0)
+        gradients = torch.autograd.grad(draws[0].sum(), (q, k, v))
+        assert all(torch.isfinite(gradient).all() and gradient.abs().max() > 0 for gradient in gradients)
+
+
+@pytest.mark.unit
+def test_position_free_attention_keeps_its_dropout_on_cuda():
+    """The dispatch rule: without a position term over the whole utterance every dtype and head width keeps
+    dropout on CUDA; a limited context runs FlexAttention, and rel_pos needs its kernel."""
+    cuda = torch.device("cuda")
+    for dtype in (torch.float32, torch.float16, torch.bfloat16, torch.float64):
+        for head_dim in (2, 44, 64, 512):
+            assert packed_attention_module.packed_attention_supports_dropout(cuda, dtype, head_dim)
+    assert not packed_attention_module.packed_attention_supports_dropout(cuda, torch.float32, 64, limited_context=True)
+    assert not packed_attention_module.packed_attention_supports_dropout(
+        cuda, torch.float32, 64, rel_pos=True, rel_pos_kernel=False
+    )
 
 
 @pytest.mark.gpu

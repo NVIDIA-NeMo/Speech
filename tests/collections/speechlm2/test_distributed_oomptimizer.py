@@ -26,6 +26,7 @@ from omegaconf import OmegaConf
 from torch.utils.data import DataLoader, IterableDataset
 
 from nemo.collections.speechlm2.parts.parallel import AutomodelParallelStrategy
+from nemo.utils import logging
 from nemo.utils.trainer_utils import resolve_trainer_cfg
 from tests.collections.speechlm2.distributed_oomptimizer_model import SingleBlockDistributedOOMptimizerModel
 
@@ -86,7 +87,10 @@ def test_entrypoint_rejects_ddp_spawn_before_building_model(tmp_path, monkeypatc
     build_model = Mock(side_effect=AssertionError("the model must not be built"))
     monkeypatch.setattr(SingleBlockDistributedOOMptimizerModel, "__init__", build_model)
     monkeypatch.delenv("WORLD_SIZE", raising=False)
-    # The entrypoint sets process-wide CUDA numerics; restore them so later tests in this process are unaffected.
+    # The CLI changes shared logging and CUDA state; do not leak either into later tests.
+    nemo_logger = logging._logger
+    logger_level = nemo_logger.level
+    handler_levels = [(handler, handler.level) for handler in nemo_logger.handlers]
     matmul_precision = torch.get_float32_matmul_precision()
     cudnn_allow_tf32 = torch.backends.cudnn.allow_tf32
     try:
@@ -103,10 +107,15 @@ def test_entrypoint_rejects_ddp_spawn_before_building_model(tmp_path, monkeypatc
             ],
         )
     finally:
+        nemo_logger.setLevel(logger_level)
+        for handler, level in handler_levels:
+            handler.setLevel(level)
         torch.cuda.set_per_process_memory_fraction(1.0)
         torch.set_float32_matmul_precision(matmul_precision)
         torch.backends.cudnn.allow_tf32 = cudnn_allow_tf32
 
+    assert nemo_logger.level == logger_level
+    assert all(handler.level == level for handler, level in handler_levels)
     assert result.exit_code != 0
     assert "Use 'ddp'" in result.output
     build_model.assert_not_called()

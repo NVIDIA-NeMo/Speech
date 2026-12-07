@@ -464,6 +464,11 @@ class SALMAutomodel(LightningModule, HFHubMixin):
             from nemo.collections.speechlm2.parts.packed_sequences import prepare_packed_llm_inputs
 
             te_fp8 = getattr(getattr(self.llm, "backend", None), "te_fp8", None)
+            text_embs = []
+
+            def embed_tokens(input_ids: torch.Tensor) -> torch.Tensor:
+                text_embs.append(self._embed_tokens(input_ids))
+                return text_embs[-1]
 
             ans = prepare_packed_llm_inputs(
                 input_ids=batch["input_ids"],
@@ -474,10 +479,11 @@ class SALMAutomodel(LightningModule, HFHubMixin):
                 placeholder_id=self.audio_locator_tag_id,
                 device_mesh=device_mesh,
                 mtp_num_depths=self._mtp_num_depths if include_mtp_inputs else 0,
-                embed_tokens=self._embed_tokens,
+                embed_tokens=embed_tokens,
                 text_cu_seqlens=batch.get("text_cu_seqlens"),
                 token_alignment=8 if te_fp8 is not None else 1,
             )
+            ans["input_embeds"] = _keep_text_embedding_grad(ans["input_embeds"], text_embs)
             if dummy_audio_loss is not None:
                 ans["dummy_audio_loss"] = dummy_audio_loss
             return ans
@@ -494,6 +500,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
             # Automodel's padded-batch kernels (TE padding attention, Mamba) assume right padding.
             padding_side="right",
         )
+        input_embs = _keep_text_embedding_grad(input_embs, [text_embs])
         input_embs = input_embs[:, :-1]
         # A position is a real input only if it has a next token: this drops each row's last token,
         # which is not always in the last column when rows are right-padded.
@@ -1937,3 +1944,16 @@ def _llm_is_fsdp2_sharded(device_mesh) -> bool:
     from nemo_automodel.components.distributed.fsdp2 import fsdp2_sharding_enabled
 
     return fsdp2_sharding_enabled(device_mesh)
+
+
+def _keep_text_embedding_grad(input_embeds: torch.Tensor, text_embeds: list[torch.Tensor]) -> torch.Tensor:
+    """Return ``input_embeds`` with a zero-weight dependency on every tensor in ``text_embeds``.
+
+    A trainable FSDP2 text embedding reduces its gradient across data-parallel ranks in the backward pass, so every
+    rank's backward must reach its text embeddings. A batch of audio placeholders only replaces all of them, and
+    without this dependency that rank would skip the reduction and stall the other ranks.
+    """
+    for embeds in text_embeds:
+        if embeds.requires_grad:
+            input_embeds = input_embeds + embeds.sum() * 0
+    return input_embeds

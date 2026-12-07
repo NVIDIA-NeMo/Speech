@@ -273,7 +273,11 @@ def _run_sharded_compute_dtype(rank, world_size, init_file):
         torch.nn.functional.embedding(ids, reference.to(torch.bfloat16)).float().square().sum().backward()
         for placements in ((Shard(0), Shard(0)), (Shard(0), Shard(1)), (Shard(0), Replicate()), (Replicate(),) * 2):
             weight = torch.nn.Parameter(distribute_tensor(full.clone(), mesh, placements))
-            host = SimpleNamespace(embed_tokens=SimpleNamespace(weight=weight), _weight_compute_dtype=torch.bfloat16)
+            host = SimpleNamespace(
+                embed_tokens=SimpleNamespace(weight=weight),
+                _weight_compute_dtype=torch.bfloat16,
+                _get_moe_dp_group=lambda: None,  # this test checks the cast, not the data-parallel reduction
+            )
             host._in_compute_dtype = types.MethodType(salm_module.SALMAutomodel._in_compute_dtype, host)
             cast = host._in_compute_dtype(weight)
             assert isinstance(cast, DTensor) and cast.placements == placements and cast.dtype == torch.bfloat16

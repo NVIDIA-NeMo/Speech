@@ -184,7 +184,7 @@ audio = [
 ]
 
 speechlm2-only = [
-    "nemo_automodel",
+    "nemo_automodel>=0.8.0",
     "flashoptim",
     "peft>=0.18.1",
 ]
@@ -232,7 +232,7 @@ all = [
     "librosa>=0.10.0",
     "pesq; (platform_machine != 'x86_64' or platform_system != 'Darwin')",
     "pystoi",
-    "nemo_automodel",
+    "nemo_automodel>=0.8.0",
     "flashoptim",
     "peft>=0.18.1",
 ]
@@ -320,7 +320,7 @@ asr = [
 ]
 
 speechlm2 = [
-    "nemo_automodel",
+    "nemo_automodel>=0.8.0",
     "flashoptim",
     "peft>=0.18.1",
     "braceexpand",

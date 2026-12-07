@@ -149,21 +149,6 @@ def test_other_llms_are_unaffected():
     assert model._llm_num_loops is None and logged == {}
 
 
-def test_ordinary_llms_train_with_an_automodel_that_predates_these_interfaces(monkeypatch):
-    # An import of a module that sys.modules maps to None raises ImportError, as for an older Automodel.
-    monkeypatch.setitem(sys.modules, "nemo_automodel.components.optim.hypersphere", None)
-    monkeypatch.setitem(sys.modules, "nemo_automodel.components.training.loop_schedule", None)
-    llm = torch.nn.Linear(2, 2)
-    model, logged = _model(llm)
-    model.cfg = DictConfig({"optimizer": {"_target_": "torch.optim.SGD", "lr": 1.0}})
-
-    optimizer = model.configure_optimizers()["optimizer"]
-    model._llm_train_step_start()
-
-    assert isinstance(optimizer, torch.optim.SGD)
-    assert model._llm_num_loops is None and logged == {}
-
-
 def _configure_with(monkeypatch, **cfg):
     """Run ``configure_model`` up to the LLM loader and return the loader's keyword arguments."""
     model = salm_module.SALMAutomodel.__new__(salm_module.SALMAutomodel)

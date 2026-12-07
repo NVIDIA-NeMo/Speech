@@ -417,9 +417,9 @@ class BasePipeline(PipelineInterface):
         self.nmt_model = nmt_model
         self.nmt_enabled = nmt_model is not None
 
-    def init_exact_frame_sizes(self, whole_frames: bool) -> None:
+    def init_buffered_streaming_sizes(self, whole_frames: bool) -> None:
         """
-        Initialize the buffered streaming sizes for exact frame counts.
+        Initialize the frame counts and buffer sizes of buffered streaming from the configured contexts.
         A context of n whole model frames gives exactly n frames, and a partial frame is rounded up.
         Args:
             whole_frames: (bool) Whether to round every context up to whole model frames.
@@ -470,9 +470,7 @@ class BasePipeline(PipelineInterface):
         Returns:
             (int) Number of model frames.
         """
-        if self.exact_frame_counts:
-            return int(num_samples) // self.samples_per_frame
-        return int(num_samples / self.sample_rate / self.model_stride_in_secs)
+        return int(num_samples) // self.samples_per_frame
 
     def init_bufferer_for_buffered_streaming(self) -> None:
         """Initialize the bufferer."""

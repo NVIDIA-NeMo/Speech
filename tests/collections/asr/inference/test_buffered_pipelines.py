@@ -35,7 +35,6 @@ def _buffered_pipeline(
     chunk_size: float,
     right_padding_size: float,
     stateful: bool | None = None,
-    exact_frame_counts: bool | None = None,
     sample_rate: int | None = None,
 ):
     cfg = OmegaConf.load(CONFIG_DIR / f"buffered_{decoding_type}.yaml")
@@ -49,23 +48,13 @@ def _buffered_pipeline(
         cfg.streaming.stateful = stateful
     if sample_rate is not None:
         cfg.streaming.sample_rate = sample_rate
-    if exact_frame_counts is None:
-        # A configuration written before the option existed.
-        del cfg.streaming.exact_frame_counts
-    else:
-        cfg.streaming.exact_frame_counts = exact_frame_counts
     return PipelineBuilder.build_pipeline(cfg)
 
 
 @pytest.mark.with_downloads
 @pytest.mark.unit
 @pytest.mark.parametrize("decoding_type, stateful", PIPELINES)
-@pytest.mark.parametrize(
-    "exact_frame_counts, expected_frames, expected_mid_delay", [(None, 8, 15), (False, 8, 15), (True, 7, 14)]
-)
-def test_whole_frame_contexts_are_counted_exactly_only_when_enabled(
-    decoding_type, stateful, exact_frame_counts, expected_frames, expected_mid_delay
-):
+def test_whole_frame_contexts_are_counted_exactly(decoding_type, stateful):
     # 0.56 s is 7 frames of 0.08 s, but 0.56 / 0.08 is 7.000000000000001 in floating point.
     pipeline = _buffered_pipeline(
         decoding_type,
@@ -73,34 +62,29 @@ def test_whole_frame_contexts_are_counted_exactly_only_when_enabled(
         chunk_size=0.56,
         right_padding_size=0.56,
         stateful=stateful,
-        exact_frame_counts=exact_frame_counts,
     )
 
-    assert pipeline.tokens_per_frame == expected_frames
-    assert pipeline.mid_delay == expected_mid_delay
+    assert pipeline.tokens_per_frame == 7
+    assert pipeline.mid_delay == 14
     if stateful:
-        assert pipeline.chunk_size == pytest.approx(expected_frames * 0.08)
-        assert pipeline.right_padding_size == pytest.approx(expected_frames * 0.08)
+        assert pipeline.chunk_size == pytest.approx(0.56)
+        assert pipeline.right_padding_size == pytest.approx(0.56)
 
 
 @pytest.mark.with_downloads
 @pytest.mark.unit
-@pytest.mark.parametrize("exact_frame_counts, expected_right_frames", [(False, 8), (True, 7)])
-def test_stateful_rnnt_pipeline_rounds_partial_frames_up(exact_frame_counts, expected_right_frames):
-    pipeline = _buffered_pipeline(
-        "rnnt", left_padding_size=5.6, chunk_size=0.5, right_padding_size=0.56, exact_frame_counts=exact_frame_counts
-    )
+def test_stateful_rnnt_pipeline_rounds_partial_frames_up():
+    pipeline = _buffered_pipeline("rnnt", left_padding_size=5.6, chunk_size=0.5, right_padding_size=0.56)
 
     frames = (pipeline.tokens_per_left_padding, pipeline.tokens_per_frame, pipeline.tokens_per_right_padding)
-    assert frames == (70, 7, expected_right_frames)
+    assert frames == (70, 7, 7)
     assert pipeline.chunk_size == pytest.approx(0.56)
 
 
 @pytest.mark.with_downloads
 @pytest.mark.unit
 @pytest.mark.parametrize("decoding_type, stateful", PIPELINES)
-@pytest.mark.parametrize("exact_frame_counts", [False, True])
-def test_shipped_contexts_keep_their_frame_counts(decoding_type, stateful, exact_frame_counts):
+def test_shipped_contexts_keep_their_frame_counts(decoding_type, stateful):
     cfg = OmegaConf.load(CONFIG_DIR / f"buffered_{decoding_type}.yaml").streaming
     pipeline = _buffered_pipeline(
         decoding_type,
@@ -108,10 +92,8 @@ def test_shipped_contexts_keep_their_frame_counts(decoding_type, stateful, exact
         cfg.chunk_size,
         cfg.right_padding_size,
         stateful=stateful,
-        exact_frame_counts=exact_frame_counts,
     )
 
-    assert cfg.exact_frame_counts is False
     assert (pipeline.tokens_per_frame, pipeline.mid_delay) == (60, 80)
     assert pipeline.expected_feature_buffer_len == 800
 
@@ -119,7 +101,7 @@ def test_shipped_contexts_keep_their_frame_counts(decoding_type, stateful, exact
 @pytest.mark.with_downloads
 @pytest.mark.unit
 @pytest.mark.parametrize("decoding_type, stateful", PIPELINES)
-def test_exact_frame_counts_reject_a_window_stride_of_partial_samples(decoding_type, stateful):
+def test_buffered_pipelines_reject_a_window_stride_of_partial_samples(decoding_type, stateful):
     # A 10 ms window stride is 220.5 samples at 22.05 kHz.
     with pytest.raises(ValueError, match="not a whole number of samples"):
         _buffered_pipeline(
@@ -128,25 +110,39 @@ def test_exact_frame_counts_reject_a_window_stride_of_partial_samples(decoding_t
             chunk_size=0.56,
             right_padding_size=0.56,
             stateful=stateful,
-            exact_frame_counts=True,
             sample_rate=22050,
         )
 
 
+# Contexts that are whole frames of 1280 samples, but whose sum in seconds is just below a whole sample:
+# 0.08 + 0.56 + 0.72 s is 21759.99... samples, and 0.0 + 0.08 + 0.48 s is 8959.99... samples.
+RIGHT_PADDED_CASES = [
+    # decoding_type, stateful, contexts (s), buffer samples, padding samples, restored frames, after a second chunk
+    ("rnnt", True, (0.08, 0.56, 0.72), 21760, 12800, 10, (3840, 3)),
+    ("ctc", None, (0.08, 0.56, 0.72), 21760, 12800, 10, (3840, 3)),
+    ("rnnt", True, (0.0, 0.08, 0.48), 8960, 7680, 6, (6400, 5)),
+    ("rnnt", False, (0.0, 0.08, 0.48), 8960, 7680, 6, (6400, 5)),
+]
+
+
 @pytest.mark.with_downloads
 @pytest.mark.unit
-@pytest.mark.parametrize("decoding_type, stateful", [("rnnt", True), ("ctc", None)])
-def test_exact_frame_counts_restore_whole_padding_frames_of_right_padded_streams(decoding_type, stateful):
-    # 0.08 + 0.56 + 0.72 s is 17 frames of 1280 samples, but 21759.99... samples in floating point.
+@pytest.mark.parametrize(
+    "decoding_type, stateful, contexts, buffer_samples, padding_samples, restored_frames, after_second_chunk",
+    RIGHT_PADDED_CASES,
+)
+def test_right_padded_streams_restore_whole_padding_frames(
+    decoding_type, stateful, contexts, buffer_samples, padding_samples, restored_frames, after_second_chunk
+):
+    left_padding_size, chunk_size, right_padding_size = contexts
     pipeline = _buffered_pipeline(
         decoding_type,
-        left_padding_size=0.08,
-        chunk_size=0.56,
-        right_padding_size=0.72,
+        left_padding_size=left_padding_size,
+        chunk_size=chunk_size,
+        right_padding_size=right_padding_size,
         stateful=stateful,
-        exact_frame_counts=True,
     )
-    chunk_samples = 8960
+    chunk_samples = buffer_samples - padding_samples
     generator = torch.Generator().manual_seed(0)
 
     def step(frames: list[Frame]) -> list[int]:
@@ -171,15 +167,17 @@ def test_exact_frame_counts_restore_whole_padding_frames_of_right_padded_streams
         return Frame(samples=samples, stream_id=stream_id, is_first=is_first, is_last=is_last, length=length)
 
     bufferer = pipeline.bufferer
-    assert bufferer.buffer_size == 21760
+    assert bufferer.buffer_size == buffer_samples
 
     def left_padding(stream_id: int) -> int:
         return int(bufferer.left_padding[bufferer.stream_id2slot[stream_id]])
 
-    assert step([chunk(0, is_first=True), chunk(1, is_first=True)]) == [10, 10]
-    assert [left_padding(i) for i in (0, 1)] == [12800, 12800]
+    assert step([chunk(0, is_first=True), chunk(1, is_first=True)]) == [restored_frames] * 2
+    assert [left_padding(i) for i in (0, 1)] == [padding_samples] * 2
 
     # Stream 1 ends with a padded chunk while stream 0 continues.
-    assert step([chunk(0, is_first=False), chunk(1, is_first=False, is_last=True, length=4000)]) == [3, 3]
-    assert left_padding(0) == 3840
+    second_padding_samples, second_restored_frames = after_second_chunk
+    last_chunk = chunk(1, is_first=False, is_last=True, length=chunk_samples // 2)
+    assert step([chunk(0, is_first=False), last_chunk]) == [second_restored_frames] * 2
+    assert left_padding(0) == second_padding_samples
     assert 1 not in bufferer.stream_id2slot

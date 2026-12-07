@@ -36,6 +36,7 @@ from lhotse.serialization import load_yaml
 from lhotse.utils import fastcopy
 from omegaconf import DictConfig, ListConfig, OmegaConf
 
+from nemo.collections.common.data.lhotse.ending_silence import EndingSilenceFilter
 from nemo.collections.common.data.lhotse.nemo_adapters import (
     LazyNeMoIterator,
     LazyNeMoTarredIterator,
@@ -152,6 +153,7 @@ def read_cutset_from_config(config: Union[DictConfig, dict]) -> Tuple[CutSet, bo
             cuts, is_tarred = read_nemo_manifest(config)
         else:
             cuts, is_tarred = read_lhotse_manifest(config)
+        cuts = _apply_ending_silence_filter(cuts, config)
 
     return cuts, is_tarred
 
@@ -290,6 +292,7 @@ def read_dataset_config(config) -> tuple[CutSet, bool]:
         "token_equivalent_duration": config.get("token_equivalent_duration", None),
         "skip_missing_manifest_entries": config.get("skip_missing_manifest_entries", False),
         "fault_tolerant_audio_loading": config.get("fault_tolerant_audio_loading", True),
+        "ending_silence_filter": config.get("ending_silence_filter"),
         "input_sampling_rate": config.get("input_sampling_rate", None),
         "force_map_dataset": config.get("force_map_dataset", False),
         "force_iterable_dataset": config.get("force_iterable_dataset", False),
@@ -319,6 +322,7 @@ def parse_group(grp_cfg: DictConfig, propagate_attrs: dict) -> [CutSet, bool]:
     if grp_cfg.type != "group":
         parser_fn = get_parser_fn(grp_cfg.type)
         cuts, is_tarred = parser_fn(grp_cfg)
+        cuts = _apply_ending_silence_filter(cuts, grp_cfg)
     else:
         cuts, is_tarred = parse_and_combine_datasets(
             grp_cfg.input_cfg,
@@ -330,6 +334,19 @@ def parse_group(grp_cfg: DictConfig, propagate_attrs: dict) -> [CutSet, bool]:
     if (field_mapping := grp_cfg.get("supervision_field_mapping")) is not None:
         cuts = cuts.map(SupervisionFieldMapping(field_mapping), apply_fn=None)
     return cuts, is_tarred
+
+
+def _apply_ending_silence_filter(cuts: CutSet, config) -> CutSet:
+    options = config.get("ending_silence_filter")
+    if options is None:
+        return cuts
+    predicate = EndingSilenceFilter.from_config(
+        options, fault_tolerant_audio_loading=config.get("fault_tolerant_audio_loading", True)
+    )
+    # Metadata tools must not attempt to decode missing SHAR payloads.
+    if config.get("metadata_only", False):
+        return cuts
+    return cuts.filter(predicate)
 
 
 def _resolve_index_pack(config) -> Path | None:

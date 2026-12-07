@@ -177,6 +177,8 @@ class LhotseDataLoadingConfig:
     min_context_speaker_similarity: float | None = -1
     # Required values for present custom fields on the first supervision; missing fields pass through.
     supervision_filters: dict[str, Any] | None = None
+    # Opt-in energy VAD on original audio. May also be set per input_cfg source/group.
+    ending_silence_filter: dict[str, Any] | None = None
     excluded_speaker_ids: Any = None
     speaker_filter_fields: list[str] | None = None
     # Reject missing/non-string raw or non-null normalized supervision text.

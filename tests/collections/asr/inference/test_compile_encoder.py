@@ -36,6 +36,8 @@ from nemo.collections.asr.inference.utils.pipeline_utils import compile_encoder_
 from nemo.collections.asr.modules.conformer_encoder import ConformerEncoder
 from nemo.collections.asr.modules.transformer_encoder import StreamingTransformerEncoder
 from nemo.collections.asr.parts.mixins.streaming import StreamingEncoder
+from nemo.collections.asr.parts.preprocessing.segment import AudioSegment
+from nemo.collections.asr.parts.submodules.ctc_decoding import CTCDecodingConfig
 
 BUFFERED = [CTCInferenceWrapper, RNNTInferenceWrapper]
 CACHE_AWARE = [CacheAwareCTCInferenceWrapper, CacheAwareRNNTInferenceWrapper]
@@ -418,3 +420,63 @@ def test_second_process_reuses_the_compiled_artifacts_from_the_cache_dir(tmp_pat
 
     assert (first_hits, first_misses) == (0, 1)
     assert (second_hits, second_misses) == (1, 0)
+
+
+AN4_TRANSCRIPTS = {"an392-mjwl-b.wav": "repeat", "an402-mdms2-b.wav": "no"}
+
+
+def _greedy_ctc_text(wrapper, log_probs):
+    ids = torch.unique_consecutive(log_probs.argmax(dim=-1))
+    return wrapper.tokenizer.ids_to_text([int(i) for i in ids if i != wrapper.get_blank_id()])
+
+
+@pytest.mark.with_downloads
+@pytest.mark.run_only_on('GPU')
+@pytest.mark.unit
+def test_compiled_buffered_ctc_encoder_runs_and_matches_eager_on_real_audio(test_data_dir):
+    graph_runs = []
+
+    def recording_inductor(graph_module, example_inputs):
+        compiled = torch._dynamo.lookup_backend("inductor")(graph_module, example_inputs)
+
+        def run(*args):
+            graph_runs.append(len(args))
+            return compiled(*args)
+
+        return run
+
+    def build(**kwargs):
+        return CTCInferenceWrapper(
+            model_name="stt_en_conformer_ctc_small",
+            decoding_cfg=CTCDecodingConfig(),
+            device="cuda",
+            compute_dtype="float32",
+            use_amp=False,
+            **kwargs,
+        )
+
+    eager = build()
+    compiled = build(compile_encoder=True, compile_kwargs={"backend": recording_inductor})
+
+    wav_dir = os.path.join(test_data_dir, "asr", "test", "an4", "wav")
+    audio = [
+        torch.tensor(AudioSegment.from_file(os.path.join(wav_dir, name), target_sr=16000).samples)
+        for name in AN4_TRANSCRIPTS
+    ]
+    signal = torch.nn.utils.rnn.pad_sequence(audio, batch_first=True).cuda()
+    lengths = torch.tensor([len(samples) for samples in audio]).cuda()
+    with torch.no_grad():
+        features, feature_lengths = eager.asr_model.preprocessor(input_signal=signal, length=lengths)
+
+    # two streams, then one: the batch of a streaming step shrinks when a stream ends
+    for batch_size in (2, 1):
+        runs_before = len(graph_runs)
+        eager_log_probs = eager.get_logprobs(features[:batch_size], feature_lengths[:batch_size])
+        compiled_log_probs = compiled.get_logprobs(features[:batch_size], feature_lengths[:batch_size])
+
+        assert len(graph_runs) > runs_before  # the compiled graph ran, the eager encoder was not used instead
+        assert compiled_log_probs.shape == eager_log_probs.shape
+        # fused float32 kernels differ from eager in the last digits
+        torch.testing.assert_close(compiled_log_probs, eager_log_probs, atol=1e-2, rtol=0)
+        texts = [_greedy_ctc_text(compiled, log_probs) for log_probs in compiled_log_probs]
+        assert texts == list(AN4_TRANSCRIPTS.values())[:batch_size]

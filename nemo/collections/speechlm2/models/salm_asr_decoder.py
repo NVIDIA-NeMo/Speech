@@ -51,7 +51,6 @@ from nemo.collections.speechlm2.parts.lora import maybe_install_lora
 from nemo.collections.speechlm2.parts.optim_setup import configure_optimizers, is_frozen
 from nemo.collections.speechlm2.parts.pretrained import load_pretrained_hf, move_embedding
 from nemo.core.neural_types import AudioSignal, LabelsType, LengthsType, MaskType, NeuralType
-from nemo.core.utils.lightning_utils import StatefulTrainStepMixin
 from nemo.lightning.callback_group import with_model_init_callbacks
 from nemo.lightning.speech_throughput import register_throughput_policy
 from nemo.utils import logging
@@ -59,7 +58,7 @@ from nemo.utils import logging
 
 @register_throughput_policy(SALMThroughputPolicy)
 @with_model_init_callbacks
-class SALMWithAsrDecoder(StatefulTrainStepMixin, LightningModule, HFHubMixin):
+class SALMWithAsrDecoder(LightningModule, HFHubMixin):
     def __init__(self, cfg) -> None:
         assert isinstance(cfg, dict), (
             "You must pass the config to SALM as a Python dict to support hyperparameter serialization "

@@ -58,7 +58,6 @@ from nemo.collections.speechlm2.parts.pretrained import (
     load_pretrained_hf,
     set_model_dict_for_partial_init,
 )
-from nemo.core.utils.lightning_utils import StatefulTrainStepMixin
 from nemo.lightning.callback_group import with_model_init_callbacks
 from nemo.lightning.speech_throughput import register_throughput_policy
 from nemo.utils import logging
@@ -66,7 +65,7 @@ from nemo.utils import logging
 
 @register_throughput_policy(SpeechToSpeechThroughputPolicy)
 @with_model_init_callbacks
-class DuplexEARTTS(StatefulTrainStepMixin, LightningModule, HFHubMixin):
+class DuplexEARTTS(LightningModule, HFHubMixin):
     def __init__(self, cfg: dict) -> None:
         assert isinstance(cfg, dict), (
             "You must pass the config to DuplexEARTTS as a Python dict to support hyperparameter serialization "

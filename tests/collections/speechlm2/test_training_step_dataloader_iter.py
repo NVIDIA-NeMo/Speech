@@ -12,12 +12,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""speechlm2 models resume a stateful train dataloader at the next batch, via ``StatefulTrainStepMixin``.
+"""speechlm2 models resume a stateful train dataloader at the next batch, via ``StatefulTrainStepCallback``.
 
 Lightning prefetches one batch for ``training_step(batch, batch_idx)``, so the saved loader state is one batch ahead
-and a resumed run skips a batch. The mixin turns prefetch off for stateful loaders and keeps the public signature.
+and a resumed run skips a batch. ``exp_manager`` adds the callback, which turns prefetch off for stateful loaders.
 """
-import importlib
 import inspect
 
 import pytest
@@ -26,25 +25,15 @@ from lightning.pytorch import LightningModule, Trainer
 from lightning.pytorch.callbacks import ModelCheckpoint
 from torchdata.stateful_dataloader import StatefulDataLoader
 
-from nemo.core.utils.lightning_utils import StatefulTrainStepMixin
-
-MODELS = [
-    ("nemo.collections.speechlm2.models.salm", "SALM"),
-    ("nemo.collections.speechlm2.models.salm_asr_decoder", "SALMWithAsrDecoder"),
-    ("nemo.collections.speechlm2.models.duplex_ear_tts", "DuplexEARTTS"),
-    ("nemo.collections.speechlm2.models.duplex_stt_model", "DuplexSTTModel"),
-    ("nemo.collections.speechlm2.models.duplex_s2s_model", "DuplexS2SModel"),
-    ("nemo.collections.speechlm2.models.duplex_s2s_speech_decoder_model", "DuplexS2SSpeechDecoderModel"),
-]
+from nemo.core.utils.lightning_utils import StatefulTrainStepCallback
+from nemo.utils.exp_manager import exp_manager
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("module_name,cls_name", MODELS)
-def test_model_uses_mixin_and_keeps_public_training_step(module_name, cls_name):
-    cls = getattr(importlib.import_module(module_name), cls_name)
-    assert issubclass(cls, StatefulTrainStepMixin)
-    assert cls.__mro__.index(StatefulTrainStepMixin) < cls.__mro__.index(LightningModule)
-    assert list(inspect.signature(cls.training_step).parameters) == ["self", "batch", "batch_idx"]
+def test_exp_manager_adds_the_callback(tmp_path):
+    trainer = Trainer(accelerator="cpu", logger=False, enable_checkpointing=False)
+    exp_manager(trainer, {"exp_dir": str(tmp_path), "create_checkpoint_callback": False})
+    assert any(isinstance(cb, StatefulTrainStepCallback) for cb in trainer.callbacks)
 
 
 @pytest.mark.unit
@@ -58,7 +47,7 @@ def test_stateful_loader_resumes_at_next_batch(tmp_path):
 
 @pytest.mark.unit
 def test_duplex_eartts_epoch_end_stats_log_without_batch_size(tmp_path):
-    """``DuplexEARTTS.on_train_epoch_end`` logs weight stats without ``batch_size``; the mixin fills it in."""
+    """``DuplexEARTTS.on_train_epoch_end`` logs weight stats without ``batch_size``; Lightning infers it."""
     from nemo.collections.speechlm2.models.duplex_ear_tts import DuplexEARTTS
 
     class _EpochEndStats(_Tiny):
@@ -75,7 +64,7 @@ def test_duplex_eartts_epoch_end_stats_log_without_batch_size(tmp_path):
     trainer = _trainer(None, max_epochs=1)
     trainer.fit(model, StatefulDataLoader(torch.arange(4), batch_size=2))
 
-    assert model._reads_own_train_batches()
+    assert "_batch_training_step" in model.__dict__
     metrics = trainer.callback_metrics
     assert metrics["weights/L2"].item() == pytest.approx(5.0)
     assert metrics["weights/max_abs"].item() == pytest.approx(4.0)
@@ -86,7 +75,7 @@ class _Ids(torch.utils.data.IterableDataset):
         return iter(range(20))
 
 
-class _Tiny(StatefulTrainStepMixin, LightningModule):
+class _Tiny(LightningModule):
     """Records the sample ids of each training batch; a plain ``LightningModule`` like the speechlm2 models."""
 
     def __init__(self):
@@ -112,7 +101,8 @@ def _trainer(ckpt_dir, **kwargs) -> Trainer:
         enable_checkpointing=ckpt_dir is not None,
         enable_progress_bar=False,
         enable_model_summary=False,
-        callbacks=[ModelCheckpoint(dirpath=ckpt_dir, every_n_train_steps=3, save_top_k=-1)] if ckpt_dir else [],
+        callbacks=[StatefulTrainStepCallback()]
+        + ([ModelCheckpoint(dirpath=ckpt_dir, every_n_train_steps=3, save_top_k=-1)] if ckpt_dir else []),
         **kwargs,
     )
 

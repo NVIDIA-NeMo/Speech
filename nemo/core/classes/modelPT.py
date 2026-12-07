@@ -38,7 +38,7 @@ from nemo.core.classes.module import NeuralModule
 from nemo.core.connectors.save_restore_connector import SaveRestoreConnector
 from nemo.core.optim import prepare_lr_scheduler
 from nemo.core.optim.param_groups import apply_param_group_rules
-from nemo.core.utils.lightning_utils import StatefulTrainStepMixin
+from nemo.core.utils.lightning_utils import use_stateful_train_step
 from nemo.lightning.callback_group import (
     CallbackGroup,
     callback_context,
@@ -59,7 +59,7 @@ __all__ = ['ModelPT']
 OmegaConf.register_new_resolver("multiply", lambda x, y: x * y, replace=True)
 
 
-class ModelPT(StatefulTrainStepMixin, LightningModule, Model):
+class ModelPT(LightningModule, Model):
     """
     Interface for Pytorch-lightning based NeMo models
     """
@@ -970,7 +970,7 @@ class ModelPT(StatefulTrainStepMixin, LightningModule, Model):
                     self.setup_multiple_test_data(test_data_config=self._cfg.test_ds)
 
         if stage == 'fit':
-            self._select_training_step_flavor()
+            use_stateful_train_step(self)
             CallbackGroup.get_instance().update_config(nemo_version='v1', trainer=self._trainer)
 
     def train_dataloader(self):
@@ -2203,3 +2203,7 @@ class ModelPT(StatefulTrainStepMixin, LightningModule, Model):
                 f"Set 'batch_size', or set trainer.{attr} to an integer."
             )
         setattr(self._trainer, attr, int(limit * math.ceil((num_samples / self.world_size) / batch_size)))
+
+    def _train_batch_counter(self) -> int:
+        """Lightning's running count of training batches."""
+        return self.trainer.fit_loop.epoch_loop.batch_progress.total.ready

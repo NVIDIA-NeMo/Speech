@@ -52,7 +52,6 @@ from nemo.collections.speechlm2.parts.pretrained import (
 )
 from nemo.collections.speechlm2.streaming.duplex_stt_inference import DuplexSTTStreamingInference
 from nemo.core.neural_types import AudioSignal, LabelsType, LengthsType, NeuralType
-from nemo.core.utils.lightning_utils import StatefulTrainStepMixin
 from nemo.lightning.callback_group import with_model_init_callbacks
 from nemo.lightning.speech_throughput import register_throughput_policy
 from nemo.utils import logging
@@ -71,7 +70,7 @@ def maybe_rename_llm_kwargs_for_nemotron(kwargs: dict, model_cfg) -> dict:
 
 @register_throughput_policy(DuplexSTTThroughputPolicy)
 @with_model_init_callbacks
-class DuplexSTTModel(StatefulTrainStepMixin, LightningModule, HFHubMixin):
+class DuplexSTTModel(LightningModule, HFHubMixin):
     def __init__(self, cfg: dict) -> None:
         assert isinstance(cfg, dict), (
             "You must pass the config to DuplexS2SModel as a Python dict to support hyperparameter serialization "

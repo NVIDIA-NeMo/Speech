@@ -193,9 +193,8 @@ class TranscriptionConfig:
     # use_cer: bool = False
     debug_mode: bool = False  # Whether to print more detail in the output.
 
-    # Language-ID prompt for prompt-conditioned models (e.g. EncDecRNNTBPEModelWithPrompt).
-    # Set to a language key from the model's prompt_dictionary (e.g. "en-US", "auto").
-    # Ignored for models without prompt support.
+    # Language prompt for language-conditioned models (e.g. EncDecRNNTBPEModelWithPrompt, EncDecUnifiedRNNTBPEModel),
+    # e.g. "en-US", "de" or "auto". None selects "auto". Ignored for models without language conditioning.
     target_lang: Optional[str] = None
     # whether to strip the language tags from the transcriptions
     # Ignored for model without prompt support
@@ -380,10 +379,9 @@ def main(cfg: TranscriptionConfig):
         else:
             asr_model.change_decoding_strategy(cfg.ctc_decoding)
 
-    # Set language-ID prompt for prompt-conditioned models
-    if hasattr(asr_model, 'set_inference_prompt'):
-        lang = cfg.target_lang if cfg.target_lang is not None else "auto"
-        asr_model.set_inference_prompt(lang)
+    # Set the language prompt of language-conditioned models; None selects the language-agnostic "auto" prompt
+    if hasattr(asr_model, 'set_inference_language_prompt'):
+        asr_model.set_inference_language_prompt(cfg.target_lang)
         asr_model.decoding.set_strip_lang_tags(cfg.strip_lang_tags, lang_tag_pattern=cfg.lang_tag_pattern)
 
     asr_model = asr_model.to(device=device, dtype=compute_dtype)

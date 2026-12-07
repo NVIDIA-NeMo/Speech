@@ -1,0 +1,356 @@
+# Unified ASR Transducer (https://arxiv.org/abs/2604.19079): one Transformer-RNNT model, with sub-word encoding, for
+# both cache-aware streaming and offline decoding.
+#
+# The encoder, prediction network and joint are shared. Streaming and offline are two views of the same network:
+#   streaming: chunked_limited attention, one encoder.att_context_size pair sampled per batch, raw features
+#   offline:   full attention, per-utterance feature normalization applied by the model
+# The encoder is also conditioned on the utterance language (see model_defaults.language_dictionary), with the
+# language-agnostic 'auto' prompt mixed into training so one model serves both cases.
+#
+# Train with examples/asr/asr_transducer/speech_to_text_unified_rnnt_bpe.py. Manifests need a `target_lang` field.
+
+name: "Unified-Transformer-RNNT-BPE"
+
+model:
+  sample_rate: 16000
+  compute_eval_loss: false # eval samples can be very long and exhaust memory. Disable computation of transducer loss during validation/testing with this flag.
+  log_prediction: true # enables logging sample predictions in the output during training
+  skip_nan_grad: false
+  wer_text_normalize: false # set true to also normalize references and hypotheses before computing the WER
+
+  model_defaults:
+    enc_hidden: ${model.encoder.d_model}
+    pred_hidden: 640
+    joint_hidden: 640
+    # Maps the language of each utterance to a row of the encoder's language table; several names may share a row.
+    # 'auto' is the language-agnostic prompt and must equal encoder.auto_language_id. Set it to null, together with
+    # encoder.num_languages: 0, to train without language conditioning. Keys are quoted because YAML 1.1 reads a
+    # bare `no` as the boolean false.
+    language_dictionary: {
+      'en-US': 0, 'en': 0,
+      'en-GB': 1, 'enGB': 1,
+      'es-ES': 2, 'esES': 2,
+      'es-US': 3, 'es': 3,
+      'zh-CN': 4, 'zh-ZH': 4,
+      'zh-TW': 5,
+      'hi-IN': 6, 'hi': 6, 'hi-HI': 6,
+      'ar-AR': 7, 'ar': 7,
+      'fr-FR': 8, 'fr': 8,
+      'de-DE': 9, 'de': 9,
+      'ja-JP': 10, 'ja-JA': 10,
+      'ru-RU': 11, 'ru': 11,
+      'pt-BR': 12,
+      'pt-PT': 13, 'pt': 13,
+      'ko-KR': 14, 'ko': 14, 'ko-KO': 14,
+      'it-IT': 15, 'it': 15,
+      'nl-NL': 16, 'nl': 16,
+      'pl-PL': 17, 'pl': 17,
+      'tr-TR': 18, 'tr': 18,
+      'uk-UA': 19, 'uk': 19,
+      'ro-RO': 20, 'ro': 20,
+      'el-GR': 21, 'el': 21,
+      'cs-CZ': 22, 'cs': 22,
+      'hu-HU': 23, 'hu': 23,
+      'sv-SE': 24, 'sv': 24,
+      'da-DK': 25, 'da': 25,
+      'fi-FI': 26, 'fi': 26,
+      'no-NO': 27, 'no': 27,
+      'nb-NO': 103, 'nb': 103,
+      'sk-SK': 28, 'sk': 28,
+      'hr-HR': 29, 'hr': 29,
+      'bg-BG': 30, 'bg': 30,
+      'lt-LT': 31, 'lt': 31,
+      'et-EE': 60, 'et': 60,
+      'lv-LV': 61, 'lv': 61,
+      'sl-SI': 62, 'sl': 62,
+      'th-TH': 32,
+      'vi-VN': 33,
+      'id-ID': 34,
+      'ms-MY': 35,
+      'bn-IN': 36,
+      'ur-PK': 37,
+      'fa-IR': 38,
+      'ta-IN': 39,
+      'te-IN': 40,
+      'mr-IN': 41,
+      'gu-IN': 42,
+      'kn-IN': 43,
+      'ml-IN': 44,
+      'si-LK': 45,
+      'ne-NP': 46,
+      'km-KH': 47,
+      'sw-KE': 48,
+      'am-ET': 49,
+      'ha-NG': 50,
+      'zu-ZA': 51,
+      'yo-NG': 52,
+      'ig-NG': 53,
+      'af-ZA': 54,
+      'rw-RW': 55,
+      'so-SO': 56,
+      'ny-MW': 57,
+      'ln-CD': 58,
+      'or-KE': 59,
+      'he-IL': 64,
+      'ku-TR': 65,
+      'az-AZ': 66,
+      'ka-GE': 67,
+      'hy-AM': 68,
+      'uz-UZ': 69,
+      'tg-TJ': 70,
+      'ky-KG': 71,
+      'qu-PE': 80,
+      'ay-BO': 81,
+      'gn-PY': 82,
+      'nah-MX': 83,
+      'mi-NZ': 96,
+      'haw-US': 97,
+      'sm-WS': 98,
+      'to-TO': 99,
+      'fr-CA': 100,
+      'mt-MT': 102,
+      'auto': 101,
+    }
+
+  unified:
+    mode: dual # streaming | offline | dual | hybrid
+    # dual: both views every step, loss = (1 - offline_loss_weight) * streaming + offline_loss_weight * offline
+    #   + consistency_loss_weight * consistency.
+    # hybrid: one view per step, offline with probability offline_mode_prob (null: offline_loss_weight). It costs
+    #   what a plain RNNT step costs, so it suits pre-training before a dual fine-tune with the consistency loss.
+    offline_loss_weight: 0.5
+    offline_mode_prob: null
+    # KL between the two views' joint distributions over the same utterances; dual mode only, 0.0 disables it.
+    consistency_loss_weight: 0.0
+    consistency_teacher: symmetric # symmetric | offline | streaming: the view used as the detached teacher
+    consistency_reduction: mean_volume # mean | mean_volume
+    consistency_backend: null # null: Triton on CUDA when available, else torch
+    consistency_after_step: -1 # first optimizer step with the consistency loss is this + 1
+    # Normalization of the offline view's features; the streaming view gets raw features, like a live stream.
+    offline_feature_normalize: per_feature
+    share_spec_augment: true # mask both views of a dual step identically
+    # Extra streaming chunk sizes (encoder frames) to validate at, each logged as val_wer_streaming_c<chunk>.
+    # Streaming validation otherwise runs only at the first encoder.att_context_size pair.
+    val_chunk_sizes: [1]
+
+  train_ds:
+    manifest_filepath: ???
+    sample_rate: ${model.sample_rate}
+    # Language-conditioned models need Lhotse, which attaches the language of each utterance to the batch.
+    use_lhotse: true
+    lang_field: target_lang # manifest field with the utterance language
+    batch_duration: 400
+    quadratic_duration: 15
+    num_buckets: 30
+    shuffle: true
+    num_workers: 8
+    pin_memory: true
+    max_duration: 39.99
+    min_duration: 0.1
+    is_tarred: false
+    tarred_audio_filepaths: null
+    bucket_buffer_size: 10000
+    shuffle_buffer_size: 10000
+    # Language prompt per utterance, overridable per data source with Lhotse input_cfg tags ({prompt_mode: ...}):
+    #   langID: the utterance language; auto: always 'auto' (e.g. code-switching data);
+    #   unified: 'auto' with probability unified_auto_ratio, else the utterance language.
+    prompt_mode_field: prompt_mode
+    default_prompt_mode: unified
+    unified_auto_ratio: 0.15
+
+  validation_ds:
+    manifest_filepath: ???
+    sample_rate: ${model.sample_rate}
+    use_lhotse: true
+    lang_field: target_lang
+    default_prompt_mode: langID
+    batch_size: 16
+    shuffle: false
+    use_start_end_token: false
+    use_bucketing: false
+    num_workers: 8
+    pin_memory: true
+
+  test_ds:
+    manifest_filepath: null
+    sample_rate: ${model.sample_rate}
+    use_lhotse: true
+    lang_field: target_lang
+    default_prompt_mode: langID
+    batch_size: 16
+    shuffle: false
+    use_start_end_token: false
+    use_bucketing: false
+    num_workers: 8
+    pin_memory: true
+
+  # You may find more detail on how to train a tokenizer at: /scripts/tokenizers/process_asr_text_tokenizer.py
+  tokenizer:
+    dir: ???  # path to directory which contains either tokenizer.model (bpe) or vocab.txt (for wpe)
+    type: bpe  # Can be either bpe (SentencePiece tokenizer) or wpe (WordPiece tokenizer)
+
+  preprocessor:
+    _target_: nemo.collections.asr.modules.AudioToMelSpectrogramPreprocessor
+    sample_rate: ${model.sample_rate}
+    # Must stay NA: both views come from one preprocessor pass, and the model normalizes the offline view itself.
+    normalize: "NA"
+    window_size: 0.025
+    window_stride: 0.01
+    window: "hann"
+    features: 128
+    n_fft: 512
+    frame_splicing: 1
+    dither: 0.00001
+    pad_to: 0
+
+  spec_augment:
+    _target_: nemo.collections.asr.modules.SpectrogramAugmentation
+    freq_masks: 2 # set to zero to disable it
+    time_masks: 10 # set to zero to disable it
+    freq_width: 27
+    time_width: 0.05
+
+  encoder:
+    _target_: nemo.collections.asr.modules.transformer_encoder.StreamingTransformerEncoder
+    feat_in: ${model.preprocessor.features}
+    feat_out: -1  # -1 -> output dim = d_model
+    d_model: 1536
+    n_heads: 12  # d_model / n_heads = 128
+    n_layers: 21
+    drop_rate: 0.1
+    qkv_bias: false
+    qk_norm: true
+    ff_expansion: 4
+    pre_block_norm: true
+    subsampling: feature_stacking
+    subsampling_factor: 8
+    self_attention_model: rope  # rel_pos
+    rope_base: 10000.0
+    rotary_fraction: 1.0
+    pos_emb_max_len: 5000
+    # Streaming contexts [left, right] in encoder frames; under chunked_limited the chunk is right + 1 frames. One pair
+    # is sampled per streaming batch; the first is the inference default (switch it with set_default_att_context_size).
+    # The offline view runs with full attention whatever is set here.
+    att_context_size: [[56, 13], [56, 6], [56, 3], [56, 1], [56, 0]]
+    att_context_style: chunked_limited
+    pre_encode_cache_size: ${model.encoder.subsampling_factor}
+    # Language conditioning: a learned per-language bias on the encoder output, initialized to zero. num_languages must
+    # exceed every row of model_defaults.language_dictionary; 0 disables conditioning.
+    num_languages: 128
+    auto_language_id: 101 # the 'auto' row of model_defaults.language_dictionary
+    language_embed_dim: 128 # null -> d_model
+    language_embed_init_std: 0.02
+
+  decoder:
+    _target_: nemo.collections.asr.modules.RNNTDecoder
+    normalization_mode: null # Currently only null is supported for export.
+    random_state_sampling: false # Random state sampling: https://arxiv.org/pdf/1910.11455.pdf
+    blank_as_pad: true # This flag must be set in order to support exporting of RNNT models + efficient inference.
+
+    prednet:
+      pred_hidden: ${model.model_defaults.pred_hidden}
+      pred_rnn_layers: 1
+      t_max: null
+      dropout: 0.2
+
+  joint:
+    _target_: nemo.collections.asr.modules.RNNTJoint
+    log_softmax: null  # 'null' would set it automatically according to CPU/GPU device
+    preserve_memory: false
+    fuse_loss_wer: false  # the loss and WER are computed per view, so the fused path is not supported
+    fused_batch_size: -1
+
+    turbo_kernel:
+      type: fused_vocab  # options: null, fused_vocab (requires loss.loss_name: turbo_rnnt)
+      pruning:
+        type: null  # options: null (disabled), backward, two_pass; experimental
+        range_size: 16  # target positions per frame; use values 8 or 16
+        start_step: 5000
+      use_high_precision_mm: false
+      mm_full_precision: false
+      input_grad_full_precision: false
+      weight_grad_full_precision: false
+      backward_mode: chunked  # options: chunked, atomic (experimental)
+      backend: triton  # the only implemented backend
+
+    jointnet:
+      joint_hidden: ${model.model_defaults.joint_hidden}
+      activation: "relu"
+      dropout: 0.2
+
+  decoding:
+    strategy: "greedy_batch"
+
+    greedy:
+      max_symbols: 10
+      use_cuda_graph_decoder: true
+
+    beam:
+      beam_size: 2
+      return_best_hypothesis: false
+      score_norm: true
+      tsd_max_sym_exp: 50
+      alsd_max_target_len: 2.0
+
+  loss:
+    loss_name: "turbo_rnnt"
+    turbo_rnnt_kwargs:
+      backend: triton
+      fastemit_lambda: 0.0
+      clamp: -1.0
+
+  optim:
+    name: adamw
+    lr: 5e-4
+    betas: [0.9, 0.95]
+    weight_decay: 1e-2
+
+    sched:
+      name: CosineAnnealing
+      warmup_steps: 25000
+      warmup_ratio: null
+      min_lr: 5e-5
+
+trainer:
+  devices: -1 # number of GPUs, -1 would use all available GPUs
+  num_nodes: 1
+  max_epochs: -1
+  max_steps: 1000000
+  val_check_interval: 5000 # Set to 0.25 to check 4 times per epoch, or an int for number of iterations
+  accelerator: auto
+  strategy:
+    _target_: lightning.pytorch.strategies.DDPStrategy
+    gradient_as_bucket_view: true
+  accumulate_grad_batches: 1
+  gradient_clip_val: 1.0
+  precision: bf16
+  log_every_n_steps: 10  # Interval of logging.
+  enable_progress_bar: true
+  num_sanity_val_steps: 0
+  check_val_every_n_epoch: 1
+  sync_batchnorm: true
+  enable_checkpointing: false  # Provided by exp_manager
+  logger: false  # Provided by exp_manager
+  use_distributed_sampler: false # Lhotse provides its own distributed sampling
+  benchmark: false # needs to be false for models with variable-length speech input as it slows down training
+
+exp_manager:
+  exp_dir: null
+  name: ${name}
+  create_tensorboard_logger: true
+  create_checkpoint_callback: true
+  checkpoint_callback_params:
+    # val_wer follows the offline view when it is trained; per-view WERs are logged as val_wer_<view>.
+    monitor: "val_wer"
+    mode: "min"
+    save_top_k: 5
+    always_save_nemo: true # saves the checkpoints as nemo files instead of PTL checkpoints
+  resume_from_checkpoint: null
+  resume_if_exists: false
+  resume_ignore_no_checkpoint: false
+
+  create_wandb_logger: false
+  wandb_logger_kwargs:
+    name: null
+    project: null
+    resume: true

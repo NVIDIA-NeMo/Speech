@@ -321,6 +321,9 @@ def main(cfg: TranscriptionConfig) -> Union[TranscriptionConfig, List[Hypothesis
 
     if cfg.att_context_size and hasattr(asr_model.encoder, 'set_default_att_context_size'):
         asr_model.encoder.set_default_att_context_size(cfg.att_context_size)
+        # Unified streaming/offline models decode with their offline view unless asked for the streaming one
+        if hasattr(asr_model, 'set_inference_mode'):
+            asr_model.set_inference_mode('streaming')
 
     # Setup decoding strategy
     if hasattr(asr_model, 'change_decoding_strategy') and hasattr(asr_model, 'decoding'):

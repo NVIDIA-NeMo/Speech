@@ -81,13 +81,13 @@ class EncDecUnifiedRNNTBPEModel(LanguageConditionedModelMixin, EncDecRNNTBPEMode
             offline_feature_normalize: per_feature
             share_spec_augment: true          # mask both views of a dual step identically
             val_chunk_sizes: []               # extra streaming chunk sizes (encoder frames) to report at validation
-            streaming_contexts: null          # e.g. {left: 56, chunk_sizes: [14, 7, 4, 2, 1]}, in encoder frames
+            streaming_contexts: null          # e.g. {left: [56, 28], chunk_sizes: [14, 7, 4, 2, 1]}, encoder frames
 
     The encoder must be a :class:`~nemo.collections.asr.modules.transformer_encoder.StreamingTransformerEncoder`.
     When the streaming mode is enabled it must use ``att_context_style: chunked_limited``; its ``att_context_size``
     pairs are the streaming contexts sampled in training. The offline view runs the same encoder with full attention.
-    ``unified.streaming_contexts`` is a shorthand for those pairs: each chunk size becomes ``[left, chunk - 1]``, and
-    the first one is the inference default.
+    ``unified.streaming_contexts`` is a shorthand for those pairs: ``left`` is one value or a list, and every left
+    context is combined with every chunk size as ``[left, chunk - 1]``. The first combination is the inference default.
 
     ``hybrid`` costs what a plain RNN-T step costs. Drawing the offline view with probability alpha has the same
     expected gradient as dual's convex combination, so a hybrid run is a drop-in pre-training stage for a dual
@@ -595,25 +595,29 @@ class EncDecUnifiedRNNTBPEModel(LanguageConditionedModelMixin, EncDecRNNTBPEMode
 def _expand_streaming_contexts(cfg: DictConfig) -> None:
     """Write ``unified.streaming_contexts`` to ``encoder.att_context_size`` as ``[left, chunk - 1]`` pairs.
 
-    A config may give both only if they agree, which is how a saved model's config reads back.
+    Every left context is combined with every chunk size, left contexts outermost, so the first pair uses the first
+    of each. A config may give both forms only if they agree, which is how a saved model's config reads back.
     """
     contexts = (cfg.get('unified') or {}).get('streaming_contexts')
     if contexts is None:
         return
     unknown = set(contexts.keys()) - {'left', 'chunk_sizes'}
-    if unknown or 'left' not in contexts or not contexts.get('chunk_sizes'):
+    if unknown or contexts.get('left') in (None, []) or not contexts.get('chunk_sizes'):
         raise ValueError(
-            "unified.streaming_contexts must be {left: <frames>, chunk_sizes: [<frames>, ...]}, "
+            "unified.streaming_contexts must be {left: <frames> or [<frames>, ...], chunk_sizes: [<frames>, ...]}, "
             f"got {OmegaConf.to_container(contexts) if isinstance(contexts, DictConfig) else contexts}."
         )
-    left = int(contexts['left'])
+    left = contexts['left']
+    lefts = [int(value) for value in left] if isinstance(left, (list, tuple, ListConfig)) else [int(left)]
     chunk_sizes = [int(chunk) for chunk in contexts['chunk_sizes']]
-    if left < 0 or any(chunk < 1 for chunk in chunk_sizes):
+    if any(value < 0 for value in lefts) or any(chunk < 1 for chunk in chunk_sizes):
         raise ValueError(
-            f"unified.streaming_contexts needs left >= 0 and chunk sizes >= 1, got left={left}, "
+            f"unified.streaming_contexts needs left contexts >= 0 and chunk sizes >= 1, got left={lefts}, "
             f"chunk_sizes={chunk_sizes}."
         )
-    pairs = [[left, chunk - 1] for chunk in chunk_sizes]
+    pairs = [[value, chunk - 1] for value in lefts for chunk in chunk_sizes]
+    if len({tuple(pair) for pair in pairs}) != len(pairs):
+        raise ValueError(f"unified.streaming_contexts repeats a context: left={lefts}, chunk_sizes={chunk_sizes}.")
     configured = cfg.encoder.get('att_context_size')
     if configured is not None:
         configured = OmegaConf.to_container(configured) if isinstance(configured, ListConfig) else configured

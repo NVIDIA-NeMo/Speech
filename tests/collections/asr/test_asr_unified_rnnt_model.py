@@ -131,11 +131,22 @@ class TestEncDecUnifiedRNNTBPEModel:
         assert restored.encoder.att_context_size_all == model.encoder.att_context_size_all
 
     @pytest.mark.unit
+    def test_streaming_contexts_combine_every_left_context_with_every_chunk(self, test_data_dir):
+        cfg = _config(test_data_dir, streaming_contexts={'left': [8, 4], 'chunk_sizes': [4, 2]})
+        del cfg.encoder['att_context_size']
+        model = EncDecUnifiedRNNTBPEModel(cfg=cfg)
+        assert model.encoder.att_context_size_all == [[8, 3], [8, 1], [4, 3], [4, 1]]
+        assert model.encoder.att_context_size == [8, 3]
+
+    @pytest.mark.unit
     @pytest.mark.parametrize(
         "streaming_contexts, keep_encoder_pairs, match",
         [
             ({'left': 8, 'chunk_sizes': [2, 4]}, True, "Set only one of them"),
             ({'left': 8, 'chunk_sizes': [4, 0]}, False, "chunk sizes >= 1"),
+            ({'left': [8, -1], 'chunk_sizes': [4]}, False, "left contexts >= 0"),
+            ({'left': [8, 8], 'chunk_sizes': [4]}, False, "repeats a context"),
+            ({'left': [], 'chunk_sizes': [4]}, False, "must be"),
             ({'left': 8}, False, "must be"),
             ({'left': 8, 'chunk_sizes': [4], 'right': 2}, False, "must be"),
         ],

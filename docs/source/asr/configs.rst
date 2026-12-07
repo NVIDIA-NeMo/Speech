@@ -1330,9 +1330,10 @@ raw, which is what a live stream delivers. The loss and WER are computed per vie
         left: 56
         chunk_sizes: [14, 7, 4, 2, 1]
 
-``streaming_contexts`` gives every chunk size the same left context and writes the pairs to
-``encoder.att_context_size`` as ``[left, chunk - 1]``. The example expands to
-``[[56, 13], [56, 6], [56, 3], [56, 1], [56, 0]]``; the first chunk size is the inference default.
+``streaming_contexts`` writes the pairs to ``encoder.att_context_size`` as ``[left, chunk - 1]``.
+``left`` is one value or a list; every left context is combined with every chunk size, so
+``left: [56, 28]`` with two chunk sizes gives four pairs. The example expands to
+``[[56, 13], [56, 6], [56, 3], [56, 1], [56, 0]]``; the first combination is the inference default.
 Inference tools such as ``set_default_att_context_size`` and the ``att_context_size`` script option
 still take the pair, for example ``[56, 3]`` for a chunk of 4 frames. Setting both forms raises unless
 they agree.

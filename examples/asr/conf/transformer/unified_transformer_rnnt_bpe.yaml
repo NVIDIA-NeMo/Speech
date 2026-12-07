@@ -114,9 +114,10 @@ model:
 
   unified:
     mode: dual # streaming | offline | dual | hybrid
-    # Streaming contexts in encoder frames: every chunk size sees `left` frames of history. One is sampled per
-    # streaming batch; the first is the inference default (switch it with encoder.set_default_att_context_size,
-    # which takes the [left, chunk - 1] pair, e.g. [56, 3] for chunk 4).
+    # Streaming contexts in encoder frames. `left` is one value or a list (e.g. [56, 28]); every left context is
+    # combined with every chunk size. One combination is sampled per streaming batch; the first is the inference
+    # default (switch it with encoder.set_default_att_context_size, which takes the [left, chunk - 1] pair, e.g.
+    # [56, 3] for chunk 4).
     streaming_contexts:
       left: 56
       chunk_sizes: [14, 7, 4, 2, 1]

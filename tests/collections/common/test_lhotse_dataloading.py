@@ -286,20 +286,36 @@ class _AudioLoadingDataset(LhotseAudioLoadingDatasetMixin, torch.utils.data.Data
 
 
 @pytest.mark.unit
-def test_dataloader_audio_loading_threads_keep_batches_unchanged(cutset_path: Path):
+@pytest.mark.parametrize("source", ["lhotse_cuts", "nemo_tarred", "multi_config"])
+def test_dataloader_audio_loading_threads_keep_batches_unchanged(
+    cutset_path: Path, nemo_tarred_manifest_path: Tuple[str, str], source: str
+):
+    def make_config(threads: int) -> dict:
+        options = {"sample_rate": 16000, "batch_size": 3, "seed": 0, "shard_seed": 0, "force_finite": True}
+        if source == "lhotse_cuts":
+            return {"cuts_path": str(cutset_path), **options, "audio_loading_threads": threads}
+        if source == "nemo_tarred":
+            json_mft, tar_mft = nemo_tarred_manifest_path
+            return {
+                "manifest_filepath": json_mft,
+                "tarred_audio_filepaths": tar_mft,
+                **options,
+                "audio_loading_threads": threads,
+            }
+        # The top-level value of a multi_config setup reaches the shared dataset.
+        return {
+            "multi_config": True,
+            "seed": 0,
+            "shard_seed": 0,
+            "shuffle": False,
+            "audio_loading_threads": threads,
+            "source": {"cuts_path": str(cutset_path), **options},
+        }
+
     def read_batches(threads: int):
         dataset = _AudioLoadingDataset()
         dl = get_lhotse_dataloader_from_config(
-            config={
-                "cuts_path": cutset_path,
-                "sample_rate": 16000,
-                "batch_size": 3,
-                "force_finite": True,
-                "audio_loading_threads": threads,
-            },
-            global_rank=0,
-            world_size=1,
-            dataset=dataset,
+            config=make_config(threads), global_rank=0, world_size=1, dataset=dataset
         )
         batches = list(dl)
         # The loader configures a copy; the caller's dataset keeps reading serially.

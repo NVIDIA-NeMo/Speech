@@ -1311,15 +1311,21 @@ resume:
 * ``num_workers`` and ``world_size`` must match between save and restore (a
   hard requirement of ``StatefulDataLoader``).
 
-``snapshot_every_n_steps`` sets how often, in batches, the stateful
-dataloader captures the state of its worker processes. The default (unset)
-keeps the ``StatefulDataLoader`` default of every batch. A checkpoint saved
-between captures holds the last capture plus the number of batches yielded
-since, and the resume replays those batches. The resumed batches are the
-same for any value, and the value may change between save and restore. A
-larger value lowers the per-batch capture cost, which grows with the sampler
-buffer and the number of sources, and lengthens the one-time replay on
-resume. Setting it to the checkpoint interval keeps the replay short.
+``snapshot_every_n_steps`` sets how often the stateful dataloader captures
+the state of its worker processes. It counts dataloader batches, not
+optimizer steps: with ``accumulate_grad_batches: 4``, a value of 2000 captures
+every 500 optimizer steps. The default (unset) keeps the ``StatefulDataLoader``
+default of every batch.
+
+A checkpoint saved between captures holds the last capture plus the number of
+batches yielded since, and the resume reads those batches again before it
+continues. The resumed batches are the same for any value, and the value may
+change between save and restore. A larger value lowers the capture cost,
+which grows with the sampler buffer and the number of sources, and lengthens
+this one-time replay, which re-reads the batches: with a value of 500, a
+resume can take up to about a minute longer. A value that
+divides the checkpoint interval, in dataloader batches, makes checkpoints
+fall on captures, so the replay is empty.
 
 Every input, including ``noise_path``, must be indexed; otherwise the dataloader raises an error.
 
@@ -1971,8 +1977,9 @@ The two failure policies are independent and loader-wide:
 dataloading process uses to read and decode the audio of a batch. Batch
 contents and order do not change. Threads help when audio reads wait on
 storage, for example random access into tarred data on a network filesystem,
-and they raise CPU use. The Lhotse ASR datasets support it; other datasets
-raise an error when it is set.
+and they raise CPU use. Datasets that use ``LhotseAudioLoadingDatasetMixin``
+(the Lhotse ASR datasets) support it; other datasets, such as the speechlm2
+datasets, raise an error when it is set.
 
 For example, strict manifest/tar alignment with fault-tolerant audio loading is
 the default. To tolerate filtered JSONL manifests while still failing on a bad

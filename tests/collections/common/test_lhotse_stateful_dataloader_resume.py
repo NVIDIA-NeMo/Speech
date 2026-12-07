@@ -186,6 +186,26 @@ def test_stateful_resume_between_snapshots_matches_uninterrupted_run(
 
 
 @pytest.mark.unit
+def test_snapshot_every_n_steps_reaches_loader_in_multi_config(cuts_path):
+    config = OmegaConf.create(
+        {
+            "multi_config": True,
+            "seed": 0,
+            "shard_seed": 0,
+            "shuffle": True,
+            "use_stateful_dataloader": True,
+            "indexed": True,
+            "snapshot_every_n_steps": 4,
+            "a": {"cuts_path": str(cuts_path), "batch_size": BATCH_SIZE, "force_finite": True},
+            "b": {"cuts_path": str(cuts_path), "batch_size": BATCH_SIZE, "force_finite": True},
+        }
+    )
+    dl = get_lhotse_dataloader_from_config(config, global_rank=0, world_size=1, dataset=_CutIds())
+    assert isinstance(dl, _PerRankStatefulDataLoader)
+    assert dl._inner.snapshot_every_n_steps == 4
+
+
+@pytest.mark.unit
 def test_snapshot_every_n_steps_defaults_to_stateful_dataloader_default(cuts_path):
     from torchdata.stateful_dataloader import StatefulDataLoader
 

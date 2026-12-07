@@ -114,7 +114,7 @@ class LhotseDataLoadingConfig:
     fault_tolerant_audio_loading: bool = True
     # Threads that each dataloading process uses to read and decode the audio of a batch in parallel.
     # 0 reads the audio one cut at a time. Batch contents and order do not change.
-    # Needs a dataset that supports it (the Lhotse ASR datasets do); other datasets raise an error.
+    # Needs a dataset that uses LhotseAudioLoadingDatasetMixin (the Lhotse ASR datasets); others raise an error.
     audio_loading_threads: int = 0
     tarred_random_access: bool = False  # deprecated, replaced by: skip_missing_manifest_entries
     # 2. Batch size.
@@ -356,7 +356,7 @@ class LhotseDataLoadingConfig:
     # (DynamicBucketingSampler / DynamicCutSampler), this enables exact resume from the next batch
     # within the current epoch via the standard PyTorch state_dict / load_state_dict protocol.
     use_stateful_dataloader: bool = False
-    # How often, in batches, the stateful dataloader captures the state of its worker processes.
+    # How often, in dataloader batches (not optimizer steps), the stateful dataloader captures worker state.
     # ``None`` keeps the ``StatefulDataLoader`` default (every batch).
     # A resume replays the batches yielded since the last capture, so the result is the same for any value;
     # a larger value lowers the capture cost and lengthens that replay.

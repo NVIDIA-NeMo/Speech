@@ -2133,6 +2133,25 @@ class TestStreamingTransformerEncoderLanguageConditioning:
         torch.testing.assert_close(exported, expected)
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("training", [False, True])
+    def test_sequence_packed_forward_rejects_limited_attention(self, training):
+        """The packed path attends over the whole utterance, so a limited context would be silently dropped.
+
+        Evaluation runs the pinned ``[8, 3]``; training may sample it although full attention is listed first.
+        """
+        enc = StreamingTransformerEncoder(
+            feat_in=32,
+            d_model=64,
+            n_heads=4,
+            n_layers=1,
+            att_context_style="chunked_limited",
+            att_context_size=[[-1, -1], [8, 3]] if training else [[8, 3]],
+        )
+        enc.train(training)
+        with pytest.raises(NotImplementedError, match="full attention only"):
+            enc.forward_sequence_packed(torch.randn(1, 32, 32), torch.tensor([32]))
+
+    @pytest.mark.unit
     def test_sequence_packed_forward_rejects_language_conditioning(self):
         enc = self._conditioned()
         with pytest.raises(NotImplementedError, match="language conditioning"):

@@ -1602,6 +1602,16 @@ class StreamingTransformerEncoder(LanguageConditioningMixin, TransformerEncoder,
     def forward_sequence_packed(self, *args, **kwargs) -> PackedEncoderActivations:
         if self.use_language_conditioning:
             raise NotImplementedError("Sequence-packed forward does not support language conditioning.")
+        if self._att_context_size_override is not None:
+            contexts = [self._att_context_size_override]
+        else:
+            contexts = self.att_context_size_all if self.training else [self.att_context_size]
+        limited = [list(context) for context in contexts if list(context) != [-1, -1]]
+        if limited:
+            raise NotImplementedError(
+                f"Sequence-packed forward runs full attention only, but att_context_size has {limited} "
+                f"({self.att_context_style}); use forward()."
+            )
         return super().forward_sequence_packed(*args, **kwargs)
 
     def _calc_context_sizes(self, att_context_size, att_context_probs):

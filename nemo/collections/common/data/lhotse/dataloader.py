@@ -112,9 +112,8 @@ class LhotseDataLoadingConfig:
     # Continue past unreadable, missing, or corrupted audio payloads. Disable for fail-fast diagnostics.
     # This is independent of skip_missing_manifest_entries, which only handles tar members absent from JSONL.
     fault_tolerant_audio_loading: bool = True
-    # Threads that each dataloading process uses to read and decode the audio of a batch in parallel.
-    # 0 reads the audio one cut at a time. Batch contents and order do not change.
-    # Needs a dataset that uses LhotseAudioLoadingDatasetMixin (the Lhotse ASR datasets); others raise an error.
+    # Threads per dataloading process that read a batch's audio; 0 reads serially.
+    # Needs a dataset that uses LhotseAudioLoadingDatasetMixin.
     audio_loading_threads: int = 0
     tarred_random_access: bool = False  # deprecated, replaced by: skip_missing_manifest_entries
     # 2. Batch size.
@@ -356,10 +355,7 @@ class LhotseDataLoadingConfig:
     # (DynamicBucketingSampler / DynamicCutSampler), this enables exact resume from the next batch
     # within the current epoch via the standard PyTorch state_dict / load_state_dict protocol.
     use_stateful_dataloader: bool = False
-    # How often, in dataloader batches (not optimizer steps), the stateful dataloader captures worker state.
-    # ``None`` keeps the ``StatefulDataLoader`` default (every batch).
-    # A resume replays the batches yielded since the last capture, so the result is the same for any value;
-    # a larger value lowers the capture cost and lengthens that replay.
+    # Worker state capture interval in dataloader batches (None: every batch); larger values make resume slower.
     # Requires use_stateful_dataloader=True.
     snapshot_every_n_steps: Optional[int] = None
 
@@ -423,15 +419,10 @@ def _build_dataloader(
     ``CombinedLoader._state_dicts()`` doesn't broadcast rank-0's iterator
     state to every rank (which would corrupt per-shard partitioning — see
     the 2026-05-14 post-mortem). It also rejects a resume with a different ``num_workers``.
-
-    ``snapshot_every_n_steps`` sets how often the stateful loader captures worker state; ``None`` keeps the
-    ``StatefulDataLoader`` default.
     """
     if snapshot_every_n_steps is not None:
         if not use_stateful_dataloader:
             raise ValueError("snapshot_every_n_steps requires use_stateful_dataloader=True.")
-        if isinstance(snapshot_every_n_steps, bool) or not isinstance(snapshot_every_n_steps, int):
-            raise ValueError(f"snapshot_every_n_steps must be a positive integer (got {snapshot_every_n_steps!r}).")
         if snapshot_every_n_steps < 1:
             raise ValueError(f"snapshot_every_n_steps must be a positive integer (got {snapshot_every_n_steps}).")
         kwargs["snapshot_every_n_steps"] = snapshot_every_n_steps

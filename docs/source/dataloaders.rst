@@ -1311,21 +1311,9 @@ resume:
 * ``num_workers`` and ``world_size`` must match between save and restore (a
   hard requirement of ``StatefulDataLoader``).
 
-``snapshot_every_n_steps`` sets how often the stateful dataloader captures
-the state of its worker processes. It counts dataloader batches, not
-optimizer steps: with ``accumulate_grad_batches: 4``, a value of 2000 captures
-every 500 optimizer steps. The default (unset) keeps the ``StatefulDataLoader``
-default of every batch.
-
-A checkpoint saved between captures holds the last capture plus the number of
-batches yielded since, and the resume reads those batches again before it
-continues. The resumed batches are the same for any value, and the value may
-change between save and restore. A larger value lowers the capture cost,
-which grows with the sampler buffer and the number of sources, and lengthens
-this one-time replay, which re-reads the batches: with a value of 500, a
-resume can take up to about a minute longer. A value that
-divides the checkpoint interval, in dataloader batches, makes checkpoints
-fall on captures, so the replay is empty.
+``snapshot_every_n_steps`` (default: every batch) sets how often worker state is captured, in dataloader
+batches; resume replays the batches since the last capture, so results don't change, but a larger value
+makes resume slower.
 
 Every input, including ``noise_path``, must be indexed; otherwise the dataloader raises an error.
 
@@ -1973,13 +1961,8 @@ The two failure policies are independent and loader-wide:
   It also covers Parquet audio that fails to decode; malformed Parquet rows
   always raise.
 
-``audio_loading_threads`` (default ``0``) sets how many threads each
-dataloading process uses to read and decode the audio of a batch. Batch
-contents and order do not change. Threads help when audio reads wait on
-storage, for example random access into tarred data on a network filesystem,
-and they raise CPU use. Datasets that use ``LhotseAudioLoadingDatasetMixin``
-(the Lhotse ASR datasets) support it; other datasets, such as the speechlm2
-datasets, raise an error when it is set.
+``audio_loading_threads`` (default ``0``) reads a batch's audio with N threads per dataloading process;
+it helps with random reads on network storage and raises CPU use.
 
 For example, strict manifest/tar alignment with fault-tolerant audio loading is
 the default. To tolerate filtered JSONL manifests while still failing on a bad

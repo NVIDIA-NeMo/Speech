@@ -282,14 +282,37 @@ class _AudioLoadingDataset(LhotseAudioLoadingDatasetMixin, torch.utils.data.Data
 
     def __getitem__(self, cuts: lhotse.CutSet):
         audio, audio_lens, cuts = self.load_audio_with_cuts(cuts)
-        return audio, audio_lens, [c.id for c in cuts], self.load_audio.num_workers
+        source_types = {c.recording.sources[0].type for c in cuts}
+        return audio, audio_lens, [c.id for c in cuts], self.load_audio.num_workers, source_types
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("source", ["lhotse_cuts", "nemo_tarred", "multi_config"])
 def test_dataloader_audio_loading_threads_keep_batches_unchanged(
-    cutset_path: Path, nemo_tarred_manifest_path: Tuple[str, str], source: str
+    cutset_path: Path, nemo_tarred_manifest_path: Tuple[str, str], source: str, tmp_path: Path
 ):
+    if source == "nemo_tarred":
+        import shutil
+
+        from lhotse.indexing import create_jsonl_index
+        from lhotse.serialization import load_jsonl, save_to_jsonl
+
+        from nemo.collections.common.data.lhotse.indexed_adapters import create_tar_index
+
+        # An indexed copy with one manifest per tar: the dataset reads each cut's audio from its tar by random access.
+        json_mft, _ = nemo_tarred_manifest_path
+        rows = list(load_jsonl(json_mft))
+        for shard_id in (0, 1):
+            tar = shutil.copy(Path(json_mft).parent / f"audios_{shard_id}.tar", tmp_path / f"audios_{shard_id}.tar")
+            create_tar_index(tar, f"{tar}.idx")
+            manifest = tmp_path / f"manifest_{shard_id}.jsonl"
+            save_to_jsonl([r for r in rows if r["shard_id"] == shard_id], manifest)
+            create_jsonl_index(manifest)
+        nemo_tarred_manifest_path = (
+            str(tmp_path / "manifest__OP_0..1_CL_.jsonl"),
+            str(tmp_path / "audios__OP_0..1_CL_.tar"),
+        )
+
     def make_config(threads: int) -> dict:
         options = {"sample_rate": 16000, "batch_size": 3, "seed": 0, "shard_seed": 0, "force_finite": True}
         if source == "lhotse_cuts":
@@ -299,6 +322,8 @@ def test_dataloader_audio_loading_threads_keep_batches_unchanged(
             return {
                 "manifest_filepath": json_mft,
                 "tarred_audio_filepaths": tar_mft,
+                "indexed": True,
+                "input_sampling_rate": 16000,
                 **options,
                 "audio_loading_threads": threads,
             }
@@ -326,7 +351,9 @@ def test_dataloader_audio_loading_threads_keep_batches_unchanged(
     assert [b[3] for b in serial] == [0] * len(serial)
     assert [b[3] for b in threaded] == [4] * len(threaded)
     assert len(serial) == len(threaded) == 4
-    for (audio, audio_lens, ids, _), (t_audio, t_audio_lens, t_ids, _) in zip(serial, threaded):
+    if source == "nemo_tarred":
+        assert {t for b in threaded for t in b[4]} == {"shar_ptr"}
+    for (audio, audio_lens, ids, *_), (t_audio, t_audio_lens, t_ids, *_) in zip(serial, threaded):
         assert ids == t_ids
         torch.testing.assert_close(audio_lens, t_audio_lens)
         torch.testing.assert_close(audio, t_audio)
@@ -337,7 +364,7 @@ def test_dataloader_audio_loading_threads_keep_batches_unchanged(
     "dataset_cls,threads,match",
     [
         ("Identity", 2, "audio_loading_threads=2 is not supported by Identity"),
-        ("_AudioLoadingDataset", -1, "must be a non-negative integer"),
+        ("_AudioLoadingDataset", -1, "must be non-negative"),
     ],
 )
 def test_dataloader_audio_loading_threads_rejects_invalid_settings(cutset_path: Path, dataset_cls, threads, match):

@@ -54,13 +54,9 @@ class LhotseAudioLoadingDatasetMixin:
 
 
 def configure_dataset_audio_loading(dataset, enabled: bool, threads: int = 0):
-    """Apply the loader-level audio policy and thread count when the dataset exposes the protocol.
-
-    The failure policy is skipped for datasets without the protocol. A positive ``threads`` value raises an error
-    for such datasets instead, so the option never goes unused.
-    """
-    if isinstance(threads, bool) or not isinstance(threads, int) or threads < 0:
-        raise ValueError(f"audio_loading_threads must be a non-negative integer (got {threads!r}).")
+    """Apply the loader-level audio policy and thread count; ``threads > 0`` requires the dataset protocol."""
+    if threads < 0:
+        raise ValueError(f"audio_loading_threads must be non-negative (got {threads}).")
     configure = getattr(dataset, "with_fault_tolerant_audio_loading", None)
     if callable(configure):
         dataset = configure(enabled)

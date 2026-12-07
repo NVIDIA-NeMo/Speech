@@ -85,6 +85,24 @@ scales this loss. All BPEs inside a word share full target weight, so this does
 not impose an ordering among that word's BPEs or guarantee a monotonic path.
 Reported accuracy still uses the original word span.
 
+### Readout detachment schedule
+
+To let the alignment loss update the TTS backbone after 10,000 optimizer steps:
+
+```bash
+++model.attention_readout.detach_inputs=true \
+++model.attention_readout.detach_until_step=10000 \
+++model.attention_readout.freeze_tts=false
+```
+
+Inputs remain detached while `global_step < 10000` and attach at step 10000.
+Gradient clipping switches from separate TTS/readout norms to the joint norm at
+the same step. Checkpoint resumes use the restored global step. The
+`train/attention_readout_detach_inputs` metric changes from 1 to 0 at the switch.
+The default `detach_until_step=null` keeps the configured `detach_inputs` behavior.
+An integer schedule requires `detach_inputs=true`, `freeze_tts=false`, and
+`blank_alignment.enabled=false`; zero attaches immediately.
+
 ### Readout START/CONTINUE head
 
 Add a binary word-onset prediction to the readout with:

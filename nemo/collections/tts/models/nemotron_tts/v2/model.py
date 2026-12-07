@@ -785,6 +785,7 @@ class NemotronTTSModel(NemotronTTSBase):
     ):
         """Anchor selected attention queries to native word spans on the audio clock."""
         settings = self.attention_readout_config if for_readout else self.asr_word_start_attention_config
+        detach_inputs = self._attention_readout_inputs_detached() if for_readout else False
         word_mask = (settings.get('word_mask') or {}) if for_readout else {}
         use_readout_mask = for_readout and word_mask.get('enabled', False)
         blank_settings = (settings.get('blank_alignment') or {}) if for_readout else {}
@@ -814,6 +815,8 @@ class NemotronTTSModel(NemotronTTSBase):
             metrics.update(interior_frames=0, loss_scale=loss_scale, prior_strength=prior_strength)
         if for_readout:
             metrics['candidate_frames'] = 0
+            if settings.get('detach_until_step') is not None:
+                metrics['detach_inputs'] = int(detach_inputs)
             if settings.get('use_language_conditioning', False):
                 metrics['unknown_language_turns'] = 0
         if dropout_conditioning:
@@ -1005,7 +1008,7 @@ class NemotronTTSModel(NemotronTTSBase):
             request = (
                 AttentionReadoutRequest(
                     turns,
-                    settings['detach_inputs'],
+                    detach_inputs,
                     settings['query_chunk_size'],
                     text_context=text_context,
                     word_mask_widths=tuple(word_mask_widths),
@@ -3306,7 +3309,7 @@ class NemotronTTSModel(NemotronTTSBase):
 
     def configure_gradient_clipping(self, optimizer, gradient_clip_val=None, gradient_clip_algorithm=None):
         """Keep detached readout gradients out of the synthesis clipping norm."""
-        if not (getattr(self, 'use_attention_readout', False) and self.attention_readout_config['detach_inputs']):
+        if not (getattr(self, 'use_attention_readout', False) and self._attention_readout_inputs_detached()):
             return super().configure_gradient_clipping(optimizer, gradient_clip_val, gradient_clip_algorithm)
         readout_ids = {id(parameter) for parameter in self.attention_readout.parameters()}
         parameters = [parameter for group in optimizer.param_groups for parameter in group['params']]

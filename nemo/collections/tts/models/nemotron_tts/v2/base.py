@@ -689,6 +689,7 @@ class NemotronTTSBase(ModelPT):
             return
         defaults = dict(
             detach_inputs=True,
+            detach_until_step=None,
             freeze_tts=False,
             hidden_size=144,
             readout_type='pointwise',
@@ -801,6 +802,16 @@ class NemotronTTSBase(ModelPT):
         ):
             if type(settings[name]) is not bool:
                 raise ValueError(f'attention_readout.{name} must be a boolean')
+        detach_until_step = settings['detach_until_step']
+        if detach_until_step is not None:
+            if type(detach_until_step) is not int or detach_until_step < 0:
+                raise ValueError('attention_readout.detach_until_step must be a nonnegative integer or null')
+            if not settings['detach_inputs'] or freeze_tts:
+                raise ValueError(
+                    'attention_readout.detach_until_step requires detach_inputs=true and freeze_tts=false'
+                )
+            if blank['enabled']:
+                raise ValueError('attention_readout.detach_until_step is incompatible with blank_alignment')
         if not isinstance(settings['languages'], (list, tuple, ListConfig)):
             raise ValueError('attention_readout.languages must be a list of language codes')
         for name in (
@@ -1764,6 +1775,11 @@ class NemotronTTSBase(ModelPT):
         if self.cfg.get('use_multiturn_dataset', False) and pad is not None:
             content &= tokens[:, 0].ne(pad)
         return content
+
+    def _attention_readout_inputs_detached(self):
+        settings = self.attention_readout_config
+        until_step = settings.get('detach_until_step')
+        return settings['detach_inputs'] and (until_step is None or self.global_step < until_step)
 
     @staticmethod
     def _readout_text_context(context, context_lens, text_lens):

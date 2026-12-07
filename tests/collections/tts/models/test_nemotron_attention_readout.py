@@ -29,6 +29,7 @@ def test_readout_defaults_preserve_the_tts_random_generator_state():
     assert torch.equal(torch.random.get_rng_state(), before)
     assert model.attention_readout_config == dict(
         detach_inputs=True,
+        detach_until_step=None,
         freeze_tts=False,
         hidden_size=144,
         readout_type='pointwise',
@@ -277,6 +278,88 @@ def test_readout_loss_gradient_isolation_is_configurable_for_all_backbone_attent
         for parameter in (adapter.query_up, adapter.key_up):
             assert parameter.grad is not None and torch.isfinite(parameter.grad).all()
             assert parameter.grad.flatten(1).abs().sum(-1).gt(0).all()
+
+
+@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize('checkpointed', [False, True])
+@pytest.mark.parametrize('detach_until_step', [0, 10000])
+def test_readout_detachment_schedule_switches_gradients_and_clipping_without_rebuilding_parameters(
+    dtype, checkpointed, detach_until_step
+):
+    model = _readout_model(
+        readout_type='causal_encoder',
+        use_attention_composition=True,
+        use_context_conditioning=True,
+        detach_until_step=detach_until_step,
+    ).to(dtype=dtype)
+    model.decoder.gradient_checkpointing = checkpointed
+    model._trainer = SimpleNamespace(global_step=0)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    parameters = tuple((id(p), p.requires_grad) for group in optimizer.param_groups for p in group['params'])
+    metric_keys = None
+    for step in (0, 9999, 10000, 10001):
+        model.zero_grad(set_to_none=True)
+        model._trainer.global_step = step
+        detached = step < detach_until_step
+        with patch(MAPPING, side_effect=_anchors), patch.object(model, 'forward', wraps=model.forward) as forward:
+            output = model.process_batch(**_inputs(model), timestamp_batch=_batch(), mode='val')
+        request = forward.call_args.kwargs['attention_readout']
+        assert request.detach_inputs is detached
+        assert output.attention_readout_metrics['detach_inputs'] == int(detached)
+        assert model.attention_readout_config['detach_inputs'] is True
+        keys = tuple(output.attention_readout_metrics)
+        if metric_keys is not None:
+            assert keys == metric_keys
+        metric_keys = keys
+        assert output.attention_readout_loss.dtype == torch.float32
+        assert torch.isfinite(output.attention_readout_loss)
+        output.attention_readout_loss.backward()
+        assert any(_nonzero(p.grad) for p in model.attention_readout.parameters())
+        for layer in model.decoder.layers:
+            if layer.block_type == 'attention':
+                for parameter in (layer.mixer.q_proj.weight, layer.mixer.k_proj.weight):
+                    if detached:
+                        assert parameter.grad is None
+                    else:
+                        assert _nonzero(parameter.grad) and torch.isfinite(parameter.grad).all()
+        assert all(p.grad is None for p in model.acoustic_codes_predictor.parameters())
+        assert all(p.grad is None for p in model._timestamp_teacher.parameters())
+        with patch.object(ModelPT, 'configure_gradient_clipping', autospec=True) as clip:
+            model.configure_gradient_clipping(optimizer, 1.0, 'norm')
+        assert clip.call_count == (2 if detached else 1)
+        assert (
+            tuple((id(p), p.requires_grad) for group in optimizer.param_groups for p in group['params']) == parameters
+        )
+
+
+@pytest.mark.parametrize('step', [9999, 10000, 15000])
+def test_readout_detachment_schedule_uses_restored_optimizer_step_without_callback_state(step):
+    previous = _readout_model(detach_until_step=10000)
+    restored = _readout_model(detach_until_step=10000)
+    restored.load_state_dict(previous.state_dict())
+    restored._trainer = SimpleNamespace(global_step=step)
+    with patch(MAPPING, side_effect=_anchors), patch.object(restored, 'forward', wraps=restored.forward) as forward:
+        restored.process_batch(**_inputs(restored), timestamp_batch=_batch(), mode='val')
+    assert forward.call_args.kwargs['attention_readout'].detach_inputs is (step < 10000)
+
+
+@pytest.mark.parametrize('detach_inputs', [False, True])
+def test_unset_readout_detachment_schedule_preserves_fixed_mode_after_10k_steps(detach_inputs):
+    model = _readout_model(detach_inputs=detach_inputs)
+    model._trainer = SimpleNamespace(global_step=15000)
+    with patch(MAPPING, side_effect=_anchors), patch.object(model, 'forward', wraps=model.forward) as forward:
+        output = model.process_batch(**_inputs(model), timestamp_batch=_batch(), mode='val')
+    assert forward.call_args.kwargs['attention_readout'].detach_inputs is detach_inputs
+    assert 'detach_inputs' not in output.attention_readout_metrics
+
+
+@pytest.mark.parametrize(
+    'options',
+    [dict(detach_inputs=False), dict(freeze_tts=True), dict(blank_alignment=dict(enabled=True))],
+)
+def test_readout_detachment_schedule_rejects_incompatible_modes(options):
+    with pytest.raises(ValueError, match='detach_until_step'):
+        _readout_model(detach_until_step=10000, **options)
 
 
 @pytest.mark.parametrize('qk_adapters,use_attended_values', [(False, False), (True, False), (False, True)])
@@ -1014,6 +1097,11 @@ def test_policy_scoring_and_unrecorded_streaming_do_not_capture_readout_features
     [
         ('detach_inputs', 'true'),
         ('detach_inputs', 1),
+        ('detach_until_step', -1),
+        ('detach_until_step', True),
+        ('detach_until_step', False),
+        ('detach_until_step', 10000.0),
+        ('detach_until_step', '10000'),
         ('freeze_tts', 'true'),
         ('freeze_tts', 1),
         ('hidden_size', 0),
@@ -1671,6 +1759,7 @@ def _readout_model(
     *,
     enabled=True,
     detach_inputs=True,
+    detach_until_step=None,
     multiturn=False,
     qk_adapters=False,
     freeze_tts=False,
@@ -1694,6 +1783,7 @@ def _readout_model(
             dict(
                 attention_readout=dict(
                     detach_inputs=detach_inputs,
+                    detach_until_step=detach_until_step,
                     freeze_tts=freeze_tts,
                     readout_type=readout_type,
                     encoder_layers=encoder_layers,

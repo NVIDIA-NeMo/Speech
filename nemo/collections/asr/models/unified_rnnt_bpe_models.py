@@ -209,21 +209,7 @@ class EncDecUnifiedRNNTBPEModel(LanguageConditionedModelMixin, EncDecRNNTBPEMode
             )
         del signal
 
-        decoder_out, target_length, _ = self.decoder(targets=transcript, target_length=transcript_len)
-        compute_consistency = (
-            self.consistency_loss is not None
-            and len(encodings) == 2
-            and self.trainer.global_step > self.consistency_after_step
-        )
-        mode_losses, consistency_loss = self._compute_mode_losses(
-            encodings, decoder_out, transcript, target_length, compute_consistency=compute_consistency
-        )
-
-        loss_value = sum(self._mode_loss_weights[mode] * mode_losses[mode] for mode in encodings)
-        logs = {f'train_loss_{mode}': loss.detach() for mode, loss in mode_losses.items()}
-        if consistency_loss is not None:
-            loss_value = loss_value + self.consistency_loss_weight * consistency_loss
-            logs['train_consistency_loss'] = consistency_loss.detach()
+        loss_value, logs = self._training_losses(encodings, transcript, transcript_len)
         if self.unified_mode == 'hybrid':
             logs['train_offline_step'] = float('offline' in encodings)
         if compute_wer:
@@ -497,6 +483,33 @@ class EncDecUnifiedRNNTBPEModel(LanguageConditionedModelMixin, EncDecRNNTBPEMode
                 x = self.spec_augmentation(input_spec=x, length=length)
             mode_features[mode] = x
         return mode_features
+
+    def _training_losses(self, encodings, transcript, transcript_len) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+        """Training loss of one step: the weighted per-view RNN-T losses plus the consistency loss.
+
+        Args:
+            encodings: ``{mode: (encoded, encoded_len)}`` of the views this step runs.
+            transcript: Targets ``(B, U)``.
+            transcript_len: Target lengths ``(B,)``.
+
+        Returns:
+            The loss to optimize, and the logs of its terms.
+        """
+        decoder_out, target_length, _ = self.decoder(targets=transcript, target_length=transcript_len)
+        compute_consistency = (
+            self.consistency_loss is not None
+            and len(encodings) == 2
+            and self.trainer.global_step > self.consistency_after_step
+        )
+        mode_losses, consistency_loss = self._compute_mode_losses(
+            encodings, decoder_out, transcript, target_length, compute_consistency=compute_consistency
+        )
+        loss = sum(self._mode_loss_weights[mode] * mode_losses[mode] for mode in encodings)
+        logs = {f'train_loss_{mode}': mode_loss.detach() for mode, mode_loss in mode_losses.items()}
+        if consistency_loss is not None:
+            loss = loss + self.consistency_loss_weight * consistency_loss
+            logs['train_consistency_loss'] = consistency_loss.detach()
+        return loss, logs
 
     def _compute_mode_losses(self, encodings, decoder_out, transcript, target_length, compute_consistency=False):
         """Per-view RNN-T losses and, optionally, the consistency loss.

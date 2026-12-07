@@ -164,6 +164,16 @@ class TestEncDecUnifiedRNNTBPEModel:
         assert model.loss.reduction == 'mean_batch'
 
     @pytest.mark.unit
+    def test_training_losses_weight_the_views(self, test_data_dir):
+        model = EncDecUnifiedRNNTBPEModel(cfg=_config(test_data_dir, offline_loss_weight=0.25)).eval()
+        audio, audio_len, transcript, transcript_len = _batch(model)
+        with torch.no_grad():
+            encodings = model._encode_modes(input_signal=audio, input_signal_length=audio_len)
+            loss, logs = model._training_losses(encodings, transcript, transcript_len)
+        assert set(logs) == {'train_loss_streaming', 'train_loss_offline'}
+        torch.testing.assert_close(loss, 0.75 * logs['train_loss_streaming'] + 0.25 * logs['train_loss_offline'])
+
+    @pytest.mark.unit
     @pytest.mark.parametrize("teacher", ['symmetric', 'streaming'])
     def test_consistency_loss_compares_views(self, test_data_dir, teacher):
         cfg = _config(test_data_dir, consistency_loss_weight=0.5, consistency_teacher=teacher)

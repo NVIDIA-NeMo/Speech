@@ -409,6 +409,13 @@ In Python, call ``set_inference_prompt`` once before decoding:
 See :ref:`RNN-T with Prompt Conditioning Configuration <RNNT-Prompt_model__Config>` for the
 full model config reference.
 
+The script also drives the :ref:`unified streaming and offline transducer <Unified-RNNT_model>`
+(:class:`~nemo.collections.asr.models.EncDecUnifiedRNNTBPEModel`); for it, ``target_lang`` must be a
+key of the model's ``language_dictionary``. Both model families take the language through
+``set_inference_language_prompt``, which the script calls. See
+:ref:`Unified RNN-T Configuration <Unified-RNNT_model__Config>` for its offline and streaming
+inference views.
+
 
 Apple MPS Support
 -----------------

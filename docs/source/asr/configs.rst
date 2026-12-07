@@ -565,6 +565,24 @@ training batch, and evaluation and streaming use the first entry (or whatever
 A ready-to-train RNN-T recipe ships at
 ``examples/asr/conf/transformer/transformer_stacking_rnnt_bpe_streaming.yaml``.
 
+The encoder can optionally be conditioned on the utterance language. With ``num_languages > 0`` it
+learns a per-language bias added to its output, initialized to zero so a new table starts as an
+exact no-op. ``language_ids`` passed to ``forward`` select one row per utterance; otherwise the row
+set with ``set_inference_language`` is used, or ``auto_language_id``. Cache-aware streaming and
+export use the inference language. Packed-sequence training does not support conditioning.
+
+.. code-block:: yaml
+
+  model:
+    encoder:
+      num_languages: 128          # rows of the language table; 0 (default) disables conditioning
+      auto_language_id: 101       # row of the language-agnostic prompt
+      language_embed_dim: 128     # null -> d_model
+      language_embed_init_std: 0.02
+
+Models map language names to these rows; see
+:ref:`Unified RNN-T Configuration <Unified-RNNT_model__Config>`.
+
 
 Transducer Configurations
 -------------------------
@@ -1272,3 +1290,130 @@ The standard cache-aware streaming inference script accepts ``target_lang`` (and
       dataset_manifest=<path_to_manifest> \
       target_lang=<en-US|auto|...> \
       strip_lang_tags=true
+
+
+.. _Unified-RNNT_model__Config:
+
+Unified RNN-T Configuration
+---------------------------
+
+The :ref:`unified streaming and offline transducer <Unified-RNNT_model>`
+(``EncDecUnifiedRNNTBPEModel``) trains one set of weights for both decoding modes. It requires a
+:ref:`StreamingTransformerEncoder <streaming-transformer-encoder-api>`; when the streaming view is
+trained the encoder must use ``att_context_style: chunked_limited``, and its ``att_context_size``
+pairs are the streaming contexts sampled per batch. The offline view runs the same encoder with full
+attention.
+
+Both views come from one preprocessor pass, so the preprocessor must not normalize
+(``normalize: "NA"``): the model normalizes the offline view itself and leaves the streaming view
+raw, which is what a live stream delivers. The loss and WER are computed per view, so
+``joint.fuse_loss_wer`` must be ``false``.
+
+**Unified training:**
+
+.. code-block:: yaml
+
+  model:
+    unified:
+      mode: dual                        # streaming | offline | dual | hybrid
+      offline_loss_weight: 0.5          # alpha: dual optimizes (1 - alpha) * streaming + alpha * offline
+      offline_mode_prob: null           # hybrid only: P(offline view) per step; null -> offline_loss_weight
+      consistency_loss_weight: 0.0      # beta (dual only): + beta * KL between the views' joint outputs
+      consistency_teacher: symmetric    # symmetric | offline | streaming
+      consistency_reduction: mean_volume
+      consistency_backend: null         # null: Triton on CUDA when available, else torch
+      consistency_after_step: -1        # first optimizer step with the consistency loss is this + 1
+      offline_feature_normalize: per_feature
+      share_spec_augment: true          # mask both views of a dual step identically
+      val_chunk_sizes: [1]              # extra streaming chunk sizes (encoder frames) to validate at
+
+* ``dual`` runs both views in every step. Their encoder outputs are stacked into one double batch,
+  so the joint and the loss run once over both views.
+* ``hybrid`` draws one view per step, with the offline view drawn with probability
+  ``offline_mode_prob``. It costs what a plain RNN-T step costs and has the same expected gradient
+  as ``dual``, so it suits pre-training before a ``dual`` fine-tune with the consistency loss, which
+  needs both views in one step.
+* ``streaming`` and ``offline`` train a single view.
+
+Training logs ``train_loss_<view>`` and ``training_batch_wer_<view>``. Validation runs every
+trained view and logs ``val_wer_<view>``; each ``val_chunk_sizes`` entry adds
+``val_wer_streaming_c<chunk>``. An entry is a chunk size, completed to the configured pair with that
+chunk and the largest left context, or an explicit configured ``[left, right]`` pair. ``val_wer``,
+used for checkpoint monitoring, follows the offline view when it is trained.
+
+**Language conditioning:**
+
+With ``encoder.num_languages > 0`` the encoder is conditioned on the utterance language (see
+:ref:`Streaming Transformer <streaming-transformer-encoder-api>`).
+``model_defaults.language_dictionary`` maps language names to rows of the encoder's language
+table; several names may share a row, and its ``auto`` entry must equal
+``encoder.auto_language_id``. The dataloaders then attach a language row to every utterance through
+``LhotseSpeechToTextBpeDatasetWithPromptIndex``, so every split with data needs ``use_lhotse: true``
+and a manifest field with the language (``lang_field``):
+
+.. code-block:: yaml
+
+  model:
+    model_defaults:
+      language_dictionary: {'en-US': 0, 'en': 0, 'de-DE': 9, 'de': 9, 'auto': 101}
+    train_ds:
+      use_lhotse: true
+      lang_field: target_lang
+      default_prompt_mode: unified    # langID | auto | unified, see the RNN-T prompt model
+      unified_auto_ratio: 0.15        # share of utterances trained with the auto prompt
+    validation_ds:
+      use_lhotse: true
+      lang_field: target_lang
+      default_prompt_mode: langID
+    encoder:
+      num_languages: 128
+      auto_language_id: 101
+
+Quote the language keys in YAML: YAML 1.1 reads a bare ``no`` (Norwegian) as the boolean ``false``,
+which the model rejects.
+
+**Example configuration and training:**
+
+.. code-block:: bash
+
+  python <NeMo_git_root>/examples/asr/asr_transducer/speech_to_text_unified_rnnt_bpe.py \
+      --config-path=<NeMo_git_root>/examples/asr/conf/transformer/ \
+      --config-name=unified_transformer_rnnt_bpe \
+      model.train_ds.manifest_filepath=<path_to_train_manifest> \
+      model.validation_ds.manifest_filepath=<path_to_val_manifest> \
+      model.tokenizer.dir=<path_to_tokenizer>
+
+**Inference:**
+
+``forward`` and ``transcribe()`` use the offline view by default. ``set_inference_mode("streaming")``
+switches them to the streaming view at the encoder's pinned context, which ``transcribe_speech.py``
+does when ``att_context_size`` is given. ``set_inference_language_prompt`` sets the language used
+where a batch names none; ``None`` restores ``auto``:
+
+.. code-block:: python
+
+  import nemo.collections.asr as nemo_asr
+
+  model = nemo_asr.models.EncDecUnifiedRNNTBPEModel.restore_from("path/to/model.nemo")
+  model.set_inference_language_prompt("de-DE")
+
+  offline = model.transcribe(["audio.wav"])
+  model.encoder.set_default_att_context_size([56, 3])
+  model.set_inference_mode("streaming")
+  streaming = model.transcribe(["audio.wav"])
+
+``transcribe()`` conditions each utterance on, in order: the ``target_lang`` of the transcribe
+config, the manifest's language field, the language set with ``set_inference_language_prompt``,
+and ``auto``. For cache-aware streaming, the simulation script takes the language with
+``target_lang``:
+
+.. code-block:: bash
+
+  python <NeMo_git_root>/examples/asr/asr_cache_aware_streaming/speech_to_text_cache_aware_streaming_infer.py \
+      model_path=<path_to_nemo_checkpoint> \
+      dataset_manifest=<path_to_manifest> \
+      att_context_size=[56,3] \
+      target_lang=de-DE
+
+Export produces the streaming view at the encoder's pinned context, with the inference language
+baked in; exporting the offline view is not supported.

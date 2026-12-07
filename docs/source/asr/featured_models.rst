@@ -103,6 +103,33 @@ script accepts a ``target_lang`` flag to select the prompt at runtime
 (see :ref:`RNN-T with Prompt Conditioning Configuration <RNNT-Prompt_model__Config>`).
 Config: ``fastconformer_transducer_bpe_streaming_prompt.yaml``
 
+.. _Unified-RNNT_model:
+
+Unified Streaming and Offline Transducer
+----------------------------------------
+
+One RNN-T model for both cache-aware streaming and offline decoding, the
+`Unified ASR Transducer <https://arxiv.org/abs/2604.19079>`__
+(:class:`~nemo.collections.asr.models.EncDecUnifiedRNNTBPEModel`). The streaming Transformer
+encoder, prediction network and joint are shared; streaming and offline are two views of the same
+weights:
+
+* **streaming** — ``chunked_limited`` attention with one ``att_context_size`` pair sampled per batch,
+  on raw features, so the cache-aware streaming step reproduces it exactly;
+* **offline** — full attention on per-utterance normalized features.
+
+Training optimizes both views, either together in every step (``dual``, optionally with a
+consistency loss between the views) or one view drawn per step (``hybrid``). The encoder can also be
+conditioned on the utterance language, with a language-agnostic ``auto`` prompt mixed into training
+so one model serves both prompted and language-agnostic decoding.
+
+* Training script: ``examples/asr/asr_transducer/speech_to_text_unified_rnnt_bpe.py``
+* Streaming inference: ``examples/asr/asr_cache_aware_streaming/speech_to_text_cache_aware_streaming_infer.py``
+* Offline inference: ``examples/asr/transcribe_speech.py``
+
+See :ref:`Unified RNN-T Configuration <Unified-RNNT_model__Config>`.
+Config: ``examples/asr/conf/transformer/unified_transformer_rnnt_bpe.yaml``
+
 
 Multitalker Streaming
 ---------------------

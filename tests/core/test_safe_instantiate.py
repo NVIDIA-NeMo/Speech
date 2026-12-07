@@ -25,7 +25,7 @@ from torch.distributed.fsdp import MixedPrecisionPolicy
 
 from nemo.collections.common.tokenizers.text_to_speech.tts_tokenizers import BaseTokenizer
 from nemo.collections.tts.g2p.models.base import BaseG2p
-from nemo.core.classes.common import _is_target_allowed, safe_instantiate
+from nemo.core.classes.common import Serialization, _is_target_allowed, safe_instantiate
 from nemo.utils.decorators import experimental
 
 
@@ -126,9 +126,22 @@ def test_safe_instantiate_allows_only_flashoptim_optimizers(target_type, allowed
     ],
 )
 def test_safe_instantiate_allows_only_automodel_dataclasses(target_type, allowed):
-    # SALMAutomodel's model.automodel_kwargs build NeMo Automodel's typed config objects, e.g. a LoopSchedule.
+    # SALMAutomodel's model.automodel_kwargs build NeMo Automodel's typed config objects, e.g. a QATConfig.
     with patch("hydra.utils.get_class", return_value=target_type):
         assert _is_target_allowed("nemo_automodel.components.models.dory.LoopSchedule") is allowed
+
+
+@pytest.mark.unit
+def test_model_restoration_builds_automodel_dataclasses_and_blocks_other_automodel_classes():
+    qat = pytest.importorskip("nemo_automodel.components.quantization.qat")
+    target = "nemo_automodel.components.quantization.qat.QATConfig"
+
+    built = Serialization.from_config_dict(DictConfig({"_target_": target, "quantizer_type": "int4_weight_only"}))
+    assert isinstance(built, qat.QATConfig) and built.quantizer_type == "int4_weight_only"
+
+    module = "nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy"  # an nn.Module, not a dataclass
+    with pytest.raises(ValueError, match=f"Instantiation of unsafe target '{module}' is blocked"):
+        Serialization.from_config_dict(DictConfig({"_target_": module}))
 
 
 @pytest.mark.unit

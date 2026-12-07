@@ -16,7 +16,7 @@
 import math
 import random
 from dataclasses import dataclass
-from typing import Optional, Sequence
+from typing import List, Mapping, Optional, Sequence
 
 import torch
 import torch.nn as nn
@@ -1472,6 +1472,11 @@ class StreamingTransformerEncoder(LanguageConditioningMixin, TransformerEncoder,
             :meth:`set_default_att_context_size` pinned — so validation loss and cache-aware
             inference stay deterministic. Pick the inference size with
             ``transcribe_speech.py att_context_size=[70,13]``.
+
+            Under ``chunked_limited`` the contexts can also be given as
+            ``{left: <frames or list>, chunk_sizes: [<frames>, ...]}``: every left context is combined
+            with every chunk size into ``[left, chunk - 1]``, left contexts outermost. For example
+            ``{left: 70, chunk_sizes: [2, 7, 14]}`` is ``[[70, 1], [70, 6], [70, 13]]``.
         att_context_probs: Sampling weights over the entries of a multi-context ``att_context_size``.
             Defaults to uniform. Must be the same length as ``att_context_size`` and sum to 1.
         att_context_style: ``"sliding_window"`` (default) or ``"chunked_limited"``. Mirrors the
@@ -1618,8 +1623,11 @@ class StreamingTransformerEncoder(LanguageConditioningMixin, TransformerEncoder,
         """Normalize ``att_context_size`` to a list of ``[left, right]`` pairs plus sampling probs.
 
         Accepts a single pair or a list of pairs, mirroring ``ConformerEncoder._calc_context_sizes``
-        so the two encoders read the same config.
+        so the two encoders read the same config, or a ``{left, chunk_sizes}`` mapping under
+        ``chunked_limited``.
         """
+        if isinstance(att_context_size, Mapping):
+            att_context_size = self._expand_chunked_contexts(att_context_size)
         sizes = list(att_context_size)
         if not sizes:
             raise ValueError("att_context_size must not be empty.")
@@ -1661,6 +1669,32 @@ class StreamingTransformerEncoder(LanguageConditioningMixin, TransformerEncoder,
             if not math.isclose(sum(probs), 1.0, rel_tol=1e-6):
                 raise ValueError(f"att_context_probs must sum to 1, but sums to {sum(probs)}.")
         return normalized, probs
+
+    def _expand_chunked_contexts(self, contexts: Mapping) -> List[List[int]]:
+        """``{left, chunk_sizes}`` -> ``[left, chunk - 1]`` pairs, every left context with every chunk size."""
+        if self.att_context_style != "chunked_limited":
+            raise ValueError(
+                "att_context_size as {left, chunk_sizes} requires att_context_style='chunked_limited', "
+                f"got '{self.att_context_style}'."
+            )
+        given = dict(contexts)
+        left, chunk_sizes = given.get("left"), given.get("chunk_sizes")
+        if set(given) != {"left", "chunk_sizes"} or left in (None, []) or not chunk_sizes:
+            raise ValueError(
+                "att_context_size must be {left: <frames> or [<frames>, ...], chunk_sizes: [<frames>, ...]}, "
+                f"got {given}."
+            )
+        lefts = [int(left)] if isinstance(left, (int, float)) else [int(value) for value in left]
+        chunk_sizes = [int(chunk) for chunk in chunk_sizes]
+        if any(value < 0 for value in lefts) or any(chunk < 1 for chunk in chunk_sizes):
+            raise ValueError(
+                f"att_context_size needs left contexts >= 0 and chunk sizes >= 1, got left={lefts}, "
+                f"chunk_sizes={chunk_sizes}."
+            )
+        pairs = [[value, chunk - 1] for value in lefts for chunk in chunk_sizes]
+        if len({tuple(pair) for pair in pairs}) != len(pairs):
+            raise ValueError(f"att_context_size repeats a context: left={lefts}, chunk_sizes={chunk_sizes}.")
+        return pairs
 
     def _sample_att_context_size(self):
         """The ``[left, right]`` context for this forward.

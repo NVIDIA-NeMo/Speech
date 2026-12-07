@@ -120,43 +120,14 @@ class TestEncDecUnifiedRNNTBPEModel:
             EncDecUnifiedRNNTBPEModel(cfg=cfg)
 
     @pytest.mark.unit
-    def test_streaming_contexts_expand_to_encoder_pairs(self, test_data_dir):
-        cfg = _config(test_data_dir, streaming_contexts={'left': 8, 'chunk_sizes': [4, 2, 1]})
-        del cfg.encoder['att_context_size']
+    def test_chunked_context_config_builds_the_same_model_as_pairs(self, test_data_dir):
+        cfg = _config(test_data_dir)
+        cfg.encoder.att_context_size = {'left': 8, 'chunk_sizes': [4, 2]}
         model = EncDecUnifiedRNNTBPEModel(cfg=cfg)
-        assert model.encoder.att_context_size_all == [[8, 3], [8, 1], [8, 0]]
-        assert model.encoder.att_context_size == [8, 3]
-        # A saved config holds both forms; they agree, so it builds the same model.
+        assert model.encoder.att_context_size_all == [[8, 3], [8, 1]]
+        assert model._resolve_val_chunk_sizes([2]) == (('streaming_c2', [8, 1]),)
         restored = EncDecUnifiedRNNTBPEModel(cfg=copy.deepcopy(model.cfg))
-        assert restored.encoder.att_context_size_all == model.encoder.att_context_size_all
-
-    @pytest.mark.unit
-    def test_streaming_contexts_combine_every_left_context_with_every_chunk(self, test_data_dir):
-        cfg = _config(test_data_dir, streaming_contexts={'left': [8, 4], 'chunk_sizes': [4, 2]})
-        del cfg.encoder['att_context_size']
-        model = EncDecUnifiedRNNTBPEModel(cfg=cfg)
-        assert model.encoder.att_context_size_all == [[8, 3], [8, 1], [4, 3], [4, 1]]
-        assert model.encoder.att_context_size == [8, 3]
-
-    @pytest.mark.unit
-    @pytest.mark.parametrize(
-        "streaming_contexts, keep_encoder_pairs, match",
-        [
-            ({'left': 8, 'chunk_sizes': [2, 4]}, True, "Set only one of them"),
-            ({'left': 8, 'chunk_sizes': [4, 0]}, False, "chunk sizes >= 1"),
-            ({'left': [8, -1], 'chunk_sizes': [4]}, False, "left contexts >= 0"),
-            ({'left': [8, 8], 'chunk_sizes': [4]}, False, "repeats a context"),
-            ({'left': [], 'chunk_sizes': [4]}, False, "must be"),
-            ({'left': 8}, False, "must be"),
-            ({'left': 8, 'chunk_sizes': [4], 'right': 2}, False, "must be"),
-        ],
-    )
-    def test_invalid_streaming_contexts_raise(self, test_data_dir, streaming_contexts, keep_encoder_pairs, match):
-        cfg = _config(test_data_dir, streaming_contexts=streaming_contexts)
-        if not keep_encoder_pairs:
-            del cfg.encoder['att_context_size']
-        with pytest.raises(ValueError, match=match):
-            EncDecUnifiedRNNTBPEModel(cfg=cfg)
+        assert restored.encoder.att_context_size_all == [[8, 3], [8, 1]]
 
     @pytest.mark.unit
     def test_views_differ_only_in_attention_and_normalization(self, test_data_dir):

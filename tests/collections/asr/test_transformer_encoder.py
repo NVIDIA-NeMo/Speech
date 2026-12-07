@@ -18,6 +18,7 @@ import dataclasses
 import numpy as np
 import pytest
 import torch
+from omegaconf import OmegaConf
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 
 from nemo.collections.asr.models.configs import CacheAwareStreamingConfig
@@ -1166,6 +1167,51 @@ class TestStreamingTransformerEncoder:
                 n_heads=4,
                 n_layers=1,
                 **causal_tail_settings,
+            )
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "att_context_size, expected",
+        [
+            ({"left": 8, "chunk_sizes": [4, 2, 1]}, [[8, 3], [8, 1], [8, 0]]),
+            ({"left": [8, 4], "chunk_sizes": [4, 2]}, [[8, 3], [8, 1], [4, 3], [4, 1]]),
+        ],
+    )
+    def test_chunked_context_mapping_expands_to_pairs(self, att_context_size, expected):
+        """Every left context is combined with every chunk size; the first combination is the default."""
+        enc = StreamingTransformerEncoder(
+            feat_in=80,
+            d_model=64,
+            n_heads=4,
+            n_layers=1,
+            att_context_style="chunked_limited",
+            att_context_size=OmegaConf.create(att_context_size),
+        )
+        assert enc.att_context_size_all == expected
+        assert enc.att_context_size == expected[0]
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "att_context_size, style, match",
+        [
+            ({"left": 8, "chunk_sizes": [4]}, "sliding_window", "requires att_context_style='chunked_limited'"),
+            ({"left": 8, "chunk_sizes": [4, 0]}, "chunked_limited", "chunk sizes >= 1"),
+            ({"left": [8, -1], "chunk_sizes": [4]}, "chunked_limited", "left contexts >= 0"),
+            ({"left": [8, 8], "chunk_sizes": [4]}, "chunked_limited", "repeats a context"),
+            ({"left": [], "chunk_sizes": [4]}, "chunked_limited", "must be"),
+            ({"left": 8}, "chunked_limited", "must be"),
+            ({"left": 8, "chunk_sizes": [4], "right": 2}, "chunked_limited", "must be"),
+        ],
+    )
+    def test_invalid_chunked_context_mapping_raises(self, att_context_size, style, match):
+        with pytest.raises(ValueError, match=match):
+            StreamingTransformerEncoder(
+                feat_in=80,
+                d_model=64,
+                n_heads=4,
+                n_layers=1,
+                att_context_style=style,
+                att_context_size=att_context_size,
             )
 
     @pytest.mark.unit

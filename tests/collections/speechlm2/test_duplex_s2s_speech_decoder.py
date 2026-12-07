@@ -23,8 +23,6 @@ from nemo.collections.common.data.utils import move_data_to_device
 from nemo.collections.speechlm2.data import DuplexS2SDataset
 from nemo.collections.speechlm2.models import DuplexS2SSpeechDecoderModel
 
-from tests.collections.speechlm2._salm_test_utils import create_duplex_llm_config
-
 # Run on CUDA when available, without leaking the default device to other test modules (see conftest.py).
 pytestmark = pytest.mark.usefixtures("cuda_default_device")
 
@@ -49,7 +47,7 @@ def resolve_pretrained_models():
 
 
 @pytest.fixture(scope="module")
-def model(cuda_default_device, tmp_path_factory):
+def model(cuda_default_device):
     cfg = {
         **resolve_pretrained_models(),
         "pretrained_weights": False,
@@ -112,12 +110,7 @@ def model(cuda_default_device, tmp_path_factory):
         },
         "optimizer": {"_target_": "torch.optim.AdamW"},
     }
-    tokenizer_source = cfg["pretrained_llm"]
-    cfg["pretrained_llm"] = str(create_duplex_llm_config(tmp_path_factory.mktemp("duplex-llm"), tokenizer_source))
-    cfg["tokenizer_path"] = tokenizer_source
-    cfg["perception"]["output_dim"] = 32
     model = DuplexS2SSpeechDecoderModel(cfg)
-    assert sum(p.numel() for p in model.llm.parameters()) < 3_000_000
     if torch.cuda.is_available():
         model.to("cuda")
     return model

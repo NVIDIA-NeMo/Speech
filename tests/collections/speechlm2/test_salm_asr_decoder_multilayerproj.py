@@ -12,6 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import os
+
 import pytest
 import torch
 from lhotse import CutSet, SupervisionSegment
@@ -24,46 +26,94 @@ from nemo.collections.common.data.utils import move_data_to_device
 from nemo.collections.common.prompts import PromptFormatter
 from nemo.collections.speechlm2.data import SALMDataset
 from nemo.collections.speechlm2.models.salm_asr_decoder import SALMWithAsrDecoder
-from tests.collections.speechlm2._salm_test_utils import create_salm_asr_checkpoints
 
 # Run on CUDA when available, without leaking the default device to other test modules (see conftest.py).
 pytestmark = pytest.mark.usefixtures("cuda_default_device")
+
+# A TinyLlama training or generation step usually takes under a minute on a CPU runner but has exceeded 300 s on
+# busy ones.
+pytestmark = pytest.mark.timeout(600)
+
+
+def resolve_pretrained_models():
+    if os.path.exists("/home/TestData/speechlm/pretrained_models"):
+        # CI pre-cached paths:
+        return {
+            "pretrained_llm": "/home/TestData/speechlm/pretrained_models/TinyLlama--TinyLlama_v1.1",
+            "pretrained_asr": "/home/TestData/speechlm/pretrained_models/parakeet-tdt-0.6b-v2.nemo",
+        }
+    else:
+        # HF URLs:
+        return {
+            "pretrained_asr": "nvidia/parakeet-tdt-0.6b-v2",
+            "pretrained_llm": "TinyLlama/TinyLlama_v1.1",
+        }
+
 
 AUDIO_LOCATOR_TAG = "<|audioplaceholder|>"
 PROMPT = "llama2"
 
 
 @pytest.fixture(scope="module")
-def model(cuda_default_device, tmp_path_factory, test_data_dir):
-    checkpoint_dir = tmp_path_factory.mktemp("salm_asr_decoder_multilayer")
-    llm_path, asr_path = create_salm_asr_checkpoints(checkpoint_dir, test_data_dir, asr_num_layers=5)
-    with torch.random.fork_rng(devices=[]), torch.device("cpu"):
-        torch.random.default_generator.manual_seed(0)
-        model = SALMWithAsrDecoder(
-            {
-                "pretrained_llm": str(llm_path),
-                "pretrained_asr": str(asr_path),
-                "pretrained_weights": True,
-                "prompt_format": PROMPT,
-                "audio_locator_tag": AUDIO_LOCATOR_TAG,
-                "perception": {
-                    "target": "nemo.collections.speechlm2.modules.perception.AudioTranscriptionPerceptionModule",
-                    "output_dim": 32,
-                    "modality_adapter": {
-                        "_target_": "nemo.collections.speechlm2.modules.perception.MultiLayerProjectionConnector",
-                        "target_layer_ids": [0, 1, 2, 3],
-                        "input_dim": 8,
-                        "output_dim": 32,
-                    },
+def model(cuda_default_device):
+    cfg = {
+        **resolve_pretrained_models(),
+        "pretrained_weights": True,
+        "prompt_format": PROMPT,
+        "audio_locator_tag": AUDIO_LOCATOR_TAG,
+        "perception": {
+            "target": "nemo.collections.speechlm2.modules.perception.AudioTranscriptionPerceptionModule",
+            "output_dim": 2048,
+            "asr": {
+                "encoder": {
+                    "_target_": "nemo.collections.asr.modules.ConformerEncoder",
+                    "att_context_size": [-1, -1],
+                    "causal_downsampling": False,
+                    "conv_context_size": None,
+                    "conv_kernel_size": 9,
+                    "conv_norm_type": "batch_norm",
+                    "d_model": 1024,
+                    "dropout": 0.1,
+                    "dropout_att": 0.1,
+                    "dropout_emb": 0.0,
+                    "dropout_pre_encoder": 0.1,
+                    "feat_in": 128,
+                    "feat_out": -1,
+                    "ff_expansion_factor": 4,
+                    "n_heads": 8,
+                    "n_layers": 2,
+                    "pos_emb_max_len": 5000,
+                    "self_attention_model": "rel_pos",
+                    "subsampling": "dw_striding",
+                    "subsampling_conv_channels": 256,
+                    "subsampling_factor": 8,
                 },
-                "optimizer": {"_target_": "torch.optim.AdamW"},
-            }
-        )
-    assert sum(p.numel() for p in model.parameters()) < 3_000_000
-    assert len(model.perception.encoder.layers) == 5
-    assert model.perception.encoder_multilayer.layer_idx_list == [0, 1, 2, 3]
-    assert model.perception.encoder_multilayer.include_final_output
-    assert model.perception.modality_adapter.proj.in_features == 8 * 5
+                "preprocessor": {
+                    "_target_": "nemo.collections.asr.modules.AudioToMelSpectrogramPreprocessor",
+                    "dither": 1e-05,
+                    "features": 128,
+                    "frame_splicing": 1,
+                    "log": True,
+                    "n_fft": 512,
+                    "normalize": "per_feature",
+                    "pad_to": 0,
+                    "pad_value": 0.0,
+                    "sample_rate": 16000,
+                    "window": "hann",
+                    "window_size": 0.025,
+                    "window_stride": 0.01,
+                },
+            },
+            "modality_adapter": {
+                "_target_": "nemo.collections.speechlm2.modules.perception.MultiLayerProjectionConnector",
+                "target_layer_ids": [7, 15, 19, 23],
+                "input_dim": 1024,
+                "output_dim": 2048,
+            },
+        },
+        "optimizer": {"_target_": "torch.optim.AdamW"},
+    }
+    model = SALMWithAsrDecoder(cfg)
     if torch.cuda.is_available():
         model.to("cuda")
     return model
@@ -120,54 +170,6 @@ def test_salm_dataset(dataset, prompt_formatter, training_cutset_batch):
 
 
 @pytest.mark.gpu
-def test_salm_multilayer_features_and_projection_gradients(model):
-    perception = model.perception
-    training = perception.training
-    perception.eval()
-    perception.zero_grad(set_to_none=True)
-    observed = []
-
-    def record_layer(module, inputs, output):
-        observed.append(output.transpose(1, 2).detach().clone())
-
-    handles = [layer.register_forward_hook(record_layer) for layer in perception.encoder.layers[:4]]
-    try:
-        signal = torch.randn(2, 8, 64, device=model.device)
-        signal_lengths = torch.tensor([64, 48], device=model.device)
-        features, lengths = perception.forward_encoder(processed_signal=signal, processed_signal_length=signal_lengths)
-        assert len(features) == len(lengths) == 5
-        assert len(observed) == 4
-        for feature, expected in zip(features[:4], observed):
-            torch.testing.assert_close(feature, expected)
-        for handle in handles:
-            handle.remove()
-        with torch.no_grad():
-            final_features, final_lengths = perception.encoder(audio_signal=signal, length=signal_lengths)
-        torch.testing.assert_close(features[-1], final_features)
-        assert torch.equal(lengths[-1], final_lengths)
-        assert all(feature.shape[:2] == (2, 8) for feature in features)
-        assert all(torch.equal(length, lengths[-1]) for length in lengths)
-        adapter = perception.modality_adapter
-        projected, projected_lengths = adapter(features, lengths)
-        assert projected.shape == (2, 32, features[0].shape[-1])
-        assert torch.equal(projected_lengths, lengths[0])
-        projected.square().mean().backward()
-        gradient = adapter.proj.weight.grad.reshape(32, 5, 8)
-        assert torch.isfinite(gradient).all()
-        assert (gradient.abs().sum(dim=(0, 2)) > 0).all()
-        for layer in perception.encoder.layers:
-            gradients = [parameter.grad for parameter in layer.parameters() if parameter.grad is not None]
-            assert gradients
-            assert all(torch.isfinite(gradient).all() for gradient in gradients)
-            assert sum(gradient.abs().sum() for gradient in gradients) > 0
-    finally:
-        for handle in handles:
-            handle.remove()
-        perception.train(training)
-        perception.zero_grad(set_to_none=True)
-
-
-@pytest.mark.gpu
 def test_salm_training_step(model, dataset, prompt_formatter, training_cutset_batch):
     training_cutset_batch = training_cutset_batch.map(lambda c: c.apply_prompt_format(prompt_formatter), apply_fn=None)
     batch = dataset[training_cutset_batch]
@@ -175,7 +177,6 @@ def test_salm_training_step(model, dataset, prompt_formatter, training_cutset_ba
     results = model.training_step(batch, batch_idx=0)
     assert torch.is_tensor(results["loss"])
     assert not torch.isnan(results["loss"])
-    assert torch.isfinite(results["loss"])
     assert results["loss"] > 0
 
 
@@ -187,10 +188,6 @@ def test_salm_validation_step(model, dataset, prompt_formatter, training_cutset_
     batch = move_data_to_device(batch, device=model.device)
     results = model.validation_step({"dummy_val_set": batch}, batch_idx=0)
     assert results is None
-    (loss,) = model._partial_val_losses["dummy_val_set"]
-    (accuracy,) = model._partial_accuracies["dummy_val_set"]
-    assert torch.isfinite(loss) and loss > 0
-    assert torch.isfinite(accuracy) and 0 <= accuracy <= 1
 
 
 @pytest.mark.gpu

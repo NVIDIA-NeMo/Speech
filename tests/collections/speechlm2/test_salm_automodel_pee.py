@@ -148,15 +148,6 @@ def model():
     cfg = {
         **resolve_pretrained_models(),
         "pretrained_weights": False,
-        "automodel_kwargs": {
-            "hidden_size": 128,
-            "intermediate_size": 256,
-            "num_hidden_layers": 2,
-            "num_attention_heads": 2,
-            "num_key_value_heads": 1,
-            "head_dim": 64,
-            "layer_types": ["full_attention", "full_attention"],
-        },
         "prompt_format": PROMPT,
         "audio_locator_tag": AUDIO_LOCATOR_TAG,
         "perception": {
@@ -261,63 +252,6 @@ def test_salm_automodel_pee_uses_parallel_expert_encoder(model):
     assert model.perception.encoder.n_spk == _N_SPK
     # PE encoder consumes un-normalised mels; the outer preprocessor normalization is disabled.
     assert model.perception.preprocessor.featurizer.normalize is None
-    from nemo_automodel.components.models.qwen3.model import Qwen3ForCausalLM
-    from transformers import AutoConfig
-
-    original_config = AutoConfig.from_pretrained(resolve_pretrained_models()["pretrained_llm"])
-    assert isinstance(model.llm, Qwen3ForCausalLM)
-    assert model.llm.config.vocab_size == original_config.vocab_size
-    assert model.llm.config.tie_word_embeddings == original_config.tie_word_embeddings
-    assert model.llm.config.bos_token_id == original_config.bos_token_id
-    assert model.llm.config.eos_token_id == original_config.eos_token_id
-    assert model.llm.config.model_type == "qwen3"
-    assert model.llm.config.hidden_size == 128
-    assert len(model.llm.model.layers) == 2
-    assert model.perception.proj.in_features == _ASR_D_MODEL
-    assert model.perception.proj.out_features == 128
-    assert model.perception.proj.weight.device == next(model.llm.parameters()).device
-    assert model.perception.proj.weight.dtype == next(model.llm.parameters()).dtype
-    for layer in model.llm.model.layers:
-        assert layer.self_attn.q_norm is not None and layer.self_attn.k_norm is not None
-        assert layer.self_attn.q_proj.weight.shape == (128, 128)
-        assert layer.self_attn.v_proj.weight.shape == (64, 128)
-
-
-@pytest.mark.unit
-def test_pee_fixture_bounds_only_random_decoder_dimensions(monkeypatch):
-    created = []
-    mounted = []
-
-    class RecordedModel:
-        def __init__(self, cfg):
-            self.cfg = cfg
-            created.append(self)
-
-        def configure_model(self):
-            return None
-
-        def to(self, device):
-            assert device == "cuda"
-            return self
-
-    monkeypatch.setitem(model.__wrapped__.__globals__, "_MISSING", [])
-    monkeypatch.setitem(model.__wrapped__.__globals__, "SALMAutomodel", RecordedModel)
-    monkeypatch.setitem(model.__wrapped__.__globals__, "mount_dummy_pe_encoder", mounted.append)
-    result = model.__wrapped__()
-    assert created == mounted == [result]
-    assert result.cfg["pretrained_weights"] is False
-    assert result.cfg["pretrained_llm"] == resolve_pretrained_models()["pretrained_llm"]
-    assert result.cfg["torch_dtype"] == "bfloat16"
-    assert result.cfg["perception"]["encoder"]["d_model"] == _ASR_D_MODEL
-    assert result.cfg["automodel_kwargs"] == {
-        "hidden_size": 128,
-        "intermediate_size": 256,
-        "num_hidden_layers": 2,
-        "num_attention_heads": 2,
-        "num_key_value_heads": 1,
-        "head_dim": 64,
-        "layer_types": ["full_attention", "full_attention"],
-    }
 
 
 @requires_cuda

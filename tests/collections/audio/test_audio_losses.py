@@ -1177,7 +1177,7 @@ class TestAudioLosses:
         )
         loss_fn.dummy_param = torch.nn.Parameter(torch.zeros(1), requires_grad=False)
         with torch.random.fork_rng(devices=[]):
-            torch.manual_seed(0)
+            torch.random.default_generator.manual_seed(0)
             estimate = torch.randn(2, 1, 320)
             target = torch.randn_like(estimate)
         state = {name: value.clone() for name, value in loss_fn.state_dict().items()}

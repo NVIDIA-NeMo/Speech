@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import logging
 import os
 import re
@@ -54,62 +55,61 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from itertools import zip_longest
 from multiprocessing import get_context
 from pathlib import Path
 from typing import Optional
 
-if __name__ != "__mp_main__":
-    import click
-    from lhotse.index_pack import IndexPack, IndexPackArraySpec, IndexPackCollectionSpec, write_index_pack
-    from lhotse.indexing import index_file_path
-    from lhotse.serialization import decode_json_line
-    from omegaconf import DictConfig, ListConfig
-    from scripts.dataloading._sharegpt_route_cli import ensure_sharegpt_route
-    from scripts.dataloading._sharegpt_route_config import discover_sharegpt_route_specs
-    from scripts.dataloading.build_indexes import (
-        _NO_INDEX_TYPES,
-        _TRANSFORM_TYPES,
-        JSONL,
-        NEMO_TAR,
-        WDS_TAR_V2,
-        _discover_share_gpt_webdataset,
-        _expand_jsonl,
-        _expand_tars,
-        _flatten_path_spec,
-        _load_input_cfg,
-        _resolve_input_cfg,
-    )
-    from scripts.dataloading.validate_idxpack_records import (
-        IndexPackRecordValidationSummary,
-        validate_idxpack_json_records,
-    )
+import click
+from lhotse.index_pack import IndexPack, IndexPackArraySpec, IndexPackCollectionSpec, write_index_pack
+from lhotse.indexing import index_file_path
+from lhotse.serialization import decode_json_line
+from omegaconf import DictConfig, ListConfig
+from scripts.dataloading._sharegpt_route_cli import ensure_sharegpt_route
+from scripts.dataloading._sharegpt_route_config import discover_sharegpt_route_specs
+from scripts.dataloading.build_indexes import (
+    _NO_INDEX_TYPES,
+    _TRANSFORM_TYPES,
+    JSONL,
+    NEMO_TAR,
+    WDS_TAR_V2,
+    _discover_share_gpt_webdataset,
+    _expand_jsonl,
+    _expand_tars,
+    _flatten_path_spec,
+    _load_input_cfg,
+    _resolve_input_cfg,
+)
+from scripts.dataloading.validate_idxpack_records import (
+    IndexPackRecordValidationSummary,
+    validate_idxpack_json_records,
+)
 
-    from nemo import _idxpack_route_reuse as _route_reuse
-    from nemo.collections.common.data.lhotse.indexed_adapters import (
-        _open_data_path,
-        validate_wds_v2_tar_index,
-        wds_v2_index_path,
-    )
-    from nemo.collections.common.data.lhotse.nemo_tar_routing import (
-        NEMO_TAR_ORDINAL_MAP_KIND,
-        NEMO_TAR_ORDINAL_MAP_ROLE,
-        NEMO_TAR_SHARD_MAP_KIND,
-        NEMO_TAR_SHARD_MAP_ROLE,
-        NativeTarOrdinalMapBuildSummary,
-        NativeTarOrdinalMapInputSnapshot,
-        NativeTarShardMapInputSnapshot,
-        _iter_indexed_manifest_rows,
-        _source_identity,
-        manifest_entry_is_explicitly_skipped,
-        nemo_tar_audio_member_name,
-        nemo_tar_ordinal_map_collection_key,
-        nemo_tar_ordinal_map_source_spec,
-        nemo_tar_shard_map_collection_key,
-        nemo_tar_shard_map_source_spec,
-        write_nemo_tar_aggregate_ordinal_maps,
-        write_nemo_tar_aggregate_shard_map,
-        write_nemo_tar_ordinal_map_shard,
-    )
+from nemo.collections.common.data.lhotse.indexed_adapters import (
+    _open_data_path,
+    validate_wds_v2_tar_index,
+    wds_v2_index_path,
+)
+from nemo.collections.common.data.lhotse.nemo_tar_routing import (
+    NEMO_TAR_ORDINAL_MAP_KIND,
+    NEMO_TAR_ORDINAL_MAP_ROLE,
+    NEMO_TAR_SHARD_MAP_KIND,
+    NEMO_TAR_SHARD_MAP_ROLE,
+    NativeTarOrdinalMapBuildSummary,
+    NativeTarOrdinalMapInputSnapshot,
+    NativeTarShardMapInputSnapshot,
+    _iter_indexed_manifest_rows,
+    _source_identity,
+    manifest_entry_is_explicitly_skipped,
+    nemo_tar_audio_member_name,
+    nemo_tar_ordinal_map_collection_key,
+    nemo_tar_ordinal_map_source_spec,
+    nemo_tar_shard_map_collection_key,
+    nemo_tar_shard_map_source_spec,
+    write_nemo_tar_aggregate_ordinal_maps,
+    write_nemo_tar_aggregate_shard_map,
+    write_nemo_tar_ordinal_map_shard,
+)
 
 _MANIFEST_REUSE_BATCH_BYTES = 64 << 20
 
@@ -162,8 +162,6 @@ def _log_progress(stage: str, *, total: int | None = None) -> Iterator[Callable[
 
 @dataclass(frozen=True)
 class NativeTarOrdinalMapSpec:
-    """Describe the manifests and tar shards covered by one ordinal map."""
-
     manifest_source_spec: object
     tar_source_spec: object
     manifest_paths: tuple[str, ...]
@@ -724,23 +722,57 @@ def _authenticate_native_tar_route_source_pack(
 
 
 def _native_tar_routing_signature(data: Mapping, *, path: str, row_index: int) -> tuple:
-    return _route_reuse._native_tar_routing_signature(
-        data,
-        path=path,
-        row_index=row_index,
-        skip_marker=manifest_entry_is_explicitly_skipped,
-        member_name=nemo_tar_audio_member_name,
-    )
+    if not isinstance(data, Mapping):
+        raise ValueError(
+            f"Native-tar manifest row {row_index} in {path!r} must be a JSON object, " f"got {type(data).__name__}"
+        )
+    top_level_marker = bool(data.get("_skipme", False))
+    custom = data.get("custom")
+    custom_marker = isinstance(custom, Mapping) and bool(custom.get("_skipme", False))
+    if manifest_entry_is_explicitly_skipped(data):
+        return "skip", top_level_marker, custom_marker
+    try:
+        audio_filepath = data["audio_filepath"]
+    except KeyError as error:
+        raise ValueError(f"Native-tar manifest row {row_index} in {path!r} is missing audio_filepath") from error
+    return "audio", nemo_tar_audio_member_name(audio_filepath)
 
 
 def _iter_packed_manifest_shard_rows(collection, shard_index: int):
-    yield from _route_reuse._iter_packed_manifest_shard_rows(
-        collection,
-        shard_index,
-        open_data_path=_open_data_path,
-        decode_line=decode_json_line,
-        batch_bytes=_MANIFEST_REUSE_BATCH_BYTES,
-    )
+    path = collection.path_for_shard(shard_index)
+    row_count = collection.shard_length(shard_index)
+    row_index = 0
+    with _open_data_path(path) as source:
+        while row_index < row_count:
+            first = collection.locate_in_shard(shard_index, row_index)
+            batch_start = first.start
+            batch_end_index = row_index + 1
+            batch_end = first.end
+            while batch_end_index < row_count:
+                candidate = collection.locate_in_shard(shard_index, batch_end_index)
+                if candidate.path != path:
+                    raise ValueError("Packed manifest shard changed paths within one shard")
+                if candidate.end - batch_start > _MANIFEST_REUSE_BATCH_BYTES:
+                    break
+                batch_end_index += 1
+                batch_end = candidate.end
+            source.seek(batch_start)
+            raw = source.read(batch_end - batch_start)
+            if len(raw) != batch_end - batch_start:
+                raise EOFError(
+                    f"Short packed manifest read from {path!r}: requested "
+                    f"[{batch_start}, {batch_end}), received {len(raw)} bytes"
+                )
+            while row_index < batch_end_index:
+                location = collection.locate_in_shard(shard_index, row_index)
+                try:
+                    data = decode_json_line(
+                        raw[location.start - batch_start : location.end - batch_start].decode("utf-8")
+                    )
+                except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                    raise ValueError(f"Malformed JSON at packed row {row_index} in {path!r}: {error}") from error
+                yield data
+                row_index += 1
 
 
 def _compare_native_tar_route_signatures(
@@ -751,24 +783,109 @@ def _compare_native_tar_route_signatures(
     *,
     indexes_root,
 ) -> IndexPackRecordValidationSummary:
-    return _route_reuse._compare_native_tar_route_signatures(
-        source_manifest_collection,
-        source_route_collection,
-        source_spec,
-        target_spec,
-        indexes_root=indexes_root,
-        source_identity=_source_identity,
-        resolve_sidecar=_resolve_local_sidecar,
-        packed_rows=_iter_packed_manifest_shard_rows,
-        indexed_rows=_iter_indexed_manifest_rows,
-        routing_signature=_native_tar_routing_signature,
-        mismatch_type=NativeTarRouteSignatureMismatch,
-        summary_factory=IndexPackRecordValidationSummary,
+    if source_spec.tar_paths != target_spec.tar_paths:
+        raise ValueError("Native-tar route reuse requires exact ordered tar paths")
+    if len(source_spec.manifest_paths) != len(target_spec.manifest_paths):
+        raise ValueError(
+            "Native-tar route reuse manifest shard count changed: "
+            f"source={len(source_spec.manifest_paths)}, target={len(target_spec.manifest_paths)}"
+        )
+
+    records_checked = 0
+    skip_marker_records = 0
+    top_level_skip_marker_records = 0
+    custom_skip_marker_records = 0
+    missing = object()
+    for shard_index, (source_manifest_path, target_manifest_path) in enumerate(
+        zip(source_spec.manifest_paths, target_spec.manifest_paths, strict=True)
+    ):
+        source_size = source_manifest_collection.source_size_for_shard(shard_index)
+        current_source_size = int(_source_identity(source_manifest_path)["size_bytes"])
+        if source_size != current_source_size:
+            raise ValueError(
+                f"Authenticated source manifest size changed at shard {shard_index}: "
+                f"packed={source_size}, current={current_source_size}, path={source_manifest_path!r}"
+            )
+        target_index_path = _resolve_local_sidecar(target_manifest_path, indexes_root)
+        source_rows = _iter_packed_manifest_shard_rows(source_manifest_collection, shard_index)
+        target_rows = _iter_indexed_manifest_rows(target_manifest_path, target_index_path)
+        route_rows = source_route_collection.shard_length(shard_index)
+        shard_records_checked = 0
+        for row_index, (source_data, target_data) in enumerate(
+            zip_longest(source_rows, target_rows, fillvalue=missing)
+        ):
+            if source_data is missing or target_data is missing:
+                raise NativeTarRouteSignatureMismatch(
+                    f"Native-tar route reuse row count changed at shard {shard_index}: "
+                    f"source_route_rows={route_rows}, mismatch_at={row_index}"
+                )
+            source_signature = _native_tar_routing_signature(
+                source_data, path=source_manifest_path, row_index=row_index
+            )
+            target_signature = _native_tar_routing_signature(
+                target_data, path=target_manifest_path, row_index=row_index
+            )
+            if source_signature != target_signature:
+                raise NativeTarRouteSignatureMismatch(
+                    f"Native-tar routing signature changed at shard={shard_index} row={row_index}: "
+                    f"source={source_signature!r}, target={target_signature!r}, "
+                    f"source_manifest={source_manifest_path!r}, target_manifest={target_manifest_path!r}"
+                )
+            top_level_marker = bool(target_data.get("_skipme", False))
+            custom = target_data.get("custom")
+            custom_marker = isinstance(custom, Mapping) and bool(custom.get("_skipme", False))
+            skip_marker_records += int(top_level_marker or custom_marker)
+            top_level_skip_marker_records += int(top_level_marker)
+            custom_skip_marker_records += int(custom_marker)
+            records_checked += 1
+            shard_records_checked += 1
+        if shard_records_checked != route_rows:
+            raise ValueError(
+                f"Native-tar route reuse did not validate every source route row at shard {shard_index}: "
+                f"checked={shard_records_checked}, route_rows={route_rows}"
+            )
+
+    return IndexPackRecordValidationSummary(
+        records_checked=records_checked,
+        jsonl_collections_checked=1,
+        skip_marker_records=skip_marker_records,
+        top_level_skip_marker_records=top_level_skip_marker_records,
+        custom_skip_marker_records=custom_skip_marker_records,
+        errors=0,
+        errors_reported=0,
     )
 
 
 def _copy_packed_array_shards(collection, output_paths: tuple[Path, ...]) -> None:
-    return _route_reuse._copy_packed_array_shards(collection, output_paths)
+    if not collection.is_array or collection.value_dtype != "uint32":
+        raise ValueError("Only packed uint32 array collections can be reused")
+    if collection.sequence_count != len(output_paths):
+        raise ValueError(
+            f"Packed array shard count changed during reuse: {collection.sequence_count} != {len(output_paths)}"
+        )
+    pack = collection.pack
+    pack._ensure_open()
+    with pack.path.open("rb") as source:
+        for shard_index, output_path in enumerate(output_paths):
+            segment_id, _ = pack._sequence(collection.sequence_start + shard_index)
+            segment = pack._segment(segment_id)
+            expected_size = collection.shard_length(shard_index) * 4
+            if segment[6] != expected_size:
+                raise ValueError(
+                    f"Packed route payload size mismatch at shard {shard_index}: {segment[6]} != {expected_size}"
+                )
+            pack.verify_segment(segment_id)
+            source.seek(segment[1])
+            remaining = expected_size
+            with output_path.open("xb") as output:
+                while remaining:
+                    chunk = source.read(min(8 * 1024 * 1024, remaining))
+                    if not chunk:
+                        raise EOFError(
+                            f"Short source-pack route read at shard {shard_index}: {remaining} bytes remain"
+                        )
+                    output.write(chunk)
+                    remaining -= len(chunk)
 
 
 def _sum_validation_summaries(
@@ -798,6 +915,9 @@ def _empty_validation_summary() -> IndexPackRecordValidationSummary:
     )
 
 
+_NATIVE_TAR_ROUTE_REUSE_WORKER_PACK: IndexPack | None = None
+
+
 @dataclass(frozen=True)
 class _NativeTarRouteReuseTask:
     map_index: int
@@ -805,6 +925,12 @@ class _NativeTarRouteReuseTask:
     target_map: NativeTarOrdinalMapSpec
     indexes_root: object
     output_paths: tuple[Path, ...]
+
+
+def _initialize_native_tar_route_reuse_worker(source_pack_path: str) -> None:
+    global _NATIVE_TAR_ROUTE_REUSE_WORKER_PACK
+    _NATIVE_TAR_ROUTE_REUSE_WORKER_PACK = IndexPack(source_pack_path)
+    _NATIVE_TAR_ROUTE_REUSE_WORKER_PACK._ensure_open()
 
 
 def _reuse_native_tar_ordinal_map_with_pack(
@@ -838,6 +964,14 @@ def _reuse_native_tar_ordinal_map_with_pack(
     return task.map_index, summary, None
 
 
+def _reuse_native_tar_ordinal_map_worker(
+    task: _NativeTarRouteReuseTask,
+) -> tuple[int, IndexPackRecordValidationSummary | None, str | None]:
+    if _NATIVE_TAR_ROUTE_REUSE_WORKER_PACK is None:
+        raise RuntimeError("Native-tar route reuse worker was not initialized")
+    return _reuse_native_tar_ordinal_map_with_pack(_NATIVE_TAR_ROUTE_REUSE_WORKER_PACK, task)
+
+
 def _iter_native_tar_route_reuse_results(
     source_pack: IndexPack,
     tasks: list[_NativeTarRouteReuseTask],
@@ -853,36 +987,13 @@ def _iter_native_tar_route_reuse_results(
     with ProcessPoolExecutor(
         max_workers=min(workers, len(tasks)),
         mp_context=get_context("spawn"),
-        initializer=_route_reuse.initialize_route_reuse_worker,
+        initializer=_initialize_native_tar_route_reuse_worker,
         initargs=(str(source_pack.path),),
     ) as executor:
-        futures = [
-            executor.submit(
-                _route_reuse.reuse_route_worker,
-                (
-                    task.map_index,
-                    IndexPackCollectionSpec(
-                        role="manifest",
-                        kind=JSONL,
-                        source_spec=task.source_map.manifest_source_spec,
-                        paths=task.source_map.manifest_paths,
-                    ).key,
-                    task.source_map.key,
-                    task.source_map.manifest_paths,
-                    task.source_map.tar_paths,
-                    task.target_map.manifest_paths,
-                    task.target_map.tar_paths,
-                    None if task.indexes_root is None else str(task.indexes_root),
-                    tuple(str(path) for path in task.output_paths),
-                ),
-            )
-            for task in tasks
-        ]
+        futures = [executor.submit(_reuse_native_tar_ordinal_map_worker, task) for task in tasks]
         try:
             for future in as_completed(futures):
-                map_index, counts, mismatch_reason = future.result()
-                summary = None if counts is None else IndexPackRecordValidationSummary(*counts)
-                yield map_index, summary, mismatch_reason
+                yield future.result()
         except BaseException:
             for future in futures:
                 future.cancel()
@@ -1302,13 +1413,6 @@ def _write_native_tar_ordinal_map_shard_task(
     task: tuple[int, int, str | Path, str, str | Path, str, str | Path, int | None],
 ) -> tuple[int, int, NativeTarOrdinalMapBuildSummary]:
     """Process-pool entry point for one globally scheduled native-tar shard."""
-    if __name__ == "__mp_main__":
-        from nemo.collections.common.data.lhotse.nemo_tar_routing import (
-            write_nemo_tar_ordinal_map_shard as write_shard,
-        )
-    else:
-        write_shard = write_nemo_tar_ordinal_map_shard
-
     (
         map_index,
         shard_index,
@@ -1319,7 +1423,7 @@ def _write_native_tar_ordinal_map_shard_task(
         tar_index_path,
         sentinel_override,
     ) = task
-    summary = write_shard(
+    summary = write_nemo_tar_ordinal_map_shard(
         output_path,
         manifest_path=manifest_path,
         manifest_index_path=manifest_index_path,
@@ -1824,246 +1928,244 @@ def _merge_native_tar_route_arrays(
     ]
 
 
-if __name__ != "__mp_main__":
+@click.command(context_settings={"show_default": True})
+@click.argument("input_cfg", type=click.Path(exists=True, dir_okay=False))
+@click.option("--output", required=True, type=click.Path(dir_okay=False))
+@click.option(
+    "--indexes-root",
+    default=None,
+    help=(
+        "Root of the existing mirrored .idx sidecars. Omit for sidecars next "
+        "to sources. Stale native tar indexes must be rebuilt with "
+        "build_indexes.py --force before conversion."
+    ),
+)
+@click.option(
+    "--data-blend-dir",
+    type=click.Path(file_okay=False),
+    default=None,
+    help="Resolve ${data_blend_dir} in nested input_cfg references.",
+)
+@click.option("--overwrite", is_flag=True, help="Atomically replace an existing output pack.")
+@click.option(
+    "--native-tar-paths-only",
+    is_flag=True,
+    help=(
+        "Store native NeMo tar shard names without copying tar-member offsets. "
+        "Use for AIS URL-backed audio; manifest offsets remain fully packed, "
+        "and no native row-to-member route is embedded."
+    ),
+)
+@click.option(
+    "--accept-trailing-zero-tar-padding",
+    is_flag=True,
+    help=(
+        "Accept a stale native-tar sentinel only when the source grew by at most "
+        "64 MiB and every appended byte is zero; rewrite only the packed sentinel."
+    ),
+)
+@click.option(
+    "--repair-stale-local-native-tar-sidecars-root",
+    type=click.Path(file_okay=False),
+    default=None,
+    help=(
+        "Privately rebuild only stale local native-tar sidecars under this "
+        "mirror root instead of mutating --indexes-root. Remote sources are "
+        "never repaired by this option."
+    ),
+)
+@click.option(
+    "--fallback-native-tar-indexes-root",
+    type=click.Path(file_okay=False),
+    default=None,
+    help=(
+        "Read-only fallback mirror for native-tar .idx sidecars missing from "
+        "--indexes-root. Primary sidecars always win; stale fallback sidecars fail "
+        "validation and are never repaired in place."
+    ),
+)
+@click.option(
+    "--record-validation-workers",
+    type=click.IntRange(min=1),
+    default=1,
+    help="Process workers for disjoint exhaustive JSONL record validation.",
+)
+@click.option(
+    "--native-tar-route-workers",
+    type=click.IntRange(min=1),
+    default=1,
+    help="Process workers for independent native NeMo manifest/tar routing shards.",
+)
+@click.option(
+    "--reuse-native-tar-routes-source-input-cfg",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    help=(
+        "Old immutable input_cfg whose native-tar routes may be reused when exact "
+        "tar paths and every ordered manifest routing signature match."
+    ),
+)
+@click.option(
+    "--reuse-native-tar-routes-source-pack",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    help="Authenticated version-3 idxpack built from the route-reuse source input_cfg.",
+)
+@click.option(
+    "--reuse-native-tar-routes-source-pack-sha256",
+    default=None,
+    help="Required expected SHA-256 of --reuse-native-tar-routes-source-pack.",
+)
+@click.option("--dry-run", is_flag=True, help="Print discovered collections without writing.")
+def main(
+    input_cfg: str,
+    output: str,
+    indexes_root: Optional[str],
+    data_blend_dir: Optional[str],
+    overwrite: bool,
+    native_tar_paths_only: bool,
+    accept_trailing_zero_tar_padding: bool,
+    repair_stale_local_native_tar_sidecars_root: Optional[str],
+    fallback_native_tar_indexes_root: Optional[str],
+    record_validation_workers: int,
+    native_tar_route_workers: int,
+    reuse_native_tar_routes_source_input_cfg: Optional[str],
+    reuse_native_tar_routes_source_pack: Optional[str],
+    reuse_native_tar_routes_source_pack_sha256: Optional[str],
+    dry_run: bool,
+) -> None:
+    """Convert one INPUT_CFG dataset and its existing sidecars to one idxpack.
 
-    @click.command(context_settings={"show_default": True})
-    @click.argument("input_cfg", type=click.Path(exists=True, dir_okay=False))
-    @click.option("--output", required=True, type=click.Path(dir_okay=False))
-    @click.option(
-        "--indexes-root",
-        default=None,
-        help=(
-            "Root of the existing mirrored .idx sidecars. Omit for sidecars next "
-            "to sources. Stale native tar indexes must be rebuilt with "
-            "build_indexes.py --force before conversion."
-        ),
+    Native tar indexes are validated against local or remote source metadata.
+    A stale sentinel must be rebuilt with build_indexes.py --force.
+    Reports the active phase every minute, with completed-shard counts during native-tar routing.
+    """
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    _validate_native_tar_reuse_options(
+        reuse_native_tar_routes_source_input_cfg,
+        reuse_native_tar_routes_source_pack,
+        reuse_native_tar_routes_source_pack_sha256,
+        native_tar_paths_only=native_tar_paths_only,
     )
-    @click.option(
-        "--data-blend-dir",
-        type=click.Path(file_okay=False),
-        default=None,
-        help="Resolve ${data_blend_dir} in nested input_cfg references.",
-    )
-    @click.option("--overwrite", is_flag=True, help="Atomically replace an existing output pack.")
-    @click.option(
-        "--native-tar-paths-only",
-        is_flag=True,
-        help=(
-            "Store native NeMo tar shard names without copying tar-member offsets. "
-            "Use for AIS URL-backed audio; manifest offsets remain fully packed, "
-            "and no native row-to-member route is embedded."
-        ),
-    )
-    @click.option(
-        "--accept-trailing-zero-tar-padding",
-        is_flag=True,
-        help=(
-            "Accept a stale native-tar sentinel only when the source grew by at most "
-            "64 MiB and every appended byte is zero; rewrite only the packed sentinel."
-        ),
-    )
-    @click.option(
-        "--repair-stale-local-native-tar-sidecars-root",
-        type=click.Path(file_okay=False),
-        default=None,
-        help=(
-            "Privately rebuild only stale local native-tar sidecars under this "
-            "mirror root instead of mutating --indexes-root. Remote sources are "
-            "never repaired by this option."
-        ),
-    )
-    @click.option(
-        "--fallback-native-tar-indexes-root",
-        type=click.Path(file_okay=False),
-        default=None,
-        help=(
-            "Read-only fallback mirror for native-tar .idx sidecars missing from "
-            "--indexes-root. Primary sidecars always win; stale fallback sidecars fail "
-            "validation and are never repaired in place."
-        ),
-    )
-    @click.option(
-        "--record-validation-workers",
-        type=click.IntRange(min=1),
-        default=1,
-        help="Process workers for disjoint exhaustive JSONL record validation.",
-    )
-    @click.option(
-        "--native-tar-route-workers",
-        type=click.IntRange(min=1),
-        default=1,
-        help="Process workers for independent native NeMo manifest/tar routing shards.",
-    )
-    @click.option(
-        "--reuse-native-tar-routes-source-input-cfg",
-        type=click.Path(exists=True, dir_okay=False),
-        default=None,
-        help=(
-            "Old immutable input_cfg whose native-tar routes may be reused when exact "
-            "tar paths and every ordered manifest routing signature match."
-        ),
-    )
-    @click.option(
-        "--reuse-native-tar-routes-source-pack",
-        type=click.Path(exists=True, dir_okay=False),
-        default=None,
-        help="Authenticated version-3 idxpack built from the route-reuse source input_cfg.",
-    )
-    @click.option(
-        "--reuse-native-tar-routes-source-pack-sha256",
-        default=None,
-        help="Required expected SHA-256 of --reuse-native-tar-routes-source-pack.",
-    )
-    @click.option("--dry-run", is_flag=True, help="Print discovered collections without writing.")
-    def main(
-        input_cfg: str,
-        output: str,
-        indexes_root: Optional[str],
-        data_blend_dir: Optional[str],
-        overwrite: bool,
-        native_tar_paths_only: bool,
-        accept_trailing_zero_tar_padding: bool,
-        repair_stale_local_native_tar_sidecars_root: Optional[str],
-        fallback_native_tar_indexes_root: Optional[str],
-        record_validation_workers: int,
-        native_tar_route_workers: int,
-        reuse_native_tar_routes_source_input_cfg: Optional[str],
-        reuse_native_tar_routes_source_pack: Optional[str],
-        reuse_native_tar_routes_source_pack_sha256: Optional[str],
-        dry_run: bool,
-    ) -> None:
-        """Convert one INPUT_CFG dataset and its existing sidecars to one idxpack.
-
-        Native tar indexes are validated against local or remote source metadata.
-        A stale sentinel must be rebuilt with build_indexes.py --force.
-        Reports the active phase every minute, with completed-shard counts during native-tar routing.
-        """
-        logging.basicConfig(level=logging.INFO, format="%(message)s")
-        _validate_native_tar_reuse_options(
-            reuse_native_tar_routes_source_input_cfg,
-            reuse_native_tar_routes_source_pack,
-            reuse_native_tar_routes_source_pack_sha256,
-            native_tar_paths_only=native_tar_paths_only,
+    with _log_progress("Discovering collections"):
+        config = _load_input_cfg(input_cfg, data_blend_dir)
+        native_tar_ordinal_maps = []
+        collections = discover_pack_collections(
+            config,
+            data_blend_dir=data_blend_dir,
+            native_tar_ordinal_maps=native_tar_ordinal_maps,
         )
-        with _log_progress("Discovering collections"):
-            config = _load_input_cfg(input_cfg, data_blend_dir)
-            native_tar_ordinal_maps = []
-            collections = discover_pack_collections(
-                config,
-                data_blend_dir=data_blend_dir,
-                native_tar_ordinal_maps=native_tar_ordinal_maps,
-            )
-            route_specs = discover_sharegpt_route_specs(config, data_blend_dir=data_blend_dir)
+        route_specs = discover_sharegpt_route_specs(config, data_blend_dir=data_blend_dir)
 
-        collections = _configure_native_tar_path_only_collections(collections, enabled=native_tar_paths_only)
-        num_paths = sum(len(collection.paths) for collection in collections)
-        click.echo(f"Discovered {len(collections)} collections with {num_paths} ordered paths.")
-        if dry_run:
-            _print_discovered_collections(
+    collections = _configure_native_tar_path_only_collections(collections, enabled=native_tar_paths_only)
+    num_paths = sum(len(collection.paths) for collection in collections)
+    click.echo(f"Discovered {len(collections)} collections with {num_paths} ordered paths.")
+    if dry_run:
+        _print_discovered_collections(
+            collections,
+            native_tar_ordinal_maps,
+            include_member_ordinals=not native_tar_paths_only,
+        )
+        return
+    try:
+        with _log_progress("Checking source indexes"):
+            source_size_overrides, index_path_overrides = _preflight_native_tar_sidecars(
                 collections,
-                native_tar_ordinal_maps,
+                indexes_root,
+                fallback_indexes_root=fallback_native_tar_indexes_root,
+                accept_trailing_zero_padding=accept_trailing_zero_tar_padding,
+                repair_stale_local_sidecars_root=repair_stale_local_native_tar_sidecars_root,
+            )
+            source_size_overrides.update(_path_only_source_sizes(collections))
+            wds_index_paths = _preflight_wds_v2_sidecars(collections, indexes_root)
+            index_path_overrides.update(wds_index_paths)
+            _ensure_sharegpt_routes(route_specs, output=output, indexes_root=indexes_root)
+
+        output_path = Path(output)
+        if output_path.exists() and not overwrite:
+            raise FileExistsError(f"Index pack already exists: {output_path}")
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(
+            prefix=f".{output_path.name}.native-tar-route.", dir=output_path.parent
+        ) as temporary_directory:
+            reused_arrays: dict[bytes, IndexPackArraySpec] = {}
+            maps_to_build = (
+                native_tar_ordinal_maps
+                if not native_tar_paths_only
+                else [spec for spec in native_tar_ordinal_maps if spec.aggregate_manifest]
+            )
+            reused_summary = _empty_validation_summary()
+            reused_manifest_keys: set[bytes] = set()
+            reused_snapshot_validators: list[Callable[[], None]] = []
+            with _log_progress("Reusing native-tar routes"):
+                if reuse_native_tar_routes_source_pack is not None:
+                    (
+                        reused_arrays,
+                        maps_to_build,
+                        reused_summary,
+                        reused_manifest_keys,
+                        reused_snapshot_validators,
+                    ) = _reuse_native_tar_ordinal_array_specs(
+                        native_tar_ordinal_maps,
+                        temporary_directory,
+                        source_input_cfg=reuse_native_tar_routes_source_input_cfg,
+                        source_pack_path=reuse_native_tar_routes_source_pack,
+                        source_pack_sha256=reuse_native_tar_routes_source_pack_sha256,
+                        data_blend_dir=data_blend_dir,
+                        indexes_root=indexes_root,
+                        index_path_overrides=index_path_overrides,
+                        native_tar_route_workers=native_tar_route_workers,
+                    )
+
+            (
+                built_arrays,
+                built_summary,
+                built_manifest_keys,
+                built_snapshot_validators,
+            ) = _build_native_tar_ordinal_array_specs(
+                maps_to_build,
+                temporary_directory,
+                indexes_root=indexes_root,
+                index_path_overrides=index_path_overrides,
+                source_size_overrides=source_size_overrides,
+                native_tar_route_workers=native_tar_route_workers,
                 include_member_ordinals=not native_tar_paths_only,
             )
-            return
-        try:
-            with _log_progress("Checking source indexes"):
-                source_size_overrides, index_path_overrides = _preflight_native_tar_sidecars(
-                    collections,
-                    indexes_root,
-                    fallback_indexes_root=fallback_native_tar_indexes_root,
-                    accept_trailing_zero_padding=accept_trailing_zero_tar_padding,
-                    repair_stale_local_sidecars_root=repair_stale_local_native_tar_sidecars_root,
-                )
-                source_size_overrides.update(_path_only_source_sizes(collections))
-                wds_index_paths = _preflight_wds_v2_sidecars(collections, indexes_root)
-                index_path_overrides.update(wds_index_paths)
-                _ensure_sharegpt_routes(route_specs, output=output, indexes_root=indexes_root)
-
-            output_path = Path(output)
-            if output_path.exists() and not overwrite:
-                raise FileExistsError(f"Index pack already exists: {output_path}")
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(
-                prefix=f".{output_path.name}.native-tar-route.", dir=output_path.parent
-            ) as temporary_directory:
-                reused_arrays: dict[bytes, IndexPackArraySpec] = {}
-                maps_to_build = (
-                    native_tar_ordinal_maps
-                    if not native_tar_paths_only
-                    else [spec for spec in native_tar_ordinal_maps if spec.aggregate_manifest]
-                )
-                reused_summary = _empty_validation_summary()
-                reused_manifest_keys: set[bytes] = set()
-                reused_snapshot_validators: list[Callable[[], None]] = []
-                with _log_progress("Reusing native-tar routes"):
-                    if reuse_native_tar_routes_source_pack is not None:
-                        (
-                            reused_arrays,
-                            maps_to_build,
-                            reused_summary,
-                            reused_manifest_keys,
-                            reused_snapshot_validators,
-                        ) = _reuse_native_tar_ordinal_array_specs(
-                            native_tar_ordinal_maps,
-                            temporary_directory,
-                            source_input_cfg=reuse_native_tar_routes_source_input_cfg,
-                            source_pack_path=reuse_native_tar_routes_source_pack,
-                            source_pack_sha256=reuse_native_tar_routes_source_pack_sha256,
-                            data_blend_dir=data_blend_dir,
-                            indexes_root=indexes_root,
-                            index_path_overrides=index_path_overrides,
-                            native_tar_route_workers=native_tar_route_workers,
-                        )
-
-                (
-                    built_arrays,
-                    built_summary,
-                    built_manifest_keys,
-                    built_snapshot_validators,
-                ) = _build_native_tar_ordinal_array_specs(
-                    maps_to_build,
-                    temporary_directory,
-                    indexes_root=indexes_root,
-                    index_path_overrides=index_path_overrides,
-                    source_size_overrides=source_size_overrides,
-                    native_tar_route_workers=native_tar_route_workers,
-                    include_member_ordinals=not native_tar_paths_only,
-                )
-                ordinal_arrays = _merge_native_tar_route_arrays(
-                    native_tar_ordinal_maps,
-                    built_arrays,
-                    reused_arrays,
-                    include_member_ordinals=not native_tar_paths_only,
-                )
-                route_validation_summary = _sum_validation_summaries(reused_summary, built_summary)
-                route_manifest_keys = reused_manifest_keys | built_manifest_keys
-                route_snapshot_validators = [
-                    *reused_snapshot_validators,
-                    *built_snapshot_validators,
-                ]
-                summary = _write_validated_index_pack(
-                    output,
-                    [*collections, *ordinal_arrays],
-                    indexes_root=indexes_root,
-                    overwrite=overwrite,
-                    source_size_overrides=source_size_overrides,
-                    index_path_overrides=index_path_overrides,
-                    record_validation_workers=record_validation_workers,
-                    prevalidated_summary=route_validation_summary,
-                    prevalidated_collection_keys=route_manifest_keys,
-                    pre_publish_validators=route_snapshot_validators,
-                )
-        except (OSError, ValueError) as ex:
-            raise click.ClickException(str(ex)) from ex
-        with IndexPack(output) as pack:
-            click.echo(
-                f"Wrote {output}: collections={pack.num_collections} "
-                f"segments={pack.num_segments} layout={pack.layout_hash.hex()} "
-                f"json_records_validated={summary.records_checked} "
-                f"skip_marker_records={summary.skip_marker_records} "
-                f"native_tar_routes_reused={len(reused_arrays)} "
-                f"native_tar_routes_built={len(maps_to_build)}"
+            ordinal_arrays = _merge_native_tar_route_arrays(
+                native_tar_ordinal_maps,
+                built_arrays,
+                reused_arrays,
+                include_member_ordinals=not native_tar_paths_only,
             )
+            route_validation_summary = _sum_validation_summaries(reused_summary, built_summary)
+            route_manifest_keys = reused_manifest_keys | built_manifest_keys
+            route_snapshot_validators = [
+                *reused_snapshot_validators,
+                *built_snapshot_validators,
+            ]
+            summary = _write_validated_index_pack(
+                output,
+                [*collections, *ordinal_arrays],
+                indexes_root=indexes_root,
+                overwrite=overwrite,
+                source_size_overrides=source_size_overrides,
+                index_path_overrides=index_path_overrides,
+                record_validation_workers=record_validation_workers,
+                prevalidated_summary=route_validation_summary,
+                prevalidated_collection_keys=route_manifest_keys,
+                pre_publish_validators=route_snapshot_validators,
+            )
+    except (OSError, ValueError) as ex:
+        raise click.ClickException(str(ex)) from ex
+    with IndexPack(output) as pack:
+        click.echo(
+            f"Wrote {output}: collections={pack.num_collections} "
+            f"segments={pack.num_segments} layout={pack.layout_hash.hex()} "
+            f"json_records_validated={summary.records_checked} "
+            f"skip_marker_records={summary.skip_marker_records} "
+            f"native_tar_routes_reused={len(reused_arrays)} "
+            f"native_tar_routes_built={len(maps_to_build)}"
+        )
 
 
 if __name__ == "__main__":

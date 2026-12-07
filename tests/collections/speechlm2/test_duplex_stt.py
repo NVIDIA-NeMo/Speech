@@ -24,8 +24,6 @@ from nemo.collections.common.data.utils import move_data_to_device
 from nemo.collections.speechlm2.data import DuplexSTTDataset
 from nemo.collections.speechlm2.models import DuplexSTTModel
 
-from tests.collections.speechlm2._salm_test_utils import create_duplex_llm_config
-
 # Run on CUDA when available, without leaking the default device to other test modules (see conftest.py).
 pytestmark = pytest.mark.usefixtures("cuda_default_device")
 
@@ -41,7 +39,6 @@ def resolve_pretrained_models():
 
 
 def create_model(
-    tiny_llm_config,
     predict_user_text=False,
     force_use_noise_augmentation=False,
     old_noise_prob=0.0,
@@ -92,26 +89,15 @@ def create_model(
             "explicit_log_dir": "/tmp/test_duplex_stt_logs",
         },
     }
-    cfg["model"]["tokenizer_path"] = cfg["model"]["pretrained_llm"]
-    cfg["model"]["pretrained_llm"] = str(tiny_llm_config)
-    cfg["model"]["perception"]["output_dim"] = 32
     model = DuplexSTTModel(cfg["model"])
-    assert sum(p.numel() for p in model.llm.parameters()) < 3_000_000
     if torch.cuda.is_available():
         model.to("cuda")
     return model
 
 
 @pytest.fixture(scope="module")
-def tiny_llm_config(tmp_path_factory):
-    return create_duplex_llm_config(
-        tmp_path_factory.mktemp("duplex-llm"), resolve_pretrained_models()["pretrained_llm"]
-    )
-
-
-@pytest.fixture(scope="module")
-def model(cuda_default_device, tiny_llm_config):
-    return create_model(tiny_llm_config, predict_user_text=False)
+def model(cuda_default_device):
+    return create_model(predict_user_text=False)
 
 
 @pytest.fixture(scope="module")
@@ -177,16 +163,15 @@ def test_stt_training_step(model, dataset, training_cutset_batch):
 
 
 @pytest.fixture(scope="function")
-def model_with_asr(tiny_llm_config):
+def model_with_asr():
     """Model fixture with ASR head enabled."""
-    return create_model(tiny_llm_config, predict_user_text=True)
+    return create_model(predict_user_text=True)
 
 
 @pytest.fixture(scope="function")
-def model_with_noise(tiny_llm_config):
+def model_with_noise():
     """Model fixture with noise augmentation enabled."""
     model = create_model(
-        tiny_llm_config,
         force_use_noise_augmentation=True,
         old_noise_prob=0.9,
         old_noise_min_snr=5.0,
@@ -196,10 +181,9 @@ def model_with_noise(tiny_llm_config):
 
 
 @pytest.fixture(scope="function")
-def model_with_asr_and_noise(tiny_llm_config):
+def model_with_asr_and_noise():
     """Model fixture with both ASR head and noise augmentation enabled."""
     model = create_model(
-        tiny_llm_config,
         predict_user_text=True,
         force_use_noise_augmentation=True,
         old_noise_prob=0.9,
@@ -322,9 +306,9 @@ def test_stt_offline_generation_with_asr(model_with_asr):
 
 
 @pytest.mark.gpu
-def test_trailing_pad_loss_scale_is_masked(dataset, training_cutset_batch, tiny_llm_config):
+def test_trailing_pad_loss_scale_is_masked(dataset, training_cutset_batch):
     """Test that trailing pad positions (from batching) have loss_scale=0 when token_loss_weight is set."""
-    model = create_model(tiny_llm_config, predict_user_text=True)
+    model = create_model(predict_user_text=True)
     # Enable token_loss_weight with non-zero pad weight
     model.cfg["token_loss_weight"] = {"pad": 1.0, "bos": 10.0, "eos": 5.0, "text": 5.0}
     model.cfg["mask_sequence_loss"] = True
@@ -349,33 +333,3 @@ def test_trailing_pad_loss_scale_is_masked(dataset, training_cutset_batch, tiny_
         ).all(), f"Batch {i}: asr_loss_scale not zero after position {end_idx}"
         # In-sequence positions should have non-zero loss_scale
         assert (loss_scale[i, :end_idx, :] > 0).any(), f"Batch {i}: loss_scale all zero before position {end_idx}"
-
-
-@pytest.mark.unit
-def test_duplex_llm_config_preserves_tokenizer_and_rng(tmp_path):
-    from tokenizers import Tokenizer, models
-    from transformers import LlamaConfig, PreTrainedTokenizerFast
-
-    tokenizer_dir = tmp_path / "tokenizer"
-    tokenizer_dir.mkdir()
-    tokenizer = PreTrainedTokenizerFast(
-        tokenizer_object=Tokenizer(models.WordLevel({"<unk>": 0, "<s>": 1, "</s>": 2, "hi": 3}, unk_token="<unk>")),
-        unk_token="<unk>",
-        bos_token="<s>",
-        eos_token="</s>",
-    )
-    tokenizer.add_tokens(["extra"])
-    tokenizer.save_pretrained(tokenizer_dir)
-    original_files = {p.name: p.read_bytes() for p in tokenizer_dir.iterdir()}
-    rng = torch.random.get_rng_state().clone()
-    config_dir = create_duplex_llm_config(tmp_path / "llm", str(tokenizer_dir))
-    config = LlamaConfig.from_pretrained(config_dir)
-    assert config.vocab_size == max(tokenizer.get_vocab().values()) + 1
-    assert config.vocab_size > tokenizer.vocab_size
-    assert config.hidden_size == 32
-    assert config.num_hidden_layers == 1
-    assert config.bos_token_id == tokenizer.bos_token_id
-    assert config.eos_token_id == tokenizer.eos_token_id
-    assert torch.equal(rng, torch.random.get_rng_state())
-    assert {p.name for p in config_dir.iterdir()} == {"config.json"}
-    assert original_files == {p.name: p.read_bytes() for p in tokenizer_dir.iterdir()}

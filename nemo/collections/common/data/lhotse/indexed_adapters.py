@@ -28,8 +28,6 @@ from urllib.parse import urlsplit
 import numpy as np
 from lhotse.shar.lazy_pointer import encode_pointer
 
-from nemo import _idxpack_route_io as _route_io
-
 try:
     from lhotse.audio.source import resolve_s3_to_local_mirror as _resolve_s3_to_local_mirror
 except ImportError:
@@ -328,12 +326,15 @@ def validate_wds_v2_tar_index(
 
 def _is_remote_path(path) -> bool:
     """True if *path* is a URL/URI (s3://, ais://, http(s)://, gs://, …)."""
-    return _route_io._is_remote_path(path, url_pattern=_URL_RE)
+    return bool(_URL_RE.match(str(path)))
 
 
 def _resolve_data_path(path: str) -> str:
     """Resolve an S3 identity to its configured local mirror when available."""
-    return _route_io._resolve_data_path(path, resolve_s3_to_local_mirror=_resolve_s3_to_local_mirror)
+    read_path = str(path)
+    if read_path.startswith("s3://") and _resolve_s3_to_local_mirror is not None:
+        read_path = _resolve_s3_to_local_mirror(read_path)
+    return read_path
 
 
 def _open_data_path(path: str):
@@ -350,7 +351,12 @@ def _open_data_path(path: str):
     exposes today; if a future backend gains a seekable wrapper, dispatch
     here.
     """
-    return _route_io._open_data_path(path, resolve_data_path=_resolve_data_path, is_remote_path=_is_remote_path)
+    read_path = _resolve_data_path(path)
+    if _is_remote_path(read_path):
+        from lhotse.ais import AISRangeReader
+
+        return AISRangeReader(read_path)
+    return open(read_path, "rb")
 
 
 def _load_index(data_path: str, idx_path: str | None = None, *, sentinel_size_override: int | None = None):
@@ -1419,12 +1425,39 @@ def indexed_source_metadata(path: str | Path) -> dict:
     the range-reader backend. Size alone is not an identity because an object
     may be replaced in place with another object of the same size.
     """
-    return _route_io.indexed_source_metadata(
-        path,
-        is_remote_path=_is_remote_path,
-        remote_object_identity=_remote_object_identity,
-        supported_remote_range_schemes=_SUPPORTED_REMOTE_RANGE_SCHEMES,
-    )
+    path = os.fspath(path)
+    if not _is_remote_path(path):
+        stat = Path(path).stat()
+        return {
+            "path": path,
+            "size_bytes": stat.st_size,
+            "mtime_ns": stat.st_mtime_ns,
+            "object_identity": None,
+        }
+    scheme = urlsplit(path).scheme.lower()
+    if scheme not in _SUPPORTED_REMOTE_RANGE_SCHEMES:
+        raise ValueError(
+            f"Unsupported remote range-read scheme {scheme!r} for {path!r}; "
+            f"supported schemes are {sorted(_SUPPORTED_REMOTE_RANGE_SCHEMES)}"
+        )
+    from lhotse.ais import AISRangeReader
+
+    with AISRangeReader(path) as source:
+        size = int(source.size)
+        object_identity = _remote_object_identity(source)
+    if not object_identity:
+        raise ValueError(
+            f"Remote indexed source {path!r} has no stable object identity; "
+            "size-only validation cannot detect same-size replacement. Require "
+            "an AIStore/S3 version, ETag, checksum, or a sealed catalog backend "
+            "that exposes one of those identities."
+        )
+    return {
+        "path": path,
+        "size_bytes": size,
+        "mtime_ns": 0,
+        "object_identity": object_identity,
+    }
 
 
 def _wds_v2_source_metadata(path: str) -> dict:
@@ -1433,7 +1466,34 @@ def _wds_v2_source_metadata(path: str) -> dict:
 
 
 def _remote_object_identity(source) -> str | None:
-    return _route_io._remote_object_identity(source)
+    direct = getattr(source, "object_identity", None)
+    if direct:
+        return str(direct)
+
+    obj = getattr(source, "_obj", None)
+    if obj is None:
+        return None
+    attributes = None
+    head_v2 = getattr(obj, "head_v2", None)
+    if head_v2 is not None:
+        try:
+            attributes = head_v2("size,version,checksum,etag")
+        except Exception:  # noqa: BLE001 - V2 metadata is optional; cached V1 properties remain authoritative.
+            attributes = None
+    if attributes is None:
+        attributes = getattr(obj, "props_cached", None)
+
+    version = getattr(attributes, "obj_version", "") if attributes is not None else ""
+    if version:
+        return f"version:{version}"
+    etag = getattr(attributes, "etag", "") if attributes is not None else ""
+    if etag:
+        return f"etag:{etag}"
+    checksum = getattr(attributes, "checksum_value", "") if attributes is not None else ""
+    if checksum:
+        checksum_type = getattr(attributes, "checksum_type", "") or "backend"
+        return f"checksum:{checksum_type}:{checksum}"
+    return None
 
 
 def _canonical_json_bytes(value) -> bytes:

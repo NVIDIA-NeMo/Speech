@@ -19,7 +19,7 @@ from math import ceil
 from typing import Any, Dict, List, Optional, Union
 
 import torch
-from omegaconf import DictConfig, OmegaConf, open_dict
+from omegaconf import DictConfig, ListConfig, OmegaConf, open_dict
 from pytorch_lightning import Trainer
 
 from nemo.collections.asr.data import audio_to_text_dataset
@@ -89,6 +89,22 @@ class EncDecRNNTBPEModelWithPrompt(PromptStreamingMixin, EncDecRNNTBPEModel, ASR
 
         if not isinstance(cfg, DictConfig):
             cfg = OmegaConf.create(cfg)
+
+        self._setup_tokenizer(cfg.tokenizer)
+
+        vocabulary = self.tokenizer.tokenizer.get_vocab()
+
+        with open_dict(cfg):
+            cfg.labels = ListConfig(list(vocabulary))
+
+        with open_dict(cfg.decoder):
+            cfg.decoder.vocab_size = len(vocabulary)
+
+        with open_dict(cfg.joint):
+            cfg.joint.num_classes = len(vocabulary)
+            cfg.joint.vocabulary = ListConfig(list(vocabulary))
+            cfg.joint.jointnet.encoder_hidden = cfg.model_defaults.enc_hidden
+            cfg.joint.jointnet.pred_hidden = cfg.model_defaults.pred_hidden
 
         with open_dict(cfg):
             cfg.num_prompts = cfg.model_defaults.get('num_prompts', 128)

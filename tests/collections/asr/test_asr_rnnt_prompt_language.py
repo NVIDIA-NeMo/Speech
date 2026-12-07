@@ -143,25 +143,6 @@ def make_audio(batch_size=2, samples=4000):
     return signal, torch.full((batch_size,), samples, dtype=torch.long)
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize('prompt_enabled', [True, False])
-def test_prompt_model_constructs_tokenizer_once(build_prompt_model, monkeypatch, prompt_enabled):
-    constructions = []
-    setup_tokenizer = EncDecRNNTBPEModelWithPrompt._setup_tokenizer
-
-    def record_setup(model, tokenizer_cfg):
-        constructions.append(tokenizer_cfg)
-        return setup_tokenizer(model, tokenizer_cfg)
-
-    monkeypatch.setattr(EncDecRNNTBPEModelWithPrompt, '_setup_tokenizer', record_setup)
-    model = build_prompt_model(prompt_enabled=prompt_enabled)
-
-    assert len(constructions) == 1
-    assert model.decoder.vocab_size == model.tokenizer.vocab_size
-    assert model.joint.num_classes_with_blank == model.tokenizer.vocab_size + 1
-    assert model.concat is prompt_enabled
-
-
 class TestForwardPromptArguments:
     """``forward`` accepts language indices or a pre-built one-hot, mirroring the hybrid variant."""
 

@@ -2185,7 +2185,8 @@ class ModelPT(LightningModule, Model):
         ``int(limit * ceil(len(dataset) / world_size / batch_size))``. An int limit is kept.
 
         A dataset without a length (no ``__len__``, or ``__len__`` raises ``NotImplementedError``) keeps ``1.0``
-        (epoch length unknown), ``0.0`` (stage off) or an int. Any other float raises, since Lightning can't take a fraction of it.
+        (epoch length unknown), ``0.0`` (stage off) or an int.
+        Any other float raises, since Lightning can't take a fraction of it.
 
         Args:
             dataloader: The dataloader just set up; ``None`` or a map-style dataset is a no-op.

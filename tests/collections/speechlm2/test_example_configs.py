@@ -15,6 +15,9 @@
 import dataclasses
 from pathlib import Path
 
+import hydra
+import pytest
+
 from omegaconf import OmegaConf
 
 from nemo.collections.common.data.lhotse.dataloader import LhotseDataLoadingConfig
@@ -46,3 +49,23 @@ def test_salm_nemotron_train_ds_keys_are_known_to_the_dataloader():
     known = {field.name for field in dataclasses.fields(LhotseDataLoadingConfig)}
 
     assert set(cfg.data.train_ds.keys()) <= known
+
+
+def test_salm_dory_data_keys_are_known_to_their_readers():
+    cfg = OmegaConf.load(REPO_ROOT / "examples/speechlm2/conf/salm_dory.yaml")
+    known = {field.name for field in dataclasses.fields(LhotseDataLoadingConfig)}
+    # MultiSpeakerConfig.from_dict reads only these keys and ignores any other
+    multispeaker_keys = {"num_speakers", "max_alignment_permutations", "sample_rate", "window_stride"}
+    multispeaker_keys.add("subsampling_factor")
+
+    assert set(cfg.data.train_ds.keys()) <= known
+    assert set(cfg.data.multispeaker_cfg.keys()) <= multispeaker_keys
+
+
+def test_salm_dory_loop_schedule_builds():
+    dory = pytest.importorskip("nemo_automodel.components.models.dory")
+    cfg = OmegaConf.load(REPO_ROOT / "examples/speechlm2/conf/salm_dory.yaml")
+
+    schedule = hydra.utils.instantiate(cfg.model.automodel_kwargs.loop_schedule)
+
+    assert isinstance(schedule, dory.LoopSchedule)

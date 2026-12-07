@@ -140,13 +140,13 @@ trainer:
 
 data:
   # Speaker supervision for multi-speaker sources; must agree with the diarization encoder.
+  # A row without speaker timing (no RTTM) gets its speaker targets from the diarization encoder.
   multispeaker_cfg:
     num_speakers: 8
     max_alignment_permutations: 720  # 6!, the speaker orders tried when aligning a transcript to diarization
     sample_rate: ${data.train_ds.sample_rate}
     window_stride: 0.01  # preprocessor hop in seconds
     subsampling_factor: 8  # encoder frames per output frame
-    no_rttm_to_ones: true  # a row without speaker timing counts as one speaker throughout
 
   train_ds:
     seed: 42
@@ -168,11 +168,8 @@ data:
     max_tokens: 65536  # a filter, not a cap: longer examples are dropped silently
     min_tokens: 2
     min_duration: 0.1
-    packing_buffer_size: 4096  # one pool for all data-parallel ranks' bins (dp_balanced_packing)
+    packing_buffer_size: 4096  # examples pooled to fill each pack
     use_bucketing: false  # packing already removes padding
-    # All data-parallel ranks pack one global step together and split it by compute cost (attention is quadratic
-    # in document length), so no rank waits for one that drew the longest documents.
-    dp_balanced_packing: true
     token_equivalent_duration: 0.08
     audio_token_estimator: &audio_token_estimator  # must mirror the encoder front end
       preprocessor:

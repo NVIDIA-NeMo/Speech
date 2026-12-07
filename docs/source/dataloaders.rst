@@ -376,15 +376,18 @@ Some other Lhotse related arguments we support:
     When ``batch_duration`` is not set, it acts as a static batch size.
 * ``seed`` sets a random seed for the shuffle buffer.
 
-* ``indexed`` (default ``False``) opts the dataloader into Lhotse's indexed-manifest
+* ``indexed`` (default unset) opts the dataloader into Lhotse's indexed-manifest
   path, giving every adapter O(1) random access and graph-token-based exact restore.
-  Requires ``.idx`` sidecars next to every JSONL/tar file. See
+  Requires ``.idx`` sidecars next to every JSONL/tar file (or under
+  ``indexes_root``), built before training. When unset, it's ``true`` with
+  ``use_stateful_dataloader: true`` and auto-detected per source otherwise. See
   :ref:`indexed-resumable-dataloading` below.
 
 * ``use_stateful_dataloader`` (default ``False``) swaps PyTorch's
   ``DataLoader`` for ``torchdata.stateful_dataloader.StatefulDataLoader`` so
   that per-worker iterator state is captured in checkpoints and restored
-  exactly on resume. Pair with ``indexed: true`` for full O(1) restore.
+  exactly on resume. Every input must be indexed; an unset ``indexed`` means
+  ``true``.
 
 The full and always up-to-date list of supported options can be found in ``LhotseDataLoadingConfig`` class.
 
@@ -968,11 +971,22 @@ When set at the top level, ``indexed: true`` is propagated by
 top-level flag covers every nested ``input_cfg`` group. You can still override
 it per-source if needed.
 
+With ``use_stateful_dataloader: true``, an unset (or ``null``) ``indexed`` means
+``true`` for every source, including nested ``input_cfg`` groups,
+``multi_config`` sub-configs and ``noise_path``. Without it, an unset ``indexed`` is auto-detected
+per source: a ``lhotse`` ``cuts_path`` uses its ``.idx`` file if one exists, and
+other source types stream.
+
+Build indexes before training with ``python scripts/dataloading/build_indexes.py
+<input_cfg>`` (add ``--indexes-root`` if you train with ``indexes_root``). NeMo
+never builds them at startup: a missing index raises ``MissingIndexError``, which
+lists the missing files.
+
 Per-adapter support
 ^^^^^^^^^^^^^^^^^^^
 
-The following ``input_cfg`` types accept ``indexed: true`` today and require an
-``.idx`` sidecar next to each data file:
+The following ``input_cfg`` types accept ``indexed: true`` today and require a
+pre-built ``.idx`` sidecar next to each data file (or under ``indexes_root``):
 
 * ``nemo`` / ``nemo_tarred`` — JSONL manifest gets ``manifest.json.idx``;
   every audio tar in ``tarred_audio_filepaths`` gets ``shard.tar.idx``.
@@ -1297,12 +1311,36 @@ resume:
 * ``num_workers`` and ``world_size`` must match between save and restore (a
   hard requirement of ``StatefulDataLoader``).
 
-Non-indexed pipelines fall back to Lhotse's ``_fast_forward()`` replay (O(N)
-in batches consumed before the checkpoint) and require ``num_workers`` only to
-be consistent for replay-based restore — not exact restore.
+Every input, including ``noise_path``, must be indexed; otherwise the dataloader raises an error.
+
+Training resumes at exactly the next batch after the checkpoint. Lightning
+normally reads one batch ahead, so the saved state would already include that
+batch and the resumed run would skip it. To prevent this, when the train
+dataloader is stateful, ``ModelPT`` models (ASR, TTS, audio) run
+``training_step`` through a ``training_step(dataloader_iter)`` adapter, which
+turns off Lightning's prefetch. Models need no changes. Side effects:
+
+* ``on_train_batch_start`` gets the previous batch (``None`` at the first step);
+* step timings include data loading;
+* ``self.log`` of an epoch mean before the batch is read (e.g. in
+  ``on_train_batch_start``) needs an explicit ``batch_size``.
+
+Models whose ``training_step`` already takes ``dataloader_iter`` (e.g.
+``SALMAutomodel``) are unchanged.
 
 For the iterator graph contract itself, see Lhotse's
 `indexed manifests guide <https://lhotse.readthedocs.io/en/latest/indexed-manifests.html>`_.
+
+Blends
+^^^^^^
+
+An iterable blend of indexed sources (``input_cfg`` with ``weight`` entries,
+or a weighted ``manifest_filepath`` / ``shar_path`` list) can't use
+``shard_seed: randomized`` when it's read by more than one shard
+(``num_workers > 1`` or more than one rank): each shard would pick sources with
+its own RNG and skew the blend weights. The dataloader raises a ``ValueError``.
+Set an integer ``shard_seed``. It doesn't duplicate data, because each shard
+reads its own slice of every index.
 
 Pre-computing bucket duration bins
 ------------------------------------
@@ -1544,6 +1582,74 @@ Other, more exotic configurations:
 
 * With ``seed="randomized"``, the base random seed is set to Python's global RNG seed. It might be different on each GPU training process. This setting is not recommended.
 
+Randomness inside datasets
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Per-example randomness in a dataset's ``__getitem__`` (random crops, context slicing, text augmentation, ...)
+must not use the global ``random`` / ``np.random`` generators: their state is not part of the
+``StatefulDataLoader`` checkpoint, so a resumed run would read the same cuts as the uninterrupted run but
+transform them differently. Datasets inherit
+``nemo.collections.common.data.lhotse.stateful_rng.StatefulRandomMixin`` and draw from ``self.rng`` instead::
+
+    class MyDataset(StatefulRandomMixin, torch.utils.data.Dataset):
+        def __getitem__(self, cuts):
+            offsets = [self.rng.uniform(0, cut.duration) for cut in cuts]
+            ...
+
+This is opt-in: the dataloader builder enables it when ``use_stateful_dataloader=True``. Otherwise ``self.rng`` is
+the global ``random`` module and the dataset draws exactly the same numbers as before. When enabled, the generator
+is seeded per dataloading process from the dataloader seed and the data-parallel rank (the builder's
+``global_rank``, so ranks differ whatever the worker start method), and its state is saved and
+restored with the dataloader state: by ``StatefulDataLoader`` itself for map-style datasets, and by NeMo's
+``StatefulIterableDatasetWrapper`` for iterable-style datasets. A wrapper placed around the dataset must forward
+``state_dict()`` / ``load_state_dict()``, or the state is not saved (``FallbackDataset`` does). Across epochs: with
+``num_workers=0`` or persistent workers, the same generator continues its sequence, so a cut gets new random draws
+when it is read again. With non-persistent workers, each epoch starts new workers whose generators are seeded
+from that epoch's worker seeds, so the draws still differ between epochs but don't continue the previous
+sequence. Exact resume is guaranteed within an epoch.
+
+Not covered yet: these datasets still draw from the global ``random`` / ``np.random`` / ``torch`` generators, so
+they don't resume exactly even with ``use_stateful_dataloader=True``: ``LhotseAudioNoiseDataset``
+(``nemo/collections/asr/data/ssl_dataset.py``) and the speechlm2 duplex datasets
+(``nemo/collections/speechlm2/data/duplex_stt_dataset.py`` and ``duplex_ear_tts_dataset.py``).
+
+Randomness inside components a dataset calls must come from the same generator. For example, with checkpointed
+randomness enabled the TTS datasets pass ``self.rng`` to their tokenizers' G2P modules (``set_g2p_rng`` in
+``nemo.collections.tts.parts.utils.tts_dataset_utils``), so ``phoneme_probability`` decisions are restored on resume
+as well. Otherwise a G2P module draws from its own unseeded generator, as before.
+
+Audio augmentation with an ``AudioAugmentor`` (``nemo.collections.asr.parts.preprocessing.perturb``) uses the global
+``random`` module by default. A dataset assigns its generator with ``augmentor.rng = self.rng`` before calling
+``augmentor.perturb(...)``. That generator is then used by every perturbation in the pipeline, including nested
+ones, so augmentation is restored on resume as well. ``LhotseSpeechToTextBpeEOUDataset`` does this. This holds
+for perturbations that draw from ``self.rng``, as all built-in ones do. A custom perturbation added with
+``register_perturbation`` must also draw from ``self.rng``; one that draws from the global ``random`` /
+``np.random`` keeps doing so and is not restored on resume.
+With an injected generator, noise and RIR perturbations that read tarred audio (``audio_tar_filepaths``) choose
+a manifest entry with that generator and read its file by random access, from its own source's tars. On the first
+draw the manifest is checked against the tar members, and an entry that is not in the tars raises an error. They use the
+``.idx`` next to each tar; a local tar without one gets a cached temporary index, and a remote tar must have its
+``.idx`` (build it with ``scripts/dataloading/build_indexes.py``). The sequential tar reader is not used, because
+its position is not checkpointed. Random access needs uncompressed tars (a ``.tar.gz`` raises an error), and with
+``shard_strategy: scatter`` each rank samples only from the entries in its own shards.
+
+Noise mixing with ``noise_path`` (``CutSet.mix``) keeps the noise input as configured (repetition, blend weights,
+``max_open_streams``). Indexed noise with a length is sampled by index. Indexed noise without a length (repeated or
+blended tarred/Shar noise), which used to fail on the first batch with an "infinite iterator" error, is mixed as a
+stream; this bug fix applies with or without ``use_stateful_dataloader``. With ``use_stateful_dataloader=True``, the
+noise shards are shuffled with the data's ``shard_seed`` unless ``noise_path`` sets its own, so with an integer
+``shard_seed`` the mixed audio is reproducible and identical after a resume. Without it, the noise keeps its own
+default ``shard_seed`` (``"trng"``), as before. With ``use_stateful_dataloader=True``,
+``noise_path`` must be one indexed source (shards are fine; blends and ``max_open_streams`` are not).
+``rir_path`` reverb draws from a generator that is saved with the sampler state, and it is restored exactly as well.
+
+Random transforms applied to the ``CutSet`` itself (``.map(...)`` in a data type parser) can't keep a checkpointed
+generator. They can seed a generator from the cut ID instead, e.g. ``random.Random(f"{seed}:{cut.id}")``, so the
+result is a pure function of the cut, and a cut then gets the same draw in every epoch. The
+``lhotse_magpietts_data_as_continuation`` parser does this for ``add_extra_end_silence`` when
+``extra_end_silence_seed`` is set; set it for exact resume. Without it, the silence is drawn from the global
+``random`` module as before and is not restored on resume.
+
 CP/TP-safe batches with ``BroadcastingDataLoader``
 ---------------------------------------------------
 
@@ -1713,6 +1819,13 @@ optional ``lang``):
     })
     pq.write_table(table, "shard_000.parquet")  # row-group stats kept by default
 
+The ``audio`` column must hold encoded audio bytes (or a struct with a
+``bytes`` field). ``text`` is optional: a missing column or a null value gives
+no transcript. Malformed rows always raise: a missing ``audio`` column, null or
+non-bytes audio, or text that is not a string. Audio that fails to decode
+follows ``fault_tolerant_audio_loading``: ``true`` (default) skips the row with
+a warning, ``false`` raises. Random access by row index always raises.
+
 Once your manifests are written, build the indexed sidecars in one shot::
 
     python scripts/dataloading/build_indexes.py path/to/input_cfg.yaml
@@ -1801,8 +1914,7 @@ The most common foot-guns when standing up a NeMo Lhotse recipe:
 
 4. **Mismatched** ``num_workers`` / ``world_size`` **on resume.** Exact
    per-worker resume with ``StatefulDataLoader`` requires both to match
-   between save and restore. Replay-based restore with the regular
-   ``DataLoader`` is more lenient.
+   between save and restore.
 
 5. ``indexed: true`` **is incompatible with** ``extra_fields`` **and**
    ``slice_length`` on ``nemo`` / ``nemo_tarred``. Both expand or rewrite
@@ -1841,6 +1953,8 @@ The two failure policies are independent and loader-wide:
 * ``fault_tolerant_audio_loading`` defaults to ``true`` and drops examples whose
   audio cannot be read, fetched, or decoded so training can continue past a
   small number of corrupt files. Set it to ``false`` for fail-fast diagnostics.
+  It also covers Parquet audio that fails to decode; malformed Parquet rows
+  always raise.
 
 For example, strict manifest/tar alignment with fault-tolerant audio loading is
 the default. To tolerate filtered JSONL manifests while still failing on a bad

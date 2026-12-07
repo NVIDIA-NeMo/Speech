@@ -170,12 +170,16 @@ def test_exact_frame_counts_restore_whole_padding_frames_of_right_padded_streams
         samples[:length] = 0.1 * torch.randn(length, generator=generator)
         return Frame(samples=samples, stream_id=stream_id, is_first=is_first, is_last=is_last, length=length)
 
+    bufferer = pipeline.bufferer
+    assert bufferer.buffer_size == 21760
+
+    def left_padding(stream_id: int) -> int:
+        return int(bufferer.left_padding[bufferer.stream_id2slot[stream_id]])
+
     assert step([chunk(0, is_first=True), chunk(1, is_first=True)]) == [10, 10]
-    bufferers = pipeline.bufferer.bufferers
-    assert [bufferers[i].buffer_size for i in (0, 1)] == [21760, 21760]
-    assert [bufferers[i].get_left_padding() for i in (0, 1)] == [12800, 12800]
+    assert [left_padding(i) for i in (0, 1)] == [12800, 12800]
 
     # Stream 1 ends with a padded chunk while stream 0 continues.
     assert step([chunk(0, is_first=False), chunk(1, is_first=False, is_last=True, length=4000)]) == [3, 3]
-    assert bufferers[0].get_left_padding() == 3840
-    assert 1 not in bufferers
+    assert left_padding(0) == 3840
+    assert 1 not in bufferer.stream_id2slot

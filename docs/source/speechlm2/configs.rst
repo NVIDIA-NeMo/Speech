@@ -241,7 +241,7 @@ counted in optimizer steps, so gradient accumulation does not increase the
 collection frequency. Leave it ``null`` unless profiling shows GC-related rank
 stragglers.
 
-**Extra Automodel arguments and LLM training hooks:**
+**Extra Automodel arguments, looped and nGPT LLMs:**
 
 .. code-block:: yaml
 
@@ -252,11 +252,13 @@ stragglers.
       automodel_kwargs:
         truncation_depth: 1
 
-An LLM may also implement the optional training hooks of
-``nemo.collections.speechlm2.parts.llm_hooks.LLMTrainingHooks``: ``on_train_step_start(step, dp_group)``
-runs before every training micro-batch (its returned metrics are logged per step) and
-``on_optimizer_step(optimizer)`` runs after every optimizer step. ``SALMAutomodel`` calls the hooks the
-LLM defines and nothing else, so LLMs without them are unaffected.
+``SALMAutomodel`` also supports two optional NeMo Automodel interfaces of the LLM. Other LLMs are unaffected.
+
+* A looped LLM with a loop schedule (``LoopScheduled``, e.g. Dory with ``loop_schedule`` set) runs a different
+  number of recurrent loops at each training step. ``SALMAutomodel`` gets the count for each step, passes it to
+  the training forward, and logs it as ``num_loops``.
+* An LLM whose weights must keep unit norm (``UnitHypersphereWeights``, e.g. nGPT models) gets those weights
+  rescaled to unit norm after every optimizer step.
 
 **MoE training:**
 

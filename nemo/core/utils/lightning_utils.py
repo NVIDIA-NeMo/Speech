@@ -74,7 +74,9 @@ class StatefulTrainStepMixin:
         if stateful:
             if is_param_in_hook_signature(self.training_step, "dataloader_iter", explicit=True):
                 return
-            _logging().info(
+            from nemo.utils import logging
+
+            logging.info(
                 "Stateful train dataloader: turning off batch prefetch so a checkpoint resumes at the next batch."
             )
             self._batch_training_step = self.training_step
@@ -303,9 +305,3 @@ def _has_stateful_dataloader(dataloaders: Any) -> bool:
         callable(getattr(dl, 'state_dict', None)) and callable(getattr(dl, 'load_state_dict', None))
         for dl in dataloaders.flattened
     )
-
-
-def _logging():
-    from nemo.utils import logging
-
-    return logging

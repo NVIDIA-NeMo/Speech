@@ -29,7 +29,8 @@ from lightning.pytorch.utilities.exceptions import MisconfigurationException
 from omegaconf import OmegaConf
 from torchdata.stateful_dataloader import StatefulDataLoader
 
-from nemo.core.classes.modelPT import ModelPT, _has_stateful_dataloader
+from nemo.core.classes.modelPT import ModelPT
+from nemo.core.utils.lightning_utils import _has_stateful_dataloader
 
 NUM_SAMPLES = 20
 BATCH_SIZE = 2

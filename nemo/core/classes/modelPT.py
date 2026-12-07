@@ -37,7 +37,7 @@ from nemo.core.classes.module import NeuralModule
 from nemo.core.connectors.save_restore_connector import SaveRestoreConnector
 from nemo.core.optim import prepare_lr_scheduler
 from nemo.core.optim.param_groups import apply_param_group_rules
-from nemo.core.utils.lightning_utils import StatefulTrainStepMixin, _has_stateful_dataloader  # noqa: F401
+from nemo.core.utils.lightning_utils import StatefulTrainStepMixin
 from nemo.lightning.callback_group import (
     CallbackGroup,
     callback_context,

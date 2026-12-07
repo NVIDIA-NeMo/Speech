@@ -269,6 +269,20 @@ def test_adapter_removal_also_restores_log():
     assert 'log' not in model.__dict__
 
 
+class _EpochEndLogger(pl.Callback):
+    def on_train_epoch_end(self, trainer, pl_module):
+        self.log('cb_w', pl_module.w.detach().sum())
+
+
+@pytest.mark.unit
+def test_callback_log_works_with_and_after_the_adapter():
+    model = _TinyModel(_stateful(n=4))
+    _fit(model, None, max_epochs=1, callbacks=[_EpochEndLogger()])
+    assert 'cb_w' in model.trainer.callback_metrics
+    _fit(model, None, max_epochs=1, callbacks=[_EpochEndLogger()], train_dataloaders=_plain(n=4))
+    assert 'cb_w' in model.trainer.callback_metrics
+
+
 class _DataModule(pl.LightningDataModule):
     def train_dataloader(self):
         return _stateful()

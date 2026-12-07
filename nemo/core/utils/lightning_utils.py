@@ -49,6 +49,7 @@ def use_stateful_train_step(model: pl.LightningModule) -> None:
     if installed:  # undo the previous call; this fit may use another loader
         model.training_step = model.__dict__.pop('_batch_training_step')
         del model.log
+        _attach_log_to_callbacks(model)
     if not _has_stateful_dataloader(_active_fit_train_dataloaders(model)):
         return
     if is_param_in_hook_signature(model.training_step, "dataloader_iter", explicit=True):
@@ -68,6 +69,7 @@ def use_stateful_train_step(model: pl.LightningModule) -> None:
     )
     model._dataloader_iter_train_batch = None
     model._dataloader_iter_train_batch_size = None
+    _attach_log_to_callbacks(model)
 
 
 def read_batch(dataloader_iter: Iterator, model: pl.LightningModule) -> Tuple[Any, int]:
@@ -213,13 +215,24 @@ def _training_step_from_dataloader_iter(self: pl.LightningModule, dataloader_ite
     """
     counter = self.trainer.fit_loop.epoch_loop.batch_progress.total.ready
     if self._dataloader_iter_train_batch is None or self._dataloader_iter_train_batch[0] != counter:
-        batch, batch_idx = read_batch(dataloader_iter, self)
+        try:
+            batch, batch_idx = read_batch(dataloader_iter, self)
+        except StopIteration:
+            # The epoch ended. Lightning already counted this step, so record that it has no batch.
+            self._dataloader_iter_train_batch = (counter, None, None)
+            raise
         self._dataloader_iter_train_batch = (counter, batch, batch_idx)
         self._dataloader_iter_train_batch_size = None  # inferred lazily by _log_with_batch_size
     _, batch, batch_idx = self._dataloader_iter_train_batch
     if self._batch_training_step_takes_idx:
         return self._batch_training_step(batch, batch_idx)
     return self._batch_training_step(batch)
+
+
+def _attach_log_to_callbacks(model: pl.LightningModule) -> None:
+    """Give callbacks the model's current ``log``; Lightning hands them ``model.log`` before ``setup``."""
+    for callback in model.trainer.callbacks:
+        callback.log = model.log
 
 
 def _log_with_batch_size(self: pl.LightningModule, *args, **kwargs) -> None:
@@ -261,6 +274,8 @@ def _inferred_log_batch_size(model: pl.LightningModule, log_args: dict) -> int:
             f"self.log({log_args['name']!r}, ...) in {model._current_fx_name} needs the batch size, "
             "but the batch isn't read yet. Pass batch_size= explicitly."
         )
+    if model._dataloader_iter_train_batch[1] is None:  # the epoch ended; no batch to size
+        return 1
     if model._dataloader_iter_train_batch_size is None:
         model._dataloader_iter_train_batch_size = extract_batch_size(model._dataloader_iter_train_batch[1])
     return model._dataloader_iter_train_batch_size

@@ -44,7 +44,7 @@ from nemo.collections.speechlm2.parts.precision import fp32_precision
 from nemo.collections.speechlm2.parts.pretrained import load_pretrained_hf, setup_audio_codec, setup_speech_encoder
 from nemo.collections.speechlm2.parts.text_utils import tokens_to_str
 from nemo.core.neural_types import AudioSignal, LabelsType, LengthsType, NeuralType
-from nemo.core.utils.lightning_utils import read_batch
+from nemo.core.utils.lightning_utils import StatefulTrainStepMixin
 from nemo.lightning.callback_group import with_model_init_callbacks
 from nemo.lightning.speech_throughput import register_throughput_policy
 from nemo.utils import logging
@@ -52,7 +52,7 @@ from nemo.utils import logging
 
 @register_throughput_policy(SpeechToSpeechThroughputPolicy)
 @with_model_init_callbacks
-class DuplexS2SModel(LightningModule, HFHubMixin):
+class DuplexS2SModel(StatefulTrainStepMixin, LightningModule, HFHubMixin):
     def __init__(self, cfg: dict) -> None:
         assert isinstance(cfg, dict), (
             "You must pass the config to DuplexS2SModel as a Python dict to support hyperparameter serialization "
@@ -297,12 +297,7 @@ class DuplexS2SModel(LightningModule, HFHubMixin):
             "audio_labels": audio_labels,
         }
 
-    def training_step(self, dataloader_iter):
-        # Taking ``dataloader_iter`` stops Lightning from prefetching, so a stateful dataloader resumes exactly.
-        batch, batch_idx = read_batch(dataloader_iter, self)
-        return self._training_step_batch(batch, batch_idx)
-
-    def _training_step_batch(self, batch: dict, batch_idx: int):
+    def training_step(self, batch: dict, batch_idx: int):
         for m in (self.perception.preprocessor, self.perception.encoder, self.llm):
             if is_frozen(m):
                 m.eval()
@@ -338,8 +333,7 @@ class DuplexS2SModel(LightningModule, HFHubMixin):
             "num_frames": num_frames.to(torch.float32),  # avoid warning
             "padding_ratio": num_frames / (B * T),
         }
-        # Lightning can't infer batch_size in ``dataloader_iter`` mode.
-        self.log_dict(ans, on_step=True, batch_size=B)
+        self.log_dict(ans, on_step=True)
         return ans
 
     def on_train_epoch_start(self) -> None:

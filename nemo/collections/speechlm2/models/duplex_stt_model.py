@@ -52,7 +52,7 @@ from nemo.collections.speechlm2.parts.pretrained import (
 )
 from nemo.collections.speechlm2.streaming.duplex_stt_inference import DuplexSTTStreamingInference
 from nemo.core.neural_types import AudioSignal, LabelsType, LengthsType, NeuralType
-from nemo.core.utils.lightning_utils import read_batch
+from nemo.core.utils.lightning_utils import StatefulTrainStepMixin
 from nemo.lightning.callback_group import with_model_init_callbacks
 from nemo.lightning.speech_throughput import register_throughput_policy
 from nemo.utils import logging
@@ -71,7 +71,7 @@ def maybe_rename_llm_kwargs_for_nemotron(kwargs: dict, model_cfg) -> dict:
 
 @register_throughput_policy(DuplexSTTThroughputPolicy)
 @with_model_init_callbacks
-class DuplexSTTModel(LightningModule, HFHubMixin):
+class DuplexSTTModel(StatefulTrainStepMixin, LightningModule, HFHubMixin):
     def __init__(self, cfg: dict) -> None:
         assert isinstance(cfg, dict), (
             "You must pass the config to DuplexS2SModel as a Python dict to support hyperparameter serialization "
@@ -339,17 +339,11 @@ class DuplexSTTModel(LightningModule, HFHubMixin):
             ans["asr_loss_scale"] = asr_loss_scale
         return ans
 
-    def training_step(self, dataloader_iter):
-        # Taking ``dataloader_iter`` stops Lightning from prefetching, so a stateful dataloader resumes exactly.
-        batch, batch_idx = read_batch(dataloader_iter, self)
-        return self._training_step_batch(batch, batch_idx)
-
-    def _training_step_batch(self, batch: dict, batch_idx: int):
+    def training_step(self, batch: dict, batch_idx: int):
         for m in (self.perception.preprocessor, self.perception.encoder, self.llm):
             if is_frozen(m):
                 m.eval()
 
-        batch_size = 0
         res = {
             "learning_rate": torch.as_tensor(
                 self.trainer.optimizers[0].param_groups[0]['lr'] if self._trainer is not None else 0
@@ -410,7 +404,6 @@ class DuplexSTTModel(LightningModule, HFHubMixin):
                     loss = loss + self.cfg.get('asr_loss_weight', 1.0) * asr_loss
 
                 B, T = inputs["input_embeds"].shape[:2]
-                batch_size += B
                 ans = {
                     "audio_loss": loss,
                     "audio_to_text_loss": text_loss,
@@ -426,7 +419,6 @@ class DuplexSTTModel(LightningModule, HFHubMixin):
         if batch["text_data"] is not None:
             text_input_ids = batch["text_data"]["text_tokens"][:, :-1]
             text_target = batch["text_data"]["text_tokens"][:, 1:]
-            batch_size += text_input_ids.shape[0]
 
             text_out = self.llm(
                 inputs_embeds=self.embed_tokens(text_input_ids),
@@ -450,8 +442,7 @@ class DuplexSTTModel(LightningModule, HFHubMixin):
         res["loss"] = (1.0 - self.cfg.get('text_to_text_loss_weight', 0.0)) * res.get(
             "audio_loss", 0.0
         ) + self.cfg.get('text_to_text_loss_weight', 0.0) * res.get("text_to_text_loss", 0.0)
-        # Lightning can't infer batch_size in ``dataloader_iter`` mode.
-        self.log_dict(res, on_step=True, batch_size=batch_size)
+        self.log_dict(res, on_step=True)
 
         return res
 

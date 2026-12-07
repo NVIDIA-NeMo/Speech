@@ -54,7 +54,7 @@ def cuts_path(tmp_path_factory):
     return path
 
 
-def _make_loader(cuts_path, num_workers: int, iterable: bool):
+def _make_loader(cuts_path, num_workers: int, iterable: bool, **overrides):
     config = OmegaConf.create(
         {
             "cuts_path": str(cuts_path),
@@ -69,6 +69,7 @@ def _make_loader(cuts_path, num_workers: int, iterable: bool):
             "force_iterable_dataset": iterable,
             "force_map_dataset": not iterable,
             "force_finite": True,
+            **overrides,
         }
     )
     dl = get_lhotse_dataloader_from_config(config, global_rank=0, world_size=1, dataset=_CutIds())
@@ -153,6 +154,68 @@ def test_stateful_resume_rejects_num_workers_change(
     # The error is raised in load_state_dict, before torchdata receives the state or iteration starts.
     assert resumed._inner.next_iter_state is None
     assert resumed._inner._iterator is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("iterable", [False, True], ids=["map", "indexed_iterable"])
+@pytest.mark.parametrize("resumed_snapshot_every_n_steps", [None, 4, 5])
+def test_stateful_resume_between_snapshots_matches_uninterrupted_run(
+    cuts_path, runs, iterable, resumed_snapshot_every_n_steps
+):
+    # With a snapshot every 4 batches, the state saved after 3 batches holds the snapshot taken at the start
+    # plus the batches yielded since; the resume replays them, whatever cadence the resumed loader uses.
+    expected, _, _ = runs(2, iterable)
+    consumed = 3
+    partial = _make_loader(cuts_path, num_workers=2, iterable=iterable, snapshot_every_n_steps=4)
+    assert partial._inner.snapshot_every_n_steps == 4
+    it = iter(partial)
+    prefix = [next(it) for _ in range(consumed)]
+    state = deepcopy(partial.state_dict())
+    _shutdown(partial)
+    assert prefix == expected[:consumed]
+    assert state["train_dataloader_per_rank"][0]["state"]["_steps_since_snapshot"] == consumed
+
+    resumed_overrides = {}
+    if resumed_snapshot_every_n_steps is not None:
+        resumed_overrides["snapshot_every_n_steps"] = resumed_snapshot_every_n_steps
+    resumed = _make_loader(cuts_path, num_workers=2, iterable=iterable, **resumed_overrides)
+    resumed.load_state_dict(state)
+    suffix = list(resumed)
+    _shutdown(resumed)
+    assert suffix == expected[consumed:]
+
+
+@pytest.mark.unit
+def test_snapshot_every_n_steps_defaults_to_stateful_dataloader_default(cuts_path):
+    from torchdata.stateful_dataloader import StatefulDataLoader
+
+    default = StatefulDataLoader([0]).snapshot_every_n_steps
+    assert _make_loader(cuts_path, num_workers=0, iterable=False)._inner.snapshot_every_n_steps == default
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "overrides,match",
+    [
+        ({"use_stateful_dataloader": False, "snapshot_every_n_steps": 4}, "requires use_stateful_dataloader=True"),
+        ({"snapshot_every_n_steps": 0}, "must be a positive integer"),
+    ],
+)
+def test_snapshot_every_n_steps_rejects_invalid_settings(cuts_path, overrides, match):
+    config = OmegaConf.create(
+        {
+            "cuts_path": str(cuts_path),
+            "batch_size": BATCH_SIZE,
+            "seed": 0,
+            "shard_seed": 0,
+            "use_stateful_dataloader": True,
+            "indexed": True,
+            "force_finite": True,
+            **overrides,
+        }
+    )
+    with pytest.raises(ValueError, match=match):
+        get_lhotse_dataloader_from_config(config, global_rank=0, world_size=1, dataset=_CutIds())
 
 
 @pytest.mark.unit

@@ -1311,6 +1311,16 @@ resume:
 * ``num_workers`` and ``world_size`` must match between save and restore (a
   hard requirement of ``StatefulDataLoader``).
 
+``snapshot_every_n_steps`` sets how often, in batches, the stateful
+dataloader captures the state of its worker processes. The default (unset)
+keeps the ``StatefulDataLoader`` default of every batch. A checkpoint saved
+between captures holds the last capture plus the number of batches yielded
+since, and the resume replays those batches. The resumed batches are the
+same for any value, and the value may change between save and restore. A
+larger value lowers the per-batch capture cost, which grows with the sampler
+buffer and the number of sources, and lengthens the one-time replay on
+resume. Setting it to the checkpoint interval keeps the replay short.
+
 Every input, including ``noise_path``, must be indexed; otherwise the dataloader raises an error.
 
 Training resumes at exactly the next batch after the checkpoint. Lightning
@@ -1942,7 +1952,8 @@ options by what they control.
 
 **Inputs.** ``input_cfg``, ``manifest_filepath``,
 ``tarred_audio_filepaths``, ``cuts_path``, ``shar_path``,
-``skip_missing_manifest_entries``, ``fault_tolerant_audio_loading``.
+``skip_missing_manifest_entries``, ``fault_tolerant_audio_loading``,
+``audio_loading_threads``.
 
 The two failure policies are independent and loader-wide:
 
@@ -1955,6 +1966,13 @@ The two failure policies are independent and loader-wide:
   small number of corrupt files. Set it to ``false`` for fail-fast diagnostics.
   It also covers Parquet audio that fails to decode; malformed Parquet rows
   always raise.
+
+``audio_loading_threads`` (default ``0``) sets how many threads each
+dataloading process uses to read and decode the audio of a batch. Batch
+contents and order do not change. Threads help when audio reads wait on
+storage, for example random access into tarred data on a network filesystem,
+and they raise CPU use. The Lhotse ASR datasets support it; other datasets
+raise an error when it is set.
 
 For example, strict manifest/tar alignment with fault-tolerant audio loading is
 the default. To tolerate filtered JSONL manifests while still failing on a bad
@@ -1983,7 +2001,7 @@ audio payload, configure:
 ``sampler_weights``.
 
 **Indexed / resumable.** ``indexed``, ``use_stateful_dataloader``,
-``indexes_root``, ``index_pack_root``, ``index_pack``,
+``snapshot_every_n_steps``, ``indexes_root``, ``index_pack_root``, ``index_pack``,
 ``index_pack_max_open_files``. See :ref:`indexed-resumable-dataloading` and
 :ref:`lhotse-indexes-root`.
 

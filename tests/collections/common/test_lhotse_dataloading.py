@@ -25,7 +25,7 @@ import torch
 from lhotse import CutSet, MonoCut, NumpyFilesWriter, Recording, compute_num_samples
 from lhotse.audio import AudioLoadingError
 from lhotse.cut import Cut, MixedCut, PaddingCut
-from lhotse.dataset import RoundRobinSampler, ZipSampler
+from lhotse.dataset import AudioSamples, RoundRobinSampler, ZipSampler
 from lhotse.shar import JsonlShardWriter
 from lhotse.testing.dummies import dummy_recording
 from lhotse.testing.random import deterministic_rng
@@ -33,6 +33,7 @@ from omegaconf import OmegaConf
 
 from nemo.collections.common.data.lhotse import cutset as cutset_module
 from nemo.collections.common.data.lhotse import get_lhotse_dataloader_from_config
+from nemo.collections.common.data.lhotse.audio_loading import LhotseAudioLoadingDatasetMixin
 from nemo.collections.common.data.lhotse.text_adapters import SourceTargetTextExample, TextExample
 from nemo.collections.common.tokenizers.sentencepiece_tokenizer import SentencePieceTokenizer, create_spt_model
 from nemo.utils.dependency import is_module_available
@@ -273,6 +274,64 @@ def test_dataloader_propagates_audio_failure_policy_to_dataset(cutset_path: Path
 
     assert dataset.fault_tolerant_audio_loading is None
     assert dl.dataset.fault_tolerant_audio_loading is False
+
+
+class _AudioLoadingDataset(LhotseAudioLoadingDatasetMixin, torch.utils.data.Dataset):
+    def __init__(self):
+        self.load_audio = AudioSamples(fault_tolerant=True)
+
+    def __getitem__(self, cuts: lhotse.CutSet):
+        audio, audio_lens, cuts = self.load_audio_with_cuts(cuts)
+        return audio, audio_lens, [c.id for c in cuts], self.load_audio.num_workers
+
+
+@pytest.mark.unit
+def test_dataloader_audio_loading_threads_keep_batches_unchanged(cutset_path: Path):
+    def read_batches(threads: int):
+        dataset = _AudioLoadingDataset()
+        dl = get_lhotse_dataloader_from_config(
+            config={
+                "cuts_path": cutset_path,
+                "sample_rate": 16000,
+                "batch_size": 3,
+                "force_finite": True,
+                "audio_loading_threads": threads,
+            },
+            global_rank=0,
+            world_size=1,
+            dataset=dataset,
+        )
+        batches = list(dl)
+        # The loader configures a copy; the caller's dataset keeps reading serially.
+        assert dataset.load_audio.num_workers == 0
+        return batches
+
+    serial, threaded = read_batches(0), read_batches(4)
+    assert [b[3] for b in serial] == [0] * len(serial)
+    assert [b[3] for b in threaded] == [4] * len(threaded)
+    assert len(serial) == len(threaded) == 4
+    for (audio, audio_lens, ids, _), (t_audio, t_audio_lens, t_ids, _) in zip(serial, threaded):
+        assert ids == t_ids
+        torch.testing.assert_close(audio_lens, t_audio_lens)
+        torch.testing.assert_close(audio, t_audio)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "dataset_cls,threads,match",
+    [
+        ("Identity", 2, "audio_loading_threads=2 is not supported by Identity"),
+        ("_AudioLoadingDataset", -1, "must be a non-negative integer"),
+    ],
+)
+def test_dataloader_audio_loading_threads_rejects_invalid_settings(cutset_path: Path, dataset_cls, threads, match):
+    with pytest.raises(ValueError, match=match):
+        get_lhotse_dataloader_from_config(
+            config={"cuts_path": cutset_path, "batch_size": 2, "audio_loading_threads": threads},
+            global_rank=0,
+            world_size=1,
+            dataset=globals()[dataset_cls](),
+        )
 
 
 def test_dataloader_from_lhotse_cuts(cutset_path: Path):

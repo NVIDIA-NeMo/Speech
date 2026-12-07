@@ -185,6 +185,17 @@ def test_safe_instantiate_allows_experimental_asr_transformer_encoder():
     assert _is_target_allowed("nemo.collections.asr.modules.TransformerEncoder") is True
 
 
+@pytest.mark.unit
+def test_safe_instantiate_allows_nemo_optimizers_only():
+    # NeMo's own optimizers (e.g. Muon) are torch Optimizer subclasses under nemo.core.optim
+    assert _is_target_allowed("nemo.core.optim.muon.Muon") is True
+    assert _is_target_allowed("nemo.core.optim.Muon") is True
+    # other callables in that namespace stay blocked
+    assert _is_target_allowed("nemo.core.optim.muon.zeropower_via_newtonschulz5") is False
+    # LR schedulers in the same namespace keep their own rule
+    assert _is_target_allowed("nemo.core.optim.lr_scheduler.CosineAnnealing") is True
+
+
 @pytest.fixture
 def external_package(tmp_path, monkeypatch):
     """Provide packages outside NeMo's allow-list for testing target opt-in and namespace isolation."""

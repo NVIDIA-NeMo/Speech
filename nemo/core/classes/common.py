@@ -285,6 +285,14 @@ def _is_listed_target_allowed(target: str) -> bool:
             except TypeError:
                 return False
 
+        # NeMo's own optimizers (e.g. Muon); other nemo.core.optim targets (LR schedulers) take the checks below.
+        if target.startswith("nemo.core.optim."):
+            try:
+                if issubclass(obj, torch.optim.Optimizer):
+                    return True
+            except TypeError:
+                return False
+
         if target.startswith("torchmetrics."):
             try:
                 from torchmetrics import Metric

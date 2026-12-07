@@ -37,8 +37,10 @@ from nemo.collections.asr.metrics.multi_binary_acc import MultiBinaryAccuracy
 from nemo.collections.asr.metrics.speaker_counting import speaker_count_metrics
 from nemo.collections.asr.models.asr_model import ExportableEncDecModel
 from nemo.collections.asr.parts.mixins.diarization import DiarizeConfig, SpkDiarizationMixin
+from nemo.collections.asr.parts.packed_sequence import PackedEncoderActivations
 from nemo.collections.asr.parts.preprocessing.features import FilterbankFeatures, WaveformFeaturizer
 from nemo.collections.asr.parts.preprocessing.perturb import process_augmentations
+from nemo.collections.asr.parts.submodules.packed_attention import PackedAttentionContext
 from nemo.collections.asr.parts.utils.asr_multispeaker_utils import (
     get_ats_targets_hungarian,
     get_pil_targets_hungarian,
@@ -679,6 +681,29 @@ class SortformerEncLabelModel(ModelPT, ExportableEncDecModel, SpkDiarizationMixi
             activity_logits = self.sortformer_modules.forward_activity_logits(trans_emb_seq)
             return preds, logits, activity_logits
         return preds
+
+    def forward_infer_packed(self, emb_seq: PackedEncoderActivations) -> PackedEncoderActivations:
+        """
+        Offline diarization over sequence-packed encoder states, the counterpart of ``forward_infer``.
+        Every utterance is processed as if it were alone in its batch, so its predictions equal those of
+        ``forward_infer`` with ``mask_padding=True``. Memory scales with the total number of frames instead of
+        the batch size times the longest utterance.
+
+        Args:
+            emb_seq (PackedEncoderActivations): Projected encoder states with data shaped ``(T_total, emb_dim)``.
+
+        Returns:
+            Sorted speaker probabilities with data shaped ``(T_total * upsample_factor, num_speakers)`` and
+            ``upsample_factor`` times the lengths of ``emb_seq``.
+        """
+        hidden = emb_seq.data
+        if self.transformer_encoder is not None:
+            hidden = self.transformer_encoder.forward_packed(hidden, PackedAttentionContext(emb_seq))
+        hidden = PackedEncoderActivations.from_validated(
+            hidden, emb_seq.lengths, emb_seq.cu_seqlens, emb_seq.max_seqlen
+        )
+        hidden = self.sortformer_modules.upsample_hidden_packed(hidden)
+        return hidden.with_data(self.sortformer_modules.forward_speaker_sigmoids(hidden.data))
 
     def _diarize_forward(self, batch: Any):
         """

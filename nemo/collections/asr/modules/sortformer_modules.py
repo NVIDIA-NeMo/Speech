@@ -21,6 +21,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from nemo.collections.asr.parts.packed_sequence import (
+    PackedEncoderActivations,
+    lengths_to_cu_seqlens,
+    packed_slot_layout,
+)
 from nemo.core.classes.exportable import Exportable
 from nemo.core.classes.module import NeuralModule
 from nemo.utils import logging
@@ -388,6 +393,39 @@ class SortformerModules(NeuralModule, Exportable):
             batch_size, num_frames * self.upsample_factor, hidden_size
         )
 
+    def upsample_hidden_packed(self, hidden_states: PackedEncoderActivations) -> PackedEncoderActivations:
+        """
+        Upsample packed transformer states, the sequence-packed counterpart of ``upsample_hidden``.
+        Every utterance is upsampled as if it were alone in its batch: its first and last frames read zeros
+        beyond the utterance, as in ``upsample_hidden`` on a batch of one.
+
+        Args:
+            hidden_states (PackedEncoderActivations): Transformer states with data shaped ``(T_total, H)``.
+
+        Returns:
+            upsampled_hidden_states (PackedEncoderActivations): States with data shaped
+                ``(T_total * upsample_factor, H)`` and ``upsample_factor`` times the lengths, or the unchanged
+                input when upsampling is disabled.
+        """
+        if self.subpixel_upsample is None:
+            return hidden_states
+        factor = self.upsample_factor
+        # empty frames after every utterance, as many as the convolution reads beyond either end of it
+        layout = packed_slot_layout(hidden_states, gap=self.subpixel_upsample.padding[0])
+        slots = layout.scatter(hidden_states.data)
+        if slots.shape[0] == 0:
+            # a batch without utterances: one zero frame keeps the convolution defined, and padding the empty slots
+            # keeps the gradient edges to the input, so distributed reductions see every parameter on every rank
+            slots = F.pad(slots, (0, 0, 0, 1))
+        projected = self.subpixel_upsample(slots.transpose(0, 1).unsqueeze(0)).squeeze(0).transpose(0, 1)
+        data = layout.gather(projected).reshape(-1, self.hidden_size)
+        return PackedEncoderActivations.from_validated(
+            data,
+            hidden_states.lengths * factor,
+            hidden_states.cu_seqlens * factor,
+            hidden_states.max_seqlen * factor,
+        )
+
     @staticmethod
     def downsample_preds(preds: torch.Tensor, downsample_factor: int, lengths: torch.Tensor = None) -> torch.Tensor:
         """
@@ -434,6 +472,37 @@ class SortformerModules(NeuralModule, Exportable):
         else:
             preds = pool(preds)
         return preds.transpose(1, 2)
+
+    @staticmethod
+    def downsample_preds_packed(preds: PackedEncoderActivations, downsample_factor: int) -> PackedEncoderActivations:
+        """
+        Average non-overlapping windows of every utterance, the sequence-packed counterpart of ``downsample_preds``
+        with ``lengths``. Windows start at the first frame of each utterance, and a final partial window averages
+        the frames it holds.
+
+        Args:
+            preds (PackedEncoderActivations): Speaker probabilities with data shaped ``(T_total, S)``.
+            downsample_factor (int): Number of consecutive input frames per output frame.
+
+        Returns:
+            downsampled_preds (PackedEncoderActivations): Probabilities of ``ceil(L / downsample_factor)``
+                frames for an utterance of ``L`` frames.
+        """
+        if not isinstance(downsample_factor, int) or isinstance(downsample_factor, bool) or downsample_factor < 1:
+            raise ValueError(f"downsample_factor must be a positive integer, got {downsample_factor}")
+        if downsample_factor == 1:
+            return preds
+        layout = packed_slot_layout(preds, alignment=downsample_factor)
+        num_speakers = preds.data.shape[1]
+        sums = layout.scatter(preds.data).view(-1, downsample_factor, num_speakers).sum(dim=1)
+        counts = layout.scatter(preds.data.new_ones((preds.total_tokens, 1))).view(-1, downsample_factor, 1).sum(1)
+        lengths = torch.div(layout.slot_lengths, downsample_factor, rounding_mode="floor")
+        return PackedEncoderActivations.from_validated(
+            sums / counts.clamp_min(1.0),
+            lengths,
+            lengths_to_cu_seqlens(lengths),
+            -(-preds.max_seqlen // downsample_factor),
+        )
 
     @staticmethod
     def concat_embs(

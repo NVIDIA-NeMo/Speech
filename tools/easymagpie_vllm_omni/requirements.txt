@@ -4,6 +4,6 @@ PyYAML>=6.0
 safetensors>=0.8.0
 soundfile>=0.13.1
 tokenizers
-transformers>=5.5.3
-vllm==0.24.0  # vLLM and vLLM-Omni must use the same major/minor version.
-vllm-omni==0.24.0  # vLLM and vLLM-Omni must use the same major/minor version.
+transformers==5.16.1
+vllm==0.32.0  # vLLM and vLLM-Omni must use the same major/minor version.
+vllm-omni==0.32.0  # vLLM and vLLM-Omni must use the same major/minor version.

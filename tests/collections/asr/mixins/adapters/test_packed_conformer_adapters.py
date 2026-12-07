@@ -20,7 +20,6 @@ import pytest
 import torch
 from omegaconf import OmegaConf
 
-from nemo.collections.asr.modules import transformer_encoder_utils
 from nemo.collections.asr.modules.conformer_encoder import ConformerEncoderAdapter
 from nemo.collections.asr.parts.packed_sequence import pack_encoder_output
 from nemo.collections.asr.parts.submodules.adapters import multi_head_attention_adapter_module as mha_adapters
@@ -537,10 +536,9 @@ class TestPackedConformerAdaptersCuda:
 
     @pytest.mark.unit
     def test_dropout_rule_reads_every_attention_module(self):
-        """Under bfloat16 autocast an adapter without a position bias keeps its dropout through FlashAttention,
-        in a ``rel_pos`` encoder too, unless its own head width rules that out (``proj_dim`` 4 gives a width of 2)."""
-        if transformer_encoder_utils._get_flash_attention_varlen_for_device(torch.device("cuda")) is None:
-            pytest.skip("requires a variable-length FlashAttention provider")
+        """Under bfloat16 autocast an adapter without a position bias keeps its dropout, in a ``rel_pos`` encoder
+        too, whatever its head width (``proj_dim`` 4 gives a width of 2, memory-efficient attention takes it);
+        one module that cannot apply its dropout is enough to refuse, whatever the others can."""
         lengths = torch.tensor([50, 31], device="cuda")
         features = torch.randn(2, 8, 50, device="cuda")
         with torch.autocast("cuda", dtype=torch.bfloat16):
@@ -548,13 +546,8 @@ class TestPackedConformerAdaptersCuda:
             assert encoder.supports_sequence_packed_output
             assert torch.isfinite(encoder.forward_sequence_packed(features, lengths).data).all()
             narrow = self._cuda_encoder("mha", "abs_pos", dict(dropout_rate=0.1, proj_dim=4)).train()
-            assert "head width" in narrow.sequence_packed_unsupported_reason()
-            with pytest.raises(NotImplementedError):
-                narrow.forward_sequence_packed(features, lengths)
-            # one module that cannot apply its dropout is enough, whatever the others can
-            options = dict(dropout_rate=0.1, proj_dim=4)
-            mixed_width = self._cuda_encoder("mha", "abs_pos", options, dropout_att=0.1).train()
-            assert "head width" in mixed_width.sequence_packed_unsupported_reason()
+            assert narrow.supports_sequence_packed_output
+            assert torch.isfinite(narrow.forward_sequence_packed(features, lengths).data).all()
             options = dict(dropout_rate=0.1)
             mixed_bias = self._cuda_encoder(
                 "mha", "rel_pos", options, dropout_att=0.1, packed_rel_pos_attention="flex"

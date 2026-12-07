@@ -134,6 +134,7 @@ trainer:
     activation_checkpointing_llm: true
     activation_checkpointing_perception: true
     perception_fsdp_wrap_asr_layers: true
+    param_storage_dtype: null  # e.g. float32: fp32 parameters, bf16 compute (see the speechlm2 config docs)
 
 data:
   # Speaker supervision for multi-speaker sources; must agree with the diarization encoder.

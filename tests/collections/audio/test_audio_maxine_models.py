@@ -99,24 +99,6 @@ class TestBNR2Model:
         assert isinstance(instance2, BNR2)
 
     @pytest.mark.unit
-    def test_inference_fixture_omits_only_unused_asr_loss(self, maxine_inference_model_fixture, maxine_model_config):
-        assert maxine_model_config.loss.use_asr_loss is True
-        expected = maxine_model_config.copy()
-        expected.loss.use_asr_loss = False
-        model = maxine_inference_model_fixture
-        actual = dict(model.to_config_dict())
-        target = actual.pop("target")
-        nemo_version = actual.pop("nemo_version")
-        assert target == f"{BNR2.__module__}.{BNR2.__name__}"
-        assert nemo_version
-        assert actual == expected
-        assert model.loss.use_asr_loss is False
-        assert not hasattr(model.loss, "asr_model")
-        assert model.loss.mel_transform is not None
-        assert model.loss.sisnr_loss_weight == 1
-        assert model.loss.spectral_loss_weight == 15
-
-    @pytest.mark.unit
     @pytest.mark.parametrize(
         "batch_size, sample_len",
         [

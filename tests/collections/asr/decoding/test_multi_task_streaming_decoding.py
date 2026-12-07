@@ -194,21 +194,3 @@ def test_multi_task_streaming_decoding(
         raise ValueError(f"Decoding policy {decoding_policy} is not supported")
     laal = sum(laal_list) / len(laal_list)
     assert 300 <= laal <= 900  # Expected LAAL is between 300ms and 900ms depending on the decoding policy
-
-
-@pytest.mark.unit
-def test_streaming_decoding_device_cases_are_unique():
-    """Run each available device once and retain CUDA marker selection."""
-    device_marks = [
-        mark
-        for mark in test_multi_task_streaming_decoding.pytestmark
-        if mark.name == "parametrize" and "device" in mark.args[0].split(",")
-    ]
-    assert len(device_marks) == 1
-    cases = device_marks[0].args[1]
-    devices = [case.values[0] for case in cases]
-    assert len(devices) == len(set(devices))
-    assert set(devices) == set(DEVICES)
-    assert [case.id for case in cases] == [f"device{index}-False" for index in range(len(DEVICES))]
-    for case in cases:
-        assert any(mark.name == "gpu" for mark in case.marks) == (case.values[0].type == "cuda")

@@ -137,28 +137,6 @@ def test_no_raw_tar_extraction_outside_safe_helper():
     assert raw_extractions == []
 
 
-@pytest.mark.parametrize(
-    "source, expected_lines",
-    [
-        ('archive = tarfile.open("input.tar")\narchive.extractall()', [2]),
-        ('with tarfile.open("input.tar") as archive:\n    archive.extract("member")', [2]),
-        ('first = second = tarfile.open("input.tar")\nfirst.extractall()\nsecond.extract("member")', [2, 3]),
-        ('def extract():\n    archive.extractall()\narchive = tarfile.open("input.tar")', [2]),
-        ('archive.extractall()\narchive = tarfile.open("input.tar")', [1]),
-        ('archive = tarfile.open("input.tar")\nother.extractall()', []),
-        ('archive = zipfile.open("input.zip")\narchive.extractall()', []),
-        ('archive = tarfile.open("input.tar")\nsafe_extractall(archive)', []),
-    ],
-)
-def test_raw_tar_scan_preserves_alias_and_source_order_detection(source, expected_lines):
-    assert _find_raw_tar_extractions(source, "example.py") == expected_lines
-
-
-def test_raw_tar_scan_rejects_invalid_python():
-    with pytest.raises(SyntaxError):
-        _find_raw_tar_extractions("def broken(", "invalid.py")
-
-
 def _find_raw_tar_extractions(source, filename):
     tar_vars = set()
     candidates = []

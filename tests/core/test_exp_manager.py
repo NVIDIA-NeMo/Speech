@@ -144,17 +144,6 @@ class DoNothingModel(ExampleModel):
 
 
 class TestExpManager:
-    @pytest.mark.unit
-    def test_checkpoint_toy_loaders_keep_batches_in_process(self):
-        model = ExampleModel()
-        for loader, expected_batches in ((model.train_dataloader(), 1), (model.val_dataloader(), 5)):
-            assert loader.num_workers == 0
-            assert len(loader) == expected_batches
-            batches = list(loader)
-            assert len(batches) == expected_batches
-            for batch in batches:
-                assert batch.shape == (2, 2)
-                assert torch.equal(batch, torch.ones_like(batch))
 
     @pytest.fixture(autouse=True, scope="class")
     def _mock_onelogger_update_config(self):

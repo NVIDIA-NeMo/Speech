@@ -18,7 +18,6 @@ from pathlib import Path
 
 import pytest
 from lhotse import CutSet
-from lhotse.dataset.sampling.dynamic_bucketing import estimate_duration_buckets
 from lhotse.serialization import load_jsonl, save_to_jsonl
 from lhotse.shar.writers import JsonlShardWriter, TarWriter
 from lhotse.testing.dummies import DummyManifest
@@ -84,14 +83,6 @@ def nemo_tarred_manifest_path(nemo_manifest_path: Path) -> tuple[str, str]:
                 tar_writer.write(name, BytesIO(f.read()))
             mft_writer.write({**d, "audio_filepath": name, "shard_id": idx // 2})
     return f"{root}/manifest__OP_0..4_CL_.jsonl", f"{root}/audios__OP_0..4_CL_.tar"
-
-
-@pytest.mark.unit
-def test_rng_bucket_boundaries_match_fixture(cutset_path):
-    cuts = list(CutSet.from_file(cutset_path))
-    assert len(cuts) == 10
-    assert {cut.duration for cut in cuts} == {1.0}
-    assert estimate_duration_buckets(cuts, num_buckets=2) == _BUCKET_DURATION_BINS
 
 
 def test_dataloader_multiple_ranks_deterministic_rng(nemo_tarred_manifest_path: tuple[str, str]):

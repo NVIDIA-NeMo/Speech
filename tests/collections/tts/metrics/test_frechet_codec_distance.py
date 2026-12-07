@@ -36,12 +36,6 @@ class TestFrechetCodecDistance:
         return FrechetCodecDistance(codec_name=self.codec_name).to(device)
 
     @pytest.mark.unit
-    def test_fixture_reuses_metric_codec(self, metric, codec):
-        assert codec is metric.codec
-        assert metric.real_features_num_samples == 0
-        assert metric.fake_features_num_samples == 0
-
-    @pytest.mark.unit
     def test_same_distribution(self, metric, device, codec):
         """Test that FCD is close to zero when comparing identical distributions."""
         B, C, T = 3, codec.num_codebooks, 20

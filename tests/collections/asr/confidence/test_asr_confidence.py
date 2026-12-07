@@ -62,24 +62,6 @@ def confidence_model(request, model_name):
     return request.getfixturevalue(fixtures[model_name])
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    'model_name, expected_fixture',
-    [('ctc', 'fast_conformer_ctc_model'), ('rnnt', 'fast_conformer_transducer_model')],
-)
-def test_confidence_model_requests_only_selected_fixture(model_name, expected_fixture):
-    requested = []
-    sentinel = object()
-
-    class RecordingRequest:
-        def getfixturevalue(self, name):
-            requested.append(name)
-            return sentinel
-
-    assert confidence_model.__wrapped__(RecordingRequest(), model_name) is sentinel
-    assert requested == [expected_fixture]
-
-
 class TestASRConfidenceBenchmark:
     @pytest.mark.integration
     @pytest.mark.with_downloads

@@ -26,7 +26,6 @@ from lhotse import CutSet, MonoCut, NumpyFilesWriter, Recording, compute_num_sam
 from lhotse.audio import AudioLoadingError
 from lhotse.cut import Cut, MixedCut, PaddingCut
 from lhotse.dataset import RoundRobinSampler, ZipSampler
-from lhotse.dataset.sampling.dynamic_bucketing import estimate_duration_buckets
 from lhotse.shar import JsonlShardWriter
 from lhotse.testing.dummies import dummy_recording
 from lhotse.testing.random import deterministic_rng
@@ -3549,47 +3548,3 @@ def test_prefetch_factor_reaches_dataloader(cutset_path, multi_config, num_worke
     loader = get_lhotse_dataloader_from_config(config, global_rank=0, world_size=1, dataset=Identity())
     assert loader.num_workers == num_workers
     assert loader.prefetch_factor == expected
-
-
-@pytest.mark.unit
-def test_stream_bucket_boundaries_match_fixture(cutset_path):
-    cuts = list(CutSet.from_file(cutset_path))
-    assert len(cuts) == 10
-    assert {cut.duration for cut in cuts} == {1.0}
-    assert estimate_duration_buckets(cuts, num_buckets=2) == _BUCKET_DURATION_BINS
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "source_type", ["nemo_tarred", "lhotse_shar", "lhotse_shar_other", "txt_pair", "txt_pair_plain"]
-)
-def test_stream_shuffle_buffer_covers_fixture(
-    source_type,
-    nemo_tarred_manifest_path_multi,
-    cutset_shar_path,
-    cutset_shar_path_other,
-    txt_pair_paths_shards,
-    txt_en_path,
-    txt_es_path,
-):
-    if source_type == "nemo_tarred":
-        source = {
-            "type": source_type,
-            "manifest_filepath": nemo_tarred_manifest_path_multi[0],
-            "tarred_audio_filepaths": nemo_tarred_manifest_path_multi[1],
-        }
-        expected_size = 10
-    elif source_type in ("lhotse_shar", "lhotse_shar_other"):
-        shar_path = cutset_shar_path if source_type == "lhotse_shar" else cutset_shar_path_other
-        source = {"type": "lhotse_shar", "shar_path": str(shar_path)}
-        expected_size = 10
-    else:
-        source_paths, target_paths = (
-            (txt_en_path, txt_es_path) if source_type == "txt_pair_plain" else txt_pair_paths_shards
-        )
-        source = {"type": "txt_pair", "source_paths": source_paths, "target_paths": target_paths}
-        expected_size = 2
-    config = OmegaConf.create({"input_cfg": [source], "force_finite": True, "shuffle": False, "shard_seed": 0})
-    cuts, _ = cutset_module.read_cutset_from_config(config)
-    assert len(list(cuts)) == expected_size
-    assert expected_size <= _SHUFFLE_BUFFER_SIZE

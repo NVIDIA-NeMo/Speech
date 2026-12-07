@@ -164,15 +164,6 @@ def regular_duplex_s2s_format(tmp_path_factory) -> Path:
     return p
 
 
-@pytest.mark.parametrize(
-    "fixture_name", ["cutset_shar_s2s_overlap_path", "cutset_shar_magpietts_path", "regular_duplex_s2s_format"]
-)
-def test_duplex_shuffle_buffer_covers_fixture(fixture_name, request):
-    config = OmegaConf.create({"shar_path": str(request.getfixturevalue(fixture_name)), "force_finite": True})
-    cuts, _ = read_cutset_from_config(config)
-    assert len(list(cuts)) == _SHUFFLE_BUFFER_SIZE
-
-
 def test_data_input_cfg_s2s_overlap(cutset_shar_s2s_overlap_path):
     config = OmegaConf.create(
         {

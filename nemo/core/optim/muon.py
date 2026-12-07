@@ -32,11 +32,16 @@ import math
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import torch
+from torch.distributed.tensor import DTensor, Replicate, Shard
+from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 from torch.optim.optimizer import Optimizer
 
 __all__ = ['Muon', 'update_scale', 'zeropower_via_newtonschulz5']
 
-SCALE_MODES = ('fan_in', 'fan_out', 'none')
+SCALE_MODES = ('fan_in', 'fan_out', 'rms', 'none')
+# Moonlight (Liu et al., 2025, https://arxiv.org/abs/2502.16982): 0.2 * sqrt(max(rows, columns)) gives the
+# orthogonalized update the root mean square 0.2 of a typical AdamW update.
+RMS_MATCH = 0.2
 
 
 class Muon(Optimizer):
@@ -63,6 +68,12 @@ class Muon(Optimizer):
     gives every update the root mean square ``1 / sqrt(fan_in)`` (the modded-nanogpt convention).
     ``'fan_out'`` uses ``sqrt(max(1, columns / rows))``, the root mean square ``1 / sqrt(fan_out)``,
     which is the same rule applied to the transposed ``(in, out)`` layout of other frameworks.
+    ``'rms'`` uses ``0.2 * sqrt(max(rows, columns))``, the root mean square ``0.2`` of an AdamW update
+    (the Moonlight convention), so a learning rate tuned for AdamW can be reused for the Muon matrices.
+    The AdamW fallback parameters still use ``lr * adam_lr_ratio``;
+    set ``adam_lr_ratio=1.0`` to give them the AdamW learning rate unchanged::
+
+        Muon(model.parameters(), lr=1e-4, weight_decay=0.05, scale_mode='rms', adam_lr_ratio=1.0)
     ``'none'`` applies no factor.
     The same matrix in the two layouts receives the same update, transposed, when the two modes are paired,
     up to the bfloat16 rounding of the Newton-Schulz iteration.
@@ -85,6 +96,11 @@ class Muon(Optimizer):
     which keeps the AdamW step counts on the device.
     A loaded state dict keeps the ``foreach`` and ``capturable`` of this instance.
 
+    Muon supports sharded ``DTensor`` parameters (e.g. FSDP2) with ``Shard`` and ``Replicate`` placements,
+    including uneven shards; their update equals the update of the unsharded parameter.
+    Every rank orthogonalizes the whole matrices, so the Muon step does not get cheaper with more ranks.
+    A state saved with other placements on the same device mesh loads and continues as if never resharded.
+
     Args:
         params: iterable of parameters or of parameter-group dicts
         lr: learning rate of the Muon update, a float or a one-element tensor on the parameters' device
@@ -92,7 +108,7 @@ class Muon(Optimizer):
         nesterov: apply the momentum buffer in Nesterov form
         ns_steps: number of Newton-Schulz iterations
         weight_decay: decoupled weight decay
-        scale_mode: ``'fan_in'``, ``'fan_out'`` or ``'none'``, see above
+        scale_mode: ``'fan_in'``, ``'fan_out'``, ``'rms'`` or ``'none'``, see above
         adam_betas: coefficients of the AdamW moving averages
         adam_eps: term added to the AdamW denominator
         adam_lr_ratio: the AdamW learning rate is ``lr * adam_lr_ratio``
@@ -343,7 +359,7 @@ def update_scale(shape: Sequence[int], scale_mode: str) -> float:
 
     Args:
         shape: the two dimensions of the matrix
-        scale_mode: ``'fan_in'``, ``'fan_out'`` or ``'none'``, see :class:`Muon`
+        scale_mode: ``'fan_in'``, ``'fan_out'``, ``'rms'`` or ``'none'``, see :class:`Muon`
 
     Returns:
         the factor
@@ -353,6 +369,8 @@ def update_scale(shape: Sequence[int], scale_mode: str) -> float:
         return max(1.0, rows / columns) ** 0.5
     if scale_mode == 'fan_out':
         return max(1.0, columns / rows) ** 0.5
+    if scale_mode == 'rms':
+        return RMS_MATCH * max(rows, columns) ** 0.5
     if scale_mode == 'none':
         return 1.0
     raise ValueError(f"Unknown scale_mode {scale_mode!r}, expected one of {SCALE_MODES}")
@@ -372,18 +390,27 @@ def _muon_update(
 ) -> None:
     if 'momentum_buffer' not in state:
         state['momentum_buffer'] = torch.zeros_like(param)
+    _align_state(state, param, ('momentum_buffer',))
     buf = state['momentum_buffer']
     buf.mul_(momentum).add_(grad)
     update = grad.add(buf, alpha=momentum) if nesterov else buf
+    sharded = isinstance(param, DTensor)
+    if sharded:
+        # the whole matrix in bfloat16, the iteration's precision; every rank keeps its own shard below
+        update = _full_matrices(_local(update, param).bfloat16().unsqueeze(0), param).squeeze(0)
     matrix = update if update.ndim == 2 else update.reshape(update.size(0), -1)
-    orthogonal = zeropower_via_newtonschulz5(matrix, steps=ns_steps)
+    orthogonal = zeropower_via_newtonschulz5(matrix, steps=ns_steps).reshape_as(update)
+    target = param
+    if sharded:
+        orthogonal = _local_part(orthogonal, param).to(param.dtype)
+        target = param.to_local()
     if weight_decay != 0:
-        param.mul_(1 - lr * weight_decay)
+        target.mul_(1 - lr * weight_decay)
     scale = update_scale(matrix.shape, scale_mode)
     if isinstance(lr, torch.Tensor):
-        param.addcmul_(orthogonal.reshape_as(param), lr, value=-scale)
+        target.addcmul_(orthogonal, lr, value=-scale)
     else:
-        param.add_(orthogonal.reshape_as(param), alpha=-lr * scale)
+        target.add_(orthogonal, alpha=-lr * scale)
 
 
 def _muon_update_foreach(
@@ -398,26 +425,45 @@ def _muon_update_foreach(
     weight_decay: float,
     scale_mode: str,
 ) -> None:
-    bufs: List[torch.Tensor] = []
     for param, state in zip(params, states):
         if 'momentum_buffer' not in state:
             state['momentum_buffer'] = torch.zeros_like(param)
-        bufs.append(state['momentum_buffer'])
+        _align_state(state, param, ('momentum_buffer',))
+    # the arithmetic runs on the local shards of sharded parameters; `layouts` keeps their global shapes
+    layouts = params
+    bufs = [_local(state['momentum_buffer'], param) for param, state in zip(params, states)]
+    grads = [_local(grad, param) for grad, param in zip(grads, params)]
+    params = [_local(param, param) for param in params]
     torch._foreach_mul_(bufs, momentum)
     torch._foreach_add_(bufs, grads)
     if weight_decay != 0:
         torch._foreach_mul_(params, 1 - lr * weight_decay)
-    # one batched Newton-Schulz iteration per matrix shape; torch.stack needs one device and dtype per batch
-    batches: Dict[Tuple[torch.device, torch.dtype, int, int], List[int]] = {}
-    for index, param in enumerate(params):
-        rows, columns = param.size(0), math.prod(param.shape[1:])
-        batches.setdefault((param.device, param.dtype, rows, columns), []).append(index)
-    for (_, _, rows, columns), indices in batches.items():
-        source = grads if nesterov else bufs
-        update = torch.stack([source[index].reshape(rows, columns) for index in indices])
+    # one batched Newton-Schulz iteration per matrix shape; torch.stack needs one device and dtype per batch,
+    # and the shards of one batch of sharded parameters are gathered together, so they share one layout
+    batches: Dict[Tuple[Any, ...], List[int]] = {}
+    for index, layout in enumerate(layouts):
+        rows, columns = layout.size(0), math.prod(layout.shape[1:])
+        # shards are gathered in their parameter's own shape, so one batch of them needs one whole shape
+        sharding = (layout.device_mesh, layout.placements, layout.shape) if isinstance(layout, DTensor) else None
+        batches.setdefault((layout.device, layout.dtype, rows, columns, sharding), []).append(index)
+    for (_, _, rows, columns, sharding), indices in batches.items():
+
+        def stacked(tensors: List[torch.Tensor]) -> torch.Tensor:
+            # whole tensors of different shapes (e.g. (d, d) and (d, d, 1)) share a batch as (rows, columns)
+            if sharding is not None:
+                return torch.stack([tensors[index] for index in indices])
+            return torch.stack([tensors[index].reshape(rows, columns) for index in indices])
+
+        update = stacked(grads if nesterov else bufs)
         if nesterov:
-            update.add_(torch.stack([bufs[index].reshape(rows, columns) for index in indices]), alpha=momentum)
-        orthogonal = zeropower_via_newtonschulz5(update, steps=ns_steps)
+            update.add_(stacked(bufs), alpha=momentum)
+        layout = layouts[indices[0]]
+        if sharding is not None:
+            # the whole matrices in bfloat16, the iteration's precision; every rank keeps its own shards below
+            update = _full_matrices(update.bfloat16(), layout)
+        orthogonal = zeropower_via_newtonschulz5(update.reshape(-1, rows, columns), steps=ns_steps)
+        if sharding is not None:
+            orthogonal = _local_part(orthogonal.reshape(-1, *layout.shape), layout).to(layout.dtype)
         scale = update_scale((rows, columns), scale_mode)
         if isinstance(lr, torch.Tensor):
             # `alpha` takes no tensor: scale the stack by the learning rate first
@@ -447,6 +493,7 @@ def _adamw_update(
         state['step'] = _initial_step(param, capturable)
         state['exp_avg'] = torch.zeros_like(param)
         state['exp_avg_sq'] = torch.zeros_like(param)
+    _align_state(state, param, ('exp_avg', 'exp_avg_sq'))
     state['step'] += 1
     step = state['step']
     beta1, beta2 = betas
@@ -482,6 +529,7 @@ def _adamw_update_foreach(
             state['step'] = _initial_step(param, capturable)
             state['exp_avg'] = torch.zeros_like(param)
             state['exp_avg_sq'] = torch.zeros_like(param)
+        _align_state(state, param, ('exp_avg', 'exp_avg_sq'))
     beta1, beta2 = betas
     # the step count differs between parameters after a step without a gradient: one batch per Python count
     if capturable:
@@ -500,11 +548,12 @@ def _adamw_update_foreach(
         for index, state in enumerate(states):
             state['step'] += 1
             batches.setdefault(state['step'], []).append(index)
+    # the arithmetic runs on the local shards of sharded parameters
     for step, indices in batches.items():
-        step_params = [params[index] for index in indices]
-        step_grads = [grads[index] for index in indices]
-        exp_avgs = [states[index]['exp_avg'] for index in indices]
-        exp_avg_sqs = [states[index]['exp_avg_sq'] for index in indices]
+        step_params = [_local(params[index], params[index]) for index in indices]
+        step_grads = [_local(grads[index], params[index]) for index in indices]
+        exp_avgs = [_local(states[index]['exp_avg'], params[index]) for index in indices]
+        exp_avg_sqs = [_local(states[index]['exp_avg_sq'], params[index]) for index in indices]
         torch._foreach_mul_(exp_avgs, beta1)
         torch._foreach_add_(exp_avgs, step_grads, alpha=1 - beta1)
         torch._foreach_mul_(exp_avg_sqs, beta2)
@@ -546,6 +595,60 @@ def _adamw_update_foreach(
                 torch._foreach_add_(step_params, updates)
             else:
                 torch._foreach_addcdiv_(step_params, exp_avgs, denoms, value=-step_size)
+
+
+def _local(tensor: torch.Tensor, param: torch.Tensor) -> torch.Tensor:
+    # the local shard of `tensor` in the layout of the sharded `param`; tensors of other parameters as they are
+    if not isinstance(param, DTensor):
+        return tensor
+    return _aligned(tensor, param).to_local()
+
+
+def _align_state(state: Dict[str, Any], param: torch.Tensor, keys: Sequence[str]) -> None:
+    # a state restored from another layout is stored converted: the updates of a converted copy would be lost
+    if isinstance(param, DTensor):
+        for key in keys:
+            state[key] = _aligned(state[key], param)
+
+
+def _aligned(tensor: torch.Tensor, param: DTensor) -> DTensor:
+    # `tensor` in the placements of `param`, e.g. a state saved from replicated parameters, loaded into sharded ones
+    if not isinstance(tensor, DTensor):
+        raise TypeError(f"The gradient and the state of a DTensor parameter must be DTensors, got {type(tensor)}")
+    if tensor.device_mesh != param.device_mesh:
+        raise ValueError(
+            f"The gradient and the state of a DTensor parameter must be on its device mesh {param.device_mesh}, "
+            f"got {tensor.device_mesh}"
+        )
+    if tensor.placements != param.placements:
+        tensor = tensor.redistribute(param.device_mesh, param.placements)
+    return tensor
+
+
+def _full_matrices(shards: torch.Tensor, param: DTensor) -> torch.Tensor:
+    # the whole tensors of a stack of local shards in the layout of `param`, gathered as one tensor
+    placements = []
+    for placement in param.placements:
+        if isinstance(placement, Replicate):
+            placements.append(placement)
+        elif type(placement) is Shard:
+            # the stack dimension comes first
+            placements.append(Shard(placement.dim + 1))
+        else:
+            raise ValueError(
+                f"Muon supports DTensor parameters with Shard and Replicate placements, got {param.placements}"
+            )
+    shape = (shards.size(0), *param.shape)
+    stride = tuple(math.prod(shape[dim + 1 :]) for dim in range(len(shape)))
+    stack = DTensor.from_local(shards, param.device_mesh, placements, run_check=False, shape=shape, stride=stride)
+    return stack.full_tensor()
+
+
+def _local_part(full: torch.Tensor, param: DTensor) -> torch.Tensor:
+    # the slice of the whole tensor (or of a stack of them, in front) that the local shard of `param` holds
+    # a private torch helper, but torch has no public API for the slice that an uneven shard holds
+    shape, offset = compute_local_shape_and_global_offset(param.shape, param.device_mesh, param.placements)
+    return full[(..., *(slice(start, start + size) for start, size in zip(offset, shape)))]
 
 
 def _float32_range(tensor: torch.Tensor) -> torch.Tensor:

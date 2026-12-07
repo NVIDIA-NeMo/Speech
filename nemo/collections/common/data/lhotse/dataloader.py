@@ -398,6 +398,7 @@ def _build_dataloader(
     dp_rank: Optional[int] = None,
     dp_world_size: Optional[int] = None,
     dp_group: Optional[Any] = None,
+    filters_before_noise_mixing: bool = False,
     **kwargs,
 ) -> torch.utils.data.DataLoader:
     """
@@ -410,13 +411,16 @@ def _build_dataloader(
     so Lightning's automatic ``FitLoop`` save-and-restore of
     ``CombinedLoader._state_dicts()`` doesn't broadcast rank-0's iterator
     state to every rank (which would corrupt per-shard partitioning — see
-    the 2026-05-14 post-mortem). It also rejects a resume with a different ``num_workers``.
+    the 2026-05-14 post-mortem). It also rejects a resume with a different ``num_workers``,
+    and a resume into a graph whose filters sit on the other side of noise mixing
+    (``filters_before_noise_mixing``).
     """
     if use_stateful_dataloader:
         return _PerRankStatefulDataLoader(
             dp_rank=dp_rank if dp_rank is not None else 0,
             dp_world_size=dp_world_size if dp_world_size is not None else 1,
             dp_group=dp_group,
+            filters_before_noise_mixing=filters_before_noise_mixing,
             **kwargs,
         )
     return torch.utils.data.DataLoader(**kwargs)
@@ -439,6 +443,8 @@ class _PerRankStatefulDataLoader:
 
     Each per-rank entry also records ``num_workers``. ``StatefulDataLoader`` needs the same
     ``num_workers`` on resume, so ``load_state_dict`` checks it and raises a clear error.
+    Each entry likewise records whether the filters run before noise mixing: the two orders
+    give different iterator graphs, and a state saved with one can't be restored into the other.
 
     The fix turns ``state_dict()`` into a per-rank gather and
     ``load_state_dict(state)`` into a per-rank scatter. The serialised payload
@@ -464,6 +470,7 @@ class _PerRankStatefulDataLoader:
         dp_rank: int,
         dp_world_size: int,
         dp_group: Optional[Any] = None,
+        filters_before_noise_mixing: bool = False,
         **kwargs,
     ) -> None:
         from torchdata.stateful_dataloader import StatefulDataLoader
@@ -472,6 +479,7 @@ class _PerRankStatefulDataLoader:
         self._dp_world_size = int(dp_world_size)
         self._dp_group = dp_group
         self._num_workers = int(kwargs.get("num_workers", 0))
+        self._filters_before_noise_mixing = bool(filters_before_noise_mixing)
         self._inner = StatefulDataLoader(**kwargs)
 
     def state_dict(self) -> dict:
@@ -480,6 +488,7 @@ class _PerRankStatefulDataLoader:
             "dp_rank": self._dp_rank,
             "dp_world_size": self._dp_world_size,
             "num_workers": self._num_workers,
+            "filters_before_noise_mixing": self._filters_before_noise_mixing,
             "state": local_state,
         }
         if self._dp_world_size <= 1 or not (torch.distributed.is_available() and torch.distributed.is_initialized()):
@@ -495,6 +504,7 @@ class _PerRankStatefulDataLoader:
         if "train_dataloader_per_rank" not in state_dict and self._dp_world_size == 1:
             # Older single-GPU checkpoints hold a bare ``StatefulDataLoader`` state. It is safe to load with one rank.
             self._check_num_workers(_stateful_dataloader_state_num_workers(state_dict))
+            self._check_filter_order(False)
             self._inner.load_state_dict(state_dict)
             return
         # Multi-rank runs accept only the per-rank format from ``state_dict()``. Anything else (a bare
@@ -536,6 +546,8 @@ class _PerRankStatefulDataLoader:
         # Older entries have no ``num_workers``; infer it from the inner state.
         saved_num_workers = entry.get("num_workers", _stateful_dataloader_state_num_workers(entry["state"]))
         self._check_num_workers(saved_num_workers)
+        # Entries saved before the filters could run first have no flag: their filters ran after noise mixing.
+        self._check_filter_order(entry.get("filters_before_noise_mixing", False))
         self._inner.load_state_dict(entry["state"])
 
     def _check_num_workers(self, saved_num_workers: Optional[int]) -> None:
@@ -543,6 +555,18 @@ class _PerRankStatefulDataLoader:
             raise RuntimeError(
                 f"Cannot resume the stateful dataloader: the checkpoint used num_workers={saved_num_workers}, "
                 f"this run uses num_workers={self._num_workers}. Set num_workers={saved_num_workers} to resume."
+            )
+
+    def _check_filter_order(self, saved_filters_before_noise_mixing: bool) -> None:
+        if bool(saved_filters_before_noise_mixing) != self._filters_before_noise_mixing:
+            saved = "before" if saved_filters_before_noise_mixing else "after"
+            current = "before" if self._filters_before_noise_mixing else "after"
+            raise RuntimeError(
+                f"Cannot resume the stateful dataloader: the checkpoint's dataloader applied the cut filters {saved} "
+                f"noise mixing, this run applies them {current} it. The filters run before noise mixing when "
+                "noise_path is set and no cut transform (perturb_speed, truncate_duration, cut_into_windows_duration, "
+                "pad_min_duration) is enabled; NeMo versions before this ordering always ran them after. "
+                "Resume with the NeMo version and noise/transform settings that saved the checkpoint."
             )
 
     # Forward everything else to the inner StatefulDataLoader so Lightning's
@@ -712,6 +736,7 @@ def get_lhotse_dataloader_from_single_config(
         )
     dloader = _build_dataloader(
         use_stateful_dataloader=config.use_stateful_dataloader,
+        filters_before_noise_mixing=_filters_before_noise_mixing(config),
         dp_rank=global_rank,
         dp_world_size=world_size,
         dp_group=dp_group,
@@ -806,6 +831,7 @@ def get_lhotse_dataloader_from_multi_config(
     }
 
     source_samplers, source_use_iterable_dataset = {}, []
+    filters_before_noise_mixing = False
     for name, config in configs.items():
         try:
             expanded_config = make_structured_with_schema_warnings(config)
@@ -816,6 +842,7 @@ def get_lhotse_dataloader_from_multi_config(
             s, t = get_lhotse_sampler_from_config(
                 config=expanded_config, global_rank=global_rank, world_size=world_size, tokenizer=tokenizer
             )
+            filters_before_noise_mixing |= _filters_before_noise_mixing(expanded_config)
         except IncompleteConfigError as e:
             raise IncompleteConfigError(
                 "Cannot create a sampler for one of the sub-configs in a multi_config setup."
@@ -875,6 +902,7 @@ def get_lhotse_dataloader_from_multi_config(
         )
     dloader = _build_dataloader(
         use_stateful_dataloader=shared_opts.use_stateful_dataloader,
+        filters_before_noise_mixing=filters_before_noise_mixing,
         dp_rank=global_rank,
         dp_world_size=world_size,
         dp_group=dp_group,
@@ -1767,6 +1795,11 @@ def _cut_transforms_enabled(config: DictConfig) -> bool:
         or config.cut_into_windows_duration is not None
         or config.pad_min_duration is not None
     )
+
+
+def _filters_before_noise_mixing(config: DictConfig) -> bool:
+    """Whether the sampler graph applies the cut filters before noise mixing."""
+    return config.noise_path is not None and not _cut_transforms_enabled(config)
 
 
 def _filter_cuts(cuts: CutSet, config: DictConfig, tokenizer, audio_token_estimator) -> CutSet:

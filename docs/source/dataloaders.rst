@@ -1310,6 +1310,13 @@ resume:
   continues the same epoch instead of starting a new one;
 * ``num_workers`` and ``world_size`` must match between save and restore (a
   hard requirement of ``StatefulDataLoader``).
+* With ``noise_path``, the order of the cut filters and noise mixing must match
+  between save and restore. The filters run before noise mixing unless a cut
+  transform (``perturb_speed``, ``truncate_duration``,
+  ``cut_into_windows_duration``, ``pad_min_duration``) is enabled. Earlier NeMo
+  versions always ran them after noise mixing, so a dataloader state they saved
+  with ``noise_path`` and no cut transform can't be restored; the restore raises
+  an error that names the two orders.
 
 Every input, including ``noise_path``, must be indexed; otherwise the dataloader raises an error.
 
@@ -2028,6 +2035,8 @@ The length and quality filters (``min_duration``, ``max_duration``, ``min_tps``,
 so a cut they drop is never mixed.
 The cut transforms ``perturb_speed``, ``truncate_duration``, ``cut_into_windows_duration`` and ``pad_min_duration``
 change durations; when any of them is enabled, the filters run after the transforms and after noise mixing.
+``keep``, ``max_cer`` and ``min_context_speaker_similarity`` then let noise-mixed cuts pass, because they check
+mono cuts only.
 
 ``custom_field_filter`` selects examples by their custom fields (``cut.custom``).
 For a mixed cut, each field comes from the first unmuted data track that has it,

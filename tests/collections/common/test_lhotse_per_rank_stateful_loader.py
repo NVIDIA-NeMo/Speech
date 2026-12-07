@@ -175,6 +175,7 @@ def test_state_dict_single_rank_wraps_with_per_rank_list():
         "dp_rank": 0,
         "dp_world_size": 1,
         "num_workers": 4,
+        "filters_before_noise_mixing": False,
         "state": {"position": 42, "shard_id": 0},
     }
 

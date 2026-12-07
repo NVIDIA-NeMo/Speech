@@ -2218,8 +2218,8 @@ def test_dataloader_with_noise_cut_ids_are_deterministic_across_resume(tmp_path:
     assert first + rest == ref
 
 
-def _write_cuts_with_short_and_failed_cut(tmp_path: Path, indexed: bool = False) -> Path:
-    """Ten 1 s cuts plus a 20 ms cut ("short") and a 1 s cut with validation_status "fail" ("failed")."""
+def _write_cuts_with_short_and_failed_cut(tmp_path: Path, indexed: bool = False, with_short: bool = True) -> Path:
+    """Nine 1 s cuts, a 1 s cut with validation_status "fail" ("failed") and, optionally, a 20 ms cut ("short")."""
     from lhotse.testing.dummies import DummyManifest
 
     cuts = DummyManifest(CutSet, begin_id=0, end_id=11, with_data=True)
@@ -2230,7 +2230,7 @@ def _write_cuts_with_short_and_failed_cut(tmp_path: Path, indexed: bool = False)
     cuts = cuts.save_audios(tmp_path / "audio").to_eager()
     short = cuts[0].truncate(duration=0.02).with_id("short")
     failed = fastcopy(cuts[1], id="failed", custom={"validation_status": "fail"})
-    cuts = CutSet([short, failed, *cuts.subset(last=9)])
+    cuts = CutSet([*([short] if with_short else []), failed, *cuts.subset(last=9)])
     cuts_path = tmp_path / "cuts.jsonl"
     cuts.to_file(cuts_path)
     if indexed:
@@ -2252,6 +2252,28 @@ def test_dataloader_with_noise_filters_cuts_before_mixing(tmp_path: Path):
             "noise_mix_prob": 1.0,
             "noise_snr": [-5.0, 5.0],
             "min_duration": 0.1,
+            "batch_size": 3,
+            "seed": 0,
+            "shard_seed": 0,
+            "force_finite": True,
+        }
+    )
+    dl = get_lhotse_dataloader_from_config(config=config, global_rank=0, world_size=1, dataset=Identity())
+    cuts = [c for batch in dl for c in batch]
+    assert all(isinstance(c, MixedCut) for c in cuts)
+    assert sorted(c.id for c in cuts) == sorted(f"dummy-mono-cut-{i:04d}" for i in range(2, 11))
+
+
+@pytest.mark.unit
+def test_dataloader_with_noise_applies_keep_to_noisy_cuts(tmp_path: Path):
+    # `keep` checks mono cuts only, so it used to let every noise-mixed cut through.
+    cuts_path = _write_cuts_with_short_and_failed_cut(tmp_path, with_short=False)
+    config = OmegaConf.create(
+        {
+            "cuts_path": str(cuts_path),
+            "noise_path": str(cuts_path),
+            "noise_mix_prob": 1.0,
+            "noise_snr": [-5.0, 5.0],
             "batch_size": 3,
             "seed": 0,
             "shard_seed": 0,
@@ -2300,7 +2322,42 @@ def test_dataloader_with_noise_filters_cuts_before_mixing_stateful_resume(tmp_pa
 
 
 @pytest.mark.unit
-def test_dataloader_with_noise_and_padding_keeps_filters_after_padding(tmp_path: Path):
+@pytest.mark.parametrize("saved_with", ["filters_after_noise_mixing", "older_nemo"])
+def test_dataloader_with_noise_rejects_state_with_other_filter_order(tmp_path: Path, saved_with: str):
+    # The filter order changes the iterator graph, so a state saved with the other order can't be restored.
+    cuts_path = _write_cuts_with_short_and_failed_cut(tmp_path, indexed=True, with_short=False)
+    config = OmegaConf.create(
+        {
+            "input_cfg": [{"type": "lhotse", "cuts_path": str(cuts_path)}],
+            "noise_path": str(cuts_path),
+            "noise_mix_prob": 1.0,
+            "batch_size": 3,
+            "seed": 0,
+            "shard_seed": 0,
+            "force_finite": True,
+            "force_iterable_dataset": True,
+            "use_stateful_dataloader": True,
+            "indexed": True,
+        }
+    )
+    saved_config = config.copy()
+    if saved_with == "filters_after_noise_mixing":
+        saved_config.truncate_duration = 10.0  # a cut transform keeps the filters after noise mixing
+    dl = get_lhotse_dataloader_from_config(config=saved_config, global_rank=0, world_size=1, dataset=Identity())
+    it = iter(dl)
+    next(it)
+    state = dl.state_dict()
+    if saved_with == "older_nemo":
+        # States saved before the filters could run first carry no flag.
+        del state["train_dataloader_per_rank"][0]["filters_before_noise_mixing"]
+
+    dl = get_lhotse_dataloader_from_config(config=config, global_rank=0, world_size=1, dataset=Identity())
+    with pytest.raises(RuntimeError, match="applied the cut filters after noise mixing, this run applies them before"):
+        dl.load_state_dict(state)
+
+
+@pytest.mark.unit
+def test_dataloader_with_padding_keeps_short_cut_padded_above_min_duration(tmp_path: Path):
     # Padding changes durations, so the filters stay after it: the 20 ms cut is padded to 1 s and kept.
     cuts_path = _write_cuts_with_short_and_failed_cut(tmp_path)
     config = OmegaConf.create(

@@ -20,7 +20,7 @@ import os
 import warnings
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Union
 
 import torch
 import torch.distributed as dist
@@ -326,6 +326,17 @@ class AutomodelParallelStrategy(ModelParallelStrategy):
             layer as its own FSDP2 unit before wrapping the perception root.
             This reduces the perception root's peak all-gather footprint while
             preserving the same data-parallel mesh. Disabled by default.
+        param_storage_dtype: Dtype in which the model's parameters (and their
+            gradients) are stored, e.g. ``"float32"``, while forward and
+            backward run in the compute dtype of the FSDP2 mixed-precision
+            policy (``distributed_config.mp_policy.param_dtype``, bfloat16 by
+            default). Optimizers then update parameters of this dtype, which
+            matters for optimizers without a separate higher-precision master
+            copy. Requires ``trainer.precision: bf16-automodel``, an FSDP2
+            ``distributed_config`` whose ``mp_policy.param_dtype`` is bfloat16 and
+            more than one data-parallel rank; other settings raise an error.
+            Unknown dtype names raise as well. ``None`` (default) stores the
+            parameters in the compute dtype.
         save_distributed_checkpoint: If True, each rank saves its shard of weights
             and optimizer states. If False, full state is assembled on rank 0.
         process_group_backend: Distributed backend (e.g. ``"nccl"``).
@@ -407,6 +418,7 @@ class AutomodelParallelStrategy(ModelParallelStrategy):
         process_group_backend: Optional[str] = None,
         timeout: Optional[timedelta] = default_pg_timeout,
         timeout_minutes: Optional[float] = None,
+        param_storage_dtype: Optional[Union[str, torch.dtype]] = None,
     ) -> None:
         # YAML-friendly override that avoids NeMo's _target_ allowlist blocking
         # datetime.timedelta. Pass `timeout_minutes: <N>` in the strategy config
@@ -440,6 +452,13 @@ class AutomodelParallelStrategy(ModelParallelStrategy):
                 f"got {type(perception_fsdp_wrap_asr_layers).__name__}."
             )
         self._perception_fsdp_wrap_asr_layers = perception_fsdp_wrap_asr_layers
+        if param_storage_dtype is not None:
+            from nemo.utils.dtype import str_to_dtype
+
+            param_storage_dtype = str_to_dtype(param_storage_dtype)  # unknown names raise
+        if param_storage_dtype not in (None, torch.float32, torch.bfloat16):
+            raise ValueError(f"param_storage_dtype must be float32, bfloat16 or None, got {param_storage_dtype!r}.")
+        self._param_storage_dtype = param_storage_dtype
         self._moe_mesh = None
         self._distributed_setup = None
         self._checkpoint_keepalive = None
@@ -476,6 +495,38 @@ class AutomodelParallelStrategy(ModelParallelStrategy):
     def perception_fsdp_wrap_asr_layers(self) -> bool:
         """Whether perception ASR layers are separate FSDP2 units."""
         return self._perception_fsdp_wrap_asr_layers
+
+    @property
+    def param_storage_dtype(self) -> Optional[torch.dtype]:
+        """Dtype in which parameters are stored, or None to store them in the compute dtype."""
+        return self._param_storage_dtype
+
+    def _validate_param_storage_dtype(self) -> None:
+        """Reject settings under which ``param_storage_dtype`` would not take effect or would be cast away."""
+        if self._param_storage_dtype is None:
+            return
+        from nemo_automodel.components.distributed.config import FSDP2Config
+
+        from nemo.utils.trainer_utils import AutomodelBF16Precision
+
+        if not isinstance(self.precision_plugin, AutomodelBF16Precision):
+            # Other precision plugins either cast the whole model to one dtype (bf16-true, bf16-flash) or add an
+            # autocast on top of FSDP2's casts (bf16-mixed); the storage dtype would be lost or not honored.
+            raise ValueError(
+                "trainer.strategy.param_storage_dtype requires trainer.precision: bf16-automodel, "
+                f"got {type(self.precision_plugin).__name__}."
+            )
+        if not isinstance(self._distributed_config, FSDP2Config):
+            raise ValueError(
+                "trainer.strategy.param_storage_dtype requires an FSDP2 distributed_config: the compute-dtype cast is "
+                f"FSDP2's mixed-precision policy. Got {type(self._distributed_config).__name__}."
+            )
+        compute_dtype = getattr(self._distributed_config.mp_policy, "param_dtype", None)
+        if compute_dtype != torch.bfloat16:
+            raise ValueError(
+                "trainer.strategy.param_storage_dtype requires distributed_config.mp_policy.param_dtype=bfloat16 "
+                f"(the bf16-automodel compute dtype), got {compute_dtype}."
+            )
 
     @property
     def distributed_setup(self):
@@ -524,6 +575,7 @@ class AutomodelParallelStrategy(ModelParallelStrategy):
         self._setup_distributed()
 
         self.create_device_mesh()
+        self._validate_param_storage_dtype()
 
         # Make device mesh accessible to the LightningModule via self.device_mesh
         assert self.lightning_module is not None

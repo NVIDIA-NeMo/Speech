@@ -143,6 +143,41 @@ MoE as the LLM backbone, with Expert Parallelism across 8 GPUs:
         # tp_size: 1
         # dp_size: null  # inferred
 
+Parameter storage dtype
+^^^^^^^^^^^^^^^^^^^^^^^
+
+By default the parameters are stored in the compute dtype (bfloat16 with
+``trainer.precision: bf16-automodel``). ``trainer.strategy.param_storage_dtype``
+stores the LLM and perception parameters, and their gradients, in another dtype
+while forward and backward still run in bfloat16:
+
+.. code-block:: yaml
+
+    trainer:
+      precision: bf16-automodel
+      strategy:
+        _target_: nemo.collections.speechlm2.parts.parallel.AutomodelParallelStrategy
+        param_storage_dtype: float32
+
+Use it with optimizers that update the parameters in place without a separate
+higher-precision master copy (for example ``nemo.core.optim.muon.Muon``): with
+bfloat16 storage, small updates are lost to rounding.
+
+* Requires ``trainer.precision: bf16-automodel``, an FSDP2 ``distributed_config``
+  whose ``mp_policy.param_dtype`` is bfloat16 (the default), and more than one
+  data-parallel rank (on a single rank the LLM is not FSDP2-sharded, so nothing
+  would cast its parameters).
+  Any other precision (``bf16-true``, ``bf16-mixed``, ``bf16-flash``) or a
+  non-FSDP2 ``distributed_config`` raises an error instead of silently storing
+  bfloat16 parameters.
+* Works with ``model.perception_freeze_config``: frozen perception parameters are
+  stored in the compute dtype, trainable ones in ``param_storage_dtype``. Sharded
+  parameters keep their data- and tensor-parallel placements through the cast.
+* Applies to training only. Checkpoints keep the stored dtype; exported Hugging
+  Face checkpoints and inference loading use the dtype requested at export or load time.
+* Memory: parameters, gradients and optimizer states take the size of the storage dtype
+  (twice the bfloat16 size for float32).
+
 NeMo Automodel applies MoE-specific optimizations automatically when an MoE model
 is detected:
 
@@ -176,7 +211,13 @@ Note the differences from the SALM configuration:
   inside ``pe_encoder_config`` for an inline one,
   and under ``speaker_encoder`` for the independent speaker encoder.
   A config, bundle or exported model without the key refuses the fallback, in training and in serving.
-  The Sortformer modules after the diarization encoder of a ``ParallelExpertEncoder`` always run padded.
+* The Sortformer head after the diarization encoder of a ``ParallelExpertEncoder`` always runs sequence-packed,
+  every utterance as if it were alone in its batch, so its memory grows with the total number of frames.
+  This includes its Transformer layers with enabled adapters and attention dropout.
+  A high-resolution head (10 ms output) now gives the last output frame of an utterance shorter than the longest
+  of its batch as for a batch of one: the padded head read the padded states there, so that frame depended on
+  the batch. The Transformer layers of the head choose their attention backend like ``abs_pos`` attention (see
+  "Packed encoder sequences" below).
 
 SALMAutomodel-Specific Options
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -325,8 +366,9 @@ backend per branch, device and precision:
   any value up to ``1.0``). Without Triton it runs FlexAttention, which computes in
   float32 and has no attention dropout.
 * ``abs_pos`` and ``rope`` attention (Transformer) run variable-length
-  FlashAttention in float16 or bfloat16, with attention dropout; otherwise
-  FlexAttention, without it.
+  FlashAttention in float16 or bfloat16. Otherwise they run FlexAttention when
+  attention dropout is off, and variable-length memory-efficient attention when it
+  is on, so they keep their attention dropout in every dtype.
 * ``packed_rel_pos_attention: flex`` on a ``ConformerEncoder`` (the
   ``asr_encoder_cfg``, or the ``encoder`` of the ``diarization_model_cfg``) selects
   FlexAttention for ``rel_pos`` attention, the backend of packed runs before the

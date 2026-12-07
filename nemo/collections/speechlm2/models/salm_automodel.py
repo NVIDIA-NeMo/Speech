@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import importlib
 import re
 import warnings
 from collections import defaultdict
@@ -584,11 +585,10 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         A looped LLM with a loop schedule (e.g. Dory) runs a different number of recurrent loops at each step.
         Every training forward of the step then gets that count as ``num_loops``.
         """
-        from nemo_automodel.components.training.loop_schedule import LoopScheduled
-
         self._llm_num_loops = None
         llm = getattr(self, "llm", None)
-        if not isinstance(llm, LoopScheduled) or llm.loop_schedule is None:
+        loop_scheduled = _automodel_interface("nemo_automodel.components.training.loop_schedule", "LoopScheduled")
+        if loop_scheduled is None or not isinstance(llm, loop_scheduled) or llm.loop_schedule is None:
             return
         if self._trainer is not None:
             step = int(self.trainer.global_step)
@@ -1449,11 +1449,12 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         MoEAuxLossAutoScaler.main_loss_backward_scale = torch.tensor(1.0)
 
     def configure_optimizers(self):
-        from nemo_automodel.components.optim.hypersphere import UnitHypersphereWeights, register_hypersphere_projection
-
         ans = configure_optimizers(self)
-        if isinstance(self.llm, UnitHypersphereWeights):
+        unit_weights = _automodel_interface("nemo_automodel.components.optim.hypersphere", "UnitHypersphereWeights")
+        if unit_weights is not None and isinstance(self.llm, unit_weights):
             # nGPT-style LLMs keep these weights at unit norm: every optimizer step ends by projecting them back.
+            from nemo_automodel.components.optim.hypersphere import register_hypersphere_projection
+
             register_hypersphere_projection(ans["optimizer"], self.llm)
         return ans
 
@@ -1935,3 +1936,14 @@ def _llm_is_fsdp2_sharded(device_mesh) -> bool:
     from nemo_automodel.components.distributed.fsdp2 import fsdp2_sharding_enabled
 
     return fsdp2_sharding_enabled(device_mesh)
+
+
+def _automodel_interface(module: str, name: str) -> type | None:
+    """Return an optional NeMo Automodel interface class, or ``None`` if the installed Automodel predates it.
+
+    An LLM can only implement an interface that its Automodel version has, so ``None`` means no LLM needs it.
+    """
+    try:
+        return getattr(importlib.import_module(module), name)
+    except (ImportError, AttributeError):
+        return None

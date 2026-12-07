@@ -254,11 +254,10 @@ stragglers.
 
 ``SALMAutomodel`` also supports two optional NeMo Automodel interfaces of the LLM. Other LLMs are unaffected.
 
-* A looped LLM with a loop schedule (``LoopScheduled``, e.g. Dory with ``loop_schedule`` set) runs a different
-  number of recurrent loops at each training step. ``SALMAutomodel`` gets the count for each step, passes it to
-  the training forward, and logs it as ``num_loops``.
-* An LLM whose weights must keep unit norm (``UnitHypersphereWeights``, e.g. nGPT models) gets those weights
-  rescaled to unit norm after every optimizer step.
+* Looped LLMs (``LoopScheduled``, e.g. Dory): the LLM's ``loop_schedule`` sets how many recurrent loops each
+  training step runs. The ``num_loops`` metric reports that number.
+* LLMs whose weights must keep unit norm (``UnitHypersphereWeights``, e.g. nGPT models): those weights keep unit
+  norm throughout training.
 
 **MoE training:**
 

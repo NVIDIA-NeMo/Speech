@@ -504,6 +504,18 @@ in Python or, for a model attribute, through ``optim_param_groups``:
                 use_muon: false
                 weight_decay: 0.0
 
+The step runs in its multi-tensor form by default (``foreach: true``):
+one batched Newton-Schulz iteration per matrix shape,
+faster, with transient memory for the stacked matrices of the largest shape group.
+``foreach: false`` selects the per-parameter loop, which computes the same update up to bfloat16 rounding.
+For a step captured in a CUDA graph or compiled with ``torch.compile``,
+pass the learning rate as a one-element tensor on the device and set ``capturable: true``.
+
+.. code-block:: python
+
+    # a step to be captured in a CUDA graph: the schedule fills the tensor learning rate in place
+    optimizer = Muon(model.parameters(), lr=torch.tensor(0.02, device="cuda"), capturable=True)
+
 Optimizer Params
 ~~~~~~~~~~~~~~~~
 
@@ -837,13 +849,16 @@ Profiling
 NeMo offers users two options for profiling: Nsys and CUDA memory profiling. These two options allow users
 to debug performance issues as well as memory issues such as memory leaks.
 
+``start_step`` and ``end_step`` are training batch numbers, counted from the start of training across epochs and
+resumes. Each gradient accumulation micro-batch counts as one batch. Both ends are inclusive.
+
 To enable Nsys profiling, add the following options to the model config:
 
 .. code-block:: yaml
 
     nsys_profile: False
-        start_step: 10  # Global batch to start profiling
-        end_step: 10 # Global batch to end profiling
+        start_step: 10  # First training batch to profile
+        end_step: 10 # Last training batch to profile
         ranks: [0] # Global rank IDs to profile
         gen_shape: False # Generate model and kernel details including input shapes
 
@@ -863,8 +878,8 @@ To enable CUDA memory profiling, add the following options to the model config:
 
     memory_profile:
         enabled: True
-        start_step: 10  # Global batch to start profiling
-        end_step: 10 # Global batch to end profiling
+        start_step: 10  # First training batch to profile
+        end_step: 10 # Last training batch to profile
         rank: 0 # Global rank ID to profile
         output_path: None # Path to store the profile output file
 

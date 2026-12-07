@@ -217,6 +217,11 @@ trainer:
     activation_checkpointing_llm: false
     activation_checkpointing_perception: false
 
+    # --- Parameter storage dtype ---
+    # Store parameters (and gradients) in this dtype, e.g. float32, while compute stays in bf16. Requires
+    # trainer.precision: bf16-automodel and an FSDP2 distributed_config. null stores them in bf16.
+    param_storage_dtype: null
+
     # --- FSDP2 distributed config (plain dict, resolved to FSDP2Config automatically) ---
     # distributed_config:
     #   sequence_parallel: false       # Enable sequence parallelism (requires tp_size > 1)

@@ -65,6 +65,17 @@ def test_formal_review_rubric_is_inert_and_uses_formal_submission() -> None:
     assert "Never approve an incomplete" in rubric
 
 
+def test_findings_only_review_can_be_approved_under_existing_guardrails() -> None:
+    rubric = " ".join((ROOT / ".claude/skills/nemo-speech-pr-review/SKILL.md").read_text().split())
+    assert "Never approve an incomplete review." in rubric
+    assert "A findings-only follow-up that verifies the earlier findings is not an incomplete review." in rubric
+    assert "It may be approved under the remaining approval guardrails." in rubric
+    assert "A full review is not required solely because the follow-up is findings-only." in rubric
+    assert "A completed findings-only follow-up satisfies the completeness requirement." in rubric
+    assert "**Approve** only when the review is complete, nothing blocks" in rubric
+    assert "no severe change applies, and no maintainer decision is needed for this author's tier." in rubric
+
+
 def test_review_redirect_workflow_has_no_other_execution_or_permissions() -> None:
     workflow = yaml.safe_load((ROOT / ".github/workflows/claude-review.yml").read_text())
     assert workflow["permissions"] == {}

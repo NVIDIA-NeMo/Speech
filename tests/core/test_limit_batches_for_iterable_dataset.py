@@ -86,11 +86,20 @@ def test_sized_iterable_int_limit_is_kept():
 
 @pytest.mark.unit
 @pytest.mark.parametrize("dataset_cls", [_UnsizedIterableDataset, _NotImplementedLenIterableDataset])
-@pytest.mark.parametrize("limit", [1.0, 0.5, 3])
+@pytest.mark.parametrize("limit", [1.0, 3])
 def test_unsized_iterable_limit_is_kept(dataset_cls, limit):
     trainer = _set_limit(dataset_cls(), batch_size=None, limit_train_batches=limit)
     assert trainer.limit_train_batches == limit
     assert type(trainer.limit_train_batches) is type(limit)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("dataset_cls", [_UnsizedIterableDataset, _NotImplementedLenIterableDataset])
+@pytest.mark.parametrize("stage", ["train", "val"])
+def test_unsized_iterable_fractional_limit_raises(dataset_cls, stage):
+    # Lightning only accepts 1.0 or an int for an IterableDataset without a length.
+    with pytest.raises(ValueError, match=f"limit_{stage}_batches=0.5 is a fraction"):
+        _set_limit(dataset_cls(), batch_size=None, stage=stage, **{f"limit_{stage}_batches": 0.5})
 
 
 @pytest.mark.unit

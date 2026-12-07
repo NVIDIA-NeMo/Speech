@@ -501,20 +501,23 @@ class TestEncDecCTCModel:
             enable_checkpointing=False,
         )
         asr_model.set_trainer(trainer)
-
-        asr_model.setup_training_data(
-            DictConfig(
-                {
-                    'use_lhotse': True,
-                    'cuts_path': str(cuts_path),
-                    'force_iterable_dataset': True,
-                    'batch_size': 2,
-                    'num_workers': 0,
-                    'shuffle': True,
-                    'labels': list(asr_model.decoder.vocabulary),
-                }
-            )
+        config = DictConfig(
+            {
+                'use_lhotse': True,
+                'cuts_path': str(cuts_path),
+                'force_iterable_dataset': True,
+                'batch_size': 2,
+                'num_workers': 0,
+                'shuffle': True,
+                'labels': list(asr_model.decoder.vocabulary),
+            }
         )
+        if limit_train_batches != 1.0:  # Lightning can't take a fraction of an unknown epoch length.
+            with pytest.raises(ValueError, match="limit_train_batches=0.5 is a fraction"):
+                asr_model.setup_training_data(config)
+            return
+
+        asr_model.setup_training_data(config)
 
         assert isinstance(asr_model._train_dl.dataset, torch.utils.data.IterableDataset)
         assert trainer.limit_train_batches == limit_train_batches

@@ -12,13 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn as nn
 from omegaconf import OmegaConf
 
 from nemo.collections.asr.modules.transformer_encoder import StreamingTransformerEncoder
-from nemo.collections.asr.parts.mixins.language_conditioned_model import LanguageConditionedModelMixin
+from nemo.collections.asr.parts.mixins.language_conditioned_model import (
+    LanguageConditionedModelMixin,
+    _language_prompt_dataset_options,
+    _LanguagePromptIndexDataset,
+)
 from nemo.collections.asr.parts.mixins.language_conditioning import LanguageConditioningMixin
 
 
@@ -164,3 +170,53 @@ class TestLanguageConditionedModelMixin:
         model.set_inference_language_prompt(None)
         with pytest.raises(ValueError, match="no language conditioning"):
             model.set_inference_language_prompt('en')
+
+
+class TestLanguagePromptOptions:
+    @pytest.mark.unit
+    def test_defaults_use_the_utterance_language(self):
+        assert _language_prompt_dataset_options({}) == {
+            'default_prompt_mode': 'langID',
+            'unified_auto_ratio': 0.5,
+            'prompt_mode_field': 'language_prompt_mode',
+        }
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("mode, dataset_mode", [('language', 'langID'), ('auto', 'auto'), ('mixed', 'unified')])
+    def test_modes_translate_to_the_dataset(self, mode, dataset_mode):
+        options = _language_prompt_dataset_options(
+            {'language_prompt_mode': mode, 'auto_language_prompt_prob': 0.15, 'language_prompt_mode_field': 'tag'}
+        )
+        assert options == {'default_prompt_mode': dataset_mode, 'unified_auto_ratio': 0.15, 'prompt_mode_field': 'tag'}
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "config, match",
+        [
+            ({'default_prompt_mode': 'langID'}, "default_prompt_mode -> language_prompt_mode"),
+            ({'unified_auto_ratio': 0.1}, "unified_auto_ratio -> auto_language_prompt_prob"),
+            ({'prompt_mode_field': 'x'}, "prompt_mode_field -> language_prompt_mode_field"),
+            ({'language_prompt_mode': 'langID'}, "must be one of"),
+            ({'auto_language_prompt_prob': 1.5}, r"must be in \[0, 1\]"),
+        ],
+    )
+    def test_invalid_options_raise(self, config, match):
+        with pytest.raises(ValueError, match=match):
+            _language_prompt_dataset_options(config)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("tag, dataset_mode", [(None, 'unified'), ('language', 'langID'), ('auto', 'auto')])
+    def test_cut_tag_overrides_the_mode(self, tag, dataset_mode):
+        dataset = _LanguagePromptIndexDataset.__new__(_LanguagePromptIndexDataset)
+        dataset.prompt_mode_field = 'language_prompt_mode'
+        dataset.default_prompt_mode = 'unified'
+        cut = SimpleNamespace(id='cut', custom=None if tag is None else {'language_prompt_mode': tag})
+        assert dataset._get_prompt_mode(cut) == dataset_mode
+
+    @pytest.mark.unit
+    def test_unknown_cut_tag_raises(self):
+        dataset = _LanguagePromptIndexDataset.__new__(_LanguagePromptIndexDataset)
+        dataset.prompt_mode_field = 'language_prompt_mode'
+        dataset.default_prompt_mode = 'unified'
+        with pytest.raises(ValueError, match="cut tag 'language_prompt_mode' of 'cut'"):
+            dataset._get_prompt_mode(SimpleNamespace(id='cut', custom={'language_prompt_mode': 'langID'}))

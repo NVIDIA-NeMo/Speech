@@ -151,19 +151,21 @@ model:
     tarred_audio_filepaths: null
     bucket_buffer_size: 10000
     shuffle_buffer_size: 10000
-    # Language prompt per utterance, overridable per data source with Lhotse input_cfg tags ({prompt_mode: ...}):
-    #   langID: the utterance language; auto: always 'auto' (e.g. code-switching data);
-    #   unified: 'auto' with probability unified_auto_ratio, else the utterance language.
-    prompt_mode_field: prompt_mode
-    default_prompt_mode: unified
-    unified_auto_ratio: 0.15
+    # Language prompt of each utterance:
+    #   language: the utterance language (default); auto: always 'auto' (e.g. code-switching data);
+    #   mixed: 'auto' with probability auto_language_prompt_prob (language dropout), else the utterance language.
+    # A data source can override it with a Lhotse input_cfg tag named by language_prompt_mode_field,
+    # e.g. tags: {language_prompt_mode: auto}.
+    language_prompt_mode: mixed
+    auto_language_prompt_prob: 0.15
+    language_prompt_mode_field: language_prompt_mode
 
   validation_ds:
     manifest_filepath: ???
     sample_rate: ${model.sample_rate}
     use_lhotse: true
     lang_field: target_lang
-    default_prompt_mode: langID
+    language_prompt_mode: language
     batch_size: 16
     shuffle: false
     use_start_end_token: false
@@ -176,7 +178,7 @@ model:
     sample_rate: ${model.sample_rate}
     use_lhotse: true
     lang_field: target_lang
-    default_prompt_mode: langID
+    language_prompt_mode: language
     batch_size: 16
     shuffle: false
     use_start_end_token: false

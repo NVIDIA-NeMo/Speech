@@ -26,6 +26,13 @@ from nemo.utils import logging
 __all__ = ['LanguageConditionedModelMixin']
 
 _LHOTSE_DATA_SOURCE_KEYS = ('manifest_filepath', 'cuts_path', 'shar_path', 'input_cfg')
+# Language prompt modes and the names LhotseSpeechToTextBpeDatasetWithPromptIndex uses for them.
+_LANGUAGE_PROMPT_MODES = {'language': 'langID', 'auto': 'auto', 'mixed': 'unified'}
+_DATASET_LANGUAGE_PROMPT_KEYS = {
+    'default_prompt_mode': 'language_prompt_mode',
+    'unified_auto_ratio': 'auto_language_prompt_prob',
+    'prompt_mode_field': 'language_prompt_mode_field',
+}
 
 
 class LanguageConditionedModelMixin:
@@ -37,8 +44,14 @@ class LanguageConditionedModelMixin:
     - ``model_defaults.language_dictionary``, the mapping from language names (``"en-US"``, ``"en"``,
       ``"auto"``, ...) to rows. Its ``"auto"`` entry must be the encoder's ``auto_language_id``.
     - The Lhotse dataloaders, which attach one row per utterance to every batch with
-      :class:`LhotseSpeechToTextBpeDatasetWithPromptIndex`. The dataloader config chooses how
-      (``default_prompt_mode``, ``unified_auto_ratio``, ``lang_field``).
+      :class:`LhotseSpeechToTextBpeDatasetWithPromptIndex`. The dataloader config chooses the language prompt
+      of each utterance:
+
+      - ``lang_field``: the manifest field with the utterance language.
+      - ``language_prompt_mode``: ``language`` (the utterance language), ``auto`` (always ``"auto"``) or
+        ``mixed`` (``"auto"`` with probability ``auto_language_prompt_prob``, else the utterance language).
+      - ``language_prompt_mode_field``: the cut tag that overrides ``language_prompt_mode`` per data source,
+        for example ``tags: {language_prompt_mode: auto}`` in a Lhotse ``input_cfg``.
     - :meth:`set_inference_language_prompt`, the language used where a batch names none: cache-aware
       streaming, export, and transcription of inputs without a language.
 
@@ -104,6 +117,7 @@ class LanguageConditionedModelMixin:
         dataset_config = (
             OmegaConf.to_container(config, resolve=True) if isinstance(config, DictConfig) else dict(config)
         )
+        dataset_config.update(_language_prompt_dataset_options(dataset_config))
         dataset_config['prompt_dictionary'] = language_dictionary
         dataset_config['num_prompts'] = int(self.cfg.encoder.num_languages)
         do_transcribe = config.get("do_transcribe", False)
@@ -112,7 +126,7 @@ class LanguageConditionedModelMixin:
             # During transcription the model may still be on the CPU; take the ranks from the config.
             global_rank=config.get("global_rank") if do_transcribe else self.global_rank,
             world_size=config.get("world_size") if do_transcribe else self.world_size,
-            dataset=LhotseSpeechToTextBpeDatasetWithPromptIndex(tokenizer=self.tokenizer, cfg=dataset_config),
+            dataset=_LanguagePromptIndexDataset(tokenizer=self.tokenizer, cfg=dataset_config),
             tokenizer=self.tokenizer,
         )
 
@@ -142,9 +156,8 @@ class LanguageConditionedModelMixin:
             'pin_memory': True,
             'channel_selector': config.get('channel_selector', None),
             'use_start_end_token': validation_ds.get('use_start_end_token', False),
-            # "langID" always uses the utterance's language; the training default "unified" would replace it
-            # with "auto" at random.
-            'default_prompt_mode': 'langID',
+            # The training default "mixed" would replace the utterance language with "auto" at random.
+            'language_prompt_mode': 'language',
             'target_lang': config.get('target_lang'),
             'default_lang': getattr(self, '_inference_language_prompt', None) or AUTO_PROMPT_LANGUAGE,
             'lang_field': config.get('lang_field', 'lang'),
@@ -225,3 +238,37 @@ def _read_language_dictionary(cfg) -> Dict[str, int]:
             f"got {dictionary.get(AUTO_PROMPT_LANGUAGE)}."
         )
     return dictionary
+
+
+def _language_prompt_dataset_options(config: Dict) -> Dict:
+    """Translate the language prompt options of a dataloader config to the prompt-index dataset's options."""
+    legacy = {key: new for key, new in _DATASET_LANGUAGE_PROMPT_KEYS.items() if key in config}
+    if legacy:
+        renames = ', '.join(f"{key} -> {new}" for key, new in legacy.items())
+        raise ValueError(f"Language-conditioned models name the language prompt options differently: {renames}.")
+    auto_prob = float(config.get('auto_language_prompt_prob', 0.5))
+    if not 0.0 <= auto_prob <= 1.0:
+        raise ValueError(f"auto_language_prompt_prob must be in [0, 1], got {auto_prob}.")
+    return {
+        'default_prompt_mode': _dataset_language_prompt_mode(
+            config.get('language_prompt_mode', 'language'), 'language_prompt_mode'
+        ),
+        'unified_auto_ratio': auto_prob,
+        'prompt_mode_field': config.get('language_prompt_mode_field', 'language_prompt_mode'),
+    }
+
+
+def _dataset_language_prompt_mode(mode: str, source: str) -> str:
+    if mode not in _LANGUAGE_PROMPT_MODES:
+        raise ValueError(f"{source} must be one of {list(_LANGUAGE_PROMPT_MODES)}, got '{mode}'.")
+    return _LANGUAGE_PROMPT_MODES[mode]
+
+
+class _LanguagePromptIndexDataset(LhotseSpeechToTextBpeDatasetWithPromptIndex):
+    """The prompt-index dataset with the language prompt mode names, also in per-cut tags."""
+
+    def _get_prompt_mode(self, cut) -> str:
+        mode = cut.custom.get(self.prompt_mode_field) if cut.custom is not None else None
+        if mode is None:
+            return self.default_prompt_mode
+        return _dataset_language_prompt_mode(mode, f"The cut tag '{self.prompt_mode_field}' of '{cut.id}'")

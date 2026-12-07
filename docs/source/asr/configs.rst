@@ -1359,15 +1359,26 @@ and a manifest field with the language (``lang_field``):
     train_ds:
       use_lhotse: true
       lang_field: target_lang
-      default_prompt_mode: unified    # langID | auto | unified, see the RNN-T prompt model
-      unified_auto_ratio: 0.15        # share of utterances trained with the auto prompt
+      language_prompt_mode: mixed     # language | auto | mixed
+      auto_language_prompt_prob: 0.15 # mixed only: probability of the auto prompt (language dropout)
     validation_ds:
       use_lhotse: true
       lang_field: target_lang
-      default_prompt_mode: langID
+      language_prompt_mode: language
     encoder:
       num_languages: 128
       auto_language_id: 101
+
+``language_prompt_mode`` selects the language prompt of each utterance:
+
+- ``language`` (default): the utterance language;
+- ``auto``: always the language-agnostic ``auto`` prompt, for example for code-switching data;
+- ``mixed``: ``auto`` with probability ``auto_language_prompt_prob`` (0.5 by default), otherwise the
+  utterance language, so one model learns both prompted and language-agnostic decoding.
+
+A data source can override the mode with a Lhotse ``input_cfg`` tag, named by
+``language_prompt_mode_field`` (default ``language_prompt_mode``), for example
+``tags: {language_prompt_mode: auto}``. Transcription always uses ``language``.
 
 Quote the language keys in YAML: YAML 1.1 reads a bare ``no`` (Norwegian) as the boolean ``false``,
 which the model rejects.

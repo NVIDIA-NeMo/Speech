@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import copy
+import json
 import os
 import tempfile
 from types import SimpleNamespace
@@ -290,6 +291,46 @@ class TestEncDecUnifiedRNNTBPEModel:
         cfg.train_ds = {'manifest_filepath': 'train.json', 'use_lhotse': False, 'batch_size': 2, 'shuffle': False}
         with pytest.raises(ValueError, match="use_lhotse=true"):
             EncDecUnifiedRNNTBPEModel(cfg=cfg)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "options, expected_ids",
+        [
+            ({'language_prompt_mode': 'language'}, [0, 2, 0, 2]),
+            ({'language_prompt_mode': 'auto'}, [5, 5, 5, 5]),
+            ({'language_prompt_mode': 'mixed', 'auto_language_prompt_prob': 1.0}, [5, 5, 5, 5]),
+            ({'language_prompt_mode': 'mixed', 'auto_language_prompt_prob': 0.0}, [0, 2, 0, 2]),
+        ],
+    )
+    def test_language_prompt_mode_in_lhotse_batches(self, test_data_dir, tmp_path, options, expected_ids):
+        with open(os.path.join(test_data_dir, "asr", "an4_val.json")) as f:
+            entries = [json.loads(line) for line in f][:4]
+        manifest = tmp_path / "manifest.json"
+        with open(manifest, "w") as f:
+            for i, entry in enumerate(entries):
+                entry['audio_filepath'] = os.path.join(
+                    test_data_dir, entry['audio_filepath'].removeprefix('tests/data/')
+                )
+                entry['target_lang'] = ['en-US', 'de'][i % 2]
+                f.write(json.dumps(entry) + "\n")
+        cfg = _config(test_data_dir, language=True)
+        model = EncDecUnifiedRNNTBPEModel(cfg=cfg)
+        dataloader = model._setup_dataloader_from_config(
+            DictConfig(
+                {
+                    'manifest_filepath': str(manifest),
+                    'use_lhotse': True,
+                    'lang_field': 'target_lang',
+                    'sample_rate': 16000,
+                    'batch_size': 4,
+                    'shuffle': False,
+                    'num_workers': 0,
+                    **options,
+                }
+            )
+        )
+        batch = next(iter(dataloader))
+        assert batch[4].tolist() == expected_ids
 
     @pytest.mark.unit
     def test_lhotse_split_without_data_has_no_dataloader(self, test_data_dir):

@@ -597,6 +597,10 @@ Perception Module
 - **conv_context_size**: Context type for convolutions ("causal" or "regular")
 - **n_layers**: Number of encoder layers
 - **d_model**: Model dimension size
+- **normalize_output** (``AudioPerceptionModule``, default ``false``): L2-normalize every output
+  embedding to unit length, so each element lies in ``[-1, 1]``. Use it with LLMs whose input
+  embedding rows have unit norm, such as nGPT models, so that audio and text embeddings have the
+  same scale. It depends on the input only and has no learned or stored parameters.
 
 Data Parameters
 ^^^^^^^^^^^^^^^

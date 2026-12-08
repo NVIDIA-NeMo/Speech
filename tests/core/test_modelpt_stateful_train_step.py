@@ -30,7 +30,8 @@ from lightning.pytorch.utilities.exceptions import MisconfigurationException
 from omegaconf import OmegaConf
 from torchdata.stateful_dataloader import StatefulDataLoader
 
-from nemo.core.classes.modelPT import ModelPT, _has_stateful_dataloader
+from nemo.core.classes.modelPT import ModelPT
+from nemo.core.utils.lightning_utils import StatefulTrainStepCallback, _has_stateful_dataloader
 from nemo.utils.callbacks.preemption import PreemptionCallback
 from nemo.utils.exp_manager import StatelessTimer
 
@@ -123,6 +124,13 @@ def test_resume_continues_at_next_batch(tmp_path):
 
 
 @pytest.mark.unit
+def test_exp_manager_callback_on_top_of_modelpt_setup(tmp_path):
+    fit_kwargs = lambda: dict(callbacks=[StatefulTrainStepCallback()])
+    full, resumed = _fit_and_resume(tmp_path, lambda: _TinyModel(_stateful()), fit_kwargs=fit_kwargs)
+    assert resumed == full[SPLIT:]
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("step", ["batch_only", "batch_nb"])
 def test_batch_hooks_without_batch_idx_name(tmp_path, step):
     full, resumed = _fit_and_resume(tmp_path, lambda: _TinyModel(_stateful(), step=step))
@@ -173,6 +181,21 @@ def test_final_partial_accumulation_gets_an_optimizer_step(num_batches, max_epoc
         seen[name] = (model.calls, model.batch_end_ids, model.trainer.global_step)
     assert seen["stateful"] == seen["plain"]
     assert seen["stateful"][2] == max_epochs * -(-num_batches // accumulate)
+
+
+@pytest.mark.unit
+def test_final_partial_accumulation_with_exp_manager_callback():
+    # ModelPT and the callback both ask to read ahead; it happens once per batch.
+    seen = {}
+    for name, make_dl, callbacks in (
+        ("stateful", _stateful, [StatefulTrainStepCallback()]),
+        ("plain", _plain, []),
+    ):
+        model = _TinyModel(make_dl(5 * BATCH_SIZE))
+        _fit(model, None, callbacks=callbacks + [_BatchEndIds(model)], max_epochs=1, accumulate_grad_batches=3)
+        seen[name] = (model.calls, model.batch_end_ids, model.trainer.global_step)
+    assert seen["stateful"] == seen["plain"]
+    assert seen["stateful"][2] == 2
 
 
 @pytest.mark.unit
@@ -311,6 +334,28 @@ def test_log_epoch_mean_before_the_batch_is_read_requires_batch_size():
     model.on_train_batch_start = lambda batch, batch_idx: model.log('early', 1.0, on_epoch=True)
     with pytest.raises(MisconfigurationException, match="Pass batch_size= explicitly"):
         _fit(model, None, max_steps=2)
+
+
+@pytest.mark.unit
+def test_adapter_removal_also_restores_log():
+    model = _fit(_TinyModel(_stateful()), None, max_steps=1)
+    assert 'log' in model.__dict__
+    _fit(model, None, max_steps=1, train_dataloaders=_plain())
+    assert 'log' not in model.__dict__
+
+
+class _EpochEndLogger(pl.Callback):
+    def on_train_epoch_end(self, trainer, pl_module):
+        self.log('cb_w', pl_module.w.detach().sum())
+
+
+@pytest.mark.unit
+def test_callback_log_works_with_and_after_the_adapter():
+    model = _TinyModel(_stateful(n=4))
+    _fit(model, None, max_epochs=1, callbacks=[_EpochEndLogger()])
+    assert 'cb_w' in model.trainer.callback_metrics
+    _fit(model, None, max_epochs=1, callbacks=[_EpochEndLogger()], train_dataloaders=_plain(n=4))
+    assert 'cb_w' in model.trainer.callback_metrics
 
 
 class _DataModule(pl.LightningDataModule):

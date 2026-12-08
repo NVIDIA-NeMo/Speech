@@ -318,10 +318,10 @@ class LhotseDataLoadingConfig:
     # The first K examples will actually be read and then discarded, incurring the IO cost, due to
     # our support of object stores and gzipped files that generally don't have indexes of byte offsets per line.
     slice_length: Optional[int] = None
-    # Forwarded to ``CutSet.from_file(path, indexed=...)`` for plain JSONL ``cuts_path`` inputs.
-    # ``None`` = lhotse auto-detect (uses .idx if present, falls back to streaming).
-    # ``True`` = require indexed reads (errors if .idx is missing).
-    # ``False`` = streaming reads only.
+    # Read every source through its pre-built ``.idx`` index (O(1) random access, exact resume).
+    # Cascades to nested ``input_cfg`` entries. ``False`` = stream.
+    # ``None`` (unset) = ``True`` with ``use_stateful_dataloader``; otherwise auto-detected per source
+    #   (a ``lhotse`` ``cuts_path`` uses its .idx if present, other types stream).
     indexed: Optional[bool] = None
     # When set, ``.idx`` sidecars are read from a mirror under this root that
     # preserves the data files' directory structure (URL schemes are stripped,
@@ -810,6 +810,8 @@ def get_lhotse_dataloader_from_multi_config(
         try:
             expanded_config = make_structured_with_schema_warnings(config)
             for k, v in shared_opts.items():
+                if k == "indexed" and v is None:
+                    continue  # unset at the top level: keep the sub-config's own value
                 expanded_config[k] = v
             s, t = get_lhotse_sampler_from_config(
                 config=expanded_config, global_rank=global_rank, world_size=world_size, tokenizer=tokenizer
@@ -994,7 +996,10 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
         if config.use_stateful_dataloader and _sets_max_open_streams(config.noise_path):
             raise ValueError(_STATEFUL_NOISE_BLEND_ERROR)
         noise = guess_parse_cutset(
-            config.noise_path, shard_seed=noise_shard_seed, force_finite=config.use_stateful_dataloader
+            config.noise_path,
+            shard_seed=noise_shard_seed,
+            force_finite=config.use_stateful_dataloader,
+            use_stateful_dataloader=config.use_stateful_dataloader,
         )
         if config.use_stateful_dataloader and _has_multiplexer(noise):
             raise ValueError(_STATEFUL_NOISE_BLEND_ERROR)

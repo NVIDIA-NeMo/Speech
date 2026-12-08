@@ -47,13 +47,7 @@ def configure_optimizers(model: LightningModule):
     * (optional) ``lr_scheduler`` with hydra-style ``_target_`` pointing to LR scheduler class,
         and the remaining options passed directly to its ``__init__`` method.
 
-    * (optional) ``lr_multipliers``: a mapping of regex pattern -> float. Parameters whose names
-        match a pattern are placed in their own optimizer parameter group with
-        ``lr = optimizer.lr * multiplier``. Useful when submodules need different rates -- e.g.
-        adapting a speech encoder to a new acoustic condition wants a larger step than the LoRA
-        adapters on a frozen LLM. Patterns are tried in order; the first match wins, and anything
-        unmatched stays at the base LR. A pattern may instead map to ``{lr_multiplier: float,
-        weight_decay: float}`` (either key optional) to also override that group's weight decay.
+    * (optional) ``lr_multipliers``: per-parameter learning rate and weight decay. See :func:`build_param_groups`.
 
     Returns:
         PyTorch Lightning Trainer-compatible dict with structure::
@@ -102,8 +96,8 @@ def configure_optimizers_exclude_norm_from_wd(model: LightningModule):
     * (optional) ``freeze_params`` with a list of regex patterns for identifying frozen parameters.
     * (optional) ``prevent_freeze_params`` with a list of regex patterns for keeping specific parameters trainable.
     * (optional) ``lr_scheduler`` with hydra-style ``_target_`` pointing to LR scheduler class.
-
-    ``lr_multipliers`` is not supported here and raises ``ValueError``.
+    * (optional) ``lr_multipliers``: per-parameter learning rate and weight decay. See :func:`build_param_groups`.
+      Normalization and bias parameters still get no weight decay.
 
     Returns:
         PyTorch Lightning Trainer-compatible dict with structure::
@@ -115,12 +109,6 @@ def configure_optimizers_exclude_norm_from_wd(model: LightningModule):
     """
     assert hasattr(model, "cfg"), "Expected `model.cfg` attribute to exist."
     assert "optimizer" in model.cfg, "Expected `model.cfg` to contain 'optimizer' configuration."
-    if model.cfg.get("lr_multipliers", None):
-        raise ValueError(
-            "lr_multipliers cannot be combined with excluding normalization and bias parameters from weight decay "
-            "(exclude_norm_from_wd); set exclude_norm_from_wd: false to use lr_multipliers."
-        )
-
     # 1. Identify trainable parameters using the standard freezing logic
     trainable_params_gen = freeze_and_subset(
         model.named_parameters(),
@@ -137,17 +125,15 @@ def configure_optimizers_exclude_norm_from_wd(model: LightningModule):
 
     decay_group = []
     no_decay_group = []
-    no_decay_names = []
     total_trainable_layers = 0
 
     for name, param in model.named_parameters():
         if id(param) in trainable_param_ids:
             total_trainable_layers += 1
             if any(nd in name.lower() for nd in no_decay_keywords):
-                no_decay_group.append(param)
-                no_decay_names.append(name)
+                no_decay_group.append((name, param))
             else:
-                decay_group.append(param)
+                decay_group.append((name, param))
 
     # Logging audit trail
     logging.info("=" * 70)
@@ -158,12 +144,12 @@ def configure_optimizers_exclude_norm_from_wd(model: LightningModule):
         f"REGULARIZATION: Applying weight_decay={model.cfg.optimizer.get('weight_decay', 0.1)} "
         f"to {len(decay_group)} weight layers."
     )
-    logging.info(f"STABILITY: Excluding {len(no_decay_names)} Normalization and Bias layers from weight decay.")
+    logging.info(f"STABILITY: Excluding {len(no_decay_group)} Normalization and Bias layers from weight decay.")
 
-    for n in no_decay_names[:10]:
+    for n, _ in no_decay_group[:10]:
         logging.info(f"  [WD=0.0] -> {n}")
-    if len(no_decay_names) > 10:
-        logging.info(f"  ... (+ {len(no_decay_names) - 10} additional normalization/bias layers)")
+    if len(no_decay_group) > 10:
+        logging.info(f"  ... (+ {len(no_decay_group) - 10} additional normalization/bias layers)")
     logging.info("=" * 70)
 
     # 3. Parameter Grouping
@@ -171,10 +157,18 @@ def configure_optimizers_exclude_norm_from_wd(model: LightningModule):
     # Hydra's instantiate will fail if we pass grouped dicts to the main positional argument
     # but weight_decay is also defined in model.cfg.optimizer.
     base_wd = model.cfg.optimizer.get("weight_decay", 0.01)
-    optim_groups = [
-        {"params": decay_group, "weight_decay": base_wd},
-        {"params": no_decay_group, "weight_decay": 0.0},
-    ]
+    lr_multipliers = model.cfg.get("lr_multipliers", None)
+    if lr_multipliers:
+        base_lr = float(model.cfg.optimizer["lr"])
+        decay_groups = build_param_groups(decay_group, lr_multipliers, base_lr)
+        no_decay_groups = build_param_groups(no_decay_group, lr_multipliers, base_lr)
+        optim_groups = [{"weight_decay": base_wd, **g} for g in decay_groups]
+        optim_groups += [{**g, "weight_decay": 0.0} for g in no_decay_groups]
+    else:
+        optim_groups = [
+            {"params": [p for _, p in decay_group], "weight_decay": base_wd},
+            {"params": [p for _, p in no_decay_group], "weight_decay": 0.0},
+        ]
 
     # 4. Instantiate via Hydra
     optimizer = safe_instantiate(
@@ -196,15 +190,17 @@ def build_param_groups(
     base_lr: float,
 ) -> list[dict]:
     """
-    Split trainable parameters into optimizer groups with per-group learning rates and weight decay.
+    Give parameters a different learning rate or weight decay, chosen by name.
 
     Args:
         named_parameters: ``(name, parameter)`` pairs for the trainable parameters.
-        lr_multipliers: mapping of regex pattern -> multiplier applied to ``base_lr``, or -> a mapping
-            ``{lr_multiplier: float, weight_decay: float}`` (either key optional) that also overrides the
-            group's weight decay. The first matching pattern wins; unmatched parameters keep ``base_lr``
-            and the optimizer's weight decay. A missing or ``None`` weight decay keeps the optimizer's value.
-        base_lr: the optimizer's configured learning rate.
+        lr_multipliers: maps a regex on the parameter name to either a number or a mapping.
+            A number multiplies the learning rate: ``{"^perception\\.": 3.0}``.
+            A mapping can also set weight decay: ``{"^perception\\.": {lr_multiplier: 3.0, weight_decay: 0.0}}``.
+            Both keys are optional. Without ``lr_multiplier`` the learning rate is unchanged. Without
+            ``weight_decay`` the optimizer's value is used. The first matching regex wins. Parameters that match
+            no regex use the optimizer's settings.
+        base_lr: the optimizer's learning rate.
 
     Returns:
         A list of parameter-group dicts suitable for a PyTorch optimizer.

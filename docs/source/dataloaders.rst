@@ -350,7 +350,7 @@ The PyTorch Lightning ``trainer`` related arguments:
     because Lhotse makes the dataloader infinite, so we'd never go past epoch 0. This approach guarantees
     we will never hang the training because the dataloader in some node has less mini-batches than the others
     in some epochs. The value provided here will be the effective length of each "pseudo-epoch" after which we'll
-    trigger the validation loop.
+    trigger the validation loop. With ``use_stateful_dataloader: true``, the stream continues across pseudo-epochs.
 * ``max_steps`` is the total number of steps we expect to be training for. It is required for the same reason as ``limit_train_batches``; since we'd never go past epoch 0, the training would have never finished.
 
 Some other Lhotse related arguments we support:
@@ -1308,6 +1308,8 @@ resume:
   position 0);
 * ``set_epoch`` is a no-op while restored state is pending, so the resumed run
   continues the same epoch instead of starting a new one;
+* later epochs match an uninterrupted run, whether they end naturally or at
+  ``limit_train_batches``;
 * ``num_workers`` and ``world_size`` must match between save and restore (a
   hard requirement of ``StatefulDataLoader``).
 

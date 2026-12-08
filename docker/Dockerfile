@@ -60,7 +60,8 @@ ENV PATH="/root/.local/bin:${VIRTUAL_ENV}/bin:${PATH}"
 
 RUN <<"EOF" bash -ex
 apt-get update
-apt-get install -y --only-upgrade --no-install-recommends \
+apt-get install -y --only-upgrade --no-install-recommends -o Acquire::Retries=0 \
+    apt \
     libbrotli1 \
     libssl3t64 \
     openssl

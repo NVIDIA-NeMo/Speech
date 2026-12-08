@@ -15,6 +15,7 @@
 """Looped and nGPT LLM support and ``model.automodel_kwargs`` in SALMAutomodel."""
 
 import sys
+import textwrap
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,7 +23,7 @@ import pytest
 import tomllib
 import torch
 from lightning import LightningModule
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 import nemo.collections.speechlm2.models.salm_automodel as salm_module
 
@@ -207,6 +208,44 @@ def test_automodel_kwargs_reach_the_loader(monkeypatch):
     assert kwargs["truncation_depth"] == 1
     assert kwargs["loop_schedule"] == {"max_loops": 4}
     assert type(kwargs["loop_schedule"]) is dict  # a plain container, not DictConfig
+
+
+def test_automodel_kwargs_target_builds_a_typed_automodel_config(monkeypatch):
+    common = pytest.importorskip("nemo_automodel.components.models.common")
+    target = "nemo_automodel.components.models.common.BackendConfig"
+    kwargs = _configure_with(monkeypatch, automodel_kwargs={"typed": {"_target_": target, "attn": "sdpa"}})
+    assert isinstance(kwargs["typed"], common.BackendConfig)
+    assert kwargs["typed"].attn == "sdpa"
+
+
+def test_the_documented_automodel_kwargs_reach_the_loader(monkeypatch):
+    qat = pytest.importorskip("nemo_automodel.components.quantization.qat")
+    docs = Path(__file__).parents[3] / "docs" / "source" / "speechlm2" / "configs.rst"
+    block = docs.read_text().split("**Extra Automodel arguments", 1)[1].split(".. code-block:: yaml", 1)[1]
+    yaml_lines = []
+    for line in block.splitlines()[1:]:
+        if line.strip() and not line.startswith(" "):
+            break  # the end of the indented code block
+        yaml_lines.append(line)
+    documented = OmegaConf.create(textwrap.dedent("\n".join(yaml_lines))).model.automodel_kwargs
+
+    kwargs = _configure_with(monkeypatch, automodel_kwargs=documented)
+
+    assert kwargs["use_liger_kernel"] is False
+    assert isinstance(kwargs["qat_config"], qat.QATConfig)
+    assert kwargs["qat_config"].quantizer_type == "int8_dynact_int4weight"
+
+
+def test_automodel_kwargs_allow_other_allowlisted_targets(monkeypatch):
+    kwargs = _configure_with(
+        monkeypatch, automodel_kwargs={"layer": {"_target_": "torch.nn.Linear", "in_features": 2, "out_features": 3}}
+    )
+    assert isinstance(kwargs["layer"], torch.nn.Linear)
+
+
+def test_automodel_kwargs_reject_targets_outside_the_allowlist(monkeypatch):
+    with pytest.raises(ValueError, match="unsafe target 'os.system'"):
+        _configure_with(monkeypatch, automodel_kwargs={"typed": {"_target_": "os.system", "command": "true"}})
 
 
 def test_automodel_kwargs_cannot_override_what_salm_sets(monkeypatch):

@@ -98,11 +98,11 @@ class ExampleModel(ModelPT):
 
     def train_dataloader(self):
         dataset = OnesDataset(2)
-        return torch.utils.data.DataLoader(dataset, batch_size=2, num_workers=8)
+        return torch.utils.data.DataLoader(dataset, batch_size=2, num_workers=0)
 
     def val_dataloader(self):
         dataset = OnesDataset(10)
-        return torch.utils.data.DataLoader(dataset, batch_size=2, num_workers=8)
+        return torch.utils.data.DataLoader(dataset, batch_size=2, num_workers=0)
 
     def forward(self, batch):
         output = self.l1(batch)
@@ -144,6 +144,7 @@ class DoNothingModel(ExampleModel):
 
 
 class TestExpManager:
+
     @pytest.fixture(autouse=True, scope="class")
     def _mock_onelogger_update_config(self):
         with patch('nemo.lightning.callback_group.CallbackGroup.update_config', return_value=None):
@@ -210,7 +211,7 @@ class TestExpManager:
         assert isinstance(test_trainer.logger, pl.loggers.WandbLogger)
 
     @pytest.mark.unit
-    @pytest.mark.parametrize('kwargs', [None, {"name": "test", "project": "test", "api_key": "unused"}])
+    @pytest.mark.parametrize('kwargs', [None, {"name": "test", "project": "test", "api_key": ""}])
     def test_trainer_neptune_logger(self, tmp_path, kwargs):
         trainer = pl.Trainer(accelerator='cpu', logger=False, enable_checkpointing=False)
         with pytest.raises(ValueError, match='create_neptune_logger.*Lightning'):

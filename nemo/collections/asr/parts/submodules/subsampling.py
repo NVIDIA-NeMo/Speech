@@ -131,6 +131,107 @@ class FeatureStacking(nn.Module):
         return PackedEncoderActivations.from_validated(stacked, output_lengths, output_cu_seqlens, max_seqlen)
 
 
+class WindowConvSubsampling(nn.Module):
+    """Depthwise-separable 2D conv stem applied to each window of ``subsampling_factor`` frames.
+
+    The input is cut into the same non-overlapping, aligned windows that :class:`FeatureStacking`
+    stacks, and each window is encoded on its own by the ``dw_striding`` stem of
+    :class:`ConvSubsampling`: a stride-2 3x3 conv from one channel, then stride-2
+    depthwise-separable 3x3 convs, each followed by ReLU, until the window is a single frame. For
+    ``subsampling_factor=8`` and 128 mel bins a window goes ``8x128 -> 4x64 -> 2x32 -> 1x16``. The
+    ``conv_channels x freq`` map is flattened and projected to ``feat_out``.
+
+    No output frame depends on a neighbouring window, so chunks aligned to ``subsampling_factor``
+    subsample exactly as in a full utterance, and the module needs no streaming cache, like
+    :class:`FeatureStacking`. On CUDA the stem runs the fused Triton kernels of ``dw_striding``.
+
+    Args:
+        subsampling_factor: Input frames per window and output frame; a power of 2, at least 2.
+        feat_in: Input feature dimension.
+        feat_out: Output feature dimension.
+        conv_channels: Channels of every conv stage.
+        use_triton: Fused Triton kernels; ``None`` uses them when Triton is available. They need
+            ``subsampling_factor >= 4``.
+    """
+
+    def __init__(
+        self,
+        subsampling_factor: int,
+        feat_in: int,
+        feat_out: int,
+        conv_channels: int = 256,
+        use_triton: bool | None = None,
+    ):
+        super().__init__()
+        if subsampling_factor < 2 or subsampling_factor & (subsampling_factor - 1):
+            raise ValueError(f"subsampling_factor must be a power of 2 and at least 2, got {subsampling_factor}.")
+        self.subsampling_factor = subsampling_factor
+        self.feat_in = feat_in
+        self.conv_channels = conv_channels
+        num_stages = int(math.log2(subsampling_factor))
+
+        activation = nn.ReLU()
+        layers = [nn.Conv2d(1, conv_channels, kernel_size=3, stride=2, padding=1), activation]
+        for _ in range(num_stages - 1):
+            layers += [
+                nn.Conv2d(conv_channels, conv_channels, kernel_size=3, stride=2, padding=1, groups=conv_channels),
+                nn.Conv2d(conv_channels, conv_channels, kernel_size=1),
+                activation,
+            ]
+        self.conv = MaskedConvSequential(*layers)
+        supported = num_stages >= 2
+        if use_triton and not supported:
+            raise ValueError("use_triton=True needs subsampling_factor >= 4; a factor of 2 has no depthwise to fuse.")
+        self.conv.fuse_triton = supported and (TRITON_AVAILABLE if use_triton is None else use_triton)
+
+        freq_out = feat_in
+        for _ in range(num_stages):
+            freq_out = (freq_out + 1) // 2
+        self.out = nn.Linear(conv_channels * freq_out, feat_out)
+        # The first stage's output is the largest tensor in the stem.
+        self._max_windows_per_conv = max(
+            1, _MAX_CONV_NUMEL_32BIT // (conv_channels * (subsampling_factor // 2) * ((feat_in + 1) // 2))
+        )
+
+    def compute_num_out_frames(self, in_frames):
+        return (in_frames + self.subsampling_factor - 1) // self.subsampling_factor
+
+    def get_sampling_frames(self):
+        return self.subsampling_factor
+
+    def get_streaming_cache_size(self):
+        return 0
+
+    def forward(self, x, lengths=None):
+        """
+        Args:
+            x: (B, C, T) input features.
+            lengths: (B,) valid lengths per sample.
+        Returns:
+            x: (B, T', feat_out) subsampled features.
+            lengths: (B,) updated lengths after subsampling.
+        """
+        if isinstance(x, PackedEncoderActivations):
+            raise NotImplementedError("WindowConvSubsampling does not support PackedEncoderActivations input.")
+        if lengths is None:
+            raise ValueError("lengths are required for WindowConvSubsampling input.")
+        b, c, t = x.size()
+        t_new = self.compute_num_out_frames(t)
+        pad_size = t_new * self.subsampling_factor - t
+        if torch.jit.is_tracing() or torch.compiler.is_compiling() or pad_size > 0:
+            x = nn.functional.pad(x, (0, pad_size))
+        # (B, C, T) -> (B * T', subsampling_factor, C): one (time, freq) image per window, every frame valid.
+        windows = x.transpose(1, 2).reshape(b * t_new, self.subsampling_factor, c)
+        encoded = [
+            self.conv(w, w.new_full((w.size(0),), self.subsampling_factor, dtype=torch.int64))[0]
+            for w in torch.split(windows, self._max_windows_per_conv)
+        ]
+        encoded = encoded[0] if len(encoded) == 1 else torch.cat(encoded)
+        # (B * T', conv_channels, 1, F') -> (B, T', conv_channels * F')
+        x = self.out(encoded.reshape(b, t_new, -1))
+        return x, self.compute_num_out_frames(lengths)
+
+
 class StackingSubsampling(torch.nn.Module):
     """Stacking subsampling which simply stacks consecutive frames to reduce the sampling rate
     Args:

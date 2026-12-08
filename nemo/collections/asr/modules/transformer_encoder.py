@@ -37,7 +37,11 @@ from nemo.collections.asr.parts.submodules.multi_head_attention import (
     RelPositionMultiHeadAttention,
     RotaryPositionalEncoding,
 )
-from nemo.collections.asr.parts.submodules.subsampling import FeatureStacking, StackingSubsampling
+from nemo.collections.asr.parts.submodules.subsampling import (
+    FeatureStacking,
+    StackingSubsampling,
+    WindowConvSubsampling,
+)
 from nemo.core.classes.exportable import Exportable
 from nemo.core.classes.module import freeze, unfreeze
 from nemo.core.neural_types import AcousticEncodedRepresentation, LengthsType, NeuralType, SpectrogramType
@@ -71,6 +75,10 @@ class TransformerEncoderConfig:
             projection; FFN input/output stays at ``d_model``. Typical value ``4.0``; ``float``
             allows sub-1x experts for MoE. Equivalent to ``intermediate_size / hidden_size`` in
             HuggingFace and ``dim_feedforward / d_model`` in PyTorch's ``nn.TransformerEncoderLayer``.
+        ff_activation: FFN type. ``"gelu"`` (default) is ``Linear -> GELU -> Linear``. ``"swiglu"``
+            is the gated, bias-free ``W_down(SiLU(W_gate x) * W_up x)`` (Shazeer 2020). It has three
+            matrices instead of two, so ``ff_expansion=2.7`` keeps the parameter count of ``"gelu"``
+            at ``ff_expansion=4.0``.
         pre_block_norm: If True, apply ``LayerNorm`` to embeddings before the first Transformer block
             (BERT/ViT-style). Set False to match pre-norm Transformers such as Whisper or GPT-2.
         subsampling_factor: Frame-level subsampling factor performed by the pre-encoder.
@@ -105,6 +113,7 @@ class TransformerEncoderConfig:
     qkv_bias: bool = False
     qk_norm: bool = False
     ff_expansion: float = 4.0
+    ff_activation: str = "gelu"
     pre_block_norm: bool = True
     subsampling_factor: int = 4
     # Attention mode: "full" (bidirectional) or "causal" (each token only attends to itself and earlier tokens).
@@ -231,20 +240,38 @@ def _make_chunked_limited_mod(left, right):
 _SUPPORTED_ATTENTION_MODES = ("full", "causal")
 _SUPPORTED_SELF_ATTENTION_MODELS = ("abs_pos", "rel_pos", "no_pos", "rope")
 _SUPPORTED_ATT_CONTEXT_STYLES = ("sliding_window", "chunked_limited")
+_SUPPORTED_FF_ACTIVATIONS = ("gelu", "swiglu")
+_SUPPORTED_SUBSAMPLINGS = ("feature_stacking", "window_conv", "stacking", "stacking_norm")
+# Frontends that take ``(B, C, T)`` features and transpose internally, matched by class name.
+_CHANNELS_FIRST_PRE_ENCODERS = ("FeatureStacking", "WindowConvSubsampling")
 
 
 class FeedForward(nn.Module):
     def __init__(self, cfg: TransformerEncoderConfig):
         super().__init__()
+        if cfg.ff_activation not in _SUPPORTED_FF_ACTIVATIONS:
+            raise ValueError(
+                f"ff_activation='{cfg.ff_activation}' is not supported. Supported values: {_SUPPORTED_FF_ACTIVATIONS}."
+            )
+        self.ff_activation = cfg.ff_activation
         ff_hidden = int(cfg.ff_expansion * cfg.d_model)
-        self.net = nn.Sequential(
-            nn.Linear(cfg.d_model, ff_hidden),
-            nn.GELU(),
-            nn.Dropout(cfg.drop_rate),
-            nn.Linear(ff_hidden, cfg.d_model),
-        )
+        if cfg.ff_activation == "swiglu":
+            # Gate and up projections share one matmul: rows [:ff_hidden] gate, [ff_hidden:] up.
+            self.w_gate_up = nn.Linear(cfg.d_model, 2 * ff_hidden, bias=False)
+            self.dropout = nn.Dropout(cfg.drop_rate)
+            self.w_down = nn.Linear(ff_hidden, cfg.d_model, bias=False)
+        else:
+            self.net = nn.Sequential(
+                nn.Linear(cfg.d_model, ff_hidden),
+                nn.GELU(),
+                nn.Dropout(cfg.drop_rate),
+                nn.Linear(ff_hidden, cfg.d_model),
+            )
 
     def forward(self, x):
+        if self.ff_activation == "swiglu":
+            gate, up = self.w_gate_up(x).chunk(2, dim=-1)
+            return self.w_down(self.dropout(F.silu(gate) * up))
         return self.net(x)
 
 
@@ -806,9 +833,12 @@ class TransformerEncoder(nn.Module, Exportable):
         n_layers: Number of Transformer blocks.
         feat_out: Output feature dimension. Defaults to ``d_model``.
         subsampling: Subsampling method. Supports ``feature_stacking`` for the
-            Transformer-native ``FeatureStacking`` module, plus ``stacking`` and
-            ``stacking_norm`` for linear frame stacking.
+            Transformer-native ``FeatureStacking`` module, ``window_conv`` for
+            ``WindowConvSubsampling`` (a convolutional stem within each aligned window of
+            ``subsampling_factor`` frames, which streams exactly like ``feature_stacking``), plus
+            ``stacking`` and ``stacking_norm`` for linear frame stacking.
         subsampling_factor: Subsampling factor for the pre-encoder.
+        subsampling_conv_channels: Conv channels of the ``window_conv`` frontend.
         drop_rate: Dropout probability.
         dropout_pre_encoder: Dropout probability after positional encoding. Defaults to ``drop_rate``.
         dropout_emb: Dropout probability for positional embeddings.
@@ -824,6 +854,9 @@ class TransformerEncoder(nn.Module, Exportable):
             projection; FFN input/output stays at ``d_model``. Typical value ``4.0``; ``float``
             allows sub-1x experts for MoE. Equivalent to ``intermediate_size / hidden_size`` in
             HuggingFace and ``dim_feedforward / d_model`` in PyTorch's ``nn.TransformerEncoderLayer``.
+        ff_activation: FFN type, ``"gelu"`` (default) or the gated ``"swiglu"``. SwiGLU has three
+            bias-free matrices instead of two, so ``ff_expansion=2.7`` matches the parameter count of
+            ``"gelu"`` at ``ff_expansion=4.0``.
         pre_block_norm: If True (default), apply LayerNorm to embeddings before the first
             Transformer block (BERT/ViT-style). Set False to match pre-norm Transformers
             such as Whisper or GPT-2 — required when loading pretrained weights from those
@@ -904,6 +937,8 @@ class TransformerEncoder(nn.Module, Exportable):
         causal_tail_len: int = 0,
         causal_tail_block_size: int = 1,
         final_norm: bool = True,
+        ff_activation: str = "gelu",
+        subsampling_conv_channels: int = 256,
     ):
         super().__init__()
         if d_model % n_heads != 0:
@@ -946,6 +981,7 @@ class TransformerEncoder(nn.Module, Exportable):
             qkv_bias=qkv_bias,
             qk_norm=qk_norm,
             ff_expansion=ff_expansion,
+            ff_activation=ff_activation,
             pre_block_norm=pre_block_norm,
             subsampling_factor=subsampling_factor,
             attn_mode=attn_mode,
@@ -967,6 +1003,13 @@ class TransformerEncoder(nn.Module, Exportable):
 
         if subsampling == 'feature_stacking':
             self.pre_encode = FeatureStacking(subsampling_factor, feat_in, d_model)
+        elif subsampling == 'window_conv':
+            self.pre_encode = WindowConvSubsampling(
+                subsampling_factor=subsampling_factor,
+                feat_in=feat_in,
+                feat_out=d_model,
+                conv_channels=subsampling_conv_channels,
+            )
         elif subsampling and subsampling_factor > 1:
             if subsampling in ['stacking', 'stacking_norm']:
                 self.pre_encode = StackingSubsampling(
@@ -977,8 +1020,7 @@ class TransformerEncoder(nn.Module, Exportable):
                 )
             else:
                 raise ValueError(
-                    f"subsampling='{subsampling}' is not supported. "
-                    "Currently only 'feature_stacking', 'stacking', and 'stacking_norm' are available."
+                    f"subsampling='{subsampling}' is not supported. Supported values: {_SUPPORTED_SUBSAMPLINGS}."
                 )
         else:
             self.pre_encode = nn.Linear(feat_in, d_model)
@@ -1113,20 +1155,7 @@ class TransformerEncoder(nn.Module, Exportable):
             )
 
         if not bypass_pre_encode:
-            # Unwrap activation-checkpointing (CheckpointWrapper) and match by name: both
-            # the wrapper and duplicate module copies defeat isinstance(FeatureStacking).
-            pre_encode_module = getattr(self.pre_encode, "_checkpoint_wrapped_module", self.pre_encode)
-            is_feature_stacking = type(pre_encode_module).__name__ == "FeatureStacking"
-            if is_feature_stacking:
-                # FeatureStacking takes raw (B, C, T) and transposes internally.
-                x, length = self.pre_encode(audio_signal, length)
-            else:
-                x = torch.transpose(audio_signal, 1, 2)
-            if isinstance(pre_encode_module, nn.Linear):
-                x = self.pre_encode(x)
-            elif not is_feature_stacking:
-                x, length = self.pre_encode(x=x, lengths=length)
-            length = length.to(torch.int64)
+            x, length = self._run_pre_encode(audio_signal, length)
         else:
             x = audio_signal
             length = length.to(torch.int64)
@@ -1345,19 +1374,7 @@ class TransformerEncoder(nn.Module, Exportable):
             )
 
         if not bypass_pre_encode:
-            # Unwrap activation-checkpointing (CheckpointWrapper) and match by name: both
-            # the wrapper and duplicate module copies defeat isinstance(FeatureStacking).
-            pre_encode_module = getattr(self.pre_encode, "_checkpoint_wrapped_module", self.pre_encode)
-            is_feature_stacking = type(pre_encode_module).__name__ == "FeatureStacking"
-            if is_feature_stacking:
-                x, length = self.pre_encode(audio_signal, length)
-            else:
-                x = torch.transpose(audio_signal, 1, 2)
-            if isinstance(pre_encode_module, nn.Linear):
-                x = self.pre_encode(x)
-            elif not is_feature_stacking:
-                x, length = self.pre_encode(x=x, lengths=length)
-            length = length.to(torch.int64)
+            x, length = self._run_pre_encode(audio_signal, length)
         else:
             x = audio_signal
             length = length.to(torch.int64)
@@ -1386,6 +1403,19 @@ class TransformerEncoder(nn.Module, Exportable):
                 )
             packed = self.pre_encode(audio_signal)
         return self._apply_packed_position(packed)
+
+    def _run_pre_encode(self, audio_signal, length):
+        """Subsample ``(B, C, T)`` features to ``(B, T', d_model)`` with ``int64`` lengths."""
+        # Unwrap activation-checkpointing (CheckpointWrapper) and match by name: both the wrapper
+        # and duplicate module copies defeat isinstance checks.
+        pre_encode_module = getattr(self.pre_encode, "_checkpoint_wrapped_module", self.pre_encode)
+        if type(pre_encode_module).__name__ in _CHANNELS_FIRST_PRE_ENCODERS:
+            x, length = self.pre_encode(audio_signal, length)
+        elif isinstance(pre_encode_module, nn.Linear):
+            x = self.pre_encode(torch.transpose(audio_signal, 1, 2))
+        else:
+            x, length = self.pre_encode(x=torch.transpose(audio_signal, 1, 2), lengths=length)
+        return x, length.to(torch.int64)
 
     def _apply_packed_position(self, packed: PackedEncoderActivations):
         """Apply the configured positional encoding directly to token-flat states."""
@@ -1823,14 +1853,7 @@ class StreamingTransformerEncoder(TransformerEncoder, StreamingEncoder):
                 device=audio_signal.device,
             )
         if not bypass_pre_encode:
-            if isinstance(self.pre_encode, FeatureStacking):
-                x, length = self.pre_encode(audio_signal, length)
-            else:
-                x = torch.transpose(audio_signal, 1, 2)
-            if isinstance(self.pre_encode, nn.Linear):
-                x = self.pre_encode(x)
-            elif not isinstance(self.pre_encode, FeatureStacking):
-                x, length = self.pre_encode(x=x, lengths=length)
+            x, length = self._run_pre_encode(audio_signal, length)
         else:
             x = audio_signal
         length = length.to(torch.int64)

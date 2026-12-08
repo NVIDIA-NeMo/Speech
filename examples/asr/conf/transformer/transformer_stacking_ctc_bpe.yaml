@@ -98,7 +98,7 @@ model:
 
     # Sub-sampling params. ``feature_stacking`` is the Transformer-native default and is more
     # low-precision friendly with no accuracy/throughput downside vs. convolutional frontends.
-    subsampling: feature_stacking # feature_stacking, stacking, stacking_norm
+    subsampling: feature_stacking # feature_stacking, window_conv, stacking, stacking_norm
     subsampling_factor: 8
 
     # Feed-forward module's params

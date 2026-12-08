@@ -95,6 +95,10 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
     Tokenizers (for target text and optional context text) are initialized lazily
     within each dataloader worker process upon first access.
 
+    With context-text conditioning enabled, cuts tagged ``task: longform`` append
+    ``longform`` to the context prompt, for example ``[EN] longform``. Set this tag
+    under ``tags`` in the Lhotse input YAML to condition an entire data source.
+
     Args:
         sample_rate (int): Target sample rate for loading audio. Audio will be
             resampled if necessary.
@@ -564,21 +568,23 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
 
         return torch.from_numpy(audio_array_16khz)
 
-    def _encode_context_text(self, context_text: Union[str, None], language: str) -> tuple[torch.Tensor, bool]:
+    def _encode_context_text(
+        self, context_text: Union[str, None], language: str, task: Optional[str] = None
+    ) -> tuple[torch.Tensor, bool]:
         if context_text is not None:
             if self.text_context_remapping is not None and context_text in self.text_context_remapping:
                 if self.dataset_type == 'train' and random.random() < self.text_context_remapping_prob:
                     context_text = self.text_context_remapping[context_text]
-            context_text_tokens = self.text_tokenizer.encode(
-                context_text, tokenizer_name=self.text_conditioning_tokenizer_name
-            )
             has_text_context = True
         else:
             context_text = f"[{language.upper()}]" if self.add_language_to_context_text else "[NO TEXT CONTEXT]"
-            context_text_tokens = self.text_tokenizer.encode(
-                context_text, tokenizer_name=self.text_conditioning_tokenizer_name
-            )
             has_text_context = False
+
+        if str(task).lower() == "longform":
+            context_text = f"{context_text} longform"
+        context_text_tokens = self.text_tokenizer.encode(
+            context_text, tokenizer_name=self.text_conditioning_tokenizer_name
+        )
 
         if self.pad_context_text_to_max_duration:
             _required_len = int(self.context_duration_max * self.sample_rate / self.codec_model_samples_per_frame) + 2
@@ -675,7 +681,9 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
                 features["audio_lens_16khz"].append(audio_16khz.shape[0])
 
             if self.use_text_conditioning_tokenizer:
-                context_text_tokens, has_text_context = self._encode_context_text(context_text, language)
+                context_text_tokens, has_text_context = self._encode_context_text(
+                    context_text, language, task=getattr(cut, "task", None)
+                )
                 features["context_text_tokens"].append(context_text_tokens)
                 features["context_text_tokens_lens"].append(context_text_tokens.shape[0])
                 features["has_text_context"].append(has_text_context)

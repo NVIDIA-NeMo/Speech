@@ -366,6 +366,72 @@ def _multiturn_dataset_kwargs():
 
 
 class TestMagpieTTSLhotseDatasets:
+    @pytest.mark.parametrize("task", [None, "tts", "dialog", "longform", "LONGFORM"])
+    @pytest.mark.parametrize("context_text", [None, "speaker prompt"])
+    def test_task_context_prompt(self, task, context_text):
+        dataset = MagpieTTSLhotseMultiturnDataset(**_multiturn_dataset_kwargs(), add_language_to_context_text=True)
+        dataset.text_tokenizer = _FakeTextTokenizer()
+
+        tokens, has_context = dataset._encode_context_text(context_text, "en", task=task)
+
+        expected = context_text if context_text is not None else "[EN]"
+        if task is not None and task.lower() == "longform":
+            expected += " longform"
+        assert dataset.text_tokenizer.encoded_texts == [expected]
+        assert tokens.tolist() == [10 + len(expected)]
+        assert has_context is (context_text is not None)
+
+    def test_longform_prompt_after_context_remapping(self):
+        dataset = MagpieTTSLhotseMultiturnDataset(
+            **_multiturn_dataset_kwargs(),
+            text_context_remapping={"speaker prompt": "[EN]"},
+            text_context_remapping_prob=1.0,
+        )
+        dataset.text_tokenizer = _FakeTextTokenizer()
+
+        dataset._encode_context_text("speaker prompt", "en", task="longform")
+
+        assert dataset.text_tokenizer.encoded_texts == ["[EN] longform"]
+
+    def test_longform_prompt_padding_without_language(self):
+        kwargs = _multiturn_dataset_kwargs()
+        kwargs["pad_context_text_to_max_duration"] = True
+        dataset = MagpieTTSLhotseMultiturnDataset(**kwargs)
+        dataset.text_tokenizer = _FakeTextTokenizer()
+
+        tokens, has_context = dataset._encode_context_text(None, "en", task="longform")
+
+        expected = "[NO TEXT CONTEXT] longform"
+        required_len = int(dataset.context_duration_max * SAMPLE_RATE / CODEC_MODEL_SAMPLES_PER_FRAME) + 2
+        assert dataset.text_tokenizer.encoded_texts == [expected]
+        assert tokens.tolist() == [10 + len(expected)] + [0] * (required_len - 1)
+        assert has_context is False
+
+    @pytest.mark.parametrize("task", ["dialog", "longform"])
+    @pytest.mark.parametrize("with_context", [False, True])
+    def test_cut_task_reaches_context_prompt(self, task, with_context):
+        from nemo.collections.common.data.lhotse.cutset import attach_tags
+
+        cuts = _multiturn_cutset()
+        cut = next(iter(cuts))
+        attach_tags(cut, {"task": task})
+        if not with_context:
+            cut.supervisions[0].custom.pop("context_text")
+        dataset = MagpieTTSLhotseMultiturnDataset(**_multiturn_dataset_kwargs(), add_language_to_context_text=True)
+        dataset.text_tokenizer = _FakeTextTokenizer()
+
+        features = dataset._collect_cut_features(cuts, [BPE_TOKENIZER_NAME], torch.IntTensor([int(0.8 * SAMPLE_RATE)]))
+
+        expected = "chat prompt" if with_context else "[EN]"
+        if task == "longform":
+            expected += " longform"
+        assert dataset.text_tokenizer.encoded_texts == [expected]
+        assert features["has_text_context"] == [with_context]
+        assert features["context_text_tokens_lens"] == [1]
+        assert next(iter(cuts)).task == task
+        if with_context:
+            assert cut.supervisions[0].context_text == "chat prompt"
+
     def test_single_turn_dataset_uses_bpe_and_cached_codes(self):
         _seed_everything()
         dataset = MagpieTTSLhotseDataset(**_dataset_kwargs())

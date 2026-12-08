@@ -269,10 +269,10 @@ def test_parquet_null_cells_do_not_depend_on_pandas_version(tmp_path, null):
     sf.write(buf, np.zeros(1600, dtype=np.float32), 16000, format='WAV')
     pq.write_table(pa.table({"audio": [buf.getvalue()], "text": ["x"]}), path)
     it = _parquet_iterator(str(path))
-    cut = it._build_cut_from_row({"audio": buf.getvalue(), "text": null}, fallback_idx=0)
+    cut = it._build_cut_from_row({"audio": buf.getvalue(), "text": null}, row_idx=0)
     assert cut.supervisions[0].text is None
     with pytest.raises(ParquetRowError, match=r"audio column 'audio' is null"):
-        it._build_cut_from_row({"audio": null, "text": "x"}, fallback_idx=0)
+        it._build_cut_from_row({"audio": null, "text": "x"}, row_idx=0)
 
 
 @pytest.mark.unit
@@ -404,6 +404,87 @@ def test_read_parquet_manifest_respects_fault_tolerant_audio_loading(parquet_wit
 
     cuts, _ = read_cutset_from_config(make_config(True))
     assert [c.id for c in cuts] == ["good"]
+
+
+@pytest.fixture
+def noid_parquet(tmp_path, monkeypatch):
+    """Five rows with no ``id`` column, in row groups and streamed record batches of two rows."""
+    if not HAVE_PARQUET:
+        pytest.skip("PyArrow not installed, skipping Parquet tests.")
+    original_iter_batches = pq.ParquetFile.iter_batches
+
+    def iter_small_batches(self, *args, **kwargs):
+        return original_iter_batches(self, *args, **{**kwargs, "batch_size": 2})
+
+    monkeypatch.setattr(pq.ParquetFile, "iter_batches", iter_small_batches)
+
+    def write(columns=None):
+        buf = io.BytesIO()
+        sf.write(buf, np.zeros(160, dtype=np.float32), 16000, format="WAV")
+        path = tmp_path / "noid.parquet"
+        table = {"audio": [buf.getvalue()] * 5, "text": [str(i) for i in range(5)], **(columns or {})}
+        pq.write_table(pa.table(table), path, row_group_size=2)
+        return str(path)
+
+    return write
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(not HAVE_PARQUET, reason="PyArrow required for this test")
+@pytest.mark.parametrize("indexed", [False, True])
+def test_parquet_fallback_ids_are_global(noid_parquet, indexed):
+    # With no ``id``, IDs come from the row position. They must not restart per batch or row group.
+    path = noid_parquet()
+    assert [c.id for c in _parquet_iterator(path, indexed=indexed)] == [f"noid_{i}" for i in range(5)]
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(not HAVE_PARQUET, reason="PyArrow required for this test")
+@pytest.mark.parametrize("indexed", [False, True])
+def test_parquet_null_id_falls_back_to_row_position(noid_parquet, indexed):
+    path = noid_parquet({"id": pa.array(["a", None, "c", None, "e"], type=pa.string())})
+    assert [c.id for c in _parquet_iterator(path, indexed=indexed)] == ["a", "noid_1", "c", "noid_3", "e"]
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(not HAVE_PARQUET, reason="PyArrow required for this test")
+@pytest.mark.parametrize("indexed", [False, True])
+def test_parquet_fallback_ids_reach_collation(noid_parquet, indexed):
+    # Same, through the real (non-stateful) dataloader with audio collation.
+    from lhotse.dataset.collation import collate_audio
+
+    from nemo.collections.common.data.lhotse import get_lhotse_dataloader_from_config
+
+    class CollatingDataset:
+        def __getitem__(self, cuts):
+            audio, lengths = collate_audio(cuts)
+            return audio, lengths, [c.id for c in cuts]
+
+    path = noid_parquet()
+
+    loader = get_lhotse_dataloader_from_config(
+        OmegaConf.create(
+            {
+                "input_cfg": [{"type": "parquet", "manifest_filepath": path}],
+                "indexed": indexed,
+                "force_finite": True,
+                "batch_size": 2,
+                "sample_rate": 16000,
+                "num_workers": 0,
+                "use_bucketing": False,
+                "shuffle": False,
+                "seed": 0,
+                "shard_seed": 0,
+            }
+        ),
+        global_rank=0,
+        world_size=1,
+        dataset=CollatingDataset(),
+    )
+    batches = list(loader)
+    assert [cut_id for _, _, ids in batches for cut_id in ids] == [f"noid_{i}" for i in range(5)]
+    assert [n for _, lengths, _ in batches for n in lengths.tolist()] == [160] * 5
+    assert [tuple(audio.shape) for audio, _, _ in batches] == [(2, 160), (2, 160), (1, 160)]
 
 
 def _parquet_iterator(path, **kwargs):

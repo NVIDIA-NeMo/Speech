@@ -646,7 +646,7 @@ class TestTransducerCudaGraphBeamDecoding:
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA decoder can run only on CUDA")
     @pytest.mark.parametrize("force_mode", ["no_graphs", "no_while_loops", "full_graph"])
     @pytest.mark.parametrize("model_type", ["rnnt", "tdt"])
-    def test_stated_stateless(self, test_audio_filenames, rnnt_model, tdt_model, model_type, force_mode: str):
+    def test_stated_stateless(self, request, test_audio_filenames, model_type, force_mode: str):
         """
         Compares pure Pytorch and with three modes of statefull implementations for double floating point precision.
             1. Pure pytorch, but statefull implementation: no_graphs
@@ -657,7 +657,7 @@ class TestTransducerCudaGraphBeamDecoding:
 
         batch_size = 16
         device = torch.device("cuda")
-        model = rnnt_model.to(device) if model_type == "rnnt" else tdt_model.to(device)
+        model = request.getfixturevalue("rnnt_model" if model_type == "rnnt" else "tdt_model").to(device)
         decoding_config = copy.deepcopy(model.cfg.decoding)
 
         with open_dict(decoding_config):
@@ -709,14 +709,14 @@ class TestTransducerCudaGraphBeamDecoding:
         not (torch.cuda.is_available() and torch.cuda.is_bf16_supported()), reason="CUDA decoder can run only on CUDA"
     )
     @pytest.mark.parametrize("model_type", ["rnnt", "tdt"])
-    def test_stated_stateless_bf16(self, test_audio_filenames, rnnt_model, tdt_model, model_type):
+    def test_stated_stateless_bf16(self, request, test_audio_filenames, model_type):
         """
         Checks that we are able to run without errors all decodings in bfloat16.
         Computational errors accumulate, so just checking if algorithms run without errors
         """
         batch_size = 16
         device = torch.device("cuda")
-        model = rnnt_model.to(device) if model_type == "rnnt" else tdt_model.to(device)
+        model = request.getfixturevalue("rnnt_model" if model_type == "rnnt" else "tdt_model").to(device)
         decoding_config = copy.deepcopy(model.cfg.decoding)
 
         # checking pytorch implementation

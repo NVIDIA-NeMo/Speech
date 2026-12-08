@@ -250,7 +250,7 @@ class NemotronTTSModelOnlinePO(OnlinePreferenceOptimizationMixin, NemotronTTSMod
     ):
         """Compute block-by-block v2 acoustic predictor GRPO + exact KL and optional phoneme GRPO."""
         del audio_action_mask  # Already aligned into policy_output.predictor_loss_mask by process_batch.
-        grpo_beta = float(self.cfg.get('grpo_beta', 0.0))
+        grpo_beta = float(getattr(self, '_current_grpo_beta', self.cfg.get('grpo_beta', 0.0)))
         use_reference = (not self.reference_free) and (reference_output is not None) and (grpo_beta > 0.0)
 
         audio_po_loss, audio_kl, audio_entropy = self.acoustic_codes_predictor.compute_po_components(
@@ -267,6 +267,7 @@ class NemotronTTSModelOnlinePO(OnlinePreferenceOptimizationMixin, NemotronTTSMod
             loss_type=self.loss_type,
             max_decoder_steps=self.max_decoder_steps,
             sanitize_logits=True,
+            kl_on_invalid_groups=bool(getattr(self, 'kl_on_invalid_groups', False)),
         )
 
         zero = audio_po_loss.new_zeros((), dtype=torch.float32)

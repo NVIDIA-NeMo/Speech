@@ -355,6 +355,7 @@ class AcousticCodesPredictor(torch.nn.Module):
         loss_type: str = "grpo",
         max_decoder_steps: int = 220,
         sanitize_logits: bool = True,
+        kl_on_invalid_groups: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute block-by-block GRPO/DR-GRPO loss, exact forward KL, and entropy.
 
@@ -447,7 +448,9 @@ class AcousticCodesPredictor(torch.nn.Module):
                         )
                         ref_log_probs = ref_stream_logits.log_softmax(dim=-1)
                     log_ratio = torch.nan_to_num(log_probs - ref_log_probs, nan=0.0, posinf=0.0, neginf=0.0)
-                    per_token_kl = (probs * log_ratio).sum(dim=-1).clamp_min(0.0) * group_mask[:, None, None]
+                    per_token_kl = (probs * log_ratio).sum(dim=-1).clamp_min(0.0)
+                    if not kl_on_invalid_groups:
+                        per_token_kl = per_token_kl * group_mask[:, None, None]
                 else:
                     per_token_kl = None
 
@@ -456,6 +459,10 @@ class AcousticCodesPredictor(torch.nn.Module):
                     denom = stream_mask.sum(dim=1).clamp_min(1e-8)
                     if loss_type == "grpo":
                         stream_po_loss = ((per_token_po_loss[:, :, local_code_idx] * stream_mask).sum(dim=1) / denom).mean()
+                    elif loss_type == "token_grpo":
+                        stream_po_loss = (per_token_po_loss[:, :, local_code_idx] * stream_mask).sum() / stream_mask.sum().clamp_min(
+                            1.0
+                        )
                     elif loss_type == "dr_grpo":
                         total_tokens = per_token_po_loss.size(0) * max_decoder_steps
                         stream_po_loss = (per_token_po_loss[:, :, local_code_idx] * stream_mask).sum() / max(
@@ -466,7 +473,12 @@ class AcousticCodesPredictor(torch.nn.Module):
 
                     stream_entropy = ((per_token_entropy[:, :, local_code_idx] * stream_mask).sum(dim=1) / denom).mean()
                     if per_token_kl is not None:
-                        stream_kl = ((per_token_kl[:, :, local_code_idx] * stream_mask).sum(dim=1) / denom).mean()
+                        if loss_type == "token_grpo":
+                            stream_kl = (per_token_kl[:, :, local_code_idx] * stream_mask).sum() / stream_mask.sum().clamp_min(
+                                1.0
+                            )
+                        else:
+                            stream_kl = ((per_token_kl[:, :, local_code_idx] * stream_mask).sum(dim=1) / denom).mean()
                     else:
                         stream_kl = hidden_states.new_zeros((), dtype=torch.float32)
 

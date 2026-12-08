@@ -179,8 +179,20 @@ class OnlinePreferenceOptimizationMixin:
             logging.info(f"UTMOSv2 naturalness reward will run on {self.utmos_device}")
 
         self.loss_type = self.cfg.get('loss_type', 'grpo')
-        if self.loss_type not in ['grpo', 'dr_grpo']:
-            raise ValueError(f"Received loss_type={self.loss_type}. Supported values: ['grpo', 'dr_grpo'].")
+        if self.loss_type not in ['grpo', 'dr_grpo', 'token_grpo']:
+            raise ValueError(
+                f"Received loss_type={self.loss_type}. Supported values: ['grpo', 'dr_grpo', 'token_grpo']."
+            )
+        self.kl_on_invalid_groups = bool(self.cfg.get('kl_on_invalid_groups', False))
+        self._current_grpo_beta = float(self.cfg.get('grpo_beta', 0.0))
+        self.kl_target = float(self.cfg.get('kl_target', 0.0))
+        self.kl_adapt_rate = float(self.cfg.get('kl_adapt_rate', 0.05))
+        self.grpo_beta_min = float(self.cfg.get('grpo_beta_min', 0.005))
+        self.grpo_beta_max = float(self.cfg.get('grpo_beta_max', 0.2))
+        self.skip_step_grad_norm = float(self.cfg.get('skip_step_grad_norm', 0.0))
+        self.advantage_std_floor = float(self.cfg.get('advantage_std_floor', 1e-4))
+        self.advantage_clip_min = self.cfg.get('advantage_clip_min', None)
+        self.advantage_clip_max = self.cfg.get('advantage_clip_max', None)
         self.scale_rewards = self.cfg.get('scale_rewards', True)
         self.max_decoder_steps = self.cfg.get('max_decoder_steps', 220)
         self.aux_phoneme_loss_weight = self.cfg.get('aux_phoneme_loss_weight', 1.0)
@@ -263,10 +275,6 @@ class OnlinePreferenceOptimizationMixin:
                 raise ValueError(
                     "The minimal multi-turn GRPO path optimizes audio actions only. "
                     "Set phoneme_po_loss_weight=0 and aux_phoneme_loss_weight=0."
-                )
-            if not self.reference_free or float(self.cfg.get("grpo_beta", 0.0)) != 0.0:
-                raise ValueError(
-                    "The minimal multi-turn GRPO path currently requires reference_free=true and grpo_beta=0."
                 )
             if self.rollout_cfg_mode != 'off':
                 raise ValueError("The minimal multi-turn GRPO path currently requires rollout_cfg_mode='off'.")
@@ -1791,7 +1799,18 @@ class OnlinePreferenceOptimizationMixin:
             for idx in range(group_start_idx, group_end_idx):
                 advantage = batch_metrics[idx]['reward'] - mean_reward
                 if self.scale_rewards:
-                    advantage = advantage / (std_reward + 1e-4)
+                    std_floor = max(float(getattr(self, 'advantage_std_floor', 1e-4)), 1e-8)
+                    advantage = advantage / max(std_reward, std_floor)
+                clip_min = getattr(self, 'advantage_clip_min', None)
+                clip_max = getattr(self, 'advantage_clip_max', None)
+                if clip_min is not None or clip_max is not None:
+                    advantage = float(
+                        np.clip(
+                            advantage,
+                            -float('inf') if clip_min is None else float(clip_min),
+                            float('inf') if clip_max is None else float(clip_max),
+                        )
+                    )
                 batch_metrics[idx]['advantage'] = float(advantage)
                 group_validities.append(is_group_valid)
 
@@ -2057,7 +2076,8 @@ class OnlinePreferenceOptimizationMixin:
 
             stream_entropy = ((per_token_entropy * loss_mask).sum(dim=1) / loss_mask.sum(dim=1).clamp_min(1e-8)).mean()
 
-            grpo_beta = float(self.cfg.get('grpo_beta', 0.0))
+            grpo_beta = float(getattr(self, '_current_grpo_beta', self.cfg.get('grpo_beta', 0.0)))
+            kl_on_invalid = bool(getattr(self, 'kl_on_invalid_groups', False))
             if not self.reference_free and reference_logits is not None and grpo_beta > 0.0:
                 with torch.no_grad():
                     ref_stream_logits = reference_logits[:, :, si:ei]
@@ -2084,9 +2104,13 @@ class OnlinePreferenceOptimizationMixin:
                         neginf=0.0,
                     )
                     per_token_kl = (probs * log_ratio).sum(dim=-1).clamp_min(0.0)
-                    per_token_kl = per_token_kl * group_mask
+                    if not kl_on_invalid:
+                        per_token_kl = per_token_kl * group_mask
 
-                stream_kl = ((per_token_kl * loss_mask).sum(dim=1) / loss_mask.sum(dim=1).clamp_min(1e-8)).mean()
+                if self.loss_type == "token_grpo":
+                    stream_kl = (per_token_kl * loss_mask).sum() / loss_mask.sum().clamp_min(1.0)
+                else:
+                    stream_kl = ((per_token_kl * loss_mask).sum(dim=1) / loss_mask.sum(dim=1).clamp_min(1e-8)).mean()
             else:
                 stream_kl = logits.new_zeros((), dtype=torch.float32)
 
@@ -2094,6 +2118,8 @@ class OnlinePreferenceOptimizationMixin:
                 stream_po_loss = (
                     (per_token_po_loss * loss_mask).sum(dim=1) / loss_mask.sum(dim=1).clamp_min(1e-8)
                 ).mean()
+            elif self.loss_type == "token_grpo":
+                stream_po_loss = (per_token_po_loss * loss_mask).sum() / loss_mask.sum().clamp_min(1.0)
             elif self.loss_type == "dr_grpo":
                 total_tokens = per_token_po_loss.shape[0] * self.max_decoder_steps
                 stream_po_loss = (per_token_po_loss * loss_mask).sum() / max(total_tokens, 1)
@@ -2173,7 +2199,7 @@ class OnlinePreferenceOptimizationMixin:
         # Keep policy and KL losses separate for logging. ``train_kl_loss`` is
         # the raw exact KL; only ``grpo_beta * kl_loss`` contributes to the
         # optimized objective.
-        grpo_beta = float(self.cfg.get('grpo_beta', 0.0))
+        grpo_beta = float(getattr(self, '_current_grpo_beta', self.cfg.get('grpo_beta', 0.0)))
         total_loss = po_loss + grpo_beta * kl_loss + self.aux_phoneme_loss_weight * phoneme_aux_loss
         if self.entropy_coeff > 0:
             total_loss = total_loss - self.entropy_coeff * entropy
@@ -2368,35 +2394,68 @@ class OnlinePreferenceOptimizationMixin:
         teacher_forced_time_sec = time.perf_counter() - teacher_forced_start_time
 
         # Clip gradients to prevent catastrophic updates from outlier batches.
-        # Even when clipping is disabled, compute the norm with error_if_nonfinite
-        # so an invalid update cannot corrupt the policy or its next checkpoint.
-        max_grad_norm = self.cfg.get('max_grad_norm', 0.0)
+        # Capture the true pre-clip norm before clipping, and optionally skip
+        # optimizer.step() across all ranks when an extreme gradient spike occurs.
+        max_grad_norm = float(self.cfg.get('max_grad_norm', 0.0))
         params_with_grad = [p for p in self.parameters() if p.requires_grad and p.grad is not None]
-        torch.nn.utils.clip_grad_norm_(
-            params_with_grad,
-            max_norm=max_grad_norm if max_grad_norm > 0 else float('inf'),
-            error_if_nonfinite=True,
+        pre_clip_grad_norm = float(
+            torch.nn.utils.clip_grad_norm_(
+                params_with_grad,
+                max_norm=max_grad_norm if max_grad_norm > 0 else float('inf'),
+                error_if_nonfinite=True,
+            ).item()
         )
+
+        skip_threshold = float(getattr(self, 'skip_step_grad_norm', 0.0))
+        skip_step = skip_threshold > 0.0 and pre_clip_grad_norm > skip_threshold
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            skip_tensor = torch.tensor(int(skip_step), device=self.device, dtype=torch.int32)
+            torch.distributed.all_reduce(skip_tensor, op=torch.distributed.ReduceOp.MAX)
+            skip_step = bool(skip_tensor.item() > 0)
 
         # Compute gradient/weight metrics AFTER clipping but BEFORE optimizer.step() clears them.
         grad_weight_metrics = self._compute_grad_and_weight_metrics()
+        grad_weight_metrics['grad_norm/pre_clip'] = pre_clip_grad_norm
 
-        optimizer.step()
+        if skip_step:
+            logging.warning(
+                f"[GRPO spike guard] step={self.global_step}: pre_clip_grad_norm={pre_clip_grad_norm:.4f} "
+                f"exceeded skip_step_grad_norm={skip_threshold:.4f}; skipping optimizer step."
+            )
+            optimizer.zero_grad(set_to_none=True)
+        else:
+            optimizer.step()
 
-        # Step the LR scheduler (required in manual optimization mode).
-        lr_schedulers = self.lr_schedulers()
-        if lr_schedulers is not None:
-            if isinstance(lr_schedulers, (list, tuple)):
-                for sched in lr_schedulers:
-                    sched.step()
-            else:
-                lr_schedulers.step()
+            # Step the LR scheduler (required in manual optimization mode).
+            lr_schedulers = self.lr_schedulers()
+            if lr_schedulers is not None:
+                if isinstance(lr_schedulers, (list, tuple)):
+                    for sched in lr_schedulers:
+                        sched.step()
+                else:
+                    lr_schedulers.step()
+
+        # Adaptive KL controller: gently raise/lower grpo_beta when KL drifts from kl_target.
+        kl_target = float(getattr(self, 'kl_target', 0.0))
+        if (not self.reference_free) and kl_target > 0.0 and self._current_grpo_beta > 0.0:
+            step_kl = po_outputs['kl_loss'].detach().float().clone()
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                torch.distributed.all_reduce(step_kl, op=torch.distributed.ReduceOp.SUM)
+                step_kl = step_kl / torch.distributed.get_world_size()
+            mean_kl_val = float(step_kl.item())
+            adapt = 1.0 + max(float(getattr(self, 'kl_adapt_rate', 0.05)), 0.0)
+            if mean_kl_val > 1.5 * kl_target:
+                self._current_grpo_beta = min(self._current_grpo_beta * adapt, self.grpo_beta_max)
+            elif mean_kl_val < 0.5 * kl_target:
+                self._current_grpo_beta = max(self._current_grpo_beta / adapt, self.grpo_beta_min)
 
         # Compute weight delta metrics AFTER optimizer.step().
         grad_weight_metrics.update(self._compute_weight_update_metrics(prev_weights))
 
-        # Log learning rate.
+        # Log learning rate, adaptive KL beta, and spike-skip flag.
         self.log('learning_rate', optimizer.param_groups[0]['lr'], prog_bar=False, sync_dist=True)
+        self.log('train_grpo_beta', float(self._current_grpo_beta), prog_bar=False, sync_dist=True)
+        self.log('train_skipped_step', float(skip_step), prog_bar=False, sync_dist=True)
 
         # Core training metrics.
         self.log('train_loss', po_outputs['loss'], prog_bar=True, sync_dist=True)

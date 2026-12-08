@@ -946,9 +946,12 @@ def print_grad_weight_summary(metrics: Dict[str, float], step: int, is_global_ze
     if not is_global_zero:
         return
 
+    pre_clip_str = (
+        f"  pre_clip={metrics['grad_norm/pre_clip']:.6f}" if 'grad_norm/pre_clip' in metrics else ""
+    )
     lines = [
         f"\n[grad/weight] step={step}  "
-        f"grad={metrics.get('grad_norm/global', 0.0):.6f}  "
+        f"grad={metrics.get('grad_norm/global', 0.0):.6f}{pre_clip_str}  "
         f"w={metrics.get('weight_norm/global', 0.0):.4f}  "
         f"Δw={metrics.get('weight_delta/global', 0.0):.8f}"
     ]

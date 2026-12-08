@@ -173,7 +173,7 @@ def test_acoustic_codes_predictor_po_group_validity_and_loss_mask_isolation():
     lengths = torch.tensor([6, 6], dtype=torch.long)
     advantages = torch.tensor([1.5, -1.5])
 
-    # Zero validity must zero out both PO loss and KL.
+    # Zero validity must zero out both PO loss and KL when kl_on_invalid_groups=False.
     po_loss, kl, _ = policy.compute_po_components(
         hidden_states=hidden,
         target_codes=target_codes,
@@ -184,9 +184,61 @@ def test_acoustic_codes_predictor_po_group_validity_and_loss_mask_isolation():
         reference_hidden_states=hidden.detach(),
         sampling_temperature=0.7,
         sampling_topk=0,
+        kl_on_invalid_groups=False,
     )
     assert po_loss.item() == 0.0
     assert kl.item() == 0.0
+
+    # With kl_on_invalid_groups=True, invalid groups still get KL pull toward reference while PO loss stays 0.
+    po_loss_inv, kl_inv, _ = policy.compute_po_components(
+        hidden_states=hidden,
+        target_codes=target_codes,
+        lengths=lengths,
+        advantages=advantages,
+        group_validities=torch.zeros(B),
+        reference_predictor=reference,
+        reference_hidden_states=hidden.detach(),
+        sampling_temperature=0.7,
+        sampling_topk=0,
+        loss_type="token_grpo",
+        kl_on_invalid_groups=True,
+    )
+    assert po_loss_inv.item() == 0.0
+    assert kl_inv.item() > 1e-4
+
+    # Verify token_grpo does not amplify short-sequence gradients by 1/T_i relative to long sequences.
+    short_long_mask = torch.zeros(B, T, dtype=torch.bool)
+    short_long_mask[0, :1] = True  # 1-frame premature-EOS rollout
+    short_long_mask[1, :6] = True  # 6-frame normal rollout
+    h_grpo = hidden.detach().clone().requires_grad_(True)
+    h_tok = hidden.detach().clone().requires_grad_(True)
+    adv_neg = torch.tensor([-2.0, 2.0])
+    po_seq, _, _ = policy.compute_po_components(
+        hidden_states=h_grpo,
+        target_codes=target_codes,
+        lengths=lengths,
+        advantages=adv_neg,
+        group_validities=torch.ones(B),
+        loss_mask=short_long_mask,
+        sampling_temperature=0.7,
+        sampling_topk=0,
+        loss_type="grpo",
+    )
+    po_seq.backward()
+    po_tok, _, _ = policy.compute_po_components(
+        hidden_states=h_tok,
+        target_codes=target_codes,
+        lengths=lengths,
+        advantages=adv_neg,
+        group_validities=torch.ones(B),
+        loss_mask=short_long_mask,
+        sampling_temperature=0.7,
+        sampling_topk=0,
+        loss_type="token_grpo",
+    )
+    po_tok.backward()
+    # Under per-sequence grpo, row 0 (length 1) has ~6x larger per-token grad than under token_grpo.
+    assert h_grpo.grad[0, 0].norm().item() > 2.0 * h_tok.grad[0, 0].norm().item()
 
     # Masking only frames [4, 6) must not depend on target tokens at frames [0, 4).
     loss_mask = torch.zeros(B, T, dtype=torch.bool)

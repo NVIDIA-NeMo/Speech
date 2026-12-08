@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import math
 import re
 import warnings
 from collections import defaultdict
@@ -24,7 +25,7 @@ from lightning import LightningModule
 from omegaconf import DictConfig, OmegaConf
 from torch import Tensor
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard, register_fsdp_forward_method
-from torch.distributed.tensor import DTensor
+from torch.distributed.tensor import DTensor, Partial, Replicate
 from torch.distributed.tensor.parallel import loss_parallel
 from transformers import GenerationConfig
 
@@ -161,6 +162,16 @@ class SALMAutomodel(LightningModule, HFHubMixin):
             return 1
         return int(device_mesh["cp"].size())
 
+    def _packed_token_alignment(self) -> int:
+        """Multiple that packed LLM token counts are padded to.
+
+        Transformer Engine FP8 GEMMs need the token count divisible by 16: the forward GEMM needs 8, and the
+        weight-gradient GEMM uses the token count as its leading dimension, which cuBLASLt requires to be a multiple
+        of 16.
+        """
+        te_fp8 = getattr(getattr(self.llm, "backend", None), "te_fp8", None)
+        return 16 if te_fp8 is not None else 1
+
     @property
     def embed_tokens(self):
         """The LLM's input embedding layer (kept inside the LLM)."""
@@ -175,14 +186,38 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         avoid triggering FSDP2 pre-forward hooks (which lazily initialize the
         child before the root LLM module, causing a ``RuntimeError``).
 
-        When the weight is a sharded ``DTensor`` (FSDP2), we ``full_tensor()``
-        it first to all-gather the complete embedding table — the same operation
-        FSDP2 performs inside the LLM's forward pass.
+        A sharded ``DTensor`` weight (FSDP2, optionally with tensor parallelism) is gathered whole first.
         """
         weight = self._in_compute_dtype(self.embed_tokens.weight)
         if isinstance(weight, DTensor):
-            weight = weight.full_tensor()
+            weight = self._gather_embedding_weight(weight)
         return torch.nn.functional.embedding(input_ids, weight)
+
+    def _gather_embedding_weight(self, weight: DTensor) -> torch.Tensor:
+        """Gather a sharded embedding weight whole, so that its gradient still reaches every shard correctly.
+
+        FSDP2 does not reduce the gradient of a weight read outside the LLM's forward, so the gather does it:
+        the gradient is summed over the data-parallel ranks, which embed different tokens, and averaged as FSDP2
+        does. Tensor-parallel ranks embed the same tokens, so each keeps its own shard of the gradient.
+        """
+        if not (weight.requires_grad and torch.is_grad_enabled()):
+            return weight.full_tensor()
+        mesh = weight.device_mesh
+        names = mesh.mesh_dim_names or (None,) * mesh.ndim
+        data_size = math.prod(mesh.size(dim) for dim, name in enumerate(names) if name != "tp")
+        dp_group = self._get_moe_dp_group()
+        dp_size = dp_group.size() if dp_group is not None else 1
+        if dp_size != data_size:
+            raise NotImplementedError(
+                "Training the LLM's input embedding needs its weight sharded over all data-parallel ranks "
+                f"(data-parallel size {dp_size}, the weight's data-parallel shards {data_size}). Freeze the embedding "
+                "or use FSDP2 on all data-parallel ranks."
+            )
+        if data_size == 1:
+            return weight.full_tensor()
+        full = weight.full_tensor(grad_placements=tuple(Replicate() if name == "tp" else Partial() for name in names))
+        full.register_hook(lambda grad: grad / data_size)
+        return full
 
     def _lm_head_weight(self) -> torch.Tensor:
         """The LM head's logit weight ``W`` (``logits = hidden @ W.T``), for fused linear CE.
@@ -452,7 +487,11 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         if self.cfg.get("packed_sequences", False):
             from nemo.collections.speechlm2.parts.packed_sequences import prepare_packed_llm_inputs
 
-            te_fp8 = getattr(getattr(self.llm, "backend", None), "te_fp8", None)
+            text_embs = []
+
+            def embed_tokens(input_ids: torch.Tensor) -> torch.Tensor:
+                text_embs.append(self._embed_tokens(input_ids))
+                return text_embs[-1]
 
             ans = prepare_packed_llm_inputs(
                 input_ids=batch["input_ids"],
@@ -463,10 +502,11 @@ class SALMAutomodel(LightningModule, HFHubMixin):
                 placeholder_id=self.audio_locator_tag_id,
                 device_mesh=device_mesh,
                 mtp_num_depths=self._mtp_num_depths if include_mtp_inputs else 0,
-                embed_tokens=self._embed_tokens,
+                embed_tokens=embed_tokens,
                 text_cu_seqlens=batch.get("text_cu_seqlens"),
-                token_alignment=8 if te_fp8 is not None else 1,
+                token_alignment=self._packed_token_alignment(),
             )
+            ans["input_embeds"] = _keep_text_embedding_grad(ans["input_embeds"], text_embs)
             if dummy_audio_loss is not None:
                 ans["dummy_audio_loss"] = dummy_audio_loss
             return ans
@@ -483,6 +523,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
             # Automodel's padded-batch kernels (TE padding attention, Mamba) assume right padding.
             padding_side="right",
         )
+        input_embs = _keep_text_embedding_grad(input_embs, [text_embs])
         input_embs = input_embs[:, :-1]
         # A position is a real input only if it has a next token: this drops each row's last token,
         # which is not always in the last column when rows are right-padded.
@@ -1942,6 +1983,19 @@ def _llm_is_fsdp2_sharded(device_mesh) -> bool:
     from nemo_automodel.components.distributed.fsdp2 import fsdp2_sharding_enabled
 
     return fsdp2_sharding_enabled(device_mesh)
+
+
+def _keep_text_embedding_grad(input_embeds: torch.Tensor, text_embeds: list[torch.Tensor]) -> torch.Tensor:
+    """Return ``input_embeds`` with a zero-weight dependency on every tensor in ``text_embeds``.
+
+    A trainable FSDP2 text embedding reduces its gradient across data-parallel ranks in the backward pass, so every
+    rank's backward must reach its text embeddings. A batch of audio placeholders only replaces all of them, and
+    without this dependency that rank would skip the reduction and stall the other ranks.
+    """
+    for embeds in text_embeds:
+        if embeds.requires_grad:
+            input_embeds = input_embeds + embeds.sum() * 0
+    return input_embeds
 
 
 def _unwrap_compiled(module):

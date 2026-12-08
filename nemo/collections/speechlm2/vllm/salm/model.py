@@ -219,7 +219,15 @@ class NeMoSpeechLMForConditionalGeneration(
             # Graphs are captured at the first encoder call, after this.
             self._encoder_graphs.ctc_timestamp_inputs = active_aligner() is not None
 
-        self.make_empty_intermediate_tensors = self.language_model.make_empty_intermediate_tensors
+        make_empty = getattr(self.language_model, "make_empty_intermediate_tensors", None)
+        if make_empty is None:
+            # Backbones without pipeline parallelism (e.g. vLLM's Dory); vLLM builds them only for PP > 1.
+            def make_empty(*args, **kwargs):
+                raise NotImplementedError(
+                    f"{type(self.language_model).__name__} does not support pipeline parallelism."
+                )
+
+        self.make_empty_intermediate_tensors = make_empty
 
     def _maybe_enable_ctc_timestamps(self, ctc_config: Any, vllm_config: VllmConfig) -> None:
         """Arm CTC timestamp capture when the checkpoint names a CTC adapter or bundles the head.
@@ -575,3 +583,15 @@ class NeMoSpeechLMForConditionalGeneration(
     @classmethod
     def get_mamba_state_copy_func(cls) -> Any:
         return HybridBackend.get_mamba_state_copy_func()
+
+
+class NeMoSpeechLMNonHybridForConditionalGeneration(NeMoSpeechLMForConditionalGeneration):
+    """NeMo SpeechLM for non-hybrid backbones that keep their own ``layer_types`` (e.g. Dory's sliding / full
+    attention and MLP-only blocks).
+
+    The shared class declares ``IsHybrid`` for NemotronH, and such ``layer_types`` would make vLLM treat the model as
+    hybrid, so this subclass opts out at the class level instead of rewriting ``layer_types``.
+    """
+
+    is_hybrid = False
+    supports_mamba_prefix_caching = False

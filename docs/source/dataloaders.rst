@@ -1316,9 +1316,11 @@ Every input, including ``noise_path``, must be indexed; otherwise the dataloader
 Training resumes at exactly the next batch after the checkpoint. Lightning
 normally reads one batch ahead, so the saved state would already include that
 batch and the resumed run would skip it. To prevent this, when the train
-dataloader is stateful, ``ModelPT`` models (ASR, TTS, audio) run
-``training_step`` through a ``training_step(dataloader_iter)`` adapter, which
-turns off Lightning's prefetch. Models need no changes. Side effects:
+dataloader is stateful, models run ``training_step`` through a
+``training_step(dataloader_iter)`` adapter, which turns off Lightning's
+prefetch. Models need no changes. ``ModelPT`` models (ASR, TTS, audio) always
+get it; other ``LightningModule`` classes, such as the speechlm2 models, get it
+from ``StatefulTrainStepCallback``, which ``exp_manager`` adds. Side effects:
 
 * ``on_train_batch_start`` gets the previous batch (``None`` at the first step);
 * step timings include data loading;

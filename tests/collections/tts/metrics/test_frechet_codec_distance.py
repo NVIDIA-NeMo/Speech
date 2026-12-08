@@ -17,7 +17,6 @@ import pytest
 import torch
 
 from nemo.collections.tts.metrics.frechet_codec_distance import FrechetCodecDistance
-from nemo.collections.tts.models import AudioCodecModel
 
 
 @pytest.mark.gpu
@@ -29,11 +28,11 @@ class TestFrechetCodecDistance:
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     @pytest.fixture
-    def codec(self, device, scope="session"):
-        return AudioCodecModel.from_pretrained(self.codec_name).to(device)
+    def codec(self, metric):
+        return metric.codec
 
     @pytest.fixture
-    def metric(self, codec, device):
+    def metric(self, device):
         return FrechetCodecDistance(codec_name=self.codec_name).to(device)
 
     @pytest.mark.unit

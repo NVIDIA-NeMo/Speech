@@ -21,7 +21,7 @@ from nemo.collections.audio.models.maxine import BNR2
 
 
 @pytest.fixture()
-def maxine_model_fixture():
+def maxine_model_config():
     sample_rate = 16000
     fft_length = 1920
     hop_length = 480
@@ -65,8 +65,25 @@ def maxine_model_fixture():
         }
     )
 
-    bnr = BNR2(cfg=config)
-    return bnr
+    return config
+
+
+@pytest.fixture()
+def maxine_model_fixture(maxine_model_config):
+    return BNR2(cfg=maxine_model_config)
+
+
+@pytest.fixture()
+def maxine_inference_model_fixture(maxine_model_config, monkeypatch):
+    def unexpected_asr_restore(*args, **kwargs):
+        raise AssertionError("BNR inference must not restore an unused ASR loss model")
+
+    monkeypatch.setattr(
+        "nemo.collections.audio.losses.maxine.losses_combined.restore_asr_model_from_cloud", unexpected_asr_restore
+    )
+    config = maxine_model_config.copy()
+    config.loss.use_asr_loss = False
+    return BNR2(cfg=config)
 
 
 @pytest.mark.gpu
@@ -91,9 +108,9 @@ class TestBNR2Model:
             (1, 32),  # Example 3
         ],
     )
-    def test_forward_infer(self, maxine_model_fixture, batch_size, sample_len):
+    def test_forward_infer(self, maxine_inference_model_fixture, batch_size, sample_len):
         """Test that the model can run forward inference."""
-        model = maxine_model_fixture.eval()
+        model = maxine_inference_model_fixture.eval()
         confdict = model.to_config_dict()
         sampling_rate = confdict['sample_rate']
         input_signal = torch.randn(size=(batch_size, 1, sample_len * sampling_rate))

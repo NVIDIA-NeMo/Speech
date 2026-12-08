@@ -356,6 +356,7 @@ class AcousticCodesPredictor(torch.nn.Module):
         max_decoder_steps: int = 220,
         sanitize_logits: bool = True,
         kl_on_invalid_groups: bool = False,
+        token_norm_denom: Optional[float] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute block-by-block GRPO/DR-GRPO loss, exact forward KL, and entropy.
 
@@ -460,9 +461,12 @@ class AcousticCodesPredictor(torch.nn.Module):
                     if loss_type == "grpo":
                         stream_po_loss = ((per_token_po_loss[:, :, local_code_idx] * stream_mask).sum(dim=1) / denom).mean()
                     elif loss_type == "token_grpo":
-                        stream_po_loss = (per_token_po_loss[:, :, local_code_idx] * stream_mask).sum() / stream_mask.sum().clamp_min(
-                            1.0
+                        tok_denom = (
+                            stream_mask.new_tensor(max(token_norm_denom * stream_mask.size(0), 1.0))
+                            if token_norm_denom is not None
+                            else stream_mask.sum().clamp_min(1.0)
                         )
+                        stream_po_loss = (per_token_po_loss[:, :, local_code_idx] * stream_mask).sum() / tok_denom
                     elif loss_type == "dr_grpo":
                         total_tokens = per_token_po_loss.size(0) * max_decoder_steps
                         stream_po_loss = (per_token_po_loss[:, :, local_code_idx] * stream_mask).sum() / max(
@@ -474,9 +478,12 @@ class AcousticCodesPredictor(torch.nn.Module):
                     stream_entropy = ((per_token_entropy[:, :, local_code_idx] * stream_mask).sum(dim=1) / denom).mean()
                     if per_token_kl is not None:
                         if loss_type == "token_grpo":
-                            stream_kl = (per_token_kl[:, :, local_code_idx] * stream_mask).sum() / stream_mask.sum().clamp_min(
-                                1.0
+                            tok_denom = (
+                                stream_mask.new_tensor(max(token_norm_denom * stream_mask.size(0), 1.0))
+                                if token_norm_denom is not None
+                                else stream_mask.sum().clamp_min(1.0)
                             )
+                            stream_kl = (per_token_kl[:, :, local_code_idx] * stream_mask).sum() / tok_denom
                         else:
                             stream_kl = ((per_token_kl[:, :, local_code_idx] * stream_mask).sum(dim=1) / denom).mean()
                     else:

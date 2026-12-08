@@ -2005,6 +2005,7 @@ class OnlinePreferenceOptimizationMixin:
         sampling_temperature: Optional[float] = None,
         forbidden_token_ids: Optional[List[int]] = None,
         action_mask: Optional[torch.Tensor] = None,
+        token_norm_denom: Optional[float] = None,
     ):
         """Compute normalized GRPO, exact forward KL, and entropy for parallel action streams.
 
@@ -2108,7 +2109,12 @@ class OnlinePreferenceOptimizationMixin:
                         per_token_kl = per_token_kl * group_mask
 
                 if self.loss_type == "token_grpo":
-                    stream_kl = (per_token_kl * loss_mask).sum() / loss_mask.sum().clamp_min(1.0)
+                    tok_denom = (
+                        loss_mask.new_tensor(max(token_norm_denom * loss_mask.size(0), 1.0))
+                        if token_norm_denom is not None
+                        else loss_mask.sum().clamp_min(1.0)
+                    )
+                    stream_kl = (per_token_kl * loss_mask).sum() / tok_denom
                 else:
                     stream_kl = ((per_token_kl * loss_mask).sum(dim=1) / loss_mask.sum(dim=1).clamp_min(1e-8)).mean()
             else:
@@ -2119,7 +2125,12 @@ class OnlinePreferenceOptimizationMixin:
                     (per_token_po_loss * loss_mask).sum(dim=1) / loss_mask.sum(dim=1).clamp_min(1e-8)
                 ).mean()
             elif self.loss_type == "token_grpo":
-                stream_po_loss = (per_token_po_loss * loss_mask).sum() / loss_mask.sum().clamp_min(1.0)
+                tok_denom = (
+                    loss_mask.new_tensor(max(token_norm_denom * loss_mask.size(0), 1.0))
+                    if token_norm_denom is not None
+                    else loss_mask.sum().clamp_min(1.0)
+                )
+                stream_po_loss = (per_token_po_loss * loss_mask).sum() / tok_denom
             elif self.loss_type == "dr_grpo":
                 total_tokens = per_token_po_loss.shape[0] * self.max_decoder_steps
                 stream_po_loss = (per_token_po_loss * loss_mask).sum() / max(total_tokens, 1)
@@ -2140,6 +2151,8 @@ class OnlinePreferenceOptimizationMixin:
         group_validities: torch.Tensor,
         rollout_phoneme_input_type: str,
         audio_action_mask: Optional[torch.Tensor] = None,
+        audio_token_norm_denom: Optional[float] = None,
+        phoneme_token_norm_denom: Optional[float] = None,
     ):
         """Compute joint audio/phoneme GRPO and optional GT-phoneme auxiliary loss."""
         audio_logits = policy_output.local_transformer_logits
@@ -2162,6 +2175,7 @@ class OnlinePreferenceOptimizationMixin:
             sampling_temperature=self.audio_sampling_temperature,
             forbidden_token_ids=SpecialAudioToken.get_forbidden_tokens(self.codebook_size, forbid_audio_eos=False),
             action_mask=audio_action_mask,
+            token_norm_denom=audio_token_norm_denom,
         )
 
         zero = audio_logits.new_zeros((), dtype=torch.float32)
@@ -2185,6 +2199,7 @@ class OnlinePreferenceOptimizationMixin:
                 advantages=advantages,
                 group_validities=group_validities,
                 sampling_temperature=self.phoneme_sampling_temperature,
+                token_norm_denom=phoneme_token_norm_denom,
             )
 
         # GT phonemes are supervised targets, not sampled policy actions. Retain the
@@ -2259,6 +2274,30 @@ class OnlinePreferenceOptimizationMixin:
         accumulated_phoneme_entropy = torch.tensor(0.0, device=self.device)
         used_gt_phoneme_input = 0.0
 
+        # Precompute full-batch mean valid tokens/item so token_grpo is mathematically
+        # invariant to chunk_size (batch_size_for_chunked_tf).
+        audio_token_norm_denom = None
+        phoneme_token_norm_denom = None
+        if self.loss_type == "token_grpo":
+            if "audio_action_mask" in batch_repeated and batch_repeated["audio_action_mask"] is not None:
+                audio_token_norm_denom = float(batch_repeated["audio_action_mask"].float().sum().item()) / max(
+                    total_items, 1
+                )
+            elif "_po_audio_codes_lens" in batch_repeated and batch_repeated["_po_audio_codes_lens"] is not None:
+                audio_token_norm_denom = float(batch_repeated["_po_audio_codes_lens"].float().sum().item()) / max(
+                    total_items, 1
+                )
+            else:
+                stack = max(int(getattr(self, "frame_stacking_factor", 1)), 1)
+                audio_token_norm_denom = float(
+                    ((predicted_codes_lens.float() + stack - 1) // stack).sum().item()
+                ) / max(total_items, 1)
+            if "phoneme_tokens_lens" in batch_repeated and batch_repeated["phoneme_tokens_lens"] is not None:
+                ph_stack = max(int(getattr(self, "phoneme_stacking_factor", 1)), 1)
+                phoneme_token_norm_denom = float(
+                    ((batch_repeated["phoneme_tokens_lens"].float() + ph_stack - 1) // ph_stack).sum().item()
+                ) / max(total_items, 1)
+
         for item_start_idx in range(0, total_items, chunk_size):
             item_end_idx = min(item_start_idx + chunk_size, total_items)
             chunk_weight = float(item_end_idx - item_start_idx) / max(float(total_items), 1.0)
@@ -2299,6 +2338,8 @@ class OnlinePreferenceOptimizationMixin:
                 group_validities=group_validities_sub,
                 rollout_phoneme_input_type=rollout_phoneme_input_type,
                 audio_action_mask=batch_sub.get("audio_action_mask"),
+                audio_token_norm_denom=audio_token_norm_denom,
+                phoneme_token_norm_denom=phoneme_token_norm_denom,
             )
 
             if do_backward:

@@ -247,6 +247,8 @@ class NemotronTTSModelOnlinePO(OnlinePreferenceOptimizationMixin, NemotronTTSMod
         group_validities: torch.Tensor,
         rollout_phoneme_input_type: str,
         audio_action_mask: Optional[torch.Tensor] = None,
+        audio_token_norm_denom: Optional[float] = None,
+        phoneme_token_norm_denom: Optional[float] = None,
     ):
         """Compute block-by-block v2 acoustic predictor GRPO + exact KL and optional phoneme GRPO."""
         del audio_action_mask  # Already aligned into policy_output.predictor_loss_mask by process_batch.
@@ -268,6 +270,7 @@ class NemotronTTSModelOnlinePO(OnlinePreferenceOptimizationMixin, NemotronTTSMod
             max_decoder_steps=self.max_decoder_steps,
             sanitize_logits=True,
             kl_on_invalid_groups=bool(getattr(self, 'kl_on_invalid_groups', False)),
+            token_norm_denom=audio_token_norm_denom,
         )
 
         zero = audio_po_loss.new_zeros((), dtype=torch.float32)
@@ -291,6 +294,7 @@ class NemotronTTSModelOnlinePO(OnlinePreferenceOptimizationMixin, NemotronTTSMod
                 advantages=advantages,
                 group_validities=group_validities,
                 sampling_temperature=self.phoneme_sampling_temperature,
+                token_norm_denom=phoneme_token_norm_denom,
             )
 
         phoneme_aux_loss = policy_output.phoneme_loss if rollout_phoneme_input_type == 'gt' else zero

@@ -47,7 +47,6 @@ from nemo.collections.asr.parts.turbo_transducer.rnnt_consistency import Consist
 from nemo.core.classes.common import PretrainedModelInfo, typecheck
 from nemo.core.classes.mixins import AccessMixin
 from nemo.core.neural_types import LabelsType, NeuralType
-from nemo.utils import logging
 
 __all__ = ['EncDecUnifiedRNNTBPEModel']
 
@@ -193,7 +192,7 @@ class EncDecUnifiedRNNTBPEModel(LanguageConditionedModelMixin, EncDecRNNTBPEMode
     def set_inference_mode(self, mode: Optional[str]) -> None:
         """Set the view used by :meth:`forward` and transcription; ``None`` restores the primary mode.
 
-        The streaming view runs at the encoder's pinned context (``encoder.set_default_att_context_size``).
+        The streaming view runs at the context set with ``encoder.set_default_att_context_size``.
         """
         if mode is not None and mode not in self.active_modes:
             raise ValueError(

@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import dataclasses
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -25,6 +26,7 @@ from nemo.collections.asr.modules.transformer_encoder import (
     FeatureStacking,
     FeedForward,
     StreamingTransformerEncoder,
+    SwiGLU,
     TransformerEncoder,
     TransformerEncoderConfig,
     _make_chunked_limited_mod,
@@ -54,6 +56,16 @@ class TestTransformerEncoderConfig:
         assert cfg.self_attention_model == "rel_pos"
         assert cfg.rope_base == 10000.0
         assert cfg.rotary_fraction == 1.0
+
+    @pytest.mark.unit
+    def test_positional_arguments_keep_their_fields(self):
+        cfg = TransformerEncoderConfig(128, 512, 8, 17, 0.1, False, False, 4.0, False, 8, "causal", "rope")
+        assert cfg.pre_block_norm is False
+        assert cfg.subsampling_factor == 8
+        assert cfg.attn_mode == "causal"
+        assert cfg.self_attention_model == "rope"
+        assert cfg.ff_activation == "gelu"
+        FeedForward(cfg)
 
     @pytest.mark.unit
     def test_custom_config(self):
@@ -152,14 +164,24 @@ class TestSwiGLUFeedForward:
         assert abs(n_swiglu - n_gelu) / n_gelu < 0.02
 
     @pytest.mark.unit
-    def test_forward_matches_reference_formula(self):
+    def test_swiglu_matches_reference_formula(self):
         torch.manual_seed(0)
-        ffn = FeedForward(TransformerEncoderConfig(d_model=32, ff_expansion=2.0, ff_activation="swiglu")).eval()
+        swiglu = SwiGLU(32, 48).eval()
         x = torch.randn(2, 5, 32)
-        gate_w, up_w = ffn.w_gate_up.weight.chunk(2, dim=0)
-        expected = (torch.nn.functional.silu(x @ gate_w.T) * (x @ up_w.T)) @ ffn.w_down.weight.T
+        gate_w, up_w = swiglu.w_gate_up.weight.chunk(2, dim=0)
+        expected = (torch.nn.functional.silu(x @ gate_w.T) * (x @ up_w.T)) @ swiglu.w_down.weight.T
         with torch.no_grad():
-            torch.testing.assert_close(ffn(x), expected)
+            torch.testing.assert_close(swiglu(x), expected)
+        assert all(not hasattr(m, "bias") or m.bias is None for m in (swiglu.w_gate_up, swiglu.w_down))
+
+    @pytest.mark.unit
+    def test_feed_forward_uses_swiglu(self):
+        ffn = FeedForward(
+            TransformerEncoderConfig(d_model=32, ff_expansion=2.0, ff_activation="swiglu", drop_rate=0.3)
+        )
+        assert isinstance(ffn.net, SwiGLU)
+        assert ffn.net.w_down.in_features == 64
+        assert ffn.net.dropout.p == 0.3
 
     @pytest.mark.unit
     def test_invalid_activation_raises(self):
@@ -237,6 +259,24 @@ class TestWindowConvSubsampling:
         torch.testing.assert_close(single, chunked)
 
     @pytest.mark.unit
+    def test_window_chunks_fit_the_cuda_grid(self, monkeypatch):
+        """65536 windows are split so that no conv call launches more than 65535 grid blocks."""
+        stem = WindowConvSubsampling(2, 2, 4, conv_channels=1).eval()
+        conv_batches = []
+        conv_forward = stem.conv.forward
+
+        def recording_forward(x, lengths):
+            conv_batches.append(x.size(0))
+            return conv_forward(x, lengths)
+
+        monkeypatch.setattr(stem.conv, "forward", recording_forward)
+        with torch.no_grad():
+            out, _ = stem(torch.randn(1, 2, 2 * 65536), torch.tensor([2 * 65536]))
+        assert out.shape == (1, 65536, 4)
+        assert sum(conv_batches) == 65536
+        assert max(conv_batches) <= 65535
+
+    @pytest.mark.unit
     def test_encoder_builds_window_conv(self):
         enc = TransformerEncoder(
             feat_in=80, d_model=64, n_heads=4, n_layers=1, subsampling="window_conv", subsampling_conv_channels=16
@@ -301,6 +341,37 @@ class TestWindowConvSubsampling:
             full, _ = enc(audio_signal=x, length=torch.full((batch,), x.size(-1)))
             streamed, _ = TestStreamingTransformerEncoder._stream_sequence(enc, x, sub * chunk, n_chunks, batch, False)
         torch.testing.assert_close(streamed, full, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "config_name",
+    [
+        "transformer_stacking_ctc_bpe",
+        "transformer_stacking_rnnt_bpe",
+        "transformer_stacking_tdt_bpe",
+        "transformer_stacking_rnnt_bpe_streaming",
+    ],
+)
+def test_example_configs_accept_new_encoder_options(config_name):
+    from hydra import compose, initialize_config_dir
+    from hydra.utils import instantiate
+
+    config_dir = Path(__file__).parents[3] / "examples" / "asr" / "conf" / "transformer"
+    overrides = [
+        "model.encoder.ff_activation=swiglu",
+        "model.encoder.subsampling=window_conv",
+        "model.encoder.subsampling_conv_channels=8",
+        "model.encoder.d_model=32",
+        "model.encoder.n_heads=2",
+        "model.encoder.n_layers=1",
+    ]
+    with initialize_config_dir(config_dir=str(config_dir), version_base=None):
+        cfg = compose(config_name=config_name, overrides=overrides)
+    encoder = instantiate(cfg.model.encoder)
+    assert isinstance(encoder.pre_encode, WindowConvSubsampling)
+    assert encoder.pre_encode.conv_channels == 8
+    assert isinstance(encoder.layers[0].ffn.net, SwiGLU)
 
 
 @pytest.mark.gpu

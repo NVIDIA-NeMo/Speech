@@ -132,18 +132,12 @@ class FeatureStacking(nn.Module):
 
 
 class WindowConvSubsampling(nn.Module):
-    """Depthwise-separable 2D conv stem applied to each window of ``subsampling_factor`` frames.
+    """The ``dw_striding`` conv stem of :class:`ConvSubsampling`, applied separately to each window.
 
-    The input is cut into the same non-overlapping, aligned windows that :class:`FeatureStacking`
-    stacks, and each window is encoded on its own by the ``dw_striding`` stem of
-    :class:`ConvSubsampling`: a stride-2 3x3 conv from one channel, then stride-2
-    depthwise-separable 3x3 convs, each followed by ReLU, until the window is a single frame. For
-    ``subsampling_factor=8`` and 128 mel bins a window goes ``8x128 -> 4x64 -> 2x32 -> 1x16``. The
-    ``conv_channels x freq`` map is flattened and projected to ``feat_out``.
-
-    No output frame depends on a neighbouring window, so chunks aligned to ``subsampling_factor``
-    subsample exactly as in a full utterance, and the module needs no streaming cache, like
-    :class:`FeatureStacking`. On CUDA the stem runs the fused Triton kernels of ``dw_striding``.
+    Each output frame encodes one non-overlapping, aligned window of ``subsampling_factor`` input
+    frames, the same windows that :class:`FeatureStacking` stacks. No output frame depends on a
+    neighbouring window, so streaming chunks aligned to ``subsampling_factor`` subsample exactly as
+    in a full utterance, with no streaming cache. Sequence-packed input is not supported.
 
     Args:
         subsampling_factor: Input frames per window and output frame; a power of 2, at least 2.
@@ -188,9 +182,11 @@ class WindowConvSubsampling(nn.Module):
         for _ in range(num_stages):
             freq_out = (freq_out + 1) // 2
         self.out = nn.Linear(conv_channels * freq_out, feat_out)
-        # The first stage's output is the largest tensor in the stem.
-        self._max_windows_per_conv = max(
-            1, _MAX_CONV_NUMEL_32BIT // (conv_channels * (subsampling_factor // 2) * ((feat_in + 1) // 2))
+        # The first stage's output is the largest tensor in the stem, and the fused kernels launch
+        # one CUDA grid block per window on an axis capped at 65535.
+        self._max_windows_per_conv = min(
+            _MAX_CUDA_GRID_YZ,
+            max(1, _MAX_CONV_NUMEL_32BIT // (conv_channels * (subsampling_factor // 2) * ((feat_in + 1) // 2))),
         )
 
     def compute_num_out_frames(self, in_frames):
@@ -222,9 +218,13 @@ class WindowConvSubsampling(nn.Module):
             x = nn.functional.pad(x, (0, pad_size))
         # (B, C, T) -> (B * T', subsampling_factor, C): one (time, freq) image per window, every frame valid.
         windows = x.transpose(1, 2).reshape(b * t_new, self.subsampling_factor, c)
+        # Export records a fixed split size, which would not match other input shapes.
+        if torch.jit.is_tracing() or torch.compiler.is_exporting():
+            chunks = [windows]
+        else:
+            chunks = torch.split(windows, self._max_windows_per_conv)
         encoded = [
-            self.conv(w, w.new_full((w.size(0),), self.subsampling_factor, dtype=torch.int64))[0]
-            for w in torch.split(windows, self._max_windows_per_conv)
+            self.conv(w, w.new_full((w.size(0),), self.subsampling_factor, dtype=torch.int64))[0] for w in chunks
         ]
         encoded = encoded[0] if len(encoded) == 1 else torch.cat(encoded)
         # (B * T', conv_channels, 1, F') -> (B, T', conv_channels * F')
@@ -272,6 +272,7 @@ class StackingSubsampling(torch.nn.Module):
 # Conv kernels index elements with 32-bit ints, so a tensor entering or leaving a conv must
 # hold fewer than this many elements. See https://github.com/pytorch/pytorch/issues/80020
 _MAX_CONV_NUMEL_32BIT = 2**31 - 1
+_MAX_CUDA_GRID_YZ = 65535
 
 
 class ConvSubsampling(torch.nn.Module):

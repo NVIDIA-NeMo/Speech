@@ -100,9 +100,11 @@ model:
     # low-precision friendly with no accuracy/throughput downside vs. convolutional frontends.
     subsampling: feature_stacking # feature_stacking, window_conv, stacking, stacking_norm
     subsampling_factor: 8
+    subsampling_conv_channels: 256 # conv channels of the window_conv frontend
 
     # Feed-forward module's params
     ff_expansion: 4.0 # FFN hidden = ff_expansion * d_model
+    ff_activation: gelu # gelu, swiglu (ff_expansion 2.7 matches the gelu parameter count at 4.0)
 
     # Self-attention / positional encoding
     # - ``rel_pos`` (default): Transformer-XL relative positional encoding, wired into

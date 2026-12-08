@@ -75,10 +75,6 @@ class TransformerEncoderConfig:
             projection; FFN input/output stays at ``d_model``. Typical value ``4.0``; ``float``
             allows sub-1x experts for MoE. Equivalent to ``intermediate_size / hidden_size`` in
             HuggingFace and ``dim_feedforward / d_model`` in PyTorch's ``nn.TransformerEncoderLayer``.
-        ff_activation: FFN type. ``"gelu"`` (default) is ``Linear -> GELU -> Linear``. ``"swiglu"``
-            is the gated, bias-free ``W_down(SiLU(W_gate x) * W_up x)`` (Shazeer 2020). It has three
-            matrices instead of two, so ``ff_expansion=2.7`` keeps the parameter count of ``"gelu"``
-            at ``ff_expansion=4.0``.
         pre_block_norm: If True, apply ``LayerNorm`` to embeddings before the first Transformer block
             (BERT/ViT-style). Set False to match pre-norm Transformers such as Whisper or GPT-2.
         subsampling_factor: Frame-level subsampling factor performed by the pre-encoder.
@@ -103,6 +99,9 @@ class TransformerEncoderConfig:
             ``self_attention_model='rope'``.
         rotary_fraction: Fraction of the per-head dim to rotate. Only used when
             ``self_attention_model='rope'``.
+        ff_activation: FFN type. ``"gelu"`` (default) is ``Linear -> GELU -> Linear``. ``"swiglu"``
+            is the gated, bias-free :class:`SwiGLU` (Shazeer 2020). It has three matrices instead of
+            two, so ``ff_expansion=2.7`` keeps the parameter count of ``"gelu"`` at ``ff_expansion=4.0``.
     """
 
     feat_in: int = 128
@@ -113,7 +112,6 @@ class TransformerEncoderConfig:
     qkv_bias: bool = False
     qk_norm: bool = False
     ff_expansion: float = 4.0
-    ff_activation: str = "gelu"
     pre_block_norm: bool = True
     subsampling_factor: int = 4
     # Attention mode: "full" (bidirectional) or "causal" (each token only attends to itself and earlier tokens).
@@ -122,6 +120,7 @@ class TransformerEncoderConfig:
     self_attention_model: str = "rel_pos"
     rope_base: float = 10000.0
     rotary_fraction: float = 1.0
+    ff_activation: str = "gelu"
 
 
 def _make_padding_mod(lengths):
@@ -246,6 +245,27 @@ _SUPPORTED_SUBSAMPLINGS = ("feature_stacking", "window_conv", "stacking", "stack
 _CHANNELS_FIRST_PRE_ENCODERS = ("FeatureStacking", "WindowConvSubsampling")
 
 
+class SwiGLU(nn.Module):
+    """Gated, bias-free feed-forward ``W_down(SiLU(W_gate x) * W_up x)`` (Shazeer 2020).
+
+    Args:
+        d_model: Input and output dimension.
+        d_ff: Hidden dimension of the gate and up projections.
+        dropout_p: Dropout probability applied to the gated hidden activations.
+    """
+
+    def __init__(self, d_model: int, d_ff: int, dropout_p: float = 0.0):
+        super().__init__()
+        # Gate and up projections share one matmul: rows [:d_ff] gate, [d_ff:] up.
+        self.w_gate_up = nn.Linear(d_model, 2 * d_ff, bias=False)
+        self.dropout = nn.Dropout(dropout_p)
+        self.w_down = nn.Linear(d_ff, d_model, bias=False)
+
+    def forward(self, x):
+        gate, up = self.w_gate_up(x).chunk(2, dim=-1)
+        return self.w_down(self.dropout(F.silu(gate) * up))
+
+
 class FeedForward(nn.Module):
     def __init__(self, cfg: TransformerEncoderConfig):
         super().__init__()
@@ -253,13 +273,9 @@ class FeedForward(nn.Module):
             raise ValueError(
                 f"ff_activation='{cfg.ff_activation}' is not supported. Supported values: {_SUPPORTED_FF_ACTIVATIONS}."
             )
-        self.ff_activation = cfg.ff_activation
         ff_hidden = int(cfg.ff_expansion * cfg.d_model)
         if cfg.ff_activation == "swiglu":
-            # Gate and up projections share one matmul: rows [:ff_hidden] gate, [ff_hidden:] up.
-            self.w_gate_up = nn.Linear(cfg.d_model, 2 * ff_hidden, bias=False)
-            self.dropout = nn.Dropout(cfg.drop_rate)
-            self.w_down = nn.Linear(ff_hidden, cfg.d_model, bias=False)
+            self.net = SwiGLU(cfg.d_model, ff_hidden, dropout_p=cfg.drop_rate)
         else:
             self.net = nn.Sequential(
                 nn.Linear(cfg.d_model, ff_hidden),
@@ -269,9 +285,6 @@ class FeedForward(nn.Module):
             )
 
     def forward(self, x):
-        if self.ff_activation == "swiglu":
-            gate, up = self.w_gate_up(x).chunk(2, dim=-1)
-            return self.w_down(self.dropout(F.silu(gate) * up))
         return self.net(x)
 
 

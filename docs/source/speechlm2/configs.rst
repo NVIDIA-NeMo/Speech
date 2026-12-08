@@ -249,8 +249,13 @@ stragglers.
       # Extra keyword arguments for NeMoAutoModelForCausalLM.from_pretrained / from_config. Automodel passes the
       # arguments a native LLM implementation's constructor declares to it, and applies keys that name HF config
       # fields as config overrides. Keys SALMAutomodel sets itself (e.g. dtype, backend, freeze_config) raise.
+      # A value with `_target_` is built into that object. Only safe targets are allowed; from NeMo Automodel,
+      # only config dataclasses.
       automodel_kwargs:
-        truncation_depth: 1
+        use_liger_kernel: false
+        qat_config:  # quantization-aware training
+          _target_: nemo_automodel.components.quantization.qat.QATConfig
+          quantizer_type: int8_dynact_int4weight
 
 ``SALMAutomodel`` also supports two optional NeMo Automodel interfaces of the LLM. Other LLMs are unaffected.
 

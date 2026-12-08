@@ -1721,10 +1721,9 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         if extra_automodel_kwargs:
             # Extra NeMoAutoModelForCausalLM arguments, e.g. a native Automodel LLM's constructor options or HF config
             # fields; Automodel routes each key. Keys this class sets from its own config cannot be overridden here.
-            # A value with `_target_` becomes that typed object; Automodel's model classes resolve only after this
-            # import.
-            from nemo_automodel import NeMoAutoModelForCausalLM  # noqa: F401
-
+            # A value with `_target_` is built into that object. Automodel must be imported first so its classes
+            # can be found.
+            _import_automodel()
             extra_automodel_kwargs = safe_instantiate(extra_automodel_kwargs, _convert_="all")
             reserved = set(automodel_kwargs) | {"pretrained_weights", "dtype", "trust_remote_code"}
             clash = sorted(reserved & set(extra_automodel_kwargs))

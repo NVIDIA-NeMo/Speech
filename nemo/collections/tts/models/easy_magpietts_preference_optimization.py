@@ -17,7 +17,7 @@ import copy
 import os
 import random
 import time
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import soundfile as sf
@@ -2545,6 +2545,15 @@ class OnlinePreferenceOptimizationMixin:
         for tkey in ('audio_generation_time_sec', 'audio_save_time_sec', 'rewarding_time_sec'):
             self.log(f'train_{tkey}', float(timings.get(tkey, 0.0)), prog_bar=False, sync_dist=True)
         self.log('train_teacher_forced_time_sec', teacher_forced_time_sec, prog_bar=False, sync_dist=True)
+
+    def on_save_checkpoint(self, checkpoint: Dict[str, Any]) -> None:
+        super().on_save_checkpoint(checkpoint)
+        checkpoint['grpo_current_beta'] = float(getattr(self, '_current_grpo_beta', self.cfg.get('grpo_beta', 0.0)))
+
+    def on_load_checkpoint(self, checkpoint: Dict[str, Any]) -> None:
+        super().on_load_checkpoint(checkpoint)
+        if 'grpo_current_beta' in checkpoint:
+            self._current_grpo_beta = float(checkpoint['grpo_current_beta'])
 
     def teardown(self, stage: str) -> None:
         self._reward_asr_router.close()

@@ -28,7 +28,6 @@ import pytest
 import torch
 from easymagpie_vllm_omni.easymagpie import EasyMagpieTTSForConditionalGeneration
 from easymagpie_vllm_omni.serving_adapter import _build_adapter_cls
-from vllm import SamplingParams
 from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
 
 if TYPE_CHECKING:
@@ -168,26 +167,6 @@ async def test_same_speaker_different_contexts_do_not_share_a_stale_length(adapt
         request = OpenAICreateSpeechRequest(input="hello", voice="demon", extra_params={"context_text": context})
         prepared = await adapter.build(request, [], False)
         assert len(prepared.prompt["prompt_token_ids"]) == _expected_rows(context)
-
-
-@pytest.mark.asyncio
-async def test_async_history_bound_uses_context_aware_prompt_len(adapter: Any) -> None:
-    """Verify the async CFG history bound counts the context-aware prompt length.
-
-    Args:
-        adapter: Serving adapter fixture.
-    """
-    args = adapter.ctx.engine_client.stage_configs[0].engine_args
-    args.scheduler_cls = "easymagpie_vllm_omni.cfg_async_scheduler.EasyMagpieCFGAsyncScheduler"
-    args.max_model_len = _expected_rows("[EN]") + 100
-    adapter.ctx.engine_client.default_sampling_params_list = [SamplingParams(max_tokens=100)]
-
-    fits = OpenAICreateSpeechRequest(input="hello", voice="demon")
-    await adapter.build(fits, [], False)
-
-    too_long = OpenAICreateSpeechRequest(input="hello", voice="demon", extra_params={"context_text": "[EN] more"})
-    with pytest.raises(ValueError, match="full history exceeds max_model_len"):
-        await adapter.build(too_long, [], False)
 
 
 @pytest.mark.parametrize(("context_text", "effective_context"), [("Speaker: custom", "Speaker: custom"), ("", "[EN]")])

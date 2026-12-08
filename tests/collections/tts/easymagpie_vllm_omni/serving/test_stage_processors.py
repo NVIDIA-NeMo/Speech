@@ -433,7 +433,8 @@ def test_cfg_abort_retires_sender_after_queued_frames_and_preserves_fresh_genera
     transfer = CFGPairingTransferFilter(sender)
     request = _Request()
     request.request_id = "old-internal"
-    request.num_computed_tokens = 1
+    # The CFG sender judges "already sent" by committed tokens (prompt + outputs), like a real request's num_tokens.
+    request.num_computed_tokens = request.num_tokens = 1
     transfer.save_async(_output(1), request)
     if not queued:
         sender._send_single_request(sender._pending_save_reqs.popleft())
@@ -446,7 +447,7 @@ def test_cfg_abort_retires_sender_after_queued_frames_and_preserves_fresh_genera
     fresh = _Request()
     fresh.request_id = "fresh-internal"
     fresh.external_req_id = "fresh-external"
-    fresh.num_computed_tokens = 1
+    fresh.num_computed_tokens = fresh.num_tokens = 1
     transfer.save_async(_output(2), fresh)
     while sender._pending_save_reqs:
         sender._send_single_request(sender._pending_save_reqs.popleft())

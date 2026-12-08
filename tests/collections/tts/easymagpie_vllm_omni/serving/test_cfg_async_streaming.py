@@ -181,7 +181,7 @@ def test_stream_lookahead_keeps_physical_slots_until_the_stream_pauses(monkeypat
     scheduler.update_from_output(first, _batch_output(first))
     assert len(scheduler.running) == 2
     scheduler.update_from_output(second, _batch_output(second))
-    # A paused stream keeps its cache reservation but releases its sequence slots.
+    # A paused stream keeps its cache blocks but releases its sequence slots.
     assert all(scheduler.requests[rid].status == RequestStatus.WAITING_FOR_STREAMING_REQ for rid in pair.physical_ids)
     step = scheduler.schedule()
     assert set(step.num_scheduled_tokens) == set(scheduler.cfg_pairs["waiting"].physical_ids)
@@ -264,18 +264,18 @@ def test_successor_past_segment_limit_fails_before_result_mutation(monkeypatch: 
 
 
 def test_second_branch_resume_failure_latches_and_fences_resources(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify an unconditional-branch resume failure latches the scheduler and holds blocks for cleanup.
+    """Verify an unconditional-branch resume failure latches the scheduler, returns blocks and fences identities.
 
     Args:
         monkeypatch: Pytest fixture used to build the async scheduler and patch the session update.
     """
     scheduler = async_scheduler(monkeypatch)
+    free = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
     _admit(scheduler, _chunk(initial=True))
     for _ in range(2):
         step = scheduler.schedule()
         scheduler.update_from_output(step, _batch_output(step))
     hidden = scheduler.cfg_pairs["stream"].unconditional_id
-    held = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
     original = OmniARScheduler._update_request_as_session
 
     def fail_second(
@@ -299,7 +299,7 @@ def test_second_branch_resume_failure_latches_and_fences_resources(monkeypatch: 
     monkeypatch.setattr(OmniARScheduler, "_update_request_as_session", fail_second)
     with pytest.raises(RuntimeError, match="second branch resume failed"):
         _admit(scheduler, _chunk())
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == held
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free
     assert not scheduler.requests and scheduler._cfg_retiring
     with pytest.raises(Exception, match="unusable"):
         scheduler.schedule()
@@ -405,16 +405,18 @@ def test_resume_rejects_pending_history_before_native_rewind(monkeypatch: pytest
 
 
 def test_second_branch_queue_failure_latches_and_retains_pending_resources(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify an unconditional-branch queue failure latches the scheduler and retains pending resources.
+    """Verify an unconditional-branch queue failure latches the scheduler and retains the pending step's identities.
+
+    The blocks return at once, as stock; the identities stay fenced behind the unconsumed step.
 
     Args:
         monkeypatch: Pytest fixture used to build the async scheduler and patch request queuing.
     """
     scheduler = async_scheduler(monkeypatch)
+    free = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
     _admit(scheduler, _chunk(initial=True))
     scheduler.schedule()
     hidden = scheduler.cfg_pairs["stream"].unconditional_id
-    held = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
     original = OmniARScheduler.add_request
 
     def fail_second(self, request: Request) -> None:
@@ -435,7 +437,7 @@ def test_second_branch_queue_failure_latches_and_retains_pending_resources(monke
         _admit(scheduler, _chunk())
     assert not scheduler.requests and scheduler._cfg_retiring
     assert len(scheduler._cfg_steps) == 1
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == held
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free
     with pytest.raises(Exception, match="unusable"):
         scheduler.schedule()
 
@@ -485,7 +487,7 @@ def test_cancelled_stream_keeps_cleanup_fence_with_empty_batch_pending(
     monkeypatch: pytest.MonkeyPatch,
     parked: bool,
 ) -> None:
-    """Verify a cancelled stream holds its blocks until its cleanup step is applied.
+    """Verify a cancelled stream returns its blocks at once and keeps its identity fenced until its cleanup applies.
 
     Args:
         monkeypatch: Pytest fixture used to build the async scheduler.
@@ -495,7 +497,6 @@ def test_cancelled_stream_keeps_cleanup_fence_with_empty_batch_pending(
     _admit(scheduler, _chunk(initial=True))
     free_before_admission = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
     first = scheduler.schedule()
-    held = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
     if parked:
         scheduler.update_from_output(first, _batch_output(first))
         step = scheduler.schedule()
@@ -507,13 +508,13 @@ def test_cancelled_stream_keeps_cleanup_fence_with_empty_batch_pending(
     assert bool(second.num_scheduled_tokens) is not parked
     scheduler.finish_requests("stream", RequestStatus.FINISHED_ABORTED)
     assert not scheduler._cfg_streams and not scheduler.requests
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == held
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free_before_admission
     if not parked:
         scheduler.update_from_output(first, _batch_output(first))
     cleanup = scheduler.schedule()
     assert len(cleanup.finished_req_ids) == 2
     scheduler.update_from_output(second, _batch_output(second))
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == held
+    assert len(scheduler._cfg_retiring) == 2
     scheduler.update_from_output(cleanup, _batch_output(cleanup))
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free_before_admission
     assert not scheduler._cfg_retiring and not scheduler.deferred_frees
@@ -599,7 +600,6 @@ def test_internal_async_parked_sentinel_flushes_codec_before_retirement(
         scheduler.update_from_output(step, _batch_output(step))
     session = scheduler.requests["stream"]
     assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
-    held = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
     sender, payloads = _native_sender()
     scheduler.chunk_transfer_adapter = CFGPairingTransferFilter(sender)
     for value in range(1, frames + 1):
@@ -609,7 +609,7 @@ def test_internal_async_parked_sentinel_flushes_codec_before_retirement(
             sender._send_single_request(sender._pending_save_reqs.popleft())
     _admit(scheduler, _request("stream", prompt=[0], info={}, resumable=False))
     assert not scheduler.requests and scheduler._cfg_retiring
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == held
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free
     while sender._pending_save_reqs:
         sender._send_single_request(sender._pending_save_reqs.popleft())
     audio = [p.codes.audio for p in payloads if p.codes is not None and p.codes.audio is not None]

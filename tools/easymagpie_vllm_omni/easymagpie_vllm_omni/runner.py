@@ -371,6 +371,10 @@ class EasyMagpieGPUARModelRunner(GPUARModelRunner):
         model = self.get_model()
         if hasattr(model, "use_fixed_acoustic_sampling"):
             model.use_fixed_acoustic_sampling = True
+        # Recompute rows are collected per batch while requests preprocess (see EasyMagpie replay).
+        begin = getattr(model, "begin_preprocess_step", None)
+        if callable(begin):
+            begin(num_input_tokens)
         result = super()._preprocess(scheduler_output, num_input_tokens, intermediate_tensors)
         # Input preparation may reorder requests. Build the mapping afterwards,
         # before forward, using unpadded physical rows and absolute positions.

@@ -61,7 +61,7 @@ cover the Stage-0 output bound. Unchunked scheduling also requires its per-step 
 be at least that history limit; copying the standard codec's 512-token budget would reject this
 configuration. The unchunked CFG restriction remains in force. Thus sequence capacity
 and the Stage-0 logical token budget match the baseline, while those execution/history requirements
-remain explicit differences. Cache availability and the request bound can reduce achieved admission.
+remain explicit differences. Cache availability can reduce achieved admission.
 
 Asynchronous scheduling is provided by the recommended CFG profile
 [`deploy/easymagpie_cfg_async.yaml`](deploy/easymagpie_cfg_async.yaml) (compiled Stage 0, eager codec).
@@ -69,7 +69,7 @@ Selecting it enables both complete-text (HTTP) and incremental (WebSocket) input
 For an eager Stage 0, set `enforce_eager: true` and `compilation_config: {mode: 0, cudagraph_mode: NONE}`
 on stage 0 of a copy of this profile.
 
-Raw reference/user audio, retained turns, preemption, chunked prefill, and prefix caching
+Raw reference/user audio, retained turns, chunked prefill, and prefix caching
 remain unsupported in this CFG path.
 Scale 1 numerical parity with conditional-only greedy inference is not established.
 
@@ -413,6 +413,40 @@ WAVs across smoke, warmup, measured, and reuse phases. Each run passed readiness
 GPU health, and cleanup checks. Two 40.80-second non-CFG WS c32 outputs remain in the totals
 without filtering. Speech intelligibility, speaker similarity, and stopping quality were not evaluated.
 
+#### Re-measurement with preemption support
+
+The tables above were measured before the asynchronous CFG scheduler admitted requests by current need and
+supported preemption. This re-measurement uses the same profile, corpus, settings, and procedure (100 warmup,
+100 measured requests per run) on the same GPU model. It compares the preemption code
+(`efd3a7793b8a25be53d93d04d0ea1951a9e6c817`) with a pre-preemption control
+(`386bc9ab787ca947d13e6024ab6cdf55a7cb3e3b`) run on the same day. The c32 cells were run twice per revision, in
+alternating order. Every run had 100/100 successful measured requests. Values are mean/p95.
+
+| Configuration | Revision | Audio s | Wall s | Requests/s | Audio/wall | RTF | TTFA mean/p95 ms | Latency mean/p95 s | ITL mean/p95 ms | Underrun requests |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| CFG async HTTP c1 | preemption | 632.64 | 78.699 | 1.2707 | 8.0388× | 0.12440 | 157.9/185.7 | 0.785/1.392 | 63.7/87.0 | 0 |
+| CFG async HTTP c1 | control | 632.64 | 77.714 | 1.2868 | 8.1406× | 0.12284 | 158.0/197.9 | 0.775/1.379 | 62.8/83.6 | 0 |
+| CFG async HTTP c32 | preemption | 634.32 | 15.821 | 6.3208 | 40.0942× | 0.02494 | 737.5/902.9 | 4.613/8.130 | 391.9/606.2 | 10 |
+| CFG async HTTP c32 repeat | preemption | 625.84 | 15.976 | 6.2594 | 39.1736×* | 0.02553 | 924.9/1471.3 | 4.682/8.399 | 385.0/560.9 | 2 |
+| CFG async HTTP c32 | control | 636.08 | 15.367 | 6.5074 | 41.3922×* | 0.02416 | 982.0/1560.7 | 4.482/6.940 | 349.3/538.5 | 3 |
+| CFG async HTTP c32 repeat | control | 627.44 | 14.036 | 7.1243 | 44.7009× | 0.02237 | 619.9/738.8 | 4.000/6.950 | 347.4/535.9 | 3 |
+| CFG async WS c1 | preemption | 635.36 | 78.260 | 1.2778 | 8.1186× | 0.12317 | 164.5/203.4 | 0.780/1.400 | 61.7/83.9 | 0 |
+| CFG async WS c1 | control | 633.60 | 78.113 | 1.2802 | 8.1113× | 0.12328 | 166.0/197.8 | 0.779/1.322 | 62.2/84.4 | 0 |
+| CFG async WS c32 | preemption | 633.12 | 15.593 | 6.4131 | 40.6024× | 0.02463 | 810.3/928.9 | 4.493/8.132 | 371.1/592.2 | 9 |
+| CFG async WS c32 repeat | preemption | 635.92 | 15.649 | 6.3904 | 40.6376×* | 0.02461 | 857.2/1059.5 | 4.514/7.597 | 368.1/581.6 | 16 |
+| CFG async WS c32 | control | 633.52 | 14.816 | 6.7494 | 42.7589× | 0.02339 | 810.5/928.9 | 4.271/7.513 | 349.5/543.2 | 4 |
+| CFG async WS c32 repeat | control | 629.68 | 16.335 | 6.1219 | 38.5487×* | 0.02594 | 1084.2/1708.4 | 4.725/7.938 | 371.0/604.5 | 11 |
+
+\* The measured phase includes compiler or cache activity: new kernel specializations at the first c32 batch,
+which the 100-request warmup does not cover.
+
+With the default cache pool, the scheduler is not limited by cache capacity in these configurations, so the cells
+show no change beyond run-to-run variation, which is up to ±11% for the same revision. Averaged over the two
+runs, the preemption revision's c32 audio throughput is 7.9% (HTTP) and 0.1% (WS) below the control. At c1 it is
+1.3% below (HTTP) and 0.1% above (WS). Both revisions differ from the original tables above by a similar amount
+(day-to-day variation). Under KV-cache pressure, admission by need changes throughput. These cells do not
+measure that.
+
 ### CFG benchmark scripts
 
 Use `scripts/benchmark_server_cfg.py` for complete-text HTTP requests and
@@ -499,7 +533,10 @@ older artifacts, and raw-reference CFG requests are rejected before generation.
 Incremental sessions require registered speakers for conditional-only inference too.
 On both CFG pipelines, `max_new_tokens` bounds the whole stream, including text warmup,
 EOS, and acoustic tail, for guided and conditional requests. The bound must fit the
-deployment's cache and codec capacities. Settings are fixed for the session.
+codec history capacity. A guided request whose two bounded histories can never fit the
+whole Stage-0 cache together is rejected. A complete-text request whose prompt plus bound
+exceeds Stage 0's `max_model_len` is accepted and ends by length at `max_model_len`, as in
+the standard pipeline; incremental streams must fit it (see below). Settings are fixed for the session.
 
 ### Incremental text with paired V2 CFG
 
@@ -530,9 +567,11 @@ generation. Requests keep their original CFG mode, scale, speaker, and acoustic
 sampling settings throughout the stream.
 
 Both physical histories pause and resume together, using separate engine-managed
-cache blocks and one shared acoustic sample. A suspended stream retains its full
-reservation and resumes before fresh admissions that may be waiting for its
-blocks. Exact duplicate text chunks are ignored; gaps, conflicts, partial overlaps,
+cache blocks and one shared acoustic sample. A paused stream keeps the cache blocks of
+the history it has computed so far, not a reservation for the rest of its bound, and
+resumes before fresh admissions that may be waiting for blocks. A running stream can be
+preempted like a complete-text request (see Mixed CFG/conditional admission); audio
+already sent to the codec is not sent again. Exact duplicate text chunks are ignored; gaps, conflicts, partial overlaps,
 and text after the acoustic tail are rejected. Only the public branch reaches the
 codec and frontend. Text chunks belong to one synthesis request; retained dialogue
 turns and request-time audio conditioning are outside this contract.
@@ -569,15 +608,31 @@ closes, so a terminal prewarm cannot reopen it and block subsequent requests.
 Cancellation also clears this pending terminal tracking.
 
 `EasyMagpieCFGScheduler` admits logical units in FCFS order; the async profile's
-`EasyMagpieCFGAsyncScheduler` extends it and keeps the same admission rules. Before admission it
-reserves engine-managed cache for the entire bounded prompt plus generation
-history of every branch. A pair waits together if sequence slots, the per-step
-token budget, or cache capacity are unavailable. A unit that cannot fit the
-total cache at all is rejected. Both branches run at aligned positions, without
-preemption or Mamba replay. Request-wide reservation trades memory utilization
-for this scheduling guarantee; lowering the output bound can increase admission
-capacity. The benchmarks do not isolate the throughput or memory effect of this
-reservation policy.
+`EasyMagpieCFGAsyncScheduler` extends it and keeps the same admission rules. A logical
+unit is a guided pair (both physical branches) or one conditional-only request. Units are
+scheduled as in standard vLLM, at unit granularity:
+
+- **Admission by current need.** A unit is admitted when slots, the per-step token budget,
+  and the cache blocks for its current history (its prompt, or its prompt plus generated
+  tokens after preemption) are available. Both branches of a pair are admitted together or
+  wait together. The output bound does not reserve cache in advance.
+- **Per-step growth.** Running histories allocate cache blocks as they grow.
+- **Preemption and recompute.** When the next step's growth does not fit the free cache,
+  the newest running units are preempted whole, both branches of a pair together, so a pair
+  is never split. Their blocks are freed and they wait at the head of the queue; nothing new
+  is admitted in that step. A preempted unit is later recomputed from its prompt and the
+  acoustic codes it has generated, which rebuilds the attention, Mamba, and acoustic-predictor
+  state of both branches. Frames already sent to the codec are not sent again.
+
+A guided pair whose two bounded histories can never fit the whole cache together is
+rejected when it is added, because a pair is recomputed whole and could never finish.
+Conditional-only requests follow the standard rules. Both branches run at aligned positions.
+Preemption at an unexpected point (outside this whole-unit step) fails loudly instead of
+splitting a pair.
+
+Preemption occurs only under cache pressure; with the shipped profiles' default cache pool, no
+benchmark server above logged a preemption. A 100-text comparison of forced-preemption outputs with
+controls (Whisper CER per text) found no significant difference in eager or compiled mode.
 
 The mixed scheduler requires FCFS, Mamba cache mode `none`, and a token budget
 covering every active physical decode sequence. Both profiles keep prefix caching and

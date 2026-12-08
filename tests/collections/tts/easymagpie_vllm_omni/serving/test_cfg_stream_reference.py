@@ -106,7 +106,7 @@ def _reference(
             assert not scheduler.requests and not scheduler._cfg_streams
             continue
         if index and not queued:
-            # Several empty polls must retain the original histories/reservation.
+            # Several empty polls must retain the original histories and blocks.
             parked_blocks = {
                 rid: scheduler.kv_cache_manager.get_blocks(rid).get_block_ids() for rid in pair.physical_ids
             }
@@ -129,8 +129,9 @@ def _reference(
             current = {rid: scheduler.kv_cache_manager.get_blocks(rid).get_block_ids() for rid in pair.physical_ids}
             null = scheduler.kv_cache_manager.block_pool.null_block.block_id
             for rid in pair.physical_ids:
-                assert current[rid][0] == blocks[rid][0]
-                assert len(current[rid][1]) == len(blocks[rid][1])
+                # Attention blocks grow with the history and are never replaced.
+                assert current[rid][0][: len(blocks[rid][0])] == blocks[rid][0]
+                assert len(current[rid][1]) >= len(blocks[rid][1])
                 assert all(now in (old, null) for now, old in zip(current[rid][1], blocks[rid][1]))
                 assert any(block != null for block in current[rid][1])
             assert set(current[pair.conditional_id][1]).intersection(current[pair.unconditional_id][1]) <= {null}

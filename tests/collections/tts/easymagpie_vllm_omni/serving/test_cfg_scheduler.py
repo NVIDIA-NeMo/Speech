@@ -160,10 +160,10 @@ def test_paired_scheduler_rejects_a_second_inflight_step() -> None:
         scheduler.schedule()
 
 
-def test_running_cache_pressure_rejects_preemption_without_replaying_either_branch(
+def test_stock_preemption_of_one_branch_is_rejected_without_replaying_either_branch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify running cache pressure rejects preemption without replaying either branch.
+    """Verify a stock preemption of one branch (the whole-unit pre-pass missed it) is rejected, replaying neither.
 
     Args:
         monkeypatch: Fixture for replacing dependencies during the test.
@@ -195,7 +195,7 @@ def test_running_cache_pressure_rejects_preemption_without_replaying_either_bran
         return None if request.request_id == pair.unconditional_id else allocate(request, *args, **kwargs)
 
     monkeypatch.setattr(scheduler.kv_cache_manager, "allocate_slots", no_shadow_capacity)
-    with pytest.raises(CFGPairingError, match="preemption"):
+    with pytest.raises(CFGPairingError, match="pre-pass"):
         scheduler.schedule()
     assert conditional.num_computed_tokens == 3
     assert not scheduler.requests

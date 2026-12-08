@@ -362,7 +362,7 @@ def test_no_eligible_work_drains_a_without_advancing_positions(monkeypatch: pyte
 
 
 def test_abort_all_still_drains_nonempty_b_and_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify aborting every request still drains the in-flight step and its cleanup step before freeing blocks.
+    """Verify aborting every request returns its blocks at once and still drains the in-flight and cleanup steps.
 
     Args:
         monkeypatch: Pytest fixture used to build the engine.
@@ -383,12 +383,11 @@ def test_abort_all_still_drains_nonempty_b_and_cleanup(monkeypatch: pytest.Monke
         result, _ = pending.result(timeout=5)
     assert not core.scheduler.requests
     assert result[0].outputs[0].finish_reason is not None
-    held = core.scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
-    assert held < free
+    assert core.scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free
     executor.sampling[1].set_result(_batch_output(executor.steps[1]))
     core.step_fn()  # Cleanup C is submitted, retired B is consumed.
     assert core.scheduler.processed_step_seq == 2
-    assert core.scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == held
+    assert core.scheduler._cfg_retiring
     assert EngineCoreProc.has_work(core)
     outputs, executed = core.step_fn()  # No live work: consume cleanup C.
     assert not any(client.outputs for client in outputs.values()) and not executed

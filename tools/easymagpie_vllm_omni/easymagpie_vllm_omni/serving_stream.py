@@ -74,14 +74,22 @@ class EasyMagpieInputStream:
         self._input_queue: asyncio.Queue[list[int] | object] = asyncio.Queue(maxsize=max(1, queue_depth))
         self._segment_completions: asyncio.Queue[None] = asyncio.Queue()
         self._finished = False
+        self._input_done = False
         self._closed = False
         self._received_first_update = False
         self._pending_first_tokens: list[int] = []
         self.observed_output_frames = 0
+        self._stop_token_ids = frozenset(getattr(sampling_params, "stop_token_ids", None) or ())
+        self._last_output_token: int | None = None
 
     @property
     def finished(self) -> bool:
         return self._finished
+
+    @property
+    def input_done(self) -> bool:
+        """Whether the client sent input.done, as opposed to the engine ending the utterance first."""
+        return self._input_done
 
     async def put_tokens(self, token_ids: list[int]) -> None:
         if self._closed:
@@ -132,6 +140,7 @@ class EasyMagpieInputStream:
             # also wakes a consumer already blocked on an empty queue. Both
             # paths preserve pending tokens and let inputs() emit EOS/tail.
             self._finished = True
+            self._input_done = True
             if not self._input_queue.full():
                 self._input_queue.put_nowait(_DONE)
 
@@ -154,7 +163,13 @@ class EasyMagpieInputStream:
         self._segment_completions.put_nowait(None)
 
     def observe_output(self, output: Any) -> None:
-        """Track generated frames and release the next text update at segment completion."""
+        """Track generated frames, and release the next text update at segment completion.
+
+        A stop whose last frame is acoustic EOS ends the utterance instead (see ``stream_policy``): Stage 0 has made
+        the request terminal, and no later segment would be answered. The stream closes so that ``inputs()`` returns
+        and the iterator's final sentinel ends the request, as for EOS in the acoustic tail. Inspect the token, not the
+        finish reason: vLLM reports a length stop when EOS is the segment's last frame.
+        """
         if getattr(output, "stage_id", None) != 0:
             return
         outputs = getattr(output, "outputs", None) or []
@@ -163,8 +178,14 @@ class EasyMagpieInputStream:
         token_ids = getattr(outputs[0], "token_ids", None) or []
         finish_reason = getattr(outputs[0], "finish_reason", None)
         self.observed_output_frames += len(token_ids)
-        if finish_reason is not None:
-            self._segment_completions.put_nowait(None)
+        if token_ids:
+            self._last_output_token = int(token_ids[-1])
+        if finish_reason is None:
+            return
+        if self._last_output_token in self._stop_token_ids:
+            self.close()
+            return
+        self._segment_completions.put_nowait(None)
 
     async def _wait_for_segment_completion(self) -> None:
         if self.pace_timeout_s <= 0 or self._closed:
@@ -404,7 +425,7 @@ class EasyMagpieStreamingSpeechHandler(OmniStreamingSpeechHandler):
                     async for chunk in chunks:
                         total_bytes += len(chunk)
                         await websocket.send_bytes(chunk)
-                    if not input_stream.finished:
+                    if not input_stream.input_done:
                         logger.warning(
                             "Incremental EasyMagpie request %s ended at acoustic EOS before input.done; "
                             "later text is ignored",

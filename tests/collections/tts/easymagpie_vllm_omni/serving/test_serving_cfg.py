@@ -117,11 +117,13 @@ def test_async_cfg_profile_builds_incremental_spec_by_default(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("requested", [511, None])
-async def test_async_http_history_bound_rejected_before_generation(
+async def test_async_http_accepts_max_new_tokens_past_max_model_len(
     async_adapter: Any,
     requested: int | None,
 ) -> None:
-    """Verify an HTTP request whose full history exceeds ``max_model_len`` is rejected before generation.
+    """Verify the async profile accepts a request whose prompt plus ``max_new_tokens`` exceeds ``max_model_len``.
+
+    As on the legacy and sync CFG profiles, the engine ends such a request by length at ``max_model_len``.
 
     Args:
         async_adapter: Serving adapter configured for the async CFG profile.
@@ -130,18 +132,6 @@ async def test_async_http_history_bound_rejected_before_generation(
     if requested is None:
         async_adapter.ctx.engine_client.default_sampling_params_list[0].max_tokens = 511
     request = OpenAICreateSpeechRequest(input="hello", voice="demon", max_new_tokens=requested)
-    with pytest.raises(ValueError, match="full history exceeds max_model_len"):
-        await async_adapter.build(request, [], False)
-
-
-@pytest.mark.asyncio
-async def test_async_http_history_bound_includes_prompt(async_adapter: Any) -> None:
-    """Verify an HTTP request whose prompt plus new tokens fits ``max_model_len`` is accepted.
-
-    Args:
-        async_adapter: Serving adapter configured for the async CFG profile.
-    """
-    request = OpenAICreateSpeechRequest(input="hello", voice="demon", max_new_tokens=510)
     prepared = await async_adapter.build(request, [], False)
     assert len(prepared.prompt["prompt_token_ids"]) == 2
 

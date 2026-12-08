@@ -25,7 +25,7 @@ from functools import wraps
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from easymagpie_vllm_omni.connector_lifecycle import install_sender_metadata_cleanup
+from easymagpie_vllm_omni.connector_lifecycle import install_committed_token_dedup, install_sender_metadata_cleanup
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -228,6 +228,9 @@ class CFGPairingTransferFilter:
         """
         self._adapter = adapter
         install_sender_metadata_cleanup(adapter)
+        # A preempted pair is recomputed from position 0; the sender must judge "already sent" by committed tokens,
+        # or the result of a step in flight at preemption (a frame, or the finish) is dropped.
+        install_committed_token_dedup(adapter)
 
     def __getattr__(self, name: str) -> Any:
         """Forward connector attributes to the wrapped transfer adapter.

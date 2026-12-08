@@ -45,6 +45,8 @@ def test_flat_feedback_owns_declared_tensor(device: str) -> None:
     Args:
         device: Device of the source feedback tensor.
     """
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
     runner = make_runner()
     source = torch.tensor([[1, 2]], device=device)
     runner._update_intermediate_buffer("a", {"last_audio_codes": source, "offset": 3})
@@ -127,6 +129,8 @@ def test_control_aligned_before_bookkeeping(
         monkeypatch: Fixture used to capture base bookkeeping input.
         device: Device of the sampled token tensor.
     """
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
     runner = make_runner()
     pair = CFGPair.create("a")
     runner.input_batch.req_ids = [pair.unconditional_id, "b", "a"]
@@ -326,6 +330,7 @@ def test_real_model_postprocess_preserves_prefill_tail_and_phoneme() -> None:
     assert runner.model_intermediate_buffer["a"]["last_phoneme_token"].tolist() == [[12]]
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
 def test_cuda_feedback_copy_and_dependent_read_share_stream() -> None:
     """Verify the feedback copy and a dependent read are ordered on the current CUDA stream."""
     runner = make_runner()

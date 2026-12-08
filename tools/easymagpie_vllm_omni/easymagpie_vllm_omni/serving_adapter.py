@@ -217,7 +217,6 @@ def _build_adapter_cls() -> type:
                 context_text = prompt["additional_information"]["context_text"]
                 prompt["prompt_token_ids"] = [0] * (self._prompt_len(speaker_id, context_text) + text_prefill_num)
                 prompt["additional_information"]["speaker_id"] = speaker_id
-                self._validate_async_history(request, len(prompt["prompt_token_ids"]))
                 return PreparedRequest(prompt=prompt, tts_params={}, model_type=MODEL_TYPE)
 
             arch = self._arch()
@@ -284,37 +283,6 @@ def _build_adapter_cls() -> type:
 
         def _uses_cfg_scheduler(self) -> bool:
             return getattr(self._talker_args(), "scheduler_cls", None) in (_CFG_SCHEDULER, _ASYNC_CFG_SCHEDULER)
-
-        def _uses_async_cfg_scheduler(self) -> bool:
-            """Return whether the talker stage uses the async CFG scheduler.
-
-            Returns:
-                True if the talker stage's scheduler class is the async CFG scheduler.
-            """
-            return getattr(self._talker_args(), "scheduler_cls", None) == _ASYNC_CFG_SCHEDULER
-
-        def _validate_async_history(
-            self,
-            request: OpenAICreateSpeechRequest,
-            prompt_len: int,
-        ) -> None:
-            """Check that the full async CFG history fits in the talker's ``max_model_len``.
-
-            Args:
-                request: Incoming speech request; its ``max_new_tokens`` or the engine default bounds generation.
-                prompt_len: Number of prompt rows of the request.
-
-            Raises:
-                ValueError: If the prompt plus the generation bound exceeds ``max_model_len``.
-            """
-            if not self._uses_async_cfg_scheduler():
-                return
-            bound = request.max_new_tokens
-            if bound is None:
-                defaults = self.ctx.engine_client.default_sampling_params_list
-                bound = defaults[0].max_tokens
-            if prompt_len + bound > self._talker_args().max_model_len:
-                raise ValueError("Async CFG full history exceeds max_model_len; lower max_new_tokens")
 
         def _acoustic_info(self, request: OpenAICreateSpeechRequest) -> dict[str, Any]:
             """Validate acoustic request settings and the converted CFG artifact contract.

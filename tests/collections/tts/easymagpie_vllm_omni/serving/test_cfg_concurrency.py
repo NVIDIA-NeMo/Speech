@@ -156,20 +156,25 @@ def test_sequence_pressure_defers_entire_pair_and_cancellation_allows_reuse() ->
     assert "replacement" in step.num_scheduled_tokens and len(step.num_scheduled_tokens) == 2
 
 
-def test_cache_pressure_queues_pair_without_preempting_running_request() -> None:
-    # Ten blocks fit a complete pair's 7-token histories, but cannot hold
-    # two complete pairs. Partial reservations must be rolled back.
-    """Verify cache pressure queues pair without preempting running request."""
+def test_cache_pressure_preempts_the_newest_whole_pair_and_resumes_it_after_the_older_one() -> None:
+    """Verify pressure preempts the newest pair whole (never the older one) and resumes it once blocks are free."""
+    # Both pairs fit their prompts (4 blocks each) in 9 usable blocks; the older pair's growth needs the newer's blocks.
     scheduler = _mixed_scheduler(max_num_seqs=4, num_blocks=10)
     scheduler.add_request(_guided("first"))
     scheduler.add_request(_guided("waiting"))
     step = scheduler.schedule()
-    assert len(step.num_scheduled_tokens) == 2 and "first" in step.num_scheduled_tokens
-    assert "waiting" not in step.num_scheduled_tokens and not step.preempted_req_ids
+    assert len(step.num_scheduled_tokens) == 4 and not step.preempted_req_ids
+    victims = set()
+    while not victims:
+        scheduler.update_from_output(step, _batch_output(step))
+        step = scheduler.schedule()
+        victims = set(step.preempted_req_ids)
+    assert victims == set(scheduler.cfg_pairs["waiting"].physical_ids)
+    assert set(step.num_scheduled_tokens) == set(scheduler.cfg_pairs["first"].physical_ids)
     scheduler.update_from_output(step, _batch_output(step, stopped={"first"}))
     step = scheduler.schedule()
     assert len(step.num_scheduled_tokens) == 2 and "waiting" in step.num_scheduled_tokens
-    assert not step.preempted_req_ids
+    assert set(step.scheduled_cached_reqs.resumed_req_ids) == victims
 
 
 def test_token_budget_defers_whole_pair_during_mixed_prefill() -> None:
@@ -204,24 +209,27 @@ def test_infeasible_pair_is_rejected_without_disturbing_existing_request() -> No
     step = scheduler.schedule()
     scheduler.update_from_output(step, _batch_output(step))
     free = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
-    with pytest.raises(ValueError, match="full cache reservation"):
+    with pytest.raises(ValueError, match="exceed the total cache capacity"):
         scheduler.add_request(_guided("too_large"))
     assert set(scheduler.requests) == {"plain"}
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free
 
 
-def test_reservations_leave_engine_watermark_available() -> None:
-    """Verify reservations leave engine watermark available."""
-    scheduler = _mixed_scheduler(max_num_seqs=4, num_blocks=14)
-    scheduler.kv_cache_manager.watermark_blocks = 2
+def test_admission_leaves_engine_watermark_available() -> None:
+    """Verify a waiting pair is admitted only if its prompt blocks plus the engine watermark are free, as in stock."""
+    scheduler = _mixed_scheduler(max_num_seqs=4, num_blocks=13)
+    scheduler.kv_cache_manager.watermark_blocks = 4
     scheduler.add_request(_guided("first"))
     scheduler.add_request(_guided("waiting"))
     step = scheduler.schedule()
-    assert len(step.num_scheduled_tokens) == 2
-    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() >= 2
-    scheduler.update_from_output(step, _batch_output(step, stopped={"first"}))
+    # 12 usable blocks: the first pair takes 4; the second needs 4 + the 4-block watermark and exactly fits.
+    assert len(step.num_scheduled_tokens) == 4
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 4
+    scheduler.update_from_output(step, _batch_output(step))
+    scheduler.add_request(_guided("third"))
     step = scheduler.schedule()
-    assert "waiting" in step.num_scheduled_tokens
+    assert "third" not in step.num_scheduled_tokens, "the watermark must stay free for the running units"
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() >= 0
 
 
 def test_schedule_error_restores_then_cleans_unadmitted_queue(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -259,8 +267,8 @@ def test_schedule_error_restores_then_cleans_unadmitted_queue(monkeypatch: pytes
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free
 
 
-def test_reservation_error_cleans_selected_and_waiting_units(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify reservation error cleans selected and waiting units.
+def test_allocation_error_cleans_selected_and_waiting_units(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify an allocation error during unit admission cleans selected and waiting units.
 
     Args:
         monkeypatch: Fixture for replacing dependencies during the test.
@@ -290,11 +298,11 @@ def test_reservation_error_cleans_selected_and_waiting_units(monkeypatch: pytest
             RuntimeError: If the asserted test contract is violated.
         """
         if request.request_id == "fails":
-            raise RuntimeError("reservation failed")
+            raise RuntimeError("allocation failed")
         return allocate(request, *args, **kwargs)
 
     monkeypatch.setattr(scheduler.kv_cache_manager, "allocate_slots", fail)
-    with pytest.raises(RuntimeError, match="reservation failed"):
+    with pytest.raises(RuntimeError, match="allocation failed"):
         scheduler.schedule()
     assert not scheduler.requests and not scheduler.waiting and not scheduler.cfg_pairs
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free
@@ -335,28 +343,29 @@ def test_mixed_connector_and_completion_outputs_never_expose_private_branches() 
     assert not scheduler.cfg_pairs and not scheduler.requests
 
 
-def test_cache_reservation_covers_decode_to_generation_bound_under_pressure() -> None:
-    """Verify cache reservation covers decode to generation bound under pressure."""
+def test_older_pair_decodes_to_its_bound_while_a_newer_pair_is_preempted_and_recomputed() -> None:
+    """Verify the older pair is scheduled every step to its bound and the pool is whole again afterwards."""
     scheduler = _mixed_scheduler(max_num_seqs=4, num_blocks=10)
     free = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
     scheduler.add_request(_guided("first"))
     scheduler.add_request(_guided("waiting"))
-    reserved_free = None
+    first = set(scheduler.cfg_pairs["first"].physical_ids)
+    preempted = set()
     for _ in range(4):
         step = scheduler.schedule()
-        assert len(step.num_scheduled_tokens) == 2 and "first" in step.num_scheduled_tokens
-        assert not step.preempted_req_ids
-        current_free = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
-        if reserved_free is None:
-            reserved_free = current_free
-        # The engine can release obsolete Mamba pages while decoding. It must
-        # never consume more than the initial complete-history reservation.
-        assert current_free >= reserved_free
+        assert first <= set(step.num_scheduled_tokens)
+        assert not first & set(step.preempted_req_ids)
+        preempted |= set(step.preempted_req_ids)
         scheduler.update_from_output(step, _batch_output(step))
     assert "first" not in scheduler.requests
+    assert preempted == set(scheduler.cfg_pairs["waiting"].physical_ids)
+    for _ in range(10):
+        if not scheduler.requests:
+            break
+        step = scheduler.schedule()
+        scheduler.update_from_output(step, _batch_output(step))
+    assert not scheduler.requests
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free
-    step = scheduler.schedule()
-    assert len(step.num_scheduled_tokens) == 2 and "waiting" in step.num_scheduled_tokens
 
 
 def _guided(rid: str) -> OmniRequest:

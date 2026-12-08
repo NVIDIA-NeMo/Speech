@@ -465,20 +465,20 @@ def test_loop_labels_cuda_graph_rnnt_greedy_decoder_forced_mode(
 @pytest.mark.parametrize("is_tdt", [False, True])
 @pytest.mark.gpu
 def test_loop_labels_cuda_graph_ddp_mixed_precision(
+    request,
     tmp_path_factory,
     an4_train_manifest_corrected,
-    stt_en_fastconformer_transducer_large,
-    stt_en_fastconformer_tdt_large,
     is_tdt: bool,
 ):
     """CUDA graphs with DDP and mixed precision have bugs. We need to test that validation works with these settings."""
     batch_size = 16
+    model = request.getfixturevalue(
+        "stt_en_fastconformer_tdt_large" if is_tdt else "stt_en_fastconformer_transducer_large"
+    )
 
     # instantiate trainer with bf16 mixed precision
     trainer_cfg = TrainerConfig(devices=[0], accelerator="cuda", strategy="ddp", max_epochs=1, precision="bf16-mixed")
     trainer = ptl.Trainer(**DictConfig(trainer_cfg))
-
-    model = stt_en_fastconformer_tdt_large if is_tdt else stt_en_fastconformer_transducer_large
 
     # setup validation data
     val_ds_cfg = model.cfg.validation_ds

@@ -550,7 +550,10 @@ class _PerRankStatefulDataLoader:
     def __getattr__(self, name: str) -> Any:
         # ``__getattr__`` only fires when normal attribute lookup fails, so the
         # explicit attributes (``_inner``, ``_dp_rank``, ...) are reached
-        # directly without bouncing through here.
+        # directly without bouncing through here. Unpickling looks up dunder
+        # hooks before ``_inner`` is set; forwarding those would recurse forever.
+        if name == "_inner" or (name.startswith("__") and name.endswith("__")):
+            raise AttributeError(name)
         return getattr(self._inner, name)
 
     def __iter__(self):

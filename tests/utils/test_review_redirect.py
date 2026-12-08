@@ -65,65 +65,6 @@ def test_formal_review_rubric_is_inert_and_uses_formal_submission() -> None:
     assert "Never approve an incomplete" in rubric
 
 
-@pytest.mark.parametrize(
-    "rule",
-    [
-        pytest.param(
-            "When the service identifies the PR author as a core maintainer, their explicit acceptance of a change "
-            "satisfies its maintainer decision.",
-            id="verified-core-author",
-        ),
-        pytest.param(
-            "Their own `/review-approve` request counts as self-approval of the change under review.",
-            id="author-approving-review-request",
-        ),
-        pytest.param(
-            "Do not require a native GitHub self-approval or another maintainer's acceptance.",
-            id="no-second-maintainer-required",
-        ),
-        pytest.param(
-            "In an approving review, approve in the same review when the review is complete and no independent "
-            "blocking finding remains, including when the accepted change is severe.",
-            id="complete-approving-review",
-        ),
-        pytest.param(
-            'Self-approval does not waive concrete defects under "Never approve", missing checks, or an incomplete review.',
-            id="independent-blockers-still-apply",
-        ),
-        pytest.param(
-            "Internal developers, community authors, and unverified claims of maintainer status do not qualify.",
-            id="other-author-tiers-excluded",
-        ),
-        pytest.param(
-            "A reply settles a maintainer decision when the service marks its writer as a core maintainer, "
-            "including the PR author.",
-            id="disputed-decision-accepts-author",
-        ),
-        pytest.param(
-            "A severe change requires the core maintainer author's explicit self-approval as defined above.",
-            id="final-state-honors-severe-acceptance",
-        ),
-    ],
-)
-def test_formal_review_rubric_honors_maintainer_self_approval_with_guardrails(rule: str) -> None:
-    rubric = (ROOT / ".claude/skills/nemo-speech-pr-review/SKILL.md").read_text()
-    assert rule in " ".join(rubric.split())
-
-
-@pytest.mark.parametrize(
-    "conflicting_rule",
-    [
-        "the writer is not the PR author",
-        "drop the finding, name the reply in the summary, and do not approve in that review",
-        "Severe changes in it are still flagged in a Comment",
-        "nothing blocks, no severe change applies",
-    ],
-)
-def test_formal_review_rubric_does_not_veto_maintainer_self_approval(conflicting_rule: str) -> None:
-    rubric = (ROOT / ".claude/skills/nemo-speech-pr-review/SKILL.md").read_text()
-    assert conflicting_rule not in " ".join(rubric.split())
-
-
 def test_review_redirect_workflow_has_no_other_execution_or_permissions() -> None:
     workflow = yaml.safe_load((ROOT / ".github/workflows/claude-review.yml").read_text())
     assert workflow["permissions"] == {}

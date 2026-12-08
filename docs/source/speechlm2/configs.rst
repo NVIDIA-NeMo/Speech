@@ -620,7 +620,7 @@ Example configurations for all model types can be found in the example directory
 - SALM: `examples/speechlm2/conf/salm.yaml`
 - SALMAutomodel: `examples/speechlm2/conf/salm_automodel.yaml`
 - SALMAutomodel, large-scale multi-node training: `examples/speechlm2/conf/salm_nemotron.yaml`
-- SALMAutomodel with a Dory (looped nGPT) LLM, large-scale training with Muon: `examples/speechlm2/conf/salm_dory.yaml`
+- SALMAutomodel with a Dory LLM, trained with Muon: `examples/speechlm2/conf/salm_dory.yaml`
 - SALM DFlash draft training: ``examples/speechlm2/conf/dflash.yaml`` (launch with ``dflash_train.py``)
 - DuplexS2SModel: `examples/speechlm2/conf/s2s_duplex.yaml`
 - DuplexS2SSpeechDecoderModel: `examples/speechlm2/conf/s2s_duplex_speech_decoder.yaml`

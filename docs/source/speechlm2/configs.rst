@@ -241,7 +241,7 @@ counted in optimizer steps, so gradient accumulation does not increase the
 collection frequency. Leave it ``null`` unless profiling shows GC-related rank
 stragglers.
 
-**Extra Automodel arguments and LLM training hooks:**
+**Extra Automodel arguments, looped and nGPT LLMs:**
 
 .. code-block:: yaml
 
@@ -257,11 +257,12 @@ stragglers.
           _target_: nemo_automodel.components.quantization.qat.QATConfig
           quantizer_type: int8_dynact_int4weight
 
-An LLM may also implement the optional training hooks of
-``nemo.collections.speechlm2.parts.llm_hooks.LLMTrainingHooks``: ``on_train_step_start(step, dp_group)``
-runs before every training micro-batch (its returned metrics are logged per step) and
-``on_optimizer_step(optimizer)`` runs after every optimizer step. ``SALMAutomodel`` calls the hooks the
-LLM defines and nothing else, so LLMs without them are unaffected.
+``SALMAutomodel`` also supports two optional NeMo Automodel interfaces of the LLM. Other LLMs are unaffected.
+
+* Looped LLMs (``LoopScheduled``, e.g. Dory): the LLM's ``loop_schedule`` sets how many recurrent loops each
+  training step runs. The ``num_loops`` metric reports that number.
+* LLMs whose weights must keep unit norm (``UnitHypersphereWeights``, e.g. nGPT models): those weights keep unit
+  norm throughout training.
 
 **MoE training:**
 
@@ -602,6 +603,10 @@ Perception Module
 - **conv_context_size**: Context type for convolutions ("causal" or "regular")
 - **n_layers**: Number of encoder layers
 - **d_model**: Model dimension size
+- **normalize_output** (``AudioPerceptionModule``, default ``false``): L2-normalize every output
+  embedding to unit length, so each element lies in ``[-1, 1]``. Use it with LLMs whose input
+  embedding rows have unit norm, such as nGPT models, so that audio and text embeddings have the
+  same scale. It depends on the input only and has no learned or stored parameters.
 
 Data Parameters
 ^^^^^^^^^^^^^^^

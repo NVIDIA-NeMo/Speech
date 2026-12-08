@@ -26,6 +26,7 @@ license = {file = "LICENSE"}
 requires-python = ">=3.12"
 dependencies = [
     "aistore",
+    "filelock>=4.2.1",
     "huggingface_hub>=0.24",
     "numba ; platform_system == 'Darwin'",
     "cuda-bindings ; platform_system != 'Darwin'",

@@ -78,7 +78,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
 
         # Importing Automodel registers its config classes with HF AutoConfig, including model types that
         # Transformers lacks; the tokenizer below reads the LLM's config.json through AutoConfig.
-        from nemo_automodel import NeMoAutoModelForCausalLM  # noqa: F401
+        _import_automodel()
 
         tokenizer_src = self.cfg.get("tokenizer_path", None) or self.cfg.pretrained_llm
         self.tokenizer = AutoTokenizer(
@@ -102,6 +102,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         self._use_tp = False
         self._weight_compute_dtype = None
         self._garbage_collection = GarbageCollectionManager(self.cfg.get("gc_every_steps", None))
+        self._llm_num_loops: int | None = None  # this training step's loop count (see _llm_train_step_start)
         self._fused_linear_cross_entropy = None
         cross_entropy_backend = str(self.cfg.get("cross_entropy_backend", "eager"))
         if cross_entropy_backend not in ("eager", "fused_linear"):
@@ -196,7 +197,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         """The LM head's logit weight ``W`` (``logits = hidden @ W.T``), for fused linear CE.
 
         A head whose logits are not a plain projection by its ``weight`` (e.g. a learned per-token logit scale)
-        provides ``W`` as ``logits_weight()`` (see parts/llm_hooks.py).
+        provides ``W`` as ``logits_weight()``, with ``logits == hidden @ W.T``.
         """
         lm_head = self.llm.get_output_embeddings() if hasattr(self.llm, "get_output_embeddings") else None
         if lm_head is None:
@@ -523,11 +524,8 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         self._garbage_collection.on_fit_start()
 
     def optimizer_step(self, epoch, batch_idx, optimizer, optimizer_closure=None) -> None:
-        """Run the LLM's optional ``on_optimizer_step`` hook and configured manual GC after each optimizer step."""
+        """Run the configured manual GC after each optimizer step."""
         super().optimizer_step(epoch, batch_idx, optimizer, optimizer_closure)
-        llm = getattr(self, "llm", None)
-        if hasattr(llm, "on_optimizer_step"):  # see parts/llm_hooks.py
-            llm.on_optimizer_step(getattr(optimizer, "optimizer", optimizer))  # unwrap LightningOptimizer
         self._garbage_collection.on_optimizer_step()
 
     def on_validation_start(self) -> None:
@@ -589,18 +587,27 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         return self._training_step_batch(batch, batch_idx)
 
     def _llm_train_step_start(self) -> None:
-        """Run the LLM's optional ``on_train_step_start`` hook (see parts/llm_hooks.py) and log its metrics."""
-        llm = getattr(self, "llm", None)
-        if not hasattr(llm, "on_train_step_start"):
+        """Draw this step's recurrent loop count when the LLM has a loop schedule, and log it as ``num_loops``.
+
+        A looped LLM with a loop schedule (e.g. Dory) runs a different number of recurrent loops at each step.
+        Every training forward of the step then gets that count as ``num_loops``.
+        """
+        from nemo_automodel.components.training.loop_schedule import LoopScheduled
+
+        self._llm_num_loops = None
+        llm = _unwrap_compiled(getattr(self, "llm", None))
+        if not isinstance(llm, LoopScheduled) or llm.loop_schedule is None:
             return
         if self._trainer is not None:
             step = int(self.trainer.global_step)
         else:  # outside a trainer (e.g. tests): count the calls
-            step = getattr(self, "_llm_hook_step", 0)
-            self._llm_hook_step = step + 1
-        metrics = llm.on_train_step_start(step, self._get_moe_dp_group())
-        for name, value in (metrics or {}).items():
-            self.log(name, float(value), on_step=True, on_epoch=False, batch_size=1)
+            step = getattr(self, "_llm_schedule_step", 0)
+            self._llm_schedule_step = step + 1
+        # Ranks that share a sequence through context parallelism must run the same number of loops.
+        dp_group = self._get_moe_dp_group(include_cp=False)
+        dp_rank, dp_size = (dp_group.rank(), dp_group.size()) if dp_group is not None else (0, 1)
+        self._llm_num_loops = int(llm.loop_schedule(step, dp_rank, dp_size))
+        self.log("num_loops", float(self._llm_num_loops), on_step=True, on_epoch=False, batch_size=1)
 
     def _compute_training_cross_entropy_sum(
         self,
@@ -657,11 +664,10 @@ class SALMAutomodel(LightningModule, HFHubMixin):
             batch = self._build_empty_training_batch()
         inputs = self.prepare_inputs(batch)
         self._record_training_stats(batch, inputs)
-        forward_outputs = self(
-            inputs["input_embeds"],
-            attention_mask=inputs["attention_mask"],
-            **inputs.get("llm_kwargs", {}),
-        )
+        llm_kwargs = dict(inputs.get("llm_kwargs", {}))
+        if self._llm_num_loops is not None:
+            llm_kwargs["num_loops"] = self._llm_num_loops
+        forward_outputs = self(inputs["input_embeds"], attention_mask=inputs["attention_mask"], **llm_kwargs)
         num_frames = (inputs["target_ids"] != -100).long().sum()
 
         # Match Automodel's training recipe: normalize CE by the *global* token count across
@@ -1409,12 +1415,12 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         # ``MisconfigurationException`` on the very first training step.
         self.log_dict(metrics, on_step=True, batch_size=1)
 
-    def _get_moe_dp_group(self):
+    def _get_moe_dp_group(self, include_cp: bool = True):
         """Return the DP process group for MoE metrics all-reduce.
 
         Mirrors Automodel's ``_get_dp_group(include_cp=True)`` pattern: prefers
         the ``dp_cp`` submesh (includes context parallelism) for the broadest
-        reduction, falling back to ``dp``. ``dp`` and ``dp_cp`` are flattened
+        reduction, falling back to ``dp``. ``include_cp=False`` always returns ``dp``. ``dp`` and ``dp_cp`` are flattened
         submeshes registered in ``device_mesh._flatten_mapping`` — they are not
         in ``mesh_dim_names`` of the root mesh, so resolve them via
         ``get_flat_mesh`` (same helper Automodel's ``base_recipe`` uses).
@@ -1428,7 +1434,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         from nemo_automodel.components.distributed.mesh_utils import get_flat_mesh
 
         try:
-            if "cp" in device_mesh.mesh_dim_names and device_mesh["cp"].size() > 1:
+            if include_cp and "cp" in device_mesh.mesh_dim_names and device_mesh["cp"].size() > 1:
                 return get_flat_mesh(device_mesh, "dp_cp").get_group()
             return get_flat_mesh(device_mesh, "dp").get_group()
         except KeyError:
@@ -1452,7 +1458,14 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         MoEAuxLossAutoScaler.main_loss_backward_scale = torch.tensor(1.0)
 
     def configure_optimizers(self):
-        return configure_optimizers(self)
+        from nemo_automodel.components.optim.hypersphere import UnitHypersphereWeights, register_hypersphere_projection
+
+        ans = configure_optimizers(self)
+        llm = _unwrap_compiled(self.llm)
+        if isinstance(llm, UnitHypersphereWeights):
+            # nGPT-style LLMs keep these weights at unit norm: every optimizer step ends by projecting them back.
+            register_hypersphere_projection(ans["optimizer"], llm)
+        return ans
 
     def _apply_mtp_training_mode(self, training_mode: str) -> None:
         """Apply the optimizer-facing parameter policy for an MTP run.
@@ -1932,3 +1945,23 @@ def _llm_is_fsdp2_sharded(device_mesh) -> bool:
     from nemo_automodel.components.distributed.fsdp2 import fsdp2_sharding_enabled
 
     return fsdp2_sharding_enabled(device_mesh)
+
+
+def _unwrap_compiled(module):
+    """Return the module inside a ``torch.compile`` wrapper, or ``module`` itself."""
+    return getattr(module, "_orig_mod", module)
+
+
+def _import_automodel() -> None:
+    """Import NeMo Automodel, or explain how to install the version SALMAutomodel needs."""
+    try:
+        from nemo_automodel import NeMoAutoModelForCausalLM  # noqa: F401
+        from nemo_automodel.components.optim.hypersphere import UnitHypersphereWeights  # noqa: F401
+        from nemo_automodel.components.training.loop_schedule import LoopScheduled  # noqa: F401
+    except ImportError as e:
+        raise ImportError(
+            "SALMAutomodel needs a newer NeMo Automodel than the installed one (PyPI releases up to 0.7.0 are too "
+            "old). Install the pinned Automodel commit as shown in "
+            "https://docs.nvidia.com/nemo/speech/nightly/starthere/install.html#install-from-pypi, "
+            "or install NeMo Speech with `uv sync`."
+        ) from e

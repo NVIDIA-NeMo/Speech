@@ -46,6 +46,9 @@ def _configure_short_recording_spec_augment(spec_augmentation: nn.Module | None,
 class AudioPerceptionModule(NeuralModule, Exportable):
     """Audio perception module that consists of audio encoder(s) and modality adapter."""
 
+    # Unit L2 normalization of the output embeddings (``cfg.normalize_output``, see ``__init__``).
+    normalize_output: bool = False
+
     @property
     def token_equivalent_duration(self) -> float:
         """
@@ -122,6 +125,9 @@ class AudioPerceptionModule(NeuralModule, Exportable):
         # Optional Rotary Time Embedding (ROTE), applied to the encoder output features
         # at the entrance of the modality adapter. ``None`` (default) is a no-op.
         self.rote = self.from_config_dict(cfg.rote) if cfg.get("rote") is not None else None
+        # Optional L2 normalization of each output embedding to unit length, for LLMs whose input embedding rows have
+        # unit norm (e.g. nGPT models). ``False`` (default) leaves the projection output unchanged.
+        self.normalize_output = bool(cfg.get("normalize_output", False))
 
     def set_activation_checkpointing(self, enabled: bool) -> None:
         """Enable/disable activation checkpointing on the encoder's transformer layers.
@@ -251,7 +257,7 @@ class AudioPerceptionModule(NeuralModule, Exportable):
         encoded, encoded_len = self.modality_adapter(audio_signal=encoder_emb, length=encoded_len)
 
         # b, c, t -> b, t, c
-        encoded = self.proj(encoded.transpose(1, 2))
+        encoded = self._project(encoded.transpose(1, 2))
         result = (encoded, encoded_len)
         if return_encoder_emb:
             result += (encoder_emb.transpose(1, 2),)
@@ -304,7 +310,33 @@ class AudioPerceptionModule(NeuralModule, Exportable):
                 )
             encoder_kwargs["spk_targets"] = spk_targets
         encoded = self.encoder.forward_sequence_packed(**encoder_kwargs)
-        return encoded.with_data(self.proj(encoded.data))
+        return encoded.with_data(self._project(encoded.data))
+
+    def _project(self, x: torch.Tensor) -> torch.Tensor:
+        """Output projection, then the optional unit L2 normalization."""
+        x = self.proj(x)
+        return unit_l2_normalize(x) if self.normalize_output else x
+
+
+def unit_l2_normalize(x: torch.Tensor) -> torch.Tensor:
+    """L2-normalize the last dimension to unit length, computed in at least fp32 and returned in ``x.dtype``.
+
+    Every finite row gives a finite result, including rows whose squared norm would underflow or overflow; an
+    all-zero row stays zero with a zero gradient, and a row containing NaN stays non-finite. The gradient is the
+    projection of the incoming gradient onto the
+    tangent space of the unit sphere, divided by the row norm (so it grows as the row norm shrinks).
+    """
+    with torch.autocast(x.device.type, enabled=False):
+        y = x.double() if x.dtype == torch.float64 else x.float()
+        # Dividing by the (detached) max-abs value first keeps the squared norm in [1, dim]; normalization is
+        # scale-invariant, so neither the value nor the gradient changes.
+        amax = y.detach().abs().amax(-1, keepdim=True)
+        # Only exactly-zero rows map to zero; a NaN row stays NaN instead of turning into a valid-looking zero frame.
+        nonzero = amax != 0
+        z = y / torch.where(nonzero, amax, torch.ones_like(amax))
+        z = z * torch.rsqrt(z.square().sum(-1, keepdim=True).clamp(min=1.0))
+        y = torch.where(nonzero, z, torch.zeros_like(z))
+    return y.to(x.dtype)
 
 
 def _sequence_packed_unsupported_reason(encoder: nn.Module) -> str:

@@ -277,7 +277,7 @@ def register():
     for architecture in (SPEECHLM_ARCHITECTURE, TRANSCRIBE_ARCHITECTURE):
         ModelRegistry.register_model(architecture, f"{_PKG}.model:NeMoSpeechLMForConditionalGeneration")
         MODELS_CONFIG_MAP[architecture] = NeMoSpeechLMForConditionalGenerationConfig
-    # Backbones that keep their own ``layer_types`` (see config._OWN_LAYER_TYPES_ARCHITECTURES).
+    # For backbones with their own ``layer_types``, such as Dory (see config._OWN_LAYER_TYPES_ARCHITECTURES).
     ModelRegistry.register_model(
         NON_HYBRID_SPEECHLM_ARCHITECTURE, f"{_PKG}.model:NeMoSpeechLMNonHybridForConditionalGeneration"
     )

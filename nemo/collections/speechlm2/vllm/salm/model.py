@@ -221,7 +221,7 @@ class NeMoSpeechLMForConditionalGeneration(
 
         make_empty = getattr(self.language_model, "make_empty_intermediate_tensors", None)
         if make_empty is None:
-            # Backbones without pipeline parallelism (e.g. vLLM's Dory); vLLM builds them only for PP > 1.
+            # The backbone has no pipeline parallelism (e.g. vLLM's Dory). vLLM calls this only for PP > 1.
             def make_empty(*args, **kwargs):
                 raise NotImplementedError(
                     f"{type(self.language_model).__name__} does not support pipeline parallelism."
@@ -586,11 +586,10 @@ class NeMoSpeechLMForConditionalGeneration(
 
 
 class NeMoSpeechLMNonHybridForConditionalGeneration(NeMoSpeechLMForConditionalGeneration):
-    """NeMo SpeechLM for non-hybrid backbones that keep their own ``layer_types`` (e.g. Dory's sliding / full
-    attention and MLP-only blocks).
+    """NeMo SpeechLM for backbones with their own ``layer_types`` that are not hybrid, such as Dory.
 
-    The shared class declares ``IsHybrid`` for NemotronH, and such ``layer_types`` would make vLLM treat the model as
-    hybrid, so this subclass opts out at the class level instead of rewriting ``layer_types``.
+    The parent class is marked hybrid for NemotronH. With Dory's ``layer_types``, vLLM would then treat the model
+    as hybrid, so this class turns that off.
     """
 
     is_hybrid = False

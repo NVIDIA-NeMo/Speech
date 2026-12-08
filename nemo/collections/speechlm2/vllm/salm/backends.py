@@ -356,11 +356,10 @@ class HybridBackend(_BaseBackend):
 
 
 class DoryBackend(_BaseBackend):
-    """NVIDIA-Nemotron-Labs-Dory backbones (vLLM ``DoryForCausalLM``).
+    """Serves NVIDIA-Nemotron-Labs-Dory backbones with vLLM's ``DoryForCausalLM``.
 
-    NeMo names (``llm.backbone.*``, ``llm.lm_head.{weight,logit_scale}``) are vLLM's names without ``llm.``; vLLM packs
-    q/k/v and gate/up itself. The embedding table, the LM head and its per-token ``logit_scale`` are padded to the
-    SpeechLM serving vocabulary.
+    Weight names only lose the ``llm.`` prefix. The embeddings, the LM head and ``logit_scale`` are padded to the
+    serving vocabulary size.
     """
 
     _VOCAB_SIZED = ("backbone.embeddings.weight", "lm_head.weight", "lm_head.logit_scale")

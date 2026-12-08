@@ -75,11 +75,7 @@ def prepare_native_export_model_config(model_cfg: dict) -> dict:
 
 
 def _transformer_engine_extra_state_keys(model: torch.nn.Module) -> set[str]:
-    """Return the state-dict keys of Transformer Engine modules' ``_extra_state``.
-
-    A module counts when a class in its MRO is defined in the ``transformer_engine`` package and implements
-    ``get_extra_state`` (TE base modules, attention and fusible ops), so this works without importing TE.
-    """
+    """Return the ``_extra_state`` keys of Transformer Engine modules. Works without importing Transformer Engine."""
     keys = set()
     for name, module in model.named_modules():
         if any(
@@ -101,9 +97,8 @@ def load_checkpoint(model: torch.nn.Module, checkpoint_path: str, checkpoint_for
     if Path(checkpoint_path).is_dir():
         from torch.distributed.checkpoint import load
 
-        # Transformer Engine ``_extra_state`` (FP8 scaling metadata, not weights) differs in size between an
-        # FP8-trained checkpoint and a fresh model and is not exported, so it is neither loaded nor required.
-        # Every other key, including other modules' extra state, must load.
+        # Skip Transformer Engine ``_extra_state``: it holds FP8 settings, not weights, and is not exported.
+        # Its size in an FP8-trained checkpoint differs from a fresh model's. Every other key must load.
         skipped = _transformer_engine_extra_state_keys(model)
         state_dict = {"state_dict": {k: v for k, v in model.state_dict().items() if k not in skipped}}
         load(state_dict, checkpoint_id=checkpoint_path)

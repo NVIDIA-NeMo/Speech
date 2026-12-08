@@ -51,9 +51,8 @@ _HYBRID_ARCHITECTURES = frozenset(
     }
 )
 
-# Non-hybrid backbones whose vLLM model reads its own ``layer_types`` (e.g. sliding / full attention and MLP-only
-# blocks), so the all-attention ``layer_types`` shim below must not overwrite them. They are served by the non-hybrid
-# outer class instead, which keeps vLLM off the hybrid KV-cache path.
+# Backbones whose vLLM model reads its own ``layer_types`` (e.g. Dory: sliding and full attention, MLP-only blocks).
+# Their ``layer_types`` are kept as they are, and they are served by a non-hybrid wrapper class.
 _OWN_LAYER_TYPES_ARCHITECTURES = frozenset({"DoryForCausalLM"})
 NON_HYBRID_SPEECHLM_ARCHITECTURE = "NeMoSpeechLMNonHybridForConditionalGeneration"
 
@@ -80,12 +79,10 @@ _MTP_BLOCK_TYPE_TO_VLLM_SYMBOL = {
 
 
 def _make_backbone_config(model_type: str, config: dict) -> PretrainedConfig:
-    """Build the backbone config with vLLM's config class when vLLM registers one, else with Transformers.
+    """Build the backbone config with vLLM's config class if vLLM has one, else with Transformers.
 
-    This is vLLM's own precedence: its model implementation reads the attributes of its registered config class,
-    which can differ from a Transformers class of the same ``model_type``. vLLM's config classes are strict
-    dataclasses that reject explicit ``None`` values; NeMo exports write ``None`` for "use the default", so those
-    keys are dropped for them.
+    vLLM prefers its own class in the same way. Its classes reject ``None`` values, so keys set to ``None``
+    ("use the default") are dropped for them.
     """
     vllm_config_class = _vllm_config_class(model_type)
     if vllm_config_class is not None:
@@ -94,9 +91,9 @@ def _make_backbone_config(model_type: str, config: dict) -> PretrainedConfig:
 
 
 def _vllm_config_class(model_type: str) -> type[PretrainedConfig] | None:
-    """vLLM's registered config class for ``model_type``, or None when vLLM (an optional extra) is not installed.
+    """Return vLLM's config class for ``model_type``, or None if vLLM has none or is not installed.
 
-    Only the absence of vLLM is tolerated: an installed vLLM whose import fails still raises.
+    An installed vLLM that fails to import still raises.
     """
     if "vllm" in sys.modules:
         vllm_installed = sys.modules["vllm"] is not None  # None marks a blocked import
@@ -512,10 +509,9 @@ class NeMoSpeechLMConfig(PretrainedConfig):
         validation_config = copy(self)
         layer_types = getattr(self, "layer_types", None)
         if self.__dict__.get("keeps_layer_types", False) and isinstance(layer_types, (list, tuple)):
-            # The backbone's own layout (e.g. Dory's MLP-only blocks) is outside Transformers' generic
-            # ``layer_types`` vocabulary, so the backbone's config class validates it. The wrapper copy marks
-            # MLP-only blocks as full attention; the real attention kinds stay, because the generic RoPE
-            # validator uses them to find per-kind ``rope_parameters``.
+            # Transformers does not know MLP-only blocks, so the backbone's own config checks its layout.
+            # The generic check sees MLP-only blocks as full attention and keeps the other attention kinds,
+            # which it needs to find their ``rope_parameters``.
             self.text_config.validate()
             validation_config.layer_types = ["full_attention" if layer == "mlp" else layer for layer in layer_types]
         elif not self.is_hybrid and isinstance(layer_types, (list, tuple)):

@@ -580,10 +580,12 @@ Model Parameters
 - **prevent_freeze_params**: Regex patterns of parameters that must stay trainable. They take precedence
   over ``freeze_params`` and also over module-level freezing: a matching parameter is re-enabled even if
   its module was frozen during setup (for example, when LoRA adapters freeze the rest of the LLM).
-- **lr_multipliers**: Optional mapping of parameter-name regex to learning-rate multiplier, e.g.
-  ``{"perception\\..*": 10.0}``. Matching parameters get their own optimizer parameter group with
-  ``lr = optimizer.lr * multiplier``; the first matching pattern wins and unmatched parameters keep the
-  base learning rate.
+- **lr_multipliers**: Optional. Gives some parameters a different learning rate or weight decay. Each key is a
+  regex matched against parameter names; the first match wins. A number multiplies the learning rate:
+  ``{"^perception\\.": 3.0}``. A mapping can also set weight decay:
+  ``{"^perception\\.": {lr_multiplier: 3.0, weight_decay: 0.0}}``. Both keys are optional; a missing key keeps
+  the optimizer's value. Parameters that match no regex use the optimizer's settings. Normalization and bias
+  parameters of ``DuplexEARTTS`` (``exclude_norm_from_wd: true``, the default) never get weight decay.
 - **pe_encoder_path**: Path to a standalone ParallelExpertEncoder ``.nemo`` bundle (or a pretrained model
   id) to mount as the perception encoder. Optional **pe_encoder_overrides** adjust the bundle's runtime
   settings, not its architecture: the speaker-feature contract, normalization, chunking, and

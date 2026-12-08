@@ -45,7 +45,7 @@ from omegaconf import DictConfig, OmegaConf, open_dict
 from nemo.collections.common.callbacks import EMA
 from nemo.collections.common.callbacks.ipl_epoch_stopper import IPLEpochStopper
 from nemo.constants import NEMO_ENV_VARNAME_TESTING, NEMO_ENV_VARNAME_VERSION
-from nemo.core.utils.lightning_utils import StatefulTrainStepCallback
+from nemo.core.utils.lightning_utils import StatefulTrainStepCallback, _in_partial_accumulation
 from nemo.utils import logging, timers
 from nemo.utils.app_state import AppState
 from nemo.utils.callbacks import NeMoModelCheckpoint, PreemptionCallback
@@ -1593,22 +1593,6 @@ def _describe_batch_progress(trainer: lightning.pytorch.Trainer) -> Dict[str, An
         "total_completed": getattr(batch_progress.total, "completed", None),
         "is_last_batch": getattr(batch_progress, "is_last_batch", None),
     }
-
-
-def _in_partial_accumulation(trainer: lightning.pytorch.Trainer, at_batch_end: bool = True) -> bool:
-    """Return True while gradients are accumulated but the optimizer hasn't stepped yet.
-
-    A checkpoint saved then loses those gradients, so shutdown saves wait for the optimizer step.
-    Use ``at_batch_end=False`` before the current batch runs.
-    """
-    accumulate = getattr(trainer, "accumulate_grad_batches", 1)
-    if accumulate == 1:
-        return False
-    epoch_loop = trainer.fit_loop.epoch_loop
-    if at_batch_end:
-        return epoch_loop._should_accumulate()
-    # Did the previous batch end an accumulation?
-    return (epoch_loop.batch_progress.current.ready - 1) % accumulate != 0
 
 
 def _flush_in_flight_batch_progress(trainer: lightning.pytorch.Trainer) -> None:

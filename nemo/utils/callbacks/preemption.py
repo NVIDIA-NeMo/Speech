@@ -18,6 +18,7 @@ import signal
 import torch
 from lightning.pytorch.callbacks import Callback
 
+from nemo.core.utils.lightning_utils import _in_partial_accumulation
 from nemo.utils import logging
 
 
@@ -90,8 +91,6 @@ class PreemptionCallback(Callback):
 
     def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx: int):
         """Check for preemption after each optimizer step and, if signaled, save a last checkpoint and exit."""
-        from nemo.utils.exp_manager import _in_partial_accumulation
-
         if self.preemption_enabled and not _in_partial_accumulation(trainer):
             # check if the job was preempted at the end of every training step/iteration
             # NOTE: "self.interrupted" is a property which triggers a

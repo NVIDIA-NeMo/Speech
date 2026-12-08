@@ -169,8 +169,6 @@ def _check_shutdown_before_next_batch(trainer: pl.Trainer) -> None:
 
     Preemption and timer saves wait for the optimizer step, so accumulated gradients aren't lost.
     """
-    from nemo.utils.exp_manager import _in_partial_accumulation
-
     _log_read_batch_shutdown_guards_once(trainer)
     _save_and_exit_if_lightning_received_sigterm(trainer)
     if _in_partial_accumulation(trainer, at_batch_end=False):
@@ -366,6 +364,22 @@ def _has_stateful_dataloader(dataloaders: Any) -> bool:
         callable(getattr(dl, 'state_dict', None)) and callable(getattr(dl, 'load_state_dict', None))
         for dl in dataloaders.flattened
     )
+
+
+def _in_partial_accumulation(trainer: pl.Trainer, at_batch_end: bool = True) -> bool:
+    """Return True while gradients are accumulated but the optimizer hasn't stepped yet.
+
+    A checkpoint saved then loses those gradients, so shutdown saves wait for the optimizer step.
+    Use ``at_batch_end=False`` before the current batch runs.
+    """
+    accumulate = getattr(trainer, "accumulate_grad_batches", 1)
+    if accumulate == 1:
+        return False
+    epoch_loop = trainer.fit_loop.epoch_loop
+    if at_batch_end:
+        return epoch_loop._should_accumulate()
+    # Did the previous batch end an accumulation?
+    return (epoch_loop.batch_progress.current.ready - 1) % accumulate != 0
 
 
 _READ_AHEAD_ATTR = "_nemo_read_ahead"

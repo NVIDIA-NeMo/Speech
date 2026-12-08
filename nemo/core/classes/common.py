@@ -170,7 +170,7 @@ def _is_target_allowed(target: str) -> bool:
         if target.startswith("nemo.core.config.") and is_dataclass(obj):
             return True
         if target.startswith("nemo_automodel."):
-            # NeMo Automodel's typed config objects (e.g. a model's training schedule) hold settings only
+            # Allow only Automodel config dataclasses: they hold settings and run no code.
             return is_dataclass(obj)
 
         from nemo.core.classes.modelPT import ModelPT

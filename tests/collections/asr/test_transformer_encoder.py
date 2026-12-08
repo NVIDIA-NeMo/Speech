@@ -1201,6 +1201,9 @@ class TestStreamingTransformerEncoder:
             ({"left": [], "chunk_sizes": [4]}, "chunked_limited", "must be"),
             ({"left": 8}, "chunked_limited", "must be"),
             ({"left": 8, "chunk_sizes": [4], "right": 2}, "chunked_limited", "must be"),
+            ({"left": "70", "chunk_sizes": [4]}, "chunked_limited", "integer frame counts"),
+            ({"left": 8, "chunk_sizes": [2.7]}, "chunked_limited", "integer frame counts"),
+            ({"left": 8, "chunk_sizes": 2}, "chunked_limited", "integer frame counts"),
         ],
     )
     def test_invalid_chunked_context_mapping_raises(self, att_context_size, style, match):
@@ -2151,21 +2154,36 @@ class TestStreamingTransformerEncoderLanguageConditioning:
 
     @pytest.mark.unit
     @pytest.mark.parametrize("sam", ["rope", "rel_pos"])
-    def test_whole_utterance_stream_step_matches_streaming(self, sam):
-        """``compare_vs_offline`` feeds a whole utterance through the stream step without a cache."""
-        enc = self._conditioned(self_attention_model=sam)
-        enc.set_inference_language(3)
+    @pytest.mark.parametrize("conditioned", [False, True])
+    def test_whole_utterance_stream_step_matches_streaming(self, sam, conditioned):
+        """A cache-less stream step over a whole utterance, as ``compare_vs_offline`` makes, can't be continued."""
+        if conditioned:
+            enc = self._conditioned(self_attention_model=sam)
+            enc.set_inference_language(3)
+        else:
+            enc = self._encoder(self_attention_model=sam).eval()
         chunk, n_chunks = 4, 5
         x = torch.randn(2, 32, chunk * 4 * n_chunks)
         lengths = torch.tensor([x.shape[2]] * 2)
         with torch.no_grad():
-            whole, whole_len, *_ = enc.cache_aware_stream_step(processed_signal=x, processed_signal_length=lengths)
+            whole, whole_len, cache, cache_time, cache_len = enc.cache_aware_stream_step(
+                processed_signal=x, processed_signal_length=lengths
+            )
             streamed, _ = TestStreamingTransformerEncoder._stream_sequence(enc, x, chunk * 4, n_chunks, 2, False)
             enc.train()
             whole_train, *_ = enc.cache_aware_stream_step(processed_signal=x, processed_signal_length=lengths)
         torch.testing.assert_close(whole, streamed, rtol=1e-5, atol=1e-5)
         torch.testing.assert_close(whole_train, whole)
         assert whole_len.tolist() == [chunk * n_chunks] * 2
+        assert cache is None and cache_time is None and cache_len is None
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("language_ids", [torch.tensor([1.7]), torch.tensor([True])])
+    def test_non_integer_language_ids_raise(self, language_ids):
+        with pytest.raises(ValueError, match="must be integers"):
+            self._conditioned()(
+                audio_signal=torch.randn(1, 32, 32), length=torch.tensor([32]), language_ids=language_ids
+            )
 
     @pytest.mark.unit
     def test_export_forward_bakes_inference_language(self):

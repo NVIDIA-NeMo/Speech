@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
 import os
 from typing import Dict, Optional
 
@@ -51,7 +52,8 @@ class LanguageConditionedModelMixin:
       - ``language_prompt_mode``: ``language`` (the utterance language), ``auto`` (always ``"auto"``) or
         ``mixed`` (``"auto"`` with probability ``auto_language_prompt_prob``, else the utterance language).
       - ``language_prompt_mode_field``: the cut tag that overrides ``language_prompt_mode`` per data source,
-        for example ``tags: {language_prompt_mode: auto}`` in a Lhotse ``input_cfg``.
+        ``prompt_mode`` by default, for example ``tags: {prompt_mode: auto}`` in a Lhotse ``input_cfg``. The tag
+        also accepts the prompt-index dataset's names ``langID``, ``auto`` and ``unified``.
     - :meth:`set_inference_language_prompt`, the language used where a batch names none: cache-aware
       streaming, export, and transcription of inputs without a language.
 
@@ -94,6 +96,54 @@ class LanguageConditionedModelMixin:
         logging.info(
             f"Inference language prompt set to '{language or AUTO_PROMPT_LANGUAGE}' (language id {language_id})."
         )
+
+    @torch.no_grad()
+    def transcribe(
+        self,
+        audio,
+        use_lhotse: bool = True,
+        batch_size: int = 4,
+        return_hypotheses: bool = False,
+        partial_hypothesis=None,
+        num_workers: int = 0,
+        channel_selector=None,
+        augmentor=None,
+        verbose: bool = True,
+        timestamps: Optional[bool] = None,
+        override_config=None,
+        chunking=None,
+        target_lang: Optional[str] = None,
+        lang_field: str = 'lang',
+    ):
+        """Transcribe like the parent model, with the language arguments of ``get_transcribe_config()``.
+
+        ``target_lang`` sets one language for every utterance. Otherwise each utterance uses its manifest field
+        ``lang_field``, then the language set with :meth:`set_inference_language_prompt`, then ``"auto"``. With
+        ``override_config``, set these fields on it instead.
+        """
+        if override_config is None:
+            override_config = dataclasses.replace(
+                self.get_transcribe_config(),
+                use_lhotse=use_lhotse,
+                batch_size=batch_size,
+                # Like the parent model: requesting or declining timestamps decides whether hypotheses are returned.
+                return_hypotheses=return_hypotheses if timestamps is None else bool(timestamps),
+                partial_hypothesis=partial_hypothesis,
+                num_workers=num_workers,
+                channel_selector=channel_selector,
+                augmentor=augmentor,
+                verbose=verbose,
+                timestamps=timestamps,
+                chunking=chunking,
+                target_lang=target_lang,
+                lang_field=lang_field,
+            )
+        requested = getattr(override_config, 'target_lang', None)
+        if requested is not None and not self.encoder.use_language_conditioning:
+            raise ValueError(
+                f"This model has no language conditioning, so target_lang='{requested}' cannot be applied."
+            )
+        return super().transcribe(audio=audio, timestamps=timestamps, override_config=override_config)
 
     def _setup_dataloader_from_config(self, config: Optional[Dict]):
         """Use the prompt-index Lhotse dataset when the model conditions on language.
@@ -156,7 +206,6 @@ class LanguageConditionedModelMixin:
             'pin_memory': True,
             'channel_selector': config.get('channel_selector', None),
             'use_start_end_token': validation_ds.get('use_start_end_token', False),
-            # The training default "mixed" would replace the utterance language with "auto" at random.
             'language_prompt_mode': 'language',
             'target_lang': config.get('target_lang'),
             'default_lang': getattr(self, '_inference_language_prompt', None) or AUTO_PROMPT_LANGUAGE,
@@ -254,7 +303,7 @@ def _language_prompt_dataset_options(config: Dict) -> Dict:
             config.get('language_prompt_mode', 'language'), 'language_prompt_mode'
         ),
         'unified_auto_ratio': auto_prob,
-        'prompt_mode_field': config.get('language_prompt_mode_field', 'language_prompt_mode'),
+        'prompt_mode_field': config.get('language_prompt_mode_field', 'prompt_mode'),
     }
 
 
@@ -265,10 +314,17 @@ def _dataset_language_prompt_mode(mode: str, source: str) -> str:
 
 
 class _LanguagePromptIndexDataset(LhotseSpeechToTextBpeDatasetWithPromptIndex):
-    """The prompt-index dataset with the language prompt mode names, also in per-cut tags."""
+    """The prompt-index dataset whose per-cut tags take the language prompt mode names or the dataset's own."""
 
     def _get_prompt_mode(self, cut) -> str:
         mode = cut.custom.get(self.prompt_mode_field) if cut.custom is not None else None
         if mode is None:
             return self.default_prompt_mode
-        return _dataset_language_prompt_mode(mode, f"The cut tag '{self.prompt_mode_field}' of '{cut.id}'")
+        if mode in _LANGUAGE_PROMPT_MODES.values():
+            return mode
+        if mode not in _LANGUAGE_PROMPT_MODES:
+            accepted = sorted(set(_LANGUAGE_PROMPT_MODES) | set(_LANGUAGE_PROMPT_MODES.values()))
+            raise ValueError(
+                f"The cut tag '{self.prompt_mode_field}' of '{cut.id}' must be one of {accepted}, got '{mode}'."
+            )
+        return _LANGUAGE_PROMPT_MODES[mode]

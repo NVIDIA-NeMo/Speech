@@ -194,7 +194,8 @@ class TranscriptionConfig:
     debug_mode: bool = False  # Whether to print more detail in the output.
 
     # Language prompt for language-conditioned models (e.g. EncDecRNNTBPEModelWithPrompt, EncDecUnifiedRNNTBPEModel),
-    # e.g. "en-US", "de" or "auto". None selects "auto". Ignored for models without language conditioning.
+    # e.g. "en-US", "de" or "auto". None selects "auto". Models without a language prompt ignore it; a unified
+    # model without language conditioning rejects any value other than None.
     target_lang: Optional[str] = None
     # whether to strip the language tags from the transcriptions
     # Ignored for model without prompt support

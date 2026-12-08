@@ -33,8 +33,9 @@ python speech_to_text_unified_rnnt_bpe.py \
     exp_manager.wandb_logger_kwargs.project="<Name of project>"
 ```
 
-Use the cache-aware streaming script for streaming inference and `transcribe_speech.py` for offline inference; see
-the Unified ASR section of the ASR model documentation.
+Use the cache-aware streaming script for streaming inference and `transcribe_speech.py` for offline inference
+(pass `gt_lang_attr_name=target_lang` for manifests like the one above); see the Unified ASR section of the ASR
+model documentation.
 """
 
 import lightning.pytorch as pl

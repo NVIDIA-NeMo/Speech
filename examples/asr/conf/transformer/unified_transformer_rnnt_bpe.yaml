@@ -139,6 +139,7 @@ model:
     # Language-conditioned models need Lhotse, which attaches the language of each utterance to the batch.
     use_lhotse: true
     lang_field: target_lang # manifest field with the utterance language
+    use_bucketing: true
     batch_duration: 400
     quadratic_duration: 15
     num_buckets: 30
@@ -155,10 +156,10 @@ model:
     #   language: the utterance language (default); auto: always 'auto' (e.g. code-switching data);
     #   mixed: 'auto' with probability auto_language_prompt_prob (language dropout), else the utterance language.
     # A data source can override it with a Lhotse input_cfg tag named by language_prompt_mode_field,
-    # e.g. tags: {language_prompt_mode: auto}.
+    # e.g. tags: {prompt_mode: auto}.
     language_prompt_mode: mixed
     auto_language_prompt_prob: 0.15
-    language_prompt_mode_field: language_prompt_mode
+    language_prompt_mode_field: prompt_mode
 
   validation_ds:
     manifest_filepath: ???
@@ -235,6 +236,8 @@ model:
     # [[56, 13], [56, 6], [56, 3], [56, 1], [56, 0]]. One context is sampled per streaming batch; the first is the
     # inference default (switch it with set_default_att_context_size, which takes a pair, e.g. [56, 3] for chunk 4).
     # The offline view runs with full attention.
+    # Override within this form, e.g. model.encoder.att_context_size.left=[56,28]. To switch to pairs, remove the
+    # key first: ~model.encoder.att_context_size '+model.encoder.att_context_size=[[56,13],[56,6]]'.
     att_context_size:
       left: 56
       chunk_sizes: [14, 7, 4, 2, 1]

@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 import torch.nn as nn
@@ -23,7 +21,6 @@ from nemo.collections.asr.modules.transformer_encoder import StreamingTransforme
 from nemo.collections.asr.parts.mixins.language_conditioned_model import (
     LanguageConditionedModelMixin,
     _language_prompt_dataset_options,
-    _LanguagePromptIndexDataset,
 )
 from nemo.collections.asr.parts.mixins.language_conditioning import LanguageConditioningMixin
 
@@ -178,7 +175,7 @@ class TestLanguagePromptOptions:
         assert _language_prompt_dataset_options({}) == {
             'default_prompt_mode': 'langID',
             'unified_auto_ratio': 0.5,
-            'prompt_mode_field': 'language_prompt_mode',
+            'prompt_mode_field': 'prompt_mode',
         }
 
     @pytest.mark.unit
@@ -203,20 +200,3 @@ class TestLanguagePromptOptions:
     def test_invalid_options_raise(self, config, match):
         with pytest.raises(ValueError, match=match):
             _language_prompt_dataset_options(config)
-
-    @pytest.mark.unit
-    @pytest.mark.parametrize("tag, dataset_mode", [(None, 'unified'), ('language', 'langID'), ('auto', 'auto')])
-    def test_cut_tag_overrides_the_mode(self, tag, dataset_mode):
-        dataset = _LanguagePromptIndexDataset.__new__(_LanguagePromptIndexDataset)
-        dataset.prompt_mode_field = 'language_prompt_mode'
-        dataset.default_prompt_mode = 'unified'
-        cut = SimpleNamespace(id='cut', custom=None if tag is None else {'language_prompt_mode': tag})
-        assert dataset._get_prompt_mode(cut) == dataset_mode
-
-    @pytest.mark.unit
-    def test_unknown_cut_tag_raises(self):
-        dataset = _LanguagePromptIndexDataset.__new__(_LanguagePromptIndexDataset)
-        dataset.prompt_mode_field = 'language_prompt_mode'
-        dataset.default_prompt_mode = 'unified'
-        with pytest.raises(ValueError, match="cut tag 'language_prompt_mode' of 'cut'"):
-            dataset._get_prompt_mode(SimpleNamespace(id='cut', custom={'language_prompt_mode': 'langID'}))

@@ -112,6 +112,7 @@ class TestEncDecUnifiedRNNTBPEModel:
             ({'unified': {'offline_loss_weight': 1.5}}, r"must be in \[0, 1\]"),
             ({'unified': {'val_chunk_sizes': [3]}}, "no encoder.att_context_size entry"),
             ({'unified': {'consistency_teacher': 'nobody'}}, "consistency_teacher"),
+            ({'unified': {'offline_feature_normalize': 'per_featur'}}, "offline_feature_normalize"),
         ],
     )
     def test_invalid_config_raises(self, test_data_dir, update, match):
@@ -207,11 +208,13 @@ class TestEncDecUnifiedRNNTBPEModel:
         assert consistency > 0
 
     @pytest.mark.unit
-    def test_shared_spec_augment_masks_both_views_identically(self, test_data_dir):
+    def test_shared_spec_augment_masks_both_views_identically(self, test_data_dir, monkeypatch):
         model = EncDecUnifiedRNNTBPEModel(cfg=_config(test_data_dir)).train()
         audio, audio_len, _, _ = _batch(model)
         features, features_len = model.preprocessor(input_signal=audio, length=audio_len)
         features = features + 1.0  # no exact zeros before masking
+        for module, name in ((torch, 'set_rng_state'), (torch.cuda, 'set_rng_state')):
+            monkeypatch.setattr(module, name, lambda *args, **kwargs: pytest.fail("generator state was reset"))
         torch.manual_seed(1)
         views = model._mode_features(features, features_len, ('streaming', 'offline'))
         after_shared = torch.rand(1)
@@ -223,6 +226,42 @@ class TestEncDecUnifiedRNNTBPEModel:
         assert torch.equal((views['streaming'] == 0) & valid, (views['offline'] == 0) & valid)
         assert ((views['streaming'] == 0) & valid).any()
         torch.testing.assert_close(after_shared, after_single)
+
+    @pytest.mark.unit
+    def test_unshared_spec_augment_masks_views_independently(self, test_data_dir):
+        model = EncDecUnifiedRNNTBPEModel(cfg=_config(test_data_dir, share_spec_augment=False)).train()
+        audio, audio_len, _, _ = _batch(model)
+        features, features_len = model.preprocessor(input_signal=audio, length=audio_len)
+        views = model._mode_features(features + 1.0, features_len, ('streaming', 'offline'))
+        valid = (torch.arange(features.shape[-1]) < features_len[:, None])[:, None, :]
+        assert not torch.equal((views['streaming'] == 0) & valid, (views['offline'] == 0) & valid)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("mode", ['dual', 'hybrid'])
+    def test_val_loss_weights_the_views_like_training(self, test_data_dir, monkeypatch, mode):
+        """Hybrid weights each view by how often it is drawn, so its val_loss compares with dual's."""
+        model = EncDecUnifiedRNNTBPEModel(cfg=_config(test_data_dir, mode, offline_loss_weight=0.25)).eval()
+        model.compute_eval_loss = True
+        model._trainer = SimpleNamespace(global_step=0, log_every_n_steps=1)
+        monkeypatch.setattr(model, 'log', lambda *args, **kwargs: None)
+        monkeypatch.setattr(model, 'log_dict', lambda *args, **kwargs: None)
+        losses = {'streaming': torch.tensor(2.0), 'offline': torch.tensor(4.0)}
+        monkeypatch.setattr(model, '_compute_mode_losses', lambda *args, **kwargs: (losses, None))
+        with torch.no_grad():
+            logs = model.validation_pass(_batch(model), 0)
+        assert logs['val_loss'].item() == pytest.approx(0.75 * 2.0 + 0.25 * 4.0)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("after_step, global_step, expected", [(-1, 0, True), (5, 5, False), (5, 6, True)])
+    def test_consistency_loss_starts_after_the_configured_step(self, test_data_dir, after_step, global_step, expected):
+        cfg = _config(test_data_dir, consistency_loss_weight=0.5, consistency_after_step=after_step)
+        model = EncDecUnifiedRNNTBPEModel(cfg=cfg).eval()
+        model._trainer = SimpleNamespace(global_step=global_step)
+        audio, audio_len, transcript, transcript_len = _batch(model)
+        with torch.no_grad():
+            encodings = model._encode_modes(input_signal=audio, input_signal_length=audio_len)
+            _, logs = model._training_losses(encodings, transcript, transcript_len)
+        assert ('train_consistency_loss' in logs) == expected
 
     @pytest.mark.unit
     @pytest.mark.run_only_on('GPU')  # FlexAttention has no CPU backward
@@ -323,34 +362,41 @@ class TestEncDecUnifiedRNNTBPEModel:
         ],
     )
     def test_language_prompt_mode_in_lhotse_batches(self, test_data_dir, tmp_path, options, expected_ids):
-        with open(os.path.join(test_data_dir, "asr", "an4_val.json")) as f:
-            entries = [json.loads(line) for line in f][:4]
-        manifest = tmp_path / "manifest.json"
-        with open(manifest, "w") as f:
-            for i, entry in enumerate(entries):
-                entry['audio_filepath'] = os.path.join(
-                    test_data_dir, entry['audio_filepath'].removeprefix('tests/data/')
-                )
-                entry['target_lang'] = ['en-US', 'de'][i % 2]
-                f.write(json.dumps(entry) + "\n")
-        cfg = _config(test_data_dir, language=True)
-        model = EncDecUnifiedRNNTBPEModel(cfg=cfg)
+        manifest = _an4_manifest(test_data_dir, tmp_path, ['en-US', 'de', 'en-US', 'de'], 'target_lang')
+        model = EncDecUnifiedRNNTBPEModel(cfg=_config(test_data_dir, language=True))
         dataloader = model._setup_dataloader_from_config(
-            DictConfig(
-                {
-                    'manifest_filepath': str(manifest),
-                    'use_lhotse': True,
-                    'lang_field': 'target_lang',
-                    'sample_rate': 16000,
-                    'batch_size': 4,
-                    'shuffle': False,
-                    'num_workers': 0,
-                    **options,
-                }
-            )
+            DictConfig({'manifest_filepath': manifest, **_LHOTSE_TEST_LOADER, **options})
         )
-        batch = next(iter(dataloader))
-        assert batch[4].tolist() == expected_ids
+        assert next(iter(dataloader))[4].tolist() == expected_ids
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "tag, expected_ids",
+        [
+            ('auto', [5, 5, 5, 5]),
+            ('language', [0, 2, 0, 2]),
+            ('langID', [0, 2, 0, 2]),
+            ('unified', [5, 5, 5, 5]),
+        ],
+    )
+    def test_prompt_mode_tag_of_a_data_source(self, test_data_dir, tmp_path, tag, expected_ids):
+        """The tag accepts the language prompt mode names and the prompt models' names, as old data blends use."""
+        manifest = _an4_manifest(test_data_dir, tmp_path, ['en-US', 'de', 'en-US', 'de'], 'target_lang')
+        model = EncDecUnifiedRNNTBPEModel(cfg=_config(test_data_dir, language=True))
+        input_cfg = [{'type': 'nemo', 'manifest_filepath': manifest, 'tags': {'prompt_mode': tag}}]
+        config = {'input_cfg': input_cfg, **_LHOTSE_TEST_LOADER}
+        config.update(language_prompt_mode='language', auto_language_prompt_prob=1.0)
+        dataloader = model._setup_dataloader_from_config(DictConfig(config))
+        assert next(iter(dataloader))[4].tolist() == expected_ids
+
+    @pytest.mark.unit
+    def test_unknown_prompt_mode_tag_raises(self, test_data_dir, tmp_path):
+        manifest = _an4_manifest(test_data_dir, tmp_path, ['en-US', 'de'], 'target_lang')
+        model = EncDecUnifiedRNNTBPEModel(cfg=_config(test_data_dir, language=True))
+        input_cfg = [{'type': 'nemo', 'manifest_filepath': manifest, 'tags': {'prompt_mode': 'bogus'}}]
+        dataloader = model._setup_dataloader_from_config(DictConfig({'input_cfg': input_cfg, **_LHOTSE_TEST_LOADER}))
+        with pytest.raises(ValueError, match="cut tag 'prompt_mode'"):
+            next(iter(dataloader))
 
     @pytest.mark.unit
     def test_lhotse_split_without_data_has_no_dataloader(self, test_data_dir):
@@ -382,8 +428,62 @@ class TestEncDecUnifiedRNNTBPEModel:
     def test_transcribe_waveforms(self, test_data_dir):
         model = EncDecUnifiedRNNTBPEModel(cfg=_config(test_data_dir, language=True)).eval()
         audio = [np.random.RandomState(0).randn(16000).astype(np.float32)] * 2
-        hypotheses = model.transcribe(audio, batch_size=2, verbose=False)
-        assert len(hypotheses) == 2
-        config = model.get_transcribe_config()
-        config.target_lang = 'de'
-        assert len(model.transcribe(audio, override_config=config)) == 2
+        assert len(model.transcribe(audio, batch_size=2, verbose=False)) == 2
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "inference_language, kwargs, expected_ids",
+        [
+            (None, {}, [0, 2, 5]),
+            ('de', {}, [0, 2, 2]),
+            (None, {'target_lang': 'en'}, [0, 0, 0]),
+            (None, {'lang_field': 'missing'}, [5, 5, 5]),
+        ],
+    )
+    def test_transcribe_conditions_each_utterance(
+        self, test_data_dir, tmp_path, monkeypatch, inference_language, kwargs, expected_ids
+    ):
+        """``target_lang``, then the manifest language, then the inference language, then ``auto``."""
+        manifest = _an4_manifest(test_data_dir, tmp_path, ['en-US', 'de', None], 'lang')
+        model = EncDecUnifiedRNNTBPEModel(cfg=_config(test_data_dir, language=True)).eval()
+        model.set_inference_language_prompt(inference_language)
+        resolved = []
+        resolve = model.encoder.resolve_language_ids
+        monkeypatch.setattr(
+            model.encoder,
+            'resolve_language_ids',
+            lambda *args: resolved.append(resolve(*args).tolist()) or resolve(*args),
+        )
+        model.transcribe(manifest, batch_size=3, verbose=False, **kwargs)
+        assert resolved == [expected_ids]
+
+    @pytest.mark.unit
+    def test_transcribe_rejects_target_lang_without_language_conditioning(self, test_data_dir):
+        model = EncDecUnifiedRNNTBPEModel(cfg=_config(test_data_dir)).eval()
+        audio = [np.random.RandomState(0).randn(16000).astype(np.float32)]
+        with pytest.raises(ValueError, match="no language conditioning"):
+            model.transcribe(audio, verbose=False, target_lang='de')
+
+
+_LHOTSE_TEST_LOADER = {
+    'use_lhotse': True,
+    'lang_field': 'target_lang',
+    'sample_rate': 16000,
+    'batch_size': 4,
+    'shuffle': False,
+    'num_workers': 0,
+}
+
+
+def _an4_manifest(test_data_dir, directory, languages, lang_field) -> str:
+    """Write AN4 utterances, one per language, with ``lang_field`` set unless the language is None."""
+    with open(os.path.join(test_data_dir, "asr", "an4_val.json")) as f:
+        entries = [json.loads(line) for line in f][: len(languages)]
+    path = os.path.join(directory, "manifest.json")
+    with open(path, "w") as f:
+        for entry, language in zip(entries, languages):
+            entry['audio_filepath'] = os.path.join(test_data_dir, entry['audio_filepath'].removeprefix('tests/data/'))
+            if language is not None:
+                entry[lang_field] = language
+            f.write(json.dumps(entry) + "\n")
+    return path

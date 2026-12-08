@@ -563,27 +563,32 @@ training batch, and evaluation and streaming use the first entry (or whatever
       pre_encode_cache_size: ${model.encoder.subsampling_factor}
 
 Under ``chunked_limited`` the contexts can also be given as left contexts and chunk sizes, in
-encoder frames. ``left`` is one value or a list, and every left context is combined with every chunk
-size into ``[left, chunk - 1]``, left contexts outermost. The first combination is the inference
-default. This mapping is equivalent to ``[[70, 13], [70, 6], [70, 1], [70, 0]]``:
+encoder frames. ``left`` is one value or a list; every left context is combined with every chunk
+size into ``[left, chunk - 1]``. For example, ``left: [70, 35]`` with ``chunk_sizes: [14, 2]`` gives
+``[[70, 13], [70, 1], [35, 13], [35, 1]]``. The first combination is the inference default.
 
 .. code-block:: yaml
 
       att_context_size:
         left: 70                     # or a list, e.g. [70, 35]
-        chunk_sizes: [14, 7, 2, 1]
+        chunk_sizes: [14, 7, 2, 1]   # same as [[70, 13], [70, 6], [70, 1], [70, 0]]
 
 Inference tools such as ``set_default_att_context_size`` and the ``att_context_size`` script option
 still take a ``[left, right]`` pair, for example ``[70, 6]`` for a chunk of 7 frames.
+
+Hydra overrides cannot change one form into the other. Override within a form, for example
+``model.encoder.att_context_size.left=[70,35]``, or delete the key and add it back:
+``~model.encoder.att_context_size '+model.encoder.att_context_size=[[70,13],[70,6]]'``.
 
 A ready-to-train RNN-T recipe ships at
 ``examples/asr/conf/transformer/transformer_stacking_rnnt_bpe_streaming.yaml``.
 
 The encoder can optionally be conditioned on the utterance language. With ``num_languages > 0`` it
-learns a per-language bias added to its output, initialized to zero so a new table starts as an
-exact no-op. ``language_ids`` passed to ``forward`` select one row per utterance; otherwise the row
-set with ``set_inference_language`` is used, or ``auto_language_id``. Cache-aware streaming and
-export use the inference language. Packed-sequence training does not support conditioning.
+learns a per-language bias added to its output; a newly added table leaves the outputs unchanged at
+first. ``language_ids`` passed to ``forward`` select one row per utterance; otherwise the row set
+with ``set_inference_language`` is used, or ``auto_language_id``. Cache-aware streaming and export
+use the inference language. Sequence-packed forward supports neither language conditioning nor
+limited attention contexts.
 
 .. code-block:: yaml
 
@@ -1318,10 +1323,9 @@ trained the encoder must use ``att_context_style: chunked_limited``, and its ``a
 contexts (pairs, or left contexts and chunk sizes) are the streaming contexts sampled per batch. The
 offline view runs the same encoder with full attention.
 
-Both views come from one preprocessor pass, so the preprocessor must not normalize
-(``normalize: "NA"``): the model normalizes the offline view itself and leaves the streaming view
-raw, which is what a live stream delivers. The loss and WER are computed per view, so
-``joint.fuse_loss_wer`` must be ``false``.
+Set ``preprocessor.normalize: "NA"``: the streaming view sees raw features, as a live stream does,
+and ``unified.offline_feature_normalize`` sets the offline view's normalization. Set
+``joint.fuse_loss_wer: false``, since the loss and WER are reported per view.
 
 **Unified training:**
 
@@ -1341,8 +1345,7 @@ raw, which is what a live stream delivers. The loss and WER are computed per vie
       share_spec_augment: true          # mask both views of a dual step identically
       val_chunk_sizes: [1]              # extra streaming chunk sizes (encoder frames) to validate at
 
-* ``dual`` runs both views in every step. Their encoder outputs are stacked into one double batch,
-  so the joint and the loss run once over both views.
+* ``dual`` runs both views in every step.
 * ``hybrid`` draws one view per step, with the offline view drawn with probability
   ``offline_mode_prob``. It costs what a plain RNN-T step costs and has the same expected gradient
   as ``dual``, so it suits pre-training before a ``dual`` fine-tune with the consistency loss, which
@@ -1351,9 +1354,10 @@ raw, which is what a live stream delivers. The loss and WER are computed per vie
 
 Training logs ``train_loss_<view>`` and ``training_batch_wer_<view>``. Validation runs every
 trained view and logs ``val_wer_<view>``; each ``val_chunk_sizes`` entry adds
-``val_wer_streaming_c<chunk>``. An entry is a chunk size, completed to the configured pair with that
-chunk and the largest left context, or an explicit configured ``[left, right]`` pair. ``val_wer``,
-used for checkpoint monitoring, follows the offline view when it is trained.
+``val_wer_streaming_c<chunk>``. An entry is a chunk size, validated with the largest configured left
+context for that chunk, or a configured ``[left, right]`` pair. ``val_wer``, used for checkpoint
+monitoring, follows the offline view when it is trained. In ``hybrid`` mode ``val_loss`` weights the
+views by how often each is drawn.
 
 **Language conditioning:**
 
@@ -1361,9 +1365,8 @@ With ``encoder.num_languages > 0`` the encoder is conditioned on the utterance l
 :ref:`Streaming Transformer <streaming-transformer-encoder-api>`).
 ``model_defaults.language_dictionary`` maps language names to rows of the encoder's language
 table; several names may share a row, and its ``auto`` entry must equal
-``encoder.auto_language_id``. The dataloaders then attach a language row to every utterance through
-``LhotseSpeechToTextBpeDatasetWithPromptIndex``, so every split with data needs ``use_lhotse: true``
-and a manifest field with the language (``lang_field``):
+``encoder.auto_language_id``. Every split with data needs ``use_lhotse: true`` and a manifest field
+with the language (``lang_field``):
 
 .. code-block:: yaml
 
@@ -1391,8 +1394,9 @@ and a manifest field with the language (``lang_field``):
   utterance language, so one model learns both prompted and language-agnostic decoding.
 
 A data source can override the mode with a Lhotse ``input_cfg`` tag, named by
-``language_prompt_mode_field`` (default ``language_prompt_mode``), for example
-``tags: {language_prompt_mode: auto}``. Transcription always uses ``language``.
+``language_prompt_mode_field`` (default ``prompt_mode``), for example ``tags: {prompt_mode: auto}``.
+The tag also accepts ``langID``, ``auto`` and ``unified``, so data blends written for the prompt
+models above work unchanged. Transcription always uses ``language``.
 
 Quote the language keys in YAML: YAML 1.1 reads a bare ``no`` (Norwegian) as the boolean ``false``,
 which the model rejects.
@@ -1411,8 +1415,8 @@ which the model rejects.
 **Inference:**
 
 ``forward`` and ``transcribe()`` use the offline view by default. ``set_inference_mode("streaming")``
-switches them to the streaming view at the encoder's pinned context, which ``transcribe_speech.py``
-does when ``att_context_size`` is given. ``set_inference_language_prompt`` sets the language used
+switches them to the streaming view at the context set with ``encoder.set_default_att_context_size``;
+``transcribe_speech.py`` does this when ``att_context_size`` is given. ``set_inference_language_prompt`` sets the language used
 where a batch names none; ``None`` restores ``auto``:
 
 .. code-block:: python
@@ -1427,10 +1431,12 @@ where a batch names none; ``None`` restores ``auto``:
   model.set_inference_mode("streaming")
   streaming = model.transcribe(["audio.wav"])
 
-``transcribe()`` conditions each utterance on, in order: the ``target_lang`` of the transcribe
-config, the manifest's language field, the language set with ``set_inference_language_prompt``,
-and ``auto``. For cache-aware streaming, the simulation script takes the language with
-``target_lang``:
+``transcribe()`` conditions each utterance on, in order: ``target_lang``, the manifest field named
+by ``lang_field`` (default ``lang``), the language set with ``set_inference_language_prompt``, and
+``auto``. Both are ``transcribe()`` arguments; ``transcribe_speech.py`` takes them as ``target_lang``
+and ``gt_lang_attr_name``. The example config trains on a ``target_lang`` manifest field, so pass
+``gt_lang_attr_name=target_lang`` to evaluate on the same manifests. For cache-aware streaming, the
+simulation script takes one language for all utterances with ``target_lang``:
 
 .. code-block:: bash
 
@@ -1440,5 +1446,5 @@ and ``auto``. For cache-aware streaming, the simulation script takes the languag
       att_context_size=[56,3] \
       target_lang=de-DE
 
-Export produces the streaming view at the encoder's pinned context, with the inference language
-baked in; exporting the offline view is not supported.
+Export produces the streaming view at the context set with ``encoder.set_default_att_context_size``,
+with the inference language baked in; exporting the offline view is not supported.

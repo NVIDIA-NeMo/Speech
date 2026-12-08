@@ -1568,8 +1568,7 @@ class StreamingTransformerEncoder(LanguageConditioningMixin, TransformerEncoder,
             length: Valid input length of each sample.
             bypass_pre_encode: Whether ``audio_signal`` already contains encoder-width states.
             att_context_size: ``[left, right]`` context for this call only, overriding both training
-                sampling and the pinned eval context; ``[-1, -1]`` gives full attention. This is how
-                one model is run in its streaming and offline views within a single training step.
+                sampling and the pinned eval context; ``[-1, -1]`` gives full attention.
             language_ids: ``(B,)`` language rows. ``None`` uses the inference language, or
                 ``auto_language_id`` when none is set. Must be ``None`` without language conditioning.
 
@@ -1607,10 +1606,7 @@ class StreamingTransformerEncoder(LanguageConditioningMixin, TransformerEncoder,
     def forward_sequence_packed(self, *args, **kwargs) -> PackedEncoderActivations:
         if self.use_language_conditioning:
             raise NotImplementedError("Sequence-packed forward does not support language conditioning.")
-        if self._att_context_size_override is not None:
-            contexts = [self._att_context_size_override]
-        else:
-            contexts = self.att_context_size_all if self.training else [self.att_context_size]
+        contexts = self.att_context_size_all if self.training else [self.att_context_size]
         limited = [list(context) for context in contexts if list(context) != [-1, -1]]
         if limited:
             raise NotImplementedError(
@@ -1684,8 +1680,16 @@ class StreamingTransformerEncoder(LanguageConditioningMixin, TransformerEncoder,
                 "att_context_size must be {left: <frames> or [<frames>, ...], chunk_sizes: [<frames>, ...]}, "
                 f"got {given}."
             )
-        lefts = [int(left)] if isinstance(left, (int, float)) else [int(value) for value in left]
-        chunk_sizes = [int(chunk) for chunk in chunk_sizes]
+        lefts = list(left) if isinstance(left, Sequence) and not isinstance(left, str) else [left]
+        chunk_sizes = (
+            list(chunk_sizes) if isinstance(chunk_sizes, Sequence) and not isinstance(chunk_sizes, str) else None
+        )
+        values = lefts + (chunk_sizes or [])
+        if chunk_sizes is None or any(isinstance(v, bool) or not isinstance(v, int) for v in values):
+            raise ValueError(
+                f"att_context_size needs integer frame counts, with chunk_sizes a list; got left={left}, "
+                f"chunk_sizes={given['chunk_sizes']}."
+            )
         if any(value < 0 for value in lefts) or any(chunk < 1 for chunk in chunk_sizes):
             raise ValueError(
                 f"att_context_size needs left contexts >= 0 and chunk sizes >= 1, got left={lefts}, "
@@ -1913,6 +1917,10 @@ class StreamingTransformerEncoder(LanguageConditioningMixin, TransformerEncoder,
                 strip (this is what ``calc_drop_extra_pre_encoded`` in
                 ``speech_to_text_cache_aware_streaming_infer.py`` does).
 
+        Without a cache, an input longer than one ``chunked_limited`` chunk is encoded as a whole
+        utterance, exactly as chunk-by-chunk streaming would encode it. Such a call returns ``None``
+        caches, since it cannot be continued as a stream.
+
         With language conditioning, every step is conditioned on the language set with
         :meth:`set_inference_language`, or on ``auto_language_id`` when none is set.
         """
@@ -1983,16 +1991,13 @@ class StreamingTransformerEncoder(LanguageConditioningMixin, TransformerEncoder,
         right = self.att_context_size[1]
         cache_size = self.cache_size
         if whole_utterance and self.att_context_style == "chunked_limited" and right >= 0 and C > right + 1:
-            # A whole utterance spans several attention chunks, which one streaming step cannot hold. The
-            # chunk-masked full forward at the pinned context is what chunk-by-chunk streaming reproduces. The
-            # returned cache is empty: this call is a reference, not the start of a stream.
             self.update_max_seq_length(seq_length=C, device=x.device)
             self._att_context_size_override = list(self.att_context_size)
             try:
                 x, length = self.forward_internal(x, length, bypass_pre_encode=True)
             finally:
                 self._att_context_size_override = None
-            return x, length, cache_last_channel, cache_last_channel_len
+            return x, length, None, None
         if self.att_context_style == "chunked_limited" and right >= 0 and C > right + 1:
             raise ValueError(
                 f"chunked_limited streaming needs the streaming chunk to fit inside one attention "

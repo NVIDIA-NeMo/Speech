@@ -31,7 +31,7 @@ streaming view was trained on.
 
 import random
 from contextlib import contextmanager
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import torch
 from lightning.pytorch import Trainer
@@ -58,6 +58,7 @@ _BOTH_MODE_CONFIGS = ('dual', 'hybrid')
 _SUPPORTED_MODES = _MODES + _BOTH_MODE_CONFIGS
 _FULL_ATTENTION = [-1, -1]
 _NO_OP_NORMALIZATIONS = (None, 'NA')
+_OFFLINE_NORMALIZATIONS = ('per_feature', 'all_features') + _NO_OP_NORMALIZATIONS
 _CONSISTENCY_TEACHERS = ('symmetric', 'offline', 'streaming')
 
 
@@ -121,6 +122,15 @@ class EncDecUnifiedRNNTBPEModel(LanguageConditionedModelMixin, EncDecRNNTBPEMode
             )
 
         self.offline_feature_normalize = unified.get('offline_feature_normalize', 'per_feature')
+        fixed_statistics = isinstance(self.offline_feature_normalize, Mapping) and {
+            'fixed_mean',
+            'fixed_std',
+        } <= set(self.offline_feature_normalize)
+        if not fixed_statistics and self.offline_feature_normalize not in _OFFLINE_NORMALIZATIONS:
+            raise ValueError(
+                f"unified.offline_feature_normalize={self.offline_feature_normalize!r} is not supported; use one of "
+                f"{list(_OFFLINE_NORMALIZATIONS)} or {{fixed_mean, fixed_std}}."
+            )
         self.share_spec_augment = bool(unified.get('share_spec_augment', True))
 
         alpha = float(unified.get('offline_loss_weight', 0.5))
@@ -132,6 +142,11 @@ class EncDecUnifiedRNNTBPEModel(LanguageConditionedModelMixin, EncDecRNNTBPEMode
             # Hybrid spends alpha on how often a view is drawn; weighting the drawn view by it as well would square it.
             self._mode_loss_weights = {'streaming': 1.0, 'offline': 1.0}
         self._offline_mode_prob = self._resolve_offline_mode_prob(unified, alpha)
+        if self.unified_mode == 'hybrid':
+            # Validation runs both views; weighting them by how often each is drawn matches the expected training loss.
+            self._val_loss_weights = {'streaming': 1.0 - self._offline_mode_prob, 'offline': self._offline_mode_prob}
+        else:
+            self._val_loss_weights = self._mode_loss_weights
         self._setup_consistency_loss(unified)
         self._val_chunk_contexts = self._resolve_val_chunk_sizes(unified.get('val_chunk_sizes'))
 
@@ -198,7 +213,9 @@ class EncDecUnifiedRNNTBPEModel(LanguageConditionedModelMixin, EncDecRNNTBPEMode
             sample_id = batch_nb
         compute_wer = (sample_id + 1) % log_every_n_steps == 0
 
-        signal, signal_len, transcript, transcript_len, language_ids = _unpack_batch(batch)
+        signal, signal_len, transcript, transcript_len, language_ids = _unpack_batch(
+            batch, self.encoder.use_language_conditioning
+        )
         modes = self._training_modes(sample_id)
         if isinstance(batch, DALIOutputs) and batch.has_processed_signal:
             encodings = self._encode_modes(
@@ -237,7 +254,9 @@ class EncDecUnifiedRNNTBPEModel(LanguageConditionedModelMixin, EncDecRNNTBPEMode
         return {'loss': loss_value}
 
     def validation_pass(self, batch, batch_idx, dataloader_idx=0):
-        signal, signal_len, transcript, transcript_len, language_ids = _unpack_batch(batch)
+        signal, signal_len, transcript, transcript_len, language_ids = _unpack_batch(
+            batch, self.encoder.use_language_conditioning
+        )
         if isinstance(batch, DALIOutputs) and batch.has_processed_signal:
             features, features_len = signal, signal_len
         else:
@@ -251,7 +270,7 @@ class EncDecUnifiedRNNTBPEModel(LanguageConditionedModelMixin, EncDecRNNTBPEMode
         if self.compute_eval_loss:
             decoder_out, target_length, _ = self.decoder(targets=transcript, target_length=transcript_len)
             mode_losses, _ = self._compute_mode_losses(encodings, decoder_out, transcript, target_length)
-            logs['val_loss'] = sum(self._mode_loss_weights[mode] * mode_losses[mode] for mode in encodings)
+            logs['val_loss'] = sum(self._val_loss_weights[mode] * mode_losses[mode] for mode in encodings)
 
         for mode, (encoded, encoded_len) in encodings.items():
             self._log_val_wer(mode, encoded, encoded_len, transcript, transcript_len, logs)
@@ -278,7 +297,9 @@ class EncDecUnifiedRNNTBPEModel(LanguageConditionedModelMixin, EncDecRNNTBPEMode
         return self._aggregate_eval_outputs(outputs, 'test')
 
     def predict_step(self, batch, batch_idx, dataloader_idx=0):
-        signal, signal_len, _, _, language_ids = _unpack_batch(batch)
+        signal, signal_len = batch[0], batch[1]
+        # Without language IDs in the batch, the encoder uses its inference language.
+        language_ids = batch[4] if self.encoder.use_language_conditioning and len(batch) > 4 else None
         encoded, encoded_len = self.forward(
             input_signal=signal, input_signal_length=signal_len, language_ids=language_ids
         )
@@ -466,21 +487,23 @@ class EncDecUnifiedRNNTBPEModel(LanguageConditionedModelMixin, EncDecRNNTBPEMode
     def _mode_features(self, features, length, modes) -> Dict[str, torch.Tensor]:
         """Per-view features from one spectrogram: normalization, then SpecAugment.
 
-        With ``share_spec_augment`` the SpecAugment generators are rewound between views, so both are masked
-        identically and the generators end where a single call would have left them.
+        With ``share_spec_augment`` all views are masked at the same positions.
         """
         augment = self.spec_augmentation is not None and self.training
         share = augment and self.share_spec_augment and len(modes) > 1
-        rng_state = _capture_spec_augment_rng(self.spec_augmentation, features.device) if share else None
+        if share:
+            # Masks depend only on positions, so masking NaNs yields the fill values where masked and NaN elsewhere.
+            fill = self.spec_augmentation(input_spec=torch.full_like(features, float('nan')), length=length)
+            keep = torch.isnan(fill)
         mode_features = {}
-        for i, mode in enumerate(modes):
+        for mode in modes:
             x = features
             if mode == 'offline' and self.offline_feature_normalize not in _NO_OP_NORMALIZATIONS:
                 # normalize_batch promotes half precision to float32; the encoder expects the input dtype.
                 x = normalize_batch(x, length, normalize_type=self.offline_feature_normalize)[0].to(features.dtype)
-            if augment:
-                if share and i > 0:
-                    _restore_spec_augment_rng(self.spec_augmentation, rng_state)
+            if share:
+                x = torch.where(keep, x, fill)
+            elif augment:
                 x = self.spec_augmentation(input_spec=x, length=length)
             mode_features[mode] = x
         return mode_features
@@ -589,28 +612,11 @@ class EncDecUnifiedRNNTBPEModel(LanguageConditionedModelMixin, EncDecRNNTBPEMode
         return {**logs, 'log': tensorboard_logs}
 
 
-def _unpack_batch(batch):
-    """Split a batch into signal, lengths, transcript, lengths and optional ``(B,)`` language IDs."""
+def _unpack_batch(batch, with_language: bool):
+    """Split a batch into signal, lengths, transcript, lengths and the ``(B,)`` language IDs, if any."""
     signal, signal_len, transcript, transcript_len = batch[0], batch[1], batch[2], batch[3]
-    language_ids = batch[4] if len(batch) > 4 and torch.is_tensor(batch[4]) and batch[4].dim() == 1 else None
-    return signal, signal_len, transcript, transcript_len, language_ids
-
-
-def _spec_augment_generators(spec_augmentation) -> List[random.Random]:
-    """The ``random.Random`` instances SpecAugment and SpecCutout draw from."""
-    return [m._rng for m in spec_augmentation.modules() if isinstance(getattr(m, '_rng', None), random.Random)]
-
-
-def _capture_spec_augment_rng(spec_augmentation, device):
-    cuda_state = torch.cuda.get_rng_state(device) if device.type == 'cuda' else None
-    python_states = [rng.getstate() for rng in _spec_augment_generators(spec_augmentation)]
-    return torch.get_rng_state(), cuda_state, device, python_states
-
-
-def _restore_spec_augment_rng(spec_augmentation, state) -> None:
-    cpu_state, cuda_state, device, python_states = state
-    torch.set_rng_state(cpu_state)
-    if cuda_state is not None:
-        torch.cuda.set_rng_state(cuda_state, device)
-    for rng, rng_state in zip(_spec_augment_generators(spec_augmentation), python_states):
-        rng.setstate(rng_state)
+    if not with_language:
+        return signal, signal_len, transcript, transcript_len, None
+    if len(batch) < 5:
+        raise ValueError("This model is language conditioned, but the batch carries no language IDs.")
+    return signal, signal_len, transcript, transcript_len, batch[4]

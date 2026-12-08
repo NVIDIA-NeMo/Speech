@@ -66,12 +66,8 @@ class LanguageConditioningMixin:
             auto_language_id: Row standing for "language not specified". Used whenever a call carries no
                 language and none was set with :meth:`set_inference_language`. Required when
                 ``num_languages > 0``.
-            language_embed_dim: Table width. Each injection site maps it to its own width with a linear
-                projection, so the per-language biases of a site span at most ``language_embed_dim``
-                directions. ``None`` uses ``d_model``.
-            language_embed_init_std: Standard deviation of the table's normal initialization. The PyTorch
-                default of 1.0 gives every language a vector of norm ``sqrt(language_embed_dim)``, which
-                inflates the projections' gradients early in training.
+            language_embed_dim: Table width; ``None`` uses ``d_model``.
+            language_embed_init_std: Standard deviation of the table's normal initialization.
         """
         if isinstance(num_languages, bool) or int(num_languages) != num_languages or num_languages < 0:
             raise ValueError(f"num_languages must be a non-negative integer, got {num_languages}.")
@@ -152,14 +148,20 @@ class LanguageConditioningMixin:
             fill = self.auto_language_id if self._inference_language_id is None else self._inference_language_id
             return torch.full((batch_size,), fill, dtype=torch.long, device=device)
 
-        language_ids = torch.as_tensor(language_ids, device=device).to(dtype=torch.long).reshape(-1)
+        language_ids = torch.as_tensor(language_ids).reshape(-1)
+        if language_ids.is_floating_point() or language_ids.is_complex() or language_ids.dtype == torch.bool:
+            raise ValueError(f"language_ids must be integers, got dtype {language_ids.dtype}.")
         if language_ids.numel() != batch_size:
             raise ValueError(
                 f"language_ids must have one entry per batch element ({batch_size}), got {language_ids.numel()}."
             )
-        if bool(((language_ids < 0) | (language_ids >= self.num_languages)).any()):
+        # Range-checked only on the host: on an accelerator the check would synchronize every call, and the
+        # embedding lookup rejects rows out of range anyway.
+        if language_ids.device.type == 'cpu' and bool(
+            ((language_ids < 0) | (language_ids >= self.num_languages)).any()
+        ):
             raise ValueError(f"language_ids must be in [0, {self.num_languages}), got {language_ids.tolist()}.")
-        return language_ids
+        return language_ids.to(device=device, dtype=torch.long)
 
     def language_bias(self, projection: Optional[nn.Linear], language_ids: Optional[torch.Tensor]):
         """``(B, out_dim)`` bias of one injection site, or ``None`` when the site is inactive."""

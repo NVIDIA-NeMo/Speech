@@ -114,8 +114,8 @@ One RNN-T model for both cache-aware streaming and offline decoding, the
 encoder, prediction network and joint are shared; streaming and offline are two views of the same
 weights:
 
-* **streaming** — ``chunked_limited`` attention with one ``att_context_size`` pair sampled per batch,
-  on raw features, so the cache-aware streaming step reproduces it exactly;
+* **streaming** — ``chunked_limited`` attention with one ``att_context_size`` context sampled per
+  batch, matching cache-aware streaming inference exactly;
 * **offline** — full attention on per-utterance normalized features.
 
 Training optimizes both views, either together in every step (``dual``, optionally with a

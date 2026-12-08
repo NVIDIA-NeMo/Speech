@@ -160,7 +160,7 @@ class LanguageConditionedModelMixin:
                     f"utterance carries its language; got use_lhotse=false for {config.get('manifest_filepath')}."
                 )
             return super()._setup_dataloader_from_config(config)
-        if not any(config.get(key) for key in _LHOTSE_DATA_SOURCE_KEYS):
+        if not config.get("multi_config") and not any(config.get(key) for key in _LHOTSE_DATA_SOURCE_KEYS):
             # Like the non-Lhotse path: a split without data (typically test_ds) has no dataloader.
             return None
 
@@ -171,6 +171,9 @@ class LanguageConditionedModelMixin:
         dataset_config['prompt_dictionary'] = language_dictionary
         dataset_config['num_prompts'] = int(self.cfg.encoder.num_languages)
         do_transcribe = config.get("do_transcribe", False)
+        if do_transcribe:
+            # Prediction writers need the cuts; reference text is optional and training tags do not apply.
+            dataset_config.update(return_cuts=True, require_text=False, prompt_mode_field=None)
         return get_lhotse_dataloader_from_config(
             config,
             # During transcription the model may still be on the CPU; take the ranks from the config.
@@ -207,6 +210,9 @@ class LanguageConditionedModelMixin:
             'channel_selector': config.get('channel_selector', None),
             'use_start_end_token': validation_ds.get('use_start_end_token', False),
             'language_prompt_mode': 'language',
+            # Per-cut prompt tags are training data metadata and must not override the requested language.
+            'language_prompt_mode_field': None,
+            'require_text': False,
             'target_lang': config.get('target_lang'),
             'default_lang': getattr(self, '_inference_language_prompt', None) or AUTO_PROMPT_LANGUAGE,
             'lang_field': config.get('lang_field', 'lang'),
@@ -317,7 +323,9 @@ class _LanguagePromptIndexDataset(LhotseSpeechToTextBpeDatasetWithPromptIndex):
     """The prompt-index dataset whose per-cut tags take the language prompt mode names or the dataset's own."""
 
     def _get_prompt_mode(self, cut) -> str:
-        mode = cut.custom.get(self.prompt_mode_field) if cut.custom is not None else None
+        if self.prompt_mode_field is None or cut.custom is None:
+            return self.default_prompt_mode
+        mode = cut.custom.get(self.prompt_mode_field)
         if mode is None:
             return self.default_prompt_mode
         if mode in _LANGUAGE_PROMPT_MODES.values():

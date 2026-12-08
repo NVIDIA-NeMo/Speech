@@ -19,9 +19,9 @@ Train a unified streaming and offline RNN-T model (EncDecUnifiedRNNTBPEModel).
 {"audio_filepath": "/data/audio.wav", "duration": 12.12, "text": "The transcript.", "target_lang": "en-US"}
 
 # Training the model
+Optionally pass --config-path=<path to dir of configs> --config-name=<name of config without .yaml>.
 ```sh
 python speech_to_text_unified_rnnt_bpe.py \
-    # (Optional: --config-path=<path to dir of configs> --config-name=<name of config without .yaml>) \
     model.train_ds.manifest_filepath=<path to train manifest> \
     model.validation_ds.manifest_filepath=<path to val/test manifest> \
     model.tokenizer.dir=<path to directory of tokenizer (not full path to the vocab file!)> \

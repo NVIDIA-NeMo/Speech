@@ -296,18 +296,26 @@ class EncDecUnifiedRNNTBPEModel(LanguageConditionedModelMixin, EncDecRNNTBPEMode
         return self._aggregate_eval_outputs(outputs, 'test')
 
     def predict_step(self, batch, batch_idx, dataloader_idx=0):
+        """Pair each hypothesis with the batch's sample ID or cut, as prediction writers expect."""
         signal, signal_len = batch[0], batch[1]
-        # Without language IDs in the batch, the encoder uses its inference language.
-        language_ids = batch[4] if self.encoder.use_language_conditioning and len(batch) > 4 else None
+        if self.encoder.use_language_conditioning:
+            if len(batch) < 6:
+                raise ValueError(
+                    "Prediction batches of a language-conditioned model carry language IDs and cuts; build the "
+                    "dataloader with do_transcribe=true."
+                )
+            language_ids, sample_ids = batch[4], batch[5]
+        else:
+            language_ids, sample_ids = None, batch[4]
         encoded, encoded_len = self.forward(
             input_signal=signal, input_signal_length=signal_len, language_ids=language_ids
         )
         hypotheses = self.decoding.rnnt_decoder_predictions_tensor(
-            encoder_output=encoded, encoded_lengths=encoded_len, return_hypotheses=False
+            encoder_output=encoded, encoded_lengths=encoded_len, return_hypotheses=True
         )
-        batch_size = signal_len.shape[0]
-        sample_id = torch.arange(batch_idx * batch_size, (batch_idx + 1) * batch_size).cpu().numpy()
-        return list(zip(sample_id, hypotheses))
+        if isinstance(sample_ids, torch.Tensor):
+            sample_ids = sample_ids.cpu().numpy()
+        return list(zip(sample_ids, hypotheses))
 
     def _transcribe_forward(self, batch: Any, trcfg):
         language_ids = self._transcribe_language_ids(batch, trcfg)
@@ -498,8 +506,9 @@ class EncDecUnifiedRNNTBPEModel(LanguageConditionedModelMixin, EncDecRNNTBPEMode
         for mode in modes:
             x = features
             if mode == 'offline' and self.offline_feature_normalize not in _NO_OP_NORMALIZATIONS:
-                # normalize_batch promotes half precision to float32; the encoder expects the input dtype.
-                x = normalize_batch(x, length, normalize_type=self.offline_feature_normalize)[0].to(features.dtype)
+                # Half-precision statistics overflow on long inputs; the encoder expects the input dtype back.
+                x = normalize_batch(x.float(), length, normalize_type=self.offline_feature_normalize)[0]
+                x = x.to(features.dtype)
             if share:
                 x = torch.where(keep, x, fill)
             elif augment:

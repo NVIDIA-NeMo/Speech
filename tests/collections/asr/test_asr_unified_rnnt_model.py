@@ -228,6 +228,19 @@ class TestEncDecUnifiedRNNTBPEModel:
         torch.testing.assert_close(after_shared, after_single)
 
     @pytest.mark.unit
+    def test_half_precision_offline_normalization_matches_float32(self, test_data_dir):
+        """Long, loud half-precision input whose statistics would overflow when computed in half precision."""
+        model = EncDecUnifiedRNNTBPEModel(cfg=_config(test_data_dir)).eval()
+        generator = torch.Generator().manual_seed(0)
+        features = torch.randn(1, 64, 4000, generator=generator) * 40.0
+        features[..., 2000:] *= 0.05
+        length = torch.tensor([4000])
+        offline = model._mode_features(features.half(), length, ('offline',))['offline']
+        expected = normalize_batch(features.half().float(), length, normalize_type='per_feature')[0]
+        assert offline.dtype == torch.float16
+        torch.testing.assert_close(offline.float(), expected, atol=1e-2, rtol=1e-2)
+
+    @pytest.mark.unit
     def test_unshared_spec_augment_masks_views_independently(self, test_data_dir):
         model = EncDecUnifiedRNNTBPEModel(cfg=_config(test_data_dir, share_spec_augment=False)).train()
         audio, audio_len, _, _ = _batch(model)
@@ -447,15 +460,81 @@ class TestEncDecUnifiedRNNTBPEModel:
         manifest = _an4_manifest(test_data_dir, tmp_path, ['en-US', 'de', None], 'lang')
         model = EncDecUnifiedRNNTBPEModel(cfg=_config(test_data_dir, language=True)).eval()
         model.set_inference_language_prompt(inference_language)
-        resolved = []
-        resolve = model.encoder.resolve_language_ids
-        monkeypatch.setattr(
-            model.encoder,
-            'resolve_language_ids',
-            lambda *args: resolved.append(resolve(*args).tolist()) or resolve(*args),
-        )
+        resolved = _spy_language_ids(model, monkeypatch)
         model.transcribe(manifest, batch_size=3, verbose=False, **kwargs)
         assert resolved == [expected_ids]
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("kwargs, expected_ids", [({}, [0, 2]), ({'target_lang': 'de'}, [2, 2])])
+    def test_transcribe_ignores_training_prompt_tags(self, test_data_dir, tmp_path, monkeypatch, kwargs, expected_ids):
+        manifest = _an4_manifest(
+            test_data_dir, tmp_path, ['en-US', 'de'], 'lang', edit_row=lambda i, row: row.update(prompt_mode='auto')
+        )
+        model = EncDecUnifiedRNNTBPEModel(cfg=_config(test_data_dir, language=True)).eval()
+        resolved = _spy_language_ids(model, monkeypatch)
+        model.transcribe(manifest, batch_size=2, verbose=False, **kwargs)
+        assert resolved == [expected_ids]
+
+    @pytest.mark.unit
+    def test_transcribe_without_reference_text(self, test_data_dir, tmp_path):
+        def drop_text(index, row):
+            if index == 0:
+                del row['text']
+            else:
+                row['text'] = None
+
+        manifest = _an4_manifest(test_data_dir, tmp_path, ['en-US', 'de'], 'lang', edit_row=drop_text)
+        model = EncDecUnifiedRNNTBPEModel(cfg=_config(test_data_dir, language=True)).eval()
+        assert len(model.transcribe(manifest, batch_size=2, verbose=False)) == 2
+
+    @pytest.mark.unit
+    def test_training_data_without_reference_text_raises(self, test_data_dir, tmp_path):
+        manifest = _an4_manifest(
+            test_data_dir, tmp_path, ['en-US', 'de'], 'target_lang', edit_row=lambda i, row: row.update(text=None)
+        )
+        model = EncDecUnifiedRNNTBPEModel(cfg=_config(test_data_dir, language=True))
+        dataloader = model._setup_dataloader_from_config(
+            DictConfig({'manifest_filepath': manifest, **_LHOTSE_TEST_LOADER})
+        )
+        with pytest.raises(ValueError, match="has no transcript"):
+            next(iter(dataloader))
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("language", [False, True])
+    def test_prediction_writer_gets_each_cut(self, test_data_dir, tmp_path, language):
+        """A partial last batch keeps its own cuts, and the prediction writer records every utterance."""
+        from nemo.collections.asr.data.audio_to_text_dataset import ASRPredictionWriter
+
+        manifest = _an4_manifest(test_data_dir, tmp_path, ['en-US', 'de', 'de'], 'target_lang')
+        model = EncDecUnifiedRNNTBPEModel(cfg=_config(test_data_dir, language=language)).eval()
+        loader_config = {**_LHOTSE_TEST_LOADER, 'manifest_filepath': manifest, 'batch_size': 2}
+        loader_config.update(do_transcribe=True, global_rank=0, world_size=1, force_finite=True)
+        dataloader = model._setup_dataloader_from_config(DictConfig(loader_config))
+        output = os.path.join(tmp_path, "predictions.json")
+        writer = ASRPredictionWriter(dataset=dataloader.dataset, output_file=output)
+        cut_ids = []
+        with torch.no_grad():
+            for batch_idx, batch in enumerate(dataloader):
+                prediction = model.predict_step(batch, batch_idx)
+                cut_ids.extend(cut.id for cut, _ in prediction)
+                writer.write_on_batch_end(None, model, prediction, None, batch, batch_idx, 0)
+        writer.close_output_file()
+        with open(manifest) as f:
+            expected_audio = [json.loads(line)['audio_filepath'] for line in f]
+        with open(output) as f:
+            assert [json.loads(line)['audio_filepath'] for line in f] == expected_audio
+        assert len(set(cut_ids)) == 3
+
+    @pytest.mark.unit
+    def test_multi_config_split_is_loaded(self, test_data_dir, tmp_path):
+        model = EncDecUnifiedRNNTBPEModel(cfg=_config(test_data_dir, language=True))
+        sources = {}
+        for name, language in (('english', 'en-US'), ('german', 'de')):
+            manifest = _an4_manifest(test_data_dir, tmp_path, [language], 'target_lang', name=f"{name}.json")
+            sources[name] = {'manifest_filepath': manifest, **_LHOTSE_TEST_LOADER, 'batch_size': 1}
+        loader_config = {'multi_config': True, 'sampler_fusion': 'zip', 'seed': 0, 'shard_seed': 0, 'shuffle': False}
+        dataloader = model._setup_dataloader_from_config(DictConfig({**loader_config, 'use_lhotse': True, **sources}))
+        assert sorted(next(iter(dataloader))[4].tolist()) == [0, 2]
 
     @pytest.mark.unit
     def test_transcribe_rejects_target_lang_without_language_conditioning(self, test_data_dir):
@@ -475,15 +554,30 @@ _LHOTSE_TEST_LOADER = {
 }
 
 
-def _an4_manifest(test_data_dir, directory, languages, lang_field) -> str:
-    """Write AN4 utterances, one per language, with ``lang_field`` set unless the language is None."""
+def _an4_manifest(test_data_dir, directory, languages, lang_field, edit_row=None, name="manifest.json") -> str:
+    """Write AN4 utterances, one per language, with ``lang_field`` set unless the language is None.
+
+    ``edit_row(index, row)`` may change each row before it is written.
+    """
     with open(os.path.join(test_data_dir, "asr", "an4_val.json")) as f:
         entries = [json.loads(line) for line in f][: len(languages)]
-    path = os.path.join(directory, "manifest.json")
+    path = os.path.join(directory, name)
     with open(path, "w") as f:
-        for entry, language in zip(entries, languages):
+        for index, (entry, language) in enumerate(zip(entries, languages)):
             entry['audio_filepath'] = os.path.join(test_data_dir, entry['audio_filepath'].removeprefix('tests/data/'))
             if language is not None:
                 entry[lang_field] = language
+            if edit_row is not None:
+                edit_row(index, entry)
             f.write(json.dumps(entry) + "\n")
     return path
+
+
+def _spy_language_ids(model, monkeypatch) -> list:
+    """Record the language rows the encoder resolves on each call."""
+    resolved = []
+    resolve = model.encoder.resolve_language_ids
+    monkeypatch.setattr(
+        model.encoder, 'resolve_language_ids', lambda *args: resolved.append(resolve(*args).tolist()) or resolve(*args)
+    )
+    return resolved

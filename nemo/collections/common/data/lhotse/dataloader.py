@@ -473,6 +473,7 @@ class _PerRankStatefulDataLoader:
         self._dp_group = dp_group
         self._num_workers = int(kwargs.get("num_workers", 0))
         self._inner = StatefulDataLoader(**kwargs)
+        self._live_iter = None
 
     def state_dict(self) -> dict:
         local_state = self._inner.state_dict()
@@ -492,6 +493,7 @@ class _PerRankStatefulDataLoader:
     def load_state_dict(self, state_dict: dict) -> None:
         if not state_dict:
             return
+        self._live_iter = None  # the next iter() resumes from the loaded state
         if "train_dataloader_per_rank" not in state_dict and self._dp_world_size == 1:
             # Older single-GPU checkpoints hold a bare ``StatefulDataLoader`` state. It is safe to load with one rank.
             self._check_num_workers(_stateful_dataloader_state_num_workers(state_dict))
@@ -557,7 +559,18 @@ class _PerRankStatefulDataLoader:
         return getattr(self._inner, name)
 
     def __iter__(self):
-        return iter(self._inner)
+        # Lightning calls iter() at every epoch boundary, including those set by ``limit_train_batches``.
+        # Restarting an iterable stream would drop the batches the workers already prefetched,
+        # so keep one stream until it ends. Map-style loaders start a new sampler epoch as usual.
+        if not isinstance(self._inner.dataset, torch.utils.data.IterableDataset):
+            return iter(self._inner)
+        if self._live_iter is None:
+            self._live_iter = self._stream()
+        return self._live_iter
+
+    def _stream(self):
+        yield from self._inner
+        self._live_iter = None
 
     def __len__(self):
         return len(self._inner)

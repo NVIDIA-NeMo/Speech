@@ -15,9 +15,11 @@
 """Looped and nGPT LLM support and ``model.automodel_kwargs`` in SALMAutomodel."""
 
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import tomllib
 import torch
 from lightning import LightningModule
 from omegaconf import DictConfig
@@ -161,6 +163,19 @@ def test_other_llms_are_unaffected():
 
     torch.testing.assert_close(llm.weight.detach(), before - 1.0)  # a plain SGD step
     assert model._llm_num_loops is None and logged == {}
+
+
+def test_an_old_automodel_fails_with_install_instructions(monkeypatch):
+    monkeypatch.setitem(sys.modules, "nemo_automodel.components.training.loop_schedule", None)  # as in 0.7.0
+    with pytest.raises(ImportError, match="pinned Automodel commit"):
+        salm_module.SALMAutomodel({"pretrained_llm": "unused", "audio_locator_tag": "<|audio|>"})
+
+
+def test_the_pip_install_guide_pins_the_same_automodel_commit_as_uv():
+    root = Path(__file__).parents[3]
+    rev = tomllib.loads((root / "pyproject.toml").read_text())["tool"]["uv"]["sources"]["nemo_automodel"]["rev"]
+    guide = (root / "docs/source/starthere/install.rst").read_text()
+    assert f"git+https://github.com/NVIDIA-NeMo/Automodel.git@{rev}'" in guide
 
 
 def _configure_with(monkeypatch, **cfg):

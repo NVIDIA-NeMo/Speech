@@ -78,7 +78,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
 
         # Importing Automodel registers its config classes with HF AutoConfig, including model types that
         # Transformers lacks; the tokenizer below reads the LLM's config.json through AutoConfig.
-        from nemo_automodel import NeMoAutoModelForCausalLM  # noqa: F401
+        _import_automodel()
 
         tokenizer_src = self.cfg.get("tokenizer_path", None) or self.cfg.pretrained_llm
         self.tokenizer = AutoTokenizer(
@@ -1942,3 +1942,18 @@ def _llm_is_fsdp2_sharded(device_mesh) -> bool:
 def _unwrap_compiled(module):
     """Return the module inside a ``torch.compile`` wrapper, or ``module`` itself."""
     return getattr(module, "_orig_mod", module)
+
+
+def _import_automodel() -> None:
+    """Import NeMo Automodel, or explain how to install the version SALMAutomodel needs."""
+    try:
+        from nemo_automodel import NeMoAutoModelForCausalLM  # noqa: F401
+        from nemo_automodel.components.optim.hypersphere import UnitHypersphereWeights  # noqa: F401
+        from nemo_automodel.components.training.loop_schedule import LoopScheduled  # noqa: F401
+    except ImportError as e:
+        raise ImportError(
+            "SALMAutomodel needs a newer NeMo Automodel than the installed one (PyPI releases up to 0.7.0 are too "
+            "old). Install the pinned Automodel commit as shown in "
+            "https://docs.nvidia.com/nemo/speech/nightly/starthere/install.html#install-from-pypi, "
+            "or install NeMo Speech with `uv sync`."
+        ) from e

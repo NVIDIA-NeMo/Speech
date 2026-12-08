@@ -174,6 +174,12 @@ Prefer your own Python/PyTorch/CUDA? Install your preferred PyTorch first (any v
    # 2) NeMo Speech — your PyTorch above is kept (plain `pip install` works identically)
    uv pip install 'nemo-toolkit[asr,tts]'        # also: [asr,tts,audio], [speechlm2], etc.
 
+Speech language models (``speechlm2``) need a newer NeMo Automodel than PyPI has. After installing ``nemo-toolkit[speechlm2]`` with pip, install the pinned Automodel commit (``uv sync`` above does this for you):
+
+.. code-block:: bash
+
+   pip install 'nemo_automodel @ git+https://github.com/NVIDIA-NeMo/Automodel.git@c6f23af6bd8386cc67d9cea9719cdfe41e3c9f24'
+
 .. warning::
 
    Do **not** use ``uv sync --locked`` for a bring-your-own stack — it intentionally applies ``uv.lock`` and replaces your Python/PyTorch/CUDA with the supported container baseline. Use ``uv pip`` (or ``pip``) here; reserve ``uv sync --locked`` for reproducing the supported stack (above).

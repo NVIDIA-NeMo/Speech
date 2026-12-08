@@ -587,7 +587,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         from nemo_automodel.components.training.loop_schedule import LoopScheduled
 
         self._llm_num_loops = None
-        llm = getattr(self, "llm", None)
+        llm = _unwrap_compiled(getattr(self, "llm", None))
         if not isinstance(llm, LoopScheduled) or llm.loop_schedule is None:
             return
         if self._trainer is not None:
@@ -595,7 +595,8 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         else:  # outside a trainer (e.g. tests): count the calls
             step = getattr(self, "_llm_schedule_step", 0)
             self._llm_schedule_step = step + 1
-        dp_group = self._get_moe_dp_group()
+        # Ranks that share a sequence through context parallelism must run the same number of loops.
+        dp_group = self._get_moe_dp_group(include_cp=False)
         dp_rank, dp_size = (dp_group.rank(), dp_group.size()) if dp_group is not None else (0, 1)
         self._llm_num_loops = int(llm.loop_schedule(step, dp_rank, dp_size))
         self.log("num_loops", float(self._llm_num_loops), on_step=True, on_epoch=False, batch_size=1)
@@ -1406,12 +1407,12 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         # ``MisconfigurationException`` on the very first training step.
         self.log_dict(metrics, on_step=True, batch_size=1)
 
-    def _get_moe_dp_group(self):
+    def _get_moe_dp_group(self, include_cp: bool = True):
         """Return the DP process group for MoE metrics all-reduce.
 
         Mirrors Automodel's ``_get_dp_group(include_cp=True)`` pattern: prefers
         the ``dp_cp`` submesh (includes context parallelism) for the broadest
-        reduction, falling back to ``dp``. ``dp`` and ``dp_cp`` are flattened
+        reduction, falling back to ``dp``. ``include_cp=False`` always returns ``dp``. ``dp`` and ``dp_cp`` are flattened
         submeshes registered in ``device_mesh._flatten_mapping`` — they are not
         in ``mesh_dim_names`` of the root mesh, so resolve them via
         ``get_flat_mesh`` (same helper Automodel's ``base_recipe`` uses).
@@ -1425,7 +1426,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         from nemo_automodel.components.distributed.mesh_utils import get_flat_mesh
 
         try:
-            if "cp" in device_mesh.mesh_dim_names and device_mesh["cp"].size() > 1:
+            if include_cp and "cp" in device_mesh.mesh_dim_names and device_mesh["cp"].size() > 1:
                 return get_flat_mesh(device_mesh, "dp_cp").get_group()
             return get_flat_mesh(device_mesh, "dp").get_group()
         except KeyError:
@@ -1452,9 +1453,10 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         from nemo_automodel.components.optim.hypersphere import UnitHypersphereWeights, register_hypersphere_projection
 
         ans = configure_optimizers(self)
-        if isinstance(self.llm, UnitHypersphereWeights):
+        llm = _unwrap_compiled(self.llm)
+        if isinstance(llm, UnitHypersphereWeights):
             # nGPT-style LLMs keep these weights at unit norm: every optimizer step ends by projecting them back.
-            register_hypersphere_projection(ans["optimizer"], self.llm)
+            register_hypersphere_projection(ans["optimizer"], llm)
         return ans
 
     def _apply_mtp_training_mode(self, training_mode: str) -> None:
@@ -1935,3 +1937,8 @@ def _llm_is_fsdp2_sharded(device_mesh) -> bool:
     from nemo_automodel.components.distributed.fsdp2 import fsdp2_sharding_enabled
 
     return fsdp2_sharding_enabled(device_mesh)
+
+
+def _unwrap_compiled(module):
+    """Return the module inside a ``torch.compile`` wrapper, or ``module`` itself."""
+    return getattr(module, "_orig_mod", module)

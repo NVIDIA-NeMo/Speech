@@ -63,7 +63,12 @@ def _model(llm, trainer=None):
     model.llm = llm
     model._trainer = trainer
     model._llm_num_loops = None
-    model._get_moe_dp_group = lambda: SimpleNamespace(rank=lambda: 1, size=lambda: 4)
+    # With context parallelism (2 ranks per sequence), the data-parallel group alone is rank 1 of 4.
+    model._get_moe_dp_group = lambda include_cp=True: (
+        SimpleNamespace(rank=lambda: 3, size=lambda: 8)
+        if include_cp
+        else SimpleNamespace(rank=lambda: 1, size=lambda: 4)
+    )
     model._garbage_collection = SimpleNamespace(on_optimizer_step=lambda: None)
     logged = {}
     model.log = lambda name, value, **kwargs: logged.setdefault(name, []).append((value, kwargs))
@@ -124,9 +129,18 @@ def test_a_looped_llm_without_a_loop_schedule_runs_its_default_loops():
     assert model._llm_num_loops is None and logged == {}
 
 
-def test_unit_norm_weights_are_projected_back_after_every_optimizer_step():
+def test_a_compiled_looped_llm_still_follows_its_loop_schedule():
+    llm = _LoopedLLM()
+    model, _ = _model(torch.compile(llm), trainer=SimpleNamespace(global_step=2))
+    model._llm_train_step_start()
+
+    assert llm.calls == [(2, 1, 4)] and model._llm_num_loops == 3
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+def test_unit_norm_weights_are_projected_back_after_every_optimizer_step(compiled):
     llm = _UnitRowsLLM()
-    model, _ = _model(llm)
+    model, _ = _model(torch.compile(llm) if compiled else llm)
     model.cfg = DictConfig({"optimizer": {"_target_": "torch.optim.SGD", "lr": 1.0}})
     optimizer = model.configure_optimizers()["optimizer"]
     llm.weight.grad = torch.randn(3, 4)

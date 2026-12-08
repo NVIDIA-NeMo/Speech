@@ -275,3 +275,4 @@ def test_second_process_reuses_the_compiled_artifacts_from_the_cache_dir(tmp_pat
     second_hits, second_misses = run()
 
     assert (first_hits, first_misses) == (0, 1)
+    assert (second_hits, second_misses) == (1, 0)

@@ -225,6 +225,37 @@ def test_salm_automodel_forward_enters_configured_te_fp8_context():
     assert events == ["enter", "forward", "exit"]
 
 
+def _packed_fp8_alignment_inputs(te_fp8):
+    cpu = torch.device("cpu")
+    model = _make_chunking_test_model(encoder_chunk_size_seconds=None, sampling_rate=2, device=cpu)
+    model.cfg["packed_sequences"] = True
+    model.llm.backend = type("Backend", (), {"te_fp8": te_fp8})()
+    tag = model.audio_locator_tag_id
+    # 5 audio frames + 8 text tokens, then 3 audio frames + 8 text tokens: 24 packed tokens before alignment.
+    batch = {
+        "audios": torch.arange(1.0, 11.0, device=cpu).reshape(2, 5),
+        "audio_lens": torch.tensor([5, 3], device=cpu),
+        "input_ids": torch.tensor([[tag, *range(10, 18)], [tag, *range(20, 28)]], device=cpu),
+        "loss_mask": torch.tensor([[False] + [True] * 8, [False] + [True] * 8], device=cpu),
+    }
+    return model.prepare_inputs(batch)
+
+
+def test_salm_automodel_pads_packed_fp8_batches_to_16_tokens():
+    # TE FP8 weight-gradient GEMMs need the packed token count divisible by 16.
+    plain = _packed_fp8_alignment_inputs(te_fp8=None)
+    fp8 = _packed_fp8_alignment_inputs(te_fp8=object())
+
+    assert plain["input_embeds"].shape[0] == 24
+    assert fp8["input_embeds"].shape[0] == 32
+    assert torch.equal(fp8["target_ids"][:24], plain["target_ids"])
+    assert (fp8["target_ids"][24:] == -100).all()
+    assert int((fp8["target_ids"] != -100).sum()) == int((plain["target_ids"] != -100).sum()) == 16
+    assert int(fp8["num_tokens"]) == int(plain["num_tokens"]) == 24
+    assert plain["llm_kwargs"]["cu_seqlens"].tolist() == [0, 13, 24]
+    assert fp8["llm_kwargs"]["cu_seqlens"].tolist()[-1] == 32
+
+
 @pytest.mark.gpu
 def test_salm_automodel_backward_does_not_enter_te_fp8_context(monkeypatch):
     events = []
@@ -914,6 +945,9 @@ class _AutomodelChunkingTestLLM(torch.nn.Module):
         self.generate_kwargs = None
         with torch.no_grad():
             self.model.embed_tokens.weight.zero_()
+
+    def get_input_embeddings(self):
+        return self.model.embed_tokens
 
     def generate(self, **kwargs):
         self.generate_kwargs = kwargs

@@ -1654,9 +1654,10 @@ class TestPackedConformerEncoderCuda:
             assert (grad - flex[3][name]).norm() <= 0.05 * flex[3][name].norm() + 1e-5, name
 
     @pytest.mark.unit
-    def test_attention_dropout_without_flash_attention_is_rejected(self, monkeypatch):
-        """FlexAttention has no dropout: rel_pos attention without its Triton kernel, and abs_pos attention
-        in float32, refuse dropout_att.
+    def test_attention_dropout_without_flash_attention(self, monkeypatch):
+        """FlexAttention has no dropout: rel_pos attention without its Triton kernel refuses dropout_att.
+        abs_pos attention keeps its dropout where FlashAttention does not run (float32, a head width of 44,
+        the FastConformer Small head) through memory-efficient attention.
 
         The refusal comes from the support check that ``supports_sequence_packed_output`` shares,
         so packed perception modules keep their padded path for these configurations instead;
@@ -1665,23 +1666,21 @@ class TestPackedConformerEncoderCuda:
         monkeypatch.setattr(packed_attention_module, "TRITON_AVAILABLE", False)
         lengths = torch.tensor([30, 7], device="cuda")
         features = _packed_test_features(lengths, dtype=torch.float32, device="cuda")
-        for self_attention_model in ("rel_pos", "abs_pos"):
-            encoder = _packed_encoder(self_attention_model=self_attention_model, dropout_att=0.1).cuda().train()
-            assert not encoder.supports_sequence_packed_output
-            with pytest.raises(NotImplementedError, match="dropout_att"):
-                encoder.forward_sequence_packed(features, lengths)
-            encoder.eval()
-            assert encoder.supports_sequence_packed_output
-            encoder.train()
-            if self_attention_model == "abs_pos":
-                with torch.autocast("cuda", dtype=torch.bfloat16):
-                    assert encoder.supports_sequence_packed_output == self._half_precision_flash_attention_available()
-        # a head width that FlashAttention does not take (44 is the FastConformer Small head) has no dropout either
-        narrow = _packed_encoder(self_attention_model="abs_pos", dropout_att=0.1, d_model=88, n_heads=2).cuda().train()
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            assert not narrow.supports_sequence_packed_output
-            with pytest.raises(NotImplementedError, match="dropout_att"):
-                narrow.forward_sequence_packed(features, lengths)
+        encoder = _packed_encoder(self_attention_model="rel_pos", dropout_att=0.1).cuda().train()
+        assert not encoder.supports_sequence_packed_output
+        with pytest.raises(NotImplementedError, match="dropout_att"):
+            encoder.forward_sequence_packed(features, lengths)
+        encoder.eval()
+        assert encoder.supports_sequence_packed_output
+
+        float32 = _packed_encoder(self_attention_model="abs_pos", dropout_att=0.5).cuda().train()
+        narrow = _packed_encoder(self_attention_model="abs_pos", dropout_att=0.5, d_model=88, n_heads=2).cuda().train()
+        for encoder, autocast in ((float32, False), (narrow, True)):
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
+                assert encoder.supports_sequence_packed_output
+                first = encoder.forward_sequence_packed(features, lengths).data
+                second = encoder.forward_sequence_packed(features, lengths).data
+            assert torch.isfinite(first).all() and (first - second).abs().max() > 0
 
 
 @pytest.mark.gpu

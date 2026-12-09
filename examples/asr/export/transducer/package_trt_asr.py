@@ -21,6 +21,7 @@ from argparse import ArgumentParser
 from pathlib import Path
 
 from nemo.collections.asr.models import ASRModel
+from nemo.collections.asr.parts.mixins import PromptStreamingMixin
 from nemo.collections.common.tokenizers.sentencepiece_tokenizer import SentencePieceTokenizer
 
 
@@ -38,6 +39,11 @@ def package(
 
     Profile checks cannot establish weight identity; validate recognition parity before deployment.
     """
+    if isinstance(model, PromptStreamingMixin):
+        raise TypeError(
+            f"{type(model).__name__} conditions the encoder output on a language prompt; the waveform serving "
+            "example decodes the encoder output without the prompt projection and does not support prompt models."
+        )
     if not isinstance(model.tokenizer, SentencePieceTokenizer) or model.tokenizer.legacy:
         raise ValueError("The waveform serving example requires a non-legacy SentencePiece tokenizer.")
     if max_batch < 1 or max_samples < 1 or queue_delay_us < 0:

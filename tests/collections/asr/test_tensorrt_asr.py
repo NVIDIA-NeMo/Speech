@@ -205,6 +205,20 @@ def test_waveform_package_config(tmp_path, monkeypatch):
 
 
 @pytest.mark.unit
+def test_waveform_package_rejects_prompt_models(tmp_path):
+    from examples.asr.export.transducer import package_trt_asr
+
+    from nemo.collections.asr.parts.mixins import PromptStreamingMixin
+
+    class PromptModel(PromptStreamingMixin):
+        pass
+
+    with pytest.raises(TypeError, match="prompt"):
+        package_trt_asr.package(PromptModel(), tmp_path / "asr", tmp_path, tmp_path, tmp_path)
+    assert not (tmp_path / "asr").exists()
+
+
+@pytest.mark.unit
 def test_waveform_profile_compatibility(monkeypatch):
     from pathlib import Path
 

@@ -146,15 +146,19 @@ class BroadcastingDataLoader:
                 raise ValueError("BroadcastingDataLoader on a DP source rank requires a non-None source")
 
     def __iter__(self) -> Iterator[Any]:
+        # A short-lived Lightning epoch iterator must not close the source
+        # iterator that a stateful loader retains across epochs.
         if _is_noop(self._mesh, self._axes):
             if self._source is None:
                 return
-            yield from self._source
+            for batch in self._source:
+                yield batch
             return
         if not (dist.is_available() and dist.is_initialized()):
             if self._source is None:
                 return
-            yield from self._source
+            for batch in self._source:
+                yield batch
             return
 
         if self._group_and_source is None:
@@ -162,7 +166,8 @@ class BroadcastingDataLoader:
         if self._group_and_source is None:
             if self._source is None:
                 return
-            yield from self._source
+            for batch in self._source:
+                yield batch
             return
 
         group, src = self._group_and_source

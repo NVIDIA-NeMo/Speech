@@ -12,8 +12,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import math
 import random
 import re
+from numbers import Real
 from typing import Dict, List, Optional, Union
 
 import numpy as np
@@ -142,6 +144,12 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
             default for both input and output turns.
         return_timestamp_supervision: Return each output turn's selected lexical reference,
             language, and exact start/end seconds before text-channel truncation or phonemization.
+        terminal_audio_padding_sec: Minimum audio tail after the last output turn. Defaults to
+            ``0.0`` (disabled). A cut-level tag with the same name overrides this default.
+            ``0.16`` reserves two frames at 12.5 FPS for the boundary marker and shifted audio EOS.
+            Padding is added at load time to target/source audio and all channel timelines;
+            speech timestamps and speaker context are unchanged. Positive values must cover at
+            least two stacked frames. Batches requiring padding bypass cached target/source codes.
     """
 
     def __init__(
@@ -183,6 +191,7 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
         phoneme_turn_max_words_to_drop: int = 2,
         load_normalized_text_percent: float = 1.0,
         return_timestamp_supervision: bool = False,
+        terminal_audio_padding_sec: float = 0.0,
     ):
         super().__init__()
         self.sample_rate = sample_rate
@@ -231,6 +240,8 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
         self.frame_length = (
             self.codec_model_samples_per_frame / codec_model_input_sample_rate
         ) * frame_stacking_factor
+        self._validate_terminal_padding(terminal_audio_padding_sec, 'terminal_audio_padding_sec')
+        self.terminal_audio_padding_sec = float(terminal_audio_padding_sec)
 
     def get_num_audio_samples_to_slice(self, duration, sample_rate):
         num_codec_frames = int(duration * sample_rate / self.codec_model_samples_per_frame)
@@ -290,6 +301,7 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
         return tensor
 
     def _collate_audio_channels(self, cuts: CutSet) -> Dict[str, torch.Tensor]:
+        padding_durations = self._terminal_padding_durations(cuts)
         with fp32_precision():
             target_audio, target_audio_lens = collate_audio(
                 cuts.resample(self.sample_rate, recording_field="target_audio"), recording_field="target_audio"
@@ -314,6 +326,11 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
                 if self.volume_norm:
                     t_audio = normalize_volume(t_audio)
                     s_audio = normalize_volume(s_audio)
+
+                padding_duration = padding_durations[i]
+                if padding_duration > 0.0:
+                    t_audio = np.pad(t_audio, (0, round(padding_duration * self.sample_rate)))
+                    s_audio = np.pad(s_audio, (0, round(padding_duration * self.source_sample_rate)))
 
                 target_audio_list.append(torch.from_numpy(t_audio))
                 source_audio_list.append(torch.from_numpy(s_audio))
@@ -346,6 +363,7 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
         }
 
     def _collate_text_channels(self, cuts: CutSet, batch_tokenizer_names: list[str]) -> Dict[str, torch.Tensor]:
+        padding_durations = self._terminal_padding_durations(cuts)
         timestamp_turns = [] if getattr(self, 'return_timestamp_supervision', False) else None
         target_text_tokens, target_token_lens = collate_token_channel(
             cuts,
@@ -370,6 +388,7 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
             apply_partial_phoneme_text=self.dataset_type == 'train',
             load_normalized_text_percent=self.load_normalized_text_percent,
             timestamp_turns=timestamp_turns,
+            padding_durations=padding_durations,
         )
         source_tokens, source_token_lens = collate_token_channel(
             cuts,
@@ -383,6 +402,7 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
             bos_id=self.bos_id,
             interruption_token_id=self.interruption_token_id,
             load_normalized_text_percent=self.load_normalized_text_percent,
+            padding_durations=padding_durations,
         )
 
         result = {
@@ -410,6 +430,7 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
                 phoneme_turn_dropout_turn_prob=self.phoneme_turn_dropout_turn_prob,
                 phoneme_turn_max_words_to_drop=self.phoneme_turn_max_words_to_drop,
                 apply_turn_dropout=self.dataset_type == 'train',
+                padding_durations=self._terminal_padding_durations(cuts),
             )
         else:
             target_phoneme_tokens, target_phoneme_lens, phoneme_turn_dropout = None, None, None
@@ -621,7 +642,7 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
 
         full_text_len = max(1, full_text_len)
 
-        if self.load_cached_codes_if_available and cut.has_custom("target_codes"):
+        if self.load_cached_codes_if_available and cut.has_custom("target_codes") and target_codes_list:
             spec_len = int(target_codes_list[-1].shape[0]) + 1
         else:
             spec_len = (
@@ -654,6 +675,9 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
             "languages": [],
         }
 
+        # Cached target/source codes describe the original waveform lengths. A mixed
+        # batch must either use all cached rows or re-encode all rows, preserving B.
+        bypass_cached_codes = any(duration > 0.0 for duration in self._terminal_padding_durations(cuts))
         for i, cut in enumerate(cuts):
             features["dataset_names"].append(self._get_dataset_name(cut))
 
@@ -661,7 +685,7 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
             features["languages"].append(language)
             context_text = next((sup.context_text for sup in cut.supervisions if sup.has_custom("context_text")), None)
 
-            target_codes, source_codes = self._load_cached_codes(cut)
+            target_codes, source_codes = (None, None) if bypass_cached_codes else self._load_cached_codes(cut)
             if target_codes is not None:
                 features["target_codes"].append(target_codes)
             if source_codes is not None:
@@ -799,12 +823,14 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
             cuts,
             self.frame_length,
             self.output_roles,
+            padding_durations=self._terminal_padding_durations(cuts),
         )
 
         user_mask, user_mask_lens = collate_speaker_mask_channel(
             cuts,
             self.frame_length,
             self.input_roles,
+            padding_durations=self._terminal_padding_durations(cuts),
         )
 
         batch_dict["agent_mask"] = agent_mask
@@ -812,6 +838,23 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
         batch_dict["user_mask"] = user_mask
         batch_dict["user_mask_lens"] = user_mask_lens
         return batch_dict
+
+    def _validate_terminal_padding(self, value, name):
+        if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value) or value < 0.0:
+            raise ValueError(f'{name} must be a finite nonnegative number')
+        if 0.0 < value < 2 * self.frame_length - 1e-9:
+            raise ValueError(f'{name} must be zero or at least two stacked frames ({2 * self.frame_length:g} s)')
+
+    def _terminal_padding_durations(self, cuts: CutSet) -> List[float]:
+        result = []
+        for cut in cuts:
+            requested = (cut.custom or {}).get(
+                'terminal_audio_padding_sec', getattr(self, 'terminal_audio_padding_sec', 0.0)
+            )
+            self._validate_terminal_padding(requested, f'{cut.id}: terminal_audio_padding_sec')
+            end = max((sup.end for sup in cut.supervisions if sup.speaker in self.output_roles), default=0.0)
+            result.append(max(0.0, end + requested - cut.duration) if requested > 0.0 and end > 0.0 else 0.0)
+        return result
 
     def __getitem__(self, cuts: CutSet) -> Dict[str, Union[torch.Tensor, List]]:
         self._initialize_tokenizers()
@@ -848,6 +891,7 @@ def collate_token_channel(
     apply_partial_phoneme_text: bool = False,
     load_normalized_text_percent: float = 1.0,
     timestamp_turns: Optional[List[List[dict]]] = None,
+    padding_durations: Optional[List[float]] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Build and collate token channels aligned to the audio frame grid."""
     tokens = []
@@ -879,6 +923,7 @@ def collate_token_channel(
                 apply_partial_phoneme_text,
                 load_normalized_text_percent=load_normalized_text_percent,
                 timestamp_turns=turn_metadata,
+                padding_duration=padding_durations[i] if padding_durations is not None else 0.0,
             )
         )
         if timestamp_turns is not None:
@@ -891,8 +936,9 @@ def build_speaker_mask_channel(
     cut: Cut,
     frame_length: Seconds,
     output_roles: set[str],
+    padding_duration: float = 0.0,
 ) -> torch.Tensor:
-    total = compute_num_frames(cut.duration, frame_length, cut.sampling_rate)
+    total = compute_num_frames(cut.duration + padding_duration, frame_length, cut.sampling_rate)
     mask = torch.zeros(total, dtype=torch.float32)
 
     for supervision in cut.supervisions:
@@ -909,8 +955,14 @@ def collate_speaker_mask_channel(
     cuts: CutSet,
     frame_length: Seconds,
     output_roles: set[str],
+    padding_durations: Optional[List[float]] = None,
 ):
-    masks = [build_speaker_mask_channel(cut, frame_length, output_roles) for cut in cuts]
+    masks = [
+        build_speaker_mask_channel(
+            cut, frame_length, output_roles, padding_durations[i] if padding_durations is not None else 0.0
+        )
+        for i, cut in enumerate(cuts)
+    ]
     mask_lens = torch.tensor([len(m) for m in masks])
     return collate_vectors(masks, padding_value=0.0), mask_lens
 
@@ -938,6 +990,7 @@ def build_token_channel(
     apply_partial_phoneme_text: bool = False,
     load_normalized_text_percent: float = 1.0,
     timestamp_turns: Optional[List[dict]] = None,
+    padding_duration: float = 0.0,
 ) -> torch.Tensor:
 
     load_normalized_text_percent = (cut.custom or {}).get("load_normalized_text_percent", load_normalized_text_percent)
@@ -945,7 +998,7 @@ def build_token_channel(
         raise ValueError(f"{cut.id}: load_normalized_text_percent must be a number in [0.0, 1.0]")
     _validate_probability(f"{cut.id}: load_normalized_text_percent", load_normalized_text_percent)
 
-    total = compute_num_frames(cut.duration, frame_length, cut.sampling_rate)
+    total = compute_num_frames(cut.duration + padding_duration, frame_length, cut.sampling_rate)
     tokens = torch.ones(total, dtype=torch.long) * pad_id
     token_owners = torch.full((total,), -1, dtype=torch.long) if timestamp_turns is not None else None
 
@@ -1119,6 +1172,7 @@ def collate_phoneme_channel(
     phoneme_turn_dropout_turn_prob: float = 0.0,
     phoneme_turn_max_words_to_drop: int = 2,
     apply_turn_dropout: bool = False,
+    padding_durations: Optional[List[float]] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     tokens = []
     dropout_flags = []
@@ -1136,6 +1190,7 @@ def collate_phoneme_channel(
             phoneme_turn_dropout_turn_prob=phoneme_turn_dropout_turn_prob,
             phoneme_turn_max_words_to_drop=phoneme_turn_max_words_to_drop,
             apply_turn_dropout=apply_turn_dropout,
+            padding_duration=padding_durations[i] if padding_durations is not None else 0.0,
         )
         tokens.append(token)
         dropout_flags.append(dropout_applied)
@@ -1156,6 +1211,7 @@ def build_phoneme_channel(
     phoneme_turn_dropout_turn_prob: float = 0.0,
     phoneme_turn_max_words_to_drop: int = 2,
     apply_turn_dropout: bool = False,
+    padding_duration: float = 0.0,
 ) -> tuple[torch.Tensor, bool]:
     language = (
         cut.lang
@@ -1163,7 +1219,7 @@ def build_phoneme_channel(
         else next((sup.language for sup in cut.supervisions if sup.has_custom("language")), "en")
     )
 
-    total = compute_num_frames(cut.duration, frame_length, cut.sampling_rate)
+    total = compute_num_frames(cut.duration + padding_duration, frame_length, cut.sampling_rate)
     tokens = torch.ones(total, dtype=torch.long) * pad_id
     dropout_applied = False
     apply_dropout = (

@@ -202,6 +202,9 @@ model:
     use_lhotse: ${model.use_lhotse}
     volume_norm: true
     load_normalized_text_percent: 1.0  # Probability of loading the normalized transcript when available.
+    # Minimum tail after the final output turn; 0.16 reserves two frames at 12.5 FPS for full-frame EOS.
+    # Disabled by default. An input source can opt in with tags: {terminal_audio_padding_sec: 0.16}.
+    terminal_audio_padding_sec: 0.0
     dataset:
       multi_config: true
       shuffle: true
@@ -251,6 +254,7 @@ model:
   validation_ds:
     use_lhotse: ${model.use_lhotse}
     volume_norm: true
+    terminal_audio_padding_sec: 0.0
 
     dataset:
       min_duration: 0.2

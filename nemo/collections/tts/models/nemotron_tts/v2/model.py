@@ -4201,6 +4201,7 @@ class NemotronTTSModel(NemotronTTSBase):
                     or getattr(self, 'use_asr_word_start_attention', False)
                     or getattr(self, 'use_attention_readout', False)
                 ),
+                terminal_audio_padding_sec=dataset_cfg.get('terminal_audio_padding_sec', 0.0),
                 phoneme_turn_dropout_batch_prob=self.cfg.get("phoneme_turn_dropout_batch_prob", 0.0),
                 phoneme_turn_dropout_turn_prob=self.cfg.get("phoneme_turn_dropout_turn_prob", 0.0),
                 phoneme_turn_max_words_to_drop=self.cfg.get("phoneme_turn_max_words_to_drop", 2),

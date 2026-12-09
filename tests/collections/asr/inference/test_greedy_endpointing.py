@@ -18,7 +18,11 @@ import torch
 
 from nemo.collections.asr.inference.streaming.endpointing.greedy.greedy_ctc_endpointing import CTCGreedyEndpointing
 from nemo.collections.asr.inference.streaming.endpointing.greedy.greedy_rnnt_endpointing import RNNTGreedyEndpointing
-from nemo.collections.asr.inference.utils.endpointing_utils import millisecond_to_frames
+from nemo.collections.asr.inference.streaming.state.cache_aware_state import CacheAwareStreamingState
+from nemo.collections.asr.inference.utils.endpointing_utils import (
+    derive_cache_aware_eou_buffer_size,
+    millisecond_to_frames,
+)
 
 
 class TestGreedyEndpointing:
@@ -377,3 +381,37 @@ class TestDetectEouInBuffer:
             absorb_token_ids={PUNCT},
         )
         assert not_absorbing.detect_eou_in_buffer(emissions) == (False, -1, -1)
+
+
+class TestEouRollingBuffer:
+    """The rolling label buffer, sized as the cache-aware pipelines size it, must still hold a qualifying run."""
+
+    @staticmethod
+    def _eou_found(tokens_per_frame: int, blank_frames: int) -> bool:
+        """Stream `a`, `blank_frames` blanks, then `b` on the first frame of a chunk; True if any chunk reports an EoU."""
+        vocabulary, blank, ms_per_frame = ["▁a", "▁b"], 2, 80
+        endpointer = RNNTGreedyEndpointing(
+            vocabulary, ms_per_frame, stop_history_eou=400, stop_history_eou_end=-1
+        )  # 400 ms is 5 frames, so a run needs 6 blanks
+        state = CacheAwareStreamingState()
+        buffer_size = derive_cache_aware_eou_buffer_size(400, tokens_per_frame, ms_per_frame)
+        state.setup_label_buffer(buffer_size, blank)
+        state.label_buffer[:] = [0] * buffer_size  # start with speech so the stream start is not a silent run
+        b_idx = (blank_frames // tokens_per_frame + 2) * tokens_per_frame
+        frames = [0] * (b_idx - blank_frames) + [blank] * blank_frames + [1] * (2 * tokens_per_frame)
+        found = False
+        for start in range(0, len(frames), tokens_per_frame):
+            state.update_label_buffer(frames[start : start + tokens_per_frame])
+            found |= endpointer.detect_eou_in_buffer(state.get_label_buffer(), 0, 400, -1)[0]
+        return found
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("tokens_per_frame", [1, 2, 14])
+    @pytest.mark.parametrize("blank_frames", [6, 7, 13])
+    def test_run_before_a_word_on_the_first_frame_of_a_chunk_is_detected(self, tokens_per_frame, blank_frames):
+        assert self._eou_found(tokens_per_frame, blank_frames)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("tokens_per_frame", [1, 14])
+    def test_run_at_the_threshold_is_not_detected(self, tokens_per_frame):
+        assert not self._eou_found(tokens_per_frame, 5)

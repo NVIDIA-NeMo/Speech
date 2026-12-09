@@ -25,7 +25,7 @@ import random
 import re
 import traceback
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -37,12 +37,12 @@ from scipy import ndimage
 from torch.special import gammaln
 from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
-from nemo.collections.asr.models import ASRModel, EncDecHybridRNNTCTCBPEModelWithPrompt
-from nemo.collections.asr.models.hybrid_rnnt_ctc_bpe_models_prompt import HybridRNNTCTCPromptTranscribeConfig
+from nemo.collections.asr.models import ASRModel
 from nemo.collections.asr.parts.mixins.transcription import TranscribeConfig
 from nemo.collections.asr.parts.preprocessing.segment import AudioSegment
 from nemo.collections.audio.parts.utils.transforms import resample
 from nemo.collections.common.parts.utils import mask_sequence_tensor
+from nemo.collections.tts.g2p.models.base import BaseG2p
 
 try:
     from nemo_text_processing.text_normalization.normalize import Normalizer
@@ -51,6 +51,9 @@ try:
 except (ImportError, ModuleNotFoundError):
     Normalizer = None
     PYNINI_AVAILABLE = False
+
+# Language tag (e.g. "<en-US>") appended to transcripts by prompt-conditioned multilingual ASR models.
+ASR_LANGUAGE_TAG_PATTERN = re.compile(r"\s*<[a-z]{2,3}(?:-[A-Za-z]{2,4})?>\s*")
 
 
 def get_abs_rel_paths(input_path: Path, base_path: Path) -> Tuple[Path, Path]:
@@ -119,22 +122,33 @@ def _validate_probability(name: str, value: float):
         raise ValueError(f"`{name}` must be in range [0.0, 1.0], received {value}")
 
 
-def _select_text_for_tts_input(text: str, normalized_text: Optional[str], load_normalized_text_percent: float) -> str:
-    """Select the raw or normalized transcript used as TTS model input."""
+def _select_text_for_tts_input(
+    text: str,
+    normalized_text: Optional[str],
+    load_normalized_text_percent: float,
+    rng: Optional[random.Random] = None,
+) -> str:
+    """Select the raw or normalized transcript used as TTS model input.
+
+    ``rng`` is the caller's random generator; when omitted, the global ``random`` module is used.
+    """
     if normalized_text is None or load_normalized_text_percent == 0.0:
         return text
-    if load_normalized_text_percent == 1.0 or random.random() < load_normalized_text_percent:
+    if load_normalized_text_percent == 1.0 or (rng or random).random() < load_normalized_text_percent:
         return normalized_text
     return text
 
 
-def _sample_probability_range(name: str, min_value: float, max_value: float) -> float:
+def _sample_probability_range(
+    name: str, min_value: float, max_value: float, rng: Optional[random.Random] = None
+) -> float:
     """Sample a probability uniformly from an inclusive configured range.
 
     Args:
         name: Base parameter name to include in validation errors.
         min_value: Lower bound of the probability range.
         max_value: Upper bound of the probability range.
+        rng: Random generator to draw from. Defaults to the global ``random`` module.
 
     Returns:
         A uniformly sampled probability between ``min_value`` and ``max_value``.
@@ -147,7 +161,7 @@ def _sample_probability_range(name: str, min_value: float, max_value: float) -> 
     _validate_probability(f"{name}_max", max_value)
     if min_value > max_value:
         raise ValueError(f"`{name}_min` must be <= `{name}_max`, received {min_value} > {max_value}")
-    return random.uniform(min_value, max_value)
+    return (rng or random).uniform(min_value, max_value)
 
 
 def has_phoneme_text_spans(text: str, bop_marker: str = "<bop>", eop_marker: str = "<eop>") -> bool:
@@ -222,6 +236,7 @@ def partially_phonemize_text(
     full_ipa_text: Optional[str] = None,
     bop_marker: str = "<bop>",
     eop_marker: str = "<eop>",
+    rng: Optional[random.Random] = None,
 ) -> str:
     """Replace a sampled portion of aligned words with marked IPA spans.
 
@@ -239,6 +254,7 @@ def partially_phonemize_text(
         full_ipa_text: IPA transcription of the complete input text.
         bop_marker: Marker to place before each generated IPA span.
         eop_marker: Marker to place after each generated IPA span.
+        rng: Random generator used to select the words. Defaults to the global ``random`` module.
 
     Returns:
         Text with sampled words replaced by marked IPA spans, or the original
@@ -265,7 +281,7 @@ def partially_phonemize_text(
         ipa_ranges.append((ipa_start, ipa_end))
         ipa_cursor = ipa_end
 
-    selected_indices = sorted(random.sample(range(len(ipa_alignment)), num_selected))
+    selected_indices = sorted((rng or random).sample(range(len(ipa_alignment)), num_selected))
     selected_runs = []
     for index in selected_indices:
         if selected_runs and index == selected_runs[-1][1] + 1:
@@ -1304,17 +1320,19 @@ class NemoTranscriber(Transcriber):
 
 
 class NemoTranscriberWithPrompt(Transcriber):
-    """Transcriber for NeMo ASR models that accept language as an optional prompt"""
+    """Transcriber for NeMo ASR models that accept language as an optional prompt (``target_lang``)"""
 
     def __init__(self, device, model_name):
         if model_name.endswith('.nemo'):
-            model = ASRModel.restore_from(restore_path=model_name)
+            model = ASRModel.restore_from(restore_path=model_name, map_location=torch.device(device))
         else:
-            model = ASRModel.from_pretrained(model_name=model_name)
+            model = ASRModel.from_pretrained(model_name=model_name, map_location=torch.device(device))
 
+        if not hasattr(model.get_transcribe_config(), 'target_lang'):
+            raise ValueError(
+                f"Model {model_name} ({type(model).__name__}) does not support prompting: no `target_lang`."
+            )
         self.model = model.to(device).eval()
-        if not isinstance(self.model, EncDecHybridRNNTCTCBPEModelWithPrompt):
-            raise ValueError(f"Model {model_name} does not support prompting")
 
         self.language_prompt_map = {
             "en": "en-US",
@@ -1327,19 +1345,22 @@ class NemoTranscriberWithPrompt(Transcriber):
             "de": "de-DE",
             "fr": "fr-FR",
             "ja": "ja-JP",
+            "pt": "pt-BR",
+            "vi": "vi-VN",
         }
 
     def transcribe(self, audio_paths: List[Path], batch_size: int, language: Optional[str]) -> List[str]:
-        if language:
-            prompt_lang = self.language_prompt_map[language]
-            override_config = HybridRNNTCTCPromptTranscribeConfig(
-                batch_size=batch_size, use_lhotse=False, target_lang=prompt_lang
-            )
-        else:
-            override_config = HybridRNNTCTCPromptTranscribeConfig(batch_size=batch_size, use_lhotse=False)
+        target_lang = language or None
+        # Prefer the default locale (e.g. "en" -> "en-US") when the model has it; otherwise the model resolves
+        # the language itself and raises if it is unsupported or ambiguous.
+        if self.language_prompt_map.get(language) in self.model.cfg.model_defaults.get('prompt_dictionary', {}):
+            target_lang = self.language_prompt_map[language]
+        override_config = replace(
+            self.model.get_transcribe_config(), batch_size=batch_size, use_lhotse=False, target_lang=target_lang
+        )
 
         transcribe_results = self.model.transcribe(audio_paths, override_config=override_config)
-        transcriptions = [result.text for result in transcribe_results]
+        transcriptions = [ASR_LANGUAGE_TAG_PATTERN.sub(" ", result.text).strip() for result in transcribe_results]
         return transcriptions
 
 
@@ -1370,3 +1391,42 @@ class WhisperTranscriber(Transcriber):
             transcriptions = self.processor.batch_decode(predicted_ids, skip_special_tokens=True)
             all_transcriptions.extend(transcriptions)
         return all_transcriptions
+
+
+def set_g2p_rng(tokenizer: Any, rng: random.Random) -> None:
+    """
+    Make every G2P module reachable from ``tokenizer`` draw its random choices (e.g. ``phoneme_probability``)
+    from ``rng``.
+
+    Datasets call this with their checkpointed generator so that G2P randomness is restored on resume together
+    with the dataset's own draws. ``tokenizer`` may be a single TTS tokenizer with a ``g2p`` attribute, an
+    ``AggregatedTTSTokenizer`` (its ``tokenizers`` are visited), or any other tokenizer (ignored).
+    """
+    if tokenizer is None:
+        return
+    sub_tokenizers = getattr(tokenizer, "tokenizers", None)
+    if isinstance(sub_tokenizers, dict):
+        sub_tokenizers = list(sub_tokenizers.values())
+    if isinstance(sub_tokenizers, (list, tuple)):
+        for sub_tokenizer in sub_tokenizers:
+            set_g2p_rng(sub_tokenizer, rng)
+    elif sub_tokenizers is not None:
+        _warn_once_g2p_rng_skipped(tokenizer, f"its 'tokenizers' is a {type(sub_tokenizers).__name__}")
+    g2p = getattr(tokenizer, "g2p", None)
+    if isinstance(g2p, BaseG2p):
+        g2p.rng = rng
+    elif g2p is not None:
+        _warn_once_g2p_rng_skipped(tokenizer, f"its g2p ({type(g2p).__name__}) is not a BaseG2p")
+
+
+_G2P_RNG_SKIP_WARNED = set()
+
+
+def _warn_once_g2p_rng_skipped(tokenizer: Any, reason: str) -> None:
+    key = (type(tokenizer).__name__, reason)
+    if key not in _G2P_RNG_SKIP_WARNED:
+        _G2P_RNG_SKIP_WARNED.add(key)
+        logging.warning(
+            f"set_g2p_rng: skipped {type(tokenizer).__name__} because {reason}; its random G2P choices keep their own "
+            "generator and are not restored on resume."
+        )

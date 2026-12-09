@@ -30,8 +30,10 @@ implementation. The plugin serves both names with the same classes.
 """
 
 import logging
+import os
 
 from nemo.collections.speechlm2.vllm.salm.config import (
+    NON_HYBRID_SPEECHLM_ARCHITECTURE,
     SPEECHLM_ARCHITECTURE,
     SPEECHLM_MTP_ARCHITECTURE,
     SPEECHLM_MTP_MODEL_TYPE,
@@ -43,6 +45,8 @@ from nemo.collections.speechlm2.vllm.salm.config import (
 _PKG = "nemo.collections.speechlm2.vllm.salm"
 _LOGGER = logging.getLogger(__name__)
 _ORIGINAL_VLLM_HF_CONFIG_OVERRIDE = None
+# Oldest vLLM release whose internals the plugin hooks into; NeMo's ``vllm`` extra pins a newer one.
+_MIN_VLLM_VERSION = "0.32.0"
 _AUTOMODEL_DFLASH2_ARCHITECTURES = frozenset(
     {
         "Qwen3DFlash2DraftModel",
@@ -108,9 +112,10 @@ def _register_model_aliases(model_registry, native_arch, aliases, supported_arch
             model_registry.register_model(alias, model_ref)
 
 
-def _nemo_speechlm_mtp_hf_config_override(hf_config):
+def _nemo_speechlm_mtp_hf_config_override(hf_config, *args, **kwargs):
     """Apply SpeechLM speculative-config rewrites, then defer to vLLM.
 
+    Extra arguments belong to vLLM's hook and are forwarded to it unchanged.
     This function must remain at module scope: vLLM retains it on the draft
     ``ModelConfig``, which can cross a spawned process boundary. The original
     vLLM callable stays in process-local module state because binding the
@@ -165,7 +170,7 @@ def _nemo_speechlm_mtp_hf_config_override(hf_config):
         if current_override is _nemo_speechlm_mtp_hf_config_override:
             raise RuntimeError("NeMo SpeechLM MTP override was installed without preserving vLLM's original hook.")
         _ORIGINAL_VLLM_HF_CONFIG_OVERRIDE = current_override
-    hf_config = _ORIGINAL_VLLM_HF_CONFIG_OVERRIDE(hf_config)
+    hf_config = _ORIGINAL_VLLM_HF_CONFIG_OVERRIDE(hf_config, *args, **kwargs)
     return _normalize_dflash2_architecture(hf_config)
 
 
@@ -226,7 +231,29 @@ def _patch_vllm_for_nemo_speechlm_mtp() -> None:
 
 
 def register():
-    """Register the NeMo Speech LM model and config with vLLM."""
+    """Register the NeMo Speech LM model and config with vLLM.
+
+    vLLM calls this general plugin at engine start for every model, so an
+    unsupported vLLM version must not break serving unrelated models: the
+    plugin then registers nothing and NeMo Speech LM checkpoints stay unknown
+    to that vLLM installation.
+    """
+    # Importing this plugin initializes the CUDA driver (NeMo's numba-cuda check), so an engine process
+    # forked afterwards cannot use CUDA. Offline ``vllm.LLM`` defaults to fork; ``vllm serve`` already spawns.
+    os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+
+    import vllm
+    from packaging.version import Version
+
+    if Version(Version(vllm.__version__).base_version) < Version(_MIN_VLLM_VERSION):
+        _LOGGER.warning(
+            "NeMo Speech LM vLLM plugin requires vllm>=%s but found vllm==%s; skipping its registration. "
+            "NeMo Speech LM models cannot be served by this vLLM installation.",
+            _MIN_VLLM_VERSION,
+            vllm.__version__,
+        )
+        return
+
     from transformers import AutoConfig
 
     from nemo.collections.speechlm2.vllm.salm.config import NeMoSpeechLMConfig
@@ -250,6 +277,11 @@ def register():
     for architecture in (SPEECHLM_ARCHITECTURE, TRANSCRIBE_ARCHITECTURE):
         ModelRegistry.register_model(architecture, f"{_PKG}.model:NeMoSpeechLMForConditionalGeneration")
         MODELS_CONFIG_MAP[architecture] = NeMoSpeechLMForConditionalGenerationConfig
+    # Backbones that keep their own ``layer_types`` (see config._OWN_LAYER_TYPES_ARCHITECTURES).
+    ModelRegistry.register_model(
+        NON_HYBRID_SPEECHLM_ARCHITECTURE, f"{_PKG}.model:NeMoSpeechLMNonHybridForConditionalGeneration"
+    )
+    MODELS_CONFIG_MAP[NON_HYBRID_SPEECHLM_ARCHITECTURE] = NeMoSpeechLMForConditionalGenerationConfig
 
     _patch_vllm_for_nemo_speechlm_mtp()
 

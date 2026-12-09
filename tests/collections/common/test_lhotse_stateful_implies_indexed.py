@@ -1,0 +1,376 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+"""With ``use_stateful_dataloader: true``, an unset ``indexed`` reads every source through its pre-built index."""
+import json
+
+import pytest
+import torch
+from lhotse import CutSet
+from lhotse.indexing import create_jsonl_index
+from lhotse.testing.dummies import DummyManifest
+from omegaconf import OmegaConf
+
+from nemo.collections.common.data.lhotse.dataloader import (
+    get_lhotse_dataloader_from_config,
+    get_lhotse_sampler_from_config,
+    make_structured_with_schema_warnings,
+)
+from nemo.collections.common.data.lhotse.indexed_adapters import MissingIndexError
+
+
+class _Identity:
+    def __getitem__(self, cuts):
+        return cuts
+
+
+_NOT_INDEXED = "requires indexed lazy inputs"
+
+
+@pytest.fixture
+def lhotse_path(tmp_path):
+    cuts = DummyManifest(CutSet, begin_id=0, end_id=20, with_data=False)
+    for c in cuts:
+        c.duration = 1.0
+    path = tmp_path / "cuts.jsonl"
+    cuts.to_file(path)
+    return path
+
+
+@pytest.fixture
+def nemo_path(tmp_path):
+    path = tmp_path / "nemo_manifest.json"
+    with path.open("w") as f:
+        for i in range(20):
+            print(json.dumps({"audio_filepath": f"{i}.wav", "duration": 1.0, "text": "x"}), file=f)
+    return path
+
+
+def _cfg(sources, **overrides):
+    return {
+        "use_lhotse": True,
+        "seed": 0,
+        "shard_seed": 0,
+        "shuffle": True,
+        "num_workers": 0,
+        "use_stateful_dataloader": True,
+        "force_map_dataset": True,
+        "batch_size": 2,
+        "input_cfg": [{"weight": 1.0, **src} for src in sources],
+        **overrides,
+    }
+
+
+def _sampler_cuts(cfg):
+    config = make_structured_with_schema_warnings(OmegaConf.create(cfg))
+    sampler, _ = get_lhotse_sampler_from_config(config, global_rank=0, world_size=1)
+    (cuts,) = sampler.cuts
+    return cuts
+
+
+def _nemo(path, **kw):
+    return {"type": "nemo", "manifest_filepath": str(path), **kw}
+
+
+def _lhotse(path, **kw):
+    return {"type": "lhotse", "cuts_path": str(path), **kw}
+
+
+class _LoadAudio:
+    """Loads and collates the batch's audio, like the ASR datasets do."""
+
+    def __getitem__(self, cuts):
+        from lhotse.dataset import AudioSamples
+
+        audio, audio_lens = AudioSamples(fault_tolerant=False)(cuts)
+        return {"ids": [c.id for c in cuts], "audio": audio, "audio_lens": audio_lens}
+
+
+@pytest.fixture
+def audio_sources(tmp_path):
+    """Four short WAVs of distinct lengths, described by a NeMo manifest and by a Lhotse cuts manifest."""
+    import numpy as np
+    import soundfile as sf
+    from lhotse import Recording
+
+    nemo_manifest, cuts = tmp_path / "audio_nemo.json", []
+    with nemo_manifest.open("w") as f:
+        for i in range(4):
+            wav = tmp_path / f"utt{i}.wav"
+            sf.write(wav, np.full(1600 * (i + 1), 0.01 * (i + 1), dtype=np.float32), 16000)
+            print(json.dumps({"audio_filepath": str(wav), "duration": 0.1 * (i + 1), "text": f"utt {i}"}), file=f)
+            cuts.append(Recording.from_file(wav, recording_id=f"lhotse-utt{i}").to_cut())
+    lhotse_manifest = tmp_path / "audio_cuts.jsonl"
+    CutSet(cuts).to_file(lhotse_manifest)
+    return {"nemo": nemo_manifest, "lhotse": lhotse_manifest}
+
+
+def _build_audio_loader(cfg):
+    return get_lhotse_dataloader_from_config(OmegaConf.create(cfg), global_rank=0, world_size=1, dataset=_LoadAudio())
+
+
+def _assert_collated(batch):
+    assert len(batch["ids"]) == 2
+    assert batch["audio"].shape[0] == 2
+    assert batch["audio_lens"].tolist() == [int((batch["audio"][i] != 0).sum()) for i in range(2)]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "sources,overrides",
+    [
+        (["nemo"], {}),  # stateful + unset -> indexed
+        (["lhotse"], {}),
+        (["nemo", "lhotse"], {}),  # blend, both indexed
+        (["nemo"], {"indexed": True}),  # explicit
+    ],
+)
+def test_stateful_dataloader_end_to_end(audio_sources, sources, overrides):
+    entries = [_nemo(audio_sources["nemo"]) if s == "nemo" else _lhotse(audio_sources["lhotse"]) for s in sources]
+    cfg = _cfg(entries, **overrides)
+    data_files = [audio_sources[s] for s in sources]
+
+    # Startup rejects missing indexes without creating them ...
+    with pytest.raises(MissingIndexError):
+        _build_audio_loader(cfg)
+    assert not any(f.with_name(f.name + ".idx").exists() for f in data_files)
+    # ... and loads once they're built ahead of time.
+    for f in data_files:
+        create_jsonl_index(f)
+    assert _sampler_cuts(cfg).is_indexed
+
+    # Consume collated batches through the real (stateful) dataloader, then check checkpoint/restore.
+    dl = _build_audio_loader(cfg)
+    it = iter(dl)
+    _assert_collated(next(it))
+    state = dl.state_dict()
+    second = next(it)
+    _assert_collated(second)
+
+    restored = _build_audio_loader(cfg)
+    restored.load_state_dict(state)
+    second_restored = next(iter(restored))
+    assert second_restored["ids"] == second["ids"]
+    assert torch.equal(second_restored["audio"], second["audio"])
+
+
+@pytest.mark.unit
+def test_non_stateful_unset_indexed_end_to_end_auto_detects(audio_sources):
+    # Without the stateful dataloader: a Lhotse manifest with a sidecar is indexed, a NeMo manifest streams.
+    create_jsonl_index(audio_sources["lhotse"])
+    for source, expect_indexed in (("lhotse", True), ("nemo", False)):
+        entry = _lhotse(audio_sources["lhotse"]) if source == "lhotse" else _nemo(audio_sources["nemo"])
+        cfg = _cfg([entry], use_stateful_dataloader=False)
+        assert _sampler_cuts(cfg).is_indexed == expect_indexed
+        _assert_collated(next(iter(_build_audio_loader(cfg))))
+    assert not audio_sources["nemo"].with_name(audio_sources["nemo"].name + ".idx").exists()
+
+
+@pytest.mark.unit
+def test_stateful_unset_indexed_reads_every_source_through_its_index(lhotse_path, nemo_path):
+    create_jsonl_index(lhotse_path)
+    create_jsonl_index(nemo_path)
+    assert _sampler_cuts(_cfg([_nemo(nemo_path)])).is_indexed
+    assert _sampler_cuts(_cfg([_nemo(nemo_path), _lhotse(lhotse_path)])).is_indexed
+
+
+@pytest.mark.unit
+def test_stateful_unset_indexed_top_level_manifest_filepath(nemo_path):
+    create_jsonl_index(nemo_path)
+    cfg = _cfg([])
+    del cfg["input_cfg"]
+    cfg["manifest_filepath"] = str(nemo_path)
+    assert _sampler_cuts(cfg).is_indexed
+
+
+@pytest.mark.unit
+def test_stateful_unset_indexed_missing_index_raises_at_startup(lhotse_path, nemo_path):
+    create_jsonl_index(lhotse_path)
+    with pytest.raises(MissingIndexError) as exc:
+        _sampler_cuts(_cfg([_nemo(nemo_path), _lhotse(lhotse_path)]))
+    msg = str(exc.value)
+    assert str(nemo_path) in msg
+    assert "scripts/dataloading/build_indexes.py" in msg
+    assert "indexed: false" in msg
+    # The index isn't silently built next to the data.
+    assert not nemo_path.with_name(nemo_path.name + ".idx").exists()
+
+
+@pytest.mark.unit
+def test_stateful_unset_indexed_streaming_only_type_raises(tmp_path):
+    txt = tmp_path / "text.txt"
+    txt.write_text("hello\nworld\n")
+    src = {"type": "txt", "paths": str(txt), "language": "en"}
+    with pytest.raises(ValueError, match=_NOT_INDEXED):
+        _sampler_cuts(_cfg([src], force_map_dataset=False, force_iterable_dataset=True))
+
+
+@pytest.mark.unit
+def test_stateful_unset_indexed_resolution_does_not_mutate_callers_config(lhotse_path):
+    from nemo.collections.common.data.lhotse.cutset import read_cutset_from_config
+
+    cfg = OmegaConf.create({"use_stateful_dataloader": True, "input_cfg": [_lhotse(lhotse_path)]})
+    for _ in range(2):  # a failed read must not turn the implied value into an explicit one
+        with pytest.raises(MissingIndexError):
+            read_cutset_from_config(cfg)
+        assert cfg.get("indexed") is None
+
+    create_jsonl_index(lhotse_path)
+    for _ in range(2):
+        cuts, _ = read_cutset_from_config(cfg)
+        assert cuts.is_indexed
+        assert cfg.get("indexed") is None
+
+
+def _conversation_cuts_path(tmp_path, name, begin):
+    from lhotse.testing.dummies import dummy_cut, dummy_supervision
+
+    path = tmp_path / f"{name}.jsonl"
+    CutSet(
+        [dummy_cut(i, supervisions=[dummy_supervision(i, text=f"text {i}")]) for i in range(begin, begin + 2)]
+    ).to_file(path)
+    return path
+
+
+def _as_conversation(*sources):
+    return {
+        "type": "lhotse_as_conversation",
+        "audio_locator_tag": "[audio]",
+        "token_equivalent_duration": 0.08,
+        "input_cfg": list(sources),
+    }
+
+
+@pytest.mark.unit
+def test_stateful_converter_indexes_nested_sources(tmp_path):
+    path = _conversation_cuts_path(tmp_path, "a", 0)
+    with pytest.raises(MissingIndexError):
+        _sampler_cuts(_cfg([_as_conversation(_lhotse(path))]))
+    create_jsonl_index(path)
+    assert _sampler_cuts(_cfg([_as_conversation(_lhotse(path))])).is_indexed
+
+
+@pytest.mark.unit
+def test_stateful_converter_nested_opt_out_is_rejected(tmp_path):
+    indexed_path = _conversation_cuts_path(tmp_path, "a", 0)
+    streamed_path = _conversation_cuts_path(tmp_path, "b", 10)
+    create_jsonl_index(indexed_path)
+    conv = _as_conversation(
+        {"weight": 0.5, **_lhotse(indexed_path)}, {"weight": 0.5, **_lhotse(streamed_path, indexed=False)}
+    )
+    with pytest.raises(ValueError, match=_NOT_INDEXED):
+        _sampler_cuts(_cfg([conv]))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("where", ["top", "entry"])
+def test_stateful_explicit_indexed_false_is_kept_and_rejected(lhotse_path, nemo_path, where):
+    sources = [_nemo(nemo_path), _lhotse(lhotse_path)]
+    if where == "top":
+        cfg = _cfg(sources, indexed=False)
+    else:
+        cfg = _cfg([{**s, "indexed": False} for s in sources])
+    with pytest.raises(ValueError, match=_NOT_INDEXED):
+        _sampler_cuts(cfg)
+    assert not nemo_path.with_name(nemo_path.name + ".idx").exists()
+    assert not lhotse_path.with_name(lhotse_path.name + ".idx").exists()
+
+
+@pytest.mark.unit
+def test_non_stateful_unset_indexed_keeps_auto_detection(lhotse_path, nemo_path):
+    create_jsonl_index(lhotse_path)
+    create_jsonl_index(nemo_path)
+    assert _sampler_cuts(_cfg([_lhotse(lhotse_path)], use_stateful_dataloader=False)).is_indexed
+    assert not _sampler_cuts(_cfg([_nemo(nemo_path)], use_stateful_dataloader=False)).is_indexed
+    # No index: streams, and no index is created.
+    other = lhotse_path.with_name("other.jsonl")
+    other.write_text(lhotse_path.read_text())
+    assert not _sampler_cuts(_cfg([_lhotse(other)], use_stateful_dataloader=False)).is_indexed
+    assert not other.with_name("other.jsonl.idx").exists()
+
+
+@pytest.mark.unit
+def test_stateful_unset_indexed_resolves_in_nested_input_cfg(lhotse_path, nemo_path, tmp_path):
+    create_jsonl_index(lhotse_path)
+    create_jsonl_index(nemo_path)
+    group = {
+        "type": "group",
+        "input_cfg": [
+            {"weight": 0.5, **_nemo(nemo_path)},
+            {"weight": 0.5, **_lhotse(lhotse_path, indexed=None)},  # explicit null == unset
+        ],
+    }
+    assert _sampler_cuts(_cfg([group])).is_indexed
+
+    # Missing index in a nested entry fails too.
+    other = tmp_path / "other.json"
+    other.write_text(nemo_path.read_text())
+    group["input_cfg"].append({"weight": 0.5, **_nemo(other)})
+    with pytest.raises(MissingIndexError, match="other.json"):
+        _sampler_cuts(_cfg([group]))
+
+    # A nested opt-out is kept, and the stateful loader rejects it.
+    group["input_cfg"][-1]["indexed"] = False
+    with pytest.raises(ValueError, match=_NOT_INDEXED):
+        _sampler_cuts(_cfg([group]))
+    assert not other.with_name("other.json.idx").exists()
+
+
+def _multi_cfg(sub_a, sub_b, **overrides):
+    return {
+        "use_lhotse": True,
+        "multi_config": True,
+        "sampler_fusion": "round_robin",
+        "seed": 0,
+        "shard_seed": 0,
+        "shuffle": True,
+        "num_workers": 0,
+        "use_stateful_dataloader": True,
+        "a": {"force_map_dataset": True, "batch_size": 2, **sub_a},
+        "b": {"force_map_dataset": True, "batch_size": 2, **sub_b},
+        **overrides,
+    }
+
+
+def _multi_sampler_cuts(cfg):
+    dl = get_lhotse_dataloader_from_config(OmegaConf.create(cfg), global_rank=0, world_size=1, dataset=_Identity())
+    return [s.cuts[0] for s in dl.sampler.samplers]
+
+
+@pytest.mark.unit
+def test_stateful_unset_indexed_resolves_in_multi_config(lhotse_path, nemo_path):
+    create_jsonl_index(lhotse_path)
+    create_jsonl_index(nemo_path)
+    a, b = _multi_sampler_cuts(_multi_cfg({"manifest_filepath": str(nemo_path)}, {"cuts_path": str(lhotse_path)}))
+    assert a.is_indexed and b.is_indexed
+
+    # An unset top-level value doesn't overwrite a sub-config's explicit opt-out, which is then rejected.
+    with pytest.raises(ValueError, match=_NOT_INDEXED):
+        _multi_sampler_cuts(
+            _multi_cfg({"manifest_filepath": str(nemo_path), "indexed": False}, {"cuts_path": str(lhotse_path)})
+        )
+
+
+@pytest.mark.unit
+def test_stateful_unset_indexed_multi_config_missing_index_raises(lhotse_path, nemo_path):
+    create_jsonl_index(lhotse_path)
+    with pytest.raises(MissingIndexError, match="build_indexes.py"):
+        _multi_sampler_cuts(_multi_cfg({"manifest_filepath": str(nemo_path)}, {"cuts_path": str(lhotse_path)}))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("as_dict", [False, True])
+def test_stateful_unset_indexed_applies_to_noise_path(audio_sources, as_dict):
+    noise = audio_sources["nemo"]
+    for f in audio_sources.values():
+        create_jsonl_index(f)
+    noise_path = {"manifest_filepath": str(noise)} if as_dict else str(noise)
+    cfg = _cfg([_lhotse(audio_sources["lhotse"])], noise_path=noise_path, sample_rate=16000)
+    cfg["noise_mix_prob"] = 1.0
+    sampler_cuts = _sampler_cuts(cfg)
+    assert sampler_cuts.is_indexed

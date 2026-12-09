@@ -848,7 +848,7 @@ class TestGreedyBatchedTDTInferTensors:
 
         check(first, 4, 0)
         computer = first.decoding_computer
-        if force_partial or not hasattr(torch.cuda.CUDAGraph, "begin_capture_to_while_node"):
+        if force_partial:
             assert computer.cuda_graphs_mode is computer.CudaGraphsMode.NO_WHILE_LOOPS
         saved = check(first, 400, 0)
         snapshot = tuple(value.clone() for value in saved)

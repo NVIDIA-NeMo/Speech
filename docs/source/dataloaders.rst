@@ -721,7 +721,7 @@ To enable bucketing, set ``batch_size: null`` and use the following options:
 * ``use_packed_sequence_sampling: true`` changes ``batch_tokens`` accounting
   from ``batch_size * longest_sequence`` to the sum of the measured sequence
   lengths. For heterogeneous, non-bucketed batches, NeMo fills a bounded
-  post-filter pool of ``shuffle_buffer_size`` candidates and chooses the exact
+  post-filter pool of ``packing_buffer_size`` candidates (default 1024) and chooses the exact
   best-fit subset without exceeding the budget. The oldest candidate is always
   included, which bounds displacement and prevents starvation. ``batch_tokens``
   is therefore a hard upper bound. The sampler passes ``shuffle=False`` to its
@@ -731,12 +731,12 @@ To enable bucketing, set ``batch_size: null`` and use the following options:
   ``batch_tokens`` so an individual over-budget example is filtered before
   batching. Use this option only when the dataset and model preserve a
   padding-free representation through the expensive model path.
-  The size of that pool is ``packing_buffer_size`` (default 1024).
-  Without bucketing, a ``batch_size`` above 1 and below it makes the selection of each batch more expensive in time and host memory,
-  roughly in proportion to ``packing_buffer_size * batch_size * batch_tokens``.
-  When the estimate exceeds 1 GiB of host memory, a warning reports it;
-  then leave ``batch_size`` unset, set it to at least ``packing_buffer_size``, or lower ``packing_buffer_size``.
-  A small ``batch_size`` or a small ``batch_tokens`` keeps the selection cheap and needs no change.
+  Without bucketing, a ``batch_size`` above 1 and below ``packing_buffer_size`` makes the selection of each batch slower,
+  and it can take up to about ``packing_buffer_size * batch_size * batch_tokens / 8`` bytes of host memory.
+  When that bound exceeds 1 GiB, a warning reports it;
+  then leave ``batch_size`` unset, set it to at least ``packing_buffer_size``, or lower ``packing_buffer_size`` to at most ``batch_size``.
+  Each of these changes which examples share a batch.
+  Without the warning, nothing needs to change.
 
 * ``batch_output_tokens`` (packed sequence sampling only) is a second cap of a packed batch
   on the total number of output tokens, for encoder-decoder models whose decoder activations and loss grow with the targets:

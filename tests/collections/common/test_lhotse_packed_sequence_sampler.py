@@ -253,7 +253,7 @@ def test_packing_buffer_size_defaults_to_1024_when_unset(tmp_path):
         (1000, 400, 50_000, False),
         (None, None, 50_000, False),
         (64, 1024, 4096, False),  # selecting a batch stays cheap
-        (1, 1024, 50_000, False),  # a single example per batch needs no search
+        (1, 1024, 16_000_000, False),  # a single example per batch needs no search
     ],
 )
 def test_batch_size_below_packing_buffer_warns_about_selection_cost(

@@ -728,6 +728,9 @@ def test_eartts_teacher_forced_generation_keeps_every_frame_with_eos_prediction(
     cfg = deepcopy(test_eartts_config)
     cfg["model"]["tts_config"]["disable_eos_prediction"] = False
     model = DuplexEARTTS(cfg).eval()
+    # equal EOS logits: every row flags EOS on every frame, whatever the initialization
+    with torch.no_grad():
+        model.tts_model.lm_head.weight.zero_()
     if torch.cuda.is_available():
         model.to("cuda")
     cuts = []

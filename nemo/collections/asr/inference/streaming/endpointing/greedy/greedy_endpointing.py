@@ -280,19 +280,22 @@ class GreedyEndpointing:
 
         A silence run qualifies when it is strictly longer than a threshold whose value depends on
         what follows the run:
-          - Mid-buffer EoU: a real word-start token is observed after the run (possibly past absorbed
-            punctuation/language tokens). The run only needs to exceed `stop_history_eou`; seeing the
-            next word confirms the boundary, so this stays responsive.
-          - End-of-buffer EoU: the run runs to the end of the buffer (trailing silence, or only
-            absorbed punctuation after it), so no following word has been observed yet. The run must
-            exceed the larger `stop_history_eou_end`. This avoids cutting a word when the speaker
-            merely pauses mid-word at the buffer edge -- a short pause no longer triggers a premature
-            end-of-buffer EoU; the cut only happens once the silence is long enough to be a real end.
+          - Confirmed by the next utterance: a word-start token or opening punctuation (see
+            `opening_token_ids`) is observed after the run, possibly past absorbed punctuation/language
+            tokens. The run only needs to exceed `stop_history_eou`.
+          - Confirmed by punctuation: only absorbed punctuation/language tokens (plus trailing silence)
+            follow the run to the end of the buffer. The model committed a sentence-final token, so the
+            run again only needs to exceed `stop_history_eou`, even when `stop_history_eou_end` is -1.
+          - Unconfirmed: nothing follows the run, so no word and no punctuation has been observed yet. The
+            run must exceed the larger `stop_history_eou_end`. This avoids cutting a word when the speaker
+            merely pauses mid-word at the buffer edge; the cut only happens once the silence is long
+            enough to be a real end. A negative `stop_history_eou_end` disables this case.
 
         Punctuation/language tokens (see `absorb_token_ids`) right after the run are absorbed into the
         text preceding the EoU (with any silence trailing them), so late-emitted sentence punctuation
-        stays with the finalized utterance. A non-absorbable, non-word-start token after the run means
-        the silence fell mid-word: that run is rejected and the scan keeps moving left.
+        stays with the finalized utterance. Opening punctuation is not absorbed: it starts the next
+        utterance. A non-absorbable, non-start token after the run means the silence fell mid-word: that
+        run is rejected and the scan keeps moving left.
 
         Args:
             emissions (list[int]): dense per-timestep labels (blank == silent) of the label buffer

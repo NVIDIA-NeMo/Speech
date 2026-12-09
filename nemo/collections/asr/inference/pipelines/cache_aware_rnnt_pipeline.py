@@ -245,6 +245,7 @@ class CacheAwareRNNTPipeline(BasePipeline):
             default_language_code=self.default_language_code,
             default_stop_history_eou_end=self.stop_history_eou_end_in_milliseconds,
         )
+        validate_eou_thresholds(new_options.stop_history_eou, new_options.stop_history_eou_end)
 
         eou_label_buffer_size = 0
         if new_options.stop_history_eou > 0:

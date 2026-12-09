@@ -13,12 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import copy
+import json
 import os
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
 import torch
+from huggingface_hub import PyTorchModelHubMixin
 from lhotse import CutSet, SupervisionSegment
 from lhotse.testing.dummies import dummy_cut, dummy_recording
 from omegaconf import DictConfig
@@ -30,10 +32,12 @@ from nemo.collections.speechlm2.data.duplex_ear_tts_dataset import (
     sample_audio_segments_repeat,
 )
 from nemo.collections.speechlm2.models import DuplexEARTTS
+from nemo.collections.speechlm2.modules.ear_tts_vae_codec import RVQVAEModel
+from nemo.collections.speechlm2.parts import hf_hub
 
 
-if torch.cuda.is_available():
-    torch.set_default_device('cuda')
+# Run on CUDA when available, without leaking the default device to other test modules (see conftest.py).
+pytestmark = pytest.mark.usefixtures("cuda_default_device")
 
 
 def test_load_language_model_uses_configured_remote_code_policy(monkeypatch):
@@ -53,6 +57,73 @@ def test_load_language_model_uses_configured_remote_code_policy(monkeypatch):
     DuplexEARTTS._load_language_model(SimpleNamespace(cfg=cfg), cfg)
 
     assert captured["trust_remote_code"] is False
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('layout', ['direct', 'interpolated'])
+@pytest.mark.parametrize('route', ['hub', 'local_weights', 'distributed'])
+@pytest.mark.parametrize(
+    'stored_policy,caller_kwargs,expected',
+    [(True, {}, False), (True, {'trust_remote_code': False}, False), (False, {'trust_remote_code': True}, True)],
+)
+def test_from_pretrained_applies_policy_to_nested_eartts_config(
+    tmp_path, monkeypatch, layout, route, stored_policy, caller_kwargs, expected
+):
+    config = deepcopy(test_eartts_config)
+    config['trust_remote_code'] = stored_policy
+    config['model']['trust_remote_code'] = stored_policy
+    config['model']['tts_config']['context_hidden_size'] = None
+    if layout == 'interpolated':
+        # The artifact hides the model mapping behind an internal reference, so the
+        # caller's policy must also apply to the mapping it resolves to.
+        config['template'] = config.pop('model')
+        config['model'] = '${template}'
+    config_path = tmp_path / 'config.json'
+    config_path.write_text(json.dumps(config))
+    captured = {}
+
+    class TokenizerReached(Exception):
+        pass
+
+    def capture_tokenizer(*args, **kwargs):
+        captured.update(kwargs)
+        raise TokenizerReached
+
+    def construct_model(cls, **kwargs):
+        return cls(cfg=kwargs['cfg'])
+
+    monkeypatch.setattr('nemo.collections.speechlm2.models.duplex_ear_tts.AutoTokenizer', capture_tokenizer)
+    monkeypatch.setattr(
+        hf_hub,
+        'cached_file',
+        lambda _model_id, filename, **kwargs: str(config_path) if filename == hf_hub.CONFIG_NAME else None,
+    )
+    monkeypatch.setattr(PyTorchModelHubMixin, '_from_pretrained', classmethod(construct_model))
+    if route == 'local_weights':
+        from safetensors.torch import save_file
+
+        weights = tmp_path / 'model.safetensors'
+        save_file({'weight': torch.ones(1, device='cpu')}, weights)
+        caller_kwargs = dict(caller_kwargs, weights_path=weights)
+    elif route == 'distributed':
+        monkeypatch.setattr(
+            hf_hub, '_distributed_from_pretrained', lambda cls, model_kwargs, **kwargs: cls(**model_kwargs)
+        )
+        caller_kwargs = dict(
+            caller_kwargs, distributed_setup=SimpleNamespace(mesh_context=SimpleNamespace(device_mesh=object()))
+        )
+
+    with pytest.raises(TokenizerReached):
+        DuplexEARTTS._from_pretrained(
+            model_id=str(tmp_path),
+            revision=None,
+            cache_dir=None,
+            force_download=False,
+            local_files_only=True,
+            token=None,
+            **caller_kwargs,
+        )
+    assert captured['trust_remote_code'] is expected
 
 
 test_eartts_config = {
@@ -220,15 +291,53 @@ if os.path.exists("/home/TestData/nvidia--NVIDIA-Nemotron-Nano-9B-v2/"):
     test_eartts_config["model"]["pretrained_lm_name"] = "/home/TestData/nvidia--NVIDIA-Nemotron-Nano-9B-v2/"
 
 
-@pytest.fixture(scope="session")
-def model():
+@pytest.mark.gpu
+@pytest.mark.unit
+def test_codec_silence_tokens_are_computed_lazily(monkeypatch):
+    # Running the codec on CPU at construction time fails with oneDNN on arm64 (long depthwise conv).
+    encode_calls = []
+    original_encode = RVQVAEModel.encode
+
+    def spy_encode(self, *args, **kwargs):
+        encode_calls.append(args[0].shape)
+        return original_encode(self, *args, **kwargs)
+
+    monkeypatch.setattr(RVQVAEModel, "encode", spy_encode)
+    model = DuplexEARTTS(deepcopy(test_eartts_config))
+    assert encode_calls == [], "The audio codec must not run during model construction."
+
+    expected = model.get_codec_silence_frame()
+    encode_calls.clear()
+    tokens = model.get_codec_silence_tokens()
+    assert len(encode_calls) == 1
+    assert torch.equal(tokens, expected)
+    assert torch.equal(model.codec_silence_tokens, expected)
+    # The result is cached in the buffer and saved with the checkpoint.
+    assert torch.equal(model.get_codec_silence_tokens(), expected)
+    assert torch.equal(model.state_dict()["codec_silence_tokens"], expected)
+    assert len(encode_calls) == 1
+
+    # Silence tokens stored in a checkpoint take precedence and are not recomputed.
+    stored = (expected + 1) % test_eartts_config["model"]["codec_config"]["codebook_size"]
+    model.load_state_dict({**model.state_dict(), "codec_silence_tokens": stored})
+    assert torch.equal(model.get_codec_silence_tokens(), stored.to(model.device))
+    assert len(encode_calls) == 1
+
+    # A checkpoint saved before first use holds the -1 placeholder; it is recomputed after loading.
+    model.load_state_dict({**model.state_dict(), "codec_silence_tokens": torch.full_like(stored, -1)})
+    assert torch.equal(model.get_codec_silence_tokens(), expected)
+    assert len(encode_calls) == 2
+
+
+@pytest.fixture(scope="module")
+def model(cuda_default_device):
     model = DuplexEARTTS(test_eartts_config)
     if torch.cuda.is_available():
         model.to("cuda")
     return model
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture(scope="module")
 def dataset(model):
     return DuplexEARTTSDataset(
         model.tokenizer,
@@ -243,8 +352,8 @@ def dataset(model):
     )
 
 
-@pytest.fixture(scope="session")
-def training_cutset_batch():
+@pytest.fixture(scope="module")
+def training_cutset_batch(cuda_default_device):
     cut = dummy_cut(0, recording=dummy_recording(0, with_data=True, duration=1.0, sampling_rate=22050))
     cut.target_audio = dummy_recording(1, with_data=True, duration=1.0, sampling_rate=22050)
     cut.supervisions = [
@@ -284,6 +393,7 @@ def training_cutset_batch():
     return CutSet([cut])
 
 
+@pytest.mark.gpu
 def test_eartts_dataset(dataset, training_cutset_batch):
     batch = dataset[training_cutset_batch]
     expected_keys = {
@@ -447,6 +557,7 @@ def test_eartts_dataset(dataset, training_cutset_batch):
 
 
 # test extra functions inside of eartts dataset
+@pytest.mark.gpu
 def test_add_speech_delay():
     source_audio = torch.ones(1, 16000)
     target_audio = torch.ones(1, 22050)
@@ -493,6 +604,7 @@ def test_add_speech_delay():
     assert torch.all(out_src[:, source_audio.size(1) :] == 0)
 
 
+@pytest.mark.gpu
 def test_sample_audio_segments_repeat():
     cases = [
         # (audio, lens, n_sample, expected_when_sample_false)
@@ -543,6 +655,7 @@ def test_sample_audio_segments_repeat():
         assert out.shape == expected.shape
 
 
+@pytest.mark.gpu
 def test_eartts_training_step(model, dataset, training_cutset_batch):
     model.train()
     model.on_train_epoch_start()
@@ -554,6 +667,7 @@ def test_eartts_training_step(model, dataset, training_cutset_batch):
     assert results["loss"] > 0
 
 
+@pytest.mark.gpu
 def test_eartts_validation_step(model, dataset, training_cutset_batch):
     model.eval()
     model.on_validation_epoch_start()
@@ -563,6 +677,7 @@ def test_eartts_validation_step(model, dataset, training_cutset_batch):
     assert results is None  # no return value
 
 
+@pytest.mark.gpu
 def test_eartts_offline_generation(model):
     model.eval()
     # generate random subword_ids
@@ -610,7 +725,7 @@ def test_eartts_offline_generation(model):
 @pytest.mark.parametrize("batch_size", [1, 2])
 def test_eartts_teacher_forced_generation_keeps_every_frame_with_eos_prediction(dataset, batch_size):
     """With EOS prediction enabled, the teacher-forced pass returns one code frame per input frame."""
-    cfg = copy.deepcopy(test_eartts_config)
+    cfg = deepcopy(test_eartts_config)
     cfg["model"]["tts_config"]["disable_eos_prediction"] = False
     model = DuplexEARTTS(cfg).eval()
     if torch.cuda.is_available():
@@ -639,3 +754,110 @@ def test_eartts_teacher_forced_generation_keeps_every_frame_with_eos_prediction(
 
     assert audio.shape[-1] == inputs["code"].shape[1] * model.target_samples_per_frame
     assert (audio_len <= audio.shape[-1]).all()
+
+
+@pytest.mark.parametrize("lens_on_cpu", [False, True])
+@pytest.mark.parametrize("incremental_audio_decoding", [False, True])
+def test_eartts_offline_generation_audio_len_of_a_short_row_matches_the_row_alone(
+    model, incremental_audio_decoding, lens_on_cpu
+):
+    """A row with fewer text tokens than the batch width gets the audio length of the row generated alone."""
+    model.eval()
+    subword_ids = torch.ones(2, 10).long()
+    subword_lens = torch.tensor([10, 4], device="cpu" if lens_on_cpu else None)
+
+    model.set_init_inputs(
+        speaker_audio=torch.randn(1, 22050),
+        speaker_audio_lens=torch.tensor([22050]),
+    )
+    _, batched_lens = model.offline_inference(
+        next_subword_ids=subword_ids,
+        next_subword_lens=subword_lens,
+        init_inputs=model.get_init_inputs(B=2),
+        incremental_audio_decoding=incremental_audio_decoding,
+    )
+    _, short_alone_lens = model.offline_inference(
+        next_subword_ids=subword_ids[1:, :4],
+        init_inputs=model.get_init_inputs(B=1),
+        incremental_audio_decoding=incremental_audio_decoding,
+    )
+
+    assert batched_lens.tolist() == [10 * 1764, 4 * 1764]
+    assert batched_lens[1] == short_alone_lens[0]
+    assert batched_lens.device == short_alone_lens.device
+
+
+@pytest.mark.parametrize("subword_lens", [[[10], [4]], [10, 11]], ids=["shape", "range"])
+def test_eartts_offline_generation_rejects_malformed_text_lengths(model, subword_lens):
+    model.eval()
+    model.set_init_inputs(
+        speaker_audio=torch.randn(1, 22050),
+        speaker_audio_lens=torch.tensor([22050]),
+    )
+    with pytest.raises(ValueError, match="next_subword_lens"):
+        model.offline_inference(
+            next_subword_ids=torch.ones(2, 10).long(),
+            next_subword_lens=torch.tensor(subword_lens),
+            init_inputs=model.get_init_inputs(B=2),
+        )
+
+
+@pytest.mark.parametrize("num_delay_speech_tokens", [0, 2])
+def test_eartts_evaluation_scores_each_row_on_its_own_audio_length(model, monkeypatch, num_delay_speech_tokens):
+    """run_evaluation_one_batch scores each row on its own codec frames after the prompt, as the row alone."""
+    dataset = DuplexEARTTSDataset(
+        model.tokenizer,
+        add_text_bos_and_eos_in_each_turn=True,
+        add_audio_prompt=True,
+        audio_prompt_duration=3.0,
+        frame_length=0.08,
+        source_sample_rate=22050,
+        target_sample_rate=22050,
+        input_roles=["user", "User"],
+        output_roles=["agent", "Assistant", "assistant", "Agent"],
+        num_delay_speech_tokens=num_delay_speech_tokens,
+    )
+    cuts = []
+    for idx, duration in enumerate((1.0, 0.6)):
+        cut = dummy_cut(
+            idx,
+            duration=duration,
+            recording=dummy_recording(idx, with_data=True, duration=duration, sampling_rate=22050),
+        )
+        cut.target_audio = dummy_recording(idx + 10, with_data=True, duration=duration, sampling_rate=22050)
+        cut.supervisions = [
+            SupervisionSegment(
+                id=cut.id, recording_id=cut.recording_id, start=0, duration=0.1, text='hi', speaker="user"
+            ),
+            SupervisionSegment(
+                id=cut.id, recording_id=cut.recording_id, start=0.3, duration=0.1, text='hello', speaker="assistant"
+            ),
+        ]
+        cuts.append(cut)
+    batch = move_data_to_device(dataset[CutSet(cuts)], device=model.device)
+    assert batch["target_token_lens"][0] > batch["target_token_lens"][1]
+
+    model.eval()
+    model.on_validation_epoch_start()
+    seen = {}
+    asr_bleu_update = model.asr_bleu.update
+
+    def spy(**kwargs):
+        seen.update(kwargs)
+        return asr_bleu_update(**kwargs)
+
+    monkeypatch.setattr(model.asr_bleu, "update", spy)
+    model.run_evaluation_one_batch("dummy_val_set", batch)
+    batched_lens = seen["pred_audio_lens"].tolist()
+
+    # the codec frames of each row's target audio (speech delay included, rounded up to a frame), minus the prompt
+    frames = -(-batch["target_audio_lens"] // model.target_samples_per_frame)
+    expected = frames - torch.as_tensor(batch["prompt_lens"], device=model.device)
+    assert (
+        batched_lens == (expected * model.target_samples_per_frame / model.target_sample_rate * 16000).long().tolist()
+    )
+    for row, cut in enumerate(cuts):
+        model.run_evaluation_one_batch(
+            "dummy_val_set", move_data_to_device(dataset[CutSet([cut])], device=model.device)
+        )
+        assert seen["pred_audio_lens"].tolist() == [batched_lens[row]]

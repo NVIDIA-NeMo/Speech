@@ -15,9 +15,11 @@
 import pytest
 import torch
 
+from nemo.collections.asr.parts.packed_sequence import pack_encoder_output
 from nemo.collections.speechlm2.data.salm_dataset import MultiSpeakerConfig
 from nemo.collections.speechlm2.parts import encoder_chunking as encoder_chunking_module
 from nemo.collections.speechlm2.parts.encoder_chunking import (
+    _encode_perception_unpadded,
     _preserve_module_buffers,
     _recombine_chunked_audio_embeddings,
     _split_audio_into_chunks,
@@ -25,7 +27,6 @@ from nemo.collections.speechlm2.parts.encoder_chunking import (
     encode_audio_with_optional_chunking,
     materialize_packed_spk_targets,
 )
-
 from tests.collections.speechlm2._chunking_helpers import ChunkingTestPerception
 
 
@@ -626,3 +627,32 @@ def test_sequence_packed_chunking_rejects_unsupported_perception():
             sampling_rate=1,
             sequence_packed=True,
         )
+
+
+@pytest.mark.parametrize("lengths", [[3, 0, 5, 1], [0, 2], [0], []])
+def test_packed_perception_output_split_matches_slicing_in_values_and_gradients(lengths):
+    lengths = torch.tensor(lengths, dtype=torch.int64)
+    data = torch.randn(int(lengths.sum()), 4, requires_grad=True)
+    padded = torch.zeros(len(lengths), max(lengths.tolist(), default=0), 4)
+
+    class Perception:
+        supports_sequence_packed_output = True
+
+        def forward_sequence_packed(self, **kwargs):
+            return pack_encoder_output(padded, lengths).with_data(data * 1)
+
+    pieces = _encode_perception_unpadded(Perception(), {}, sequence_packed=True)
+
+    offsets = [0] + torch.cumsum(lengths, 0).tolist()
+    reference = [data[offsets[i] : offsets[i + 1]] for i in range(len(lengths))]
+    assert [p.shape[0] for p in pieces] == lengths.tolist()
+    for piece, ref in zip(pieces, reference):
+        assert torch.equal(piece, ref)
+    if data.numel():
+        # A single backward node for all pieces keeps backward linear in the packed size.
+        grad_fns = [p.grad_fn for p in pieces]
+        assert all(fn is grad_fns[0] for fn in grad_fns)
+        weights = [torch.randn_like(p) for p in pieces]
+        (grad,) = torch.autograd.grad(sum((p * w).sum() for p, w in zip(pieces, weights)), data)
+        (expected,) = torch.autograd.grad(sum((r * w).sum() for r, w in zip(reference, weights)), data)
+        torch.testing.assert_close(grad, expected, rtol=0, atol=0)

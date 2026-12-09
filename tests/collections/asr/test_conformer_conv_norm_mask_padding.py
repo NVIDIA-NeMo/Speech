@@ -39,6 +39,7 @@ def _run_synchronized_masked_batch_norm(rank: int, world_size: int, init_file: s
     try:
         torch.manual_seed(1)  # the same module and batch in every process
         whole = ConformerConvolution(d_model=6, kernel_size=4, norm_mask_padding=True).double()
+        fresh = copy.deepcopy(whole)
         part = torch.nn.SyncBatchNorm.convert_sync_batchnorm(copy.deepcopy(whole))
         assert isinstance(part.batch_norm, torch.nn.SyncBatchNorm)
         lengths = torch.tensor([9, 2, 40])
@@ -63,6 +64,19 @@ def _run_synchronized_masked_batch_norm(rank: int, world_size: int, init_file: s
             total = parameter.grad.clone()
             dist.all_reduce(total)
             torch.testing.assert_close(total, whole_parameters[name].grad, msg=name)
+
+        # the packed forward: one path in every process, also in one without any frame
+        whole, part = copy.deepcopy(fresh), torch.nn.SyncBatchNorm.convert_sync_batchnorm(copy.deepcopy(fresh))
+        packed = pack_encoder_output(x.detach(), lengths)
+        whole_out = whole.forward_packed(packed.data, packed_slot_layout(packed, gap=3))
+        share = pack_encoder_output(x.detach(), lengths if rank == 1 else torch.zeros_like(lengths))
+        part_out = part.forward_packed(share.data, packed_slot_layout(share, gap=3))
+        if rank == 1:
+            torch.testing.assert_close(part_out, whole_out)
+        else:
+            assert part_out.shape == (0, 6)
+        for name, value in whole.batch_norm.state_dict().items():
+            torch.testing.assert_close(part.batch_norm.state_dict()[name], value, msg=name)
     finally:
         dist.destroy_process_group()
 
@@ -140,7 +154,7 @@ class TestConformerConvolutionNormMaskPadding:
 
     @pytest.mark.unit
     def test_no_valid_frame_in_training(self):
-        """The running statistics stay and the batch is counted, as in the packed forward."""
+        """The state of the batch norm stays as it is, as in the packed forward."""
         _, padded_module = self._modules()
         packed_module = copy.deepcopy(padded_module)
         state = copy.deepcopy(padded_module.batch_norm.state_dict())
@@ -149,10 +163,9 @@ class TestConformerConvolutionNormMaskPadding:
         assert torch.isfinite(out).all()
         packed = pack_encoder_output(x, torch.tensor([0, 0]))
         packed_module.forward_packed(packed.data, packed_slot_layout(packed, gap=3))
-        for name, value in packed_module.batch_norm.state_dict().items():
-            torch.testing.assert_close(padded_module.batch_norm.state_dict()[name], value, msg=name)
-        for name in ("running_mean", "running_var"):
-            torch.testing.assert_close(padded_module.batch_norm.state_dict()[name], state[name], msg=name)
+        for module in (padded_module, packed_module):
+            for name, value in module.batch_norm.state_dict().items():
+                torch.testing.assert_close(value, state[name], msg=name)
 
     @pytest.mark.unit
     def test_batch_norm_in_evaluation_mode_inside_a_training_module(self):
@@ -243,7 +256,10 @@ class TestConformerConvolutionNormMaskPadding:
             out = masked_batch_norm(masked, x, valid=valid)
             expected = reference(x[valid])
             assert out.shape == x.shape and out.dtype == x.dtype
-            assert (out[~valid] == masked.bias).all()  # the padded frames come back as the bias
+            # the padded frames are normalized with the same statistics
+            frames = x[valid]
+            scale = masked.weight * torch.rsqrt(frames.var(0, unbiased=False) + masked.eps)
+            torch.testing.assert_close(out[~valid], (x[~valid] - frames.mean(0)) * scale + masked.bias)
             torch.testing.assert_close(out[valid], expected)
             for name, value in reference.state_dict().items():
                 torch.testing.assert_close(masked.state_dict()[name], value, msg=name)

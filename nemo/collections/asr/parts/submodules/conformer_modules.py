@@ -598,7 +598,7 @@ class ConformerConvolution(nn.Module):
         Without any frame (a rank whose share of a batch is empty) the convolution is skipped
         and its parameters keep a zero gradient edge;
         a single valid frame, which ``BatchNorm1d`` refuses to normalize in training mode,
-        is normalized to the bias (see ``_batch_norm_one_frame``).
+        is normalized to the bias (see ``masked_batch_norm``).
 
         Args:
             x: input signals, shape ``(T_total, d_model)``.
@@ -632,8 +632,9 @@ class ConformerConvolution(nn.Module):
         # by the module, not by norm_type: the fused replacement swaps the module of a batch_norm type
         norm = self.batch_norm
         if isinstance(norm, MASKED_BATCH_NORM_TYPES):
-            if norm.training and x.shape[0] == 1:
-                x = self._batch_norm_one_frame(x)
+            if norm.training and (isinstance(norm, nn.SyncBatchNorm) or x.shape[0] <= 1):
+                # one path in every process of a synchronized norm; torch refuses one frame and counts none
+                x = masked_batch_norm(norm, x, valid=None)
             else:
                 x = norm(x)
         elif isinstance(norm, (nn.InstanceNorm1d, nn.GroupNorm)):
@@ -674,29 +675,9 @@ class ConformerConvolution(nn.Module):
                 f"as the batch norm module, got {type(norm).__name__}."
             )
         # batch statistics in training mode, and in any mode for a module without running statistics
-        if pad_mask is not None and (norm.training or norm.running_mean is None):
-            return masked_batch_norm(norm, x.transpose(1, 2), valid=~pad_mask)
-        return norm(x).transpose(1, 2)  # no padded frame, or running statistics, which no padding enters
-
-    def _batch_norm_one_frame(self, x: torch.Tensor) -> torch.Tensor:
-        """Training-mode batch normalization of a batch that holds one valid frame, which ``BatchNorm1d`` refuses.
-
-        The frame is its own batch mean, so its normalized value is zero and the output is the bias,
-        the limit of the training formula for a vanishing batch variance.
-        The running mean moves towards the frame as it does for any batch,
-        and the running variance keeps its value, since one frame has no unbiased variance.
-        The frame and the weight keep their (zero) gradient edges.
-        """
-        batch_norm = self.batch_norm
-        if batch_norm.track_running_stats and batch_norm.running_mean is not None:
-            with torch.no_grad():
-                batch_norm.num_batches_tracked += 1
-                momentum = batch_norm.momentum
-                if momentum is None:  # cumulative moving average
-                    momentum = 1.0 / float(batch_norm.num_batches_tracked)
-                frame = x[0].to(batch_norm.running_mean.dtype)
-                batch_norm.running_mean.mul_(1.0 - momentum).add_(frame, alpha=momentum)
-        return x * 0.0 + batch_norm.weight.to(x.dtype) * 0.0 + batch_norm.bias.to(x.dtype)
+        if norm.training or norm.running_mean is None:
+            return masked_batch_norm(norm, x.transpose(1, 2), valid=None if pad_mask is None else ~pad_mask)
+        return norm(x).transpose(1, 2)  # running statistics, which no padding enters
 
     def _utterance_norm_packed(self, x: torch.Tensor, layout: PackedSlotLayout) -> torch.Tensor:
         """Instance or group normalization of token-flat input ``(T_total, C)``, per utterance.

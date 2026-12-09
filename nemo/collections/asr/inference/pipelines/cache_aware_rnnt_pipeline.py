@@ -393,10 +393,9 @@ class CacheAwareRNNTPipeline(BasePipeline):
         """
         After endpointing: refresh beam publish tokens and, on EOU, fold the cumulative prefix.
 
-        Language-tag filtering is applied to `state.tokens`/carryover *after* the carryover split
-        (`prepare_finalize`), not before -- the split is computed against the raw (unfiltered) beam
-        token stream so the resulting `fold_at` index stays consistent with `cumulative_*`/`partial_*`
-        bookkeeping, which is never filtered.
+        Language-tag filtering is applied only to the published `state.tokens` and the restored carryover,
+        after the split (`prepare_finalize`) and the fold. The beam history (`cumulative_*`/`partial_*`)
+        stays raw so `fold_at` and the decoder's token offset remain consistent.
         Args:
             state: (CacheAwareRNNTBeamStreamingState) The state of the stream.
             eou_detected: (bool) Whether EOU was detected on this chunk.
@@ -418,18 +417,17 @@ class CacheAwareRNNTPipeline(BasePipeline):
             state.prepare_finalize(resume_global, is_token_start_of_word=self.endpointer.is_token_start_of_word)
             fold_at = old_start + len(state.tokens)
             state.set_eou_search_start(resume_global)
-            if self._lang_tag_filtering_enabled():
-                state._carryover_tokens, state._carryover_timesteps, state._carryover_confidences = (
-                    self._filter_language_tag_triple(
-                        state._carryover_tokens, state._carryover_timesteps, state._carryover_confidences
-                    )
-                )
             carryover = (state._carryover_tokens, state._carryover_timesteps, state._carryover_confidences)
 
         if eou_detected:
+            # The beam history keeps the raw carryover (language tags included) so the decoder offset stays valid.
             state.fold_cumulative_(
                 cum_tokens, cum_ts, cum_conf, fold_at=fold_at, carryover=carryover, beam_size=beam_size
             )
+            if carryover is not None and self._lang_tag_filtering_enabled():
+                state._carryover_tokens, state._carryover_timesteps, state._carryover_confidences = (
+                    self._filter_language_tag_triple(*carryover)
+                )
 
         if self._lang_tag_filtering_enabled() and state.tokens:
             # `refresh_publish_tokens` rebuilds the tokens from the raw beam stream, so language tags

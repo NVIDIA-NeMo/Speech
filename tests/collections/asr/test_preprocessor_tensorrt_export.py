@@ -24,6 +24,7 @@ from nemo.utils.trt_utils import build_engine
 
 
 @pytest.mark.unit
+@pytest.mark.run_only_on("GPU")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_preprocessor_tensorrt_numerics(tmp_path, record_property, monkeypatch):
     onnx = pytest.importorskip("onnx")

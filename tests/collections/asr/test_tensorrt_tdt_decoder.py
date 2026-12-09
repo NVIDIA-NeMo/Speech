@@ -75,6 +75,7 @@ def test_cached_components_onnx(tmp_path, monkeypatch):
 
 
 @pytest.mark.unit
+@pytest.mark.run_only_on("GPU")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_complete_tensorrt_tdt(tmp_path):
     pytest.importorskip("tensorrt")

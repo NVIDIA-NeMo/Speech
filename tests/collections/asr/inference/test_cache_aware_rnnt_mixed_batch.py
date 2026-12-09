@@ -71,3 +71,50 @@ def test_mixed_batch_keeps_everything_when_the_encoder_has_no_right_context_to_d
     lens, _ = _encoder_step(encoder_valid_out_len=0, keep=[True, False])
 
     assert lens == [NUM_FRAMES, NUM_FRAMES]
+
+
+class _FakeDecoding:
+    """Decoding stub: `decoding` appends one token per stream; the text path counts how many hypotheses it detokenizes."""
+
+    def __init__(self):
+        self.detokenized = 0
+        self.seen = None
+
+    def decoding(self, encoder_output, encoded_lengths, partial_hypotheses=None):
+        self.seen = (encoder_output, encoded_lengths)
+        hyps = []
+        for i, prev in enumerate(partial_hypotheses):
+            tokens = ([] if prev is None else list(prev.y_sequence)) + [10 + i]
+            hyps.append(SimpleNamespace(y_sequence=tokens, timestamp=list(range(len(tokens))), text=None))
+        return (hyps,)
+
+    def rnnt_decoder_predictions_tensor(self, encoder_output, encoded_lengths, return_hypotheses, partial_hypotheses):
+        hyps = self.decoding(encoder_output, encoded_lengths, partial_hypotheses)[0]
+        for hyp in hyps:
+            self.detokenized += 1
+            hyp.text = " ".join(map(str, hyp.y_sequence))
+        return hyps
+
+
+@pytest.mark.unit
+def test_execute_step_continues_the_previous_hypotheses_without_detokenizing_them():
+    wrapper = object.__new__(CacheAwareRNNTInferenceWrapper)
+    decoding = _FakeDecoding()
+    wrapper.asr_model = SimpleNamespace(encoder=_FakeEncoder(valid_out_len=0), decoding=decoding)
+    previous = [SimpleNamespace(y_sequence=[3, 4]), None]
+
+    hyps, _ = wrapper.execute_step(
+        processed_signal=torch.zeros(2, 8, 20),
+        processed_signal_length=torch.full((2,), 20),
+        context=CacheAwareContext(),
+        previous_hypotheses=previous,
+        drop_extra_pre_encoded=None,
+        keep_all_outputs=True,
+    )
+
+    assert [hyp.y_sequence for hyp in hyps] == [[3, 4, 10], [11]]
+    assert [hyp.timestamp for hyp in hyps] == [[0, 1, 2], [0]]
+    assert decoding.seen[0].shape == (2, 4, NUM_FRAMES)
+    assert decoding.seen[1].tolist() == [NUM_FRAMES, NUM_FRAMES]
+    assert decoding.detokenized == 0
+    assert all(hyp.text is None for hyp in hyps)

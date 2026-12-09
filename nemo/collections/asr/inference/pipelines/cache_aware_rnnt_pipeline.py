@@ -207,6 +207,7 @@ class CacheAwareRNNTPipeline(BasePipeline):
                 'stop_history_eou_in_milliseconds',
                 'stop_history_eou_end_in_milliseconds',
                 'punctuation_ids',
+                'opening_punctuation_ids',
                 'language_token_ids',
             ],
         )
@@ -217,6 +218,7 @@ class CacheAwareRNNTPipeline(BasePipeline):
             stop_history_eou=self.stop_history_eou_in_milliseconds,
             stop_history_eou_end=self.stop_history_eou_end_in_milliseconds,
             absorb_token_ids=self.punctuation_ids | self.language_token_ids,
+            opening_token_ids=self.opening_punctuation_ids,
         )
 
     def create_state(self, options: ASRRequestOptions) -> CacheAwareRNNTStreamingState:
@@ -414,7 +416,7 @@ class CacheAwareRNNTPipeline(BasePipeline):
         fold_at, carryover = None, None
         if eou_detected and resume_local >= 0:
             resume_global = state.buffer_local_to_global(resume_local)
-            state.prepare_finalize(resume_global, is_token_start_of_word=self.endpointer.is_token_start_of_word)
+            state.prepare_finalize(resume_global, is_token_start_of_word=self.endpointer.is_token_utterance_start)
             fold_at = old_start + len(state.tokens)
             state.set_eou_search_start(resume_global)
             carryover = (state._carryover_tokens, state._carryover_timesteps, state._carryover_confidences)
@@ -579,7 +581,7 @@ class CacheAwareRNNTPipeline(BasePipeline):
                 # Keep valid tokens emitted after the EoU point (the next utterance) instead of
                 # dropping them.
                 resume_global = state.buffer_local_to_global(resume_local)
-                state.prepare_finalize(resume_global, is_token_start_of_word=self.endpointer.is_token_start_of_word)
+                state.prepare_finalize(resume_global, is_token_start_of_word=self.endpointer.is_token_utterance_start)
                 state.set_eou_search_start(resume_global)
             if eou_detected:
                 self.bpe_decoder.decode_bpe_tokens(state)

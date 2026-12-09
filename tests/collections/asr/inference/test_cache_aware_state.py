@@ -14,6 +14,7 @@
 
 import pytest
 
+from nemo.collections.asr.inference.streaming.endpointing.greedy.greedy_rnnt_endpointing import RNNTGreedyEndpointing
 from nemo.collections.asr.inference.streaming.state.cache_aware_state import CacheAwareStreamingState
 
 WORD_START, CONT = 0, 1
@@ -113,3 +114,39 @@ class TestPrepareFinalizeAndRestoreCarryover:
         # Carryover buffers are cleared after restoring, so a second restore is a no-op.
         state.restore_carryover()
         assert state.tokens == []
+
+
+class TestOpeningPunctuationAcrossAnEou:
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "mark, finalized, carryover",
+        [
+            (1, [0], [1, 2]),  # `¿` opens the next utterance
+            (3, [0, 3], [2]),  # `.` closes the previous one
+        ],
+    )
+    def test_mark_goes_to_the_utterance_it_belongs_to(self, mark, finalized, carryover):
+        """Detection and token split together on: `▁old`, 6 silent frames, the mark, `▁next` (ids 0, 4 = blank, 2)."""
+        endpointer = RNNTGreedyEndpointing(
+            ["▁old", "¿", "▁next", "."],
+            80,
+            stop_history_eou=400,
+            stop_history_eou_end=1000,
+            absorb_token_ids={1, 3},
+            opening_token_ids={1},
+        )
+        emissions = [0] + [4] * 6 + [mark, 2]
+        state = CacheAwareStreamingState()
+        state.setup_label_buffer(len(emissions), 4)
+        state.update_label_buffer(emissions)
+        state.tokens, state.timesteps, state.confidences = [0, mark, 2], [0, 7, 8], [0.0] * 3
+
+        detected, _, resume_local = endpointer.detect_eou_in_buffer(state.get_label_buffer())
+        state.prepare_finalize(
+            state.buffer_local_to_global(resume_local), is_token_start_of_word=endpointer.is_token_utterance_start
+        )
+
+        assert detected
+        assert state.tokens == finalized
+        assert state._carryover_tokens == carryover

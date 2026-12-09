@@ -25,8 +25,8 @@ from nemo.collections.asr.inference.streaming.framing.request_options import ASR
 from nemo.collections.asr.inference.streaming.state.cache_aware_rnnt_state import CacheAwareRNNTBeamStreamingState
 from nemo.collections.asr.inference.utils.endpointing_utils import derive_cache_aware_eou_buffer_size
 
-VOCAB = ["▁the", "▁cat", "▁dog", "▁ran", "<en-US>"]
-THE, CAT, DOG, RAN, TAG = range(5)
+VOCAB = ["▁the", "▁cat", "▁dog", "▁ran", "<en-US>", "¿"]
+THE, CAT, DOG, RAN, TAG, OPEN = range(6)
 BLANK = len(VOCAB)
 TOKENS_PER_FRAME, MS_PER_FRAME, EOU_MS, EOU_END_MS = 14, 80, 400, 1000
 
@@ -38,7 +38,12 @@ def _pipeline_stub(strip_lang_tags: bool):
         length_norm_power=None,
         greedy_rnnt_decoder=RNNTGreedyDecoder(VOCAB, conf_func=None),
         endpointer=RNNTGreedyEndpointing(
-            VOCAB, MS_PER_FRAME, stop_history_eou=EOU_MS, stop_history_eou_end=EOU_END_MS, absorb_token_ids={TAG}
+            VOCAB,
+            MS_PER_FRAME,
+            stop_history_eou=EOU_MS,
+            stop_history_eou_end=EOU_END_MS,
+            absorb_token_ids={TAG, OPEN},
+            opening_token_ids={OPEN},
         ),
         language_token_ids={TAG},
         language_token_sequences=(),
@@ -63,18 +68,23 @@ def _stream_chunk(pipeline, state, events):
     return eou, seen
 
 
+def _beam_state():
+    state = CacheAwareRNNTBeamStreamingState()
+    state.set_options(ASRRequestOptions(stop_history_eou=EOU_MS, stop_history_eou_end=EOU_END_MS))
+    state.setup_label_buffer(derive_cache_aware_eou_buffer_size(EOU_END_MS, TOKENS_PER_FRAME, MS_PER_FRAME), BLANK)
+    state.label_buffer[:] = [THE] * len(state.label_buffer)
+    state.hyp_decoding_state = types.SimpleNamespace(
+        score=torch.zeros(2), current_lengths_nb=torch.zeros(2, dtype=torch.long)
+    )
+    return state
+
+
 class TestBeamCarryoverWithLanguageTags:
 
     @pytest.mark.unit
     def test_word_after_a_carried_over_language_tag_is_not_skipped(self):
         """The raw carryover keeps `<en-US>`, so the decoder offset still points at the word that follows it."""
-        pipeline, state = _pipeline_stub(strip_lang_tags=True), CacheAwareRNNTBeamStreamingState()
-        state.set_options(ASRRequestOptions(stop_history_eou=EOU_MS, stop_history_eou_end=EOU_END_MS))
-        state.setup_label_buffer(derive_cache_aware_eou_buffer_size(EOU_END_MS, TOKENS_PER_FRAME, MS_PER_FRAME), BLANK)
-        state.label_buffer[:] = [THE] * len(state.label_buffer)
-        state.hyp_decoding_state = types.SimpleNamespace(
-            score=torch.zeros(2), current_lengths_nb=torch.zeros(2, dtype=torch.long)
-        )
+        pipeline, state = _pipeline_stub(strip_lang_tags=True), _beam_state()
 
         # "the cat", 12 silent frames, then "dog <en-US>" in the next chunk: the word start confirms an EoU
         assert _stream_chunk(pipeline, state, [(0, THE), (2, CAT)]) == (False, [THE, CAT])
@@ -86,3 +96,16 @@ class TestBeamCarryoverWithLanguageTags:
         assert seen == [RAN]
         assert eou is False
         assert state.tokens == [DOG, RAN]
+
+
+class TestBeamCarryoverWithOpeningPunctuation:
+
+    @pytest.mark.unit
+    def test_opening_mark_after_the_pause_starts_the_next_utterance(self):
+        pipeline, state = _pipeline_stub(strip_lang_tags=False), _beam_state()
+
+        assert _stream_chunk(pipeline, state, [(0, THE), (2, CAT)])[0] is False
+        eou, _ = _stream_chunk(pipeline, state, [(26, OPEN), (27, DOG)])  # silence, then "¿ dog"
+
+        assert eou is True
+        assert state.tokens == [OPEN, DOG]  # the mark is carried over with the word it opens, not left behind

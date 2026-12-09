@@ -21,7 +21,7 @@ from typing import Callable
 import torch
 from omegaconf import DictConfig, open_dict
 
-from nemo.collections.asr.inference.utils.constants import SENTENCEPIECE_UNDERSCORE
+from nemo.collections.asr.inference.utils.constants import OPENING_PUNCTUATION, SENTENCEPIECE_UNDERSCORE
 from nemo.collections.asr.inference.utils.device_utils import setup_device
 from nemo.collections.asr.inference.utils.pipeline_utils import make_preprocessor_deterministic
 from nemo.collections.asr.models import ASRModel, EncDecHybridRNNTCTCModel
@@ -179,6 +179,18 @@ class ASRInferenceWrapper:
             for punctuation in self.supported_punctuation():
                 punctuation_ids.add(self.tokenizer.tokens_to_ids(punctuation)[0])
         return punctuation_ids
+
+    @cached_property
+    def opening_punctuation_ids(self) -> set:
+        """
+        Returns ids of the supported punctuation symbols that open a clause (e.g. ¿), a subset of `punctuation_ids`.
+        Returns:
+            (set) Set of opening punctuation ids.
+        """
+        opening_ids = set()
+        for punctuation in self.supported_punctuation() & OPENING_PUNCTUATION:
+            opening_ids.add(self.tokenizer.tokens_to_ids(punctuation)[0])
+        return opening_ids
 
     @cached_property
     def underscore_id(self) -> int:

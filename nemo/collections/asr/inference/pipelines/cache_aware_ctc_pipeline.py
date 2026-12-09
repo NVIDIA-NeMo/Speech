@@ -157,6 +157,7 @@ class CacheAwareCTCPipeline(BasePipeline):
                 'stop_history_eou_in_milliseconds',
                 'stop_history_eou_end_in_milliseconds',
                 'punctuation_ids',
+                'opening_punctuation_ids',
             ],
         )
 
@@ -166,6 +167,7 @@ class CacheAwareCTCPipeline(BasePipeline):
             stop_history_eou=self.stop_history_eou_in_milliseconds,
             stop_history_eou_end=self.stop_history_eou_end_in_milliseconds,
             absorb_token_ids=self.punctuation_ids,
+            opening_token_ids=self.opening_punctuation_ids,
         )
 
     def create_state(self, options: ASRRequestOptions) -> CacheAwareCTCStreamingState:
@@ -253,7 +255,7 @@ class CacheAwareCTCPipeline(BasePipeline):
         if eou_detected:
             # Keep valid tokens emitted after the EoU point (the next utterance) instead of dropping them.
             resume_global = state.buffer_local_to_global(resume_local)
-            state.prepare_finalize(resume_global, is_token_start_of_word=self.endpointer.is_token_start_of_word)
+            state.prepare_finalize(resume_global, is_token_start_of_word=self.endpointer.is_token_utterance_start)
             state.set_eou_search_start(resume_global)
         return eou_detected
 

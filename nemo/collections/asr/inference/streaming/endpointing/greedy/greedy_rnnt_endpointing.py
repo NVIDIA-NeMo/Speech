@@ -30,6 +30,7 @@ class RNNTGreedyEndpointing(GreedyEndpointing):
         residue_tokens_at_end: int = 0,
         stop_history_eou_end: int | None = None,
         absorb_token_ids: set[int] | None = None,
+        opening_token_ids: set[int] | None = None,
     ) -> None:
         """
         Initialize the RNNTGreedyEndpointing class
@@ -43,6 +44,7 @@ class RNNTGreedyEndpointing(GreedyEndpointing):
                 `detect_eou_in_buffer`; see `GreedyEndpointing`.
             absorb_token_ids: (set[int] | None) Token ids absorbed into the text preceding an EoU,
                 used by `detect_eou_in_buffer`.
+            opening_token_ids: (set[int] | None) Token ids of opening punctuation; see `GreedyEndpointing`.
         """
         super().__init__(
             vocabulary,
@@ -52,6 +54,7 @@ class RNNTGreedyEndpointing(GreedyEndpointing):
             residue_tokens_at_end,
             stop_history_eou_end,
             absorb_token_ids,
+            opening_token_ids,
         )
         self.greedy_rnnt_decoder = RNNTGreedyDecoder(self.vocabulary, conf_func=None)
 

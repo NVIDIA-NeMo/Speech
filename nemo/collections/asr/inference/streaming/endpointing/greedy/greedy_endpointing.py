@@ -31,6 +31,7 @@ class GreedyEndpointing:
         residue_tokens_at_end: int = 0,
         stop_history_eou_end: int | None = None,
         absorb_token_ids: set[int] | None = None,
+        opening_token_ids: set[int] | None = None,
     ) -> None:
         """
         Initialize the GreedyEndpointing class
@@ -45,6 +46,8 @@ class GreedyEndpointing:
             absorb_token_ids: (set[int] | None) Token ids (e.g. punctuation/language tokens) absorbed
                 into the text preceding an EoU rather than starting a new utterance, used by
                 `detect_eou_in_buffer`.
+            opening_token_ids: (set[int] | None) Token ids of opening punctuation (e.g. ¿). They start the
+                next utterance instead of being absorbed into the previous one.
         """
 
         self.vocabulary = vocabulary
@@ -61,6 +64,7 @@ class GreedyEndpointing:
         if self.stop_history_eou_end is not None and self.stop_history_eou_end > 0:
             self.stop_history_eou_end = millisecond_to_frames(self.stop_history_eou_end, ms_per_timestep)
         self.absorb_token_ids = set(absorb_token_ids) if absorb_token_ids else set()
+        self.opening_token_ids = set(opening_token_ids) if opening_token_ids else set()
 
     def detect_eou_given_emissions(
         self,
@@ -256,7 +260,11 @@ class GreedyEndpointing:
 
     def is_token_to_absorb(self, token_id: int) -> bool:
         """Check if the token should be absorbed into the text preceding the EoU."""
-        return token_id in self.absorb_token_ids
+        return token_id in self.absorb_token_ids and token_id not in self.opening_token_ids
+
+    def is_token_utterance_start(self, token_id: int) -> bool:
+        """Check if the token can begin an utterance: a word start or an opening punctuation mark."""
+        return token_id in self.opening_token_ids or self.is_token_start_of_word(token_id)
 
     def detect_eou_in_buffer(
         self,
@@ -371,7 +379,7 @@ class GreedyEndpointing:
                 # and do so even when end-of-buffer EoUs are disabled (`stop_history_eou_end < 0`).
                 if run_len > stop_history_eou:
                     return True, run_start + stop_history_eou // 2, sequence_length
-            elif self.is_token_start_of_word(emissions[k]):
+            elif self.is_token_utterance_start(emissions[k]):
                 # Mid-buffer EoU: the next word-start is observed, so the regular threshold applies.
                 if run_len > stop_history_eou:
                     return True, run_start + stop_history_eou // 2, k

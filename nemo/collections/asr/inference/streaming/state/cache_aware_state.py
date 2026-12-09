@@ -144,8 +144,9 @@ class CacheAwareStreamingState(StreamingState):
         finalized (previous) utterance.
         Args:
             resume_global_frame: (int) global frame index marking the start of the next utterance
-            is_token_start_of_word: (Callable[[int], bool] | None) predicate identifying word-start
-                tokens; leading non-word-start carryover tokens are moved back into the finalized portion.
+            is_token_start_of_word: (Callable[[int], bool] | None) predicate identifying tokens that can begin
+                an utterance (word starts, opening punctuation); leading carryover tokens failing it are moved
+                back into the finalized portion.
         """
         k = 0
         n = len(self.timesteps)

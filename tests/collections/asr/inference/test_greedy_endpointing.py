@@ -436,3 +436,40 @@ class TestEouWithTokensSharingAFrame:
         )  # frame 20 is frame 6 of its chunk
         state.update_label_buffer(labels)
         assert endpointer.detect_eou_in_buffer(state.get_label_buffer(), 0, 400, 1000) == expected
+
+
+class TestEouWithOpeningPunctuation:
+    """`¿` opens the next utterance, `.` closes the previous one; both follow the same silent run."""
+
+    OLD, OPEN, NEXT, DOT, BLANK = 0, 1, 2, 3, 4
+
+    def _endpointer(self):
+        return RNNTGreedyEndpointing(
+            ["▁old", "¿", "▁next", "."],
+            80,
+            stop_history_eou=400,
+            stop_history_eou_end=1000,
+            absorb_token_ids={self.OPEN, self.DOT},
+            opening_token_ids={self.OPEN},
+        )
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "after_the_run, expected_resume",
+        [
+            ([OPEN, NEXT], 7),  # the next utterance starts at the opening mark
+            ([OPEN], 7),  # an opening mark alone already confirms the boundary
+            ([DOT, NEXT], 8),  # closing punctuation stays with the previous utterance
+        ],
+    )
+    def test_resume_index(self, after_the_run, expected_resume):
+        emissions = [self.OLD] + [self.BLANK] * 6 + after_the_run  # 6 blanks = 480 ms > 400 ms, run at 1..6
+        assert self._endpointer().detect_eou_in_buffer(emissions) == (True, 3, expected_resume)
+
+    @pytest.mark.unit
+    def test_opening_mark_is_not_absorbed(self):
+        endpointer = self._endpointer()
+        assert not endpointer.is_token_to_absorb(self.OPEN)
+        assert endpointer.is_token_to_absorb(self.DOT)
+        assert endpointer.is_token_utterance_start(self.OPEN) and endpointer.is_token_utterance_start(self.NEXT)
+        assert not endpointer.is_token_utterance_start(self.DOT)

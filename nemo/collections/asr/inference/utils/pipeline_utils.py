@@ -76,6 +76,38 @@ def ids_to_text_without_stripping(tokens: list[int], tokenizer: TokenizerSpec, s
     return text
 
 
+class TokenTextTable:
+    """
+    Converts token IDs to text without stripping, like `ids_to_text_without_stripping`,
+    but asks the tokenizer for each token ID only once.
+    Args:
+        tokenizer: (TokenizerSpec) Tokenizer.
+        sep: (str) Separator between words. Default is ' '.
+    """
+
+    def __init__(self, tokenizer: TokenizerSpec, sep: str = ' '):
+        self.tokenizer = tokenizer
+        self.sep = sep
+        self._texts: dict[int, str] = {}
+
+    def ids_to_text(self, tokens: list[int]) -> str:
+        """
+        Convert a list of token IDs to text without stripping.
+        Args:
+            tokens: (list[int]) List of token IDs.
+        Returns:
+            (str) Text.
+        """
+        texts = self._texts
+        try:
+            return "".join([texts[token] for token in tokens])
+        except KeyError:
+            for token in tokens:
+                if token not in texts:
+                    texts[token] = ids_to_text_without_stripping([token], self.tokenizer, self.sep)
+            return "".join([texts[token] for token in tokens])
+
+
 def memoize_normalization_mode():
     """
     Decorator to memoize the normalization mode.

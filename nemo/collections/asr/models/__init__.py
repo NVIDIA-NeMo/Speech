@@ -52,7 +52,7 @@ __all__ = [
     'EncDecDenoiseMaskedTokenPredModel',
     'EncDecFrameClassificationModel',
     'EncDecHybridRNNTCTCBPEModel',
-    'EncDecHybridRNNTCTCBPEModelWithPrompt',
+    'EncDecHybridRNNTCTCBPEModelWithPrompt',  # pragma: allowlist secret
     'EncDecHybridRNNTCTCModel',
     'EncDecMaskedTokenPredModel',
     'EncDecMultiTaskModel',

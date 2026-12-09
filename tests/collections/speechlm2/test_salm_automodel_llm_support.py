@@ -12,34 +12,51 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Optional LLM training hooks (parts/llm_hooks.py) and ``model.automodel_kwargs`` in SALMAutomodel."""
+"""Looped and nGPT LLM support and ``model.automodel_kwargs`` in SALMAutomodel."""
 
 import sys
+import textwrap
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import tomllib
 import torch
 from lightning import LightningModule
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 import nemo.collections.speechlm2.models.salm_automodel as salm_module
 
+hypersphere = pytest.importorskip("nemo_automodel.components.optim.hypersphere")
+loop_schedule = pytest.importorskip("nemo_automodel.components.training.loop_schedule")
 
-class _HookedLLM(torch.nn.Module):
+
+class _LoopedLLM(torch.nn.Module, loop_schedule.LoopScheduled):
+    """A looped LLM whose schedule records its calls and runs ``step + dp_rank`` loops."""
+
     def __init__(self):
         super().__init__()
         self.weight = torch.nn.Parameter(torch.ones(2))
         self.calls = []
+        self.loop_schedule = self._schedule
 
-    def on_train_step_start(self, step, dp_group):
-        self.calls.append(("step_start", step, dp_group))
-        return {"num_loops": 3}
-
-    def on_optimizer_step(self, optimizer):
-        self.calls.append(("optimizer_step", optimizer))
+    def _schedule(self, step, dp_rank, dp_size):
+        self.calls.append((step, dp_rank, dp_size))
+        return step + dp_rank
 
 
-class _StopAfterHook(Exception):
+class _UnitRowsLLM(torch.nn.Module, hypersphere.UnitHypersphereWeights):
+    """An nGPT-style LLM whose weight rows keep unit norm."""
+
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.nn.functional.normalize(torch.randn(3, 4), dim=1))
+
+    def weight_specs(self):
+        return [("weight", self.weight, 1)]
+
+
+class _StopAtForward(Exception):
     pass
 
 
@@ -48,76 +65,118 @@ def _model(llm, trainer=None):
     LightningModule.__init__(model)
     model.llm = llm
     model._trainer = trainer
-    model._get_moe_dp_group = lambda: "dp-group"
+    model._llm_num_loops = None
+    # With context parallelism (2 ranks per sequence), the data-parallel group alone is rank 1 of 4.
+    model._get_moe_dp_group = lambda include_cp=True: (
+        SimpleNamespace(rank=lambda: 3, size=lambda: 8)
+        if include_cp
+        else SimpleNamespace(rank=lambda: 1, size=lambda: 4)
+    )
     model._garbage_collection = SimpleNamespace(on_optimizer_step=lambda: None)
     logged = {}
     model.log = lambda name, value, **kwargs: logged.setdefault(name, []).append((value, kwargs))
     return model, logged
 
 
-def test_train_step_start_hook_runs_before_the_forward_and_logs_its_metrics():
-    llm = _HookedLLM()
-    model, logged = _model(llm)
+def test_the_training_forward_gets_the_loop_count_of_the_step():
+    llm = _LoopedLLM()
+    model, logged = _model(llm, trainer=SimpleNamespace(global_step=2))
     model.perception = SimpleNamespace(preprocessor=torch.nn.Identity(), encoder=torch.nn.Identity())
     model._log_training_batch_debug = lambda batch, batch_idx: None
+    model._record_training_stats = lambda batch, inputs: None
+    model.prepare_inputs = lambda batch: {
+        "input_embeds": None,
+        "attention_mask": None,
+        "llm_kwargs": {"cu_seqlens": "packed"},
+    }
+    forward_kwargs = {}
 
-    def prepare_inputs(batch):
-        assert [c[0] for c in llm.calls] == ["step_start"]  # the hook ran before any input / forward work
-        raise _StopAfterHook
+    def forward(input_embeds, attention_mask=None, **kwargs):
+        forward_kwargs.update(kwargs)
+        raise _StopAtForward
 
-    model.prepare_inputs = prepare_inputs
-    with pytest.raises(_StopAfterHook):
+    model.forward = forward
+    with pytest.raises(_StopAtForward):
         model._training_step_batch({"input_ids": None}, batch_idx=0)
 
-    assert llm.calls == [("step_start", 0, "dp-group")]
+    assert llm.calls == [(2, 1, 4)]  # the step and this rank of the data-parallel group
+    assert forward_kwargs == {"cu_seqlens": "packed", "num_loops": 3}
     assert logged["num_loops"] == [(3.0, {"on_step": True, "on_epoch": False, "batch_size": 1})]
 
 
-def test_train_step_start_hook_gets_the_trainer_global_step():
-    llm = _HookedLLM()
+def test_micro_batches_of_one_step_share_its_loop_count():
+    llm = _LoopedLLM()
     model, _ = _model(llm, trainer=SimpleNamespace(global_step=7))
     model._llm_train_step_start()
     model._llm_train_step_start()  # a second micro-batch of the same optimizer step
 
-    assert [c[1] for c in llm.calls] == [7, 7]
+    assert [c[0] for c in llm.calls] == [7, 7]
+    assert model._llm_num_loops == 8
 
 
-def test_train_step_start_hook_counts_steps_outside_a_trainer():
-    llm = _HookedLLM()
+def test_the_loop_schedule_counts_steps_outside_a_trainer():
+    llm = _LoopedLLM()
     model, _ = _model(llm)
     for _ in range(3):
         model._llm_train_step_start()
 
-    assert [c[1] for c in llm.calls] == [0, 1, 2]
+    assert [c[0] for c in llm.calls] == [0, 1, 2]
 
 
-def test_optimizer_step_hook_runs_after_the_update_with_the_unwrapped_optimizer():
-    llm = _HookedLLM()
-    model, _ = _model(llm)
-    optimizer = torch.optim.SGD(llm.parameters(), lr=1.0)
-    llm.weight.grad = torch.ones(2)
+def test_a_looped_llm_without_a_loop_schedule_runs_its_default_loops():
+    llm = _LoopedLLM()
+    llm.loop_schedule = None
+    model, logged = _model(llm)
+    model._llm_train_step_start()
 
-    def step(closure=None):
-        optimizer.step()
-        assert torch.equal(llm.weight.detach(), torch.zeros(2))
-
-    wrapped = SimpleNamespace(optimizer=optimizer, step=step)  # LightningOptimizer-like wrapper
-    model.optimizer_step(epoch=0, batch_idx=0, optimizer=wrapped)
-
-    assert llm.calls == [("optimizer_step", optimizer)]
-    assert torch.equal(llm.weight.detach(), torch.zeros(2))
+    assert model._llm_num_loops is None and logged == {}
 
 
-def test_llm_without_hooks_is_unaffected():
+def test_a_compiled_looped_llm_still_follows_its_loop_schedule():
+    llm = _LoopedLLM()
+    model, _ = _model(torch.compile(llm), trainer=SimpleNamespace(global_step=2))
+    model._llm_train_step_start()
+
+    assert llm.calls == [(2, 1, 4)] and model._llm_num_loops == 3
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+def test_unit_norm_weights_are_projected_back_after_every_optimizer_step(compiled):
+    llm = _UnitRowsLLM()
+    model, _ = _model(torch.compile(llm) if compiled else llm)
+    model.cfg = DictConfig({"optimizer": {"_target_": "torch.optim.SGD", "lr": 1.0}})
+    optimizer = model.configure_optimizers()["optimizer"]
+    llm.weight.grad = torch.randn(3, 4)
+    optimizer.step()
+
+    torch.testing.assert_close(llm.weight.detach().norm(dim=1), torch.ones(3))
+
+
+def test_other_llms_are_unaffected():
     llm = torch.nn.Linear(2, 2)
     model, logged = _model(llm)
-    optimizer = torch.optim.SGD(llm.parameters(), lr=1.0)
+    model.cfg = DictConfig({"optimizer": {"_target_": "torch.optim.SGD", "lr": 1.0}})
+    optimizer = model.configure_optimizers()["optimizer"]
+    llm.weight.grad = torch.ones(2, 2)
+    before = llm.weight.detach().clone()
+    optimizer.step()
     model._llm_train_step_start()
-    model.optimizer_step(
-        epoch=0, batch_idx=0, optimizer=SimpleNamespace(optimizer=optimizer, step=lambda closure: None)
-    )
 
-    assert logged == {}
+    torch.testing.assert_close(llm.weight.detach(), before - 1.0)  # a plain SGD step
+    assert model._llm_num_loops is None and logged == {}
+
+
+def test_an_old_automodel_fails_with_install_instructions(monkeypatch):
+    monkeypatch.setitem(sys.modules, "nemo_automodel.components.training.loop_schedule", None)  # as in 0.7.0
+    with pytest.raises(ImportError, match="pinned Automodel commit"):
+        salm_module.SALMAutomodel({"pretrained_llm": "unused", "audio_locator_tag": "<|audio|>"})
+
+
+def test_the_pip_install_guide_pins_the_same_automodel_commit_as_uv():
+    root = Path(__file__).parents[3]
+    rev = tomllib.loads((root / "pyproject.toml").read_text())["tool"]["uv"]["sources"]["nemo_automodel"]["rev"]
+    guide = (root / "docs/source/starthere/install.rst").read_text()
+    assert f"git+https://github.com/NVIDIA-NeMo/Automodel.git@{rev}'" in guide
 
 
 def _configure_with(monkeypatch, **cfg):
@@ -149,6 +208,44 @@ def test_automodel_kwargs_reach_the_loader(monkeypatch):
     assert kwargs["truncation_depth"] == 1
     assert kwargs["loop_schedule"] == {"max_loops": 4}
     assert type(kwargs["loop_schedule"]) is dict  # a plain container, not DictConfig
+
+
+def test_automodel_kwargs_target_builds_a_typed_automodel_config(monkeypatch):
+    common = pytest.importorskip("nemo_automodel.components.models.common")
+    target = "nemo_automodel.components.models.common.BackendConfig"
+    kwargs = _configure_with(monkeypatch, automodel_kwargs={"typed": {"_target_": target, "attn": "sdpa"}})
+    assert isinstance(kwargs["typed"], common.BackendConfig)
+    assert kwargs["typed"].attn == "sdpa"
+
+
+def test_the_documented_automodel_kwargs_reach_the_loader(monkeypatch):
+    qat = pytest.importorskip("nemo_automodel.components.quantization.qat")
+    docs = Path(__file__).parents[3] / "docs" / "source" / "speechlm2" / "configs.rst"
+    block = docs.read_text().split("**Extra Automodel arguments", 1)[1].split(".. code-block:: yaml", 1)[1]
+    yaml_lines = []
+    for line in block.splitlines()[1:]:
+        if line.strip() and not line.startswith(" "):
+            break  # the end of the indented code block
+        yaml_lines.append(line)
+    documented = OmegaConf.create(textwrap.dedent("\n".join(yaml_lines))).model.automodel_kwargs
+
+    kwargs = _configure_with(monkeypatch, automodel_kwargs=documented)
+
+    assert kwargs["use_liger_kernel"] is False
+    assert isinstance(kwargs["qat_config"], qat.QATConfig)
+    assert kwargs["qat_config"].quantizer_type == "int8_dynact_int4weight"
+
+
+def test_automodel_kwargs_allow_other_allowlisted_targets(monkeypatch):
+    kwargs = _configure_with(
+        monkeypatch, automodel_kwargs={"layer": {"_target_": "torch.nn.Linear", "in_features": 2, "out_features": 3}}
+    )
+    assert isinstance(kwargs["layer"], torch.nn.Linear)
+
+
+def test_automodel_kwargs_reject_targets_outside_the_allowlist(monkeypatch):
+    with pytest.raises(ValueError, match="unsafe target 'os.system'"):
+        _configure_with(monkeypatch, automodel_kwargs={"typed": {"_target_": "os.system", "command": "true"}})
 
 
 def test_automodel_kwargs_cannot_override_what_salm_sets(monkeypatch):

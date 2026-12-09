@@ -40,6 +40,7 @@ class TestFusedBatchNorm1d:
 
     @pytest.mark.unit
     def test_from_batchnorm(self):
+        torch.manual_seed(0)
         num_features = 10
 
         # construct batchnorm

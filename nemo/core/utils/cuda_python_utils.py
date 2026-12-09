@@ -14,6 +14,8 @@
 # limitations under the License.
 
 import contextlib
+import os
+import weakref
 from collections.abc import Iterator
 
 import numpy as np
@@ -132,7 +134,21 @@ def create_conditional_node_mempool(device: torch.device) -> torch.cuda.MemPool:
     still uses them.
     """
     with torch.cuda.device(device):
-        return torch.cuda.MemPool()
+        pool = torch.cuda.MemPool()
+    _CONDITIONAL_NODE_MEMPOOLS.add(pool)
+    return pool
+
+
+_CONDITIONAL_NODE_MEMPOOLS: weakref.WeakSet[torch.cuda.MemPool] = weakref.WeakSet()
+_CONDITIONAL_NODE_MEMPOOLS_INHERITED_BY_FORK: list[torch.cuda.MemPool] = []
+
+
+def _keep_conditional_node_mempools_alive_in_forked_child() -> None:
+    # A forked child cannot use CUDA: destroying a MemPool there, e.g. by its GC, aborts the process.
+    _CONDITIONAL_NODE_MEMPOOLS_INHERITED_BY_FORK.extend(_CONDITIONAL_NODE_MEMPOOLS)
+
+
+os.register_at_fork(after_in_child=_keep_conditional_node_mempools_alive_in_forked_child)
 
 
 def _torch_mempool_rejects_expandable_segments(torch_version: str) -> bool:

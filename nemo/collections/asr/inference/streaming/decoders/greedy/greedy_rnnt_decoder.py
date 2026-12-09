@@ -56,24 +56,19 @@ class RNNTGreedyDecoder(GreedyDecoder):
                 current labels: list of current labels including the blank token
                 new offset: new offset value for the next decoding step
         """
-        if isinstance(global_timestamps, list):
-            global_timestamps = torch.tensor(global_timestamps)
-        if isinstance(tokens, list):
-            tokens = torch.tensor(tokens)
-        if isinstance(confidences, torch.Tensor):
-            confidences = confidences.tolist()
-
         output = {"tokens": [], "timesteps": [], "confidences": [], "last_token": None, "last_token_idx": None}
         cur_labels = [self.blank_id] * length
         new_offset = len(tokens)
-        if offset > 0:
-            trimmed_tokens = tokens[offset:].tolist()
-            trimmed_timestamps = global_timestamps[offset:].tolist()
-            trimmed_confidences = confidences[offset:] if confidences is not None else None
-        else:
-            trimmed_tokens = tokens.tolist()
-            trimmed_timestamps = global_timestamps.tolist()
-            trimmed_confidences = confidences
+        # only the part after the offset is new, and a list is sliced as it is
+        trimmed_tokens = tokens[offset:]
+        trimmed_timestamps = global_timestamps[offset:]
+        trimmed_confidences = confidences[offset:] if confidences is not None else None
+        if isinstance(trimmed_tokens, torch.Tensor):
+            trimmed_tokens = trimmed_tokens.tolist()
+        if isinstance(trimmed_timestamps, torch.Tensor):
+            trimmed_timestamps = trimmed_timestamps.tolist()
+        if isinstance(trimmed_confidences, torch.Tensor):
+            trimmed_confidences = trimmed_confidences.tolist()
 
         if len(trimmed_tokens) == 0:
             return output, cur_labels, new_offset

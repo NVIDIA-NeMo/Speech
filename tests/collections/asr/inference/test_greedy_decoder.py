@@ -134,6 +134,28 @@ class TestRNNTGreedyDecoder:
         assert output["tokens"] == [0, 1, 2, 3]
         assert output["confidences"] == [0.0, 0.0, 0.0, 0.0]
 
+    @pytest.mark.unit
+    def test_call_on_lists_returns_the_part_after_the_offset(self):
+        """A hypothesis given as lists yields the tokens after `offset`, each placed at its frame of the chunk."""
+        decoder = RNNTGreedyDecoder(["a", "b", "c", "d"])
+        timestamps, tokens = [0, 3, 6, 9], [1, 2, 3, 0]
+
+        output, cur_labels, new_offset = decoder(
+            global_timestamps=timestamps,
+            tokens=tokens,
+            length=4,
+            offset=2,
+            confidences=torch.tensor([0.125, 0.25, 0.5, 0.75]),
+        )
+
+        assert (output["tokens"], output["timesteps"], output["confidences"]) == ([3, 0], [6, 9], [0.5, 0.75])
+        assert (output["last_token"], output["last_token_idx"]) == (0, 9)
+        assert cur_labels == [4, 0, 3, 4]
+        assert new_offset == 4
+        # the output is the caller's to change
+        output["timesteps"][0] = -1
+        assert timestamps == [0, 3, 6, 9]
+
 
 class TestClippedRNNTGreedyDecoder:
 

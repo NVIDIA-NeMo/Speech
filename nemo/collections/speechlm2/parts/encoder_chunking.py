@@ -20,7 +20,7 @@ import torch.distributed as dist
 from torch import Tensor
 from torch.nn.utils.rnn import pad_sequence
 
-from nemo.collections.asr.parts.packed_sequence import split_encoder_output, split_packed_data
+from nemo.collections.asr.parts.packed_sequence import split_packed_data
 
 
 def encode_audio_with_optional_chunking(
@@ -622,12 +622,18 @@ def _encode_perception_unpadded(
         audio_embs, audio_emb_lens = perception(**perception_kwargs)
         return _unpad_audio_embeddings(audio_embs, audio_emb_lens)
     if not bool(getattr(perception, 'supports_sequence_packed_output', False)):
+        # an encoder that has a packed forward but not for its configuration says why
+        reason = getattr(getattr(perception, 'encoder', None), 'sequence_packed_unsupported_reason', None)
+        reason = reason() if callable(reason) else None
         raise ValueError(
             "packed_encoder_sequences=true, but the mounted perception stack does not support native packed output. "
             "Use TransformerEncoder/ParallelExpertEncoder with IdentityConnector and rote=null."
+            + (f" {reason}" if reason else "")
         )
     packed = perception.forward_sequence_packed(**perception_kwargs)
-    return split_encoder_output(packed)
+    # One split instead of per-utterance slices: the backward of each slice materializes a zero-filled gradient of
+    # the whole packed tensor, so slicing costs O(batch_size * T_total) in backward. The pieces are only read here.
+    return list(packed.data.split(packed.lengths.tolist()))
 
 
 def _recombine_chunked_audio_embeddings(

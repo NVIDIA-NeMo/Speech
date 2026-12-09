@@ -23,11 +23,16 @@ vs standard transformer backends are auto-detected from the backbone's
 own ``architectures`` field.
 """
 
+import importlib.util
+import sys
 from collections.abc import Iterable, Mapping
 from copy import copy
 from typing import Any
 
 from transformers import AutoConfig, PretrainedConfig
+
+from nemo.constants import NEMO_ENV_TRUST_REMOTE_CODE
+from nemo.utils.env_var_parsing import get_env_opt_in
 
 # Architectures a checkpoint's config.json names, and the architectures and
 # model types of its MTP draft. A ParallelExpertEncoder on a NemotronH backbone
@@ -45,6 +50,12 @@ _HYBRID_ARCHITECTURES = frozenset(
         "NemotronHybridForCausalLM",
     }
 )
+
+# Non-hybrid backbones whose vLLM model reads its own ``layer_types`` (e.g. sliding / full attention and MLP-only
+# blocks), so the all-attention ``layer_types`` shim below must not overwrite them. They are served by the non-hybrid
+# outer class instead, which keeps vLLM off the hybrid KV-cache path.
+_OWN_LAYER_TYPES_ARCHITECTURES = frozenset({"DoryForCausalLM"})
+NON_HYBRID_SPEECHLM_ARCHITECTURE = "NeMoSpeechLMNonHybridForConditionalGeneration"
 
 # The audio locator tag this plugin supports. Hardcoded because vLLM's
 # class-level ``get_placeholder_str`` interface (used during chat-template
@@ -66,6 +77,37 @@ _MTP_BLOCK_TYPE_TO_VLLM_SYMBOL = {
     "attention": "*",
     "moe": "E",
 }
+
+
+def _make_backbone_config(model_type: str, config: dict) -> PretrainedConfig:
+    """Build the backbone config with vLLM's config class when vLLM registers one, else with Transformers.
+
+    This is vLLM's own precedence: its model implementation reads the attributes of its registered config class,
+    which can differ from a Transformers class of the same ``model_type``. vLLM's config classes are strict
+    dataclasses that reject explicit ``None`` values; NeMo exports write ``None`` for "use the default", so those
+    keys are dropped for them.
+    """
+    vllm_config_class = _vllm_config_class(model_type)
+    if vllm_config_class is not None:
+        return vllm_config_class(**{k: v for k, v in config.items() if v is not None})
+    return AutoConfig.for_model(model_type, **config)
+
+
+def _vllm_config_class(model_type: str) -> type[PretrainedConfig] | None:
+    """vLLM's registered config class for ``model_type``, or None when vLLM (an optional extra) is not installed.
+
+    Only the absence of vLLM is tolerated: an installed vLLM whose import fails still raises.
+    """
+    if "vllm" in sys.modules:
+        vllm_installed = sys.modules["vllm"] is not None  # None marks a blocked import
+    else:
+        vllm_installed = importlib.util.find_spec("vllm") is not None
+    if not vllm_installed:
+        return None
+    from vllm.transformers_utils.config import _CONFIG_REGISTRY
+
+    # Index, not ``.get()``: the registry resolves its lazily imported classes in ``__getitem__``.
+    return _CONFIG_REGISTRY[model_type] if model_type in _CONFIG_REGISTRY else None
 
 
 def _is_hybrid_backend(architectures: list[str]) -> bool:
@@ -326,7 +368,9 @@ class NeMoSpeechLMConfig(PretrainedConfig):
         self.encoder_chunk_size_seconds = encoder_chunk_size_seconds
 
         if llm_config is None:
-            self.text_config = AutoConfig.from_pretrained(pretrained_llm, trust_remote_code=True)
+            self.text_config = AutoConfig.from_pretrained(
+                pretrained_llm, trust_remote_code=get_env_opt_in(NEMO_ENV_TRUST_REMOTE_CODE)
+            )
         else:
             if not isinstance(llm_config, dict):
                 raise ValueError(f"NeMo SpeechLM llm_config must be a dict, got {type(llm_config).__name__}.")
@@ -334,7 +378,7 @@ class NeMoSpeechLMConfig(PretrainedConfig):
             model_type = embedded_config.pop("model_type", None)
             if not model_type:
                 raise ValueError("NeMo SpeechLM llm_config must declare model_type.")
-            self.text_config = AutoConfig.for_model(model_type, **embedded_config)
+            self.text_config = _make_backbone_config(model_type, embedded_config)
         self.pe_encoder_path = pe_encoder_path
         self.pe_encoder_config = pe_encoder_config
         self.pe_encoder_overrides = pe_encoder_overrides
@@ -359,6 +403,7 @@ class NeMoSpeechLMConfig(PretrainedConfig):
                 f"routing ambiguous."
             )
         self.is_hybrid = _is_hybrid_backend(raw_archs)
+        self.keeps_layer_types = bool(set(raw_archs) & _OWN_LAYER_TYPES_ARCHITECTURES)
 
         if self.is_hybrid:
             # Normalize to vLLM's official NemotronH architecture name.
@@ -374,6 +419,8 @@ class NeMoSpeechLMConfig(PretrainedConfig):
                 if not hasattr(self.text_config, "layer_norm_epsilon"):
                     raise ValueError("NemotronH config must define layer_norm_epsilon.")
                 self.text_config.rms_norm_eps = self.text_config.layer_norm_epsilon
+        elif self.keeps_layer_types:
+            self.architectures = [NON_HYBRID_SPEECHLM_ARCHITECTURE]
         else:
             # All-attention ``layer_types`` makes vLLM's runtime
             # ``ModelConfig.is_hybrid`` property return False for transformer
@@ -464,7 +511,14 @@ class NeMoSpeechLMConfig(PretrainedConfig):
         # hf_config.layer_types. Normalize only a copy for upstream validation.
         validation_config = copy(self)
         layer_types = getattr(self, "layer_types", None)
-        if not self.is_hybrid and isinstance(layer_types, (list, tuple)):
+        if self.__dict__.get("keeps_layer_types", False) and isinstance(layer_types, (list, tuple)):
+            # The backbone's own layout (e.g. Dory's MLP-only blocks) is outside Transformers' generic
+            # ``layer_types`` vocabulary, so the backbone's config class validates it. The wrapper copy marks
+            # MLP-only blocks as full attention; the real attention kinds stay, because the generic RoPE
+            # validator uses them to find per-kind ``rope_parameters``.
+            self.text_config.validate()
+            validation_config.layer_types = ["full_attention" if layer == "mlp" else layer for layer in layer_types]
+        elif not self.is_hybrid and isinstance(layer_types, (list, tuple)):
             validation_config.layer_types = [
                 "full_attention" if layer == "attention" else layer for layer in layer_types
             ]

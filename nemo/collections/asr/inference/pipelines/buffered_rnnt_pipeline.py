@@ -565,8 +565,6 @@ class BufferedRNNTPipeline(BasePipeline):
             # Per-token non-blank confidence precomputed during RNN-T decoding (aligned with `tokens`).
             # Populated when greedy or batched-beam preserve_frame_confidence is enabled; otherwise None.
             confidences = hyp.non_blank_step_confidence_precomputed
-            if confidences is not None:
-                confidences = torch.tensor(confidences, dtype=torch.float32, device=tokens.device)
             vad_segments = request.vad_segments
             eou_detected = self.run_greedy_decoder(
                 state=state,

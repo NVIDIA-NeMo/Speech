@@ -302,7 +302,7 @@ class TestMuon:
     @pytest.mark.parametrize('foreach', [False, True])
     @pytest.mark.parametrize('tensor_rate', [False, True])
     def test_sharded_update_equals_unsharded(self, foreach, tensor_rate):
-        # FSDP2-style sharding over two CPU ranks: every rank's shard of the update equals the unsharded update
+        # FSDP2-style sharding over two CPU ranks: each rank's shard equals the unsharded update up to float32 rounding
         torch.multiprocessing.spawn(_sharded_worker, args=(2, _free_port(), foreach, tensor_rate), nprocs=2, join=True)
 
     @pytest.mark.unit
@@ -578,15 +578,28 @@ class TestMuonIteration:
             assert zeropower_via_newtonschulz5(torch.zeros(shape)).shape == shape
 
     @pytest.mark.unit
+    def test_newton_schulz_is_differentiable(self):
+        # the gradient of a random projection against the float64 polynomial's, up to bfloat16 rounding
+        generator = torch.Generator().manual_seed(5)
+        for shape in ((16, 40), (40, 16), (2, 24, 24)):
+            grad = torch.randn(shape, generator=generator, requires_grad=True)
+            projection = torch.randn(shape, generator=generator)
+            (zeropower_via_newtonschulz5(grad) * projection).sum().backward()
+            exact = grad.detach().double().requires_grad_()
+            (_newton_schulz_float64(exact) * projection.double()).sum().backward()
+            error = (grad.grad.double() - exact.grad).norm() / exact.grad.norm()
+            assert error < 0.15, (shape, error)
+
+    @pytest.mark.unit
     def test_batches_are_bounded(self):
         # with a bound of two (40, 16) matrices, the shape groups of three are iterated in two batches
         bounded_params, unbounded_params = _layered_parameters(), _layered_parameters()
         bounded, unbounded = _layered_optimizer(bounded_params), _layered_optimizer(unbounded_params)
         _run_layered(unbounded, unbounded_params, steps=2)
-        iteration = optim.muon._newton_schulz_
+        iteration = optim.muon._newton_schulz
         with (
             mock.patch.object(optim.muon, 'BATCH_ELEMENTS', 2 * 40 * 16),
-            mock.patch.object(optim.muon, '_newton_schulz_', wraps=iteration) as spy,
+            mock.patch.object(optim.muon, '_newton_schulz', wraps=iteration) as spy,
         ):
             _run_layered(bounded, bounded_params, steps=2)
         sizes = [tuple(call.args[0].shape) for call in spy.call_args_list]
@@ -1085,7 +1098,7 @@ def _sharded_worker(
                 buffers = [value for key, value in state.items() if key != 'step']
                 assert buffers and all(isinstance(value, DTensor) for value in buffers), name
                 param = param.full_tensor()
-            torch.testing.assert_close(param.detach(), reference[name].detach(), rtol=0, atol=0, msg=name)
+            _assert_equal_up_to_float32_rounding(param.detach(), reference[name].detach(), len(grads), name)
         # a strided shard (FSDP2 over tensor parallelism on the same dimension) is not a contiguous slice
         strided = torch.nn.Parameter(
             DTensor.from_local(torch.zeros(8, 16), mesh, [_StridedShard(0, split_factor=2)], run_check=False)
@@ -1095,6 +1108,14 @@ def _sharded_worker(
             optimizer({'filter': strided}).step()
     finally:
         dist.destroy_process_group()
+
+
+def _assert_equal_up_to_float32_rounding(actual: torch.Tensor, expected: torch.Tensor, steps: int, msg: str) -> None:
+    # a CPU kernel may round `x + alpha * y` once or twice, depending on the element's place in the tensor,
+    # so a shard and the whole tensor may differ by one float32 rounding per step of the tensor's largest value
+    rounding = steps * 2**-23
+    atol = rounding * float(torch.as_tensor(expected).abs().max())
+    torch.testing.assert_close(actual, expected, rtol=rounding, atol=atol, msg=msg)
 
 
 def _relayout_worker(rank: int, world_size: int, port: int, foreach: bool) -> None:
@@ -1157,8 +1178,8 @@ def _relayout_worker(rank: int, world_size: int, port: int, foreach: bool) -> No
 
             for name, param in after.items():
                 msg = f'{saved} -> {loaded}: {name}'
-                torch.testing.assert_close(
-                    param.detach().full_tensor(), reference[name].detach(), rtol=0, atol=0, msg=msg
+                _assert_equal_up_to_float32_rounding(
+                    param.detach().full_tensor(), reference[name].detach(), len(grads), msg
                 )
                 state, state_ref = opt_after.state[param], opt_ref.state[reference[name]]
                 assert state.keys() == state_ref.keys(), msg
@@ -1166,7 +1187,9 @@ def _relayout_worker(rank: int, world_size: int, port: int, foreach: bool) -> No
                     if key != 'step':
                         # the persisted buffers take the parameter's layout
                         assert value.placements == param.placements, msg
-                    torch.testing.assert_close(full_tensor(value), state_ref[key], rtol=0, atol=0, msg=f'{msg} {key}')
+                    _assert_equal_up_to_float32_rounding(
+                        full_tensor(value), state_ref[key], len(grads), f'{msg} {key}'
+                    )
 
         # a state on another device mesh is not converted
         other_mesh = init_device_mesh('cpu', (1, world_size))

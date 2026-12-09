@@ -340,9 +340,8 @@ def zeropower_via_newtonschulz5(grad: torch.Tensor, steps: int = 5) -> torch.Ten
     """
     if grad.ndim not in (2, 3):
         raise ValueError(f"Expected a matrix or a batch of matrices, got a tensor of shape {tuple(grad.shape)}")
-    # a copy of its own: the iteration overwrites it
-    x = grad.detach().to(torch.bfloat16, memory_format=torch.contiguous_format, copy=True)
-    x = _newton_schulz_(x if x.ndim == 3 else x.unsqueeze(0), steps)
+    x = grad.bfloat16()
+    x = _newton_schulz(x if x.ndim == 3 else x.unsqueeze(0), steps)
     return x.view(grad.shape).to(grad.dtype)
 
 
@@ -462,8 +461,7 @@ def _muon_update_foreach(
             if sharding is not None:
                 # the whole matrices in bfloat16, the iteration's precision; every rank keeps its own shards below
                 update = _full_matrices(update.bfloat16(), layout)
-            # the stack is a tensor of its own, so the iteration may overwrite it
-            orthogonal = _newton_schulz_(update.reshape(-1, rows, columns).bfloat16(), ns_steps)
+            orthogonal = _newton_schulz(update.reshape(-1, rows, columns).bfloat16(), ns_steps)
             del update
             if sharding is not None:
                 orthogonal = _local_part(orthogonal.reshape(-1, *layout.shape), layout)
@@ -600,30 +598,19 @@ def _adamw_update_foreach(
                 torch._foreach_addcdiv_(step_params, exp_avgs, denoms, value=-step_size)
 
 
-def _newton_schulz_(x: torch.Tensor, steps: int) -> torch.Tensor:
-    # the iteration of `zeropower_via_newtonschulz5` on a bfloat16 batch (n, rows, columns), which it overwrites
+def _newton_schulz(x: torch.Tensor, steps: int) -> torch.Tensor:
+    # the iteration of `zeropower_via_newtonschulz5` on a bfloat16 batch (n, rows, columns)
     a, b, c = 3.4445, -4.7750, 2.0315
     tall = x.size(-2) > x.size(-1)
-    small = min(x.shape[-2:])
-    x.div_(x.norm(dim=(-2, -1), keepdim=True) + 1e-7)
-    y = torch.empty_like(x)
-    aa = x.new_empty(x.size(0), small, small)
-    bb = torch.empty_like(aa)
+    x = x / (x.norm(dim=(-2, -1), keepdim=True) + 1e-7)
     for _ in range(steps):
         # a tall matrix takes the Gram matrix from the right, so it needs no transposed copy
-        if tall:
-            torch.bmm(x.mT, x, out=aa)
-        else:
-            torch.bmm(x, x.mT, out=aa)
-        torch.baddbmm(aa, aa, aa, beta=b, alpha=c, out=bb)
+        aa = x.mT @ x if tall else x @ x.mT
+        bb = torch.baddbmm(aa, aa, aa, beta=b, alpha=c)
         # a * x + bb @ x as (a * I + bb) @ x, `a` added in float32: on the CPU a bfloat16 tensor rounds it first
         diagonal = bb.diagonal(dim1=-2, dim2=-1)
         diagonal.copy_(diagonal.float() + a)
-        if tall:
-            torch.bmm(x, bb, out=y)
-        else:
-            torch.bmm(bb, x, out=y)
-        x, y = y, x
+        x = x @ bb if tall else bb @ x
     return x
 
 

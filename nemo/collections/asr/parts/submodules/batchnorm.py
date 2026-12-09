@@ -16,10 +16,13 @@
 from __future__ import annotations
 
 from functools import reduce
-from typing import List
+from typing import Any, List
 
 import torch
 import torch.nn as nn
+
+# the modules whose state ``masked_batch_norm`` normalizes with
+MASKED_BATCH_NORM_TYPES = (nn.BatchNorm1d, nn.SyncBatchNorm)
 
 
 class FusedBatchNorm1d(nn.Module):
@@ -187,6 +190,109 @@ class MaskedBatchNorm1d(nn.Module):
             factor = self.momentum
         self.running_mean += torch.where(valid, (mean - self.running_mean) * factor, 0.0)
         self.running_var += torch.where(valid, (var - self.running_var) * factor, 0.0)
+
+
+def masked_batch_norm(
+    norm: nn.BatchNorm1d | nn.SyncBatchNorm, x: torch.Tensor, *, valid: torch.Tensor
+) -> torch.Tensor:
+    """Batch-statistics normalization of ``x`` over the positions that ``valid`` marks, with ``norm``'s state.
+
+    The result of ``torch.nn.BatchNorm1d`` in training mode on the valid positions alone,
+    for the output, the gradients and the running statistics.
+    The other positions come back as the bias (zeros without one) and pass no gradient to the input.
+    With one valid position the output is the bias, the running mean moves and the running variance stays;
+    without any, both stay.
+    ``MaskedBatchNorm1d`` computes the same statistics on its own state
+    and leaves the running mean as it is for one valid position.
+    A ``torch.nn.SyncBatchNorm`` in training mode takes the statistics over the valid positions of all processes.
+
+    Args:
+        norm: the module that holds the scale, the shift and the running statistics.
+        x: floating-point features with the channels last, shape ``(N, ..., C)``, at least two dimensions.
+        valid: boolean mask of the positions to count, shape ``x.shape[:-1]``.
+
+    Returns:
+        The normalized features, shape and dtype of ``x``.
+    """
+    if type(norm) not in MASKED_BATCH_NORM_TYPES:
+        raise TypeError(
+            "The masked batch statistics exist for torch.nn.BatchNorm1d and torch.nn.SyncBatchNorm, "
+            f"got {type(norm).__name__}."
+        )
+    if not x.is_floating_point() or x.dim() < 2 or x.shape[-1] != norm.num_features:
+        raise ValueError(
+            f"x must be floating-point features of shape (N, ..., {norm.num_features}), "
+            f"got {x.dtype} with shape {tuple(x.shape)}."
+        )
+    if valid.dtype != torch.bool or valid.shape != x.shape[:-1]:
+        raise ValueError(
+            f"valid must be a boolean mask of shape {tuple(x.shape[:-1])}, "
+            f"got {valid.dtype} with shape {tuple(valid.shape)}."
+        )
+    group = None
+    synchronized = False
+    if (
+        type(norm) is nn.SyncBatchNorm
+        and norm.training  # as torch.nn.SyncBatchNorm, which reduces in training mode only
+        and torch.distributed.is_available()
+        and torch.distributed.is_initialized()
+    ):
+        group = norm.process_group
+        synchronized = torch.distributed.get_world_size(group) > 1
+
+    values = x.float() if x.dtype in (torch.float16, torch.bfloat16) else x
+    mask = valid.unsqueeze(-1)
+    dims = tuple(range(values.dim() - 1))
+    # one reduction for the sum and the count: (C + 1,)
+    moments = torch.cat([torch.where(mask, values, 0.0).sum(dim=dims), mask.sum().to(values.dtype).reshape(1)])
+    if synchronized:
+        moments = _AllReduceSum.apply(moments, group)
+    count = moments[-1].detach()
+    safe_count = count.clamp_min(1.0)
+    mean = moments[:-1] / safe_count
+    centered = torch.where(mask, values - mean, 0.0)  # also the numerator of the output
+    squares = centered.square().sum(dim=dims)
+    if synchronized:
+        squares = _AllReduceSum.apply(squares, group)
+    var = squares / safe_count
+    if norm.training and norm.track_running_stats and norm.running_mean is not None:
+        with torch.no_grad():
+            norm.num_batches_tracked += 1
+            if norm.momentum is None:  # cumulative moving average
+                momentum = 1.0 / norm.num_batches_tracked.to(values.dtype)
+            else:
+                momentum = norm.momentum
+            # the running mean needs one valid position, the unbiased variance two
+            unbiased = var * (count / (count - 1).clamp_min(1.0))
+            norm.running_mean += torch.where(count > 0, (mean - norm.running_mean) * momentum, 0.0)
+            norm.running_var += torch.where(count > 1, (unbiased - norm.running_var) * momentum, 0.0)
+    scale = torch.rsqrt(var + norm.eps)
+    if norm.affine:
+        return torch.addcmul(norm.bias, centered, scale * norm.weight).to(x.dtype)
+    return (centered * scale).to(x.dtype)
+
+
+class _AllReduceSum(torch.autograd.Function):
+    """Sum of a tensor over the processes of a ``torch.distributed`` group, with its gradient.
+
+    Every process gets the same sum,
+    so the gradient of one process's input is the sum of the gradients that the processes hold for their output:
+    the backward pass is the same reduction.
+    The processes must run the forward and the backward calls in the same order, as they do in DDP training.
+    """
+
+    @staticmethod
+    def forward(ctx: Any, values: torch.Tensor, group: Any) -> torch.Tensor:
+        ctx.group = group
+        total = values.clone()
+        torch.distributed.all_reduce(total, group=group)
+        return total
+
+    @staticmethod
+    def backward(ctx: Any, grad_total: torch.Tensor) -> tuple[torch.Tensor, None]:
+        grad = grad_total.clone()
+        torch.distributed.all_reduce(grad, group=ctx.group)
+        return grad, None
 
 
 def _get_module_by_name(module: nn.Module, full_layer_name: str) -> nn.Module:

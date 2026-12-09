@@ -159,13 +159,10 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
             Defaults to 31.
         conv_norm_type (str): the type of the normalization in the convolutional modules
             Defaults to 'batch_norm'.
-        conv_norm_mask_padding (bool): with `conv_norm_type: batch_norm`, whether the padded forward
-            in training mode takes the batch statistics of the convolutional modules from the valid frames only,
-            as ``forward_sequence_packed`` always does. Defaults to False, which counts the padded frames
-            of the batch, the computation of the existing checkpoints.
-            The option changes neither the batch norm modules nor their state, so checkpoints
-            and the evaluation mode are the same either way, and with the trainer's `sync_batchnorm`
-            the statistics are those of the valid frames of all processes. Keyword-only.
+        conv_norm_mask_padding (bool): with `conv_norm_type: batch_norm`,
+            whether the padded forward takes the batch statistics of the convolutional modules
+            from the valid frames only, as ``forward_sequence_packed`` always does.
+            Keyword-only; defaults to False, the computation of the existing checkpoints.
         conv_context_size (list): it can be"causal" or a list of two integers
             while `conv_context_size[0]+conv_context_size[1]+1==conv_kernel_size`.
             `None` means `[(conv_kernel_size-1)//2`, `(conv_kernel_size-1)//2]`, and 'causal' means

@@ -1026,8 +1026,8 @@ Batch Norm Statistics without Padded Frames
 -------------------------------------------
 
 The convolution module of a Conformer layer zeroes the padded frames before its depthwise convolution,
-but its batch normalization (``conv_norm_type: batch_norm``) counts every frame of the padded batch
-in the training statistics, so they depend on the share of padding in the batch.
+but its batch normalization (``conv_norm_type: batch_norm``) counts every frame in the training statistics,
+so they depend on the share of padding in the batch.
 ``conv_norm_mask_padding: true`` takes them from the valid frames only:
 
 .. code-block:: yaml
@@ -1038,13 +1038,9 @@ in the training statistics, so they depend on the share of padding in the batch.
     conv_norm_mask_padding: true
 
 The option is off by default, which keeps the computation that the existing checkpoints were trained with.
-It changes the training mode of the padded forward only:
-the option changes neither the batch norm modules nor their state,
-the evaluation mode is the same,
-and the sequence-packed forward takes the valid frames in either case.
-With the option the padded and the sequence-packed forward agree in training mode as well.
-The statistics are masked sums over the padded tensor, so no shape depends on the lengths of the batch.
-With the trainer's ``sync_batchnorm: true`` the sums are taken over the valid frames of all processes.
+It changes the training mode of the padded forward only, not the batch norm modules or their state,
+so a checkpoint loads with either setting and the evaluation mode is the same.
+With the trainer's ``sync_batchnorm: true`` the statistics are those of the valid frames of all processes.
 
 Fused Subsampling Kernels Config
 --------------------------------

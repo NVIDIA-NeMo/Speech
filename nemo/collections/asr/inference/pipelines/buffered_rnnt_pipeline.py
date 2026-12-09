@@ -38,6 +38,7 @@ from nemo.collections.asr.inference.utils.pipeline_utils import (
     drop_trailing_features,
     get_confidence_utils,
     normalize_features,
+    roll_right_and_fill,
     update_punctuation_and_language_tokens_timestamps,
 )
 from nemo.collections.asr.parts.utils.rnnt_utils import Hypothesis as NemoHypothesis
@@ -321,13 +322,9 @@ class BufferedRNNTPipeline(BasePipeline):
 
         # Roll back the encoded signals to the right
         if self.right_padding:
-            for i in range(encoded.shape[0]):
-                lpad = left_paddings[i]
-                if lpad > 0:
-                    lpad = int(lpad / self.sample_rate / self.model_stride_in_secs)
-                    encoded[i] = encoded[i].roll(lpad, dims=1)
-                    encoded[i][:, :lpad] = self.zero_encoded[:, :lpad]
-                    encoded_len[i] = torch.clamp(encoded_len[i] + lpad, max=encoded.shape[-1])
+            shifts = (left_paddings / self.sample_rate / self.model_stride_in_secs).long()
+            encoded = roll_right_and_fill(encoded, shifts, self.zero_encoded, dim=2)
+            encoded_len = (encoded_len + shifts).clamp(max=encoded.shape[-1])
 
         return encoded, encoded_len
 

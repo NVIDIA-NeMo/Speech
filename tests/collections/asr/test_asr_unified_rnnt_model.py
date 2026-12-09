@@ -107,6 +107,8 @@ class TestEncDecUnifiedRNNTBPEModel:
             ({'preprocessor': {'normalize': 'per_feature'}}, "preprocessor.normalize"),
             ({'encoder': {'att_context_style': 'sliding_window'}}, "chunked_limited"),
             ({'encoder': {'att_context_size': [[8, 3], [-1, -1]]}}, "only streaming contexts"),
+            ({'encoder': {'att_context_size': [[8, 3], [8, -1]]}}, "right >= 0"),
+            ({'encoder': {'att_context_size': [8, -1]}}, "right >= 0"),
             ({'unified': {'mode': 'hybrid', 'consistency_loss_weight': 0.1}}, "requires unified.mode='dual'"),
             ({'unified': {'mode': 'dual', 'offline_mode_prob': 0.3}}, "only applies"),
             ({'unified': {'offline_loss_weight': 1.5}}, r"must be in \[0, 1\]"),
@@ -542,6 +544,34 @@ class TestEncDecUnifiedRNNTBPEModel:
         audio = [np.random.RandomState(0).randn(16000).astype(np.float32)]
         with pytest.raises(ValueError, match="no language conditioning"):
             model.transcribe(audio, verbose=False, target_lang='de')
+
+    @pytest.mark.unit
+    def test_cache_aware_script_compares_against_the_offline_view(self, test_data_dir):
+        from examples.asr.asr_cache_aware_streaming import speech_to_text_cache_aware_streaming_infer as infer
+        from nemo.collections.asr.parts.utils.streaming_utils import CacheAwareStreamingAudioBuffer
+
+        model = EncDecUnifiedRNNTBPEModel(cfg=_config(test_data_dir, language=True)).eval()
+        with torch.no_grad():
+            model.encoder.output_language_proj.weight.normal_()
+        model.set_inference_language_prompt('de')
+        model.set_inference_mode('streaming')
+        buffer = CacheAwareStreamingAudioBuffer(model=model)
+        rng = np.random.RandomState(0)
+        for num_samples in (16000, 12000):
+            buffer.append_audio(rng.randn(num_samples).astype(np.float32))
+        features, lengths = buffer.get_all_audios()
+
+        _, offline = infer.perform_streaming(model, buffer, torch.float32, compare_vs_offline=True)
+
+        assert model.inference_mode == 'streaming'
+        with torch.no_grad():
+            encoded, encoded_len = model._encode_modes(
+                processed_signal=features, processed_signal_length=lengths, modes=('offline',)
+            )['offline']
+            expected = model.decoding.rnnt_decoder_predictions_tensor(
+                encoder_output=encoded, encoded_lengths=encoded_len, return_hypotheses=True
+            )
+        assert offline == [hyp.text for hyp in expected]
 
 
 _LHOTSE_TEST_LOADER = {

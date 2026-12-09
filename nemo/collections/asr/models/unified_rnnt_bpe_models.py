@@ -354,10 +354,12 @@ class EncDecUnifiedRNNTBPEModel(LanguageConditionedModelMixin, EncDecRNNTBPEMode
                 "encoder.att_context_style=chunked_limited and encoder.att_context_size to the [left, chunk - 1] "
                 f"contexts to sample from; got att_context_style='{self.encoder.att_context_style}'."
             )
-        if 'streaming' in self.active_modes and _FULL_ATTENTION in self.encoder.att_context_size_all:
+        if 'streaming' in self.active_modes and any(right < 0 for _, right in self.encoder.att_context_size_all):
+            # A negative right context removes the chunk limit, so training would see future frames that
+            # cache-aware streaming never has; the offline view adds full attention itself.
             raise ValueError(
-                "encoder.att_context_size must list only streaming contexts; the offline view adds full attention "
-                f"itself. Got {self.encoder.att_context_size_all}."
+                "encoder.att_context_size must list only streaming contexts [left, right] with right >= 0. "
+                f"Got {self.encoder.att_context_size_all}."
             )
 
     def _validate_preprocessor(self) -> None:

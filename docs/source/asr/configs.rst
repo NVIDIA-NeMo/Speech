@@ -1320,8 +1320,8 @@ The :ref:`unified streaming and offline transducer <Unified-RNNT_model>`
 (``EncDecUnifiedRNNTBPEModel``) trains one set of weights for both decoding modes. It requires a
 :ref:`StreamingTransformerEncoder <streaming-transformer-encoder-api>`; when the streaming view is
 trained the encoder must use ``att_context_style: chunked_limited``, and its ``att_context_size``
-contexts (pairs, or left contexts and chunk sizes) are the streaming contexts sampled per batch. The
-offline view runs the same encoder with full attention.
+contexts (pairs, or left contexts and chunk sizes) are the streaming contexts sampled per batch. Each
+pair needs a right context of at least 0. The offline view runs the same encoder with full attention.
 
 Set ``preprocessor.normalize: "NA"``: the streaming view sees raw features, as a live stream does,
 and ``unified.offline_feature_normalize`` sets the offline view's normalization. Set
@@ -1351,6 +1351,9 @@ and ``unified.offline_feature_normalize`` sets the offline view's normalization.
   as ``dual``, so it suits pre-training before a ``dual`` fine-tune with the consistency loss, which
   needs both views in one step.
 * ``streaming`` and ``offline`` train a single view.
+
+The consistency loss is optional, and ``dual`` trains well without it. A weight of 0.1–0.3 can help
+when fine-tuning, mostly at the smallest streaming chunks.
 
 Training logs ``train_loss_<view>`` and ``training_batch_wer_<view>``. Validation runs every
 trained view and logs ``val_wer_<view>``; each ``val_chunk_sizes`` entry adds
@@ -1445,6 +1448,10 @@ simulation script takes one language for all utterances with ``target_lang``:
       dataset_manifest=<path_to_manifest> \
       att_context_size=[56,3] \
       target_lang=de-DE
+
+With ``compare_vs_offline=true`` the script also reports the offline view: full attention over the
+whole utterance on normalized features. For offline inference, use ``transcribe()`` or
+``transcribe_speech.py`` instead.
 
 Export produces the streaming view at the context set with ``encoder.set_default_att_context_size``,
 with the inference language baked in; exporting the offline view is not supported.

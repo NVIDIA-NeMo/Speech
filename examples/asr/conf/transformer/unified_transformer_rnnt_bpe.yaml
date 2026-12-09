@@ -121,6 +121,8 @@ model:
     offline_loss_weight: 0.5
     offline_mode_prob: null
     # KL between the two views' joint distributions over the same utterances; dual mode only, 0.0 disables it.
+    # Optional: dual mode trains well without it. A weight of 0.1-0.3 can help when fine-tuning, mostly at
+    # the smallest streaming chunks.
     consistency_loss_weight: 0.0
     consistency_teacher: symmetric # symmetric | offline | streaming: the view used as the detached teacher
     consistency_reduction: mean_volume # mean | mean_volume

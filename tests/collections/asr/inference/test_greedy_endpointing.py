@@ -415,3 +415,24 @@ class TestEouRollingBuffer:
     @pytest.mark.parametrize("tokens_per_frame", [1, 14])
     def test_run_at_the_threshold_is_not_detected(self, tokens_per_frame):
         assert not self._eou_found(tokens_per_frame, 5)
+
+
+class TestEouWithTokensSharingAFrame:
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("word_tokens, expected", [([1], (True, 16, 20)), ([1, 2], (True, 16, 20))])
+    def test_word_split_into_sub_tokens_at_one_frame_still_confirms_the_boundary(self, word_tokens, expected):
+        """6 blanks (480 ms > 400 ms), then `▁world` (+ `piece`) at one frame; the 28-frame buffer puts the run at 14..19."""
+        from nemo.collections.asr.inference.streaming.decoders.greedy.greedy_rnnt_decoder import RNNTGreedyDecoder
+
+        vocabulary, blank, chunk = ["▁hello", "▁world", "piece"], 3, 14
+        endpointer = RNNTGreedyEndpointing(vocabulary, 80, stop_history_eou=400, stop_history_eou_end=1000)
+        state = CacheAwareStreamingState()
+        buffer_size = derive_cache_aware_eou_buffer_size(1000, chunk, 80)
+        state.setup_label_buffer(buffer_size, blank)
+        state.label_buffer[:] = [0] * buffer_size
+        _, labels, _ = RNNTGreedyDecoder(vocabulary)(
+            global_timestamps=[20] * len(word_tokens), tokens=word_tokens, length=chunk
+        )  # frame 20 is frame 6 of its chunk
+        state.update_label_buffer(labels)
+        assert endpointer.detect_eou_in_buffer(state.get_label_buffer(), 0, 400, 1000) == expected

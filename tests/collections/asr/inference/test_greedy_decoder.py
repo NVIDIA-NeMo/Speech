@@ -135,6 +135,30 @@ class TestRNNTGreedyDecoder:
         assert output["confidences"] == [0.0, 0.0, 0.0, 0.0]
 
 
+class TestRNNTGreedyDecoderDenseLabels:
+    """`cur_labels` keeps one label per frame, so the choice among tokens emitted at one frame matters."""
+
+    VOCAB = ["▁hello", "▁world", "piece"]  # ids 0, 1, 2; blank is 3
+
+    def _labels(self, tokens, frames, length=4):
+        _, labels, _ = RNNTGreedyDecoder(self.VOCAB)(global_timestamps=frames, tokens=tokens, length=length)
+        return labels
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "tokens, frames, expected",
+        [
+            ([1, 2], [1, 1], [3, 1, 3, 3]),  # word start then its continuation: the word start stays
+            ([2, 1], [1, 1], [3, 1, 3, 3]),  # continuation then a word start: the word start wins
+            ([0, 1], [1, 1], [3, 1, 3, 3]),  # two word starts: the later one wins
+            ([2], [1], [3, 2, 3, 3]),  # a lone continuation still fills a blank frame
+            ([1, 2, 2], [1, 1, 1], [3, 1, 3, 3]),  # several continuations after the word start
+        ],
+    )
+    def test_label_kept_for_tokens_emitted_at_one_frame(self, tokens, frames, expected):
+        assert self._labels(tokens, frames) == expected
+
+
 class TestClippedRNNTGreedyDecoder:
 
     @pytest.mark.unit

@@ -88,7 +88,13 @@ class RNNTGreedyDecoder(GreedyDecoder):
         output["last_token_idx"] = trimmed_timestamps[-1]
 
         for t, token in zip(trimmed_timestamps, trimmed_tokens):
-            cur_labels[t % length] = token
+            slot = t % length
+            held = cur_labels[slot]
+            # One label per frame: a continuation sub-token must not hide the word start emitted at the same frame.
+            if not self.is_token_silent(held) and self.is_token_start_of_word(held):
+                if not self.is_token_start_of_word(token):
+                    continue
+            cur_labels[slot] = token
         return output, cur_labels, new_offset
 
 

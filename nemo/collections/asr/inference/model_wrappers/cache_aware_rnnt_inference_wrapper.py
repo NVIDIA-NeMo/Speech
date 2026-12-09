@@ -206,9 +206,11 @@ class CacheAwareRNNTInferenceWrapper(CacheAwareASRInferenceWrapper):
             keep_all_outputs_mask=keep_all_outputs_mask,
         )
 
-        best_hyp = self.asr_model.decoding.rnnt_decoder_predictions_tensor(
-            encoded, encoded_len, return_hypotheses=True, partial_hypotheses=previous_hypotheses
-        )
+        # the pipeline reads tokens, timestamps and confidences, so the per-step text of the hypotheses is skipped
+        with torch.inference_mode():
+            best_hyp = self.asr_model.decoding.decoding(
+                encoder_output=encoded, encoded_lengths=encoded_len, partial_hypotheses=previous_hypotheses
+            )[0]
         return best_hyp, new_context
 
     def malsd_stream_step(

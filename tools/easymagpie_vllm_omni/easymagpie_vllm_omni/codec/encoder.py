@@ -24,6 +24,7 @@ from easymagpie_vllm_omni.codec.encoder_config import EasyMagpieCodecEncoderConf
 from easymagpie_vllm_omni.codec.reference_speaker_encoder import EasyMagpieReferenceSpeakerEncoder
 from torch import nn
 from torch.nn import functional as F
+from transformers import PretrainedConfig
 
 
 def _mask_sequence(inputs: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
@@ -175,7 +176,7 @@ class DownSampleResidualBlock(nn.Module):
 
 
 class MultiResolutionSTFTEncoder(nn.Module):
-    def __init__(self, config: EasyMagpieCodecEncoderConfig) -> None:
+    def __init__(self, config: PretrainedConfig) -> None:
         super().__init__()
         n_fft, hop_length, win_length = config.resolutions[0]
         filters = config.resolution_filters[0]
@@ -237,6 +238,10 @@ class EasyMagpieCodecEncoder(nn.Module):
         super().__init__()
         self.config = config
         self.audio_encoder = MultiResolutionSTFTEncoder(config)
+        semantic_config = config.semantic_encoder
+        self.semantic_audio_encoder = None
+        if semantic_config is not None:
+            self.semantic_audio_encoder = MultiResolutionSTFTEncoder(semantic_config)
         self.reference_speaker_encoder = EasyMagpieReferenceSpeakerEncoder(
             n_layers=config.reference_speaker_encoder_n_layers,
             d_model=config.embedding_dim,
@@ -276,10 +281,28 @@ class EasyMagpieCodecEncoder(nn.Module):
         return _mask_sequence(indices, encoded_lens)
 
     def encode(self, audio: torch.Tensor, audio_lens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return unstacked target-FSQ codes shaped ``[B, 8, T]`` and their lengths."""
+        """Return unstacked target-FSQ codes and their lengths."""
         with _without_autocast(audio.device.type):
-            padded_audio, padded_lens = self._pad_audio(audio.float(), audio_lens.long())
+            audio_lens = audio_lens.long()
+            padded_audio, padded_lens = self._pad_audio(audio.float(), audio_lens)
             encoded, encoded_lens = self.audio_encoder(padded_audio, padded_lens)
+            if self.semantic_audio_encoder is not None:
+                try:
+                    from torchaudio.functional import resample
+                except ModuleNotFoundError as error:
+                    if error.name != "torchaudio":
+                        raise
+                    # Speech ships the same resampler for environments without TorchAudio.
+                    from nemo.collections.audio.parts.utils.transforms import resample
+
+                semantic_config = self.config.semantic_encoder
+                source_rate = self.config.sample_rate
+                semantic_lens = (audio_lens * semantic_config.sample_rate + source_rate - 1) // source_rate
+                semantic_padded_lens = padded_lens // self.config.samples_per_frame * semantic_config.samples_per_frame
+                semantic_audio = resample(padded_audio, source_rate, semantic_config.sample_rate)
+                semantic_audio = _mask_sequence(semantic_audio, semantic_lens)
+                semantic, _ = self.semantic_audio_encoder(semantic_audio, semantic_padded_lens)
+                encoded = torch.cat((semantic, encoded), dim=1)
             return self._quantize_and_repack(encoded.float(), encoded_lens), encoded_lens
 
     def stack_codes(self, codes: torch.Tensor, code_lens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

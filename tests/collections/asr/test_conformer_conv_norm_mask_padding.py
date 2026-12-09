@@ -311,12 +311,19 @@ class TestConformerConvolutionNormMaskPadding:
         """It uses the batch statistics in evaluation mode as well, so the mask applies there too."""
         _, module = self._modules()
         x = torch.randn(3, 40, 6, dtype=torch.float64)
-        module.batch_norm = torch.nn.BatchNorm1d(6, track_running_stats=False).double()
-        reference = copy.deepcopy(module)
-        pad_mask = torch.arange(40)[None, :] >= self.lengths[:, None]
-        packed = pack_encoder_output(x, self.lengths)
-        packed_out = reference.eval().forward_packed(packed.data, packed_slot_layout(packed, gap=3))
-        torch.testing.assert_close(module.eval()(x, pad_mask=pad_mask)[~pad_mask], packed_out)
+        for norm_class in (torch.nn.BatchNorm1d, torch.nn.SyncBatchNorm):
+            module.batch_norm = norm_class(6, track_running_stats=False).double()
+            torch.nn.init.normal_(module.batch_norm.bias)
+            reference = copy.deepcopy(module)
+            for lengths in (self.lengths, torch.tensor([0, 1, 0])):  # one frame as well, which BatchNorm1d refuses
+                pad_mask = torch.arange(40)[None, :] >= lengths[:, None]
+                packed = pack_encoder_output(x, lengths)
+                packed_out = reference.eval().forward_packed(packed.data, packed_slot_layout(packed, gap=3))
+                torch.testing.assert_close(module.eval()(x, pad_mask=pad_mask)[~pad_mask], packed_out)
+            # the one frame is normalized to the bias
+            assert packed_out.shape == (1, 6)
+            bias_frame = module.activation(module.batch_norm.bias)[None]
+            torch.testing.assert_close(packed_out, module._apply_pointwise(bias_frame, module.pointwise_conv2))
 
     @pytest.mark.unit
     def test_without_a_mask(self):

@@ -589,7 +589,8 @@ class ConformerConvolution(nn.Module):
         Batch normalization takes its statistics from the valid frames only.
         The padded forward includes the padded frames by default,
         which hold the bias and the boundary tails of the depthwise convolution,
-        so the two forms differ in training mode by the share of padding in the batch and agree in evaluation mode;
+        so the two forms differ where the batch statistics are used, by the share of padding in the batch,
+        and agree where the running statistics are used;
         with ``norm_mask_padding`` they agree in both modes.
         Instance and group normalization take the statistics of every utterance from its own frames,
         in both modes (see ``_utterance_norm_packed``),
@@ -597,7 +598,7 @@ class ConformerConvolution(nn.Module):
         the padded forward of a batch counts the padded frames of the shorter utterances into their statistics.
         Without any frame (a rank whose share of a batch is empty) the convolution is skipped
         and its parameters keep a zero gradient edge;
-        a single valid frame, which ``BatchNorm1d`` refuses to normalize in training mode,
+        a single valid frame, which ``BatchNorm1d`` refuses when it normalizes with batch statistics,
         is normalized to the bias (see ``masked_batch_norm``).
 
         Args:
@@ -632,7 +633,8 @@ class ConformerConvolution(nn.Module):
         # by the module, not by norm_type: the fused replacement swaps the module of a batch_norm type
         norm = self.batch_norm
         if isinstance(norm, MASKED_BATCH_NORM_TYPES):
-            if norm.training and (isinstance(norm, nn.SyncBatchNorm) or x.shape[0] <= 1):
+            batch_statistics = norm.training or norm.running_mean is None
+            if (norm.training and isinstance(norm, nn.SyncBatchNorm)) or (batch_statistics and x.shape[0] <= 1):
                 # one path in every process of a synchronized norm; torch refuses one frame and counts none
                 x = masked_batch_norm(norm, x, valid=None)
             else:

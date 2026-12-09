@@ -1,4 +1,5 @@
-# Copyright (c) 2020, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2020, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -13,10 +14,11 @@
 # limitations under the License.
 import logging
 from abc import ABC
-from typing import List, Optional
+from typing import Any, List, Optional
 
 import torch
 
+from nemo.collections.asr.parts.submodules.spectr_augment import SpecAugment
 from nemo.collections.common.parts.optional_cuda_graphs import WithOptionalCudaGraphs
 from nemo.core.classes import ModelPT
 from nemo.core.classes.common import PretrainedModelInfo
@@ -31,6 +33,9 @@ __all__ = ['ASRModel']
 
 
 class ASRModel(ModelPT, WithOptionalCudaGraphs, ABC):
+    # The SpecAugment modules with a mask schedule, collected when a training starts and fixed for it.
+    _mask_schedule_modules: tuple[SpecAugment, ...] = ()
+
     def multi_validation_epoch_end(self, outputs, dataloader_idx: int = 0):
         val_loss = {}
         tensorboard_logs = {}
@@ -181,11 +186,16 @@ class ASRModel(ModelPT, WithOptionalCudaGraphs, ABC):
         # check that self.decoding.decoding exists and is instance of WithOptionalCudaGraphs
         if isinstance(getattr(getattr(self, "decoding", None), "decoding", None), WithOptionalCudaGraphs):
             state_changed |= self.decoding.decoding.maybe_enable_cuda_graphs()
-        if state_changed:
-            logging.info(
-                f"CUDA graphs enabled for {type(self).__name__}::{type(self.decoding).__name__}::"
-                f"{type(self.decoding.decoding).__name__}"
-            )
+            if state_changed:
+                logging.info(
+                    f"CUDA graphs enabled for {type(self).__name__}::{type(self.decoding).__name__}::"
+                    f"{type(self.decoding.decoding).__name__}"
+                )
+        # streaming-encoder CUDA graphs (attached via encoder.set_streaming_cuda_graphs)
+        encoder_graphs = getattr(getattr(self, "encoder", None), "_stream_step_cuda_graphs", None)
+        if isinstance(encoder_graphs, WithOptionalCudaGraphs) and encoder_graphs.maybe_enable_cuda_graphs():
+            logging.info(f"CUDA graphs enabled for {type(self).__name__}::encoder streaming step")
+            state_changed = True
         return state_changed
 
     def disable_cuda_graphs(self) -> bool:
@@ -194,12 +204,32 @@ class ASRModel(ModelPT, WithOptionalCudaGraphs, ABC):
         # check that self.decoding.decoding exists and is instance of WithOptionalCudaGraphs
         if isinstance(getattr(getattr(self, "decoding", None), "decoding", None), WithOptionalCudaGraphs):
             state_changed = self.decoding.decoding.disable_cuda_graphs()
-        if state_changed:
-            logging.info(
-                f"CUDA graphs disabled for {type(self).__name__}::{type(self.decoding).__name__}::"
-                f"{type(self.decoding.decoding).__name__}"
-            )
+            if state_changed:
+                logging.info(
+                    f"CUDA graphs disabled for {type(self).__name__}::{type(self.decoding).__name__}::"
+                    f"{type(self.decoding.decoding).__name__}"
+                )
+        # streaming-encoder CUDA graphs (attached via encoder.set_streaming_cuda_graphs)
+        encoder_graphs = getattr(getattr(self, "encoder", None), "_stream_step_cuda_graphs", None)
+        if isinstance(encoder_graphs, WithOptionalCudaGraphs) and encoder_graphs.disable_cuda_graphs():
+            logging.info(f"CUDA graphs disabled for {type(self).__name__}::encoder streaming step")
+            state_changed = True
         return state_changed
+
+    def on_train_batch_start(self, batch: Any, batch_idx: int, unused: int = 0) -> Optional[int]:
+        """Give the trainer's global step to the SpecAugment modules that have a mask schedule."""
+        result = super().on_train_batch_start(batch, batch_idx, unused)
+        for module in self._mask_schedule_modules:
+            module.set_num_updates(self.trainer.global_step)
+        return result
+
+    def on_train_start(self) -> None:
+        """Collect the SpecAugment modules that have a mask schedule."""
+        super().on_train_start()
+        # Not at the epoch start: Lightning skips that hook when it resumes in the middle of an epoch.
+        self._mask_schedule_modules = tuple(
+            module for module in self.modules() if isinstance(module, SpecAugment) and module.schedule_step is not None
+        )
 
     def on_train_epoch_start(self) -> None:
         """

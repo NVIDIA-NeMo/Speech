@@ -1,4 +1,5 @@
-# Copyright (c) 2022, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -19,7 +20,6 @@ from abc import ABC, abstractmethod
 from typing import Dict, List, Optional, Union
 
 import einops
-import hydra
 import librosa
 import soundfile as sf
 import torch
@@ -32,14 +32,17 @@ from nemo.collections.asr.parts.preprocessing.segment import ChannelSelectorType
 from nemo.collections.audio.data import audio_to_audio_dataset
 from nemo.collections.audio.data.audio_to_audio_lhotse import LhotseAudioToTargetDataset
 from nemo.collections.audio.metrics.audio import AudioMetricWrapper
+from nemo.collections.audio.one_logger import AudioThroughputPolicy
 from nemo.collections.common.data.lhotse import get_lhotse_dataloader_from_config
 from nemo.core.classes import ModelPT
-from nemo.core.classes.common import PretrainedModelInfo
+from nemo.core.classes.common import PretrainedModelInfo, safe_instantiate
+from nemo.lightning.speech_throughput import register_throughput_policy
 from nemo.utils import logging, model_utils
 
 __all__ = ['AudioToAudioModel']
 
 
+@register_throughput_policy(AudioThroughputPolicy)
 class AudioToAudioModel(ModelPT, ABC):
     """Base class for audio-to-audio models.
 
@@ -121,7 +124,7 @@ class AudioToAudioModel(ModelPT, ABC):
                 cfg_channel = cfg_dict.pop('channel', None)
                 cfg_batch_averaging = cfg_dict.pop('metric_using_batch_averaging', None)
                 metrics_dataloader_idx[name] = AudioMetricWrapper(
-                    metric=hydra.utils.instantiate(cfg_dict),
+                    metric=safe_instantiate(cfg_dict),
                     channel=cfg_channel,
                     metric_using_batch_averaging=cfg_batch_averaging,
                 )

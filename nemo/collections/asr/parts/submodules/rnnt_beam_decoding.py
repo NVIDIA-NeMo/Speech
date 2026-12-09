@@ -1,4 +1,5 @@
-# Copyright (c) 2020, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2020, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -32,6 +33,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
+from omegaconf import DictConfig, OmegaConf
 from tqdm import tqdm
 
 from nemo.collections.asr.modules import rnnt_abstract
@@ -39,7 +41,7 @@ from nemo.collections.asr.parts.context_biasing import BoostingTreeModelConfig
 from nemo.collections.asr.parts.submodules.ngram_lm import DEFAULT_TOKEN_OFFSET, NGramGPULanguageModel
 from nemo.collections.asr.parts.submodules.rnnt_maes_batched_computer import ModifiedAESBatchedRNNTComputer
 from nemo.collections.asr.parts.submodules.rnnt_malsd_batched_computer import ModifiedALSDBatchedRNNTComputer
-from nemo.collections.asr.parts.utils.asr_confidence_utils import ConfidenceMethodMixin
+from nemo.collections.asr.parts.utils.asr_confidence_utils import ConfidenceMethodConfig, ConfidenceMethodMixin
 from nemo.collections.asr.parts.utils.batched_beam_decoding_utils import BlankLMScoreMode, PruningMode
 from nemo.collections.asr.parts.utils.rnnt_utils import (
     HATJointOutput,
@@ -277,6 +279,7 @@ class BeamRNNTInfer(Typing):
         blank_lm_score_mode: Optional[str] = "no_score",
         pruning_mode: Optional[str] = "early",
         allow_cuda_graphs: bool = False,
+        enable_per_stream_biasing: bool = False,
     ):
         self.decoder = decoder_model
         self.joint = joint_model
@@ -322,6 +325,12 @@ class BeamRNNTInfer(Typing):
             logging.warning(
                 f"""Cuda Graphs are not supported for the decoding strategy {self.search_algorithm}.
                                 Decoding will proceed without Cuda Graphs."""
+            )
+
+        if enable_per_stream_biasing:
+            logging.warning(
+                f"Per-stream biasing is not supported for the decoding strategy {self.search_algorithm}. "
+                "Use `malsd_batch` beam search instead."
             )
 
         strategies = ["default", "tsd", "alsd", "maes", "nsc"]
@@ -1530,6 +1539,7 @@ class BeamBatchedRNNTInfer(Typing, ConfidenceMethodMixin, WithOptionalCudaGraphs
         return {
             "encoder_output": NeuralType(('B', 'D', 'T'), AcousticEncodedRepresentation()),
             "encoded_lengths": NeuralType(tuple('B'), LengthsType()),
+            "multi_biasing_ids": NeuralType(tuple('B'), optional=True),
             "partial_hypotheses": [NeuralType(elements_type=HypothesisType(), optional=True)],  # must always be last
         }
 
@@ -1552,6 +1562,9 @@ class BeamBatchedRNNTInfer(Typing, ConfidenceMethodMixin, WithOptionalCudaGraphs
         pruning_mode: Optional[str | PruningMode] = PruningMode.LATE,
         allow_cuda_graphs: Optional[bool] = True,
         return_best_hypothesis: Optional[str] = True,
+        enable_per_stream_biasing: bool = False,
+        preserve_step_confidence: bool = False,
+        confidence_method_cfg: Optional[DictConfig] = None,
     ):
         """
         Init method.
@@ -1583,6 +1596,9 @@ class BeamBatchedRNNTInfer(Typing, ConfidenceMethodMixin, WithOptionalCudaGraphs
             pruning_mode: mode for pruning hypotheses with LM
             allow_cuda_graphs: whether to allow CUDA graphs
             return_best_hypothesis: whether to return the best hypothesis or N-best hypotheses
+            enable_per_stream_biasing: whether to enable per-stream biasing via multi-boosting tree
+            preserve_step_confidence: if step confidence should be preserved in beam hypotheses
+            confidence_method_cfg: config for the confidence estimation method
         """
 
         super().__init__()
@@ -1600,6 +1616,12 @@ class BeamBatchedRNNTInfer(Typing, ConfidenceMethodMixin, WithOptionalCudaGraphs
         self.max_symbols = max_symbols_per_step
         self.preserve_alignments = preserve_alignments
 
+        if enable_per_stream_biasing and search_type == "maes_batch":
+            logging.warning(
+                "Per-stream biasing is not supported with `maes_batch` decoding; use `malsd_batch` instead. "
+                "Ignoring `enable_per_stream_biasing`."
+            )
+
         if search_type == "malsd_batch":
             # Depending on availability of `blank_as_pad` support
             # switch between more efficient batch decoding technique
@@ -1615,6 +1637,9 @@ class BeamBatchedRNNTInfer(Typing, ConfidenceMethodMixin, WithOptionalCudaGraphs
                 blank_lm_score_mode=blank_lm_score_mode,
                 pruning_mode=pruning_mode,
                 allow_cuda_graphs=allow_cuda_graphs,
+                enable_per_stream_biasing=enable_per_stream_biasing,
+                preserve_step_confidence=preserve_step_confidence,
+                confidence_method_cfg=confidence_method_cfg,
             )
         elif search_type == "maes_batch":
             self.decoding_computer = ModifiedAESBatchedRNNTComputer(
@@ -1659,6 +1684,7 @@ class BeamBatchedRNNTInfer(Typing, ConfidenceMethodMixin, WithOptionalCudaGraphs
         encoder_output: torch.Tensor,
         encoded_lengths: torch.Tensor,
         partial_hypotheses: Optional[list[Hypothesis]] = None,
+        multi_biasing_ids: Optional[torch.Tensor] = None,
     ) -> Tuple[list[Hypothesis] | List[NBestHypotheses]]:
         """Returns a list of hypotheses given an input batch of the encoder hidden embedding.
         Output token is generated auto-regressively.
@@ -1667,6 +1693,7 @@ class BeamBatchedRNNTInfer(Typing, ConfidenceMethodMixin, WithOptionalCudaGraphs
             encoder_output: A tensor of size (batch, features, timesteps).
             encoded_lengths: list of int representing the length of each sequence
                 output sequence.
+            multi_biasing_ids: Model IDs for per-stream biasing [batch_size].
 
         Returns:
             Tuple of a list of hypotheses for each batch. Each hypothesis contains
@@ -1689,7 +1716,12 @@ class BeamBatchedRNNTInfer(Typing, ConfidenceMethodMixin, WithOptionalCudaGraphs
             self.joint.eval()
 
             inseq = encoder_output  # [B, T, D]
-            batched_beam_hyps, _ = self.decoding_computer(x=inseq, out_len=logitlen)
+            if isinstance(self.decoding_computer, ModifiedALSDBatchedRNNTComputer):
+                batched_beam_hyps, _ = self.decoding_computer(
+                    x=inseq, out_len=logitlen, multi_biasing_ids=multi_biasing_ids
+                )
+            else:
+                batched_beam_hyps, _ = self.decoding_computer(x=inseq, out_len=logitlen)
 
             batch_size = encoder_output.shape[0]
             if self.return_best_hypothesis:
@@ -1712,6 +1744,8 @@ class BeamRNNTInferConfig:
     beam_size: int
     search_type: str = 'default'
     score_norm: bool = True
+    # Streaming only: GNMT length-norm exponent for beam ranking at EOU; None = offline-style score / (length + 1).
+    length_norm_power: Optional[float] = None
     return_best_hypothesis: bool = True
     tsd_max_sym_exp_per_step: Optional[int] = 50
     alsd_max_target_len: float = 1.0
@@ -1734,3 +1768,15 @@ class BeamRNNTInferConfig:
     blank_lm_score_mode: Optional[str | BlankLMScoreMode] = BlankLMScoreMode.LM_WEIGHTED_FULL
     pruning_mode: Optional[str | PruningMode] = PruningMode.LATE
     allow_cuda_graphs: Optional[bool] = True
+    enable_per_stream_biasing: bool = False
+    preserve_frame_confidence: bool = False
+    tdt_include_duration_confidence: bool = False
+    confidence_method_cfg: Optional[ConfidenceMethodConfig] = field(default_factory=ConfidenceMethodConfig)
+
+    def __post_init__(self):
+        # OmegaConf.structured ensures that post_init check is always executed
+        self.confidence_method_cfg = OmegaConf.structured(
+            self.confidence_method_cfg
+            if isinstance(self.confidence_method_cfg, ConfidenceMethodConfig)
+            else ConfidenceMethodConfig(**self.confidence_method_cfg)
+        )

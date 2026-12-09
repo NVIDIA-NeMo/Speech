@@ -1,4 +1,5 @@
-# Copyright (c) 2020, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2020, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -16,14 +17,12 @@ import itertools
 import os
 import tempfile
 from collections import Counter
-from math import ceil
 from typing import Dict, List, Optional, Union
 
 import librosa
 import numpy as np
 import soundfile as sf
 import torch
-from hydra.utils import instantiate
 from lightning.pytorch import Trainer
 from omegaconf import DictConfig, OmegaConf, open_dict
 from sklearn.metrics import roc_curve
@@ -47,7 +46,7 @@ from nemo.collections.asr.parts.preprocessing.perturb import process_augmentatio
 from nemo.collections.common.metrics import TopKClassificationAccuracy
 from nemo.collections.common.parts.preprocessing.collections import ASRSpeechLabel
 from nemo.core.classes import ModelPT
-from nemo.core.classes.common import PretrainedModelInfo
+from nemo.core.classes.common import PretrainedModelInfo, safe_instantiate
 from nemo.core.neural_types import *
 from nemo.utils import logging
 
@@ -154,16 +153,16 @@ class EncDecSpeakerLabelModel(ModelPT, ExportableEncDecModel, VerificationMixin)
                 cfg_eval_loss.weight = None
 
             # May need a general check for arguments of loss
-            self.loss = instantiate(cfg.loss)
-            self.eval_loss = instantiate(cfg_eval_loss)
+            self.loss = safe_instantiate(cfg.loss)
+            self.eval_loss = safe_instantiate(cfg_eval_loss)
 
         else:
             tmp_loss_cfg = OmegaConf.create(
                 {"_target_": "nemo.collections.common.losses.cross_entropy.CrossEntropyLoss"}
             )
 
-            self.loss = instantiate(tmp_loss_cfg)
-            self.eval_loss = instantiate(tmp_loss_cfg)
+            self.loss = safe_instantiate(tmp_loss_cfg)
+            self.eval_loss = safe_instantiate(tmp_loss_cfg)
 
         self._accuracy = TopKClassificationAccuracy(top_k=[1])
 
@@ -293,27 +292,7 @@ class EncDecSpeakerLabelModel(ModelPT, ExportableEncDecModel, VerificationMixin)
         if 'shuffle' not in train_data_layer_config:
             train_data_layer_config['shuffle'] = True
         self._train_dl = self.__setup_dataloader_from_config(config=train_data_layer_config)
-        # Need to set this because if using an IterableDataset, the length of the dataloader is the total number
-        # of samples rather than the number of batches, and this messes up the tqdm progress bar.
-        # So we set the number of steps manually (to the correct number) to fix this.
-        if (
-            self._train_dl is not None
-            and hasattr(self._train_dl, 'dataset')
-            and isinstance(self._train_dl.dataset, torch.utils.data.IterableDataset)
-        ):
-            # We also need to check if limit_train_batches is already set.
-            # If it's an int, we assume that the user has set it to something sane, i.e. <= # training batches,
-            # and don't change it. Otherwise, adjust batches accordingly if it's a float (including 1.0).
-            if self._trainer is not None and isinstance(self._trainer.limit_train_batches, float):
-                self._trainer.limit_train_batches = int(
-                    self._trainer.limit_train_batches
-                    * ceil((len(self._train_dl.dataset) / self.world_size) / train_data_layer_config['batch_size'])
-                )
-            elif self._trainer is None:
-                logging.warning(
-                    "Model Trainer was not set before constructing the dataset, incorrect number of "
-                    "training batches will be used. Please set the trainer and rebuild the dataset."
-                )
+        self._set_limit_batches_for_iterable_dataset(self._train_dl, train_data_layer_config.get('batch_size'))
 
     def setup_validation_data(self, val_data_layer_config: Optional[Union[DictConfig, Dict]]):
         if val_data_layer_config.get("is_audio_pair", False):
@@ -766,8 +745,14 @@ class EncDecSpeakerLabelModel(ModelPT, ExportableEncDecModel, VerificationMixin)
         X = embs1.unsqueeze(dim=1)
         Y = embs2.unsqueeze(dim=2)
         # Score
-        similarity_scores = torch.matmul(X, Y).squeeze() / (
-            (torch.matmul(X, X.permute(0, 2, 1)).squeeze() * torch.matmul(Y.permute(0, 2, 1), Y).squeeze()) ** 0.5
+        # NOTE: squeeze only the trailing two singleton dims (not a bare .squeeze()), so a batch of
+        # exactly one pair keeps its batch dimension instead of collapsing to a 0-d scalar.
+        similarity_scores = torch.matmul(X, Y).squeeze(-1).squeeze(-1) / (
+            (
+                torch.matmul(X, X.permute(0, 2, 1)).squeeze(-1).squeeze(-1)
+                * torch.matmul(Y.permute(0, 2, 1), Y).squeeze(-1).squeeze(-1)
+            )
+            ** 0.5
         )
         similarity_scores = (similarity_scores + 1) / 2
 

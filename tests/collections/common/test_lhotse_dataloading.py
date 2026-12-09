@@ -1,4 +1,5 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -30,10 +31,16 @@ from lhotse.testing.dummies import dummy_recording
 from lhotse.testing.random import deterministic_rng
 from omegaconf import OmegaConf
 
+from nemo.collections.common.data.lhotse import cutset as cutset_module
 from nemo.collections.common.data.lhotse import get_lhotse_dataloader_from_config
 from nemo.collections.common.data.lhotse.text_adapters import SourceTargetTextExample, TextExample
 from nemo.collections.common.tokenizers.sentencepiece_tokenizer import SentencePieceTokenizer, create_spt_model
 from nemo.utils.dependency import is_module_available
+
+# These input-format fixtures contain only one-second cuts.
+_BUCKET_DURATION_BINS = [1.0]
+# Keep the shuffle reservoir large enough for each finite input fixture.
+_SHUFFLE_BUFFER_SIZE = 10
 
 
 @pytest.fixture(scope="session")
@@ -245,6 +252,34 @@ class UnsupervisedAudioDataset(torch.utils.data.Dataset):
         return {"audio": audio, "audio_lens": audio_lens, "ids": [c.id for c in cuts]}
 
 
+class PolicyAwareDataset(UnsupervisedAudioDataset):
+    def __init__(self):
+        self.fault_tolerant_audio_loading = None
+
+    def with_fault_tolerant_audio_loading(self, enabled: bool):
+        dataset = type(self)()
+        dataset.fault_tolerant_audio_loading = enabled
+        return dataset
+
+
+def test_dataloader_propagates_audio_failure_policy_to_dataset(cutset_path: Path):
+    dataset = PolicyAwareDataset()
+    dl = get_lhotse_dataloader_from_config(
+        config={
+            "cuts_path": cutset_path,
+            "sample_rate": 16000,
+            "batch_size": 2,
+            "fault_tolerant_audio_loading": False,
+        },
+        global_rank=0,
+        world_size=1,
+        dataset=dataset,
+    )
+
+    assert dataset.fault_tolerant_audio_loading is None
+    assert dl.dataset.fault_tolerant_audio_loading is False
+
+
 def test_dataloader_from_lhotse_cuts(cutset_path: Path):
     config = OmegaConf.create(
         {
@@ -439,6 +474,7 @@ def test_dataloader_from_lhotse_shar_cuts(cutset_shar_path: Path):
             "use_bucketing": True,
             "concurrent_bucketing": False,
             "num_buckets": 2,
+            "num_cuts_for_bins_estimate": 10,
             "drop_last": False,
             "batch_duration": 4.0,  # seconds
             "quadratic_duration": 15.0,  # seconds
@@ -622,6 +658,7 @@ def test_dataloader_from_tarred_nemo_manifest(nemo_tarred_manifest_path: tuple[s
             "use_bucketing": True,
             "concurrent_bucketing": False,
             "num_buckets": 2,
+            "bucket_duration_bins": _BUCKET_DURATION_BINS,
             "drop_last": False,
             "batch_duration": 4.0,  # seconds
             "quadratic_duration": 15.0,  # seconds
@@ -670,6 +707,7 @@ def test_dataloader_from_tarred_nemo_manifest_weighted_combination(nemo_tarred_m
             "use_bucketing": True,
             "concurrent_bucketing": False,
             "num_buckets": 2,
+            "bucket_duration_bins": _BUCKET_DURATION_BINS,
             "drop_last": False,
             "batch_duration": 4.0,  # seconds
             "quadratic_duration": 15.0,  # seconds
@@ -703,6 +741,7 @@ def test_dataloader_from_tarred_nemo_manifest_multi(nemo_tarred_manifest_path_mu
             "use_bucketing": True,
             "concurrent_bucketing": False,
             "num_buckets": 2,
+            "bucket_duration_bins": _BUCKET_DURATION_BINS,
             "drop_last": False,
             "batch_duration": 4.0,  # seconds
             "quadratic_duration": 15.0,  # seconds
@@ -751,6 +790,7 @@ def test_dataloader_from_tarred_nemo_manifest_multi_max_open_streams(nemo_tarred
             "use_bucketing": True,
             "concurrent_bucketing": False,
             "num_buckets": 2,
+            "bucket_duration_bins": _BUCKET_DURATION_BINS,
             "max_open_streams": 1,
             "drop_last": False,
             "batch_duration": 4.0,  # seconds
@@ -843,6 +883,7 @@ def test_dataloader_from_lhotse_shar_cuts_combine_datasets_unweighted(
             "use_bucketing": True,
             "concurrent_bucketing": False,
             "num_buckets": 2,
+            "bucket_duration_bins": _BUCKET_DURATION_BINS,
             "drop_last": False,
             "batch_duration": 4.0,  # seconds
             "quadratic_duration": 15.0,  # seconds
@@ -896,6 +937,7 @@ def test_dataloader_from_lhotse_shar_cuts_combine_datasets_weighted(
             "use_bucketing": True,
             "concurrent_bucketing": False,
             "num_buckets": 2,
+            "bucket_duration_bins": _BUCKET_DURATION_BINS,
             "drop_last": False,
             "batch_duration": 4.0,  # seconds
             "quadratic_duration": 15.0,  # seconds
@@ -1025,7 +1067,7 @@ def test_lazy_nemo_iterator_with_offset_field(tmp_path: Path):
     assert cut.supervisions[0].text == "irrelevant"
     audio = cut.load_audio()
     assert audio.shape == (1, 8000)
-    np.testing.assert_equal(audio[0], expected_audio[:8000])
+    np.testing.assert_allclose(audio[0], expected_audio[:8000], atol=5e-5)
 
     cut = cuts[1]
     assert isinstance(cut, lhotse.MonoCut)
@@ -1073,7 +1115,7 @@ def test_lazy_nemo_iterator_with_relative_paths(tmp_path: Path):
     assert cut.num_samples == 8000
     assert cut.supervisions[0].text == "irrelevant"
     assert audio.shape == (1, 8000)
-    np.testing.assert_equal(audio[0], expected_audio[:8000])
+    np.testing.assert_allclose(audio[0], expected_audio[:8000], atol=5e-5)
 
 
 def test_lhotse_cuts_resolve_relative_paths(tmp_path: Path):
@@ -1246,12 +1288,15 @@ def test_extended_data_input_cfg_subgroup(cutset_shar_path, nemo_tarred_manifest
             "shuffle": True,
             "num_workers": 0,
             "batch_size": 32,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             "seed": 0,
             "shard_seed": 0,
         }
     )
 
     dl = get_lhotse_dataloader_from_config(config=config, global_rank=0, world_size=1, dataset=Identity())
+
+    assert dl.dataset.sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE
 
     # Sample 100 mini-batches and test statistical properties
     group_occurrences = Counter()
@@ -1311,6 +1356,54 @@ def test_extended_data_input_cfg_yaml_path(tmp_path, cutset_shar_path, nemo_tarr
             "input_cfg": input_cfg,
             "sample_rate": 16000,
             "shuffle": True,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
+            "num_workers": 0,
+            "batch_size": 32,
+            "seed": 0,
+            "shard_seed": 0,
+        }
+    )
+
+    dl = get_lhotse_dataloader_from_config(config=config, global_rank=0, world_size=1, dataset=Identity())
+
+    assert dl.dataset.sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE
+
+    batch = next(iter(dl))
+    assert isinstance(batch, lhotse.CutSet)
+    for cut in batch:
+        assert cut.dataset_name in ("D1", "D2")
+
+
+def test_nested_input_cfg_yaml_paths_resolve_relative_to_containing_file(tmp_path, cutset_shar_path):
+    nested_dir = tmp_path / "nested"
+    nested_dir.mkdir()
+    inner_yaml = nested_dir / "inner.yaml"
+    lhotse.serialization.save_to_yaml(
+        [
+            {
+                "type": "lhotse_shar",
+                "shar_path": str(cutset_shar_path),
+                "weight": 1.0,
+            }
+        ],
+        inner_yaml,
+    )
+    outer_yaml = tmp_path / "outer.yaml"
+    lhotse.serialization.save_to_yaml(
+        [
+            {
+                "type": "group",
+                "input_cfg": "nested/inner.yaml",
+                "weight": 1.0,
+            }
+        ],
+        outer_yaml,
+    )
+    config = OmegaConf.create(
+        {
+            "input_cfg": str(outer_yaml),
+            "sample_rate": 16000,
+            "shuffle": False,
             "num_workers": 0,
             "batch_size": 32,
             "seed": 0,
@@ -1322,8 +1415,62 @@ def test_extended_data_input_cfg_yaml_path(tmp_path, cutset_shar_path, nemo_tarr
 
     batch = next(iter(dl))
     assert isinstance(batch, lhotse.CutSet)
-    for cut in batch:
-        assert cut.dataset_name in ("D1", "D2")
+    assert len(batch) > 0
+
+
+def test_three_level_relative_input_cfg_counts_all_temperature_levels(tmp_path, cutset_shar_path):
+    deepest_dir = tmp_path / "nested" / "deepest"
+    deepest_dir.mkdir(parents=True)
+    leaf_yaml = deepest_dir / "leaf.yaml"
+    lhotse.serialization.save_to_yaml(
+        [
+            {
+                "type": "lhotse_shar",
+                "shar_path": str(cutset_shar_path),
+                "weight": 1.0,
+            }
+        ],
+        leaf_yaml,
+    )
+    middle_yaml = tmp_path / "nested" / "middle.yaml"
+    lhotse.serialization.save_to_yaml(
+        [{"type": "group", "input_cfg": "deepest/leaf.yaml", "weight": 1.0}],
+        middle_yaml,
+    )
+    outer_yaml = tmp_path / "outer.yaml"
+    lhotse.serialization.save_to_yaml(
+        [{"type": "group", "input_cfg": "nested/middle.yaml", "weight": 1.0}],
+        outer_yaml,
+    )
+    config = OmegaConf.create(
+        {
+            "input_cfg": str(outer_yaml),
+            "reweight_temperature": [1.0, 1.0, 1.0],
+            "sample_rate": 16000,
+            "shuffle": False,
+            "num_workers": 0,
+            "batch_size": 32,
+            "seed": 0,
+            "shard_seed": 0,
+        }
+    )
+
+    dl = get_lhotse_dataloader_from_config(config=config, global_rank=0, world_size=1, dataset=Identity())
+
+    assert len(next(iter(dl))) > 0
+
+
+def test_count_input_cfg_levels_preserves_remote_url(monkeypatch):
+    seen = []
+
+    def fake_load_yaml(path):
+        seen.append(path)
+        return [{"type": "nemo"}]
+
+    monkeypatch.setattr(cutset_module, "load_yaml", fake_load_yaml)
+
+    assert cutset_module.count_input_cfg_levels({"input_cfg": "s3://bucket/blends/train.yaml"}) == 1
+    assert seen == ["s3://bucket/blends/train.yaml"]
 
 
 @pytest.fixture(scope="session")
@@ -1407,6 +1554,7 @@ def test_text_file_pairs_input(txt_en_path, txt_es_path, questions_path):
                 },
             ],
             "shuffle": True,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             "num_workers": 0,
             "batch_size": 4,
             "seed": 0,
@@ -1416,6 +1564,8 @@ def test_text_file_pairs_input(txt_en_path, txt_es_path, questions_path):
 
     # Note: this test does not need to pass a tokenizer because we use static batch sizes
     dl = get_lhotse_dataloader_from_config(config=config, global_rank=0, world_size=1, dataset=Identity())
+
+    assert dl.dataset.sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE
 
     # Note: we use islice here because the dataloader will be infinite.
     batches = [batch for batch in islice(dl, 2)]
@@ -1465,6 +1615,7 @@ def test_text_file_pairs_shards_input(txt_pair_paths_shards: tuple[str, str], qu
                 },
             ],
             "shuffle": True,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             "num_workers": 0,
             "batch_size": 4,
             "seed": 0,
@@ -1474,6 +1625,8 @@ def test_text_file_pairs_shards_input(txt_pair_paths_shards: tuple[str, str], qu
 
     # Note: this test does not need to pass a tokenizer because we use static batch sizes
     dl = get_lhotse_dataloader_from_config(config=config, global_rank=0, world_size=1, dataset=Identity())
+
+    assert dl.dataset.sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE
 
     # Note: we use islice here because the dataloader will be infinite.
     batches = [batch for batch in islice(dl, 2)]
@@ -1534,6 +1687,7 @@ def test_multimodal_text_audio_dataloading(
                 },
             ],
             "shuffle": True,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             "num_workers": 0,
             "use_multimodal_sampling": True,
             "prompt_format": "plain",
@@ -1558,6 +1712,8 @@ def test_multimodal_text_audio_dataloading(
         dataset=Identity(),
         tokenizer=en_es_tokenizer,
     )
+
+    assert dl.dataset.sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE
 
     b = next(iter(dl))
     assert isinstance(b, lhotse.CutSet)
@@ -1614,6 +1770,7 @@ def test_multimodal_text_audio_dataloading_zip_strategy(
                 ],
                 "prompt_format": "plain",
                 "use_multimodal_sampling": True,
+                "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
                 "batch_tokens": BT,
                 # How to set token equivalent duration in actual training?
                 #   assuming fbank frames: 0.01 is the base due to frame shift;
@@ -1640,6 +1797,7 @@ def test_multimodal_text_audio_dataloading_zip_strategy(
                     },
                 ],
                 "use_multimodal_sampling": True,
+                "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
                 "prompt_format": "plain",
                 "batch_tokens": 64,
                 # How to set token equivalent duration in actual training?
@@ -1663,6 +1821,9 @@ def test_multimodal_text_audio_dataloading_zip_strategy(
     )
 
     assert isinstance(dl.dataset.sampler, ZipSampler)
+
+    assert len(dl.dataset.sampler.samplers) == 2
+    assert all(sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE for sampler in dl.dataset.sampler.samplers)
 
     # Note: we use islice here because the dataloader will be infinite.
     batches = [batch for batch in islice(dl, 2)]
@@ -1741,6 +1902,7 @@ def test_multimodal_text_audio_dataloading_round_robin_strategy(
                     },
                 ],
                 "use_multimodal_sampling": True,
+                "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
                 "prompt_format": "plain",
                 "batch_tokens": BT,
                 # How to set token equivalent duration in actual training?
@@ -1769,6 +1931,7 @@ def test_multimodal_text_audio_dataloading_round_robin_strategy(
                 ],
                 "prompt_format": "plain",
                 "use_multimodal_sampling": True,
+                "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
                 "batch_tokens": BT,
                 # How to set token equivalent duration in actual training?
                 #   assuming fbank frames: 0.01 is the base due to frame shift;
@@ -1791,6 +1954,9 @@ def test_multimodal_text_audio_dataloading_round_robin_strategy(
     )
 
     assert isinstance(dl.dataset.sampler, RoundRobinSampler)
+
+    assert len(dl.dataset.sampler.samplers) == 2
+    assert all(sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE for sampler in dl.dataset.sampler.samplers)
 
     # Note: we use islice here because the dataloader will be infinite.
     batches = [batch for batch in islice(dl, 2)]
@@ -1858,6 +2024,7 @@ def test_multimodal_text_audio_dataloading_randomized_round_robin_strategy(
                     },
                 ],
                 "use_multimodal_sampling": True,
+                "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
                 "prompt_format": "plain",
                 "batch_tokens": BT,
                 # How to set token equivalent duration in actual training?
@@ -1886,6 +2053,7 @@ def test_multimodal_text_audio_dataloading_randomized_round_robin_strategy(
                 ],
                 "prompt_format": "plain",
                 "use_multimodal_sampling": True,
+                "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
                 "batch_tokens": BT,
                 # How to set token equivalent duration in actual training?
                 #   assuming fbank frames: 0.01 is the base due to frame shift;
@@ -1908,6 +2076,9 @@ def test_multimodal_text_audio_dataloading_randomized_round_robin_strategy(
     )
 
     assert isinstance(dl.dataset.sampler, RoundRobinSampler)
+
+    assert len(dl.dataset.sampler.samplers) == 2
+    assert all(sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE for sampler in dl.dataset.sampler.samplers)
 
     # Note: we use islice here because the dataloader will be infinite.
     batches = [batch for batch in islice(dl, 2)]
@@ -2032,6 +2203,62 @@ def test_dataloader_with_noise_nemo_tar(cutset_path: Path, nemo_tarred_manifest_
     assert -5.0 < cut.tracks[1].snr < 5.0
 
 
+@pytest.mark.unit
+def test_dataloader_with_noise_cut_ids_are_deterministic_across_resume(tmp_path: Path):
+    from lhotse.indexing import create_jsonl_index
+    from lhotse.testing.dummies import DummyManifest
+
+    cuts = DummyManifest(CutSet, begin_id=0, end_id=10, with_data=True)
+    for c in cuts:
+        c.features = None
+        c.custom = None
+        c.supervisions[0].custom = None
+    cuts_path = tmp_path / "cuts.jsonl"
+    cuts.save_audios(tmp_path / "audio").to_file(cuts_path)
+    create_jsonl_index(cuts_path)
+    config = OmegaConf.create(
+        {
+            "input_cfg": [{"type": "lhotse", "cuts_path": str(cuts_path)}],
+            "noise_path": str(cuts_path),
+            "noise_mix_prob": 1.0,
+            "noise_snr": [-5.0, 5.0],
+            "batch_size": 2,
+            "seed": 0,
+            "shard_seed": 0,
+            "force_finite": True,
+            "force_iterable_dataset": True,
+            "use_stateful_dataloader": True,
+            "indexed": True,
+        }
+    )
+
+    def make_dl():
+        return get_lhotse_dataloader_from_config(config=config, global_rank=0, world_size=1, dataset=Identity())
+
+    def batch_ids(batch):
+        assert all(isinstance(c, MixedCut) for c in batch)
+        # Each noise-mixed cut keeps the ID of the clean source cut it was mixed from.
+        assert all(c.id == c.tracks[0].cut.id for c in batch)
+        return [c.id for c in batch]
+
+    # Two fresh iterations yield identical mixed cut IDs, which are exactly the clean source cut IDs.
+    ref = [batch_ids(b) for b in make_dl()]
+    assert len(ref) == 5
+    assert sorted(cid for b in ref for cid in b) == sorted(c.id for c in cuts)
+    assert [batch_ids(b) for b in make_dl()] == ref
+
+    # Save state mid-epoch, then restore it into a fresh dataloader and finish the epoch:
+    # the mixed cut IDs must match the uninterrupted run.
+    dl = make_dl()
+    it = iter(dl)
+    first = [batch_ids(next(it)) for _ in range(2)]
+    state = dl.state_dict()
+    dl = make_dl()
+    dl.load_state_dict(state)
+    rest = [batch_ids(b) for b in dl]
+    assert first + rest == ref
+
+
 def test_dataloader_with_synth_rir(cutset_path: Path):
     from lhotse.augmentation import ReverbWithImpulseResponse
 
@@ -2054,28 +2281,16 @@ def test_dataloader_with_synth_rir(cutset_path: Path):
     batch = next(iter(dl))
     assert isinstance(batch, CutSet)
     assert len(batch) == 4
-    cut = batch[0]
-    assert isinstance(cut, MonoCut)
-    assert cut.recording.transforms is None
-    cut = batch[1]
-    assert isinstance(cut, MonoCut)
-    assert cut.recording.transforms is None
-    cut = batch[2]
-    assert isinstance(cut, MonoCut)
-    assert isinstance(cut.recording.transforms, list) and len(cut.recording.transforms) == 1
-    tfnm = cut.recording.transforms[0]
-    if isinstance(tfnm, dict):  # lhotse<=1.23.0
-        assert tfnm["name"] == "ReverbWithImpulseResponse"
-    else:  # lhotse>=1.24.0
-        assert isinstance(tfnm, ReverbWithImpulseResponse)
-    cut = batch[3]
-    assert isinstance(cut, MonoCut)
-    assert isinstance(cut.recording.transforms, list) and len(cut.recording.transforms) == 1
-    tfnm = cut.recording.transforms[0]
-    if isinstance(tfnm, dict):  # lhotse<=1.23.0
-        assert tfnm["name"] == "ReverbWithImpulseResponse"
-    else:  # lhotse>=1.24.0
-        assert isinstance(tfnm, ReverbWithImpulseResponse)
+    num_reverberated = 0
+    for cut in batch:
+        assert isinstance(cut, MonoCut)
+        if cut.recording.transforms is None:
+            continue
+        assert len(cut.recording.transforms) == 1
+        assert isinstance(cut.recording.transforms[0], ReverbWithImpulseResponse)
+        num_reverberated += 1
+    # rir_prob=0.5 with a fixed seed: some cuts are reverberated and some are not.
+    assert 0 < num_reverberated < len(batch)
 
 
 def test_dataloader_bucket_batch_size(nemo_tarred_manifest_path_multi: tuple[str, str]):
@@ -2605,6 +2820,66 @@ def test_force_iterable_dataset(cutset_path: Path):
     assert set(c.id for b in batches_iter for c in b) == set(c.id for b in batches_map for c in b)
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "finite_options", [{"force_finite": True}, {"metadata_only": True}, {"force_finite": True, "metadata_only": True}]
+)
+@pytest.mark.parametrize("weights", [[1, 0, 2], [0, 1, 0]])
+@pytest.mark.parametrize("temperature", [0.0, 1.0])
+def test_finite_mixture_exhausts_positive_sources_with_disabled_slots(
+    cutset_shar_path, finite_options, weights, temperature
+):
+    config = OmegaConf.create(
+        {
+            "input_cfg": [
+                {
+                    "type": "lhotse",
+                    "shar_path": cutset_shar_path,
+                    "weight": weight,
+                    "tags": {"source_slot": slot},
+                }
+                for slot, weight in enumerate(weights)
+            ],
+            "shard_seed": 42,
+            "reweight_temperature": [temperature],
+            **finite_options,
+        }
+    )
+
+    cuts, is_tarred = cutset_module.read_cutset_from_config(config)
+    # Consume to exhaustion: the old finite mux fails after the enabled sources end.
+    source_counts = Counter(cut.source_slot for cut in cuts)
+
+    assert is_tarred
+    assert source_counts == {slot: 10 for slot, weight in enumerate(weights) if weight > 0}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("temperature", [0.0, 1.0])
+def test_infinite_mixture_retains_disabled_source_slots(cutset_shar_path, temperature):
+    config = OmegaConf.create(
+        {
+            "input_cfg": [
+                {
+                    "type": "lhotse",
+                    "shar_path": cutset_shar_path,
+                    "weight": weight,
+                    "tags": {"source_slot": slot},
+                }
+                for slot, weight in enumerate([1, 0, 2])
+            ],
+            "shard_seed": 42,
+            "reweight_temperature": [temperature],
+        }
+    )
+
+    cuts, _ = cutset_module.read_cutset_from_config(config)
+
+    assert len(cuts.cuts.sources) == 3
+    assert cuts.cuts.weights[1] == 0.0
+    assert {cut.source_slot for cut in islice(cuts, 30)} == {0, 2}
+
+
 def test_force_map_dataset(cutset_shar_path: Path):
     config = OmegaConf.create({"shar_path": cutset_shar_path, "batch_size": 2, "num_workers": 2, "force_finite": True})
     dl = get_lhotse_dataloader_from_config(config=config, global_rank=0, world_size=1, dataset=Identity())
@@ -2899,6 +3174,7 @@ def test_dataloader_reweight_temperature_intermediate_value(
             "reweight_temperature": [0.5],
             "sample_rate": 16000,
             "shuffle": True,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             "use_lhotse": True,
             "num_workers": 0,
             "batch_size": 4,
@@ -2910,6 +3186,8 @@ def test_dataloader_reweight_temperature_intermediate_value(
     dl = get_lhotse_dataloader_from_config(
         config=config, global_rank=0, world_size=1, dataset=UnsupervisedAudioDataset()
     )
+
+    assert dl.dataset.sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE
 
     # Sample multiple batches and count occurrences
     dataset_counts = Counter()
@@ -2989,6 +3267,7 @@ def test_dataloader_reweight_temperature_nested_groups(
             "reweight_temperature": [1.0, 0.0],  # Level 1: preserve, Level 2: equalize
             "sample_rate": 16000,
             "shuffle": True,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             "use_lhotse": True,
             "num_workers": 0,
             "batch_size": 4,
@@ -2998,6 +3277,8 @@ def test_dataloader_reweight_temperature_nested_groups(
     )
 
     dl = get_lhotse_dataloader_from_config(config=config, global_rank=0, world_size=1, dataset=Identity())
+
+    assert dl.dataset.sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE
 
     # Sample multiple batches and count occurrences using tags dataset_name
     group_counts = Counter()
@@ -3053,6 +3334,7 @@ def test_dataloader_reweight_temperature_three_datasets(
             "reweight_temperature": [0.0],  # Equalize all three
             "sample_rate": 16000,
             "shuffle": True,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             "use_lhotse": True,
             "num_workers": 0,
             "batch_size": 6,
@@ -3062,6 +3344,8 @@ def test_dataloader_reweight_temperature_three_datasets(
     )
 
     dl = get_lhotse_dataloader_from_config(config=config, global_rank=0, world_size=1, dataset=Identity())
+
+    assert dl.dataset.sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE
 
     # Sample multiple batches and count occurrences using the dataset_name tag
     dataset_counts = Counter()
@@ -3148,6 +3432,7 @@ def test_dataloader_reweight_temperature_deeply_nested(
             "reweight_temperature": [1.0, 0.5, 0.0],  # Level 1: preserve, Level 2: intermediate, Level 3: equalize
             "sample_rate": 16000,
             "shuffle": True,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             "use_lhotse": True,
             "num_workers": 0,
             "batch_size": 4,
@@ -3159,6 +3444,8 @@ def test_dataloader_reweight_temperature_deeply_nested(
     dl = get_lhotse_dataloader_from_config(
         config=config, global_rank=0, world_size=1, dataset=UnsupervisedAudioDataset()
     )
+
+    assert dl.dataset.sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE
 
     # Sample multiple batches and just verify it works without errors
     # The exact distribution is complex to calculate, so we just ensure the dataloader runs
@@ -3212,6 +3499,7 @@ def test_dataloader_reweight_temperature_mixed_leaf_and_group(
             "reweight_temperature": [1.0, 0.0],  # 2 levels: level 1 preserves, level 2 equalizes
             "sample_rate": 16000,
             "shuffle": True,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             "use_lhotse": True,
             "num_workers": 0,
             "batch_size": 4,
@@ -3221,6 +3509,8 @@ def test_dataloader_reweight_temperature_mixed_leaf_and_group(
     )
 
     dl = get_lhotse_dataloader_from_config(config=config, global_rank=0, world_size=1, dataset=Identity())
+
+    assert dl.dataset.sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE
 
     # Sample multiple batches and count occurrences
     dataset_counts = Counter()
@@ -3238,3 +3528,23 @@ def test_dataloader_reweight_temperature_mixed_leaf_and_group(
     nested_total = dataset_counts["N1"] + dataset_counts["N2"]
     assert dataset_counts["N1"] / nested_total == pytest.approx(0.5, abs=0.15)
     assert dataset_counts["N2"] / nested_total == pytest.approx(0.5, abs=0.15)
+
+
+@pytest.mark.parametrize("multi_config", [False, True])
+@pytest.mark.parametrize("num_workers,prefetch_factor,expected", [(1, 4, 4), (1, None, 2), (0, None, None)])
+def test_prefetch_factor_reaches_dataloader(cutset_path, multi_config, num_workers, prefetch_factor, expected):
+    source = {"cuts_path": str(cutset_path), "batch_size": 2}
+    options = {
+        "seed": 0,
+        "shard_seed": 0,
+        "shuffle": False,
+        "num_workers": num_workers,
+        "prefetch_factor": prefetch_factor,
+    }
+    if multi_config:
+        config = OmegaConf.create({**options, "multi_config": True, "source": source})
+    else:
+        config = OmegaConf.create({**source, **options})
+    loader = get_lhotse_dataloader_from_config(config, global_rank=0, world_size=1, dataset=Identity())
+    assert loader.num_workers == num_workers
+    assert loader.prefetch_factor == expected

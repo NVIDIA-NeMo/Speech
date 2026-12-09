@@ -50,7 +50,7 @@ See the `SALM paper <https://arxiv.org/abs/2310.09424>`_ for more details.
       # Freezing parameters
       freeze_params:
         - "^llm\\.model\\.layers\\.[0-4]\\..+$"  # Regex patterns for parameters to freeze
-      prevent_freeze_params: []  # Override freeze_params for specific submodules
+      prevent_freeze_params: []  # Keep these trainable, overriding freeze_params and module-level freezing
       
       # Optional LoRA settings for efficient fine-tuning
       lora:
@@ -143,6 +143,41 @@ MoE as the LLM backbone, with Expert Parallelism across 8 GPUs:
         # tp_size: 1
         # dp_size: null  # inferred
 
+Parameter storage dtype
+^^^^^^^^^^^^^^^^^^^^^^^
+
+By default the parameters are stored in the compute dtype (bfloat16 with
+``trainer.precision: bf16-automodel``). ``trainer.strategy.param_storage_dtype``
+stores the LLM and perception parameters, and their gradients, in another dtype
+while forward and backward still run in bfloat16:
+
+.. code-block:: yaml
+
+    trainer:
+      precision: bf16-automodel
+      strategy:
+        _target_: nemo.collections.speechlm2.parts.parallel.AutomodelParallelStrategy
+        param_storage_dtype: float32
+
+Use it with optimizers that update the parameters in place without a separate
+higher-precision master copy (for example ``nemo.core.optim.muon.Muon``): with
+bfloat16 storage, small updates are lost to rounding.
+
+* Requires ``trainer.precision: bf16-automodel``, an FSDP2 ``distributed_config``
+  whose ``mp_policy.param_dtype`` is bfloat16 (the default), and more than one
+  data-parallel rank (on a single rank the LLM is not FSDP2-sharded, so nothing
+  would cast its parameters).
+  Any other precision (``bf16-true``, ``bf16-mixed``, ``bf16-flash``) or a
+  non-FSDP2 ``distributed_config`` raises an error instead of silently storing
+  bfloat16 parameters.
+* Works with ``model.perception_freeze_config``: frozen perception parameters are
+  stored in the compute dtype, trainable ones in ``param_storage_dtype``. Sharded
+  parameters keep their data- and tensor-parallel placements through the cast.
+* Applies to training only. Checkpoints keep the stored dtype; exported Hugging
+  Face checkpoints and inference loading use the dtype requested at export or load time.
+* Memory: parameters, gradients and optimizer states take the size of the storage dtype
+  (twice the bfloat16 size for float32).
+
 NeMo Automodel applies MoE-specific optimizations automatically when an MoE model
 is detected:
 
@@ -162,13 +197,72 @@ Note the differences from the SALM configuration:
 * ``encoder_chunk_size_seconds`` controls long-audio chunking for the speech encoder.
   Audio rows longer than this value are split on the time axis, encoded as a chunk
   batch, and concatenated back into one embedding sequence before the LLM forward.
-  Set it to ``null`` to disable chunking.
+  Set it to ``null`` to disable chunking. With a ``ParallelExpertEncoder`` and
+  ``packed_encoder_sequences: true``, this same value instead chunks both the ASR
+  and diarization branches after feature stacking; set the data audio-token
+  estimator's ``chunk_size_seconds`` to ``null`` because this does not change the
+  total encoder-token count.
+* A ``ParallelExpertEncoder`` under ``packed_encoder_sequences: true`` and the independent speaker encoder
+  (``speaker_encoder``, which always runs its two encoders sequence-packed)
+  raise an error with the encoder's reason for a branch encoder whose configuration has no sequence-packed form.
+  Set ``allow_padded_fallback: true`` to run such a branch on the padded batch and re-pack its output instead;
+  that is slower than the packed form and logs one warning with the reason. The option is set
+  under ``pe_encoder_overrides`` for a ``ParallelExpertEncoder`` bundle (a local ``.nemo`` file as ``pe_encoder_path``),
+  inside ``pe_encoder_config`` for an inline one,
+  and under ``speaker_encoder`` for the independent speaker encoder.
+  A config, bundle or exported model without the key refuses the fallback, in training and in serving.
+* The Sortformer head after the diarization encoder of a ``ParallelExpertEncoder`` always runs sequence-packed,
+  every utterance as if it were alone in its batch, so its memory grows with the total number of frames.
+  This includes its Transformer layers with enabled adapters and attention dropout.
+  A high-resolution head (10 ms output) now gives the last output frame of an utterance shorter than the longest
+  of its batch as for a batch of one: the padded head read the padded states there, so that frame depended on
+  the batch. The Transformer layers of the head choose their attention backend like ``abs_pos`` attention (see
+  "Packed encoder sequences" below).
 
 SALMAutomodel-Specific Options
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 The SALMAutomodel config exposes a few extra knobs that pass through to NeMo
 Automodel. All are optional — defaults preserve standard behavior.
+
+**Garbage collection:**
+
+.. code-block:: yaml
+
+    model:
+      # Optional positive optimizer-step interval; null keeps automatic GC.
+      gc_every_steps: null
+
+Setting ``gc_every_steps`` to a positive integer disables Python's automatic
+garbage collector at fit start and uses NeMo Automodel's generation-1 collector
+at that optimizer-step cadence. This avoids an occasional generation-2 scan on
+one distributed rank delaying all peers at the next collective. The cadence is
+counted in optimizer steps, so gradient accumulation does not increase the
+collection frequency. Leave it ``null`` unless profiling shows GC-related rank
+stragglers.
+
+**Extra Automodel arguments, looped and nGPT LLMs:**
+
+.. code-block:: yaml
+
+    model:
+      # Extra keyword arguments for NeMoAutoModelForCausalLM.from_pretrained / from_config. Automodel passes the
+      # arguments a native LLM implementation's constructor declares to it, and applies keys that name HF config
+      # fields as config overrides. Keys SALMAutomodel sets itself (e.g. dtype, backend, freeze_config) raise.
+      # A value with `_target_` is built into that object. Only safe targets are allowed; from NeMo Automodel,
+      # only config dataclasses.
+      automodel_kwargs:
+        use_liger_kernel: false
+        qat_config:  # quantization-aware training
+          _target_: nemo_automodel.components.quantization.qat.QATConfig
+          quantizer_type: int8_dynact_int4weight
+
+``SALMAutomodel`` also supports two optional NeMo Automodel interfaces of the LLM. Other LLMs are unaffected.
+
+* Looped LLMs (``LoopScheduled``, e.g. Dory): the LLM's ``loop_schedule`` sets how many recurrent loops each
+  training step runs. The ``num_loops`` metric reports that number.
+* LLMs whose weights must keep unit norm (``UnitHypersphereWeights``, e.g. nGPT models): those weights keep unit
+  norm throughout training.
 
 **MoE training:**
 
@@ -216,7 +310,7 @@ net aux-loss gradient scale stays at 1.
         attn: te                  # "te" | "sdpa" | "flex"
         linear: te                # "torch" | "te"
         rms_norm: torch_fp32      # "torch" | "torch_fp32" | "te"
-        rope_fusion: true
+        rope_fusion: false          # Current Automodel main force-disables fused RoPE
         experts: torch_mm         # "torch" | "te" | "gmm" | "torch_mm"
         dispatcher: deepep        # "torch" | "deepep" | "hybridep" | "uccl_ep"
         dispatcher_num_sms: 20
@@ -225,9 +319,10 @@ net aux-loss gradient scale stays at 1.
       # E.g. ["flash_attention"] forces FA2 and errors if unavailable.
       sdpa_method: null
 
-Defaults come from Automodel's ``BackendConfig`` and auto-select TransformerEngine /
-DeepEP when available; override here to pin a specific backend (for example,
-``attn: sdpa`` to bypass TE).
+Defaults come from Automodel's ``BackendConfig`` and select available kernels and
+dispatchers; override here to pin a specific backend (for example, ``attn: sdpa``
+to bypass TE). ``enable_deepep`` is no longer supported; set ``dispatcher`` and
+``experts`` explicitly.
 
 **Packed sequences (THD):**
 
@@ -254,6 +349,58 @@ the same THD batch satisfies TE's CP DualChunkSwap contract — see the
 Padding overhead drops from ``O(B * (T_max - T_avg))`` to
 ``O(per-utt rounding to 2*cp_size)``. Throughput improvement scales with
 the variance of utterance lengths in your bucketing.
+
+**Packed encoder sequences:**
+
+.. code-block:: yaml
+
+    model:
+      packed_encoder_sequences: true   # default false (padded encoder batches)
+
+With ``packed_encoder_sequences`` a ``ParallelExpertEncoder`` runs its ASR and
+diarization branches over the utterances of a batch token-flat, without padding
+between them, and ``encoder_chunk_size_seconds`` chunks both branches after
+feature stacking (see above). The attention over the packed batch picks its
+backend per branch, device and precision:
+
+* ``rel_pos`` attention (FastConformer, Sortformer) runs a fused Triton kernel on
+  CUDA in float32, bfloat16 and float16, with attention dropout (``dropout_att``,
+  any value up to ``1.0``). Without Triton it runs FlexAttention, which computes in
+  float32 and has no attention dropout.
+* ``abs_pos`` and ``rope`` attention (Transformer) run variable-length
+  FlashAttention in float16 or bfloat16. Otherwise they run FlexAttention when
+  attention dropout is off, and variable-length memory-efficient attention when it
+  is on, so they keep their attention dropout in every dtype.
+* ``packed_rel_pos_attention: flex`` on a ``ConformerEncoder`` (the
+  ``asr_encoder_cfg``, or the ``encoder`` of the ``diarization_model_cfg``) selects
+  FlexAttention for ``rel_pos`` attention, the backend of packed runs before the
+  kernel, which reproduces their outputs; it has no attention dropout. Keep it for a
+  run that thresholds the diarization probabilities of a frozen Sortformer and has
+  not been validated on the kernel. For an encoder mounted from a bundle
+  (``pe_encoder_path``) the switch of the diarization branch is the override
+  ``diar_packed_rel_pos_attention``, which leaves the bundle's architecture and
+  weights as they are:
+
+  .. code-block:: yaml
+
+      model:
+        pe_encoder_path: /path/to/parallel_expert_encoder.nemo
+        pe_encoder_overrides:
+          diar_packed_rel_pos_attention: flex
+
+* A branch whose configuration has no packed form in training mode (attention
+  dropout on a backend without it, among the cases
+  ``ConformerEncoder.sequence_packed_unsupported_reason`` names) runs padded and
+  is re-packed, so the step completes either way, with one exception: when
+  ``encoder_chunk_size_seconds`` requires splitting an utterance of the batch into
+  independent chunks, which has no padded form, the step raises ``TypeError`` with
+  the reason instead. Independent post-stacking chunks also need
+  ``subsampling: feature_stacking`` on the branch; a ``ConvSubsampling`` front end
+  raises ``TypeError`` when such a split is needed, in training and in evaluation.
+  Evaluation mode lifts the dropout condition only: every branch runs packed, and
+  the other packed-mode restrictions (the reasons
+  ``sequence_packed_unsupported_reason`` names, the chunking front end) hold in
+  both modes.
 
 DuplexS2SModel Configuration
 -----------------------------
@@ -430,6 +577,24 @@ Model Parameters
 - **pretrained_audio_codec**: Path to the pretrained audio codec model (for speech generation)
 - **init_from_checkpoint**: Path to a training checkpoint to initialize model weights from (see :ref:`fine-tuning-from-checkpoint` below)
 - **freeze_params**: Regex patterns of parameters to freeze during training
+- **prevent_freeze_params**: Regex patterns of parameters that must stay trainable. They take precedence
+  over ``freeze_params`` and also over module-level freezing: a matching parameter is re-enabled even if
+  its module was frozen during setup (for example, when LoRA adapters freeze the rest of the LLM).
+- **lr_multipliers**: Optional. Gives some parameters a different learning rate or weight decay. Each key is a
+  regex matched against parameter names; the first match wins. A number multiplies the learning rate:
+  ``{"^perception\\.": 3.0}``. A mapping can also set weight decay:
+  ``{"^perception\\.": {lr_multiplier: 3.0, weight_decay: 0.0}}``. Both keys are optional; a missing key keeps
+  the optimizer's value. Parameters that match no regex use the optimizer's settings. Normalization and bias
+  parameters of ``DuplexEARTTS`` (``exclude_norm_from_wd: true``, the default) never get weight decay.
+- **pe_encoder_path**: Path to a standalone ParallelExpertEncoder ``.nemo`` bundle (or a pretrained model
+  id) to mount as the perception encoder. Optional **pe_encoder_overrides** adjust the bundle's runtime
+  settings, not its architecture: the speaker-feature contract, normalization, chunking, and
+  ``diar_packed_rel_pos_attention``, the packed attention backend of the diarization branch (see
+  "Packed encoder sequences" above).
+- **pe_encoder_config**: Inline ParallelExpertEncoder config, as embedded in consolidated checkpoints.
+  It constructs only the encoder architecture: the weights must come from the checkpoint loaded
+  afterwards (e.g. via ``init_from_checkpoint``), otherwise the encoder keeps its random initialization.
+  It is mutually exclusive with ``pe_encoder_path`` and cannot be combined with ``pe_encoder_overrides``.
 - **audio_loss_weight/text_loss_weight**: Weighting of different loss components
 
 Perception Module
@@ -440,6 +605,10 @@ Perception Module
 - **conv_context_size**: Context type for convolutions ("causal" or "regular")
 - **n_layers**: Number of encoder layers
 - **d_model**: Model dimension size
+- **normalize_output** (``AudioPerceptionModule``, default ``false``): L2-normalize every output
+  embedding to unit length, so each element lies in ``[-1, 1]``. Use it with LLMs whose input
+  embedding rows have unit norm, such as nGPT models, so that audio and text embeddings have the
+  same scale. It depends on the input only and has no learned or stored parameters.
 
 Data Parameters
 ^^^^^^^^^^^^^^^
@@ -457,6 +626,9 @@ Example configurations for all model types can be found in the example directory
 
 - SALM: `examples/speechlm2/conf/salm.yaml`
 - SALMAutomodel: `examples/speechlm2/conf/salm_automodel.yaml`
+- SALMAutomodel, large-scale multi-node training: `examples/speechlm2/conf/salm_nemotron.yaml`
+- SALMAutomodel with a Dory LLM, trained with Muon: `examples/speechlm2/conf/salm_dory.yaml`
+- SALM DFlash draft training: ``examples/speechlm2/conf/dflash.yaml`` (launch with ``dflash_train.py``)
 - DuplexS2SModel: `examples/speechlm2/conf/s2s_duplex.yaml`
 - DuplexS2SSpeechDecoderModel: `examples/speechlm2/conf/s2s_duplex_speech_decoder.yaml`
 - DuplexSTTModel: `examples/speechlm2/conf/duplex_stt.yaml`

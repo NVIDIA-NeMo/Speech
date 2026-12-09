@@ -1,4 +1,5 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -43,7 +44,8 @@ MAX_SAMPLES = 10
 DEVICES = [torch.device("cpu")]
 
 if torch.cuda.is_available():
-    DEVICES.append(torch.device('cuda'))
+    # The `gpu` marker puts the CUDA cases in the GPU CI jobs (see tests/functional_tests/_gpu_unit_test_selection.sh).
+    DEVICES.append(pytest.param(torch.device('cuda'), marks=pytest.mark.gpu))
 
 NUMBA_RNNT_LOSS_AVAILABLE = numba_utils.numba_cpu_is_supported(
     __NUMBA_MINIMUM_VERSION__
@@ -217,12 +219,11 @@ def check_res_nbest_hyps(num_samples, batch_nbest_hyps):
             ]
         )
 
+        # Empty transcript (blank-only beam) is valid; y_sequence and timestamp must stay aligned.
         assert all(
-            [
-                len(batch_nbest_hyps[idx].n_best_hypotheses[hyp_idx].y_sequence) > 0
-                and len(batch_nbest_hyps[idx].n_best_hypotheses[hyp_idx].timestamp) > 0
-                for hyp_idx in range(len(batch_nbest_hyps[idx].n_best_hypotheses))
-            ]
+            len(batch_nbest_hyps[idx].n_best_hypotheses[hyp_idx].y_sequence)
+            == len(batch_nbest_hyps[idx].n_best_hypotheses[hyp_idx].timestamp)
+            for hyp_idx in range(len(batch_nbest_hyps[idx].n_best_hypotheses))
         )
 
 
@@ -325,6 +326,7 @@ class TestRNNTDecoding:
     )
     @pytest.mark.parametrize("beam_size", [4])
     @pytest.mark.parametrize("batch_size", [4])
+    @pytest.mark.gpu
     def test_rnnt_beam_decoding_return_nbest(
         self, test_audio_filenames, rnnt_model, get_rnnt_encoder_output, beam_config, device, beam_size, batch_size
     ):
@@ -381,6 +383,7 @@ class TestRNNTDecoding:
     @pytest.mark.parametrize("beam_size", [4])
     @pytest.mark.parametrize("pruning_mode", ["late", "early"])
     @pytest.mark.parametrize("blank_lm_score_mode", ["no_score", "lm_weighted_full"])
+    @pytest.mark.gpu
     def test_rnnt_beam_decoding_kenlm(
         self,
         kenlm_model_path,
@@ -511,6 +514,7 @@ class TestTDTDecoding:
     )
     @pytest.mark.parametrize("beam_size", [4])
     @pytest.mark.parametrize("batch_size", [4])
+    @pytest.mark.gpu
     def test_tdt_beam_decoding_return_nbest(
         self, test_audio_filenames, tdt_model, get_tdt_encoder_output, beam_config, device, beam_size, batch_size
     ):
@@ -570,6 +574,7 @@ class TestTDTDecoding:
     @pytest.mark.parametrize("beam_size", [4])
     @pytest.mark.parametrize("pruning_mode", ["late", "early"])
     @pytest.mark.parametrize("blank_lm_score_mode", ["lm_weighted_full", "no_score"])
+    @pytest.mark.gpu
     def test_tdt_beam_decoding_kenlm(
         self,
         kenlm_model_path,
@@ -631,6 +636,7 @@ class TestTDTDecoding:
             print_res_best_hyps(hyps)
 
 
+@pytest.mark.gpu
 class TestTransducerCudaGraphBeamDecoding:
     """
     Tests CudaGraphs implementations from Transducer models (RNN-T and TDT)
@@ -640,7 +646,7 @@ class TestTransducerCudaGraphBeamDecoding:
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA decoder can run only on CUDA")
     @pytest.mark.parametrize("force_mode", ["no_graphs", "no_while_loops", "full_graph"])
     @pytest.mark.parametrize("model_type", ["rnnt", "tdt"])
-    def test_stated_stateless(self, test_audio_filenames, rnnt_model, tdt_model, model_type, force_mode: str):
+    def test_stated_stateless(self, request, test_audio_filenames, model_type, force_mode: str):
         """
         Compares pure Pytorch and with three modes of statefull implementations for double floating point precision.
             1. Pure pytorch, but statefull implementation: no_graphs
@@ -651,7 +657,7 @@ class TestTransducerCudaGraphBeamDecoding:
 
         batch_size = 16
         device = torch.device("cuda")
-        model = rnnt_model.to(device) if model_type == "rnnt" else tdt_model.to(device)
+        model = request.getfixturevalue("rnnt_model" if model_type == "rnnt" else "tdt_model").to(device)
         decoding_config = copy.deepcopy(model.cfg.decoding)
 
         with open_dict(decoding_config):
@@ -703,14 +709,14 @@ class TestTransducerCudaGraphBeamDecoding:
         not (torch.cuda.is_available() and torch.cuda.is_bf16_supported()), reason="CUDA decoder can run only on CUDA"
     )
     @pytest.mark.parametrize("model_type", ["rnnt", "tdt"])
-    def test_stated_stateless_bf16(self, test_audio_filenames, rnnt_model, tdt_model, model_type):
+    def test_stated_stateless_bf16(self, request, test_audio_filenames, model_type):
         """
         Checks that we are able to run without errors all decodings in bfloat16.
         Computational errors accumulate, so just checking if algorithms run without errors
         """
         batch_size = 16
         device = torch.device("cuda")
-        model = rnnt_model.to(device) if model_type == "rnnt" else tdt_model.to(device)
+        model = request.getfixturevalue("rnnt_model" if model_type == "rnnt" else "tdt_model").to(device)
         decoding_config = copy.deepcopy(model.cfg.decoding)
 
         # checking pytorch implementation
@@ -795,6 +801,7 @@ class TestCTCDecoding:
     )
     @pytest.mark.parametrize("beam_size", [4])
     @pytest.mark.parametrize("batch_size", [4])
+    @pytest.mark.gpu
     def test_ctc_beam_decoding_return_nbest(
         self, test_audio_filenames, ctc_model, get_ctc_output, beam_config, device, beam_size, batch_size
     ):
@@ -839,6 +846,7 @@ class TestCTCDecoding:
     )
     @pytest.mark.parametrize("batch_size", [4])
     @pytest.mark.parametrize("beam_size", [4])
+    @pytest.mark.gpu
     def test_ctc_beam_decoding_kenlm(
         self,
         kenlm_model_path,

@@ -1,4 +1,5 @@
-# Copyright (c) 2020, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2020, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -260,6 +261,7 @@ class EncDecRNNTBPEModel(EncDecRNNTModel, ASRBPEMixin):
             use_cer=self._cfg.get('use_cer', False),
             log_prediction=self._cfg.get('log_prediction', True),
             dist_sync_on_step=True,
+            wer_text_normalize=self._cfg.get('wer_text_normalize', False),
         )
 
         # Setup fused Joint step if flag is set
@@ -338,7 +340,11 @@ class EncDecRNNTBPEModel(EncDecRNNTModel, ASRBPEMixin):
         self.decoder = EncDecRNNTBPEModel.from_config_dict(new_decoder_config)
 
         del self.loss
-        self.loss = RNNTLoss(num_classes=self.joint.num_classes_with_blank - 1)
+        if self.joint.uses_turbo_kernel:
+            # the default loss can't be computed from the log-probabilities returned by the Joint turbo kernel
+            self.loss = self._make_loss_for_joint_turbo_kernel()
+        else:
+            self.loss = RNNTLoss(num_classes=self.joint.num_classes_with_blank - 1)
 
         if decoding_cfg is None:
             # Assume same decoding config as before
@@ -363,6 +369,7 @@ class EncDecRNNTBPEModel(EncDecRNNTModel, ASRBPEMixin):
             use_cer=self.wer.use_cer,
             log_prediction=self.wer.log_prediction,
             dist_sync_on_step=True,
+            wer_text_normalize=self.wer.wer_text_normalize,
         )
 
         # Setup fused Joint step
@@ -417,6 +424,7 @@ class EncDecRNNTBPEModel(EncDecRNNTModel, ASRBPEMixin):
             use_cer=self.wer.use_cer,
             log_prediction=self.wer.log_prediction,
             dist_sync_on_step=True,
+            wer_text_normalize=self.wer.wer_text_normalize,
         )
 
         # Setup fused Joint step
@@ -528,6 +536,7 @@ class EncDecRNNTBPEModel(EncDecRNNTModel, ASRBPEMixin):
             manifest_filepath = os.path.join(config['temp_dir'], 'manifest.json')
             batch_size = min(config['batch_size'], len(config['paths2audio_files']))
 
+        validation_ds = self.cfg.get('validation_ds') or {}
         dl_config = {
             'use_lhotse': config.get('use_lhotse', True),
             'manifest_filepath': manifest_filepath,
@@ -537,7 +546,7 @@ class EncDecRNNTBPEModel(EncDecRNNTModel, ASRBPEMixin):
             'num_workers': config.get('num_workers', min(batch_size, os.cpu_count() - 1)),
             'pin_memory': True,
             'channel_selector': config.get('channel_selector', None),
-            'use_start_end_token': self.cfg.validation_ds.get('use_start_end_token', False),
+            'use_start_end_token': validation_ds.get('use_start_end_token', False),
         }
 
         if config.get("augmentor"):

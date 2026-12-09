@@ -1,4 +1,5 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -240,6 +241,35 @@ class TestTranscriptionMixin:
         assert outputs[2] == 3.0
 
     @pytest.mark.unit
+    def test_transcribe_stateful_lhotse_dataloader(self, dummy_model, tmp_path, monkeypatch):
+        """A world-size-1 ``use_stateful_dataloader`` Lhotse loader is a prebuilt loader for ``transcribe()``."""
+        dataloader = _stateful_lhotse_dataloader(tmp_path)
+        assert not isinstance(dataloader, DataLoader)
+
+        def fail_input_processing(*args, **kwargs):
+            raise AssertionError("a prebuilt dataloader must bypass input processing")
+
+        monkeypatch.setattr(dummy_model, "_transcribe_input_processing", fail_input_processing)
+        dummy_model = dummy_model.eval()
+        dummy_model.encoder.weight.data.fill_(1.0)
+        dummy_model.encoder.bias.data.fill_(0.0)
+
+        outputs = dummy_model.transcribe(dataloader, batch_size=2)
+
+        assert outputs == [1.0, 2.0]
+
+    @pytest.mark.unit
+    def test_transcribe_chunking_rejects_stateful_lhotse_dataloader(self, dummy_model, tmp_path):
+        """Planned chunking rejects a prebuilt stateful Lhotse loader like any other dataloader."""
+        from nemo.collections.asr.parts.utils.longform_inference import ChunkingConfig
+
+        dataloader = _stateful_lhotse_dataloader(tmp_path)
+        override = TranscribeConfig(batch_size=2, chunking=ChunkingConfig(10.0, 1.0))
+
+        with pytest.raises(ValueError, match="not an external DataLoader"):
+            dummy_model.transcribe(dataloader, override_config=override)
+
+    @pytest.mark.unit
     def test_transcribe_check_flags(self, dummy_model):
         dummy_model = dummy_model.eval()
 
@@ -317,6 +347,7 @@ class TestTranscriptionMixin:
 
     @pytest.mark.with_downloads()
     @pytest.mark.unit
+    @pytest.mark.gpu
     def test_transcribe_return_hypothesis(self, test_data_dir, fast_conformer_ctc_model):
         audio_file = os.path.join(test_data_dir, "asr", "train", "an4", "wav", "an46-mmap-b.wav")
 
@@ -332,6 +363,7 @@ class TestTranscriptionMixin:
 
     @pytest.mark.with_downloads()
     @pytest.mark.unit
+    @pytest.mark.gpu
     def test_transcribe_tensor(self, audio_files, fast_conformer_ctc_model):
 
         audio, _ = audio_files
@@ -342,6 +374,7 @@ class TestTranscriptionMixin:
 
     @pytest.mark.with_downloads()
     @pytest.mark.unit
+    @pytest.mark.gpu
     def test_transcribe_multiple_tensor(self, audio_files, fast_conformer_ctc_model):
 
         audio, audio_2 = audio_files
@@ -356,6 +389,7 @@ class TestTranscriptionMixin:
 
     @pytest.mark.with_downloads()
     @pytest.mark.unit
+    @pytest.mark.gpu
     def test_transcribe_dataloader(self, audio_files, fast_conformer_ctc_model):
 
         audio, audio2 = audio_files
@@ -372,6 +406,7 @@ class TestTranscriptionMixin:
 
     @pytest.mark.with_downloads()
     @pytest.mark.unit
+    @pytest.mark.gpu
     def test_transcribe_return_nbest_rnnt(self, audio_files, fast_conformer_transducer_model):
         fast_conformer_transducer_model.eval()
         audio1, audio2 = audio_files
@@ -398,6 +433,7 @@ class TestTranscriptionMixin:
 
     @pytest.mark.with_downloads()
     @pytest.mark.unit
+    @pytest.mark.gpu
     def test_transcribe_return_nbest_canary(self, audio_files, canary_1b_flash):
         canary_1b_flash.eval()
         audio1, audio2 = audio_files
@@ -422,6 +458,7 @@ class TestTranscriptionMixin:
 
     @pytest.mark.with_downloads()
     @pytest.mark.unit
+    @pytest.mark.gpu
     def test_timestamps_with_transcribe(self, audio_files, fast_conformer_ctc_model):
         audio1, audio2 = audio_files
 
@@ -442,6 +479,7 @@ class TestTranscriptionMixin:
 
     @pytest.mark.with_downloads()
     @pytest.mark.unit
+    @pytest.mark.gpu
     def test_timestamps_with_transcribe_hybrid(self, audio_files, fast_conformer_hybrid_model):
         audio1, audio2 = audio_files
 
@@ -462,6 +500,7 @@ class TestTranscriptionMixin:
 
     @pytest.mark.with_downloads()
     @pytest.mark.unit
+    @pytest.mark.gpu
     def test_timestamps_with_transcribe_hybrid_ctc_head(self, audio_files, fast_conformer_hybrid_model):
         audio1, audio2 = audio_files
 
@@ -484,6 +523,7 @@ class TestTranscriptionMixin:
 
     @pytest.mark.with_downloads()
     @pytest.mark.unit
+    @pytest.mark.gpu
     def test_timestamps_with_transcribe_canary_flash(self, audio_files, canary_1b_flash):
         audio1, audio2 = audio_files
 
@@ -504,6 +544,7 @@ class TestTranscriptionMixin:
 
     @pytest.mark.with_downloads()
     @pytest.mark.unit
+    @pytest.mark.gpu
     def test_transcribe_return_nbest_hybrid_rnnt_ctc_prompt(self, audio_files, hybrid_rnnt_ctc_bpe_model_with_prompt):
         """Test n-best hypothesis return for hybrid RNNT-CTC BPE model with prompts."""
         hybrid_rnnt_ctc_bpe_model_with_prompt.eval()
@@ -534,6 +575,7 @@ class TestTranscriptionMixin:
 
     @pytest.mark.with_downloads()
     @pytest.mark.unit
+    @pytest.mark.gpu
     def test_timestamps_with_transcribe_hybrid_prompt(self, audio_files, hybrid_rnnt_ctc_bpe_model_with_prompt):
         audio1, audio2 = audio_files
 
@@ -556,6 +598,7 @@ class TestTranscriptionMixin:
 
     @pytest.mark.with_downloads()
     @pytest.mark.unit
+    @pytest.mark.gpu
     def test_transcribe_returns_xattn(self, audio_files, canary_1b_v2):
         canary_1b_v2.eval()
         audio1, audio2 = audio_files
@@ -581,3 +624,33 @@ class TestTranscriptionMixin:
 
         # Reset the decoding strategy to original
         canary_1b_v2.change_decoding_strategy(orig_decoding_config)
+
+
+def _stateful_lhotse_dataloader(tmp_path):
+    """Build a world-size-1 ``use_stateful_dataloader`` Lhotse loader over two indexed cuts."""
+    pytest.importorskip("torchdata.stateful_dataloader")
+    from lhotse import CutSet
+    from lhotse.indexing import create_jsonl_index
+    from lhotse.testing.dummies import dummy_cut
+
+    from nemo.collections.common.data.lhotse import get_lhotse_dataloader_from_config
+
+    class CutDurations(Dataset):
+        def __getitem__(self, cuts):
+            return torch.tensor([[cut.duration] for cut in cuts])
+
+    cuts_path = tmp_path / "cuts.jsonl"
+    CutSet.from_cuts([dummy_cut(0, duration=1.0), dummy_cut(1, duration=2.0)]).to_file(cuts_path)
+    create_jsonl_index(cuts_path)
+    config = {
+        "cuts_path": str(cuts_path),
+        "indexed": True,
+        "batch_size": 2,
+        "num_workers": 0,
+        "shuffle": False,
+        "shard_seed": 0,
+        "force_map_dataset": True,
+        "force_finite": True,
+        "use_stateful_dataloader": True,
+    }
+    return get_lhotse_dataloader_from_config(config, global_rank=0, world_size=1, dataset=CutDurations())

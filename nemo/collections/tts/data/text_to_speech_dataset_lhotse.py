@@ -1,4 +1,5 @@
-# Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,86 +13,76 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import random
 import re
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Union
 
 import numpy as np
 import torch
-from hydra.utils import instantiate
 from lhotse import CutSet
 from lhotse.dataset.collation import collate_matrices, collate_vectors
-from omegaconf import DictConfig, open_dict
+from omegaconf import DictConfig
 from transformers import AutoTokenizer, T5Tokenizer
 
+from nemo.collections.common.data.lhotse.stateful_rng import StatefulRandomMixin
 from nemo.collections.common.tokenizers.text_to_speech.tts_tokenizers import (
-    CASELESS_SCRIPT_TOKENIZER_TARGETS,
-    DEFAULT_CHARSET_VERSION,
     AggregatedTTSTokenizer,
     IPABPETokenizer,
+    resolve_versioned_tokenizer_defaults,
 )
 from nemo.collections.tts.parts.utils.tts_dataset_utils import (
+    _sample_probability_range,
+    _select_text_for_tts_input,
+    _validate_probability,
     beta_binomial_prior_distribution,
+    has_phoneme_text_spans,
     normalize_volume,
-    setup_pronunciation_control_g2p,
+    partially_phonemize_text,
+    set_g2p_rng,
     stack_tensors,
-    tokenize_text_with_pronunciation_control,
+    tokenize_text_with_phoneme_spans,
 )
+from nemo.constants import NEMO_ENV_TRUST_REMOTE_CODE
+from nemo.core.classes.common import safe_instantiate
 from nemo.utils import logging
+from nemo.utils.env_var_parsing import get_env_opt_in
 
 
-def setup_tokenizers(all_tokenizers_config, mode='train'):
-    # Being used in both model and worker_init_fn, so it is defined here
-    # Returns two tokenizers: one for TTS transcript and one for conditioning text (if needed)
+def setup_tokenizers(all_tokenizers_config, mode='train', cfg_nemo_version=None):
+    """Instantiate the aggregated TTS transcript tokenizer described by ``all_tokenizers_config``.
+
+    Being used in both model and worker_init_fn, so it is defined here.
+
+    Args:
+        all_tokenizers_config: The ``text_tokenizers`` config node. Mutated in place so that the
+            versioned tokenizer defaults it resolved to are persisted into any ``.nemo`` saved later.
+        mode: 'train' or 'test'. 'test' forces phoneme probability to 1.0 where supported.
+        cfg_nemo_version: The enclosing model config's ``nemo_version``, used to date any versioned
+            tokenizer field the config leaves unset (see ``resolve_versioned_tokenizer_defaults``).
+            Only a model's ``__init__`` needs it: that call pins the resolved values into the config,
+            so later calls -- dataloader setup, worker_init_fn -- can leave it None.
+
+    Returns:
+        An ``AggregatedTTSTokenizer`` over every configured tokenizer.
+    """
     tokenizers = []
     tokenizer_names = []
     for tokenizer_name in all_tokenizers_config:
         tokenizer_config = all_tokenizers_config[tokenizer_name]
         if tokenizer_config._target_ == 'AutoTokenizer':
-            tokenizer = AutoTokenizer.from_pretrained(tokenizer_config.pretrained_model, trust_remote_code=True)
+            tokenizer = AutoTokenizer.from_pretrained(
+                tokenizer_config.pretrained_model, trust_remote_code=get_env_opt_in(NEMO_ENV_TRUST_REMOTE_CODE)
+            )
         elif tokenizer_config._target_ == 'T5Tokenizer':
             tokenizer = T5Tokenizer.from_pretrained(tokenizer_config.pretrained_model)
         else:
             text_tokenizer_kwargs = {}
             if "g2p" in tokenizer_config:
-                text_tokenizer_kwargs["g2p"] = instantiate(tokenizer_config.g2p)
-            # Ensure locale_specific_punct is persisted so it survives .nemo save/restore.
-            # New training for locales with extended punctuation should use the full set (True).
-            if (
-                hasattr(tokenizer_config, '_target_')
-                and tokenizer_config._target_
-                == "nemo.collections.common.tokenizers.text_to_speech.tts_tokenizers.IPATokenizer"
-                and tokenizer_config.get('locale', None) == "pt-BR"
-                and not hasattr(tokenizer_config, 'non_default_punct_list')
-                and not hasattr(tokenizer_config, 'locale_specific_punct')
-            ):
-                with open_dict(tokenizer_config):
-                    tokenizer_config.locale_specific_punct = True
-            # Persist punct_version=2 for HindiCharsTokenizer so .nemo save/restore
-            # always uses the expanded punctuation set (with dandas).
-            if (
-                hasattr(tokenizer_config, '_target_')
-                and tokenizer_config._target_
-                == "nemo.collections.common.tokenizers.text_to_speech.tts_tokenizers.HindiCharsTokenizer"
-                and not hasattr(tokenizer_config, 'punct_version')
-            ):
-                with open_dict(tokenizer_config):
-                    tokenizer_config.punct_version = 2
-            tokenizer = instantiate(tokenizer_config, **text_tokenizer_kwargs)
+                text_tokenizer_kwargs["g2p"] = safe_instantiate(tokenizer_config.g2p)
+            resolve_versioned_tokenizer_defaults(tokenizer_config, cfg_nemo_version)
+            tokenizer = safe_instantiate(tokenizer_config, **text_tokenizer_kwargs)
             # TODO @xueyang: is it really necessary to set phone probability to 1.0 for test mode?
             if mode == 'test' and hasattr(tokenizer, "set_phone_prob"):
                 tokenizer.set_phone_prob(1.0)
-
-            # Persist charset_version so it's saved in .nemo archives and
-            # update_config_for_inference can distinguish old checkpoints
-            # (missing charset_version → v1) from new ones.
-            if (
-                hasattr(tokenizer_config, '_target_')
-                and tokenizer_config._target_ in CASELESS_SCRIPT_TOKENIZER_TARGETS
-                and not hasattr(tokenizer_config, 'charset_version')
-            ):
-                with open_dict(all_tokenizers_config):
-                    tokenizer_config.charset_version = DEFAULT_CHARSET_VERSION
 
         tokenizers.append(tokenizer)
         tokenizer_names.append(tokenizer_name)
@@ -101,13 +92,41 @@ def setup_tokenizers(all_tokenizers_config, mode='train'):
     return aggregated_tokenizer
 
 
+def check_text_embedding_matches_tokenizer(state_dict, *, text_embedding, tokenizer, model_cfg) -> None:
+    """Fail actionably when a checkpoint's text embedding disagrees with the rebuilt tokenizer.
+
+    This is the symptom of every tokenizer-versioning mistake: the vocabulary is rebuilt with different
+    character or punctuation sets than the checkpoint was trained with, every token ID shifts, and
+    ``load_state_dict`` reports an opaque size mismatch. Naming the per-tokenizer token counts and the
+    fields to pin turns that into something a user can act on. A no-op when either side is absent --
+    the CAS-encoder MagpieTTS variant has no text embedding table.
+    """
+    ckpt_weight = state_dict.get('text_embedding.weight', None)
+    if ckpt_weight is None or text_embedding is None:
+        return
+    if ckpt_weight.shape[0] == text_embedding.num_embeddings:
+        return
+
+    raise RuntimeError(
+        f"MagpieTTS tokenizer/checkpoint mismatch: the checkpoint's text_embedding has "
+        f"{ckpt_weight.shape[0]} rows but this config builds {text_embedding.num_embeddings}. The text "
+        f"tokenizer vocabulary was not rebuilt the way this checkpoint was trained.\n"
+        f"  tokens per tokenizer: {getattr(tokenizer, 'num_tokens_per_tokenizer', 'n/a')}\n"
+        f"  config nemo_version:  {model_cfg.get('nemo_version', '<absent>')}\n"
+        f"This is usually a versioned tokenizer field resolving differently than at training time. Pin "
+        f"the values the checkpoint was trained with explicitly under `model.text_tokenizers.<name>`: "
+        f"`charset_version` (Hindi/Arabic char tokenizers), `punct_version` (Hindi), or "
+        f"`locale_specific_punct` (pt-BR IPA). See `VERSIONED_TOKENIZER_FIELDS` in tts_tokenizers.py."
+    )
+
+
 def check_speaker_format(item: str):
     # enforce the format as example like "| Language:en Dataset:HiFiTTS Speaker:9136_other |".
     pattern = r"\| Language:\w+ Dataset:[\w\d\W]+ Speaker:[\w\d\W]+ \|"
     return bool(re.match(pattern, item))
 
 
-class MagpieTTSLhotseDataset(torch.utils.data.Dataset):
+class MagpieTTSLhotseDataset(StatefulRandomMixin, torch.utils.data.Dataset):
     """
     A PyTorch Dataset for loading and processing Text-to-Speech data for
     MagpieTTS models using Lhotse CutSets, specifically designed for datasets
@@ -123,6 +142,12 @@ class MagpieTTSLhotseDataset(torch.utils.data.Dataset):
 
     Tokenizers (for target text and optional context text) are initialized lazily
     within each dataloader worker process upon first access.
+
+    All random choices (context slicing, text context remapping, partial phonemization, tokenizer
+    choice, G2P ``phoneme_probability``, ...) use the dataset's generator ``self.rng`` (see
+    :class:`~nemo.collections.common.data.lhotse.stateful_rng.StatefulRandomMixin`). With
+    ``use_stateful_dataloader=True`` it is a checkpointed generator, so a run resumed from a ``StatefulDataLoader``
+    checkpoint produces the same batches as an uninterrupted run; otherwise it is the global ``random`` module.
 
     Args:
         sample_rate (int): Target sample rate for loading audio. Audio will be
@@ -161,6 +186,8 @@ class MagpieTTSLhotseDataset(torch.utils.data.Dataset):
             are not set externally. Defaults to None.
         text_context_remapping: Dict defining mapping of multiple text contexts to a single text context.
         text_context_remapping_prob: Probability of remapping the original text context to a remapped text context.
+        load_normalized_text_percent: Probability in `[0.0, 1.0]` of loading the normalized transcript when
+            available. Defaults to `1.0`.
     """
 
     def __init__(
@@ -183,9 +210,15 @@ class MagpieTTSLhotseDataset(torch.utils.data.Dataset):
         text_context_remapping_prob: float = 0.0,
         phoneme_tokenizer_config: DictConfig = None,
         ignore_phoneme_languages: List[str] = None,
-        phoneme_as_text_prob: float = 0.0,
-        pronunciation_control_g2p: Optional[DictConfig] = None,
+        enable_phoneme_text_input: bool = False,
+        text_phoneme_token_offset: int = None,
+        partial_phoneme_text_prob: float = 0.0,
+        partial_phoneme_portion_min: float = 0.25,
+        partial_phoneme_portion_max: float = 0.75,
+        phoneme_text_bop_marker: str = "<bop>",
+        phoneme_text_eop_marker: str = "<eop>",
         add_language_to_context_text: bool = False,
+        load_normalized_text_percent: float = 1.0,
     ):
         super().__init__()
         self.sample_rate = sample_rate
@@ -207,14 +240,20 @@ class MagpieTTSLhotseDataset(torch.utils.data.Dataset):
         self.tokenizer_config = tokenizer_config
         self.text_tokenizer = None
         self.phoneme_tokenizer = None
-        self.pronunciation_control_g2p = None
         self.text_context_remapping = text_context_remapping
         self.text_context_remapping_prob = text_context_remapping_prob
         self.phoneme_tokenizer_config = phoneme_tokenizer_config
         self.ignore_phoneme_languages = ignore_phoneme_languages or []
-        self.phoneme_as_text_prob = phoneme_as_text_prob
-        self.pronunciation_control_g2p_config = pronunciation_control_g2p
+        self.enable_phoneme_text_input = enable_phoneme_text_input
+        self.text_phoneme_token_offset = text_phoneme_token_offset
+        self.partial_phoneme_text_prob = partial_phoneme_text_prob
+        self.partial_phoneme_portion_min = partial_phoneme_portion_min
+        self.partial_phoneme_portion_max = partial_phoneme_portion_max
+        self.phoneme_text_bop_marker = phoneme_text_bop_marker
+        self.phoneme_text_eop_marker = phoneme_text_eop_marker
         self.add_language_to_context_text = add_language_to_context_text
+        _validate_probability("load_normalized_text_percent", load_normalized_text_percent)
+        self.load_normalized_text_percent = load_normalized_text_percent
 
     def get_num_audio_samples_to_slice(self, duration, sample_rate):
         num_codec_frames = int(duration * sample_rate / self.codec_model_samples_per_frame)
@@ -237,19 +276,24 @@ class MagpieTTSLhotseDataset(torch.utils.data.Dataset):
                 all_tokenizers_config=self.tokenizer_config,
                 mode=self.dataset_type,
             )
-            self.bos_id = len(self.text_tokenizer.tokens)
+            if self.enable_phoneme_text_input and self.phoneme_tokenizer is None:
+                if self.phoneme_tokenizer_config is None:
+                    raise ValueError("`phoneme_tokenizer_config` is required when `enable_phoneme_text_input=True`.")
+                self.phoneme_tokenizer = safe_instantiate(self.phoneme_tokenizer_config)
+            base_text_vocab_size = len(self.text_tokenizer.tokens)
+            self.bos_id = base_text_vocab_size
             self.eos_id = self.bos_id + 1
+            if self.text_phoneme_token_offset is None:
+                self.text_phoneme_token_offset = self.eos_id + 2
             self.pad_id = self.text_tokenizer.pad
 
         # initialize the phoneme tokenizer once per dataset/worker when config is available.
         if self.phoneme_tokenizer is None and self.phoneme_tokenizer_config is not None:
-            self.phoneme_tokenizer = instantiate(self.phoneme_tokenizer_config)
-        if (
-            self.pronunciation_control_g2p is None
-            and self.pronunciation_control_g2p_config is not None
-            and self.phoneme_as_text_prob > 0.0
-        ):
-            self.pronunciation_control_g2p = setup_pronunciation_control_g2p(self.pronunciation_control_g2p_config)
+            self.phoneme_tokenizer = safe_instantiate(self.phoneme_tokenizer_config)
+        # With checkpointed randomness, G2P draws (e.g. phoneme_probability) come from the dataset generator.
+        if self.checkpointed_rng_enabled:
+            set_g2p_rng(self.text_tokenizer, self.rng)
+            set_g2p_rng(self.phoneme_tokenizer, self.rng)
 
         # define list to store batched information
         dataset_name_list = []
@@ -280,7 +324,7 @@ class MagpieTTSLhotseDataset(torch.utils.data.Dataset):
         def _sample_context_duration_with_available_limit(available_duration_sec: float) -> float:
             effective_duration_max = min(self.context_duration_max, available_duration_sec)
             effective_duration_max = max(self.context_duration_min, effective_duration_max)
-            return random.uniform(self.context_duration_min, effective_duration_max)
+            return self.rng.uniform(self.context_duration_min, effective_duration_max)
 
         for cut in cuts:
             speaker = cut.supervisions[0].speaker
@@ -314,7 +358,7 @@ class MagpieTTSLhotseDataset(torch.utils.data.Dataset):
                 # Pad audio to be multiple of downsample factor
                 audio = torch.nn.functional.pad(
                     audio,
-                    (0, self.codec_model_samples_per_frame - (audio.shape[0] % self.codec_model_samples_per_frame)),
+                    (0, -audio.shape[0] % self.codec_model_samples_per_frame),
                     value=0,
                 )
                 audio_len = audio.shape[0]
@@ -337,7 +381,7 @@ class MagpieTTSLhotseDataset(torch.utils.data.Dataset):
                     _context_duration_to_slice * self.sample_rate / self.codec_model_samples_per_frame
                 )
                 if _num_frames_to_slice < context_audio_codes.shape[1]:
-                    start_idx = random.randint(0, context_audio_codes.shape[1] - _num_frames_to_slice)
+                    start_idx = self.rng.randint(0, context_audio_codes.shape[1] - _num_frames_to_slice)
                     context_audio_codes = context_audio_codes[:, start_idx : start_idx + _num_frames_to_slice]
                 else:
                     # Repeat the audio if it is shorter than the desired duration
@@ -362,7 +406,7 @@ class MagpieTTSLhotseDataset(torch.utils.data.Dataset):
                     _context_duration_to_slice, self.sample_rate
                 )
                 if _num_samples_to_slice < len(context_audio_array):
-                    start_idx = random.randint(0, len(context_audio_array) - _num_samples_to_slice)
+                    start_idx = self.rng.randint(0, len(context_audio_array) - _num_samples_to_slice)
                     context_audio_array = context_audio_array[start_idx : start_idx + _num_samples_to_slice]
                 else:
                     # Repeat the audio if it is shorter than the desired duration
@@ -411,7 +455,7 @@ class MagpieTTSLhotseDataset(torch.utils.data.Dataset):
                 _context_duration_to_slice = _sample_context_duration_with_available_limit(_available_context_duration)
                 _num_samples_to_slice = int(_context_duration_to_slice * 16_000)
                 if _num_samples_to_slice < len(audio_array_16khz):
-                    start_idx = random.randint(0, len(audio_array_16khz) - _num_samples_to_slice)
+                    start_idx = self.rng.randint(0, len(audio_array_16khz) - _num_samples_to_slice)
                     audio_array_16khz = audio_array_16khz[start_idx : start_idx + _num_samples_to_slice]
                 audio_16khz = torch.from_numpy(audio_array_16khz)
                 audio_len_16khz = audio_16khz.shape[0]
@@ -422,7 +466,7 @@ class MagpieTTSLhotseDataset(torch.utils.data.Dataset):
                 if cut.supervisions[0].has_custom("context_text"):
                     context_text = cut.supervisions[0].context_text
                     if self.text_context_remapping is not None and context_text in self.text_context_remapping:
-                        if self.dataset_type == 'train' and random.random() < self.text_context_remapping_prob:
+                        if self.dataset_type == 'train' and self.rng.random() < self.text_context_remapping_prob:
                             # Only remap during training. Give the exact text context during inference.
                             context_text = self.text_context_remapping[context_text]
                     context_text_tokens = self.text_tokenizer.encode(
@@ -458,25 +502,57 @@ class MagpieTTSLhotseDataset(torch.utils.data.Dataset):
                 context_has_text_context_list.append(has_text_context)
 
             # tokenize transcript
-            # there may exist "normalized_text" in the suprvisionsegement. Prioritize it over "text" if available.
-            if cut.supervisions[0].has_custom("normalized_text"):
-                text_str = cut.supervisions[0].normalized_text
-            else:
-                text_str = cut.supervisions[0].text
+            supervision = cut.supervisions[0]
+            text_str = _select_text_for_tts_input(
+                text=supervision.text,
+                normalized_text=supervision.normalized_text if supervision.has_custom("normalized_text") else None,
+                load_normalized_text_percent=self.load_normalized_text_percent,
+                rng=self.rng,
+            )
             raw_text_list.append(text_str)
+            text_for_tokens = text_str
+            if (
+                self.dataset_type == 'train'
+                and self.enable_phoneme_text_input
+                and self.partial_phoneme_text_prob > 0.0
+                and language not in self.ignore_phoneme_languages
+                and cut.supervisions[0].has_custom("ipa_alignment")
+                and not has_phoneme_text_spans(
+                    text_str,
+                    bop_marker=self.phoneme_text_bop_marker,
+                    eop_marker=self.phoneme_text_eop_marker,
+                )
+                and self.rng.random() < self.partial_phoneme_text_prob
+            ):
+                sampled_portion = _sample_probability_range(
+                    "partial_phoneme_portion",
+                    self.partial_phoneme_portion_min,
+                    self.partial_phoneme_portion_max,
+                    rng=self.rng,
+                )
+                text_for_tokens = partially_phonemize_text(
+                    text=text_str,
+                    ipa_alignment=cut.supervisions[0].ipa_alignment,
+                    partial_phoneme_portion=sampled_portion,
+                    full_ipa_text=(cut.supervisions[0].ipa if cut.supervisions[0].has_custom("ipa") else None),
+                    bop_marker=self.phoneme_text_bop_marker,
+                    eop_marker=self.phoneme_text_eop_marker,
+                    rng=self.rng,
+                )
             if cut.has_custom("tokenizer_names"):
                 # Pick a random tokenizer from the list of tokenizers
-                tokenizer_name = random.choice(cut.tokenizer_names)
+                tokenizer_name = self.rng.choice(cut.tokenizer_names)
             else:
                 tokenizer_name = "english_phoneme"  # Default to english phoneme tokenizer
-            tokens = tokenize_text_with_pronunciation_control(
+            tokens = tokenize_text_with_phoneme_spans(
                 text_tokenizer=self.text_tokenizer,
-                text_str=text_str,
-                language=language,
+                text_str=text_for_tokens,
                 tokenizer_name=tokenizer_name,
-                dataset_type=self.dataset_type,
-                phoneme_as_text_prob=self.phoneme_as_text_prob,
-                pronunciation_control_g2p=self.pronunciation_control_g2p,
+                enable_phoneme_text_input=self.enable_phoneme_text_input,
+                phoneme_tokenizer=self.phoneme_tokenizer,
+                text_phoneme_token_offset=self.text_phoneme_token_offset,
+                bop_marker=self.phoneme_text_bop_marker,
+                eop_marker=self.phoneme_text_eop_marker,
             )
             tokens = tokens + [self.eos_id]  # Not adding BOS id
             tokens = torch.tensor(tokens, dtype=torch.int32)

@@ -1,4 +1,5 @@
-# Copyright (c) 2023, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2023, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -14,7 +15,6 @@
 
 import json
 import os
-import random
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -24,20 +24,23 @@ import numpy as np
 import torch.utils.data
 
 from nemo.collections.asr.parts.utils.manifest_utils import read_manifest
+from nemo.collections.common.data.lhotse.stateful_rng import StatefulRandomMixin
 from nemo.collections.common.tokenizers.text_to_speech.tts_tokenizers import BaseTokenizer, IPABPETokenizer
 from nemo.collections.tts.parts.preprocessing.feature_processors import FeatureProcessor
 from nemo.collections.tts.parts.preprocessing.features import Featurizer
 from nemo.collections.tts.parts.utils.tts_dataset_utils import (
     _read_audio,
+    _select_text_for_tts_input,
+    _validate_probability,
     beta_binomial_prior_distribution,
     chunk_text_for_inference,
     filter_dataset_by_duration,
     get_tokenizer_for_language,
     get_weighted_sampler,
     load_audio,
-    setup_pronunciation_control_g2p,
+    set_g2p_rng,
     stack_tensors,
-    tokenize_text_with_pronunciation_control,
+    tokenize_text_with_phoneme_spans,
 )
 from nemo.core.classes import Dataset
 from nemo.utils import logging
@@ -47,9 +50,11 @@ from nemo.utils import logging
 class DatasetMeta:
     manifest_path: Path
     audio_dir: Path
-    feature_dir: Path = None
+    feature_dir: Optional[Path] = None
     sample_weight: float = 1.0
+    language: Optional[str] = None
     tokenizer_names: List[str] = None
+    ignore_manifest_language: bool = False
 
 
 @dataclass
@@ -59,7 +64,8 @@ class DatasetSample:
     audio_dir: Optional[Path]
     feature_dir: Optional[Path]
     text: str
-    speaker: str
+    language: Optional[str] = None
+    speaker: Optional[str] = None
     speaker_index: int = None
     tokenizer_names: List[str] = None
 
@@ -88,6 +94,8 @@ class TextToSpeechDataset(Dataset):
         max_duration: Optional float, if provided audio files in the training manifest longer than 'max_duration'
             will be ignored.
         volume_norm: Whether to apply volume normalization to loaded audio.
+        load_normalized_text_percent: Probability in `[0.0, 1.0]` of loading the normalized transcript when
+            available. Defaults to `1.0`.
     """
 
     def __init__(
@@ -103,6 +111,7 @@ class TextToSpeechDataset(Dataset):
         min_duration: Optional[float] = None,
         max_duration: Optional[float] = None,
         volume_norm: bool = True,
+        load_normalized_text_percent: float = 1.0,
     ):
         super().__init__()
 
@@ -112,6 +121,8 @@ class TextToSpeechDataset(Dataset):
         self.align_prior_hop_length = align_prior_hop_length
         self.include_align_prior = self.align_prior_hop_length is not None
         self.volume_norm = volume_norm
+        _validate_probability("load_normalized_text_percent", load_normalized_text_percent)
+        self.load_normalized_text_percent = load_normalized_text_percent
 
         if speaker_path:
             self.include_speaker = True
@@ -182,10 +193,11 @@ class TextToSpeechDataset(Dataset):
         sample_weights = []
         for entry in filtered_entries:
 
-            if "normalized_text" in entry:
-                text = entry["normalized_text"]
-            else:
-                text = entry["text"]
+            text = _select_text_for_tts_input(
+                text=entry["text"],
+                normalized_text=entry.get("normalized_text"),
+                load_normalized_text_percent=self.load_normalized_text_percent,
+            )
 
             if self.include_speaker:
                 speaker = entry["speaker"]
@@ -193,6 +205,13 @@ class TextToSpeechDataset(Dataset):
             else:
                 speaker = None
                 speaker_index = 0
+
+            if "language" in entry and not dataset.ignore_manifest_language:
+                language = entry.get("language")
+            elif dataset.language:
+                language = dataset.language
+            else:
+                language = None
 
             sample = DatasetSample(
                 dataset_name=dataset_name,
@@ -202,6 +221,7 @@ class TextToSpeechDataset(Dataset):
                 text=text,
                 speaker=speaker,
                 speaker_index=speaker_index,
+                language=language,
                 tokenizer_names=dataset.tokenizer_names,
             )
             samples.append(sample)
@@ -320,7 +340,7 @@ class TextToSpeechDataset(Dataset):
         return batch_dict
 
 
-class MagpieTTSDataset(TextToSpeechDataset):
+class MagpieTTSDataset(StatefulRandomMixin, TextToSpeechDataset):
     """
     Class for processing and loading text to speech training examples for Magpie-TTS model.
     In addition to the manifest structure for TextToSpeechDataset, we can have the following keys:
@@ -328,6 +348,12 @@ class MagpieTTSDataset(TextToSpeechDataset):
     Note: target_audio_codes_path, context_audio_codes_path are absolute paths to the cached audio codes.
     If they are not present in the manifest or if load_cached_codes_if_available=False, then the audio will be loaded
     and codes will be computed on the fly in the model class.
+
+    All random choices (context slicing, text context remapping, tokenizer choice) draw from ``self.rng``
+    (see :class:`~nemo.collections.common.data.lhotse.stateful_rng.StatefulRandomMixin`). By default this is the
+    global ``random`` module, as before. After ``enable_checkpointed_rng()`` it is a generator seeded per
+    dataloading process whose state ``StatefulDataLoader`` saves and restores, and G2P ``phoneme_probability``
+    decisions draw from it too.
 
     Args:
         dataset_meta: Dict of dataset names (string) to dataset metadata.
@@ -340,6 +366,8 @@ class MagpieTTSDataset(TextToSpeechDataset):
         max_duration: Optional float, if provided audio files in the training manifest longer than 'max_duration'
             will be ignored.
         volume_norm: Whether to apply volume normalization to loaded audio.
+        load_normalized_text_percent: Probability in `[0.0, 1.0]` of loading the normalized transcript when
+            available. Defaults to `1.0`.
         codec_model_samples_per_frame: Num samples in waveform per codec frame (codec downsample factor).
         bos_id: Text BOS token id.
         eos_id: Text EOS token id.
@@ -382,9 +410,13 @@ class MagpieTTSDataset(TextToSpeechDataset):
         text_context_remapping: Dict[str, str] = None,
         text_context_remapping_prob: float = 0.0,
         ignore_phoneme_languages: List[str] = None,
-        phoneme_as_text_prob: float = 0.0,
-        pronunciation_control_g2p: Dict = None,
+        enable_phoneme_text_input: bool = False,
+        text_phoneme_token_offset: int = None,
+        phoneme_text_bop_marker: str = "<bop>",
+        phoneme_text_eop_marker: str = "<eop>",
         add_language_to_context_text: bool = False,
+        default_tokenizer_name: str = "english_phoneme",
+        load_normalized_text_percent: float = 1.0,
     ):
         super().__init__(
             dataset_meta=dataset_meta,
@@ -398,6 +430,7 @@ class MagpieTTSDataset(TextToSpeechDataset):
             min_duration=min_duration,
             max_duration=max_duration,
             volume_norm=volume_norm,
+            load_normalized_text_percent=load_normalized_text_percent,
         )
         self.bos_id = bos_id  # TODO @xueyang: this should be removed since no other places used it.
         self.eos_id = eos_id
@@ -410,7 +443,6 @@ class MagpieTTSDataset(TextToSpeechDataset):
         self.tokenizer_config = tokenizer_config
         self.text_tokenizer = None  # Assigned in worker_init_fn in model file
         self.phoneme_tokenizer = None  # Assigned in worker_init_fn in model file (if any)
-        self.pronunciation_control_g2p = None
         self.load_16khz_audio = load_16khz_audio
         self.use_text_conditioning_tokenizer = use_text_conditioning_tokenizer
         self.text_conditioning_tokenizer_name = text_conditioning_tokenizer_name
@@ -420,9 +452,12 @@ class MagpieTTSDataset(TextToSpeechDataset):
         self.text_context_remapping = text_context_remapping
         self.text_context_remapping_prob = text_context_remapping_prob
         self.ignore_phoneme_languages = ignore_phoneme_languages or []
-        self.phoneme_as_text_prob = phoneme_as_text_prob
-        self.pronunciation_control_g2p_config = pronunciation_control_g2p
+        self.enable_phoneme_text_input = enable_phoneme_text_input
+        self.text_phoneme_token_offset = text_phoneme_token_offset
+        self.phoneme_text_bop_marker = phoneme_text_bop_marker
+        self.phoneme_text_eop_marker = phoneme_text_eop_marker
         self.add_language_to_context_text = add_language_to_context_text
+        self.default_tokenizer_name = default_tokenizer_name
 
     def get_num_audio_samples_to_slice(self, duration, sample_rate):
         num_codec_frames = int(duration * sample_rate / self.codec_model_samples_per_frame)
@@ -431,31 +466,37 @@ class MagpieTTSDataset(TextToSpeechDataset):
 
     def __getitem__(self, index):
         data = self.data_samples[index]
-        if (
-            self.pronunciation_control_g2p is None
-            and self.pronunciation_control_g2p_config is not None
-            and self.phoneme_as_text_prob > 0.0
-        ):
-            self.pronunciation_control_g2p = setup_pronunciation_control_g2p(self.pronunciation_control_g2p_config)
+        # With checkpointed randomness, G2P draws (e.g. phoneme_probability) come from the dataset generator.
+        if self.checkpointed_rng_enabled:
+            set_g2p_rng(self.text_tokenizer, self.rng)
+            set_g2p_rng(self.phoneme_tokenizer, self.rng)
 
         def _sample_context_duration_with_available_limit(available_duration_sec: float) -> float:
             effective_duration_max = min(self.context_duration_max, available_duration_sec)
             effective_duration_max = max(self.context_duration_min, effective_duration_max)
-            return random.uniform(self.context_duration_min, effective_duration_max)
+            return self.rng.uniform(self.context_duration_min, effective_duration_max)
 
-        tokenizer_name = "english_phoneme"  # Default to english phoneme tokenizer
         if data.tokenizer_names is not None:
             # Pick a random tokenizer from the list of tokenizers
-            tokenizer_name = random.choice(data.tokenizer_names)
-        language = data.manifest_entry.get('language', 'en')
-        tokens = tokenize_text_with_pronunciation_control(
+            tokenizer_name = self.rng.choice(data.tokenizer_names)
+        else:
+            tokenizer_name = self.default_tokenizer_name
+
+        if data.language:
+            language = data.language
+        else:
+            language = 'en'
+
+        # partial phoneme tokenization
+        tokens = tokenize_text_with_phoneme_spans(
             text_tokenizer=self.text_tokenizer,
             text_str=data.text,
-            language=language,
             tokenizer_name=tokenizer_name,
-            dataset_type=self.dataset_type,
-            phoneme_as_text_prob=self.phoneme_as_text_prob,
-            pronunciation_control_g2p=self.pronunciation_control_g2p,
+            enable_phoneme_text_input=self.enable_phoneme_text_input,
+            phoneme_tokenizer=self.phoneme_tokenizer,
+            text_phoneme_token_offset=self.text_phoneme_token_offset,
+            bop_marker=self.phoneme_text_bop_marker,
+            eop_marker=self.phoneme_text_eop_marker,
         )
         tokens = tokens + [self.eos_id]  # Not adding BOS id
         tokens = torch.tensor(tokens, dtype=torch.int32)
@@ -518,7 +559,7 @@ class MagpieTTSDataset(TextToSpeechDataset):
             # Pad audio to be multiple of downsample factor
             audio = torch.nn.functional.pad(
                 audio,
-                (0, self.codec_model_samples_per_frame - (audio.shape[0] % self.codec_model_samples_per_frame)),
+                (0, -audio.shape[0] % self.codec_model_samples_per_frame),
                 value=0,
             )
             audio_len = audio.shape[0]
@@ -538,7 +579,7 @@ class MagpieTTSDataset(TextToSpeechDataset):
                 _context_duration_to_slice * self.sample_rate / self.codec_model_samples_per_frame
             )
             if _num_frames_to_slice < context_audio_codes.shape[1]:
-                start_idx = random.randint(0, context_audio_codes.shape[1] - _num_frames_to_slice)
+                start_idx = self.rng.randint(0, context_audio_codes.shape[1] - _num_frames_to_slice)
                 context_audio_codes = context_audio_codes[:, start_idx : start_idx + _num_frames_to_slice]
             else:
                 # Repeaet the audio if it is shorter than the desired duration
@@ -564,7 +605,7 @@ class MagpieTTSDataset(TextToSpeechDataset):
             _context_duration_to_slice = _sample_context_duration_with_available_limit(_available_context_duration)
             _num_samples_to_slice = self.get_num_audio_samples_to_slice(_context_duration_to_slice, self.sample_rate)
             if _num_samples_to_slice < len(context_audio_array):
-                start_idx = random.randint(0, len(context_audio_array) - _num_samples_to_slice)
+                start_idx = self.rng.randint(0, len(context_audio_array) - _num_samples_to_slice)
                 context_audio_array = context_audio_array[start_idx : start_idx + _num_samples_to_slice]
             else:
                 # Repeaet the audio if it is shorter than the desired duration
@@ -614,7 +655,7 @@ class MagpieTTSDataset(TextToSpeechDataset):
             _context_duration_to_slice = _sample_context_duration_with_available_limit(_available_context_duration)
             _num_samples_to_slice = int(_context_duration_to_slice * 16000)
             if _num_samples_to_slice < len(audio_array_16khz):
-                start_idx = random.randint(0, len(audio_array_16khz) - _num_samples_to_slice)
+                start_idx = self.rng.randint(0, len(audio_array_16khz) - _num_samples_to_slice)
                 audio_array_16khz = audio_array_16khz[start_idx : start_idx + _num_samples_to_slice]
             audio_16khz = torch.tensor(audio_array_16khz, dtype=torch.float32)
             audio_len_16khz = audio_16khz.shape[0]
@@ -625,7 +666,7 @@ class MagpieTTSDataset(TextToSpeechDataset):
             if 'context_text' in data.manifest_entry:
                 context_text = data.manifest_entry['context_text']
                 if self.text_context_remapping is not None and context_text in self.text_context_remapping:
-                    if self.dataset_type == 'train' and random.random() < self.text_context_remapping_prob:
+                    if self.dataset_type == 'train' and self.rng.random() < self.text_context_remapping_prob:
                         # Only remap during training. Give the exact text context during inference.
                         context_text = self.text_context_remapping[context_text]
                 context_tokens = self.text_tokenizer.encode(context_text, self.text_conditioning_tokenizer_name)
@@ -895,6 +936,8 @@ class ChunkedTTSInferenceDataset(MagpieTTSDataset):
         text_conditioning_tokenizer_name: Name of text conditioning tokenizer.
         pad_context_text_to_max_duration: Whether to pad context text.
         load_16khz_audio: Whether to load 16kHz audio for SV model.
+        load_normalized_text_percent: Probability in `[0.0, 1.0]` of loading the normalized transcript when
+            available. Defaults to `1.0`.
     """
 
     def __init__(
@@ -910,6 +953,7 @@ class ChunkedTTSInferenceDataset(MagpieTTSDataset):
         text_conditioning_tokenizer_name: str = None,
         pad_context_text_to_max_duration: bool = False,
         load_16khz_audio: bool = False,
+        load_normalized_text_percent: float = 1.0,
         **kwargs,
     ):
         # Initialize parent - handles manifest reading and context audio loading
@@ -927,6 +971,7 @@ class ChunkedTTSInferenceDataset(MagpieTTSDataset):
             load_16khz_audio=load_16khz_audio,
             load_cached_codes_if_available=True,  # Prefer codes for inference
             dataset_type='test',
+            load_normalized_text_percent=load_normalized_text_percent,
             **kwargs,
         )
 
@@ -994,6 +1039,11 @@ class ChunkedTTSInferenceDataset(MagpieTTSDataset):
             tokenizer_name=tokenizer_name,
             text_tokenizer=self.text_tokenizer,
             eos_token_id=self.eos_id,
+            enable_phoneme_text_input=self.enable_phoneme_text_input,
+            phoneme_tokenizer=self.phoneme_tokenizer,
+            text_phoneme_token_offset=self.text_phoneme_token_offset,
+            bop_marker=self.phoneme_text_bop_marker,
+            eop_marker=self.phoneme_text_eop_marker,
         )
 
         # Handle empty text edge case

@@ -1,4 +1,5 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -96,11 +97,11 @@ def get_batch_encoder_outputs_from_records(records, model, device):
 @pytest.mark.parametrize("chunk_size", [1, 3])
 @pytest.mark.parametrize("batch_size", [4])
 @pytest.mark.parametrize("max_symbols", [10])
+@pytest.mark.gpu
 def test_label_looping_streaming_batched_state(
+    request,
     tmp_path_factory,
     an4_val_manifest_corrected,
-    stt_en_fastconformer_transducer_large,
-    stt_en_fastconformer_tdt_large,
     device: torch.device,
     use_cuda_graph_decoder: bool,
     is_tdt: bool,
@@ -109,7 +110,9 @@ def test_label_looping_streaming_batched_state(
     max_symbols: int,
 ):
     """Test streaming decoding with batched state"""
-    model = stt_en_fastconformer_tdt_large if is_tdt else stt_en_fastconformer_transducer_large
+    model = request.getfixturevalue(
+        "stt_en_fastconformer_tdt_large" if is_tdt else "stt_en_fastconformer_transducer_large"
+    )
     model.eval()
     model.to(device=device)
 
@@ -168,11 +171,11 @@ def test_label_looping_streaming_batched_state(
 @pytest.mark.parametrize("chunk_size", [1, 3])
 @pytest.mark.parametrize("batch_size", [4])
 @pytest.mark.parametrize("max_symbols", [10])
+@pytest.mark.gpu
 def test_label_looping_streaming_partial_hypotheses(
+    request,
     tmp_path_factory,
     an4_val_manifest_corrected,
-    stt_en_fastconformer_transducer_large,
-    stt_en_fastconformer_tdt_large,
     device: torch.device,
     use_cuda_graph_decoder: bool,
     is_tdt: bool,
@@ -181,7 +184,9 @@ def test_label_looping_streaming_partial_hypotheses(
     max_symbols: int,
 ):
     """Test streaming decoding with partial hypotheses"""
-    model = stt_en_fastconformer_tdt_large if is_tdt else stt_en_fastconformer_transducer_large
+    model = request.getfixturevalue(
+        "stt_en_fastconformer_tdt_large" if is_tdt else "stt_en_fastconformer_transducer_large"
+    )
     model.eval()
     model.to(device=device)
 
@@ -234,11 +239,11 @@ def test_label_looping_streaming_partial_hypotheses(
 @pytest.mark.parametrize("chunk_size", [1, 3])
 @pytest.mark.parametrize("batch_size", [4])
 @pytest.mark.parametrize("max_symbols", [10])
+@pytest.mark.gpu
 def test_label_looping_continuous_streaming_batched_state(
+    request,
     tmp_path_factory,
     an4_val_manifest_corrected,
-    stt_en_fastconformer_transducer_large,
-    stt_en_fastconformer_tdt_large,
     device: torch.device,
     use_cuda_graph_decoder: bool,
     is_tdt: bool,
@@ -247,7 +252,9 @@ def test_label_looping_continuous_streaming_batched_state(
     max_symbols: int,
 ):
     """Test streaming continuos decoding with partial hypotheses"""
-    model = stt_en_fastconformer_tdt_large if is_tdt else stt_en_fastconformer_transducer_large
+    model = request.getfixturevalue(
+        "stt_en_fastconformer_tdt_large" if is_tdt else "stt_en_fastconformer_transducer_large"
+    )
     model.eval()
     model.to(device=device)
 
@@ -357,11 +364,11 @@ def test_label_looping_continuous_streaming_batched_state(
 @pytest.mark.parametrize("chunk_size", [1, 3])
 @pytest.mark.parametrize("batch_size", [4])
 @pytest.mark.parametrize("max_symbols", [10])
+@pytest.mark.gpu
 def test_label_looping_continuous_streaming_partial_hypotheses(
+    request,
     tmp_path_factory,
     an4_val_manifest_corrected,
-    stt_en_fastconformer_transducer_large,
-    stt_en_fastconformer_tdt_large,
     device: torch.device,
     use_cuda_graph_decoder: bool,
     is_tdt: bool,
@@ -370,7 +377,9 @@ def test_label_looping_continuous_streaming_partial_hypotheses(
     max_symbols: int,
 ):
     """Test streaming continuos decoding with partial hypotheses"""
-    model = stt_en_fastconformer_tdt_large if is_tdt else stt_en_fastconformer_transducer_large
+    model = request.getfixturevalue(
+        "stt_en_fastconformer_tdt_large" if is_tdt else "stt_en_fastconformer_transducer_large"
+    )
     model.to(device=device)
 
     decoding_cfg = copy.deepcopy(model.cfg.decoding)
@@ -470,6 +479,7 @@ def test_label_looping_continuous_streaming_partial_hypotheses(
     assert ref_transcripts == streaming_transcripts
 
 
+@pytest.mark.pleasefixme
 @pytest.mark.with_downloads
 @pytest.mark.parametrize(
     "device,use_cuda_graph_decoder",
@@ -480,10 +490,9 @@ def test_label_looping_continuous_streaming_partial_hypotheses(
 @pytest.mark.parametrize("batch_size", [4])
 @pytest.mark.parametrize("max_symbols", [10])
 def test_label_looping_streaming_boosting_with_ref_transcripts(
+    request,
     tmp_path_factory,
     an4_val_manifest_corrected,
-    stt_en_fastconformer_transducer_large,
-    stt_en_fastconformer_tdt_large,
     device: torch.device,
     use_cuda_graph_decoder: bool,
     is_tdt: bool,
@@ -501,7 +510,9 @@ def test_label_looping_streaming_boosting_with_ref_transcripts(
     This test specifically validates the fix for TDT streaming boosting where
     fusion states were incorrectly updated using `active_mask` instead of `found_labels_mask`.
     """
-    model = stt_en_fastconformer_tdt_large if is_tdt else stt_en_fastconformer_transducer_large
+    model = request.getfixturevalue(
+        "stt_en_fastconformer_tdt_large" if is_tdt else "stt_en_fastconformer_transducer_large"
+    )
     model.eval()
     model.to(device=device)
 

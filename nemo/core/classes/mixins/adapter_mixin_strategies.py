@@ -1,4 +1,5 @@
-# Copyright (c) 2022, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -14,14 +15,20 @@
 
 from abc import ABC
 from dataclasses import dataclass
-from typing import Any, Dict, List, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Tuple, Union
 
 import torch
 
 from nemo.core.classes.mixins import AccessMixin
+from nemo.utils.serialization import register_checkpoint_schema_types
+
+if TYPE_CHECKING:
+    from nemo.core.classes.mixins.adapter_mixins import AdapterModuleMixin
 
 
 class AbstractAdapterStrategy(ABC):
+    """Base strategy for combining adapter and module outputs."""
+
     def forward(self, input: torch.Tensor, adapter: torch.nn.Module, *, module: 'AdapterModuleMixin'):
         """
         Forward method that defines how the output of the adapter should be merged with the input, or if it
@@ -232,21 +239,34 @@ class ResidualAddAdapterStrategy(AbstractAdapterStrategy):
             module: The calling module, in its entirety. It is a module that implements `AdapterModuleMixin`,
                 therefore the strategy can access all other adapters in this module via `module.adapter_layer`.
         """
-        if module.training and self.l2_lambda > 0.0:
-            if not isinstance(adapter, AccessMixin):
-                raise ValueError(f"Module {adapter.__class__.__name__} does not implement AccessMixin !")
+        if self.computes_auxiliary_loss(adapter, module=module):
+            # if l2 lambda is enabled, also enable AccessMixin
+            adapter.set_access_enabled(access_enabled=True, guid=getattr(self, "model_guid", None))
 
-            # Only add auxiliary loss if adapter has trainable parameters that require gradients
-            if next(adapter.parameters()).requires_grad is True:
-                # Check if globally allowed to compute aux loss
-                compute_aux_loss = adapter.access_cfg.get('compute_adapter_loss', True)
+            l2_loss = self.l2_lambda * (input - output).square().reshape(input.size(0), -1).sum(dim=-1).mean()
+            adapter.register_accessible_tensor(name='adapter_loss', tensor=l2_loss)
 
-                if compute_aux_loss:
-                    # if l2 lambda is enabled, also enable AccessMixin
-                    adapter.set_access_enabled(access_enabled=True, guid=getattr(self, "model_guid", None))
+    def computes_auxiliary_loss(self, adapter: torch.nn.Module, *, module: 'AdapterModuleMixin') -> bool:
+        """
+        Whether ``compute_auxiliary_losses`` registers the L2 loss of ``adapter`` in the current state.
 
-                    l2_loss = self.l2_lambda * (input - output).square().reshape(input.size(0), -1).sum(dim=-1).mean()
-                    adapter.register_accessible_tensor(name='adapter_loss', tensor=l2_loss)
+        The loss needs ``l2_lambda`` above zero, a calling module in training mode, an adapter with trainable
+        parameters, and the ``compute_adapter_loss`` access setting not turned off.
+
+        Args:
+            adapter: The adapter module that is currently required to perform the forward pass.
+            module: The calling module, in its entirety. It is a module that implements `AdapterModuleMixin`.
+
+        Returns:
+            True when the loss is computed.
+        """
+        if not (module.training and self.l2_lambda > 0.0):
+            return False
+        if not isinstance(adapter, AccessMixin):
+            raise ValueError(f"Module {adapter.__class__.__name__} does not implement AccessMixin !")
+        return next(adapter.parameters()).requires_grad is True and adapter.access_cfg.get(
+            'compute_adapter_loss', True
+        )
 
 
 @dataclass
@@ -257,3 +277,6 @@ class ResidualAddAdapterStrategyConfig:
     _target_: str = "{0}.{1}".format(
         ResidualAddAdapterStrategy.__module__, ResidualAddAdapterStrategy.__name__
     )  # mandatory field
+
+
+register_checkpoint_schema_types(ResidualAddAdapterStrategyConfig)

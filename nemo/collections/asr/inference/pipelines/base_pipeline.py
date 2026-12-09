@@ -1,4 +1,5 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -27,17 +28,15 @@ from torch import Tensor
 
 from nemo.collections.asr.inference.model_wrappers.asr_inference_wrapper import ASRInferenceWrapper
 from nemo.collections.asr.inference.pipelines.pipeline_interface import PipelineInterface
-from nemo.collections.asr.inference.streaming.buffering.audio_bufferer import BatchedAudioBufferer
 from nemo.collections.asr.inference.streaming.buffering.cache_feature_bufferer import BatchedCacheFeatureBufferer
-from nemo.collections.asr.inference.streaming.buffering.feature_bufferer import BatchedFeatureBufferer
-from nemo.collections.asr.inference.streaming.framing.multi_stream import ContinuousBatchedRequestStreamer
-from nemo.collections.asr.inference.streaming.framing.request import FeatureBuffer, Frame, Request
+from nemo.collections.asr.inference.streaming.buffering.stacked_audio_bufferer import StackedAudioBufferer
+from nemo.collections.asr.inference.streaming.framing.multi_stream import ContinuousBatchedFrameStreamer
+from nemo.collections.asr.inference.streaming.framing.request import Frame
 from nemo.collections.asr.inference.streaming.framing.request_options import ASRRequestOptions
 from nemo.collections.asr.inference.streaming.state.state import StreamingState
 from nemo.collections.asr.inference.streaming.text.text_processing import StreamingTextProcessor
 from nemo.collections.asr.inference.utils.bpe_decoder import BPEDecoder
 from nemo.collections.asr.inference.utils.context_manager import CacheAwareContextManager
-from nemo.collections.asr.inference.utils.enums import RequestType
 from nemo.collections.asr.inference.utils.pipeline_utils import (
     check_existance_of_required_attributes,
     get_leading_punctuation_regex_pattern,
@@ -45,6 +44,7 @@ from nemo.collections.asr.inference.utils.pipeline_utils import (
 )
 from nemo.collections.asr.inference.utils.progressbar import ProgressBar
 from nemo.collections.asr.inference.utils.text_segment import TextSegment
+from nemo.collections.asr.parts.utils.prompt_language_utils import resolve_prompt_index
 from nemo.collections.common.tokenizers.tokenizer_spec import TokenizerSpec
 
 if TYPE_CHECKING:
@@ -75,12 +75,12 @@ class TranscribeStepOutput:
     current_step_translation: str = ""
 
     @classmethod
-    def from_state(cls, state: StreamingState, request: Request, sep: str = ' ') -> 'TranscribeStepOutput':
+    def from_state(cls, state: StreamingState, request: Frame, sep: str = ' ') -> 'TranscribeStepOutput':
         """
         Create a TranscribeStepOutput from a StreamingState
         Args:
             state (StreamingState): The state to create the output from.
-            request (Request): The request to create the output from.
+            request (Frame): The request to create the output from.
             sep (str): The separator for the text postprocessor.
         Returns:
             TranscribeStepOutput: The output for the step.
@@ -138,9 +138,13 @@ class BasePipeline(PipelineInterface):
         return [self.get_state(stream_id) for stream_id in stream_ids]
 
     def delete_state(self, stream_id: int) -> None:
-        """Delete the state from the state pool."""
+        """Delete the state of the stream and release its buffer."""
         if stream_id in self._state_pool:
             del self._state_pool[stream_id]
+        # a stream that ends without a last frame still holds its buffer
+        bufferer = getattr(self, 'bufferer', None)
+        if bufferer is not None:
+            bufferer.rm_stream(stream_id)
 
     def delete_states(self, stream_ids: Iterable[int]) -> None:
         """Delete states for a list of stream IDs."""
@@ -172,12 +176,7 @@ class BasePipeline(PipelineInterface):
         pass
 
     @abstractmethod
-    def transcribe_step_for_feature_buffers(self, fbuffers: list[FeatureBuffer]) -> None:
-        """Transcribe a step for feature buffers"""
-        pass
-
-    @abstractmethod
-    def get_request_generator(self) -> ContinuousBatchedRequestStreamer:
+    def get_request_generator(self) -> ContinuousBatchedFrameStreamer:
         """Return the request generator."""
         pass
 
@@ -211,6 +210,8 @@ class BasePipeline(PipelineInterface):
             final = step_output.final_transcript
             partial = step_output.partial_transcript
             if not (final.strip() or partial.strip()):
+                # No new transcript to translate this step: keep the previous partial translation
+                step_output.partial_translation = state.previous_translation_info[0]
                 continue
 
             transcript = final or partial
@@ -254,11 +255,11 @@ class BasePipeline(PipelineInterface):
             lcp = os.path.commonprefix([prev_prefix, new_prefix])
             step_output.current_step_translation = new_prefix[len(lcp) :]
 
-    def transcribe_step(self, requests: list[Request]) -> list[TranscribeStepOutput]:
+    def transcribe_step(self, requests: list[Frame]) -> list[TranscribeStepOutput]:
         """
         Transcribe step
         Args:
-            requests (list[Request]): List of Request objects.
+            requests (list[Frame]): List of Frame objects.
         Returns:
             list[TranscribeStepOutput]: List of TranscribeStepOutput objects.
         """
@@ -270,13 +271,8 @@ class BasePipeline(PipelineInterface):
                 self.init_state(request.stream_id, request.options)
             states.append(self.get_state(request.stream_id))
 
-        # Perform the transcribe step for the frames or feature buffers
-        if isinstance(requests[0], Frame):
-            self.transcribe_step_for_frames(frames=requests)
-        elif isinstance(requests[0], FeatureBuffer):
-            self.transcribe_step_for_feature_buffers(fbuffers=requests)
-        else:
-            raise ValueError(f"Invalid request type: {type(requests[0])}")
+        # Perform the transcribe step for the frames
+        self.transcribe_step_for_frames(frames=requests)
 
         # Create current step output for each request
         outputs = []
@@ -322,12 +318,12 @@ class BasePipeline(PipelineInterface):
         self.model_stride_in_milliseconds = asr_model.get_model_stride(in_milliseconds=True)
 
     def update_partial_transcript(
-        self, requests: list[Request], tokenizer: TokenizerSpec, leading_regex_pattern: str
+        self, requests: list[Frame], tokenizer: TokenizerSpec, leading_regex_pattern: str
     ) -> None:
         """
         Update partial and current step transcripts from the state.
         Args:
-            requests (list[Request]): List of Request objects.
+            requests (list[Frame]): List of Frame objects.
             tokenizer (TokenizerSpec): Used to convert tokens into text
             leading_regex_pattern (str): Regex pattern for the punctuation marks.
         """
@@ -404,6 +400,7 @@ class BasePipeline(PipelineInterface):
             confidence_aggregator=self.confidence_aggregator,
             sep=self.sep,
             enable_itn=cfg.enable_itn,
+            prompt_enabled=getattr(self, "prompt_enabled", False),
         )
 
     def init_nmt_model(self, nmt_model: LLMTranslator | None) -> None:
@@ -419,30 +416,40 @@ class BasePipeline(PipelineInterface):
         """Initialize the bufferer."""
         check_existance_of_required_attributes(
             self,
-            [
-                'request_type',
-                'sample_rate',
-                'buffer_size_in_secs',
-                'preprocessor_config',
-                'device',
-            ],
+            ['sample_rate', 'buffer_size_in_secs', 'device', 'batch_size'],
+        )
+        self.bufferer = StackedAudioBufferer(
+            sample_rate=self.sample_rate,
+            buffer_size_in_secs=self.buffer_size_in_secs,
+            device=self.device,
+            num_slots=self.batch_size,
         )
 
-        if self.request_type is RequestType.FEATURE_BUFFER:
-            # Feature buffering: It will be used when the input is feature buffers
-            self.bufferer = BatchedFeatureBufferer(
-                sample_rate=self.sample_rate,
-                buffer_size_in_secs=self.buffer_size_in_secs,
-                preprocessor_cfg=self.preprocessor_config,
-                device=self.device,
-            )
-        elif self.request_type is RequestType.FRAME:
-            # Audio buffering: It will be used when the input is audio frames
-            self.bufferer = BatchedAudioBufferer(
-                sample_rate=self.sample_rate, buffer_size_in_secs=self.buffer_size_in_secs
-            )
-        else:
-            raise ValueError(f"Unknown request type: {self.request_type}")
+    def align_buffers_for_preprocessing(
+        self, frames: list[Frame], raw_signals: Tensor, left_paddings: Tensor
+    ) -> tuple[Tensor, Tensor]:
+        """
+        Get the audio buffers and their valid lengths as the preprocessor expects them.
+        With right padding, every buffer is rolled to the left by its left padding, so the audio starts at sample 0.
+        Args:
+            frames: (list[Frame]) Frames of the buffers.
+            raw_signals: (Tensor) Audio buffers, [batch, buffer_size].
+            left_paddings: (Tensor) Left paddings of the audio buffers, [batch].
+        Returns:
+            (tuple[Tensor, Tensor]) Audio buffers [batch, buffer_size] and their valid lengths [batch].
+        """
+        buffer_len = raw_signals.size(1)
+        # Only final frames have right padding
+        right_paddings = torch.tensor(
+            [frame.size - frame.valid_size for frame in frames], device=raw_signals.device
+        ).clamp(min=0)
+        buffer_lens = buffer_len - right_paddings
+        if self.right_padding:
+            # Padding at the beginning of the buffer degrades the accuracy
+            positions = torch.arange(buffer_len, device=raw_signals.device) + left_paddings.unsqueeze(1)
+            raw_signals = raw_signals.gather(1, positions % buffer_len)
+            buffer_lens = buffer_lens - left_paddings
+        return raw_signals, buffer_lens
 
     def init_bufferer_for_cache_aware_streaming(self) -> None:
         """Initialize the bufferer for cache-aware streaming."""
@@ -517,27 +524,21 @@ class BasePipeline(PipelineInterface):
 
         return {}
 
-    def _resolve_prompt_index(self, language_code: str) -> int:
+    def _resolve_prompt_index(self, language_code: str | None) -> int:
         """
-        Resolve language_code to a strict prompt index; raise if invalid.
+        Resolve language_code to a prompt index, with the rules shared by the prompt-conditioned models.
         Args:
-            language_code: (str) Language code to resolve (e.g., "en-US", "es-ES").
+            language_code: (str | None) Language code to resolve (e.g., "en", "es-ES"), or None for
+                the language-agnostic "auto" prompt.
         Returns:
             (int) Prompt index corresponding to the language code.
         Raises:
             RuntimeError: If prompt configuration is missing.
-            ValueError: If language_code is not found in prompt dictionary.
+            ValueError: If the language is not supported by the model, or is ambiguous.
         """
         if not hasattr(self, '_prompt_config') or not self._prompt_config:
             raise RuntimeError("Prompt configuration is missing for a prompt-enabled model.")
-        prompt_dict = self._prompt_config['prompt_dict']
-        lang_index = prompt_dict.get(language_code, None)
-        if lang_index is None:
-            raise ValueError(
-                f"Language code '{language_code}' not found in prompt dictionary. "
-                f"Available languages: {list(prompt_dict.keys())}"
-            )
-        return lang_index
+        return resolve_prompt_index(language_code or None, self._prompt_config['prompt_dict'])
 
     def _create_one_hot_prompts(self, indices: Tensor) -> Tensor:
         """
@@ -550,6 +551,22 @@ class BasePipeline(PipelineInterface):
         num_prompts = self._prompt_config['num_prompts']
         return torch.nn.functional.one_hot(indices, num_classes=num_prompts).to(self._prompt_config['compute_dtype'])
 
+    def _build_prompt_indices(self, states: list) -> Tensor:
+        """
+        Collect the per-stream prompt indices for a batch of states.
+        Args:
+            states: (list) List of streaming states.
+        Returns:
+            (Tensor) Prompt indices of shape [B].
+        Raises:
+            ValueError: If any prompt index is out of range.
+        """
+        indices = torch.tensor([getattr(s, 'prompt_idx', 0) for s in states], device=self.device, dtype=torch.long)
+        num_prompts = self._prompt_config['num_prompts']
+        if torch.any((indices < 0) | (indices >= num_prompts)):
+            raise ValueError("Found out-of-range prompt index in batch.")
+        return indices
+
     def _build_prompt_vectors(self, states: list) -> Tensor:
         """
         Build prompt vectors for a batch of states using one-hot encoding.
@@ -560,17 +577,14 @@ class BasePipeline(PipelineInterface):
         Raises:
             ValueError: If any prompt index is out of range.
         """
-        indices = torch.tensor([getattr(s, 'prompt_idx', 0) for s in states], device=self.device, dtype=torch.long)
-        num_prompts = self._prompt_config['num_prompts']
-        if torch.any((indices < 0) | (indices >= num_prompts)):
-            raise ValueError("Found out-of-range prompt index in batch.")
-        return self._create_one_hot_prompts(indices)
+        return self._create_one_hot_prompts(self._build_prompt_indices(states))
 
     def run(
         self,
         audio_filepaths: list[str],
         options: list[ASRRequestOptions] | None = None,
         progress_bar: ProgressBar | None = None,
+        audio_samples: list[Tensor] | None = None,
     ) -> dict:
         """
         Orchestrates reading from audio_filepaths in a streaming manner,
@@ -579,6 +593,8 @@ class BasePipeline(PipelineInterface):
             audio_filepaths (list[str]): List of audio filepaths to transcribe.
             options (list[ASRRequestOptions] | None): List of RequestOptions for each stream.
             progress_bar (ProgressBar | None): Progress bar to show the progress. Default is None.
+            audio_samples (list[Tensor] | None): Preloaded audio samples, one tensor per filepath, already at
+                the pipeline's sample rate. When given, no audio file is read from disk during the run.
         Returns:
             dict: A dictionary containing transcriptions and segments for each stream.
         """
@@ -593,7 +609,7 @@ class BasePipeline(PipelineInterface):
             raise ValueError("options must be the same length as audio_filepaths")
 
         request_generator = self.get_request_generator()
-        request_generator.set_audio_filepaths(audio_filepaths, options)
+        request_generator.set_audio_filepaths(audio_filepaths, options, audio_samples=audio_samples)
         request_generator.set_progress_bar(progress_bar)
 
         pipeline_output = {}
@@ -610,6 +626,7 @@ class BasePipeline(PipelineInterface):
                         "segments": [],
                         "audio_filepath": request_generator.get_audio_filepath(stream_id),
                         "translation_segments": [],
+                        "asr_segments": [],
                     }
 
                 accumulated_text = pipeline_output[stream_id]["text"]
@@ -631,6 +648,11 @@ class BasePipeline(PipelineInterface):
                 pipeline_output[stream_id]["text"] = accumulated_text
                 pipeline_output[stream_id]["translation"] = accumulated_translation
                 pipeline_output[stream_id]["segments"].extend(final_segments)
+
+                # Record the text finalized in this step with the audio elapsed at finalization.
+                if final_transcript:
+                    delay = request_generator.get_elapsed_duration(stream_id)
+                    pipeline_output[stream_id]["asr_segments"].append((final_transcript, delay))
 
                 if self.nmt_enabled:
                     step_translation = step_output.current_step_translation

@@ -1,4 +1,5 @@
-# Copyright (c) 2020, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2020, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -30,6 +31,8 @@ import tarfile
 import urllib.request
 
 from tqdm import tqdm
+
+from nemo.utils.tar_utils import safe_extract
 
 parser = argparse.ArgumentParser(description="LibriSpeech Data download")
 parser.add_argument("--data_root", required=True, default=None, type=str)
@@ -108,9 +111,8 @@ def __maybe_download_file(destination: str, source: str):
 
 def __extract_file(filepath: str, data_dir: str):
     try:
-        tar = tarfile.open(filepath)
-        tar.extractall(data_dir)
-        tar.close()
+        with tarfile.open(filepath) as tar:
+            safe_extract(tar, data_dir)
     except Exception:
         logging.info("Not extracting. Maybe already there?")
 
@@ -138,7 +140,7 @@ def __process_transcript(file_path: str, dst_folder: str):
             if not os.path.exists(wav_file):
                 Transformer().build(flac_file, wav_file)
             # check duration
-            duration = subprocess.check_output("soxi -D {0}".format(wav_file), shell=True)
+            duration = subprocess.check_output(["soxi", "-D", wav_file])
 
             entry = {}
             entry["audio_filepath"] = os.path.abspath(wav_file)

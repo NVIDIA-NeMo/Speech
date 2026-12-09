@@ -1,4 +1,5 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -127,10 +128,6 @@ def main():
             export_limit_predict_batches(
                 inference_configs=args.inference_configs, p_cache=args.p_cache, num_gpus=args.num_gpus
             )
-
-    # Remove the lock file after the FileLock context is exited
-    if os.path.exists(lock_file):
-        os.remove(lock_file)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -42,6 +43,7 @@ from nemo.collections.asr.parts.utils.manifest_utils import write_manifest
 from nemo.collections.asr.parts.utils.rnnt_utils import Hypothesis
 from nemo.collections.common.data.lhotse import get_lhotse_dataloader_from_config
 from nemo.collections.common.data.utils import move_data_to_device
+from nemo.core.classes.common import PretrainedModelInfo
 from nemo.core.classes.mixins import AccessMixin
 from nemo.core.neural_types import AudioSignal, LabelsType, LengthsType, NeuralType
 from nemo.utils import logging
@@ -368,6 +370,11 @@ class ASREOUModelMixin:
 
 
 class EncDecRNNTBPEEOUModel(EncDecRNNTBPEModel, ASREOUModelMixin):
+    @classmethod
+    def list_available_models(cls) -> List[PretrainedModelInfo]:
+        # Parent checkpoints lack EOU/EOB tokens and must not be discovered as EOU models.
+        return []
+
     def __init__(self, cfg: DictConfig, trainer: Trainer = None):
 
         self._patch_decoding_cfg(cfg)
@@ -416,9 +423,7 @@ class EncDecRNNTBPEEOUModel(EncDecRNNTBPEModel, ASREOUModelMixin):
         else:
             signal = batch[0]
             signal_len = batch[1]
-        encoded, encoded_len = self.forward(input_signal=signal, input_signal_length=signal_len)
-        output = dict(encoded=encoded, encoded_len=encoded_len)
-        return output
+        return self._transcribe_encode(signal, signal_len, trcfg)
 
     def training_step(self, batch: AudioToTextEOUBatch, batch_nb):
         # Reset access registry
@@ -446,10 +451,14 @@ class EncDecRNNTBPEEOUModel(EncDecRNNTBPEModel, ASREOUModelMixin):
 
         # If experimental fused Joint-Loss-WER is not used
         if not self.joint.fuse_loss_wer:
-            # Compute full joint and loss
-            joint = self.joint(encoder_outputs=encoded, decoder_outputs=decoder)
-            loss_value = self.loss(
-                log_probs=joint, targets=transcript, input_lengths=encoded_len, target_lengths=target_length
+            # Compute joint and loss
+            loss_value, _ = self._compute_losses(
+                encoded=encoded,
+                decoder=decoder,
+                transcript=transcript,
+                encoded_len=encoded_len,
+                target_length=target_length,
+                current_step=self.global_step,
             )
 
             # Add auxiliary losses, if registered
@@ -553,10 +562,12 @@ class EncDecRNNTBPEEOUModel(EncDecRNNTBPEModel, ASREOUModelMixin):
         if not self.joint.fuse_loss_wer:
             if self.compute_eval_loss:
                 decoder, target_length, states = self.decoder(targets=transcript, target_length=transcript_len)
-                joint = self.joint(encoder_outputs=encoded, decoder_outputs=decoder)
-
-                loss_value = self.loss(
-                    log_probs=joint, targets=transcript, input_lengths=encoded_len, target_lengths=target_length
+                loss_value, _ = self._compute_losses(
+                    encoded=encoded,
+                    decoder=decoder,
+                    transcript=transcript,
+                    encoded_len=encoded_len,
+                    target_length=target_length,
                 )
 
                 tensorboard_logs['val_loss'] = loss_value
@@ -700,6 +711,11 @@ class EncDecRNNTBPEEOUModel(EncDecRNNTBPEModel, ASREOUModelMixin):
 
 
 class EncDecHybridRNNTCTCBPEEOUModel(EncDecHybridRNNTCTCBPEModel, ASREOUModelMixin):
+    @classmethod
+    def list_available_models(cls) -> List[PretrainedModelInfo]:
+        # Parent checkpoints lack EOU/EOB tokens and must not be discovered as EOU models.
+        return []
+
     def __init__(self, cfg: DictConfig, trainer):
         self._patch_decoding_cfg(cfg)
         if cfg.aux_ctc.get('decoding', None) is not None:
@@ -759,9 +775,7 @@ class EncDecHybridRNNTCTCBPEEOUModel(EncDecHybridRNNTCTCBPEModel, ASREOUModelMix
         else:
             signal = batch[0]
             signal_len = batch[1]
-        encoded, encoded_len = self.forward(input_signal=signal, input_signal_length=signal_len)
-        output = dict(encoded=encoded, encoded_len=encoded_len)
-        return output
+        return self._transcribe_encode(signal, signal_len, trcfg)
 
     def training_step(self, batch: AudioToTextEOUBatch, batch_nb):
         signal = batch.audio_signal
@@ -804,10 +818,12 @@ class EncDecHybridRNNTCTCBPEEOUModel(EncDecHybridRNNTCTCBPEModel, ASREOUModelMix
         if not self.joint.fuse_loss_wer:
             if self.compute_eval_loss:
                 decoder, target_length, states = self.decoder(targets=transcript, target_length=transcript_len)
-                joint = self.joint(encoder_outputs=encoded, decoder_outputs=decoder)
-
-                loss_value = self.loss(
-                    log_probs=joint, targets=transcript, input_lengths=encoded_len, target_lengths=target_length
+                loss_value, _ = self._compute_losses(
+                    encoded=encoded,
+                    decoder=decoder,
+                    transcript=transcript,
+                    encoded_len=encoded_len,
+                    target_length=target_length,
                 )
                 tensorboard_logs['val_loss'] = loss_value
 
@@ -835,7 +851,6 @@ class EncDecHybridRNNTCTCBPEEOUModel(EncDecHybridRNNTCTCBPEModel, ASREOUModelMix
             tensorboard_logs['val_wer'] = wer
             tensorboard_logs['val_eou_metrics'] = eou_metrics_list
             tensorboard_logs['val_eob_metrics'] = eob_metrics_list
-            tensorboard_logs['val_text_pred'] = text_pred
 
         else:
             # If experimental fused Joint-Loss-WER is used

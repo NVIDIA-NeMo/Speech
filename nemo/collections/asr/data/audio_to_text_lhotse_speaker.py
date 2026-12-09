@@ -1,4 +1,5 @@
-# Copyright (c) 2024, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2024, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import random
 from typing import Dict, Optional, Tuple
 
 import torch.utils.data
@@ -21,11 +21,13 @@ from lhotse.dataset.collation import collate_vectors
 
 from nemo.collections.asr.data.audio_to_text_lhotse import TokenizerWrapper
 from nemo.collections.asr.parts.utils.asr_multispeaker_utils import speaker_to_target
+from nemo.collections.common.data.lhotse.audio_loading import LhotseAudioLoadingDatasetMixin
+from nemo.collections.common.data.lhotse.stateful_rng import StatefulRandomMixin
 from nemo.collections.common.tokenizers.tokenizer_spec import TokenizerSpec
 from nemo.core.neural_types import AudioSignal, LabelsType, LengthsType, NeuralType
 
 
-class LhotseSpeechToTextSpkBpeDataset(torch.utils.data.Dataset):
+class LhotseSpeechToTextSpkBpeDataset(StatefulRandomMixin, LhotseAudioLoadingDatasetMixin, torch.utils.data.Dataset):
     """
     This dataset is based on BPE datasets from audio_to_text.py. It has the same functionality of LhotseSpeechToTextBpeDataset but also yield speaker target tensor.
     Unlike native NeMo datasets, Lhotse dataset defines only the mapping from
@@ -33,6 +35,9 @@ class LhotseSpeechToTextSpkBpeDataset(torch.utils.data.Dataset):
     Specifically, it performs tokenization, I/O, augmentation, and feature extraction (if any).
     Managing data, sampling, de-duplication across workers/nodes etc. is all handled
     by Lhotse samplers instead.
+
+    The target speaker of each cut is drawn at random.
+    Random draws are restored on resume with ``use_stateful_dataloader=True`` (see the dataloading docs).
     """
 
     @property
@@ -59,7 +64,7 @@ class LhotseSpeechToTextSpkBpeDataset(torch.utils.data.Dataset):
 
     def __getitem__(self, cuts) -> Tuple[torch.Tensor, ...]:
 
-        audio, audio_lens, cuts = self.load_audio(cuts)
+        audio, audio_lens, cuts = self.load_audio_with_cuts(cuts)
 
         tokens = []
         spk_targets = []
@@ -79,7 +84,7 @@ class LhotseSpeechToTextSpkBpeDataset(torch.utils.data.Dataset):
             )
             speaker_targets = speaker_targets.transpose(0, 1)[: len(texts)]
 
-            target_speaker_id = random.choice(range(len(texts)))
+            target_speaker_id = self.rng.choice(range(len(texts)))
             non_target_speaker_ids = [i for i in range(len(texts)) if i != target_speaker_id]
             text = texts[target_speaker_id]
             speaker_target = speaker_targets[target_speaker_id]

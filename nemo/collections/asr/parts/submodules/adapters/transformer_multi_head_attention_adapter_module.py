@@ -1,4 +1,5 @@
-# Copyright (c) 2022, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -23,7 +24,9 @@ from nemo.collections.asr.modules.transformer import transformer_modules
 from nemo.collections.asr.parts.submodules.adapters.multi_head_attention_adapter_module import (
     MHAResidualAddAdapterStrategy,
     MHAResidualAddAdapterStrategyConfig,
+    _packed_self_attention_input,
 )
+from nemo.collections.asr.parts.submodules.packed_attention import PackedAttentionContext
 from nemo.collections.common.parts import adapter_modules
 
 
@@ -84,7 +87,16 @@ class TransformerMultiHeadAttentionAdapter(transformer_modules.MultiHeadAttentio
         # reset parameters for Q to be identity operation
         self.reset_parameters()
 
-    def forward(self, queries, keys, values, attention_mask):
+    def forward(
+        self,
+        queries,
+        keys,
+        values,
+        attention_mask,
+        *,
+        attention_context: PackedAttentionContext | None = None,
+        causal: bool = False,
+    ):
         """Compute 'Scaled Dot Product Attention'.
         Args:
             query (torch.Tensor): (batch, time1, size)
@@ -92,11 +104,19 @@ class TransformerMultiHeadAttentionAdapter(transformer_modules.MultiHeadAttentio
             value(torch.Tensor): (batch, time2, size)
             mask (torch.Tensor): (batch, time1, time2)
             cache (torch.Tensor) : (batch, time_cache, size)
+            attention_context: packing metadata of token-flat `values` (T_total, size); `queries` and `keys`
+                must be it too
+            causal: with `attention_context`, let every token attend only to the tokens at its position or before
 
         returns:
             output (torch.Tensor): transformed `value` (batch, time1, d_model) weighted by the query dot key attention
             cache  (torch.Tensor) : (batch, time_cache_next, size)
         """
+        if attention_context is not None:
+            x = self.pre_norm(_packed_self_attention_input(queries, keys, values, attention_mask, None))
+            output, _ = self.forward_packed(x, x, x, attention_context, attention_context, causal=causal)
+            return output
+
         # Need to perform duplicate computations as at this point the tensors have been
         # separated by the adapter forward
         query = self.pre_norm(queries)

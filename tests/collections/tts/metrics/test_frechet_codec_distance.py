@@ -1,4 +1,5 @@
-# Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -16,9 +17,9 @@ import pytest
 import torch
 
 from nemo.collections.tts.metrics.frechet_codec_distance import FrechetCodecDistance
-from nemo.collections.tts.models import AudioCodecModel
 
 
+@pytest.mark.gpu
 class TestFrechetCodecDistance:
     codec_name = "nvidia/low-frame-rate-speech-codec-22khz"
 
@@ -27,11 +28,11 @@ class TestFrechetCodecDistance:
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     @pytest.fixture
-    def codec(self, device, scope="session"):
-        return AudioCodecModel.from_pretrained(self.codec_name).to(device)
+    def codec(self, metric):
+        return metric.codec
 
     @pytest.fixture
-    def metric(self, codec, device):
+    def metric(self, device):
         return FrechetCodecDistance(codec_name=self.codec_name).to(device)
 
     @pytest.mark.unit

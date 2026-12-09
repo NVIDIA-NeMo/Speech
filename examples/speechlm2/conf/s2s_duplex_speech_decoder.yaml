@@ -1,8 +1,8 @@
 model:
   # Every name/path here starting with 'pretrained' is used to initialize the model weights.
-  pretrained_llm: TinyLlama/TinyLlama_v1.1
+  pretrained_llm: TinyLlama/TinyLlama-1.1B-Chat-v1.0
   pretrained_audio_codec: ???  # to be released
-  pretrained_asr: stt_en_fastconformer_hybrid_large_streaming_80ms
+  pretrained_asr: nvidia/stt_en_fastconformer_hybrid_large_streaming_multi
   scoring_asr: stt_en_fastconformer_transducer_large  # used only in validation/evaluation
 
   pretrained_weights: True  # When False, we use pretrained_name to load the architecture, but with random init
@@ -26,6 +26,7 @@ model:
 
   perception:
      target:  nemo.collections.speechlm2.modules.perception.AudioPerceptionModule
+     normalize_output: false  # true: unit L2 norm per output embedding (LLMs with unit-norm embeddings)
      modality_adapter:
        _target_: nemo.collections.asr.modules.ConformerEncoder
        feat_in: 512

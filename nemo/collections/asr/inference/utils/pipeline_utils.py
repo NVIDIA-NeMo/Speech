@@ -76,6 +76,32 @@ def ids_to_text_without_stripping(tokens: list[int], tokenizer: TokenizerSpec, s
     return text
 
 
+def roll_right_and_fill(x: Tensor, shifts: Tensor, fill: Tensor, dim: int) -> Tensor:
+    """
+    Roll every row of a batch to the right along `dim` by its own shift
+    and take the positions the roll vacates from `fill`.
+    Args:
+        x: (Tensor) Batch of rows, modified in place. Shape is torch.Size([B, ...]).
+        shifts: (Tensor) Non-negative shift of every row. Shape is torch.Size([B]).
+        fill: (Tensor) Values for the vacated positions. Shape is the shape of one row of x.
+        dim: (int) Dimension of x to roll along, not the batch dimension.
+    Returns:
+        (Tensor) x with the shifted rows rolled.
+    """
+    rows = shifts.nonzero().squeeze(1)
+    if rows.numel() == 0:
+        return x
+    size = x.shape[dim]
+    along_dim = [1] * x.dim()
+    along_dim[dim] = size
+    positions = torch.arange(size, device=x.device).view(along_dim)
+    row_shifts = shifts[rows].view(-1, *[1] * (x.dim() - 1))
+    shifted_rows = x[rows]
+    rolled = shifted_rows.gather(dim, ((positions - row_shifts) % size).expand_as(shifted_rows))
+    x[rows] = torch.where(positions < row_shifts, fill.unsqueeze(0).to(x.dtype), rolled)
+    return x
+
+
 class TokenTextTable:
     """
     Converts token IDs to text without stripping, like `ids_to_text_without_stripping`,

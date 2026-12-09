@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
+import datetime
 import gc
 import importlib.util
 import io
@@ -24,6 +26,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.distributed as dist
+import torch.multiprocessing as mp
 from omegaconf import DictConfig, OmegaConf
 from torch import nn
 
@@ -40,8 +43,14 @@ from nemo.collections.asr.modules.parallel_expert_encoder import (
     _disable_dist_feature_sync,
 )
 from nemo.collections.asr.modules.transformer_encoder import TransformerEncoder
+from nemo.collections.asr.parts import packed_sequence as packed_sequence_module
 from nemo.collections.asr.parts.packed_sequence import pack_encoder_output, unpack_encoder_output
 from nemo.collections.asr.parts.preprocessing.features import normalize_batch, normalize_packed_batch
+from nemo.collections.asr.parts.submodules import packed_attention as packed_attention_module
+from nemo.collections.asr.parts.submodules.adapters.transformer_multi_head_attention_adapter_module import (
+    TransformerMultiHeadAttentionAdapterConfig,
+)
+from nemo.collections.common.parts.adapter_modules import LinearAdapterConfig
 from nemo.collections.common.parts.optional_cuda_graphs import capture_cuda_graph
 from nemo.collections.speechlm2.parts import ctc_timestamp_utils
 from nemo.collections.speechlm2.parts.ctc_timestamp_utils import (
@@ -53,6 +62,9 @@ from nemo.collections.speechlm2.parts.ctc_timestamp_utils import (
     get_ctc_timestamp_aligner,
     merge_prepared_batches,
 )
+from nemo.core.classes.mixins import AccessMixin
+from nemo.core.utils.optional_libs import TRITON_AVAILABLE
+from nemo.utils import logging
 from tests.collections.asr.ctc_timestamp_test_utils import search_streams
 
 # ``@experimental`` wraps the class in a wrapt proxy, so ``__new__`` (used to build
@@ -271,7 +283,8 @@ def test_ctc_timestamp_loader_disables_distributed_length_sync(monkeypatch, tmp_
 
 
 @pytest.mark.unit
-def test_ctc_timestamp_loader_copies_the_encoder_windows_on_every_call(monkeypatch, tmp_path):
+@pytest.mark.parametrize("word_frames", [6, 12])
+def test_ctc_timestamp_loader_copies_the_encoder_windows_on_every_call(monkeypatch, tmp_path, word_frames):
     adapter_path = tmp_path / "adapter.pt"
     adapter_path.touch()
     adapter = CTCTimestampArtifact(decoder=nn.Linear(4, 4), tokenizer=object(), decoder_config={})
@@ -293,15 +306,15 @@ def test_ctc_timestamp_loader_copies_the_encoder_windows_on_every_call(monkeypat
     assert get_ctc_timestamp_aligner(encoder, str(adapter_path), torch.device("cpu")) is aligner
     assert (aligner.online_inference_length, aligner.chunk_left_context, aligner.chunk_right_context) == (250, 40, 10)
 
-    encoder.ctc_timestamp_alignment = {"max_word_frames": 6}
+    encoder.ctc_timestamp_alignment = {"max_word_frames": word_frames}
     updated = get_ctc_timestamp_aligner(encoder, str(adapter_path), torch.device("cpu"))
     assert updated is not aligner
     assert updated.ctc_decoder is aligner.ctc_decoder
-    assert updated.max_word_frames == 6
+    assert updated.max_word_frames == word_frames
     assert get_ctc_timestamp_aligner(encoder, str(adapter_path), torch.device("cpu")) is updated
     encoder.ctc_timestamp_alignment = {}
     restored = get_ctc_timestamp_aligner(encoder, str(adapter_path), torch.device("cpu"))
-    assert restored.speaker_logprob_weight == 1.0 and restored.max_word_frames == 12
+    assert restored.speaker_logprob_weight == 0.6057 and restored.max_word_frames == 19
     assert restored.ctc_decoder is updated.ctc_decoder
 
 
@@ -808,7 +821,7 @@ def test_timestamp_extractor_batch_honors_record_lengths(monkeypatch):
     assert results[1]["diarization_timestamps"] == [{"speaker": 1, "start": 0.01, "end": 0.04}]
     assert [result["diarization_frame_seconds"] for result in results] == [0.01, 0.01]
     assert [result["diarization_max_speaker_count"] for result in results] == [8, 8]
-    assert [result["diarization_activity_threshold"] for result in results] == [0.5, 0.5]
+    assert [result["diarization_activity_threshold"] for result in results] == [extractor.vad_threshold] * 2
 
 
 @pytest.mark.unit
@@ -823,12 +836,17 @@ def test_timestamp_extractor_rejects_mismatched_batch_metadata():
 
 
 @pytest.mark.unit
-def test_transformer_ctc_decoder_rejects_unsupported_modes():
-    with pytest.raises(ValueError, match="residual connections require use_transformer=True"):
-        TransformerCTCDecoder(feat_in=32, num_classes=5, use_transformer=False, residual=True)
-
-    with pytest.raises(ValueError, match="d_model to equal feat_in"):
-        TransformerCTCDecoder(feat_in=32, num_classes=5, d_model=16)
+@pytest.mark.parametrize(
+    "options,message",
+    [
+        ({"use_transformer": False, "residual": True}, "residual connections require use_transformer=True"),
+        ({"d_model": 16}, "d_model to equal feat_in"),
+    ],
+    ids=["residual-without-transformer", "mismatched-model-dimension"],
+)
+def test_transformer_ctc_decoder_rejects_unsupported_modes(options, message):
+    with pytest.raises(ValueError, match=message):
+        TransformerCTCDecoder(feat_in=32, num_classes=5, **options)
 
 
 # ----------------------------------------------------------------------------- #
@@ -1573,6 +1591,7 @@ def test_pe_encoder_online_forward_matches_conformer_io_with_real_encoders():
 @pytest.mark.run_only_on("GPU")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="PEE GPU test requires CUDA")
 @pytest.mark.parametrize("batch_size, n_frames", [(1, 160), (2, 200)])
+@pytest.mark.gpu
 def test_pe_encoder_offline_forward_on_gpu(batch_size, n_frames):
     enc = build_toy_pe_encoder().eval().cuda()
     # Mels arrive un-normalised in fp32 (the SALM perception contract).
@@ -1596,6 +1615,7 @@ def test_pe_encoder_offline_forward_on_gpu(batch_size, n_frames):
     not (torch.cuda.is_available() and torch.cuda.is_bf16_supported()),
     reason="PEE bf16 GPU test requires CUDA with bf16 support",
 )
+@pytest.mark.gpu
 def test_pe_encoder_offline_forward_bf16_experts_on_gpu():
     # Experts run in bf16 while mels stay fp32 -> exercises `_match_module_io`
     # device/dtype bridging on both branches before their conv subsampling.
@@ -1617,6 +1637,7 @@ def test_pe_encoder_offline_forward_bf16_experts_on_gpu():
 @pytest.mark.unit
 @pytest.mark.run_only_on("GPU")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="PEE GPU test requires CUDA")
+@pytest.mark.gpu
 def test_pe_encoder_offline_forward_accepts_diar_override_on_gpu():
     enc = build_toy_pe_encoder().eval().cuda()
     batch_size, n_frames = 2, 160
@@ -1642,6 +1663,7 @@ def test_pe_encoder_offline_forward_accepts_diar_override_on_gpu():
 @pytest.mark.unit
 @pytest.mark.run_only_on("GPU")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="PEE GPU test requires CUDA")
+@pytest.mark.gpu
 def test_pe_encoder_online_forward_on_gpu():
     enc = (
         build_toy_pe_encoder(
@@ -1946,6 +1968,379 @@ def test_packed_diarization_supports_optional_post_encoder():
     assert torch.isfinite(predictions.data).all()
 
 
+def _dense_head_pe_encoder(
+    high_resolution=False,
+    pre_ln=False,
+    attn_score_dropout=0.0,
+    heads=4,
+    mask_future=False,
+    adapters=False,
+    **overrides,
+):
+    """A trainable PEE whose Sortformer head has two post-encoder layers and random learned parameters.
+
+    The upsampler of a high-resolution head gets nonzero off-center taps and bias: its default initialization
+    reads only the center frame, which would hide any difference at utterance edges.
+    With ``adapters``, every post-encoder layer has an enabled linear adapter and an enabled Transformer
+    attention adapter (one of them with a projection), whose weights are random too.
+    """
+    config = toy_diarization_model_cfg()
+    config.high_resolution = high_resolution
+    config.transformer_encoder.num_layers = 2
+    config.transformer_encoder.pre_ln = pre_ln
+    config.transformer_encoder.attn_score_dropout = attn_score_dropout
+    config.transformer_encoder.num_attention_heads = heads
+    config.transformer_encoder.mask_future = mask_future
+    encoder = build_toy_pe_encoder(diarization_model_cfg=config, freeze_diar=False, **overrides).eval()
+    model = encoder.diarization_model
+    if adapters:
+        for index, layer in enumerate(model.transformer_encoder.layers):
+            linear = LinearAdapterConfig(in_features=_DIAR_TF_D_MODEL, dim=4)
+            attention = TransformerMultiHeadAttentionAdapterConfig(
+                hidden_size=_DIAR_TF_D_MODEL, num_attention_heads=2, proj_dim=8 if index else None
+            )
+            layer.add_adapter("speaker_linear", OmegaConf.structured(linear))
+            layer.add_adapter("speaker_attention", OmegaConf.structured(attention))
+            layer.set_enabled_adapters(enabled=True)
+        model.transformer_encoder.eval()
+    with torch.no_grad():
+        for parameter in list(model.sortformer_modules.parameters()) + list(model.transformer_encoder.parameters()):
+            parameter.normal_(0, 0.3)
+    if high_resolution:
+        assert model.sortformer_modules.subpixel_upsample.weight[:, :, [0, 2]].abs().min() > 0
+    return encoder
+
+
+def _padded_diarization_head(encoder, embeddings, mask_padding=False):
+    """The padded Sortformer head: ``forward_infer`` on the unpacked batch, pooled to the ASR grid and re-packed."""
+    model = encoder.diarization_model
+    padded = model.sortformer_modules.encoder_proj(unpack_encoder_output(embeddings))
+    predictions = model.forward_infer(padded, embeddings.lengths, mask_padding=mask_padding)
+    predictions = encoder._align_diarization_output_resolution(predictions, embeddings.lengths)
+    return pack_encoder_output(predictions, embeddings.lengths).data
+
+
+# encoder frames of a mixed batch: unequal lengths, one frame, no frame, and the longest utterance twice
+_HEAD_LENGTHS = torch.tensor([11, 1, 0, 5, 11, 2])
+
+
+def _head_grads(encoder, inputs, output, upstream):
+    encoder.zero_grad()
+    inputs.grad = None
+    (output * upstream).sum().backward()
+    head = encoder.diarization_model
+    named = list(head.sortformer_modules.named_parameters()) + list(head.transformer_encoder.named_parameters())
+    return inputs.grad.clone(), {
+        name: parameter.grad.clone() for name, parameter in named if parameter.grad is not None
+    }
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("pre_ln", [False, True])
+@pytest.mark.parametrize("dtype, tolerance", [(torch.float64, 1e-12), (torch.float32, 1e-6)])
+@pytest.mark.parametrize("variant", ["plain", "adapters", "causal"])
+def test_packed_diarization_head_matches_padded_forward_infer(pre_ln, dtype, tolerance, variant):
+    """Post-encoder layers, mixed lengths: packed outputs and gradients equal those of the padded head,
+    with enabled linear and attention adapters (gradients to their parameters too) and with causal attention."""
+    torch.manual_seed(0)
+    encoder = _dense_head_pe_encoder(
+        pre_ln=pre_ln, adapters=variant == "adapters", mask_future=variant == "causal"
+    ).to(dtype)
+    _assert_packed_head_matches_padded(encoder, dtype, tolerance, adapter_grads=variant == "adapters")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("dropped", ["head", "adapter"])
+def test_packed_causal_diarization_head_with_full_attention_dropout_matches_padded(dropped):
+    """``attn_score_dropout=1.0`` in causal post-encoder layers or in their attention adapters drops every
+    attention weight in training: packed outputs and gradients equal those of the padded head."""
+    torch.manual_seed(0)
+    encoder = _dense_head_pe_encoder(
+        mask_future=True, adapters=True, attn_score_dropout=1.0 if dropped == "head" else 0.0
+    ).double()
+    if dropped == "adapter":
+        for layer in encoder.diarization_model.transformer_encoder.layers:
+            layer.adapter_layer["speaker_attention"].attn_dropout.p = 1.0
+    encoder.diarization_model.train()
+    _assert_packed_head_matches_padded(encoder, torch.float64, 1e-12, adapter_grads=True)
+
+
+@pytest.mark.unit
+def test_packed_diarization_head_trains_adapters_whose_l2_loss_is_not_computed():
+    """Adapters with ``l2_lambda`` above zero train sequence-packed when the ``compute_adapter_loss`` access setting
+    turns their loss off, matching the padded head; with the loss on, the packed head refuses them."""
+    torch.manual_seed(0)
+    encoder = _dense_head_pe_encoder(adapters=True).double()
+    layers = encoder.diarization_model.transformer_encoder.layers
+    for layer in layers:
+        for name in ("speaker_linear", "speaker_attention"):
+            layer.adapter_layer[name].adapter_strategy.l2_lambda = 0.1
+    encoder.diarization_model.train()
+    embeddings = pack_encoder_output(torch.randn(2, 5, _DIAR_FC_D_MODEL, dtype=torch.float64), torch.tensor([5, 3]))
+    with pytest.raises(NotImplementedError, match="adapter 'speaker_linear'.*l2_lambda"):
+        encoder._diarization_head_packed(embeddings)
+
+    AccessMixin.update_access_cfg({"compute_adapter_loss": False})
+    try:
+        _assert_packed_head_matches_padded(encoder, torch.float64, 1e-12, adapter_grads=True)
+    finally:
+        layers[0].adapter_layer["speaker_linear"].access_cfg.pop("compute_adapter_loss", None)
+
+
+def _assert_packed_head_matches_padded(encoder, dtype, tolerance, adapter_grads=False):
+    """Packed head outputs and gradients over ``_HEAD_LENGTHS`` equal those of the padded head."""
+    embeddings = pack_encoder_output(torch.randn(len(_HEAD_LENGTHS), 11, _DIAR_FC_D_MODEL, dtype=dtype), _HEAD_LENGTHS)
+    inputs = embeddings.data.clone().requires_grad_()
+    upstream = torch.randn(int(_HEAD_LENGTHS.sum()), _N_SPK, dtype=dtype)
+
+    packed = encoder._diarization_head_packed(embeddings.with_data(inputs))
+    packed_grads = _head_grads(encoder, inputs, packed.data, upstream)
+    padded = _padded_diarization_head(encoder, embeddings.with_data(inputs))
+    padded_grads = _head_grads(encoder, inputs, padded, upstream)
+
+    close = dict(atol=tolerance, rtol=tolerance)
+    assert torch.equal(packed.lengths, _HEAD_LENGTHS) and torch.equal(packed.cu_seqlens, embeddings.cu_seqlens)
+    torch.testing.assert_close(packed.data, padded, **close)
+    torch.testing.assert_close(packed_grads[0], padded_grads[0], **close)
+    assert packed_grads[1].keys() == padded_grads[1].keys() and len(padded_grads[1]) > 0
+    if adapter_grads:
+        assert any("adapter_layer.speaker_attention" in name for name in packed_grads[1])
+        assert any("adapter_layer.speaker_linear" in name for name in packed_grads[1])
+    for name, grad in padded_grads[1].items():
+        torch.testing.assert_close(packed_grads[1][name], grad, msg=name, **close)
+
+
+@pytest.mark.unit
+def test_packed_high_resolution_head_matches_padded_batch_of_one_and_longest_utterance():
+    """The padded high-resolution head upsamples the unmasked padded states after every shorter utterance;
+    packed, every utterance gets the output of a batch of one. Only the last frame of a shorter utterance
+    differs from the padded batch, and its difference is far above rounding."""
+    torch.manual_seed(0)
+    encoder = _dense_head_pe_encoder(high_resolution=True).double()
+    padded_embeddings = torch.randn(len(_HEAD_LENGTHS), 11, _DIAR_FC_D_MODEL, dtype=torch.float64)
+    embeddings = pack_encoder_output(padded_embeddings, _HEAD_LENGTHS)
+    inputs = embeddings.data.clone().requires_grad_()
+    upstream = torch.randn(int(_HEAD_LENGTHS.sum()), _N_SPK, dtype=torch.float64)
+
+    packed = encoder._diarization_head_packed(embeddings.with_data(inputs))
+    packed_grads = _head_grads(encoder, inputs, packed.data, upstream)
+    masked = _padded_diarization_head(encoder, embeddings.with_data(inputs), mask_padding=True)
+    masked_grads = _head_grads(encoder, inputs, masked, upstream)
+    with torch.no_grad():
+        legacy = _padded_diarization_head(encoder, embeddings).split(_HEAD_LENGTHS.tolist())
+        # the padded head cannot upsample an empty batch of one, whose output is empty anyway
+        alone = [
+            (
+                _padded_diarization_head(
+                    encoder, pack_encoder_output(padded_embeddings[index : index + 1], length[None])
+                )
+                if length
+                else padded_embeddings.new_zeros((0, _N_SPK))
+            )
+            for index, length in enumerate(_HEAD_LENGTHS)
+        ]
+
+    close = dict(atol=1e-12, rtol=1e-12)
+    torch.testing.assert_close(packed.data, masked, **close)
+    torch.testing.assert_close(packed_grads[0], masked_grads[0], **close)
+    for name, grad in masked_grads[1].items():
+        torch.testing.assert_close(packed_grads[1][name], grad, msg=name, **close)
+    longest = int(_HEAD_LENGTHS.max())
+    for utterance, length, batch_of_one, padded_batch in zip(
+        packed.data.detach().split(_HEAD_LENGTHS.tolist()), _HEAD_LENGTHS.tolist(), alone, legacy
+    ):
+        torch.testing.assert_close(utterance, batch_of_one, **close)
+        if length == longest or length == 0:
+            torch.testing.assert_close(utterance, padded_batch, **close)
+            continue
+        torch.testing.assert_close(utterance[:-1], padded_batch[:-1], **close)
+        assert (utterance[-1] - padded_batch[-1]).abs().max() > 1e-3
+
+
+def _refuse_padding(monkeypatch):
+    """Make every padded route of the diarization branch an error."""
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("the packed diarization branch must not build a padded batch")
+
+    monkeypatch.setattr(packed_sequence_module, "unpack_encoder_output", refuse)
+    monkeypatch.setattr(packed_sequence_module, "forward_padded_fallback", refuse)
+    monkeypatch.setattr(
+        "nemo.collections.asr.modules.parallel_expert_encoder.forward_padded_fallback", refuse, raising=True
+    )
+    monkeypatch.setattr(SortformerEncLabelModel, "forward_infer", refuse)
+
+
+_HEAD_VARIANTS = {
+    "default": {},
+    "high_resolution": dict(high_resolution=True),
+    "adapters": dict(adapters=True),
+    "causal": dict(mask_future=True),
+    "dropout": dict(attn_score_dropout=0.5, high_resolution=True, adapters=True),
+}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("variant", sorted(_HEAD_VARIANTS))
+def test_packed_diarization_branch_never_pads(monkeypatch, variant):
+    """Every head configuration runs token-flat, in training mode with attention dropout too."""
+    torch.manual_seed(0)
+    encoder = _dense_head_pe_encoder(**_HEAD_VARIANTS[variant])
+    if variant == "dropout":
+        encoder.diarization_model.train()
+    _refuse_padding(monkeypatch)
+    lengths = torch.tensor([80, 9, 53])
+    features = pack_encoder_output(torch.randn(3, 80, _MEL_FEATURES), lengths)
+
+    predictions = encoder._run_diarization_packed(features)
+    predictions.data.sum().backward()
+
+    assert predictions.lengths.tolist() == [10, 2, 7]
+    assert torch.isfinite(predictions.data).all()
+    assert all(
+        parameter.grad is not None
+        for parameter in encoder.diarization_model.transformer_encoder.parameters()
+        if parameter.requires_grad
+    )
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("autocast", [False, True], ids=["fp32", "bf16"])
+@pytest.mark.parametrize("variant", ["dropout", "causal"])
+def test_packed_diarization_branch_never_pads_on_cuda(monkeypatch, autocast, variant):
+    """Training with attention dropout in float32 and under bfloat16 autocast, and causal attention,
+    with an odd head width (no FlashAttention): memory-efficient attention keeps them token-flat."""
+    torch.manual_seed(0)
+    options = dict(_HEAD_VARIANTS[variant], heads=8)  # head width 2
+    encoder = _dense_head_pe_encoder(**options).cuda()
+    encoder.diarization_model.train()
+    _refuse_padding(monkeypatch)
+    lengths = torch.tensor([80, 9, 53], device="cuda")
+    features = pack_encoder_output(torch.randn(3, 80, _MEL_FEATURES, device="cuda"), lengths)
+
+    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
+        predictions = encoder._run_diarization_packed(features)
+    predictions.data.float().sum().backward()
+
+    assert predictions.lengths.tolist() == [10, 2, 7]
+    assert torch.isfinite(predictions.data).all()
+    grads = [p.grad for p in encoder.diarization_model.transformer_encoder.parameters() if p.requires_grad]
+    assert all(grad is not None and torch.isfinite(grad).all() for grad in grads)
+
+
+@pytest.mark.unit
+def test_missing_target_rows_take_packed_diarization_predictions_per_token():
+    """Rows of external targets without labels take the Sortformer predictions, selected token by token;
+    the result equals selecting them on the padded batch."""
+    torch.manual_seed(0)
+    encoder = build_toy_pe_encoder().eval()
+    lengths = torch.tensor([5, 3, 0, 4])
+    asr_encoded = pack_encoder_output(torch.randn(4, 5, _ASR_D_MODEL), lengths)
+    predictions = pack_encoder_output(torch.rand(4, 5, _N_SPK), lengths)
+    targets = (torch.rand(4, 5, _N_SPK) > 0.5).float()
+    targets[1] = encoder.missing_rttm_target
+    targets[3] = encoder.missing_rttm_target
+
+    fused = encoder._fuse_diar_and_asr_packed(asr_encoded, targets, diarization_preds=predictions)
+
+    missing = encoder._missing_target_rows(targets).view(-1, 1, 1)
+    selected = torch.where(missing, unpack_encoder_output(predictions, total_length=5), targets)
+    expected = encoder._fuse_diar_and_asr_packed(asr_encoded, pack_encoder_output(selected, lengths))
+    assert torch.equal(fused.data, expected.data)
+    assert torch.equal(fused.lengths, lengths)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_packed_diarization_head_on_cuda_matches_padded_and_saves_memory():
+    """One long utterance among short ones under bfloat16 autocast: the padded head's attention scores
+    grow with the batch size times the square of the longest utterance, the packed head's do not."""
+    torch.manual_seed(0)
+    encoder = _dense_head_pe_encoder().cuda()
+    lengths = torch.tensor([1024] + [32] * 7, device="cuda")
+    embeddings = pack_encoder_output(torch.randn(len(lengths), 1024, _DIAR_FC_D_MODEL, device="cuda"), lengths)
+
+    def run(head):
+        torch.cuda.synchronize()
+        baseline = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+            output = head(encoder, embeddings)
+        torch.cuda.synchronize()
+        return output.float(), torch.cuda.max_memory_allocated() - baseline
+
+    def packed_head(encoder, embeddings):
+        return encoder._diarization_head_packed(embeddings).data
+
+    run(packed_head)  # compiles and warms up the attention kernels
+    packed, packed_peak = run(packed_head)
+    padded, padded_peak = run(_padded_diarization_head)
+
+    torch.testing.assert_close(packed, padded, atol=3e-2, rtol=3e-2)
+    assert packed_peak < 0.25 * padded_peak, (packed_peak, padded_peak)
+
+
+@pytest.mark.unit
+def test_packed_high_resolution_head_without_utterances_keeps_gradient_edges():
+    """A rank without utterances still connects every trainable diarization parameter to its output,
+    with zero gradients, so that distributed gradient reductions see the same parameters on all ranks."""
+    torch.manual_seed(0)
+    encoder = _dense_head_pe_encoder(high_resolution=True)
+    features = pack_encoder_output(torch.randn(0, 8, _MEL_FEATURES), torch.zeros(0, dtype=torch.long))
+
+    predictions = encoder._run_diarization_packed(features)
+    predictions.data.sum().backward()
+
+    assert predictions.data.shape == (0, _N_SPK)
+    model = encoder.diarization_model
+    for module in (model.encoder, model.sortformer_modules.encoder_proj, model.transformer_encoder):
+        for name, parameter in module.named_parameters():
+            if parameter.requires_grad:
+                assert parameter.grad is not None, name
+                assert not parameter.grad.any(), name
+
+
+class _DiarizationHead(nn.Module):
+    """The trainable diarization branch of a PEE as one DDP module."""
+
+    def __init__(self, encoder):
+        super().__init__()
+        self.encoder = encoder
+        for name, parameter in encoder.named_parameters():
+            parameter.requires_grad_(name.startswith("diarization_model.") and parameter.requires_grad)
+
+    def forward(self, features):
+        return self.encoder._run_diarization_packed(features).data
+
+
+def _run_ddp_with_an_empty_rank(rank, world_size, init_file):
+    # one thread per rank: two ranks share the cores of one machine; a stuck collective fails instead of hanging
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+        timeout=datetime.timedelta(seconds=120),
+    )
+    try:
+        torch.manual_seed(0)
+        encoder = _dense_head_pe_encoder(high_resolution=True)
+        model = torch.nn.parallel.DistributedDataParallel(_DiarizationHead(encoder))
+        lengths = torch.tensor([40, 17]) if rank == 0 else torch.zeros(0, dtype=torch.long)
+        for _ in range(2):
+            features = pack_encoder_output(torch.randn(len(lengths), 40, _MEL_FEATURES), lengths)
+            model(features).sum().backward()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.unit
+def test_packed_high_resolution_head_trains_under_ddp_with_an_empty_rank(tmp_path):
+    mp.spawn(_run_ddp_with_an_empty_rank, args=(2, str(tmp_path / "ddp_init")), nprocs=2, join=True)
+
+
 @pytest.mark.unit
 def test_packed_fallback_matches_padded_forward_for_dense_and_packed_inputs():
     torch.manual_seed(0)
@@ -1971,10 +2366,133 @@ def test_packed_fallback_matches_padded_forward_for_dense_and_packed_inputs():
 
 
 @pytest.mark.unit
+def test_fastconformer_asr_branch_runs_packed_in_training_mode(monkeypatch):
+    """The FastConformer branch runs ``forward_sequence_packed`` itself (no padded fallback), in training mode too;
+    its BatchNorm then sees the valid frames only, so with equal lengths the result equals the padded forward."""
+    torch.manual_seed(0)
+    encoder = build_toy_pe_encoder().train()
+    assert isinstance(encoder.asr_encoder, ConformerEncoder) and encoder.asr_encoder.training
+    packed_calls = []
+    packed_forward = encoder.asr_encoder.forward_sequence_packed
+
+    def tracked_packed_forward(*args, **kwargs):
+        packed_calls.append(1)
+        return packed_forward(*args, **kwargs)
+
+    monkeypatch.setattr(encoder.asr_encoder, "forward_sequence_packed", tracked_packed_forward)
+    lengths = torch.tensor([80, 80])
+    mels = torch.randn(2, _MEL_FEATURES, 80)
+    padded, padded_lengths = encoder(mels, lengths)
+    packed = encoder.forward_sequence_packed(mels, lengths)
+    assert packed_calls == [1]
+    assert torch.equal(packed.lengths, padded_lengths)
+    restored = unpack_encoder_output(packed, total_length=padded.shape[-1])
+    torch.testing.assert_close(restored, padded.transpose(1, 2), rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.unit
+@pytest.mark.run_only_on("GPU")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="PEE GPU test requires CUDA")
+def test_fastconformer_asr_branch_with_attention_dropout_in_packed_training(monkeypatch):
+    """rel_pos attention over packed sequences keeps its dropout through its Triton kernel;
+    without Triton it runs FlexAttention, which has no dropout.
+
+    With Triton the FastConformer branch with ``dropout_att > 0`` runs its native packed path.
+    Without it the branch has no native packed form in training mode: its ``supports_sequence_packed_output``
+    says so and the PEE refuses the step with that reason.
+    With ``allow_padded_fallback=True`` the PEE runs that branch on the padded batch,
+    and the step completes forward and backward; in evaluation mode the native path is available again.
+    """
+    # two heads over the 32-wide toy encoders: head dimension 16
+    asr_encoder_cfg = toy_asr_encoder_cfg()
+    asr_encoder_cfg.n_heads = 2
+    asr_encoder_cfg.dropout_att = 0.1
+    diarization_model_cfg = toy_diarization_model_cfg()
+    diarization_model_cfg.encoder.n_heads = 2
+    encoder = build_toy_pe_encoder(asr_encoder_cfg=asr_encoder_cfg, diarization_model_cfg=diarization_model_cfg)
+    encoder = encoder.train().cuda()
+    native_calls = []
+    native_forward = encoder.asr_encoder.forward_sequence_packed
+
+    def tracked_native_forward(*args, **kwargs):
+        native_calls.append(1)
+        return native_forward(*args, **kwargs)
+
+    monkeypatch.setattr(encoder.asr_encoder, "forward_sequence_packed", tracked_native_forward)
+    lengths = torch.tensor([80, 53], device="cuda")
+    mels = torch.randn(2, _MEL_FEATURES, 80, device="cuda", requires_grad=True)
+    targets = torch.ones(2, 10, _N_SPK, device="cuda")  # external speaker targets: Sortformer is skipped
+    if TRITON_AVAILABLE:
+        assert encoder.asr_encoder.supports_sequence_packed_output
+        packed = encoder.forward_sequence_packed(mels, lengths, spk_targets=targets)
+        assert native_calls == [1] and torch.isfinite(packed.data).all()
+        # the backward through the native path as well
+        packed.data.square().mean().backward()
+        assert mels.grad is not None and torch.isfinite(mels.grad).all()
+        query_grad = encoder.asr_encoder.layers[0].self_attn.linear_q.weight.grad
+        assert query_grad is not None and torch.isfinite(query_grad).all()
+        mels.grad = None
+        encoder.zero_grad()
+        native_calls.clear()
+    monkeypatch.setattr(packed_attention_module, "TRITON_AVAILABLE", False)
+    assert not encoder.asr_encoder.supports_sequence_packed_output
+    with pytest.raises(NotImplementedError, match="keeps its dropout through its Triton kernel"):
+        encoder.forward_sequence_packed(mels, lengths, spk_targets=targets)
+    encoder.allow_padded_fallback = True
+    packed = encoder.forward_sequence_packed(mels, lengths, spk_targets=targets)
+    assert native_calls == [] and torch.isfinite(packed.data).all()
+    packed.data.square().mean().backward()
+    assert mels.grad is not None and torch.isfinite(mels.grad).all()
+    assert encoder.asr_encoder.layers[0].self_attn.linear_q.weight.grad is not None
+    encoder.eval()
+    assert encoder.asr_encoder.supports_sequence_packed_output
+
+
+@pytest.mark.unit
+@pytest.mark.run_only_on("GPU")
+@pytest.mark.skipif(not (torch.cuda.is_available() and TRITON_AVAILABLE), reason="requires CUDA and Triton")
+def test_fastconformer_asr_branch_with_full_attention_dropout_trains_packed(monkeypatch):
+    """``dropout_att: 1.0`` is a valid ``nn.Dropout`` setting: the native packed path drops every attention weight
+    and the step completes forward and backward, as the padded fallback did before the kernel."""
+    asr_encoder_cfg = toy_asr_encoder_cfg()
+    asr_encoder_cfg.n_heads = 2
+    asr_encoder_cfg.dropout_att = 1.0
+    diarization_model_cfg = toy_diarization_model_cfg()
+    diarization_model_cfg.encoder.n_heads = 2
+    encoder = build_toy_pe_encoder(asr_encoder_cfg=asr_encoder_cfg, diarization_model_cfg=diarization_model_cfg)
+    encoder = encoder.train().cuda()
+    native_calls = []
+    native_forward = encoder.asr_encoder.forward_sequence_packed
+
+    def tracked_native_forward(*args, **kwargs):
+        native_calls.append(1)
+        return native_forward(*args, **kwargs)
+
+    monkeypatch.setattr(encoder.asr_encoder, "forward_sequence_packed", tracked_native_forward)
+    assert encoder.asr_encoder.supports_sequence_packed_output
+    lengths = torch.tensor([80, 53], device="cuda")
+    mels = torch.randn(2, _MEL_FEATURES, 80, device="cuda", requires_grad=True)
+    targets = torch.ones(2, 10, _N_SPK, device="cuda")
+    for autocast in (False, True):
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
+            packed = encoder.forward_sequence_packed(mels, lengths, spk_targets=targets)
+        assert torch.isfinite(packed.data).all()
+        packed.data.float().square().mean().backward()
+        assert mels.grad is not None and torch.isfinite(mels.grad).all()
+        for name, parameter in encoder.asr_encoder.named_parameters():
+            assert parameter.grad is None or torch.isfinite(parameter.grad).all(), name
+        mels.grad = None
+        encoder.zero_grad()
+    assert native_calls == [1, 1]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("diar_normalize_type", ["per_feature", "NA"])
 def test_native_packed_path_normalizes_diar_and_asr_independently_without_unpack(
     monkeypatch,
+    diar_normalize_type,
 ):
-    encoder = build_toy_packed_pe_encoder().eval()
+    encoder = build_toy_packed_pe_encoder(diar_normalize_type=diar_normalize_type).eval()
     lengths = torch.tensor([80, 53])
     mels = torch.randn(2, _MEL_FEATURES, 80)
     packed = pack_encoder_output(mels.transpose(1, 2), lengths)
@@ -1988,7 +2506,8 @@ def test_native_packed_path_normalizes_diar_and_asr_independently_without_unpack
 
     monkeypatch.setattr(encoder, "_forward_packed_branch", tracked_forward)
     monkeypatch.setattr(
-        "nemo.collections.asr.modules.parallel_expert_encoder.unpack_encoder_output",
+        packed_sequence_module,
+        "unpack_encoder_output",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("native packed path unpacked")),
     )
     with torch.no_grad():
@@ -1998,9 +2517,10 @@ def test_native_packed_path_normalizes_diar_and_asr_independently_without_unpack
         encoder.diarization_model.encoder,
         encoder.asr_encoder,
     ]
-    expected_diar = normalize_packed_batch(packed, "per_feature")
-    torch.testing.assert_close(calls[0][1], expected_diar.data)
-    torch.testing.assert_close(calls[1][1], expected_diar.data)
+    expected_asr = normalize_packed_batch(packed, "per_feature").data
+    expected_diar = packed.data if diar_normalize_type == "NA" else expected_asr
+    torch.testing.assert_close(calls[0][1], expected_diar)
+    torch.testing.assert_close(calls[1][1], expected_asr)
     assert torch.equal(output.lengths, torch.tensor([10, 7]))
     assert torch.isfinite(output.data).all()
 
@@ -2018,6 +2538,48 @@ def test_native_packed_output_matches_padded_two_branch_path():
     restored = unpack_encoder_output(packed, total_length=padded.shape[-1])
     valid = torch.arange(padded.shape[-1])[None, :] < padded_lengths[:, None]
     torch.testing.assert_close(restored[valid], padded.transpose(1, 2)[valid], rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("mixed_rttm", [False, True], ids=["all-missing", "missing-silent-and-observed"])
+def test_native_packed_training_preserves_missing_rttm_features_and_gradients(mixed_rttm):
+    torch.manual_seed(7)
+    diar_cfg = toy_packed_diarization_model_cfg()
+    diar_cfg.max_num_of_spks = diar_cfg.sortformer_modules.num_spks = 8
+    diar_cfg.high_resolution = True
+    diar_cfg.output_subsampling_factor = 1
+    encoder = build_toy_packed_pe_encoder(
+        diarization_model_cfg=diar_cfg,
+        diar_normalize_type="NA",
+        chunk_size_seconds=0.32,
+        speaker_feature_mode="thresholded",
+        speaker_activity_threshold=0.5,
+    ).train()
+    lengths = torch.tensor([72, 55, 103])
+    mels = torch.randn(3, _MEL_FEATURES, 103, requires_grad=True)
+    oracle_targets = torch.zeros(3, 13, 8)
+    oracle_targets[2, :8, 7] = 1.0
+    targets = torch.full_like(oracle_targets, -1.0)
+
+    inferred = encoder.forward_sequence_packed(mels, lengths)
+    oracle = encoder.forward_sequence_packed(mels, lengths, spk_targets=oracle_targets)
+    assert not torch.allclose(inferred.data[:9], oracle.data[:9])
+    if mixed_rttm:
+        targets[1:] = oracle_targets[1:]
+        expected = torch.cat((inferred.data[:9], oracle.data[9:]))
+    else:
+        expected = inferred.data
+    actual = encoder.forward_sequence_packed(mels, lengths, spk_targets=targets)
+
+    assert actual.lengths.tolist() == [9, 7, 13]
+    assert actual.cu_seqlens.tolist() == [0, 9, 16, 29]
+    torch.testing.assert_close(actual.data, expected)
+    grad_inputs = (mels, encoder.asr_norm.weight)
+    expected_grads = torch.autograd.grad(expected.square().mean(), grad_inputs)
+    actual_grads = torch.autograd.grad(actual.data.square().mean(), grad_inputs)
+    for actual_grad, expected_grad in zip(actual_grads, expected_grads):
+        assert torch.isfinite(actual_grad).all() and torch.count_nonzero(actual_grad) > 0
+        torch.testing.assert_close(actual_grad, expected_grad)
 
 
 @pytest.mark.unit
@@ -2068,6 +2630,83 @@ def test_packed_fallback_rejects_online_scope():
         encoder.forward_sequence_packed(torch.randn(1, _MEL_FEATURES, 32), torch.tensor([32]))
 
 
+_UNSUPPORTED_REASON = "This toy configuration has no sequence-packed form."
+
+
+@pytest.mark.unit
+def test_padded_fallback_of_a_branch_is_warned_once_with_the_reason(monkeypatch, caplog, request):
+    """The ASR branch reports no sequence-packed form: it runs padded, which the log says once, not per forward."""
+    # caplog reads the root logger, to which the NeMo logger propagates only in some environments:
+    # attach its handler to the NeMo logger alone, so that a record is captured exactly once
+    monkeypatch.setattr(logging._logger, "propagate", False)
+    logging._logger.addHandler(caplog.handler)
+    request.addfinalizer(lambda: logging._logger.removeHandler(caplog.handler))
+    torch.manual_seed(0)
+    encoder = build_toy_pe_encoder(allow_padded_fallback=True).eval()
+    lengths = torch.tensor([80, 53])
+    packed_input = pack_encoder_output(torch.randn(2, 80, _MEL_FEATURES), lengths)
+    targets = torch.ones(2, 10, _N_SPK)
+    with torch.no_grad():
+        native = encoder.forward_sequence_packed(packed_input, spk_targets=targets)
+    assert "no sequence-packed form" not in caplog.text
+
+    monkeypatch.setattr(logging, "once_logged", set())
+    monkeypatch.setattr(encoder.asr_encoder, "sequence_packed_unsupported_reason", lambda: _UNSUPPORTED_REASON)
+    assert not encoder.asr_encoder.supports_sequence_packed_output
+    with torch.no_grad():
+        first = encoder.forward_sequence_packed(packed_input, spk_targets=targets)
+        second = encoder.forward_sequence_packed(packed_input, spk_targets=targets)
+
+    warning = f"ConformerEncoder has no sequence-packed form in this configuration: {_UNSUPPORTED_REASON}"
+    assert caplog.text.count(warning) == 1
+    assert caplog.text.count("allow_padded_fallback=True") == 1
+    assert torch.equal(first.lengths, native.lengths) and torch.equal(first.data, second.data)
+    torch.testing.assert_close(first.data, native.data, rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.unit
+def test_padded_fallback_raises_with_the_reason_by_default(monkeypatch):
+    """Without the option, the branch without a sequence-packed form is an error; native branches still run."""
+    encoder = build_toy_pe_encoder().eval()
+    assert encoder.allow_padded_fallback is False
+    packed_input = pack_encoder_output(torch.randn(2, 80, _MEL_FEATURES), torch.tensor([80, 53]))
+    targets = torch.ones(2, 10, _N_SPK)
+    with torch.no_grad():
+        assert torch.isfinite(encoder.forward_sequence_packed(packed_input, spk_targets=targets).data).all()
+
+    monkeypatch.setattr(encoder.asr_encoder, "sequence_packed_unsupported_reason", lambda: _UNSUPPORTED_REASON)
+    with pytest.raises(NotImplementedError, match=_UNSUPPORTED_REASON) as error, torch.no_grad():
+        encoder.forward_sequence_packed(packed_input, spk_targets=targets)
+    assert "ConformerEncoder" in str(error.value) and "allow_padded_fallback=True" in str(error.value)
+
+
+@pytest.mark.unit
+def test_allow_padded_fallback_is_read_from_the_bundle_config_and_its_overrides(tmp_path, monkeypatch):
+    default = ParallelExpertEncoderPT(bundle_config()).encoder
+    assert default.allow_padded_fallback is False and default._bundle_config.allow_padded_fallback is False
+    assert ParallelExpertEncoderPT(bundle_config(allow_padded_fallback=True)).encoder.allow_padded_fallback is True
+
+    source = build_toy_pe_encoder()
+    archive = tmp_path / "bundle.nemo"
+    write_bundle(archive, bundle_config(), {f"encoder.{key}": value for key, value in source.state_dict().items()})
+    restored = ParallelExpertEncoderPT.load_from_nemo(
+        str(archive), strict=True, config_overrides={"allow_padded_fallback": True}
+    )
+    assert restored.allow_padded_fallback is True and restored._bundle_config.allow_padded_fallback is True
+
+    saved = tmp_path / "saved.nemo"
+    ParallelExpertEncoderPT.save_to_nemo(restored, str(saved), template_bundle_path=str(archive))
+    assert ParallelExpertEncoderPT.load_from_nemo(str(saved), strict=True).allow_padded_fallback is True
+    # a bad value is refused before either expert is built
+    built = []
+    monkeypatch.setattr(
+        "nemo.core.classes.common.Serialization.from_config_dict", lambda *args, **kwargs: built.append(1)
+    )
+    with pytest.raises(TypeError, match="allow_padded_fallback must be a bool"):
+        build_toy_pe_encoder(allow_padded_fallback="false")
+    assert built == []
+
+
 @pytest.mark.unit
 def test_activation_checkpointing_wraps_trainable_asr_layers_and_packed_backward():
     encoder = build_toy_packed_pe_encoder().train()
@@ -2111,6 +2750,30 @@ def test_online_inference_context_controls_dispatch_and_restores_state():
 
 
 @pytest.mark.unit
+def test_online_scope_keeps_explicit_missing_rttm_targets_on_offline_path():
+    torch.manual_seed(0)
+    encoder = build_toy_packed_pe_encoder(
+        online_inference_length=10,
+        chunk_left_context=2,
+        chunk_right_context=2,
+    ).eval()
+    encoder._suppress_online_pbar = True
+    mels = torch.randn(2, _MEL_FEATURES, 160)
+    lengths = torch.tensor([160, 103])
+    targets = torch.full((2, 20, _N_SPK), -1.0)
+
+    with torch.no_grad():
+        offline = encoder(mels, lengths, spk_targets=targets)
+        with encoder.online_inference():
+            supplied_targets = encoder(mels, lengths, spk_targets=targets)
+            no_targets = encoder(mels, lengths)
+
+    torch.testing.assert_close(supplied_targets, offline)
+    torch.testing.assert_close(no_targets[1], offline[1])
+    assert not torch.allclose(no_targets[0][0], offline[0][0])
+
+
+@pytest.mark.unit
 def test_online_inference_passes_normalized_time_major_mels_to_sortformer(monkeypatch):
     """Sortformer receives normalized time-major features before its pre-encoder."""
     encoder = build_toy_pe_encoder(
@@ -2150,6 +2813,7 @@ def test_online_inference_passes_normalized_time_major_mels_to_sortformer(monkey
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Test requires CUDA")
+@pytest.mark.gpu
 def test_online_inference_uses_activation_device_after_nested_parent_move():
     """A nested Lightning Sortformer must not retain its construction device."""
     parent = nn.Module()
@@ -2229,6 +2893,7 @@ def test_asr_output_frame_boundary_on_tensors_matches_ints(asr_encoder_type):
         ("transformer", toy_transformer_asr_encoder_cfg),
     ],
 )
+@pytest.mark.gpu
 def test_single_window_online_inference_can_be_captured_in_a_cuda_graph(asr_encoder_type, asr_encoder_cfg):
     """A graph-captured single-window online forward over padded frames matches eager on the valid frames."""
     encoder = (
@@ -2355,6 +3020,7 @@ def test_online_inference_batches_asr_windows_like_one_window_per_forward(asr_en
     "asr_encoder_type,asr_encoder_cfg",
     [("fastconformer", toy_asr_encoder_cfg), ("transformer", toy_transformer_asr_encoder_cfg)],
 )
+@pytest.mark.gpu
 def test_online_cuda_graphs_replay_streaming_diarization_steps(asr_encoder_type, asr_encoder_cfg):
     """Steady-state streaming Sortformer steps replayed from CUDA graphs give the eager outputs."""
     if not torch.cuda.is_available():
@@ -2522,6 +3188,60 @@ def test_legacy_canonical_bundle_requires_explicit_speaker_contract(tmp_path):
 
 
 @pytest.mark.unit
+def test_bundle_override_selects_the_diarization_attention_backend(tmp_path):
+    """``diar_packed_rel_pos_attention`` is a runtime override of a bundle: it selects the packed attention backend
+    of the diarization ConformerEncoder, leaves the architecture and the strictly loaded weights as they are, and
+    is the only accepted way to reach that setting (``diarization_model_cfg`` is not an override key)."""
+    source = build_toy_pe_encoder().eval()
+    state = {f"encoder.{key}": value for key, value in source.state_dict().items()}
+    archive = tmp_path / "diar-backend.nemo"
+    write_bundle(archive, bundle_config(), state)
+
+    with pytest.raises(ValueError, match="Unsupported ParallelExpertEncoder config_overrides keys"):
+        ParallelExpertEncoderPT.load_from_nemo(
+            str(archive),
+            strict=True,
+            config_overrides={"diarization_model_cfg": {"encoder": {"packed_rel_pos_attention": "flex"}}},
+        )
+    with pytest.raises(ValueError, match="diar_packed_rel_pos_attention must be 'triton' or 'flex'"):
+        ParallelExpertEncoderPT.load_from_nemo(
+            str(archive), strict=True, config_overrides={"diar_packed_rel_pos_attention": "cuda"}
+        )
+
+    restored = ParallelExpertEncoderPT.load_from_nemo(
+        str(archive), strict=True, config_overrides={"diar_packed_rel_pos_attention": "flex"}
+    ).eval()
+    assert restored.diarization_model.encoder.packed_rel_pos_attention == "flex"
+    assert restored.asr_encoder.packed_rel_pos_attention == "triton"
+    assert restored.diar_packed_rel_pos_attention == "flex"
+    assert restored._bundle_config.diar_packed_rel_pos_attention == "flex"
+    assert set(restored.state_dict()) == set(source.state_dict())
+    for key, value in source.state_dict().items():
+        torch.testing.assert_close(restored.state_dict()[key], value)
+    # without the override the bundle keeps its config's backend
+    plain = ParallelExpertEncoderPT.load_from_nemo(str(archive), strict=True)
+    assert plain.diarization_model.encoder.packed_rel_pos_attention == "triton"
+    assert plain.diar_packed_rel_pos_attention is None
+
+    # the override names a ConformerEncoder setting: a Transformer diarization branch has none
+    packed_source = build_toy_packed_pe_encoder().eval()
+    packed_archive = tmp_path / "transformer-diar.nemo"
+    write_bundle(
+        packed_archive,
+        bundle_config(
+            asr_encoder_type="transformer",
+            asr_encoder_cfg=toy_transformer_asr_encoder_cfg(),
+            diarization_model_cfg=toy_packed_diarization_model_cfg(),
+        ),
+        {f"encoder.{key}": value for key, value in packed_source.state_dict().items()},
+    )
+    with pytest.raises(ValueError, match="ConformerEncoder diarization branch"):
+        ParallelExpertEncoderPT.load_from_nemo(
+            str(packed_archive), strict=True, config_overrides={"diar_packed_rel_pos_attention": "flex"}
+        )
+
+
+@pytest.mark.unit
 def test_sync_max_audio_length_is_disabled_by_portable_config():
     config = bundle_config(sync_max_audio_length=False)
     config.asr_encoder_cfg.sync_max_audio_length = True
@@ -2621,7 +3341,7 @@ def test_current_pee_loader_rejects_obsolete_three_expert_inline_schema():
             "sortformer_modules_cfg": {"_target_": "example.Sortformer"},
         }
     )
-    with pytest.raises(ValueError, match="missing required config sections"):
+    with pytest.raises(ValueError, match="obsolete three-expert"):
         CurrentParallelExpertEncoderPT.from_inline_config(config)
 
 
@@ -2671,10 +3391,12 @@ def test_legacy_three_expert_bundle_is_rejected(tmp_path):
             "speaker_expert_cfg": {"_target_": "legacy.Speaker"},
             "sound_expert_cfg": {"_target_": "legacy.Sound"},
             "sortformer_modules_cfg": {"_target_": "legacy.Sortformer"},
+            "sound_ctc_head_cfg": {"_target_": "legacy.CTCHead"},
+            "nemo_version": "2.8.0rc0",
         }
     )
     write_bundle(archive, legacy)
-    with pytest.raises(ValueError, match="missing required config sections"):
+    with pytest.raises(ValueError, match=r"obsolete three-expert.*2\.8\.0rc0.*save_to_nemo.*pe_encoder_config"):
         ParallelExpertEncoderPT.load_from_nemo(str(archive), strict=True)
 
 
@@ -2727,6 +3449,7 @@ class _FlatMelPerception(nn.Module):
 
 
 @pytest.mark.unit
+@pytest.mark.gpu
 def test_encoder_graphs_return_eager_ctc_timestamp_inputs():
     """Graphs captured with CTC timestamp inputs replay the eager embeddings and alignment inputs of every row."""
     if not torch.cuda.is_available():
@@ -2802,6 +3525,7 @@ def _eager_window_pieces(encoder):
 
 
 @pytest.mark.unit
+@pytest.mark.gpu
 def test_encoder_graphs_serve_audio_of_any_length_window_by_window():
     """Audio past the whole-forward graphs replays window graphs captured at start-up and matches eager inference."""
     if not torch.cuda.is_available():
@@ -2869,6 +3593,7 @@ def test_timestamp_state_comparison_respects_storage_precision(dtype, delta, mat
 
 
 @pytest.mark.unit
+@pytest.mark.gpu
 def test_capture_survives_garbage_collection_of_leaked_graphs():
     """Cyclic garbage holding an old CUDAGraph must not be destroyed, and so invalidate the capture, mid-capture."""
     if not torch.cuda.is_available():
@@ -2880,8 +3605,8 @@ def test_capture_survives_garbage_collection_of_leaked_graphs():
     del leaked_graph, leaked
 
     def churn_allocations_while_capturing():
+        assert not gc.isenabled()
         if torch.cuda.is_current_stream_capturing():
-            assert not gc.isenabled()
             for _ in range(100_000):
                 cycle = []
                 cycle.append(cycle)
@@ -2894,10 +3619,105 @@ def test_capture_survives_garbage_collection_of_leaked_graphs():
 
 
 @pytest.mark.unit
+@pytest.mark.gpu
+@pytest.mark.parametrize("gc_enabled", [False, True])
+def test_capture_restores_garbage_collection_after_warmup_failure(gc_enabled: bool):
+    """A failed warmup must restore the caller's garbage-collection setting."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    previous = gc.isenabled()
+    (gc.enable if gc_enabled else gc.disable)()
+
+    def fail_warmup():
+        assert not gc.isenabled()
+        raise ValueError("warmup failed")
+
+    try:
+        with pytest.raises(ValueError, match="warmup failed"):
+            capture_cuda_graph(fail_warmup)
+        assert gc.isenabled() == gc_enabled
+    finally:
+        (gc.enable if previous else gc.disable)()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("gc_enabled", [False, True])
+@pytest.mark.parametrize("inner_failure_at", [1, 2])
+def test_nested_capture_failure_keeps_outer_garbage_collection_paused(monkeypatch, gc_enabled, inner_failure_at):
+    """An inner warmup or capture failure must not enable collection inside the outer capture."""
+    stream = SimpleNamespace(wait_stream=lambda other: None)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda: stream)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+    monkeypatch.setattr(torch.cuda, "stream", lambda other: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", object)
+    monkeypatch.setattr(torch.cuda, "graph", lambda graph, pool=None: contextlib.nullcontext())
+    monkeypatch.setattr(
+        "nemo.collections.common.parts.optional_cuda_graphs._unlimited_block_splitting", contextlib.nullcontext
+    )
+    previous = gc.isenabled()
+    (gc.enable if gc_enabled else gc.disable)()
+    outer_calls = []
+
+    def outer():
+        assert not gc.isenabled()
+        inner_calls = 0
+
+        def inner():
+            nonlocal inner_calls
+            assert not gc.isenabled()
+            inner_calls += 1
+            if inner_calls == inner_failure_at:
+                raise ValueError("inner capture failed")
+
+        with pytest.raises(ValueError, match="inner capture failed"):
+            capture_cuda_graph(inner)
+        assert not gc.isenabled()
+        outer_calls.append(inner_calls)
+
+    try:
+        capture_cuda_graph(outer)
+        assert outer_calls == [inner_failure_at, inner_failure_at]
+        assert gc.isenabled() == gc_enabled
+    finally:
+        (gc.enable if previous else gc.disable)()
+
+
+@pytest.mark.unit
+@pytest.mark.gpu
+@pytest.mark.parametrize("capture_fails", [False, True])
+@pytest.mark.parametrize("gc_enabled", [False, True])
+def test_encoder_capture_restores_garbage_collection(monkeypatch, capture_fails: bool, gc_enabled: bool):
+    """The whole capture sequence defers collection and restores it on success or failure."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    runner, _, _ = _long_audio_runner(long_audio=False)
+    observed = []
+
+    def capture(n_feat, dtype):
+        observed.append(gc.isenabled())
+        if capture_fails:
+            raise ValueError("capture failed")
+
+    monkeypatch.setattr(runner, "_capture_all", capture)
+    previous = gc.isenabled()
+    (gc.enable if gc_enabled else gc.disable)()
+    try:
+        assert runner._capture_or_disable(_MEL_FEATURES, torch.float32) == (not capture_fails)
+        assert observed == [False]
+        assert gc.isenabled() == gc_enabled
+    finally:
+        (gc.enable if previous else gc.disable)()
+
+
+@pytest.mark.unit
+@pytest.mark.gpu
 def test_graphs_share_their_pool_under_an_allocator_split_limit():
     """vLLM 0.32 profiles, and so captures, under max_split_size_mb:20; graphs must still reuse their shared pool."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
+    allocator_apis = ("_accelerator_getAllocatorSettings", "_accelerator_setAllocatorSettings")
+    if any(getattr(torch._C, name, None) is None for name in allocator_apis):
+        pytest.skip("allocator-settings APIs unavailable")
     pool, graphs, seen = torch.cuda.graph_pool_handle(), [], []
     before = torch._C._accelerator_getAllocatorSettings()
     torch._C._accelerator_setAllocatorSettings("garbage_collection_threshold:0.9,max_split_size_mb:20")
@@ -2987,6 +3807,7 @@ def test_online_graphs_switches_restore_their_previous_value_and_clear_drops_gra
 
 
 @pytest.mark.unit
+@pytest.mark.gpu
 def test_encoder_graphs_route_each_row_by_its_own_length():
     """Short rows replay the whole-forward graphs and long rows run in groups of similar length, in request order."""
     if not torch.cuda.is_available():
@@ -3018,6 +3839,7 @@ def test_encoder_graphs_route_each_row_by_its_own_length():
 
 
 @pytest.mark.unit
+@pytest.mark.gpu
 def test_encoder_graphs_keep_request_order_within_one_long_group():
     """Rows of one group run longest first; each embedding must still go back to its own row."""
     if not torch.cuda.is_available():
@@ -3036,6 +3858,7 @@ def test_encoder_graphs_keep_request_order_within_one_long_group():
 
 
 @pytest.mark.unit
+@pytest.mark.gpu
 def test_encoder_graphs_leave_long_rows_to_the_eager_path_without_long_audio():
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
@@ -3046,6 +3869,7 @@ def test_encoder_graphs_leave_long_rows_to_the_eager_path_without_long_audio():
 
 
 @pytest.mark.unit
+@pytest.mark.gpu
 def test_encoder_graphs_return_ctc_timestamp_inputs_for_long_audio():
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
@@ -3063,6 +3887,7 @@ def test_encoder_graphs_return_ctc_timestamp_inputs_for_long_audio():
 
 
 @pytest.mark.unit
+@pytest.mark.gpu
 def test_asr_window_graphs_pad_rows_to_graph_sizes_and_match_eager():
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
@@ -3089,6 +3914,7 @@ def test_asr_window_graphs_pad_rows_to_graph_sizes_and_match_eager():
 
 
 @pytest.mark.unit
+@pytest.mark.gpu
 def test_streaming_step_graphs_pad_rows_to_the_bucket_and_match_eager():
     """Diarization steps of 3 rows replay graphs captured for 4 rows and return the eager outputs of the 3."""
     if not torch.cuda.is_available():
@@ -3131,6 +3957,7 @@ def test_streaming_step_graphs_pad_rows_to_the_bucket_and_match_eager():
 
 
 @pytest.mark.unit
+@pytest.mark.gpu
 def test_failed_long_audio_capture_keeps_the_whole_forward_graphs(monkeypatch):
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
@@ -3150,6 +3977,7 @@ def test_failed_long_audio_capture_keeps_the_whole_forward_graphs(monkeypatch):
 
 @pytest.mark.unit
 @pytest.mark.parametrize("cause", ["long_audio_off", "capture_failed"])
+@pytest.mark.gpu
 def test_eager_long_audio_never_captures_window_graphs(monkeypatch, cause):
     """Without long-audio graphs, the eager fallback must not capture window graphs lazily while serving."""
     if not torch.cuda.is_available():
@@ -3171,3 +3999,63 @@ def test_eager_long_audio_never_captures_window_graphs(monkeypatch, cause):
         with torch.no_grad(), encoder.online_inference():
             perception(input_signal=long, input_signal_length=lengths)
     assert runner.long_graph_count() == 0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    'payload',
+    [
+        b'\xff',
+        b'target: [unterminated',
+        b'- target',
+        b'42',
+        b'target: ${missing}',
+        b'target: ${missing}ParallelExpertEncoderPT',
+        b'target: !!bool nope',
+        b"target: !!int ''",
+        b'target: !!timestamp nope',
+        b'target: ${oc.env:PE_PROBE_TARGET}',
+    ],
+)
+def test_is_pe_nemo_rejects_malformed_config(tmp_path, monkeypatch, payload):
+    monkeypatch.setenv('PE_PROBE_TARGET', 'ParallelExpertEncoderPT')
+    path = tmp_path / 'malformed.nemo'
+    with tarfile.open(path, 'w') as archive:
+        member = tarfile.TarInfo('model_config.yaml')
+        member.size = len(payload)
+        archive.addfile(member, io.BytesIO(payload))
+    assert ParallelExpertEncoderPT.is_pe_nemo(str(path)) is False
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('member_type', [tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.DIRTYPE])
+def test_is_pe_nemo_rejects_nonregular_config(tmp_path, member_type):
+    path = tmp_path / 'link.nemo'
+    with tarfile.open(path, 'w') as archive:
+        member = tarfile.TarInfo('model_config.yaml')
+        member.type = member_type
+        member.linkname = 'missing-config'
+        archive.addfile(member)
+    assert ParallelExpertEncoderPT.is_pe_nemo(str(path)) is False
+
+
+@pytest.mark.unit
+def test_is_pe_nemo_rejects_oversized_config(tmp_path):
+    path = tmp_path / 'large.nemo'
+    payload = b'target: ParallelExpertEncoderPT\n#' + b'x' * (1024 * 1024)
+    with tarfile.open(path, 'w') as archive:
+        member = tarfile.TarInfo('model_config.yaml')
+        member.size = len(payload)
+        archive.addfile(member, io.BytesIO(payload))
+    assert ParallelExpertEncoderPT.is_pe_nemo(str(path)) is False
+
+
+@pytest.mark.unit
+def test_is_pe_nemo_rejects_deeply_nested_config(tmp_path):
+    path = tmp_path / 'deep.nemo'
+    payload = b'target: ' + b'[' * 2000 + b'0' + b']' * 2000
+    with tarfile.open(path, 'w') as archive:
+        member = tarfile.TarInfo('model_config.yaml')
+        member.size = len(payload)
+        archive.addfile(member, io.BytesIO(payload))
+    assert ParallelExpertEncoderPT.is_pe_nemo(str(path)) is False

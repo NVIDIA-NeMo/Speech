@@ -113,11 +113,12 @@ model:
     }
 
   unified:
-    mode: dual # streaming | offline | dual | hybrid
+    # Recommended: hybrid when training from scratch, then optionally dual to fine-tune with the consistency loss.
+    mode: hybrid # streaming | offline | dual | hybrid
     # dual: both views every step, loss = (1 - offline_loss_weight) * streaming + offline_loss_weight * offline
-    #   + consistency_loss_weight * consistency.
+    #   + consistency_loss_weight * consistency. A step costs about two plain RNNT steps.
     # hybrid: one view per step, offline with probability offline_mode_prob (null: offline_loss_weight). It costs
-    #   what a plain RNNT step costs, so it suits pre-training before a dual fine-tune with the consistency loss.
+    #   what a plain RNNT step costs and has the same expected gradient as dual.
     offline_loss_weight: 0.5
     offline_mode_prob: null
     # KL between the two views' joint distributions over the same utterances; dual mode only, 0.0 disables it.

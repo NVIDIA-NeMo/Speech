@@ -1333,7 +1333,7 @@ and ``unified.offline_feature_normalize`` sets the offline view's normalization.
 
   model:
     unified:
-      mode: dual                        # streaming | offline | dual | hybrid
+      mode: hybrid                      # streaming | offline | dual | hybrid
       offline_loss_weight: 0.5          # alpha: dual optimizes (1 - alpha) * streaming + alpha * offline
       offline_mode_prob: null           # hybrid only: P(offline view) per step; null -> offline_loss_weight
       consistency_loss_weight: 0.0      # beta (dual only): + beta * KL between the views' joint outputs
@@ -1345,12 +1345,14 @@ and ``unified.offline_feature_normalize`` sets the offline view's normalization.
       share_spec_augment: true          # mask both views of a dual step identically
       val_chunk_sizes: [1]              # extra streaming chunk sizes (encoder frames) to validate at
 
-* ``dual`` runs both views in every step.
+* ``dual`` runs both views in every step, so a step costs about two plain RNN-T steps.
 * ``hybrid`` draws one view per step, with the offline view drawn with probability
   ``offline_mode_prob``. It costs what a plain RNN-T step costs and has the same expected gradient
-  as ``dual``, so it suits pre-training before a ``dual`` fine-tune with the consistency loss, which
-  needs both views in one step.
+  as ``dual``.
 * ``streaming`` and ``offline`` train a single view.
+
+When training from scratch, start with ``hybrid``, the example config's default. Switch to ``dual``
+to fine-tune with the consistency loss, which needs both views in one step.
 
 The consistency loss is optional, and ``dual`` trains well without it. A weight of 0.1–0.3 can help
 when fine-tuning, mostly at the smallest streaming chunks.

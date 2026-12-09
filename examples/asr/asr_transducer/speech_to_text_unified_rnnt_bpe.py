@@ -26,7 +26,7 @@ python speech_to_text_unified_rnnt_bpe.py \
     model.validation_ds.manifest_filepath=<path to val/test manifest> \
     model.tokenizer.dir=<path to directory of tokenizer (not full path to the vocab file!)> \
     model.tokenizer.type=<either bpe or wpe> \
-    model.unified.mode=<dual, hybrid, streaming or offline> \
+    model.unified.mode=<hybrid (recommended from scratch), dual, streaming or offline> \
     trainer.devices=-1 \
     exp_manager.create_wandb_logger=True \
     exp_manager.wandb_logger_kwargs.name="<Name of experiment>" \

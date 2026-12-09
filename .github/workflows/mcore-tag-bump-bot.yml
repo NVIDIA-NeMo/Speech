@@ -5,9 +5,13 @@ on:
   schedule:
     - cron: 0 0 * * *
 
+permissions:
+  contents: read
+
 jobs:
   get-release-branch-names:
     runs-on: ubuntu-latest
+    permissions: {}
     outputs:
       mcore: ${{ steps.get-branch.outputs.mcore_release_branch }}
       nemo: ${{ steps.get-branch.outputs.nemo_release_branch }}
@@ -37,6 +41,8 @@ jobs:
             mcore-target-branch: ${{ needs.get-release-branch-names.outputs.mcore }}
           - nemo-target-branch: main
             mcore-target-branch: main
+    permissions:
+      contents: write
     uses: ./.github/workflows/_bump_mcore_tag.yml
     with:
       nemo-target-branch: ${{ matrix.nemo-target-branch }}
@@ -47,6 +53,7 @@ jobs:
   notify:
     if: failure()
     runs-on: ubuntu-latest
+    permissions: {}
     needs: [bump-tags]
     steps:
       - name: Notify

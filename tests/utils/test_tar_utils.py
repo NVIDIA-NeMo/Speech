@@ -130,26 +130,33 @@ def test_no_raw_tar_extraction_outside_safe_helper():
         if path in RAW_TAR_EXTRACTION_ALLOWLIST:
             continue
 
-        tar_vars = set()
-        tree = ast.parse(path.read_text(), filename=str(path))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Assign) and _is_tarfile_open_call(node.value):
-                for target in node.targets:
-                    if isinstance(target, ast.Name):
-                        tar_vars.add(target.id)
-            elif isinstance(node, ast.With):
-                for item in node.items:
-                    if _is_tarfile_open_call(item.context_expr) and isinstance(item.optional_vars, ast.Name):
-                        tar_vars.add(item.optional_vars.id)
-
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
-                continue
-            if (
-                node.func.attr in {"extract", "extractall"}
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id in tar_vars
-            ):
-                raw_extractions.append(f"{path.relative_to(REPO_ROOT)}:{node.lineno}")
+        raw_extractions.extend(
+            f"{path.relative_to(REPO_ROOT)}:{line}" for line in _find_raw_tar_extractions(path.read_text(), str(path))
+        )
 
     assert raw_extractions == []
+
+
+def _find_raw_tar_extractions(source, filename):
+    tar_vars = set()
+    candidates = []
+    for node in ast.walk(ast.parse(source, filename=filename)):
+        if isinstance(node, ast.Assign) and _is_tarfile_open_call(node.value):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    tar_vars.add(target.id)
+        elif isinstance(node, ast.With):
+            for item in node.items:
+                if _is_tarfile_open_call(item.context_expr) and isinstance(item.optional_vars, ast.Name):
+                    tar_vars.add(item.optional_vars.id)
+
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"extract", "extractall"}
+            and isinstance(node.func.value, ast.Name)
+        ):
+            candidates.append(node)
+
+    # Resolve aliases after traversal, including assignments encountered after extraction calls.
+    return [node.lineno for node in candidates if node.func.value.id in tar_vars]

@@ -41,6 +41,7 @@ from nemo.core.utils.cuda_python_utils import (
 )
 from nemo.core.utils.optional_libs import CUDA_PYTHON_AVAILABLE, cuda_python_required
 from nemo.utils import logging
+from nemo.utils.gc_utils import disable_gc
 
 if CUDA_PYTHON_AVAILABLE:
     from cuda.bindings import runtime as cudart
@@ -750,7 +751,9 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
 
         # init or reinit graph
         if self.state is None or self.state.need_reinit(encoder_output):
-            self._graph_reinitialize(encoder_output)
+            # Collecting an unreachable graph or conditional-node pool can invalidate an active capture.
+            with disable_gc():
+                self._graph_reinitialize(encoder_output)
 
         # copy (projected) encoder output and lengths
         self.state.encoder_output_projected[:current_batch_size, :current_max_time, ...].copy_(encoder_output)

@@ -28,6 +28,7 @@ from nemo.collections.asr.inference.utils.pipeline_utils import (
     filter_tokens_from_greedy_output,
     get_leading_punctuation_regex_pattern,
     get_repeated_punctuation_regex_pattern,
+    update_punctuation_and_language_tokens_timestamps,
 )
 
 BLANK_ID = 1024
@@ -268,3 +269,44 @@ class TestIncompleteLangTagPattern:
     def test_fullmatch_identifies_a_word_that_is_only_a_fragment(self, word, is_fragment):
         """The word-granularity path drops the whole word; the segment path substrings it out."""
         assert bool(INCOMPLETE_LANG_TAG.fullmatch(word)) is is_fragment
+
+
+# token IDs for the timestamp tests: 5, 6, 7 are word pieces, 1 is the lone "▁", 20 and 21 punctuation, 30 a language tag
+UNDERSCORE = 1
+TOKENS_TO_MOVE = {20, 21, 30}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "tokens, timestamps, expected",
+    [
+        ([5, 20, 6, 21], [3, 9, 12, 20], [3, 3, 12, 12]),
+        # "▁" in front of a punctuation mark moves with it
+        ([5, 1, 20, 6], [2, 7, 8, 11], [2, 2, 2, 11]),
+        # "▁" after a punctuation mark belongs to the next word and stays
+        ([5, 20, 1, 6], [2, 7, 8, 11], [2, 2, 8, 11]),
+        # "▁" alone between two words is not moved
+        ([5, 1, 6], [2, 7, 9], [2, 7, 9]),
+        # nothing in front of the mark: it moves to frame 0
+        ([20, 5], [4, 6], [0, 6]),
+        # no word to attach to
+        ([1, 20, 30], [4, 5, 6], [4, 5, 6]),
+        ([5, 20, 30, 21, 6, 21], [1, 5, 6, 7, 9, 15], [1, 1, 1, 1, 9, 9]),
+        ([5, 6, 7], [1, 5, 6], [1, 5, 6]),
+    ],
+)
+def test_punctuation_and_language_tokens_take_the_timestamp_of_the_preceding_word(tokens, timestamps, expected):
+    timestamp = torch.tensor(timestamps)
+    updated = update_punctuation_and_language_tokens_timestamps(
+        torch.tensor(tokens), timestamp, TOKENS_TO_MOVE, UNDERSCORE
+    )
+    assert updated.tolist() == expected
+    assert timestamp.tolist() == timestamps
+
+
+@pytest.mark.unit
+def test_punctuation_timestamps_reject_tokens_and_timestamps_of_different_lengths():
+    with pytest.raises(ValueError):
+        update_punctuation_and_language_tokens_timestamps(
+            torch.tensor([5, 20]), torch.tensor([1, 2, 3]), TOKENS_TO_MOVE, UNDERSCORE
+        )

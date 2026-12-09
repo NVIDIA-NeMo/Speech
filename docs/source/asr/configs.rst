@@ -954,6 +954,28 @@ is supported for both CTC and Transducer model variations (or any other kind of 
 conformer as encoder).
 
 
+Batch Norm Statistics without Padded Frames
+-------------------------------------------
+
+The convolution module of a Conformer layer zeroes the padded frames before its depthwise convolution,
+but its batch normalization (``conv_norm_type: batch_norm``) counts every frame of the padded batch
+in the training statistics, so they depend on the share of padding in the batch.
+``conv_norm_mask_padding: true`` takes them from the valid frames only:
+
+.. code-block:: yaml
+
+  encoder:
+    _target_: nemo.collections.asr.modules.ConformerEncoder
+    conv_norm_type: batch_norm
+    conv_norm_mask_padding: true
+
+The option is off by default, which keeps the computation that the existing checkpoints were trained with.
+It changes the training mode of the padded forward only:
+the modules stay ``torch.nn.BatchNorm1d`` with the same state,
+the evaluation mode is the same,
+and the sequence-packed forward takes the valid frames in either case.
+With the option the padded and the sequence-packed forward agree in training mode as well.
+
 Fused Subsampling Kernels Config
 --------------------------------
 

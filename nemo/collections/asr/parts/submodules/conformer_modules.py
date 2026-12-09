@@ -20,7 +20,7 @@ from torch.nn import LayerNorm
 
 from nemo.collections.asr.parts.packed_sequence import PackedSlotLayout
 from nemo.collections.asr.parts.submodules.adapters.attention_adapter_mixin import AttentionAdapterModuleMixin
-from nemo.collections.asr.parts.submodules.batchnorm import FusedBatchNorm1d, MaskedBatchNorm1d
+from nemo.collections.asr.parts.submodules.batchnorm import FusedBatchNorm1d
 from nemo.collections.asr.parts.submodules.causal_convs import CausalConv1D
 from nemo.collections.asr.parts.submodules.multi_head_attention import (
     MultiHeadAttention,
@@ -158,6 +158,7 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
         conv: block of the convolution module, default `ConformerConvolution`
         self_attn: block of the self-attention, default the attention class of `self_attention_model`
         norm: block of every layer norm, default `torch.nn.LayerNorm`
+        conv_norm_mask_padding (bool): `norm_mask_padding` of the convolution module. Defaults to False.
     """
 
     def __init__(
@@ -185,6 +186,7 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
         conv: ModuleBlock | None = None,
         self_attn: ModuleBlock | None = None,
         norm: ModuleBlock | None = None,
+        conv_norm_mask_padding: bool = False,
     ):
         super(ConformerLayer, self).__init__()
 
@@ -215,6 +217,9 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
         if block_binds(conv, 'kernel_size') and not block_binds(conv, 'conv_context_size'):
             # a block with its own kernel derives its own padding
             conv_defaults['conv_context_size'] = None
+        if conv_norm_mask_padding is not False:
+            # only then, so a conv block of another class need not know the argument; the block checks the value
+            conv_defaults['norm_mask_padding'] = conv_norm_mask_padding
         self.conv = build_module(conv or ConformerConvolution, **conv_defaults)
 
         # multi-headed self-attention module
@@ -429,11 +434,13 @@ class ConformerConvolution(nn.Module):
             the paper.
         use_bias (bool): Use bias in all Linear and Conv1d layers improve activation flow and stabilize training of huge models.
             Defaults to True
-        norm_type (str): `batch_norm` (default), `masked_batch_norm`, `instance_norm`, `layer_norm`,
+        norm_type (str): `batch_norm` (default), `instance_norm`, `layer_norm`,
             `fused_batch_norm` or `group_norm<groups>`.
-            `masked_batch_norm` is `batch_norm` without the padded frames in the training statistics
-            (`MaskedBatchNorm1d`), see `conv_norm_type` of `ConformerEncoder`.
         norm_eps: epsilon of the normalization layer
+        norm_mask_padding (bool): with `batch_norm`, whether the padded forward in training mode
+            takes the batch statistics from the valid frames only, as `forward_packed` always does.
+            Defaults to False, which counts the padded frames of the batch.
+            The module, its state and the evaluation mode are the same either way.
     """
 
     def __init__(
@@ -445,8 +452,17 @@ class ConformerConvolution(nn.Module):
         pointwise_activation='glu_',
         use_bias=True,
         norm_eps: float = 1e-5,
+        norm_mask_padding: bool = False,
     ):
         super(ConformerConvolution, self).__init__()
+        if not isinstance(norm_mask_padding, bool):
+            raise TypeError(f"norm_mask_padding must be a bool, got {norm_mask_padding!r}.")
+        if norm_mask_padding and norm_type != 'batch_norm':
+            raise ValueError(
+                f"norm_mask_padding needs norm_type='batch_norm', got {norm_type!r} "
+                "(conv_norm_mask_padding and conv_norm_type of the encoder)."
+            )
+        self.norm_mask_padding = norm_mask_padding
         self.d_model = d_model
         self.kernel_size = kernel_size
         self.norm_type = norm_type
@@ -498,8 +514,6 @@ class ConformerConvolution(nn.Module):
 
         if norm_type == 'batch_norm':
             self.batch_norm = nn.BatchNorm1d(dw_conv_input_dim, eps=norm_eps)
-        elif norm_type == 'masked_batch_norm':
-            self.batch_norm = MaskedBatchNorm1d(dw_conv_input_dim, eps=norm_eps)
         elif norm_type == 'instance_norm':
             self.batch_norm = nn.InstanceNorm1d(dw_conv_input_dim, eps=norm_eps)
         elif norm_type == 'layer_norm':
@@ -551,9 +565,13 @@ class ConformerConvolution(nn.Module):
         if self.norm_type == "layer_norm":
             x = x.transpose(1, 2)
             x = self.batch_norm(x)
-        elif isinstance(self.batch_norm, MaskedBatchNorm1d):  # its fused replacement takes no mask
-            x = self.batch_norm(x, mask=None if pad_mask is None else ~pad_mask)
-            x = x.transpose(1, 2)
+        elif (
+            self.norm_mask_padding
+            and pad_mask is not None
+            and isinstance(self.batch_norm, nn.modules.batchnorm._BatchNorm)  # not its fused replacement
+            and self.batch_norm.training
+        ):
+            x = self._batch_norm_valid_frames(x.transpose(1, 2), ~pad_mask)
         else:
             x = self.batch_norm(x)
             x = x.transpose(1, 2)
@@ -569,10 +587,10 @@ class ConformerConvolution(nn.Module):
         """The module over token-flat input of all utterances.
 
         Batch normalization takes its statistics from the valid frames only.
-        The padded forward of ``batch_norm`` includes the padded frames,
+        The padded forward includes the padded frames by default,
         which hold the bias and the boundary tails of the depthwise convolution,
         so the two forms differ in training mode by the share of padding in the batch and agree in evaluation mode;
-        with ``masked_batch_norm`` they agree in both modes.
+        with ``norm_mask_padding`` they agree in both modes.
         Instance and group normalization take the statistics of every utterance from its own frames,
         in both modes (see ``_utterance_norm_packed``),
         so an utterance gets the result of the padded forward on that utterance alone;
@@ -580,8 +598,7 @@ class ConformerConvolution(nn.Module):
         Without any frame (a rank whose share of a batch is empty) the convolution is skipped
         and its parameters keep a zero gradient edge;
         a single valid frame, which ``BatchNorm1d`` refuses to normalize in training mode,
-        is normalized to the bias (see ``_batch_norm_one_frame``);
-        ``masked_batch_norm`` does the same and leaves its running statistics as they are.
+        is normalized to the bias (see ``_batch_norm_one_frame``).
 
         Args:
             x: input signals, shape ``(T_total, d_model)``.
@@ -627,6 +644,32 @@ class ConformerConvolution(nn.Module):
         The encoder asks the convolution block of every layer; this module runs every norm type.
         """
         return None
+
+    def _batch_norm_valid_frames(self, x: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+        """Training-mode batch normalization of padded input over its valid frames (``norm_mask_padding``).
+
+        The valid frames run through the batch norm module as one ``(N, C)`` batch,
+        which is what ``forward_packed`` gives it,
+        so the outputs, the gradients and the running statistics of the two forms agree,
+        and whatever replaces the module (``SyncBatchNorm``) sees the same input.
+        The padded frames come back as zeros.
+        A batch without a valid frame leaves the module untouched.
+
+        Args:
+            x: output of the depthwise convolution, shape ``(B, T, C)``.
+            valid: boolean mask of the valid frames, shape ``(B, T)``.
+
+        Returns:
+            The normalized features, shape ``(B, T, C)``.
+        """
+        frames = x[valid]  # (N, C)
+        if frames.shape[0] == 1:
+            frames = self._batch_norm_one_frame(frames)
+        elif frames.shape[0] > 1:
+            frames = self.batch_norm(frames)
+        out = frames.new_zeros(x.shape)
+        out[valid] = frames
+        return out
 
     def _batch_norm_one_frame(self, x: torch.Tensor) -> torch.Tensor:
         """Training-mode batch normalization of a batch that holds one valid frame, which ``BatchNorm1d`` refuses.

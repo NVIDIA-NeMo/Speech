@@ -53,7 +53,8 @@ def _weighted_sum(outputs: torch.Tensor) -> torch.Tensor:
 
 
 def _encoder(subsampling: str, **overrides) -> ConformerEncoder:
-    """A small Conformer with causal subsampling and causal convolutions, the layout of the streaming models."""
+    """A small Conformer with causal subsampling and causal convolutions, the layout of the streaming models,
+    with the sequence-packed form of the causal subsampling switched on."""
     options = dict(
         feat_in=FEAT_IN,
         n_layers=2,
@@ -63,6 +64,7 @@ def _encoder(subsampling: str, **overrides) -> ConformerEncoder:
         subsampling_factor=4,
         subsampling_conv_channels=4,
         causal_downsampling=True,
+        causal_downsampling_packed=True,
         conv_kernel_size=5,
         conv_context_size="causal",
         conv_norm_type="layer_norm",
@@ -161,6 +163,33 @@ class TestPackedCausalConvSubsampling:
         padded_grads = _gradients(encoder, features, _weighted_sum(padded))
         for name, gradient in packed_grads.items():
             torch.testing.assert_close(gradient, padded_grads[name], msg=name)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("subsampling", ["striding", "dw_striding"])
+    @pytest.mark.parametrize("training", [False, True])
+    def test_encoder_runs_packed_only_with_the_option(self, subsampling, training):
+        """Without ``causal_downsampling_packed`` the encoder reports the causal subsampling as before
+        the packed form existed, in both modes, so that a wrapper with a padded fallback keeps taking it;
+        the module itself has the packed form either way."""
+        encoder = _encoder(subsampling, causal_downsampling_packed=False).double().train(training)
+        assert encoder.causal_downsampling_packed is False and encoder.pre_encode.is_causal
+        assert encoder.pre_encode.sequence_packed_unsupported_reason() is None
+        assert not encoder.supports_sequence_packed_output
+        assert "causal_downsampling_packed=True" in encoder.sequence_packed_unsupported_reason()
+        lengths = torch.tensor([48, 31, 8])
+        features = torch.randn(3, FEAT_IN, 48, dtype=torch.float64)
+        with pytest.raises(NotImplementedError, match="causal_downsampling_packed=True"):
+            encoder.forward_sequence_packed(features, lengths)
+        encoder.causal_downsampling_packed = True
+        assert encoder.supports_sequence_packed_output
+        # a non-causal stack does not need the option
+        assert (
+            _encoder(subsampling, causal_downsampling=False, causal_downsampling_packed=False)
+            .train(training)
+            .supports_sequence_packed_output
+        )
+        with pytest.raises(TypeError, match="causal_downsampling_packed must be a bool"):
+            _encoder(subsampling, causal_downsampling_packed="false")
 
     @pytest.mark.unit
     @pytest.mark.parametrize("subsampling", ["striding", "dw_striding"])

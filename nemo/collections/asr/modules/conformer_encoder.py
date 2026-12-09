@@ -109,6 +109,13 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
             the backend before the kernel, which computes in float32 and has no attention dropout.
             Keyword-only; defaults to 'triton'. In float64 both run the dense reference attention.
             A limited attention context runs FlexAttention with either value: the kernel has no key window.
+        causal_downsampling_packed (bool): whether ``forward_sequence_packed`` runs an encoder
+            with ``causal_downsampling``. Keyword-only; defaults to False, which reports the causal subsampling
+            as having no sequence-packed form, so that a wrapper with ``allow_padded_fallback`` keeps running
+            this encoder on the padded batch. The two forms agree on the valid frames in evaluation mode;
+            in training mode ``conv_norm_type: batch_norm`` takes its statistics from the padded frames too
+            in the padded forward and from the valid frames only in the packed one,
+            so outputs, gradients and running statistics differ for a batch with unequal lengths.
         reduction (str, Optional): the method of reduction, choices=['pooling', 'striding']. If no value
             is passed, then no reduction is performed and the models runs with the original 4x subsampling.
         reduction_position (int, Optional): the index of the layer to apply reduction. If -1, apply reduction
@@ -394,6 +401,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         norm: ModuleBlock | None = None,
         *,
         packed_rel_pos_attention: str = 'triton',
+        causal_downsampling_packed: bool = False,
     ):
         super().__init__()
         d_ff = d_model * ff_expansion_factor
@@ -408,6 +416,9 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         if packed_rel_pos_attention not in ('triton', 'flex'):
             raise ValueError(f"packed_rel_pos_attention must be 'triton' or 'flex', got {packed_rel_pos_attention!r}.")
         self.packed_rel_pos_attention = packed_rel_pos_attention
+        if not isinstance(causal_downsampling_packed, bool):
+            raise TypeError(f"causal_downsampling_packed must be a bool, got {causal_downsampling_packed!r}.")
+        self.causal_downsampling_packed = causal_downsampling_packed
         self.global_tokens = global_tokens
         self.global_attn_separate = global_attn_separate
         self.global_tokens_spacing = global_tokens_spacing
@@ -921,7 +932,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
 
         Configurations without a sequence-packed form (streaming caches, ``rel_pos_local_attn`` with global tokens
         or different context sizes on the two sides, context sizes that ``att_context_style`` does not define,
-        reduction layers, VGGNet subsampling,
+        reduction layers, VGGNet subsampling, causal subsampling without ``causal_downsampling_packed``,
         intermediate layer captures, and in training mode attention dropout where FlexAttention would have to apply it)
         are named by ``sequence_packed_unsupported_reason`` and refused here with ``NotImplementedError``;
         the parallel expert encoder and the independent dual encoder consult ``supports_sequence_packed_output``
@@ -1040,8 +1051,10 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         intermediate layer captures (InterCTC and ``save_encoder_tensors``, whose consumers expect padded tensors),
         frontends other than a linear layer or a ``ConvSubsampling`` that names no reason of its own,
         and whatever the convolution module of a layer names (both by ``sequence_packed_unsupported_reason``).
-        Training with ``att_context_style: chunked_limited`` and causal subsampling: the padded forward then pads
-        every utterance with silence before the subsampling and drops the frames of that padding.
+        Causal subsampling unless ``causal_downsampling_packed`` is set: the option is off by default,
+        so that an encoder which a wrapper ran on the padded batch (``allow_padded_fallback``) stays there.
+        With it, training with ``att_context_style: chunked_limited`` and causal subsampling: the padded forward
+        then pads every utterance with silence before the subsampling and drops the frames of that padding.
         Attention dropout in training mode on CUDA: FlexAttention has no dropout, so ``rel_pos`` attention
         keeps its dropout only through its Triton kernel
         (``packed_rel_pos_attention: triton``, Triton installed, float32, bfloat16 or float16)
@@ -1087,6 +1100,11 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
             reason = pre_encode.sequence_packed_unsupported_reason()
             if reason is not None:
                 return reason
+            if pre_encode.is_causal and not self.causal_downsampling_packed:
+                return (
+                    "Causal subsampling runs sequence-packed only with causal_downsampling_packed=True, "
+                    "the encoder option that is off by default."
+                )
             # the condition of forward_internal, which then pads every utterance with silence before the
             # subsampling and drops the frames of that padding after it; the packed forward does neither
             if (

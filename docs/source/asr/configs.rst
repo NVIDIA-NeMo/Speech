@@ -910,6 +910,34 @@ batch chunking (``subsampling_conv_chunking_factor``) applies as for the stride-
 and the module exports to ONNX.
 
 
+Sequence-Packed Causal Subsampling
+----------------------------------
+
+``ConformerEncoder.forward_sequence_packed`` runs the encoder over the valid frames of a batch only.
+An encoder with ``causal_downsampling: true`` takes that path only with ``causal_downsampling_packed: true``:
+
+.. code-block:: yaml
+
+   model:
+      # ...
+      encoder:
+        # ...
+        causal_downsampling: true
+        causal_downsampling_packed: true  # false, the default, keeps this encoder on the padded batch
+
+The option is off by default because it can change training.
+Without it the encoder reports that it has no sequence-packed form (``sequence_packed_unsupported_reason``),
+so a wrapper with ``allow_padded_fallback: true`` (``ParallelExpertEncoder``, the SpeechLM2 ``speaker_encoder``)
+keeps running it on the padded batch, and one without raises.
+With it the encoder runs sequence-packed.
+In evaluation mode the two forms give the same outputs on the valid frames.
+In training mode the default ``conv_norm_type: batch_norm`` counts the padded frames into its batch statistics
+in the padded forward and only the valid frames in the packed one,
+so for a batch with unequal lengths the outputs, the gradients and the running statistics differ between them.
+Training with causal subsampling and ``att_context_style: chunked_limited`` has no sequence-packed form
+with either value: it is refused, or runs on the padded batch under ``allow_padded_fallback: true``.
+
+
 .. _Hybrid-Transducer-CTC-Prompt_model__Config:
 
 Hybrid-Transducer-CTC with Prompt Conditioning Configuration

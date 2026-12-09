@@ -176,6 +176,8 @@ Note the differences from the SALM configuration:
   inside ``pe_encoder_config`` for an inline one,
   and under ``speaker_encoder`` for the independent speaker encoder.
   A config, bundle or exported model without the key refuses the fallback, in training and in serving.
+  A ``ConformerEncoder`` branch with ``causal_downsampling: true`` has a sequence-packed form
+  only with its own ``causal_downsampling_packed: true``, which is off by default.
   The Sortformer modules after the diarization encoder of a ``ParallelExpertEncoder`` always run padded.
 
 SALMAutomodel-Specific Options

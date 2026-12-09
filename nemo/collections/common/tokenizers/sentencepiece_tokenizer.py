@@ -178,6 +178,20 @@ class SentencePieceTokenizer(TokenizerSpec, ChatTemplateMixin):
         self._var_bpe_extension: VarBPEExtension | None = None  # lazy init
         self._var_bpe_extension_case_insensitive: VarBPEExtension | None = None  # lazy init
 
+    def __getstate__(self) -> dict:
+        state = self.__dict__.copy()
+        # sentencepiece before 0.2.3 pickles only the model, not attributes set on the processor (e.g. by ASR models)
+        processor_defaults = vars(sentencepiece.SentencePieceProcessor())
+        attributes = {k: v for k, v in vars(self.tokenizer).items() if k not in processor_defaults}
+        state['tokenizer'] = (self.tokenizer, attributes)
+        return state
+
+    def __setstate__(self, state: dict) -> None:
+        processor, attributes = state['tokenizer']
+        processor.__dict__.update(attributes)
+        self.__dict__.update(state)
+        self.tokenizer = processor
+
     def get_var_bpe_extension(self, case_insensitive: bool = True) -> VarBPEExtension:
         """Get Var-BPE extension. If not initialized - initialize and return"""
         if case_insensitive:

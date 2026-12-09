@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
 import json
 import os
 import tarfile
@@ -158,13 +159,9 @@ class ASRBPEMixin(ABC):
                 piece = piece[0]
                 vocabulary[piece] = i + 1
 
-            # wrapper method to get vocabulary conveniently
-            def get_vocab():
-                return vocabulary
-
             # attach utility values to the tokenizer wrapper
             self.tokenizer.tokenizer.vocab_size = len(vocabulary)
-            self.tokenizer.tokenizer.get_vocab = get_vocab
+            self.tokenizer.tokenizer.get_vocab = functools.partial(_get_vocab, vocabulary)
             self.tokenizer.tokenizer.all_special_tokens = self.tokenizer.special_token_to_id
 
         else:
@@ -318,13 +315,9 @@ class ASRBPEMixin(ABC):
                 piece = piece[0]
                 vocabulary[piece] = i + 1
 
-            # wrapper method to get vocabulary conveniently
-            def get_vocab():
-                return vocabulary
-
             # attach utility values to the tokenizer wrapper
             tokenizer.tokenizer.vocab_size = len(vocabulary)
-            tokenizer.tokenizer.get_vocab = get_vocab
+            tokenizer.tokenizer.get_vocab = functools.partial(_get_vocab, vocabulary)
             tokenizer.tokenizer.all_special_tokens = tokenizer.special_token_to_id
 
         else:
@@ -1083,3 +1076,8 @@ class PromptStreamingMixin:
             [self.resolve_prompt_language(lang) for lang in languages], device=audio.device, dtype=torch.long
         )
         return audio, lengths, None, None, indices
+
+
+def _get_vocab(vocabulary: dict[str, int]) -> dict[str, int]:
+    # module-level, not a closure, so that the tokenizer pickles for spawned DataLoader workers
+    return vocabulary

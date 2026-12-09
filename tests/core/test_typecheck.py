@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import pickle
 from typing import List, NamedTuple
 
 import pytest
@@ -40,6 +41,30 @@ def recursive_assert_homogeneous_type(x, type_val):
         return
 
     assert x.neural_type.compare(type_val) == NeuralTypeComparisonResult.SAME
+
+
+class _OutputTyped(Typing):
+    def __init__(self, offset: float):
+        self.offset = offset
+
+    @property
+    def output_types(self):
+        return {"y": NeuralType(('B',), ElementType())}
+
+    @typecheck()
+    def forward(self, x):
+        return x + self.offset
+
+
+class _OutputTypedOverride(_OutputTyped):
+    @typecheck()
+    def forward(self, x):
+        return x - self.offset
+
+
+class _UntypedOverride(_OutputTyped):
+    def forward(self, x):
+        return x - self.offset
 
 
 class TestNeuralTypeCheckSystem:
@@ -1191,3 +1216,24 @@ class TestNeuralTypeCheckSystem:
             # assert that even if semantic types are disabled, output is attached with appropriate types
             assert result.sum() == torch.tensor(10.0)
             assert result.neural_type.compare(NeuralType(('B',), LabelsType())) == NeuralTypeComparisonResult.SAME
+
+
+class TestTypecheckPickle:
+    @pytest.mark.unit
+    def test_bound_method_pickles(self):
+        # e.g. `collate_fn=dataset.collate_fn` for DataLoader workers started with spawn or forkserver
+        method = pickle.loads(pickle.dumps(_OutputTyped(offset=1.0).forward))
+
+        result = method(x=torch.zeros(2))
+
+        assert torch.equal(result, torch.ones(2))
+        assert result.neural_type.compare(NeuralType(('B',), ElementType())) == NeuralTypeComparisonResult.SAME
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("subclass", [_OutputTypedOverride, _UntypedOverride])
+    def test_super_bound_method_refuses_to_pickle(self, subclass):
+        # it would unpickle as the subclass method of the same name
+        obj = subclass(offset=1.0)
+
+        with pytest.raises(pickle.PicklingError):
+            pickle.dumps(super(subclass, obj).forward)

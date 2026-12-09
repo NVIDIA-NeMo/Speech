@@ -505,8 +505,8 @@ in Python or, for a model attribute, through ``optim_param_groups``:
                 weight_decay: 0.0
 
 The step runs in its multi-tensor form by default (``foreach: true``):
-one batched Newton-Schulz iteration per matrix shape,
-faster, with transient memory for the stacked matrices of the largest shape group.
+batched Newton-Schulz iterations over the matrices of one shape,
+faster, with bounded transient memory for the batched matrices.
 ``foreach: false`` selects the per-parameter loop, which computes the same update up to bfloat16 rounding.
 For a step captured in a CUDA graph or compiled with ``torch.compile``,
 pass the learning rate as a one-element tensor on the device and set ``capturable: true``.

@@ -108,39 +108,38 @@ class ClippedRNNTGreedyDecoder:
 
     @staticmethod
     def extract_clipped_and_tail_single_pass(
-        timesteps: torch.Tensor,
-        tokens: torch.Tensor,
+        timesteps: torch.Tensor | list,
+        tokens: torch.Tensor | list[int],
         start_idx: int,
         end_idx: int,
         return_tail_result: bool,
-        confidences: torch.Tensor | None = None,
+        confidences: torch.Tensor | list[float] | None = None,
     ) -> tuple[list[int], list[int], list[float], list[int]]:
         """
-        Extract clipped and tail data using tensor operations - no conversion overhead.
-        Confidences (if provided) are clipped with the same mask as tokens/timesteps;
+        Extract the tokens whose timesteps fall in [start_idx, end_idx) and the tokens at or after end_idx.
+        Confidences (if provided) are clipped together with tokens/timesteps;
         otherwise zero confidence is returned for each clipped token.
         """
         if len(timesteps) == 0:
             return [], [], [], []
-        clipped_mask = (timesteps >= start_idx) & (timesteps < end_idx)
-        clipped_timesteps = timesteps[clipped_mask].tolist()
-        clipped_tokens = tokens[clipped_mask].tolist()
+        timesteps, tokens, confidences = _to_list(timesteps), _to_list(tokens), _to_list(confidences)
+        clipped = [i for i, t in enumerate(timesteps) if start_idx <= t < end_idx]
+        clipped_timesteps = [timesteps[i] for i in clipped]
+        clipped_tokens = [tokens[i] for i in clipped]
         if confidences is not None:
-            clipped_confidences = confidences[clipped_mask].tolist()
+            clipped_confidences = [confidences[i] for i in clipped]
         else:
             clipped_confidences = [0.0] * len(clipped_tokens)
         tail_tokens = []
         if return_tail_result:
-            tail_mask = timesteps >= end_idx
-            if tail_mask.any():
-                tail_tokens = tokens[tail_mask].tolist()
+            tail_tokens = [token for t, token in zip(timesteps, tokens) if t >= end_idx]
 
         return clipped_timesteps, clipped_tokens, clipped_confidences, tail_tokens
 
     def __call__(
         self,
-        global_timesteps: torch.Tensor,
-        tokens: torch.Tensor,
+        global_timesteps: torch.Tensor | list,
+        tokens: torch.Tensor | list[int],
         clip_start: int,
         clip_end: int,
         alignment_length: int,
@@ -152,7 +151,7 @@ class ClippedRNNTGreedyDecoder:
         timestamp_offset: int = 0,
         vad_segments: torch.Tensor = None,
         stop_history_eou: int = None,
-        confidences: torch.Tensor | None = None,
+        confidences: torch.Tensor | list[float] | None = None,
     ) -> tuple[dict, dict, bool, int, int]:
         """
         Decode using timestamps instead of dense alignment
@@ -177,11 +176,13 @@ class ClippedRNNTGreedyDecoder:
             tuple[dict, dict, bool, int, int]:
                 clipped output, tail output, is_eou, updated start_idx, updated end_idx
         """
-        # Initialize end-of-utterance state based on input parameters
+        # the offset is subtracted as a tensor, so local timesteps keep the rounding of the tensor dtype
+        timesteps = torch.as_tensor(global_timesteps)
         if timestamp_offset:
-            timesteps = global_timesteps - timestamp_offset
-        else:
-            timesteps = global_timesteps
+            timesteps = timesteps - timestamp_offset
+        # a chunk holds a few tokens per stream, which are cheaper to scan as lists than as tensors
+        timesteps, tokens, confidences = timesteps.tolist(), _to_list(tokens), _to_list(confidences)
+        # Initialize end-of-utterance state based on input parameters
         is_eou = is_last
         eou_detected_at = alignment_length
         start_idx, end_idx = state_start_idx, state_end_idx
@@ -202,9 +203,6 @@ class ClippedRNNTGreedyDecoder:
                 end_idx,
             )
 
-        mask = timesteps >= start_idx
-        timesteps_trimmed = timesteps[mask]
-        tokens_trimmed = tokens[mask]
         # If not already at end of utterance and endpointer exists, try to detect end of utterance
         if not is_eou and self.endpointer is not None:
             if vad_segments is not None and len(vad_segments) > 0:
@@ -216,9 +214,10 @@ class ClippedRNNTGreedyDecoder:
                     is_eou = True
                     eou_detected_at = -1
             else:
+                trimmed = [i for i, t in enumerate(timesteps) if t >= start_idx]
                 is_eou, eou_detected_at = self.endpointer.detect_eou_given_timestamps(
-                    timesteps=timesteps_trimmed,
-                    tokens=tokens_trimmed,
+                    timesteps=[timesteps[i] for i in trimmed],
+                    tokens=[tokens[i] for i in trimmed],
                     alignment_length=alignment_length,
                     stop_history_eou=stop_history_eou,
                 )
@@ -255,3 +254,8 @@ class ClippedRNNTGreedyDecoder:
         # Create tail output
         tail_output = {"tokens": tail_tokens}
         return clipped_output, tail_output, is_eou, start_idx, end_idx
+
+
+def _to_list(values: torch.Tensor | list | None) -> list | None:
+    """Values as a list; a list or None is returned as it is."""
+    return values.tolist() if isinstance(values, torch.Tensor) else values

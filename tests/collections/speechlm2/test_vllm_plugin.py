@@ -22,8 +22,10 @@ weights.
 
 import contextlib
 import importlib.util
+import os
 import subprocess
 import sys
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -149,6 +151,84 @@ def test_dflash2_normalization_requires_canonical_only_runtime(supported_archs):
     _salm_module._normalize_dflash2_architecture(config, supported_archs=supported_archs)
 
     assert config.architectures == ["Qwen3DFlash2DraftModel"]
+
+
+def _install_fake_vllm(monkeypatch, version):
+    """Install a minimal vLLM whose model config module lacks ``NemotronHForCausalLMConfig``."""
+    config_registry = {}
+    modules = {
+        "vllm": SimpleNamespace(__version__=version),
+        "vllm.transformers_utils": SimpleNamespace(),
+        "vllm.transformers_utils.config": SimpleNamespace(_CONFIG_REGISTRY=config_registry),
+        "vllm.model_executor": SimpleNamespace(),
+        "vllm.model_executor.models": SimpleNamespace(),
+        "vllm.model_executor.models.config": SimpleNamespace(MODELS_CONFIG_MAP={}),
+        "vllm.model_executor.models.registry": SimpleNamespace(ModelRegistry=SimpleNamespace()),
+    }
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.delitem(sys.modules, "nemo.collections.speechlm2.vllm.salm.config_hook", raising=False)
+    # register() writes this variable; setting it before deleting it makes monkeypatch restore the original state.
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "")
+    monkeypatch.delenv("VLLM_WORKER_MULTIPROC_METHOD")
+    return config_registry
+
+
+@pytest.mark.skipif(not _HAS_CONFIG, reason="SpeechLM vLLM plugin not available")
+def test_register_skips_unsupported_vllm_without_breaking_other_models(monkeypatch, caplog):
+    """vLLM loads general plugins for every model; an old vLLM must keep serving unrelated models."""
+    config_registry = _install_fake_vllm(monkeypatch, "0.12.0")
+
+    with caplog.at_level("WARNING", logger=_salm_module.__name__):
+        _salm_module.register()
+
+    assert config_registry == {}
+    assert "requires vllm>=" in caplog.text
+
+
+@pytest.mark.skipif(not _HAS_CONFIG, reason="SpeechLM vLLM plugin not available")
+@pytest.mark.parametrize("version", ("0.32.0", "0.32.0rc1", "0.33.0.dev1+gabc"))
+def test_register_does_not_skip_supported_vllm(monkeypatch, version):
+    config_registry = _install_fake_vllm(monkeypatch, version)
+
+    # The fake vLLM lacks the internals the plugin needs, so registration proceeds and fails loudly.
+    with pytest.raises(ImportError, match="NemotronHForCausalLMConfig"):
+        _salm_module.register()
+
+    assert "nemo_speechlm" in config_registry
+
+
+@pytest.mark.skipif(not _HAS_CONFIG, reason="SpeechLM vLLM plugin not available")
+@pytest.mark.parametrize(("preset", "expected"), ((None, "spawn"), ("fork", "fork")))
+def test_register_defaults_vllm_workers_to_spawn(monkeypatch, preset, expected):
+    """Importing the plugin initializes CUDA, so a forked engine process would fail; explicit choices win."""
+    _install_fake_vllm(monkeypatch, "0.12.0")
+    if preset is not None:
+        monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", preset)
+
+    _salm_module.register()
+
+    assert os.environ["VLLM_WORKER_MULTIPROC_METHOD"] == expected
+
+
+@pytest.mark.skipif(not _HAS_CONFIG, reason="SpeechLM vLLM plugin not available")
+def test_patched_override_forwards_native_hook_arguments(monkeypatch):
+    """vLLM 0.33 calls the hook with ``transformers_mtp_overrides``; unrelated configs must pass it through."""
+    from nemo.collections.speechlm2.vllm import salm as salm_module
+
+    native_calls = []
+
+    def _recording_native(cfg, *args, **kwargs):
+        native_calls.append((cfg, args, kwargs))
+        return cfg
+
+    monkeypatch.setattr(salm_module, "_ORIGINAL_VLLM_HF_CONFIG_OVERRIDE", _recording_native)
+    hf_cfg = SimpleNamespace(model_type="unrelated")
+    overrides = {"n_predict": 2}
+    result = salm_module._nemo_speechlm_mtp_hf_config_override(hf_cfg, transformers_mtp_overrides=overrides)
+
+    assert result is hf_cfg
+    assert native_calls == [(hf_cfg, (), {"transformers_mtp_overrides": overrides})]
 
 
 @pytest.mark.skipif(not _HAS_CONFIG, reason="SpeechLM vLLM plugin not available")
@@ -293,6 +373,43 @@ class TestNeMoSpeechLMConfig:
         assert cfg.pretrained_llm == "llm_backbone"
         assert cfg.llm_config == embedded_config
         assert cfg.text_config is text_config
+
+    @pytest.fixture
+    def without_vllm(self, monkeypatch):
+        """Make vLLM (an optional extra) unimportable, as if it were not installed."""
+        for name in [name for name in sys.modules if name.split(".")[0] == "vllm"] + ["vllm"]:
+            monkeypatch.setitem(sys.modules, name, None)
+
+    def test_embedded_transformers_backbone_config_does_not_need_vllm(self, without_vllm, tmp_path):
+        from transformers import Qwen2Config
+
+        cfg = NeMoSpeechLMConfig(
+            **_DEFAULT_CONFIG_KWARGS,
+            llm_config={
+                "model_type": "qwen2",
+                "architectures": ["Qwen2ForCausalLM"],
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "num_hidden_layers": 2,
+                "vocab_size": 100,
+            },
+        )
+        assert type(cfg.text_config) is Qwen2Config
+        assert cfg.speechlm_output_vocab_size == 100
+        assert cfg.layer_types == ["attention"] * 2
+        cfg.save_pretrained(tmp_path)
+        assert type(NeMoSpeechLMConfig.from_pretrained(tmp_path).text_config) is Qwen2Config
+
+    def test_installed_but_broken_vllm_still_raises(self, monkeypatch):
+        monkeypatch.setitem(sys.modules, "vllm", type(sys)("vllm"))
+        monkeypatch.setitem(sys.modules, "vllm.transformers_utils", None)
+        monkeypatch.setitem(sys.modules, "vllm.transformers_utils.config", None)
+        with pytest.raises(ModuleNotFoundError):
+            NeMoSpeechLMConfig(
+                **_DEFAULT_CONFIG_KWARGS, llm_config={"model_type": "qwen2", "architectures": ["Qwen2ForCausalLM"]}
+            )
 
     def test_preserves_explicit_phpee_export_schema(self):
         pe_config = {
@@ -956,7 +1073,10 @@ class TestAudioProcessing:
         model._uses_pe_encoder = True
         return model
 
-    def test_independent_speaker_encoder_mount_reconstructs_dual_encoder(self, monkeypatch, tmp_path):
+    @pytest.mark.parametrize("fallback_option, allowed", [({}, False), ({"allow_padded_fallback": True}, True)])
+    def test_independent_speaker_encoder_mount_reconstructs_dual_encoder(
+        self, monkeypatch, tmp_path, fallback_option, allowed
+    ):
         import torch
 
         from nemo.collections.speechlm2.modules.perception import IdentityConnector, IndependentDualEncoder
@@ -999,6 +1119,7 @@ class TestAudioProcessing:
                 "frozen": True,
                 "chunk_size_seconds": 120.0,
                 "asr_chunk_size_seconds": None,
+                **fallback_option,
             },
         )
 
@@ -1010,6 +1131,7 @@ class TestAudioProcessing:
         assert perception.encoder.asr_chunk_size_seconds is None
         assert perception.encoder.auxiliary_chunk_size_seconds == 120.0
         assert perception.encoder.freeze_auxiliary is True
+        assert perception.encoder.allow_padded_fallback is allowed
         assert all(not parameter.requires_grad for parameter in speaker.parameters())
         assert perception.proj.in_features == 8
         assert perception.proj.out_features == 7
@@ -1741,6 +1863,7 @@ class TestAudioProcessing:
         assert runner(audio, lengths) is None
         assert len(attempts) == 2 and runner.graphs == {} and runner.pool is None and not runner.enabled
 
+    @pytest.mark.gpu
     def test_encoder_graph_runner_failed_capture_leaves_eager_inference_working(self, monkeypatch):
         """A capture that syncs the host fails; the eager forward still runs on the same device afterwards."""
         import torch
@@ -1762,6 +1885,7 @@ class TestAudioProcessing:
             emb, emb_len = perception(input_signal=audio, input_signal_length=lengths)
         assert torch.isfinite(emb).all() and emb_len.tolist()[0] > 0
 
+    @pytest.mark.gpu
     def test_encoder_graph_runner_matches_eager_forward(self):
         """Graph replays over padded buckets return the eager forward's per-row embeddings."""
         import torch
@@ -1787,6 +1911,7 @@ class TestAudioProcessing:
         assert runner(torch.randn(1, 30000, device="cuda"), torch.tensor([30000], device="cuda")) is None
         assert {b for b, _ in runner.graphs} <= {4, 8, 16}
 
+    @pytest.mark.gpu
     def test_perception_forward(self):
         """A small NeMo perception module should encode dummy audio to embeddings."""
         import torch
@@ -3202,3 +3327,128 @@ class _FakeTokenizer:
 
     def encode(self, prompt, add_special_tokens=True):
         return list(range(max(1, len(prompt.split()))))
+
+
+def _has_vllm_config(model_type: str) -> bool:
+    if not _HAS_VLLM:
+        return False
+    from vllm.transformers_utils.config import _CONFIG_REGISTRY
+
+    return model_type in _CONFIG_REGISTRY
+
+
+@pytest.mark.skipif(not (_HAS_CONFIG and _has_vllm_config("dory")), reason="vLLM with Dory support not available")
+class TestDoryBackbone:
+    """Dory backbones: vLLM's config class, own ``layer_types``, non-hybrid outer class, weight names."""
+
+    _LLM_CONFIG = {
+        "model_type": "dory",
+        "architectures": ["DoryForCausalLM"],
+        "vocab_size": 100,
+        "hidden_size": 64,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "num_hidden_layers": 4,
+        "layer_types": ["sliding_attention", "mlp", "full_attention", "mlp"],
+        "n_recurrent_loops": 2,
+        "rope_theta": None,  # NeMo exports write None for "use the default"; vLLM's dataclass rejects it
+    }
+
+    def _config(self):
+        return NeMoSpeechLMConfig(**_DEFAULT_CONFIG_KWARGS, llm_config=dict(self._LLM_CONFIG))
+
+    def test_uses_vllm_config_class_and_keeps_layer_types(self):
+        from vllm.transformers_utils.config import _CONFIG_REGISTRY
+
+        cfg = self._config()
+        assert isinstance(cfg.text_config, _CONFIG_REGISTRY["dory"])
+        assert cfg.text_config.layer_types == self._LLM_CONFIG["layer_types"]
+        assert cfg.text_config.n_recurrent_loops == 2
+        assert not cfg.is_hybrid and cfg.keeps_layer_types
+        assert cfg.architectures == [_config_module.NON_HYBRID_SPEECHLM_ARCHITECTURE]
+
+    def test_validates_and_round_trips_through_save_pretrained(self, tmp_path):
+        from vllm.transformers_utils.config import _CONFIG_REGISTRY
+
+        cfg = self._config()
+        rope_parameters = deepcopy(cfg.text_config.rope_parameters)
+        cfg.validate()
+        cfg.save_pretrained(tmp_path)
+        # Validation must not rewrite the runtime layout (vLLM's Dory model needs its MLP-only blocks) or RoPE.
+        assert cfg.text_config.layer_types == self._LLM_CONFIG["layer_types"]
+        assert cfg.text_config.rope_parameters == rope_parameters
+
+        restored = NeMoSpeechLMConfig.from_pretrained(tmp_path)
+        assert isinstance(restored.text_config, _CONFIG_REGISTRY["dory"])
+        assert restored.text_config.layer_types == self._LLM_CONFIG["layer_types"]
+        assert restored.text_config.n_recurrent_loops == self._LLM_CONFIG["n_recurrent_loops"]
+        assert restored.text_config.vocab_size == cfg.text_config.vocab_size > self._LLM_CONFIG["vocab_size"]
+        assert restored.speechlm_output_vocab_size == self._LLM_CONFIG["vocab_size"]
+        assert restored.architectures == [_config_module.NON_HYBRID_SPEECHLM_ARCHITECTURE]
+        restored.validate()
+
+    def test_validate_rejects_invalid_dory_layout(self):
+        cfg = self._config()
+        vars(cfg.text_config)["layer_types"] = ["sliding_attention", "invalid", "full_attention", "mlp"]
+        with pytest.raises(StrictDataclassClassValidationError, match="layer_types"):
+            cfg.validate()
+
+    def test_vllm_config_class_wins_over_transformers(self, monkeypatch):
+        # Transformers 5.24+ also defines "dory" (with decoder layers paired), but vLLM's model reads vLLM's class.
+        def transformers_config(*args, **kwargs):
+            raise AssertionError("Transformers' config must not be used for a model type vLLM registers")
+
+        monkeypatch.setattr(_config_module.AutoConfig, "for_model", transformers_config)
+        assert self._config().text_config.num_hidden_layers == self._LLM_CONFIG["num_hidden_layers"]
+
+    def test_unknown_model_type_still_raises(self):
+        with pytest.raises(ValueError):
+            NeMoSpeechLMConfig(
+                **_DEFAULT_CONFIG_KWARGS, llm_config={"model_type": "no_such_model", "architectures": ["X"]}
+            )
+
+    def test_backend_maps_names_and_pads_vocab(self):
+        import torch
+
+        from nemo.collections.speechlm2.vllm.salm.backends import DoryBackend, make_backend
+
+        cfg = self._config()
+        backend = make_backend(cfg)
+        assert isinstance(backend, DoryBackend)
+        vocab = cfg.text_config.vocab_size  # trained vocab + serving rows
+        weights = [
+            ("llm.backbone.embeddings.weight", torch.ones(100, 64)),
+            ("llm.lm_head.weight", torch.ones(100, 64)),
+            ("llm.lm_head.logit_scale", torch.ones(100)),
+            ("llm.backbone.layers.0.mixer.q_proj.weight", torch.ones(64, 64)),
+        ]
+        out = dict(backend.nemo_to_hf_llm_weights(backend.preprocess_llm_weights(weights)))
+        assert set(out) == {
+            "backbone.embeddings.weight",
+            "lm_head.weight",
+            "lm_head.logit_scale",
+            "backbone.layers.0.mixer.q_proj.weight",
+        }
+        assert out["backbone.embeddings.weight"].shape == (vocab, 64)
+        assert out["lm_head.weight"].shape == (vocab, 64)
+        assert out["lm_head.logit_scale"].shape == (vocab,)
+        assert out["backbone.layers.0.mixer.q_proj.weight"].shape == (64, 64)
+
+    def test_backend_rejects_lora(self):
+        from nemo.collections.speechlm2.vllm.salm.backends import make_backend
+
+        cfg = self._config()
+        cfg.lora = {"r": 8}
+        with pytest.raises(ValueError, match="LoRA"):
+            make_backend(cfg).preprocess_llm_weights([])
+
+    def test_non_hybrid_outer_class_opts_out_of_hybrid(self):
+        from nemo.collections.speechlm2.vllm.salm.model import (
+            NeMoSpeechLMForConditionalGeneration,
+            NeMoSpeechLMNonHybridForConditionalGeneration,
+        )
+
+        assert issubclass(NeMoSpeechLMNonHybridForConditionalGeneration, NeMoSpeechLMForConditionalGeneration)
+        assert NeMoSpeechLMNonHybridForConditionalGeneration.is_hybrid is False
+        assert NeMoSpeechLMNonHybridForConditionalGeneration.supports_mamba_prefix_caching is False

@@ -15,7 +15,6 @@
 
 import os
 from dataclasses import dataclass
-from math import ceil
 from typing import Any, Dict, List, Optional, Union
 
 import torch
@@ -32,6 +31,7 @@ from nemo.collections.asr.parts.mixins import ASRTranscriptionMixin, PromptStrea
 from nemo.collections.asr.parts.mixins.transcription import TranscriptionReturnType
 from nemo.collections.asr.parts.preprocessing.segment import ChannelSelectorType
 from nemo.collections.asr.parts.submodules.rnnt_decoding import RNNTBPEDecoding
+from nemo.collections.asr.parts.utils.longform_inference import ChunkingConfig, resolve_chunking
 from nemo.collections.asr.parts.utils.prompt_language_utils import (
     AUTO_PROMPT_LANGUAGE,
     resolve_deprecated_prompt_arguments,
@@ -175,6 +175,7 @@ class EncDecRNNTBPEModelWithPrompt(PromptStreamingMixin, EncDecRNNTBPEModel, ASR
             use_cer=self.cfg.get('use_cer', False),
             log_prediction=self.cfg.get('log_prediction', True),
             dist_sync_on_step=True,
+            wer_text_normalize=self.cfg.get('wer_text_normalize', False),
         )
 
         if self.joint.fuse_loss_wer:
@@ -297,17 +298,9 @@ class EncDecRNNTBPEModelWithPrompt(PromptStreamingMixin, EncDecRNNTBPEModel, ASR
         self._update_dataset_config(dataset_name='train', config=train_data_config)
         self._train_dl = self._setup_dataloader_from_config(config=train_data_config)
 
-        if 'is_tarred' in train_data_config and train_data_config['is_tarred']:
-            if self._trainer is not None and isinstance(self._trainer.limit_train_batches, float):
-                self._trainer.limit_train_batches = int(
-                    self._trainer.limit_train_batches
-                    * ceil((len(self._train_dl.dataset) / self.world_size) / train_data_config['batch_size'])
-                )
-            elif self._trainer is None:
-                logging.warning(
-                    "Model Trainer was not set before constructing the dataset, incorrect number of "
-                    "training batches will be used. Please set the trainer and rebuild the dataset."
-                )
+        # Only tarred data reports a global sample count to convert; other iterables keep Lightning's semantics.
+        if train_data_config.get('is_tarred', False):
+            self._set_limit_batches_for_iterable_dataset(self._train_dl, train_data_config.get('batch_size'))
 
     def setup_validation_data(self, val_data_config: Optional[Union[DictConfig, Dict]]):
         if 'shuffle' not in val_data_config:
@@ -456,9 +449,13 @@ class EncDecRNNTBPEModelWithPrompt(PromptStreamingMixin, EncDecRNNTBPEModel, ASR
             sample_id = batch_nb
 
         if not self.joint.fuse_loss_wer:
-            joint = self.joint(encoder_outputs=encoded, decoder_outputs=decoder)
-            loss_value = self.loss(
-                log_probs=joint, targets=transcript, input_lengths=encoded_len, target_lengths=target_length
+            loss_value, _ = self._compute_losses(
+                encoded=encoded,
+                decoder=decoder,
+                transcript=transcript,
+                encoded_len=encoded_len,
+                target_length=target_length,
+                current_step=self.global_step,
             )
             loss_value = self.add_auxiliary_losses(loss_value)
 
@@ -533,9 +530,12 @@ class EncDecRNNTBPEModelWithPrompt(PromptStreamingMixin, EncDecRNNTBPEModel, ASR
         if not self.joint.fuse_loss_wer:
             if self.compute_eval_loss:
                 decoder, target_length, states = self.decoder(targets=transcript, target_length=transcript_len)
-                joint = self.joint(encoder_outputs=encoded, decoder_outputs=decoder)
-                loss_value = self.loss(
-                    log_probs=joint, targets=transcript, input_lengths=encoded_len, target_lengths=target_length
+                loss_value, _ = self._compute_losses(
+                    encoded=encoded,
+                    decoder=decoder,
+                    transcript=transcript,
+                    encoded_len=encoded_len,
+                    target_length=target_length,
                 )
                 tensorboard_logs['val_loss'] = loss_value
 
@@ -646,9 +646,19 @@ class EncDecRNNTBPEModelWithPrompt(PromptStreamingMixin, EncDecRNNTBPEModel, ASR
         verbose: bool = True,
         timestamps: Optional[bool] = None,
         override_config: Optional[RNNTPromptTranscribeConfig] = None,
+        chunking: Optional[ChunkingConfig] = None,
         **prompt,
     ) -> TranscriptionReturnType:
-        if timestamps is not None:
+        """Transcribe with per-utterance language conditioning.
+
+        Arguments follow ``EncDecRNNTModel.transcribe``. ``chunking`` enables the
+        shared offline chunk plan. ``target_lang`` in ``prompt`` overrides manifest
+        languages. With ``override_config``, set its ``chunking`` and ``target_lang``
+        fields instead. Returns one transcription hypothesis per input utterance.
+        """
+        # Planned chunking computes timestamps call-locally and leaves the model decoding unchanged.
+        planned_chunking = resolve_chunking(chunking, override_config) is not None
+        if timestamps is not None and not planned_chunking:
             decoding_cfg = self.cfg.decoding
             if timestamps or (override_config is not None and override_config.timestamps):
                 return_hypotheses = True
@@ -674,6 +684,7 @@ class EncDecRNNTBPEModelWithPrompt(PromptStreamingMixin, EncDecRNNTBPEModel, ASR
                 timestamps=timestamps,
                 target_lang=prompt.get('target_lang', defaults.target_lang),
                 lang_field=prompt.get('lang_field', defaults.lang_field),
+                chunking=chunking,
             )
         else:
             if not isinstance(override_config, RNNTPromptTranscribeConfig):

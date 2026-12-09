@@ -629,12 +629,22 @@ class ConformerConvolution(nn.Module):
             slots = self.depthwise_conv(slots)
             x = layout.gather(slots.squeeze(0).transpose(0, 1))
 
-        if self.norm_type == 'batch_norm' and self.batch_norm.training and x.shape[0] == 1:
-            x = self._batch_norm_one_frame(x)
-        elif self.norm_type == 'instance_norm' or self.norm_type.startswith('group_norm'):
+        # by the module, not by norm_type: the fused replacement swaps the module of a batch_norm type
+        norm = self.batch_norm
+        if isinstance(norm, MASKED_BATCH_NORM_TYPES):
+            if norm.training and x.shape[0] == 1:
+                x = self._batch_norm_one_frame(x)
+            else:
+                x = norm(x)
+        elif isinstance(norm, (nn.InstanceNorm1d, nn.GroupNorm)):
             x = self._utterance_norm_packed(x, layout)
+        elif isinstance(norm, (nn.LayerNorm, FusedBatchNorm1d)):  # per frame, no statistics over frames
+            x = norm(x)
         else:
-            x = self.batch_norm(x)
+            raise TypeError(
+                "forward_packed covers torch.nn.BatchNorm1d, SyncBatchNorm, InstanceNorm1d, GroupNorm, LayerNorm "
+                f"and FusedBatchNorm1d as the norm module (conv_norm_type), got {type(norm).__name__}."
+            )
         x = self.activation(x)
         return self._apply_pointwise(x, self.pointwise_conv2)
 

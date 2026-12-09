@@ -194,6 +194,29 @@ class TestConformerConvolutionNormMaskPadding:
         torch.testing.assert_close(masked.train()(x, pad_mask=pad_mask), expected)
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("norm_mask_padding", [False, True])
+    def test_fused_replacement_runs_the_packed_forward_with_one_frame(self, norm_mask_padding):
+        """The packed forward chooses by the module: one frame in training mode is no batch norm case here."""
+        torch.manual_seed(1)
+        module = ConformerConvolution(d_model=6, kernel_size=4, norm_mask_padding=norm_mask_padding).double()
+        assert replace_bn_with_fused_bn_all(module) == ["batch_norm"]
+        for lengths in (torch.tensor([1, 0]), torch.tensor([9, 2])):
+            x = torch.randn(2, 9, 6, dtype=torch.float64)
+            valid = torch.arange(9)[None, :] < lengths[:, None]
+            packed = pack_encoder_output(x, lengths)
+            packed_out = module.train().forward_packed(packed.data, packed_slot_layout(packed, gap=3))
+            torch.testing.assert_close(packed_out, module(x, pad_mask=~valid)[valid])
+
+    @pytest.mark.unit
+    def test_packed_forward_refuses_an_unknown_norm_module(self):
+        plain, _ = self._modules()
+        plain.batch_norm = torch.nn.Identity()
+        x = torch.randn(1, 5, 6, dtype=torch.float64)
+        packed = pack_encoder_output(x, torch.tensor([5]))
+        with pytest.raises(TypeError, match="forward_packed covers .* got Identity"):
+            plain.forward_packed(packed.data, packed_slot_layout(packed, gap=3))
+
+    @pytest.mark.unit
     def test_streaming_cache(self):
         _, masked = self._modules()
         x = torch.randn(3, 40, 6, dtype=torch.float64)

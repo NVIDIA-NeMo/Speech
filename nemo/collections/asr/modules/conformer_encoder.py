@@ -163,8 +163,9 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
             in training mode takes the batch statistics of the convolutional modules from the valid frames only,
             as ``forward_sequence_packed`` always does. Defaults to False, which counts the padded frames
             of the batch, the computation of the existing checkpoints.
-            The modules stay `torch.nn.BatchNorm1d`, so checkpoints, the trainer's `sync_batchnorm`
-            and the evaluation mode are the same either way. Keyword-only.
+            The option changes neither the batch norm modules nor their state, so checkpoints
+            and the evaluation mode are the same either way, and with the trainer's `sync_batchnorm`
+            the statistics are those of the valid frames of all processes. Keyword-only.
         conv_context_size (list): it can be"causal" or a list of two integers
             while `conv_context_size[0]+conv_context_size[1]+1==conv_kernel_size`.
             `None` means `[(conv_kernel_size-1)//2`, `(conv_kernel_size-1)//2]`, and 'causal' means

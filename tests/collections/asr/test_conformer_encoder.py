@@ -21,6 +21,8 @@ import random
 import numpy as np
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 from omegaconf import DictConfig, OmegaConf
 
 from nemo.collections.asr.models import EncDecCTCModel
@@ -38,6 +40,7 @@ from nemo.collections.asr.parts.submodules.conformer_modules import (
     ConformerConvolution,
     ConformerFeedForward,
     ConformerLayer,
+    _masked_batch_norm,
 )
 from nemo.collections.asr.parts.submodules.multi_head_attention import (
     MultiHeadAttention,
@@ -608,6 +611,41 @@ class TestPackedConformerConvolution:
         torch.testing.assert_close(packed_in.grad[valid], padded_in.grad[valid])
 
 
+def _run_synchronized_masked_batch_norm(rank: int, world_size: int, init_file: str):
+    """One process of ``test_sync_batch_norm_over_two_processes``: its part of the batch against the whole batch."""
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=world_size)
+    try:
+        torch.manual_seed(1)  # the same module and batch in every process
+        whole = ConformerConvolution(d_model=6, kernel_size=4, norm_mask_padding=True).double()
+        part = torch.nn.SyncBatchNorm.convert_sync_batchnorm(copy.deepcopy(whole))
+        assert isinstance(part.batch_norm, torch.nn.SyncBatchNorm)
+        lengths = torch.tensor([9, 2, 40])
+        x = torch.randn(3, 40, 6, dtype=torch.float64, requires_grad=True)
+        pad_mask = torch.arange(40)[None, :] >= lengths[:, None]
+        rows = [[0], [1, 2]][rank]  # unequal shares of the valid frames
+
+        whole_out = whole(x, pad_mask=pad_mask)
+        whole_out[~pad_mask].square().sum().backward()
+        whole_grad = x.grad.clone()
+        x.grad = None
+
+        part_out = part(x[rows], pad_mask=pad_mask[rows])
+        torch.testing.assert_close(part_out, whole_out[rows])
+        part_out[~pad_mask[rows]].square().sum().backward()
+        torch.testing.assert_close(x.grad[rows], whole_grad[rows])
+        for name, value in whole.batch_norm.state_dict().items():
+            torch.testing.assert_close(part.batch_norm.state_dict()[name], value, msg=name)
+        # the parameter gradients of the processes add up to those of the whole batch
+        whole_parameters = dict(whole.named_parameters())
+        for name, parameter in part.named_parameters():
+            total = parameter.grad.clone()
+            dist.all_reduce(total)
+            torch.testing.assert_close(total, whole_parameters[name].grad, msg=name)
+    finally:
+        dist.destroy_process_group()
+
+
 class TestConformerConvolutionNormMaskPadding:
     """norm_mask_padding: the padded forward leaves the padded frames out of the batch norm statistics."""
 
@@ -681,12 +719,19 @@ class TestConformerConvolutionNormMaskPadding:
 
     @pytest.mark.unit
     def test_no_valid_frame_in_training(self):
-        _, module = self._modules()
-        state = copy.deepcopy(module.batch_norm.state_dict())
-        out = module(torch.randn(2, 3, 6, dtype=torch.float64), pad_mask=torch.ones(2, 3, dtype=torch.bool))
+        """The running statistics stay and the batch is counted, as in the packed forward."""
+        _, padded_module = self._modules()
+        packed_module = copy.deepcopy(padded_module)
+        state = copy.deepcopy(padded_module.batch_norm.state_dict())
+        x = torch.randn(2, 3, 6, dtype=torch.float64)
+        out = padded_module(x, pad_mask=torch.ones(2, 3, dtype=torch.bool))
         assert torch.isfinite(out).all()
-        for name, value in module.batch_norm.state_dict().items():
-            torch.testing.assert_close(value, state[name], msg=name)
+        packed = pack_encoder_output(x, torch.tensor([0, 0]))
+        packed_module.forward_packed(packed.data, packed_slot_layout(packed, gap=3))
+        for name, value in packed_module.batch_norm.state_dict().items():
+            torch.testing.assert_close(padded_module.batch_norm.state_dict()[name], value, msg=name)
+        for name in ("running_mean", "running_var"):
+            torch.testing.assert_close(padded_module.batch_norm.state_dict()[name], state[name], msg=name)
 
     @pytest.mark.unit
     def test_batch_norm_in_evaluation_mode_inside_a_training_module(self):
@@ -741,16 +786,66 @@ class TestConformerConvolutionNormMaskPadding:
         torch.testing.assert_close(out, offline(x, pad_mask=pad_mask))
 
     @pytest.mark.unit
-    def test_padded_frames_come_back_as_zeros(self):
-        _, masked = self._modules()
-        x = torch.randn(3, 40, 6, dtype=torch.float64) + 5.0
+    @pytest.mark.parametrize("momentum", [0.1, None])
+    def test_masked_statistics_against_batch_norm_on_the_valid_frames(self, momentum):
+        torch.manual_seed(4)
+        x = torch.randn(3, 40, 6, dtype=torch.float64) * 3 + 5.0
         valid = torch.arange(40)[None, :] < self.lengths[:, None]
-        out = masked._batch_norm_valid_frames(x, valid)
-        assert out.shape == x.shape and out.dtype == x.dtype
-        assert (out[~valid] == 0).all()
-        frames = x[valid]
-        expected = (frames - frames.mean(0)) * torch.rsqrt(frames.var(0, unbiased=False) + 1e-5)
-        torch.testing.assert_close(out[valid], expected)
+        masked = torch.nn.BatchNorm1d(6, momentum=momentum).double()
+        torch.nn.init.normal_(masked.bias)
+        torch.nn.init.normal_(masked.weight)
+        reference = copy.deepcopy(masked)
+        for _ in range(2):  # the second call starts from moved statistics
+            out = _masked_batch_norm(masked, x, valid)
+            expected = reference(x[valid])
+            assert out.shape == x.shape and out.dtype == x.dtype
+            assert (out[~valid] == masked.bias).all()  # the padded frames come back as the bias
+            torch.testing.assert_close(out[valid], expected)
+            for name, value in reference.state_dict().items():
+                torch.testing.assert_close(masked.state_dict()[name], value, msg=name)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    def test_masked_statistics_in_half_precision(self, dtype):
+        """Normalized in float32 and cast back; the running statistics stay float32."""
+        torch.manual_seed(4)
+        x = torch.randn(3, 40, 6) * 3 + 5.0
+        valid = torch.arange(40)[None, :] < self.lengths[:, None]
+        masked, reference = torch.nn.BatchNorm1d(6), torch.nn.BatchNorm1d(6)
+        out = _masked_batch_norm(masked, x.to(dtype), valid)
+        assert out.dtype == dtype and masked.running_var.dtype == torch.float32
+        expected = reference(x.to(dtype).float()[valid])
+        torch.testing.assert_close(out[valid], expected.to(dtype))
+        torch.testing.assert_close(masked.running_var, reference.running_var)
+
+    @pytest.mark.unit
+    def test_masked_statistics_arguments_are_checked(self):
+        x = torch.randn(3, 40, 6)
+        valid = torch.ones(3, 40, dtype=torch.bool)
+
+        class OtherBatchNorm(torch.nn.BatchNorm1d):
+            pass
+
+        with pytest.raises(NotImplementedError, match="got OtherBatchNorm"):
+            _masked_batch_norm(OtherBatchNorm(6), x, valid)
+        for wrong in (valid.float(), valid[:1], valid[:, :1]):
+            with pytest.raises(ValueError, match="valid must be a boolean mask"):
+                _masked_batch_norm(torch.nn.BatchNorm1d(6), x, wrong)
+
+    @pytest.mark.unit
+    def test_no_shape_depends_on_the_lengths(self):
+        """The padded training forward stays one graph under torch.compile's tracer, with and without the option."""
+        plain, masked = self._modules()
+        x = torch.randn(3, 40, 6, dtype=torch.float64)
+        pad_mask = torch.arange(40)[None, :] >= self.lengths[:, None]
+        for module in (plain, masked):
+            explanation = torch._dynamo.explain(module)(x, pad_mask)
+            assert (explanation.graph_count, explanation.graph_break_count) == (1, 0), explanation
+
+    @pytest.mark.unit
+    def test_sync_batch_norm_over_two_processes(self, tmp_path):
+        """Two processes with a part of the batch each get the statistics and the gradients of the whole batch."""
+        mp.spawn(_run_synchronized_masked_batch_norm, args=(2, str(tmp_path / "init")), nprocs=2, join=True)
 
     @pytest.mark.unit
     def test_option_is_checked(self):

@@ -244,13 +244,18 @@ class TestConformerConvolutionNormMaskPadding:
 
     @pytest.mark.unit
     @pytest.mark.parametrize("momentum", [0.1, None])
-    def test_masked_statistics_against_batch_norm_on_the_valid_frames(self, momentum):
+    @pytest.mark.parametrize("with_bias", [True, False])
+    def test_masked_statistics_against_batch_norm_on_the_valid_frames(self, momentum, with_bias):
         torch.manual_seed(4)
         x = torch.randn(3, 40, 6, dtype=torch.float64) * 3 + 5.0
         valid = torch.arange(40)[None, :] < self.lengths[:, None]
         masked = torch.nn.BatchNorm1d(6, momentum=momentum).double()
         torch.nn.init.normal_(masked.bias)
         torch.nn.init.normal_(masked.weight)
+        bias = masked.bias.detach().clone()
+        if not with_bias:
+            masked.register_parameter("bias", None)  # the state of BatchNorm1d(bias=False)
+            bias.zero_()
         reference = copy.deepcopy(masked)
         for _ in range(2):  # the second call starts from moved statistics
             out = masked_batch_norm(masked, x, valid=valid)
@@ -259,7 +264,7 @@ class TestConformerConvolutionNormMaskPadding:
             # the padded frames are normalized with the same statistics
             frames = x[valid]
             scale = masked.weight * torch.rsqrt(frames.var(0, unbiased=False) + masked.eps)
-            torch.testing.assert_close(out[~valid], (x[~valid] - frames.mean(0)) * scale + masked.bias)
+            torch.testing.assert_close(out[~valid], (x[~valid] - frames.mean(0)) * scale + bias)
             torch.testing.assert_close(out[valid], expected)
             for name, value in reference.state_dict().items():
                 torch.testing.assert_close(masked.state_dict()[name], value, msg=name)

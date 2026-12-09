@@ -177,7 +177,7 @@ def masked_batch_norm(
     The result of ``torch.nn.BatchNorm1d`` in training mode on the valid positions alone,
     for the output, the gradients and the running statistics.
     The other positions are normalized with the same statistics.
-    With one valid position its output is the bias and the running mean moves;
+    With one valid position its output is the bias (zero without one) and the running mean moves;
     the running variance stays with the unbiased estimate
     (the torch modules, and the default of ``MaskedBatchNorm1d``, whose ``unbiased_running_var`` is read here).
     Without any valid position the state stays as it is.
@@ -257,8 +257,10 @@ def masked_batch_norm(
             norm.running_var += torch.where(enough, (estimate - norm.running_var) * momentum, 0.0)
     scale = torch.rsqrt(var + norm.eps)
     if norm.affine:
-        return torch.addcmul(norm.bias, centered, scale * norm.weight).to(x.dtype)
-    return (centered * scale).to(x.dtype)
+        scale = scale * norm.weight
+    if norm.bias is None:  # not affine, or a torch module built with bias=False
+        return (centered * scale).to(x.dtype)
+    return torch.addcmul(norm.bias, centered, scale).to(x.dtype)
 
 
 class _AllReduceSum(torch.autograd.Function):

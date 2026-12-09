@@ -264,38 +264,35 @@ def update_punctuation_and_language_tokens_timestamps(
         raise ValueError("Tokens and timestamps must have the same length")
 
     tokens_to_move_with_underscore = tokens_to_move.union({underscore_id})
+    token_ids = tokens.tolist()
     # If all tokens need moving, don't change timestamps (no content words to attach to)
-    only_special_tokens = all(token.item() in tokens_to_move_with_underscore for token in tokens)
-    if only_special_tokens:
+    if all(token in tokens_to_move_with_underscore for token in token_ids):
         return timestamp
 
     groups = []
     i = 0
     while i < n_tokens:
-        if tokens[i].item() in tokens_to_move_with_underscore:
+        if token_ids[i] in tokens_to_move_with_underscore:
             start_idx = i
             end_idx = i
             j = i + 1
-            while j < n_tokens and (tokens[j].item() in tokens_to_move_with_underscore):
-                if tokens[j].item() != underscore_id:
+            while j < n_tokens and token_ids[j] in tokens_to_move_with_underscore:
+                if token_ids[j] != underscore_id:
                     end_idx = j
                 j += 1
-            if j > start_idx and end_idx >= start_idx:
-                left_timestamp = int(timestamp[start_idx - 1]) if start_idx > 0 else 0
-                if start_idx == end_idx:
-                    if tokens[start_idx].item() in tokens_to_move:
-                        groups.append((start_idx, end_idx + 1, left_timestamp))
-                else:
-                    groups.append((start_idx, end_idx + 1, left_timestamp))
+            if start_idx != end_idx or token_ids[start_idx] in tokens_to_move:
+                groups.append((start_idx, end_idx + 1))
             i = j
         else:
             i += 1
 
+    if not groups:
+        return timestamp
+
     updated_timestamps = timestamp.clone()
-    for start_idx, end_idx, left_timestamp in groups:
-        for k in range(start_idx, end_idx):
-            # Give all tokens_to_move the same timestamp as the preceding word
-            updated_timestamps[k] = left_timestamp
+    for start_idx, end_idx in groups:
+        # Give all tokens_to_move the same timestamp as the preceding word
+        updated_timestamps[start_idx:end_idx] = timestamp[start_idx - 1] if start_idx > 0 else 0
 
     return updated_timestamps
 

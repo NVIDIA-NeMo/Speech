@@ -145,6 +145,7 @@ _CONDITIONAL_NODE_MEMPOOLS_INHERITED_BY_FORK: list[torch.cuda.MemPool] = []
 
 def _keep_conditional_node_mempools_alive_in_forked_child() -> None:
     # A forked child cannot use CUDA: destroying a MemPool there, e.g. by its GC, aborts the process.
+    # TODO(albertz): drop this once https://github.com/pytorch/pytorch/issues/208790 is fixed in our minimum torch.
     _CONDITIONAL_NODE_MEMPOOLS_INHERITED_BY_FORK.extend(_CONDITIONAL_NODE_MEMPOOLS)
 
 

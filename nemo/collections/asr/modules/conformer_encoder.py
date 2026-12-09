@@ -112,10 +112,11 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         causal_downsampling_packed (bool): whether ``forward_sequence_packed`` runs an encoder
             with ``causal_downsampling``. Keyword-only; defaults to False, which reports the causal subsampling
             as having no sequence-packed form, so that a wrapper with ``allow_padded_fallback`` keeps running
-            this encoder on the padded batch. The two forms agree on the valid frames in evaluation mode;
-            in training mode ``conv_norm_type: batch_norm`` takes its statistics from the padded frames too
-            in the padded forward and from the valid frames only in the packed one,
-            so outputs, gradients and running statistics differ for a batch with unequal lengths.
+            this encoder on the padded batch.
+            On the valid frames of a batch with unequal lengths, the packed and the padded forward agree
+            with ``conv_norm_type`` ``layer_norm`` and ``fused_batch_norm``,
+            with ``batch_norm`` in evaluation mode only,
+            and never with ``instance_norm`` and ``group_norm<N>``.
         reduction (str, Optional): the method of reduction, choices=['pooling', 'striding']. If no value
             is passed, then no reduction is performed and the models runs with the original 4x subsampling.
         reduction_position (int, Optional): the index of the layer to apply reduction. If -1, apply reduction

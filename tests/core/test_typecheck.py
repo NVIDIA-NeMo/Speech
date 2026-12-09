@@ -1231,9 +1231,9 @@ class TestTypecheckPickle:
 
     @pytest.mark.unit
     @pytest.mark.parametrize("subclass", [_OutputTypedOverride, _UntypedOverride])
-    def test_super_bound_method_refuses_to_pickle(self, subclass):
-        # it would unpickle as the subclass method of the same name
-        obj = subclass(offset=1.0)
+    def test_base_bound_method_refuses_to_pickle(self, subclass):
+        # e.g. `super().forward`: it would unpickle as the subclass method of the same name
+        base_method = _OutputTyped.forward.__get__(subclass(offset=1.0), subclass)
 
         with pytest.raises(pickle.PicklingError):
-            pickle.dumps(super(subclass, obj).forward)
+            pickle.dumps(base_method)

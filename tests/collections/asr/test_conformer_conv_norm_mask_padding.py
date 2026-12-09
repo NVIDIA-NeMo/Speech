@@ -244,16 +244,21 @@ class TestConformerConvolutionNormMaskPadding:
         x = torch.randn(3, 40, 6)
         valid = torch.ones(3, 40, dtype=torch.bool)
 
-        class OtherBatchNorm(torch.nn.BatchNorm1d):
+        class BatchNormSubclass(torch.nn.BatchNorm1d):
             pass
 
-        with pytest.raises(TypeError, match="got OtherBatchNorm"):
-            masked_batch_norm(OtherBatchNorm(6), x, valid=valid)
+        # a subclass is one of the modules; a norm of another kind is refused
+        torch.testing.assert_close(
+            masked_batch_norm(BatchNormSubclass(6), x, valid=valid),
+            masked_batch_norm(torch.nn.BatchNorm1d(6), x, valid=valid),
+        )
+        with pytest.raises(TypeError, match="got GroupNorm"):
+            masked_batch_norm(torch.nn.GroupNorm(2, 6), x, valid=valid)
         # the module refuses any norm it does not know, in training and in evaluation mode
         _, module = self._modules()
-        module.batch_norm = OtherBatchNorm(6)
+        module.batch_norm = torch.nn.GroupNorm(2, 6).double()
         for mode in (True, False):
-            with pytest.raises(TypeError, match="norm_mask_padding covers .* got OtherBatchNorm"):
+            with pytest.raises(TypeError, match="norm_mask_padding covers .* got GroupNorm"):
                 module.train(mode)(x.double(), pad_mask=~valid)
         for wrong in (valid.float(), valid[:1], valid[:, :1]):
             with pytest.raises(ValueError, match="valid must be a boolean mask"):
@@ -350,6 +355,7 @@ class TestConformerConvolutionNormMaskPadding:
     def test_encoder_training_matches_packed(self):
         torch.manual_seed(3)
         padded_encoder = _packed_encoder(conv_norm_mask_padding=True).double().train()
+        # the exact class: the option does not change the module
         assert all(type(layer.conv.batch_norm) is torch.nn.BatchNorm1d for layer in padded_encoder.layers)
         assert all(layer.conv.norm_mask_padding for layer in padded_encoder.layers)
         packed_encoder = copy.deepcopy(padded_encoder)

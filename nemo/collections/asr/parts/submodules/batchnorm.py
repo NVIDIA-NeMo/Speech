@@ -214,7 +214,7 @@ def masked_batch_norm(
     Returns:
         The normalized features, shape and dtype of ``x``.
     """
-    if type(norm) not in MASKED_BATCH_NORM_TYPES:
+    if not isinstance(norm, MASKED_BATCH_NORM_TYPES):
         raise TypeError(
             "The masked batch statistics exist for torch.nn.BatchNorm1d and torch.nn.SyncBatchNorm, "
             f"got {type(norm).__name__}."
@@ -232,7 +232,7 @@ def masked_batch_norm(
     group = None
     synchronized = False
     if (
-        type(norm) is nn.SyncBatchNorm
+        isinstance(norm, nn.SyncBatchNorm)
         and norm.training  # as torch.nn.SyncBatchNorm, which reduces in training mode only
         and torch.distributed.is_available()
         and torch.distributed.is_initialized()

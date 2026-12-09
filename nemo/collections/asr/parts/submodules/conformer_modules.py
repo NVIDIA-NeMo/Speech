@@ -656,9 +656,9 @@ class ConformerConvolution(nn.Module):
             The normalized features, shape ``(B, T, C)``.
         """
         norm = self.batch_norm
-        if type(norm) is FusedBatchNorm1d:  # a scale and a shift per channel, no statistics of the batch
+        if isinstance(norm, FusedBatchNorm1d):  # a scale and a shift per channel, no statistics of the batch
             return norm(x).transpose(1, 2)
-        if type(norm) not in MASKED_BATCH_NORM_TYPES:
+        if not isinstance(norm, MASKED_BATCH_NORM_TYPES):
             raise TypeError(
                 "norm_mask_padding covers torch.nn.BatchNorm1d, torch.nn.SyncBatchNorm and FusedBatchNorm1d "
                 f"as the batch norm module, got {type(norm).__name__}."

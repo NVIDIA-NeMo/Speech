@@ -516,9 +516,10 @@ Transformer Encoder Options
 
 Two opt-in options apply to ``TransformerEncoder`` and ``StreamingTransformerEncoder``:
 
-* ``ff_activation: swiglu`` replaces the default ``Linear -> GELU -> Linear`` feed-forward with the
-  gated, bias-free ``W_down(SiLU(W_gate x) * W_up x)``. It has three matrices instead of two, so
-  ``ff_expansion: 2.7`` keeps the parameter count of the default at ``ff_expansion: 4``.
+* ``ff_activation: swiglu`` replaces the default ``Linear -> GELU -> Linear`` feed-forward with
+  ``GatedPositionWiseFF``, the gated, bias-free ``W_down(SiLU(W_gate x) * W_up x)``. It has three
+  matrices instead of two, so ``ff_expansion: 2.7`` keeps the parameter count of the default at
+  ``ff_expansion: 4``.
 * ``subsampling: window_conv`` replaces the linear ``feature_stacking`` projection with the
   ``dw_striding`` convolutional stem, applied separately to each aligned window of
   ``subsampling_factor`` frames. ``subsampling_conv_channels`` (default 256) sets its width.

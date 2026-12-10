@@ -25,6 +25,7 @@ from torch.nn.attention.flex_attention import and_masks, create_block_mask
 
 from nemo.collections.asr.models.configs import CacheAwareStreamingConfig
 from nemo.collections.asr.modules import transformer_encoder_utils as _transformer_utils
+from nemo.collections.asr.modules.transformer.transformer_modules import GatedPositionWiseFF
 from nemo.collections.asr.parts.mixins.streaming import StreamingEncoder
 from nemo.collections.asr.parts.packed_sequence import (
     PackedEncoderActivations,
@@ -100,8 +101,9 @@ class TransformerEncoderConfig:
         rotary_fraction: Fraction of the per-head dim to rotate. Only used when
             ``self_attention_model='rope'``.
         ff_activation: FFN type. ``"gelu"`` (default) is ``Linear -> GELU -> Linear``. ``"swiglu"``
-            is the gated, bias-free :class:`SwiGLU` (Shazeer 2020). It has three matrices instead of
-            two, so ``ff_expansion=2.7`` keeps the parameter count of ``"gelu"`` at ``ff_expansion=4.0``.
+            is :class:`GatedPositionWiseFF` with its gated, bias-free SwiGLU defaults (Shazeer 2020). It
+            has three matrices instead of two, so ``ff_expansion=2.7`` keeps the parameter count of
+            ``"gelu"`` at ``ff_expansion=4.0``.
     """
 
     feat_in: int = 128
@@ -245,27 +247,6 @@ _SUPPORTED_SUBSAMPLINGS = ("feature_stacking", "window_conv", "stacking", "stack
 _CHANNELS_FIRST_PRE_ENCODERS = ("FeatureStacking", "WindowConvSubsampling")
 
 
-class SwiGLU(nn.Module):
-    """Gated, bias-free feed-forward ``W_down(SiLU(W_gate x) * W_up x)`` (Shazeer 2020).
-
-    Args:
-        d_model: Input and output dimension.
-        d_ff: Hidden dimension of the gate and up projections.
-        dropout_p: Dropout probability applied to the gated hidden activations.
-    """
-
-    def __init__(self, d_model: int, d_ff: int, dropout_p: float = 0.0):
-        super().__init__()
-        # Gate and up projections share one matmul: rows [:d_ff] gate, [d_ff:] up.
-        self.w_gate_up = nn.Linear(d_model, 2 * d_ff, bias=False)
-        self.dropout = nn.Dropout(dropout_p)
-        self.w_down = nn.Linear(d_ff, d_model, bias=False)
-
-    def forward(self, x):
-        gate, up = self.w_gate_up(x).chunk(2, dim=-1)
-        return self.w_down(self.dropout(F.silu(gate) * up))
-
-
 class FeedForward(nn.Module):
     def __init__(self, cfg: TransformerEncoderConfig):
         super().__init__()
@@ -275,7 +256,8 @@ class FeedForward(nn.Module):
             )
         ff_hidden = int(cfg.ff_expansion * cfg.d_model)
         if cfg.ff_activation == "swiglu":
-            self.net = SwiGLU(cfg.d_model, ff_hidden, dropout_p=cfg.drop_rate)
+            # TransformerBlock drops out the branch output, so only the hidden dropout is set here.
+            self.net = GatedPositionWiseFF(cfg.d_model, ff_hidden, ffn_dropout=0.0, hidden_dropout=cfg.drop_rate)
         else:
             self.net = nn.Sequential(
                 nn.Linear(cfg.d_model, ff_hidden),

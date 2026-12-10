@@ -22,11 +22,11 @@ import torch
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 
 from nemo.collections.asr.models.configs import CacheAwareStreamingConfig
+from nemo.collections.asr.modules.transformer.transformer_modules import GatedPositionWiseFF
 from nemo.collections.asr.modules.transformer_encoder import (
     FeatureStacking,
     FeedForward,
     StreamingTransformerEncoder,
-    SwiGLU,
     TransformerEncoder,
     TransformerEncoderConfig,
     _make_chunked_limited_mod,
@@ -166,22 +166,23 @@ class TestSwiGLUFeedForward:
     @pytest.mark.unit
     def test_swiglu_matches_reference_formula(self):
         torch.manual_seed(0)
-        swiglu = SwiGLU(32, 48).eval()
+        ffn = FeedForward(TransformerEncoderConfig(d_model=32, ff_expansion=1.5, ff_activation="swiglu")).eval()
         x = torch.randn(2, 5, 32)
-        gate_w, up_w = swiglu.w_gate_up.weight.chunk(2, dim=0)
-        expected = (torch.nn.functional.silu(x @ gate_w.T) * (x @ up_w.T)) @ swiglu.w_down.weight.T
+        gate_w, up_w = ffn.net.dense_in.weight.chunk(2, dim=0)
+        expected = (torch.nn.functional.silu(x @ gate_w.T) * (x @ up_w.T)) @ ffn.net.dense_out.weight.T
         with torch.no_grad():
-            torch.testing.assert_close(swiglu(x), expected)
-        assert all(not hasattr(m, "bias") or m.bias is None for m in (swiglu.w_gate_up, swiglu.w_down))
+            torch.testing.assert_close(ffn(x), expected)
+        assert ffn.net.dense_in.bias is None and ffn.net.dense_out.bias is None
 
     @pytest.mark.unit
-    def test_feed_forward_uses_swiglu(self):
+    def test_feed_forward_uses_gated_position_wise_ff(self):
         ffn = FeedForward(
             TransformerEncoderConfig(d_model=32, ff_expansion=2.0, ff_activation="swiglu", drop_rate=0.3)
         )
-        assert isinstance(ffn.net, SwiGLU)
-        assert ffn.net.w_down.in_features == 64
-        assert ffn.net.dropout.p == 0.3
+        assert isinstance(ffn.net, GatedPositionWiseFF)
+        assert ffn.net.dense_out.in_features == 64
+        assert ffn.net.hidden_dropout.p == 0.3
+        assert ffn.net.layer_dropout.p == 0.0
 
     @pytest.mark.unit
     def test_invalid_activation_raises(self):
@@ -257,6 +258,34 @@ class TestWindowConvSubsampling:
             stem._max_windows_per_conv = 3
             chunked, _ = stem(x, lengths)
         torch.testing.assert_close(single, chunked)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("subsampling_factor", [2, 8])
+    def test_unmasked_conv_matches_masked(self, subsampling_factor):
+        torch.manual_seed(0)
+        stem = WindowConvSubsampling(subsampling_factor, 32, 48, conv_channels=8).eval()
+        assert stem.conv.all_frames_valid
+        windows = torch.randn(5, subsampling_factor, 32)
+        lengths = torch.full((5,), subsampling_factor)
+        with torch.no_grad():
+            unmasked, unmasked_lengths = stem.conv(windows, lengths)
+            stem.conv.all_frames_valid = False
+            masked, masked_lengths = stem.conv(windows, lengths)
+        torch.testing.assert_close(unmasked, masked, rtol=0, atol=0)
+        torch.testing.assert_close(unmasked_lengths, masked_lengths, rtol=0, atol=0)
+
+    @pytest.mark.unit
+    def test_pytorch_path_skips_masking(self, monkeypatch):
+        import nemo.collections.asr.parts.submodules.subsampling as subsampling
+
+        def fail_mask(*args, **kwargs):
+            raise AssertionError("window_conv applied a mask")
+
+        monkeypatch.setattr(subsampling, "apply_channel_mask", fail_mask)
+        stem = WindowConvSubsampling(8, 32, 48, conv_channels=8)
+        out, _ = stem(torch.randn(2, 32, 50), torch.tensor([50, 31]))
+        out.sum().backward()
+        assert out.shape == (2, 7, 48)
 
     @pytest.mark.unit
     def test_window_chunks_fit_the_cuda_grid(self, monkeypatch):
@@ -371,7 +400,7 @@ def test_example_configs_accept_new_encoder_options(config_name):
     encoder = instantiate(cfg.model.encoder)
     assert isinstance(encoder.pre_encode, WindowConvSubsampling)
     assert encoder.pre_encode.conv_channels == 8
-    assert isinstance(encoder.layers[0].ffn.net, SwiGLU)
+    assert isinstance(encoder.layers[0].ffn.net, GatedPositionWiseFF)
 
 
 @pytest.mark.gpu

@@ -432,6 +432,7 @@ class GatedPositionWiseFF(nn.Module):
         hidden_act: activation of the first half, a module or its name in the activation registry; default ``swish``
         gate_act: activation of the second half; default ``identity``
         use_bias: bias in both projections; default False, as the gated variants are usually trained
+        hidden_dropout: probability of dropout applied to the gated intermediate representation; default 0
     """
 
     def __init__(
@@ -442,10 +443,12 @@ class GatedPositionWiseFF(nn.Module):
         hidden_act: nn.Module | str = "swish",
         gate_act: nn.Module | str = "identity",
         use_bias: bool = False,
+        hidden_dropout: float = 0.0,
     ):
         super().__init__()
         self.dense_in = nn.Linear(hidden_size, 2 * inner_size, bias=use_bias)
         self.dense_out = nn.Linear(inner_size, hidden_size, bias=use_bias)
+        self.hidden_dropout = nn.Dropout(hidden_dropout)
         self.layer_dropout = nn.Dropout(ffn_dropout)
         self.act_fn = build_activation(hidden_act)
         self.gate_act_fn = build_activation(gate_act)
@@ -453,6 +456,7 @@ class GatedPositionWiseFF(nn.Module):
     def forward(self, hidden_states):
         activated, gate = self.dense_in(hidden_states).chunk(2, dim=-1)
         output_states = self.act_fn(activated) * self.gate_act_fn(gate)
+        output_states = self.hidden_dropout(output_states)
         output_states = self.dense_out(output_states)
         output_states = self.layer_dropout(output_states)
         return output_states

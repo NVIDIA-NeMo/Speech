@@ -173,6 +173,7 @@ class WindowConvSubsampling(nn.Module):
                 activation,
             ]
         self.conv = MaskedConvSequential(*layers)
+        self.conv.all_frames_valid = True
         supported = num_stages >= 2
         if use_triton and not supported:
             raise ValueError("use_triton=True needs subsampling_factor >= 4; a factor of 2 has no depthwise to fuse.")
@@ -1196,6 +1197,8 @@ def calculate_conv_output_size(
 class MaskedConvSequential(nn.Sequential):
     # Set by ConvSubsampling; off by default, so every other subsampling type stays on PyTorch.
     fuse_triton = False
+    # Set by callers whose every input frame is valid; the PyTorch path then skips its no-op masks.
+    all_frames_valid = False
 
     def forward(self, x, lengths):
         # Convert input (batch, time, features) to conv format
@@ -1213,6 +1216,8 @@ class MaskedConvSequential(nn.Sequential):
             and not (torch.jit.is_tracing() or torch.compiler.is_exporting())
         ):
             x, current_lengths, mask = self._forward_fused(x, current_lengths)
+        elif self.all_frames_valid:
+            return self._forward_unmasked(x, current_lengths)
         else:
             x, current_lengths, mask = self._forward_torch(x, current_lengths)
 
@@ -1251,6 +1256,19 @@ class MaskedConvSequential(nn.Sequential):
                 x = apply_channel_mask(x, mask, fill_value=0.0)
 
         return x, current_lengths, mask
+
+    def _forward_unmasked(self, x, current_lengths):
+        for layer in self:
+            x = layer(x)
+            if hasattr(layer, 'stride') and layer.stride not in (1, (1, 1)):
+                current_lengths = calculate_conv_output_size(
+                    current_lengths,
+                    _time_axis(layer.kernel_size),
+                    _time_axis(layer.stride),
+                    _layer_padding(layer),
+                    ceil_mode=getattr(layer, 'ceil_mode', False),
+                )
+        return x, current_lengths.long()
 
     @triton_required
     def _forward_fused(self, x, current_lengths):

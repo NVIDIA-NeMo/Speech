@@ -330,8 +330,10 @@ def test_codec_silence_tokens_are_computed_lazily(monkeypatch):
 
 
 @pytest.fixture(scope="module")
-def model(cuda_default_device):
-    model = DuplexEARTTS(test_eartts_config)
+def model(cuda_default_device, tmp_path_factory):
+    cfg = deepcopy(test_eartts_config)
+    cfg["exp_manager"]["explicit_log_dir"] = str(tmp_path_factory.mktemp("eartts_logs"))
+    model = DuplexEARTTS(cfg)
     if torch.cuda.is_available():
         model.to("cuda")
     return model

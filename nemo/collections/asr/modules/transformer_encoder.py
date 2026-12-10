@@ -257,7 +257,15 @@ class FeedForward(nn.Module):
         ff_hidden = int(cfg.ff_expansion * cfg.d_model)
         if cfg.ff_activation == "swiglu":
             # TransformerBlock drops out the branch output, so only the hidden dropout is set here.
-            self.net = GatedPositionWiseFF(cfg.d_model, ff_hidden, ffn_dropout=0.0, hidden_dropout=cfg.drop_rate)
+            self.net = GatedPositionWiseFF(
+                cfg.d_model,
+                ff_hidden,
+                ffn_dropout=0.0,
+                hidden_act="swish",
+                gate_act="identity",
+                use_bias=False,
+                hidden_dropout=cfg.drop_rate,
+            )
         else:
             self.net = nn.Sequential(
                 nn.Linear(cfg.d_model, ff_hidden),

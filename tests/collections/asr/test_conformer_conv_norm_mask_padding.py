@@ -21,10 +21,13 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from nemo.collections.asr.parts.packed_sequence import pack_encoder_output
+from nemo.collections.asr.parts.packed_sequence import PackedSlotLayout, pack_encoder_output
 from nemo.collections.asr.parts.submodules.batchnorm import masked_batch_norm, replace_bn_with_fused_bn_all
 from nemo.collections.asr.parts.submodules.conformer_modules import ConformerConvolution
+from nemo.collections.asr.parts.submodules.packed_attention import PackedAttentionContext
+from nemo.core.utils.optional_libs import TRITON_AVAILABLE
 from tests.collections.asr.test_conformer_encoder import (
+    _fail,
     _packed_encoder,
     _packed_test_features,
     _valid_frames,
@@ -345,7 +348,11 @@ class TestConformerConvolutionNormMaskPadding:
     @pytest.mark.unit
     @pytest.mark.gpu
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-    def test_bfloat16_autocast_training_matches_packed_on_cuda(self):
+    @pytest.mark.parametrize(
+        "through_kernel",
+        [False, pytest.param(True, marks=pytest.mark.skipif(not TRITON_AVAILABLE, reason="requires Triton"))],
+    )
+    def test_bfloat16_autocast_training_matches_packed_on_cuda(self, through_kernel):
         torch.manual_seed(1)
         padded_module = ConformerConvolution(d_model=16, kernel_size=9, norm_mask_padding=True).to("cuda")
         packed_module = copy.deepcopy(padded_module)
@@ -354,9 +361,13 @@ class TestConformerConvolutionNormMaskPadding:
         valid = torch.arange(40, device="cuda")[None, :] < lengths[:, None]
         packed_in = padded_in.detach().clone().requires_grad_()
         packed = pack_encoder_output(packed_in, lengths)
+        if through_kernel:  # the depthwise convolution kernel over the token-flat rows, without a layout
+            arguments = dict(context=PackedAttentionContext(packed))
+        else:
+            arguments = dict(layout=packed_slot_layout(packed, gap=8))
         with torch.autocast("cuda", dtype=torch.bfloat16):
             padded_out = padded_module(padded_in, pad_mask=~valid)
-            packed_out = packed_module.forward_packed(packed.data, packed_slot_layout(packed, gap=8))
+            packed_out = packed_module.forward_packed(packed.data, **arguments)
         assert padded_out.dtype == torch.bfloat16
         torch.testing.assert_close(padded_out[valid].float(), packed_out.float(), rtol=0.05, atol=0.05)
         for name, value in packed_module.batch_norm.state_dict().items():
@@ -433,3 +444,29 @@ class TestConformerConvolutionNormMaskPadding:
         default_out, _ = default_encoder(audio_signal=features, length=lengths)
         default_packed = default_encoder.forward_sequence_packed(features, lengths)
         assert not torch.allclose(default_packed.data, _valid_frames(default_out, padded_lengths))
+
+    @pytest.mark.unit
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not (torch.cuda.is_available() and TRITON_AVAILABLE), reason="requires CUDA and Triton")
+    def test_encoder_training_matches_packed_through_the_kernel_on_cuda(self, monkeypatch):
+        torch.manual_seed(3)
+        padded_encoder = _packed_encoder(conv_norm_mask_padding=True).cuda().train()
+        packed_encoder = copy.deepcopy(padded_encoder)
+        lengths = torch.tensor([50, 7, 31, 1], device="cuda")
+        features = _packed_test_features(lengths, dtype=torch.float32, device="cuda")
+        padded_out, padded_lengths = padded_encoder(audio_signal=features, length=lengths)
+        monkeypatch.setattr(PackedSlotLayout, "scatter", _fail)  # the convolution runs the kernel
+        packed = packed_encoder.forward_sequence_packed(features, lengths)
+        tolerance = dict(rtol=1e-3, atol=1e-4)
+        torch.testing.assert_close(packed.data, _valid_frames(padded_out, padded_lengths), **tolerance)
+        padded_state = padded_encoder.state_dict()
+        for name, value in packed_encoder.state_dict().items():
+            torch.testing.assert_close(value, padded_state[name], msg=name, **tolerance)
+        projection = torch.randn_like(packed.data)
+        (_valid_frames(padded_out, padded_lengths) * projection).sum().backward()
+        (packed.data * projection).sum().backward()
+        assert padded_encoder.layers[0].conv.depthwise_conv.weight.grad.abs().max() > 1e-3
+        padded_parameters = dict(padded_encoder.named_parameters())
+        for name, parameter in packed_encoder.named_parameters():
+            # the floor covers gradients that are zero in exact arithmetic, as the bias before a batch norm
+            torch.testing.assert_close(parameter.grad, padded_parameters[name].grad, rtol=1e-3, atol=1e-3, msg=name)

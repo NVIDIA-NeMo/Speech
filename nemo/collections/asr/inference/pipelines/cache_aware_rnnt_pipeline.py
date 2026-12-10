@@ -465,8 +465,15 @@ class CacheAwareRNNTPipeline(BasePipeline):
             length=self.tokens_per_frame,
             offset=state.offset,
             confidences=hyp.non_blank_step_confidence_precomputed,
+            chunk_start=state.label_buffer_global_end,
         )
         state.set_offset(new_offset)
+        # Tokens a beam revision stamped before this chunk: they are labeled at their own frame below.
+        late = [
+            (t, tok)
+            for t, tok in zip(cur_output["timesteps"], cur_output["tokens"])
+            if t < state.label_buffer_global_end
+        ]
 
         if self._lang_tag_filtering_enabled():
             # Drop language tags (e.g. <en-US>) from the published transcript. They are NOT blanked
@@ -483,6 +490,8 @@ class CacheAwareRNNTPipeline(BasePipeline):
 
         # cur labels contains blank tokens as well, it is needed for EOU detection
         state.update_label_buffer(cur_labels)
+        if late:
+            state.patch_label_buffer(*zip(*late), self.greedy_rnnt_decoder.pick_label)
         state.update_state(cur_output, eou_detected=is_last)
 
         # Final frame: flush everything, no detection and no carryover.

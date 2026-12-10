@@ -93,6 +93,21 @@ class CacheAwareStreamingState(StreamingState):
         self.label_buffer[:-shift] = self.label_buffer[shift:].copy()
         self.label_buffer[-shift:] = labels.copy()
 
+    def patch_label_buffer(self, frames: list[int], labels: list[int], pick_label) -> None:
+        """
+        Label frames of the rolling buffer that an earlier chunk already passed (e.g. a beam revision that
+        adds a token at an older frame). Frames outside the buffer window are ignored.
+        Args:
+            frames: (list[int]) global frame of each label
+            labels: (list[int]) label per frame
+            pick_label: (Callable[[int, int], int]) given the held label and the new one, the label to keep
+        """
+        left_edge = self.label_buffer_global_end - self.label_buffer_size
+        for frame, label in zip(frames, labels):
+            idx = frame - left_edge
+            if 0 <= idx < self.label_buffer_size:
+                self.label_buffer[idx] = pick_label(self.label_buffer[idx], label)
+
     def get_label_buffer(self) -> list[int]:
         """
         Get the current label buffer

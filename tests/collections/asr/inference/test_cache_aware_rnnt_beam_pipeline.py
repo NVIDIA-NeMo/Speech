@@ -25,16 +25,16 @@ from nemo.collections.asr.inference.streaming.framing.request_options import ASR
 from nemo.collections.asr.inference.streaming.state.cache_aware_rnnt_state import CacheAwareRNNTBeamStreamingState
 from nemo.collections.asr.inference.utils.endpointing_utils import derive_cache_aware_eou_buffer_size
 
-VOCAB = ["▁the", "▁cat", "▁dog", "▁ran", "<en-US>", "¿"]
-THE, CAT, DOG, RAN, TAG, OPEN = range(6)
+VOCAB = ["▁the", "▁cat", "▁dog", "▁ran", "<en-US>", "¿", "ing"]
+THE, CAT, DOG, RAN, TAG, OPEN, ING = range(7)
 BLANK = len(VOCAB)
 TOKENS_PER_FRAME, MS_PER_FRAME, EOU_MS, EOU_END_MS = 14, 80, 400, 1000
 
 
-def _pipeline_stub(strip_lang_tags: bool):
+def _pipeline_stub(strip_lang_tags: bool, tokens_per_frame: int = TOKENS_PER_FRAME):
     """The pipeline pieces the beam update touches; the model is the only thing left out."""
     stub = types.SimpleNamespace(
-        tokens_per_frame=TOKENS_PER_FRAME,
+        tokens_per_frame=tokens_per_frame,
         length_norm_power=None,
         greedy_rnnt_decoder=RNNTGreedyDecoder(VOCAB, conf_func=None),
         endpointer=RNNTGreedyEndpointing(
@@ -68,10 +68,10 @@ def _stream_chunk(pipeline, state, events):
     return eou, seen
 
 
-def _beam_state():
+def _beam_state(tokens_per_frame: int = TOKENS_PER_FRAME):
     state = CacheAwareRNNTBeamStreamingState()
     state.set_options(ASRRequestOptions(stop_history_eou=EOU_MS, stop_history_eou_end=EOU_END_MS))
-    state.setup_label_buffer(derive_cache_aware_eou_buffer_size(EOU_END_MS, TOKENS_PER_FRAME, MS_PER_FRAME), BLANK)
+    state.setup_label_buffer(derive_cache_aware_eou_buffer_size(EOU_END_MS, tokens_per_frame, MS_PER_FRAME), BLANK)
     state.label_buffer[:] = [THE] * len(state.label_buffer)
     state.hyp_decoding_state = types.SimpleNamespace(
         score=torch.zeros(2), current_lengths_nb=torch.zeros(2, dtype=torch.long)
@@ -109,3 +109,25 @@ class TestBeamCarryoverWithOpeningPunctuation:
 
         assert eou is True
         assert state.tokens == [OPEN, DOG]  # the mark is carried over with the word it opens, not left behind
+
+
+class TestBeamTokenFromBeforeTheChunk:
+
+    @pytest.mark.unit
+    def test_late_word_start_cuts_before_the_whole_word_not_inside_it(self):
+        """A revised beam returns `▁dog ing` stamped frame 13 in the chunk of frames 14-15; `ing` follows in the next chunk."""
+        pipeline, state = _pipeline_stub(strip_lang_tags=False, tokens_per_frame=2), _beam_state(tokens_per_frame=2)
+
+        _stream_chunk(pipeline, state, [(0, THE)])  # frames 0-1
+        _stream_chunk(pipeline, state, [(3, CAT)])  # frames 2-3; frames 4-12 are silent
+        for _ in range(5):  # frames 4-13 carry no tokens
+            _stream_chunk(pipeline, state, [])
+
+        # frames 14-15: `▁dog` follows 9 silent frames, so the boundary is before it, at its own frame 13
+        eou, _ = _stream_chunk(pipeline, state, [(13, DOG), (13, ING)])
+        assert eou is True
+        assert state.tokens == [DOG, ING]  # the word goes to the next utterance whole
+
+        eou, _ = _stream_chunk(pipeline, state, [(16, ING)])  # frames 16-17: the same word continues
+        assert eou is False
+        assert state.tokens == [DOG, ING, ING]

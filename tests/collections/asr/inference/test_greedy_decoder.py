@@ -158,6 +158,41 @@ class TestRNNTGreedyDecoderDenseLabels:
     def test_label_kept_for_tokens_emitted_at_one_frame(self, tokens, frames, expected):
         assert self._labels(tokens, frames) == expected
 
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "tokens, frames, chunk_start, expected",
+        [
+            ([1], [5], 6, [3, 3, 3, 3]),  # stamped one frame before the chunk: no label, not slot 5 % 4
+            ([1, 2], [3, 9], 8, [3, 2, 3, 3]),  # only the token inside the chunk 8..11 is labeled (frame 9, slot 1)
+            ([1], [8], 8, [1, 3, 3, 3]),  # the chunk's first frame is inside
+            ([1], [5], None, [3, 1, 3, 3]),  # without a chunk start every token is labeled by modulo, as before
+            ([1, 2], [9, 9], 8, [3, 1, 3, 3]),  # in-chunk tokens behave as without chunk_start
+        ],
+    )
+    def test_tokens_stamped_before_the_chunk_get_no_label(self, tokens, frames, chunk_start, expected):
+        _, labels, _ = RNNTGreedyDecoder(self.VOCAB)(
+            global_timestamps=frames, tokens=tokens, length=4, chunk_start=chunk_start
+        )
+        assert labels == expected
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "held, token, expected",
+        [
+            (3, 2, 2),  # blank frame takes any token
+            (1, 2, 1),  # a continuation does not hide a word start
+            (2, 1, 1),  # a word start replaces a continuation
+            (0, 1, 1),  # of two word starts the later one wins
+        ],
+    )
+    def test_pick_label(self, held, token, expected):
+        assert RNNTGreedyDecoder(self.VOCAB).pick_label(held, token) == expected
+
+    @pytest.mark.unit
+    def test_tokens_stamped_before_the_chunk_are_still_returned(self):
+        output, _, _ = RNNTGreedyDecoder(self.VOCAB)(global_timestamps=[5], tokens=[1], length=4, chunk_start=6)
+        assert (output["tokens"], output["timesteps"]) == ([1], [5])
+
 
 class TestClippedRNNTGreedyDecoder:
 

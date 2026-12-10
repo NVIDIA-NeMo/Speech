@@ -150,3 +150,47 @@ class TestOpeningPunctuationAcrossAnEou:
         assert detected
         assert state.tokens == finalized
         assert state._carryover_tokens == carryover
+
+
+class TestPatchLabelBuffer:
+    """The buffer holds frames 6..9 after four frames were pushed twice (global end 10, size 4)."""
+
+    @staticmethod
+    def _state():
+        state = CacheAwareStreamingState()
+        state.setup_label_buffer(4, 9)
+        state.update_label_buffer([9, 9, 9, 9])
+        state.update_label_buffer([9, 9, 9, 9])
+        state.update_label_buffer([9, 9])  # frames 8, 9 are new; global end 10
+        return state
+
+    @staticmethod
+    def _keep_first(held, label):
+        return held if held != 9 else label
+
+    @pytest.mark.unit
+    def test_label_lands_on_its_own_frame(self):
+        state = self._state()
+        state.patch_label_buffer([7], [3], self._keep_first)
+        assert state.get_label_buffer() == [9, 3, 9, 9]  # frame 7 is index 1 of the window 6..9
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("frame", [5, 10, 40])
+    def test_frames_outside_the_window_are_ignored(self, frame):
+        state = self._state()
+        state.patch_label_buffer([frame], [3], self._keep_first)
+        assert state.get_label_buffer() == [9, 9, 9, 9]
+
+    @pytest.mark.unit
+    def test_window_edges_are_inside(self):
+        state = self._state()
+        state.patch_label_buffer([6, 9], [1, 2], self._keep_first)
+        assert state.get_label_buffer() == [1, 9, 9, 2]
+
+    @pytest.mark.unit
+    def test_held_label_decides_through_the_pick_function(self):
+        state = self._state()
+        state.patch_label_buffer(
+            [7, 7], [3, 4], self._keep_first
+        )  # first one fills the blank, the second must not replace it
+        assert state.get_label_buffer() == [9, 3, 9, 9]

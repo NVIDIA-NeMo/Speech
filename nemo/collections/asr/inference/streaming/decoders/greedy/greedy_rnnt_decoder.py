@@ -33,6 +33,19 @@ class RNNTGreedyDecoder(GreedyDecoder):
         """
         super().__init__(vocabulary, conf_func)
 
+    def pick_label(self, held: int, token: int) -> int:
+        """
+        Label a frame keeps when `token` is emitted at a frame already labeled `held`. The dense label is one per
+        frame, and a continuation sub-token must not hide the word start emitted at the same frame.
+        """
+        if (
+            not self.is_token_silent(held)
+            and self.is_token_start_of_word(held)
+            and not self.is_token_start_of_word(token)
+        ):
+            return held
+        return token
+
     def __call__(
         self,
         global_timestamps: torch.Tensor | list[int],
@@ -40,6 +53,7 @@ class RNNTGreedyDecoder(GreedyDecoder):
         length: int,
         offset: int = 0,
         confidences: torch.Tensor | list[float] | None = None,
+        chunk_start: int | None = None,
     ) -> tuple[dict, list[int], int]:
         """
         Decode the RNNT hypothesis using timestamps
@@ -50,6 +64,9 @@ class RNNTGreedyDecoder(GreedyDecoder):
             offset (int): offset to apply to the timestamps to make them local
             confidences (torch.Tensor | list[float] | None): per-token (non-blank) confidence scores aligned
                 with `tokens`. If None, zero confidence is returned for each decoded token.
+            chunk_start (int | None): first global frame of this chunk. Tokens stamped before it (a beam
+                revision of an earlier frame) are returned but get no label here, since the labels cover this chunk
+                only; the caller places them at their own frame.
         Returns:
             tuple[dict, list[int], int]:
                 output: dictionary containing the decoded tokens, timestamps, and confidences
@@ -88,13 +105,10 @@ class RNNTGreedyDecoder(GreedyDecoder):
         output["last_token_idx"] = trimmed_timestamps[-1]
 
         for t, token in zip(trimmed_timestamps, trimmed_tokens):
+            if chunk_start is not None and t < chunk_start:
+                continue
             slot = t % length
-            held = cur_labels[slot]
-            # One label per frame: a continuation sub-token must not hide the word start emitted at the same frame.
-            if not self.is_token_silent(held) and self.is_token_start_of_word(held):
-                if not self.is_token_start_of_word(token):
-                    continue
-            cur_labels[slot] = token
+            cur_labels[slot] = self.pick_label(cur_labels[slot], token)
         return output, cur_labels, new_offset
 
 

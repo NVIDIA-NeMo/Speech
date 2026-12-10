@@ -298,8 +298,8 @@ class TestTransformerDecoderDropout:
     @pytest.mark.parametrize("feed_forward", [GatedPositionWiseFF, PositionWiseFF])
     def test_packed_forward_draws_the_masks_of_the_padded_form(self, pre_ln, feed_forward):
         torch.manual_seed(0)
-        # no dropout on the attention weights: the fused kernels draw it inside, and a query that lost all
-        # its weights would hide the mask of the attention output
+        # no dropout on the attention weights: the fused kernels draw it inside,
+        # and a query that lost all its weights would hide the mask of the attention output
         decoder = _decoder(
             feed_forward=feed_forward, pre_ln=pre_ln, dropout_broadcast=True, attn_score_dropout=0.0
         ).train()
@@ -387,8 +387,9 @@ class TestTransformerDecoderDropout:
     @pytest.mark.unit
     @pytest.mark.parametrize("feed_forward", [GatedPositionWiseFF, PositionWiseFF])
     def test_dropped_hidden_features_get_no_gradient(self, feed_forward):
-        # forward and backward through the whole decoder on one sequence: with a shared mask a dropped
-        # hidden feature is dropped at every position, so its column of the second projection receives no gradient
+        # forward and backward through the whole decoder on one sequence:
+        # with a shared mask a dropped hidden feature is dropped at every position,
+        # so its column of the second projection receives no gradient
         torch.manual_seed(0)
         overrides = dict(embedding_dropout=0.0, ffn_dropout=0.0, attn_score_dropout=0.0, attn_layer_dropout=0.0)
         decoder = _decoder(feed_forward=feed_forward, num_layers=1, dropout_broadcast=True, **overrides).train()
@@ -396,6 +397,7 @@ class TestTransformerDecoderDropout:
         out = decoder(**_inputs(batch_size=1))
         out.square().sum().backward()
         kept = _kept(records["ffn_hidden"])[0][0]
+        assert 0 < kept.sum() < kept.numel()
         gradient = decoder.decoder.layers[0].third_sub_layer.dense_out.weight.grad
         assert (gradient[:, ~kept] == 0).all()
         assert (gradient[:, kept].abs().sum(dim=0) > 0).all()
@@ -589,8 +591,9 @@ class TestTransformerDecoderDropout:
             assert _is_shared_over_time(masks) and _differ_between_sequences(masks), site
         grads = [parameter.grad for parameter in decoder.parameters()]
         assert all(grad is not None and torch.isfinite(grad).all() for grad in grads)
-        # a hidden feature that every sequence dropped gets no gradient, neither its column of the second
-        # projection (zero forward value) nor its rows of the first one (zero backward through the dropout)
+        # a hidden feature that every sequence dropped gets no gradient,
+        # neither its column of the second projection (zero forward value)
+        # nor its rows of the first one (zero backward through the dropout)
         kept = torch.stack([kept[0] for kept in _kept(records["ffn_hidden"], lengths)]).any(dim=0)
         feed_forward = decoder.decoder.layers[0].third_sub_layer
         assert 0 < kept.sum() < kept.numel()

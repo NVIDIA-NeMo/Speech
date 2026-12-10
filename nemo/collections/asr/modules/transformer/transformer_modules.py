@@ -557,4 +557,8 @@ def _dropout(p: float, broadcast: bool) -> nn.Module:
 
 def _apply_dropout(dropout: nn.Module, x: torch.Tensor, context: PackedAttentionContext | None) -> torch.Tensor:
     # only the mask per sequence needs the packing of token-flat states
-    return dropout(x, context) if isinstance(dropout, BroadcastDropout) else dropout(x)
+    if isinstance(dropout, BroadcastDropout):
+        return dropout(x, context)
+    if isinstance(dropout, nn.Dropout):
+        return dropout(x)
+    raise TypeError(f"{dropout!r} ({type(dropout).__name__}) is not a dropout module of this file")

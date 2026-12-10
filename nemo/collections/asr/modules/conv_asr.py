@@ -462,12 +462,13 @@ class ConvASRDecoder(NeuralModule, Exportable, adapter_mixins.AdapterModuleMixin
             encoder_output = encoder_output.transpose(1, 2)  # [B, T, C]
             encoder_output = self.forward_enabled_adapters(encoder_output)
             encoder_output = encoder_output.transpose(1, 2)  # [B, C, T]
+        return self._log_softmax(self.decoder_layers(encoder_output).transpose(1, 2))
 
+    def _log_softmax(self, logits: torch.Tensor) -> torch.Tensor:
+        """Log probabilities of logits with the classes in the last axis, shared by both forwards."""
         if self.temperature != 1.0:
-            return torch.nn.functional.log_softmax(
-                self.decoder_layers(encoder_output).transpose(1, 2) / self.temperature, dim=-1
-            )
-        return torch.nn.functional.log_softmax(self.decoder_layers(encoder_output).transpose(1, 2), dim=-1)
+            logits = logits / self.temperature
+        return F.log_softmax(logits, dim=-1)
 
     def forward_packed(self, encoder_output: PackedEncoderActivations) -> PackedEncoderActivations:
         """Log probabilities of token-flat encoder states, equal to ``forward`` at the valid frames.
@@ -503,14 +504,12 @@ class ConvASRDecoder(NeuralModule, Exportable, adapter_mixins.AdapterModuleMixin
                             f"The l2_lambda auxiliary loss of adapter {name!r} has no sequence-packed form: "
                             "set l2_lambda to 0 or run the padded forward."
                         )
-            # adapters act on the last axis, so they take the token-flat states as they are
+            # the same adapter step as in forward, which acts on the last axis
             data = self.forward_enabled_adapters(data)
         conv = self.decoder_layers[0]
         logits = F.linear(data, conv.weight.squeeze(-1), conv.bias)
-        if self.temperature != 1.0:
-            logits = logits / self.temperature
         return PackedEncoderActivations.from_validated(
-            F.log_softmax(logits, dim=-1), encoder_output.lengths, encoder_output.cu_seqlens, encoder_output.max_seqlen
+            self._log_softmax(logits), encoder_output.lengths, encoder_output.cu_seqlens, encoder_output.max_seqlen
         )
 
     def input_example(self, max_batch=1, max_dim=256):

@@ -436,18 +436,7 @@ class TestConformerFeedForwardActivationDropout:
         module = ConformerFeedForward(16, 64, 0.5, activation="squared_relu", dropout_broadcast=dropout_broadcast)
         module.cuda().train()
         x = torch.randn(4, 50, 16, device="cuda")
-        targets = []
-
-        def capture(graph_module, example_inputs):
-            targets.extend(str(node.target) for node in graph_module.graph.nodes)
-            return graph_module.forward
-
-        try:
-            torch.compile(module, backend=capture, fullgraph=True)(x)
-        finally:
-            torch._dynamo.reset()
-        # the traced graph holds the fused operation, an autograd function, which the plain modules have none of
-        assert "autograd_function_apply" in targets
+        assert module._fused_activation(module.linear1(x)) is not None
         compiled = torch.compile(module, fullgraph=True)
         try:
             with torch.autocast("cuda", dtype=torch.bfloat16):

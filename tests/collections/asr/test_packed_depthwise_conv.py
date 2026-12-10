@@ -150,15 +150,18 @@ class TestPackedDepthwiseConvKernel:
             assert torch.equal(first, second)
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("width,pad_left,dtype", [(8, 3, torch.float32), (32, 15, torch.bfloat16)])
-    def test_one_long_utterance_among_many_short_ones(self, width, pad_left, dtype):
+    @pytest.mark.parametrize(
+        "width,pad_left,channels,dtype", [(8, 3, 44, torch.float32), (32, 15, 1024, torch.bfloat16)]
+    )
+    def test_one_long_utterance_among_many_short_ones(self, width, pad_left, channels, dtype):
         """Widely different lengths: the programs are the row blocks of the utterances, in one list,
         so the short utterances, the empty ones and the long one before, between and after them all match."""
         torch.manual_seed(6)
         short = [3, 0, 40, 1, 33, 64, 7, 32]
         lengths = short * 12 + [1500] + short * 12 + [0, 0, 700]
         length_tensor, starts = _lengths_starts(lengths)
-        x, weight, bias = _inputs(lengths, 44, width, has_bias=True, dtype=dtype)
+        # 1,024 channels with 32 taps: the compiled kernel of the production batch above
+        x, weight, bias = _inputs(lengths, channels, width, has_bias=True, dtype=dtype)
         d_out = torch.randn_like(x)
         kernel = _run(
             lambda: kernel_module.packed_depthwise_conv1d(x, weight, bias, starts, length_tensor, pad_left=pad_left),

@@ -15,13 +15,16 @@
 
 import dataclasses
 import functools
+import os
 import re
+import subprocess
 import sys
 import textwrap
 from unittest.mock import patch
 
 import pytest
 import torch
+from hydra.core.utils import env_override
 from lightning.pytorch.callbacks import ModelCheckpoint
 from lightning.pytorch.strategies import DDPStrategy
 from omegaconf import DictConfig
@@ -302,7 +305,7 @@ def external_package(tmp_path, monkeypatch):
     )
     monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.setattr(common, "_ADDED_TARGET_PREFIXES", set())
-    monkeypatch.delenv(NEMO_ENV_ALLOWED_TARGET_PREFIXES, raising=False)
+    monkeypatch.setattr(common, "_ENV_TARGET_PREFIXES", "")
     yield "trusted_blocks"
     for name in [name for name in sys.modules if name.startswith("trusted_blocks")]:
         del sys.modules[name]
@@ -451,10 +454,75 @@ def test_class_path_as_prefix_is_refused_with_the_reason(external_package):
 
 @pytest.mark.unit
 def test_added_prefixes_from_the_environment(external_package, monkeypatch):
-    monkeypatch.setenv(NEMO_ENV_ALLOWED_TARGET_PREFIXES, " some_other_package, trusted_blocks. ")
+    """`_ENV_TARGET_PREFIXES` holds the value the variable had when NeMo was imported."""
+    monkeypatch.setattr(common, "_ENV_TARGET_PREFIXES", " some_other_package, trusted_blocks. ")
 
     assert safe_instantiate(DictConfig({"_target_": "trusted_blocks.Scale", "factor": 3.0})).factor == 3.0
     assert _is_target_allowed("trusted_blocks_other.Scale") is False
+
+
+@pytest.mark.unit
+def test_environment_is_read_when_nemo_is_imported(external_package):
+    """A fresh process: the variable set before the start is trusted, the one set after the import is not."""
+    script = textwrap.dedent(
+        f"""
+        import os
+        from nemo.core.classes.common import _is_target_allowed
+
+        os.environ["{NEMO_ENV_ALLOWED_TARGET_PREFIXES}"] = "trusted_blocks_other"
+        print(_is_target_allowed("trusted_blocks.Scale"), _is_target_allowed("trusted_blocks_other.Scale"))
+        """
+    )
+    env = {**os.environ, NEMO_ENV_ALLOWED_TARGET_PREFIXES: "trusted_blocks", "PYTHONPATH": os.pathsep.join(sys.path)}
+    result = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=300)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split()[-2:] == ["True", "False"]
+
+
+@pytest.mark.unit
+def test_hydra_runner_refuses_a_config_that_sets_the_environment_variable(external_package, tmp_path):
+    """Processes started by the task function, such as the other DDP ranks, would import NeMo with the variable set."""
+    (tmp_path / "config.yaml").write_text(
+        textwrap.dedent(
+            f"""
+            hydra:
+              job:
+                env_set:
+                  {NEMO_ENV_ALLOWED_TARGET_PREFIXES}: trusted_blocks
+            """
+        )
+    )
+    (tmp_path / "script.py").write_text(
+        textwrap.dedent(
+            """
+            from nemo.core.config import hydra_runner
+
+
+            @hydra_runner(config_path=".", config_name="config")
+            def main(cfg):
+                print("task function ran")
+
+
+            main()
+            """
+        )
+    )
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
+    env.pop(NEMO_ENV_ALLOWED_TARGET_PREFIXES, None)
+    command = [sys.executable, str(tmp_path / "script.py")]
+    result = subprocess.run(command, env=env, cwd=tmp_path, capture_output=True, text=True, timeout=300)
+    assert result.returncode != 0
+    assert "UnsafeTargetError" in result.stderr and "hydra.job.env_set" in result.stderr, result.stderr
+    assert "task function ran" not in result.stdout
+
+
+@pytest.mark.unit
+def test_hydra_env_set_cannot_grant_trust(external_package):
+    """Hydra applies `hydra.job.env_set` of a config around the task function: a config must not trust itself."""
+    with env_override({NEMO_ENV_ALLOWED_TARGET_PREFIXES: "trusted_blocks"}):
+        assert _is_target_allowed("trusted_blocks.Scale") is False
+        with pytest.raises(UnsafeTargetError, match="Instantiation of unsafe target 'trusted_blocks.Scale'"):
+            safe_instantiate(DictConfig({"_target_": "trusted_blocks.Scale"}))
 
 
 @pytest.mark.unit
@@ -463,6 +531,18 @@ def test_add_allowed_target_prefixes_rejects_invalid_prefixes(external_package, 
     with pytest.raises(ValueError, match=re.escape(f"Invalid module prefix {prefix!r}")):
         add_allowed_target_prefixes("trusted_blocks", prefix)
     assert _is_target_allowed("trusted_blocks.Scale") is False
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("prefix", ["builtins", "os", "os.path", "subprocess."])
+def test_standard_library_modules_cannot_be_trusted(external_package, monkeypatch, prefix):
+    with pytest.raises(ValueError, match="standard library"):
+        add_allowed_target_prefixes("trusted_blocks", prefix)
+    assert _is_target_allowed("trusted_blocks.Scale") is False
+
+    monkeypatch.setattr(common, "_ENV_TARGET_PREFIXES", prefix)
+    with pytest.raises(UnsafeTargetError, match="standard library"):
+        safe_instantiate(DictConfig({"_target_": "builtins.print"}))
 
 
 @pytest.mark.unit
@@ -476,7 +556,7 @@ def test_add_allowed_target_prefixes_rejects_non_strings(external_package, prefi
 @pytest.mark.unit
 @pytest.mark.parametrize("target", ["trusted_blocks.Scale", "torch.nn.Linear"])
 def test_invalid_prefix_in_the_environment_fails_every_check(external_package, monkeypatch, target):
-    monkeypatch.setenv(NEMO_ENV_ALLOWED_TARGET_PREFIXES, "trusted_blocks,my-blocks")
+    monkeypatch.setattr(common, "_ENV_TARGET_PREFIXES", "trusted_blocks,my-blocks")
 
     with pytest.raises(UnsafeTargetError, match="Invalid module prefix 'my-blocks' in NEMO_ALLOWED_TARGET_PREFIXES"):
         safe_instantiate(DictConfig({"_target_": target}))
@@ -485,7 +565,7 @@ def test_invalid_prefix_in_the_environment_fails_every_check(external_package, m
 @pytest.mark.unit
 def test_invalid_prefix_in_the_environment_fails_the_legacy_target_key(external_package, monkeypatch):
     """The legacy path falls back to the calling class when the target class cannot be built."""
-    monkeypatch.setenv(NEMO_ENV_ALLOWED_TARGET_PREFIXES, "my-blocks")
+    monkeypatch.setattr(common, "_ENV_TARGET_PREFIXES", "my-blocks")
 
     with pytest.raises(UnsafeTargetError, match="Invalid module prefix 'my-blocks'"):
         MockSerialization.from_config_dict(DictConfig({"target": "trusted_blocks.layers.FromConfig"}))

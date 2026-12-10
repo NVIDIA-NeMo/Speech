@@ -20,8 +20,11 @@ from typing import Any, Callable, Optional
 
 from hydra._internal.utils import _run_hydra, get_args_parser
 from hydra.core.config_store import ConfigStore
+from hydra.core.hydra_config import HydraConfig
 from hydra.types import TaskFunction
 from omegaconf import DictConfig, OmegaConf
+
+from nemo.constants import NEMO_ENV_ALLOWED_TARGET_PREFIXES
 
 
 def _get_gpu_name():
@@ -130,7 +133,7 @@ def hydra_runner(
                     _run_hydra(
                         args=argparse_wrapper,
                         args_parser=args,
-                        task_function=task_function,
+                        task_function=_refuse_trust_granted_by_config(task_function),
                         config_path=config_path,
                         config_name=config_name,
                     )
@@ -144,3 +147,26 @@ def hydra_runner(
         return wrapper
 
     return decorator
+
+
+def _refuse_trust_granted_by_config(task_function: TaskFunction) -> TaskFunction:
+    """
+    Wrap `task_function` to fail when the config sets `NEMO_ALLOWED_TARGET_PREFIXES` through `hydra.job.env_set`.
+
+    This process has read the variable already, but processes started by the task function inherit it,
+    for example the other ranks of a DDP training.
+    """
+
+    @functools.wraps(task_function)
+    def checked_task_function(cfg: DictConfig) -> Any:
+        from nemo.core.classes.common import UnsafeTargetError  # here to avoid a circular import
+
+        if NEMO_ENV_ALLOWED_TARGET_PREFIXES in HydraConfig.get().job.env_set:
+            raise UnsafeTargetError(
+                f"The config sets {NEMO_ENV_ALLOWED_TARGET_PREFIXES} through hydra.job.env_set. "
+                "A config cannot choose the modules it is trusted to call; "
+                "set the variable in the environment of the process instead."
+            )
+        return task_function(cfg)
+
+    return checked_task_function

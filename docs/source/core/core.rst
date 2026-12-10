@@ -712,6 +712,9 @@ or call :func:`~nemo.core.classes.common.add_allowed_target_prefixes` before the
 
 A config can then call every class and function defined in that package, with arguments of its choosing,
 so add only packages you trust with every config and ``.nemo`` file you load.
+The environment variable is read once, when NeMo is imported, so set it before the process starts;
+``hydra_runner`` refuses a config that sets it through ``hydra.job.env_set``.
+Modules of the Python standard library are refused.
 
 Register Artifacts
 ------------------

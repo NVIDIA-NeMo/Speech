@@ -173,16 +173,9 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
         conv: block of the convolution module, default `ConformerConvolution`
         self_attn: block of the self-attention, default the attention class of `self_attention_model`
         norm: block of every layer norm, default `torch.nn.LayerNorm`
-        autocast_residual: under autocast, keep the residual stream in the autocast dtype instead of float32;
-            default False, the float32 stream. The layer norms run under autocast as before (in float32 on
-            CUDA), from the stream in the autocast dtype, and their output is cast back to it, like the output
-            of a branch or an adapter of another dtype. A compiled training step then keeps the norm inputs in
-            the autocast dtype for the backward instead of float32; an eager step saves nothing and keeps
-            slightly more. With the option the layer returns the autocast dtype instead of float32 (so do the
-            encoder's output, its InterCTC captures and the ``save_encoder_tensors`` capture) and the residual
-            additions are rounded to that dtype; streaming caches keep the dtype of the cache they came in with.
-            Meant for bfloat16: float16's range may overflow a stream that float32 carries.
-            Without autocast the option has no effect.
+        autocast_residual: under autocast, keep the residual stream in the autocast dtype instead of float32,
+            so the layer returns that dtype; default False. Meant for bfloat16, float16 may overflow.
+            It saves memory only in a training step compiled with ``torch.compile``.
     """
 
     def __init__(

@@ -1847,6 +1847,40 @@ class TestConformerLayerAutocastResidual:
 
     @pytest.mark.run_only_on('GPU')
     @pytest.mark.unit
+    @pytest.mark.parametrize("cache_dtype", [torch.float32, torch.bfloat16])
+    def test_streaming_caches_keep_their_dtype_under_cuda_autocast(self, cache_dtype):
+        torch.manual_seed(0)
+        causal = functools.partial(ConformerConvolution, kernel_size=4, conv_context_size=[3, 0])
+        reference = _composed_encoder(conv=causal, att_context_size=[12, 0]).cuda()
+        encoder = _composed_encoder(conv=causal, att_context_size=[12, 0], autocast_residual=True).cuda()
+        encoder.load_state_dict(reference.state_dict())
+        chunks = [torch.randn(1, 12, 16, device="cuda") for _ in range(3)]
+        outputs = {}
+        for name, module in ((False, reference), (True, encoder)):
+            caches = module.get_initial_cache_state(batch_size=1, dtype=cache_dtype)
+            outputs[name] = []
+            for chunk in chunks:
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    out, _, *caches = module(
+                        audio_signal=chunk,
+                        length=torch.tensor([12], device="cuda"),
+                        cache_last_channel=caches[0],
+                        cache_last_time=caches[1],
+                        cache_last_channel_len=caches[2],
+                        bypass_pre_encode=True,
+                    )
+                if name:
+                    # with the option the caches go back in with the dtype they came with;
+                    # the float32 stream of the default promotes a bfloat16 attention cache
+                    assert caches[0].dtype == cache_dtype and caches[1].dtype == cache_dtype
+                assert out.dtype == (torch.bfloat16 if name else torch.float32)
+                outputs[name].append(out.float())
+        # the later chunks read the caches: with the option they stay close to the float32 stream
+        for with_option, default in zip(outputs[True], outputs[False]):
+            assert (with_option - default).norm() <= 0.05 * default.norm()
+
+    @pytest.mark.run_only_on('GPU')
+    @pytest.mark.unit
     def test_branches_receive_the_stream_dtype(self, monkeypatch):
         # the output of every norm is cast back to the stream, so no branch receives autocast's float32
         _, encoder = self._encoders()

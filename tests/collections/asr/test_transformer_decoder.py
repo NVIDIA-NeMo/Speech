@@ -340,11 +340,11 @@ class TestTransformerDecoderBlockComposition:
 
     @pytest.mark.unit
     def test_fused_projections_are_keyword_only(self):
-        # the eighth positional argument stays dropout_broadcast
+        # the eighth positional argument is dropout_broadcast
         attention = MultiHeadAttention(16, 2, 0.0, 0.5, False, True, None, True)
-        assert type(attention.layer_dropout) is BroadcastDropout
+        assert isinstance(attention.layer_dropout, BroadcastDropout)
         assert attention.qkv_net is None and attention.kv_net is None and attention.query_net is not None
-        with pytest.raises(TypeError):
+        with pytest.raises(TypeError, match="positional"):
             MultiHeadAttention(16, 2, 0.0, 0.5, False, True, None, True, True)
 
     @pytest.mark.unit

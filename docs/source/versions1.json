@@ -4,7 +4,7 @@
         "url": "https://docs.nvidia.com/nemo/speech/nightly/"
     },
     {
-        "name": "3.1.0 (latest)",
+        "name": "3.1.0 · 26.11 (latest)",
         "version": "3.1.0",
         "url": "https://docs.nvidia.com/nemo/speech/3.1.0/",
         "preferred": true

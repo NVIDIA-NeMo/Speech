@@ -245,6 +245,8 @@ class MultiHeadAttention(nn.Module):
         rotary_base: theta base of a rotary position embedding applied to queries and keys, self-attention only;
             keys longer than the queries are treated as a cache prefix;
             None (default) for no rotation
+        dropout_broadcast: one mask per sequence, shared over time, for ``attn_layer_dropout``,
+            see ``BroadcastDropout``; the dropout on the attention scores keeps its mask per element
         fused_qkv: hold the query, key and value projections as one weight matrix ``qkv_net``
             of shape ``(3 * hidden_size, hidden_size)``, rows in the order query, key, value,
             in place of ``query_net``, ``key_net`` and ``value_net``; for self-attention.
@@ -254,8 +256,6 @@ class MultiHeadAttention(nn.Module):
             of shape ``(2 * hidden_size, hidden_size)``, rows in the order key, value,
             in place of ``key_net`` and ``value_net``, and keep ``query_net``; for cross-attention.
             Excludes ``fused_qkv``; loading and resuming as for it.
-        dropout_broadcast: one mask per sequence, shared over time, for ``attn_layer_dropout``,
-            see ``BroadcastDropout``; the dropout on the attention scores keeps its mask per element
     """
 
     def __init__(
@@ -267,9 +267,10 @@ class MultiHeadAttention(nn.Module):
         return_xatt_scores=False,
         use_bias: bool = True,
         rotary_base: float | None = None,
+        dropout_broadcast: bool = False,
+        *,
         fused_qkv: bool = False,
         fused_kv: bool = False,
-        dropout_broadcast: bool = False,
     ):
         super().__init__()
         if hidden_size % num_attention_heads != 0:

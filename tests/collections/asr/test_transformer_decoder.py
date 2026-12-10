@@ -34,6 +34,7 @@ from nemo.collections.asr.modules.transformer.transformer_modules import (
 )
 from nemo.collections.asr.modules.transformer.transformer_utils import get_nemo_transformer
 from nemo.collections.asr.parts.packed_sequence import pack_encoder_output
+from nemo.collections.asr.parts.submodules.broadcast_dropout import BroadcastDropout
 from nemo.collections.asr.parts.submodules.packed_attention import PackedAttentionContext
 from nemo.collections.common.parts.transformer_utils import transformer_weights_init
 from nemo.core.classes import ModelPT
@@ -336,6 +337,15 @@ class TestTransformerDecoderBlockComposition:
     def test_fused_projections_exclude_each_other(self):
         with pytest.raises(ValueError, match="fused_kv=True cannot be set"):
             MultiHeadAttention(16, 2, fused_qkv=True, fused_kv=True)
+
+    @pytest.mark.unit
+    def test_fused_projections_are_keyword_only(self):
+        # the eighth positional argument stays dropout_broadcast
+        attention = MultiHeadAttention(16, 2, 0.0, 0.5, False, True, None, True)
+        assert type(attention.layer_dropout) is BroadcastDropout
+        assert attention.qkv_net is None and attention.kv_net is None and attention.query_net is not None
+        with pytest.raises(TypeError):
+            MultiHeadAttention(16, 2, 0.0, 0.5, False, True, None, True, True)
 
     @pytest.mark.unit
     def test_blocks_from_hydra_sections(self):

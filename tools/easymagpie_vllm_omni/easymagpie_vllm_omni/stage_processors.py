@@ -415,7 +415,14 @@ def talker2code2wav_async_chunk(
     emitted_chunks_state = _persistent_state(transfer_manager, "_emp_emitted_chunks")
     emitted_chunks = emitted_chunks_state[request_id]
 
-    true_finished = _is_true_request_finish(request) or reset_codec
+    # Omni snapshots a forced parked-session terminal before changing status.
+    # The flush argument also marks resumable segment stops, so it is terminal
+    # only when the snapshot is explicitly non-resumable.
+    true_finished = (
+        _is_true_request_finish(request)
+        or (is_finished and not bool(getattr(request, "resumable", False)))
+        or reset_codec
+    )
 
     def _cleanup() -> None:
         emitted_state.pop(request_id, None)
@@ -429,6 +436,10 @@ def talker2code2wav_async_chunk(
             prefix_done.pop(request_id, None)
 
     if length <= 0:
+        if not true_finished:
+            # No acoustic frame yet: a text-segment stop must not terminate
+            # the downstream codec while more incremental text is expected.
+            return None
         if finished:
             if true_finished:
                 _cleanup()
@@ -478,7 +489,7 @@ def talker2code2wav_async_chunk(
         codes=CodesStruct(audio=code_predictor_codes),
         meta=MetaStruct(
             left_context_size=0,
-            finished=torch.tensor(finished, dtype=torch.bool),
+            finished=torch.tensor(true_finished, dtype=torch.bool),
             codec_streaming=not reset_codec,
         ),
     )

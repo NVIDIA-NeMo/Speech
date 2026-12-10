@@ -22,6 +22,9 @@ _CODEC_TARGET = "easymagpie_vllm_omni.codec.model:EasyMagpieCodecForConditionalG
 
 def register() -> None:
     """Register model architectures in both vLLM registries."""
+    from easymagpie_vllm_omni.compat_latest import install_protocol_aliases
+
+    install_protocol_aliases()
     from easymagpie_vllm_omni.codec.config import EasyMagpieCodecConfig
     from transformers import AutoConfig
     from vllm import ModelRegistry
@@ -53,6 +56,9 @@ def register() -> None:
             registry.register_model(_CODEC_ARCH, _CODEC_TARGET)
 
     if omni_available:
+        from easymagpie_vllm_omni.compat_latest import install_omni_runtime_hooks
+
+        install_omni_runtime_hooks()
         _register_pipeline()
         _register_streaming_compatibility()
         _register_serving_adapter()
@@ -67,6 +73,11 @@ def _register_streaming_compatibility() -> None:
 
     patch_alignment_transport()
     import os
+
+    if os.environ.get("EASYMAGPIE_TIMESTAMP_PROFILE"):
+        from easymagpie_vllm_omni.timestamp_profile import install_timestamp_profiling
+
+        install_timestamp_profiling()
 
     # These upstream hooks are process-wide. Ordinary deployments must never
     # install them implicitly; the dedicated longform launcher opts in before

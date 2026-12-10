@@ -242,7 +242,8 @@ class EasyMagpieCodecForConditionalGeneration(nn.Module):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         mapped = ((f"codec.{name}" if name.startswith("audio_decoder.") else name, tensor) for name, tensor in weights)
-        return AutoWeightsLoader(self, skip_prefixes=["codec.dequantizer."]).load_weights(mapped)
+        retained = ((name, tensor) for name, tensor in mapped if not name.startswith('codec.dequantizer.'))
+        return AutoWeightsLoader(self).load_weights(retained)
 
 
 def _replace_terminal_control(rows, config):

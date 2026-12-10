@@ -15,6 +15,7 @@
 """``/v1/audio/speech`` support for EasyMagpieTTS on vLLM-Omni 0.24+."""
 from __future__ import annotations
 
+import copy
 import json
 import logging
 from dataclasses import dataclass
@@ -65,6 +66,14 @@ def _build_adapter_cls() -> type:
 
         name = MODEL_TYPE
         stage_keys = frozenset({_TALKER_STAGE})
+        model_archs = frozenset({_TALKER_ARCH})
+
+        def apply_sampling_overrides(self, sampling_params_list, request, prompt=None, request_id=None):
+            if request.max_new_tokens is None:
+                return sampling_params_list
+            result = copy.deepcopy(sampling_params_list)
+            result[0].max_tokens = request.max_new_tokens
+            return result
 
         def __init__(self, ctx: Any) -> None:
             super().__init__(ctx)
@@ -191,6 +200,16 @@ def _build_adapter_cls() -> type:
             }
             if extra.get('return_timestamps'):
                 prompt['additional_information']['return_timestamps'] = True
+                import os
+
+                if os.environ.get('EASYMAGPIE_GPU_LATTICE') == '1' and extra.get('_alignment_decoder') != 'native':
+                    from easymagpie_vllm_omni.gpu_lattice_publication import lattice_mapping
+
+                    mapping = lattice_mapping(request.input, self._model_tokenizer())
+                    if list(mapping['token_ids']) != text_tokens[:-1]:
+                        raise ValueError('GPU lattice tokenizer IDs mismatch')
+                    prompt['additional_information']['_gpu_lattice_mapping'] = mapping
+
             ref_audio = request.ref_audio
             if ref_audio is None:
                 speaker_id = (request.voice or _DEFAULT_SPEAKER).strip()
@@ -271,6 +290,10 @@ def _register_adapter() -> None:
 def _patch_detection() -> None:
     from vllm_omni.entrypoints.openai import serving_speech as ss
 
+    if not hasattr(ss, '_TTS_MODEL_STAGES'):
+        # Current Omni discovers both stages and sampling policy from the
+        # registered adapter. Do not restore removed global registries.
+        return
     ss._TTS_MODEL_STAGES.add(_TALKER_STAGE)
     # The speech endpoint otherwise leaves the deploy-YAML max_tokens unchanged
     # and silently ignores request.max_new_tokens for EasyMagpie.

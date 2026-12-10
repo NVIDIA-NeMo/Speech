@@ -132,3 +132,59 @@ each backbone attention layer and computes its native alignment evidence in
 bounded query chunks. Text-key probabilities preserve their nontext/blank mass.
 Readout packets identify `source=attention_readout`, participating backbone
 blocks and readout type. The same online token/frame/character interfaces apply.
+
+## Fused GPU readout with the original-score CPU lattice
+
+The fused path supports vLLM **0.35.0** with vLLM-Omni **0.34.0**. Use that
+runtime pair in a separate serving environment, install this package with
+`python -m pip install -e tools/easymagpie_vllm_omni`, and start it through the
+new launcher below. The older 0.26 runtime-patch installer is only for the
+legacy launcher; do not apply those patches to the 0.35/0.34 runtime.
+
+Export the trained causal-encoder readout using the existing converter. In the
+converted model's `config.json`, select `"timestamp_decoder": "lattice_original_scores"`.
+The export must contain `attention_readout_config`, the readout safetensors,
+and the bundled NeMo timestamp runtime. The launcher checks these requirements
+without changing the model directory.
+
+```bash
+bash tools/easymagpie_vllm_omni/scripts/run_server_fused_timestamps.sh /path/to/converted_model 8091
+```
+
+This launcher selects the native **CPU** original-score lattice, fused GPU
+readout and batched key-history copy, and the existing timestamp API. It keeps
+WebSocket compression enabled at its default level. It uses the dedicated
+`deploy/easymagpie_fused_timestamps.yaml`: 32 active sequences, BF16 backbone,
+FP32 readout/codec, startup chunks of **6, 6** codec frames, then **8** frames.
+The model's five-step speech delay remains unchanged. Select GPU zero by
+setting `CUDA_VISIBLE_DEVICES=0`, or supply the desired device visibility
+before starting the launcher. Request timestamps through the existing
+`word_timestamps=true` WebSocket session configuration.
+
+For supported cohorts of four or more, seven GPU kernels compute all-head
+attention evidence and composed routes across the current cohort, sharing one
+metadata upload. Another kernel copies the current forward's key rows across
+requests and the three attention layers. Smaller or unsupported cohorts retain
+the original graph/copy path. All causal keys, heads, learned encoder operations,
+weights and per-request histories are retained; sampling and codec generation
+are unchanged. No waiting is added to fill a batch.
+
+The CPU lattice consumes each available frame immediately with **zero future
+audio frames**. Each prefix has a free endpoint. Previously published provisional
+boundaries may revise; an active word has no committed end. Token/character
+intervals inherit the word interval and do not imply independently trained
+subword or phoneme boundaries. Floating-point readout parity uses numerical
+tolerance; evaluated same-history word paths match exactly.
+
+The native CPU extension builds once using a C11 compiler and Python headers,
+then caches the shared object under `EASYMAGPIE_NATIVE_CACHE` (the launcher
+provides a writable default). Keep that cache on a local writable filesystem.
+The NumPy lattice remains available when `EASYMAGPIE_LATTICE_BACKEND` is not
+`native`; the fused launcher explicitly selects the native backend.
+
+Implementation checks, with no model weights or benchmark corpus required:
+
+```bash
+python -m pytest tools/easymagpie_vllm_omni/tests/test_streaming_lattice.py
+python -m pytest tools/easymagpie_vllm_omni/tests/test_batched_key_history.py  # CUDA
+```

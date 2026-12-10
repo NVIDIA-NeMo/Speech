@@ -28,7 +28,17 @@ from typing import Any
 import torch
 from vllm_omni.engine.serialization import deserialize_additional_information
 from vllm_omni.worker import gpu_ar_worker
-from vllm_omni.worker.gpu_ar_model_runner import GPUARModelRunner
+
+try:
+    from vllm_omni.worker.gpu_ar_model_runner import GPUARModelRunner
+
+    _LEGACY_RUNNER = True
+except ModuleNotFoundError as error:
+    if error.name != 'vllm_omni.worker.gpu_ar_model_runner':
+        raise
+    from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner as GPUARModelRunner
+
+    _LEGACY_RUNNER = False
 from vllm_omni.worker.gpu_ar_worker import GPUARWorker
 from vllm_omni.worker.gpu_generation_worker import GPUGenerationWorker
 
@@ -339,3 +349,9 @@ class EasyMagpieCodecGPUGenerationWorker(GPUGenerationWorker):
                 status = self.model_runner.model.prewarm_codec_graphs(range(1, max_batch + 1), frames)
             logger.info("codec graph prewarm: %s", {k: v for k, v in status.items() if k != "warmed_shapes"})
         return result
+
+
+if not _LEGACY_RUNNER:
+    # The MRv2 worker exposes a model_runner_cls hook and its native state
+    # factory drives EasyMagpieModelState. Never apply MRv1 monkeypatches here.
+    from easymagpie_vllm_omni.worker_v2 import EasyMagpieCodecGPUGenerationWorker, EasyMagpieGPUARWorker

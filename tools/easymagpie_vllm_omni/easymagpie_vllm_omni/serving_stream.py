@@ -15,12 +15,17 @@
 """Incremental text-input WebSocket serving for EasyMagpieTTS."""
 from __future__ import annotations
 
+from easymagpie_vllm_omni.compat_latest import install_protocol_aliases
+
+install_protocol_aliases()
+
 import asyncio
 import copy
 import json
 from contextlib import aclosing
 from typing import Any, cast
 
+from easymagpie_vllm_omni.alignment_json import send_alignment
 from fastapi import WebSocket, WebSocketDisconnect
 from vllm.engine.protocol import StreamingInput
 from vllm.logger import init_logger
@@ -77,6 +82,15 @@ class EasyMagpieInputStream:
         self._received_first_update = False
         self._pending_first_tokens: list[int] = []
         self.observed_output_frames = 0
+        self.alignment_mapping = None
+
+    def set_alignment_mapping(self, mapping):
+        self.alignment_mapping = copy.deepcopy(mapping)
+
+    def _alignment_metadata(self):
+        return (
+            {} if self.alignment_mapping is None else {'_gpu_lattice_mapping': copy.deepcopy(self.alignment_mapping)}
+        )
 
     @property
     def finished(self) -> bool:
@@ -166,6 +180,7 @@ class EasyMagpieInputStream:
         first_info["streaming_initial_prompt_len"] = len(first_prompt["prompt_token_ids"])
         first_info["text_token"] = first_token_ids
         first_info["text_token_start"] = text_token_start
+        first_info.update(self._alignment_metadata())
         if self.text_prefill_num:
             first_info["text_prefill_num"] = self.text_prefill_num
             first_info["prefill_text_tokens"] = first_token_ids[: self.text_prefill_num]
@@ -191,7 +206,11 @@ class EasyMagpieInputStream:
             yield StreamingInput(
                 prompt={
                     "prompt_token_ids": [0],
-                    "additional_information": {"text_token": token_ids, "text_token_start": text_token_start},
+                    "additional_information": {
+                        "text_token": token_ids,
+                        "text_token_start": text_token_start,
+                        **self._alignment_metadata(),
+                    },
                 },
                 sampling_params=_sampling_params_with_max_tokens(self.sampling_params, len(token_ids)),
             )
@@ -207,6 +226,7 @@ class EasyMagpieInputStream:
                     "additional_information": {
                         "text_token": [self.text_eos_id],
                         "text_token_start": text_token_start,
+                        **self._alignment_metadata(),
                     },
                 },
                 sampling_params=_sampling_params_with_max_tokens(self.sampling_params, 1),
@@ -218,7 +238,7 @@ class EasyMagpieInputStream:
         yield StreamingInput(
             prompt={
                 "prompt_token_ids": [0],
-                "additional_information": {"text_token": []},
+                "additional_information": {"text_token": [], **self._alignment_metadata()},
             },
             sampling_params=_sampling_params_with_max_tokens(
                 self.sampling_params,
@@ -295,6 +315,12 @@ class EasyMagpieStreamingSpeechHandler(OmniStreamingSpeechHandler):
             )
             spec = adapter.build_streaming_spec(request)
             alignment = None
+            shadow_alignment = None
+            mapping_version = 0
+            import os
+
+            gpu_incremental = os.environ.get('EASYMAGPIE_GPU_LATTICE') == '1'
+            audit_incremental = os.environ.get('EASYMAGPIE_INCREMENTAL_PARITY_AUDIT') == '1'
             if config.word_timestamps:
                 if not adapter.timestamps_enabled():
                     await self._send_error(
@@ -305,6 +331,14 @@ class EasyMagpieStreamingSpeechHandler(OmniStreamingSpeechHandler):
 
                 alignment = StreamingAlignmentDecoder(adapter._model_path(), tokenizer=spec.tokenizer)
                 spec.prefill_prompt['additional_information']['return_timestamps'] = True
+                if gpu_incremental:
+                    spec.prefill_prompt['additional_information']['_gpu_lattice_mapping'] = dict(
+                        word_count=0, owners=[], token_ids=[], version=0
+                    )
+                    spec.prefill_prompt['additional_information']['_gpu_timestamp_debug'] = audit_incremental
+                if gpu_incremental and audit_incremental:
+                    shadow_alignment = StreamingAlignmentDecoder(adapter._model_path(), tokenizer=spec.tokenizer)
+
             text_encoder = spec.tokenizer.incremental_encoder()
             sampling_params_list = copy.deepcopy(self._speech_service.engine_client.default_sampling_params_list)
             sampling_params_list = coerce_param_message_types(sampling_params_list, is_streaming=True)
@@ -319,6 +353,15 @@ class EasyMagpieStreamingSpeechHandler(OmniStreamingSpeechHandler):
                 max_new_tokens=max_new_tokens,
                 text_prefill_num=getattr(spec, "text_prefill_num", 0),
             )
+
+            def update_alignment_mapping():
+                nonlocal mapping_version
+                if alignment is not None and gpu_incremental:
+                    from easymagpie_vllm_omni.gpu_lattice_publication import incremental_lattice_mapping
+
+                    mapping_version += 1
+                    input_stream.set_alignment_mapping(incremental_lattice_mapping(alignment, mapping_version))
+
             request_id = f"speech-stream-{random_uuid()}"
             generator = self._speech_service.engine_client.generate(
                 prompt=input_stream.inputs(),
@@ -336,9 +379,22 @@ class EasyMagpieStreamingSpeechHandler(OmniStreamingSpeechHandler):
                         from easymagpie_vllm_omni.timestamps import unpack_alignment_packets
 
                         for packet in unpack_alignment_packets(output):
+                            if shadow_alignment is not None:
+                                reference = {
+                                    k: v
+                                    for k, v in packet.items()
+                                    if k not in ('gpu_lattice_snapshot', '_gpu_mapping_version')
+                                }
+                                expected = shadow_alignment.update(reference)
                             delta = alignment.update(packet)
+                            if shadow_alignment is not None:
+                                if expected != delta:
+                                    differences = [key for key in expected if expected[key] != delta[key]]
+                                    raise AssertionError(
+                                        ('Incremental GPU/CPU timestamp mismatch', packet['sequence'], differences)
+                                    )
                             if delta is not None:
-                                await websocket.send_json(delta)
+                                await send_alignment(websocket, delta)
                     yield output
 
             await websocket.send_json(
@@ -414,7 +470,12 @@ class EasyMagpieStreamingSpeechHandler(OmniStreamingSpeechHandler):
                     buffered_tokens = text_encoder.finish()
                     if alignment is not None:
                         alignment.append_stream_text("", buffered_tokens, closes_segment=True)
+                        if shadow_alignment is not None:
+                            shadow_alignment.append_stream_text("", buffered_tokens, closes_segment=True)
                         alignment.append_token_ids(tokens)
+                        if shadow_alignment is not None:
+                            shadow_alignment.append_token_ids(tokens)
+                    update_alignment_mapping()
                     if buffered_tokens:
                         await input_stream.put_tokens(buffered_tokens)
                         input_token_count += len(buffered_tokens)
@@ -430,6 +491,9 @@ class EasyMagpieStreamingSpeechHandler(OmniStreamingSpeechHandler):
                         # The incremental encoder may hold a word or marker back across
                         # chunks, so offsets are derived from the whole open segment.
                         alignment.append_stream_text(text, tokens, deferred=not text_encoder.clean)
+                        if shadow_alignment is not None:
+                            shadow_alignment.append_stream_text(text, tokens, deferred=not text_encoder.clean)
+                    update_alignment_mapping()
                     text_parts.append(text)
                     if tokens:
                         await input_stream.put_tokens(tokens)
@@ -438,6 +502,9 @@ class EasyMagpieStreamingSpeechHandler(OmniStreamingSpeechHandler):
                     tokens = text_encoder.finish()
                     if alignment is not None:
                         alignment.append_stream_text("", tokens, closes_segment=True)
+                        if shadow_alignment is not None:
+                            shadow_alignment.append_stream_text("", tokens, closes_segment=True)
+                    update_alignment_mapping()
                     if tokens:
                         await input_stream.put_tokens(tokens)
                         input_token_count += len(tokens)
@@ -451,7 +518,13 @@ class EasyMagpieStreamingSpeechHandler(OmniStreamingSpeechHandler):
 
             total_bytes = await audio_task
             if alignment is not None:
-                await websocket.send_json(alignment.finalize(total_bytes / (2 * spec.sample_rate)))
+                final = alignment.finalize(total_bytes / (2 * spec.sample_rate))
+                if shadow_alignment is not None:
+                    assert final == shadow_alignment.finalize(
+                        total_bytes / (2 * spec.sample_rate)
+                    ), 'Incremental final GPU/CPU mismatch'
+                    final['gpu_incremental_audit_passed'] = True
+                await send_alignment(websocket, final)
             await websocket.send_json(
                 {
                     "type": "audio.done",

@@ -34,13 +34,34 @@ from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import AttentionBackend, CommonAttentionMetadata
-from vllm.v1.attention.backends.mamba1_attn import (
-    Mamba1AttentionBackend,
-    Mamba1AttentionMetadata,
-    Mamba1AttentionMetadataBuilder,
-)
+
+try:
+    from vllm.v1.attention.backends.mamba1_attn import (
+        Mamba1AttentionBackend,
+        Mamba1AttentionMetadata,
+        Mamba1AttentionMetadataBuilder,
+    )
+except ModuleNotFoundError as error:
+    if error.name != 'vllm.v1.attention.backends.mamba1_attn':
+        raise
+    from vllm.v1.attention.backends.mamba_attn import BaseMambaAttentionMetadata as Mamba1AttentionMetadata
+    from vllm.v1.attention.backends.mamba_attn import (
+        BaseMambaAttentionMetadataBuilder as Mamba1AttentionMetadataBuilder,
+    )
+
+    class Mamba1AttentionBackend(AttentionBackend):
+        @classmethod
+        def is_ssm(cls) -> bool:
+            return True
+
+
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
+
+if hasattr(AttentionLayerBase, 'get_kv_cache_config'):
+    from vllm.model_executor.layers.mamba.abstract import MambaBase as CodecCacheBase
+else:
+    CodecCacheBase = AttentionLayerBase
 
 # Largest real history is 6 * 1024 = 6144 values (the v2 k=7 skip conv).
 # Every codec state layer advertises the same allocation so vLLM can place all
@@ -118,6 +139,15 @@ class CodecStateBackend(Mamba1AttentionBackend):
         return CodecStateMetadataBuilder
 
 
+_CODEC_STATE_TYPE = getattr(MambaAttentionBackendEnum, 'MAMBA1', None)
+if _CODEC_STATE_TYPE is None:
+    from vllm.v1.attention.backends.registry import register_backend
+
+    if 'EASYMAGPIE_CODEC_STATE' not in MambaAttentionBackendEnum.__members__:
+        register_backend('EASYMAGPIE_CODEC_STATE', is_mamba=True)(CodecStateBackend)
+    _CODEC_STATE_TYPE = MambaAttentionBackendEnum['EASYMAGPIE_CODEC_STATE']
+
+
 class PackedFiniteScalarDequantizer(nn.Module):
     def __init__(self, config: EasyMagpieCodecConfig) -> None:
         super().__init__()
@@ -154,7 +184,7 @@ class PackedHalfSnake(nn.Module):
         return torch.cat((snake_out, F.leaky_relu(inputs[:, self.snake_channels :])), dim=-1)
 
 
-class CodecStateLayer(nn.Module, AttentionLayerBase):
+class CodecStateLayer(nn.Module, CodecCacheBase):
     """Base class for a cache-owning packed codec layer."""
 
     def __init__(self, *, time_factor: int, dtype: torch.dtype, prefix: str) -> None:
@@ -176,18 +206,32 @@ class CodecStateLayer(nn.Module, AttentionLayerBase):
     def get_attn_backend(self) -> type[AttentionBackend]:
         return CodecStateBackend
 
+    def get_state_shape(self):
+        return ((CODEC_STATE_ELEMENTS,),)
+
+    def get_state_dtype(self):
+        return (self.dtype,)
+
+    @property
+    def mamba_type(self):
+        return _CODEC_STATE_TYPE
+
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         block_size = vllm_config.cache_config.mamba_block_size
         if block_size is None:
             raise ValueError("EasyMagpie codec requires a resolved mamba_block_size")
+        legacy = {}
+        if 'mamba_cache_mode' in MambaSpec.__dataclass_fields__:
+            legacy['mamba_cache_mode'] = vllm_config.cache_config.mamba_cache_mode
+        if 'num_speculative_blocks' in MambaSpec.__dataclass_fields__:
+            legacy['num_speculative_blocks'] = 0
         return MambaSpec(
             block_size=block_size,
             shapes=((CODEC_STATE_ELEMENTS,),),
             dtypes=(self.dtype,),
             page_size_padded=vllm_config.cache_config.mamba_page_size_padded,
-            mamba_type=MambaAttentionBackendEnum.MAMBA1,
-            mamba_cache_mode=vllm_config.cache_config.mamba_cache_mode,
-            num_speculative_blocks=0,
+            mamba_type=_CODEC_STATE_TYPE,
+            **legacy,
         )
 
     def _metadata(self) -> Mamba1AttentionMetadata | None:

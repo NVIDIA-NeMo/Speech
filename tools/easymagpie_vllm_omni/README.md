@@ -15,6 +15,13 @@ Model definition and pipeline registration live in
 [`vllm_plugin_easymagpie_omni/`](vllm_plugin_easymagpie_omni/).
 Deployment knobs are in [`deploy/easymagpie.yaml`](deploy/easymagpie.yaml).
 
+### Fused timestamp serving on vLLM 0.35 / Omni 0.34
+
+For the fused GPU causal readout with original-score **CPU lattice**, use the
+[dedicated instructions and launcher](TIMESTAMPS.md#fused-gpu-readout-with-the-original-score-cpu-lattice).
+This path retains default WebSocket compression, zero audio lookahead and the
+6/6/8-frame codec chunks. The setup below documents the legacy 0.26 runtime.
+
 ### Convert a checkpoint
 
 This step converts the EasyMagpie LM, precomputes the text-embedding lookup,

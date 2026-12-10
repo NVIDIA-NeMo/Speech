@@ -10,6 +10,10 @@ import logging
 from contextlib import aclosing
 
 import numpy as np
+from easymagpie_vllm_omni.compat_latest import install_protocol_aliases
+
+install_protocol_aliases()
+
 from easymagpie_vllm_omni.audio_output import extract_audio_from_stage_output
 from easymagpie_vllm_omni.timestamps import StreamingAlignmentDecoder, unpack_alignment_packets
 from fastapi import Request
@@ -31,6 +35,12 @@ async def create_aligned_speech(request: OpenAICreateSpeechRequest, raw_request:
     if request.speed not in (None, 1.0):
         return JSONResponse({'error': 'Attention timestamps require speed=1.0'}, status_code=400)
     extra = dict(request.extra_params or {}, return_timestamps=True)
+    # This frontend choice must never reach worker metadata or alter which
+    # trained posterior channels are extracted (including the blank channel).
+    decoder_override = extra.pop('alignment_decoder', None)
+    if decoder_override not in (None, 'native', 'lattice_original_scores'):
+        return JSONResponse({'error': 'alignment_decoder must be native or lattice_original_scores'}, status_code=400)
+    extra['_alignment_decoder'] = decoder_override
     request = request.model_copy(update={'extra_params': extra, 'stream': True, 'response_format': 'pcm'})
     adapter = service._get_tts_adapter()
     error = adapter.validate(request)
@@ -47,7 +57,10 @@ async def create_aligned_speech(request: OpenAICreateSpeechRequest, raw_request:
         value.output_kind = RequestOutputKind.DELTA
     prepared = await adapter.build(request, params, False)
     alignment = StreamingAlignmentDecoder(
-        adapter._model_path(), tokenizer=adapter._model_tokenizer(), text=request.input
+        adapter._model_path(),
+        tokenizer=adapter._model_tokenizer(),
+        text=request.input,
+        decoder_override=decoder_override,
     )
     request_id = 'speech-aligned-' + random_uuid()
 
@@ -78,6 +91,8 @@ async def create_aligned_speech(request: OpenAICreateSpeechRequest, raw_request:
                     for packet in unpack_alignment_packets(output):
                         delta = alignment.update(packet)
                         if delta is not None:
+                            delta.setdefault('decoder', alignment.decoder)
+                            delta.setdefault('lookahead_frames', 0)
                             observed = True
                             if extra.get('timestamp_debug') is True:
                                 delta['attention_observation'] = packet
@@ -105,6 +120,8 @@ async def create_aligned_speech(request: OpenAICreateSpeechRequest, raw_request:
             if not total_samples:
                 raise RuntimeError('The V2 worker returned no audio samples')
             result = alignment.finalize(total_samples / sample_rate if sample_rate else 0.0)
+            result.setdefault('decoder', alignment.decoder)
+            result.setdefault('lookahead_frames', 0)
             result.update(request_id=request_id, audio_sample_rate=sample_rate, audio_samples=total_samples)
             yield _line(result)
             yield _line(

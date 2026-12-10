@@ -129,18 +129,9 @@ def unpack_alignment_packets(stage_output) -> list[dict[str, Any]]:
         return []
     chunks = value if isinstance(value, list) else [value]
     raw = b''.join(chunk.detach().to(device='cpu', dtype=torch.uint8).numpy().tobytes() for chunk in chunks)
-    records = []
-    offset = 0
-    while offset < len(raw):
-        if len(raw) - offset < 4:
-            raise ValueError('Truncated alignment packet header')
-        length = struct.unpack_from('<I', raw, offset)[0]
-        offset += 4
-        if length <= 0 or offset + length > len(raw):
-            raise ValueError('Truncated or invalid alignment packet body')
-        records.append(json.loads(raw[offset : offset + length]))
-        offset += length
-    return records
+    from easymagpie_vllm_omni.device_alignment_wire import decode_alignment_bytes
+
+    return decode_alignment_bytes(raw)
 
 
 class StreamingAlignmentDecoder:
@@ -152,10 +143,25 @@ class StreamingAlignmentDecoder:
     overlapping UTF-8 tokenizer offsets remain distinct input occurrences.
     """
 
-    def __init__(self, model_path: str | Path, tokenizer=None, text: str | None = None) -> None:
+    def __init__(
+        self, model_path: str | Path, tokenizer=None, text: str | None = None, *, decoder_override: str | None = None
+    ) -> None:
         self.model_path = Path(model_path)
         self.runtime = load_timestamp_runtime(self.model_path)
         config = json.loads((self.model_path / 'config.json').read_text())
+        decoder = config.get('timestamp_decoder', 'native') if decoder_override is None else decoder_override
+        self.decoder = decoder
+        if decoder not in ('native', 'lattice_original_scores'):
+            raise ValueError('timestamp_decoder must be native or lattice_original_scores')
+        self._lattice = None
+        if decoder == 'lattice_original_scores':
+            if not config.get('attention_readout_config'):
+                raise ValueError('Original-score lattice requires an exported trained readout')
+            if tokenizer is None:
+                raise ValueError('Original-score lattice requires the input tokenizer and occurrence offsets')
+            from easymagpie_vllm_omni.streaming_lattice import OriginalScoreLattice
+
+            self._lattice = OriginalScoreLattice(config.get('timestamp_lattice_skip_penalty', 2.0))
         settings = self.runtime.resolve_timestamp_config(config.get('timestamp_config'))
         self.settings = settings
         self.tracker = self.runtime.AttentionTimestampTracker(
@@ -166,6 +172,7 @@ class StreamingAlignmentDecoder:
         self.text = ''
         self.input_ids: list[int] = []
         self.offsets: list[tuple[int, int]] = []
+        self._unknown_offsets: set[int] = set()
         self._character_tokens: list[list[int]] = []
         self._token_characters: dict[int, list[int]] = {}
         self._input_to_alignment: dict[int, int] = {}
@@ -312,6 +319,10 @@ class StreamingAlignmentDecoder:
             raise ValueError('Audio codec frame observations are not contiguous')
         if not 0 <= count <= self._stacking:
             raise ValueError('An alignment observation has an invalid codec frame count')
+        if self._lattice is not None:
+            if source != 'attention_readout':
+                raise ValueError('Original-score lattice requires trained-readout observations')
+            return self._lattice.update(self, packet, count)
         if count:
             self.tracker.update(
                 packet['probabilities'],
@@ -378,6 +389,7 @@ class StreamingAlignmentDecoder:
         start = len(self.text)
         self.text += decoded
         self._character_tokens.extend([] for _ in decoded)
+        self._unknown_offsets.update(range(len(self.input_ids), len(self.input_ids) + len(token_ids)))
         self.input_ids.extend(token_ids)
         self.offsets.extend((start, start) for _ in token_ids)
 
@@ -390,9 +402,10 @@ class StreamingAlignmentDecoder:
                 f'Audio is shorter than the observed codec clock ({duration:.6f}s versus {observed_end:.6f}s); '
                 'do not invent a crop after publication'
             )
-        self.tracker.finalize(max(duration, observed_end))
-        for record in self.tracker.snapshot():
-            self.token_records[int(record['token_index'])] = record
+        if self._lattice is None:
+            self.tracker.finalize(max(duration, observed_end))
+            for record in self.tracker.snapshot():
+                self.token_records[int(record['token_index'])] = record
         self._closed = True
         tokens = {str(r['input_token_index']): self._token_record(i) for i, r in self.registrations.items()}
         for index, token_id in enumerate(self.input_ids):
@@ -449,6 +462,25 @@ class StreamingAlignmentDecoder:
                 attention_blocks=list(self._attention_blocks or ()),
                 attention_heads_per_layer=self._attention_heads_per_layer,
                 readout_type=self._readout_config.get('readout_type', 'pointwise'),
+            )
+        if self._lattice is not None:
+            result.update(
+                decoder='lattice_original_scores',
+                words=self._lattice.previous_words,
+                revisions_possible=not self._lattice.lattice.closed,
+                version=len(self._lattice.lattice.back),
+                lookahead_frames=0,
+                token_times_inherit_word_intervals=True,
+                character_times_inherit_token_intervals=True,
+                tracker_settings={
+                    'decoder': 'lattice_original_scores',
+                    'skip_penalty': self._lattice.lattice.penalty,
+                    'free_endpoint': True,
+                    'force_progress': False,
+                    'lookahead_frames': 0,
+                    'pooling': 'equal_input_token_ownership_with_nearest_fallback',
+                },
+                forced_subframe_times_are_estimates=False,
             )
         return result
 

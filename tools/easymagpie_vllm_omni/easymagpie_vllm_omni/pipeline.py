@@ -30,6 +30,11 @@ _PROC = "easymagpie_vllm_omni.stage_processors"
 # the last index is the audio-EOS stop token (see
 # ``EasyMagpieTTSForConditionalGeneration.audio_eos_stop_token_id``).
 _AUDIO_EOS_STOP_TOKEN_ID = 1
+_CODEC_STATEFUL = (
+    {'retains_state_across_chunks': True}
+    if 'retains_state_across_chunks' in getattr(StagePipelineConfig, '__dataclass_fields__', {})
+    else {}
+)
 
 EASYMAGPIE_PIPELINE = PipelineConfig(
     model_type="easymagpie",
@@ -70,6 +75,7 @@ EASYMAGPIE_PIPELINE = PipelineConfig(
         StagePipelineConfig(
             stage_id=1,
             model_stage="easymagpie_codec",
+            **_CODEC_STATEFUL,
             execution_type=StageExecutionType.LLM_GENERATION,
             input_sources=(0,),
             final_output=True,

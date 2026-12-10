@@ -16,6 +16,7 @@ import contextlib
 import copy
 import gc
 import glob
+import os
 import types
 from pathlib import Path
 from typing import Callable
@@ -27,7 +28,11 @@ from kaldialign import edit_distance
 from omegaconf import DictConfig, open_dict
 
 from nemo.core.config.pytorch_lightning import TrainerConfig
-from nemo.core.utils.cuda_python_utils import skip_cuda_python_test_if_cuda_graphs_conditional_nodes_not_supported
+from nemo.core.utils.cuda_python_utils import (
+    create_conditional_node_mempool,
+    skip_cuda_python_test_if_cuda_graphs_conditional_nodes_not_supported,
+    use_conditional_node_mempool,
+)
 from nemo.core.utils.optional_libs import TRITON_AVAILABLE
 
 
@@ -243,6 +248,34 @@ def test_conditional_node_mempool_does_not_touch_the_allocator_on_torch_2_8(monk
         pass
 
     assert events == [("enter_pool", "pool", "cuda:0"), ("exit_pool",)]
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="MemPool needs CUDA")
+@pytest.mark.gpu
+def test_conditional_node_mempool_left_for_gc_does_not_abort_forked_child() -> None:
+    """A DataLoader worker forked while a dropped decoder still awaits GC must survive the GC of its pool."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    gc.disable()  # the pool must still await collection when the process forks
+    try:
+        decoder_state = {"pool": create_conditional_node_mempool(device)}
+        decoder_state["self"] = decoder_state
+        with use_conditional_node_mempool(decoder_state["pool"], device):
+            torch.ones(1024, device=device)  # a temporary, as in a capture, leaves a cached block in the pool
+        del decoder_state
+        pid = os.fork()
+        if pid == 0:
+            exit_code = 1
+            try:
+                gc.collect()
+                exit_code = 0
+            finally:
+                os._exit(exit_code)
+    finally:
+        gc.enable()
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 0
+    gc.collect()
 
 
 @pytest.mark.unit

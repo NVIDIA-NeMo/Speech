@@ -150,6 +150,7 @@ class TestPackedDepthwiseConvKernel:
             assert torch.equal(first, second)
 
     @pytest.mark.unit
+    # the bfloat16 case reuses the compiled kernel of the production batch above
     @pytest.mark.parametrize(
         "width,pad_left,channels,dtype", [(8, 3, 44, torch.float32), (32, 15, 1024, torch.bfloat16)]
     )
@@ -160,7 +161,6 @@ class TestPackedDepthwiseConvKernel:
         short = [3, 0, 40, 1, 33, 64, 7, 32]
         lengths = short * 12 + [1500] + short * 12 + [0, 0, 700]
         length_tensor, starts = _lengths_starts(lengths)
-        # 1,024 channels with 32 taps: the compiled kernel of the production batch above
         x, weight, bias = _inputs(lengths, channels, width, has_bias=True, dtype=dtype)
         d_out = torch.randn_like(x)
         kernel = _run(

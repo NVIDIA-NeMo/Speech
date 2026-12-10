@@ -1127,6 +1127,34 @@ class TestTransformerEncoder:
 
     @pytest.mark.run_only_on('GPU')
     @pytest.mark.gpu
+    @pytest.mark.parametrize("self_attention_model, qk_norm", [("rope", False), ("abs_pos", True), ("rope", True)])
+    def test_compiled_matches_eager_on_short_input(self, self_attention_model, qk_norm):
+        """Compiled output matches eager below 128 frames, where FlexAttention uses its decoding kernel."""
+        torch.manual_seed(0)
+        model = TransformerEncoder(
+            feat_in=8,
+            d_model=32,
+            n_heads=2,
+            n_layers=1,
+            subsampling_factor=2,
+            drop_rate=0.0,
+            self_attention_model=self_attention_model,
+            qk_norm=qk_norm,
+        )
+        model = model.cuda().eval()
+        x = torch.randn(3, 8, 41, device='cuda')
+        lengths = torch.tensor([41, 30, 17], device='cuda')
+
+        torch._dynamo.reset()
+        with torch.no_grad():
+            expected, out_lengths = model(audio_signal=x, length=lengths)
+            out, _ = torch.compile(model, fullgraph=True)(audio_signal=x, length=lengths)
+
+        valid = torch.arange(out.shape[-1], device='cuda') < out_lengths[:, None, None]
+        torch.testing.assert_close(out * valid, expected * valid, atol=1e-4, rtol=1e-4)
+
+    @pytest.mark.run_only_on('GPU')
+    @pytest.mark.gpu
     def test_backward_pass(self):
         model = TransformerEncoder(feat_in=128, d_model=64, n_heads=4, n_layers=2, drop_rate=0.0)
         model = model.cuda().to(torch.bfloat16).train()

@@ -24,10 +24,12 @@ import torch
 from omegaconf import DictConfig, OmegaConf
 
 from nemo.collections.asr.models import EncDecCTCModel
+from nemo.collections.asr.modules import conformer_encoder as conformer_encoder_module
 from nemo.collections.asr.modules import transformer_encoder_utils
 from nemo.collections.asr.modules.conformer_encoder import ConformerEncoder, ConformerEncoderAdapter
 from nemo.collections.asr.parts.packed_sequence import (
     PackedEncoderActivations,
+    PackedSlotLayout,
     pack_encoder_output,
     packed_slot_layout,
     unpack_encoder_output,
@@ -38,6 +40,7 @@ from nemo.collections.asr.parts.submodules.conformer_modules import (
     ConformerConvolution,
     ConformerFeedForward,
     ConformerLayer,
+    packed_depthwise_conv_kernel_available,
 )
 from nemo.collections.asr.parts.submodules.multi_head_attention import (
     MultiHeadAttention,
@@ -589,6 +592,10 @@ def _valid_frames(padded_bdt, lengths):
     return padded[mask]
 
 
+def _fail(*args, **kwargs):
+    raise AssertionError("this path must not run")
+
+
 class TestPackedConformerConvolution:
     @pytest.mark.unit
     @pytest.mark.parametrize("kernel_size", [4, 31])
@@ -608,9 +615,108 @@ class TestPackedConformerConvolution:
         packed_out.square().sum().backward()
         torch.testing.assert_close(packed_in.grad[valid], padded_in.grad[valid])
 
+    @pytest.mark.unit
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not (torch.cuda.is_available() and TRITON_AVAILABLE), reason="requires CUDA and Triton")
+    @pytest.mark.parametrize("autocast", [False, True])
+    def test_kernel_matches_padded_without_a_gapped_copy(self, monkeypatch, autocast):
+        """On CUDA with Triton the depthwise convolution runs the kernel over the token-flat rows:
+        no slot layout is needed, no padded or gapped tensor forms,
+        and the outputs and all gradients match the padded module (in float64) at the valid frames."""
+        torch.manual_seed(2)
+        module = ConformerConvolution(d_model=24, kernel_size=32).cuda().eval()
+        reference = copy.deepcopy(module).double()
+        lengths = torch.tensor([9, 2, 40, 0, 1], device="cuda")
+        padded_in = torch.randn(5, 40, 24, device="cuda", dtype=torch.float64, requires_grad=True)
+        valid = torch.arange(40, device="cuda")[None, :] < lengths[:, None]
+        padded_out = reference(padded_in, pad_mask=~valid)
+        padded_out[valid].square().sum().backward()
+
+        packed_in = padded_in.detach().float().clone().requires_grad_()
+        packed = pack_encoder_output(packed_in, lengths)
+        context = packed_attention_module.PackedAttentionContext(packed)
+        assert packed_depthwise_conv_kernel_available(packed.data)
+        monkeypatch.setattr(PackedSlotLayout, "scatter", _fail)
+        monkeypatch.setattr(torch.nn.functional, "pad", _fail)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
+            packed_out = module.forward_packed(packed.data, context=context)
+        packed_out.float().square().sum().backward()
+        tolerance = dict(rtol=3e-2, atol=3e-2) if autocast else dict(rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(packed_out.float(), padded_out[valid].float(), **tolerance)
+        torch.testing.assert_close(packed_in.grad[valid], padded_in.grad[valid].float(), **tolerance)
+        reference_grads = dict(reference.named_parameters())
+        for name, parameter in module.named_parameters():
+            torch.testing.assert_close(parameter.grad, reference_grads[name].grad.float(), msg=name, **tolerance)
+
+    @pytest.mark.unit
+    def test_without_the_kernel_the_gapped_layout_is_required(self):
+        """Where the kernel does not run (here: float64 on the CPU) the module needs the gapped layout
+        and ignores the context."""
+        torch.manual_seed(3)
+        module = ConformerConvolution(d_model=6, kernel_size=4).double().eval()
+        lengths = torch.tensor([3, 5])
+        packed = pack_encoder_output(torch.randn(2, 5, 6, dtype=torch.float64), lengths)
+        context = packed_attention_module.PackedAttentionContext(packed)
+        with pytest.raises(ValueError, match="gapped layout"):
+            module.forward_packed(packed.data, context=context)
+        layout = packed_slot_layout(packed, gap=3)
+        torch.testing.assert_close(
+            module.forward_packed(packed.data, layout, context=context), module.forward_packed(packed.data, layout)
+        )
+
+
+class _TwoArgumentConv(ConformerConvolution):
+    """A block with the earlier ``forward_packed(x, layout)`` signature."""
+
+    def forward_packed(self, x, layout):
+        return super().forward_packed(x, layout)
+
+
+class _TwoArgumentConvNamedContext(ConformerConvolution):
+    """The earlier signature with the layout parameter named ``context``."""
+
+    def forward_packed(self, x, context):
+        return super().forward_packed(x, context)
+
+
+class _TwoArgumentConvPositionalOnlyContext(ConformerConvolution):
+    """The earlier signature with a third, positional-only parameter named ``context``."""
+
+    def forward_packed(self, x, layout, context=None, /):
+        return super().forward_packed(x, layout)
+
 
 class TestPackedConformerEncoder:
     """forward_sequence_packed against forward at the valid frames, for the three attention types."""
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+    @pytest.mark.parametrize(
+        "block", [_TwoArgumentConv, _TwoArgumentConvNamedContext, _TwoArgumentConvPositionalOnlyContext]
+    )
+    def test_conv_block_without_the_context_argument(self, device, block):
+        """A block whose ``forward_packed`` cannot take ``context`` by keyword runs over the gapped layout,
+        with the outputs and gradients of the built-in block."""
+        if device == "cuda" and not torch.cuda.is_available():
+            pytest.skip("requires CUDA")
+        dtype = torch.float64 if device == "cpu" else torch.float32
+        tolerance = dict(rtol=1e-4, atol=1e-5) if device == "cuda" else {}
+        torch.manual_seed(5)
+        encoder = _packed_encoder().to(device=device, dtype=dtype).eval()
+        prior = _packed_encoder(conv=functools.partial(block, kernel_size=4, norm_eps=1e-3))
+        prior = prior.to(device=device, dtype=dtype).eval()
+        prior.load_state_dict(encoder.state_dict())
+        assert not prior.layers[0].conv_takes_packed_context and encoder.layers[0].conv_takes_packed_context
+        lengths = torch.tensor([50, 7, 31], device=device)
+        features = _packed_test_features(lengths.cpu(), dtype=dtype, device=device)
+        out = encoder.forward_sequence_packed(features, lengths).data
+        prior_out = prior.forward_sequence_packed(features, lengths).data
+        torch.testing.assert_close(prior_out, out, **tolerance)
+        out.square().mean().backward()
+        prior_out.square().mean().backward()
+        grads = dict(encoder.named_parameters())
+        for name, parameter in prior.named_parameters():
+            torch.testing.assert_close(parameter.grad, grads[name].grad, msg=name, **tolerance)
 
     @pytest.mark.unit
     @pytest.mark.parametrize("self_attention_model", ["rel_pos", "abs_pos", "rope"])
@@ -1295,6 +1401,28 @@ class TestPackedConformerEncoderCuda:
         for name, parameter in packed_encoder.named_parameters():
             torch.testing.assert_close(parameter.grad, padded_grads[name].grad, atol=1e-4, rtol=1e-3, msg=name)
 
+    @pytest.mark.unit
+    @pytest.mark.skipif(not TRITON_AVAILABLE, reason="requires Triton")
+    def test_convolutions_run_the_kernel_without_a_slot_layout(self, monkeypatch):
+        """With Triton the encoder passes the utterance boundaries to the convolution modules and builds
+        no gapped layout; the outputs and gradients match the padded forward."""
+        torch.manual_seed(12)
+        padded_encoder = _packed_encoder(self_attention_model="rel_pos", d_model=32, n_heads=2).cuda().eval()
+        packed_encoder = copy.deepcopy(padded_encoder)
+        lengths = torch.tensor([300, 7, 150, 1, 260], device="cuda")
+        features = _packed_test_features(lengths, dtype=torch.float32, device="cuda")
+        padded_out, padded_lengths = padded_encoder(audio_signal=features, length=lengths)
+        # the encoder's own layout construction (the subsampling block keeps its gapped slots through its own import)
+        monkeypatch.setattr(conformer_encoder_module, "packed_slot_layout", _fail)
+        packed = packed_encoder.forward_sequence_packed(features, lengths)
+        padded_valid = _valid_frames(padded_out, padded_lengths)
+        torch.testing.assert_close(packed.data, padded_valid, atol=1e-4, rtol=1e-4)
+        padded_valid.square().mean().backward()
+        packed.data.square().mean().backward()
+        padded_grads = dict(padded_encoder.named_parameters())
+        for name, parameter in packed_encoder.named_parameters():
+            torch.testing.assert_close(parameter.grad, padded_grads[name].grad, atol=1e-4, rtol=1e-3, msg=name)
+
     @staticmethod
     def _half_precision_flash_attention_available():
         return transformer_encoder_utils._get_flash_attention_varlen_for_device(torch.device("cuda")) is not None
@@ -1470,9 +1598,10 @@ class TestPackedConformerEncoderCuda:
             assert (grad - flex[3][name]).norm() <= 0.05 * flex[3][name].norm() + 1e-5, name
 
     @pytest.mark.unit
-    def test_attention_dropout_without_flash_attention_is_rejected(self, monkeypatch):
-        """FlexAttention has no dropout: rel_pos attention without its Triton kernel, and abs_pos attention
-        in float32, refuse dropout_att.
+    def test_attention_dropout_without_flash_attention(self, monkeypatch):
+        """FlexAttention has no dropout: rel_pos attention without its Triton kernel refuses dropout_att.
+        abs_pos attention keeps its dropout where FlashAttention does not run (float32, a head width of 44,
+        the FastConformer Small head) through memory-efficient attention.
 
         The refusal comes from the support check that ``supports_sequence_packed_output`` shares,
         so packed perception modules keep their padded path for these configurations instead;
@@ -1481,23 +1610,21 @@ class TestPackedConformerEncoderCuda:
         monkeypatch.setattr(packed_attention_module, "TRITON_AVAILABLE", False)
         lengths = torch.tensor([30, 7], device="cuda")
         features = _packed_test_features(lengths, dtype=torch.float32, device="cuda")
-        for self_attention_model in ("rel_pos", "abs_pos"):
-            encoder = _packed_encoder(self_attention_model=self_attention_model, dropout_att=0.1).cuda().train()
-            assert not encoder.supports_sequence_packed_output
-            with pytest.raises(NotImplementedError, match="dropout_att"):
-                encoder.forward_sequence_packed(features, lengths)
-            encoder.eval()
-            assert encoder.supports_sequence_packed_output
-            encoder.train()
-            if self_attention_model == "abs_pos":
-                with torch.autocast("cuda", dtype=torch.bfloat16):
-                    assert encoder.supports_sequence_packed_output == self._half_precision_flash_attention_available()
-        # a head width that FlashAttention does not take (44 is the FastConformer Small head) has no dropout either
-        narrow = _packed_encoder(self_attention_model="abs_pos", dropout_att=0.1, d_model=88, n_heads=2).cuda().train()
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            assert not narrow.supports_sequence_packed_output
-            with pytest.raises(NotImplementedError, match="dropout_att"):
-                narrow.forward_sequence_packed(features, lengths)
+        encoder = _packed_encoder(self_attention_model="rel_pos", dropout_att=0.1).cuda().train()
+        assert not encoder.supports_sequence_packed_output
+        with pytest.raises(NotImplementedError, match="dropout_att"):
+            encoder.forward_sequence_packed(features, lengths)
+        encoder.eval()
+        assert encoder.supports_sequence_packed_output
+
+        float32 = _packed_encoder(self_attention_model="abs_pos", dropout_att=0.5).cuda().train()
+        narrow = _packed_encoder(self_attention_model="abs_pos", dropout_att=0.5, d_model=88, n_heads=2).cuda().train()
+        for encoder, autocast in ((float32, False), (narrow, True)):
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
+                assert encoder.supports_sequence_packed_output
+                first = encoder.forward_sequence_packed(features, lengths).data
+                second = encoder.forward_sequence_packed(features, lengths).data
+            assert torch.isfinite(first).all() and (first - second).abs().max() > 0
 
 
 @pytest.mark.gpu

@@ -53,6 +53,7 @@ class EasyMagpieCodecEncoderConfig(PretrainedConfig):
         reference_speaker_encoder_n_heads: int = 12,
         reference_speaker_encoder_kernel_size: int = 1,
         reference_speaker_encoder_max_length: int = 4096,
+        semantic_encoder: dict | PretrainedConfig | None = None,
         **kwargs,
     ) -> None:
         kwargs.setdefault("architectures", ["EasyMagpieCodecEncoder"])
@@ -93,14 +94,13 @@ class EasyMagpieCodecEncoderConfig(PretrainedConfig):
         self.reference_speaker_encoder_n_heads = int(reference_speaker_encoder_n_heads)
         self.reference_speaker_encoder_kernel_size = int(reference_speaker_encoder_kernel_size)
         self.reference_speaker_encoder_max_length = int(reference_speaker_encoder_max_length)
+        if semantic_encoder is not None and not isinstance(semantic_encoder, PretrainedConfig):
+            semantic_encoder = PretrainedConfig(**semantic_encoder)
+        self.semantic_encoder = semantic_encoder
         self.validate()
 
     def validate(self) -> None:
         positive_fields = (
-            "sample_rate",
-            "samples_per_frame",
-            "output_dim",
-            "kernel_size",
             "original_num_codebooks",
             "num_codebooks",
             "frame_stacking_factor",
@@ -119,46 +119,25 @@ class EasyMagpieCodecEncoderConfig(PretrainedConfig):
             raise ValueError("embedding_dim must be divisible by reference_speaker_encoder_n_heads")
         if self.context_audio_bos_id == self.context_audio_eos_id:
             raise ValueError("context audio BOS and EOS ids must be distinct")
-        if not self.resolutions or any(len(resolution) != 3 for resolution in self.resolutions):
-            raise ValueError("resolutions must contain at least one [n_fft, hop_length, win_length] triple")
-        if len(self.resolutions) != len(self.resolution_filters):
-            raise ValueError("resolutions and resolution_filters must have the same length")
-        if len(self.downsample_filters) != len(self.downsample_rates):
-            raise ValueError("downsample_filters and downsample_rates must have the same length")
-        sequence_fields = (
-            "resolution_filters",
-            "downsample_filters",
-            "downsample_rates",
-            "original_num_levels_per_group",
-            "num_levels_per_group",
-        )
-        for name in sequence_fields:
-            if any(value <= 0 for value in getattr(self, name)):
-                raise ValueError(f"all {name} values must be positive")
-        if self.activation != "lrelu":
-            raise ValueError(f"codec encoder activation must be 'lrelu', got {self.activation!r}")
-        if self.pad_mode != "replicate":
-            raise ValueError(f"codec encoder pad_mode must be 'replicate', got {self.pad_mode!r}")
+        _validate_stft_encoder(self)
+        feature_dim = self.output_dim
+        if self.semantic_encoder is not None:
+            semantic = self.semantic_encoder
+            _validate_stft_encoder(semantic)
+            if semantic.samples_per_frame * self.sample_rate != self.samples_per_frame * semantic.sample_rate:
+                raise ValueError("the acoustic and semantic codec encoders must have the same frame rate")
+            feature_dim += semantic.output_dim
         original_dim = self.original_num_codebooks * len(self.original_num_levels_per_group)
         target_dim = self.num_codebooks * len(self.num_levels_per_group)
-        if self.output_dim != original_dim or self.output_dim != target_dim:
+        if feature_dim != original_dim or feature_dim != target_dim:
             raise ValueError(
-                "output_dim must equal both FSQ layouts, got "
-                f"{self.output_dim}, {self.original_num_codebooks} * "
-                f"{len(self.original_num_levels_per_group)}, and "
-                f"{self.num_codebooks} * {len(self.num_levels_per_group)}"
+                "combined encoder output_dim must equal both FSQ layouts, got "
+                f"{feature_dim}, {original_dim}, and {target_dim}"
             )
         if any(level <= 1 for level in self.original_num_levels_per_group + self.num_levels_per_group):
             raise ValueError("all FSQ levels must be greater than 1")
         if len(set(self.original_num_levels_per_group + self.num_levels_per_group)) != 1:
             raise ValueError("direct FSQ repacking requires the same scalar level count in every dimension")
-        encoder_stride = self.resolutions[0][1]
-        encoder_stride *= 2 ** (len(self.resolutions) - 1)
-        encoder_stride *= prod(self.downsample_rates)
-        if encoder_stride != self.samples_per_frame:
-            raise ValueError(
-                f"samples_per_frame must match the encoder stride, got {self.samples_per_frame} and {encoder_stride}"
-            )
 
     @property
     def codebook_size(self) -> int:
@@ -167,6 +146,30 @@ class EasyMagpieCodecEncoderConfig(PretrainedConfig):
     @property
     def num_stacked_codebooks(self) -> int:
         return self.num_codebooks * self.frame_stacking_factor
+
+
+def _validate_stft_encoder(config: PretrainedConfig) -> None:
+    for name in ("sample_rate", "samples_per_frame", "output_dim", "kernel_size"):
+        if getattr(config, name) <= 0:
+            raise ValueError(f"{name} must be positive, got {getattr(config, name)}")
+    if not config.resolutions or any(len(resolution) != 3 for resolution in config.resolutions):
+        raise ValueError("resolutions must contain at least one [n_fft, hop_length, win_length] triple")
+    if len(config.resolutions) != len(config.resolution_filters):
+        raise ValueError("resolutions and resolution_filters must have the same length")
+    if len(config.downsample_filters) != len(config.downsample_rates):
+        raise ValueError("downsample_filters and downsample_rates must have the same length")
+    for name in ("resolution_filters", "downsample_filters", "downsample_rates"):
+        if any(value <= 0 for value in getattr(config, name)):
+            raise ValueError(f"all {name} values must be positive")
+    if config.activation != "lrelu":
+        raise ValueError(f"codec encoder activation must be 'lrelu', got {config.activation!r}")
+    if config.pad_mode != "replicate":
+        raise ValueError(f"codec encoder pad_mode must be 'replicate', got {config.pad_mode!r}")
+    stride = config.resolutions[0][1] * 2 ** (len(config.resolutions) - 1) * prod(config.downsample_rates)
+    if stride != config.samples_per_frame:
+        raise ValueError(
+            f"samples_per_frame must match the encoder stride, got {config.samples_per_frame} and {stride}"
+        )
 
 
 def _default_encoder_resolutions() -> list[list[int]]:

@@ -74,6 +74,22 @@ def prepare_native_export_model_config(model_cfg: dict) -> dict:
     return model_cfg
 
 
+def _transformer_engine_extra_state_keys(model: torch.nn.Module) -> set[str]:
+    """Return the state-dict keys of Transformer Engine modules' ``_extra_state``.
+
+    A module counts when a class in its MRO is defined in the ``transformer_engine`` package and implements
+    ``get_extra_state`` (TE base modules, attention and fusible ops), so this works without importing TE.
+    """
+    keys = set()
+    for name, module in model.named_modules():
+        if any(
+            cls.__module__.startswith("transformer_engine.") and "get_extra_state" in vars(cls)
+            for cls in type(module).__mro__
+        ):
+            keys.add(f"{name}._extra_state" if name else "_extra_state")
+    return keys
+
+
 def load_checkpoint(model: torch.nn.Module, checkpoint_path: str, checkpoint_format: str = "lightning") -> None:
     if checkpoint_format == "nemo_rl":
         from nemo.collections.speechlm2.parts.weight_loading import load_nemo_rl_checkpoint
@@ -85,9 +101,18 @@ def load_checkpoint(model: torch.nn.Module, checkpoint_path: str, checkpoint_for
     if Path(checkpoint_path).is_dir():
         from torch.distributed.checkpoint import load
 
-        state_dict = {"state_dict": model.state_dict()}
+        # Transformer Engine ``_extra_state`` (FP8 scaling metadata, not weights) differs in size between an
+        # FP8-trained checkpoint and a fresh model and is not exported, so it is neither loaded nor required.
+        # Every other key, including other modules' extra state, must load.
+        skipped = _transformer_engine_extra_state_keys(model)
+        state_dict = {"state_dict": {k: v for k, v in model.state_dict().items() if k not in skipped}}
         load(state_dict, checkpoint_id=checkpoint_path)
-        model.load_state_dict(state_dict["state_dict"])
+        missing, unexpected = model.load_state_dict(state_dict["state_dict"], strict=False)
+        missing = [k for k in missing if k not in skipped]
+        if missing or unexpected:
+            raise RuntimeError(
+                f"{len(missing)} missing / {len(unexpected)} unexpected keys: {(missing or unexpected)[:3]}"
+            )
     else:
         ckpt_data = torch.load(checkpoint_path, map_location="cpu")
         model.load_state_dict(ckpt_data["state_dict"])
@@ -676,14 +701,8 @@ def main(cfg: HfExportConfig) -> None:
     _is_torchrun = "RANK" in os.environ
     if _is_torchrun and dist.is_available() and not dist.is_initialized():
         dist.init_process_group(backend="nccl")
-    is_distributed = (
-        _is_torchrun
-        and Path(cfg.ckpt_path).is_dir()
-        and _uses_automodel_parallel(strategy_cfg)
-        and dist.get_world_size() > 1
-    )
-
-    if is_distributed:
+    automodel_dcp = _is_torchrun and Path(cfg.ckpt_path).is_dir() and _uses_automodel_parallel(strategy_cfg)
+    if automodel_dcp and dist.get_world_size() > 1:
         strategy = setup_distributed_from_config(strategy_cfg)
 
         # Don't call configure_model() inside __init__ — we set the distributed setup first.
@@ -701,19 +720,23 @@ def main(cfg: HfExportConfig) -> None:
             _try_prepare_for_vllm(cfg.output_dir, model_cfg)
 
         dist.barrier()
-        dist.destroy_process_group()
     else:
         model_cfg["init_configure_model"] = True
         model_cfg["pretrained_weights"] = False
         model = cls(model_cfg)
         load_checkpoint(model, cfg.ckpt_path, cfg.checkpoint_format)
-        if cfg.checkpoint_format == "nemo_rl":
+        # A single rank loads the full model without reconstructing the training mesh.
+        # It still needs the dtype-aware serializer to preserve protected FP32 weights.
+        if automodel_dcp or cfg.checkpoint_format == "nemo_rl":
             save_hf_checkpoint(model, consolidate_state_dict(model), cfg)
         else:
             model = cast_model_for_export(model, cfg.dtype)
             model.save_pretrained(cfg.output_dir, config=_hf_export_config(model, cfg.dtype))
             save_llm_backbone_config(model, cfg.output_dir)
         _try_prepare_for_vllm(cfg.output_dir, model_cfg)
+
+    if automodel_dcp:
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":

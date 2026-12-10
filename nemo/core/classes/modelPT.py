@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import copy
 import inspect
+import math
 import os
 import pathlib
 import uuid
@@ -37,6 +38,7 @@ from nemo.core.classes.module import NeuralModule
 from nemo.core.connectors.save_restore_connector import SaveRestoreConnector
 from nemo.core.optim import prepare_lr_scheduler
 from nemo.core.optim.param_groups import apply_param_group_rules
+from nemo.core.utils.lightning_utils import use_stateful_train_step
 from nemo.lightning.callback_group import (
     CallbackGroup,
     callback_context,
@@ -968,6 +970,7 @@ class ModelPT(LightningModule, Model):
                     self.setup_multiple_test_data(test_data_config=self._cfg.test_ds)
 
         if stage == 'fit':
+            use_stateful_train_step(self)
             CallbackGroup.get_instance().update_config(nemo_version='v1', trainer=self._trainer)
 
     def train_dataloader(self):
@@ -1449,7 +1452,7 @@ class ModelPT(LightningModule, Model):
                 if isinstance(cfg.init_from_ptl_ckpt, str):
                     # Restore checkpoint
                     ckpt_path = cfg.pop('init_from_ptl_ckpt')
-                    ckpt = torch.load(ckpt_path, map_location=map_location)
+                    ckpt = torch.load(ckpt_path, map_location=map_location, weights_only=True)
 
                     # Restore checkpoint into current model
                     self.load_state_dict(ckpt['state_dict'], strict=False)
@@ -1463,7 +1466,7 @@ class ModelPT(LightningModule, Model):
                     for model_load_cfg in model_load_dict.values():
                         ckpt_path = model_load_cfg.path
                         # Restore model
-                        ckpt = torch.load(ckpt_path, map_location=map_location)
+                        ckpt = torch.load(ckpt_path, map_location=map_location, weights_only=True)
 
                         include = model_load_cfg.pop('include', [""])
                         exclude = model_load_cfg.pop('exclude', [])
@@ -1903,8 +1906,8 @@ class ModelPT(LightningModule, Model):
         To use, add the following optoins to the model config:
         ## Nsys profiling options
         nsys_profile: False
-            start_step: 10  # Global batch to start profiling
-            end_step: 10 # Global batch to end profiling
+            start_step: 10  # First training batch to profile
+            end_step: 10 # Last training batch to profile
             ranks: [0] # Global rank IDs to profile
             gen_shape: False # Generate model and kernel details including input shapes
         And then wrap the model training script with:
@@ -1917,8 +1920,8 @@ class ModelPT(LightningModule, Model):
         ## CUDA memory profiling options
         memory_profile:
             enabled: True
-            start_step: 10  # Global batch to start profiling
-            end_step: 10 # Global batch to end profiling
+            start_step: 10  # First training batch to profile
+            end_step: 10 # Last training batch to profile
             rank: 0 # Global rank ID to profile
             output_path: None # Path to store the profile output file
         """
@@ -2022,7 +2025,10 @@ class ModelPT(LightningModule, Model):
 
             if hasattr(self, '_nsys_profile_enabled'):
                 if self._nsys_profile_enabled and not self._nsys_profile_started:
-                    if batch_idx >= self._nsys_profile_start_step and get_rank() in self._nsys_profile_ranks:
+                    if (
+                        self._nsys_profile_start_step <= self._train_batch_counter() - 1 <= self._nsys_profile_end_step
+                        and get_rank() in self._nsys_profile_ranks
+                    ):
                         logging.info("====== Start nsys profiling ======")
                         torch.cuda.cudart().cudaProfilerStart()
                         if self._nsys_profile_gen_shape:
@@ -2031,7 +2037,12 @@ class ModelPT(LightningModule, Model):
 
             if hasattr(self, '_memory_profile_enabled'):
                 if self._memory_profile_enabled and not self._memory_profile_started:
-                    if batch_idx >= self._memory_profile_start_step and get_rank() == self._memory_profile_rank:
+                    if (
+                        self._memory_profile_start_step
+                        <= self._train_batch_counter() - 1
+                        <= self._memory_profile_end_step
+                        and get_rank() == self._memory_profile_rank
+                    ):
                         logging.info("====== Start CUDA memory profiling ======")
                         torch.cuda.memory._record_memory_history(max_entries=100000)
                         self._memory_profile_started = True
@@ -2078,15 +2089,15 @@ class ModelPT(LightningModule, Model):
                         self._prof.step()
 
             if hasattr(self, '_nsys_profile_enabled'):
-                if self._nsys_profile_enabled and not self._nsys_profile_complete:
-                    if batch_idx >= self._nsys_profile_end_step and get_rank() in self._nsys_profile_ranks:
+                if self._nsys_profile_enabled and self._nsys_profile_started and not self._nsys_profile_complete:
+                    if self._train_batch_counter() - 1 >= self._nsys_profile_end_step:
                         logging.info("====== End nsys profiling ======")
                         torch.cuda.cudart().cudaProfilerStop()
                         self._nsys_profile_complete = True
 
             if hasattr(self, '_memory_profile_enabled'):
-                if self._memory_profile_enabled and not self._memory_profile_complete:
-                    if batch_idx >= self._memory_profile_end_step and get_rank() == self._memory_profile_rank:
+                if self._memory_profile_enabled and self._memory_profile_started and not self._memory_profile_complete:
+                    if self._train_batch_counter() - 1 >= self._memory_profile_end_step:
                         logging.info("====== End CUDA memory profiling ======")
                         torch.cuda.memory._dump_snapshot(
                             f'{self._memory_profile_output_path}/memory_profile_rank{self._memory_profile_rank}.pickle'
@@ -2145,3 +2156,54 @@ class ModelPT(LightningModule, Model):
             return copy.deepcopy(optim_config)
         else:
             return OmegaConf.create(optim_config)
+
+    def _set_limit_batches_for_iterable_dataset(
+        self, dataloader: Optional[torch.utils.data.DataLoader], batch_size: Optional[int], stage: str = "train"
+    ) -> None:
+        """
+        Convert a float ``trainer.limit_{stage}_batches`` into a batch count for a sized ``IterableDataset``.
+
+        A NeMo tarred dataset's ``len()`` counts samples, not batches. A float limit (default 1.0) becomes
+        ``int(limit * ceil(len(dataset) / world_size / batch_size))``. An int limit is kept.
+
+        A dataset without a length (no ``__len__``, or ``__len__`` raises ``NotImplementedError``) keeps ``1.0``
+        (epoch length unknown), ``0.0`` (stage off) or an int.
+        Any other float raises, since Lightning can't take a fraction of it.
+
+        Args:
+            dataloader: The dataloader just set up; ``None`` or a map-style dataset is a no-op.
+            batch_size: Samples per batch for this dataloader.
+            stage: ``"train"`` or ``"val"``.
+        """
+        dataset = getattr(dataloader, 'dataset', None)
+        if not isinstance(dataset, torch.utils.data.IterableDataset):
+            return
+        if self._trainer is None:
+            logging.warning(
+                f"No trainer is set, so the number of {stage} batches may be wrong. "
+                "Set the trainer and rebuild the dataset."
+            )
+            return
+        attr = f"limit_{stage}_batches"
+        limit = getattr(self._trainer, attr)
+        if not isinstance(limit, float):
+            return
+        try:
+            num_samples = len(dataset)
+        except (TypeError, NotImplementedError):
+            if limit not in (0.0, 1.0):  # 0.0 turns the stage off.
+                raise ValueError(
+                    f"trainer.{attr}={limit} is a fraction, but the {stage} dataset ({type(dataset).__name__}) "
+                    f"has no length. Set trainer.{attr} to 1.0, 0.0 or an integer number of batches."
+                ) from None
+            return
+        if batch_size is None:
+            raise ValueError(
+                f"trainer.{attr}={limit} needs 'batch_size' in the {stage} dataset config. "
+                f"Set 'batch_size', or set trainer.{attr} to an integer."
+            )
+        setattr(self._trainer, attr, int(limit * math.ceil((num_samples / self.world_size) / batch_size)))
+
+    def _train_batch_counter(self) -> int:
+        """Lightning's running count of training batches."""
+        return self.trainer.fit_loop.epoch_loop.batch_progress.total.ready

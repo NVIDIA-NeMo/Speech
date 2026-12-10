@@ -515,8 +515,10 @@ Residual stream precision under autocast
 
 ``autocast_residual: true`` in the encoder section keeps the residual stream of every Conformer layer in the
 autocast dtype under CUDA mixed precision (``trainer.precision: bf16-mixed``), where it is float32 by default.
-The option helps only when the training step is compiled with ``torch.compile``:
+The option helps only when the training step, forward and backward, is compiled by Torch Inductor:
 there it reduces the activation memory kept for the backward.
+``torch.compile`` is one way to compile the step that way;
+tracing the step ahead of time and giving the graph to Inductor is another.
 The training scripts of the NeMo ASR models do not compile the training step.
 Without that the option saves nothing and only changes the numerical results, so the default is off.
 With the option the encoder output, the InterCTC captures and the ``save_encoder_tensors`` capture come in

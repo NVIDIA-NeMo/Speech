@@ -175,7 +175,7 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
         norm: block of every layer norm, default `torch.nn.LayerNorm`
         autocast_residual: under autocast, keep the residual stream in the autocast dtype instead of float32,
             so the layer returns that dtype; default False. Meant for bfloat16, float16 may overflow.
-            It saves memory only in a training step compiled with ``torch.compile``.
+            It saves memory only in a training step compiled by Torch Inductor, for example with ``torch.compile``.
     """
 
     def __init__(

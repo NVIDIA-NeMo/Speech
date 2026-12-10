@@ -1267,7 +1267,7 @@ class PositionalEncoding(torch.nn.Module):
     """
 
     def __init__(
-        self, d_model, dropout_rate, max_len=5000, xscale=None, dropout_rate_emb=0.0, dropout_broadcast=False
+        self, d_model, dropout_rate, max_len=5000, xscale=None, dropout_rate_emb=0.0, dropout_broadcast: bool = False
     ):
         """Construct an PositionalEncoding object."""
         super(PositionalEncoding, self).__init__()

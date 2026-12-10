@@ -12,37 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Activation and dropout of a feed-forward hidden in one kernel, with the pre-activation as the only saved tensor.
+"""Activation, dropout and the following linear layer of a feed-forward hidden in fused Triton kernels.
 
-``linear2(dropout(activation(linear1(x))))`` as separate modules saves three tensors of the hidden's width for the backward:
-the activation's input or output,
-the dropout mask,
-and the dropout output as the input of the second linear layer.
-``activation_dropout_linear`` computes the activation, the mask and the second linear layer together
-and saves the pre-activation and the mask's seed alone;
-its backward recomputes the dropped-out activation from them for the weight gradient
-and the activation's derivative and the mask for the input gradient,
-so one tensor of the hidden's width stays alive per feed-forward block.
-``activation_dropout`` is the elementwise part on its own.
-
-The mask is a Philox hash of the element index (``tl.rand``)
-with a seed read from a one-element device tensor;
-the seed is drawn on the device for every call, so a CUDA-graph replay draws a fresh mask,
-and a caller may pass a seed for a reproducible mask.
-With ``broadcast=True`` every sequence has one mask of the width of the last axis,
-shared by all its positions, as ``BroadcastDropout`` draws them:
-the sequences of padded states ``(..., T, D)`` are the leading indices,
-the sequence of a row of sequence-packed states ``(T_total, D)`` comes from ``sequence_ids``.
-The kernels read the kept features from the ``(sequences, D)`` matrix of booleans
-``activation_dropout_mask((sequences, D), p, seed, device)`` at the row's sequence and the element's column,
-instead of hashing every element.
-The activation and its derivative are evaluated in float32 and the results stored in the input dtype,
-so the output is rounded once where the separate modules round after the activation and after the scaling.
-A backward under ``create_graph`` computes the input gradient in PyTorch operations with the same mask,
-so second derivatives work as with the separate modules.
-
-The activations are the ones a feed-forward block takes from ``activation_registry``
-that have a closed form here: identity, ReLU, squared ReLU, SiLU (Swish) and the exact (erf) GELU.
+``activation_dropout_linear`` computes ``linear(dropout(activation(x)))`` of a training step on CUDA,
+``activation_dropout`` the elementwise part alone.
+The mask comes from the kernels' own random stream, with a seed drawn per call or passed by the caller.
+With ``broadcast=True`` every sequence has one mask over the last axis, shared by all its positions,
+as ``BroadcastDropout`` draws them.
+The activations are identity, ReLU, squared ReLU, SiLU (Swish) and the exact (erf) GELU;
 ``fused_activation_name`` maps an activation module to its name, or to None for the others.
 """
 
@@ -72,24 +49,6 @@ FUSED_ACTIVATIONS = {"identity": 0, "relu": 1, "squared_relu": 2, "silu": 3, "ge
 BLOCK = 1024
 
 
-def fused_activation_name(activation: torch.nn.Module) -> str | None:
-    """The name in ``FUSED_ACTIVATIONS`` of an activation module, or None when the kernels have no form of it.
-
-    The module's exact class decides, so a subclass with another ``forward`` is not fused.
-    """
-    if type(activation) is torch.nn.Identity:
-        return "identity"
-    if type(activation) is torch.nn.ReLU:
-        return "relu"
-    if type(activation) is SquaredReLU:
-        return "squared_relu"
-    if type(activation) in (torch.nn.SiLU, Swish):
-        return "silu"
-    if type(activation) is torch.nn.GELU and activation.approximate == "none":
-        return "gelu"
-    return None
-
-
 def activation_dropout(
     x: Tensor,
     activation: str,
@@ -100,9 +59,7 @@ def activation_dropout(
     num_sequences: int | None = None,
     seed: Tensor | None = None,
 ) -> Tensor:
-    """``dropout(activation(x), p)`` of a training step, with ``x`` and the mask's seed saved for the backward.
-
-    The identity activation saves the seed (and the broadcast mask) alone: its backward is the dropout of the gradient.
+    """``dropout(activation(x), p)`` of a training step.
 
     Args:
         x: the pre-activation, any shape; float32, bfloat16 or float16 on CUDA.
@@ -114,8 +71,8 @@ def activation_dropout(
             instead of a mask per element.
         sequence_ids: the sequence of every row of sequence-packed states, an integer tensor of ``T_total``
             on the device of ``x``; needs ``broadcast`` and ``num_sequences``.
-            The ids are not range-checked (that would cost a device sync): with ``p > 0`` a row whose id is outside
-            ``[0, num_sequences)`` is dropped whole; with ``p == 0`` nothing is dropped and the kernel does not read them.
+            The ids are not range-checked (that would cost a device sync): with ``p > 0`` a row whose id is
+            outside ``[0, num_sequences)`` is dropped whole; with ``p == 0`` the kernel does not read them.
         num_sequences: the number of sequences the ids index.
         seed: one-element integer tensor with the Philox seed of the mask, taken modulo ``2**31``;
             drawn on the device of ``x`` by default, which gives a fresh mask on every CUDA-graph replay.
@@ -142,10 +99,7 @@ def activation_dropout_linear(
     num_sequences: int | None = None,
     seed: Tensor | None = None,
 ) -> Tensor:
-    """``linear(dropout(activation(x), p), weight, bias)`` of a training step, with ``x`` saved for the backward.
-
-    The linear layer's input, the dropped-out activation, is recomputed from ``x`` and the mask's seed
-    in the backward instead of being saved.
+    """``linear(dropout(activation(x), p), weight, bias)`` of a training step.
 
     Args:
         x: the pre-activation, shape ``(..., D_in)``; float32, bfloat16 or float16 on CUDA.
@@ -166,6 +120,8 @@ def activation_dropout_linear(
         A tensor of shape ``(..., D_out)`` in the dtype the linear layer produces.
     """
     seed = _checked_seed(x, activation, p, seed)
+    if x.ndim == 0:
+        raise ValueError("x must have shape (..., D_in), got a scalar.")
     if weight.ndim != 2 or weight.shape[1] != x.shape[-1]:
         raise ValueError(f"weight must have shape (D_out, {x.shape[-1]}), got {tuple(weight.shape)}.")
     keep, sequence_ids, rows_per_sequence = _broadcast_mask(x, p, seed, broadcast, sequence_ids, num_sequences)
@@ -180,6 +136,9 @@ def activation_dropout_mask(shape: tuple[int, ...], p: float, seed: Tensor, devi
     For the per-element mask ``shape`` is the shape of ``x``;
     for the broadcast mask it is ``(sequences, D)``, the mask of every sequence in its row.
     """
+    if not 0.0 <= p <= 1.0:
+        raise ValueError(f"p must be in [0, 1], got {p}.")
+    _check_seed(seed)
     seed = (seed.to(device=device, dtype=torch.int64) & (2**31 - 1)).to(torch.int32)
     mask = torch.empty(shape, dtype=torch.bool, device=device)
     numel = mask.numel()
@@ -189,6 +148,24 @@ def activation_dropout_mask(shape: tuple[int, ...], p: float, seed: Tensor, devi
         with torch.cuda.device(device):
             _mask_kernel[(triton.cdiv(numel, BLOCK),)](mask.view(torch.uint8), seed, numel, p, BLOCK=BLOCK)
     return mask
+
+
+def fused_activation_name(activation: torch.nn.Module) -> str | None:
+    """The name in ``FUSED_ACTIVATIONS`` of an activation module, or None when the kernels have no form of it.
+
+    The module's exact class decides, so a subclass with another ``forward`` is not fused.
+    """
+    if type(activation) is torch.nn.Identity:
+        return "identity"
+    if type(activation) is torch.nn.ReLU:
+        return "relu"
+    if type(activation) is SquaredReLU:
+        return "squared_relu"
+    if type(activation) in (torch.nn.SiLU, Swish):
+        return "silu"
+    if type(activation) is torch.nn.GELU and activation.approximate == "none":
+        return "gelu"
+    return None
 
 
 def _checked_seed(x: Tensor, activation: str, p: float, seed: Tensor | None) -> Tensor:
@@ -201,14 +178,18 @@ def _checked_seed(x: Tensor, activation: str, p: float, seed: Tensor | None) -> 
         raise ValueError(f"unknown activation {activation!r}; the kernels implement {sorted(FUSED_ACTIVATIONS)}")
     if not 0.0 <= p < 1.0:
         raise ValueError(f"p must be in [0, 1), got {p}.")
-    if seed is not None and (seed.numel() != 1 or seed.dtype not in (torch.int32, torch.int64)):
-        raise ValueError(f"seed must be one integer, got {seed.dtype} of shape {tuple(seed.shape)}.")
     if seed is not None:
+        _check_seed(seed)
         # the kernels read a 32-bit seed; the mask keeps the range without a device read
         return (seed.to(device=x.device, dtype=torch.int64) & (2**31 - 1)).to(torch.int32)
     if p > 0.0:
         return torch.randint(0, 2**31 - 1, (1,), dtype=torch.int32, device=x.device)
     return torch.zeros((1,), dtype=torch.int32, device=x.device)
+
+
+def _check_seed(seed: Tensor) -> None:
+    if not isinstance(seed, Tensor) or seed.numel() != 1 or seed.dtype not in (torch.int32, torch.int64):
+        raise ValueError(f"seed must be a tensor of one int32 or int64 element, got {seed!r}.")
 
 
 def _broadcast_mask(
@@ -464,7 +445,7 @@ def _activation_derivative(x: Tensor, activation: int) -> Tensor:
     if activation == 0:
         return torch.ones_like(x)
     if activation == 1:
-        return (x > 0).to(x.dtype)
+        return torch.where(x <= 0, 0.0, 1.0).to(x.dtype)
     if activation == 2:
         return 2.0 * torch.relu(x)
     if activation == 3:
@@ -503,10 +484,11 @@ def _activation(x, ACT: tl.constexpr):
         y = x
         dy = tl.full(x.shape, 1.0, tl.float32)
     elif ACT == 1:
-        y = tl.maximum(x, 0.0)
-        dy = tl.where(x > 0.0, 1.0, 0.0)
+        # the comparisons are false for NaN, which so passes through as in torch.relu and its backward
+        y = tl.where(x < 0.0, 0.0, x)
+        dy = tl.where(x <= 0.0, 0.0, 1.0)
     elif ACT == 2:
-        r = tl.maximum(x, 0.0)
+        r = tl.where(x < 0.0, 0.0, x)
         y = r * r
         dy = 2.0 * r
     elif ACT == 3:
@@ -592,7 +574,8 @@ def _forward_kernel(
     x = tl.load(X + offsets, mask=mask, other=0.0).to(tl.float32)
     y, _ = _activation(x, ACT)
     if DROPOUT:
-        y = tl.where(keep, y * scale, 0.0)
+        # a product as in torch's dropout, so a dropped inf or NaN stays NaN
+        y = y * tl.where(keep, scale, 0.0)
     tl.store(Out + offsets, y.to(Out.dtype.element_ty), mask=mask)
 
 
@@ -624,7 +607,7 @@ def _backward_kernel(
     _, dy = _activation(x, ACT)
     d_x = dy * d_out
     if DROPOUT:
-        d_x = tl.where(keep, d_x * scale, 0.0)
+        d_x = d_x * tl.where(keep, scale, 0.0)
     tl.store(DX + offsets, d_x.to(DX.dtype.element_ty), mask=mask)
 
 

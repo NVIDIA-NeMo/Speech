@@ -417,6 +417,40 @@ class TestConformerFeedForwardActivationDropout:
     @pytest.mark.run_only_on('GPU')
     @pytest.mark.unit
     @pytest.mark.skipif(not TRITON_AVAILABLE, reason="requires Triton")
+    @pytest.mark.parametrize("activation", ["relu", "squared_relu", "swish", "gelu"])
+    def test_a_diverged_first_projection_stays_visible(self, activation):
+        module = ConformerFeedForward(16, 64, 0.1, activation=activation).cuda().train()
+        with torch.no_grad():
+            module.linear1.weight.fill_(float("nan"))
+        x = torch.randn(2, 5, 16, device="cuda")
+        assert module._fused_activation(module.linear1(x)) is not None
+        assert torch.isnan(module(x)).all()
+
+    @pytest.mark.run_only_on('GPU')
+    @pytest.mark.unit
+    @pytest.mark.skipif(not TRITON_AVAILABLE, reason="requires Triton")
+    @pytest.mark.skipif(not torch._dynamo.is_dynamo_supported(), reason="requires Dynamo")
+    @pytest.mark.parametrize("dropout_broadcast", [False, True])
+    def test_the_fused_path_compiles(self, dropout_broadcast):
+        torch.manual_seed(0)
+        module = ConformerFeedForward(16, 64, 0.5, activation="squared_relu", dropout_broadcast=dropout_broadcast)
+        module.cuda().train()
+        compiled = torch.compile(module, fullgraph=True)
+        x = torch.randn(4, 50, 16, device="cuda")
+        try:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                first, second = compiled(x), compiled(x)
+            first.float().sum().backward()
+        finally:
+            torch._dynamo.reset()
+        # the compiled step is the fused one, with a fresh mask per call
+        assert first.dtype == torch.bfloat16 and torch.isfinite(first).all()
+        assert not torch.equal(first, second)
+        assert all(torch.isfinite(p.grad).all() for p in module.parameters())
+
+    @pytest.mark.run_only_on('GPU')
+    @pytest.mark.unit
+    @pytest.mark.skipif(not TRITON_AVAILABLE, reason="requires Triton")
     def test_encoder_trains_through_the_fused_path(self):
         torch.manual_seed(0)
         encoder = _composed_encoder(dropout=0.1).cuda().train()
@@ -634,6 +668,12 @@ class TestDropoutBroadcast:
         assert torch.isfinite(wrapped.forward_sequence_packed(features, lengths).data).all()
         states_only = _packed_encoder(dropout=0.3, feed_forward=StatesOnly).train()
         assert torch.isfinite(states_only.forward_sequence_packed(features, lengths).data).all()
+        # with the option such a block runs padded, and the packed forward names what it lacks
+        states_only = _packed_encoder(dropout=0.3, dropout_broadcast=True, feed_forward=StatesOnly).train()
+        out, _ = states_only(audio_signal=features, length=lengths)
+        assert torch.isfinite(out).all()
+        with pytest.raises(TypeError, match="StatesOnly.forward needs a `context` argument"):
+            states_only.forward_sequence_packed(features, lengths)
 
     @pytest.mark.run_only_on('GPU')
     @pytest.mark.unit

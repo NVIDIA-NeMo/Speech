@@ -23,8 +23,13 @@ import torch.nn.functional as F
 from torch import nn
 
 from nemo.collections.asr.modules.transformer_encoder_utils import _apply_packed_rope
+from nemo.collections.asr.parts.submodules.broadcast_dropout import BroadcastDropout
 from nemo.collections.asr.parts.submodules.multi_head_attention import RotaryPositionalEncoding
-from nemo.collections.asr.parts.submodules.packed_attention import PackedAttentionContext, packed_cross_attention
+from nemo.collections.asr.parts.submodules.packed_attention import (
+    PackedAttentionContext,
+    packed_attention,
+    packed_cross_attention,
+)
 from nemo.collections.common.parts import form_attention_mask
 from nemo.collections.common.parts.utils import build_activation
 
@@ -249,6 +254,8 @@ class MultiHeadAttention(nn.Module):
             of shape ``(2 * hidden_size, hidden_size)``, rows in the order key, value,
             in place of ``key_net`` and ``value_net``, and keep ``query_net``; for cross-attention.
             Excludes ``fused_qkv``; loading and resuming as for it.
+        dropout_broadcast: one mask per sequence, shared over time, for ``attn_layer_dropout``,
+            see ``BroadcastDropout``; the dropout on the attention scores keeps its mask per element
     """
 
     def __init__(
@@ -262,6 +269,7 @@ class MultiHeadAttention(nn.Module):
         rotary_base: float | None = None,
         fused_qkv: bool = False,
         fused_kv: bool = False,
+        dropout_broadcast: bool = False,
     ):
         super().__init__()
         if hidden_size % num_attention_heads != 0:
@@ -292,7 +300,7 @@ class MultiHeadAttention(nn.Module):
         )
 
         self.attn_dropout = nn.Dropout(attn_score_dropout)
-        self.layer_dropout = nn.Dropout(attn_layer_dropout)
+        self.layer_dropout = _dropout(attn_layer_dropout, dropout_broadcast)
         self.return_xatt_scores = return_xatt_scores
 
     def transpose_for_scores(self, x):
@@ -397,6 +405,8 @@ class MultiHeadAttention(nn.Module):
     ) -> tuple[torch.Tensor, dict]:
         """Attention over token-flat queries and keys with explicit sequence boundaries instead of masks.
 
+        Every form runs in any floating-point dtype on CUDA (see ``packed_attention`` and ``packed_cross_attention``).
+
         Args:
             queries: shape ``(Q_total, hidden_size)``.
             keys: shape ``(K_total, hidden_size)``, packed in the same sequence order as the queries.
@@ -410,7 +420,19 @@ class MultiHeadAttention(nn.Module):
             The output states, shape ``(Q_total, hidden_size)``, and an empty ``extra_output``:
             the attention weights that the padded forward returns with ``return_xatt_scores``
             are not formed by the fused kernels.
+
+        Raises:
+            ValueError: for queries, keys or values whose rows differ from the tokens of their contexts.
         """
+        if queries.shape[0] != query_context.total_tokens:
+            raise ValueError(
+                f"q has {queries.shape[0]} rows, query_context describes {query_context.total_tokens} tokens."
+            )
+        if keys.shape[0] != key_context.total_tokens or values.shape[0] != key_context.total_tokens:
+            raise ValueError(
+                f"k and v have {keys.shape[0]} and {values.shape[0]} rows, "
+                f"key_context describes {key_context.total_tokens} tokens."
+            )
         heads, head_size = self.num_attention_heads, self.attn_head_size
         query, key, value = (x.view(-1, heads, head_size) for x in self._project(queries, keys, values))
         if self.rotary_pos_enc is not None:
@@ -418,17 +440,17 @@ class MultiHeadAttention(nn.Module):
                 raise NotImplementedError("The rotary position embedding applies to self-attention only.")
             self.rotary_pos_enc.extend_pe(query_context.max_seqlen, key.device, key.dtype)
             query, key = _apply_packed_rope(self.rotary_pos_enc, query, key, query_context.position_ids)
-        context = packed_cross_attention(
-            query,
-            key,
-            value,
-            query_context,
-            key_context,
-            causal=causal,
-            dropout_p=self.attn_dropout.p if self.training else 0.0,
-        )
+        dropout_p = self.attn_dropout.p if self.training else 0.0
+        if query_context is key_context and not causal:
+            # pre-scaled like the padded forward, so that half-precision scores stay finite on every backend
+            root = self.attn_scale
+            context = packed_attention(query / root, key / root, value, query_context, dropout_p=dropout_p, scale=1.0)
+        else:
+            context = packed_cross_attention(
+                query, key, value, query_context, key_context, causal=causal, dropout_p=dropout_p
+            )
         output_states = self.out_projection(context.reshape(-1, heads * head_size))
-        return self.layer_dropout(output_states), {}
+        return _apply_dropout(self.layer_dropout, output_states, query_context), {}
 
 
 class PositionWiseFF(nn.Module):
@@ -443,22 +465,42 @@ class PositionWiseFF(nn.Module):
         hidden_act: activation between the two linear layers, a module or its name in the activation registry
             (``relu``, ``gelu``, ``swish``, ``squared_relu``, ...)
         use_bias: bias in both projections (default True)
+        hidden_dropout: probability of dropout applied to the activation output, before the second projection
+        dropout_broadcast: one mask per sequence, shared over time, for both dropouts, see ``BroadcastDropout``
     """
 
     def __init__(
-        self, hidden_size, inner_size, ffn_dropout=0.0, hidden_act: nn.Module | str = "relu", use_bias: bool = True
+        self,
+        hidden_size,
+        inner_size,
+        ffn_dropout=0.0,
+        hidden_act: nn.Module | str = "relu",
+        use_bias: bool = True,
+        hidden_dropout: float = 0.0,
+        dropout_broadcast: bool = False,
     ):
         super().__init__()
         self.dense_in = nn.Linear(hidden_size, inner_size, bias=use_bias)
         self.dense_out = nn.Linear(inner_size, hidden_size, bias=use_bias)
-        self.layer_dropout = nn.Dropout(ffn_dropout)
+        self.hidden_dropout = _dropout(hidden_dropout, dropout_broadcast)
+        self.layer_dropout = _dropout(ffn_dropout, dropout_broadcast)
         self.act_fn = build_activation(hidden_act)
 
-    def forward(self, hidden_states):
+    def forward(self, hidden_states: torch.Tensor, context: PackedAttentionContext | None = None) -> torch.Tensor:
+        """
+        Args:
+            hidden_states: padded states of shape ``(..., T, hidden_size)``,
+                or with ``context`` sequence-packed states of shape ``(T_total, hidden_size)``
+            context: the packing of token-flat states, which ``dropout_broadcast`` needs for its mask per sequence
+
+        Returns:
+            The output states, same shape as ``hidden_states``.
+        """
         output_states = self.dense_in(hidden_states)
         output_states = self.act_fn(output_states)
+        output_states = _apply_dropout(self.hidden_dropout, output_states, context)
         output_states = self.dense_out(output_states)
-        output_states = self.layer_dropout(output_states)
+        output_states = _apply_dropout(self.layer_dropout, output_states, context)
         return output_states
 
 
@@ -480,6 +522,8 @@ class GatedPositionWiseFF(nn.Module):
         hidden_act: activation of the first half, a module or its name in the activation registry; default ``swish``
         gate_act: activation of the second half; default ``identity``
         use_bias: bias in both projections; default False, as the gated variants are usually trained
+        hidden_dropout: probability of dropout applied to the gated intermediate representation; default 0
+        dropout_broadcast: one mask per sequence, shared over time, for both dropouts, see ``BroadcastDropout``
     """
 
     def __init__(
@@ -490,19 +534,32 @@ class GatedPositionWiseFF(nn.Module):
         hidden_act: nn.Module | str = "swish",
         gate_act: nn.Module | str = "identity",
         use_bias: bool = False,
+        hidden_dropout: float = 0.0,
+        dropout_broadcast: bool = False,
     ):
         super().__init__()
         self.dense_in = nn.Linear(hidden_size, 2 * inner_size, bias=use_bias)
         self.dense_out = nn.Linear(inner_size, hidden_size, bias=use_bias)
-        self.layer_dropout = nn.Dropout(ffn_dropout)
+        self.hidden_dropout = _dropout(hidden_dropout, dropout_broadcast)
+        self.layer_dropout = _dropout(ffn_dropout, dropout_broadcast)
         self.act_fn = build_activation(hidden_act)
         self.gate_act_fn = build_activation(gate_act)
 
-    def forward(self, hidden_states):
+    def forward(self, hidden_states: torch.Tensor, context: PackedAttentionContext | None = None) -> torch.Tensor:
+        """
+        Args:
+            hidden_states: padded states of shape ``(..., T, hidden_size)``,
+                or with ``context`` sequence-packed states of shape ``(T_total, hidden_size)``
+            context: the packing of token-flat states, which ``dropout_broadcast`` needs for its mask per sequence
+
+        Returns:
+            The output states, same shape as ``hidden_states``.
+        """
         activated, gate = self.dense_in(hidden_states).chunk(2, dim=-1)
         output_states = self.act_fn(activated) * self.gate_act_fn(gate)
+        output_states = _apply_dropout(self.hidden_dropout, output_states, context)
         output_states = self.dense_out(output_states)
-        output_states = self.layer_dropout(output_states)
+        output_states = _apply_dropout(self.layer_dropout, output_states, context)
         return output_states
 
 
@@ -626,3 +683,16 @@ def _linear_rows(linear: nn.Linear, inputs: torch.Tensor, start: int, stop: int)
     # queries, keys and values can be three different tensors, so each takes its rows of the fused layer
     bias = None if linear.bias is None else linear.bias[start:stop]
     return F.linear(inputs, linear.weight[start:stop], bias)
+
+
+def _dropout(p: float, broadcast: bool) -> nn.Module:
+    return BroadcastDropout(p) if broadcast else nn.Dropout(p)
+
+
+def _apply_dropout(dropout: nn.Module, x: torch.Tensor, context: PackedAttentionContext | None) -> torch.Tensor:
+    # only the mask per sequence needs the packing of token-flat states
+    if isinstance(dropout, BroadcastDropout):
+        return dropout(x, context)
+    if isinstance(dropout, nn.Dropout):
+        return dropout(x)
+    raise TypeError(f"{dropout!r} ({type(dropout).__name__}) is not a dropout module of this file")

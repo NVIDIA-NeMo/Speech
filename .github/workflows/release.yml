@@ -92,7 +92,7 @@ jobs:
         run: |
           python -m venv .venv-release-tests
           .venv-release-tests/bin/python -m pip install PyYAML==6.0.3
-          .venv-release-tests/bin/python .github/tests/test_release_workflow.py -v
+          .venv-release-tests/bin/python -m unittest discover -s .github/tests -p 'test_*.py' -v
 
   validate-inputs:
     needs: [pre-flight]

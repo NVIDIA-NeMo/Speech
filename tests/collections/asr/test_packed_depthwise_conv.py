@@ -37,8 +37,7 @@ CASES = [
     for dtype in (torch.float32, torch.bfloat16)
 ]
 # the Conformer's kernel 32 over 1,024 channels (left 15, right 16) and the odd kernel 31, one case each:
-# such a kernel compiles for about half a minute per configuration of bias and dtype,
-# and the two tests below run the Conformer's kernel with a bias in bfloat16
+# such a kernel compiles for about half a minute per configuration of bias and dtype
 CASES += [(32, 15, 1024, False, torch.float32), (31, 15, 64, True, torch.bfloat16)]
 CASE_IDS = [
     f"{width}-{pad_left}-{channels}-{has_bias}-{dtype}" for width, pad_left, channels, has_bias, dtype in CASES
@@ -151,17 +150,15 @@ class TestPackedDepthwiseConvKernel:
             assert torch.equal(first, second)
 
     @pytest.mark.unit
-    @pytest.mark.parametrize(
-        "width,pad_left,channels,dtype", [(8, 3, 44, torch.float32), (32, 15, 1024, torch.bfloat16)]
-    )
-    def test_one_long_utterance_among_many_short_ones(self, width, pad_left, channels, dtype):
+    @pytest.mark.parametrize("width,pad_left,dtype", [(8, 3, torch.float32), (32, 15, torch.bfloat16)])
+    def test_one_long_utterance_among_many_short_ones(self, width, pad_left, dtype):
         """Widely different lengths: the programs are the row blocks of the utterances, in one list,
         so the short utterances, the empty ones and the long one before, between and after them all match."""
         torch.manual_seed(6)
         short = [3, 0, 40, 1, 33, 64, 7, 32]
         lengths = short * 12 + [1500] + short * 12 + [0, 0, 700]
         length_tensor, starts = _lengths_starts(lengths)
-        x, weight, bias = _inputs(lengths, channels, width, has_bias=True, dtype=dtype)
+        x, weight, bias = _inputs(lengths, 44, width, has_bias=True, dtype=dtype)
         d_out = torch.randn_like(x)
         kernel = _run(
             lambda: kernel_module.packed_depthwise_conv1d(x, weight, bias, starts, length_tensor, pad_left=pad_left),

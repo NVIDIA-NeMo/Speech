@@ -664,6 +664,11 @@ class ConformerConvolution(nn.Module):
             # one channel-first sequence over the gapped slots; the empty slots are the zero padding between utterances
             slots = layout.scatter(x).transpose(0, 1).unsqueeze(0)
             slots = self.depthwise_conv(slots)
+            if slots.shape[-1] != layout.total_slots:
+                raise ValueError(
+                    f"ConformerConvolution.forward_packed needs a depthwise_conv that keeps the length, "
+                    f"got {slots.shape[-1]} frames for {layout.total_slots} from {self.depthwise_conv!r}."
+                )
             x = layout.gather(slots.squeeze(0).transpose(0, 1))
         else:
             raise ValueError(
@@ -692,11 +697,11 @@ class ConformerConvolution(nn.Module):
 
         The kernel reads the weight, the bias and the left padding of the module:
         a depthwise ``CausalConv1D`` of stride and dilation 1 that keeps the length, without hooks.
-        A subclass may override ``forward``, so the exact type is compared.
         Hooks registered for all modules and a ``forward`` assigned on the instance are not seen.
         """
         conv = self.depthwise_conv
         return (
+            # the exact type: a subclass may override forward
             type(conv) is CausalConv1D
             and conv.stride == (1,)
             and conv.dilation == (1,)
@@ -858,7 +863,7 @@ class _UtteranceValuePerToken(torch.autograd.Function):
 
 
 def packed_depthwise_conv_kernel_available(x: torch.Tensor) -> bool:
-    """Whether the depthwise convolution of ``ConformerConvolution.forward_packed`` can run its Triton kernel for ``x``.
+    """Whether the depthwise convolution of ``ConformerConvolution.forward_packed`` can run its kernel for ``x``.
 
     The kernel runs on CUDA with Triton installed, in float32, bfloat16 and float16
     (:mod:`nemo.collections.asr.parts.triton.packed_depthwise_conv`); the encoder then builds no gapped layout

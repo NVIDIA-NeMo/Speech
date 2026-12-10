@@ -658,11 +658,21 @@ class TestPackedConformerConvolution:
     @pytest.mark.gpu
     @pytest.mark.skipif(not (torch.cuda.is_available() and TRITON_AVAILABLE), reason="requires CUDA and Triton")
     @pytest.mark.parametrize(
-        "change", ["forward_hook", "forward_pre_hook", "backward_hook", "subclass", "left_padding", "not_depthwise"]
+        "change",
+        [
+            "forward_hook",
+            "forward_pre_hook",
+            "backward_hook",
+            "backward_pre_hook",
+            "subclass",
+            "left_padding",
+            "not_depthwise",
+            "dilation",
+        ],
     )
-    def test_changed_depthwise_conv_matches_padded(self, change):
-        """A depthwise convolution that computes more than the kernel does (hooks, a subclass, other groups)
-        runs itself over a gapped layout that the module builds; another left padding is the kernel's as well.
+    def test_changed_depthwise_conv_matches_padded(self, monkeypatch, change):
+        """A depthwise convolution that the kernel does not compute (hooks, a subclass, other groups, a dilation)
+        runs itself over a gapped layout that the module builds; one with another left padding runs the kernel.
         Outputs and all gradients match the padded module."""
         torch.manual_seed(4)
         module = ConformerConvolution(d_model=24, kernel_size=8).cuda().eval()
@@ -673,12 +683,16 @@ class TestPackedConformerConvolution:
             conv.register_forward_pre_hook(lambda conv, args: (args[0] * 2, *args[1:]))
         elif change == "backward_hook":
             conv.register_full_backward_hook(lambda conv, grad_input, grad_output: (grad_input[0] * 2,))
+        elif change == "backward_pre_hook":
+            conv.register_full_backward_pre_hook(lambda conv, grad_output: (grad_output[0] * 2,))
         elif change == "subclass":
             module.depthwise_conv = _DoubledCausalConv1D(24, 24, 8, padding=[3, 4], groups=24).cuda()
         elif change == "left_padding":
             module.depthwise_conv = CausalConv1D(24, 24, 8, padding=[7, 0], groups=24).cuda()
         elif change == "not_depthwise":
             module.depthwise_conv = CausalConv1D(24, 24, 8, padding=[3, 4], groups=2).cuda()
+        elif change == "dilation":
+            module.depthwise_conv = CausalConv1D(24, 24, 4, padding=3, dilation=2, groups=24).cuda()
         else:
             raise ValueError(f"unknown change {change!r}")
         reference = copy.deepcopy(module)
@@ -692,6 +706,8 @@ class TestPackedConformerConvolution:
         packed = pack_encoder_output(packed_in, lengths)
         context = packed_attention_module.PackedAttentionContext(packed)
         assert packed_depthwise_conv_kernel_available(packed.data)
+        if change == "left_padding":
+            monkeypatch.setattr(PackedSlotLayout, "scatter", _fail)
         packed_out = module.forward_packed(packed.data, context=context)
         packed_out.square().sum().backward()
         tolerance = dict(rtol=1e-4, atol=1e-4)
@@ -700,6 +716,23 @@ class TestPackedConformerConvolution:
         reference_grads = dict(reference.named_parameters())
         for name, parameter in module.named_parameters():
             torch.testing.assert_close(parameter.grad, reference_grads[name].grad, msg=name, **tolerance)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+    @pytest.mark.parametrize("change", ["padding", "stride"])
+    def test_depthwise_conv_that_changes_the_length_is_refused(self, device, change):
+        if device == "cuda" and not torch.cuda.is_available():
+            pytest.skip("requires CUDA")
+        module = ConformerConvolution(d_model=6, kernel_size=4).eval()
+        if change == "padding":
+            module.depthwise_conv = CausalConv1D(6, 6, 4, padding=2, groups=6)
+        else:
+            module.depthwise_conv = CausalConv1D(6, 6, 4, stride=2, padding=3, groups=6)
+        module = module.to(device)
+        packed = pack_encoder_output(torch.randn(2, 5, 6, device=device), torch.tensor([3, 5], device=device))
+        context = packed_attention_module.PackedAttentionContext(packed)
+        with pytest.raises(ValueError, match="keeps the length"):
+            module.forward_packed(packed.data, packed_slot_layout(packed, gap=3), context=context)
 
     @pytest.mark.unit
     def test_without_the_kernel_the_gapped_layout_is_required(self):

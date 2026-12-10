@@ -752,7 +752,8 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
         # init or reinit graph
         if self.state is None or self.state.need_reinit(encoder_output):
             # Collecting an unreachable graph or conditional-node pool can invalidate an active capture.
-            with disable_gc():
+            # streams and graphs are created on the current device: make it the device of the encoder output
+            with disable_gc(), torch.cuda.device(device):
                 self._graph_reinitialize(encoder_output)
 
         # copy (projected) encoder output and lengths

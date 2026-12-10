@@ -1870,8 +1870,7 @@ class TestConformerLayerAutocastResidual:
                         bypass_pre_encode=True,
                     )
                 if name:
-                    # with the option the caches go back in with the dtype they came with;
-                    # the float32 stream of the default promotes a bfloat16 attention cache
+                    # the default's float32 stream promotes a bfloat16 attention cache, the option keeps the dtype
                     assert caches[0].dtype == cache_dtype and caches[1].dtype == cache_dtype
                 assert out.dtype == (torch.bfloat16 if name else torch.float32)
                 outputs[name].append(out.float())

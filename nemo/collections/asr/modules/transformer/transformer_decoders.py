@@ -54,7 +54,8 @@ class TransformerDecoderBlock(nn.Module, AttentionAdapterModuleMixin):
         cross_attn: block of the attention over the encoder states, default `MultiHeadAttention`
         feed_forward: block of the feed-forward sub-layer, default `PositionWiseFF`;
             one that holds a ``BroadcastDropout`` gets the packing as ``context`` in ``forward_packed``
-        ffn_hidden_dropout: probability of dropout applied inside the feed-forward, before its second projection
+        ffn_hidden_dropout: probability of dropout applied inside the feed-forward, before its second projection;
+            the feed-forward block gets it as ``hidden_dropout``
         dropout_broadcast: one mask per sequence, shared over time, for the dropouts on the three sub-layer outputs
             and inside the feed-forward, see ``BroadcastDropout``
     """
@@ -101,7 +102,7 @@ class TransformerDecoderBlock(nn.Module, AttentionAdapterModuleMixin):
             inner_size=inner_size,
             ffn_dropout=ffn_dropout,
             hidden_act=hidden_act,
-            **(dict(ffn_hidden_dropout=ffn_hidden_dropout) if ffn_hidden_dropout != 0.0 else {}),
+            **(dict(hidden_dropout=ffn_hidden_dropout) if ffn_hidden_dropout != 0.0 else {}),
             **broadcast_defaults,
         )
         self._feed_forward_needs_packing = any(isinstance(m, BroadcastDropout) for m in self.third_sub_layer.modules())

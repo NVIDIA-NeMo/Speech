@@ -399,7 +399,7 @@ class PositionWiseFF(nn.Module):
         hidden_act: activation between the two linear layers, a module or its name in the activation registry
             (``relu``, ``gelu``, ``swish``, ``squared_relu``, ...)
         use_bias: bias in both projections (default True)
-        ffn_hidden_dropout: probability of dropout applied to the activation output, before the second projection
+        hidden_dropout: probability of dropout applied to the activation output, before the second projection
         dropout_broadcast: one mask per sequence, shared over time, for both dropouts, see ``BroadcastDropout``
     """
 
@@ -410,13 +410,13 @@ class PositionWiseFF(nn.Module):
         ffn_dropout=0.0,
         hidden_act: nn.Module | str = "relu",
         use_bias: bool = True,
-        ffn_hidden_dropout: float = 0.0,
+        hidden_dropout: float = 0.0,
         dropout_broadcast: bool = False,
     ):
         super().__init__()
         self.dense_in = nn.Linear(hidden_size, inner_size, bias=use_bias)
         self.dense_out = nn.Linear(inner_size, hidden_size, bias=use_bias)
-        self.hidden_dropout = _dropout(ffn_hidden_dropout, dropout_broadcast)
+        self.hidden_dropout = _dropout(hidden_dropout, dropout_broadcast)
         self.layer_dropout = _dropout(ffn_dropout, dropout_broadcast)
         self.act_fn = build_activation(hidden_act)
 

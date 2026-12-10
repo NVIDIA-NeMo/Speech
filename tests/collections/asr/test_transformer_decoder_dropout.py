@@ -366,7 +366,7 @@ class TestTransformerDecoderDropout:
     def test_hidden_dropout_sits_between_activation_and_second_projection(self, feed_forward, dropout_broadcast):
         torch.manual_seed(0)
         ff = feed_forward(
-            HIDDEN, INNER, hidden_act="swish", ffn_hidden_dropout=RATE, dropout_broadcast=dropout_broadcast
+            HIDDEN, INNER, hidden_act="swish", hidden_dropout=RATE, dropout_broadcast=dropout_broadcast
         ).train()
         records = {}
         ff.hidden_dropout.register_forward_hook(lambda _module, args, output: records.update(hidden=(args[0], output)))
@@ -494,7 +494,7 @@ class TestTransformerDecoderDropout:
         # a block that lacks an option is not built with the option silently dropped
         with pytest.raises(TypeError, match="OwnFeedForward.*dropout_broadcast"):
             TransformerDecoderNM(feed_forward=_OwnFeedForward, dropout_broadcast=True, **options)
-        with pytest.raises(TypeError, match="OwnFeedForward.*ffn_hidden_dropout"):
+        with pytest.raises(TypeError, match="OwnFeedForward.*'hidden_dropout'"):
             TransformerDecoderNM(feed_forward=_OwnFeedForward, ffn_hidden_dropout=RATE, **options)
 
     @pytest.mark.unit

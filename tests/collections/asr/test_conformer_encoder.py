@@ -436,7 +436,9 @@ class TestConformerFeedForwardActivationDropout:
         module = ConformerFeedForward(16, 64, 0.5, activation="squared_relu", dropout_broadcast=dropout_broadcast)
         module.cuda().train()
         x = torch.randn(4, 50, 16, device="cuda")
-        assert module._fused_activation(module.linear1(x)) is not None
+        # under the autocast of the compiled calls below, the module chooses the fused path
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            assert module._fused_activation(module.linear1(x)) == "squared_relu"
         compiled = torch.compile(module, fullgraph=True)
         try:
             with torch.autocast("cuda", dtype=torch.bfloat16):
@@ -444,7 +446,7 @@ class TestConformerFeedForwardActivationDropout:
             first.float().sum().backward()
         finally:
             torch._dynamo.reset()
-        # and the compiled step runs, with a fresh mask per call
+        # the compiled step runs, with a fresh mask per call
         assert first.dtype == torch.bfloat16 and torch.isfinite(first).all()
         assert not torch.equal(first, second)
         assert all(torch.isfinite(p.grad).all() for p in module.parameters())
@@ -688,6 +690,27 @@ class TestDropoutBroadcast:
         module.dropout.eval()
         assert module._fused_activation(hidden) is None
         assert torch.equal(module(x), module.linear2(module.activation(hidden)))
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("packed", [False, True])
+    def test_bfloat16_states_on_cpu_are_scaled_in_float32(self, packed):
+        # in bfloat16 the scale 1 / (1 - p) would round, 1 / 0.9 to 1.109375
+        torch.manual_seed(0)
+        p = 0.1
+        module = BroadcastDropout(p).train()
+        if packed:
+            context = PackedAttentionContext.from_lengths(torch.tensor([30, 20]))
+            x = (torch.rand(50, 64) + 0.5).to(torch.bfloat16)
+            out = module(x, context)
+        else:
+            x = (torch.rand(4, 50, 64) + 0.5).to(torch.bfloat16)
+            out = module(x)
+        assert out.dtype == torch.bfloat16
+        kept = out != 0
+        assert 0.75 < kept.float().mean().item() < 0.99
+        scaled = (x.float() * (1.0 / (1.0 - p))).to(torch.bfloat16)
+        assert torch.equal(out, torch.where(kept, scaled, 0.0))
+        assert not torch.equal(scaled, x * torch.tensor(1.0 / (1.0 - p), dtype=torch.bfloat16))
 
     @pytest.mark.unit
     def test_feed_forward_on_cpu_runs_the_modules_with_the_broadcast_mask(self):

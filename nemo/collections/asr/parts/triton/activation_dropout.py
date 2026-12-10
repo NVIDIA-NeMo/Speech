@@ -442,7 +442,7 @@ def _differentiable_backward(
     if activation in (1, 2):
         d_x = torch.where(x <= 0, 0.0, d_x)
     factor = _dropout_factor(x, p, seed, keep, sequence_ids, rows_per_sequence)
-    return d_x if factor is None else d_x * factor
+    return d_x if factor is None else (d_x * factor).to(d_x.dtype)
 
 
 def _activation_derivative(x: Tensor, activation: int) -> Tensor:
@@ -463,7 +463,10 @@ def _activation_derivative(x: Tensor, activation: int) -> Tensor:
 def _dropout_factor(
     x: Tensor, p: float, seed: Tensor, keep: Tensor | None, sequence_ids: Tensor | None, rows_per_sequence: int
 ) -> Tensor | None:
-    """The factor of every element of ``x`` under the kernels' mask, 0 or ``1 / (1 - p)``; None without dropout."""
+    """The factor of every element of ``x`` under the kernels' mask, 0 or ``1 / (1 - p)``; None without dropout.
+
+    It is float32 at least, as in the kernels: in bfloat16 the scale would round.
+    """
     if p <= 0.0:
         return None
     if keep is None:
@@ -476,7 +479,7 @@ def _dropout_factor(
         valid = (ids >= 0) & (ids < keep.shape[0])
         padded = torch.cat([keep, keep.new_zeros(1, keep.shape[1])])
         mask = padded.index_select(0, torch.where(valid, ids, keep.shape[0]))
-    return mask.to(x.dtype) * (1.0 / (1.0 - p))
+    return mask.to(torch.promote_types(x.dtype, torch.float32)) * (1.0 / (1.0 - p))
 
 
 torch.library.register_autograd("nemo_asr::activation_dropout_fwd", _autograd_backward, setup_context=_setup_context)

@@ -558,6 +558,31 @@ class TestBroadcastActivationDropout:
 
 @requires_cuda
 @pytest.mark.gpu
+class TestDropoutScale:
+    """The kept elements are scaled by ``1 / (1 - p)`` in float32: in bfloat16 that scale would round to 1.109375."""
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("broadcast", [False, True])
+    @pytest.mark.parametrize("create_graph", [False, True])
+    def test_bfloat16_states_are_scaled_in_float32(self, broadcast, create_graph):
+        torch.manual_seed(0)
+        p = 0.1
+        x = (torch.rand(4, 50, 64, device="cuda") + 0.5).to(torch.bfloat16).requires_grad_()
+        incoming = (torch.rand(4, 50, 64, device="cuda") + 0.5).to(torch.bfloat16)
+        out = activation_dropout(x, "relu", p, broadcast=broadcast)
+        (grad,) = torch.autograd.grad(out, x, incoming, create_graph=create_graph)
+        kept = out != 0
+        assert 0.8 < kept.float().mean().item() < 0.97
+        scaled = (x.detach().float() * (1.0 / (1.0 - p))).to(torch.bfloat16)
+        scaled_grad = (incoming.float() * (1.0 / (1.0 - p))).to(torch.bfloat16)
+        assert torch.equal(out.detach(), torch.where(kept, scaled, 0.0))
+        assert torch.equal(grad.detach(), torch.where(kept, scaled_grad, 0.0))
+        # and the scale rounded to bfloat16 gives other values, so the comparison above tells them apart
+        assert not torch.equal(scaled, x.detach() * torch.tensor(1.0 / (1.0 - p), dtype=torch.bfloat16))
+
+
+@requires_cuda
+@pytest.mark.gpu
 class TestActivationDropoutDevice:
     """The kernels launch on the device of their tensors, not on the current CUDA device."""
 

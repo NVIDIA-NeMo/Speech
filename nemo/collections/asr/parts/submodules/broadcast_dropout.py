@@ -83,7 +83,9 @@ class BroadcastDropout(nn.Module):
                 sequence_ids=None if context is None else context.sequence_ids,
                 num_sequences=None if context is None else context.lengths.numel(),
             )
+        # masks of float32 at least: in bfloat16 the scale 1 / (1 - p) would round (1 / 0.9 to 1.109375)
+        mask_dtype = torch.promote_types(x.dtype, torch.float32)
         if context is not None:
-            masks = F.dropout(x.new_ones(context.lengths.numel(), x.shape[-1]), self.p)
-            return x * masks.index_select(0, context.sequence_ids)
-        return x * F.dropout(x.new_ones(*x.shape[:-2], 1, x.shape[-1]), self.p)
+            masks = F.dropout(x.new_ones(context.lengths.numel(), x.shape[-1], dtype=mask_dtype), self.p)
+            return (x * masks.index_select(0, context.sequence_ids)).to(x.dtype)
+        return (x * F.dropout(x.new_ones(*x.shape[:-2], 1, x.shape[-1], dtype=mask_dtype), self.p)).to(x.dtype)

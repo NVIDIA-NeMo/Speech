@@ -149,6 +149,23 @@ def test_broadcasting_dataloader_noop_iterates_source():
     assert list(loader) == real
 
 
+@pytest.mark.parametrize(
+    "mesh",
+    [None, _FakeMesh({"cp": 2}, {"cp": 0})],
+    ids=["no-mesh", "no-process-group"],
+)
+def test_closing_broadcasting_iterator_preserves_shared_source(mesh, monkeypatch):
+    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+    source = (batch for batch in range(4))
+    loader = BroadcastingDataLoader(source=source, device_mesh=mesh)
+
+    first_epoch = iter(loader)
+    assert [next(first_epoch), next(first_epoch)] == [0, 1]
+    first_epoch.close()
+
+    assert list(loader) == [2, 3]
+
+
 def test_broadcasting_dataloader_noop_with_no_source_is_empty():
     loader = BroadcastingDataLoader(source=None, device_mesh=None)
     assert list(loader) == []

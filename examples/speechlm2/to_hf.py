@@ -74,6 +74,22 @@ def prepare_native_export_model_config(model_cfg: dict) -> dict:
     return model_cfg
 
 
+def _transformer_engine_extra_state_keys(model: torch.nn.Module) -> set[str]:
+    """Return the state-dict keys of Transformer Engine modules' ``_extra_state``.
+
+    A module counts when a class in its MRO is defined in the ``transformer_engine`` package and implements
+    ``get_extra_state`` (TE base modules, attention and fusible ops), so this works without importing TE.
+    """
+    keys = set()
+    for name, module in model.named_modules():
+        if any(
+            cls.__module__.startswith("transformer_engine.") and "get_extra_state" in vars(cls)
+            for cls in type(module).__mro__
+        ):
+            keys.add(f"{name}._extra_state" if name else "_extra_state")
+    return keys
+
+
 def load_checkpoint(model: torch.nn.Module, checkpoint_path: str, checkpoint_format: str = "lightning") -> None:
     if checkpoint_format == "nemo_rl":
         from nemo.collections.speechlm2.parts.weight_loading import load_nemo_rl_checkpoint
@@ -85,9 +101,18 @@ def load_checkpoint(model: torch.nn.Module, checkpoint_path: str, checkpoint_for
     if Path(checkpoint_path).is_dir():
         from torch.distributed.checkpoint import load
 
-        state_dict = {"state_dict": model.state_dict()}
+        # Transformer Engine ``_extra_state`` (FP8 scaling metadata, not weights) differs in size between an
+        # FP8-trained checkpoint and a fresh model and is not exported, so it is neither loaded nor required.
+        # Every other key, including other modules' extra state, must load.
+        skipped = _transformer_engine_extra_state_keys(model)
+        state_dict = {"state_dict": {k: v for k, v in model.state_dict().items() if k not in skipped}}
         load(state_dict, checkpoint_id=checkpoint_path)
-        model.load_state_dict(state_dict["state_dict"])
+        missing, unexpected = model.load_state_dict(state_dict["state_dict"], strict=False)
+        missing = [k for k in missing if k not in skipped]
+        if missing or unexpected:
+            raise RuntimeError(
+                f"{len(missing)} missing / {len(unexpected)} unexpected keys: {(missing or unexpected)[:3]}"
+            )
     else:
         ckpt_data = torch.load(checkpoint_path, map_location="cpu")
         model.load_state_dict(ckpt_data["state_dict"])
@@ -196,6 +221,7 @@ def _hf_export_config(model: torch.nn.Module, dtype: str | torch.dtype) -> dict[
             ("speaker_feature_mode", "speaker_feature_mode"),
             ("speaker_activity_threshold", "speaker_activity_threshold"),
             ("spk_kernel_scale", "spk_kernel_scale"),
+            ("allow_padded_fallback", "allow_padded_fallback"),
         ):
             if hasattr(pe_encoder, attr_name):
                 bundle_config[config_key] = getattr(pe_encoder, attr_name)
@@ -219,6 +245,7 @@ def _hf_export_config(model: torch.nn.Module, dtype: str | torch.dtype) -> dict[
             "frozen": bool(getattr(dual, "freeze_auxiliary", True)),
             "chunk_size_seconds": getattr(dual, "auxiliary_chunk_size_seconds", None),
             "asr_chunk_size_seconds": getattr(dual, "asr_chunk_size_seconds", None),
+            "allow_padded_fallback": bool(getattr(dual, "allow_padded_fallback", False)),
         }
     dtype_name = _canonical_torch_dtype_name(dtype)
     config["dtype"] = dtype_name
@@ -345,18 +372,26 @@ def save_llm_backbone_config(model: torch.nn.Module, output_dir: str | Path) -> 
         return
 
     llm_backbone_dir = Path(output_dir) / LLM_BACKBONE_DIR
-    # save_pretrained also copies remote-code modules referenced by ``auto_map``.
+    # save_pretrained also copies remote-code modules referenced by ``auto_map``,
+    # but only when the config was instantiated from that remote code.
     llm_config.save_pretrained(str(llm_backbone_dir))
+    config_path = llm_backbone_dir / "config.json"
+    config = json.loads(config_path.read_text())
+    if getattr(llm_config, "_auto_class", None) is None:
+        # A built-in Transformers class (e.g. loaded with trust_remote_code=False)
+        # keeps the source checkpoint's ``auto_map`` but serializes its own schema
+        # and ships no remote modules. Drop the stale map so every reload, including
+        # trust_remote_code=True, resolves the built-in class used in training.
+        config.pop("auto_map", None)
     if getattr(llm_config, "model_type", None) == "nemotron_h":
         # Transformers >= 5.15 renames these discriminators in memory. Serialize
         # the original names, which both older and newer serving runtimes accept.
         # Keep the live model config untouched, including its native MTP topology.
-        config = json.loads(llm_config.to_json_string())
         aliases = {"linear_attention": "mamba", "full_attention": "attention"}
         for key in ("layers_block_type", "mtp_layers_block_type"):
             if config.get(key) is not None:
                 config[key] = [aliases.get(block, block) for block in config[key]]
-        (llm_backbone_dir / "config.json").write_text(json.dumps(config, indent=2) + "\n")
+    config_path.write_text(json.dumps(config, indent=2) + "\n")
 
 
 def _detect_vllm_architecture(model_cfg: dict) -> tuple[str, int]:
@@ -573,17 +608,33 @@ def prepare_for_vllm(output_dir: str, model_cfg: dict) -> None:
 def _try_prepare_for_vllm(output_dir: str, model_cfg: dict) -> None:
     """Run vLLM prep; on ``ValueError``, warn and keep the HF-only output.
 
-    Backward compat for callers that never needed vLLM (e.g., NeMo SALM).
+    Backward compat for exports that are not vLLM targets (e.g., Duplex models
+    without ``audio_locator_tag``). vLLM prep also writes the root tokenizer.
+    A SALM-style export (with ``audio_locator_tag``) that bundles an
+    ``llm_backbone`` config and names no explicit ``tokenizer_path`` loads its
+    tokenizer from the export itself, so a failure there is re-raised instead
+    of leaving an unloadable checkpoint.
+
+    Raises:
+        RuntimeError: If prep fails for a SALM-style export that has a bundled
+            backbone config, no tokenizer, and no explicit ``tokenizer_path``.
     """
     from nemo.utils import logging as LOG
 
     try:
         prepare_for_vllm(output_dir, model_cfg)
     except ValueError as e:
+        output_dir = Path(output_dir)
+        is_salm_export = bool(model_cfg.get("audio_locator_tag"))
+        has_backbone_config = (output_dir / LLM_BACKBONE_DIR / "config.json").exists()
+        has_tokenizer = (output_dir / "tokenizer_config.json").exists() or model_cfg.get("tokenizer_path")
+        if is_salm_export and has_backbone_config and not has_tokenizer:
+            raise RuntimeError(
+                f"vLLM prep failed for the export in {output_dir}, so no tokenizer was written and the "
+                f"checkpoint cannot be loaded by NeMo SALM, HF, or vLLM: {e}"
+            ) from e
         LOG.warning(
-            "Checkpoint saved as HF-only; vLLM prep skipped: %s. "
-            "The checkpoint is still loadable by NeMo SALM and plain HF, but "
-            "is NOT vLLM-ready until prep succeeds.",
+            "Checkpoint saved as HF-only; vLLM prep skipped: %s. The checkpoint is NOT vLLM-ready until prep succeeds.",
             e,
         )
 
@@ -650,14 +701,8 @@ def main(cfg: HfExportConfig) -> None:
     _is_torchrun = "RANK" in os.environ
     if _is_torchrun and dist.is_available() and not dist.is_initialized():
         dist.init_process_group(backend="nccl")
-    is_distributed = (
-        _is_torchrun
-        and Path(cfg.ckpt_path).is_dir()
-        and _uses_automodel_parallel(strategy_cfg)
-        and dist.get_world_size() > 1
-    )
-
-    if is_distributed:
+    automodel_dcp = _is_torchrun and Path(cfg.ckpt_path).is_dir() and _uses_automodel_parallel(strategy_cfg)
+    if automodel_dcp and dist.get_world_size() > 1:
         strategy = setup_distributed_from_config(strategy_cfg)
 
         # Don't call configure_model() inside __init__ — we set the distributed setup first.
@@ -675,19 +720,23 @@ def main(cfg: HfExportConfig) -> None:
             _try_prepare_for_vllm(cfg.output_dir, model_cfg)
 
         dist.barrier()
-        dist.destroy_process_group()
     else:
         model_cfg["init_configure_model"] = True
         model_cfg["pretrained_weights"] = False
         model = cls(model_cfg)
         load_checkpoint(model, cfg.ckpt_path, cfg.checkpoint_format)
-        if cfg.checkpoint_format == "nemo_rl":
+        # A single rank loads the full model without reconstructing the training mesh.
+        # It still needs the dtype-aware serializer to preserve protected FP32 weights.
+        if automodel_dcp or cfg.checkpoint_format == "nemo_rl":
             save_hf_checkpoint(model, consolidate_state_dict(model), cfg)
         else:
             model = cast_model_for_export(model, cfg.dtype)
             model.save_pretrained(cfg.output_dir, config=_hf_export_config(model, cfg.dtype))
             save_llm_backbone_config(model, cfg.output_dir)
         _try_prepare_for_vllm(cfg.output_dir, model_cfg)
+
+    if automodel_dcp:
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":

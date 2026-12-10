@@ -28,17 +28,15 @@ from torch import Tensor
 
 from nemo.collections.asr.inference.model_wrappers.asr_inference_wrapper import ASRInferenceWrapper
 from nemo.collections.asr.inference.pipelines.pipeline_interface import PipelineInterface
-from nemo.collections.asr.inference.streaming.buffering.audio_bufferer import BatchedAudioBufferer
 from nemo.collections.asr.inference.streaming.buffering.cache_feature_bufferer import BatchedCacheFeatureBufferer
-from nemo.collections.asr.inference.streaming.buffering.feature_bufferer import BatchedFeatureBufferer
-from nemo.collections.asr.inference.streaming.framing.multi_stream import ContinuousBatchedRequestStreamer
-from nemo.collections.asr.inference.streaming.framing.request import FeatureBuffer, Frame, Request
+from nemo.collections.asr.inference.streaming.buffering.stacked_audio_bufferer import StackedAudioBufferer
+from nemo.collections.asr.inference.streaming.framing.multi_stream import ContinuousBatchedFrameStreamer
+from nemo.collections.asr.inference.streaming.framing.request import Frame
 from nemo.collections.asr.inference.streaming.framing.request_options import ASRRequestOptions
 from nemo.collections.asr.inference.streaming.state.state import StreamingState
 from nemo.collections.asr.inference.streaming.text.text_processing import StreamingTextProcessor
 from nemo.collections.asr.inference.utils.bpe_decoder import BPEDecoder
 from nemo.collections.asr.inference.utils.context_manager import CacheAwareContextManager
-from nemo.collections.asr.inference.utils.enums import RequestType
 from nemo.collections.asr.inference.utils.pipeline_utils import (
     check_existance_of_required_attributes,
     get_leading_punctuation_regex_pattern,
@@ -77,12 +75,12 @@ class TranscribeStepOutput:
     current_step_translation: str = ""
 
     @classmethod
-    def from_state(cls, state: StreamingState, request: Request, sep: str = ' ') -> 'TranscribeStepOutput':
+    def from_state(cls, state: StreamingState, request: Frame, sep: str = ' ') -> 'TranscribeStepOutput':
         """
         Create a TranscribeStepOutput from a StreamingState
         Args:
             state (StreamingState): The state to create the output from.
-            request (Request): The request to create the output from.
+            request (Frame): The request to create the output from.
             sep (str): The separator for the text postprocessor.
         Returns:
             TranscribeStepOutput: The output for the step.
@@ -140,9 +138,13 @@ class BasePipeline(PipelineInterface):
         return [self.get_state(stream_id) for stream_id in stream_ids]
 
     def delete_state(self, stream_id: int) -> None:
-        """Delete the state from the state pool."""
+        """Delete the state of the stream and release its buffer."""
         if stream_id in self._state_pool:
             del self._state_pool[stream_id]
+        # a stream that ends without a last frame still holds its buffer
+        bufferer = getattr(self, 'bufferer', None)
+        if bufferer is not None:
+            bufferer.rm_stream(stream_id)
 
     def delete_states(self, stream_ids: Iterable[int]) -> None:
         """Delete states for a list of stream IDs."""
@@ -174,12 +176,7 @@ class BasePipeline(PipelineInterface):
         pass
 
     @abstractmethod
-    def transcribe_step_for_feature_buffers(self, fbuffers: list[FeatureBuffer]) -> None:
-        """Transcribe a step for feature buffers"""
-        pass
-
-    @abstractmethod
-    def get_request_generator(self) -> ContinuousBatchedRequestStreamer:
+    def get_request_generator(self) -> ContinuousBatchedFrameStreamer:
         """Return the request generator."""
         pass
 
@@ -258,11 +255,11 @@ class BasePipeline(PipelineInterface):
             lcp = os.path.commonprefix([prev_prefix, new_prefix])
             step_output.current_step_translation = new_prefix[len(lcp) :]
 
-    def transcribe_step(self, requests: list[Request]) -> list[TranscribeStepOutput]:
+    def transcribe_step(self, requests: list[Frame]) -> list[TranscribeStepOutput]:
         """
         Transcribe step
         Args:
-            requests (list[Request]): List of Request objects.
+            requests (list[Frame]): List of Frame objects.
         Returns:
             list[TranscribeStepOutput]: List of TranscribeStepOutput objects.
         """
@@ -274,13 +271,8 @@ class BasePipeline(PipelineInterface):
                 self.init_state(request.stream_id, request.options)
             states.append(self.get_state(request.stream_id))
 
-        # Perform the transcribe step for the frames or feature buffers
-        if isinstance(requests[0], Frame):
-            self.transcribe_step_for_frames(frames=requests)
-        elif isinstance(requests[0], FeatureBuffer):
-            self.transcribe_step_for_feature_buffers(fbuffers=requests)
-        else:
-            raise ValueError(f"Invalid request type: {type(requests[0])}")
+        # Perform the transcribe step for the frames
+        self.transcribe_step_for_frames(frames=requests)
 
         # Create current step output for each request
         outputs = []
@@ -326,12 +318,12 @@ class BasePipeline(PipelineInterface):
         self.model_stride_in_milliseconds = asr_model.get_model_stride(in_milliseconds=True)
 
     def update_partial_transcript(
-        self, requests: list[Request], tokenizer: TokenizerSpec, leading_regex_pattern: str
+        self, requests: list[Frame], tokenizer: TokenizerSpec, leading_regex_pattern: str
     ) -> None:
         """
         Update partial and current step transcripts from the state.
         Args:
-            requests (list[Request]): List of Request objects.
+            requests (list[Frame]): List of Frame objects.
             tokenizer (TokenizerSpec): Used to convert tokens into text
             leading_regex_pattern (str): Regex pattern for the punctuation marks.
         """
@@ -424,30 +416,40 @@ class BasePipeline(PipelineInterface):
         """Initialize the bufferer."""
         check_existance_of_required_attributes(
             self,
-            [
-                'request_type',
-                'sample_rate',
-                'buffer_size_in_secs',
-                'preprocessor_config',
-                'device',
-            ],
+            ['sample_rate', 'buffer_size_in_secs', 'device', 'batch_size'],
+        )
+        self.bufferer = StackedAudioBufferer(
+            sample_rate=self.sample_rate,
+            buffer_size_in_secs=self.buffer_size_in_secs,
+            device=self.device,
+            num_slots=self.batch_size,
         )
 
-        if self.request_type is RequestType.FEATURE_BUFFER:
-            # Feature buffering: It will be used when the input is feature buffers
-            self.bufferer = BatchedFeatureBufferer(
-                sample_rate=self.sample_rate,
-                buffer_size_in_secs=self.buffer_size_in_secs,
-                preprocessor_cfg=self.preprocessor_config,
-                device=self.device,
-            )
-        elif self.request_type is RequestType.FRAME:
-            # Audio buffering: It will be used when the input is audio frames
-            self.bufferer = BatchedAudioBufferer(
-                sample_rate=self.sample_rate, buffer_size_in_secs=self.buffer_size_in_secs
-            )
-        else:
-            raise ValueError(f"Unknown request type: {self.request_type}")
+    def align_buffers_for_preprocessing(
+        self, frames: list[Frame], raw_signals: Tensor, left_paddings: Tensor
+    ) -> tuple[Tensor, Tensor]:
+        """
+        Get the audio buffers and their valid lengths as the preprocessor expects them.
+        With right padding, every buffer is rolled to the left by its left padding, so the audio starts at sample 0.
+        Args:
+            frames: (list[Frame]) Frames of the buffers.
+            raw_signals: (Tensor) Audio buffers, [batch, buffer_size].
+            left_paddings: (Tensor) Left paddings of the audio buffers, [batch].
+        Returns:
+            (tuple[Tensor, Tensor]) Audio buffers [batch, buffer_size] and their valid lengths [batch].
+        """
+        buffer_len = raw_signals.size(1)
+        # Only final frames have right padding
+        right_paddings = torch.tensor(
+            [frame.size - frame.valid_size for frame in frames], device=raw_signals.device
+        ).clamp(min=0)
+        buffer_lens = buffer_len - right_paddings
+        if self.right_padding:
+            # Padding at the beginning of the buffer degrades the accuracy
+            positions = torch.arange(buffer_len, device=raw_signals.device) + left_paddings.unsqueeze(1)
+            raw_signals = raw_signals.gather(1, positions % buffer_len)
+            buffer_lens = buffer_lens - left_paddings
+        return raw_signals, buffer_lens
 
     def init_bufferer_for_cache_aware_streaming(self) -> None:
         """Initialize the bufferer for cache-aware streaming."""

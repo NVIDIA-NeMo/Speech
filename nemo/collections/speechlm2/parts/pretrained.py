@@ -359,6 +359,7 @@ def setup_independent_speaker_encoder(model: torch.nn.Module):
         asr_chunk_size_seconds=cfg.get("asr_chunk_size_seconds", None),
         auxiliary_chunk_size_seconds=cfg.get("chunk_size_seconds", None),
         freeze_auxiliary=cfg.get("frozen", True),
+        allow_padded_fallback=cfg.get("allow_padded_fallback", False),
     )
     dual.auxiliary_encoder_config = OmegaConf.to_container(speaker_config, resolve=True)
 
@@ -879,8 +880,18 @@ def init_from_training_checkpoint(model: torch.nn.Module, checkpoint_path: str):
         # Wrapping with the same structure lets DCP match keys correctly.
         # Optimizer states and other trainer state are ignored automatically
         # because we only provide the model's state_dict.
+        from nemo.collections.speechlm2.parts.parallel import (
+            _size_transformer_engine_extra_state_like_checkpoint,
+            _transformer_engine_extra_state_keys,
+        )
+
         state_dict = {"state_dict": model.state_dict()}
+        # A fresh model has no FP8 metadata yet, so its Transformer Engine targets are resized to the saved bytes.
+        te_keys = _transformer_engine_extra_state_keys(model)
         with python313_pathlib_pickle_compat():
+            if te_keys:
+                metadata = dcp.FileSystemReader(str(checkpoint_path)).read_metadata()
+                _size_transformer_engine_extra_state_like_checkpoint(state_dict["state_dict"], te_keys, metadata)
             dcp.load(state_dict, checkpoint_id=str(checkpoint_path))
         model.load_state_dict(state_dict["state_dict"])
         logging.info(f"Loaded distributed checkpoint from {checkpoint_path}")

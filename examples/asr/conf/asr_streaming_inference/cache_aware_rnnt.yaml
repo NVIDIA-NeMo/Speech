@@ -8,6 +8,10 @@ asr:
   compute_dtype: bfloat16                                               # Compute precision: 'bfloat16' for Ampere+, 'float16' for older GPUs, or 'float32'               
   use_amp: false                                                         # Enable Automatic Mixed Precision
   use_cuda_graphs: false                                                 # Enable CUDA graphs for cache-aware encoder streaming steps; requires use_amp=false
+  compile_encoder: false                       # Compile the encoder with torch.compile (slow first calls, so warm up)
+  compile_cache_dir: null                      # Directory to store and reuse compiled artifacts, requires compile_encoder
+  compile_kwargs:                              # Keyword arguments for torch.compile, used when compile_encoder is true
+    dynamic: true                              # Compile once for every batch size; the batch shrinks as streams end
   decoding:
     strategy: "greedy_batch"
     preserve_alignments: false
@@ -132,7 +136,6 @@ streaming:
   use_cache: true                             # Whether to use cache for streaming
   use_feat_cache: true                        # Whether to cache mel-spec features, set false to re-calculate all mel-spec features in audio buffer
   chunk_size_in_secs: null                    # Amount of audio to load for each streaming step, e.g., 0.08s for FastConformer. Set to `null` for using default size equal to 1+lookahead frames.
-  request_type: frame                         # Type of request: frame or feature_buffer
   flush_size_in_secs: 0.0                     # Silence appended per stream so the decoder can flush its tail; 0.0 appends none
   num_slots: 256                             # Number of slots in the context manager: must be >= batch_size
 

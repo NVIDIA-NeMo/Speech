@@ -24,7 +24,11 @@ from torch import nn
 from nemo.collections.asr.modules.transformer_encoder_utils import _apply_packed_rope
 from nemo.collections.asr.parts.submodules.broadcast_dropout import BroadcastDropout
 from nemo.collections.asr.parts.submodules.multi_head_attention import RotaryPositionalEncoding
-from nemo.collections.asr.parts.submodules.packed_attention import PackedAttentionContext, packed_cross_attention
+from nemo.collections.asr.parts.submodules.packed_attention import (
+    PackedAttentionContext,
+    packed_attention,
+    packed_cross_attention,
+)
 from nemo.collections.common.parts import form_attention_mask
 from nemo.collections.common.parts.utils import build_activation
 
@@ -333,6 +337,8 @@ class MultiHeadAttention(nn.Module):
     ) -> tuple[torch.Tensor, dict]:
         """Attention over token-flat queries and keys with explicit sequence boundaries instead of masks.
 
+        Every form runs in any floating-point dtype on CUDA (see ``packed_attention`` and ``packed_cross_attention``).
+
         Args:
             queries: shape ``(Q_total, hidden_size)``.
             keys: shape ``(K_total, hidden_size)``, packed in the same sequence order as the queries.
@@ -346,7 +352,19 @@ class MultiHeadAttention(nn.Module):
             The output states, shape ``(Q_total, hidden_size)``, and an empty ``extra_output``:
             the attention weights that the padded forward returns with ``return_xatt_scores``
             are not formed by the fused kernels.
+
+        Raises:
+            ValueError: for queries, keys or values whose rows differ from the tokens of their contexts.
         """
+        if queries.shape[0] != query_context.total_tokens:
+            raise ValueError(
+                f"q has {queries.shape[0]} rows, query_context describes {query_context.total_tokens} tokens."
+            )
+        if keys.shape[0] != key_context.total_tokens or values.shape[0] != key_context.total_tokens:
+            raise ValueError(
+                f"k and v have {keys.shape[0]} and {values.shape[0]} rows, "
+                f"key_context describes {key_context.total_tokens} tokens."
+            )
         heads, head_size = self.num_attention_heads, self.attn_head_size
         query = self.query_net(queries).view(-1, heads, head_size)
         key = self.key_net(keys).view(-1, heads, head_size)
@@ -356,15 +374,15 @@ class MultiHeadAttention(nn.Module):
                 raise NotImplementedError("The rotary position embedding applies to self-attention only.")
             self.rotary_pos_enc.extend_pe(query_context.max_seqlen, key.device, key.dtype)
             query, key = _apply_packed_rope(self.rotary_pos_enc, query, key, query_context.position_ids)
-        context = packed_cross_attention(
-            query,
-            key,
-            value,
-            query_context,
-            key_context,
-            causal=causal,
-            dropout_p=self.attn_dropout.p if self.training else 0.0,
-        )
+        dropout_p = self.attn_dropout.p if self.training else 0.0
+        if query_context is key_context and not causal:
+            # pre-scaled like the padded forward, so that half-precision scores stay finite on every backend
+            root = self.attn_scale
+            context = packed_attention(query / root, key / root, value, query_context, dropout_p=dropout_p, scale=1.0)
+        else:
+            context = packed_cross_attention(
+                query, key, value, query_context, key_context, causal=causal, dropout_p=dropout_p
+            )
         output_states = self.out_projection(context.reshape(-1, heads * head_size))
         return _apply_dropout(self.layer_dropout, output_states, query_context), {}
 
@@ -438,7 +456,7 @@ class GatedPositionWiseFF(nn.Module):
         hidden_act: activation of the first half, a module or its name in the activation registry; default ``swish``
         gate_act: activation of the second half; default ``identity``
         use_bias: bias in both projections; default False, as the gated variants are usually trained
-        ffn_hidden_dropout: probability of dropout applied to the gated product, before the second projection
+        hidden_dropout: probability of dropout applied to the gated intermediate representation; default 0
         dropout_broadcast: one mask per sequence, shared over time, for both dropouts, see ``BroadcastDropout``
     """
 
@@ -450,13 +468,13 @@ class GatedPositionWiseFF(nn.Module):
         hidden_act: nn.Module | str = "swish",
         gate_act: nn.Module | str = "identity",
         use_bias: bool = False,
-        ffn_hidden_dropout: float = 0.0,
+        hidden_dropout: float = 0.0,
         dropout_broadcast: bool = False,
     ):
         super().__init__()
         self.dense_in = nn.Linear(hidden_size, 2 * inner_size, bias=use_bias)
         self.dense_out = nn.Linear(inner_size, hidden_size, bias=use_bias)
-        self.hidden_dropout = _dropout(ffn_hidden_dropout, dropout_broadcast)
+        self.hidden_dropout = _dropout(hidden_dropout, dropout_broadcast)
         self.layer_dropout = _dropout(ffn_dropout, dropout_broadcast)
         self.act_fn = build_activation(hidden_act)
         self.gate_act_fn = build_activation(gate_act)

@@ -22,19 +22,69 @@ from __future__ import annotations
 
 import threading
 from types import MethodType
+from typing import TYPE_CHECKING, Any
 
 import torch
+from easymagpie_vllm_omni.connector_lifecycle import install_committed_token_dedup
+from easymagpie_vllm_omni.stream_policy import end_stream_at_terminal_stop, is_late_stream_input
+from vllm.logger import init_logger
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARAsyncScheduler
 from vllm_omni.core.sched.omni_generation_scheduler import OmniGenerationScheduler
 from vllm_omni.distributed.omni_connectors.transfer_adapter.chunk_transfer_adapter import OmniChunkTransferAdapter
+from vllm_omni.engine.serialization import deserialize_additional_information
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+logger = init_logger(__name__)
 
 
 class EasyMagpieARAsyncScheduler(OmniARAsyncScheduler):
-    """Keep incremental EasyMagpie prompts schedulable between segments."""
+    """Keep incremental EasyMagpie prompts schedulable between segments and end utterance streams at acoustic EOS."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        if self.chunk_transfer_adapter is not None:
+            install_committed_token_dedup(self.chunk_transfer_adapter)
+
+    def add_request(self, request: Request) -> None:
+        """Admit a request or apply its next streaming update.
+
+        Args:
+            request: Incoming engine request.
+        """
+        if self.vllm_config.model_config.stage_id == 0:
+            live = request.request_id in self.requests
+            if is_late_stream_input(request, live=live):
+                logger.info(
+                    "Dropping late input for finished stream %s (resumable=%s)", request.request_id, request.resumable
+                )
+                return
+            if not live and request.resumable:
+                # Incremental text_token input streams one utterance, which acoustic
+                # EOS ends; complete-text dialogue replies pause after each EOS.
+                info = deserialize_additional_information(request.additional_information)
+                request._easymagpie_text_stream = "text_token" in info
+        super().add_request(request)
+
+    def _handle_stopped_request(self, request: Request) -> bool:
+        # Acoustic EOS of an incremental text stream ends the session; see stream_policy.
+        # A segment limit, or the EOS of a dialogue reply, still waits for more input.
+        end_stream_at_terminal_stop(request, eos_ends_stream=getattr(request, "_easymagpie_text_stream", False))
+        return super()._handle_stopped_request(request)
 
     def _update_request_as_session(self, session: Request, update: StreamingUpdate) -> None:
+        # vLLM keeps the computed output tokens of a session as prompt and drops the last sampled one, which was
+        # never fed back. A session preempted while the step ending its segment was in flight has computed nothing,
+        # so vLLM would drop its whole history. Keep what an unpreempted pause keeps, then recompute it all from
+        # position 0, as any preempted request is.
+        recompute = session.num_computed_tokens == 0 and session.num_tokens > session.num_prompt_tokens
+        if recompute:
+            session.num_computed_tokens = session.num_tokens - 1
         super()._update_request_as_session(session, update)
+        if recompute:
+            session.num_computed_tokens = 0
         if update.additional_information is not None:
             session.additional_information = update.additional_information
 
@@ -46,6 +96,21 @@ class EasyMagpieARAsyncScheduler(OmniARAsyncScheduler):
         # prompt cache hit (see Scheduler._update_waiting_for_remote_kv).
         if session.num_computed_tokens >= session.num_tokens:
             session.num_computed_tokens = session.num_tokens - 1
+
+    def _enqueue_waiting_request(self, request: Request) -> None:
+        """Queue a request for admission once, even if a preemption already queued it.
+
+        A session preempted while the step ending its segment is in flight is queued by the preemption and again
+        when that step's result pauses or resumes it; a second entry makes the next schedule fail.
+
+        Args:
+            request: Request to queue for admission.
+        """
+        if request.resumable and (request in self.waiting or request in self.kv_holding_waiting):
+            if self._is_blocked_waiting_status(request.status):
+                self.deferred_waiting.add(request)
+            return
+        super()._enqueue_waiting_request(request)
 
 
 def _codec_payload_frames(info, num_quantizers: int) -> int:
@@ -131,12 +196,72 @@ class EasyMagpieCodecScheduler(OmniGenerationScheduler):
         adapter._commit_received_chunk = MethodType(_commit_native_codec_chunk, adapter)
         self._easymagpie_reset_on_update: set[str] = set()
 
+    @property
+    def _pending_terminal(self) -> set[str]:
+        """Streams freed at their connector terminal whose final input update has not arrived."""
+        return self.__dict__.setdefault("_easymagpie_pending_terminal", set())
+
     def add_request(self, request: Request) -> None:
-        # The terminal text update also prewarms Stage 1. Wait for the
-        # connector's terminal chunk so queued audio can drain first.
-        if not request.resumable and request.request_id in self.requests:
+        """Admit a request or apply its next streaming update.
+
+        Args:
+            request: Incoming engine request.
+        """
+        if request.request_id in self._pending_terminal:
+            # The connector terminal can overtake downstream prewarm submission.
+            # Ignore remaining prewarms until the input iterator's final update;
+            # they cannot start another codec stream with the same identity.
+            if not request.resumable:
+                self._pending_terminal.discard(request.request_id)
+            return
+        session = self.requests.get(request.request_id)
+        if session is not None and not request.resumable:
+            # The terminal text update also prewarms Stage 1. Wait for the
+            # connector's terminal chunk so queued audio can drain first.
+            session._easymagpie_terminal_prewarm_seen = True
             return
         super().add_request(request)
+
+    def _free_request(
+        self, request: Request, delay_free_blocks: bool = False
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """Free a codec request and remember a stream whose final input update is still to come.
+
+        Args:
+            request: Finished codec request.
+            delay_free_blocks: Whether cache blocks must remain reserved after completion.
+
+        Returns:
+            The base scheduler's result.
+        """
+        if (
+            getattr(request, "streaming_queue", None) is not None
+            and request.status == RequestStatus.FINISHED_STOPPED
+            and not getattr(request, "_easymagpie_terminal_prewarm_seen", False)
+        ):
+            self._pending_terminal.add(request.request_id)
+        return super()._free_request(request, delay_free_blocks)
+
+    def finish_requests(
+        self, request_ids: str | Iterable[str] | None, finished_status: RequestStatus
+    ) -> list[Request]:
+        """Finish selected requests and forget their pending final input updates.
+
+        Args:
+            request_ids: Request identities to finish, or None for all requests.
+            finished_status: Terminal status applied to the selected requests.
+
+        Returns:
+            The base scheduler's result.
+        """
+        if request_ids is None:
+            self._pending_terminal.clear()
+        elif isinstance(request_ids, str):
+            self._pending_terminal.discard(request_ids)
+        else:
+            request_ids = tuple(request_ids)
+            self._pending_terminal.difference_update(request_ids)
+        return super().finish_requests(request_ids, finished_status)
 
     def _update_request_as_session(self, session: Request, update: StreamingUpdate) -> None:
         """Resume a text chunk, or reset Stage 1 for a new dialogue reply.

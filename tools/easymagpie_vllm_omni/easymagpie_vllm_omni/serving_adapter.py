@@ -23,6 +23,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable
 
+from easymagpie_vllm_omni.cfg import AcousticSamplingSettings, validate_cfg_capability
 from easymagpie_vllm_omni.config import EasyMagpieOmniArch
 from easymagpie_vllm_omni.tokenizer import EasyMagpieTextTokenizer
 
@@ -31,12 +32,13 @@ logger = logging.getLogger(__name__)
 MODEL_TYPE = "easymagpie"
 _TALKER_STAGE = "easymagpie"
 _TALKER_ARCH = "EasyMagpieTTSForConditionalGeneration"
+_CFG_SCHEDULER = "easymagpie_vllm_omni.cfg_scheduler.EasyMagpieCFGScheduler"
+_ASYNC_CFG_SCHEDULER = "easymagpie_vllm_omni.cfg_async_scheduler.EasyMagpieCFGAsyncScheduler"
 _SERVING_MODULE = "vllm_omni.entrypoints.openai.serving_speech"
 
 _DEFAULT_SPEAKER = "eng"
 _DEFAULT_CONTEXT_TEXT = "[EN]"
-_DEFAULT_TEMPERATURE = 0.7
-_DEFAULT_TOP_K = 80
+_DEFAULT_TOP_K = AcousticSamplingSettings.top_k
 
 # Legacy checkpoints use the last-but-one text-vocab row for EOS. Converted
 # multiturn checkpoints pin the actual ID explicitly in ``config.json``.
@@ -116,6 +118,25 @@ def _build_adapter_cls() -> type:
             self._prompt_len_cache[speaker_id] = plen
             return plen
 
+        def _request_prompt_len(self, speaker_id: str, context_text: str | None) -> int:
+            """Known-speaker conditioning rows for the request's context text.
+
+            Args:
+                speaker_id: Registered speaker.
+                context_text: Request context text; empty or missing uses the default context.
+
+            Returns:
+                Number of conditioning prompt rows.
+            """
+            prompt_len = self._prompt_len(speaker_id)
+            if context_text and context_text != _DEFAULT_CONTEXT_TEXT:
+                prompt_len += self._context_len(context_text) - self._context_len(_DEFAULT_CONTEXT_TEXT)
+            return prompt_len
+
+        def _context_len(self, context_text: str | None) -> int:
+            """Number of context-text tokens; empty or missing text uses the default context."""
+            return len(self._tokenize()(context_text or _DEFAULT_CONTEXT_TEXT))
+
         def _model_config(self) -> dict[str, Any]:
             if self._model_config_cache is None:
                 path = Path(self._model_path()) / "config.json"
@@ -146,6 +167,10 @@ def _build_adapter_cls() -> type:
             extra = request.extra_params
             if extra is not None and not isinstance(extra, dict):
                 return "extra_params must be a JSON object/dict"
+            try:
+                self._acoustic_info(request)
+            except ValueError as error:
+                return str(error)
             ref_audio = request.ref_audio
             if ref_audio is None:
                 return None
@@ -170,8 +195,13 @@ def _build_adapter_cls() -> type:
         ) -> "PreparedRequest":
             del sampling_params_list, has_inline_ref_audio
             extra = request.extra_params or {}
-            top_k = extra.get("top_k", extra.get("topk", _DEFAULT_TOP_K))
-            if top_k != _DEFAULT_TOP_K and self._arch().acoustic_predictor_type == "acoustic_codes_predictor":
+            acoustic_info = self._acoustic_info(request)
+            if (
+                acoustic_info.get("top_k", _DEFAULT_TOP_K) != _DEFAULT_TOP_K
+                and not self._uses_cfg_scheduler()
+                and self._arch().acoustic_predictor_type == "acoustic_codes_predictor"
+            ):
+                # Only the CFG profiles stage acoustic sampling settings per request.
                 raise ValueError(f"Can't set top_k per request for EasyMagpie v2 (fixed at {_DEFAULT_TOP_K}).")
             context_text = extra.get("context_text") or _DEFAULT_CONTEXT_TEXT
             text_eos_id, text_prefill_num = self._text_stream_metadata()
@@ -184,18 +214,15 @@ def _build_adapter_cls() -> type:
                     "text_tokens": text_tokens,
                     "prefill_text_tokens": text_tokens[:text_prefill_num],
                     "text_prefill_num": text_prefill_num,
-                    "temperature": float(extra.get("temperature", _DEFAULT_TEMPERATURE)),
-                    "top_k": int(extra.get("top_k", _DEFAULT_TOP_K)),
+                    **acoustic_info,
                 },
             }
             ref_audio = request.ref_audio
             if ref_audio is None:
                 speaker_id = (request.voice or _DEFAULT_SPEAKER).strip()
-                prompt_len = self._prompt_len(speaker_id)
-                if context_text != _DEFAULT_CONTEXT_TEXT:
-                    tokenize = self._tokenize()
-                    prompt_len += len(tokenize(context_text)) - len(tokenize(_DEFAULT_CONTEXT_TEXT))
-                prompt["prompt_token_ids"] = [0] * (prompt_len + text_prefill_num)
+                prompt["prompt_token_ids"] = [0] * (
+                    self._request_prompt_len(speaker_id, context_text) + text_prefill_num
+                )
                 prompt["additional_information"]["speaker_id"] = speaker_id
                 return PreparedRequest(prompt=prompt, tts_params={}, model_type=MODEL_TYPE)
 
@@ -206,7 +233,7 @@ def _build_adapter_cls() -> type:
                 raise ValueError(
                     f"EasyMagpie reference audio must be {arch.codec_input_sample_rate} Hz; received {sample_rate} Hz"
                 )
-            context_len = len(self._tokenize()(context_text))
+            context_len = self._context_len(context_text)
             task_len = int(arch.num_task_embeddings > 0)
             prompt["prompt_token_ids"] = (
                 [0] * task_len + [arch.audio_input_token_id] + [0] * context_len + [0] * text_prefill_num
@@ -230,6 +257,11 @@ def _build_adapter_cls() -> type:
 
         def build_streaming_spec(self, request: OpenAICreateSpeechRequest) -> EasyMagpieStreamingSpec:
             """Build the speaker prefill and tokenizer metadata without complete text."""
+            acoustic_info = self._acoustic_info(request)
+            if request.ref_audio is not None:
+                raise ValueError("Incremental EasyMagpie input requires a registered speaker, not ref_audio")
+            if self._uses_cfg_scheduler():
+                acoustic_info["max_stream_tokens"] = request.max_new_tokens or 2048
             speaker_id = (request.voice or _DEFAULT_SPEAKER).strip()
             model_path = Path(self._model_path())
             text_eos_id, text_prefill_num = self._text_stream_metadata()
@@ -240,13 +272,13 @@ def _build_adapter_cls() -> type:
                 codec_config = json.loads(codec_config_path.read_text())
                 sample_rate = int(codec_config.get("output_sample_rate", sample_rate))
 
+            context_text = (request.extra_params or {}).get("context_text", _DEFAULT_CONTEXT_TEXT)
             return EasyMagpieStreamingSpec(
                 prefill_prompt={
-                    "prompt_token_ids": [0] * (self._prompt_len(speaker_id) + text_prefill_num),
+                    "prompt_token_ids": [0] * (self._request_prompt_len(speaker_id, context_text) + text_prefill_num),
                     "additional_information": {
-                        "context_text": _DEFAULT_CONTEXT_TEXT,
-                        "temperature": _DEFAULT_TEMPERATURE,
-                        "top_k": _DEFAULT_TOP_K,
+                        "context_text": context_text,
+                        **acoustic_info,
                         "speaker_id": speaker_id,
                         "text_prefill_num": text_prefill_num,
                     },
@@ -256,6 +288,58 @@ def _build_adapter_cls() -> type:
                 sample_rate=sample_rate,
                 text_prefill_num=text_prefill_num,
             )
+
+        def _talker_args(self) -> Any:
+            """Return the engine arguments of the talker stage.
+
+            Returns:
+                Talker stage engine arguments, or None if no talker stage is configured.
+            """
+            engine = getattr(self.ctx, "engine_client", None)
+            for stage in getattr(engine, "stage_configs", None) or []:
+                args = getattr(stage, "engine_args", None)
+                if getattr(args, "model_stage", None) == _TALKER_STAGE:
+                    return args
+            return None
+
+        def _uses_cfg_scheduler(self) -> bool:
+            return getattr(self._talker_args(), "scheduler_cls", None) in (_CFG_SCHEDULER, _ASYNC_CFG_SCHEDULER)
+
+        def _acoustic_info(self, request: OpenAICreateSpeechRequest) -> dict[str, Any]:
+            """Validate acoustic request settings and the converted CFG artifact contract.
+
+            Args:
+                request: Incoming engine request.
+
+            Returns:
+                Validated acoustic settings and the configured stream history bound when required.
+
+            Raises:
+                ValueError: If acoustic options, speaker input, pipeline selection, or CFG metadata are invalid.
+            """
+            extra = request.extra_params or {}
+            settings = AcousticSamplingSettings.from_info(extra)
+            if request.ref_audio is not None and (settings.use_cfg or self._uses_cfg_scheduler()):
+                raise ValueError("The V2 CFG pipeline requires a registered speaker with a precomputed embedding")
+            if settings.use_cfg:
+                if not self._uses_cfg_scheduler():
+                    raise ValueError("CFG requires the easymagpie_cfg or easymagpie_cfg_async pipeline")
+                config = self._model_config()
+                capability = config.get("cfg_capability")
+                if capability is None:
+                    raise ValueError("CFG requires capability metadata; reconvert the NeMo checkpoint")
+                validate_cfg_capability(
+                    capability,
+                    predictor_type=config.get("acoustic_predictor_type", "local_transformer"),
+                    token_id=config.get("cfg_unk_token_id"),
+                    text_vocab_size=config.get("text_vocab_size"),
+                )
+            info = {"temperature": settings.temperature, "top_k": settings.top_k}
+            if "use_cfg" in extra or settings.use_cfg:
+                info["use_cfg"] = settings.use_cfg
+            if "cfg_scale" in extra or settings.use_cfg:
+                info["cfg_scale"] = settings.cfg_scale
+            return info
 
     return EasyMagpieTTSAdapter
 
@@ -277,17 +361,17 @@ def _patch_streaming_handler() -> None:
 
 
 def apply_serving_patches(force: bool = False) -> None:
-    """Install speech support in the API-server process."""
+    """Install speech support in the API-server process.
+
+    An install failure propagates: the server must not start without the EasyMagpie speech endpoints.
+    """
     import sys
 
     if not force and _SERVING_MODULE not in sys.modules:
         return
-    try:
-        _register_adapter()
-        _patch_streaming_handler()
-        logger.info(
-            "EasyMagpie: /v1/audio/speech and /v1/audio/speech/stream serving registered (model_type=%r).",
-            MODEL_TYPE,
-        )
-    except Exception:  # never let a serving-layer change break model/pipeline loading
-        logger.exception("EasyMagpie: failed to install /v1/audio/speech serving support.")
+    _register_adapter()
+    _patch_streaming_handler()
+    logger.info(
+        "EasyMagpie: /v1/audio/speech and /v1/audio/speech/stream serving registered (model_type=%r).",
+        MODEL_TYPE,
+    )

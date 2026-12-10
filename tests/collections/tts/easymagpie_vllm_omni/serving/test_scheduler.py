@@ -15,8 +15,12 @@
 """Tests for the EasyMagpie streaming schedulers."""
 from __future__ import annotations
 
+import threading
+from collections import deque
+from collections.abc import Iterable
 from threading import Lock
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -354,3 +358,273 @@ def test_native_codec_segment_resume_stays_on_cached_request_path(status, queue_
     assert session.num_computed_tokens == 6
     assert scheduler.num_waiting_for_streaming_input == 0
     assert scheduler.chunk_transfer_adapter.segment_finished_requests == set()
+
+
+@pytest.mark.parametrize("queue", [(), ("update",), ("update", None)])
+def test_acoustic_eos_ends_incremental_text_stream_and_drops_queued_input(
+    monkeypatch: pytest.MonkeyPatch,
+    queue: tuple[str | None, ...],
+) -> None:
+    """Audio EOS ends the utterance; a speculative async successor then only targets a finished request.
+
+    Args:
+        monkeypatch: Fixture for replacing dependencies during the test.
+        queue: Streaming updates pending when the request stops.
+    """
+    scheduler = object.__new__(EasyMagpieARAsyncScheduler)
+    request = _stopped_stream(last_token=7, queue=queue, text_stream=True)
+    seen = []
+
+    def fake_handle_stopped_request(self, req: SimpleNamespace) -> bool:
+        """Record the request's resumability and queue, and finish it when it is no longer resumable.
+
+        Args:
+            req: Stopped request passed to the base handler.
+
+        Returns:
+            Whether the request is finished.
+        """
+        seen.append((req.resumable, list(req.streaming_queue)))
+        return not req.resumable
+
+    monkeypatch.setattr(OmniARAsyncScheduler, "_handle_stopped_request", fake_handle_stopped_request)
+
+    assert scheduler._handle_stopped_request(request) is True
+    assert seen == [(False, [])]
+
+
+@pytest.mark.parametrize("queue", [(), ("next reply",)])
+def test_acoustic_eos_ends_only_the_reply_of_a_dialogue_session(
+    monkeypatch: pytest.MonkeyPatch,
+    queue: tuple[str, ...],
+) -> None:
+    """A dialogue session ends one reply per EOS and resumes the retained state with the next reply.
+
+    Args:
+        monkeypatch: Fixture for replacing dependencies during the test.
+        queue: Streaming updates pending when the request stops.
+    """
+    scheduler = object.__new__(EasyMagpieARAsyncScheduler)
+    request = _stopped_stream(last_token=7, queue=queue, text_stream=False)
+    monkeypatch.setattr(OmniARAsyncScheduler, "_handle_stopped_request", lambda self, req: not req.resumable)
+
+    assert scheduler._handle_stopped_request(request) is False
+    assert request.resumable is True and list(request.streaming_queue) == list(queue)
+
+
+@pytest.mark.parametrize(
+    ("info", "text_stream"),
+    [
+        ({"text_token": [2, 3], "text_token_start": 0}, True),
+        ({"text": "Hello.", "reset_codec_on_segment": True}, False),
+    ],
+)
+def test_new_stage0_session_records_whether_it_streams_one_utterance(
+    monkeypatch: pytest.MonkeyPatch,
+    info: dict[str, Any],
+    text_stream: bool,
+) -> None:
+    """Verify a new Stage-0 session records whether it is an incremental text stream.
+
+    Args:
+        monkeypatch: Fixture for replacing dependencies during the test.
+        info: Additional information of the first request.
+        text_stream: Whether the request is expected to be recorded as a text stream.
+    """
+    from vllm_omni.engine.serialization import serialize_additional_information
+
+    scheduler = object.__new__(EasyMagpieARAsyncScheduler)
+    scheduler.requests = {}
+    scheduler.vllm_config = SimpleNamespace(model_config=SimpleNamespace(stage_id=0))
+    scheduler.chunk_transfer_adapter = None
+    monkeypatch.setattr(OmniARAsyncScheduler, "add_request", lambda self, request: None)
+    request = SimpleNamespace(
+        request_id="session",
+        resumable=True,
+        prompt_token_ids=[0, 0, 0],
+        num_prompt_tokens=3,
+        additional_information=serialize_additional_information(info),
+    )
+
+    scheduler.add_request(request)
+
+    assert request._easymagpie_text_stream is text_stream
+
+
+def test_segment_limit_keeps_stream_resumable_with_its_queued_update(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify a segment-limit stop keeps a text stream resumable with its queued update.
+
+    Args:
+        monkeypatch: Fixture for replacing dependencies during the test.
+    """
+    scheduler = object.__new__(EasyMagpieARAsyncScheduler)
+    request = _stopped_stream(last_token=0, queue=("update",), text_stream=True)
+    monkeypatch.setattr(OmniARAsyncScheduler, "_handle_stopped_request", lambda self, req: not req.resumable)
+
+    assert scheduler._handle_stopped_request(request) is False
+    assert request.resumable is True and list(request.streaming_queue) == ["update"]
+
+
+@pytest.mark.parametrize("resumable", [False, True])
+def test_late_placeholder_input_for_a_finished_stream_is_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+    resumable: bool,
+) -> None:
+    """The orchestrator turns an update for an unknown stream into add_request; it must not start synthesis.
+
+    Args:
+        monkeypatch: Fixture for replacing dependencies during the test.
+        resumable: Whether the late input is marked resumable.
+    """
+    from vllm_omni.engine.serialization import serialize_additional_information
+
+    scheduler = object.__new__(EasyMagpieARAsyncScheduler)
+    scheduler.requests = {}
+    scheduler.vllm_config = SimpleNamespace(model_config=SimpleNamespace(stage_id=0))
+    scheduler.chunk_transfer_adapter = None
+    admitted = []
+    monkeypatch.setattr(OmniARAsyncScheduler, "add_request", lambda self, request: admitted.append(request))
+    late = SimpleNamespace(
+        request_id="stream",
+        resumable=resumable,
+        prompt_token_ids=[0],
+        num_prompt_tokens=1,
+        additional_information=serialize_additional_information({"text_token": [], "text_token_start": 5}),
+    )
+
+    scheduler.add_request(late)
+
+    assert admitted == []
+
+
+def test_fresh_stream_prefill_is_still_admitted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify a fresh stream prefill is admitted.
+
+    Args:
+        monkeypatch: Fixture for replacing dependencies during the test.
+    """
+    from vllm_omni.engine.serialization import serialize_additional_information
+
+    scheduler = object.__new__(EasyMagpieARAsyncScheduler)
+    scheduler.requests = {}
+    scheduler.vllm_config = SimpleNamespace(model_config=SimpleNamespace(stage_id=0))
+    scheduler.chunk_transfer_adapter = None
+    admitted = []
+    monkeypatch.setattr(OmniARAsyncScheduler, "add_request", lambda self, request: admitted.append(request))
+    fresh = SimpleNamespace(
+        request_id="stream",
+        resumable=True,
+        prompt_token_ids=[0, 0, 0],
+        num_prompt_tokens=3,
+        additional_information=serialize_additional_information({"text_token": [2, 3], "text_token_start": 0}),
+    )
+
+    scheduler.add_request(fresh)
+
+    assert admitted == [fresh]
+
+
+@pytest.mark.parametrize("terminal_arrives_first", [False, True])
+def test_native_codec_terminal_prewarm_cannot_recreate_finished_stream(
+    monkeypatch: pytest.MonkeyPatch,
+    terminal_arrives_first: bool,
+) -> None:
+    """Verify native codec terminal prewarm cannot recreate finished stream.
+
+    Args:
+        monkeypatch: Fixture for replacing dependencies during the test.
+        terminal_arrives_first: Whether the terminal prewarm precedes connector completion.
+    """
+    scheduler = object.__new__(EasyMagpieCodecScheduler)
+    scheduler._easymagpie_pending_terminal = set()
+    stream = SimpleNamespace(
+        request_id="completed-stream",
+        streaming_queue=deque(),
+        status=RequestStatus.FINISHED_STOPPED,
+    )
+    scheduler.requests = {stream.request_id: stream}
+    scheduler.chunk_transfer_adapter = SimpleNamespace(
+        cleanup_receiver=lambda request_id: None, _easymagpie_chunk_lock=threading.RLock()
+    )
+    admitted = []
+    monkeypatch.setattr(OmniGenerationScheduler, "add_request", lambda self, req: admitted.append(req))
+    monkeypatch.setattr(OmniGenerationScheduler, "_free_request", lambda self, req, delay_free_blocks=False: None)
+    terminal = SimpleNamespace(
+        request_id=stream.request_id,
+        resumable=False,
+        prompt_token_ids=[0],
+        _all_token_ids=[0],
+        num_prompt_tokens=1,
+        update_block_hashes=lambda: None,
+    )
+
+    if terminal_arrives_first:
+        scheduler.add_request(terminal)
+    scheduler._free_request(stream)
+    scheduler.requests.clear()
+    if not terminal_arrives_first:
+        # The connector can finish the codec before the orchestrator forwards
+        # the final prewarm. Admitting it again would own the active window but
+        # wait forever for chunk zero, which the completed stream already read.
+        late_prewarm = SimpleNamespace(**vars(terminal))
+        late_prewarm.resumable = True
+        scheduler.add_request(late_prewarm)
+        scheduler.add_request(terminal)
+
+    assert admitted == []
+    assert scheduler._easymagpie_pending_terminal == set()
+
+
+@pytest.mark.parametrize("request_ids", ["closed", ("closed",), None])
+def test_native_codec_abort_clears_pending_terminal_tracking(
+    monkeypatch: pytest.MonkeyPatch,
+    request_ids: str | Iterable[str] | None,
+) -> None:
+    """Verify native codec abort clears pending terminal tracking.
+
+    Args:
+        monkeypatch: Fixture for replacing dependencies during the test.
+        request_ids: Request identities to finish, or None for all requests.
+    """
+    scheduler = object.__new__(EasyMagpieCodecScheduler)
+    scheduler._easymagpie_pending_terminal = {"closed", "other"}
+    scheduler.requests = {}
+    scheduler.chunk_transfer_adapter = SimpleNamespace(
+        _easymagpie_chunk_lock=threading.RLock(), _cancelled_load_reqs=set()
+    )
+    calls = []
+    monkeypatch.setattr(
+        OmniGenerationScheduler, "finish_requests", lambda self, ids, status: calls.append((ids, status)) or []
+    )
+
+    assert scheduler.finish_requests(request_ids, RequestStatus.FINISHED_ABORTED) == []
+
+    expected = set() if request_ids is None else {"other"}
+    assert scheduler._easymagpie_pending_terminal == expected
+    assert calls == [(request_ids, RequestStatus.FINISHED_ABORTED)]
+
+
+def _stopped_stream(
+    *,
+    last_token: int,
+    text_stream: bool,
+    queue: Iterable[Any] = (),
+) -> SimpleNamespace:
+    """Build a resumable Stage-0 request that has just stopped on ``last_token``.
+
+    Args:
+        last_token: Last sampled token; 7 is the configured stop token.
+        text_stream: Whether the request is an incremental text stream.
+        queue: Streaming updates pending when the request stops.
+
+    Returns:
+        A request namespace with output tokens, sampling parameters, and a streaming queue.
+    """
+    return SimpleNamespace(
+        resumable=True,
+        streaming_queue=deque(queue),
+        output_token_ids=[0, last_token],
+        sampling_params=SimpleNamespace(stop_token_ids=[7], ignore_eos=False),
+        eos_token_id=None,
+        _easymagpie_text_stream=text_stream,
+    )

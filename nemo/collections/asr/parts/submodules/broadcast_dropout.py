@@ -35,8 +35,7 @@ class BroadcastDropout(nn.Module):
     This module keeps the features on the last axis, takes further leading axes,
     and takes sequence-packed states ``(T_total, D)``, where every row gets the mask of its sequence.
     In training on CUDA with Triton installed, float32, bfloat16 or float16 states and ``p < 1``,
-    a kernel applies the masks from its own random stream; sequence-packed states then save
-    the ``(sequences, D)`` mask alone for the backward instead of a mask of their own size.
+    a kernel applies the masks from its own random stream.
 
     Args:
         p: dropout probability in ``[0, 1]``

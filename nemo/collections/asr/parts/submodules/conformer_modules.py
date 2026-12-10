@@ -823,12 +823,9 @@ class ConformerFeedForward(nn.Module):
             Sequence-packed states ``(T_total, d_model)`` then need the packing ``context`` in ``forward``.
 
     In training with dropout on CUDA, the activation, the dropout and the second linear layer run fused
-    (:mod:`nemo.collections.asr.parts.triton.activation_dropout`) for the activations the kernel implements:
-    the pre-activation is the one tensor of width ``d_ff`` saved for the backward,
-    instead of the activation output, the mask and the second linear layer's input.
-    The other activations, a replaced ``dropout`` or ``linear2`` module, a hook on ``activation``, ``dropout``
-    or ``linear2`` (the fused path does not call the three modules), evaluation (also of the dropout alone)
-    and other devices run the modules one after the other.
+    (:mod:`nemo.collections.asr.parts.triton.activation_dropout`) for the activations the kernel implements.
+    A hook on ``activation``, ``dropout`` or ``linear2``, a replaced ``dropout`` or ``linear2`` module,
+    the other activations, evaluation (also of the dropout alone) and other devices use the plain modules.
     """
 
     def __init__(

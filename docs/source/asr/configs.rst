@@ -534,6 +534,31 @@ Conformer-Transducer
 Please refer to the model page of :ref:`Conformer-Transducer <Conformer-Transducer_model>` for more information on this model.
 
 
+Transformer Encoder Options
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Two opt-in options apply to ``TransformerEncoder`` and ``StreamingTransformerEncoder``:
+
+* ``ff_activation: swiglu`` replaces the default ``Linear -> GELU -> Linear`` feed-forward with
+  ``GatedPositionWiseFF``, the gated, bias-free ``W_down(SiLU(W_gate x) * W_up x)``. It has three
+  matrices instead of two, so ``ff_expansion: 2.7`` keeps the parameter count of the default at
+  ``ff_expansion: 4``.
+* ``subsampling: window_conv`` replaces the linear ``feature_stacking`` projection with the
+  ``dw_striding`` convolutional stem, applied separately to each aligned window of
+  ``subsampling_factor`` frames. ``subsampling_conv_channels`` (default 256) sets its width.
+  Windows never see their neighbours, so streaming chunks aligned to ``subsampling_factor`` are
+  encoded exactly as in a full pass, with no frontend cache. Sequence-packed input is not supported.
+
+.. code-block:: yaml
+
+    encoder:
+      subsampling: window_conv
+      subsampling_factor: 8
+      subsampling_conv_channels: 256
+      ff_activation: swiglu
+      ff_expansion: 2.7
+
+
 Streaming Transformer
 ~~~~~~~~~~~~~~~~~~~~~
 

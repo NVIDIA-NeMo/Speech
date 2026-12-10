@@ -20,7 +20,6 @@ from typing import Any, Callable, Optional
 
 from hydra._internal.utils import _run_hydra, get_args_parser
 from hydra.core.config_store import ConfigStore
-from hydra.core.hydra_config import HydraConfig
 from hydra.types import TaskFunction
 from omegaconf import DictConfig, OmegaConf
 
@@ -156,18 +155,19 @@ def _refuse_trust_granted_by_config(task_function: TaskFunction) -> TaskFunction
     This process has read the variable already, but processes started by the task function inherit it,
     for example the other ranks of a DDP training.
     The value this process started with is fine: `hydra.job.env_copy` puts it there.
+    The check reads the applied environment: an interpolation in `env_set` can resolve differently later.
     """
 
     @functools.wraps(task_function)
     def checked_task_function(cfg: DictConfig) -> Any:
         from nemo.core.classes import common  # here to avoid a circular import
 
-        value = HydraConfig.get().job.env_set.get(NEMO_ENV_ALLOWED_TARGET_PREFIXES)
-        if value is not None and value != common._ENV_TARGET_PREFIXES:
+        value = os.environ.get(NEMO_ENV_ALLOWED_TARGET_PREFIXES, "")
+        if value != common._ENV_TARGET_PREFIXES:
             raise common.UnsafeTargetError(
-                f"The config sets {NEMO_ENV_ALLOWED_TARGET_PREFIXES} to {value!r} through hydra.job.env_set, "
+                f"{NEMO_ENV_ALLOWED_TARGET_PREFIXES} is {value!r} when the task function starts, "
                 f"but this process started with {common._ENV_TARGET_PREFIXES!r}. "
-                "A config cannot choose the modules it is trusted to call; "
+                "A config cannot choose, through hydra.job.env_set, the modules it is trusted to call; "
                 "set the variable in the environment of the process instead."
             )
         return task_function(cfg)

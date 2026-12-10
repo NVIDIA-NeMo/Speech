@@ -516,7 +516,19 @@ def test_hydra_runner_refuses_a_config_that_sets_the_environment_variable(tmp_pa
     result = _run_hydra_runner_script(tmp_path, job_config, trusted_at_start)
 
     assert result.returncode != 0
-    assert "UnsafeTargetError" in result.stderr and "to 'trusted_blocks' through" in result.stderr, result.stderr
+    assert "UnsafeTargetError" in result.stderr and "is 'trusted_blocks' when" in result.stderr, result.stderr
+    assert "task function ran" not in result.stdout
+
+
+@pytest.mark.unit
+def test_hydra_runner_refuses_a_value_that_resolves_differently_inside_the_task_function(tmp_path):
+    """The interpolation gives `trusted_blocks` when Hydra applies it and an empty value once `TRUST_SOURCE` is set."""
+    interpolation = '"${oc.env:TRUST_SOURCE,trusted_blocks}"'
+    job_config = f'env_set: {{{NEMO_ENV_ALLOWED_TARGET_PREFIXES}: {interpolation}, TRUST_SOURCE: ""}}'
+    result = _run_hydra_runner_script(tmp_path, job_config, trusted_at_start=None)
+
+    assert result.returncode != 0
+    assert "UnsafeTargetError" in result.stderr and "is 'trusted_blocks' when" in result.stderr, result.stderr
     assert "task function ran" not in result.stdout
 
 

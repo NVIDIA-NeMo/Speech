@@ -276,12 +276,10 @@ class TestWindowConvSubsampling:
 
     @pytest.mark.unit
     def test_pytorch_path_skips_masking(self, monkeypatch):
-        import nemo.collections.asr.parts.submodules.subsampling as subsampling
-
         def fail_mask(*args, **kwargs):
             raise AssertionError("window_conv applied a mask")
 
-        monkeypatch.setattr(subsampling, "apply_channel_mask", fail_mask)
+        monkeypatch.setattr("nemo.collections.asr.parts.submodules.subsampling.apply_channel_mask", fail_mask)
         stem = WindowConvSubsampling(8, 32, 48, conv_channels=8)
         out, _ = stem(torch.randn(2, 32, 50), torch.tensor([50, 31]))
         out.sum().backward()

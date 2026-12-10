@@ -202,7 +202,41 @@ First, instantiate the model and trainer, then call ``.fit``:
     trainer.test(model=model)
 
 All `Trainer arguments <https://lightning.ai/docs/pytorch/stable/common/trainer.html>`_ can be set in the NeMo configuration.
-    
+
+Compiled training step
+~~~~~~~~~~~~~~~~~~~~~~
+
+``CUDAGraphCallback`` captures a whole training iteration (forward, backward and optimizer step) as one CUDA graph.
+With ``compile_step="torch_compile"`` it also runs the forward and backward through ``torch.compile`` as one graph.
+Every batch must have the same shapes, and the model provides the tensor part of its step as ``training_loss``:
+
+.. code-block:: python
+
+    from nemo.utils.callbacks import CUDAGraphCallback
+
+    class MyModel(ModelPT):
+        def training_loss(self, batch):
+            loss = ...  # tensors only: no logging, no .item()
+            return loss, {"train_loss": loss}
+
+        def training_step(self, batch, batch_idx):
+            loss, logs = self.training_loss(batch)
+            return {"loss": loss, "log": logs}
+
+    callback = CUDAGraphCallback(capture_iteration=12, compile_step="torch_compile")
+    trainer = pl.Trainer(callbacks=[callback], **cfg.trainer)
+
+Limitations:
+
+- Anything in ``training_loss`` that ``torch.compile`` cannot put into one graph raises,
+  for example ``torch.nn.functional.ctc_loss``.
+- A call of a NeMo module with ``@typecheck`` has to pass every argument of its ``forward``,
+  also the optional ones: ``torch.compile`` fails when ``forward`` reads a default that the call left out.
+- Calls of ``training_loss`` from outside ``training_step``, such as from ``validation_step``, run uncompiled.
+
+``Trainer.fit(torch.compile(model))`` is the alternative for a step with changing shapes:
+it compiles ``training_step`` as it is and runs eagerly what cannot be compiled.
+
 
 Configuration
 -------------

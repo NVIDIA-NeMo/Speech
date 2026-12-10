@@ -21,14 +21,26 @@ from types import MethodType, SimpleNamespace
 import pytest
 import torch
 import torch._dynamo
-from lightning.pytorch import LightningModule
+import torch.nn.functional as F
+from lightning.pytorch import LightningModule, Trainer
 from lightning.pytorch.loops.training_epoch_loop import _TrainingEpochLoop
 from lightning.pytorch.utilities import CombinedLoader
 from lightning.pytorch.utilities.compile import from_compiled
+from omegaconf import OmegaConf
+from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
+from nemo.core.classes.modelPT import ModelPT
 from nemo.utils.callbacks import cuda_graph as cuda_graph_module
-from nemo.utils.callbacks.cuda_graph import CUDAGraphCallback, CUDAGraphState, get_training_step
+from nemo.utils.callbacks.cuda_graph import (
+    CUDAGraphCallback,
+    CUDAGraphState,
+    get_compiled_training_loss,
+    get_training_step,
+)
+
+CAPTURE_ITERATION = 12
+STEPS = 18
 
 
 class _Module(LightningModule):
@@ -187,3 +199,248 @@ class TestCUDAGraphCallbackPatches:
         assert module.decorator_indices == decorator_indices
         assert module.training_step == original
         assert fit_loop._combined_loader._iterables is loader
+
+
+class _LossModel(ModelPT):
+    """A small regression model whose ``training_step`` runs through ``training_loss``."""
+
+    def __init__(self, dropout: float = 0.0, lr: float = 0.1):
+        super().__init__(OmegaConf.create({}))
+        self.net = nn.Sequential(nn.Linear(7, 13), nn.ReLU(), nn.Dropout(dropout), nn.Linear(13, 3))
+        self.lr = lr
+        self.losses = []
+
+    def training_loss(self, batch):
+        features, targets = batch
+        outputs = self.net(features)
+        return F.mse_loss(outputs, targets), {"output_norm": outputs.norm()}
+
+    def training_step(self, batch, batch_idx):
+        loss, logs = self.training_loss(batch)
+        return {"loss": loss, "log": logs}
+
+    def on_train_batch_end(self, outputs, batch, batch_idx):
+        self.losses.append(float(outputs["loss"]))
+
+    def configure_optimizers(self):
+        return torch.optim.SGD(self.parameters(), lr=self.lr)
+
+    def list_available_models(self):
+        return []
+
+    def setup_training_data(self, train_data_config):
+        pass
+
+    def setup_validation_data(self, val_data_config):
+        pass
+
+
+class _BranchingModel(_LossModel):
+    def training_loss(self, batch):
+        loss, logs = super().training_loss(batch)
+        if loss > 1:
+            loss = loss * 2
+        return loss, logs
+
+
+class _ScaledModel(_LossModel):
+    scale = 1
+
+    def training_loss(self, batch):
+        loss, logs = super().training_loss(batch)
+        return loss * self.scale, logs
+
+
+class _NoLossModel(_LossModel):
+    training_loss = ModelPT.training_loss
+
+
+class _FailingStepsModel(_LossModel):
+    """The step at index 1 does not call ``training_loss``, the step at index 2 raises after calling it."""
+
+    def training_step(self, batch, batch_idx):
+        if batch_idx == 1:
+            features, targets = batch
+            return {"loss": F.mse_loss(self.net(features), targets)}
+        output = super().training_step(batch, batch_idx)
+        if batch_idx == 2:
+            raise ValueError("step failed")
+        return output
+
+
+def _fit(model: ModelPT, compile_step: str | None, same_batches: bool = False) -> None:
+    """Train for ``STEPS`` iterations on one GPU; with ``compile_step`` the last ones replay the captured graph."""
+    generator = torch.Generator().manual_seed(0)
+    features, targets = torch.randn(STEPS * 4, 7, generator=generator), torch.randn(STEPS * 4, 3, generator=generator)
+    if same_batches:
+        features, targets = features[:4].repeat(STEPS, 1), targets[:4].repeat(STEPS, 1)
+    callbacks = [] if compile_step is None else [CUDAGraphCallback(CAPTURE_ITERATION, compile_step=compile_step)]
+    trainer = Trainer(
+        accelerator="gpu",
+        devices=1,
+        max_steps=STEPS,
+        callbacks=callbacks,
+        logger=False,
+        enable_checkpointing=False,
+        enable_progress_bar=False,
+        enable_model_summary=False,
+    )
+    torch._dynamo.reset()
+    try:
+        trainer.fit(model, DataLoader(TensorDataset(features, targets), batch_size=4))
+    finally:
+        torch._dynamo.reset()
+
+
+class TestCUDAGraphCallbackCompiledStep:
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "kwargs, message",
+        [
+            ({"capture_iteration": CAPTURE_ITERATION, "compile_step": "inductor"}, "compile_step must be None or"),
+            ({"compile_step": "torch_compile"}, "needs a capture_iteration"),
+        ],
+    )
+    def test_unsupported_arguments_raise_at_construction(self, monkeypatch, kwargs, message):
+        monkeypatch.setenv("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
+        with pytest.raises(ValueError, match=message):
+            CUDAGraphCallback(**kwargs)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "module, error, message",
+        [
+            (_Module, TypeError, "_Module is not a ModelPT"),
+            (_NoLossModel, NotImplementedError, "_NoLossModel does not implement training_loss"),
+        ],
+    )
+    def test_module_without_training_loss_raises_before_patching(self, monkeypatch, module, error, message):
+        monkeypatch.setenv("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
+        original = torch.autocast.__init__
+        callback = CUDAGraphCallback(CAPTURE_ITERATION, compile_step="torch_compile")
+        with pytest.raises(error, match=message):
+            callback.setup(trainer=None, pl_module=module(), stage="fit")
+        assert torch.autocast.__init__ is original
+
+    @pytest.mark.unit
+    def test_default_training_loss_raises(self):
+        with pytest.raises(NotImplementedError, match="_NoLossModel does not implement training_loss"):
+            _NoLossModel().training_loss(None)
+
+    @pytest.mark.unit
+    def test_graph_break_in_training_loss_raises(self):
+        """A graph break is an error, not a step that runs partly eager."""
+        compiled = get_compiled_training_loss(CUDAGraphState(in_training_step=True), _BranchingModel())
+        torch._dynamo.reset()
+        try:
+            with pytest.raises(torch._dynamo.exc.Unsupported):
+                compiled((torch.randn(4, 7), torch.randn(4, 3)))
+        finally:
+            torch._dynamo.reset()
+
+    @pytest.mark.unit
+    def test_training_loss_outside_the_training_step_is_not_compiled(self):
+        """A validation step may share ``training_loss``; its batches change shape."""
+        model = _BranchingModel()
+        state = CUDAGraphState()
+        batch = (torch.randn(5, 7), torch.randn(5, 3))
+        torch.testing.assert_close(get_compiled_training_loss(state, model)(batch), model.training_loss(batch))
+        assert state.compiled_calls == 0
+
+    @pytest.mark.run_only_on('GPU')
+    def test_step_that_recompiles_in_every_iteration_raises(self):
+        """Dynamo's recompile limit is an error too, the step never continues eagerly."""
+        model = _ScaledModel().cuda()
+        compiled = get_compiled_training_loss(CUDAGraphState(in_training_step=True), model)
+        batch = (torch.randn(4, 7, device="cuda"), torch.randn(4, 3, device="cuda"))
+        torch._dynamo.reset()
+        try:
+            with pytest.raises(torch._dynamo.exc.FailOnRecompileLimitHit):
+                for scale in range(1, 2 * torch._dynamo.config.recompile_limit):
+                    model.scale = scale
+                    compiled(batch)
+        finally:
+            torch._dynamo.reset()
+
+    @pytest.mark.run_only_on('GPU')
+    def test_training_loss_is_compiled_inside_the_training_step_only(self):
+        """Through the training-step wrapper, without a fit: a fit that raises leaves the callback's patches."""
+        model = _FailingStepsModel().cuda()
+        state = CUDAGraphState(capture_iteration=CAPTURE_ITERATION, compile_step="torch_compile")
+        model.__orig_training_step__ = model.training_step
+        model.training_step = MethodType(get_training_step(state), model)
+        model.training_loss = get_compiled_training_loss(state, model)
+        batch = (torch.randn(4, 7, device="cuda"), torch.randn(4, 3, device="cuda"))
+        other_shape = (torch.randn(5, 7, device="cuda"), torch.randn(5, 3, device="cuda"))
+        torch._dynamo.reset()
+        torch._dynamo.utils.counters.clear()
+        try:
+            model.training_step(batch, 0)
+            assert state.compiled_calls == 1
+            model.training_loss(other_shape)
+            with pytest.raises(RuntimeError, match="_FailingStepsModel does not call training_loss"):
+                model.training_step(batch, 1)
+            with pytest.raises(ValueError, match="step failed"):
+                model.training_step(batch, 2)
+            model.training_loss(other_shape)
+            assert state.compiled_calls == 2
+            assert torch._dynamo.utils.counters["stats"]["unique_graphs"] == 1
+        finally:
+            torch._dynamo.reset()
+
+    @pytest.mark.run_only_on('GPU')
+    def test_every_batch_shape_is_its_own_static_graph(self):
+        model = _LossModel().cuda()
+        compiled = get_compiled_training_loss(CUDAGraphState(in_training_step=True), model)
+        torch._dynamo.reset()
+        torch._dynamo.utils.counters.clear()
+        try:
+            for rows in (4, 5, 6):
+                compiled((torch.randn(rows, 7, device="cuda"), torch.randn(rows, 3, device="cuda")))
+            assert torch._dynamo.utils.counters["stats"]["unique_graphs"] == 3
+        finally:
+            torch._dynamo.reset()
+
+    @pytest.mark.run_only_on('GPU')
+    def test_compiled_training_loss_is_one_graph_with_the_eager_loss_and_gradients(self):
+        torch.manual_seed(0)
+        model = _LossModel().cuda()
+        batch = (torch.randn(4, 7, device="cuda"), torch.randn(4, 3, device="cuda"))
+        loss, logs = model.training_loss(batch)
+        gradients = torch.autograd.grad(loss, list(model.parameters()))
+        torch._dynamo.reset()
+        torch._dynamo.utils.counters.clear()
+        try:
+            compiled = get_compiled_training_loss(CUDAGraphState(in_training_step=True), model)
+            compiled(batch)
+            compiled_loss, compiled_logs = compiled(batch=batch)
+            compiled_gradients = torch.autograd.grad(compiled_loss, list(model.parameters()))
+            assert torch._dynamo.utils.counters["stats"]["unique_graphs"] == 1
+            assert not torch._dynamo.utils.counters["graph_break"]
+        finally:
+            torch._dynamo.reset()
+        torch.testing.assert_close(compiled_loss, loss)
+        torch.testing.assert_close(compiled_logs, logs)
+        torch.testing.assert_close(compiled_gradients, gradients)
+
+    @pytest.mark.run_only_on('GPU')
+    def test_captured_compiled_step_trains_as_the_eager_step(self):
+        torch.manual_seed(0)
+        eager = _LossModel()
+        compiled = _LossModel()
+        compiled.load_state_dict(eager.state_dict())
+        _fit(eager, None)
+        _fit(compiled, "torch_compile")
+        assert len(compiled.losses) == STEPS
+        torch.testing.assert_close(torch.tensor(compiled.losses), torch.tensor(eager.losses), rtol=1e-4, atol=1e-6)
+        for parameter, reference in zip(compiled.parameters(), eager.parameters()):
+            torch.testing.assert_close(parameter, reference, rtol=1e-4, atol=1e-6)
+        assert compiled.training_loss.__func__ is _LossModel.training_loss
+
+    @pytest.mark.run_only_on('GPU')
+    def test_replays_of_the_captured_compiled_step_draw_new_dropout_masks(self):
+        torch.manual_seed(0)
+        model = _LossModel(dropout=0.5, lr=0.0)
+        _fit(model, "torch_compile", same_batches=True)
+        replayed = model.losses[CAPTURE_ITERATION + 1 :]
+        assert len(set(replayed)) == len(replayed)

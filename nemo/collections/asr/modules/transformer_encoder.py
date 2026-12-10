@@ -25,6 +25,7 @@ from torch.nn.attention.flex_attention import and_masks, create_block_mask
 
 from nemo.collections.asr.models.configs import CacheAwareStreamingConfig
 from nemo.collections.asr.modules import transformer_encoder_utils as _transformer_utils
+from nemo.collections.asr.modules.transformer.transformer_modules import GatedPositionWiseFF
 from nemo.collections.asr.parts.mixins.streaming import StreamingEncoder
 from nemo.collections.asr.parts.packed_sequence import (
     PackedEncoderActivations,
@@ -37,8 +38,14 @@ from nemo.collections.asr.parts.submodules.multi_head_attention import (
     RelPositionMultiHeadAttention,
     RotaryPositionalEncoding,
 )
-from nemo.collections.asr.parts.submodules.subsampling import FeatureStacking, StackingSubsampling
+from nemo.collections.asr.parts.submodules.subsampling import (
+    FeatureStacking,
+    StackingSubsampling,
+    WindowConvSubsampling,
+)
+from nemo.core.classes.exportable import Exportable
 from nemo.core.classes.module import freeze, unfreeze
+from nemo.core.neural_types import AcousticEncodedRepresentation, LengthsType, NeuralType, SpectrogramType
 from nemo.utils import logging
 from nemo.utils.decorators import experimental
 
@@ -93,6 +100,10 @@ class TransformerEncoderConfig:
             ``self_attention_model='rope'``.
         rotary_fraction: Fraction of the per-head dim to rotate. Only used when
             ``self_attention_model='rope'``.
+        ff_activation: FFN type. ``"gelu"`` (default) is ``Linear -> GELU -> Linear``. ``"swiglu"``
+            is :class:`GatedPositionWiseFF` with its gated, bias-free SwiGLU defaults (Shazeer 2020). It
+            has three matrices instead of two, so ``ff_expansion=2.7`` keeps the parameter count of
+            ``"gelu"`` at ``ff_expansion=4.0``.
     """
 
     feat_in: int = 128
@@ -111,6 +122,7 @@ class TransformerEncoderConfig:
     self_attention_model: str = "rel_pos"
     rope_base: float = 10000.0
     rotary_fraction: float = 1.0
+    ff_activation: str = "gelu"
 
 
 def _make_padding_mod(lengths):
@@ -229,18 +241,38 @@ def _make_chunked_limited_mod(left, right):
 _SUPPORTED_ATTENTION_MODES = ("full", "causal")
 _SUPPORTED_SELF_ATTENTION_MODELS = ("abs_pos", "rel_pos", "no_pos", "rope")
 _SUPPORTED_ATT_CONTEXT_STYLES = ("sliding_window", "chunked_limited")
+_SUPPORTED_FF_ACTIVATIONS = ("gelu", "swiglu")
+_SUPPORTED_SUBSAMPLINGS = ("feature_stacking", "window_conv", "stacking", "stacking_norm")
+# Frontends that take ``(B, C, T)`` features and transpose internally, matched by class name.
+_CHANNELS_FIRST_PRE_ENCODERS = ("FeatureStacking", "WindowConvSubsampling")
 
 
 class FeedForward(nn.Module):
     def __init__(self, cfg: TransformerEncoderConfig):
         super().__init__()
+        if cfg.ff_activation not in _SUPPORTED_FF_ACTIVATIONS:
+            raise ValueError(
+                f"ff_activation='{cfg.ff_activation}' is not supported. Supported values: {_SUPPORTED_FF_ACTIVATIONS}."
+            )
         ff_hidden = int(cfg.ff_expansion * cfg.d_model)
-        self.net = nn.Sequential(
-            nn.Linear(cfg.d_model, ff_hidden),
-            nn.GELU(),
-            nn.Dropout(cfg.drop_rate),
-            nn.Linear(ff_hidden, cfg.d_model),
-        )
+        if cfg.ff_activation == "swiglu":
+            # TransformerBlock drops out the branch output, so only the hidden dropout is set here.
+            self.net = GatedPositionWiseFF(
+                cfg.d_model,
+                ff_hidden,
+                ffn_dropout=0.0,
+                hidden_act="swish",
+                gate_act="identity",
+                use_bias=False,
+                hidden_dropout=cfg.drop_rate,
+            )
+        else:
+            self.net = nn.Sequential(
+                nn.Linear(cfg.d_model, ff_hidden),
+                nn.GELU(),
+                nn.Dropout(cfg.drop_rate),
+                nn.Linear(ff_hidden, cfg.d_model),
+            )
 
     def forward(self, x):
         return self.net(x)
@@ -307,7 +339,7 @@ class MultiHeadAttention(nn.Module):
         """
         return RelPositionMultiHeadAttention.rel_shift(None, x)
 
-    def _build_rel_pos_score_mod(self, q, pos_emb):
+    def _build_rel_pos_score_mod(self, q, pos_emb, for_export: bool = False):
         """Build the FlexAttention inputs that realize Transformer-XL relative attention.
 
         Implements the (b), (c), (d) terms of Transformer-XL Section 3.3
@@ -329,6 +361,7 @@ class MultiHeadAttention(nn.Module):
             q: Query tensor with shape ``(B, H, T, D)``.
             pos_emb: Relative positional embedding ``(1, 2T - 1, d_model)`` produced by
                 ``RelPositionalEncoding``.
+            for_export: Use index-based relative shifting for dynamic export.
 
         Returns:
             score_mod: Callable to pass as ``flex_attention(..., score_mod=...)``.
@@ -337,7 +370,11 @@ class MultiHeadAttention(nn.Module):
         H, D = self.n_heads, self.head_dim
         T = q.size(-2)
         # pos_emb: (1, 2T - 1, d_model) -> p: (1, H, 2T - 1, D)
-        p = self.linear_pos(pos_emb).view(pos_emb.size(0), -1, H, D).transpose(1, 2)
+        if for_export:
+            # Positional embeddings have a singleton batch; avoid Linear's dynamic batch flattening.
+            p = self.linear_pos(pos_emb.squeeze(0)).unflatten(-1, (H, D)).transpose(0, 1).unsqueeze(0)
+        else:
+            p = self.linear_pos(pos_emb).view(pos_emb.size(0), -1, H, D).transpose(1, 2)
         # pos_bias_{u,v}: (H, D) -> (1, H, 1, D) so they broadcast over the (B, H, T, D)
         # Q tensor against the head/depth axes rather than (incorrectly) against time.
         bias_u = self.pos_bias_u.view(1, H, 1, D).to(q.dtype)
@@ -348,7 +385,14 @@ class MultiHeadAttention(nn.Module):
         matrix_bd = torch.matmul(q_with_bias_v, p.transpose(-2, -1))  # (B, H, T, 2T - 1)
         # rel_shift converts absolute-relative-position columns into (query, key) columns;
         # keep the first T to land in (B, H, T, T) bias space.
-        rel_pos_bias = self._rel_shift(matrix_bd)[..., :T] * (D**-0.5)
+        if for_export:
+            # Index the same relative positions without symbolic reshape stride inference.
+            positions = torch.arange(T, device=q.device)
+            indices = T - 1 - positions[:, None] + positions[None, :]
+            rel_pos_bias = matrix_bd.gather(-1, indices[None, None].expand(q.size(0), H, T, T))
+            rel_pos_bias.mul_(D**-0.5)
+        else:
+            rel_pos_bias = self._rel_shift(matrix_bd)[..., :T] * (D**-0.5)
 
         def score_mod(score, b, h, q_idx, kv_idx):
             return score + rel_pos_bias[b, h, q_idx, kv_idx]
@@ -361,7 +405,7 @@ class MultiHeadAttention(nn.Module):
         # Matrix c: fold u @ K^T into FlexAttention by rewriting Q as (Q + u).
         return score_mod, q + bias_u
 
-    def forward(self, x, block_mask=None, pos_emb=None):
+    def forward(self, x, block_mask=None, pos_emb=None, attn_mask=None):
         B, T, _ = x.shape
         H, D = self.n_heads, self.head_dim
 
@@ -378,10 +422,25 @@ class MultiHeadAttention(nn.Module):
 
         score_mod = None
         if self._uses_rel_pos:
-            score_mod, q = self._build_rel_pos_score_mod(q, pos_emb)
+            score_mod, q = self._build_rel_pos_score_mod(q, pos_emb, for_export=attn_mask is not None)
 
-        attn_fn = _transformer_utils._get_flex_attention(q)
-        out = attn_fn(q, k, v, block_mask=block_mask, score_mod=score_mod)
+        if attn_mask is None:
+            attn_fn = _transformer_utils._get_flex_attention(q)
+            out = attn_fn(q, k, v, block_mask=block_mask, score_mod=score_mod)
+        else:
+            # Accumulate reduced-precision attention in fp32, as FlexAttention does.
+            dtype = torch.float32 if q.dtype in (torch.float16, torch.bfloat16) else q.dtype
+            if score_mod is not None:
+                bias = score_mod._relative_position_bias.to(dtype)
+            else:
+                bias = torch.zeros_like(attn_mask, dtype=dtype)
+            # Bias is local to this call; reuse it to avoid symbolic output-stride inference.
+            bias.masked_fill_(~attn_mask, float("-inf"))
+            # Avoid all-masked softmax rows in exported runtimes and return zero, as FlexAttention does.
+            valid_rows = attn_mask.any(dim=-1, keepdim=True)
+            bias.masked_fill_(~valid_rows, 0.0)
+            out = F.scaled_dot_product_attention(q.to(dtype), k.to(dtype), v.to(dtype), attn_mask=bias, dropout_p=0.0)
+            out = torch.where(valid_rows, out, 0.0).to(v.dtype)
         out = out.transpose(1, 2).contiguous().view(B, T, self.d_model)
         return self.out_proj(out)
 
@@ -590,7 +649,9 @@ class MultiHeadAttention(nn.Module):
     def _project_sequence_packed_qkv(self, x, *, position_ids, fused_qkv):
         """Project packed states to Q/K/V and apply any Q/K preparation."""
         total_tokens = x.shape[0]
-        if fused_qkv:
+        # Slicing .weight for F.linear is valid only for a plain nn.Linear; any other projection
+        # (quantized, adapted) applies its own forward.
+        if fused_qkv or type(self.w_qkv) is not nn.Linear:
             qkv = self.w_qkv(x).view(total_tokens, 3, self.n_heads, self.head_dim)
             q, k, v = (projection.contiguous() for projection in qkv.unbind(dim=1))
         else:
@@ -683,8 +744,8 @@ class TransformerBlock(nn.Module):
         self.norm2 = nn.LayerNorm(cfg.d_model)
         self.ffn = FeedForward(cfg)
 
-    def forward(self, x, block_mask=None, pos_emb=None):
-        x = x + self.drop(self.attn(self.norm1(x), block_mask=block_mask, pos_emb=pos_emb))
+    def forward(self, x, block_mask=None, pos_emb=None, attn_mask=None):
+        x = x + self.drop(self.attn(self.norm1(x), block_mask=block_mask, pos_emb=pos_emb, attn_mask=attn_mask))
         x = x + self.drop(self.ffn(self.norm2(x)))
         return x
 
@@ -754,7 +815,7 @@ class TransformerBlock(nn.Module):
 
 
 @experimental
-class TransformerEncoder(nn.Module):
+class TransformerEncoder(nn.Module, Exportable):
     """Pre-norm Transformer encoder for ASR.
 
     Architecture: PreEncode -> PositionalEncoding -> LayerNorm -> N x TransformerBlock -> FinalNorm
@@ -775,9 +836,12 @@ class TransformerEncoder(nn.Module):
         n_layers: Number of Transformer blocks.
         feat_out: Output feature dimension. Defaults to ``d_model``.
         subsampling: Subsampling method. Supports ``feature_stacking`` for the
-            Transformer-native ``FeatureStacking`` module, plus ``stacking`` and
-            ``stacking_norm`` for linear frame stacking.
+            Transformer-native ``FeatureStacking`` module, ``window_conv`` for
+            ``WindowConvSubsampling`` (a convolutional stem within each aligned window of
+            ``subsampling_factor`` frames, which streams exactly like ``feature_stacking``), plus
+            ``stacking`` and ``stacking_norm`` for linear frame stacking.
         subsampling_factor: Subsampling factor for the pre-encoder.
+        subsampling_conv_channels: Conv channels of the ``window_conv`` frontend.
         drop_rate: Dropout probability.
         dropout_pre_encoder: Dropout probability after positional encoding. Defaults to ``drop_rate``.
         dropout_emb: Dropout probability for positional embeddings.
@@ -793,6 +857,9 @@ class TransformerEncoder(nn.Module):
             projection; FFN input/output stays at ``d_model``. Typical value ``4.0``; ``float``
             allows sub-1x experts for MoE. Equivalent to ``intermediate_size / hidden_size`` in
             HuggingFace and ``dim_feedforward / d_model`` in PyTorch's ``nn.TransformerEncoderLayer``.
+        ff_activation: FFN type, ``"gelu"`` (default) or the gated ``"swiglu"``. SwiGLU has three
+            bias-free matrices instead of two, so ``ff_expansion=2.7`` matches the parameter count of
+            ``"gelu"`` at ``ff_expansion=4.0``.
         pre_block_norm: If True (default), apply LayerNorm to embeddings before the first
             Transformer block (BERT/ViT-style). Set False to match pre-norm Transformers
             such as Whisper or GPT-2 — required when loading pretrained weights from those
@@ -838,6 +905,10 @@ class TransformerEncoder(nn.Module):
         causal_tail_block_size: Size of each causal-tail block in encoder frames after subsampling.
             Attention is bidirectional within a block, while future blocks remain hidden. This value
             is ignored when ``causal_tail_len == 0``.
+        final_norm: If True (default), apply a ``LayerNorm`` to the output of the last Transformer block.
+            Set False to return the last block's residual stream unnormalized,
+            as a head trained on that stream expects;
+            the encoder then has no ``final_norm`` parameters.
     """
 
     supports_sequence_packed_output = True
@@ -868,6 +939,9 @@ class TransformerEncoder(nn.Module):
         sync_max_audio_length: bool = True,
         causal_tail_len: int = 0,
         causal_tail_block_size: int = 1,
+        final_norm: bool = True,
+        ff_activation: str = "gelu",
+        subsampling_conv_channels: int = 256,
     ):
         super().__init__()
         if d_model % n_heads != 0:
@@ -910,6 +984,7 @@ class TransformerEncoder(nn.Module):
             qkv_bias=qkv_bias,
             qk_norm=qk_norm,
             ff_expansion=ff_expansion,
+            ff_activation=ff_activation,
             pre_block_norm=pre_block_norm,
             subsampling_factor=subsampling_factor,
             attn_mode=attn_mode,
@@ -931,6 +1006,13 @@ class TransformerEncoder(nn.Module):
 
         if subsampling == 'feature_stacking':
             self.pre_encode = FeatureStacking(subsampling_factor, feat_in, d_model)
+        elif subsampling == 'window_conv':
+            self.pre_encode = WindowConvSubsampling(
+                subsampling_factor=subsampling_factor,
+                feat_in=feat_in,
+                feat_out=d_model,
+                conv_channels=subsampling_conv_channels,
+            )
         elif subsampling and subsampling_factor > 1:
             if subsampling in ['stacking', 'stacking_norm']:
                 self.pre_encode = StackingSubsampling(
@@ -941,8 +1023,7 @@ class TransformerEncoder(nn.Module):
                 )
             else:
                 raise ValueError(
-                    f"subsampling='{subsampling}' is not supported. "
-                    "Currently only 'feature_stacking', 'stacking', and 'stacking_norm' are available."
+                    f"subsampling='{subsampling}' is not supported. Supported values: {_SUPPORTED_SUBSAMPLINGS}."
                 )
         else:
             self.pre_encode = nn.Linear(feat_in, d_model)
@@ -986,7 +1067,7 @@ class TransformerEncoder(nn.Module):
         # cos/sin buffers are computed once and reused across all attention modules.
         layer_pos_enc = self.pos_enc if self_attention_model == "rope" else None
         self.layers = nn.ModuleList([TransformerBlock(cfg, pos_enc=layer_pos_enc) for _ in range(n_layers)])
-        self.final_norm = nn.LayerNorm(d_model)
+        self.final_norm = nn.LayerNorm(d_model) if final_norm else nn.Identity()
         if feat_out > 0 and feat_out != self._feat_out:
             self.out_proj = nn.Linear(self._feat_out, feat_out)
             self._feat_out = feat_out
@@ -994,6 +1075,47 @@ class TransformerEncoder(nn.Module):
             self.out_proj = None
 
         self.set_max_audio_length(self.pos_emb_max_len)
+
+    @property
+    def input_types(self) -> dict[str, NeuralType]:
+        """Describe the padded feature and length inputs used for export."""
+        return {
+            "audio_signal": NeuralType(('B', 'D', 'T'), SpectrogramType()),
+            "length": NeuralType(('B',), LengthsType()),
+        }
+
+    @property
+    def output_types(self) -> dict[str, NeuralType]:
+        """Describe encoded features and their subsampled lengths."""
+        return {
+            "outputs": NeuralType(('B', 'D', 'T'), AcousticEncodedRepresentation()),
+            "encoded_lengths": NeuralType(('B',), LengthsType()),
+        }
+
+    def input_example(self, max_batch: int = 1, max_dim: int = 256) -> tuple[torch.Tensor, torch.Tensor]:
+        """Create export inputs with max_batch samples and max_dim feature frames."""
+        parameter = next(self.parameters())
+        return (
+            torch.randn(max_batch, self._feat_in, max_dim, device=parameter.device, dtype=parameter.dtype),
+            torch.full((max_batch,), max_dim, device=parameter.device, dtype=torch.int64),
+        )
+
+    def forward_for_export(
+        self, audio_signal: torch.Tensor, length: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Encode padded features using ONNX-compatible attention.
+
+        Batch and time dimensions are dynamic.
+        For positional encodings, call set_max_audio_length before export to provision the largest supported sequence.
+        This exports offline inference without streaming caches or pre-encoder bypass.
+        """
+        # Grow the positional cache locally for the example call.
+        # update_max_seq_length would all_reduce,
+        # and export often runs on rank 0 only, so the collective would wait for ranks that never join.
+        if not torch.jit.is_tracing() and not torch.onnx.is_in_onnx_export():
+            if audio_signal.size(2) > self.max_audio_length:
+                self.set_max_audio_length(audio_signal.size(2))
+        return self.forward_internal(audio_signal, length, for_export=True)
 
     def forward(self, audio_signal, length, bypass_pre_encode=False):
         """
@@ -1026,7 +1148,7 @@ class TransformerEncoder(nn.Module):
             self.update_max_seq_length(seq_length=audio_signal.size(2), device=audio_signal.device)
         return self.forward_internal(audio_signal, length, bypass_pre_encode=bypass_pre_encode)
 
-    def forward_internal(self, audio_signal, length, bypass_pre_encode=False):
+    def forward_internal(self, audio_signal, length, bypass_pre_encode=False, for_export=False):
         if length is None:
             length = audio_signal.new_full(
                 (audio_signal.size(0),),
@@ -1036,20 +1158,7 @@ class TransformerEncoder(nn.Module):
             )
 
         if not bypass_pre_encode:
-            # Unwrap activation-checkpointing (CheckpointWrapper) and match by name: both
-            # the wrapper and duplicate module copies defeat isinstance(FeatureStacking).
-            pre_encode_module = getattr(self.pre_encode, "_checkpoint_wrapped_module", self.pre_encode)
-            is_feature_stacking = type(pre_encode_module).__name__ == "FeatureStacking"
-            if is_feature_stacking:
-                # FeatureStacking takes raw (B, C, T) and transposes internally.
-                x, length = self.pre_encode(audio_signal, length)
-            else:
-                x = torch.transpose(audio_signal, 1, 2)
-            if isinstance(pre_encode_module, nn.Linear):
-                x = self.pre_encode(x)
-            elif not is_feature_stacking:
-                x, length = self.pre_encode(x=x, lengths=length)
-            length = length.to(torch.int64)
+            x, length = self._run_pre_encode(audio_signal, length)
         else:
             x = audio_signal
             length = length.to(torch.int64)
@@ -1068,12 +1177,20 @@ class TransformerEncoder(nn.Module):
 
         B, T, _ = x.shape
         mask_mod = self._build_mask_mod(length)
-        block_mask = create_block_mask(mask_mod, B=B, H=1, Q_LEN=T, KV_LEN=T, device=x.device)
+        if for_export:
+            # Broadcast the existing mask function instead of constructing FlexAttention metadata.
+            batch = torch.arange(B, device=x.device)[:, None, None, None]
+            positions = torch.arange(T, device=x.device)
+            attn_mask = mask_mod(batch, 0, positions[None, None, :, None], positions[None, None, None, :])
+            block_mask = None
+        else:
+            block_mask = create_block_mask(mask_mod, B=B, H=1, Q_LEN=T, KV_LEN=T, device=x.device)
+            attn_mask = None
         # For ``abs_pos`` the positional information is already baked into ``x``, so we don't
         # need to thread ``pos_emb`` through each layer; only ``rel_pos`` consumes it.
         layer_pos_emb = pos_emb if self.self_attention_model == "rel_pos" else None
         for layer in self.layers:
-            x = layer(x, block_mask=block_mask, pos_emb=layer_pos_emb)
+            x = layer(x, block_mask=block_mask, pos_emb=layer_pos_emb, attn_mask=attn_mask)
 
         x = self.final_norm(x)
         if self.out_proj is not None:
@@ -1260,19 +1377,7 @@ class TransformerEncoder(nn.Module):
             )
 
         if not bypass_pre_encode:
-            # Unwrap activation-checkpointing (CheckpointWrapper) and match by name: both
-            # the wrapper and duplicate module copies defeat isinstance(FeatureStacking).
-            pre_encode_module = getattr(self.pre_encode, "_checkpoint_wrapped_module", self.pre_encode)
-            is_feature_stacking = type(pre_encode_module).__name__ == "FeatureStacking"
-            if is_feature_stacking:
-                x, length = self.pre_encode(audio_signal, length)
-            else:
-                x = torch.transpose(audio_signal, 1, 2)
-            if isinstance(pre_encode_module, nn.Linear):
-                x = self.pre_encode(x)
-            elif not is_feature_stacking:
-                x, length = self.pre_encode(x=x, lengths=length)
-            length = length.to(torch.int64)
+            x, length = self._run_pre_encode(audio_signal, length)
         else:
             x = audio_signal
             length = length.to(torch.int64)
@@ -1301,6 +1406,19 @@ class TransformerEncoder(nn.Module):
                 )
             packed = self.pre_encode(audio_signal)
         return self._apply_packed_position(packed)
+
+    def _run_pre_encode(self, audio_signal, length):
+        """Subsample ``(B, C, T)`` features to ``(B, T', d_model)`` with ``int64`` lengths."""
+        # Unwrap activation-checkpointing (CheckpointWrapper) and match by name: both the wrapper
+        # and duplicate module copies defeat isinstance checks.
+        pre_encode_module = getattr(self.pre_encode, "_checkpoint_wrapped_module", self.pre_encode)
+        if type(pre_encode_module).__name__ in _CHANNELS_FIRST_PRE_ENCODERS:
+            x, length = self.pre_encode(audio_signal, length)
+        elif isinstance(pre_encode_module, nn.Linear):
+            x = self.pre_encode(torch.transpose(audio_signal, 1, 2))
+        else:
+            x, length = self.pre_encode(x=torch.transpose(audio_signal, 1, 2), lengths=length)
+        return x, length.to(torch.int64)
 
     def _apply_packed_position(self, packed: PackedEncoderActivations):
         """Apply the configured positional encoding directly to token-flat states."""
@@ -1738,14 +1856,7 @@ class StreamingTransformerEncoder(TransformerEncoder, StreamingEncoder):
                 device=audio_signal.device,
             )
         if not bypass_pre_encode:
-            if isinstance(self.pre_encode, FeatureStacking):
-                x, length = self.pre_encode(audio_signal, length)
-            else:
-                x = torch.transpose(audio_signal, 1, 2)
-            if isinstance(self.pre_encode, nn.Linear):
-                x = self.pre_encode(x)
-            elif not isinstance(self.pre_encode, FeatureStacking):
-                x, length = self.pre_encode(x=x, lengths=length)
+            x, length = self._run_pre_encode(audio_signal, length)
         else:
             x = audio_signal
         length = length.to(torch.int64)

@@ -31,7 +31,6 @@ from lhotse.dataset import (
     CutConcatenate,
     DynamicBucketingSampler,
     DynamicCutSampler,
-    IterableDatasetWrapper,
     LowpassUsingResampling,
     ReverbWithImpulseResponse,
     RoundRobinSampler,
@@ -39,8 +38,14 @@ from lhotse.dataset import (
     make_worker_init_fn,
 )
 from lhotse.dataset.dataloading import resolve_seed
-from lhotse.dataset.sampling.base import CutSampler, SamplingConstraint, TimeConstraint
-from lhotse.lazy import LazyFlattener
+from lhotse.dataset.sampling.base import CutSampler, SamplingConstraint, TimeConstraint, has_graph_restorable_sources
+from lhotse.lazy import (
+    IteratorNode,
+    LazyFlattener,
+    LazyInfiniteApproximateMultiplexer,
+    LazyIteratorMultiplexer,
+    supports_graph_restore,
+)
 from lhotse.utils import fix_random_seed
 from omegaconf import DictConfig, OmegaConf
 
@@ -59,7 +64,9 @@ from nemo.collections.common.data.lhotse.sampling import (
     BucketingFilter,
     CERFilter,
     ContextSpeakerSimilarityFilter,
+    CustomFieldFilter,
     DurationFilter,
+    DurationTokenBinsFilter,
     FixedBucketBatchSizeConstraint2D,
     MultimodalFixedBucketBatchSizeConstraint2D,
     MultimodalSamplingConstraint,
@@ -69,10 +76,18 @@ from nemo.collections.common.data.lhotse.sampling import (
     TokenPerTokenFilter,
     ValidationStatusFilter,
 )
+from nemo.collections.common.data.lhotse.stateful_rng import (
+    StatefulIterableDatasetWrapper,
+    configure_dataset_checkpointed_rng,
+)
 from nemo.collections.common.data.prompt_fn import apply_prompt_format_fn
 from nemo.collections.common.prompts import PromptFormatter
 from nemo.collections.common.tokenizers.aggregate_tokenizer import TokenizerWrapper
 from nemo.utils import logging
+
+# Candidates considered by packed best-fit batching when packing_buffer_size is unset.
+# Smaller buffers find fewer exact fits and leave more of each token budget empty.
+DEFAULT_PACKING_BUFFER_SIZE = 1024
 
 
 @dataclass
@@ -115,7 +130,7 @@ class LhotseDataLoadingConfig:
     # without bucketing. This is independent of bucket_buffer_size, which caps
     # total occupancy across all buckets.
     # Explicit legacy shuffle_buffer_size values are copied here during schema
-    # merge; otherwise packed sampling uses a safe 128-candidate default.
+    # merge; otherwise packed sampling uses DEFAULT_PACKING_BUFFER_SIZE candidates.
     packing_buffer_size: int | None = None
     concurrent_bucketing: bool = True  # fetches data in a background thread
     bucketing_2d_strict_mode: bool = True  # reduces padding by discarding significant outliers
@@ -147,6 +162,10 @@ class LhotseDataLoadingConfig:
     # supersedes token_equivalent_duration for constraints and token filters.
     audio_token_estimator: Any = None
     batch_tokens: int | None = None
+    # A second cap of a packed batch on its total output tokens
+    # (the supervision tokens of cuts, the answer tokens of prompted examples), besides batch_tokens.
+    # Packed sequence sampling only.
+    batch_output_tokens: int | None = None
     # Use sum-of-lengths rather than padded batch-size-times-maximum accounting.
     # Enable this when the encoder consumes packed sequences.
     use_packed_sequence_sampling: bool = False
@@ -161,6 +180,10 @@ class LhotseDataLoadingConfig:
     max_duration: float | None = float("inf")
     min_tps: int = -1  # allowed tokens per second (audio-only)
     max_tps: Any = float("inf")  # float | list[float]
+    # Keeps the cuts that fit one of these (max duration, max tokens) bins under the rule of strict 2D bucketing,
+    # without bucketing by them; the format of two-dimensional bucket_duration_bins for audio.
+    # A max_tps list is applied per bin as 2D bucketing applies it.
+    filter_duration_bins: Any = None  # list[list[float]] | None = None
     #   * Text input
     min_tokens: int | None = None
     max_tokens: int | None = None
@@ -178,6 +201,16 @@ class LhotseDataLoadingConfig:
 
     # 2.4 Filters on validation status. If the validation status is not "pass", the cut will be filtered out.
     keep: str = "pass"
+
+    # 2.5 Filter on custom fields of a cut (``cut.custom``; for NeMo manifests, the additional keys
+    # of a row, plus the tags of input_cfg).
+    # Maps a field name to its condition: a value to keep, e.g. {verified: true},
+    # or operators with operands (eq, neq, gt, ge, lt, le, in), e.g. {snr: {gt: 5.0, le: 10.5}}.
+    # A cut is kept when all conditions hold. A cut without the field is kept,
+    # unless the condition sets keep_if_missing: false.
+    # Unlike ``_skipme`` in a NeMo manifest row, which the reader applies before it builds the cut,
+    # this selects per config and after the reader; see docs/source/dataloaders.rst for when to use which.
+    custom_field_filter: dict[str, Any] | None = None
 
     # 3. Supported existing NeMo options.
     shuffle: bool = False
@@ -285,10 +318,10 @@ class LhotseDataLoadingConfig:
     # The first K examples will actually be read and then discarded, incurring the IO cost, due to
     # our support of object stores and gzipped files that generally don't have indexes of byte offsets per line.
     slice_length: Optional[int] = None
-    # Forwarded to ``CutSet.from_file(path, indexed=...)`` for plain JSONL ``cuts_path`` inputs.
-    # ``None`` = lhotse auto-detect (uses .idx if present, falls back to streaming).
-    # ``True`` = require indexed reads (errors if .idx is missing).
-    # ``False`` = streaming reads only.
+    # Read every source through its pre-built ``.idx`` index (O(1) random access, exact resume).
+    # Cascades to nested ``input_cfg`` entries. ``False`` = stream.
+    # ``None`` (unset) = ``True`` with ``use_stateful_dataloader``; otherwise auto-detected per source
+    #   (a ``lhotse`` ``cuts_path`` uses its .idx if present, other types stream).
     indexed: Optional[bool] = None
     # When set, ``.idx`` sidecars are read from a mirror under this root that
     # preserves the data files' directory structure (URL schemes are stripped,
@@ -371,26 +404,21 @@ def _build_dataloader(
     Construct a DataLoader, optionally using ``torchdata.stateful_dataloader.StatefulDataLoader``
     so that resume picks up at the exact next batch via ``state_dict()`` / ``load_state_dict()``.
 
-    When ``dp_rank`` / ``dp_world_size`` are provided AND we're building a
-    stateful loader under multi-rank training, wrap ``StatefulDataLoader`` in
-    :class:`_PerRankStatefulDataLoader`. The wrapper all-gathers each rank's
+    A stateful loader is always wrapped in :class:`_PerRankStatefulDataLoader`
+    (``dp_world_size=1`` by default). The wrapper all-gathers each rank's
     local state at save time and scatters back the right entry at load time,
     so Lightning's automatic ``FitLoop`` save-and-restore of
     ``CombinedLoader._state_dicts()`` doesn't broadcast rank-0's iterator
     state to every rank (which would corrupt per-shard partitioning — see
-    the 2026-05-14 post-mortem).
+    the 2026-05-14 post-mortem). It also rejects a resume with a different ``num_workers``.
     """
     if use_stateful_dataloader:
-        from torchdata.stateful_dataloader import StatefulDataLoader
-
-        if dp_world_size is not None and dp_world_size > 1:
-            return _PerRankStatefulDataLoader(
-                dp_rank=dp_rank if dp_rank is not None else 0,
-                dp_world_size=dp_world_size,
-                dp_group=dp_group,
-                **kwargs,
-            )
-        return StatefulDataLoader(**kwargs)
+        return _PerRankStatefulDataLoader(
+            dp_rank=dp_rank if dp_rank is not None else 0,
+            dp_world_size=dp_world_size if dp_world_size is not None else 1,
+            dp_group=dp_group,
+            **kwargs,
+        )
     return torch.utils.data.DataLoader(**kwargs)
 
 
@@ -408,6 +436,9 @@ class _PerRankStatefulDataLoader:
     112, the iterator's first ``iterate()`` call raises ValueError, and the
     rest of the ranks get SIGTERMed via ``srun --kill-on-bad-exit=1``. (See
     ``agent-debug-workspace/0909-en-only-id2-4node-postfix/DIAGNOSIS_ORD_vs_IAD.md``.)
+
+    Each per-rank entry also records ``num_workers``. ``StatefulDataLoader`` needs the same
+    ``num_workers`` on resume, so ``load_state_dict`` checks it and raises a clear error.
 
     The fix turns ``state_dict()`` into a per-rank gather and
     ``load_state_dict(state)`` into a per-rank scatter. The serialised payload
@@ -440,13 +471,16 @@ class _PerRankStatefulDataLoader:
         self._dp_rank = int(dp_rank)
         self._dp_world_size = int(dp_world_size)
         self._dp_group = dp_group
+        self._num_workers = int(kwargs.get("num_workers", 0))
         self._inner = StatefulDataLoader(**kwargs)
+        self._live_iter = None
 
     def state_dict(self) -> dict:
         local_state = self._inner.state_dict()
         tagged = {
             "dp_rank": self._dp_rank,
             "dp_world_size": self._dp_world_size,
+            "num_workers": self._num_workers,
             "state": local_state,
         }
         if self._dp_world_size <= 1 or not (torch.distributed.is_available() and torch.distributed.is_initialized()):
@@ -459,13 +493,14 @@ class _PerRankStatefulDataLoader:
     def load_state_dict(self, state_dict: dict) -> None:
         if not state_dict:
             return
-        # We exclusively support the per-rank wire format produced by our
-        # own ``state_dict()``. Anything else — a bare inner state, a
-        # rank-0-only StatefulDataLoader payload (the shape Lightning's
-        # FitLoop used to broadcast and silently corrupt resume), an old
-        # DataModule key — must fail loudly so any partial-rollforward or
-        # checkpoint-format mismatch is caught at load time rather than
-        # producing wrong data several minutes into training.
+        self._live_iter = None  # the next iter() resumes from the loaded state
+        if "train_dataloader_per_rank" not in state_dict and self._dp_world_size == 1:
+            # Older single-GPU checkpoints hold a bare ``StatefulDataLoader`` state. It is safe to load with one rank.
+            self._check_num_workers(_stateful_dataloader_state_num_workers(state_dict))
+            self._inner.load_state_dict(state_dict)
+            return
+        # Multi-rank runs accept only the per-rank format from ``state_dict()``. Anything else (a bare
+        # inner state, a rank-0-only payload, an old DataModule key) fails here, not with wrong data later.
         if "train_dataloader_per_rank" not in state_dict:
             raise RuntimeError(
                 "PerRankStatefulDataLoader.load_state_dict: state must use "
@@ -500,21 +535,63 @@ class _PerRankStatefulDataLoader:
                 f"dp_world_size={saved_world}) loaded on (dp_rank={self._dp_rank}, "
                 f"dp_world_size={self._dp_world_size})."
             )
+        # Older entries have no ``num_workers``; infer it from the inner state.
+        saved_num_workers = entry.get("num_workers", _stateful_dataloader_state_num_workers(entry["state"]))
+        self._check_num_workers(saved_num_workers)
         self._inner.load_state_dict(entry["state"])
+
+    def _check_num_workers(self, saved_num_workers: Optional[int]) -> None:
+        if saved_num_workers is not None and saved_num_workers != self._num_workers:
+            raise RuntimeError(
+                f"Cannot resume the stateful dataloader: the checkpoint used num_workers={saved_num_workers}, "
+                f"this run uses num_workers={self._num_workers}. Set num_workers={saved_num_workers} to resume."
+            )
 
     # Forward everything else to the inner StatefulDataLoader so Lightning's
     # iterator-management, ``flattened``-discovery and friends keep working.
     def __getattr__(self, name: str) -> Any:
         # ``__getattr__`` only fires when normal attribute lookup fails, so the
         # explicit attributes (``_inner``, ``_dp_rank``, ...) are reached
-        # directly without bouncing through here.
+        # directly without bouncing through here. Unpickling looks up dunder
+        # hooks before ``_inner`` is set; forwarding those would recurse forever.
+        if name == "_inner" or (name.startswith("__") and name.endswith("__")):
+            raise AttributeError(name)
         return getattr(self._inner, name)
 
     def __iter__(self):
-        return iter(self._inner)
+        # Lightning calls iter() at every epoch boundary, including those set by ``limit_train_batches``.
+        # Restarting an iterable stream would drop the batches the workers already prefetched,
+        # so keep one stream until it ends. Map-style loaders start a new sampler epoch as usual.
+        if not isinstance(self._inner.dataset, torch.utils.data.IterableDataset):
+            return iter(self._inner)
+        if self._live_iter is None:
+            self._live_iter = self._stream()
+        return self._live_iter
+
+    def _stream(self):
+        yield from self._inner
+        self._live_iter = None
 
     def __len__(self):
         return len(self._inner)
+
+
+def _stateful_dataloader_state_num_workers(state: Any) -> Optional[int]:
+    """Return ``num_workers`` from a ``StatefulDataLoader.state_dict()``, or ``None`` if unknown."""
+    if not isinstance(state, dict):
+        return None
+    snapshot = state.get("_snapshot")
+    if isinstance(snapshot, dict):
+        main_snapshot = snapshot.get("_main_snapshot")
+        if isinstance(main_snapshot, dict) and isinstance(main_snapshot.get("_num_workers"), int):
+            return main_snapshot["_num_workers"]
+        worker_snapshots = snapshot.get("_worker_snapshots")
+        if isinstance(worker_snapshots, dict):
+            return len(worker_snapshots)
+        return None
+    if "_num_yielded" in state:
+        return 0
+    return None
 
 
 def _maybe_init_main_process_for_iterable(num_workers: int, global_rank: int, world_size: int, seed: int) -> None:
@@ -615,6 +692,7 @@ def get_lhotse_dataloader_from_single_config(
     logging.info("We will be using a Lhotse DataLoader.")
     config = make_structured_with_schema_warnings(config)
     dataset = configure_dataset_audio_loading(dataset, config.fault_tolerant_audio_loading)
+    dataset = configure_dataset_checkpointed_rng(dataset, config.use_stateful_dataloader, rank=global_rank)
 
     # First, resolve the random seed in case a string value was provided.
     config.seed = resolve_seed(config.seed)
@@ -635,7 +713,7 @@ def get_lhotse_dataloader_from_single_config(
         # This together with infinite datasets removes the need to split data across nodes/workers.
         _maybe_init_main_process_for_iterable(config.num_workers, global_rank, world_size, config.seed)
         dloader_kwargs = dict(
-            dataset=IterableDatasetWrapper(dataset=dataset, sampler=sampler),
+            dataset=StatefulIterableDatasetWrapper(dataset=dataset, sampler=sampler),
             worker_init_fn=make_worker_init_fn(rank=global_rank, world_size=world_size, seed=config.seed),
             persistent_workers=config.num_workers > 0,  # helps Lhotse Shar maintain shuffling state
         )
@@ -721,8 +799,20 @@ def get_lhotse_dataloader_from_multi_config(
         top_level_config["seed"] = resolve_seed(top_level_config["seed"])
         return OmegaConf.create({k: top_level_config.get(k, defaults[k]) for k in overwriting_opts})
 
+    if top_level_config.get("custom_field_filter") is not None:
+        raise ValueError(
+            "custom_field_filter is not shared by the sub-configs of a multi_config setup; "
+            "set it in each sub-config it should apply to."
+        )
+    if top_level_config.get("filter_duration_bins") is not None:
+        raise ValueError(
+            "filter_duration_bins is not shared by the sub-configs of a multi_config setup; "
+            "set it in each sub-config it should apply to."
+        )
+
     shared_opts = gather_shared_opts()
     dataset = configure_dataset_audio_loading(dataset, shared_opts.fault_tolerant_audio_loading)
+    dataset = configure_dataset_checkpointed_rng(dataset, shared_opts.use_stateful_dataloader, rank=global_rank)
     fix_random_seed(shared_opts.seed)
 
     configs = {
@@ -736,6 +826,8 @@ def get_lhotse_dataloader_from_multi_config(
         try:
             expanded_config = make_structured_with_schema_warnings(config)
             for k, v in shared_opts.items():
+                if k == "indexed" and v is None:
+                    continue  # unset at the top level: keep the sub-config's own value
                 expanded_config[k] = v
             s, t = get_lhotse_sampler_from_config(
                 config=expanded_config, global_rank=global_rank, world_size=world_size, tokenizer=tokenizer
@@ -782,7 +874,7 @@ def get_lhotse_dataloader_from_multi_config(
         # This together with infinite datasets removes the need to split data across nodes/workers.
         _maybe_init_main_process_for_iterable(shared_opts.num_workers, global_rank, world_size, shared_opts.seed)
         dloader_kwargs = dict(
-            dataset=IterableDatasetWrapper(dataset=dataset, sampler=sampler),
+            dataset=StatefulIterableDatasetWrapper(dataset=dataset, sampler=sampler),
             worker_init_fn=make_worker_init_fn(rank=global_rank, world_size=world_size, seed=shared_opts.seed),
             persistent_workers=shared_opts.num_workers > 0,  # helps Lhotse Shar maintain shuffling state
         )
@@ -817,6 +909,11 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
     # 1. Load a manifest as a Lhotse CutSet.
     cuts, use_iterable_dataset = read_cutset_from_config(config)
     use_iterable_dataset = determine_use_iterable_dataset(use_iterable_dataset, config)
+    source_cuts = cuts
+
+    # Custom field filtering comes first, so that rejected cuts are not tokenized.
+    if config.custom_field_filter:
+        cuts = cuts.filter(CustomFieldFilter(config.custom_field_filter))
 
     # Map-style + StatefulDataLoader requires shard_seed to be a fixed integer:
     #   * On the map path, cross-rank de-duplication is by ``rank/world_size``
@@ -906,15 +1003,34 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
     # 2. Optional augmentations.
     # 2.a. Noise mixing.
     if config.noise_path is not None:
-        noise = guess_parse_cutset(config.noise_path)
+        # With use_stateful_dataloader, the noise shards are shuffled with the data's shard_seed (unless noise_path
+        # sets its own), so the noise order, and therefore the mixed audio, is reproducible and replayed exactly on
+        # resume. Without it, the noise keeps its own default shard_seed, as before.
+        # A stateful loader also reads the noise once: the mixer draws indexed noise by random index, and only finite
+        # indexed noise lets Lhotse checkpoint the mixed cuts.
+        noise_shard_seed = config.shard_seed if config.use_stateful_dataloader else None
+        if config.use_stateful_dataloader and _sets_max_open_streams(config.noise_path):
+            raise ValueError(_STATEFUL_NOISE_BLEND_ERROR)
+        noise = guess_parse_cutset(
+            config.noise_path,
+            shard_seed=noise_shard_seed,
+            force_finite=config.use_stateful_dataloader,
+            use_stateful_dataloader=config.use_stateful_dataloader,
+        )
+        if config.use_stateful_dataloader and _has_multiplexer(noise):
+            raise ValueError(_STATEFUL_NOISE_BLEND_ERROR)
         # make sure the noise is resampled to the same sample rate as the audio cuts
-        noise = noise.resample(config.sample_rate)
+        noise = _mixable_noise(noise.resample(config.sample_rate))
+        # preserve_id="left": a noisy cut keeps its source cut's ID. Otherwise Lhotse draws the ID from a
+        # process-global UUID stream that isn't part of the dataloader state, so IDs (and any per-cut seed
+        # derived from them) would differ between an uninterrupted run and a resumed one.
         cuts = cuts.mix(
             cuts=noise,
             snr=tuple(config.noise_snr),
             mix_prob=config.noise_mix_prob,
             seed=config.shard_seed,
             random_mix_offset=True,
+            preserve_id="left",
         )
 
     # 2.b. On-the-fly speed perturbation.
@@ -973,6 +1089,13 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
     if tokenizer is not None and config.pretokenize:
         cuts = cuts.filter(TokenPerSecondFilter(config.min_tps, config.max_tps))
         cuts = cuts.filter(TokenPerTokenFilter(config.min_tpt, config.max_tpt))
+    if config.filter_duration_bins is not None:
+        cuts = cuts.filter(
+            DurationTokenBinsFilter(
+                config.filter_duration_bins,
+                max_tps=config.max_tps if isinstance(config.max_tps, Sequence) else None,
+            )
+        )
 
     # Select the strategy customizing Lhotse sampler behaviour.
     # Provides support for dynamic batch sizes, multimodal dataloading, 2D bucketing, etc.
@@ -1002,7 +1125,7 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
         if use_exact_packed_sampler:
             packing_buffer_size = config.packing_buffer_size
             if packing_buffer_size is None:
-                packing_buffer_size = 128
+                packing_buffer_size = DEFAULT_PACKING_BUFFER_SIZE
             sampler_kwargs["packing_buffer_size"] = packing_buffer_size
         else:
             sampler_kwargs["shuffle_buffer_size"] = config.shuffle_buffer_size
@@ -1035,7 +1158,7 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
         if config.use_packed_sequence_sampling:
             packing_buffer_size = config.packing_buffer_size
             if packing_buffer_size is None:
-                packing_buffer_size = 128
+                packing_buffer_size = DEFAULT_PACKING_BUFFER_SIZE
             sampler_kwargs["packing_buffer_size"] = packing_buffer_size
         else:
             sampler_kwargs["shuffle_buffer_size"] = config.shuffle_buffer_size
@@ -1049,6 +1172,17 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
             world_size=1 if use_iterable_dataset else world_size,
             **sampler_kwargs,
         )
+
+    if config.use_stateful_dataloader:
+        _require_restorable_sources(sampler.cuts)
+
+    if use_iterable_dataset:
+        # Validate after sampler selection: whether the sampler shuffles depends on the selected class
+        # (e.g. PackedSequenceDynamicCutSampler never shuffles), not only on ``config.shuffle``.
+        _validate_iterable_shard_seed(
+            config, source_cuts, world_size, sampler_shuffles=bool(getattr(sampler, "shuffle", False))
+        )
+        _validate_indexed_blend_shard_seed(config, sampler.cuts, world_size)
 
     if config.concatenate_samples:
         # Cut concatenation will produce longer samples out of shorter samples
@@ -1156,6 +1290,7 @@ def determine_sampling_constraint(
                     audio_token_estimator=audio_token_estimator,
                     batch_size=config.batch_size,
                     batch_tokens=config.batch_tokens,
+                    batch_output_tokens=config.batch_output_tokens,
                     bucket_duration_bins=bucket_duration_bins,
                     bucket_batch_size=config.bucket_batch_size,
                     quadratic_factor=config.quadratic_factor,
@@ -1179,6 +1314,7 @@ def determine_sampling_constraint(
                 audio_token_estimator=audio_token_estimator,
                 batch_size=config.batch_size,
                 batch_tokens=config.batch_tokens,
+                batch_output_tokens=config.batch_output_tokens,
                 quadratic_factor=config.quadratic_factor,
                 measure_total_length=config.measure_total_length,
                 use_packed_sequence_sampling=config.use_packed_sequence_sampling,
@@ -1455,3 +1591,212 @@ def _cut_text_into_windows(cut, num_tokens: int, tokenizer) -> list:
         )
         ans.append(new_cut)
     return ans
+
+
+def _require_restorable_sources(sources) -> None:
+    """Raise, naming the parts that aren't indexed, unless every input is indexed (so the sampler can be
+    checkpointed). Runs before workers start, not at the first checkpoint save."""
+    if has_graph_restorable_sources(sources):
+        return
+    # Lowest parts that aren't indexed: a streaming reader, or a node over indexed inputs (e.g. the noise mixer).
+    blockers = sorted(
+        {
+            type(n).__name__
+            for n, children in _iter_cut_graph(sources)
+            if not _is_restorable(n) and all(_is_restorable(c) for c in children)
+        }
+    )
+    hint = ""
+    if "LazyCutMixer" in blockers:
+        hint = " LazyCutMixer is not indexed because noise_path is not indexed."
+    raise ValueError(
+        f"use_stateful_dataloader=True requires indexed lazy inputs, but {', '.join(blockers) or 'the input'} "
+        f"is not indexed.{hint} Set indexed: true and build indexes for every source, including noise_path, with "
+        "scripts/dataloading/build_indexes.py, or set use_stateful_dataloader: false for non-resumable streaming."
+    )
+
+
+def _validate_indexed_blend_shard_seed(config: DictConfig, cuts, world_size: int) -> None:
+    """Reject shard_seed='randomized' for a blend of indexed sources read by more than one iterable shard.
+
+    Lhotse rejects it too, but only once iteration starts and in its own terms.
+    """
+    num_shards = world_size * max(config.num_workers, 1)
+    if num_shards <= 1 or not any(
+        isinstance(n, LazyIteratorMultiplexer) and n.seed == "randomized" and n.is_indexed
+        for n, _ in _iter_cut_graph(cuts if isinstance(cuts, (list, tuple)) else [cuts])
+    ):
+        return
+    raise ValueError(
+        f"shard_seed='randomized' skews the weights of a blend of indexed sources read by {num_shards} shards "
+        f"(world_size={world_size} x num_workers={config.num_workers}). Set an integer shard_seed "
+        f"(e.g. 'shard_seed: {config.seed}'). It doesn't duplicate data: each shard reads its own slice of "
+        "every index."
+    )
+
+
+def _validate_iterable_shard_seed(config: DictConfig, cuts: CutSet, world_size: int, sampler_shuffles: bool) -> None:
+    """Reject integer shard seeds that make every worker of a non-indexed iterable pipeline yield the same stream.
+
+    On the iterable path the sampler runs independently in every dataloading worker on every rank. Non-indexed
+    sources (NeMo tarred, Lhotse Shar, Parquet, plain JSONL streams) yield different streams per worker only when
+    something on their path is shuffled with a per-worker seed (``"trng"`` or ``"randomized"``). When the order is
+    instead fixed by an integer seed, every worker yields the same stream and each batch is seen
+    ``num_workers * world_size`` times. Indexed sources partition indices by ``(rank, worker_id)`` and are safe.
+
+    The check inspects the resolved reader graph, so per-source ``shard_seed``/``shuffle`` overrides in ``input_cfg``
+    are honoured: a source that shuffles its own shards (or draws random per-shard slices via ``slice_length``) with
+    ``shard_seed: randomized`` is accepted under a loader with an integer ``shard_seed``, while every other active
+    non-indexed source in the same blend is still checked. Zero-weight blend members are skipped because they never
+    contribute examples. ``sampler_shuffles`` is the effective shuffle setting of the selected sampler.
+    """
+    num_shards = max(int(config.get("num_workers", 0) or 0), 1) * max(int(world_size), 1)
+    if num_shards <= 1:
+        return
+    shard_seed = config.get("shard_seed")
+    # The sampler shuffles with the loader-level shard_seed; it de-duplicates workers only with a per-worker seed.
+    sampler_randomizes = sampler_shuffles and isinstance(shard_seed, str)
+    offending = _find_fixed_order_sources(
+        cuts,
+        randomized=sampler_randomizes,
+        int_seed_origin=f"loader shard_seed={shard_seed}" if _is_int_seed(shard_seed) else None,
+        found=[],
+    )
+    if not offending:
+        return
+    raise ValueError(
+        f"shard_seed={shard_seed} with num_workers={config.get('num_workers', 0)} and world_size={world_size}: "
+        f"non-indexed iterable source(s) ordered by an integer seed ({', '.join(sorted(set(offending)))}) would make "
+        f"each of the {num_shards} dataloading workers yield the identical data stream, duplicating each batch. "
+        "Either use shard_seed='randomized' (deterministic and different in each worker/rank) or 'trng' for those "
+        "sources (at the loader level, or per source together with shuffle: true), or make every source indexed "
+        "(indexed: true, with .idx files built by scripts/dataloading/build_indexes.py), which partitions data across "
+        "workers and ranks and accepts an integer shard_seed."
+    )
+
+
+def _is_int_seed(seed) -> bool:
+    return isinstance(seed, int) and not isinstance(seed, bool)
+
+
+def _find_fixed_order_sources(node, randomized: bool, int_seed_origin: Optional[str], found: list) -> list:
+    """Collect non-indexed leaf readers whose order is fixed by an integer seed and never per-worker randomized.
+
+    ``randomized`` / ``int_seed_origin`` describe the nodes above ``node``: a node that shuffles its sources or shards
+    (``shuffle_shards`` / ``shuffle_iters``) or selects random per-shard slices (``slice_length``) with a string seed
+    randomizes everything below it per worker, and one that does so with an integer seed fixes their order
+    (``int_seed_origin`` names the nearest such node). Multiplexers only interleave sources, so they don't count, and
+    their zero-weight sources are skipped because they are never sampled. Returns the ``int_seed_origin`` of every
+    offending leaf.
+
+    A ``slice_length`` that covers a whole shard draws no offset; detecting that would require reading every shard
+    manifest, so such a source is conservatively treated as randomized (the check may miss it, but never rejects a
+    randomized source).
+    """
+    node = _unwrap_cut_graph_node(node)
+    if getattr(node, "is_indexed", False):
+        return found
+    seed = getattr(node, "shard_seed", getattr(node, "seed", None))
+    shuffles = any(getattr(node, attr, False) is True for attr in ("shuffle_shards", "shuffle_iters"))
+    slices = getattr(node, "slice_length", None) is not None
+    if shuffles or slices:
+        randomized = randomized or isinstance(seed, str)
+        if _is_int_seed(seed):
+            int_seed_origin = f"{type(node).__name__}(seed={seed})"
+    children = _cut_graph_children(node)
+    weights = getattr(node, "weights", None)
+    if isinstance(weights, (list, tuple)) and len(weights) == len(children):
+        children = [c for c, w in zip(children, weights) if w > 0]
+    children = [c for c in children if isinstance(c, (IteratorNode, CutSet))]
+    if children:
+        for child in children:
+            _find_fixed_order_sources(child, randomized=randomized, int_seed_origin=int_seed_origin, found=found)
+    elif int_seed_origin is not None and not randomized:
+        found.append(int_seed_origin)
+    return found
+
+
+def _iter_cut_graph(roots):
+    """Yield ``(node, children)`` for each node of the lazy-iterator graph below ``roots``, depth-first.
+
+    ``CutSet`` wrappers are unwrapped. A node without children is a data reader.
+    """
+    stack = list(reversed(list(roots)))
+    while stack:
+        node = _unwrap_cut_graph_node(stack.pop())
+        children = [_unwrap_cut_graph_node(c) for c in _cut_graph_children(node)]
+        yield node, children
+        stack.extend(reversed(children))
+
+
+def _unwrap_cut_graph_node(node):
+    """Return the lazy iterator behind a ``CutSet`` (its ``.data``), or ``node`` itself."""
+    if hasattr(node, "data") and not callable(getattr(node, "data")):
+        return node.data
+    return node
+
+
+def _cut_graph_children(node) -> list:
+    """A node's ``sources`` (blends, chains) or its ``source`` (filters, mappers, mixers). A mixer's noise isn't
+    a child."""
+    if not isinstance(node, IteratorNode):
+        return []
+    sources = getattr(node, "sources", None)
+    if isinstance(sources, (list, tuple)) and sources:
+        return list(sources)
+    source = getattr(node, "source", None)
+    return [source] if source is not None and not callable(source) else []
+
+
+def _is_restorable(node) -> bool:
+    return bool(getattr(node, "has_constant_time_access", False))
+
+
+_STATEFUL_NOISE_BLEND_ERROR = (
+    "use_stateful_dataloader=True supports noise_path with a single indexed noise source: Lhotse cannot checkpoint "
+    "noise mixing from a blend of sources (several shar_path entries or input_cfg entries, or max_open_streams). "
+    "Merge the noise into one indexed manifest or Shar, or set use_stateful_dataloader: false."
+)
+
+
+def _sets_max_open_streams(noise_path) -> bool:
+    return isinstance(noise_path, (dict, DictConfig)) and noise_path.get("max_open_streams") is not None
+
+
+def _has_multiplexer(cuts) -> bool:
+    """Whether a CutSet graph interleaves more than one source. Concatenated shards of one source are not a blend."""
+    return any(
+        isinstance(n, (LazyIteratorMultiplexer, LazyInfiniteApproximateMultiplexer)) and len(children) > 1
+        for n, children in _iter_cut_graph([cuts])
+    )
+
+
+def _mixable_noise(noise: CutSet) -> CutSet:
+    """
+    Make a noise CutSet usable by ``CutSet.mix``.
+
+    Lhotse's ``LazyCutMixer`` samples indexed, graph-restorable noise by index, which needs the noise length. Tarred
+    and Shar noise is repeated indefinitely by default (and blends may be weighted or stream-bounded), so such a noise
+    CutSet can have no length, and mixing then fails on the first batch with "... is an infinite iterator". Only
+    that case is changed: the noise is mixed as a stream, which keeps the configured repetition, weights and
+    ``max_open_streams``. Every other noise CutSet is returned unchanged, whatever ``use_stateful_dataloader`` is.
+    """
+    if not noise.is_lazy or not (
+        getattr(noise.data, "is_indexed", False) and supports_graph_restore(noise.data, require_length=True)
+    ):
+        return noise
+    try:
+        len(noise.data)
+    except TypeError:
+        return CutSet(_StreamingNoise(noise.data))
+    return noise
+
+
+class _StreamingNoise(IteratorNode):
+    """Iterates over an (infinite) indexed CutSet graph without exposing its random access to ``LazyCutMixer``."""
+
+    def __init__(self, source):
+        self.source = source
+
+    def __iter__(self):
+        yield from self.source

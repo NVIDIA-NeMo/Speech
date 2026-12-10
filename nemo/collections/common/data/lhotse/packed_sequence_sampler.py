@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 import random
 from collections.abc import Sequence
 from itertools import islice
@@ -25,6 +26,8 @@ from lhotse.dataset.sampling.dynamic import DurationBatcher, Filter
 from lhotse.dataset.sampling.dynamic_bucketing import BucketSelectionState, DynamicBucketer
 from lhotse.lazy import get_graph_origin, resolve_iterator_source
 
+from nemo.collections.common.data.lhotse.sampling import MultimodalSamplingConstraint
+
 
 def _select_best_fit_indices(lengths: Sequence[int], capacity: int, max_items: int | None = None) -> list[int]:
     """Select an exact best-fit subset, preferring earlier items on ties."""
@@ -35,32 +38,48 @@ def _select_best_fit_indices(lengths: Sequence[int], capacity: int, max_items: i
     if not lengths or capacity == 0 or max_items == 0:
         return []
 
-    mask = (1 << (capacity + 1)) - 1
-
     if max_items is None or max_items >= len(lengths):
-        # Prefix reachability makes reconstruction deterministic: when the
-        # target was already reachable without the current (later) item, skip
-        # it. Consequently equal-quality solutions favor earlier candidates.
-        prefixes = [1]
-        for length in lengths:
-            reachable = prefixes[-1]
-            prefixes.append(reachable | ((reachable << length) & mask))
+        # Empty and oversized items are never selected, and a common divisor only scales the search.
+        candidates = [index for index, length in enumerate(lengths) if 0 < length <= capacity]
+        if not candidates:
+            return []
+        divisor = math.gcd(*(lengths[index] for index in candidates))
+        lengths = [int(lengths[index]) // divisor for index in candidates]
+        capacity = int(capacity) // divisor
 
-        target = prefixes[-1].bit_length() - 1
-        selected = []
-        for index in range(len(lengths) - 1, -1, -1):
-            if (prefixes[index] >> target) & 1:
-                continue
-            selected.append(index)
-            target -= lengths[index]
-        selected.reverse()
-        return selected
+        # A window of a few example lengths decides most pools at a fraction of the cost of the full search below.
+        selected = None
+        window = max(lengths)
+        while selected is None and window < capacity:
+            selected = _select_within_window(lengths, capacity, window)
+            window *= 4
+
+        if selected is None:
+            # Prefix reachability makes reconstruction deterministic: when the
+            # target was already reachable without the current (later) item, skip
+            # it. Consequently equal-quality solutions favor earlier candidates.
+            mask = (1 << (capacity + 1)) - 1
+            prefixes = [1]
+            for length in lengths:
+                reachable = prefixes[-1]
+                prefixes.append(reachable | ((reachable << length) & mask))
+
+            target = prefixes[-1].bit_length() - 1
+            selected = []
+            for index in range(len(lengths) - 1, -1, -1):
+                if (prefixes[index] >> target) & 1:
+                    continue
+                selected.append(index)
+                target -= lengths[index]
+            selected.reverse()
+        return [candidates[position] for position in selected]
 
     max_items = min(max_items, len(lengths))
     if max_items < 0:
         raise ValueError(f"max_items must be non-negative (got {max_items})")
 
     # Count-aware reachability is only needed when batch_size is configured.
+    mask = (1 << (capacity + 1)) - 1
     layers = [1] + [0] * max_items
     prefixes = [tuple(layers)]
     for item_index, length in enumerate(lengths):
@@ -83,6 +102,88 @@ def _select_best_fit_indices(lengths: Sequence[int], capacity: int, max_items: i
         count -= 1
     selected.reverse()
     return selected
+
+
+def _select_within_window(lengths: Sequence[int], capacity: int, window: int) -> list[int] | None:
+    """Best-fit selection as in the full search, or ``None`` when ``window`` is too small to decide.
+
+    Tracks the totals that a prefix leaves out, up to ``window``, instead of the totals it reaches.
+    ``lengths`` are positive and at most ``capacity``.
+    """
+    mask = (1 << (window + 1)) - 1
+    prefixes = [1]
+    excess = -capacity
+    for length in lengths:
+        prefixes.append(prefixes[-1] | ((prefixes[-1] << length) & mask))
+        excess += length
+        if excess > window:
+            return None
+        if excess >= 0 and (prefixes[-1] >> excess) & 1:
+            break
+    else:
+        excess = max(excess, 0)
+        left_out = prefixes[-1] >> excess
+        if not left_out:
+            return None
+        excess += (left_out & -left_out).bit_length() - 1
+    selected = []
+    for index in range(len(prefixes) - 2, -1, -1):
+        # As in the full search, a later item is left out whenever the earlier ones allow it.
+        if excess >= lengths[index] and (prefixes[index] >> (excess - lengths[index])) & 1:
+            excess -= lengths[index]
+        else:
+            selected.append(index)
+    selected.reverse()
+    return selected
+
+
+def _fit_output_cap(
+    tail: Sequence[int],
+    budget_lengths: Sequence[int],
+    output_lengths: Sequence[int],
+    *,
+    batch_tokens: int,
+    output_cap: int,
+    max_items: int | None,
+) -> list[int]:
+    """Keep the best-fit tail selection of a pool within the output-token cap.
+
+    ``budget_lengths`` and ``output_lengths`` cover the whole pool with the anchor at index 0;
+    ``tail`` indexes the pool without the anchor, as ``_select_best_fit_indices`` returns it.
+    The best fit stays exact for ``batch_tokens``:
+    the selected items with the largest output lengths are dropped until the cap holds,
+    then the remaining candidates are backfilled first-fit under both limits.
+    The anchor is never dropped; an anchor above the cap raises.
+    """
+    if output_lengths[0] > output_cap:
+        raise ValueError(
+            f"An individual example's output tokens ({output_lengths[0]}) exceed batch_output_tokens={output_cap}; "
+            "filter it with max_tokens or raise the cap."
+        )
+    budget_capacity = batch_tokens - budget_lengths[0]
+    output_capacity = output_cap - output_lengths[0]
+    budget_lengths = budget_lengths[1:]
+    output_lengths = output_lengths[1:]
+    kept = list(tail)
+    total_output = sum(output_lengths[index] for index in kept)
+    while kept and total_output > output_capacity:
+        # on ties the later candidate goes, so the selection keeps favoring earlier examples
+        largest = max(reversed(kept), key=lambda index: output_lengths[index])
+        kept.remove(largest)
+        total_output -= output_lengths[largest]
+    chosen = set(kept)
+    total_budget = sum(budget_lengths[index] for index in kept)
+    for index, (budget, output) in enumerate(zip(budget_lengths, output_lengths)):
+        if index in chosen:
+            continue
+        if max_items is not None and len(kept) >= max_items:
+            break
+        if total_budget + budget <= budget_capacity and total_output + output <= output_capacity:
+            kept.append(index)
+            chosen.add(index)
+            total_budget += budget
+            total_output += output
+    return sorted(kept)
 
 
 class ExactTokenBatcher(DurationBatcher):
@@ -189,6 +290,19 @@ class ExactTokenBatcher(DurationBatcher):
             batch_tokens - anchor_budget,
             max_items=remaining_items,
         )
+        if (
+            isinstance(self.constraint, MultimodalSamplingConstraint)
+            and self.constraint.batch_output_tokens is not None
+        ):
+            output_lengths = [self.constraint.measure_output_length(self._measured_example(ex)) for ex in pool]
+            tail_indices = _fit_output_cap(
+                tail_indices,
+                budget_lengths,
+                output_lengths,
+                batch_tokens=batch_tokens,
+                output_cap=self.constraint.batch_output_tokens,
+                max_items=remaining_items,
+            )
         selected_indices = {0, *(index + 1 for index in tail_indices)}
         examples = [example for index, example in enumerate(pool) if index in selected_indices]
         deferred = [example for index, example in enumerate(pool) if index not in selected_indices]
@@ -325,6 +439,19 @@ class PackedSequenceDynamicBucketer(DynamicBucketer):
             batch_tokens - budget_lengths[0],
             max_items=remaining_items,
         )
+        if (
+            isinstance(self.constraint, MultimodalSamplingConstraint)
+            and self.constraint.batch_output_tokens is not None
+        ):
+            output_lengths = [self.constraint.measure_output_length(self._measured_example(ex)) for ex in candidates]
+            tail_selection = _fit_output_cap(
+                tail_selection,
+                budget_lengths,
+                output_lengths,
+                batch_tokens=batch_tokens,
+                output_cap=self.constraint.batch_output_tokens,
+                max_items=remaining_items,
+            )
         selected_positions = [0, *(index + 1 for index in tail_selection)]
         selected_indices = [candidate_indices[position] for position in selected_positions]
         examples = [candidates[position] for position in selected_positions]
@@ -433,28 +560,11 @@ class PackedSequenceDynamicBucketingSampler(DynamicBucketingSampler):
         self.packing_buffer_size = packing_buffer_size
 
     def state_dict(self) -> dict[str, Any]:
-        bucketer = getattr(self, "_bucketer", None)
-        producer_was_live = bool(
-            bucketer is not None
-            and bucketer.concurrent
-            and bucketer._producer_thread is not None
-            and bucketer._producer_thread.is_alive()
-            and not bucketer._source_exhausted
-        )
-        if producer_was_live:
-            # Freeze both the source iterator and bucket queues before the
-            # parent snapshots cuts_state followed by bucketer_state.
-            bucketer._source_exhausted = True
-            bucketer._producer_thread.join()
-            bucketer._producer_thread = None
-            bucketer._source_exhausted = False
-        try:
-            state = super().state_dict()
-            state["packing_buffer_size"] = self.packing_buffer_size
-            return state
-        finally:
-            if producer_was_live:
-                bucketer._start_data_producer_thread()
+        # Lhotse disables concurrent bucketing for the indexed inputs that can be
+        # checkpointed, so no producer thread mutates the queues being saved.
+        state = super().state_dict()
+        state["packing_buffer_size"] = self.packing_buffer_size
+        return state
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         packing_buffer_size = state_dict.pop("packing_buffer_size", self.packing_buffer_size)
@@ -463,14 +573,9 @@ class PackedSequenceDynamicBucketingSampler(DynamicBucketingSampler):
         self.packing_buffer_size = packing_buffer_size
         super().load_state_dict(state_dict)
 
-    def __iter__(self) -> "PackedSequenceDynamicBucketingSampler":
-        if getattr(self, "_needs_fast_forward", False):
-            self._needs_fast_forward = False
-            self._fast_forward()
-            return self
-        if self._just_restored_state:
-            return self
-
+    def _initialize_epoch_iterator(self) -> None:
+        # Lhotse's __iter__ and checkpoint restore both build the epoch here; the
+        # restore then loads the saved bucket queues into this packed bucketer.
         seed = resolve_seed(self.seed)
         self.rng = random.Random(seed + self.epoch)
         if self.sync_buckets:
@@ -481,11 +586,6 @@ class PackedSequenceDynamicBucketingSampler(DynamicBucketingSampler):
             bucket_rng = random.Random(bucket_rng_seed)
         else:
             bucket_rng = None
-        if getattr(self, "_skip_diagnostics_reset_once", False):
-            self._skip_diagnostics_reset_once = False
-        else:
-            self.diagnostics.reset_current_epoch()
-
         restore_sources = [resolve_iterator_source(source) for source in self.cuts]
         source_iterators = [iter(source) for source in restore_sources]
         filtered_examples = Filter(
@@ -512,7 +612,6 @@ class PackedSequenceDynamicBucketingSampler(DynamicBucketingSampler):
             packing_buffer_size=self.packing_buffer_size,
         )
         self.cuts_iter = iter(self._bucketer)
-        return self
 
 
 class PackedSequenceDynamicCutSampler(DynamicCutSampler):
@@ -552,9 +651,6 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
         self._restored_legacy_examples = []
         self._inject_restored_packing_buffer = False
 
-    def _uses_indexed_restore(self) -> bool:
-        return bool(self.cuts) and all(getattr(source, "has_constant_time_access", False) for source in self.cuts)
-
     @staticmethod
     def _capture_packing_buffer_tokens(buffer) -> list[tuple[Any, ...]]:
         saved = []
@@ -572,14 +668,10 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
     def state_dict(self) -> dict[str, Any]:
         state = super().state_dict()
         state["packing_buffer_size"] = self.packing_buffer_size
-        if self._uses_indexed_restore():
-            if self._batcher is not None:
-                state["packing_buffer_tokens"] = self._capture_packing_buffer_tokens(self._batcher.reuse_cuts_buffer)
-            else:
-                state["packing_buffer_tokens"] = list(self._restored_packing_buffer_tokens)
+        if self._batcher is not None:
+            state["packing_buffer_tokens"] = self._capture_packing_buffer_tokens(self._batcher.reuse_cuts_buffer)
         else:
-            # Replay restoration deterministically rebuilds the post-filter pool.
-            state["packing_buffer_tokens"] = None
+            state["packing_buffer_tokens"] = list(self._restored_packing_buffer_tokens)
         return state
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
@@ -601,12 +693,12 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
         self._restored_packing_buffer_tokens = []
         self._restored_legacy_examples = []
 
-    def _fast_forward(self):
-        # Indexed restoration resumes each source after all buffered candidates;
-        # reconstruct them by immutable graph token. O(N) replay rebuilds the pool.
-        self._inject_restored_packing_buffer = self._uses_indexed_restore()
+    def _restore_iteration_state(self, pending: dict[str, Any]) -> None:
+        # Restored sources resume after every buffered candidate; rebuild the
+        # packing pool from the saved graph tokens before the first batch.
+        self._inject_restored_packing_buffer = True
         try:
-            super()._fast_forward()
+            super()._restore_iteration_state(pending)
         finally:
             self._inject_restored_packing_buffer = False
         self._restored_packing_buffer_tokens = []
@@ -627,9 +719,7 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
         restored.extend(self._restored_legacy_examples)
         return restored
 
-    def _initialize_epoch_iterator(self, *, rebuild_sources: bool) -> None:
-        if rebuild_sources or self._active_cuts is None:
-            self._active_cuts = self._make_epoch_sources()
+    def _initialize_epoch_iterator(self) -> None:
         source_iterators = [iter(resolve_iterator_source(source)) for source in self._active_cuts]
         filtered_examples = Filter(
             iterator=zip(*source_iterators),

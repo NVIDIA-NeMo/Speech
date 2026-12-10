@@ -18,6 +18,7 @@ Unit tests use simple nn.Module subclasses (no HF downloads, no CUDA).
 Integration tests use real SALM / SALMAutomodel (require HF config download;
 SALMAutomodel tests also require CUDA).
 """
+
 import os
 from unittest.mock import Mock, patch
 
@@ -27,6 +28,11 @@ import torch.distributed.checkpoint as dcp
 from omegaconf import DictConfig
 from safetensors.torch import save_file
 
+from nemo.collections.speechlm2.parts.hf_hub import (
+    _canonical_dtensor_checkpoint_key,
+    _canonicalize_named_tensors,
+    _load_state_dict_with_dtensors,
+)
 from nemo.collections.speechlm2.parts.pretrained import (
     _is_dcp_checkpoint,
     init_from_training_checkpoint,
@@ -57,6 +63,31 @@ class ConfigurableModel(torch.nn.Module):
         self.cfg = DictConfig(cfg)
         self.linear = torch.nn.Linear(4, 4, bias=False)
         self.norm = torch.nn.LayerNorm(4)
+
+
+class TransformerEngineModule(torch.nn.Module):
+    """Mimics a Transformer Engine module: its serialized FP8 metadata is empty until FP8 runs in the process."""
+
+    def __init__(self, fp8_meta: bytes = b""):
+        super().__init__()
+        self.fp8_meta = torch.tensor(list(fp8_meta), dtype=torch.uint8)
+        self.restored = []
+
+    def get_extra_state(self):
+        return self.fp8_meta.clone()
+
+    def set_extra_state(self, state):
+        self.restored.append(bytes(state.tolist()))
+
+
+TransformerEngineModule.__module__ = "transformer_engine.pytorch.module.base"
+
+
+class TransformerEngineModel(torch.nn.Module):
+    def __init__(self, fp8_meta: bytes = b""):
+        super().__init__()
+        self.linear = torch.nn.Linear(4, 4, bias=False)
+        self.te = TransformerEngineModule(fp8_meta)
 
 
 def _save_ckpt(model, path):
@@ -149,6 +180,128 @@ class TestInitFromTrainingCheckpoint:
         init_from_training_checkpoint(target, str(hf_dir))
         _assert_state_dicts_equal(target.state_dict(), source.state_dict())
 
+    def test_hf_directory_with_dtensors_uses_distributed_loader(self, tmp_path):
+        hf_dir = tmp_path / "hf_model"
+        hf_dir.mkdir()
+        (hf_dir / "model.safetensors").touch()
+        model = ConfigurableModel({})
+
+        with (
+            patch(
+                "nemo.collections.speechlm2.parts.pretrained._model_has_dtensors",
+                return_value=True,
+            ),
+            patch("nemo.collections.speechlm2.parts.hf_hub._load_state_dict_with_dtensors") as distributed_load,
+            patch("nemo.collections.speechlm2.parts.pretrained.init_model_from_checkpoint") as regular_load,
+        ):
+            init_from_training_checkpoint(model, str(hf_dir))
+
+        distributed_load.assert_called_once_with(model, str(hf_dir), strict=True)
+        regular_load.assert_not_called()
+
+    def test_hf_directory_with_dtensors_can_disable_strict_loading(self, tmp_path):
+        hf_dir = tmp_path / "hf_model"
+        hf_dir.mkdir()
+        (hf_dir / "model.safetensors").touch()
+        model = ConfigurableModel({"init_from_checkpoint_strict": False})
+
+        with (
+            patch(
+                "nemo.collections.speechlm2.parts.pretrained._model_has_dtensors",
+                return_value=True,
+            ),
+            patch("nemo.collections.speechlm2.parts.hf_hub._load_state_dict_with_dtensors") as distributed_load,
+        ):
+            init_from_training_checkpoint(model, str(hf_dir))
+
+        distributed_load.assert_called_once_with(model, str(hf_dir), strict=False)
+
+
+# ---------------------------------------------------------------------------
+# Distributed HF checkpoint namespace canonicalization
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_checkpoint_wrapper_runtime_name_maps_to_hf_export_name():
+    assert (
+        _canonical_dtensor_checkpoint_key("llm.model.layers.0._checkpoint_wrapped_module.self_attn.q_proj.weight")
+        == "llm.model.layers.0.self_attn.q_proj.weight"
+    )
+
+
+@pytest.mark.unit
+def test_checkpoint_wrapper_name_mapping_preserves_destination_tensor():
+    tensor = torch.ones(2)
+    result = _canonicalize_named_tensors([("model._checkpoint_wrapped_module.proj.weight", tensor)], "parameter")
+
+    assert result == {"model.proj.weight": tensor}
+
+
+@pytest.mark.unit
+def test_checkpoint_wrapper_name_collision_fails_closed():
+    with pytest.raises(RuntimeError, match="Multiple runtime parameter names"):
+        _canonicalize_named_tensors(
+            [
+                ("model.proj.weight", torch.ones(1)),
+                ("model._checkpoint_wrapped_module.proj.weight", torch.zeros(1)),
+            ],
+            "parameter",
+        )
+
+
+@pytest.mark.unit
+def test_wrapper_aware_distributed_hf_loader_copies_checkpoint_value(tmp_path):
+    class WrappedLinear(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self._checkpoint_wrapped_module = torch.nn.Linear(3, 2, bias=False)
+
+    class WrappedModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = WrappedLinear()
+
+    model = WrappedModel()
+    expected = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    save_file({"model.weight": expected}, str(tmp_path / "model.safetensors"))
+
+    _load_state_dict_with_dtensors(model, str(tmp_path))
+
+    torch.testing.assert_close(model.model._checkpoint_wrapped_module.weight, expected)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("strict", [False, True])
+def test_distributed_hf_loader_requires_complete_parameters_only_when_strict(tmp_path, strict):
+    model = SimpleModel()
+    original = {name: parameter.detach().clone() for name, parameter in model.named_parameters()}
+    expected = torch.full_like(model.linear.weight, 7.0)
+    save_file({"linear.weight": expected}, str(tmp_path / "model.safetensors"))
+
+    if strict:
+        with pytest.raises(RuntimeError, match="Refusing to partially initialize"):
+            _load_state_dict_with_dtensors(model, str(tmp_path), strict=True)
+        for name, parameter in model.named_parameters():
+            torch.testing.assert_close(parameter, original[name])
+    else:
+        # The existing distributed from_pretrained path keeps its permissive default.
+        _load_state_dict_with_dtensors(model, str(tmp_path))
+        torch.testing.assert_close(model.linear.weight, expected)
+        for name, parameter in model.named_parameters():
+            if name != "linear.weight":
+                torch.testing.assert_close(parameter, original[name])
+
+
+@pytest.mark.unit
+def test_distributed_hf_loader_rejects_unexpected_tensors_only_when_exact(tmp_path):
+    model = torch.nn.Linear(3, 2)
+    save_file({**model.state_dict(), "extra": torch.ones(1)}, str(tmp_path / "model.safetensors"))
+
+    _load_state_dict_with_dtensors(model, str(tmp_path), strict=True)
+    with pytest.raises(ValueError, match=r"unexpected tensors=\['extra'\]"):
+        _load_state_dict_with_dtensors(model, str(tmp_path), exact=True)
+
 
 # ---------------------------------------------------------------------------
 # init_from_training_checkpoint — DCP path (mocked)
@@ -204,6 +357,18 @@ class TestInitFromTrainingCheckpointDCP:
         mock_compat.assert_called_once_with()
         mock_compat.return_value.__enter__.assert_called_once_with()
         mock_compat.return_value.__exit__.assert_called_once()
+
+    def test_dcp_restores_transformer_engine_fp8_metadata_into_fresh_model(self, tmp_path):
+        """FP8 training saves Transformer Engine metadata that a fresh model, which has not run FP8, cannot hold."""
+        source = TransformerEngineModel(fp8_meta=b"\x01\x02\x03\x04")
+        torch.nn.init.normal_(source.linear.weight)
+        dcp.save({"state_dict": source.state_dict()}, checkpoint_id=str(tmp_path))
+        target = TransformerEngineModel()
+
+        init_from_training_checkpoint(target, str(tmp_path))
+
+        assert target.te.restored == [b"\x01\x02\x03\x04"]
+        torch.testing.assert_close(target.linear.weight, source.linear.weight)
 
 
 def test_load_local_nemo_resolves_concrete_target(tmp_path):
@@ -457,6 +622,7 @@ def test_salm_init_from_checkpoint(tmp_path):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="SALMAutomodel requires CUDA")
+@pytest.mark.gpu
 def test_salm_automodel_init_from_checkpoint(tmp_path):
     from nemo.collections.speechlm2.models import SALMAutomodel
 

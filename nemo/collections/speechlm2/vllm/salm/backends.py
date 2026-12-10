@@ -311,6 +311,12 @@ class HybridBackend(_BaseBackend):
                     )
             elif hf_name in (
                 "backbone.embed_tokens.weight",
+                # NemotronH's embedding is `embeddings`, and a ModelOpt export
+                # already carries that HF name, so it never hits the
+                # `embed_tokens` rename above. Omitting it here leaves the
+                # embedding unpadded and every quantized checkpoint dies on
+                # vLLM's `loaded_weight.shape[output_dim] == org_vocab_size`.
+                "backbone.embeddings.weight",
                 "lm_head.weight",
             ):
                 if target_vocab:
@@ -346,6 +352,40 @@ class HybridBackend(_BaseBackend):
         return NemotronHForCausalLM.get_mamba_state_copy_func()
 
 
+# ── Dory backend (looped nGPT decoder) ──────────────────────────────
+
+
+class DoryBackend(_BaseBackend):
+    """NVIDIA-Nemotron-Labs-Dory backbones (vLLM ``DoryForCausalLM``).
+
+    NeMo names (``llm.backbone.*``, ``llm.lm_head.{weight,logit_scale}``) are vLLM's names without ``llm.``; vLLM packs
+    q/k/v and gate/up itself. The embedding table, the LM head and its per-token ``logit_scale`` are padded to the
+    SpeechLM serving vocabulary.
+    """
+
+    _VOCAB_SIZED = ("backbone.embeddings.weight", "lm_head.weight", "lm_head.logit_scale")
+
+    def architectures(self) -> list[str]:
+        return self.config.llm_architectures
+
+    def preprocess_llm_weights(
+        self, weights: Iterable[tuple[str, torch.Tensor]]
+    ) -> Iterable[tuple[str, torch.Tensor]]:
+        if getattr(self.config, "lora", None):
+            raise ValueError("LoRA checkpoints are not supported for the Dory backbone.")
+        return weights
+
+    def nemo_to_hf_llm_weights(
+        self, weights: Iterable[tuple[str, torch.Tensor]]
+    ) -> Iterable[tuple[str, torch.Tensor]]:
+        target_vocab = getattr(self.config.text_config, "vocab_size", None)
+        for name, tensor in weights:
+            hf = name[len("llm.") :] if name.startswith("llm.") else name
+            if hf in self._VOCAB_SIZED and target_vocab:
+                tensor = _pad_to_vocab_size(tensor, target_vocab)
+            yield hf, tensor
+
+
 # ── Factory ─────────────────────────────────────────────────────────
 
 
@@ -357,4 +397,6 @@ def make_backend(config: Any) -> _BaseBackend:
     """
     if config.is_hybrid:
         return HybridBackend(config)
+    if "DoryForCausalLM" in config.llm_architectures:
+        return DoryBackend(config)
     return TransformerBackend(config)

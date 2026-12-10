@@ -13,7 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import random
 from pathlib import Path
+from types import SimpleNamespace
 
 import librosa
 import numpy as np
@@ -40,6 +42,8 @@ from nemo.collections.tts.parts.utils.tts_dataset_utils import (
     stack_tensors,
     tokenize_text_with_phoneme_spans,
 )
+from nemo.core.utils.numba_utils import __NUMBA_MINIMUM_VERSION__ as NUMBA_MINIMUM_VERSION
+from nemo.core.utils.numba_utils import NUMBA_INSTALLATION_MESSAGE, numba_cpu_is_supported
 
 
 class _FakeTextTokenizer:
@@ -66,24 +70,22 @@ class TestTTSDatasetUtils:
     )
     @pytest.mark.run_only_on('CPU')
     @pytest.mark.unit
-    def test_select_text_for_tts_input(self, monkeypatch, load_normalized_text_percent, random_value, expected_text):
+    def test_select_text_for_tts_input(self, load_normalized_text_percent, random_value, expected_text):
         if random_value is None:
-            monkeypatch.setattr(
-                tts_dataset_utils.random,
-                "random",
-                lambda: pytest.fail("Endpoint probabilities should not sample the random number generator"),
+            rng = SimpleNamespace(
+                random=lambda: pytest.fail("Endpoint probabilities should not sample the random number generator")
             )
         else:
-            monkeypatch.setattr(tts_dataset_utils.random, "random", lambda: random_value)
+            rng = SimpleNamespace(random=lambda: random_value)
 
-        text = _select_text_for_tts_input("raw", "normalized", load_normalized_text_percent)
+        text = _select_text_for_tts_input("raw", "normalized", load_normalized_text_percent, rng=rng)
 
         assert text == expected_text
 
     @pytest.mark.run_only_on('CPU')
     @pytest.mark.unit
     def test_select_text_for_tts_input_falls_back_when_normalized_text_is_missing(self):
-        assert _select_text_for_tts_input("raw", None, 1.0) == "raw"
+        assert _select_text_for_tts_input("raw", None, 1.0, rng=random.Random(0)) == "raw"
 
     @pytest.mark.run_only_on('CPU')
     @pytest.mark.unit
@@ -523,14 +525,15 @@ class TestPhonemeTextInput:
             ipa_alignment=[[0, 2, "hi", "ab"], [3, 6, "how", "c"]],
             partial_phoneme_portion=1.0,
             full_ipa_text="ab c",
+            rng=random.Random(0),
         )
 
         assert text == "<bop>ab c<eop>"
 
     @pytest.mark.run_only_on('CPU')
     @pytest.mark.unit
-    def test_partially_phonemize_text_samples_exact_portion(self, monkeypatch):
-        monkeypatch.setattr(tts_dataset_utils.random, "sample", lambda population, count: [0, 2])
+    def test_partially_phonemize_text_samples_exact_portion(self):
+        rng = SimpleNamespace(sample=lambda population, count: [0, 2])
 
         text = partially_phonemize_text(
             text="one two three four",
@@ -542,14 +545,15 @@ class TestPhonemeTextInput:
             ],
             partial_phoneme_portion=0.5,
             full_ipa_text="a b c d",
+            rng=rng,
         )
 
         assert text == "<bop>a<eop> two <bop>c<eop> four"
 
     @pytest.mark.run_only_on('CPU')
     @pytest.mark.unit
-    def test_partially_phonemize_text_merges_adjacent_words(self, monkeypatch):
-        monkeypatch.setattr(tts_dataset_utils.random, "sample", lambda population, count: [1, 2])
+    def test_partially_phonemize_text_merges_adjacent_words(self):
+        rng = SimpleNamespace(sample=lambda population, count: [1, 2])
 
         text = partially_phonemize_text(
             text="one two three four",
@@ -561,6 +565,7 @@ class TestPhonemeTextInput:
             ],
             partial_phoneme_portion=0.5,
             full_ipa_text="a b c d",
+            rng=rng,
         )
 
         assert text == "one <bop>b c<eop> four"
@@ -575,6 +580,7 @@ class TestPhonemeTextInput:
             ipa_alignment=[[0, 3, "one", "a"], [4, 7, "two", "b"], [8, 13, "three", "c"]],
             partial_phoneme_portion=0.5,
             full_ipa_text="unmatched",
+            rng=random.Random(0),
         )
 
         assert phonemized_text == text
@@ -582,8 +588,8 @@ class TestPhonemeTextInput:
     @pytest.mark.run_only_on('CPU')
     @pytest.mark.unit
     def test_partially_phonemize_text_without_alignment_is_noop(self):
-        assert partially_phonemize_text("hello", None, 1.0) == "hello"
-        assert partially_phonemize_text("hello", [], 1.0) == "hello"
+        assert partially_phonemize_text("hello", None, 1.0, rng=random.Random(0)) == "hello"
+        assert partially_phonemize_text("hello", [], 1.0, rng=random.Random(0)) == "hello"
 
     @pytest.mark.run_only_on('CPU')
     @pytest.mark.unit
@@ -593,6 +599,7 @@ class TestPhonemeTextInput:
             ipa_alignment=[[0, 5, "hello", "ab"], [6, 11, "world", "c"]],
             partial_phoneme_portion=1.0,
             full_ipa_text="ab c",
+            rng=random.Random(0),
         )
         phoneme_tokenizer = _FakePhonemeTokenizer()
         tokens = tokenize_text_with_phoneme_spans(
@@ -608,16 +615,16 @@ class TestPhonemeTextInput:
 
     @pytest.mark.run_only_on('CPU')
     @pytest.mark.unit
-    def test_samples_phoneme_portion_range(self, monkeypatch):
+    def test_samples_phoneme_portion_range(self):
         sampled_ranges = []
 
         def fake_uniform(min_value, max_value):
             sampled_ranges.append((min_value, max_value))
             return 0.5
 
-        monkeypatch.setattr(tts_dataset_utils.random, "uniform", fake_uniform)
-
-        probability = _sample_probability_range("partial_phoneme_portion", 0.25, 0.75)
+        probability = _sample_probability_range(
+            "partial_phoneme_portion", 0.25, 0.75, rng=SimpleNamespace(uniform=fake_uniform)
+        )
 
         assert sampled_ranges == [(0.25, 0.75)]
         assert probability == 0.5
@@ -1115,3 +1122,139 @@ class TestGetTokenizerForLanguage:
         )
 
         assert result == "english_phoneme"
+
+
+_requires_rnnt_numba = pytest.mark.skipif(
+    not numba_cpu_is_supported(NUMBA_MINIMUM_VERSION),
+    reason=f"RNNTLoss has not been compiled with appropriate numba version. {NUMBA_INSTALLATION_MESSAGE}",
+)
+
+
+class TestNemoTranscriberWithPrompt:
+    """The ``nemo_with_prompt`` evaluator transcriber accepts every ASR model whose transcription takes a language."""
+
+    @staticmethod
+    def _make_transcriber(monkeypatch, model):
+        monkeypatch.setattr(tts_dataset_utils.ASRModel, "restore_from", lambda restore_path, map_location: model)
+        return tts_dataset_utils.NemoTranscriberWithPrompt(device="cpu", model_name="tiny.nemo")
+
+    @staticmethod
+    def _restore_rnnt_prompt_transcriber(test_data_dir, tmp_path, prompt_dictionary=None):
+        """Save a tiny RNNT prompt model to ``.nemo`` and restore it through the transcriber."""
+        from nemo.collections.asr.models.rnnt_bpe_models_prompt import EncDecRNNTBPEModelWithPrompt
+        from tests.collections.asr.test_asr_rnnt_prompt_language import build_config
+
+        cfg = build_config(test_data_dir, prompt_enabled=True, prompt_dictionary=prompt_dictionary)
+        # Prompt routing needs a local tokenizer, not pretrained tokenizer metadata.
+        cfg.tokenizer.dir = str(Path(test_data_dir) / "asr" / "tokenizers" / "an4_spe_128")
+        cfg.tokenizer.type = "bpe"
+        # Untrained weights can emit max_symbols tokens at every frame.
+        cfg.decoding.greedy.max_symbols = 1
+        model_path = tmp_path / "tiny.nemo"
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(0)
+            EncDecRNNTBPEModelWithPrompt(cfg=cfg).save_to(str(model_path))
+        transcriber = tts_dataset_utils.NemoTranscriberWithPrompt(device="cpu", model_name=str(model_path))
+        assert isinstance(transcriber.model, EncDecRNNTBPEModelWithPrompt)
+        return transcriber
+
+    @staticmethod
+    def _write_wavs(tmp_path, num_samples=(1600, 1000)):
+        import soundfile as sf
+
+        paths = []
+        for i, n in enumerate(num_samples):
+            path = tmp_path / f"audio_{i}.wav"
+            sf.write(path, np.random.default_rng(i).uniform(-0.1, 0.1, n).astype(np.float32), 16000)
+            paths.append(str(path))
+        return paths
+
+    @pytest.mark.unit
+    @_requires_rnnt_numba
+    @pytest.mark.parametrize(
+        ("prompt_dictionary", "language", "expected_target_lang", "expected_prompt"),
+        [
+            (None, "de", "de-DE", "de-DE"),
+            (None, "en", "en-US", "en-US"),  # "en" alone is ambiguous between en-US and en-GB
+            (None, "fr", "fr", "fr"),  # the model has "fr" but not the default locale "fr-FR"
+            ({"pt-BR": 0, "auto": 1}, "pt", "pt-BR", "pt-BR"),
+            ({"pt-BR": 0, "pt-PT": 1, "pt": 1, "auto": 2}, "pt", "pt-BR", "pt-BR"),  # bare "pt" aliases pt-PT
+            ({"vi-VN": 0, "auto": 1}, "vi", "vi-VN", "vi-VN"),
+            ({"nl-NL": 0, "auto": 1}, "nl", "nl", "nl-NL"),  # language missing from the default locale map
+            (None, None, None, "auto"),
+        ],
+    )
+    def test_rnnt_prompt_model_transcribes_with_language(
+        self, test_data_dir, monkeypatch, tmp_path, prompt_dictionary, language, expected_target_lang, expected_prompt
+    ):
+        from nemo.collections.asr.models.rnnt_bpe_models_prompt import RNNTPromptTranscribeConfig
+
+        transcriber = self._restore_rnnt_prompt_transcriber(test_data_dir, tmp_path, prompt_dictionary)
+        model = transcriber.model
+
+        seen_configs, seen_forwards = [], []
+        original_transcribe_forward, original_forward = model._transcribe_forward, model.forward
+
+        def spy_transcribe_forward(batch, trcfg):
+            seen_configs.append(trcfg)
+            return original_transcribe_forward(batch, trcfg)
+
+        def spy_forward(**kwargs):
+            seen_forwards.append(kwargs)
+            return original_forward(**kwargs)
+
+        monkeypatch.setattr(model, "_transcribe_forward", spy_transcribe_forward)
+        monkeypatch.setattr(model, "forward", spy_forward)
+
+        transcripts = transcriber.transcribe(self._write_wavs(tmp_path), batch_size=2, language=language)
+
+        assert len(transcripts) == 2 and all(isinstance(t, str) for t in transcripts)
+        assert len(seen_forwards) == 1  # both utterances were padded into one batch
+        assert seen_forwards[0]["input_signal_length"].tolist() == [1600, 1000]
+        prompt_dictionary = model.cfg.model_defaults.prompt_dictionary
+        assert seen_forwards[0]["language_prompt_indices"].tolist() == [prompt_dictionary[expected_prompt]] * 2
+        trcfg = seen_configs[0]
+        assert isinstance(trcfg, RNNTPromptTranscribeConfig)
+        assert trcfg.batch_size == 2 and trcfg.use_lhotse is False
+        assert trcfg.target_lang == expected_target_lang
+
+    @pytest.mark.unit
+    @_requires_rnnt_numba
+    def test_unsupported_language_raises(self, test_data_dir, tmp_path):
+        transcriber = self._restore_rnnt_prompt_transcriber(test_data_dir, tmp_path)
+        with pytest.raises(ValueError, match="xx"):
+            transcriber.transcribe(self._write_wavs(tmp_path), batch_size=2, language="xx")
+
+    @pytest.mark.unit
+    def test_hybrid_prompt_model_gets_its_own_config_and_tags_are_stripped(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from nemo.collections.asr.models import EncDecHybridRNNTCTCBPEModelWithPrompt
+        from nemo.collections.asr.models.hybrid_rnnt_ctc_bpe_models_prompt import HybridRNNTCTCPromptTranscribeConfig
+
+        seen_configs = []
+        model = SimpleNamespace(
+            cfg=SimpleNamespace(model_defaults={"prompt_dictionary": {"ja-JP": 0}}),
+            get_transcribe_config=EncDecHybridRNNTCTCBPEModelWithPrompt.get_transcribe_config,
+            transcribe=lambda audio, override_config: seen_configs.append(override_config)
+            or [SimpleNamespace(text="Hello. <ja-JP>")],
+        )
+        model.to = lambda device: model
+        model.eval = lambda: model
+        transcriber = self._make_transcriber(monkeypatch, model)
+
+        # The language tag that prompt-conditioned models append is not part of the transcript.
+        assert transcriber.transcribe(["a.wav"], batch_size=2, language="ja") == ["Hello."]
+        assert isinstance(seen_configs[0], HybridRNNTCTCPromptTranscribeConfig)
+        assert seen_configs[0].target_lang == "ja-JP"
+        assert seen_configs[0].batch_size == 2
+
+    @pytest.mark.unit
+    @_requires_rnnt_numba
+    def test_model_without_prompt_support_raises(self, test_data_dir, monkeypatch):
+        from nemo.collections.asr.models import EncDecRNNTBPEModel
+        from tests.collections.asr.test_asr_rnnt_prompt_language import build_config
+
+        model = EncDecRNNTBPEModel(cfg=build_config(test_data_dir, prompt_enabled=False))
+        with pytest.raises(ValueError, match="does not support prompting"):
+            self._make_transcriber(monkeypatch, model)

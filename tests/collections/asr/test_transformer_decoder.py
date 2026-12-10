@@ -227,6 +227,20 @@ class TestTransformerDecoderBlockComposition:
             PositionWiseFF(16, 24, hidden_act="tanh")
 
     @pytest.mark.unit
+    def test_gated_feed_forward_hidden_dropout(self):
+        assert GatedPositionWiseFF(16, 24).hidden_dropout.p == 0.0
+        # Dropping every gated activation leaves only the output projection's bias, so the dropout precedes it.
+        ff = GatedPositionWiseFF(16, 24, use_bias=True, hidden_dropout=1.0).train()
+        out = ff(torch.randn(3, 16))
+        torch.testing.assert_close(out, ff.dense_out.bias.expand_as(out))
+        assert [name for name, _ in ff.named_parameters()] == [
+            "dense_in.weight",
+            "dense_in.bias",
+            "dense_out.weight",
+            "dense_out.bias",
+        ]
+
+    @pytest.mark.unit
     def test_tensor2tensor_positional_table(self):
         table = FixedPositionalEncoding(8, max_sequence_length=4, layout="tensor2tensor", scale=1.0).pos_enc
         positions = torch.arange(4.0)[:, None]

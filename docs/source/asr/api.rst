@@ -141,6 +141,28 @@ The packed path covers the training forward and backward and leaves out what the
 * a sequence without encoder states gets a zero cross-attention context, where the padded ``forward`` attends uniformly over its masked frames.
 
 
+.. _transformer-decoder-dropout:
+
+Dropout options of the Transformer decoder
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Besides the dropout rates on the embedding, the attention scores and the sub-layer outputs, the decoder has two options, both off by default:
+
+* ``ffn_hidden_dropout``: a dropout inside the feed-forward, between its activation and its second projection.
+* ``dropout_broadcast``: the dropouts on the sub-layer outputs and inside the feed-forward draw one mask over the features per sequence and use it at every position,
+  so a dropped feature is missing for the whole sequence. The padded and the sequence-packed forward follow the same rule.
+
+.. code-block:: yaml
+
+    transf_decoder:
+      _target_: nemo.collections.asr.modules.transformer.get_nemo_transformer
+      config_dict:
+        # ...
+        ffn_dropout: 0.1
+        ffn_hidden_dropout: 0.1
+        dropout_broadcast: true
+
+
 .. _rnn-encoder-api:
 
 .. autoclass:: nemo.collections.asr.modules.RNNEncoder

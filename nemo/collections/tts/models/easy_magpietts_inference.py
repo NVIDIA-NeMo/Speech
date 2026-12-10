@@ -510,9 +510,12 @@ class EasyMagpieTTSInferenceModel(ModelPT):
                         self.transformer_backend_config, trust_remote_code=trust_remote_code
                     )
                 hf_transformer = hf_transformer.to_empty(device='cpu')
-                for module in hf_transformer.modules():
-                    if 'RotaryEmbedding' in type(module).__name__ and hasattr(module, 'config'):
-                        type(module).__init__(module, module.config, device='cpu')
+                # Rebuild the rotary embeddings' non-persistent buffers on CPU. Recent transformers versions
+                # dropped the ``device`` argument, so place them with a device context instead.
+                with torch.device('cpu'):
+                    for module in hf_transformer.modules():
+                        if 'RotaryEmbedding' in type(module).__name__ and hasattr(module, 'config'):
+                            type(module).__init__(module, module.config)
             else:
                 hf_transformer = AutoModelForCausalLM.from_config(
                     self.transformer_backend_config, trust_remote_code=trust_remote_code

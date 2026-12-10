@@ -318,10 +318,10 @@ class LhotseDataLoadingConfig:
     # The first K examples will actually be read and then discarded, incurring the IO cost, due to
     # our support of object stores and gzipped files that generally don't have indexes of byte offsets per line.
     slice_length: Optional[int] = None
-    # Forwarded to ``CutSet.from_file(path, indexed=...)`` for plain JSONL ``cuts_path`` inputs.
-    # ``None`` = lhotse auto-detect (uses .idx if present, falls back to streaming).
-    # ``True`` = require indexed reads (errors if .idx is missing).
-    # ``False`` = streaming reads only.
+    # Read every source through its pre-built ``.idx`` index (O(1) random access, exact resume).
+    # Cascades to nested ``input_cfg`` entries. ``False`` = stream.
+    # ``None`` (unset) = ``True`` with ``use_stateful_dataloader``; otherwise auto-detected per source
+    #   (a ``lhotse`` ``cuts_path`` uses its .idx if present, other types stream).
     indexed: Optional[bool] = None
     # When set, ``.idx`` sidecars are read from a mirror under this root that
     # preserves the data files' directory structure (URL schemes are stripped,
@@ -473,6 +473,7 @@ class _PerRankStatefulDataLoader:
         self._dp_group = dp_group
         self._num_workers = int(kwargs.get("num_workers", 0))
         self._inner = StatefulDataLoader(**kwargs)
+        self._live_iter = None
 
     def state_dict(self) -> dict:
         local_state = self._inner.state_dict()
@@ -492,6 +493,7 @@ class _PerRankStatefulDataLoader:
     def load_state_dict(self, state_dict: dict) -> None:
         if not state_dict:
             return
+        self._live_iter = None  # the next iter() resumes from the loaded state
         if "train_dataloader_per_rank" not in state_dict and self._dp_world_size == 1:
             # Older single-GPU checkpoints hold a bare ``StatefulDataLoader`` state. It is safe to load with one rank.
             self._check_num_workers(_stateful_dataloader_state_num_workers(state_dict))
@@ -550,11 +552,25 @@ class _PerRankStatefulDataLoader:
     def __getattr__(self, name: str) -> Any:
         # ``__getattr__`` only fires when normal attribute lookup fails, so the
         # explicit attributes (``_inner``, ``_dp_rank``, ...) are reached
-        # directly without bouncing through here.
+        # directly without bouncing through here. Unpickling looks up dunder
+        # hooks before ``_inner`` is set; forwarding those would recurse forever.
+        if name == "_inner" or (name.startswith("__") and name.endswith("__")):
+            raise AttributeError(name)
         return getattr(self._inner, name)
 
     def __iter__(self):
-        return iter(self._inner)
+        # Lightning calls iter() at every epoch boundary, including those set by ``limit_train_batches``.
+        # Restarting an iterable stream would drop the batches the workers already prefetched,
+        # so keep one stream until it ends. Map-style loaders start a new sampler epoch as usual.
+        if not isinstance(self._inner.dataset, torch.utils.data.IterableDataset):
+            return iter(self._inner)
+        if self._live_iter is None:
+            self._live_iter = self._stream()
+        return self._live_iter
+
+    def _stream(self):
+        yield from self._inner
+        self._live_iter = None
 
     def __len__(self):
         return len(self._inner)
@@ -810,6 +826,8 @@ def get_lhotse_dataloader_from_multi_config(
         try:
             expanded_config = make_structured_with_schema_warnings(config)
             for k, v in shared_opts.items():
+                if k == "indexed" and v is None:
+                    continue  # unset at the top level: keep the sub-config's own value
                 expanded_config[k] = v
             s, t = get_lhotse_sampler_from_config(
                 config=expanded_config, global_rank=global_rank, world_size=world_size, tokenizer=tokenizer
@@ -994,7 +1012,10 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
         if config.use_stateful_dataloader and _sets_max_open_streams(config.noise_path):
             raise ValueError(_STATEFUL_NOISE_BLEND_ERROR)
         noise = guess_parse_cutset(
-            config.noise_path, shard_seed=noise_shard_seed, force_finite=config.use_stateful_dataloader
+            config.noise_path,
+            shard_seed=noise_shard_seed,
+            force_finite=config.use_stateful_dataloader,
+            use_stateful_dataloader=config.use_stateful_dataloader,
         )
         if config.use_stateful_dataloader and _has_multiplexer(noise):
             raise ValueError(_STATEFUL_NOISE_BLEND_ERROR)

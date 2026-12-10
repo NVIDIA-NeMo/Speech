@@ -143,6 +143,41 @@ MoE as the LLM backbone, with Expert Parallelism across 8 GPUs:
         # tp_size: 1
         # dp_size: null  # inferred
 
+Parameter storage dtype
+^^^^^^^^^^^^^^^^^^^^^^^
+
+By default the parameters are stored in the compute dtype (bfloat16 with
+``trainer.precision: bf16-automodel``). ``trainer.strategy.param_storage_dtype``
+stores the LLM and perception parameters, and their gradients, in another dtype
+while forward and backward still run in bfloat16:
+
+.. code-block:: yaml
+
+    trainer:
+      precision: bf16-automodel
+      strategy:
+        _target_: nemo.collections.speechlm2.parts.parallel.AutomodelParallelStrategy
+        param_storage_dtype: float32
+
+Use it with optimizers that update the parameters in place without a separate
+higher-precision master copy (for example ``nemo.core.optim.muon.Muon``): with
+bfloat16 storage, small updates are lost to rounding.
+
+* Requires ``trainer.precision: bf16-automodel``, an FSDP2 ``distributed_config``
+  whose ``mp_policy.param_dtype`` is bfloat16 (the default), and more than one
+  data-parallel rank (on a single rank the LLM is not FSDP2-sharded, so nothing
+  would cast its parameters).
+  Any other precision (``bf16-true``, ``bf16-mixed``, ``bf16-flash``) or a
+  non-FSDP2 ``distributed_config`` raises an error instead of silently storing
+  bfloat16 parameters.
+* Works with ``model.perception_freeze_config``: frozen perception parameters are
+  stored in the compute dtype, trainable ones in ``param_storage_dtype``. Sharded
+  parameters keep their data- and tensor-parallel placements through the cast.
+* Applies to training only. Checkpoints keep the stored dtype; exported Hugging
+  Face checkpoints and inference loading use the dtype requested at export or load time.
+* Memory: parameters, gradients and optimizer states take the size of the storage dtype
+  (twice the bfloat16 size for float32).
+
 NeMo Automodel applies MoE-specific optimizations automatically when an MoE model
 is detected:
 
@@ -206,7 +241,7 @@ counted in optimizer steps, so gradient accumulation does not increase the
 collection frequency. Leave it ``null`` unless profiling shows GC-related rank
 stragglers.
 
-**Extra Automodel arguments and LLM training hooks:**
+**Extra Automodel arguments, looped and nGPT LLMs:**
 
 .. code-block:: yaml
 
@@ -214,14 +249,20 @@ stragglers.
       # Extra keyword arguments for NeMoAutoModelForCausalLM.from_pretrained / from_config. Automodel passes the
       # arguments a native LLM implementation's constructor declares to it, and applies keys that name HF config
       # fields as config overrides. Keys SALMAutomodel sets itself (e.g. dtype, backend, freeze_config) raise.
+      # A value with `_target_` is built into that object. Only safe targets are allowed; from NeMo Automodel,
+      # only config dataclasses.
       automodel_kwargs:
-        truncation_depth: 1
+        use_liger_kernel: false
+        qat_config:  # quantization-aware training
+          _target_: nemo_automodel.components.quantization.qat.QATConfig
+          quantizer_type: int8_dynact_int4weight
 
-An LLM may also implement the optional training hooks of
-``nemo.collections.speechlm2.parts.llm_hooks.LLMTrainingHooks``: ``on_train_step_start(step, dp_group)``
-runs before every training micro-batch (its returned metrics are logged per step) and
-``on_optimizer_step(optimizer)`` runs after every optimizer step. ``SALMAutomodel`` calls the hooks the
-LLM defines and nothing else, so LLMs without them are unaffected.
+``SALMAutomodel`` also supports two optional NeMo Automodel interfaces of the LLM. Other LLMs are unaffected.
+
+* Looped LLMs (``LoopScheduled``, e.g. Dory): the LLM's ``loop_schedule`` sets how many recurrent loops each
+  training step runs. The ``num_loops`` metric reports that number.
+* LLMs whose weights must keep unit norm (``UnitHypersphereWeights``, e.g. nGPT models): those weights keep unit
+  norm throughout training.
 
 **MoE training:**
 
@@ -539,10 +580,12 @@ Model Parameters
 - **prevent_freeze_params**: Regex patterns of parameters that must stay trainable. They take precedence
   over ``freeze_params`` and also over module-level freezing: a matching parameter is re-enabled even if
   its module was frozen during setup (for example, when LoRA adapters freeze the rest of the LLM).
-- **lr_multipliers**: Optional mapping of parameter-name regex to learning-rate multiplier, e.g.
-  ``{"perception\\..*": 10.0}``. Matching parameters get their own optimizer parameter group with
-  ``lr = optimizer.lr * multiplier``; the first matching pattern wins and unmatched parameters keep the
-  base learning rate.
+- **lr_multipliers**: Optional. Gives some parameters a different learning rate or weight decay. Each key is a
+  regex matched against parameter names; the first match wins. A number multiplies the learning rate:
+  ``{"^perception\\.": 3.0}``. A mapping can also set weight decay:
+  ``{"^perception\\.": {lr_multiplier: 3.0, weight_decay: 0.0}}``. Both keys are optional; a missing key keeps
+  the optimizer's value. Parameters that match no regex use the optimizer's settings. Normalization and bias
+  parameters of ``DuplexEARTTS`` (``exclude_norm_from_wd: true``, the default) never get weight decay.
 - **pe_encoder_path**: Path to a standalone ParallelExpertEncoder ``.nemo`` bundle (or a pretrained model
   id) to mount as the perception encoder. Optional **pe_encoder_overrides** adjust the bundle's runtime
   settings, not its architecture: the speaker-feature contract, normalization, chunking, and
@@ -562,6 +605,10 @@ Perception Module
 - **conv_context_size**: Context type for convolutions ("causal" or "regular")
 - **n_layers**: Number of encoder layers
 - **d_model**: Model dimension size
+- **normalize_output** (``AudioPerceptionModule``, default ``false``): L2-normalize every output
+  embedding to unit length, so each element lies in ``[-1, 1]``. Use it with LLMs whose input
+  embedding rows have unit norm, such as nGPT models, so that audio and text embeddings have the
+  same scale. It depends on the input only and has no learned or stored parameters.
 
 Data Parameters
 ^^^^^^^^^^^^^^^
@@ -580,6 +627,7 @@ Example configurations for all model types can be found in the example directory
 - SALM: `examples/speechlm2/conf/salm.yaml`
 - SALMAutomodel: `examples/speechlm2/conf/salm_automodel.yaml`
 - SALMAutomodel, large-scale multi-node training: `examples/speechlm2/conf/salm_nemotron.yaml`
+- SALMAutomodel with a Dory LLM, trained with Muon: `examples/speechlm2/conf/salm_dory.yaml`
 - SALM DFlash draft training: ``examples/speechlm2/conf/dflash.yaml`` (launch with ``dflash_train.py``)
 - DuplexS2SModel: `examples/speechlm2/conf/s2s_duplex.yaml`
 - DuplexS2SSpeechDecoderModel: `examples/speechlm2/conf/s2s_duplex_speech_decoder.yaml`

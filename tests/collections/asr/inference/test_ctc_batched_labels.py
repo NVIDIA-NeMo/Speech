@@ -56,19 +56,28 @@ LABELS = [
 ]
 
 
+CUDA = pytest.param(
+    "cuda", marks=[pytest.mark.gpu, pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")]
+)
+
+
 @pytest.mark.unit
-def test_precomputed_labels_give_the_same_decoding_as_the_per_stream_log_probs():
-    log_probs = _log_probs(LABELS)
+@pytest.mark.parametrize("device", ["cpu", CUDA])
+# a bfloat16 confidence below 1 is a multiple of 1/256: the tolerance allows two steps
+@pytest.mark.parametrize("dtype, tolerance", [(torch.float32, 1e-5), (torch.bfloat16, 1e-2)])
+def test_precomputed_labels_give_the_same_decoding_as_the_per_stream_log_probs(device, dtype, tolerance):
+    log_probs = _log_probs(LABELS).to(dtype)
     decoder = _decoder()
-    labels, confidences = decoder.batched_labels_and_confidences(log_probs)
+    labels, confidences = decoder.batched_labels_and_confidences(log_probs.to(device))
     assert labels == LABELS
     for stream, (clip_start, is_start) in itertools.product(range(3), [(0, True), (4, False)]):
+        # the reference decodes the stream alone on the CPU
         want = decoder(log_probs[stream], clip_start, 6, is_last=False, is_start=is_start)
         got = decoder(None, clip_start, 6, False, is_start, labels=labels[stream], confidences=confidences[stream])
         assert got[0]["tokens"] == want[0]["tokens"]
         assert got[0]["timesteps"] == want[0]["timesteps"]
         assert got[0]["last_token"] == want[0]["last_token"]
-        assert got[0]["confidences"] == pytest.approx(want[0]["confidences"], abs=1e-5)
+        assert got[0]["confidences"] == pytest.approx(want[0]["confidences"], abs=tolerance)
         assert got[1:] == want[1:]  # tail output, EOU flag, start and end index
 
 

@@ -597,7 +597,7 @@ class ConformerConvolution(nn.Module):
         The depthwise convolution runs its Triton kernel over the token-flat rows, with the utterance boundaries
         from ``context`` (see ``packed_depthwise_conv_kernel_available``); where the kernel does not run,
         it runs over the gapped ``layout``, whose empty frames are the zero padding between the utterances.
-        A ``depthwise_conv`` that is not the plain ``CausalConv1D`` (a subclass, a dilation, forward hooks)
+        A ``depthwise_conv`` that computes more than the kernel does (see ``_kernel_computes_depthwise_conv``)
         runs itself over a gapped layout as well, built here when the encoder passed none.
         Batch normalization takes its statistics from the valid frames only.
         The padded forward includes the padded frames,
@@ -617,7 +617,7 @@ class ConformerConvolution(nn.Module):
             x: input signals, shape ``(T_total, d_model)``.
             layout: gapped layout of the utterances with at least ``kernel_size - 1`` empty frames after each,
                 so the depthwise convolution reads zeros beyond an utterance,
-                as it does beyond the masked padding of a padded batch; needed where the kernel does not run.
+                as it does beyond the masked padding of a padded batch; needed where the kernel is not available.
             context: packing metadata of the batch (the utterance starts and lengths),
                 which the kernel reads the boundaries from; needed where it runs.
 
@@ -639,15 +639,7 @@ class ConformerConvolution(nn.Module):
             for parameter in self.depthwise_conv.parameters():
                 anchor = anchor + parameter.sum().to(anchor.dtype) * 0.0
             x = x + anchor
-        elif (
-            kernel_available
-            # the kernel computes the plain convolution from the weight and the bias: a subclass, a dilated
-            # or another module, or one with forward hooks may compute something else and runs itself below
-            and type(self.depthwise_conv) is CausalConv1D
-            and self.depthwise_conv.dilation == (1,)
-            and not self.depthwise_conv._forward_pre_hooks
-            and not self.depthwise_conv._forward_hooks
-        ):
+        elif kernel_available and self._kernel_computes_depthwise_conv():
             # the kernel over the token-flat rows;
             # it is opaque to autocast, so the parameters take the activations' dtype here, as nn.Conv1d's would
             conv = self.depthwise_conv
@@ -659,7 +651,7 @@ class ConformerConvolution(nn.Module):
                 bias,
                 context.seq_starts,
                 context.seq_lens,
-                pad_left=self.conv_context_size[0],
+                pad_left=conv._left_padding,
                 check_bounds=False,
             )
         elif layout is not None or kernel_available:
@@ -694,6 +686,27 @@ class ConformerConvolution(nn.Module):
         The encoder asks the convolution block of every layer; this module runs every norm type.
         """
         return None
+
+    def _kernel_computes_depthwise_conv(self) -> bool:
+        """Whether the Triton kernel computes what ``depthwise_conv`` does.
+
+        The kernel reads the weight, the bias and the left padding of the module:
+        a depthwise ``CausalConv1D`` of stride and dilation 1 that keeps the length, without hooks.
+        A subclass may override ``forward``, so the exact type is compared.
+        Hooks registered for all modules and a ``forward`` assigned on the instance are not seen.
+        """
+        conv = self.depthwise_conv
+        return (
+            type(conv) is CausalConv1D
+            and conv.stride == (1,)
+            and conv.dilation == (1,)
+            and conv.groups == conv.in_channels == conv.out_channels
+            and conv._left_padding + conv._right_padding == conv.kernel_size[0] - 1
+            and not conv._forward_pre_hooks
+            and not conv._forward_hooks
+            and not conv._backward_pre_hooks
+            and not conv._backward_hooks
+        )
 
     def _batch_norm_one_frame(self, x: torch.Tensor) -> torch.Tensor:
         """Training-mode batch normalization of a batch that holds one valid frame, which ``BatchNorm1d`` refuses.
@@ -845,7 +858,7 @@ class _UtteranceValuePerToken(torch.autograd.Function):
 
 
 def packed_depthwise_conv_kernel_available(x: torch.Tensor) -> bool:
-    """Whether the depthwise convolution of ``ConformerConvolution.forward_packed`` runs its Triton kernel for ``x``.
+    """Whether the depthwise convolution of ``ConformerConvolution.forward_packed`` can run its Triton kernel for ``x``.
 
     The kernel runs on CUDA with Triton installed, in float32, bfloat16 and float16
     (:mod:`nemo.collections.asr.parts.triton.packed_depthwise_conv`); the encoder then builds no gapped layout

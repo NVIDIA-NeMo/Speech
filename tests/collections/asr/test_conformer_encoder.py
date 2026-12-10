@@ -595,6 +595,13 @@ def _fail(*args, **kwargs):
     raise AssertionError("this path must not run")
 
 
+class _DoubledCausalConv1D(CausalConv1D):
+    """A depthwise convolution whose forward is not the plain convolution."""
+
+    def forward(self, x, cache=None):
+        return super().forward(x, cache) * 2
+
+
 class TestPackedConformerConvolution:
     @pytest.mark.unit
     @pytest.mark.parametrize("kernel_size", [4, 31])
@@ -650,22 +657,35 @@ class TestPackedConformerConvolution:
     @pytest.mark.unit
     @pytest.mark.gpu
     @pytest.mark.skipif(not (torch.cuda.is_available() and TRITON_AVAILABLE), reason="requires CUDA and Triton")
-    @pytest.mark.parametrize("change", ["forward_hook", "subclass"])
-    def test_changed_depthwise_conv_runs_itself(self, change):
-        """A depthwise convolution with a forward hook, or of a subclass, computes more than the kernel does:
-        it runs itself over a gapped layout that the module builds, and the padded module is matched."""
+    @pytest.mark.parametrize(
+        "change", ["forward_hook", "forward_pre_hook", "backward_hook", "subclass", "left_padding", "not_depthwise"]
+    )
+    def test_changed_depthwise_conv_matches_padded(self, change):
+        """A depthwise convolution that computes more than the kernel does (hooks, a subclass, other groups)
+        runs itself over a gapped layout that the module builds; another left padding is the kernel's as well.
+        Outputs and all gradients match the padded module."""
         torch.manual_seed(4)
         module = ConformerConvolution(d_model=24, kernel_size=8).cuda().eval()
+        conv = module.depthwise_conv
         if change == "forward_hook":
-            module.depthwise_conv.register_forward_hook(lambda conv, args, output: output * 2)
+            conv.register_forward_hook(lambda conv, args, output: output * 2)
+        elif change == "forward_pre_hook":
+            conv.register_forward_pre_hook(lambda conv, args: (args[0] * 2, *args[1:]))
+        elif change == "backward_hook":
+            conv.register_full_backward_hook(lambda conv, grad_input, grad_output: (grad_input[0] * 2,))
+        elif change == "subclass":
+            module.depthwise_conv = _DoubledCausalConv1D(24, 24, 8, padding=[3, 4], groups=24).cuda()
+        elif change == "left_padding":
+            module.depthwise_conv = CausalConv1D(24, 24, 8, padding=[7, 0], groups=24).cuda()
+        elif change == "not_depthwise":
+            module.depthwise_conv = CausalConv1D(24, 24, 8, padding=[3, 4], groups=2).cuda()
         else:
-            doubled = _DoubledCausalConv1D(24, 24, 8, padding=module.conv_context_size, groups=24).cuda()
-            doubled.load_state_dict(module.depthwise_conv.state_dict())
-            module.depthwise_conv = doubled
+            raise ValueError(f"unknown change {change!r}")
+        reference = copy.deepcopy(module)
         lengths = torch.tensor([9, 2, 40, 1], device="cuda")
         padded_in = torch.randn(4, 40, 24, device="cuda", requires_grad=True)
         valid = torch.arange(40, device="cuda")[None, :] < lengths[:, None]
-        padded_out = module(padded_in, pad_mask=~valid)
+        padded_out = reference(padded_in, pad_mask=~valid)
         padded_out[valid].square().sum().backward()
 
         packed_in = padded_in.detach().clone().requires_grad_()
@@ -674,8 +694,12 @@ class TestPackedConformerConvolution:
         assert packed_depthwise_conv_kernel_available(packed.data)
         packed_out = module.forward_packed(packed.data, context=context)
         packed_out.square().sum().backward()
-        torch.testing.assert_close(packed_out, padded_out[valid], rtol=1e-4, atol=1e-4)
-        torch.testing.assert_close(packed_in.grad[valid], padded_in.grad[valid], rtol=1e-4, atol=1e-4)
+        tolerance = dict(rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(packed_out, padded_out[valid], **tolerance)
+        torch.testing.assert_close(packed_in.grad[valid], padded_in.grad[valid], **tolerance)
+        reference_grads = dict(reference.named_parameters())
+        for name, parameter in module.named_parameters():
+            torch.testing.assert_close(parameter.grad, reference_grads[name].grad, msg=name, **tolerance)
 
     @pytest.mark.unit
     def test_without_the_kernel_the_gapped_layout_is_required(self):
@@ -692,13 +716,6 @@ class TestPackedConformerConvolution:
         torch.testing.assert_close(
             module.forward_packed(packed.data, layout, context=context), module.forward_packed(packed.data, layout)
         )
-
-
-class _DoubledCausalConv1D(CausalConv1D):
-    """A depthwise convolution whose forward is not the plain convolution."""
-
-    def forward(self, x, cache=None):
-        return super().forward(x, cache) * 2
 
 
 class _TwoArgumentConv(ConformerConvolution):

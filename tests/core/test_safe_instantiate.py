@@ -20,6 +20,7 @@ import re
 import subprocess
 import sys
 import textwrap
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -479,19 +480,11 @@ def test_environment_is_read_when_nemo_is_imported(external_package):
     assert result.stdout.split()[-2:] == ["True", "False"]
 
 
-@pytest.mark.unit
-def test_hydra_runner_refuses_a_config_that_sets_the_environment_variable(external_package, tmp_path):
-    """Processes started by the task function, such as the other DDP ranks, would import NeMo with the variable set."""
-    (tmp_path / "config.yaml").write_text(
-        textwrap.dedent(
-            f"""
-            hydra:
-              job:
-                env_set:
-                  {NEMO_ENV_ALLOWED_TARGET_PREFIXES}: trusted_blocks
-            """
-        )
-    )
+def _run_hydra_runner_script(
+    tmp_path: Path, job_config: str, trusted_at_start: str | None
+) -> subprocess.CompletedProcess:
+    """Run a `hydra_runner` script whose config has `job_config` as its `hydra.job` section, in a fresh process."""
+    (tmp_path / "config.yaml").write_text(f"hydra:\n  job:\n    {job_config}\n")
     (tmp_path / "script.py").write_text(
         textwrap.dedent(
             """
@@ -509,11 +502,32 @@ def test_hydra_runner_refuses_a_config_that_sets_the_environment_variable(extern
     )
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
     env.pop(NEMO_ENV_ALLOWED_TARGET_PREFIXES, None)
+    if trusted_at_start is not None:
+        env[NEMO_ENV_ALLOWED_TARGET_PREFIXES] = trusted_at_start
     command = [sys.executable, str(tmp_path / "script.py")]
-    result = subprocess.run(command, env=env, cwd=tmp_path, capture_output=True, text=True, timeout=300)
+    return subprocess.run(command, env=env, cwd=tmp_path, capture_output=True, text=True, timeout=300)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("trusted_at_start", [None, "trusted_blocks_other"])
+def test_hydra_runner_refuses_a_config_that_sets_the_environment_variable(tmp_path, trusted_at_start):
+    """Processes started by the task function, such as the other DDP ranks, would import NeMo with the variable set."""
+    job_config = f"env_set: {{{NEMO_ENV_ALLOWED_TARGET_PREFIXES}: trusted_blocks}}"
+    result = _run_hydra_runner_script(tmp_path, job_config, trusted_at_start)
+
     assert result.returncode != 0
-    assert "UnsafeTargetError" in result.stderr and "hydra.job.env_set" in result.stderr, result.stderr
+    assert "UnsafeTargetError" in result.stderr and "to 'trusted_blocks' through" in result.stderr, result.stderr
     assert "task function ran" not in result.stdout
+
+
+@pytest.mark.unit
+def test_hydra_runner_allows_a_config_that_forwards_the_environment_variable(tmp_path):
+    """`hydra.job.env_copy` puts the value of the launch environment into `env_set`: no new trust."""
+    job_config = f"env_copy: [{NEMO_ENV_ALLOWED_TARGET_PREFIXES}]"
+    result = _run_hydra_runner_script(tmp_path, job_config, trusted_at_start="trusted_blocks")
+
+    assert result.returncode == 0, result.stderr
+    assert "task function ran" in result.stdout
 
 
 @pytest.mark.unit

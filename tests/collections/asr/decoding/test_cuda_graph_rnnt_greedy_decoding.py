@@ -17,6 +17,8 @@ import copy
 import gc
 import glob
 import os
+import subprocess
+import sys
 import types
 from pathlib import Path
 from typing import Callable
@@ -595,6 +597,21 @@ def test_change_devices(loop_labels: bool, stt_en_fastconformer_transducer_large
     assert first_device_transcripts == second_device_transcripts
 
 
+@pytest.mark.unit
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 2, reason="Test requires 2 GPUs")
+@pytest.mark.gpu
+@pytest.mark.parametrize("decoder_kind", ["rnnt_label_looping", "tdt_label_looping", "rnnt_malsd", "tdt_malsd"])
+# "default" is the mode the decoder picks itself: the full graph, or the graphs without loops when it cannot compile
+@pytest.mark.parametrize("graphs_mode", ["default", "no_while_loops"])
+def test_cuda_graph_decoding_on_second_gpu_leaves_first_gpu_untouched(decoder_kind: str, graphs_mode: str):
+    # a CUDA context lives as long as its process: only a fresh process can show that none was created
+    result = subprocess.run(
+        [sys.executable, "-c", _DECODE_ON_SECOND_GPU_SCRIPT, decoder_kind, graphs_mode], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == "context_on_cuda0=False current_device=0 same_as_no_graphs=True"
+
+
 def _full_graph_decode_fn(decoder_kind: str, test_data_dir: str) -> Callable[[], list[torch.Tensor]]:
     """Build a decoder in full-graph mode and return a function that decodes the same random inputs on every call."""
     from nemo.collections.asr.modules import RNNTDecoder, RNNTJoint
@@ -692,3 +709,66 @@ def _full_graph_decode_fn(decoder_kind: str, test_data_dir: str) -> Callable[[],
         return [hyps.transcript.clone(), hyps.current_lengths.clone()]
 
     return decode_transducer
+
+
+# decodes twice on cuda:1 with CUDA graphs, then reports the state of cuda:0 and the parity with decoding without graphs
+_DECODE_ON_SECOND_GPU_SCRIPT = """
+import sys
+
+import torch
+
+from nemo.collections.asr.modules import RNNTDecoder, RNNTJoint
+from nemo.collections.asr.parts.submodules.rnnt_malsd_batched_computer import ModifiedALSDBatchedRNNTComputer
+from nemo.collections.asr.parts.submodules.tdt_malsd_batched_computer import ModifiedALSDBatchedTDTComputer
+from nemo.collections.asr.parts.submodules.transducer_decoding.rnnt_label_looping import (
+    GreedyBatchedRNNTLabelLoopingComputer,
+)
+from nemo.collections.asr.parts.submodules.transducer_decoding.tdt_label_looping import (
+    GreedyBatchedTDTLabelLoopingComputer,
+)
+
+decoder_kind, graphs_mode = sys.argv[1:]
+torch.manual_seed(0)
+device = torch.device("cuda:1")
+vocab_size, hidden_size, durations = 5, 8, [0, 1, 2, 4]
+decoder = RNNTDecoder(prednet={"pred_hidden": hidden_size, "pred_rnn_layers": 1}, vocab_size=vocab_size)
+joint = RNNTJoint(
+    jointnet={
+        "encoder_hidden": hidden_size,
+        "pred_hidden": hidden_size,
+        "joint_hidden": hidden_size,
+        "activation": "relu",
+    },
+    num_classes=vocab_size,
+    num_extra_outputs=len(durations) if decoder_kind.startswith("tdt") else 0,
+)
+decoder, joint = decoder.to(device).eval(), joint.to(device).eval()
+encoder_output = torch.randn(4, 16, hidden_size, device=device)
+lengths = torch.tensor([16, 5, 11, 8], device=device)
+
+
+def decode(mode):
+    common = dict(decoder=decoder, joint=joint, blank_index=vocab_size, max_symbols_per_step=10)
+    if decoder_kind == "rnnt_label_looping":
+        computer = GreedyBatchedRNNTLabelLoopingComputer(**common)
+    elif decoder_kind == "tdt_label_looping":
+        computer = GreedyBatchedTDTLabelLoopingComputer(durations=durations, **common)
+    elif decoder_kind == "rnnt_malsd":
+        computer = ModifiedALSDBatchedRNNTComputer(beam_size=4, allow_cuda_graphs=True, **common)
+    else:
+        computer = ModifiedALSDBatchedTDTComputer(durations=durations, beam_size=4, allow_cuda_graphs=True, **common)
+    if mode != "default":
+        computer.force_cuda_graphs_mode(mode=mode)
+    with torch.inference_mode():
+        computer(encoder_output, lengths)
+        hyps, _ = computer(encoder_output, lengths)
+    if decoder_kind.endswith("malsd"):
+        return hyps.transcript_wb.cpu()
+    return torch.cat([hyps.transcript, hyps.current_lengths.unsqueeze(1)], dim=1).cpu()
+
+
+with_graphs = decode(graphs_mode)
+context_on_cuda0, current_device = torch._C._cuda_hasPrimaryContext(0), torch.cuda.current_device()
+same_as_no_graphs = torch.equal(with_graphs, decode("no_graphs"))
+print(f"context_on_cuda0={context_on_cuda0} current_device={current_device} same_as_no_graphs={same_as_no_graphs}")
+"""

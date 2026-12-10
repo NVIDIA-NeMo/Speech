@@ -279,15 +279,6 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
         # second feed forward module
         self.norm_feed_forward2 = build_module(norm, normalized_shape=d_model)
         self.feed_forward2 = build_module(feed_forward, **ff_defaults)
-        # read once here: the packed forward names a block that needs the packing and cannot take it
-        self.feed_forward_takes_packed_context = all(
-            any(
-                param.kind is param.VAR_KEYWORD
-                or (param.name == 'context' and param.kind in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY))
-                for param in inspect.signature(block.forward).parameters.values()
-            )
-            for block in (self.feed_forward1, self.feed_forward2)
-        )
 
         self.dropout = BroadcastDropout(dropout) if dropout_broadcast else nn.Dropout(dropout)
         self.norm_out = build_module(norm, normalized_shape=d_model)
@@ -439,15 +430,13 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
     def _feed_forward_packed(
         self, feed_forward: nn.Module, x: torch.Tensor, context: PackedAttentionContext
     ) -> torch.Tensor:
-        """Run a feed-forward block on packed states, with their packing where a broadcast dropout needs it."""
+        """Run a feed-forward block on packed states, with their packing where a broadcast dropout needs it.
+
+        Such a block has to accept ``context``; any other block receives the states alone.
+        """
         if isinstance(self.dropout, BroadcastDropout) or any(
             isinstance(module, BroadcastDropout) for module in feed_forward.modules()
         ):
-            if not self.feed_forward_takes_packed_context:
-                raise TypeError(
-                    f"{type(feed_forward).__name__}.forward needs a `context` argument for sequence-packed states"
-                    " with one dropout mask per sequence (dropout_broadcast)"
-                )
             return feed_forward(x, context=context)
         return feed_forward(x)
 
@@ -831,8 +820,8 @@ class ConformerFeedForward(nn.Module):
             (`BroadcastDropout`), instead of a mask per element; default False.
             Sequence-packed states ``(T_total, d_model)`` then need the packing ``context`` in ``forward``.
 
-    In training with dropout on CUDA with Triton installed, the activation, the dropout and the second linear
-    layer run fused
+    In training with dropout on CUDA with Triton installed,
+    the activation, the dropout and the second linear layer run fused
     (:mod:`nemo.collections.asr.parts.triton.activation_dropout`) for the activations the kernel implements.
     A hook on ``activation``, ``dropout`` or ``linear2``, a replaced ``dropout`` or ``linear2`` module,
     the other activations, evaluation (also of the dropout alone) and other devices use the plain modules.

@@ -435,15 +435,27 @@ class TestConformerFeedForwardActivationDropout:
         torch.manual_seed(0)
         module = ConformerFeedForward(16, 64, 0.5, activation="squared_relu", dropout_broadcast=dropout_broadcast)
         module.cuda().train()
-        compiled = torch.compile(module, fullgraph=True)
         x = torch.randn(4, 50, 16, device="cuda")
+        targets = []
+
+        def capture(graph_module, example_inputs):
+            targets.extend(str(node.target) for node in graph_module.graph.nodes)
+            return graph_module.forward
+
+        try:
+            torch.compile(module, backend=capture, fullgraph=True)(x)
+        finally:
+            torch._dynamo.reset()
+        # the traced graph holds the fused operation, an autograd function, which the plain modules have none of
+        assert "autograd_function_apply" in targets
+        compiled = torch.compile(module, fullgraph=True)
         try:
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 first, second = compiled(x), compiled(x)
             first.float().sum().backward()
         finally:
             torch._dynamo.reset()
-        # the compiled step is the fused one, with a fresh mask per call
+        # and the compiled step runs, with a fresh mask per call
         assert first.dtype == torch.bfloat16 and torch.isfinite(first).all()
         assert not torch.equal(first, second)
         assert all(torch.isfinite(p.grad).all() for p in module.parameters())
@@ -672,7 +684,7 @@ class TestDropoutBroadcast:
         states_only = _packed_encoder(dropout=0.3, dropout_broadcast=True, feed_forward=StatesOnly).train()
         out, _ = states_only(audio_signal=features, length=lengths)
         assert torch.isfinite(out).all()
-        with pytest.raises(TypeError, match="StatesOnly.forward needs a `context` argument"):
+        with pytest.raises(TypeError, match=r"StatesOnly.forward\(\) got an unexpected keyword argument 'context'"):
             states_only.forward_sequence_packed(features, lengths)
 
     @pytest.mark.run_only_on('GPU')

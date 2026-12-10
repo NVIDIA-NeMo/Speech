@@ -71,8 +71,9 @@ def activation_dropout(
             instead of a mask per element.
         sequence_ids: the sequence of every row of sequence-packed states, an integer tensor of ``T_total``
             on the device of ``x``; needs ``broadcast`` and ``num_sequences``.
-            The ids are not range-checked (that would cost a device sync): with ``p > 0`` a row whose id is
-            outside ``[0, num_sequences)`` is dropped whole; with ``p == 0`` the kernel does not read them.
+            The ids are not range-checked (that would cost a device sync):
+            with ``p > 0`` a row whose id is outside ``[0, num_sequences)`` is dropped whole;
+            with ``p == 0`` the kernel does not read them.
         num_sequences: the number of sequences the ids index.
         seed: one-element integer tensor with the Philox seed of the mask, taken modulo ``2**31``;
             drawn on the device of ``x`` by default, which gives a fresh mask on every CUDA-graph replay.
@@ -138,7 +139,7 @@ def activation_dropout_mask(shape: tuple[int, ...], p: float, seed: Tensor, devi
     """
     if not 0.0 <= p <= 1.0:
         raise ValueError(f"p must be in [0, 1], got {p}.")
-    _check_seed(seed)
+    _check_seed_tensor(seed)
     seed = (seed.to(device=device, dtype=torch.int64) & (2**31 - 1)).to(torch.int32)
     mask = torch.empty(shape, dtype=torch.bool, device=device)
     numel = mask.numel()
@@ -179,7 +180,7 @@ def _checked_seed(x: Tensor, activation: str, p: float, seed: Tensor | None) -> 
     if not 0.0 <= p < 1.0:
         raise ValueError(f"p must be in [0, 1), got {p}.")
     if seed is not None:
-        _check_seed(seed)
+        _check_seed_tensor(seed)
         # the kernels read a 32-bit seed; the mask keeps the range without a device read
         return (seed.to(device=x.device, dtype=torch.int64) & (2**31 - 1)).to(torch.int32)
     if p > 0.0:
@@ -187,9 +188,11 @@ def _checked_seed(x: Tensor, activation: str, p: float, seed: Tensor | None) -> 
     return torch.zeros((1,), dtype=torch.int32, device=x.device)
 
 
-def _check_seed(seed: Tensor) -> None:
-    if not isinstance(seed, Tensor) or seed.numel() != 1 or seed.dtype not in (torch.int32, torch.int64):
-        raise ValueError(f"seed must be a tensor of one int32 or int64 element, got {seed!r}.")
+def _check_seed_tensor(seed: Tensor) -> None:
+    if not isinstance(seed, Tensor):
+        raise TypeError(f"seed must be a tensor, got {type(seed).__name__}.")
+    if seed.numel() != 1 or seed.dtype not in (torch.int32, torch.int64):
+        raise ValueError(f"seed must have one int32 or int64 element, got {seed.dtype} of shape {tuple(seed.shape)}.")
 
 
 def _broadcast_mask(
@@ -435,9 +438,11 @@ def _differentiable_backward(
     rows_per_sequence: int,
 ) -> Tensor:
     """The backward kernel in PyTorch operations with the same mask, for a backward that is differentiated."""
-    dy = _activation_derivative(x, activation)
+    d_x = d_out * _activation_derivative(x, activation)
+    if activation in (1, 2):
+        d_x = torch.where(x <= 0, 0.0, d_x)
     factor = _dropout_factor(x, p, seed, keep, sequence_ids, rows_per_sequence)
-    return d_out * dy if factor is None else d_out * dy * factor
+    return d_x if factor is None else d_x * factor
 
 
 def _activation_derivative(x: Tensor, activation: int) -> Tensor:
@@ -484,7 +489,7 @@ def _activation(x, ACT: tl.constexpr):
         y = x
         dy = tl.full(x.shape, 1.0, tl.float32)
     elif ACT == 1:
-        # the comparisons are false for NaN, which so passes through as in torch.relu and its backward
+        # both comparisons are false for NaN, so a NaN input stays NaN as in torch.relu
         y = tl.where(x < 0.0, 0.0, x)
         dy = tl.where(x <= 0.0, 0.0, 1.0)
     elif ACT == 2:
@@ -606,6 +611,9 @@ def _backward_kernel(
     d_out = tl.load(DOut + offsets, mask=mask, other=0.0).to(tl.float32)
     _, dy = _activation(x, ACT)
     d_x = dy * d_out
+    if ACT == 1 or ACT == 2:
+        # torch's ReLU backward selects: no gradient where x <= 0, whatever comes in
+        d_x = tl.where(x <= 0.0, 0.0, d_x)
     if DROPOUT:
         d_x = d_x * tl.where(keep, scale, 0.0)
     tl.store(DX + offsets, d_x.to(DX.dtype.element_ty), mask=mask)

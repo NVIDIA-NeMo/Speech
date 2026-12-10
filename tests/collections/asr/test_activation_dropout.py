@@ -101,17 +101,18 @@ class TestActivationDropoutKernel:
     @pytest.mark.parametrize("activation", sorted(FUSED_ACTIVATIONS))
     @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
     @pytest.mark.parametrize("create_graph", [False, True])
-    def test_non_finite_values_match_the_separate_modules(self, activation, dtype, create_graph):
+    @pytest.mark.parametrize("incoming", [1.0, float("inf")])
+    def test_non_finite_values_match_the_separate_modules(self, activation, dtype, create_graph, incoming):
         # NaN and inf stay visible: a kernel that turned them into zeros would hide a diverged layer
         values = torch.tensor([float("nan"), float("inf"), -float("inf"), 1.5, -1.5], device="cuda", dtype=dtype)
         x = values.repeat(64).requires_grad_()
         p = 0.5
         out = activation_dropout(x, activation, p, seed=_seed(5))
-        (grad,) = torch.autograd.grad(out, x, torch.ones_like(out), create_graph=create_graph)
+        (grad,) = torch.autograd.grad(out, x, torch.full_like(out, incoming), create_graph=create_graph)
         factor = activation_dropout_mask(x.shape, p, _seed(5), x.device).float() / (1 - p)
         reference = x.detach().float().requires_grad_()
         expected = REFERENCE[activation](reference) * factor
-        (expected_grad,) = torch.autograd.grad(expected, reference, torch.ones_like(expected))
+        (expected_grad,) = torch.autograd.grad(expected, reference, torch.full_like(expected, incoming))
         assert torch.isnan(out[0::5]).all() and torch.isnan(expected[0::5]).all()
         torch.testing.assert_close(out.float(), expected, rtol=1e-2, atol=1e-2, equal_nan=True)
         torch.testing.assert_close(grad.detach().float(), expected_grad, rtol=1e-2, atol=1e-2, equal_nan=True)
@@ -273,11 +274,15 @@ class TestActivationDropoutKernel:
             activation_dropout(x, "tanh", 0.1)
         with pytest.raises(ValueError, match=r"p must be in \[0, 1\)"):
             activation_dropout(x, "relu", 1.0)
-        for seed in (torch.tensor([1, 2], device="cuda"), torch.tensor([1.0], device="cuda"), 7):
-            with pytest.raises(ValueError, match="seed must be a tensor of one int32 or int64 element"):
+        for seed in (torch.tensor([1, 2], device="cuda"), torch.tensor([1.0], device="cuda")):
+            with pytest.raises(ValueError, match="seed must have one int32 or int64 element"):
                 activation_dropout(x, "relu", 0.1, seed=seed)
-            with pytest.raises(ValueError, match="seed must be a tensor of one int32 or int64 element"):
+            with pytest.raises(ValueError, match="seed must have one int32 or int64 element"):
                 activation_dropout_mask((4, 8), 0.1, seed, x.device)
+        with pytest.raises(TypeError, match="seed must be a tensor, got int"):
+            activation_dropout(x, "relu", 0.1, seed=7)
+        with pytest.raises(TypeError, match="seed must be a tensor, got int"):
+            activation_dropout_mask((4, 8), 0.1, 7, x.device)
         for p in (1.5, -1.0, float("nan")):
             with pytest.raises(ValueError, match=r"p must be in \[0, 1\]"):
                 activation_dropout_mask((4, 8), p, _seed(1), x.device)

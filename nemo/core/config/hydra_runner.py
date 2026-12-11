@@ -23,6 +23,8 @@ from hydra.core.config_store import ConfigStore
 from hydra.types import TaskFunction
 from omegaconf import DictConfig, OmegaConf
 
+from nemo.constants import NEMO_ENV_ALLOWED_TARGET_PREFIXES
+
 
 def _get_gpu_name():
     try:
@@ -130,7 +132,7 @@ def hydra_runner(
                     _run_hydra(
                         args=argparse_wrapper,
                         args_parser=args,
-                        task_function=task_function,
+                        task_function=_refuse_trust_granted_by_config(task_function),
                         config_path=config_path,
                         config_name=config_name,
                     )
@@ -144,3 +146,30 @@ def hydra_runner(
         return wrapper
 
     return decorator
+
+
+def _refuse_trust_granted_by_config(task_function: TaskFunction) -> TaskFunction:
+    """
+    Wrap `task_function` to fail when the config changes `NEMO_ALLOWED_TARGET_PREFIXES` through `hydra.job.env_set`.
+
+    This process has read the variable already, but processes started by the task function inherit it,
+    for example the other ranks of a DDP training.
+    The value this process started with is fine: `hydra.job.env_copy` puts it there.
+    The check reads the applied environment: an interpolation in `env_set` can resolve differently later.
+    """
+
+    @functools.wraps(task_function)
+    def checked_task_function(cfg: DictConfig) -> Any:
+        from nemo.core.classes import common  # here to avoid a circular import
+
+        value = os.environ.get(NEMO_ENV_ALLOWED_TARGET_PREFIXES, "")
+        if value != common._ENV_TARGET_PREFIXES:
+            raise common.UnsafeTargetError(
+                f"{NEMO_ENV_ALLOWED_TARGET_PREFIXES} is {value!r} when the task function starts, "
+                f"but this process started with {common._ENV_TARGET_PREFIXES!r}. "
+                "A config cannot choose, through hydra.job.env_set, the modules it is trusted to call; "
+                "set the variable in the environment of the process instead."
+            )
+        return task_function(cfg)
+
+    return checked_task_function

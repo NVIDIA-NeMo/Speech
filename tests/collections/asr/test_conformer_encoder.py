@@ -746,10 +746,10 @@ class TestPackedConformerConvolution:
         encoder = _packed_encoder()
         for layer in encoder.layers:
             if change == "kernel_size":
-                layer.conv.depthwise_conv = CausalConv1D(16, 16, 15, padding=[7, 7], groups=16)
+                # not the plain convolution, so the kernel does not stand in for it on CUDA
+                layer.conv.depthwise_conv = _DoubledCausalConv1D(16, 16, 15, padding=[7, 7], groups=16)
             else:
                 layer.conv.depthwise_conv = CausalConv1D(16, 16, 5, padding=6, dilation=3, groups=16)
-            assert layer.conv.packed_layout_gap() > layer.conv.kernel_size - 1
         encoder = encoder.to(device).eval()
         tolerance = dict(rtol=1e-4, atol=1e-5)
 
@@ -773,14 +773,25 @@ class TestPackedConformerConvolution:
         torch.testing.assert_close(packed.data, _valid_frames(padded_out, padded_lengths), **tolerance)
 
     @pytest.mark.unit
-    def test_depthwise_conv_without_a_known_reach_is_refused(self):
-        """The encoder cannot size the gap for a depthwise_conv that is no nn.Conv1d."""
+    @pytest.mark.parametrize("change", ["no_conv1d", "padding_mode"])
+    def test_depthwise_conv_without_a_zero_gap_is_refused(self, change):
+        """No gap serves a ``depthwise_conv`` that is no ``nn.Conv1d`` (unknown reach)
+        or that pads in another mode than zeros: the encoder names the reason, and the block refuses too."""
         encoder = _packed_encoder().eval()
-        encoder.layers[0].conv.depthwise_conv = torch.nn.Identity()
+        module = encoder.layers[0].conv
+        if change == "no_conv1d":
+            module.depthwise_conv = torch.nn.Identity()
+            match = "nn.Conv1d"
+        else:
+            module.depthwise_conv = torch.nn.Conv1d(16, 16, 7, padding=3, groups=16, padding_mode="replicate")
+            match = "padding_mode"
+        assert not encoder.supports_sequence_packed_output
         lengths = torch.tensor([50, 7])
         features = _packed_test_features(lengths, dtype=torch.float32)
-        with pytest.raises(ValueError, match="nn.Conv1d"):
+        with pytest.raises(NotImplementedError, match=match):
             encoder.forward_sequence_packed(features, lengths)
+        with pytest.raises(NotImplementedError, match=match):
+            module.packed_layout_gap()
 
     @pytest.mark.unit
     def test_without_the_kernel_the_gapped_layout_is_required(self):

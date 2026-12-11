@@ -689,23 +689,33 @@ class ConformerConvolution(nn.Module):
         """Why ``forward_packed`` cannot run this module, or None when it can.
 
         The encoder asks the convolution block of every layer; this module runs every norm type.
+        The gap between the utterances needs a ``depthwise_conv`` whose reach is known and that pads with zeros:
+        an ``nn.Conv1d`` or a subclass, with ``padding_mode='zeros'`` where it pads itself.
         """
+        conv = self.depthwise_conv
+        if not isinstance(conv, nn.Conv1d):
+            return (
+                f"ConformerConvolution has no sequence-packed form for a depthwise_conv that is no nn.Conv1d "
+                f"(or a subclass), whose kernel size and dilation give the gap between the utterances: {conv!r}."
+            )
+        if conv.padding_mode != 'zeros' and conv.padding != (0,):
+            return (
+                f"ConformerConvolution has no sequence-packed form for a depthwise_conv "
+                f"with padding_mode={conv.padding_mode!r}; use padding_mode='zeros'."
+            )
         return None
 
     def packed_layout_gap(self) -> int:
         """Empty frames that the gapped layout of ``forward_packed`` needs after every utterance.
 
-        As many as ``depthwise_conv`` reaches over an utterance boundary:
-        at most ``dilation * (kernel_size - 1)`` frames for a convolution that keeps the length.
-        These are the module's own values, which differ from this block's ``kernel_size`` for a replaced module.
-        A ``forward`` that reaches further than they say is not seen.
+        ``dilation * (kernel_size - 1)`` of ``depthwise_conv`` itself,
+        which covers its reach over an utterance boundary when it keeps the length with non-negative padding.
+        A ``forward`` that reaches further than its ``kernel_size`` and ``dilation`` say is not seen.
         """
+        reason = self.sequence_packed_unsupported_reason()
+        if reason is not None:
+            raise NotImplementedError(reason)
         conv = self.depthwise_conv
-        if not isinstance(conv, nn.Conv1d):
-            raise ValueError(
-                f"ConformerConvolution.forward_packed needs a depthwise_conv that is an nn.Conv1d, "
-                f"whose kernel size and dilation give the gap between the utterances, got {conv!r}."
-            )
         return conv.dilation[0] * (conv.kernel_size[0] - 1)
 
     def _kernel_computes_depthwise_conv(self) -> bool:

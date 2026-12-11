@@ -35,6 +35,7 @@ from nemo.collections.asr.parts.packed_sequence import (
 from nemo.collections.asr.parts.preprocessing.features import ZERO_LEVEL_SPEC_DB_VAL
 from nemo.collections.asr.parts.submodules.causal_convs import CausalConv1D
 from nemo.collections.asr.parts.submodules.conformer_modules import (
+    ConformerConvolution,
     ConformerLayer,
     build_self_attention,
     packed_depthwise_conv_kernel_available,
@@ -2000,10 +2001,9 @@ def _unwrap_checkpoint(module: nn.Module) -> nn.Module:
 
 def _packed_conv_layout_gap(conv: nn.Module) -> int:
     """Empty frames that the gapped layout needs after every utterance for this convolution block."""
-    layout_gap = getattr(conv, 'packed_layout_gap', None)
-    if layout_gap is not None:
-        return layout_gap()
-    # a block of its own without the method: its kernel size, as before the method existed
+    if isinstance(conv, ConformerConvolution):
+        return conv.packed_layout_gap()
+    # a block of its own states its reach by its kernel size
     return conv.kernel_size - 1
 
 

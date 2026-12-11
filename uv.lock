@@ -5004,6 +5004,7 @@ asr = [
     { name = "nv-one-logger-training-telemetry" },
     { name = "omegaconf" },
     { name = "packaging" },
+    { name = "pythainlp" },
     { name = "pandas" },
     { name = "pytorch-lightning" },
     { name = "sacrebleu" },
@@ -5408,6 +5409,7 @@ requires-dist = [
     { name = "pypinyin-dict", marker = "extra == 'tts'" },
     { name = "pystoi", marker = "extra == 'all'" },
     { name = "pystoi", marker = "extra == 'audio'" },
+    { name = "pythainlp", marker = "extra == 'asr'", specifier = "==5.3.4" },
     { name = "pytorch-lightning", marker = "extra == 'all'", specifier = ">=2.6.6,<2.7" },
     { name = "pytorch-lightning", marker = "extra == 'asr'", specifier = ">=2.6.6,<2.7" },
     { name = "pytorch-lightning", marker = "extra == 'audio'", specifier = ">=2.6.6,<2.7" },
@@ -8812,6 +8814,18 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/ac/82/4c9ecabab13363e72d880f2fb504c5f750433b2b6f16e99f4ec21ada284c/pytest_timeout-2.4.0.tar.gz", hash = "sha256:7e68e90b01f9eff71332b25001f85c75495fc4e3a836701876183c4bcfd0540a", size = 17973, upload-time = "2025-05-05T19:44:34.99Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/fa/b6/3127540ecdf1464a00e5a01ee60a1b09175f6913f0644ac748494d9c4b21/pytest_timeout-2.4.0-py3-none-any.whl", hash = "sha256:c42667e5cdadb151aeb5b26d114aff6bdf5a907f176a007a30b940d3d865b5c2", size = 14382, upload-time = "2025-05-05T19:44:33.502Z" },
+]
+
+[[package]]
+name = "pythainlp"
+version = "5.3.4"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "tzdata", marker = "sys_platform == 'win32'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/56/47/2364543c559eacdc63633a3f29d7467a36a33089f7a8b226a247dd12de7e/pythainlp-5.3.4.tar.gz", hash = "sha256:e66fd76fb5931834fd4e32ed54337ec62350d7654f187850e4dd4f915e9f624f", size = 19306201, upload-time = "2026-04-02T18:42:46.044Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/0c/bd/bedc1e416eb0fa2cb5eaa990207ae67dfaf02d4986f22d5ec372c0b97ae3/pythainlp-5.3.4-py3-none-any.whl", hash = "sha256:76744e51e27c895630bafd74f53a1f0aa8782cef2f7f02eebd6427fe8ce8d84d", size = 19849568, upload-time = "2026-04-02T18:42:42.384Z" },
 ]
 
 [[package]]

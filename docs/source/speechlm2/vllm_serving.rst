@@ -44,6 +44,9 @@ The equivalent uv command is:
 
    uv sync --extra asr --extra vllm
 
+The ``asr`` extra installs PyThaiNLP for Thai word timestamps, including when
+Thai is selected automatically.
+
 Do not combine ``vllm`` with the ``speechlm2``, ``speechlm2-only``,
 ``all``, ``cu12``, ``cu13``, ``compiled``, or ``compiled-a100`` extras.
 These include Automodel training dependencies; vLLM owns the exact Torch

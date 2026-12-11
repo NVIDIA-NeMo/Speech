@@ -15,9 +15,11 @@ import json
 import math
 import operator
 from collections.abc import Iterable, Mapping, Sequence
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from pathlib import Path
+from threading import local
 from typing import Any, NamedTuple
 
 import torch
@@ -2658,7 +2660,114 @@ def _attention_composition_chunk(
         return routes, torch.cat((selected, blank), dim=-1)
 
 
+_READOUT_RECOMPUTING = ContextVar('nemotron_readout_recomputing', default=False)
+_READOUT_PROBABILITY_CONTEXT = ContextVar('nemotron_readout_probability_context', default=None)
+
+
+class _ReadoutProbabilityCache:
+    """Bounded, checkpoint-local copies of pure selected attention outputs."""
+
+    def __init__(self, max_cache_bytes):
+        if type(max_cache_bytes) is not int or max_cache_bytes < 0:
+            raise ValueError('max_cache_bytes must be a nonnegative integer')
+        self.max_cache_bytes = max_cache_bytes
+        self.bytes_used = 0
+        self.entries = []
+
+    def append(self, signature, probabilities):
+        size = sum(value.numel() * value.element_size() for value in probabilities)
+        if size <= self.max_cache_bytes - self.bytes_used:
+            self.entries.append((signature, probabilities))
+            self.bytes_used += size
+        else:
+            self.entries.append(None)
+
+
+class _ReadoutProbabilityUse:
+    def __init__(self, cache, recomputing):
+        self.cache = cache
+        self.recomputing = recomputing
+        self.cursor = 0
+
+
+class _ReadoutRecomputeContext:
+    """Reusable/thread-safe checkpoint context without native activation capture."""
+
+    def __init__(self, cache=None, recomputing=True):
+        self.cache = cache
+        self.recomputing = recomputing
+        self._state = local()
+
+    def __enter__(self):
+        if not hasattr(self._state, 'tokens'):
+            self._state.tokens = []
+        # Each replay gets its own cursor, including retained-graph and parallel
+        # backward calls. Cache entries are written only by the original pass.
+        use = _ReadoutProbabilityUse(self.cache, self.recomputing) if self.cache is not None else None
+        if self.cache is not None and not self.recomputing:
+            self.cache.entries.clear()
+            self.cache.bytes_used = 0
+        self._state.tokens.append((_READOUT_RECOMPUTING.set(self.recomputing), _READOUT_PROBABILITY_CONTEXT.set(use)))
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        replay_token, probability_token = self._state.tokens.pop()
+        _READOUT_PROBABILITY_CONTEXT.reset(probability_token)
+        _READOUT_RECOMPUTING.reset(replay_token)
+        return False
+
+
+def _readout_checkpoint_contexts(cache_probabilities=False, max_cache_bytes=32 * 1024 * 1024):
+    """Keep original probabilities and optionally reuse pure replay outputs.
+
+    The byte budget counts cached tensors only, per checkpoint invocation.
+    No Q/K tensors or full physical-key probability maps are retained.
+    """
+    cache = _ReadoutProbabilityCache(max_cache_bytes) if cache_probabilities else None
+    return _ReadoutRecomputeContext(cache, False), _ReadoutRecomputeContext(cache, True)
+
+
+def _readout_probability_signature(*values):
+    signature = []
+    for value in values:
+        if isinstance(value, torch.Tensor):
+            try:
+                version = value._version
+            except RuntimeError:  # Inference-created index tensors have no version counter.
+                version = None
+            signature.append(
+                (tuple(value.shape), tuple(value.stride()), value.storage_offset(), value.dtype, value.device, version)
+            )
+        else:
+            signature.append(value)
+    return tuple(signature)
+
+
 def _shared_readout_probabilities(query, key, rows, text_keys, mask, sliding_window, intermediates):
+    # A compiled checkpoint uses its original path. ContextVar access is kept
+    # outside compiled graphs, which require TorchDispatchMode contexts.
+    use = None if torch.compiler.is_compiling() else _READOUT_PROBABILITY_CONTEXT.get()
+    args = (query, key, rows, text_keys, mask, sliding_window, intermediates)
+    if use is None:
+        return _compute_shared_readout_probabilities(*args)
+    index, use.cursor = use.cursor, use.cursor + 1
+    signature = _readout_probability_signature(*args)
+    pure = not torch.is_grad_enabled()
+    if use.recomputing:
+        if pure and index < len(use.cache.entries):
+            entry = use.cache.entries[index]
+            if entry is not None and entry[0] == signature:
+                return entry[1]
+        return _compute_shared_readout_probabilities(*args)
+    probabilities = _compute_shared_readout_probabilities(*args)
+    if pure:
+        use.cache.append(signature, probabilities)
+    else:
+        use.cache.entries.append(None)
+    return probabilities
+
+
+def _compute_shared_readout_probabilities(query, key, rows, text_keys, mask, sliding_window, intermediates):
     """Evaluate native attention once, retaining only text/phoneme probabilities.
 
     This is called without autograd. Attached branches replay their original

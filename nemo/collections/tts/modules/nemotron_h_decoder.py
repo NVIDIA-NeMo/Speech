@@ -24,6 +24,7 @@ layer types (Mamba, Attention, MLP, MoE) via the hybrid_override_pattern config.
 import inspect
 import math
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Dict, Optional, Tuple, Union
 
 import torch
@@ -33,6 +34,7 @@ from torch import nn
 from torch.nn import CrossEntropyLoss
 from transformers.activations import ACT2FN
 
+from nemo.collections.tts.modules import attention_alignment as _alignment
 from nemo.collections.tts.modules.attention_alignment import apply_attention_alignment, collect_attention_readout
 from nemo.utils import logging
 
@@ -1029,7 +1031,7 @@ class NemotronHAttention(nn.Module):
 
         alignment_loss = None
         readout_features = None
-        if attention_readout is not None:
+        if attention_readout is not None and not _skip_readout_capture(attention_readout, causal_mask):
             readout_features = collect_attention_readout(
                 query_states,
                 key_states,
@@ -1158,7 +1160,7 @@ class NemotronHFlashAttention2(NemotronHAttention):
         )
 
         readout_features = None
-        if attention_readout is not None:
+        if attention_readout is not None and not _skip_readout_capture(attention_readout, attention_mask):
             readout_features = collect_attention_readout(
                 query_states.transpose(1, 2),
                 key_states.transpose(1, 2),
@@ -1682,10 +1684,16 @@ class NemotronHModel(nn.Module):
                 return custom_forward
 
             if self.gradient_checkpointing and self.training:
+                checkpoint_options = {}
+                if _can_skip_readout_recompute(layer_readout, layer_mask):
+                    checkpoint_options['context_fn'] = _readout_checkpoint_contexts
+                elif _can_cache_readout_recompute(layer_readout, layer_mask):
+                    checkpoint_options['context_fn'] = partial(_readout_checkpoint_contexts, cache_probabilities=True)
                 hidden_states = torch.utils.checkpoint.checkpoint(
                     create_custom_forward(layer, layer_mask, layer_alignment, layer_readout),
                     hidden_states,
                     use_reentrant=False,
+                    **checkpoint_options,
                 )
             else:
                 hidden_states = layer(
@@ -1933,3 +1941,38 @@ class NemotronHForCausalLM(nn.Module):
             }
         )
         return model_inputs
+
+
+_READOUT_RECOMPUTING = _alignment._READOUT_RECOMPUTING
+_ReadoutRecomputeContext = _alignment._ReadoutRecomputeContext
+_readout_checkpoint_contexts = _alignment._readout_checkpoint_contexts
+
+
+def _can_skip_readout_recompute(request, attention_mask):
+    # torch.compile requires TorchDispatchMode checkpoint contexts. Retain the
+    # original checkpoint path there, and wherever capture itself can save a
+    # differentiable tensor despite native Q/K detachment.
+    return (
+        not torch.compiler.is_compiling()
+        and request is not None
+        and request.detach_inputs
+        and not request.qk_adapters
+        and (attention_mask is None or not attention_mask.requires_grad)
+    )
+
+
+def _skip_readout_capture(request, attention_mask):
+    if torch.compiler.is_compiling():
+        return False
+    return _READOUT_RECOMPUTING.get() and _can_skip_readout_recompute(request, attention_mask)
+
+
+def _can_cache_readout_recompute(request, attention_mask):
+    return (
+        not torch.compiler.is_compiling()
+        and request is not None
+        and not request.detach_inputs
+        and request.use_attention_composition
+        and not request.qk_adapters
+        and (attention_mask is None or not attention_mask.requires_grad)
+    )

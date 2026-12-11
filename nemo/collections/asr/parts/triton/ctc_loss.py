@@ -31,6 +31,7 @@ The second, one program per frame, writes each frame's gradient row into the tok
 ``exp(log_probs) - posterior`` summed per class,
 which is the gradient of the padded kernel
 (the gradient with respect to the logits when ``log_probs`` is a ``log_softmax`` output).
+With more states than classes the first kernel writes the rows itself, which needs no memory for the posteriors.
 The posteriors of the blank states are reduced in registers;
 the label states are scattered with atomic adds,
 as the padded CUDA kernel does for its non-blank labels.
@@ -211,17 +212,15 @@ def _ctc_loss_bwd(
     if not batch_size or not total_frames:
         return torch.zeros_like(log_probs)
     cu_seqlens, lengths, target_lengths = cu_seqlens.contiguous(), lengths.contiguous(), target_lengths.contiguous()
-    # the row kernel writes every row, a frame outside every utterance (a gapped layout) with zeros
-    grad = torch.empty(log_probs.shape, device=log_probs.device, dtype=torch.float32)
-    # the posteriors of a frame wait in the front of its gradient row, which the row kernel reads before it writes;
-    # with more states than classes they get a buffer of their own
-    if num_states_max <= num_classes:
-        posterior, posterior_stride = grad, num_classes
+    # with more states than classes the posteriors do not fit into the gradient rows: the recursion writes the rows
+    rows_in_recursion = num_states_max > num_classes
+    if rows_in_recursion:
+        grad = torch.zeros(log_probs.shape, device=log_probs.device, dtype=torch.float32)
     else:
-        posterior = torch.empty((total_frames, num_states_max), device=log_probs.device, dtype=torch.float32)
-        posterior_stride = num_states_max
+        # the row kernel writes every row, a frame outside every utterance (a gapped layout) with zeros
+        grad = torch.empty(log_probs.shape, device=log_probs.device, dtype=torch.float32)
     grad_output = grad_output.contiguous().to(torch.float32)
-    _beta_posterior_kernel[(batch_size,)](
+    _beta_kernel[(batch_size,)](
         log_probs,
         cu_seqlens,
         lengths,
@@ -230,33 +229,33 @@ def _ctc_loss_bwd(
         alpha,
         loss,
         grad_output,
-        posterior,
+        grad,
         num_classes,
         target_width,
         num_states_max,
-        posterior_stride,
         blank,
         BLOCK_S=_state_block(num_states_max),
+        BLOCK_D=_class_block(num_classes),
+        WRITE_ROWS=rows_in_recursion,
         num_warps=_num_warps(num_states_max),
     )
-    _grad_row_kernel[(total_frames,)](
-        log_probs,
-        cu_seqlens,
-        lengths,
-        targets,
-        target_lengths,
-        posterior,
-        grad_output,
-        grad,
-        batch_size,
-        num_classes,
-        target_width,
-        posterior_stride,
-        blank,
-        BLOCK_S=_state_block(num_states_max),
-        BLOCK_D=1024,
-        num_warps=4,
-    )
+    if not rows_in_recursion:
+        _grad_row_kernel[(total_frames,)](
+            log_probs,
+            cu_seqlens,
+            lengths,
+            targets,
+            target_lengths,
+            grad_output,
+            grad,
+            batch_size,
+            num_classes,
+            target_width,
+            blank,
+            BLOCK_S=_state_block(num_states_max),
+            BLOCK_D=_class_block(num_classes),
+            num_warps=4,
+        )
     return grad.to(log_probs.dtype)
 
 
@@ -301,6 +300,10 @@ torch.library.register_autograd("nemo_asr::packed_ctc_loss_fwd", _autograd_backw
 
 def _state_block(num_states_max: int) -> int:
     return max(16, triton.next_power_of_2(num_states_max))
+
+
+def _class_block(num_classes: int) -> int:
+    return min(1024, max(16, triton.next_power_of_2(num_classes)))
 
 
 def _num_warps(num_states_max: int) -> int:
@@ -382,7 +385,7 @@ def _alpha_kernel(
 
 
 @triton.jit
-def _beta_posterior_kernel(
+def _beta_kernel(
     log_probs_ptr,
     cu_seqlens_ptr,
     lengths_ptr,
@@ -391,13 +394,14 @@ def _beta_posterior_kernel(
     alpha_ptr,
     loss_ptr,
     grad_output_ptr,
-    posterior_ptr,
+    grad_ptr,
     num_classes,
     target_width,
     num_states_max,
-    posterior_stride,
     blank,
     BLOCK_S: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    WRITE_ROWS: tl.constexpr,
 ):
     b = tl.program_id(0)
     start = tl.load(cu_seqlens_ptr + b).to(tl.int64)
@@ -438,7 +442,12 @@ def _beta_posterior_kernel(
             beta = tl.where(valid, _logsumexp3(stay, advance, skip) + frame_log_probs, float("-inf"))
         # the posterior of state s at frame t; nothing when the gradient is zero, so that inf - inf never enters
         posterior = tl.where(valid & (scale != 0.0), tl.exp(alpha + beta + nll - frame_log_probs) * scale, 0.0)
-        tl.store(posterior_ptr + row * posterior_stride + state, posterior, mask=valid)
+        if WRITE_ROWS:
+            _store_grad_row(
+                log_probs_ptr, grad_ptr, row, num_classes, blank, scale, label, posterior, state, valid, BLOCK_D
+            )
+        else:
+            tl.store(grad_ptr + row * num_classes + state, posterior, mask=valid)
 
 
 @triton.jit
@@ -448,19 +457,16 @@ def _grad_row_kernel(
     lengths_ptr,
     targets_ptr,
     target_lengths_ptr,
-    posterior_ptr,
     grad_output_ptr,
     grad_ptr,
     batch_size,
     num_classes,
     target_width,
-    posterior_stride,
     blank,
     BLOCK_S: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    classes = tl.arange(0, BLOCK_D)
     # the utterance of the row is the last one that starts at or before it
     low = 0
     high = batch_size
@@ -478,20 +484,32 @@ def _grad_row_kernel(
         valid = state < num_states
         label = _extended_labels(targets_ptr, b, target_width, state, valid, blank)
         scale = tl.load(grad_output_ptr + b)
-        posterior = tl.load(posterior_ptr + row * posterior_stride + state, mask=valid, other=0.0)
-        blank_posterior = tl.sum(tl.where(valid & (state % 2 == 0), posterior, 0.0), 0)
-        # the posteriors may sit in the front of this very row: every thread has read its own before any writes
-        tl.debug_barrier()
-        for class_start in range(0, num_classes, BLOCK_D):
-            c = class_start + classes
-            class_valid = c < num_classes
-            probs = tl.exp(tl.load(log_probs_ptr + row * num_classes + c, mask=class_valid, other=0.0).to(tl.float32))
-            grad_row = probs * scale - tl.where(c == blank, blank_posterior, 0.0)
-            tl.store(grad_ptr + row * num_classes + c, grad_row, mask=class_valid)
-        # the label posteriors go into the stored row, so the stores must be complete first
-        tl.debug_barrier()
-        tl.atomic_add(grad_ptr + row * num_classes + label, -posterior, mask=valid & (state % 2 == 1))
+        posterior = tl.load(grad_ptr + row * num_classes + state, mask=valid, other=0.0)
+        _store_grad_row(
+            log_probs_ptr, grad_ptr, row, num_classes, blank, scale, label, posterior, state, valid, BLOCK_D
+        )
     else:
+        classes = tl.arange(0, BLOCK_D)
         for class_start in range(0, num_classes, BLOCK_D):
             c = class_start + classes
             tl.store(grad_ptr + row * num_classes + c, tl.zeros([BLOCK_D], tl.float32), mask=c < num_classes)
+
+
+@triton.jit
+def _store_grad_row(
+    log_probs_ptr, grad_ptr, row, num_classes, blank, scale, label, posterior, state, valid, BLOCK_D: tl.constexpr
+):
+    """The gradient row of one frame from the posteriors of its states."""
+    classes = tl.arange(0, BLOCK_D)
+    blank_posterior = tl.sum(tl.where(valid & (state % 2 == 0), posterior, 0.0), 0)
+    # the posteriors may come from the front of this very row: every thread has read its own before any writes
+    tl.debug_barrier()
+    for class_start in range(0, num_classes, BLOCK_D):
+        c = class_start + classes
+        class_valid = c < num_classes
+        probs = tl.exp(tl.load(log_probs_ptr + row * num_classes + c, mask=class_valid, other=0.0).to(tl.float32))
+        grad_row = probs * scale - tl.where(c == blank, blank_posterior, 0.0)
+        tl.store(grad_ptr + row * num_classes + c, grad_row, mask=class_valid)
+    # the label posteriors go into the stored row, so the stores must be complete first
+    tl.debug_barrier()
+    tl.atomic_add(grad_ptr + row * num_classes + label, -posterior, mask=valid & (state % 2 == 1))

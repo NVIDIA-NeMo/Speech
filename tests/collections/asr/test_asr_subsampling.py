@@ -577,6 +577,33 @@ class TestPackedChannelsLastConvSubsampling:
             torch.testing.assert_close(parameter.grad, padded_grads[name], msg=name)
 
     @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "module",
+        [
+            _strided_subsampling,
+            lambda **kwargs: ConvSubsampling("striding", 4, 8, 12, 4, **kwargs),
+            lambda **kwargs: ConvSubsampling("dw_striding", 8, 8, 12, 4, **kwargs),
+        ],
+        ids=["strides_1_3_2_pool", "striding_4", "dw_striding_8"],
+    )
+    def test_float32_matches_the_layers_to_rounding(self, module):
+        """The option changes the order of the float32 operations: outputs within 1e-5, gradients within 1e-4."""
+        torch.manual_seed(0)
+        module = module()
+        lengths = torch.tensor([37, 1, 12, 36, 6])
+        features = _packed_test_features(lengths).float()
+        results = {}
+        for channels_last in (True, False):
+            module.packed_channels_last = channels_last
+            module.zero_grad()
+            out = module.forward_packed(pack_encoder_output(features, lengths)).data
+            out.square().sum().backward()
+            results[channels_last] = (out.detach(), [parameter.grad.clone() for parameter in module.parameters()])
+        torch.testing.assert_close(results[True][0], results[False][0], rtol=1e-5, atol=1e-5)
+        for actual, expected in zip(results[True][1], results[False][1]):
+            torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
+
+    @pytest.mark.unit
     @pytest.mark.parametrize("packed_channels_last", [True, False])
     def test_option_selects_the_path(self, packed_channels_last):
         module = _strided_subsampling(packed_channels_last=packed_channels_last).double()

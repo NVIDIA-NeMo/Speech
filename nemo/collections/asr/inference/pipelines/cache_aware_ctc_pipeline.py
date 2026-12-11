@@ -212,19 +212,31 @@ class CacheAwareCTCPipeline(BasePipeline):
         feature_buffers = torch.cat(feature_buffers).to(self.device)
         return feature_buffers, feature_buffer_lens
 
-    def run_greedy_decoder(self, state: CacheAwareCTCStreamingState, request: Frame, log_probs: Tensor):
+    def run_greedy_decoder(
+        self,
+        state: CacheAwareCTCStreamingState,
+        request: Frame,
+        log_probs: Tensor | None,
+        labels: list[int] | None = None,
+        confidences: list[float] | None = None,
+    ):
         """
         Run the greedy CTC decoder on the log_probs and update the state
         Args:
             state: (CacheAwareCTCStreamingState) The state of the stream
             request: (Frame) The current request (frame)
-            log_probs: (Tensor) The log probabilities of the current request
+            log_probs: (Tensor | None) The log probabilities of the current request, may be None when `labels`
+                and `confidences` are given
+            labels: (list[int] | None) Precomputed greedy labels of the stream.
+            confidences: (list[float] | None) Precomputed confidences of the stream.
         Returns:
             (bool) Whether EOU is detected.
         """
         eou_detected = request.is_last
         last_token = state.label_buffer[-1] if len(state.label_buffer) > 0 else self.blank_id
-        cur_output = self.greedy_ctc_decoder(log_probs, compute_confidence=True, previous=last_token)
+        cur_output = self.greedy_ctc_decoder(
+            log_probs, compute_confidence=True, previous=last_token, labels=labels, confidences=confidences
+        )
         state.update_label_buffer(cur_output["labels"])
 
         if not eou_detected:
@@ -254,19 +266,33 @@ class CacheAwareCTCPipeline(BasePipeline):
             ready_state_ids: (set) Set of ready state IDs.
         """
 
+        # Only the [B, T] labels and confidences of the batch come to the host, not one [T, V] matrix per stream
+        all_labels, all_confidences = self.greedy_ctc_decoder.batched_labels_and_confidences(log_probs)
+        all_tail_labels = None
+        if tail_log_probs is not None:
+            all_tail_labels, _ = self.greedy_ctc_decoder.batched_labels_and_confidences(
+                tail_log_probs, compute_confidence=False
+            )
+
         for idx, request in enumerate(requests):
             state = self.get_state(request.stream_id)
-            eou_detected = self.run_greedy_decoder(state, request, log_probs[idx])
+            eou_detected = self.run_greedy_decoder(
+                state,
+                request,
+                None,
+                labels=all_labels[idx],
+                confidences=all_confidences[idx] if all_confidences is not None else None,
+            )
 
             if eou_detected:
                 self.bpe_decoder.decode_bpe_tokens(state)
                 state.cleanup_after_eou()
                 ready_state_ids.add(request.stream_id)
 
-            if tail_log_probs is not None:
+            if all_tail_labels is not None:
                 last_token = state.label_buffer[-1] if len(state.label_buffer) > 0 else self.blank_id
                 tail_output = self.greedy_ctc_decoder(
-                    tail_log_probs[idx], compute_confidence=False, previous=last_token
+                    None, compute_confidence=False, previous=last_token, labels=all_tail_labels[idx]
                 )
                 state.set_incomplete_segment_tokens(tail_output["tokens"])
 

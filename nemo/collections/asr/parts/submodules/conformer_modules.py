@@ -232,11 +232,11 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
             conv_defaults['conv_context_size'] = None
         self.conv = build_module(conv or ConformerConvolution, **conv_defaults)
         # a block with the earlier two-argument forward_packed keeps that call and the gapped layout:
-        # only a ``context`` parameter after the two positional ones takes the new call
+        # only a ``context`` parameter after the first two that can be passed by keyword gets the new call
         conv_forward_packed = getattr(self.conv, 'forward_packed', None)
-        self.conv_takes_packed_context = (
-            conv_forward_packed is not None
-            and 'context' in list(inspect.signature(conv_forward_packed).parameters)[2:]
+        self.conv_takes_packed_context = conv_forward_packed is not None and any(
+            param.name == 'context' and param.kind in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY)
+            for param in list(inspect.signature(conv_forward_packed).parameters.values())[2:]
         )
 
         # multi-headed self-attention module
@@ -418,9 +418,8 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
         Without a sequence-packed form: the attention adapters of the Transformer blocks,
         an attention adapter in a layer whose attention is neither ``rel_pos`` nor ``abs_pos``
         (``rope``, ``rel_pos_local_attn``), which the padded forward refuses as well,
-        and in training mode a residual strategy with an auxiliary L2 loss (``l2_lambda`` above zero),
-        which sums over the frames of a padded batch row and averages over the rows;
-        it is refused whether or not the adapter's parameters and access configuration let the loss be computed.
+        and a residual strategy that computes an auxiliary L2 loss,
+        which sums over the frames of a padded batch row and averages over the rows.
         Disabled adapters do not run and are never a reason.
         """
         # a function-level import as in AttentionAdapterModuleMixin, to prevent a circular import
@@ -437,7 +436,9 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
                     f"not with self_attention_model={self.self_attention_model!r}."
                 )
             strategy = adapter.adapter_strategy
-            if self.training and isinstance(strategy, ResidualAddAdapterStrategy) and strategy.l2_lambda > 0.0:
+            if isinstance(strategy, ResidualAddAdapterStrategy) and strategy.computes_auxiliary_loss(
+                adapter, module=self
+            ):
                 return (
                     f"The auxiliary L2 loss of the adapter {name!r} (l2_lambda={strategy.l2_lambda}) averages over "
                     "padded batch rows and has no sequence-packed form: set l2_lambda: 0 on its adapter_strategy."

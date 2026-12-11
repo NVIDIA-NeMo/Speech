@@ -50,23 +50,30 @@ on:
         type: string
         description: "Set to 'true' to run the nightly e2e suite"
 
+permissions:
+  contents: read
+
 jobs:
   easymagpie-vllm-serving-changes:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       run: ${{ steps.decision.outputs.run }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Get PR info
         id: get-pr-info
         if: startsWith(github.ref, 'refs/heads/pull-request/')
-        uses: nv-gha-runners/get-pr-info@main
+        uses: nv-gha-runners/get-pr-info@090577647b8ddc4e06e809e264f7881650ecdccf # main
       - name: Get changed files
         id: changed-files
-        uses: step-security/changed-files@v45.0.1
+        uses: step-security/changed-files@3dbe17c78367e7d60f00d78ae6781a35be47b4a1 # v45.0.1
         with:
           sha: ${{ github.sha }}
           base_sha: ${{ fromJSON(steps.get-pr-info.outputs.pr-info || '{}').base.sha || github.event.pull_request.base.sha }}
@@ -99,6 +106,10 @@ jobs:
   easymagpie-vllm-serving-build:
     needs: [easymagpie-vllm-serving-changes]
     if: needs.easymagpie-vllm-serving-changes.outputs.run == 'true'
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: read
     uses: ./.github/workflows/_build_container.yml
     with:
       image-name: nemo_container_easymagpie_vllm
@@ -112,10 +123,16 @@ jobs:
     name: EasyMagpie codec parity contract
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: Pull Speech image
-        run: docker pull ${{ inputs.container-image }}
+        env:
+          CONTAINER_IMAGE: ${{ inputs.container-image }}
+        run: docker pull "$CONTAINER_IMAGE"
       - name: Generate contract with Speech decoder
+        env:
+          CONTAINER_IMAGE: ${{ inputs.container-image }}
         run: |
           mkdir -p .ci-artifacts/easymagpie-codec-contract
           docker run \
@@ -124,12 +141,12 @@ jobs:
             --env NEMO_HOME=/tmp/nemo_home \
             --volume "$(pwd):/workspace" \
             --workdir /workspace \
-            ${{ inputs.container-image }} \
+            "$CONTAINER_IMAGE" \
             bash -c "python tests/collections/tts/easymagpie_vllm_omni/conversion/generate_codec_contract.py \
               .ci-artifacts/easymagpie-codec-contract"
           du -h .ci-artifacts/easymagpie-codec-contract/*
       - name: Upload codec contract
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: easymagpie-codec-contract
           path: .ci-artifacts/easymagpie-codec-contract
@@ -205,10 +222,13 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: Checkout NeMo
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           path: ${{ github.run_id }}
+          persist-credentials: false
       - name: main
         uses: ./.github/actions/test-template
         with:
@@ -228,11 +248,14 @@ jobs:
     name: L0_Unit_Tests_GPU_TTS_EasyMagpie_vLLM
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: Checkout NeMo
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           path: ${{ github.run_id }}
+          persist-credentials: false
       - name: main
         uses: ./.github/actions/test-template
         with:
@@ -245,6 +268,41 @@ jobs:
           timeout: 15
           download-artifact-name: easymagpie-codec-contract
           download-artifact-path: .ci_artifacts/easymagpie-codec-contract
+
+  nemotron35-transcribe-vllm-build:
+    if: >-
+      contains(fromJSON(inputs.test_to_run), 'all') ||
+      contains(fromJSON(inputs.test_to_run), 'SPEECHLM_Nemotron35_Transcribe_Inference')
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: read
+    uses: ./.github/workflows/_build_container.yml
+    with:
+      image-name: nemo_container_transcribe_vllm
+      dockerfile: tests/functional_tests/Dockerfile.nemotron35_transcribe_vllm
+      runner: ${{ inputs.runner }}
+
+  nemotron35-transcribe-vllm-tests:
+    needs: [nemotron35-transcribe-vllm-build]
+    runs-on: ${{ inputs.runner }}
+    name: SPEECHLM_Nemotron35_Transcribe_Inference
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Checkout NeMo
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: ${{ github.run_id }}
+      - name: main
+        uses: ./.github/actions/test-template
+        with:
+          runner: ${{ runner.name }}
+          script: SPEECHLM_Nemotron35_Transcribe_Inference
+          image: ${{ needs.nemotron35-transcribe-vllm-build.outputs.image }}
+          tests_to_run: ${{ inputs.test_to_run }}
+          test-data-path: ${{ vars.DEFAULT_TEST_DATA_PATH || '/mnt/datadrive/TestData' }}
+          timeout: 15
 
   e2e-tests:
     strategy:
@@ -354,6 +412,9 @@ jobs:
           - runner: ${{ inputs.runner }}
             script: SPEECHLM_Automodel_Compiled_Deps_Smoke
           - runner: ${{ inputs.runner }}
+            script: SPEECHLM_Nemotron35_Transcribe_Training
+            timeout: 15
+          - runner: ${{ inputs.runner }}
             script: L2_TTS_Fast_dev_runs_Magpietts_DecoderContext
           - runner: ${{ inputs.runner }}
             script: L2_TTS_Fast_dev_runs_Magpietts_MultiEncoder
@@ -414,10 +475,13 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: Checkout NeMo
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           path: ${{ github.run_id }}
+          persist-credentials: false
       - name: main
         uses: ./.github/actions/test-template
         with:
@@ -435,6 +499,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - runner: ${{ inputs.runner }}
+            script: SPEECHLM_Nemotron35_Transcribe_Encoder_Artifact
+            timeout: 20
           # FastConformer and Parakeet checkpoints that share a test, see test_model_support_asr_shared_architectures.py.
           - runner: ${{ inputs.runner }}
             script: L2_Model_Support_ASR_Shared_Architectures_1
@@ -552,10 +619,13 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: Checkout NeMo
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           path: ${{ github.run_id }}
+          persist-credentials: false
       - name: main
         uses: ./.github/actions/test-template
         with:

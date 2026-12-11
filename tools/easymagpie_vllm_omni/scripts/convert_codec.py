@@ -89,7 +89,7 @@ def validate_decoder_config(decoder_config: dict) -> None:
         )
 
 
-def validate_encoder_config(encoder_config: dict, quantizer_config: dict) -> None:
+def validate_encoder_config(encoder_config: dict, quantizer_config: dict | None = None) -> None:
     """Validate encoder and FSQ features implemented by the standalone Torch module."""
     expected_encoder = "nemo.collections.tts.modules.audio_codec_modules.MultiResolutionSTFTEncoder"
     if encoder_config.get("_target_") != expected_encoder:
@@ -103,7 +103,7 @@ def validate_encoder_config(encoder_config: dict, quantizer_config: dict) -> Non
         raise ValueError("the standalone codec encoder currently requires pad_mode='replicate'")
 
     expected_quantizer = "nemo.collections.tts.modules.audio_codec_modules.GroupFiniteScalarQuantizer"
-    if quantizer_config.get("_target_") != expected_quantizer:
+    if quantizer_config is not None and quantizer_config.get("_target_") != expected_quantizer:
         raise ValueError(
             f"expected {expected_quantizer}, got {quantizer_config.get('_target_')}; "
             "only grouped finite scalar quantization can be repacked"
@@ -114,32 +114,49 @@ def build_encoder_config(nemo_config: dict, args: argparse.Namespace) -> EasyMag
     encoder_config = nemo_config["audio_encoder"]
     quantizer_config = nemo_config["vector_quantizer"]
     validate_encoder_config(encoder_config, quantizer_config)
-    downsample_filters = list(encoder_config.get("down_sample_filter_list", []))
-    downsample_rates = list(encoder_config.get("down_sample_rate_list", [2] * len(downsample_filters)))
+    semantic_codec = nemo_config.get("semantic_codec") or None
+    if semantic_codec is None and nemo_config.get("semantic_codec_path"):
+        raise ValueError("hybrid codec conversion requires the semantic encoder config bundled in the NeMo archive")
+    semantic_encoder = None
+    if semantic_codec is not None:
+        if semantic_codec.get("semantic_codec") or semantic_codec.get("semantic_codec_path"):
+            raise ValueError("hybrid codec conversion supports one semantic encoder branch")
+        validate_encoder_config(semantic_codec["audio_encoder"])
+        semantic_encoder = _encoder_settings(semantic_codec)
     return EasyMagpieCodecEncoderConfig(
+        **_encoder_settings(nemo_config),
+        original_num_codebooks=int(quantizer_config["num_groups"]),
+        original_num_levels_per_group=list(quantizer_config["num_levels_per_group"]),
+        num_codebooks=args.num_codebooks,
+        num_levels_per_group=list(args.num_levels_per_group),
+        frame_stacking_factor=args.frame_stacking_factor,
+        semantic_encoder=semantic_encoder,
+    )
+
+
+def _encoder_settings(nemo_config: dict) -> dict:
+    encoder_config = nemo_config["audio_encoder"]
+    downsample_filters = list(encoder_config.get("down_sample_filter_list", []))
+    return dict(
         sample_rate=int(nemo_config["sample_rate"]),
         samples_per_frame=int(nemo_config["samples_per_frame"]),
         output_dim=int(encoder_config["out_dim"]),
         resolutions=[list(value) for value in encoder_config["resolutions"]],
         resolution_filters=list(encoder_config["resolution_filter_list"]),
         downsample_filters=downsample_filters,
-        downsample_rates=downsample_rates,
+        downsample_rates=list(encoder_config.get("down_sample_rate_list", [2] * len(downsample_filters))),
         kernel_size=int(encoder_config.get("kernel_size", 3)),
         activation=str(encoder_config.get("activation", "lrelu")),
         pad_mode=str(encoder_config.get("pad_mode", "replicate")),
-        original_num_codebooks=int(quantizer_config["num_groups"]),
-        original_num_levels_per_group=list(quantizer_config["num_levels_per_group"]),
-        num_codebooks=args.num_codebooks,
-        num_levels_per_group=list(args.num_levels_per_group),
-        frame_stacking_factor=args.frame_stacking_factor,
     )
 
 
-def restore_speech_encoder(encoder_config: dict, state: dict[str, torch.Tensor]) -> torch.nn.Module:
+def restore_speech_encoder(
+    encoder_config: dict, state: dict[str, torch.Tensor], prefix: str = "audio_encoder."
+) -> torch.nn.Module:
     """Instantiate and strictly restore the canonical Speech encoder."""
     from hydra.utils import instantiate
 
-    prefix = "audio_encoder."
     encoder_state = {name.removeprefix(prefix): tensor for name, tensor in state.items() if name.startswith(prefix)}
     encoder = instantiate(encoder_config)
     encoder.load_state_dict(encoder_state, strict=True)
@@ -153,10 +170,13 @@ def convert_encoder_checkpoint(
 ) -> tuple[EasyMagpieCodecEncoderConfig, int]:
     """Validate and save the optional standalone encoder checkpoint."""
     config = build_encoder_config(nemo_config, args)
-    encoder = restore_speech_encoder(nemo_config["audio_encoder"], state)
+    restore_speech_encoder(nemo_config["audio_encoder"], state)
     converted = convert_encoder_state_dict(state)
+    if config.semantic_encoder is not None:
+        prefix = "semantic_codec.audio_encoder."
+        restore_speech_encoder(nemo_config["semantic_codec"]["audio_encoder"], state, prefix)
+        converted.update(convert_encoder_state_dict(state, prefix=prefix, output_prefix="semantic_audio_encoder."))
     parameter_count = sum(parameter.numel() for parameter in converted.values())
-    del encoder
 
     if args.encoder_output.suffix != ".safetensors":
         raise ValueError("--encoder-output must end in .safetensors")
@@ -223,7 +243,7 @@ def main() -> None:
         encoder_config, encoder_parameter_count = encoder_result
         print(
             f"Converted codec encoder ({encoder_parameter_count:,} parameters) to {args.encoder_output}; "
-            f"16 kHz audio -> {encoder_config.num_stacked_codebooks} stacked codebooks at "
+            f"{encoder_config.sample_rate / 1000:g} kHz audio -> {encoder_config.num_stacked_codebooks} stacked codebooks at "
             f"{encoder_config.sample_rate / encoder_config.samples_per_frame / encoder_config.frame_stacking_factor:g} fps"
         )
 

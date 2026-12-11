@@ -164,14 +164,14 @@ class PackedAttentionContext:
     ) -> "PackedAttentionContext":
         """Metadata for token-flat ids or states whose sequences have these lengths, in packing order.
 
-        With ``total_capacity`` and ``max_seqlen`` (the rows of the token buffer and a bound of the lengths)
-        the context is bounded and nothing is read on the host, so the values of the lengths are not checked.
+        With ``total_capacity`` and ``max_seqlen`` the context is bounded and nothing is read on the host,
+        so the values of the lengths are not checked: the caller keeps them within the two bounds.
 
         Args:
             lengths: sequence lengths of shape ``(B,)`` in an integer dtype, none negative,
                 with a sum that fits the int32 offsets of the variable-length kernels.
             rel_pos_kernel: as for the constructor.
-            total_capacity: the rows of the token buffer of a bounded context.
+            total_capacity: the rows of the token buffer of a bounded context, at least the sum of the lengths.
             max_seqlen: a bound of the lengths of a bounded context.
         """
         if lengths.ndim != 1:
@@ -182,6 +182,11 @@ class PackedAttentionContext:
         if total_capacity is not None or max_seqlen is not None:
             if total_capacity is None or max_seqlen is None:
                 raise ValueError("total_capacity and max_seqlen come together for a bounded context.")
+            for name, bound in (("total_capacity", total_capacity), ("max_seqlen", max_seqlen)):
+                if not isinstance(bound, int) or isinstance(bound, bool):
+                    raise TypeError(f"{name} must be an int, got {type(bound).__name__}.")
+                if not 0 <= bound <= torch.iinfo(torch.int32).max:
+                    raise ValueError(f"{name} must be in [0, 2**31 - 1], got {bound}.")
             placeholder = lengths.new_empty((total_capacity, 0), dtype=torch.float32)
             packed = PackedEncoderActivations.from_validated(
                 placeholder, lengths, lengths_to_cu_seqlens(lengths), max_seqlen, bounded=True
@@ -692,15 +697,6 @@ def _zero_slack_rows(out: Tensor, context: PackedAttentionContext) -> Tensor:
     return torch.where(valid, out, 0.0)
 
 
-def _rows_to_buffer(out: Tensor, context: PackedAttentionContext, like: Tensor) -> Tensor:
-    """Pad the per-utterance results to the rows of the token buffer (zeros for the slack rows of a bounded batch)."""
-    if out.shape[0] == like.shape[0]:
-        return out
-    if out.shape[0] > like.shape[0]:
-        raise ValueError(f"the utterances hold {out.shape[0]} rows, more than the {like.shape[0]} rows of the buffer.")
-    return torch.cat([out, like.new_zeros((like.shape[0] - out.shape[0],) + tuple(out.shape[1:]))], dim=0)
-
-
 def _efficient_packed_attention(
     q: Tensor,
     k: Tensor,
@@ -927,6 +923,15 @@ def _reference_packed_attention(
     return _rows_to_buffer(torch.cat(outputs, dim=0) if outputs else q.new_zeros((0,) + q.shape[1:]), context, q)
 
 
+def _rows_to_buffer(out: Tensor, context: PackedAttentionContext, like: Tensor) -> Tensor:
+    """Pad the per-utterance results to the rows of the token buffer (zeros for the slack rows of a bounded batch)."""
+    if out.shape[0] == like.shape[0]:
+        return out
+    if out.shape[0] > like.shape[0]:
+        raise ValueError(f"the utterances hold {out.shape[0]} rows, more than the {like.shape[0]} rows of the buffer.")
+    return torch.cat([out, like.new_zeros((like.shape[0] - out.shape[0],) + tuple(out.shape[1:]))], dim=0)
+
+
 def _reference_packed_cross_attention(
     q: Tensor,
     k: Tensor,
@@ -961,4 +966,7 @@ def _reference_packed_cross_attention(
         if dropout_p > 0.0:
             weights = torch.nn.functional.dropout(weights, p=dropout_p, training=True)
         outputs.append(torch.matmul(weights, vi).transpose(0, 1))
+    if not outputs and q.shape[0] > 0:
+        # a bounded batch without utterances: zeros that keep the gradient edges, as in the self-attention reference
+        return torch.zeros_like(q) + (q[:0].sum() + k[:0].sum() + v[:0].sum()).to(q.dtype)
     return _rows_to_buffer(torch.cat(outputs, dim=0) if outputs else q.new_zeros((0,) + q.shape[1:]), query_context, q)

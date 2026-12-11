@@ -415,6 +415,28 @@ class TestPackedCapacityMode:
         with pytest.raises(ValueError):
             PackedAttentionContext.from_lengths(lengths, total_capacity=12)
 
+    @pytest.mark.parametrize(
+        "bounds, error",
+        [
+            ({"total_capacity": -1, "max_seqlen": 6}, ValueError),
+            ({"total_capacity": 12, "max_seqlen": 2**31}, ValueError),
+            ({"total_capacity": 12.0, "max_seqlen": 6}, TypeError),
+            ({"total_capacity": 12, "max_seqlen": True}, TypeError),
+            ({"total_capacity": torch.tensor(12), "max_seqlen": 6}, TypeError),
+        ],
+    )
+    def test_context_bounds_are_checked(self, bounds, error):
+        with pytest.raises(error, match="total_capacity|max_seqlen"):
+            PackedAttentionContext.from_lengths(torch.tensor([5, 3]), **bounds)
+
+    def test_reference_attention_without_utterances_keeps_gradient_edges(self):
+        context = PackedAttentionContext.from_lengths(torch.tensor([0, 0]), total_capacity=6, max_seqlen=8)
+        q, k, v = (torch.randn(6, 2, 4, requires_grad=True) for _ in range(3))
+        for out in (packed_attention(q, k, v, context), packed_cross_attention(q, k, v, context, context)):
+            assert torch.equal(out, torch.zeros_like(q))
+            for gradient in torch.autograd.grad(out.sum(), (q, k, v)):
+                assert torch.equal(gradient, torch.zeros_like(q))
+
     @pytest.mark.parametrize("momentum", [0.1, None])
     @pytest.mark.parametrize("case", ["single_frame", "empty"])
     def test_small_batches_equal_dynamic(self, case, momentum):
@@ -432,17 +454,29 @@ class TestPackedCapacityModeCuda:
         assert packed_depthwise_conv_kernel_available(torch.zeros(1, 16, device="cuda"))
         _check_bounded_equals_dynamic(case, "cuda")
 
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+class TestPackedCapacityAttentionCuda:
+    """Attention without a position term on CUDA, bounded against dynamic."""
+
+    @pytest.mark.parametrize("dtype, tolerance", [(torch.float32, 1e-6), (torch.bfloat16, 2e-2)], ids=str)
     @pytest.mark.parametrize("dropout_p", [0.0, 0.3, 1.0])
     @pytest.mark.parametrize("kind", ["self", "cross", "causal"])
-    def test_bounded_bias_free_attention_equals_dynamic(self, kind, dropout_p):
-        """Float32 without a position term: memory-efficient attention (FlexAttention for self-attention
-        without dropout). Content rows and their gradients as without slack rows, slack rows zero."""
+    def test_bounded_equals_dynamic(self, kind, dropout_p, dtype, tolerance):
+        """Content rows and their gradients as without slack rows, slack rows and their gradients zero.
+
+        Float32 runs memory-efficient attention and FlexAttention, bfloat16 FlashAttention where it is installed.
+        """
         query_lengths = torch.tensor([5, 0, 13, 3, 0], device="cuda")
         key_lengths = torch.tensor([9, 4, 0, 30, 0], device="cuda") if kind == "cross" else query_lengths
         query_rows, key_rows = int(query_lengths.sum()), int(key_lengths.sum())
         generator = torch.Generator().manual_seed(0)
-        content = [torch.randn(rows, 2, 12, generator=generator).cuda() for rows in (query_rows, key_rows, key_rows)]
-        upstream = torch.randn(query_rows, 2, 12, generator=generator).cuda()
+        content = [
+            torch.randn(rows, 2, 16, generator=generator).to("cuda", dtype)
+            for rows in (query_rows, key_rows, key_rows)
+        ]
+        upstream = torch.randn(query_rows, 2, 16, generator=generator).to("cuda", dtype)
 
         def run(slack):
             contexts = [
@@ -456,7 +490,7 @@ class TestPackedCapacityModeCuda:
             if kind != "cross":
                 contexts[1] = contexts[0]
             # the slack rows hold values the result must not depend on
-            inputs = [torch.cat([t, torch.full((slack,) + t.shape[1:], 7.0, device="cuda")]) for t in content]
+            inputs = [torch.cat([t, t.new_full((slack,) + t.shape[1:], 7.0)]) for t in content]
             inputs = [t.requires_grad_() for t in inputs]
             torch.manual_seed(1)
             if kind == "self":
@@ -470,8 +504,8 @@ class TestPackedCapacityModeCuda:
         actual, gradients = run(slack=6)
         assert actual.shape[0] == query_rows + 6
         assert torch.equal(actual[query_rows:], torch.zeros_like(actual[query_rows:]))
-        torch.testing.assert_close(actual[:query_rows], expected, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(actual[:query_rows], expected, atol=tolerance, rtol=tolerance)
         for gradient, expected_gradient in zip(gradients, expected_gradients):
             rows = expected_gradient.shape[0]
             assert torch.equal(gradient[rows:], torch.zeros_like(gradient[rows:]))
-            torch.testing.assert_close(gradient[:rows], expected_gradient, atol=1e-6, rtol=1e-6)
+            torch.testing.assert_close(gradient[:rows], expected_gradient, atol=tolerance, rtol=tolerance)

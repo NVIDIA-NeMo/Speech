@@ -79,6 +79,9 @@ class PackedEncoderActivations:
             Nothing about the batch is read on the host, so the batch can run under CUDA-graph
             capture; per-utterance kernels read the lengths and never touch the slack rows,
             row-wise kernels compute on them and their consumers mask them.
+            The attention paths without a kernel for the batch read the utterance boundaries on the host:
+            the dense reference (CPU, float64) and memory-efficient attention
+            (no position term, where FlashAttention does not run).
 
     The representation deliberately has an ASR-specific name rather than reusing
     :class:`torch.nn.utils.rnn.PackedSequence`: the latter stores sort/unsort metadata

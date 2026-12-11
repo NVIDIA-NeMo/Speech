@@ -34,7 +34,11 @@ from nemo.collections.asr.parts.packed_sequence import (
 )
 from nemo.collections.asr.parts.preprocessing.features import ZERO_LEVEL_SPEC_DB_VAL
 from nemo.collections.asr.parts.submodules.causal_convs import CausalConv1D
-from nemo.collections.asr.parts.submodules.conformer_modules import ConformerLayer, build_self_attention
+from nemo.collections.asr.parts.submodules.conformer_modules import (
+    ConformerLayer,
+    build_self_attention,
+    packed_depthwise_conv_kernel_available,
+)
 from nemo.collections.asr.parts.submodules.multi_head_attention import (
     LocalAttRelPositionalEncoding,
     MultiHeadAttention,
@@ -898,8 +902,9 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
     ) -> PackedEncoderActivations:
         """Encode a batch with every activation token-flat, keeping the utterance boundaries explicit.
 
-        The subsampling and the depthwise convolutions run over gapped per-utterance slots
-        and the self-attention over all tokens with a block mask of the utterances, so no padded frame is computed.
+        The subsampling runs over gapped per-utterance slots, the depthwise convolutions over the token-flat rows
+        through a Triton kernel on CUDA (over gapped slots elsewhere), and the self-attention over all tokens
+        with the utterance boundaries, so no padded frame is computed.
         At the valid frames the result equals ``forward`` up to floating-point summation order,
         with two documented differences in the normalization of the convolution modules:
         batch normalization takes its training statistics from the valid frames only,
@@ -937,8 +942,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
 
         InterCTC captures are registered token-flat:
         ``interctc/layer_output_X`` is a ``PackedEncoderActivations`` with data ``(sum(T'_i), feat_out)``
-        where the padded forward registers ``(B, feat_out, T')``,
-        and ``InterCTCMixin`` takes it through ``ConvASRDecoder.forward_packed`` and ``CTCLoss.forward_packed``.
+        where the padded forward registers ``(B, feat_out, T')``.
 
         Args:
             audio_signal: packed features (``PackedEncoderActivations`` with data ``(sum(T_i), feat_in)``),
@@ -991,9 +995,14 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
             x = self.pos_enc.dropout(x)
             pos_emb = self._packed_rel_pos_emb(attention_context, key_window)
 
-        # one gapped layout for all depthwise convolutions, wide enough for the largest kernel
-        conv_gap = max(layer.conv.kernel_size for layer in self.layers) - 1
-        conv_layout = packed_slot_layout(packed, gap=conv_gap)
+        # the depthwise convolutions take the boundaries from the context where their Triton kernel runs;
+        # elsewhere, or for a block without the context argument, they run over one gapped layout
+        conv_layout = None
+        if not (
+            packed_depthwise_conv_kernel_available(x) and all(layer.conv_takes_packed_context for layer in self.layers)
+        ):
+            conv_gap = max(layer.conv.kernel_size for layer in self.layers) - 1
+            conv_layout = packed_slot_layout(packed, gap=conv_gap)
 
         for lth, (drop_prob, layer) in enumerate(zip(self.layer_drop_probs, self.layers)):
             original_signal = x
@@ -1018,7 +1027,8 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
                 attention_context = PackedAttentionContext(
                     packed, key_window=key_window, rel_pos_kernel=self.packed_rel_pos_attention == 'triton'
                 )
-                conv_layout = packed_slot_layout(packed, gap=conv_gap)
+                if conv_layout is not None:
+                    conv_layout = packed_slot_layout(packed, gap=conv_gap)
                 if pos_emb is not None:
                     pos_emb = self._packed_rel_pos_emb(attention_context, key_window)
             if self.is_access_enabled(getattr(self, "model_guid", None)):
@@ -1068,9 +1078,9 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         Attention dropout in training mode on CUDA: FlexAttention has no dropout, so ``rel_pos`` attention
         keeps its dropout only through its Triton kernel
         (``packed_rel_pos_attention: triton``, Triton installed, float32, bfloat16 or float16)
-        or in float64, which runs the dense reference attention on every backend,
-        and ``abs_pos`` and ``rope`` attention only where variable-length FlashAttention runs,
-        in float16 or bfloat16 (autocast counts) with a head width that is a multiple of 8 up to 256;
+        or in float64, which runs the dense reference attention on every backend;
+        ``abs_pos`` and ``rope`` attention over the whole utterance keep it in every dtype
+        (variable-length FlashAttention or memory-efficient attention);
         a limited attention context runs through FlexAttention in every dtype but float64
         and needs ``dropout_att: 0`` there;
         see ``packed_attention_supports_dropout``. Off CUDA the dense reference attention applies the dropout.
@@ -1129,7 +1139,6 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
             autocast = torch.is_autocast_enabled('cuda')
             dtype = torch.get_autocast_dtype('cuda') if autocast else parameter.dtype
             rel_pos_modules = [m for m in dropout_modules if isinstance(m, RelPositionMultiHeadAttention)]
-            other_modules = [m for m in dropout_modules if not isinstance(m, RelPositionMultiHeadAttention)]
             # the same rule as the dispatch of packed_attention: FlexAttention for every limited context,
             # else for rel_pos the kernel where it is selected and runs, the dense reference in float64
             if limited_context:
@@ -1155,15 +1164,6 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
                     "and FlexAttention, the path otherwise, has no dropout on the attention weights: "
                     "set dropout_att: 0 on the encoder (and dropout_rate: 0 on its attention adapters) "
                     "or select the kernel."
-                )
-            if not limited_context and not all(
-                packed_attention_supports_dropout(parameter.device, dtype, m.d_k) for m in other_modules
-            ):
-                return (
-                    "Attention dropout over packed sequences runs through variable-length FlashAttention, which "
-                    "needs float16 or bfloat16 (autocast), a head width that is a multiple of 8 up to 256, and a CUDA "
-                    "device of compute capability 8 or newer; FlexAttention, the other path, has no dropout: "
-                    "set dropout_att: 0 (and dropout_rate: 0 on the attention adapters) or meet those conditions."
                 )
         return None
 

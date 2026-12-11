@@ -53,9 +53,10 @@ def convert_decoder_state_dict(state: Mapping[str, torch.Tensor]) -> dict[str, t
     return converted
 
 
-def convert_encoder_state_dict(state: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+def convert_encoder_state_dict(
+    state: Mapping[str, torch.Tensor], *, prefix: str = "audio_encoder.", output_prefix: str = "audio_encoder."
+) -> dict[str, torch.Tensor]:
     """Extract the codec encoder and materialize all weight-normalized convolutions."""
-    prefix = "audio_encoder."
     encoder = {name: tensor for name, tensor in state.items() if name.startswith(prefix)}
     if not encoder:
         raise KeyError(f"checkpoint does not contain any {prefix} weights")
@@ -75,4 +76,4 @@ def convert_encoder_state_dict(state: Mapping[str, torch.Tensor]) -> dict[str, t
             continue
         converted[name] = value.contiguous()
 
-    return converted
+    return {output_prefix + name.removeprefix(prefix): tensor for name, tensor in converted.items()}

@@ -539,6 +539,40 @@ class TestSequencePackedInterCTC:
             torch.testing.assert_close(parameter.grad, padded_parameters[name].grad, msg=name)
 
     @pytest.mark.unit
+    def test_losses_metrics_and_gradients_match_padded_with_stochastic_depth(self):
+        padded_model, packed_model = _padded_and_packed_models(
+            stochastic_depth_drop_prob=0.5, stochastic_depth_mode="uniform"
+        )
+        drop_probs = padded_model.encoder.layer_drop_probs
+        assert drop_probs == [0.0, 0.5, 0.5]
+        batch = _interctc_batch((64, 9, 40, 3, 0))
+        padded_parameters = dict(padded_model.named_parameters())
+        dropped_captured_layer = set()
+        for seed in range(6):
+            # both forwards draw one number per layer with a drop probability, in layer order
+            torch.manual_seed(seed)
+            dropped_captured_layer.add(bool(torch.rand(1) < drop_probs[1]))
+            padded_model.zero_grad()
+            packed_model.zero_grad()
+            torch.manual_seed(seed)
+            padded_loss, padded_metrics = _interctc_step(padded_model, *batch, packed=False)
+            torch.manual_seed(seed)
+            packed_loss, packed_metrics = _interctc_step(packed_model, *batch, packed=True)
+            torch.testing.assert_close(packed_loss, padded_loss)
+            assert set(packed_metrics) == set(padded_metrics)
+            for name, value in padded_metrics.items():
+                torch.testing.assert_close(packed_metrics[name], value, msg=name)
+            padded_loss.backward()
+            packed_loss.backward()
+            for name, parameter in packed_model.named_parameters():
+                reference = padded_parameters[name].grad
+                assert (parameter.grad is None) == (reference is None), name
+                if reference is not None:
+                    torch.testing.assert_close(parameter.grad, reference, msg=name)
+        # layer 1 is a captured layer: the seeds cover it both dropped and kept
+        assert dropped_captured_layer == {True, False}
+
+    @pytest.mark.unit
     def test_captured_tensors_are_packed_log_probabilities(self):
         padded_model, packed_model = _padded_and_packed_models()
         features, lengths, _, _ = _interctc_batch((64, 9, 40))
@@ -755,6 +789,33 @@ class TestSequencePackedInterCTC:
             decoder.forward_packed(pack_encoder_output(states[..., :7], lengths))
         empty = decoder.forward_packed(pack_encoder_output(states[:0], lengths[:0]))
         assert empty.data.shape == (0, len(PACKED_VOCABULARY) + 1) and empty.lengths.tolist() == []
+
+    @pytest.mark.unit
+    def test_decoder_forward_packed_refuses_a_subclass_that_overrides_only_forward(self):
+        class ScaledDecoder(ConvASRDecoder):
+            def forward(self, encoder_output):
+                return super().forward(encoder_output=3 * encoder_output)
+
+        class ScaledPackedDecoder(ScaledDecoder):
+            def forward_packed(self, encoder_output):
+                scaled = PackedEncoderActivations.from_validated(
+                    3 * encoder_output.data,
+                    encoder_output.lengths,
+                    encoder_output.cu_seqlens,
+                    encoder_output.max_seqlen,
+                )
+                return super().forward_packed(scaled)
+
+        states = torch.randn(2, 5, 32)
+        lengths = torch.tensor([5, 2])
+        packed = pack_encoder_output(states, lengths)
+        with pytest.raises(NotImplementedError, match="ScaledDecoder overrides forward but not forward_packed"):
+            ScaledDecoder(feat_in=32, num_classes=4).forward_packed(packed)
+        decoder = ScaledPackedDecoder(feat_in=32, num_classes=4)
+        valid = torch.arange(5)[None, :] < lengths[:, None]
+        torch.testing.assert_close(
+            decoder.forward_packed(packed).data, decoder(encoder_output=states.transpose(1, 2))[valid]
+        )
 
     @pytest.mark.unit
     @pytest.mark.parametrize("enabled", [True, False])

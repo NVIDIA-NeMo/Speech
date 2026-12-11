@@ -18,6 +18,7 @@ The tests drive the loader like Lightning does: ``set_epoch`` then ``iter`` at e
 loads the loader state, creates the iterator, and then calls ``set_epoch`` for the resumed epoch.
 """
 
+import multiprocessing
 import pickle
 from copy import deepcopy
 
@@ -49,12 +50,15 @@ def cuts_path(tmp_path_factory):
 
 @pytest.mark.unit
 @pytest.mark.parametrize("limit", [4, BATCHES_PER_EPOCH], ids=["limit_train_batches", "natural_epoch_end"])
-@pytest.mark.parametrize("split", [2, 6, 9])
-def test_map_stateful_dataloader_resume_matches_across_epoch_boundary(cuts_path, limit, split):
+@pytest.mark.parametrize("split", [2, 4, 6, 8, 9, 10])
+@pytest.mark.parametrize("num_workers", [0, 2])
+def test_map_stateful_dataloader_resume_matches_across_epoch_boundary(cuts_path, limit, split, num_workers):
     # The dataset is smaller than the shuffle buffer, so the checkpoint is saved after the buffer read the whole
-    # source. num_workers=0 keeps the test fast; the map-style sampler is restored in the main process anyway.
+    # source. Splits 4, 8 and 10 save the checkpoint on the last batch of an epoch.
+    if num_workers and multiprocessing.get_start_method() != "fork":
+        pytest.skip("Spawned workers can't import the dataset class defined in this test module.")
     expected, state = [], None
-    dloader = _make_dataloader(cuts_path)
+    dloader = _make_dataloader(cuts_path, num_workers)
     for epoch in range(NUM_EPOCHS):
         dloader.sampler.set_epoch(epoch)
         for _, batch in zip(range(limit), dloader):
@@ -64,7 +68,7 @@ def test_map_stateful_dataloader_resume_matches_across_epoch_boundary(cuts_path,
     assert len(expected) == NUM_EPOCHS * limit
 
     actual = []
-    dloader = _make_dataloader(cuts_path)
+    dloader = _make_dataloader(cuts_path, num_workers)
     dloader.load_state_dict(state)
     iterator = iter(dloader)
     epoch = split // limit
@@ -92,7 +96,7 @@ class _CutIds(torch.utils.data.Dataset):
         return [cut.id for cut in cuts]
 
 
-def _make_dataloader(cuts_path):
+def _make_dataloader(cuts_path, num_workers=0):
     config = {
         "cuts_path": str(cuts_path),
         "indexed": True,
@@ -100,7 +104,7 @@ def _make_dataloader(cuts_path):
         "shuffle": True,
         "seed": 0,
         "shard_seed": 0,
-        "num_workers": 0,
+        "num_workers": num_workers,
         "force_map_dataset": True,
         "use_stateful_dataloader": True,
     }

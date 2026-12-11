@@ -504,6 +504,29 @@ The optimizer state does not carry over between the layouts.
 The ``include`` and ``exclude`` filters of a partial initialization match the checkpoint's parameter names,
 so a fused projection is loaded or skipped as a whole.
 
+Dropout masks of the encoder
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The encoder's dropouts draw a mask per element by default. With ``dropout_broadcast: true`` in the encoder section,
+the pre-encoder dropout and the feed-forward and residual dropouts of every layer draw one mask over the feature axis
+per utterance and share it over all positions of that utterance, so an utterance loses the same features at every
+frame and every utterance its own; the positional-embedding and attention dropouts stay per element.
+
+.. code-block:: yaml
+
+    encoder:
+      _target_: nemo.collections.asr.modules.ConformerEncoder
+      dropout_broadcast: true
+
+The option changes the training (another dropout pattern, not a speedup of the same one) and is off by default.
+It holds on the padded and on the sequence-packed forward (``forward_sequence_packed``), where every token takes
+the mask of its utterance. A custom feed-forward block used with the option must accept the ``dropout_broadcast``
+argument and, on the packed forward, the ``context`` argument of ``ConformerFeedForward.forward``.
+
+Independent of the option, training on CUDA with Triton installed draws the feed-forward dropout masks inside the
+fused activation-dropout kernel (for the activations the kernel implements), so an existing training config gets
+other random masks than before for the same seed.
+
 
 Conformer-Transducer
 ~~~~~~~~~~~~~~~~~~~~

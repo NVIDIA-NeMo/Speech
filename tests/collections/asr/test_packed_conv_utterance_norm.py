@@ -232,6 +232,28 @@ class TestPackedConvUtteranceNorm:
         for name, gradient in packed_grads.items():
             torch.testing.assert_close(gradient, alone_grads[name], msg=name)
 
+    @pytest.mark.unit
+    @pytest.mark.parametrize("norm_type", ["instance_norm", "group_norm4"])
+    @pytest.mark.parametrize("reduction", ["pooling", "striding"])
+    def test_encoder_with_a_reduction_layer_matches_every_utterance_alone(self, norm_type, reduction):
+        """The norms of the layers after the reduction take their statistics from the reduced utterances."""
+        torch.manual_seed(4)
+        encoder = _encoder(norm_type, n_layers=3, reduction=reduction, reduction_position=0, reduction_factor=2)
+        encoder = encoder.double().train()
+        assert encoder.supports_sequence_packed_output
+        # instance norm needs two frames per utterance after the reduction
+        lengths = torch.tensor([50, 25, 31])
+        features = _varied(torch.randn(3, 8, 50, dtype=torch.float64))
+        packed = encoder.forward_sequence_packed(features, lengths)
+        # 9 encoder frames for the longest utterance before the reduction
+        assert 2 <= int(packed.lengths.min()) and int(packed.lengths.max()) < 9
+        alone = _encoder_alone(encoder, features, lengths)
+        torch.testing.assert_close(packed.data, alone)
+        packed_grads = _gradients(encoder, features, packed.data.square().sum())
+        alone_grads = _gradients(encoder, features, alone.square().sum())
+        for name, gradient in packed_grads.items():
+            torch.testing.assert_close(gradient, alone_grads[name], msg=name)
+
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

@@ -1021,8 +1021,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
                     PackedEncoderActivations.from_validated(x, packed.lengths, packed.cu_seqlens, packed.max_seqlen)
                 )
                 x = packed.data
-                # the following layers see the reduced utterances: boundaries, positions and the conv layout,
-                # with the same attention context size counted in reduced frames, as forward_internal
+                # the following layers see the reduced utterances, the context size counts reduced frames
                 key_window = self._packed_key_window(cur_att_context_size, packed.max_seqlen)
                 attention_context = PackedAttentionContext(
                     packed, key_window=key_window, rel_pos_kernel=self.packed_rel_pos_attention == 'triton'

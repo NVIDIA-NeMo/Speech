@@ -1170,12 +1170,8 @@ class SubsamplingReductionModule(nn.Module):
     def forward_packed(self, packed: PackedEncoderActivations) -> PackedEncoderActivations:
         """Downsample token-flat states within every utterance, equal to ``forward`` at the valid frames.
 
-        Pooling keeps the complete windows of every utterance,
-        so a window never spans two utterances and the incomplete window at the end of an utterance is dropped,
-        as the floor-mode length of the padded forward drops it.
-        Striding runs the packed form of its ``ConvSubsampling``.
-        An empty batch and a batch whose utterances all lose every frame give an empty result with zero lengths;
-        ``forward`` raises for an empty batch through the striding and for a padded width below one window.
+        A window never spans two utterances, and pooling drops the incomplete window at the end of an utterance.
+        A batch whose utterances all lose every frame gives an empty result with zero lengths.
 
         Args:
             packed: states of all utterances, data of shape ``(sum(T_i), C)``;

@@ -1105,7 +1105,8 @@ Channels-Last Packed Subsampling
 ``ConvSubsampling.forward_packed``, the subsampling of the sequence-packed Conformer, runs its convolutions channels-last,
 which is faster on a GPU under ``torch.compile``.
 Without ``torch.compile`` it can be slower, on a CPU and on a GPU for some stacks.
-``packed_channels_last: false`` runs the layers as they are, with their forward hooks.
+A layer with a forward or backward hook, its own or a global module hook, is called as it is, so that the hooks run,
+and ``packed_channels_last: false`` calls all layers as they are.
 It is set in the encoder's ``pre_encode`` section, which holds the whole subsampling block:
 
 .. code-block:: yaml

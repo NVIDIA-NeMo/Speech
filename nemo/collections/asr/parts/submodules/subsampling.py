@@ -18,6 +18,7 @@ from collections.abc import Sequence
 
 import torch
 import torch.nn as nn
+import torch.nn.modules.module as torch_module
 import torch.utils.checkpoint
 from torch.nn import LayerNorm
 
@@ -299,7 +300,7 @@ class ConvSubsampling(torch.nn.Module):
         out_bias: bias of the output projection
         packed_channels_last: `forward_packed` runs its convolutions channels-last,
             which is faster on a GPU under `torch.compile` and can be slower without it;
-            `False` runs the layers as they are, with their hooks. `forward` is unchanged
+            a layer with a hook is called as it is, and `False` calls all of them. `forward` is unchanged
 
     Note:
         1D convolution stacks ('striding_conv1d', 'dw_striding_conv1d') run without masking
@@ -872,14 +873,15 @@ class ConvSubsampling(torch.nn.Module):
         current_offsets = slot_offsets
         for layer in self.conv:
             x = x * self._packed_stage_mask(x, current_offsets, current_lengths)
-            # exactly these types: a subclass may change its forward, which the helpers would skip
-            if self.packed_channels_last and type(layer) is nn.Conv2d:
+            # exactly these types and no hooks: the helpers would skip a subclass's forward and the hooks
+            channels_last = self.packed_channels_last and not _has_hooks(layer)
+            if channels_last and type(layer) is nn.Conv2d:
                 if layer.in_channels == 1:
                     # recomputed in the backward, as the unfolded input is the largest tensor the forward would keep
                     x = torch.utils.checkpoint.checkpoint(_conv2d_one_channel, layer, x, use_reentrant=False)
                 else:
                     x = _conv2d_channels_last(layer, x)
-            elif self.packed_channels_last and type(layer) is nn.MaxPool2d:
+            elif channels_last and type(layer) is nn.MaxPool2d:
                 x = _max_pool2d_tiled(layer, x)
             else:
                 x = layer(x)
@@ -1355,6 +1357,21 @@ def _layer_padding(layer):
     if isinstance(layer.padding, int):  # pooling layers keep one value for both axes
         return layer.padding, layer.padding
     return layer.padding[0], layer.padding[0]
+
+
+def _has_hooks(module: nn.Module) -> bool:
+    """Whether a call of the module runs a forward or backward hook, of its own or a global one."""
+    # the condition of ``nn.Module.__call__`` for its path without hooks
+    return bool(
+        module._forward_hooks
+        or module._forward_pre_hooks
+        or module._backward_hooks
+        or module._backward_pre_hooks
+        or torch_module._global_forward_hooks
+        or torch_module._global_forward_pre_hooks
+        or torch_module._global_backward_hooks
+        or torch_module._global_backward_pre_hooks
+    )
 
 
 def _conv2d_one_channel(conv: nn.Conv2d, x: torch.Tensor) -> torch.Tensor:

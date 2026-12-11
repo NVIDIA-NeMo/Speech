@@ -726,7 +726,7 @@ class ConformerConvolution(nn.Module):
         and in either case a mean rounded to half precision before the subtraction
         costs several percent of the output where the mean is large against the spread.
         A group with a single value, one frame of a one-channel group, which both modules refuse,
-        has no variance and is normalized to the bias.
+        has no variance and is normalized to the bias (zero without one).
         """
         norm = self.batch_norm
         num_groups = norm.num_groups if isinstance(norm, nn.GroupNorm) else x.shape[1]
@@ -759,7 +759,9 @@ class ConformerConvolution(nn.Module):
         x = x - utterance_mean(x)
         x = (x * torch.rsqrt(utterance_mean(x.square()) + norm.eps)).flatten(1)
         if norm.weight is not None:
-            x = x * norm.weight.to(x.dtype) + norm.bias.to(x.dtype)
+            x = x * norm.weight.to(x.dtype)
+        if norm.bias is not None:
+            x = x + norm.bias.to(x.dtype)
         return x.to(dtype)
 
     def reset_parameters_conv(self):

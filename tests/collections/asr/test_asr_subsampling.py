@@ -612,6 +612,55 @@ class TestPackedChannelsLastConvSubsampling:
         torch.testing.assert_close(module.forward_packed(packed).data, expected)
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("kind", ["forward", "forward_pre", "full_backward", "global_forward"])
+    def test_layers_with_hooks_are_called(self, kind):
+        """The hooks of the convolutions and the pool run as often as with the option off, and the result is equal."""
+        torch.manual_seed(0)
+        module = _strided_subsampling().double()
+        lengths = torch.tensor([9, 5])
+        packed = pack_encoder_output(_packed_test_features(lengths), lengths)
+        hooked = (torch.nn.Conv2d, torch.nn.MaxPool2d)
+        calls = []
+
+        def hook(layer, *arguments):
+            if isinstance(layer, hooked):
+                calls.append(type(layer).__name__)
+
+        if kind == "global_forward":
+            handles = [torch.nn.modules.module.register_module_forward_hook(hook)]
+        else:
+            register = {
+                "forward": torch.nn.Module.register_forward_hook,
+                "forward_pre": torch.nn.Module.register_forward_pre_hook,
+                "full_backward": torch.nn.Module.register_full_backward_hook,
+            }[kind]
+            handles = [register(layer, hook) for layer in module.conv if isinstance(layer, hooked)]
+        try:
+            results = {}
+            for channels_last in (True, False):
+                module.packed_channels_last = channels_last
+                calls.clear()
+                out = module.forward_packed(packed).data
+                out.square().sum().backward()
+                results[channels_last] = (out, list(calls))
+        finally:
+            for handle in handles:
+                handle.remove()
+        assert results[True][1] == results[False][1] and results[True][1]
+        torch.testing.assert_close(results[True][0], results[False][0])
+        with (
+            mock.patch.object(
+                subsampling_module, "_conv2d_channels_last", wraps=subsampling_module._conv2d_channels_last
+            ) as helper,
+            mock.patch.object(
+                subsampling_module, "_max_pool2d_tiled", wraps=subsampling_module._max_pool2d_tiled
+            ) as pool,
+        ):
+            module.packed_channels_last = True
+            module.forward_packed(packed)
+        assert helper.called and pool.called  # without the hooks the helpers run again
+
+    @pytest.mark.unit
     def test_convolution_loop_compiles_as_one_graph(self):
         module = _strided_subsampling().double()
         lengths = torch.tensor([37, 1, 12])

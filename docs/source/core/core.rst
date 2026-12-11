@@ -224,7 +224,7 @@ Every batch must have the same shapes, and the model provides the tensor part of
             return {"loss": loss, "log": logs}
 
     callback = CUDAGraphCallback(capture_iteration=12, compile_step="torch_compile")
-    trainer = pl.Trainer(callbacks=[callback], **cfg.trainer)
+    trainer = pl.Trainer(**{**cfg.trainer, "callbacks": [callback]})
 
 Limitations:
 

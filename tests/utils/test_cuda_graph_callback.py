@@ -251,6 +251,16 @@ class _ScaledModel(_LossModel):
         return loss * self.scale, logs
 
 
+class _Float32OperationModel(_LossModel):
+    """A float32 matrix product inside ``training_loss``, as norms and losses run under autocast."""
+
+    def training_loss(self, batch):
+        features, targets = batch
+        with torch.autocast("cuda", enabled=False):
+            outputs = self.net(features) @ self.net[-1].weight
+        return F.mse_loss(outputs, targets), {}
+
+
 class _NoLossModel(_LossModel):
     training_loss = ModelPT.training_loss
 
@@ -422,6 +432,27 @@ class TestCUDAGraphCallbackCompiledStep:
         torch.testing.assert_close(compiled_loss, loss)
         torch.testing.assert_close(compiled_logs, logs)
         torch.testing.assert_close(compiled_gradients, gradients)
+
+    @pytest.mark.run_only_on('GPU')
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    def test_compiled_backward_runs_outside_of_autocast_as_the_eager_backward(self, dtype):
+        """Under mixed precision the backward of a float32 operation stays in float32."""
+        torch.manual_seed(0)
+        model = _Float32OperationModel().cuda()
+        batch = (torch.randn(4, 7, device="cuda"), torch.randn(4, 13, device="cuda"))
+        with torch.autocast("cuda", dtype=dtype):
+            loss, _ = model.training_loss(batch)
+        gradients = torch.autograd.grad(loss, list(model.parameters()))
+        torch._dynamo.reset()
+        try:
+            compiled = get_compiled_training_loss(CUDAGraphState(in_training_step=True), model)
+            with torch.autocast("cuda", dtype=dtype):
+                compiled_loss, _ = compiled(batch)
+            compiled_gradients = torch.autograd.grad(compiled_loss, list(model.parameters()))
+        finally:
+            torch._dynamo.reset()
+        for compiled_gradient, gradient in zip(compiled_gradients, gradients):
+            assert (compiled_gradient - gradient).norm() <= 1e-5 * gradient.norm()
 
     @pytest.mark.run_only_on('GPU')
     def test_captured_compiled_step_trains_as_the_eager_step(self):

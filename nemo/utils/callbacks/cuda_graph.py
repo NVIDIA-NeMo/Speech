@@ -42,6 +42,7 @@ from typing import Any, Callable, Dict, Optional
 
 import lightning.pytorch as pl
 import torch
+import torch._functorch.config
 from lightning.pytorch import LightningModule
 from lightning.pytorch.callbacks import Callback
 from lightning.pytorch.loops.optimization.automatic import ClosureResult
@@ -268,7 +269,9 @@ def get_compiled_training_loss(state: "CUDAGraphState", pl_module: ModelPT) -> C
         if not state.in_training_step:
             return training_loss(*args, **kwargs)
         state.compiled_calls += 1
-        return compiled(*args, **kwargs)
+        # Lightning runs the backward outside of autocast; the default would trace it under the forward's autocast
+        with torch._functorch.config.patch(backward_pass_autocast="off"):
+            return compiled(*args, **kwargs)
 
     return compiled_training_loss
 

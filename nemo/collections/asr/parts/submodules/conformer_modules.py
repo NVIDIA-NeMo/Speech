@@ -22,7 +22,11 @@ from torch.nn import LayerNorm
 
 from nemo.collections.asr.parts.packed_sequence import PackedSlotLayout
 from nemo.collections.asr.parts.submodules.adapters.attention_adapter_mixin import AttentionAdapterModuleMixin
-from nemo.collections.asr.parts.submodules.batchnorm import FusedBatchNorm1d
+from nemo.collections.asr.parts.submodules.batchnorm import (
+    MASKED_BATCH_NORM_TYPES,
+    FusedBatchNorm1d,
+    masked_batch_norm,
+)
 from nemo.collections.asr.parts.submodules.causal_convs import CausalConv1D
 from nemo.collections.asr.parts.submodules.multi_head_attention import (
     MultiHeadAttention,
@@ -173,6 +177,8 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
         conv: block of the convolution module, default `ConformerConvolution`
         self_attn: block of the self-attention, default the attention class of `self_attention_model`
         norm: block of every layer norm, default `torch.nn.LayerNorm`
+        conv_norm_mask_padding (bool): `norm_mask_padding` of the convolution module.
+            Keyword-only; defaults to False.
     """
 
     def __init__(
@@ -200,6 +206,8 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
         conv: ModuleBlock | None = None,
         self_attn: ModuleBlock | None = None,
         norm: ModuleBlock | None = None,
+        *,
+        conv_norm_mask_padding: bool = False,
     ):
         super(ConformerLayer, self).__init__()
 
@@ -230,6 +238,9 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
         if block_binds(conv, 'kernel_size') and not block_binds(conv, 'conv_context_size'):
             # a block with its own kernel derives its own padding
             conv_defaults['conv_context_size'] = None
+        if conv_norm_mask_padding is not False:
+            # only then, so a conv block of another class need not know the argument; the block checks the value
+            conv_defaults['norm_mask_padding'] = conv_norm_mask_padding
         self.conv = build_module(conv or ConformerConvolution, **conv_defaults)
         # a block with the earlier two-argument forward_packed keeps that call and the gapped layout:
         # only a ``context`` parameter after the first two that can be passed by keyword gets the new call
@@ -470,6 +481,9 @@ class ConformerConvolution(nn.Module):
         use_bias (bool): Use bias in all Linear and Conv1d layers improve activation flow and stabilize training of huge models.
             Defaults to True
         norm_eps: epsilon of the normalization layer
+        norm_mask_padding (bool): with `batch_norm`, whether the padded forward takes the batch statistics
+            from the valid frames only, as `forward_packed` always does (see `masked_batch_norm`).
+            Keyword-only; defaults to False, which counts the padded frames of the batch.
     """
 
     def __init__(
@@ -481,8 +495,18 @@ class ConformerConvolution(nn.Module):
         pointwise_activation='glu_',
         use_bias=True,
         norm_eps: float = 1e-5,
+        *,
+        norm_mask_padding: bool = False,
     ):
         super(ConformerConvolution, self).__init__()
+        if not isinstance(norm_mask_padding, bool):
+            raise TypeError(f"norm_mask_padding must be a bool, got {norm_mask_padding!r}.")
+        if norm_mask_padding and norm_type != 'batch_norm':
+            raise ValueError(
+                f"norm_mask_padding needs norm_type='batch_norm', got {norm_type!r} "
+                "(conv_norm_mask_padding and conv_norm_type of the encoder)."
+            )
+        self.norm_mask_padding = norm_mask_padding
         self.d_model = d_model
         self.kernel_size = kernel_size
         self.norm_type = norm_type
@@ -585,6 +609,8 @@ class ConformerConvolution(nn.Module):
         if self.norm_type == "layer_norm":
             x = x.transpose(1, 2)
             x = self.batch_norm(x)
+        elif self.norm_mask_padding:
+            x = self._batch_norm_without_padding(x, pad_mask)
         else:
             x = self.batch_norm(x)
             x = x.transpose(1, 2)
@@ -609,9 +635,11 @@ class ConformerConvolution(nn.Module):
         from ``context`` (see ``packed_depthwise_conv_kernel_available``); where the kernel does not run,
         it runs over the gapped ``layout``, whose empty frames are the zero padding between the utterances.
         Batch normalization takes its statistics from the valid frames only.
-        The padded forward includes the padded frames,
+        The padded forward includes the padded frames by default,
         which hold the bias and the boundary tails of the depthwise convolution,
-        so the two forms differ in training mode by the share of padding in the batch and agree in evaluation mode.
+        so the two forms differ where the batch statistics are used, by the share of padding in the batch,
+        and agree where the running statistics are used;
+        with ``norm_mask_padding`` they agree in both modes.
         Instance and group normalization take the statistics of every utterance from its own frames,
         in both modes (see ``_utterance_norm_packed``),
         so an utterance gets the result of the padded forward on that utterance alone;
@@ -619,8 +647,8 @@ class ConformerConvolution(nn.Module):
         The normalization takes the utterance boundaries from ``context`` where the kernel runs, else from ``layout``.
         Without any frame (a rank whose share of a batch is empty) the convolution is skipped
         and its parameters keep a zero gradient edge;
-        a single valid frame, which ``BatchNorm1d`` refuses to normalize in training mode,
-        is normalized to the bias (see ``_batch_norm_one_frame``).
+        a single valid frame, which ``BatchNorm1d`` refuses when it normalizes with batch statistics,
+        is normalized to the bias (see ``masked_batch_norm``).
 
         Args:
             x: input signals, shape ``(T_total, d_model)``.
@@ -673,12 +701,24 @@ class ConformerConvolution(nn.Module):
                 "kernel does not run (without Triton, on the CPU, or in float64)."
             )
 
-        if self.norm_type == 'batch_norm' and self.batch_norm.training and x.shape[0] == 1:
-            x = self._batch_norm_one_frame(x)
-        elif self.norm_type == 'instance_norm' or self.norm_type.startswith('group_norm'):
+        # by the module, not by norm_type: the fused replacement swaps the module of a batch_norm type
+        norm = self.batch_norm
+        if isinstance(norm, MASKED_BATCH_NORM_TYPES):
+            batch_statistics = norm.training or norm.running_mean is None
+            if (norm.training and isinstance(norm, nn.SyncBatchNorm)) or (batch_statistics and x.shape[0] <= 1):
+                # one path in every process of a synchronized norm; torch refuses one frame and counts none
+                x = masked_batch_norm(norm, x, valid=None)
+            else:
+                x = norm(x)
+        elif isinstance(norm, (nn.InstanceNorm1d, nn.GroupNorm)):
             x = self._utterance_norm_packed(x, layout, context)
+        elif isinstance(norm, (nn.LayerNorm, FusedBatchNorm1d)):  # per frame, no statistics over frames
+            x = norm(x)
         else:
-            x = self.batch_norm(x)
+            raise TypeError(
+                "forward_packed covers torch.nn.BatchNorm1d, SyncBatchNorm, InstanceNorm1d, GroupNorm, LayerNorm "
+                f"and FusedBatchNorm1d as the norm module (conv_norm_type), got {type(norm).__name__}."
+            )
         x = self.activation(x)
         return self._apply_pointwise(x, self.pointwise_conv2)
 
@@ -689,25 +729,28 @@ class ConformerConvolution(nn.Module):
         """
         return None
 
-    def _batch_norm_one_frame(self, x: torch.Tensor) -> torch.Tensor:
-        """Training-mode batch normalization of a batch that holds one valid frame, which ``BatchNorm1d`` refuses.
+    def _batch_norm_without_padding(self, x: torch.Tensor, pad_mask: torch.Tensor | None) -> torch.Tensor:
+        """The norm of the padded forward under ``norm_mask_padding``.
 
-        The frame is its own batch mean, so its normalized value is zero and the output is the bias,
-        the limit of the training formula for a vanishing batch variance.
-        The running mean moves towards the frame as it does for any batch,
-        and the running variance keeps its value, since one frame has no unbiased variance.
-        The frame and the weight keep their (zero) gradient edges.
+        Args:
+            x: output of the depthwise convolution, shape ``(B, C, T)``.
+            pad_mask: boolean mask of the padded frames, shape ``(B, T)``; None when no frame is padded.
+
+        Returns:
+            The normalized features, shape ``(B, T, C)``.
         """
-        batch_norm = self.batch_norm
-        if batch_norm.track_running_stats and batch_norm.running_mean is not None:
-            with torch.no_grad():
-                batch_norm.num_batches_tracked += 1
-                momentum = batch_norm.momentum
-                if momentum is None:  # cumulative moving average
-                    momentum = 1.0 / float(batch_norm.num_batches_tracked)
-                frame = x[0].to(batch_norm.running_mean.dtype)
-                batch_norm.running_mean.mul_(1.0 - momentum).add_(frame, alpha=momentum)
-        return x * 0.0 + batch_norm.weight.to(x.dtype) * 0.0 + batch_norm.bias.to(x.dtype)
+        norm = self.batch_norm
+        if isinstance(norm, FusedBatchNorm1d):  # a scale and a shift per channel, no statistics of the batch
+            return norm(x).transpose(1, 2)
+        if not isinstance(norm, MASKED_BATCH_NORM_TYPES):
+            raise TypeError(
+                "norm_mask_padding covers torch.nn.BatchNorm1d, torch.nn.SyncBatchNorm and FusedBatchNorm1d "
+                f"as the batch norm module, got {type(norm).__name__}."
+            )
+        # batch statistics in training mode, and in any mode for a module without running statistics
+        if norm.training or norm.running_mean is None:
+            return masked_batch_norm(norm, x.transpose(1, 2), valid=None if pad_mask is None else ~pad_mask)
+        return norm(x).transpose(1, 2)  # running statistics, which no padding enters
 
     def _utterance_norm_packed(
         self,

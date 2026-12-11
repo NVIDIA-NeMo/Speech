@@ -163,6 +163,10 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
             Defaults to 31.
         conv_norm_type (str): the type of the normalization in the convolutional modules
             Defaults to 'batch_norm'.
+        conv_norm_mask_padding (bool): with `conv_norm_type: batch_norm`,
+            whether the padded forward takes the batch statistics of the convolutional modules
+            from the valid frames only, as ``forward_sequence_packed`` always does.
+            Keyword-only; defaults to False, the computation of the existing checkpoints.
         conv_context_size (list): it can be"causal" or a list of two integers
             while `conv_context_size[0]+conv_context_size[1]+1==conv_kernel_size`.
             `None` means `[(conv_kernel_size-1)//2`, `(conv_kernel_size-1)//2]`, and 'causal' means
@@ -398,6 +402,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         norm: ModuleBlock | None = None,
         *,
         packed_rel_pos_attention: str = 'triton',
+        conv_norm_mask_padding: bool = False,
     ):
         super().__init__()
         d_ff = d_model * ff_expansion_factor
@@ -564,6 +569,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
                 n_heads=n_heads,
                 conv_kernel_size=conv_kernel_size,
                 conv_norm_type=conv_norm_type,
+                conv_norm_mask_padding=conv_norm_mask_padding,
                 conv_context_size=self.conv_context_size,
                 dropout=dropout,
                 dropout_att=dropout_att,

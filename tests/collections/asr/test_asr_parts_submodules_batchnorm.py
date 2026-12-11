@@ -117,6 +117,27 @@ class TestMaskedBatchNorm1d:
             module(valid.T, lengths)
 
     @pytest.mark.unit
+    def test_one_valid_frame_and_none(self):
+        """One frame moves the running mean and counts; a batch without frames leaves the state as it is."""
+        torch.manual_seed(4)
+        x = torch.randn(3, 6, 40, dtype=torch.float64) * 3 + 5.0
+        unbiased = MaskedBatchNorm1d(6, momentum=1.0).double().train()
+        biased = MaskedBatchNorm1d(6, momentum=1.0, unbiased_running_var=False).double().train()
+        for module in (unbiased, biased):
+            torch.nn.init.normal_(module.bias)
+            out = module(x, torch.tensor([1, 0, 0]))
+            torch.testing.assert_close(out[0, :, 0].detach(), module.bias.detach())
+            torch.testing.assert_close(module.running_mean, x[0, :, 0])
+            assert module.num_batches_tracked == 1
+            state = {name: value.clone() for name, value in module.state_dict().items()}
+            module(x, torch.tensor([0, 0, 0]))
+            for name, value in module.state_dict().items():
+                torch.testing.assert_close(value, state[name], msg=name)
+        # one frame has no unbiased variance; its biased variance is zero
+        assert torch.equal(unbiased.running_var, torch.ones(6, dtype=torch.float64))
+        assert torch.equal(biased.running_var, torch.zeros(6, dtype=torch.float64))
+
+    @pytest.mark.unit
     def test_unbiased_running_var_option(self):
         torch.manual_seed(2)
         x = torch.randn(2, 4, 6)

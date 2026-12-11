@@ -171,8 +171,9 @@ class PackedAttentionContext:
             lengths: sequence lengths of shape ``(B,)`` in an integer dtype, none negative,
                 with a sum that fits the int32 offsets of the variable-length kernels.
             rel_pos_kernel: as for the constructor.
-            total_capacity: the rows of the token buffer of a bounded context, at least the sum of the lengths.
-            max_seqlen: a bound of the lengths of a bounded context.
+            total_capacity: the rows of the token buffer of a bounded context, at least the sum of the lengths;
+                an int in ``[0, 2**31 - 1]``.
+            max_seqlen: a bound of the lengths of a bounded context; an int in ``[0, 2**31 - 1]``.
         """
         if lengths.ndim != 1:
             raise ValueError(f"lengths must have shape (B,), got {tuple(lengths.shape)}.")
@@ -377,6 +378,8 @@ def packed_attention(
     Elsewhere, and for float64 (FlexAttention's kernels compute in float32 at most),
     the utterances are attended one at a time with dense attention,
     which is also the reference of the unit tests.
+    Dense attention and memory-efficient attention read the utterance boundaries on the host,
+    also for a bounded context (capacity mode); the other paths read nothing there.
 
     Args:
         q: queries, shape ``(T_total, H, d_k)``.
@@ -620,6 +623,8 @@ def packed_cross_attention(
     where FlashAttention does not apply (float32, a head width above 256 or not divisible by 8, a GPU before Ampere).
     On the CPU, and for float64, the sequences are attended one at a time with dense attention,
     which is also the reference of the unit tests.
+    Dense attention, memory-efficient attention and the length check of ``causal`` with two context objects
+    read the host, also for bounded contexts (capacity mode); FlashAttention reads nothing there.
 
     Args:
         q: queries, shape ``(Q_total, H, d_k)``.

@@ -594,7 +594,10 @@ class FilterbankFeatures(nn.Module):
         guarded_positions = sample_indices - cu_seqlens[sample_sequence_ids]
         guarded_positions += block_offsets[sample_sequence_ids] + pad_left
         if dump_sample is not None:
-            guarded_positions = torch.where(sample_indices < cu_seqlens[-1], guarded_positions, dump_sample)
+            in_batch = sample_indices < cu_seqlens[-1]
+            guarded_positions = torch.where(in_batch, guarded_positions, dump_sample)
+            # selected, not multiplied: a non-finite slack sample must not reach the dump sample
+            x = torch.where(in_batch, x, 0.0)
 
         if self.stft_pad_amount is None:
             samples = _dither_and_preemphasize_packed(
@@ -649,6 +652,7 @@ class FilterbankFeatures(nn.Module):
                 padding_value=self.pad_value,
                 padded_length=padded_length,
                 max_seqlen=max_seqlen,
+                bounded=capacity is not None,
             )
 
         with torch.amp.autocast(x.device.type, enabled=False):

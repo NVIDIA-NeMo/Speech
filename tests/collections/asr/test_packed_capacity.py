@@ -14,11 +14,14 @@
 
 """Capacity mode of the packed path: fixed-size buffers, bounded metadata, no host read, same results."""
 
+import copy
+import random
+
 import pytest
 import torch
 
 from nemo.collections.asr.losses.ctc import CTCLoss
-from nemo.collections.asr.modules import ConformerEncoder
+from nemo.collections.asr.modules import ConformerEncoder, TransformerEncoder
 from nemo.collections.asr.modules.audio_preprocessing import AudioToMelSpectrogramPreprocessor
 from nemo.collections.asr.parts.packed_sequence import (
     PackedCapacity,
@@ -27,13 +30,16 @@ from nemo.collections.asr.parts.packed_sequence import (
     packed_slot_layout,
     unpack_encoder_output,
 )
+from nemo.collections.asr.parts.submodules import packed_attention as packed_attention_module
 from nemo.collections.asr.parts.submodules.batchnorm import replace_bn_with_fused_bn_all
+from nemo.collections.asr.parts.submodules.broadcast_dropout import BroadcastDropout
 from nemo.collections.asr.parts.submodules.conformer_modules import packed_depthwise_conv_kernel_available
 from nemo.collections.asr.parts.submodules.packed_attention import (
     PackedAttentionContext,
     packed_attention,
     packed_cross_attention,
 )
+from nemo.collections.asr.parts.submodules.spectr_augment import SpecAugment, SpecCutout
 from nemo.core.utils.optional_libs import TRITON_AVAILABLE
 
 SAMPLE_RATE = 16_000
@@ -176,6 +182,36 @@ def _check_bounded_equals_dynamic(case, device, momentum=0.1):
             torch.testing.assert_close(buffer, expected[name], atol=1e-6, rtol=1e-4, msg=name)
 
 
+def _check_ctc_counts_the_utterances_in_use(reduction, device, dtype):
+    """The second utterance has a transcript and no frame: with the count, the means are those of the dynamic batch."""
+    generator = torch.Generator().manual_seed(7)
+    lengths = torch.tensor([9, 0, 14])
+    log_probs = torch.randn(23, 5, generator=generator, dtype=torch.float64).log_softmax(-1).to(device, dtype)
+    targets = torch.tensor([[1, 2, 3], [2, 1, 0], [3, 3, 1]])
+    target_lengths = torch.tensor([3, 2, 3])
+    dynamic = PackedEncoderActivations(
+        log_probs, lengths.to(device), lengths_to_cu_seqlens(lengths).to(device), max_seqlen=14
+    )
+    slot_lengths = torch.tensor([9, 0, 14, 0, 0])
+    bounded = PackedEncoderActivations(
+        torch.cat([log_probs, log_probs.new_full((6, 5), 7.0)]),
+        slot_lengths.to(device),
+        lengths_to_cu_seqlens(slot_lengths).to(device),
+        max_seqlen=20,
+        bounded=True,
+    )
+    bounded_targets = torch.zeros((5, 4), dtype=torch.long)
+    bounded_targets[:3, :3] = targets
+    bounded_target_lengths = torch.tensor([3, 2, 3, 0, 0])
+    loss = CTCLoss(num_classes=4, reduction=reduction, zero_infinity=True)
+    expected = loss.forward_packed(dynamic, targets, target_lengths)
+    actual = loss.forward_packed(bounded, bounded_targets, bounded_target_lengths, utterances=3)
+    if reduction == "none":
+        assert actual[3:].abs().sum() == 0
+        actual = actual[:3]
+    torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-6)
+
+
 class TestPackedCapacityMode:
     """Bounded buffers reproduce the dynamic packed path at the content rows, through features, encoder and loss."""
 
@@ -233,6 +269,10 @@ class TestPackedCapacityMode:
         assert features.bounded and encoded.bounded
         frames_capacity, frame_bound = preprocessor.featurizer.packed_frame_capacity(self.capacity)
         assert features.data.shape == (frames_capacity, 16) and features.max_seqlen == frame_bound
+        spectrum = preprocessor.featurizer.forward_packed(
+            *_bounded_batch(audio, self.lengths, self.capacity), linear_spec=True, capacity=self.capacity
+        )
+        assert spectrum.bounded and spectrum.data.shape[0] == frames_capacity
         assert features.lengths[:3].tolist() == dyn_features.lengths.tolist() and features.lengths[3:].tolist() == [
             0,
             0,
@@ -414,6 +454,9 @@ class TestPackedCapacityMode:
         assert from_lengths.bounded and from_lengths.cu_seqlens.tolist() == cu_seqlens.tolist()
         with pytest.raises(ValueError):
             PackedAttentionContext.from_lengths(lengths, total_capacity=12)
+        for bound, error in ((6.0, TypeError), (True, TypeError), (-1, ValueError), (2**31, ValueError)):
+            with pytest.raises(error, match="max_seqlen"):
+                PackedEncoderActivations(data, lengths, cu_seqlens, max_seqlen=bound, bounded=True)
 
     @pytest.mark.parametrize(
         "bounds, error",
@@ -437,11 +480,162 @@ class TestPackedCapacityMode:
             for gradient in torch.autograd.grad(out.sum(), (q, k, v)):
                 assert torch.equal(gradient, torch.zeros_like(q))
 
+    def test_front_end_statistics_equal_dynamic(self):
+        audio = _waveforms(self.lengths)
+        states = []
+        for capacity in (None, self.capacity):
+            preprocessor = _preprocessor().double().train()
+            if capacity is None:
+                batch = _dynamic_batch(audio, self.lengths)
+            else:
+                batch = _bounded_batch(audio, self.lengths, capacity)
+            preprocessor.forward_packed(*batch, capacity=capacity)
+            states.append({name: buffer.clone() for name, buffer in preprocessor.named_buffers() if "running" in name})
+        assert states[0] and all(float(buffer.abs().sum()) > 0 for buffer in states[0].values())
+        for name, expected in states[0].items():
+            # the featurizer runs in float32, as in test_bounded_equals_dynamic
+            torch.testing.assert_close(states[1][name], expected, atol=2e-5, rtol=1e-4, msg=name)
+
+    def test_non_finite_slack_reaches_no_gradient(self):
+        """NaN in the slack samples and in the slack feature rows: results and gradients as with zeros there."""
+        # with this buffer size a frame of the slack rows covers a slack sample
+        capacity = PackedCapacity(utterances=5, samples=40_036, max_samples=16_000)
+        audio = _waveforms(self.lengths).float()
+        torch.manual_seed(2)
+        preprocessor, encoder = _preprocessor().train(), _encoder().train()
+        results = []
+        for fill in (0.0, float("nan")):
+            modules = copy.deepcopy(preprocessor), copy.deepcopy(encoder)
+            buffer, lengths, cu_seqlens = _bounded_batch(audio, self.lengths, capacity)
+            buffer[audio.numel() :] = fill
+            features = modules[0].forward_packed(buffer, lengths, cu_seqlens, capacity=capacity)
+            content = int(features.cu_seqlens[-1])
+            from_features = modules[1].forward_sequence_packed(features)
+            data = features.data.clone()
+            data[content:] = fill
+            encoded = modules[1].forward_sequence_packed(features.with_data(data))
+            rows = int(encoded.cu_seqlens[-1])
+            (from_features.data[:rows].square().sum() + encoded.data[:rows].square().sum()).backward()
+            gradients = [parameter.grad for parameter in modules[1].parameters()]
+            results.append([features.data, from_features.data, encoded.data, *gradients])
+        for with_zeros, with_nan in zip(*results):
+            assert torch.isfinite(with_nan).all() and torch.equal(with_nan, with_zeros)
+
+    def test_capacity_check(self):
+        capacity = PackedCapacity(utterances=3, samples=100, max_samples=60)
+        capacity.check(torch.tensor([60, 40]))
+        capacity.check(torch.tensor([], dtype=torch.long))
+        capacity.check(torch.tensor([60, 0, 40]), min_samples=40)
+        with pytest.raises(ValueError, match="has 39 samples"):
+            capacity.check(torch.tensor([60, 39]), min_samples=40)
+        with pytest.raises(ValueError, match="min_samples"):
+            capacity.check(torch.tensor([60]), min_samples=-1)
+        with pytest.raises(TypeError, match="min_samples"):
+            capacity.check(torch.tensor([60]), min_samples=1.5)
+        with pytest.raises(TypeError, match="lengths"):
+            capacity.check([60, 40])
+        for lengths in ([10, 10, 10, 10], [61], [60, 41], [-1], [1.0], [[1]]):
+            with pytest.raises(ValueError):
+                capacity.check(torch.tensor(lengths))
+
+    @pytest.mark.parametrize("reduction", ["none", "sum", "mean", "mean_batch", "mean_volume"])
+    def test_ctc_counts_the_utterances_in_use(self, reduction):
+        _check_ctc_counts_the_utterances_in_use(reduction, "cpu", torch.float64)
+
+    @pytest.mark.parametrize("reduction", ["none", "sum", "mean", "mean_batch"])
+    def test_ctc_without_utterances(self, reduction):
+        """Zero on the padded kernel (mean_volume divides by no labels, as without bounds)."""
+        lengths = torch.zeros(3, dtype=torch.int64)
+        log_probs = torch.zeros(6, 5, dtype=torch.float64, requires_grad=True)
+        bounded = PackedEncoderActivations(log_probs, lengths, lengths_to_cu_seqlens(lengths), 8, bounded=True)
+        loss = CTCLoss(num_classes=4, reduction=reduction, zero_infinity=True)
+        result = loss.forward_packed(bounded, torch.zeros((3, 2), dtype=torch.long), lengths)
+        assert result.abs().sum() == 0
+
+    def test_ctc_utterances_argument_is_checked(self):
+        lengths = torch.tensor([4, 2])
+        log_probs = torch.zeros(6, 5).log_softmax(-1)
+        targets, target_lengths = torch.ones((2, 1), dtype=torch.long), torch.ones(2, dtype=torch.long)
+        loss = CTCLoss(num_classes=4)
+        dynamic = PackedEncoderActivations(log_probs, lengths, lengths_to_cu_seqlens(lengths), max_seqlen=4)
+        with pytest.raises(ValueError, match="not bounded"):
+            loss.forward_packed(dynamic, targets, target_lengths, utterances=2)
+        bounded = PackedEncoderActivations(log_probs, lengths, lengths_to_cu_seqlens(lengths), 4, bounded=True)
+        for utterances, error in (
+            (True, TypeError),
+            (2.0, TypeError),
+            (torch.tensor([2, 2]), TypeError),
+            (torch.tensor(2.0), TypeError),
+            (3, ValueError),
+            (-1, ValueError),
+        ):
+            with pytest.raises(error, match="utterances"):
+                loss.forward_packed(bounded, targets, target_lengths, utterances=utterances)
+        # one utterance in use, another count than the slots with frames
+        default = loss.forward_packed(bounded, targets, target_lengths)
+        results = [loss.forward_packed(bounded, targets, target_lengths, utterances=u) for u in (1, torch.tensor(1))]
+        assert results[0].ndim == 0 and torch.equal(results[0], results[1])
+        torch.testing.assert_close(results[0], 2 * default)
+
     @pytest.mark.parametrize("momentum", [0.1, None])
     @pytest.mark.parametrize("case", ["single_frame", "empty"])
     def test_small_batches_equal_dynamic(self, case, momentum):
         """One valid frame or none: outputs, gradients and batch norm state as without slack rows."""
         _check_bounded_equals_dynamic(case, "cpu", momentum=momentum)
+
+
+class TestPackedCapacityConsumers:
+    """The modules around the encoder on a bounded batch: augmentation works, the others refuse it by name."""
+
+    lengths = [9, 0, 14, 3, 0]
+
+    def _features(self, slack):
+        """Features of five utterances, two of them empty, with ``slack`` rows of sevens after them."""
+        generator = torch.Generator().manual_seed(3)
+        lengths = torch.tensor(self.lengths)
+        data = torch.cat([torch.randn(int(lengths.sum()), 16, generator=generator), torch.full((slack, 16), 7.0)])
+        return PackedEncoderActivations(
+            data,
+            lengths,
+            lengths_to_cu_seqlens(lengths),
+            max_seqlen=20 if slack else max(self.lengths),
+            padded_length=20,
+            bounded=slack > 0,
+        )
+
+    @pytest.mark.parametrize("kind", ["masks", "relative_width", "length_following", "cutout"])
+    def test_augmentation_equals_dynamic(self, kind):
+        """The same masks on the utterances as without slack rows, and the slack rows untouched."""
+
+        def run(slack):
+            torch.manual_seed(4)
+            if kind == "cutout":
+                augment = SpecCutout(rect_masks=3, rect_time=5, rect_freq=6, rng=random.Random(0))
+            elif kind == "length_following":
+                # at least one frequency mask per slot: the last, empty slot has one, which the slack rows must not get
+                augment = SpecAugment(
+                    freq_masks=2, min_freq_masks=2, time_masks=3, freq_width=4, time_width=5, time_masks_per_frames=5
+                )
+            else:
+                time_width = 0.3 if kind == "relative_width" else 5
+                augment = SpecAugment(freq_masks=2, time_masks=2, freq_width=4, time_width=time_width)
+            return augment.forward_packed(self._features(slack))
+
+        expected, actual = run(slack=0), run(slack=6)
+        rows = expected.data.shape[0]
+        assert actual.bounded and not torch.equal(expected.data, self._features(0).data)
+        assert torch.equal(actual.data[:rows], expected.data)
+        assert torch.equal(actual.data[rows:], torch.full((6, 16), 7.0))
+
+    def test_broadcast_dropout_refuses_a_bounded_context(self):
+        context = PackedAttentionContext.from_lengths(torch.tensor([3, 2]), total_capacity=8, max_seqlen=4)
+        with pytest.raises(NotImplementedError, match="capacity mode"):
+            BroadcastDropout(0.1).train()(torch.zeros(8, 4), context)
+
+    def test_transformer_encoder_refuses_a_bounded_batch(self):
+        encoder = TransformerEncoder(feat_in=16, d_model=32, n_heads=2, n_layers=1, subsampling_factor=2)
+        with pytest.raises(NotImplementedError, match="capacity mode"):
+            encoder.forward_sequence_packed(self._features(slack=6), None)
 
 
 @pytest.mark.gpu
@@ -454,20 +648,67 @@ class TestPackedCapacityModeCuda:
         assert packed_depthwise_conv_kernel_available(torch.zeros(1, 16, device="cuda"))
         _check_bounded_equals_dynamic(case, "cuda")
 
+    @pytest.mark.parametrize("reduction", ["none", "sum", "mean", "mean_batch", "mean_volume"])
+    def test_ctc_kernel_counts_the_utterances_in_use(self, reduction):
+        _check_ctc_counts_the_utterances_in_use(reduction, "cuda", torch.float32)
+
+    def test_ctc_kernel_with_an_int_count_is_captured(self):
+        """A CUDA graph of the loss and its backward with the count as an int; the replay follows new contents."""
+        lengths = torch.tensor([9, 0, 14, 0, 0], device="cuda")
+        logits = torch.randn(29, 5, device="cuda", requires_grad=True)
+        targets = torch.tensor([[1, 2, 3], [0, 0, 0], [3, 3, 1], [0, 0, 0], [0, 0, 0]], device="cuda")
+        target_lengths = torch.tensor([3, 0, 3, 0, 0], device="cuda")
+        loss = CTCLoss(num_classes=4, reduction="mean_batch", zero_infinity=True)
+
+        def step():
+            packed = PackedEncoderActivations(
+                logits.log_softmax(-1), lengths, lengths_to_cu_seqlens(lengths), max_seqlen=20, bounded=True
+            )
+            value = loss.forward_packed(packed, targets, target_lengths, utterances=2)
+            return value, torch.autograd.grad(value, logits)[0]
+
+        step()  # the kernels compile outside the capture
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = step()
+        with torch.no_grad():
+            logits.copy_(torch.randn(29, 5, device="cuda"))
+        graph.replay()
+        replayed = [tensor.clone() for tensor in captured]
+        for actual, expected in zip(replayed, step()):
+            torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-6)
+
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 class TestPackedCapacityAttentionCuda:
     """Attention without a position term on CUDA, bounded against dynamic."""
 
-    @pytest.mark.parametrize("dtype, tolerance", [(torch.float32, 1e-6), (torch.bfloat16, 2e-2)], ids=str)
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=str)
     @pytest.mark.parametrize("dropout_p", [0.0, 0.3, 1.0])
     @pytest.mark.parametrize("kind", ["self", "cross", "causal"])
-    def test_bounded_equals_dynamic(self, kind, dropout_p, dtype, tolerance):
+    def test_bounded_equals_dynamic(self, kind, dropout_p, dtype, monkeypatch):
         """Content rows and their gradients as without slack rows, slack rows and their gradients zero.
 
-        Float32 runs memory-efficient attention and FlexAttention, bfloat16 FlashAttention where it is installed.
+        Float32 runs memory-efficient attention and FlexAttention, bfloat16 FlashAttention.
+        With dropout 1 no kernel runs.
         """
+        flash_provider = packed_attention_module._flash_attention_varlen
+
+        def unwritten_slack_rows(q):
+            flash = flash_provider(q)
+            if flash is None:
+                return None
+
+            def call(q, k, v, cu_seqlens_q, *args, **kwargs):
+                out = flash(q, k, v, cu_seqlens_q, *args, **kwargs)
+                # FlashAttention leaves the rows past the content unwritten: any value may stand there
+                slack = torch.arange(out.shape[0], device=out.device) >= cu_seqlens_q[-1]
+                return torch.where(slack.view(-1, 1, 1), 7.0, out)
+
+            return call
+
+        monkeypatch.setattr(packed_attention_module, "_flash_attention_varlen", unwritten_slack_rows)
         query_lengths = torch.tensor([5, 0, 13, 3, 0], device="cuda")
         key_lengths = torch.tensor([9, 4, 0, 30, 0], device="cuda") if kind == "cross" else query_lengths
         query_rows, key_rows = int(query_lengths.sum()), int(key_lengths.sum())
@@ -504,8 +745,8 @@ class TestPackedCapacityAttentionCuda:
         actual, gradients = run(slack=6)
         assert actual.shape[0] == query_rows + 6
         assert torch.equal(actual[query_rows:], torch.zeros_like(actual[query_rows:]))
-        torch.testing.assert_close(actual[:query_rows], expected, atol=tolerance, rtol=tolerance)
+        torch.testing.assert_close(actual[:query_rows], expected, atol=1e-6, rtol=1e-6)
         for gradient, expected_gradient in zip(gradients, expected_gradients):
             rows = expected_gradient.shape[0]
             assert torch.equal(gradient[rows:], torch.zeros_like(gradient[rows:]))
-            torch.testing.assert_close(gradient[:rows], expected_gradient, atol=tolerance, rtol=tolerance)
+            torch.testing.assert_close(gradient[:rows], expected_gradient, atol=1e-6, rtol=1e-6)

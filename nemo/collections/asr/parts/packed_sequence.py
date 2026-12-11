@@ -56,6 +56,39 @@ class PackedCapacity:
         if self.utterances < 1 or self.samples < 1 or not 1 <= self.max_samples <= self.samples:
             raise ValueError(f"capacities must be positive with max_samples <= samples, got {self}.")
 
+    def check(self, lengths: Tensor, *, min_samples: int = 1) -> None:
+        """Raise unless a batch whose utterances have these sample counts fits the capacities.
+
+        The bounded forward checks nothing about its content, so the code that fills the buffers calls this,
+        on the host and outside any capture: it reads the lengths.
+
+        Args:
+            lengths: samples per utterance, shape ``(B,)`` in an integer dtype; zero marks an unused slot.
+            min_samples: the fewest samples of an utterance in use,
+                the caller's bound for an utterance that still gives an encoder frame.
+        """
+        if not isinstance(lengths, Tensor):
+            raise TypeError(f"lengths must be a tensor, got {type(lengths).__name__}.")
+        if isinstance(min_samples, bool) or not isinstance(min_samples, int):
+            raise TypeError(f"min_samples must be an int, got {type(min_samples).__name__}.")
+        if min_samples < 0:
+            raise ValueError(f"min_samples must not be negative, got {min_samples}.")
+        if lengths.ndim != 1 or lengths.dtype == torch.bool or lengths.is_floating_point() or lengths.is_complex():
+            raise ValueError(f"lengths must be integers of shape (B,), got {lengths.dtype} {tuple(lengths.shape)}.")
+        host_lengths = lengths.tolist()
+        if len(host_lengths) > self.utterances:
+            raise ValueError(f"{len(host_lengths)} utterances exceed the capacity of {self.utterances}.")
+        if host_lengths and (min(host_lengths) < 0 or max(host_lengths) > self.max_samples):
+            raise ValueError(
+                f"the utterances have {min(host_lengths)} to {max(host_lengths)} samples, "
+                f"outside [0, max_samples={self.max_samples}]."
+            )
+        if any(0 < length < min_samples for length in host_lengths):
+            shortest = min(length for length in host_lengths if length > 0)
+            raise ValueError(f"an utterance has {shortest} samples, fewer than min_samples={min_samples}.")
+        if sum(host_lengths) > self.samples:
+            raise ValueError(f"{sum(host_lengths)} samples exceed the capacity of {self.samples}.")
+
 
 @dataclass(frozen=True)
 class PackedEncoderActivations:
@@ -76,12 +109,12 @@ class PackedEncoderActivations:
         bounded: Capacity mode: ``data`` holds a fixed number of rows of which the first
             ``cu_seqlens[-1]`` are the valid tokens and the rest is slack, ``max_seqlen`` is an
             upper bound of the lengths and unused utterance slots have length zero.
-            Nothing about the batch is read on the host, so the batch can run under CUDA-graph
-            capture; per-utterance kernels read the lengths and never touch the slack rows,
+            The kernels read nothing about the batch on the host,
+            so a step that runs on kernels only can be captured as a CUDA graph;
+            per-utterance kernels read the lengths and never touch the slack rows,
             row-wise kernels compute on them and their consumers mask them.
-            The attention paths without a kernel for the batch read the utterance boundaries on the host:
-            the dense reference (CPU, float64) and memory-efficient attention
-            (no position term, where FlashAttention does not run).
+            The paths without a kernel read the host, as their docstrings say
+            (``packed_attention``, ``CTCLoss.forward_packed``, ``unpack_encoder_output``).
 
     The representation deliberately has an ASR-specific name rather than reusing
     :class:`torch.nn.utils.rnn.PackedSequence`: the latter stores sort/unsort metadata
@@ -300,6 +333,7 @@ def unpack_encoder_output(packed: PackedEncoderActivations, *, total_length: int
 
     ``total_length`` defaults to ``packed.max_seqlen``. A larger value is useful at
     legacy boundaries that must preserve an externally chosen padded width.
+    A bounded batch is read on the host, to leave its slack rows out.
     """
 
     if total_length is None:
@@ -508,8 +542,11 @@ def _validate_packed_encoder_activations(packed: PackedEncoderActivations) -> No
         raise ValueError("cu_seqlens must have exactly batch_size + 1 entries.")
     if packed.bounded:
         # no device read: the content is unknown on the host by design
-        if int(packed.max_seqlen) != packed.max_seqlen or packed.max_seqlen < 0:
-            raise ValueError(f"max_seqlen must be a non-negative bound, got {packed.max_seqlen}.")
+        max_seqlen = packed.max_seqlen
+        if not isinstance(max_seqlen, int) or isinstance(max_seqlen, bool):
+            raise TypeError(f"max_seqlen must be an int for a bounded batch, got {type(max_seqlen).__name__}.")
+        if not 0 <= max_seqlen <= torch.iinfo(torch.int32).max:
+            raise ValueError(f"max_seqlen must be a bound in [0, 2**31 - 1], got {max_seqlen}.")
         if isinstance(packed.padding_value, Tensor) and packed.padding_value.shape != (
             packed.batch_size,
             packed.data.shape[1],

@@ -949,6 +949,10 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         self._check_sequence_packed_support()
         cur_att_context_size = self._current_att_context_size()
         packed = self._packed_input(audio_signal, length, bypass_pre_encode)
+        if packed.bounded:
+            # the row-wise layers compute on the slack rows: zeroed by selection here,
+            # a non-finite value there cannot reach a parameter gradient
+            packed = packed.with_data(torch.where(packed.valid_rows().unsqueeze(1), packed.data, 0.0))
 
         if not bypass_pre_encode:
             if isinstance(_unwrap_checkpoint(self.pre_encode), nn.Linear):

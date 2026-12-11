@@ -112,6 +112,9 @@ class LhotseDataLoadingConfig:
     # Continue past unreadable, missing, or corrupted audio payloads. Disable for fail-fast diagnostics.
     # This is independent of skip_missing_manifest_entries, which only handles tar members absent from JSONL.
     fault_tolerant_audio_loading: bool = True
+    # Threads per dataloading process that read a batch's audio; 0 reads serially.
+    # Needs a dataset that uses LhotseAudioLoadingDatasetMixin.
+    audio_loading_threads: int = 0
     tarred_random_access: bool = False  # deprecated, replaced by: skip_missing_manifest_entries
     # 2. Batch size.
     #   a. Existing NeMo options.
@@ -334,6 +337,7 @@ class LhotseDataLoadingConfig:
     # that pack to every nested leaf.
     index_pack_root: Optional[str] = None
     # Bounded number of source descriptors shared by all readers in one pack.
+    # It does not bound the audio files that Lhotse opens to read the audio.
     index_pack_max_open_files: int = 32
     # Explicitly set on an owning input_cfg entry, normally relative to
     # index_pack_root. Declaring a pack is strict: missing packs are errors.
@@ -351,6 +355,9 @@ class LhotseDataLoadingConfig:
     # (DynamicBucketingSampler / DynamicCutSampler), this enables exact resume from the next batch
     # within the current epoch via the standard PyTorch state_dict / load_state_dict protocol.
     use_stateful_dataloader: bool = False
+    # Worker state capture interval in dataloader batches (None: every batch); larger values make resume slower.
+    # Requires use_stateful_dataloader=True.
+    snapshot_every_n_steps: Optional[int] = None
 
 
 def resolve_excluded_speaker_ids(excluded_speaker_ids):
@@ -398,6 +405,7 @@ def _build_dataloader(
     dp_rank: Optional[int] = None,
     dp_world_size: Optional[int] = None,
     dp_group: Optional[Any] = None,
+    snapshot_every_n_steps: Optional[int] = None,
     **kwargs,
 ) -> torch.utils.data.DataLoader:
     """
@@ -412,6 +420,12 @@ def _build_dataloader(
     state to every rank (which would corrupt per-shard partitioning — see
     the 2026-05-14 post-mortem). It also rejects a resume with a different ``num_workers``.
     """
+    if snapshot_every_n_steps is not None:
+        if not use_stateful_dataloader:
+            raise ValueError("snapshot_every_n_steps requires use_stateful_dataloader=True.")
+        if snapshot_every_n_steps < 1:
+            raise ValueError(f"snapshot_every_n_steps must be a positive integer (got {snapshot_every_n_steps}).")
+        kwargs["snapshot_every_n_steps"] = snapshot_every_n_steps
     if use_stateful_dataloader:
         return _PerRankStatefulDataLoader(
             dp_rank=dp_rank if dp_rank is not None else 0,
@@ -691,7 +705,9 @@ def get_lhotse_dataloader_from_single_config(
     """
     logging.info("We will be using a Lhotse DataLoader.")
     config = make_structured_with_schema_warnings(config)
-    dataset = configure_dataset_audio_loading(dataset, config.fault_tolerant_audio_loading)
+    dataset = configure_dataset_audio_loading(
+        dataset, config.fault_tolerant_audio_loading, threads=config.audio_loading_threads
+    )
     dataset = configure_dataset_checkpointed_rng(dataset, config.use_stateful_dataloader, rank=global_rank)
 
     # First, resolve the random seed in case a string value was provided.
@@ -728,6 +744,7 @@ def get_lhotse_dataloader_from_single_config(
         )
     dloader = _build_dataloader(
         use_stateful_dataloader=config.use_stateful_dataloader,
+        snapshot_every_n_steps=config.snapshot_every_n_steps,
         dp_rank=global_rank,
         dp_world_size=world_size,
         dp_group=dp_group,
@@ -785,7 +802,9 @@ def get_lhotse_dataloader_from_multi_config(
             "metadata_only",
             "force_finite",
             "use_stateful_dataloader",
+            "snapshot_every_n_steps",
             "fault_tolerant_audio_loading",
+            "audio_loading_threads",
             # Indexed dataloading flags must propagate too — otherwise a
             # top-level ``indexed: true`` / ``indexes_root: /tmp/idx`` on the
             # train_ds namespace silently fails to reach sub-configs, and the
@@ -811,7 +830,9 @@ def get_lhotse_dataloader_from_multi_config(
         )
 
     shared_opts = gather_shared_opts()
-    dataset = configure_dataset_audio_loading(dataset, shared_opts.fault_tolerant_audio_loading)
+    dataset = configure_dataset_audio_loading(
+        dataset, shared_opts.fault_tolerant_audio_loading, threads=shared_opts.audio_loading_threads
+    )
     dataset = configure_dataset_checkpointed_rng(dataset, shared_opts.use_stateful_dataloader, rank=global_rank)
     fix_random_seed(shared_opts.seed)
 
@@ -891,6 +912,7 @@ def get_lhotse_dataloader_from_multi_config(
         )
     dloader = _build_dataloader(
         use_stateful_dataloader=shared_opts.use_stateful_dataloader,
+        snapshot_every_n_steps=shared_opts.snapshot_every_n_steps,
         dp_rank=global_rank,
         dp_world_size=world_size,
         dp_group=dp_group,

@@ -1313,6 +1313,10 @@ resume:
 * ``num_workers`` and ``world_size`` must match between save and restore (a
   hard requirement of ``StatefulDataLoader``).
 
+``snapshot_every_n_steps`` (default: every batch) sets how often worker state is captured, in dataloader
+batches; resume replays the batches since the last capture, so results don't change, but a larger value
+makes resume slower.
+
 Every input, including ``noise_path``, must be indexed; otherwise the dataloader raises an error.
 
 Training resumes at exactly the next batch after the checkpoint. Lightning
@@ -1946,7 +1950,8 @@ options by what they control.
 
 **Inputs.** ``input_cfg``, ``manifest_filepath``,
 ``tarred_audio_filepaths``, ``cuts_path``, ``shar_path``,
-``skip_missing_manifest_entries``, ``fault_tolerant_audio_loading``.
+``skip_missing_manifest_entries``, ``fault_tolerant_audio_loading``,
+``audio_loading_threads``.
 
 The two failure policies are independent and loader-wide:
 
@@ -1959,6 +1964,9 @@ The two failure policies are independent and loader-wide:
   small number of corrupt files. Set it to ``false`` for fail-fast diagnostics.
   It also covers Parquet audio that fails to decode; malformed Parquet rows
   always raise.
+
+``audio_loading_threads`` (default ``0``) reads a batch's audio with N threads per dataloading process;
+it helps with random reads on network storage and raises CPU use.
 
 For example, strict manifest/tar alignment with fault-tolerant audio loading is
 the default. To tolerate filtered JSONL manifests while still failing on a bad
@@ -1987,7 +1995,7 @@ audio payload, configure:
 ``sampler_weights``.
 
 **Indexed / resumable.** ``indexed``, ``use_stateful_dataloader``,
-``indexes_root``, ``index_pack_root``, ``index_pack``,
+``snapshot_every_n_steps``, ``indexes_root``, ``index_pack_root``, ``index_pack``,
 ``index_pack_max_open_files``. See :ref:`indexed-resumable-dataloading` and
 :ref:`lhotse-indexes-root`.
 

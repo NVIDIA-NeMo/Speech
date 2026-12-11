@@ -624,15 +624,15 @@ class ConformerConvolution(nn.Module):
         Returns:
             The module output, shape ``(T_total, d_model)``.
         """
+        reason = self.sequence_packed_unsupported_reason()
+        if reason is not None:
+            raise NotImplementedError(reason)
         x = self._apply_pointwise(x, self.pointwise_conv1)
         if self.pointwise_activation == 'glu_':
             x = nn.functional.glu(x, dim=-1)
         else:
             x = self.pointwise_activation(x)
 
-        reason = self.sequence_packed_unsupported_reason()
-        if reason is not None:
-            raise NotImplementedError(reason)
         kernel_available = context is not None and packed_depthwise_conv_kernel_available(x)
         if x.shape[0] == 0:
             # no frame to convolve, and a batch without utterances has a layout without slots,
@@ -710,7 +710,8 @@ class ConformerConvolution(nn.Module):
         if isinstance(conv, CausalConv1D) and (conv._left_padding < 0 or conv._right_padding < 0):
             return (
                 f"ConformerConvolution has no sequence-packed form for a depthwise_conv with negative padding "
-                f"({conv._left_padding}, {conv._right_padding})."
+                f"(left {conv._left_padding}, right {conv._right_padding}; "
+                f"the conv_context_size of the stock block): {conv!r}."
             )
         return None
 

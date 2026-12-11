@@ -224,10 +224,12 @@ Every batch must have the same shapes, and the model provides the tensor part of
             return {"loss": loss, "log": logs}
 
     callback = CUDAGraphCallback(capture_iteration=12, compile_step="torch_compile")
+    # replaces the callbacks of cfg.trainer
     trainer = pl.Trainer(**{**cfg.trainer, "callbacks": [callback]})
 
 Limitations:
 
+- The option needs PyTorch 2.9 or newer and a model with automatic optimization.
 - Anything in ``training_loss`` that ``torch.compile`` cannot put into one graph raises,
   for example ``torch.nn.functional.ctc_loss``.
 - A call of a NeMo module with ``@typecheck`` has to pass every argument of its ``forward``,

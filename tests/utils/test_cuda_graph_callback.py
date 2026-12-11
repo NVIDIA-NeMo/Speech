@@ -252,17 +252,24 @@ class _ScaledModel(_LossModel):
 
 
 class _Float32OperationModel(_LossModel):
-    """A float32 matrix product inside ``training_loss``, as norms and losses run under autocast."""
+    """A float32 matrix product in an autocast-disabled block of ``training_loss``."""
 
     def training_loss(self, batch):
         features, targets = batch
         with torch.autocast("cuda", enabled=False):
-            outputs = self.net(features) @ self.net[-1].weight
+            weight = self.net[-1].weight
+            outputs = self.net(features) @ weight @ weight.T
         return F.mse_loss(outputs, targets), {}
 
 
 class _NoLossModel(_LossModel):
     training_loss = ModelPT.training_loss
+
+
+class _ManualOptimizationModel(_LossModel):
+    def __init__(self):
+        super().__init__()
+        self.automatic_optimization = False
 
 
 class _FailingStepsModel(_LossModel):
@@ -278,7 +285,7 @@ class _FailingStepsModel(_LossModel):
         return output
 
 
-def _fit(model: ModelPT, compile_step: str | None, same_batches: bool = False) -> None:
+def _fit(model: ModelPT, compile_step: str | None, same_batches: bool = False, precision: str = "32-true") -> None:
     """Train for ``STEPS`` iterations on one GPU; with ``compile_step`` the last ones replay the captured graph."""
     generator = torch.Generator().manual_seed(0)
     features, targets = torch.randn(STEPS * 4, 7, generator=generator), torch.randn(STEPS * 4, 3, generator=generator)
@@ -289,6 +296,7 @@ def _fit(model: ModelPT, compile_step: str | None, same_batches: bool = False) -
         accelerator="gpu",
         devices=1,
         max_steps=STEPS,
+        precision=precision,
         callbacks=callbacks,
         logger=False,
         enable_checkpointing=False,
@@ -302,6 +310,9 @@ def _fit(model: ModelPT, compile_step: str | None, same_batches: bool = False) -
         torch._dynamo.reset()
 
 
+@pytest.mark.skipif(
+    not hasattr(torch._functorch.config, "backward_pass_autocast"), reason="compile_step needs PyTorch 2.9 or newer"
+)
 class TestCUDAGraphCallbackCompiledStep:
     @pytest.mark.unit
     @pytest.mark.parametrize(
@@ -317,14 +328,23 @@ class TestCUDAGraphCallbackCompiledStep:
             CUDAGraphCallback(**kwargs)
 
     @pytest.mark.unit
+    def test_torch_without_the_backward_autocast_setting_raises_at_construction(self, monkeypatch):
+        monkeypatch.setenv("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
+        monkeypatch.setattr(torch._functorch, "config", SimpleNamespace())
+        with pytest.raises(RuntimeError, match="needs PyTorch 2.9 or newer"):
+            CUDAGraphCallback(CAPTURE_ITERATION, compile_step="torch_compile")
+        CUDAGraphCallback(CAPTURE_ITERATION)
+
+    @pytest.mark.unit
     @pytest.mark.parametrize(
         "module, error, message",
         [
             (_Module, TypeError, "_Module is not a ModelPT"),
             (_NoLossModel, NotImplementedError, "_NoLossModel does not implement training_loss"),
+            (_ManualOptimizationModel, NotImplementedError, "_ManualOptimizationModel optimizes manually"),
         ],
     )
-    def test_module_without_training_loss_raises_before_patching(self, monkeypatch, module, error, message):
+    def test_unsupported_module_raises_before_patching(self, monkeypatch, module, error, message):
         monkeypatch.setenv("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
         original = torch.autocast.__init__
         callback = CUDAGraphCallback(CAPTURE_ITERATION, compile_step="torch_compile")
@@ -439,7 +459,7 @@ class TestCUDAGraphCallbackCompiledStep:
         """Under mixed precision the backward of a float32 operation stays in float32."""
         torch.manual_seed(0)
         model = _Float32OperationModel().cuda()
-        batch = (torch.randn(4, 7, device="cuda"), torch.randn(4, 13, device="cuda"))
+        batch = (torch.randn(4, 7, device="cuda"), torch.randn(4, 3, device="cuda"))
         with torch.autocast("cuda", dtype=dtype):
             loss, _ = model.training_loss(batch)
         gradients = torch.autograd.grad(loss, list(model.parameters()))
@@ -467,6 +487,18 @@ class TestCUDAGraphCallbackCompiledStep:
         for parameter, reference in zip(compiled.parameters(), eager.parameters()):
             torch.testing.assert_close(parameter, reference, rtol=1e-4, atol=1e-6)
         assert compiled.training_loss.__func__ is _LossModel.training_loss
+
+    @pytest.mark.run_only_on('GPU')
+    def test_captured_compiled_step_trains_as_the_eager_step_under_mixed_precision(self):
+        """Lightning runs the backward outside of its autocast scope; so does the compiled step."""
+        torch.manual_seed(0)
+        eager = _Float32OperationModel()
+        compiled = _Float32OperationModel()
+        compiled.load_state_dict(eager.state_dict())
+        _fit(eager, None, precision="bf16-mixed")
+        _fit(compiled, "torch_compile", precision="bf16-mixed")
+        for parameter, reference in zip(compiled.parameters(), eager.parameters()):
+            assert (parameter - reference).norm() <= 1e-5 * reference.norm()
 
     @pytest.mark.run_only_on('GPU')
     def test_replays_of_the_captured_compiled_step_draw_new_dropout_masks(self):

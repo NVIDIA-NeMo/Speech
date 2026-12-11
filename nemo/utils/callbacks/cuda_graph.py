@@ -326,7 +326,7 @@ class CUDAGraphCallback(Callback):
             at least 12. -1 disables the callback.
         compile_step: ``"torch_compile"`` runs the model's ``training_loss`` through ``torch.compile`` as one graph,
             so the captured graph holds the compiled forward and backward (see ``ModelPT.training_loss``).
-            A graph break raises. Needs ``capture_iteration``.
+            A graph break raises. Needs ``capture_iteration``, PyTorch 2.9 or newer and automatic optimization.
     """
 
     def __init__(self, capture_iteration: int = -1, compile_step: Optional[str] = None):
@@ -336,6 +336,9 @@ class CUDAGraphCallback(Callback):
             raise ValueError(f"compile_step must be None or one of {COMPILE_STEP_MODES}, got {compile_step!r}")
         if compile_step is not None and capture_iteration < 0:
             raise ValueError(f"compile_step={compile_step!r} needs a capture_iteration, got {capture_iteration}")
+        # PyTorch 2.9 added the setting that keeps the compiled backward out of the forward's autocast
+        if compile_step is not None and not hasattr(torch._functorch.config, "backward_pass_autocast"):
+            raise RuntimeError(f"compile_step={compile_step!r} needs PyTorch 2.9 or newer, got {torch.__version__}")
 
         # Required by CUDA graph with DDP
         # Ref: https://pytorch.org/docs/stable/notes/cuda.html#usage-with-distributeddataparallel
@@ -362,6 +365,12 @@ class CUDAGraphCallback(Callback):
                 raise NotImplementedError(
                     f"compile_step={self.state.compile_step!r} is set, "
                     f"but {type(pl_module).__name__} does not implement training_loss"
+                )
+            # a manual backward runs inside the training step: under its autocast, and never captured
+            if not pl_module.automatic_optimization:
+                raise NotImplementedError(
+                    f"compile_step={self.state.compile_step!r} needs automatic optimization, "
+                    f"but {type(pl_module).__name__} optimizes manually"
                 )
 
         # Hack to avoid CUDA graph issue with AMP, PyTorch Lightning doesn't support

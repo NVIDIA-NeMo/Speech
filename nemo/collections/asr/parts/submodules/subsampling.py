@@ -1411,7 +1411,7 @@ class _TiledWindowMaximum(torch.autograd.Function):
         windows, out = ctx.saved_tensors
         out, d_out = out[:, :, :, None, :, None], d_out[:, :, :, None, :, None]
         # a NaN is the maximum of its window and equals nothing
-        is_max = (windows == out) | ((out != out) & (windows != windows))
+        is_max = (windows == out) | (torch.isnan(out) & torch.isnan(windows))
         flat = is_max.permute(0, 1, 2, 4, 3, 5).flatten(4)  # the values of a window on one axis
         # in the smallest integer: the count has the size of the unpooled input
         count = flat.cumsum(-1, dtype=torch.uint8 if flat.shape[-1] < 256 else torch.int32)

@@ -140,6 +140,21 @@ def model(cuda_default_device, tmp_path_factory, test_data_dir):
     return model
 
 
+@pytest.mark.gpu
+def test_salm_asr_decoder_reads_init_from_checkpoint(model, tmp_path):
+    """`model.init_from_checkpoint` (the documented key) is loaded, so a missing checkpoint fails instead of training from the pretrained LLM silently."""
+    cfg = {**model.cfg, "pretrained_weights": False, "init_from_checkpoint": str(tmp_path / "missing.ckpt")}
+    with pytest.raises(FileNotFoundError):
+        SALMWithAsrDecoder(cfg)
+
+
+def test_salm_asr_decoder_rejects_both_init_sources(model, tmp_path):
+    """The two initialization keys load at different points of the constructor; naming both is a configuration error."""
+    cfg = {**model.cfg, "init_from_path": str(tmp_path), "init_from_checkpoint": str(tmp_path / "x.ckpt")}
+    with pytest.raises(ValueError, match="init_from_path"):
+        SALMWithAsrDecoder(cfg)
+
+
 @pytest.fixture(scope="module")
 def dataset(model):
     return SALMDataset(model.tokenizer)

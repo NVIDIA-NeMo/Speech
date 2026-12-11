@@ -158,7 +158,8 @@ class TranscriptionConfig:
         None  # Sets the att_context_size for the models which support multiple lookaheads
     )
 
-    compare_vs_offline: bool = False  #  Whether to compare the output of the model with the offline mode.
+    # Whether to compare the output of the model with the offline mode. Unified models use their offline view.
+    compare_vs_offline: bool = False
 
     # Set `cuda` to int to define CUDA device. If 'None', will look for CUDA
     # device anyway, and do inference on CPU only if CUDA device is not found.
@@ -193,9 +194,9 @@ class TranscriptionConfig:
     # use_cer: bool = False
     debug_mode: bool = False  # Whether to print more detail in the output.
 
-    # Language-ID prompt for prompt-conditioned models (e.g. EncDecRNNTBPEModelWithPrompt).
-    # Set to a language key from the model's prompt_dictionary (e.g. "en-US", "auto").
-    # Ignored for models without prompt support.
+    # Language prompt for language-conditioned models (e.g. EncDecRNNTBPEModelWithPrompt, EncDecUnifiedRNNTBPEModel),
+    # e.g. "en-US", "de" or "auto". None selects "auto". Models without a language prompt ignore it; a unified
+    # model without language conditioning rejects any value other than None.
     target_lang: Optional[str] = None
     # whether to strip the language tags from the transcriptions
     # Ignored for model without prompt support
@@ -218,6 +219,21 @@ def extract_transcriptions(hyps):
     return transcriptions
 
 
+def offline_view_transcribe(asr_model, processed_signal, processed_signal_length):
+    """Decode whole utterances with a unified model's offline view (full attention, normalized features)."""
+    previous_mode = asr_model.inference_mode
+    asr_model.set_inference_mode('offline')
+    try:
+        encoded, encoded_len = asr_model(
+            processed_signal=processed_signal, processed_signal_length=processed_signal_length
+        )
+    finally:
+        asr_model.set_inference_mode(previous_mode)
+    return asr_model.decoding.rnnt_decoder_predictions_tensor(
+        encoder_output=encoded, encoded_lengths=encoded_len, return_hypotheses=True
+    )
+
+
 def calc_drop_extra_pre_encoded(asr_model, step_num, pad_and_drop_preencoded):
     # for the first step there is no need to drop any tokens after the downsampling as no caching is being used
     if step_num == 0 and not pad_and_drop_preencoded:
@@ -235,13 +251,19 @@ def perform_streaming(
     pad_and_drop_preencoded=False,
 ):
     batch_size = len(streaming_buffer.streams_length)
+    has_offline_view = hasattr(asr_model, 'set_inference_mode')
     if compare_vs_offline:
         # would pass the whole audio at once through the model like offline mode in order to compare the results with the stremaing mode
         # the output of the model in the offline and streaming mode should be exactly the same
         with torch.inference_mode():
             processed_signal, processed_signal_length = streaming_buffer.get_all_audios()
             processed_signal = processed_signal.to(compute_dtype)
-            with torch.no_grad():
+            if has_offline_view:
+                # Unified models decode offline with their own view (normalized features, full attention),
+                # so the two outputs are expected to differ.
+                pred_out_offline = None
+                transcribed_texts = offline_view_transcribe(asr_model, processed_signal, processed_signal_length)
+            else:
                 (
                     pred_out_offline,
                     transcribed_texts,
@@ -298,7 +320,7 @@ def perform_streaming(
     final_streaming_tran = extract_transcriptions(transcribed_texts)
     logging.info(f"Final streaming transcriptions: {final_streaming_tran}")
 
-    if compare_vs_offline:
+    if compare_vs_offline and not has_offline_view:
         # calculates and report the differences between the predictions of the model in offline mode vs streaming mode
         # Normally they should be exactly the same predictions for streaming models
         pred_out_stream_cat = torch.cat(pred_out_stream)
@@ -380,14 +402,20 @@ def main(cfg: TranscriptionConfig):
         else:
             asr_model.change_decoding_strategy(cfg.ctc_decoding)
 
-    # Set language-ID prompt for prompt-conditioned models
-    if hasattr(asr_model, 'set_inference_prompt'):
-        lang = cfg.target_lang if cfg.target_lang is not None else "auto"
-        asr_model.set_inference_prompt(lang)
+    # Set the language prompt of language-conditioned models; None selects the language-agnostic "auto" prompt
+    if hasattr(asr_model, 'set_inference_language_prompt'):
+        asr_model.set_inference_language_prompt(cfg.target_lang)
         asr_model.decoding.set_strip_lang_tags(cfg.strip_lang_tags, lang_tag_pattern=cfg.lang_tag_pattern)
 
     asr_model = asr_model.to(device=device, dtype=compute_dtype)
     asr_model.eval()
+
+    if cfg.compare_vs_offline and hasattr(asr_model, 'set_inference_mode'):
+        logging.warning(
+            "compare_vs_offline with a unified model reports its offline view: full attention over the whole "
+            "utterance on normalized features, not the streaming view run on the whole audio. Its outputs are "
+            "expected to differ from streaming. For offline inference, prefer transcribe() or transcribe_speech.py."
+        )
 
     # chunk_size is set automatically for models trained for streaming. For models trained for offline mode with full context, we need to pass the chunk_size explicitly.
     if cfg.chunk_size > 0:

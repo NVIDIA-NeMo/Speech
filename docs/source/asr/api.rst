@@ -35,6 +35,11 @@ Model Classes
     :members: transcribe, set_inference_prompt, initialize_prompt_feature, change_vocabulary, setup_training_data, setup_optimization, setup_validation_data, setup_test_data, register_artifact
 
 
+.. autoclass:: nemo.collections.asr.models.EncDecUnifiedRNNTBPEModel
+    :show-inheritance:
+    :members: transcribe, forward, set_inference_mode, inference_mode, set_inference_language_prompt, language_to_id, change_vocabulary, setup_training_data, setup_optimization, setup_validation_data, setup_test_data, register_artifact
+
+
 .. autoclass:: nemo.collections.asr.models.EncDecMultiTalkerRNNTBPEModel
     :show-inheritance:
     :members: transcribe, change_vocabulary, setup_training_data, setup_optimization, setup_validation_data, setup_test_data, register_artifact
@@ -214,6 +219,14 @@ Mixins
     :members:
 
 .. autoclass:: nemo.collections.asr.parts.mixins.interctc_mixin.InterCTCMixin
+    :show-inheritance:
+    :members:
+
+.. autoclass:: nemo.collections.asr.parts.mixins.language_conditioning.LanguageConditioningMixin
+    :show-inheritance:
+    :members:
+
+.. autoclass:: nemo.collections.asr.parts.mixins.language_conditioned_model.LanguageConditionedModelMixin
     :show-inheritance:
     :members:
 

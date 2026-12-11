@@ -445,10 +445,20 @@ class TestConformerConvolutionNormMaskPadding:
         default_packed = default_encoder.forward_sequence_packed(features, lengths)
         assert not torch.allclose(default_packed.data, _valid_frames(default_out, padded_lengths))
 
+    @pytest.fixture
+    def float32_arithmetic(self):
+        """TF32 off, which another test of the process may have left on: the float32 bounds are those of float32."""
+        cudnn, matmul = torch.backends.cudnn.allow_tf32, torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cudnn.allow_tf32 = False
+        torch.backends.cuda.matmul.allow_tf32 = False
+        yield
+        torch.backends.cudnn.allow_tf32 = cudnn
+        torch.backends.cuda.matmul.allow_tf32 = matmul
+
     @pytest.mark.unit
     @pytest.mark.gpu
     @pytest.mark.skipif(not (torch.cuda.is_available() and TRITON_AVAILABLE), reason="requires CUDA and Triton")
-    def test_encoder_training_matches_packed_through_the_kernel_on_cuda(self, monkeypatch):
+    def test_encoder_training_matches_packed_through_the_kernel_on_cuda(self, monkeypatch, float32_arithmetic):
         torch.manual_seed(3)
         padded_encoder = _packed_encoder(conv_norm_mask_padding=True).cuda().train()
         packed_encoder = copy.deepcopy(padded_encoder)

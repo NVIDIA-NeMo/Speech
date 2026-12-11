@@ -110,6 +110,8 @@ class StreamingConfig:
     phoneme_input_type: str
     phoneme_sampling_method: str
     dummy_context_embedding_unconditional: Optional[torch.Tensor]
+    phoneme_temperature: Optional[float] = None
+    phoneme_topk: Optional[int] = None
 
 
 @dataclass
@@ -159,6 +161,7 @@ class StreamingState:
     gt_phoneme_lens: Optional[torch.Tensor] = None  # (B,) lengths after stacking
     gt_audio_embeddings: Optional[torch.Tensor] = None  # (B, T', E) pre-computed GT audio embeddings
     gt_audio_lens: Optional[torch.Tensor] = None  # (B,) lengths after stacking
+    gt_audio_codes_target: Optional[torch.Tensor] = None  # (B, T', C*S) GT target codes for predictor cache parity
     acoustic_codes_predictor_cache: Optional[List] = None
 
 
@@ -308,6 +311,9 @@ class NemotronTTSBase(ModelPT):
         self.text_conditioning_tokenizer_name = cfg.get('text_conditioning_tokenizer_name', None)
         if self.text_conditioning_tokenizer_name is None:
             self.text_conditioning_tokenizer_name = list(cfg.text_tokenizers.keys())[0]
+
+        # Decode generated waveforms in smaller sub-batches when requested to lower codec activation peak memory.
+        self.codec_decode_batch_size = max(int(cfg.get('codec_decode_batch_size', 0)), 0)
 
         self.cfg_unconditional_prob = cfg.get('cfg_unconditional_prob', 0.0)
 
@@ -711,6 +717,11 @@ class NemotronTTSBase(ModelPT):
                     num_codebooks=C,
                 )  # (B, C*S, T)
 
+            if T > 0:
+                profile_audio_stacked = profile_audio_stacked.clone()
+                profile_audio_stacked[:, :, 0] = (
+                    self.audio_bos_id if state.last_audio_codes is None else state.last_audio_codes
+                )
             audio_emb = self.embed_audio_tokens(profile_audio_stacked)
 
             # Match training channel sum: text + audio profile-token/silence input.
@@ -863,6 +874,30 @@ class NemotronTTSBase(ModelPT):
             codes_len = torch.where(codes_len < min_len, torch.ones_like(codes_len) * min_len, codes_len)
             codes = codes[:, :, : codes_len.max()]
         return codes, codes_len
+
+    def _codes_to_audio_in_sub_batches(
+        self, codes: torch.Tensor, codes_len: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Decode codes to audio in sub-batches of at most ``codec_decode_batch_size`` items."""
+        batch_size = codes.size(0)
+        sub_batch_size = self.codec_decode_batch_size
+        if sub_batch_size <= 0 or sub_batch_size >= batch_size:
+            audio, audio_len, _ = self._codec_helper.codes_to_audio(codes, codes_len)
+            return audio, audio_len
+
+        sub_batch_audio = []
+        sub_batch_audio_len = []
+        for start in range(0, batch_size, sub_batch_size):
+            end = min(start + sub_batch_size, batch_size)
+            audio, audio_len, _ = self._codec_helper.codes_to_audio(codes[start:end], codes_len[start:end])
+            sub_batch_audio.append(audio)
+            sub_batch_audio_len.append(audio_len)
+
+        max_audio_len = max(audio.size(1) for audio in sub_batch_audio)
+        audio = torch.cat(
+            [torch.nn.functional.pad(audio, (0, max_audio_len - audio.size(1))) for audio in sub_batch_audio], dim=0
+        )
+        return audio, torch.cat(sub_batch_audio_len, dim=0)
 
     def embed_audio_tokens(self, audio_tokens, codebook_indices=None):
         # audio_tokens: (B, C, T')
@@ -1170,12 +1205,14 @@ class NemotronTTSBase(ModelPT):
             # Replace NaN/inf then clamp to prevent extreme values causing NaN in softmax
             codebook_logits = torch.nan_to_num(codebook_logits, nan=0.0, posinf=100.0, neginf=-100.0)
             codebook_logits = codebook_logits.clamp(min=-100.0, max=100.0)
-            codebook_logits_topk = torch.topk(codebook_logits, topk, dim=-1)[0]  # (B, topk)
-            indices_to_remove = codebook_logits < codebook_logits_topk[:, -1].unsqueeze(
-                -1
-            )  # (B, num_tokens_per_codebook)
-            codebook_logits_rescored = codebook_logits.clone()
-            codebook_logits_rescored[indices_to_remove] = float('-inf')
+            if topk is not None and 0 < topk < self.phoneme_vocab_size:
+                codebook_logits_topk = torch.topk(codebook_logits, topk, dim=-1)[0]  # (B, topk)
+                indices_to_remove = codebook_logits < codebook_logits_topk[:, -1].unsqueeze(
+                    -1
+                )  # (B, num_tokens_per_codebook)
+                codebook_logits_rescored = codebook_logits.masked_fill(indices_to_remove, float('-inf'))
+            else:
+                codebook_logits_rescored = codebook_logits
 
             if temperature <= 0.0:
                 # Argmax sampling for deterministic output
@@ -1512,6 +1549,8 @@ class NemotronTTSBase(ModelPT):
         use_inference_mode: bool = True,
         precomputed_context_audio_embedding: Optional[torch.Tensor] = None,
         precomputed_context_audio_embedding_lens: Optional[torch.Tensor] = None,
+        phoneme_temperature: Optional[float] = None,
+        phoneme_topk: Optional[int] = None,
     ) -> StreamingState:
         """
         Initialize streaming TTS inference state.
@@ -1659,6 +1698,8 @@ class NemotronTTSBase(ModelPT):
                 cfg_scale=cfg_scale,
                 temperature=temperature,
                 topk=topk,
+                phoneme_temperature=temperature if phoneme_temperature is None else phoneme_temperature,
+                phoneme_topk=topk if phoneme_topk is None else phoneme_topk,
                 phoneme_input_type=phoneme_input_type,
                 phoneme_sampling_method=phoneme_sampling_method,
                 dummy_context_embedding_unconditional=dummy_context_embedding_unconditional,
@@ -1760,6 +1801,7 @@ class NemotronTTSBase(ModelPT):
                 text_tokens,
                 force_dropout_text,
                 user_audio_channel_embedding=user_audio_channel_embedding,
+                prefill_like_step=prefill_like_step,
             )
 
             # Phase 2: Transformer forward pass
@@ -1836,7 +1878,7 @@ class NemotronTTSBase(ModelPT):
                         )
 
                 state.phoneme_steps += needs_phoneme.long()
-                state.audio_steps += needs_audio.long()
+                state.audio_steps += (~needs_context).long()
 
                 # Match training: the input slot that predicts the first agent frame after
                 # a user/non-agent region should receive the learned user-speaking-end token.
@@ -1872,6 +1914,7 @@ class NemotronTTSBase(ModelPT):
         text_tokens: Optional[torch.Tensor],
         force_dropout_text: bool,
         user_audio_channel_embedding: Optional[torch.Tensor] = None,
+        prefill_like_step: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Build the input embedding for one streaming step.
@@ -1992,8 +2035,10 @@ class NemotronTTSBase(ModelPT):
                 next_input = next_input + phoneme_emb
 
         # --- Audio embedding for audio phase items ---
+        # Profile warmup consumes the previous audio input without predicting agent speech.
+        needs_audio_input = needs_audio | ((~needs_context) if prefill_like_step else False)
         audio_emb = None
-        if needs_audio.any():
+        if needs_audio_input.any():
             audio_emb = torch.zeros(batch_size, 1, self.cfg.embedding_dim, device=device)
 
             if state.gt_audio_embeddings is not None:
@@ -2002,11 +2047,13 @@ class NemotronTTSBase(ModelPT):
                 gt_emb = state.gt_audio_embeddings[torch.arange(batch_size, device=device), positions, :].unsqueeze(
                     1
                 )  # (B, 1, E)
-                audio_mask = (needs_audio & within_gt_len).view(batch_size, 1, 1).float()
+                audio_mask = (needs_audio_input & within_gt_len).view(batch_size, 1, 1).float()
                 audio_emb = audio_emb + gt_emb * audio_mask
             else:
                 first_audio_step = needs_audio & (state.audio_steps == 0)
-                has_last_audio = needs_audio & ~first_audio_step & (state.last_audio_codes is not None)
+                if prefill_like_step:
+                    first_audio_step = needs_audio_input & (state.last_audio_codes is None)
+                has_last_audio = needs_audio_input & ~first_audio_step & (state.last_audio_codes is not None)
 
                 if first_audio_step.any():
                     audio_bos = torch.full(
@@ -2044,8 +2091,8 @@ class NemotronTTSBase(ModelPT):
                 context_mask * next_input_unconditional_context + (1 - context_mask) * next_input_unconditional_zeros
             )
 
-            if needs_audio.any():
-                audio_mask = needs_audio.view(batch_size, 1, 1).float()
+            if audio_emb is not None:
+                audio_mask = needs_audio_input.view(batch_size, 1, 1).float()
                 next_input_unconditional = next_input_unconditional * (1 - audio_mask) + audio_emb * audio_mask
 
             next_input = torch.cat([next_input, next_input_unconditional], dim=0)
@@ -2127,9 +2174,25 @@ class NemotronTTSBase(ModelPT):
                     state.audio_prediction_start_idx,
                 )
 
-            audio_codes_next_stacked, all_codes_next_argmax = self._predict_audio_codes(
-                state, needs_audio=needs_audio
-            )  # (B, C*S)
+            if state.gt_audio_embeddings is not None and state.gt_audio_codes_target is not None:
+                step_pos = (state.audio_steps - needs_audio.long()).clamp(
+                    min=0, max=state.gt_audio_codes_target.size(1) - 1
+                )
+                within_gt_len = (state.audio_steps - needs_audio.long()) < state.gt_audio_lens
+                valid_gt = needs_audio & within_gt_len
+                gt_step_codes = state.gt_audio_codes_target[torch.arange(batch_size, device=device), step_pos]
+                gt_step_codes = torch.where(
+                    valid_gt.unsqueeze(-1),
+                    gt_step_codes,
+                    torch.full_like(gt_step_codes, self.mask_token_id),
+                )
+                self._advance_acoustic_codes_predictor_with_codes(state, gt_step_codes.unsqueeze(1))
+                audio_codes_next_stacked = gt_step_codes
+                all_codes_next_argmax = gt_step_codes
+            else:
+                audio_codes_next_stacked, all_codes_next_argmax = self._predict_audio_codes(
+                    state, needs_audio=needs_audio
+                )  # (B, C*S)
 
             S = self.frame_stacking_factor
             C = self.num_audio_codebooks
@@ -2196,7 +2259,13 @@ class NemotronTTSBase(ModelPT):
             pred_phoneme_tokens = self.sample_codes_from_logits_phoneme(all_code_logits_t_phoneme, temperature=0.0)
         else:
             pred_phoneme_tokens = self.sample_codes_from_logits_phoneme(
-                all_code_logits_t_phoneme, temperature=state.config.temperature, topk=state.config.topk
+                all_code_logits_t_phoneme,
+                temperature=(
+                    state.config.temperature
+                    if state.config.phoneme_temperature is None
+                    else state.config.phoneme_temperature
+                ),
+                topk=state.config.topk if state.config.phoneme_topk is None else state.config.phoneme_topk,
             )
 
         # In prediction mode, low-confidence phoneme steps are replaced with UNK across
@@ -2224,6 +2293,20 @@ class NemotronTTSBase(ModelPT):
         self.acoustic_codes_predictor.advance(
             state.last_hidden[:, -frames:, :],
             cache=state.acoustic_codes_predictor_cache,
+        )
+
+    def _advance_acoustic_codes_predictor_with_codes(
+        self, state: StreamingState, target_codes: torch.Tensor
+    ) -> None:
+        """Populate predictor caches with ground-truth target codes for teacher-forced prefix frames."""
+        if state.acoustic_codes_predictor_cache is None:
+            return
+        frames = target_codes.size(1)
+        self.acoustic_codes_predictor.advance_with_codes(
+            state.last_hidden[:, -frames:, :],
+            target_codes=target_codes,
+            cache=state.acoustic_codes_predictor_cache,
+            use_cfg=state.config.use_cfg,
         )
 
     def _predict_audio_codes(
@@ -2344,7 +2427,7 @@ class NemotronTTSBase(ModelPT):
             predicted_codes, predicted_codes_lens = self._prepare_codes_for_decode(
                 predicted_codes, predicted_codes_lens
             )
-            audio, audio_len, decoded_codes = self._codec_helper.codes_to_audio(
+            audio, audio_len = self._codes_to_audio_in_sub_batches(
                 predicted_codes,
                 predicted_codes_lens,
             )
@@ -2371,6 +2454,8 @@ class NemotronTTSBase(ModelPT):
         force_dropout_text: bool = False,
         use_teacher_forced: bool = False,
         use_inference_mode: bool = True,
+        phoneme_temperature: Optional[float] = None,
+        phoneme_topk: Optional[int] = None,
         **kwargs,
     ) -> InferBatchOutput:
         """
@@ -2502,6 +2587,8 @@ class NemotronTTSBase(ModelPT):
                 cfg_scale=cfg_scale,
                 temperature=temperature,
                 topk=topk,
+                phoneme_temperature=phoneme_temperature,
+                phoneme_topk=phoneme_topk,
                 phoneme_input_type=phoneme_input_type,
                 phoneme_sampling_method=phoneme_sampling_method,
                 gt_phoneme_tokens=gt_phoneme_tokens,

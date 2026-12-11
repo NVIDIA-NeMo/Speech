@@ -16,7 +16,7 @@ import json
 import os
 import random
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import soundfile as sf
@@ -98,6 +98,10 @@ class ProcessBatchOutput:
     context_audio_codes: torch.Tensor
     context_audio_codes_lens: torch.Tensor
     selected_training_mode: Optional[str]
+    transformer_hidden_states: Optional[torch.Tensor] = None
+    combined_channel_lens: Optional[torch.Tensor] = None
+    predictor_targets: Optional[torch.Tensor] = None
+    predictor_loss_mask: Optional[torch.Tensor] = None
 
 
 class NemotronTTSModel(NemotronTTSBase):
@@ -169,13 +173,14 @@ class NemotronTTSModel(NemotronTTSBase):
 
         # UTMOSv2 naturalness scoring for validation (optional)
         self.use_utmos = cfg.get('use_utmos', False)
+        self.utmos_device = cfg.get('utmos_device', 'cpu')
         if self.use_utmos:
             assert HAVE_UTMOSV2, (
                 "UTMOSv2 is required for UTMOS scoring but is not installed. "
                 "Install it with: pip install git+https://github.com/sarulab-speech/UTMOSv2.git@v1.2.1"
             )
-            self._utmos_calculator = UTMOSv2Calculator(device='cpu')
-            logging.info("UTMOSv2 calculator initialized for validation naturalness scoring")
+            self._utmos_calculator = UTMOSv2Calculator(device=self.utmos_device)
+            logging.info(f"UTMOSv2 calculator initialized on {self.utmos_device} for naturalness scoring")
 
     def _get_state_dict_keys_to_exclude(self):
         return super()._get_state_dict_keys_to_exclude() + [
@@ -640,6 +645,7 @@ class NemotronTTSModel(NemotronTTSBase):
         speech_eos_mask: Optional[torch.Tensor] = None,
         agent_mask: Optional[torch.Tensor] = None,
         dropout_audio_conditioning: bool = False,
+        audio_codes_are_stacked: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         """Prepare the delayed autoregressive audio channel and its targets.
 
@@ -677,30 +683,35 @@ class NemotronTTSModel(NemotronTTSBase):
         batch_size = audio_codes.size(0)
         device = audio_codes.device
 
-        # Apply codec conversion if configured
-        if self._codec_converter is not None:
-            audio_codes = self._codec_converter.convert_original_to_new(
-                audio_tokens=audio_codes, audio_lens=audio_codes_lens
-            ).long()
+        if audio_codes_are_stacked:
+            bos = torch.full_like(audio_codes[:, :, :1], self.audio_bos_id)
+            audio_codes = torch.cat([bos, audio_codes], dim=2)
+            audio_codes_lens = audio_codes_lens + 1
+        else:
+            # Apply codec conversion if configured
+            if self._codec_converter is not None:
+                audio_codes = self._codec_converter.convert_original_to_new(
+                    audio_tokens=audio_codes, audio_lens=audio_codes_lens
+                ).long()
 
-        # Add BOS and EOS tokens
-        audio_codes, audio_codes_lens = add_special_tokens(
-            codes=audio_codes,
-            codes_len=audio_codes_lens,
-            bos_id=self.audio_bos_id,
-            eos_id=self.audio_eos_id,
-            num_eos_tokens=1 if speech_eos_mask is None else 0,
-        )
+            # Add BOS and EOS tokens
+            audio_codes, audio_codes_lens = add_special_tokens(
+                codes=audio_codes,
+                codes_len=audio_codes_lens,
+                bos_id=self.audio_bos_id,
+                eos_id=self.audio_eos_id,
+                num_eos_tokens=1 if speech_eos_mask is None else 0,
+            )
 
-        # Stack audio codes across codebooks
-        audio_codes, audio_codes_lens = self.stack_codes(
-            audio_codes,
-            audio_codes_lens,
-            self.audio_bos_id,
-            self.audio_eos_id,
-            self.frame_stacking_factor,
-            self.num_audio_codebooks,
-        )
+            # Stack audio codes across codebooks
+            audio_codes, audio_codes_lens = self.stack_codes(
+                audio_codes,
+                audio_codes_lens,
+                self.audio_bos_id,
+                self.audio_eos_id,
+                self.frame_stacking_factor,
+                self.num_audio_codebooks,
+            )
 
         if speech_eos_mask is not None:
             audio_codes_before_speech_eos = audio_codes.clone()
@@ -947,6 +958,9 @@ class NemotronTTSModel(NemotronTTSBase):
         task: Optional[List[str]] = None,
         agent_mask: Optional[torch.Tensor] = None,
         user_audio_embedded: Optional[torch.Tensor] = None,
+        return_po_state: bool = False,
+        audio_codes_are_stacked: bool = False,
+        audio_action_mask: Optional[torch.Tensor] = None,
     ) -> ProcessBatchOutput:
         """
         Simplified batch processing using channel-based embedding architecture.
@@ -1001,11 +1015,13 @@ class NemotronTTSModel(NemotronTTSBase):
         current_streaming_phonemes_delay = selected_training_mode.streaming_phonemes_delay
 
         # Determine dropout flags
-        dropout_text_input = (random.random() < self.dropout_text_input_prob) if mode == 'train' else False
+        dropout_text_input = (
+            (random.random() < self.dropout_text_input_prob) if (mode == 'train' and not return_po_state) else False
+        )
 
         # Determine CFG unconditional dropout
         dropout_conditional_input = False
-        if mode == 'train' and self.cfg_unconditional_prob > 0.0:
+        if mode == 'train' and not return_po_state and self.cfg_unconditional_prob > 0.0:
             if torch.rand(1).item() < self.cfg_unconditional_prob:
                 dropout_conditional_input = True
 
@@ -1065,15 +1081,20 @@ class NemotronTTSModel(NemotronTTSBase):
             # Corrupt phonemes only when text input is not dropped.
             apply_phoneme_corruption = (
                 mode == 'train'
+                and (not return_po_state)
                 and (not dropout_text_input)
                 and (not dropout_conditional_input)
                 and self.phoneme_corruption_type == 'repeat_skip_unk'
             )
-            dropout_complete_phoneme_channel = mode == 'train' and (
-                dropout_conditional_input
-                or (
-                    self.phoneme_corruption_type == 'complete_channel'
-                    and torch.rand(1).item() < self.phoneme_corruption_batch_prob
+            dropout_complete_phoneme_channel = (
+                mode == 'train'
+                and (not return_po_state)
+                and (
+                    dropout_conditional_input
+                    or (
+                        self.phoneme_corruption_type == 'complete_channel'
+                        and torch.rand(1).item() < self.phoneme_corruption_batch_prob
+                    )
                 )
             )
             (
@@ -1092,7 +1113,9 @@ class NemotronTTSModel(NemotronTTSBase):
             )
 
         # 5. Prepare audio channel embeddings
-        dropout_audio_conditioning = (self.feature_masking is not None) and (not dropout_conditional_input)
+        dropout_audio_conditioning = (
+            (self.feature_masking is not None) and (not dropout_conditional_input) and (not return_po_state)
+        )
         (
             audio_channel_embedding,
             audio_channel_lens,
@@ -1106,6 +1129,7 @@ class NemotronTTSModel(NemotronTTSBase):
             speech_eos_mask=speech_eos_mask,
             agent_mask=agent_mask,
             dropout_audio_conditioning=dropout_audio_conditioning,
+            audio_codes_are_stacked=audio_codes_are_stacked,
         )
 
         # 6. Sum the channel embeddings element-wise
@@ -1258,7 +1282,7 @@ class NemotronTTSModel(NemotronTTSBase):
         # 9. Extract prediction embeddings and compute losses
         logits = None
         codebook_loss = None
-        if self.compute_auxiliary_codebook_loss:
+        if self.compute_auxiliary_codebook_loss and not return_po_state:
             # Audio predictions start at audio_delay.
             pred_embeddings = self.slice_sequence_embeddings(
                 transformer_hidden_states,
@@ -1274,21 +1298,47 @@ class NemotronTTSModel(NemotronTTSBase):
                 agent_mask_target=agent_mask if self.cfg.get("mask_user_on_loss", False) else None,
             )
 
+        effective_loss_mask = agent_mask if self.cfg.get("mask_user_on_loss", False) else None
+        if audio_action_mask is not None:
+            target_frames = audio_codes_target.size(2)
+            if audio_action_mask.dim() != 2 or audio_action_mask.size(0) != audio_codes_target.size(0):
+                raise ValueError(
+                    f"Expected audio_action_mask [B,T], got {tuple(audio_action_mask.shape)} "
+                    f"for audio_codes_target {tuple(audio_codes_target.shape)}."
+                )
+            aligned_action_mask = audio_action_mask
+            if aligned_action_mask.size(1) < target_frames:
+                aligned_action_mask = torch.nn.functional.pad(
+                    aligned_action_mask, (0, target_frames - aligned_action_mask.size(1)), value=False
+                )
+            aligned_action_mask = aligned_action_mask[:, :target_frames].to(
+                device=audio_codes_target.device, dtype=torch.bool
+            )
+            if effective_loss_mask is not None:
+                effective_loss_mask = effective_loss_mask.to(device=audio_codes_target.device, dtype=torch.bool) & (
+                    aligned_action_mask
+                )
+            else:
+                effective_loss_mask = aligned_action_mask
+
         predictor_targets, predictor_loss_mask = self._acoustic_codes_predictor_targets(
             num_positions=transformer_hidden_states.size(1),
             audio_codes_target=audio_codes_target,
             audio_codes_lens_target=audio_codes_lens_target,
             audio_delay=audio_delay,
-            loss_mask=agent_mask if self.cfg.get("mask_user_on_loss", False) else None,
+            loss_mask=effective_loss_mask,
         )
-        acoustic_codes_predictor_loss = self.acoustic_codes_predictor.compute_loss(
-            hidden_states=transformer_hidden_states,
-            target_codes=predictor_targets,
-            lengths=combined_channel_lens,
-            loss_mask=predictor_loss_mask,
-            feature_masking=self.feature_masking if dropout_audio_conditioning else None,
-            label_smoothing=self.label_smoothing,
-        )
+        if return_po_state:
+            acoustic_codes_predictor_loss = transformer_hidden_states.new_zeros((), dtype=torch.float32)
+        else:
+            acoustic_codes_predictor_loss = self.acoustic_codes_predictor.compute_loss(
+                hidden_states=transformer_hidden_states,
+                target_codes=predictor_targets,
+                lengths=combined_channel_lens,
+                loss_mask=predictor_loss_mask,
+                feature_masking=self.feature_masking if dropout_audio_conditioning else None,
+                label_smoothing=self.label_smoothing,
+            )
         loss = self.acoustic_codes_predictor_loss_scale * acoustic_codes_predictor_loss
         if codebook_loss is not None:
             loss = loss + self.parallel_codebook_loss_scale * codebook_loss
@@ -1343,6 +1393,10 @@ class NemotronTTSModel(NemotronTTSBase):
             context_audio_codes=context_audio_codes_processed,
             context_audio_codes_lens=context_audio_codes_lens_processed,
             selected_training_mode=selected_training_mode.name if selected_training_mode is not None else None,
+            transformer_hidden_states=transformer_hidden_states if return_po_state else None,
+            combined_channel_lens=combined_channel_lens if return_po_state else None,
+            predictor_targets=predictor_targets if return_po_state else None,
+            predictor_loss_mask=predictor_loss_mask if return_po_state else None,
         )
 
     def training_step(self, batch, batch_idx):
@@ -1629,6 +1683,52 @@ class NemotronTTSModel(NemotronTTSBase):
 
         return loss
 
+    def _transcribe_validation_audio(self, predicted_audio_paths: List[str], batch: Dict) -> List[Optional[str]]:
+        """Transcribe generated validation audio for CER/WER scoring."""
+        if self.use_multilingual_asr:
+            self.whisper_model.to(self.device)
+            languages = batch.get('languages', None)
+            if languages is None:
+                languages = ['en'] * len(predicted_audio_paths)
+            try:
+                transcripts = transcribe_with_whisper_from_filepaths(
+                    audio_filepaths=predicted_audio_paths,
+                    language=languages,
+                    whisper_processor=self.whisper_processor,
+                    whisper_model=self.whisper_model,
+                    device=self.device,
+                    normalizer=None,
+                )
+                pred_transcripts = [process_text_for_cer(transcript) for transcript in transcripts]
+            except Exception as e:
+                logging.warning(f"Val batched ASR transcription failed, falling back to per-file mode: {e}")
+                pred_transcripts = []
+                for item_idx, audio_path in enumerate(predicted_audio_paths):
+                    lang = languages[item_idx] if item_idx < len(languages) else 'en'
+                    try:
+                        transcript = transcribe_with_whisper(
+                            audio_path,
+                            lang,
+                            self.whisper_processor,
+                            self.whisper_model,
+                            self.device,
+                            normalizer=None,
+                        )
+                        pred_transcripts.append(process_text_for_cer(transcript))
+                    except Exception as inner_e:
+                        logging.warning(f"Val ASR transcription failed for {audio_path}: {inner_e}")
+                        pred_transcripts.append(None)
+        else:
+            pred_transcripts = self._eval_asr_model.transcribe(
+                predicted_audio_paths,
+                batch_size=len(predicted_audio_paths),
+                override_config=TranscribeConfig(
+                    use_lhotse=False, batch_size=len(predicted_audio_paths), num_workers=0
+                ),
+            )
+            pred_transcripts = [process_text_for_cer(t.text) for t in pred_transcripts]
+        return pred_transcripts
+
     def validation_step(self, batch, batch_idx):
         # Extract inputs from batch and pass explicitly to process_batch
         print(
@@ -1781,50 +1881,7 @@ class NemotronTTSModel(NemotronTTSBase):
             if predicted_audio_paths and context_audio_paths:
                 with torch.no_grad():
                     # ASR transcription for CER/WER
-                    if self.use_multilingual_asr:
-                        self.whisper_model.to(self.device)
-                        languages = batch.get('languages', None)
-                        if languages is None:
-                            languages = ['en'] * len(predicted_audio_paths)
-                        try:
-                            transcripts = transcribe_with_whisper_from_filepaths(
-                                audio_filepaths=predicted_audio_paths,
-                                language=languages,
-                                whisper_processor=self.whisper_processor,
-                                whisper_model=self.whisper_model,
-                                device=self.device,
-                                normalizer=None,
-                            )
-                            pred_transcripts = [process_text_for_cer(transcript) for transcript in transcripts]
-                        except Exception as e:
-                            logging.warning(
-                                f"Val batched ASR transcription failed, falling back to per-file mode: {e}"
-                            )
-                            pred_transcripts = []
-                            for item_idx, audio_path in enumerate(predicted_audio_paths):
-                                lang = languages[item_idx] if item_idx < len(languages) else 'en'
-                                try:
-                                    transcript = transcribe_with_whisper(
-                                        audio_path,
-                                        lang,
-                                        self.whisper_processor,
-                                        self.whisper_model,
-                                        self.device,
-                                        normalizer=None,
-                                    )
-                                    pred_transcripts.append(process_text_for_cer(transcript))
-                                except Exception as inner_e:
-                                    logging.warning(f"Val ASR transcription failed for {audio_path}: {inner_e}")
-                                    pred_transcripts.append(None)
-                    else:
-                        pred_transcripts = self._eval_asr_model.transcribe(
-                            predicted_audio_paths,
-                            batch_size=len(predicted_audio_paths),
-                            override_config=TranscribeConfig(
-                                use_lhotse=False, batch_size=len(predicted_audio_paths), num_workers=0
-                            ),
-                        )
-                        pred_transcripts = [process_text_for_cer(t.text) for t in pred_transcripts]
+                    pred_transcripts = self._transcribe_validation_audio(predicted_audio_paths, batch)
 
                     # Speaker embeddings for SSIM
                     try:
@@ -2062,6 +2119,12 @@ class NemotronTTSModel(NemotronTTSBase):
                 phoneme_turn_dropout_batch_prob=self.cfg.get("phoneme_turn_dropout_batch_prob", 0.0),
                 phoneme_turn_dropout_turn_prob=self.cfg.get("phoneme_turn_dropout_turn_prob", 0.0),
                 phoneme_turn_max_words_to_drop=self.cfg.get("phoneme_turn_max_words_to_drop", 2),
+                challenging_texts_path=dataset_cfg.dataset.get("challenging_texts_path"),
+                challenging_text_start_prob=dataset_cfg.dataset.get("challenging_text_start_prob", 0.0),
+                challenging_text_end_prob=dataset_cfg.dataset.get("challenging_text_end_prob", 0.0),
+                challenging_text_start_step=dataset_cfg.dataset.get("challenging_text_start_step", 0),
+                challenging_text_end_step=dataset_cfg.dataset.get("challenging_text_end_step", 0),
+                context_audio_shuffle_batch_prob=dataset_cfg.dataset.get("context_audio_shuffle_batch_prob", 0.0),
             )
             dataset = FallbackDataset(dataset)
         else:

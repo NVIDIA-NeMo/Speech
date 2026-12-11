@@ -469,7 +469,7 @@ class ConvASRDecoder(NeuralModule, Exportable, adapter_mixins.AdapterModuleMixin
         """Log probabilities of token-flat encoder states, equal to ``forward`` at the valid frames.
 
         Enabled adapters run as in ``forward``;
-        an adapter strategy with ``l2_lambda`` above zero raises in training mode.
+        raises ``NotImplementedError`` for an adapter whose strategy computes the ``l2_lambda`` auxiliary loss.
         A subclass that overrides ``forward`` has to override this method as well.
 
         Args:
@@ -498,15 +498,17 @@ class ConvASRDecoder(NeuralModule, Exportable, adapter_mixins.AdapterModuleMixin
             )
         data = encoder_output.data
         if self.is_adapter_available():
-            if self.training:
-                for name in self.get_enabled_adapters():
-                    strategy = self.adapter_layer[name].adapter_strategy
-                    if isinstance(strategy, ResidualAddAdapterStrategy) and strategy.l2_lambda > 0.0:
-                        # the auxiliary loss sums over the frames of an utterance, which token-flat states do not have
-                        raise NotImplementedError(
-                            f"The l2_lambda auxiliary loss of adapter {name!r} has no sequence-packed form: "
-                            "set l2_lambda to 0 or run the padded forward."
-                        )
+            for name in self.get_enabled_adapters():
+                adapter = self.adapter_layer[name]
+                strategy = adapter.adapter_strategy
+                if isinstance(strategy, ResidualAddAdapterStrategy) and strategy.computes_auxiliary_loss(
+                    adapter, module=self
+                ):
+                    # the auxiliary loss sums over the frames of an utterance, which token-flat states do not have
+                    raise NotImplementedError(
+                        f"The l2_lambda auxiliary loss of adapter {name!r} has no sequence-packed form: "
+                        "set l2_lambda to 0 or run the padded forward."
+                    )
             # adapters act on the last axis, so no transpose as in forward
             data = self.forward_enabled_adapters(data)
         conv = self.decoder_layers[0]

@@ -1048,7 +1048,8 @@ Requirements and limits of the packed form:
   without preserved alignments, confidences or a fusion model (n-gram LM, boosting tree);
   those options and the beam search strategies raise ``NotImplementedError``.
 * An enabled adapter on the CTC decoder whose strategy has ``l2_lambda`` above zero
-  raises ``NotImplementedError`` in training mode.
+  raises ``NotImplementedError`` in training mode;
+  a frozen adapter, or the ``compute_adapter_loss`` access setting turned off, computes no such loss and runs.
 
 
 Stochastic Depth Config

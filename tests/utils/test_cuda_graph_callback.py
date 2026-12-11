@@ -95,6 +95,16 @@ class _Fetcher:
         return iter(())
 
 
+class _Graph:
+    """Stands in for ``torch.cuda.CUDAGraph`` on the CPU."""
+
+    def __init__(self):
+        self.resets = 0
+
+    def reset(self):
+        self.resets += 1
+
+
 class TestCUDAGraphCallbackPatches:
     @pytest.mark.unit
     def test_autocast_replacement_keeps_the_signature_and_compiles_autocast_scopes(self, monkeypatch):
@@ -187,3 +197,19 @@ class TestCUDAGraphCallbackPatches:
         assert module.decorator_indices == decorator_indices
         assert module.training_step == original
         assert fit_loop._combined_loader._iterables is loader
+
+    @pytest.mark.unit
+    def test_train_end_releases_the_graph(self, monkeypatch):
+        monkeypatch.setenv("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
+        monkeypatch.setattr(cuda_graph_module, "StaticBufferLoader", lambda loader: loader)
+        module = _Module()
+        loader = DataLoader(TensorDataset(torch.zeros(2, 1)), batch_size=1)
+        fit_loop = SimpleNamespace(_combined_loader=CombinedLoader(loader), _data_fetcher=_Fetcher())
+        trainer = SimpleNamespace(fit_loop=fit_loop, optimizers=[], lr_scheduler_configs=[], lightning_module=module)
+        callback = CUDAGraphCallback(capture_iteration=12)
+        graph = _Graph()
+        callback.state.graph = graph
+        callback.on_train_start(trainer, module)
+        callback.on_train_end(trainer, module)
+        assert graph.resets == 1
+        assert callback.state.graph is None

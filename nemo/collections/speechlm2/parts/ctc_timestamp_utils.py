@@ -3003,10 +3003,9 @@ def _character_token_ids(processor, character, blank_id):
     )
     if (
         not ids
-        or processor.unk_id() in ids
         or min(ids) < 0
         or max(ids) >= blank_id
-        or ''.join(_lexical_characters(processor.decode(ids))) != character
+        or (processor.unk_id() not in ids and ''.join(_lexical_characters(processor.decode(ids))) != character)
     ):
         raise ValueError(f'Unrepresentable character: {character!r}')
     return ids

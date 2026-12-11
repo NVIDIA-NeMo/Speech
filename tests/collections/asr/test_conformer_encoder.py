@@ -926,6 +926,42 @@ class TestPackedConformerEncoder:
         assert frame.grad is not None and not frame.grad.any() and conv.batch_norm.weight.grad is not None
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("options", [{"bias": False}, {"affine": False}], ids=["no_bias", "no_affine"])
+    def test_single_valid_frame_without_bias(self, options):
+        """A batch norm without bias or without affine parameters normalizes its one frame to zero."""
+        conv = ConformerConvolution(d_model=6, kernel_size=4)
+        conv.batch_norm = torch.nn.BatchNorm1d(6, **options)
+        conv = conv.double().train()
+        frame = torch.randn(1, 6, dtype=torch.float64, requires_grad=True)
+        normalized = conv._batch_norm_one_frame(frame)
+        assert torch.equal(normalized, torch.zeros_like(frame))
+        torch.testing.assert_close(conv.batch_norm.running_mean, 0.1 * frame.detach()[0])
+        normalized.sum().backward()
+        assert frame.grad is not None and not frame.grad.any()
+        if conv.batch_norm.weight is not None:
+            assert conv.batch_norm.weight.grad is not None
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("norm_type", ["group_norm2", "instance_norm"])
+    def test_utterance_norm_without_bias(self, norm_type):
+        """A group or instance norm with a weight and no bias gives the result of a zero bias."""
+        torch.manual_seed(3)
+        lengths = torch.tensor([5, 2])
+        context = packed_attention_module.PackedAttentionContext.from_lengths(lengths)
+        x = torch.randn(7, 6, dtype=torch.float64)
+        results = []
+        for bias in (True, False):
+            conv = ConformerConvolution(d_model=6, kernel_size=4, norm_type=norm_type)
+            if norm_type == "instance_norm":
+                conv.batch_norm = torch.nn.InstanceNorm1d(6, affine=True, bias=bias)
+            else:
+                conv.batch_norm = torch.nn.GroupNorm(2, 6, bias=bias)
+            conv = conv.double()
+            torch.nn.init.constant_(conv.batch_norm.weight, 1.5)
+            results.append(conv._utterance_norm_packed(x, None, context))
+        torch.testing.assert_close(*results)
+
+    @pytest.mark.unit
     def test_interctc_capture_is_rejected(self):
         """The InterCTC consumer expects padded (B, D, T) tensors, so the packed forward refuses the capture."""
         encoder = _packed_encoder().double().eval()

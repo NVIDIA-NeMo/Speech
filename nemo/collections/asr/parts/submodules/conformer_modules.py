@@ -692,8 +692,8 @@ class ConformerConvolution(nn.Module):
     def _batch_norm_one_frame(self, x: torch.Tensor) -> torch.Tensor:
         """Training-mode batch normalization of a batch that holds one valid frame, which ``BatchNorm1d`` refuses.
 
-        The frame is its own batch mean, so its normalized value is zero and the output is the bias,
-        the limit of the training formula for a vanishing batch variance.
+        The frame is its own batch mean, so its normalized value is zero and the output is the bias
+        (zero for a batch norm without one), the limit of the training formula for a vanishing batch variance.
         The running mean moves towards the frame as it does for any batch,
         and the running variance keeps its value, since one frame has no unbiased variance.
         The frame and the weight keep their (zero) gradient edges.
@@ -707,7 +707,12 @@ class ConformerConvolution(nn.Module):
                     momentum = 1.0 / float(batch_norm.num_batches_tracked)
                 frame = x[0].to(batch_norm.running_mean.dtype)
                 batch_norm.running_mean.mul_(1.0 - momentum).add_(frame, alpha=momentum)
-        return x * 0.0 + batch_norm.weight.to(x.dtype) * 0.0 + batch_norm.bias.to(x.dtype)
+        out = x * 0.0
+        if batch_norm.weight is not None:
+            out = out + batch_norm.weight.to(x.dtype) * 0.0
+        if batch_norm.bias is not None:
+            out = out + batch_norm.bias.to(x.dtype)
+        return out
 
     def _utterance_norm_packed(
         self,
@@ -759,7 +764,9 @@ class ConformerConvolution(nn.Module):
         x = x - utterance_mean(x)
         x = (x * torch.rsqrt(utterance_mean(x.square()) + norm.eps)).flatten(1)
         if norm.weight is not None:
-            x = x * norm.weight.to(x.dtype) + norm.bias.to(x.dtype)
+            x = x * norm.weight.to(x.dtype)
+        if norm.bias is not None:
+            x = x + norm.bias.to(x.dtype)
         return x.to(dtype)
 
     def reset_parameters_conv(self):

@@ -38,6 +38,7 @@ from nemo.collections.asr.losses.bce_loss import BCELoss
 from nemo.collections.asr.metrics.speaker_counting import speaker_count_metrics
 from nemo.collections.asr.models import SortformerEncLabelModel
 from nemo.collections.asr.models.sortformer_diar_models import _OversamplingDistributedSampler
+from nemo.collections.asr.parts.packed_sequence import pack_encoder_output
 from nemo.collections.asr.parts.submodules.subsampling import FeatureStacking
 from nemo.collections.asr.parts.utils.sortformer_utils import (
     InferenceProfiler,
@@ -383,6 +384,31 @@ class TestSortformerEncLabelModelOffline:
 
         assert model.transformer_encoder is None
         assert preds.shape[0] == audio.shape[0]
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("high_resolution", [False, True])
+    @pytest.mark.parametrize("include_transformer_encoder", [True, False])
+    def test_forward_infer_packed_matches_masked_forward_infer(self, high_resolution, include_transformer_encoder):
+        torch.manual_seed(0)
+        model = _create_sortformer_model(
+            high_resolution=high_resolution, include_transformer_encoder=include_transformer_encoder
+        )
+        model = model.double().eval()
+        if high_resolution:
+            with torch.no_grad():
+                model.sortformer_modules.subpixel_upsample.weight.normal_(0, 0.3)
+                model.sortformer_modules.subpixel_upsample.bias.normal_(0, 0.3)
+        lengths = torch.tensor([9, 1, 0, 4, 9])
+        emb_seq = torch.randn(len(lengths), 9, model.sortformer_modules.tf_d_model, dtype=torch.float64)
+
+        with torch.no_grad():
+            packed = model.forward_infer_packed(pack_encoder_output(emb_seq, lengths))
+            padded = model.forward_infer(emb_seq, lengths, mask_padding=True)
+
+        output_lengths = lengths * model.upsample_factor
+        assert packed.lengths.tolist() == output_lengths.tolist()
+        expected = pack_encoder_output(padded, output_lengths).data
+        torch.testing.assert_close(packed.data, expected, atol=1e-12, rtol=1e-12)
 
     @pytest.mark.unit
     def test_transformer_encoder_rejects_causal_attention_rate(self) -> None:

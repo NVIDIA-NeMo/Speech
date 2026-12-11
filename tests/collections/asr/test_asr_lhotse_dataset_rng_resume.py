@@ -32,6 +32,7 @@ from nemo.collections.asr.data.audio_to_text_lhotse_speaker import LhotseSpeechT
 from nemo.collections.common.data.lhotse import get_lhotse_dataloader_from_config
 from nemo.collections.common.tokenizers.sentencepiece_tokenizer import SentencePieceTokenizer, create_spt_model
 from tests.collections.asr.test_asr_lhotse_eou_dataset import make_eou_dataset
+from tests.collections.common.lhotse_indexed import as_indexed_cutset
 
 pytestmark = pytest.mark.unit
 
@@ -81,7 +82,7 @@ def _dataset(kind: str, tokenizer, pad_distribution: str = "uniform"):
     return LhotseSpeechToTextBpeDatasetWithPromptIndex(tokenizer=tokenizer, cfg=cfg)
 
 
-def _loader(kind, tokenizer, mode, pad_distribution="uniform"):
+def _loader(kind, tokenizer, mode, tmp_path, pad_distribution="uniform"):
     config = OmegaConf.create(
         {
             "batch_size": 2,
@@ -96,7 +97,8 @@ def _loader(kind, tokenizer, mode, pad_distribution="uniform"):
     )
     dataset = _dataset(kind, tokenizer, pad_distribution)  # checkpointed randomness is not enabled by hand
     with patch(
-        "nemo.collections.common.data.lhotse.dataloader.read_cutset_from_config", return_value=(_cuts(kind), False)
+        "nemo.collections.common.data.lhotse.dataloader.read_cutset_from_config",
+        return_value=(as_indexed_cutset(_cuts(kind), tmp_path), False),
     ):
         return get_lhotse_dataloader_from_config(config, global_rank=0, world_size=1, dataset=dataset)
 
@@ -120,10 +122,10 @@ def _random_part(kind, summary):
 @pytest.mark.parametrize(
     "kind,pad_distribution", [("eou", "uniform"), ("eou", "normal"), ("speaker", None), ("prompt", None)]
 )
-def test_stateful_loader_resumes_random_draws(tokenizer, kind, pad_distribution, mode):
-    uninterrupted_loader = _loader(kind, tokenizer, mode, pad_distribution)
+def test_stateful_loader_resumes_random_draws(tokenizer, kind, pad_distribution, mode, tmp_path):
+    uninterrupted_loader = _loader(kind, tokenizer, mode, tmp_path, pad_distribution)
     uninterrupted = [_summarize(kind, batch) for batch in uninterrupted_loader]
-    loader = _loader(kind, tokenizer, mode, pad_distribution)
+    loader = _loader(kind, tokenizer, mode, tmp_path, pad_distribution)
     it = iter(loader)
     _ = next(it)
     _ = next(it)
@@ -132,7 +134,7 @@ def test_stateful_loader_resumes_random_draws(tokenizer, kind, pad_distribution,
     # A resumed process starts with different global RNG states; the fresh dataset is not reseeded.
     random.seed(1234)
     torch.manual_seed(1234)
-    resumed_loader = _loader(kind, tokenizer, mode, pad_distribution)
+    resumed_loader = _loader(kind, tokenizer, mode, tmp_path, pad_distribution)
     resumed_loader.load_state_dict(state)
     resumed = [_summarize(kind, batch) for batch in resumed_loader]
 

@@ -719,6 +719,19 @@ def test_mrv2_decode_hook_returns_five_values_and_addresses_rows_by_request(phon
     assert model._dec_text_mask.tolist()[1] == 0  # the gap row was not touched
 
 
+def test_fused_predictor_norms_are_opt_in_and_isolate_the_backbone_output(monkeypatch):
+    import easymagpie_vllm_omni.easymagpie as module
+
+    hidden = torch.ones(2, 3)
+    monkeypatch.setattr(module, "_PREDICTOR_FUSED_NORM", False)
+    assert module._predictor_input(hidden) is hidden  # default: no copy, no kernel-priority change
+    with module._eager_predictor_norms():
+        pass
+    monkeypatch.setattr(module, "_PREDICTOR_FUSED_NORM", True)
+    copy = module._predictor_input(hidden)
+    assert copy is not hidden and copy.data_ptr() != hidden.data_ptr()  # the in-place fused kernel must not alias it
+
+
 def test_model_declares_the_vllm_omni_034_runner_contract():
     """Without these, 0.34 drops FULL decode graphs (eager predictor, ~7x slower steps) and withholds the codes."""
     assert EasyMagpieTTSForConditionalGeneration.mrv2_forward_returns_tensor is True

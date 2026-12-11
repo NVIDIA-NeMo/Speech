@@ -746,6 +746,29 @@ To enable bucketing, set ``batch_size: null`` and use the following options:
   It needs tokenized examples, so pass a tokenizer with ``pretokenize: true`` (with or without ``prompt_format``);
   an untokenized example raises, and so does a single example above the cap, which ``max_tokens`` filters beforehand.
 
+* ``packing_buffer_size`` (packed sequence sampling only) is the number of candidates in the best-fit pool, 1024 by default.
+  It should be larger than the number of examples in a batch;
+  without bucketing, a warning is logged when the pool limits a batch.
+  Without bucketing, ``packing_buffer_size: 0`` (or less) disables the pool:
+  each batch is filled in reading order and closed before the first example that would exceed
+  ``batch_tokens``, ``batch_output_tokens`` or ``batch_size``.
+  This leaves more of ``batch_tokens`` empty than the best fit
+  unless the budget is much larger than the longest example.
+  Unlike the sampler without ``use_packed_sequence_sampling``, which also batches in order,
+  it counts the sum of lengths and never exceeds a cap.
+  With bucketing, a size of 0 or less raises.
+  A checkpoint resumes with the ``packing_buffer_size`` it was saved with;
+  without bucketing, a warning is logged when the configured one differs.
+
+  .. code-block:: yaml
+
+      use_multimodal_sampling: true
+      use_packed_sequence_sampling: true
+      packing_buffer_size: 0
+      batch_tokens: 60000
+      batch_output_tokens: 30000
+      batch_size: 1000
+
 * (non-oomptimizer-only) ``quadratic_factor`` is a quadratic penalty to equalize the GPU memory usage between buckets of short and long sequence lengths for models with quadratic memory usage. It is only a heuristic and may not be as efficient as using OOMptimizer.
 
 **Joint dataloading of text/audio/multimodal data.** The key strength of this approach is that we can easily combine audio datasets and text datasets,

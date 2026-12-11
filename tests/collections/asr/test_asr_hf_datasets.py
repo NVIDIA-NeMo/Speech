@@ -13,13 +13,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+import pickle
+
 import datasets as hf_datasets
 import numpy as np
 import pytest
 import torch
 from omegaconf import DictConfig
 
-from nemo.collections.asr.data.huggingface.hf_audio_to_text import HFAudioToCharDataset, HFIterableAudioToCharDataset
+from nemo.collections.asr.data.huggingface.hf_audio_to_text import (
+    HFAudioToBPEDataset,
+    HFAudioToCharDataset,
+    HFIterableAudioToBPEDataset,
+    HFIterableAudioToCharDataset,
+)
+from nemo.collections.common.tokenizers import SentencePieceTokenizer
 
 LABELS = list(" abcdefghijklmnopqrstuvwxyz'")
 SAMPLE_RATE = 16000
@@ -70,3 +79,25 @@ def test_iterable_dataset_accepts_audio_stored_as_lists(parquet_with_raw_samples
     lengths = [int(sample["a_sig_length"]) for sample in dataset]
 
     assert lengths == [8000, 4000]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("iterable", [False, True])
+def test_bpe_dataset_pickles(parquet_with_raw_samples, test_data_dir, iterable):
+    # DataLoader workers started with spawn or forkserver receive the dataset by pickle.
+    tokenizer_model = os.path.join(test_data_dir, "asr", "tokenizers", "an4_spe_128", "tokenizer.model")
+    kwargs = _dataset_kwargs(parquet_with_raw_samples)
+    del kwargs["labels"]
+    kwargs["tokenizer"] = SentencePieceTokenizer(tokenizer_model)
+    if iterable:
+        dataset = HFIterableAudioToBPEDataset(**kwargs, global_rank=0, world_size=1)
+    else:
+        dataset = HFAudioToBPEDataset(**kwargs)
+
+    dataset_copy = pickle.loads(pickle.dumps(dataset))
+
+    if iterable:
+        tokens, tokens_copy = [[s["transcripts"].tolist() for s in ds] for ds in (dataset, dataset_copy)]
+    else:
+        tokens, tokens_copy = dataset[0][2].tolist(), dataset_copy[0][2].tolist()
+    assert tokens_copy == tokens

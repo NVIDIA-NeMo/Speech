@@ -32,6 +32,13 @@ class _Collection(collections.UserList):
 
     OUTPUT_TYPE = None  # Single element output type.
 
+    def __init_subclass__(cls, **kwargs) -> None:
+        super().__init_subclass__(**kwargs)
+        if 'OUTPUT_TYPE' in cls.__dict__:
+            # pickle finds the namedtuple through this class attribute, not by its own name
+            cls.OUTPUT_TYPE.__module__ = cls.__module__
+            cls.OUTPUT_TYPE.__qualname__ = f'{cls.__qualname__}.OUTPUT_TYPE'
+
 
 class Text(_Collection):
     """Simple list of preprocessed text entries, result in list of tokens."""

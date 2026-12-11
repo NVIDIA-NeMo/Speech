@@ -548,6 +548,19 @@ class TestDefaultDeviceConstruction:
         assert attn.pos_bias_v.device.type == "meta"
 
 
+_STRIDED_PRE_ENCODE = functools.partial(
+    ConvSubsampling,
+    subsampling="striding",
+    subsampling_factor=6,
+    conv_channels=[2, 3, 3],
+    conv_strides=[1, 3, 2],
+    freq_pools=[2, 1, 1],
+    out_bias=False,
+)
+# the 10 % bf16 gradient bounds against the padded forward hold only without the fused first stage, which rounds once
+_STRIDED_PRE_ENCODE_BF16_BOUND = functools.partial(_STRIDED_PRE_ENCODE, use_triton=False)
+
+
 def _packed_encoder(**overrides):
     """A small Conformer with the strided subsampling block, an even conv kernel and no dropout."""
     options = dict(
@@ -561,15 +574,7 @@ def _packed_encoder(**overrides):
         dropout_pre_encoder=0.0,
         dropout_emb=0.0,
         dropout_att=0.0,
-        pre_encode=functools.partial(
-            ConvSubsampling,
-            subsampling="striding",
-            subsampling_factor=6,
-            conv_channels=[2, 3, 3],
-            conv_strides=[1, 3, 2],
-            freq_pools=[2, 1, 1],
-            out_bias=False,
-        ),
+        pre_encode=_STRIDED_PRE_ENCODE,
         feed_forward=functools.partial(ConformerFeedForward, activation="squared_relu", use_bias=False),
         conv=functools.partial(ConformerConvolution, kernel_size=4, norm_eps=1e-3),
         norm=functools.partial(torch.nn.LayerNorm, eps=1e-6),
@@ -1265,9 +1270,9 @@ class TestPackedConformerEncoderAttentionContextCuda:
     ]
 
     @staticmethod
-    def _encoders(self_attention_model, att_context_style, att_context_size, default):
+    def _encoders(self_attention_model, att_context_style, att_context_size, default, **overrides):
         padded_encoder = _limited_context_encoder(
-            self_attention_model, att_context_style, att_context_size, default, d_model=32, n_heads=2
+            self_attention_model, att_context_style, att_context_size, default, d_model=32, n_heads=2, **overrides
         )
         padded_encoder = padded_encoder.cuda().eval()
         return padded_encoder, copy.deepcopy(padded_encoder)
@@ -1308,7 +1313,11 @@ class TestPackedConformerEncoderAttentionContextCuda:
         monkeypatch.setattr(packed_attention_module, "_flash_attention_varlen", no_flash_attention)
         torch.manual_seed(16)
         padded_encoder, packed_encoder = self._encoders(
-            self_attention_model, att_context_style, att_context_size, default
+            self_attention_model,
+            att_context_style,
+            att_context_size,
+            default,
+            pre_encode=_STRIDED_PRE_ENCODE_BF16_BOUND,
         )
         lengths = torch.tensor([1800, 1, 900, 0], device="cuda")
         features = _packed_test_features(lengths, dtype=torch.float32, device="cuda")
@@ -1335,6 +1344,7 @@ class TestPackedConformerEncoderAttentionContextCuda:
             [[42, 13], [42, 6], [42, 1], [-1, -1]],
             d_model=32,
             n_heads=2,
+            pre_encode=_STRIDED_PRE_ENCODE_BF16_BOUND,
             # layer normalization: batch normalization in training differs by the padded frames
             conv=functools.partial(ConformerConvolution, kernel_size=4, norm_type="layer_norm"),
         )
@@ -1432,7 +1442,12 @@ class TestPackedConformerEncoderCuda:
         if self_attention_model != "rel_pos" and not self._half_precision_flash_attention_available():
             pytest.skip("requires a variable-length FlashAttention provider")
         torch.manual_seed(9)
-        padded_encoder = _packed_encoder(self_attention_model=self_attention_model, d_model=32, n_heads=2)
+        padded_encoder = _packed_encoder(
+            self_attention_model=self_attention_model,
+            d_model=32,
+            n_heads=2,
+            pre_encode=_STRIDED_PRE_ENCODE_BF16_BOUND,
+        )
         padded_encoder = padded_encoder.cuda().eval()
         packed_encoder = copy.deepcopy(padded_encoder)
         lengths = torch.tensor([300, 7, 150], device="cuda")

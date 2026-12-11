@@ -30,6 +30,7 @@ __all__ = [
     "triton_required",
     # quack
     "QUACK_AVAILABLE",
+    "QUACK_INSTALLATION_MESSAGE",
     # cuda-python
     "CUDA_PYTHON_AVAILABLE",
     "cuda_python_required",

@@ -70,7 +70,14 @@ class CTCLoss(nn.CTCLoss, Serialization, Typing):
 
         return losses
 
-    def forward_packed(self, log_probs: PackedEncoderActivations, targets: Tensor, target_lengths: Tensor) -> Tensor:
+    def forward_packed(
+        self,
+        log_probs: PackedEncoderActivations,
+        targets: Tensor,
+        target_lengths: Tensor,
+        *,
+        utterances: Tensor | int | None = None,
+    ) -> Tensor:
         """Compute the CTC loss from token-flat log probabilities with explicit sequence boundaries.
 
         On CUDA, for float32, bfloat16 and float16 log probabilities,
@@ -79,6 +86,8 @@ class CTCLoss(nn.CTCLoss, Serialization, Typing):
         so neither the padded ``(B, T, D)`` log probabilities nor their gradient are formed.
         Elsewhere, and for float64 (the kernel computes in float32),
         the padded log probabilities are materialized for the padded kernel of ``forward``.
+        That path copies the lengths from the GPU to the CPU, also for a bounded batch (capacity mode),
+        so it cannot run inside a CUDA graph capture.
         Both give the loss and the gradient of ``forward``;
         ``reduction`` and ``zero_infinity`` apply unchanged,
         and ``targets`` and ``target_lengths`` may live on the CPU, as for ``forward``.
@@ -87,6 +96,10 @@ class CTCLoss(nn.CTCLoss, Serialization, Typing):
             log_probs: concatenated per-utterance log probabilities, shape ``(sum(T_i), D)`` including the blank.
             targets: padded target ids, shape ``(B, U)``.
             target_lengths: number of target ids per utterance, shape ``(B,)``.
+            utterances: for a bounded batch, the number of utterances in use,
+                the denominator of the batch means ``mean`` and ``mean_batch``:
+                an int in ``[0, B]``, or a scalar integer tensor, whose value is not checked.
+                By default the slots with frames are counted, which leaves out an utterance too short for a frame.
 
         Returns:
             The loss as ``forward`` returns it for the configured reduction.
@@ -96,11 +109,41 @@ class CTCLoss(nn.CTCLoss, Serialization, Typing):
                 f"forward_packed expects PackedEncoderActivations as log_probs, got {type(log_probs).__name__}; "
                 "padded log probabilities go to forward."
             )
-        if log_probs.data.is_cuda and TRITON_AVAILABLE and log_probs.data.dtype in PACKED_CTC_LOSS_DTYPES:
-            # the kernel reads the targets and their lengths on the device of the log probabilities,
-            # and the reductions below divide by the lengths, so both move there
-            targets = targets.to(device=log_probs.data.device, dtype=torch.long)
-            target_lengths = target_lengths.to(device=log_probs.data.device, dtype=torch.long)
+        bounded = log_probs.bounded
+        if utterances is not None:
+            if not bounded:
+                raise ValueError("utterances counts the slots in use of a bounded batch; this batch is not bounded.")
+            if isinstance(utterances, Tensor):
+                if (
+                    utterances.ndim != 0
+                    or utterances.dtype == torch.bool
+                    or utterances.is_floating_point()
+                    or utterances.is_complex()
+                ):
+                    raise TypeError(
+                        "utterances as a tensor must be a scalar of an integer dtype, "
+                        f"got {utterances.dtype} of shape {tuple(utterances.shape)}."
+                    )
+            elif isinstance(utterances, bool) or not isinstance(utterances, int):
+                raise TypeError(f"utterances must be an int or a scalar tensor, got {type(utterances).__name__}.")
+            elif not 0 <= utterances <= log_probs.batch_size:
+                raise ValueError(
+                    f"utterances must be at most the {log_probs.batch_size} utterance slots and not negative, "
+                    f"got {utterances}."
+                )
+        kernel = log_probs.data.is_cuda and TRITON_AVAILABLE and log_probs.data.dtype in PACKED_CTC_LOSS_DTYPES
+        if not kernel and not bounded:
+            return self.forward(
+                log_probs=unpack_encoder_output(log_probs),
+                targets=targets,
+                input_lengths=log_probs.lengths,
+                target_lengths=target_lengths,
+            )
+        # the kernel reads the targets and their lengths on the device of the log probabilities,
+        # and the reductions below divide by the lengths, so both move there
+        targets = targets.to(device=log_probs.data.device, dtype=torch.long)
+        target_lengths = target_lengths.to(device=log_probs.data.device, dtype=torch.long)
+        if kernel:
             losses = packed_ctc_loss(
                 log_probs.data,
                 log_probs.cu_seqlens,
@@ -109,25 +152,46 @@ class CTCLoss(nn.CTCLoss, Serialization, Typing):
                 target_lengths,
                 blank=self._blank,
                 zero_infinity=self.zero_infinity,
+                bounded=bounded,
             )
-            if self.reduction == 'sum':
-                loss = losses.sum()
-            elif self.reduction == 'mean':
-                # the padded kernel's mean: each loss over its target length, then the batch mean
-                loss = (losses / target_lengths.clamp(min=1)).mean()
-            elif self.reduction == 'none':
-                loss = losses
+        else:
+            # a bounded batch without the packed kernel: one loss per utterance from the padded kernel,
+            # which copies the lengths to the CPU
+            losses = nn.functional.ctc_loss(
+                unpack_encoder_output(log_probs).transpose(0, 1),
+                targets,
+                log_probs.lengths,
+                target_lengths,
+                blank=self._blank,
+                reduction='none',
+                zero_infinity=self.zero_infinity,
+            )
+        # a bounded batch has unused utterance slots of length zero: the batch means count the utterances in use
+        if not bounded:
+            batch_size = None
+        elif utterances is None:
+            batch_size = (log_probs.lengths > 0).sum().clamp(min=1)
+        elif isinstance(utterances, Tensor):
+            batch_size = utterances.to(losses.device).clamp(min=1)
+        else:
+            # a Python number: no device copy, which a CUDA-graph capture refuses
+            batch_size = max(utterances, 1)
+        if self.reduction == 'sum':
+            loss = losses.sum()
+        elif self.reduction == 'mean':
+            # the padded kernel's mean: each loss over its target length, then the batch mean
+            normalized = losses / target_lengths.clamp(min=1)
+            loss = normalized.mean() if batch_size is None else normalized.sum() / batch_size
+        elif self.reduction == 'none':
+            loss = losses
+        else:
+            raise ValueError(f"unexpected reduction {self.reduction!r}")
+        if self._apply_reduction:
+            if batch_size is not None and self.config_reduction == 'mean_batch':
+                loss = loss.sum() / batch_size
             else:
-                raise ValueError(f"unexpected reduction {self.reduction!r}")
-            if self._apply_reduction:
                 loss = self.reduce(loss, target_lengths)
-            return loss
-        return self.forward(
-            log_probs=unpack_encoder_output(log_probs),
-            targets=targets,
-            input_lengths=log_probs.lengths,
-            target_lengths=target_lengths,
-        )
+        return loss
 
     @typecheck()
     def forward(self, log_probs, targets, input_lengths, target_lengths):

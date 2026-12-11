@@ -15,10 +15,18 @@
 
 """Private packed-attention helpers shared by Transformer encoder execution paths."""
 
+import sys
 from functools import lru_cache
+from importlib.util import find_spec
 
 import torch
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+
+# known at load, so that the cached lookup below, which Dynamo traces, imports the package only where it exists
+if "flash_attn" in sys.modules:
+    _EXTERNAL_FLASH_ATTN_INSTALLED = sys.modules["flash_attn"] is not None
+else:
+    _EXTERNAL_FLASH_ATTN_INSTALLED = find_spec("flash_attn") is not None
 
 
 _flex_attention_compiled = torch.compile(flex_attention, dynamic=True)
@@ -134,14 +142,33 @@ def _get_flash_attention_varlen_for_device(device):
 @lru_cache(maxsize=1)
 def _get_flash_attention_varlen():
     """Resolve the external or ATen variable-length FlashAttention implementation."""
-    try:
-        from flash_attn import flash_attn_varlen_func
-    except (ImportError, ModuleNotFoundError):
-        flash_forward = getattr(torch.ops.aten, "_flash_attention_forward", None)
-        if flash_forward is None:
-            return None
+    if _EXTERNAL_FLASH_ATTN_INSTALLED:
+        try:
+            from flash_attn import flash_attn_varlen_func
+        except ImportError:
+            # an install that does not import, or one without this function: the ATen operator serves
+            pass
+        else:
+            return flash_attn_varlen_func
+    flash_forward = getattr(torch.ops.aten, "_flash_attention_forward", None)
+    if flash_forward is None:
+        return None
 
-        def torch_flash_attention_varlen(
+    def torch_flash_attention_varlen(
+        q,
+        k,
+        v,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        *,
+        dropout_p,
+        softmax_scale,
+        causal,
+    ):
+        """Adapt the ATen FlashAttention operator to the external provider signature."""
+        return flash_forward(
             q,
             k,
             v,
@@ -149,29 +176,14 @@ def _get_flash_attention_varlen():
             cu_seqlens_k,
             max_seqlen_q,
             max_seqlen_k,
-            *,
             dropout_p,
-            softmax_scale,
             causal,
-        ):
-            """Adapt the ATen FlashAttention operator to the external provider signature."""
-            return flash_forward(
-                q,
-                k,
-                v,
-                cu_seqlens_q,
-                cu_seqlens_k,
-                max_seqlen_q,
-                max_seqlen_k,
-                dropout_p,
-                causal,
-                False,
-                scale=softmax_scale,
-            )[0]
+            False,
+            scale=softmax_scale,
+        )[0]
 
-        torch_flash_attention_varlen._sequence_packed_provider = "aten"
-        return torch_flash_attention_varlen
-    return flash_attn_varlen_func
+    torch_flash_attention_varlen._sequence_packed_provider = "aten"
+    return torch_flash_attention_varlen
 
 
 def _forward_sequence_packed_layer(layer, x, **kwargs):

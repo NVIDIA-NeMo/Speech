@@ -925,7 +925,9 @@ class ConvSubsampling(torch.nn.Module):
     def _packed_stage_mask(x: torch.Tensor, slot_offsets: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
         """One for the slots inside an utterance's valid frames at this stage, zero elsewhere; shape (1, 1, S, 1)."""
         positions = torch.arange(x.shape[2], device=x.device)
-        sequence_ids = torch.bucketize(positions, slot_offsets[1:], right=True)
+        # all offsets and one less, not `slot_offsets[1:]`:
+        # Inductor of PyTorch 2.12 fails on boundaries that are a slice of a tensor computed in the graph
+        sequence_ids = (torch.bucketize(positions, slot_offsets, right=True) - 1).clamp(min=0)
         valid = positions - slot_offsets[sequence_ids] < lengths[sequence_ids]
         return valid.to(x.dtype).view(1, 1, -1, 1)
 

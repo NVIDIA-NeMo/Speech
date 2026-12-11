@@ -735,6 +735,77 @@ class TestPackedConformerConvolution:
             module.forward_packed(packed.data, packed_slot_layout(packed, gap=3), context=context)
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+    @pytest.mark.parametrize("change", ["kernel_size", "dilation", "reflect"])
+    def test_wider_depthwise_conv_does_not_reach_the_next_utterance(self, device, change):
+        """A replaced depthwise convolution that reaches further than the block's kernel size
+        gets a gap of its own reach, in the layout the block builds and in the encoder's."""
+        if device == "cuda" and not torch.cuda.is_available():
+            pytest.skip("requires CUDA")
+        torch.manual_seed(5)
+        encoder = _packed_encoder()
+        for layer in encoder.layers:
+            if change == "kernel_size":
+                # not the plain convolution, so the kernel does not stand in for it on CUDA
+                layer.conv.depthwise_conv = _DoubledCausalConv1D(16, 16, 15, padding=[7, 7], groups=16)
+            elif change == "dilation":
+                layer.conv.depthwise_conv = CausalConv1D(16, 16, 5, padding=6, dilation=3, groups=16)
+            else:
+                # a CausalConv1D pads zeros itself in every padding mode
+                layer.conv.depthwise_conv = _DoubledCausalConv1D(
+                    16, 16, 15, padding=[7, 7], groups=16, padding_mode="reflect"
+                )
+        encoder = encoder.to(device).eval()
+        tolerance = dict(rtol=1e-4, atol=1e-5)
+
+        module = encoder.layers[0].conv
+        lengths = torch.tensor([9, 2, 40, 1], device=device)
+        padded_in = torch.randn(4, 40, 16, device=device)
+        valid = torch.arange(40, device=device)[None, :] < lengths[:, None]
+        padded_out = module(padded_in, pad_mask=~valid)
+        packed = pack_encoder_output(padded_in, lengths)
+        context = packed_attention_module.PackedAttentionContext(packed)
+        layout = None
+        if not packed_depthwise_conv_kernel_available(packed.data):
+            layout = packed_slot_layout(packed, gap=module.packed_layout_gap())
+        packed_out = module.forward_packed(packed.data, layout, context=context)
+        torch.testing.assert_close(packed_out, padded_out[valid], **tolerance)
+
+        lengths = torch.tensor([50, 7, 31, 1], device=device)
+        features = _packed_test_features(lengths.cpu(), dtype=torch.float32, device=device)
+        padded_out, padded_lengths = encoder(audio_signal=features, length=lengths)
+        packed = encoder.forward_sequence_packed(features, lengths)
+        torch.testing.assert_close(packed.data, _valid_frames(padded_out, padded_lengths), **tolerance)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("change", ["no_conv1d", "padding_mode", "negative_padding"])
+    def test_depthwise_conv_without_a_zero_gap_is_refused(self, change):
+        """No gap serves a ``depthwise_conv`` that is no ``nn.Conv1d`` (unknown reach),
+        that pads in another mode than zeros or that has a negative padding:
+        the encoder names the reason, and the block refuses too, with a layout of the caller as well."""
+        encoder = _packed_encoder().eval()
+        module = encoder.layers[0].conv
+        if change == "no_conv1d":
+            module.depthwise_conv = torch.nn.Identity()
+            match = "nn.Conv1d"
+        elif change == "padding_mode":
+            module.depthwise_conv = torch.nn.Conv1d(16, 16, 7, padding=3, groups=16, padding_mode="replicate")
+            match = "padding_mode"
+        else:
+            module.depthwise_conv = CausalConv1D(16, 16, 5, padding=[-2, 6], groups=16)
+            match = "negative padding"
+        assert not encoder.supports_sequence_packed_output
+        lengths = torch.tensor([50, 7])
+        features = _packed_test_features(lengths, dtype=torch.float32)
+        with pytest.raises(NotImplementedError, match=match):
+            encoder.forward_sequence_packed(features, lengths)
+        with pytest.raises(NotImplementedError, match=match):
+            module.packed_layout_gap()
+        packed = pack_encoder_output(torch.randn(2, 5, 16), torch.tensor([3, 5]))
+        with pytest.raises(NotImplementedError, match=match):
+            module.forward_packed(packed.data, packed_slot_layout(packed, gap=12))
+
+    @pytest.mark.unit
     def test_without_the_kernel_the_gapped_layout_is_required(self):
         """Where the kernel does not run (here: float64 on the CPU) the module needs the gapped layout
         and ignores the context."""

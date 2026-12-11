@@ -35,6 +35,7 @@ from nemo.collections.asr.parts.packed_sequence import (
 from nemo.collections.asr.parts.preprocessing.features import ZERO_LEVEL_SPEC_DB_VAL
 from nemo.collections.asr.parts.submodules.causal_convs import CausalConv1D
 from nemo.collections.asr.parts.submodules.conformer_modules import (
+    ConformerConvolution,
     ConformerLayer,
     build_self_attention,
     packed_depthwise_conv_kernel_available,
@@ -1007,7 +1008,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         if not (
             packed_depthwise_conv_kernel_available(x) and all(layer.conv_takes_packed_context for layer in self.layers)
         ):
-            conv_gap = max(layer.conv.kernel_size for layer in self.layers) - 1
+            conv_gap = max(_packed_conv_layout_gap(layer.conv) for layer in self.layers)
             conv_layout = packed_slot_layout(packed, gap=conv_gap)
 
         for lth, (drop_prob, layer) in enumerate(zip(self.layer_drop_probs, self.layers)):
@@ -1996,6 +1997,14 @@ def _unwrap_checkpoint(module: nn.Module) -> nn.Module:
     if isinstance(module, CheckpointWrapper):
         return module._checkpoint_wrapped_module
     return module
+
+
+def _packed_conv_layout_gap(conv: nn.Module) -> int:
+    """Empty frames that the gapped layout needs after every utterance for this convolution block."""
+    if isinstance(conv, ConformerConvolution):
+        return conv.packed_layout_gap()
+    # a block of its own states its reach by its kernel size
+    return conv.kernel_size - 1
 
 
 def _forward_packed_module(module: nn.Module, *args, **kwargs):

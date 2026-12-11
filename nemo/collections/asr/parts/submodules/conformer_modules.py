@@ -615,7 +615,7 @@ class ConformerConvolution(nn.Module):
 
         Args:
             x: input signals, shape ``(T_total, d_model)``.
-            layout: gapped layout of the utterances with at least ``kernel_size - 1`` empty frames after each,
+            layout: gapped layout of the utterances with at least ``packed_layout_gap()`` empty frames after each,
                 so the depthwise convolution reads zeros beyond an utterance,
                 as it does beyond the masked padding of a padded batch; needed where the kernel is not available.
             context: packing metadata of the batch (the utterance starts and lengths),
@@ -624,6 +624,9 @@ class ConformerConvolution(nn.Module):
         Returns:
             The module output, shape ``(T_total, d_model)``.
         """
+        reason = self.sequence_packed_unsupported_reason()
+        if reason is not None:
+            raise NotImplementedError(reason)
         x = self._apply_pointwise(x, self.pointwise_conv1)
         if self.pointwise_activation == 'glu_':
             x = nn.functional.glu(x, dim=-1)
@@ -660,7 +663,7 @@ class ConformerConvolution(nn.Module):
                 packed = PackedEncoderActivations.from_validated(
                     x, context.lengths, context.cu_seqlens, context.max_seqlen
                 )
-                layout = packed_slot_layout(packed, gap=self.kernel_size - 1)
+                layout = packed_slot_layout(packed, gap=self.packed_layout_gap())
             # one channel-first sequence over the gapped slots; the empty slots are the zero padding between utterances
             slots = layout.scatter(x).transpose(0, 1).unsqueeze(0)
             slots = self.depthwise_conv(slots)
@@ -689,8 +692,42 @@ class ConformerConvolution(nn.Module):
         """Why ``forward_packed`` cannot run this module, or None when it can.
 
         The encoder asks the convolution block of every layer; this module runs every norm type.
+        The gap between the utterances needs a ``depthwise_conv`` whose reach is known and that pads with zeros:
+        an ``nn.Conv1d`` or a subclass, with ``padding_mode='zeros'`` where it pads itself
+        (a ``CausalConv1D`` pads zeros in every mode), and without negative padding.
         """
+        conv = self.depthwise_conv
+        if not isinstance(conv, nn.Conv1d):
+            return (
+                f"ConformerConvolution has no sequence-packed form without an nn.Conv1d (or a subclass) "
+                f"as depthwise_conv, whose kernel size and dilation give the gap between the utterances: {conv!r}."
+            )
+        if conv.padding_mode != 'zeros' and conv.padding != (0,):
+            return (
+                f"ConformerConvolution has no sequence-packed form for a depthwise_conv "
+                f"with padding_mode={conv.padding_mode!r}; use padding_mode='zeros'."
+            )
+        if isinstance(conv, CausalConv1D) and (conv._left_padding < 0 or conv._right_padding < 0):
+            return (
+                f"ConformerConvolution has no sequence-packed form for a depthwise_conv with negative padding "
+                f"(left {conv._left_padding}, right {conv._right_padding}; "
+                f"the conv_context_size of the stock block): {conv!r}."
+            )
         return None
+
+    def packed_layout_gap(self) -> int:
+        """Empty frames that the gapped layout of ``forward_packed`` needs after every utterance.
+
+        ``dilation * (kernel_size - 1)`` of ``depthwise_conv`` itself,
+        which covers its reach over an utterance boundary when it keeps the length with non-negative padding.
+        A ``forward`` that reaches further than its ``kernel_size`` and ``dilation`` say is not seen.
+        Raises ``NotImplementedError`` with what ``sequence_packed_unsupported_reason`` names.
+        """
+        reason = self.sequence_packed_unsupported_reason()
+        if reason is not None:
+            raise NotImplementedError(reason)
+        conv = self.depthwise_conv
+        return conv.dilation[0] * (conv.kernel_size[0] - 1)
 
     def _kernel_computes_depthwise_conv(self) -> bool:
         """Whether the Triton kernel computes what ``depthwise_conv`` does.

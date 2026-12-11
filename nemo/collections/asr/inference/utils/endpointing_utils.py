@@ -26,6 +26,55 @@ def millisecond_to_frames(millisecond: int, ms_per_timestep: int) -> int:
     return (millisecond + ms_per_timestep - 1) // ms_per_timestep
 
 
+def validate_eou_thresholds(stop_history_eou_ms: int, stop_history_eou_end_ms: int | None) -> None:
+    """
+    Validate that the end-of-buffer EoU threshold is not weaker than the regular one.
+
+    An end-of-buffer EoU (trailing silence, no following word observed yet) must require at least as
+    much silence as a mid-buffer EoU; otherwise it would cut words at the buffer edge more eagerly
+    than mid-buffer, defeating its purpose.
+    Args:
+        stop_history_eou_ms (int): regular (mid-buffer) silence threshold in ms
+        stop_history_eou_end_ms (int | None): end-of-buffer silence threshold in ms
+    Raises:
+        ValueError: if both thresholds are enabled (> 0) and the end threshold is smaller.
+    """
+    if (
+        stop_history_eou_ms is not None
+        and stop_history_eou_ms > 0
+        and stop_history_eou_end_ms is not None
+        and stop_history_eou_end_ms > 0
+        and stop_history_eou_end_ms < stop_history_eou_ms
+    ):
+        raise ValueError(
+            f"endpointing.stop_history_eou_end ({stop_history_eou_end_ms} ms) must be >= "
+            f"endpointing.stop_history_eou ({stop_history_eou_ms} ms)."
+        )
+
+
+def derive_cache_aware_eou_buffer_size(
+    silence_threshold_ms: int,
+    tokens_per_frame: int,
+    ms_per_timestep: int,
+) -> int:
+    """
+    Derive the EoU label-buffer size (in frames) from the largest silence threshold and the
+    per-chunk token count.
+
+    A run qualifies only when it is strictly longer than the threshold, so the buffer must hold the
+    threshold frames plus one more, plus a full chunk: the word that ends the run can arrive in the
+    first frame of a chunk, and the buffer must still hold the whole run before it.
+    Args:
+        silence_threshold_ms (int): largest silence threshold to detect (the end-of-buffer threshold), in ms
+        tokens_per_frame (int): number of output frames produced per streaming chunk
+        ms_per_timestep (int): milliseconds per output frame
+    Returns:
+        int: EoU label-buffer size in frames
+    """
+    silence_frames = millisecond_to_frames(silence_threshold_ms, ms_per_timestep)
+    return silence_frames + 1 + tokens_per_frame
+
+
 def get_custom_stop_history_eou(
     stop_history_eou: int | None, default_stop_history_eou: int, ms_per_timestep: int
 ) -> int:

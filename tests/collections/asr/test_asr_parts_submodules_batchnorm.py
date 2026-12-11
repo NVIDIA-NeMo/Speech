@@ -61,6 +61,22 @@ class TestFusedBatchNorm1d:
         sample_3d = torch.rand(batch_size, num_features, 5)
         assert torch.allclose(bn(sample_3d), fused_bn(sample_3d))
 
+    @pytest.mark.unit
+    @pytest.mark.parametrize("affine", [False, True])
+    def test_from_batchnorm_without_bias(self, affine):
+        """A batch norm without affine parameters, and one with a weight and no bias."""
+        torch.manual_seed(0)
+        bn = nn.BatchNorm1d(10, affine=affine)
+        if affine:
+            nn.init.normal_(bn.weight)
+            bn.register_parameter("bias", None)
+        for _ in range(10):
+            bn(torch.rand(4, 10))
+        bn.eval()
+        fused_bn = FusedBatchNorm1d.from_batchnorm(bn)
+        for sample in [torch.rand(4, 10), torch.rand(4, 10, 5)]:
+            torch.testing.assert_close(fused_bn(sample), bn(sample))
+
 
 class TestMaskedBatchNorm1d:
     @pytest.mark.unit

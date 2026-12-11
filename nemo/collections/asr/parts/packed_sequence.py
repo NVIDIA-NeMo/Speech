@@ -59,8 +59,8 @@ class PackedCapacity:
     def check(self, lengths: Tensor, *, min_samples: int = 1) -> None:
         """Raise unless a batch whose utterances have these sample counts fits the capacities.
 
-        The bounded forward checks nothing about its content, so the code that fills the buffers calls this,
-        on the host and outside any capture: it reads the lengths.
+        The bounded forward checks nothing about its content, so the code that fills the buffers calls this.
+        It copies the lengths to the CPU, so it runs outside a CUDA graph capture.
 
         Args:
             lengths: samples per utterance, shape ``(B,)`` in an integer dtype; zero marks an unused slot.
@@ -109,11 +109,11 @@ class PackedEncoderActivations:
         bounded: Capacity mode: ``data`` holds a fixed number of rows of which the first
             ``cu_seqlens[-1]`` are the valid tokens and the rest is slack, ``max_seqlen`` is an
             upper bound of the lengths and unused utterance slots have length zero.
-            The kernels read nothing about the batch on the host,
+            The kernels copy nothing of the batch from the GPU to the CPU,
             so a step that runs on kernels only can be captured as a CUDA graph;
             per-utterance kernels read the lengths and never touch the slack rows,
             row-wise kernels compute on them and their consumers mask them.
-            The paths without a kernel read the host, as their docstrings say
+            The paths without a kernel do copy lengths or row counts to the CPU, as their docstrings say
             (``packed_attention``, ``CTCLoss.forward_packed``, ``unpack_encoder_output``).
 
     The representation deliberately has an ASR-specific name rather than reusing
@@ -333,7 +333,7 @@ def unpack_encoder_output(packed: PackedEncoderActivations, *, total_length: int
 
     ``total_length`` defaults to ``packed.max_seqlen``. A larger value is useful at
     legacy boundaries that must preserve an externally chosen padded width.
-    A bounded batch is read on the host, to leave its slack rows out.
+    For a bounded batch the number of valid rows is copied to the CPU, to leave the slack rows out.
     """
 
     if total_length is None:
@@ -349,7 +349,7 @@ def unpack_encoder_output(packed: PackedEncoderActivations, *, total_length: int
     if packed.total_tokens:
         data = packed.data
         if packed.bounded:
-            # the slack rows of a bounded batch are not tokens (one device read, outside any capture)
+            # the slack rows of a bounded batch are not tokens (the row count is copied to the CPU)
             data = data[: int(packed.cu_seqlens[-1].item())]
         output[_length_mask(packed.lengths, total_length)] = data
     return output
@@ -541,7 +541,7 @@ def _validate_packed_encoder_activations(packed: PackedEncoderActivations) -> No
     if packed.cu_seqlens.numel() != packed.lengths.numel() + 1:
         raise ValueError("cu_seqlens must have exactly batch_size + 1 entries.")
     if packed.bounded:
-        # no device read: the content is unknown on the host by design
+        # nothing is copied to the CPU: the lengths stay on the GPU by design
         max_seqlen = packed.max_seqlen
         if not isinstance(max_seqlen, int) or isinstance(max_seqlen, bool):
             raise TypeError(f"max_seqlen must be an int for a bounded batch, got {type(max_seqlen).__name__}.")

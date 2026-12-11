@@ -164,7 +164,7 @@ class PackedAttentionContext:
     ) -> "PackedAttentionContext":
         """Metadata for token-flat ids or states whose sequences have these lengths, in packing order.
 
-        With ``total_capacity`` and ``max_seqlen`` the context is bounded and nothing is read on the host,
+        With ``total_capacity`` and ``max_seqlen`` the context is bounded and nothing is copied to the CPU,
         so the values of the lengths are not checked: the caller keeps them within the two bounds.
 
         Args:
@@ -378,8 +378,9 @@ def packed_attention(
     Elsewhere, and for float64 (FlexAttention's kernels compute in float32 at most),
     the utterances are attended one at a time with dense attention,
     which is also the reference of the unit tests.
-    Dense attention and memory-efficient attention read the utterance boundaries on the host,
-    also for a bounded context (capacity mode); the other paths read nothing there.
+    Dense attention and memory-efficient attention copy the utterance boundaries from the GPU to the CPU,
+    also for a bounded context (capacity mode), so they cannot run inside a CUDA graph capture;
+    the other paths copy nothing.
 
     Args:
         q: queries, shape ``(T_total, H, d_k)``.
@@ -624,7 +625,8 @@ def packed_cross_attention(
     On the CPU, and for float64, the sequences are attended one at a time with dense attention,
     which is also the reference of the unit tests.
     Dense attention, memory-efficient attention and the length check of ``causal`` with two context objects
-    read the host, also for bounded contexts (capacity mode); FlashAttention reads nothing there.
+    copy utterance boundaries from the GPU to the CPU, also for bounded contexts (capacity mode),
+    so they cannot run inside a CUDA graph capture; FlashAttention copies nothing.
 
     Args:
         q: queries, shape ``(Q_total, H, d_k)``.

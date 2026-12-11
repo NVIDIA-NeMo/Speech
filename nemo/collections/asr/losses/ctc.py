@@ -85,8 +85,9 @@ class CTCLoss(nn.CTCLoss, Serialization, Typing):
         (:func:`nemo.collections.asr.parts.triton.ctc_loss.packed_ctc_loss`),
         so neither the padded ``(B, T, D)`` log probabilities nor their gradient are formed.
         Elsewhere, and for float64 (the kernel computes in float32),
-        the padded log probabilities are materialized for the padded kernel of ``forward``,
-        which reads the host, also for a bounded batch (capacity mode).
+        the padded log probabilities are materialized for the padded kernel of ``forward``.
+        That path copies the lengths from the GPU to the CPU, also for a bounded batch (capacity mode),
+        so it cannot run inside a CUDA graph capture.
         Both give the loss and the gradient of ``forward``;
         ``reduction`` and ``zero_infinity`` apply unchanged,
         and ``targets`` and ``target_lengths`` may live on the CPU, as for ``forward``.
@@ -154,7 +155,8 @@ class CTCLoss(nn.CTCLoss, Serialization, Typing):
                 bounded=bounded,
             )
         else:
-            # a bounded batch off the kernel: one loss per slot from the padded kernel, which reads the host
+            # a bounded batch without the packed kernel: one loss per utterance from the padded kernel,
+            # which copies the lengths to the CPU
             losses = nn.functional.ctc_loss(
                 unpack_encoder_output(log_probs).transpose(0, 1),
                 targets,

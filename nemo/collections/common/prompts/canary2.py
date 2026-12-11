@@ -149,11 +149,12 @@ def map_manifest_values_to_special_tokens(slot_values: dict[str, str]) -> dict[s
             any_special_token_present = True
 
     # Handle boolean slots
-    for k in ("pnc", "itn", "timestamp", "diarize"):
+    boolean_slots = {"pnc": PNC_TRUE, "itn": ITN_TRUE, "timestamp": TIMESTAMP_TRUE, "diarize": DIARIZE_TRUE}
+    for k, true_values in boolean_slots.items():
         true_token = f"<|{k}|>"
         false_token = f"<|no{k}|>"
         if k in slot_values and slot_values[k] not in (true_token, false_token):
-            slot_values[k] = true_token if slot_values[k] in ("yes", "1", "True", "true", k) else false_token
+            slot_values[k] = true_token if slot_values[k] in true_values else false_token
             any_special_token_present = True
 
     # Auto-inject which tokenizer to look up in CanaryTokenizer if not provided,

@@ -27,6 +27,7 @@ from lhotse.dataset.sampling.dynamic_bucketing import BucketSelectionState, Dyna
 from lhotse.lazy import get_graph_origin, resolve_iterator_source
 
 from nemo.collections.common.data.lhotse.sampling import MultimodalSamplingConstraint
+from nemo.utils import logging
 
 
 def _select_best_fit_indices(lengths: Sequence[int], capacity: int, max_items: int | None = None) -> list[int]:
@@ -189,13 +190,26 @@ def _fit_output_cap(
 class ExactTokenBatcher(DurationBatcher):
     """Bounded-lookahead best-fit batching for padding-free sequences."""
 
-    def __init__(self, *args, packing_buffer_size: int, **kwargs):
+    def __init__(
+        self,
+        *args,
+        packing_buffer_size: int,
+        dp_rank: int = 0,
+        dp_world_size: int = 1,
+        dp_balance_quadratic_factor: float | None = None,
+        **kwargs,
+    ):
         super().__init__(*args, **kwargs)
         if packing_buffer_size <= 0:
             raise ValueError(
                 "packing_buffer_size must be a positive packing-buffer size " f"(got {packing_buffer_size})"
             )
+        if not 0 <= dp_rank < dp_world_size:
+            raise ValueError(f"dp_rank must be in [0, dp_world_size) (got {dp_rank}, {dp_world_size})")
         self.packing_buffer_size = packing_buffer_size
+        self.dp_rank = dp_rank
+        self.dp_world_size = dp_world_size
+        self.dp_balance_quadratic_factor = dp_balance_quadratic_factor
         self._source_exhausted = False
 
     @staticmethod
@@ -261,6 +275,8 @@ class ExactTokenBatcher(DurationBatcher):
             self.diagnostics.discard(examples[0])
 
     def _collect_batch(self):
+        if self.dp_world_size > 1:
+            return self._collect_dp_balanced_batch()
         self._fill_packing_buffer()
         if not self.reuse_cuts_buffer:
             raise StopIteration()
@@ -321,6 +337,117 @@ class ExactTokenBatcher(DurationBatcher):
             raise StopIteration()
 
         return self._detuplify(examples)
+
+    def _collect_dp_balanced_batch(self):
+        """Pack one step of ``dp_world_size`` bins (one per rank), balance them, and return this rank's bin.
+
+        All ranks read the same stream, so they compute the same bins without communication. Each bin starts with
+        one of the oldest examples, so no example waits forever. Unused examples stay buffered for the next step.
+        """
+        batch_tokens, max_examples = self._limits()
+        output_cap = self._output_cap()
+        world = self.dp_world_size
+        self._fill_packing_buffer()
+        # Read past packing_buffer_size until the pool can fill every rank's bin, with some slack.
+        pool_budget = sum(self._measure_budget_length(example) for example in self.reuse_cuts_buffer)
+        while (pool_budget < 1.25 * world * batch_tokens or len(self.reuse_cuts_buffer) < world) and not (
+            self._source_exhausted
+        ):
+            try:
+                example = next(self.cuts_iter)
+            except StopIteration:
+                self._source_exhausted = True
+                break
+            self.reuse_cuts_buffer.append(example)
+            pool_budget += self._measure_budget_length(example)
+        pool = list(self.reuse_cuts_buffer)
+        if len(pool) < world:
+            # Fewer examples than ranks are left: all ranks stop together and drop the rest.
+            if pool:
+                if not self.drop_last:
+                    logging.warning(
+                        f"DP-balanced packing drops the last {len(pool)} example(s): fewer than "
+                        f"dp_world_size={world} remain."
+                    )
+                self._discard(pool)
+                self.reuse_cuts_buffer.clear()
+            raise StopIteration()
+
+        lengths = [self._measure_integer_length(example) for example in pool]
+        budgets = [self._measure_budget_length(example) for example in pool]
+        outputs = None
+        if output_cap is not None:
+            outputs = [self.constraint.measure_output_length(self._measured_example(example)) for example in pool]
+        for index in range(len(pool)):
+            _check_fits_alone(
+                lengths[index], budgets[index], None if outputs is None else outputs[index], batch_tokens, output_cap
+            )
+
+        bins = [[anchor] for anchor in range(world)]
+        available = list(range(world, len(pool)))
+        for chosen in bins:
+            picked = _best_fit_fill(
+                available,
+                budgets,
+                outputs,
+                budget_room=batch_tokens - budgets[chosen[0]],
+                output_room=None if outputs is None else output_cap - outputs[chosen[0]],
+                max_items=None if max_examples is None else max_examples - 1,
+            )
+            chosen.extend(picked)
+            taken = set(picked)
+            available = [index for index in available if index not in taken]
+        # Keep the token plan: the last step may fall back to it.
+        token_bins, token_available = [list(chosen) for chosen in bins], list(available)
+        if self.dp_balance_quadratic_factor:
+            _balance_bins(
+                bins,
+                lengths,
+                budgets,
+                outputs,
+                capacity=batch_tokens,
+                output_cap=output_cap,
+                max_examples=max_examples,
+                quadratic_factor=self.dp_balance_quadratic_factor,
+                pool=available,
+            )
+        if self._source_exhausted and not self.drop_last and 0 < len(available) < world:
+            # Last step: place the leftovers now, or they are dropped.
+            caps = dict(capacity=batch_tokens, output_cap=output_cap, max_examples=max_examples)
+            _place_final_remainder(bins, available, budgets, outputs, **caps)
+            if available:
+                # Fall back to the token plan if it strands fewer examples or leaves enough for one more step.
+                if len(token_available) < world:
+                    _place_final_remainder(token_bins, token_available, budgets, outputs, **caps)
+                if len(token_available) < len(available) or len(token_available) >= world:
+                    bins, available = token_bins, token_available
+
+        bin_examples = [[pool[index] for index in sorted(chosen)] for chosen in bins]
+        all_full = True
+        for examples in bin_examples:
+            self.constraint.reset()
+            for example in examples:
+                self.constraint.add(self._measured_example(example))
+            if self.constraint.exceeded():
+                raise AssertionError("DP-balanced packed batch exceeded its configured constraint.")
+            all_full = all_full and self.constraint.close_to_exceeding()
+        is_last_step = self._source_exhausted and len(available) < world
+        if is_last_step and self.drop_last and not all_full:
+            self._discard(pool)
+            self.reuse_cuts_buffer.clear()
+            raise StopIteration()
+        self.reuse_cuts_buffer.clear()
+        self.reuse_cuts_buffer.extend(pool[index] for index in available)
+        mine = bin_examples[self.dp_rank]
+        self.constraint.reset()
+        for example in mine:
+            self.constraint.add(self._measured_example(example))
+        return self._detuplify(mine)
+
+    def _output_cap(self) -> int | None:
+        if isinstance(self.constraint, MultimodalSamplingConstraint):
+            return self.constraint.batch_output_tokens
+        return None
 
 
 class PackedSequenceDynamicBucketer(DynamicBucketer):
@@ -614,6 +741,173 @@ class PackedSequenceDynamicBucketingSampler(DynamicBucketingSampler):
         self.cuts_iter = iter(self._bucketer)
 
 
+def _balance_bins(
+    bins: list[list[int]],
+    lengths: Sequence[int],
+    budgets: Sequence[int],
+    outputs: Sequence[int] | None,
+    *,
+    capacity: int,
+    output_cap: int | None,
+    max_examples: int | None,
+    quadratic_factor: float,
+    pool: list[int],
+) -> None:
+    """Rebalance ``bins`` so the costliest bin's cost ``sum(n + n^2 / q)`` is small. Mutates ``bins`` and ``pool``.
+
+    Each bin keeps its first example (anchor). The other examples go, costliest first, to the cheapest bin that stays
+    under a soft target ``max(largest example cost, mean bin cost)`` and every hard cap. Examples that fit nowhere
+    go back to ``pool``. Finally, bins are topped up from ``pool`` by best fit up to the target.
+    """
+
+    def cost(index):
+        return lengths[index] + lengths[index] ** 2 / quadratic_factor
+
+    anchors = [chosen[0] for chosen in bins]
+    items = sorted((index for chosen in bins for index in chosen[1:]), key=cost, reverse=True)
+    members = anchors + items
+    target = max(max(cost(index) for index in members), sum(cost(index) for index in members) / len(bins))
+    costs = [cost(anchor) for anchor in anchors]
+    used_budget = [budgets[anchor] for anchor in anchors]
+    used_output = [0 if outputs is None else outputs[anchor] for anchor in anchors]
+    for chosen, anchor in zip(bins, anchors):
+        chosen[:] = [anchor]
+
+    def place(k, index):
+        bins[k].append(index)
+        costs[k] += cost(index)
+        used_budget[k] += budgets[index]
+        if outputs is not None:
+            used_output[k] += outputs[index]
+
+    def fits(k, index):
+        return (
+            costs[k] + cost(index) <= target
+            and used_budget[k] + budgets[index] <= capacity
+            and (outputs is None or used_output[k] + outputs[index] <= output_cap)
+            and (max_examples is None or len(bins[k]) < max_examples)
+        )
+
+    for index in items:
+        k = next((k for k in sorted(range(len(bins)), key=costs.__getitem__) if fits(k, index)), None)
+        if k is None:
+            pool.append(index)
+        else:
+            place(k, index)
+    pool.sort()
+    for k in sorted(range(len(bins)), key=costs.__getitem__):
+        picked = _best_fit_fill(
+            pool,
+            budgets,
+            outputs,
+            budget_room=min(capacity - used_budget[k], int(target - costs[k])),
+            output_room=None if outputs is None else output_cap - used_output[k],
+            max_items=None if max_examples is None else max_examples - len(bins[k]),
+        )
+        for index in picked:
+            place(k, index)
+        taken = set(picked)
+        pool[:] = [index for index in pool if index not in taken]
+
+
+def _place_final_remainder(
+    bins: list[list[int]],
+    remainder: list[int],
+    budgets: Sequence[int],
+    outputs: Sequence[int] | None,
+    *,
+    capacity: int,
+    output_cap: int | None,
+    max_examples: int | None,
+) -> None:
+    """Place the last step's ``remainder`` into ``bins`` under every hard cap, ignoring the cost target.
+
+    Tries the existing bins first (least filled first), then re-packs the whole step (worst fit, then best fit
+    decreasing), keeping a re-pack only if it places everything with no empty bin. Mutates ``bins`` and ``remainder``.
+    """
+
+    def fits(chosen, index):
+        return (
+            sum(budgets[i] for i in chosen) + budgets[index] <= capacity
+            and (outputs is None or sum(outputs[i] for i in chosen) + outputs[index] <= output_cap)
+            and (max_examples is None or len(chosen) < max_examples)
+        )
+
+    def least_filled_fit(candidate_bins, index):
+        order = sorted(range(len(candidate_bins)), key=lambda k: sum(budgets[i] for i in candidate_bins[k]))
+        return next((k for k in order if fits(candidate_bins[k], index)), None)
+
+    for index in list(remainder):
+        k = least_filled_fit(bins, index)
+        if k is not None:
+            bins[k].append(index)
+            remainder.remove(index)
+    if not remainder:
+        return
+
+    def most_filled_fit(candidate_bins, index):
+        order = sorted(range(len(candidate_bins)), key=lambda k: -sum(budgets[i] for i in candidate_bins[k]))
+        return next((k for k in order if fits(candidate_bins[k], index)), None)
+
+    members = sorted([index for chosen in bins for index in chosen] + remainder, key=lambda i: (-budgets[i], i))
+    for choose in (least_filled_fit, most_filled_fit):
+        repartitioned = [[] for _ in bins]
+        for index in members:
+            k = choose(repartitioned, index)
+            if k is None:
+                break
+            repartitioned[k].append(index)
+        else:
+            if all(repartitioned):
+                bins[:] = repartitioned
+                remainder.clear()
+                return
+
+
+def _best_fit_fill(
+    candidates: Sequence[int],
+    budgets: Sequence[int],
+    outputs: Sequence[int] | None,
+    *,
+    budget_room: int,
+    output_room: int | None,
+    max_items: int | None,
+) -> list[int]:
+    """Select the exact best fit of ``candidates`` (pool indices) for ``budget_room`` within ``output_room``."""
+    if budget_room <= 0 or not candidates or max_items == 0:
+        return []
+    selected = _select_best_fit_indices([budgets[index] for index in candidates], budget_room, max_items=max_items)
+    if outputs is not None:
+        # A zero-length pseudo-anchor lets _fit_output_cap treat the rooms left in the bin as its caps.
+        selected = _fit_output_cap(
+            selected,
+            [0, *(budgets[index] for index in candidates)],
+            [0, *(outputs[index] for index in candidates)],
+            batch_tokens=budget_room,
+            output_cap=output_room,
+            max_items=max_items,
+        )
+    return [candidates[position] for position in selected]
+
+
+def _check_fits_alone(length: int, budget: int, output: int | None, batch_tokens: int, output_cap: int | None):
+    if length > batch_tokens:
+        raise ValueError(
+            f"An individual example ({length} tokens) exceeds batch_tokens={batch_tokens}. Set max_tokens "
+            "less than or equal to batch_tokens so it is filtered before batching."
+        )
+    if budget > batch_tokens:
+        raise ValueError(
+            f"An individual example's effective packed budget ({budget} tokens) exceeds "
+            f"batch_tokens={batch_tokens}; increase batch_tokens or quadratic_factor."
+        )
+    if output is not None and output > output_cap:
+        raise ValueError(
+            f"An individual example's output tokens ({output}) exceed batch_output_tokens={output_cap}; "
+            "filter it with max_tokens or raise the cap."
+        )
+
+
 class PackedSequenceDynamicCutSampler(DynamicCutSampler):
     """Dynamic sampler with one bounded best-fit pool and an exact token cap.
 
@@ -630,6 +924,9 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
         shuffle: bool = False,
         packing_buffer_size: int = 128,
         shuffle_buffer_size: int = 20000,
+        dp_rank: int = 0,
+        dp_world_size: int = 1,
+        dp_balance_quadratic_factor: float | None = None,
         **kwargs,
     ):
         if packing_buffer_size is None or packing_buffer_size <= 0:
@@ -645,7 +942,12 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
             shuffle_buffer_size=shuffle_buffer_size,
             **kwargs,
         )
+        if not 0 <= dp_rank < dp_world_size:
+            raise ValueError(f"dp_rank must be in [0, dp_world_size) (got {dp_rank}, {dp_world_size})")
         self.packing_buffer_size = packing_buffer_size
+        self.dp_rank = dp_rank
+        self.dp_world_size = dp_world_size
+        self.dp_balance_quadratic_factor = dp_balance_quadratic_factor
         self._batcher = None
         self._restored_packing_buffer_tokens = []
         self._restored_legacy_examples = []
@@ -668,6 +970,8 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
     def state_dict(self) -> dict[str, Any]:
         state = super().state_dict()
         state["packing_buffer_size"] = self.packing_buffer_size
+        if self.dp_world_size > 1:
+            state["dp_world_size"] = self.dp_world_size
         if self._batcher is not None:
             state["packing_buffer_tokens"] = self._capture_packing_buffer_tokens(self._batcher.reuse_cuts_buffer)
         else:
@@ -681,6 +985,13 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
                 "Restored packing_buffer_size must be a positive packing-buffer size " f"(got {packing_buffer_size})"
             )
         self.packing_buffer_size = packing_buffer_size
+        dp_world_size = state_dict.pop("dp_world_size", 1)
+        if dp_world_size != self.dp_world_size:
+            # Another world size would split the shared stream differently and repeat or skip examples.
+            raise ValueError(
+                f"Cannot resume a packed sampler state saved with dp_world_size={dp_world_size} "
+                f"with dp_world_size={self.dp_world_size}. Resume with the same number of ranks."
+            )
         tokens = state_dict.pop("packing_buffer_tokens", None)
         self._restored_packing_buffer_tokens = [] if tokens is None else list(tokens)
         # Read checkpoints created by the previous one-candidate implementation.
@@ -735,6 +1046,9 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
             quadratic_duration=self.quadratic_duration,
             diagnostics=self.diagnostics,
             packing_buffer_size=self.packing_buffer_size,
+            dp_rank=self.dp_rank,
+            dp_world_size=self.dp_world_size,
+            dp_balance_quadratic_factor=self.dp_balance_quadratic_factor,
         )
         if self._inject_restored_packing_buffer:
             self._batcher.reuse_cuts_buffer.extend(self._restore_packing_buffer())

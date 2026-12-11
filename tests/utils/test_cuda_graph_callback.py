@@ -43,6 +43,12 @@ CAPTURE_ITERATION = 12
 STEPS = 18
 
 
+@pytest.fixture(autouse=True)
+def _no_process_group(monkeypatch):
+    """Another test of the session may have left a process group, which the callback refuses; no test here uses DDP."""
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+
+
 class _Module(LightningModule):
     def training_step(self, batch, batch_idx):
         return {"loss": batch.sum() + batch_idx}

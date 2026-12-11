@@ -1055,7 +1055,8 @@ With `Triton <https://triton-lang.org>`_ installed, the ``dw_striding`` pre-enco
 separate PyTorch convolutions. Weights and checkpoints are identical either way, so only speed and peak memory change.
 
 The kernels need ``dw_striding``, a ``subsampling_factor`` of 4 or more, a ReLU activation and CUDA inputs. Anything
-else uses the PyTorch path, as do tracing and export. Use ``use_triton`` to control this:
+else uses the PyTorch path, as do tracing and export. Use ``use_triton`` to control this
+(the kernel of the sequence-packed first stage is described under "Channels-Last Packed Subsampling"):
 
 .. code-block:: yaml
 
@@ -1125,6 +1126,15 @@ The padded ``forward`` is not affected.
 In float32 with TF32 allowed in cuDNN, the PyTorch default,
 the channels-last convolutions round differently from the padded ``forward``;
 with ``torch.backends.cudnn.allow_tf32`` off the two agree to float32 rounding.
+
+With Triton installed, one kernel computes the first stage (convolution, ReLU and max-pool) on CUDA,
+which is faster and stores no convolution output, also under ``torch.compile``.
+The stage needs a ReLU and a ``freq_pools`` of 2 to 8, with any time stride and any number of channels,
+and the features must be float32, bfloat16 or float16 and require no gradient;
+everything else runs the layers above, as does a stage with a hook on one of its layers.
+``use_triton: false`` in the same ``pre_encode`` section turns the kernel off, as does ``packed_channels_last: false``;
+the encoder's ``use_triton`` does not reach a ``pre_encode`` block.
+In the kernel's pool the first of two equal values gets the gradient, as in ``nn.MaxPool2d``.
 
 
 .. _Hybrid-Transducer-CTC-Prompt_model__Config:

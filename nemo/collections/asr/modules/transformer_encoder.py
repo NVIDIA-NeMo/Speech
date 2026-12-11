@@ -409,8 +409,9 @@ class MultiHeadAttention(nn.Module):
         B, T, _ = x.shape
         H, D = self.n_heads, self.head_dim
 
-        qkv = self.w_qkv(x).view(B, T, 3, H, D).permute(2, 0, 3, 1, 4)
-        q, k, v = qkv.unbind(0)
+        # Transform Q/K as (B, T, H, D): torch < 2.15 compiles a transformed (B, H, T, D) query
+        # wrongly below 128 frames (https://github.com/pytorch/pytorch/pull/198543).
+        q, k, v = self.w_qkv(x).view(B, T, 3, H, D).unbind(2)
 
         if self.qk_norm:
             q = self.q_norm(q).to(v.dtype)
@@ -418,8 +419,10 @@ class MultiHeadAttention(nn.Module):
 
         if self._uses_rope:
             # RoPE rotates Q/K in place; it is orthogonal to FlexAttention's score_mod.
-            q, k = self.rope(q, k)
+            positions = torch.arange(T, device=x.device)
+            q, k = _transformer_utils._apply_packed_rope(self.rope, q, k, positions)
 
+        q, k, v = (t.transpose(1, 2) for t in (q, k, v))
         score_mod = None
         if self._uses_rel_pos:
             score_mod, q = self._build_rel_pos_score_mod(q, pos_emb, for_export=attn_mask is not None)

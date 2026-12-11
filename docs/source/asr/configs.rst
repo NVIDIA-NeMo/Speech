@@ -1099,6 +1099,33 @@ The output lengths follow the stages one by one,
 batch chunking (``subsampling_conv_chunking_factor``) applies as for the stride-2 form,
 and the module exports to ONNX.
 
+Channels-Last Packed Subsampling
+--------------------------------
+
+``ConvSubsampling.forward_packed``, the subsampling of the sequence-packed Conformer, runs its convolutions channels-last,
+which is faster on a GPU under ``torch.compile``.
+Without ``torch.compile`` it can be slower, on a CPU and on a GPU for some stacks.
+A layer with a forward or backward hook, its own or a global module hook, is called as it is, so that the hooks run,
+and ``packed_channels_last: false`` calls all layers as they are.
+It is set in the encoder's ``pre_encode`` section, which holds the whole subsampling block:
+
+.. code-block:: yaml
+
+   model:
+      # ...
+      encoder:
+        # ...
+        pre_encode:
+          _target_: nemo.collections.asr.parts.submodules.subsampling.ConvSubsampling
+          _partial_: true
+          # ...
+          packed_channels_last: false
+
+The padded ``forward`` is not affected.
+In float32 with TF32 allowed in cuDNN, the PyTorch default,
+the channels-last convolutions round differently from the padded ``forward``;
+with ``torch.backends.cudnn.allow_tf32`` off the two agree to float32 rounding.
+
 
 .. _Hybrid-Transducer-CTC-Prompt_model__Config:
 

@@ -29,7 +29,11 @@ from nemo.collections.asr.parts.packed_sequence import (
 )
 from nemo.collections.asr.parts.submodules.batchnorm import replace_bn_with_fused_bn_all
 from nemo.collections.asr.parts.submodules.conformer_modules import packed_depthwise_conv_kernel_available
-from nemo.collections.asr.parts.submodules.packed_attention import PackedAttentionContext
+from nemo.collections.asr.parts.submodules.packed_attention import (
+    PackedAttentionContext,
+    packed_attention,
+    packed_cross_attention,
+)
 from nemo.core.utils.optional_libs import TRITON_AVAILABLE
 
 SAMPLE_RATE = 16_000
@@ -427,3 +431,47 @@ class TestPackedCapacityModeCuda:
     def test_bounded_equals_dynamic(self, case):
         assert packed_depthwise_conv_kernel_available(torch.zeros(1, 16, device="cuda"))
         _check_bounded_equals_dynamic(case, "cuda")
+
+    @pytest.mark.parametrize("dropout_p", [0.0, 0.3, 1.0])
+    @pytest.mark.parametrize("kind", ["self", "cross", "causal"])
+    def test_bounded_bias_free_attention_equals_dynamic(self, kind, dropout_p):
+        """Float32 without a position term: memory-efficient attention (FlexAttention for self-attention
+        without dropout). Content rows and their gradients as without slack rows, slack rows zero."""
+        query_lengths = torch.tensor([5, 0, 13, 3, 0], device="cuda")
+        key_lengths = torch.tensor([9, 4, 0, 30, 0], device="cuda") if kind == "cross" else query_lengths
+        query_rows, key_rows = int(query_lengths.sum()), int(key_lengths.sum())
+        generator = torch.Generator().manual_seed(0)
+        content = [torch.randn(rows, 2, 12, generator=generator).cuda() for rows in (query_rows, key_rows, key_rows)]
+        upstream = torch.randn(query_rows, 2, 12, generator=generator).cuda()
+
+        def run(slack):
+            contexts = [
+                PackedAttentionContext.from_lengths(
+                    lengths,
+                    total_capacity=int(lengths.sum()) + slack if slack else None,
+                    max_seqlen=40 if slack else None,
+                )
+                for lengths in (query_lengths, key_lengths)
+            ]
+            if kind != "cross":
+                contexts[1] = contexts[0]
+            # the slack rows hold values the result must not depend on
+            inputs = [torch.cat([t, torch.full((slack,) + t.shape[1:], 7.0, device="cuda")]) for t in content]
+            inputs = [t.requires_grad_() for t in inputs]
+            torch.manual_seed(1)
+            if kind == "self":
+                out = packed_attention(*inputs, contexts[0], dropout_p=dropout_p)
+            else:
+                out = packed_cross_attention(*inputs, *contexts, causal=kind == "causal", dropout_p=dropout_p)
+            gradients = torch.autograd.grad((out[:query_rows] * upstream).sum() + out[query_rows:].sum(), inputs)
+            return out, gradients
+
+        expected, expected_gradients = run(slack=0)
+        actual, gradients = run(slack=6)
+        assert actual.shape[0] == query_rows + 6
+        assert torch.equal(actual[query_rows:], torch.zeros_like(actual[query_rows:]))
+        torch.testing.assert_close(actual[:query_rows], expected, atol=1e-6, rtol=1e-6)
+        for gradient, expected_gradient in zip(gradients, expected_gradients):
+            rows = expected_gradient.shape[0]
+            assert torch.equal(gradient[rows:], torch.zeros_like(gradient[rows:]))
+            torch.testing.assert_close(gradient[:rows], expected_gradient, atol=1e-6, rtol=1e-6)

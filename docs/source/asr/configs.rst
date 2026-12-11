@@ -783,16 +783,18 @@ Joint Turbo Kernel
 The Joint output of size ``[B, T, U+1, V]`` is usually the largest tensor in Transducer training, and the same amount of memory
 is required for its gradient. The RNN-T loss, however, needs only the log-probabilities of the target and blank labels,
 two tensors of size ``[B, T, U+1]``. The Joint turbo kernel (``joint.turbo_kernel``) computes these log-probabilities directly
-from the Joint hidden representation ``[B, T, U+1, H]``: the vocabulary projection and log-softmax are fused in a single GPU
-kernel, and the logits are recomputed in the backward pass instead of being stored. The Joint output and its gradient
+from the packed Joint hidden representation ``[N, H]``, where ``N`` counts valid time and target-state pairs.
+A fused Joint kernel builds this representation one row per valid pair. It adds the projected encoder and predictor states,
+applies the activation and optional dropout, and writes the hidden state directly to the packed tensor.
+A second GPU kernel fuses the vocabulary projection and log-softmax, and the logits are recomputed in the backward pass instead of being stored. The Joint output and its gradient
 are never materialized, so the memory used by the Joint and the loss does not depend on the vocabulary size, and the batch
 does not need to be split, in contrast to the fused batch step described above.
 
-For example, for ``B=64``, ``T=150``, ``U=72``, ``H=640`` in ``bfloat16`` precision, the Joint and the ``turbo_rnnt`` loss
-(forward and backward) use about 3.1 GB of GPU memory with the turbo kernel for any vocabulary size, compared with 4.8 GB
-for the standard Joint with the vocabulary of 1025 tokens, and 23.5 GB with the vocabulary of 8193 tokens. The speed is
-similar to the standard Joint or better (measured on RTX A6000 with
-``tests/collections/asr/turbo_transducer/benchmark_rnnt_joint_multi.py``).
+For example, for ``B=64``, ``T=150``, ``U=72``, ``H=640`` in ``bfloat16`` precision with joint dropout 0.2, we measured peak additional GPU memory
+for Joint and ``turbo_rnnt`` loss forward and backward on a 32 GB RTX 5090 with
+``tests/collections/asr/turbo_transducer/benchmark_rnnt_joint.py``. At 1025 vocabulary entries, the standard Joint used
+4.77 GiB and ``fused_vocab`` used 1.82 GiB. At 8193 entries, the standard Joint ran out of memory in this benchmark
+and ``fused_vocab`` used 1.85 GiB.
 
 The kernel is used only to compute the loss (in training and validation). Decoding, export and the model checkpoints are
 not affected: the parameters of the Joint are the same, so the kernel can be enabled or disabled for an existing model.
@@ -827,7 +829,7 @@ not affected: the parameters of the Joint are the same, so the kernel can be ena
 
 The ``turbo_kernel`` section has the following parameters (unknown parameters are rejected):
 
-* ``type``: The kernel type. ``null`` (or a missing ``turbo_kernel`` section) disables the kernel, the other parameters are ignored. ``fused_vocab`` fuses the vocabulary projection with log-softmax; the Joint hidden representation is still materialized.
+* ``type``: The kernel type. ``null`` (or a missing ``turbo_kernel`` section) disables the kernel, the other parameters are ignored. ``fused_vocab`` fuses the vocabulary projection with log-softmax; the packed Joint hidden representation is still materialized.
 
 * ``backend``: ``triton`` (default, requires Triton) is the only implemented backend; ``null`` selects it automatically. ``cutile`` is reserved for the planned cuTile backend: requesting it raises ``NotImplementedError``.
 
@@ -843,9 +845,9 @@ The ``turbo_kernel`` section has the following parameters (unknown parameters ar
 
   * ``type``: ``null`` (default) disables pruning, the other parameters are ignored.
 
-    ``backward`` computes the forward pass for the full lattice and selects the ranges with the largest gradient of the loss for the target and blank log-probabilities; only the backward pass of the Joint is pruned. The loss value is not changed, but its gradient is approximated. The backward pass is several times faster for large vocabularies.
+    ``backward`` computes the forward pass for the full lattice and selects the ranges with the largest gradient of the loss for the target and blank log-probabilities; only the backward pass of the Joint is pruned. The loss value is not changed, but its gradient is approximated.
 
-    ``two_pass`` first evaluates the Joint for the full lattice without gradient (and without dropout) and selects the ranges with the largest probability that an alignment passes through them. The ranges are adjusted to form a connected lattice (as in the pruned RNN-T loss of k2). Then the Joint is evaluated only for the ranges, with gradient. The loss is the loss of the pruned lattice: it is not less than the loss of the full lattice, and its gradient is exact. The activations required for the backward pass are stored only for the ranges, so the memory used by the Joint is several times lower, and the backward pass is faster than with ``backward`` pruning. The RNN-T loss of the full lattice computed by the first pass is logged as ``train_loss_full_lattice``. It is a baseline computed without dropout (and without masking of the prediction network output) and FastEmit scaling, while ``train_loss`` (``train_rnnt_loss`` for Hybrid RNNT-CTC models) is computed for the pruned lattice with the training settings, and ``train_loss`` can include auxiliary losses. The difference between them is therefore only a rough indicator: it does not isolate the probability of the alignments removed by pruning, and it also changes with dropout and the configuration of the loss. ``train_loss_full_lattice`` is not logged for the batches without pruning (before ``start_step``, or if the range covers all target positions). With the consistency loss, it is computed (and normalized) only for the positions inside the ranges. A frame can emit at most ``range_size - 1`` tokens inside its range: the loss is infinite for an utterance with more than ``(range_size - 1) * num_frames`` tokens.
+    ``two_pass`` first evaluates the Joint for the full lattice without gradient (and without dropout) and selects the ranges with the largest probability that an alignment passes through them. The ranges are adjusted to form a connected lattice (as in the pruned RNN-T loss of k2). Then the Joint is evaluated only for the ranges, with gradient. The loss is the loss of the pruned lattice: it is not less than the loss of the full lattice, and its gradient is exact. The activations required for the backward pass are stored only for the selected ranges. The RNN-T loss of the full lattice computed by the first pass is logged as ``train_loss_full_lattice``. It is a baseline computed without dropout (and without masking of the prediction network output) and FastEmit scaling, while ``train_loss`` (``train_rnnt_loss`` for Hybrid RNNT-CTC models) is computed for the pruned lattice with the training settings, and ``train_loss`` can include auxiliary losses. The difference between them is therefore only a rough indicator: it does not isolate the probability of the alignments removed by pruning, and it also changes with dropout and the configuration of the loss. ``train_loss_full_lattice`` is not logged for the batches without pruning (before ``start_step``, or if the range covers all target positions). With the consistency loss, it is computed (and normalized) only for the positions inside the ranges. A frame can emit at most ``range_size - 1`` tokens inside its range: the loss is infinite for an utterance with more than ``(range_size - 1) * num_frames`` tokens.
 
   * ``range_size``: The number of target positions per frame, required if ``type`` is set: at least 1 for ``backward`` and at least 2 for ``two_pass``. If the range covers all target positions of a batch, the full lattice is used.
 
@@ -853,7 +855,7 @@ The ``turbo_kernel`` section has the following parameters (unknown parameters ar
 
 Requirements and limitations:
 
-* A CUDA GPU and the ``turbo_rnnt`` loss (see :ref:`Turbo-RNNT Loss <turbo-rnnt-loss>`) without gradient clamping (``clamp``): clamping is applied to the gradient for the Joint output, which is not materialized. An incompatible loss is rejected when the model is constructed.
+* A CUDA GPU and the ``turbo_rnnt`` loss (see :ref:`Turbo-RNNT Loss <turbo-rnnt-loss>`) without gradient clamping (``clamp``): clamping is applied to the gradient for the Joint output, which is not materialized. An incompatible loss is rejected when the model is constructed. Enabled Joint adapters are unsupported.
 
 * The loss does not depend on the temperature set by the decoding config (``decoding.temperature``): the temperature is applied only in decoding. Note that the Joint output of the standard Joint with ``log_softmax: true`` is scaled by the temperature, so the loss computed from it differs if the temperature is not 1.
 

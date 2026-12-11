@@ -46,7 +46,6 @@ from nemo.core.utils.optional_libs import TRITON_AVAILABLE
 from tests.collections.asr.decoding.utils import avoid_sync_operations
 from tests.collections.asr.turbo_transducer.utils import (
     BLANK_ID,
-    DIMS_DEFAULT,
     FULL_PRECISION,
     FULL_PRECISION_TOLERANCE,
     HIDDEN_DIM,
@@ -58,8 +57,8 @@ from tests.collections.asr.turbo_transducer.utils import (
     JointInputs,
     assert_close_to_reference,
     assert_pruned_outputs_close_to_reference,
+    backward_for_dense_reference,
     count_compiled_kernels,
-    gather_pruning_ranges,
     make_joint_inputs,
     random_grads_like,
     random_pruning_range_starts,
@@ -74,7 +73,6 @@ if TRITON_AVAILABLE:
         rnnt_joint_fused_vocab_consistency_triton as consistency_triton_module,
     )
     from nemo.collections.asr.parts.turbo_transducer import rnnt_joint_fused_vocab_triton as fused_vocab_triton_module
-    from nemo.collections.asr.parts.turbo_transducer.rnnt_joint_fused_vocab_triton import FusedVocabBackwardMode
     from nemo.collections.asr.parts.turbo_transducer.rnnt_loss_triton import rnnt_loss_from_logprobs_triton
 
 pytestmark = pytest.mark.unit
@@ -115,7 +113,7 @@ class TestBackwardPruning:
         _use_min_chunk_size(monkeypatch)
         inputs = make_joint_inputs(double_batch=consistency_symmetrical is not None)
         leaves, reference_leaves = inputs.leaves(), inputs.leaves(torch.float64)
-        outputs = _fused_joint(
+        outputs, packed_hidden = _fused_joint(
             inputs,
             leaves,
             consistency_symmetrical,
@@ -128,7 +126,8 @@ class TestBackwardPruning:
 
         grads = inputs.random_grads(num_outputs=len(outputs))
         masked_grads, mask = _mask_grads_outside_windows(inputs, grads, range_size)
-        torch.autograd.backward(outputs, grads)
+        hidden_grad = backward_for_dense_reference(outputs, grads, packed_hidden, *leaves[1:])
+        assert hidden_grad.is_sparse == (range_size < inputs.lattice_shape[2])
         torch.autograd.backward(expected_outputs, masked_grads)
         assert_close_to_reference(
             [leaf.grad for leaf in leaves],
@@ -163,7 +162,7 @@ class TestBackwardPruning:
         inputs = make_joint_inputs(hidden_dtype=torch.bfloat16, double_batch=consistency_symmetrical is not None)
         leaves, reference_leaves = inputs.leaves(), inputs.leaves(torch.float64)
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            outputs = _fused_joint(
+            outputs, packed_hidden = _fused_joint(
                 inputs,
                 leaves,
                 consistency_symmetrical,
@@ -181,7 +180,7 @@ class TestBackwardPruning:
 
         grads = inputs.random_grads(num_outputs=len(outputs))
         masked_grads, mask = _mask_grads_outside_windows(inputs, grads, PRUNING_RANGE_SIZE)
-        torch.autograd.backward(outputs, grads)
+        backward_for_dense_reference(outputs, grads, packed_hidden, *leaves[1:])
         torch.autograd.backward(expected_outputs, masked_grads)
         assert_close_to_reference(
             [leaf.grad for leaf in leaves], [leaf.grad for leaf in reference_leaves], tolerances[1:], GRAD_NAMES
@@ -199,13 +198,15 @@ class TestBackwardPruning:
         grad_target = torch.zeros(inputs.lattice_shape, device="cuda")
         grad_target[:, :, 2 : 2 + PRUNING_RANGE_SIZE] = torch.tensor([1.0, 3.0, 2.0], device="cuda")
         grad_blank = torch.zeros_like(grad_target)
-        outputs = rnnt_joint_fused_vocab(
-            **inputs.kernel_kwargs(leaves),
+        outputs, packed_hidden = _fused_joint(
+            inputs,
+            leaves,
+            None,
             backward_mode=backward_mode,
             backward_pruning_range_size=PRUNING_RANGE_SIZE,
             **FULL_PRECISION,
         )
-        torch.autograd.backward(outputs, [grad_target, grad_blank])
+        backward_for_dense_reference(outputs, [grad_target, grad_blank], packed_hidden, *leaves[1:])
         torch.autograd.backward(
             reference_outputs(inputs, reference_leaves), [grad_target.double(), grad_blank.double()]
         )
@@ -238,14 +239,11 @@ class TestBackwardPruning:
                 F.relu(encoder_output[:, :, None] + predictor_output[:, None]), p=0.2, training=True
             )
             if pruned:
-                target_logprobs, blank_logprobs = rnnt_joint_fused_vocab(
-                    joint_hidden,
-                    targets,
-                    tgt_lengths,
-                    src_lengths,
-                    weight,
-                    bias,
-                    BLANK_ID,
+                fixture = JointInputs(joint_hidden, weight, bias, targets, src_lengths, tgt_lengths, BLANK_ID)
+                (target_logprobs, blank_logprobs), packed_hidden = _fused_joint(
+                    fixture,
+                    [joint_hidden, weight, bias],
+                    None,
                     backward_mode=backward_mode,
                     backward_pruning_range_size=PRUNING_RANGE_SIZE,
                     **FULL_PRECISION,
@@ -259,7 +257,7 @@ class TestBackwardPruning:
             ).sum()
             losses.append(loss.detach())
             if pruned:
-                loss.backward()
+                backward_for_dense_reference(loss, None, packed_hidden, weight, bias)
             else:
                 grad_target, grad_blank = torch.autograd.grad(
                     loss, (target_logprobs, blank_logprobs), retain_graph=True
@@ -278,15 +276,19 @@ class TestBackwardPruning:
         skip_if_bf16_atomics_unsupported(backward_mode)
         inputs = make_joint_inputs(hidden_dtype=torch.bfloat16, double_batch=consistency_symmetrical is not None)
 
+        layout = inputs.packed_layout(backward_width=PRUNING_RANGE_SIZE)
+
         def run_forward_backward():
-            outputs = _fused_joint(
+            leaves = inputs.leaves()
+            outputs, packed_hidden = _fused_joint(
                 inputs,
-                inputs.leaves(),
+                leaves,
                 consistency_symmetrical,
+                layout=layout,
                 backward_mode=backward_mode,
                 backward_pruning_range_size=PRUNING_RANGE_SIZE,
             )
-            sum(output.sum() for output in outputs).backward()
+            torch.autograd.grad(sum(output.sum() for output in outputs), (packed_hidden, *leaves[1:]))
 
         run_forward_backward()  # warmup: compile the kernels
         torch.cuda.synchronize()
@@ -303,15 +305,16 @@ class TestBackwardPruning:
             inputs = make_joint_inputs(
                 src_lengths=src_lengths, tgt_lengths=tgt_lengths, double_batch=consistency_symmetrical is not None
             )
-            outputs = _fused_joint(
+            leaves = inputs.leaves()
+            outputs, packed_hidden = _fused_joint(
                 inputs,
-                inputs.leaves(),
+                leaves,
                 consistency_symmetrical,
                 backward_mode=backward_mode,
                 backward_pruning_range_size=PRUNING_RANGE_SIZE,
                 **FULL_PRECISION,
             )
-            sum(output.sum() for output in outputs).backward()
+            torch.autograd.grad(sum(output.sum() for output in outputs), (packed_hidden, *leaves[1:]))
             if num_compiled_kernels is None:
                 num_compiled_kernels = count_compiled_kernels(*modules)
             assert count_compiled_kernels(*modules) == num_compiled_kernels
@@ -334,7 +337,7 @@ class TestPrunedLattice:
             inputs, PRUNING_RANGE_SIZE, paired=consistency_symmetrical is not None
         )
         with torch.no_grad():
-            outputs = _fused_joint(
+            outputs, _ = _fused_joint(
                 inputs,
                 inputs.leaves(),
                 consistency_symmetrical,
@@ -365,7 +368,7 @@ class TestPrunedLattice:
         range_starts = random_pruning_range_starts(
             inputs, PRUNING_RANGE_SIZE, paired=consistency_symmetrical is not None
         )
-        outputs = _fused_joint(
+        outputs, _ = _fused_joint(
             inputs,
             leaves,
             consistency_symmetrical,
@@ -401,7 +404,7 @@ class TestPrunedLattice:
         leaves, reference_leaves = inputs.leaves(), inputs.leaves(torch.float64)
         range_starts = random_pruning_range_starts(inputs, PRUNING_RANGE_SIZE, paired=False)
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            outputs = _fused_joint(
+            outputs, _ = _fused_joint(
                 inputs, leaves, consistency_symmetrical, pruning_range_starts=range_starts, backward_mode=backward_mode
             )
         expected_outputs, range_mask = reference_pruned_lattice_outputs(
@@ -435,12 +438,15 @@ class TestPrunedLattice:
             inputs, PRUNING_RANGE_SIZE, paired=consistency_symmetrical is not None
         )
 
+        layout = inputs.packed_layout(range_starts)
+
         def run_forward_backward():
-            outputs = _fused_joint(
+            outputs, _ = _fused_joint(
                 inputs,
                 inputs.leaves(),
                 consistency_symmetrical,
                 pruning_range_starts=range_starts,
+                layout=layout,
                 backward_mode=backward_mode,
                 **kernel_kwargs,
             )
@@ -460,7 +466,7 @@ class TestPrunedLattice:
             inputs = make_joint_inputs(
                 src_lengths=src_lengths, tgt_lengths=tgt_lengths, double_batch=consistency_symmetrical is not None
             )
-            outputs = _fused_joint(
+            outputs, _ = _fused_joint(
                 inputs,
                 inputs.leaves(),
                 consistency_symmetrical,
@@ -757,11 +763,11 @@ def test_non_current_device(backward_mode, consistency_symmetrical, pruning, mon
             kwargs["backward_pruning_range_size"] = PRUNING_RANGE_SIZE
         elif pruning == "pruned_lattice":
             kwargs["pruning_range_starts"] = cpu_range_starts.to(device)
-        outputs = _fused_joint(inputs, leaves, consistency_symmetrical, **kwargs)
+        outputs, packed_hidden = _fused_joint(inputs, leaves, consistency_symmetrical, **kwargs)
         assert all(output.device == device for output in outputs)
         if cpu_grads is None:
             cpu_grads = [grad.cpu() for grad in random_grads_like(outputs)]
-        torch.autograd.backward(outputs, [grad.to(device) for grad in cpu_grads])
+        backward_for_dense_reference(outputs, [grad.to(device) for grad in cpu_grads], packed_hidden, *leaves[1:])
         results.append([tensor.detach().cpu() for tensor in (*outputs, *[leaf.grad for leaf in leaves])])
     num_outputs = len(results[0]) - len(GRAD_NAMES)
     assert_pruned_outputs_close_to_reference(
@@ -772,22 +778,14 @@ def test_non_current_device(backward_mode, consistency_symmetrical, pruning, mon
 @requires_triton
 def test_rejects_invalid_pruning_range_starts():
     inputs = make_joint_inputs(src_lengths=(4,), tgt_lengths=(5,), double_batch=True, device="cpu")
-    kernel_kwargs = inputs.kernel_kwargs(inputs.leaves())
-    kernel_kwargs["joint_hidden"] = kernel_kwargs["joint_hidden"][:, :, :PRUNING_RANGE_SIZE]
     starts = torch.zeros(2, 4, dtype=torch.int32)
-    for joint_function, valid_starts in [
-        (rnnt_joint_fused_vocab, starts),
-        (rnnt_joint_fused_vocab_with_consistency, starts[:1]),  # ranges are shared by the halves of the batch
-    ]:
-        with pytest.raises(ValueError, match="can't be used together"):
-            joint_function(**kernel_kwargs, pruning_range_starts=valid_starts, backward_pruning_range_size=2)
-        for invalid_starts in [valid_starts.float(), valid_starts[:, :3], torch.zeros(3, 4, dtype=torch.int32)]:
-            with pytest.raises(ValueError, match="pruning_range_starts"):
-                joint_function(**kernel_kwargs, pruning_range_starts=invalid_starts)
-        # more rows of the joint hidden per frame than target positions (U+1 = 6)
-        wide_kwargs = dict(kernel_kwargs, joint_hidden=torch.zeros(2, 4, 7, DIMS_DEFAULT[0]))
-        with pytest.raises(ValueError, match="exceeds"):
-            joint_function(**wide_kwargs, pruning_range_starts=valid_starts)
+    with pytest.raises(ValueError):
+        inputs.packed_layout(starts, backward_width=2)
+    for invalid in (starts.float(), starts[:, :3], torch.zeros(3, 4, dtype=torch.int32)):
+        with pytest.raises(ValueError):
+            inputs.packed_layout(invalid)
+    with pytest.raises(ValueError):
+        inputs.packed_layout(starts, width=7)
 
 
 @pytest.mark.gpu
@@ -870,7 +868,9 @@ def test_target_length_beyond_targets_tensor(consistency_symmetrical, pruned_lat
     # the ranges of the last utterance contain the last target position (without a label)
     kwargs = _invalid_input_cases(inputs, pruned_lattice, range_start=num_targets + 1 - PRUNING_RANGE_SIZE)
     with torch.no_grad():
-        expected_outputs = _fused_joint(inputs, inputs.leaves(), consistency_symmetrical, **kwargs, **FULL_PRECISION)
+        expected_outputs, _ = _fused_joint(
+            inputs, inputs.leaves(), consistency_symmetrical, **kwargs, **FULL_PRECISION
+        )
 
     # the last utterance (of each half of a double batch): the target length exceeds the number of targets
     tgt_lengths = inputs.tgt_lengths.clone()
@@ -883,7 +883,7 @@ def test_target_length_beyond_targets_tensor(consistency_symmetrical, pruned_lat
         invalid_inputs = dataclasses.replace(inputs, targets=targets, tgt_lengths=tgt_lengths)
         with torch.no_grad():
             outputs_by_label.append(
-                _fused_joint(invalid_inputs, inputs.leaves(), consistency_symmetrical, **kwargs, **FULL_PRECISION)
+                _fused_joint(invalid_inputs, inputs.leaves(), consistency_symmetrical, **kwargs, **FULL_PRECISION)[0]
             )
     for outputs, other_outputs in zip(*outputs_by_label):
         _assert_equal_with_nan(outputs, other_outputs)
@@ -917,7 +917,9 @@ def test_target_label_outside_vocabulary(consistency_symmetrical, pruned_lattice
     # the ranges of the first utterance contain the target position with the invalid label
     kwargs = _invalid_input_cases(inputs, pruned_lattice, range_start=invalid_target_index - 1)
     with torch.no_grad():
-        expected_outputs = _fused_joint(inputs, inputs.leaves(), consistency_symmetrical, **kwargs, **FULL_PRECISION)
+        expected_outputs, _ = _fused_joint(
+            inputs, inputs.leaves(), consistency_symmetrical, **kwargs, **FULL_PRECISION
+        )
 
     targets = inputs.targets.clone()
     # arbitrary values of the padding
@@ -927,7 +929,7 @@ def test_target_label_outside_vocabulary(consistency_symmetrical, pruned_lattice
     )[is_padding]
     assert TGT_LENGTHS[0] > invalid_target_index
     with torch.no_grad():
-        outputs = _fused_joint(
+        outputs, _ = _fused_joint(
             dataclasses.replace(inputs, targets=targets),
             inputs.leaves(),
             consistency_symmetrical,
@@ -940,7 +942,7 @@ def test_target_label_outside_vocabulary(consistency_symmetrical, pruned_lattice
     # the first utterance (of each half of a double batch): a label outside the vocabulary
     targets[::num_utterances, invalid_target_index] = invalid_label
     with torch.no_grad():
-        outputs = _fused_joint(
+        outputs, _ = _fused_joint(
             dataclasses.replace(inputs, targets=targets),
             inputs.leaves(),
             consistency_symmetrical,
@@ -987,7 +989,7 @@ def test_utterance_without_upstream_gradient_is_excluded(backward_mode, consiste
     grads_by_inputs = []
     for joint_inputs in [overflow_inputs, inputs]:
         leaves = joint_inputs.leaves()
-        outputs = _fused_joint(joint_inputs, leaves, consistency_symmetrical, **kwargs)
+        outputs, packed_hidden = _fused_joint(joint_inputs, leaves, consistency_symmetrical, **kwargs)
         if joint_inputs is overflow_inputs:
             assert torch.isnan(outputs[1][0, 0]).any()  # non-finite logits
         upstream_grads = random_grads_like(outputs)
@@ -997,7 +999,7 @@ def test_utterance_without_upstream_gradient_is_excluded(backward_mode, consiste
             # the last utterance: only the consistency loss
             upstream_grads[0][num_utterances - 1 :: num_utterances] = 0.0
             upstream_grads[1][num_utterances - 1 :: num_utterances] = 0.0
-        torch.autograd.backward(outputs, upstream_grads)
+        backward_for_dense_reference(outputs, upstream_grads, packed_hidden, *leaves[1:])
         grads_by_inputs.append([leaf.grad for leaf in leaves])
     grads, expected_grads = grads_by_inputs
 
@@ -1056,16 +1058,14 @@ def test_pruning_ranges_outside_lattice_are_clamped(backward_mode, consistency_s
     results = []
     for starts in [invalid_starts, clamped_starts]:
         leaves = inputs.leaves()
-        kernel_kwargs = inputs.kernel_kwargs(leaves)
-        # the same rows of the joint hidden for both variants of the starts
-        kernel_kwargs["joint_hidden"] = gather_pruning_ranges(leaves[0], clamped_starts, PRUNING_RANGE_SIZE)
-        kwargs = dict(pruning_range_starts=starts, backward_mode=backward_mode, **FULL_PRECISION)
-        if with_consistency:
-            outputs = rnnt_joint_fused_vocab_with_consistency(
-                **kernel_kwargs, consistency_symmetrical=consistency_symmetrical, **kwargs
-            )
-        else:
-            outputs = rnnt_joint_fused_vocab(**kernel_kwargs, **kwargs)
+        outputs, _ = _fused_joint(
+            inputs,
+            leaves,
+            consistency_symmetrical,
+            pruning_range_starts=starts,
+            backward_mode=backward_mode,
+            **FULL_PRECISION,
+        )
         torch.autograd.backward(outputs, random_grads_like(outputs))
         results.append([*outputs, *[leaf.grad for leaf in leaves]])
     assert_pruned_outputs_close_to_reference(
@@ -1080,21 +1080,16 @@ def test_pruning_ranges_outside_lattice_are_clamped(backward_mode, consistency_s
 )
 def test_pruning_range_normalization(range_size, expected_range_size):
     """Pruning is disabled for non-positive ranges and for ranges covering the target dimension (U+1=4)"""
-    joint_hidden = torch.empty(1, 2, 4, 8)
-    backward_mode, normalized_range_size = fused_vocab_triton_module._normalize_backward_options(
-        joint_hidden, "atomic", range_size
-    )
-    assert normalized_range_size == expected_range_size
-    assert backward_mode is FusedVocabBackwardMode.ATOMIC
+    inputs = make_joint_inputs(src_lengths=(2,), tgt_lengths=(3,), device="cpu")
+    assert inputs.packed_layout(backward_width=range_size).backward_width == expected_range_size
 
 
 @requires_triton
 @pytest.mark.parametrize("range_size", [True, 1.5])
 def test_rejects_non_integer_pruning_range(range_size):
     inputs = make_joint_inputs(src_lengths=(2,), tgt_lengths=(2,), double_batch=True, device="cpu")
-    for joint_function in (rnnt_joint_fused_vocab, rnnt_joint_fused_vocab_with_consistency):
-        with pytest.raises(ValueError, match="integer"):
-            joint_function(**inputs.kernel_kwargs(inputs.leaves()), backward_pruning_range_size=range_size)
+    with pytest.raises(ValueError, match="integer"):
+        inputs.packed_layout(backward_width=range_size)
 
 
 def test_training_supplies_optimizer_step():
@@ -1125,23 +1120,25 @@ def _fused_joint(
     consistency_symmetrical: bool | None,
     pruning_range_starts: torch.Tensor | None = None,
     **kwargs,
-) -> list[torch.Tensor]:
+) -> tuple[list[torch.Tensor], torch.Tensor]:
     """
     Outputs of the fused Joint without (`consistency_symmetrical` is None) or with the consistency loss.
+    Also returns their packed hidden input.
     With `pruning_range_starts`, the Joint is evaluated for the pruned lattice: the rows of the pruning ranges
     are gathered from the joint hidden, so the gradient for the (dense) leaf is zero outside the ranges.
     """
-    kernel_kwargs = inputs.kernel_kwargs(leaves)
-    if pruning_range_starts is not None:
-        kernel_kwargs["joint_hidden"] = gather_pruning_ranges(leaves[0], pruning_range_starts, PRUNING_RANGE_SIZE)
-        kwargs["pruning_range_starts"] = pruning_range_starts
+    layout = kwargs.pop("layout", None)
+    backward_width = kwargs.pop("backward_pruning_range_size", None)
+    if layout is None:
+        layout = inputs.packed_layout(pruning_range_starts, backward_width)
+    kernel_kwargs = inputs.kernel_kwargs(leaves, layout)
     if consistency_symmetrical is None:
-        return list(rnnt_joint_fused_vocab(**kernel_kwargs, **kwargs))
-    return list(
-        rnnt_joint_fused_vocab_with_consistency(
+        outputs = rnnt_joint_fused_vocab(**kernel_kwargs, **kwargs)
+    else:
+        outputs = rnnt_joint_fused_vocab_with_consistency(
             **kernel_kwargs, consistency_symmetrical=consistency_symmetrical, **kwargs
         )
-    )
+    return list(outputs), kernel_kwargs["joint_hidden"]
 
 
 def _mask_grads_outside_windows(

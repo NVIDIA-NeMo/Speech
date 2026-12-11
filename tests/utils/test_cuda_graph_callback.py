@@ -96,6 +96,11 @@ class _Fetcher:
 
 
 class TestCUDAGraphCallbackPatches:
+    @pytest.fixture(autouse=True)
+    def _isolate_distributed_state(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # These host-only patch tests do not use the process group left by other tests.
+        monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+
     @pytest.mark.unit
     def test_autocast_replacement_keeps_the_signature_and_compiles_autocast_scopes(self, monkeypatch):
         """The replacement installed by ``setup`` keeps the original parameters, which Dynamo binds against."""

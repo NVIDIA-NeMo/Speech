@@ -1379,7 +1379,7 @@ def _conv2d_channels_last(conv: nn.Conv2d, x: torch.Tensor) -> torch.Tensor:
 
 
 def _max_pool2d_tiled(pool: nn.MaxPool2d, x: torch.Tensor) -> torch.Tensor:
-    """``pool(x)`` for windows that tile the input; equal maxima share the gradient, ``pool`` gives it to the first."""
+    """``pool(x)`` for windows that tile the input; the first of equal maxima gets the gradient, as in ``pool``."""
     # TODO(albertz): call ``pool`` again when Inductor's max-pool backward is fast on channels-last views
     if pool.kernel_size != pool.stride or pool.padding != 0 or pool.dilation != 1 or pool.ceil_mode:
         raise NotImplementedError(f"packed_channels_last needs max-pool windows that tile the input, got {pool}")
@@ -1388,7 +1388,35 @@ def _max_pool2d_tiled(pool: nn.MaxPool2d, x: torch.Tensor) -> torch.Tensor:
     if height == 0 or width == 0:
         raise ValueError(f"The input {tuple(x.shape[2:])} is smaller than the window of {pool}")
     x = x[:, :, : height * kernel_height, : width * kernel_width]
-    return x.unflatten(3, (width, kernel_width)).unflatten(2, (height, kernel_height)).amax((3, 5))
+    return _TiledWindowMaximum.apply(x.unflatten(3, (width, kernel_width)).unflatten(2, (height, kernel_height)))
+
+
+class _TiledWindowMaximum(torch.autograd.Function):
+    """The maximum over the window axes 3 and 5 of ``(batch, channel, height, window, width, window)``.
+
+    The first of equal maxima of a window, in the order of ``nn.MaxPool2d``, gets the gradient,
+    where the gradient of ``amax`` would share it.
+    """
+
+    @staticmethod
+    def forward(windows: torch.Tensor) -> torch.Tensor:
+        return windows.amax((3, 5))
+
+    @staticmethod
+    def setup_context(ctx, inputs: tuple[torch.Tensor], output: torch.Tensor) -> None:
+        ctx.save_for_backward(inputs[0], output)
+
+    @staticmethod
+    def backward(ctx, d_out: torch.Tensor) -> torch.Tensor:
+        windows, out = ctx.saved_tensors
+        out, d_out = out[:, :, :, None, :, None], d_out[:, :, :, None, :, None]
+        # a NaN is the maximum of its window and equals nothing
+        is_max = (windows == out) | ((out != out) & (windows != windows))
+        flat = is_max.permute(0, 1, 2, 4, 3, 5).flatten(4)  # the values of a window on one axis
+        # in the smallest integer: the count has the size of the unpooled input
+        count = flat.cumsum(-1, dtype=torch.uint8 if flat.shape[-1] < 256 else torch.int32)
+        first = (flat & (count == 1)).unflatten(4, is_max.shape[3::2]).permute(0, 1, 2, 4, 3, 5)
+        return first * d_out
 
 
 def _time_axis(value):

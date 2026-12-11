@@ -1120,7 +1120,7 @@ It is set in the encoder's ``pre_encode`` section, which holds the whole subsamp
           # ...
           packed_channels_last: false
 
-Equal values in a max-pool window share its gradient, and the padded ``forward`` is not affected.
+The padded ``forward`` is not affected.
 In float32 with TF32 allowed in cuDNN, the PyTorch default,
 the channels-last convolutions round differently from the padded ``forward``;
 with ``torch.backends.cudnn.allow_tf32`` off the two agree to float32 rounding.

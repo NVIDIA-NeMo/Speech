@@ -655,11 +655,34 @@ class TestPackedChannelsLastConvSubsampling:
         torch.testing.assert_close(subsampling_module._max_pool2d_tiled(pool, x), pool(x), equal_nan=True)
 
     @pytest.mark.unit
-    def test_tiled_max_pool_shares_the_gradient_of_equal_maxima(self):
-        pool = torch.nn.MaxPool2d(kernel_size=(1, 2), stride=(1, 2))
-        x = torch.tensor([[[[1.0, 1.0, 2.0, 0.5]]]], requires_grad=True)
-        subsampling_module._max_pool2d_tiled(pool, x).sum().backward()
-        assert x.grad.flatten().tolist() == [0.5, 0.5, 1.0, 0.0]
+    @pytest.mark.parametrize("kernel", [(1, 2), (2, 3)])
+    def test_tiled_max_pool_gradient_matches_max_pool2d_at_equal_maxima(self, kernel):
+        """Three distinct values, so most windows hold equal maxima, and a NaN."""
+        pool = torch.nn.MaxPool2d(kernel_size=kernel, stride=kernel)
+        torch.manual_seed(0)
+        x = torch.randint(0, 3, (2, 3, 9, 11)).double()
+        x[0, 1, 2, 3] = float("nan")
+        x.requires_grad_()
+        probe = torch.randn_like(pool(x))
+        (expected,) = torch.autograd.grad((pool(x) * probe).sum(), x)
+        (actual,) = torch.autograd.grad((subsampling_module._max_pool2d_tiled(pool, x) * probe).sum(), x)
+        assert torch.equal(actual, expected)
+
+    @pytest.mark.unit
+    def test_forward_packed_gradients_match_the_layers_at_equal_maxima(self):
+        """The option's path against the layers on features of three distinct values, through the whole module."""
+        torch.manual_seed(0)
+        module = _strided_subsampling().double()
+        lengths = torch.tensor([9, 5, 12])
+        features = torch.randint(0, 3, (3, 12, 8)).double().requires_grad_()
+        torch.nn.init.constant_(module.conv[0].weight, 0.25)  # equal filter taps, so equal sums are frequent
+        gradients = {}
+        for channels_last in (True, False):
+            module.packed_channels_last = channels_last
+            out = module.forward_packed(pack_encoder_output(features, lengths)).data
+            gradients[channels_last] = torch.autograd.grad(out.square().sum(), [features, *module.parameters()])
+        for actual, expected in zip(gradients[True], gradients[False]):
+            torch.testing.assert_close(actual, expected)
 
     @pytest.mark.unit
     @pytest.mark.parametrize(

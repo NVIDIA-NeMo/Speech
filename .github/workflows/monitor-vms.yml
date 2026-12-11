@@ -16,8 +16,6 @@ jobs:
     steps:
       - name: Get list of VMs
         id: main
-        env:
-          GITHUB_TOKEN: ${{ secrets.PAT }}
         run: |
           RUNNERS=$(curl -L \
             -H "Accept: application/vnd.github+json" \

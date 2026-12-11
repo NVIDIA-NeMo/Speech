@@ -898,7 +898,9 @@ class ModifiedALSDBatchedRNNTComputer(WithOptionalCudaGraphs, ConfidenceMethodMi
 
         # init or reinit graph
         if self.state is None or self.state.need_reinit(encoder_output):
-            self._graph_reinitialize(encoder_output, encoder_output_length)
+            # streams and graphs are created on the current device: make it the device of the encoder output
+            with torch.cuda.device(encoder_output.device):
+                self._graph_reinitialize(encoder_output, encoder_output_length)
 
         # copy biasing model IDs before per-chunk init (continuation needs them for fusion score refresh)
         if self.per_stream_biasing_enabled:

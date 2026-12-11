@@ -161,7 +161,8 @@ class AudioToMelSpectrogramPreprocessor(AudioPreprocessor, Exportable):
             A normalization block is a module class, a `functools.partial`
             or a config section with `_target_` and `_partial_: true`;
             it is built with `num_features` and called as `block(features, lengths)` on [B, D, T] features,
-            and for the packed front end it also provides `forward_packed(frames)` on the valid frames [N, D].
+            and for the packed front end it also provides `forward_packed(frames)` on the valid frames [N, D],
+            in capacity mode `forward_packed(frames, valid)` with the mask of the valid rows.
             `MaskedBatchNorm1d` is such a block: batch normalization per channel / freq
             with the statistics of the batch's valid frames in training and with running statistics in evaluation.
             The preprocessor computes its features without gradients,

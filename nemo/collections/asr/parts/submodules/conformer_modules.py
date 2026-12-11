@@ -819,8 +819,10 @@ def _masked_batch_norm(norm: nn.BatchNorm1d, x: torch.Tensor, valid: torch.Tenso
             norm.running_mean += torch.where(count > 0, (mean.detach() - norm.running_mean) * momentum, 0.0)
             norm.running_var += torch.where(count > 1, (unbiased.detach() - norm.running_var) * momentum, 0.0)
     out = (values - mean) * torch.rsqrt(var + norm.eps)
-    if norm.affine:
-        out = out * norm.weight + norm.bias
+    if norm.weight is not None:
+        out = out * norm.weight
+    if norm.bias is not None:
+        out = out + norm.bias
     return out.to(x.dtype)
 
 

@@ -668,9 +668,10 @@ class FilterbankFeatures(nn.Module):
                 features = features * (1.0 / math.log(self.log_base))
         if self.frame_splicing > 1:
             features = features.repeat(1, self.frame_splicing)
-        if self.norm is not None:
-            valid = frame_indices < frame_cu_seqlens[-1] if capacity is not None else None
-            features = self.norm.forward_packed(features, valid)
+        if self.norm is not None and capacity is None:
+            features = self.norm.forward_packed(features)
+        elif self.norm is not None:
+            features = self.norm.forward_packed(features, frame_indices < frame_cu_seqlens[-1])
         elif self.normalize:
             features = _normalize_packed_features(features, feature_lengths, frame_sequence_ids, self.normalize)
         return _make_packed_features(

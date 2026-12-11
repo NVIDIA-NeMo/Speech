@@ -767,8 +767,10 @@ class ConvSubsampling(torch.nn.Module):
             # trainings keep (the split above is for the dense formula of the padded forward)
             out_bound = self._packed_output_frames(packed.max_seqlen)
             total_out = self._packed_output_frames(packed.total_tokens) + packed.batch_size * self._strided_stages()
+            # the slack rows land in one slot: zeroed by selection, a non-finite value there reaches no gradient
+            rows = torch.where(packed.valid_rows().unsqueeze(1), packed.data, 0.0)
             data, out_lengths = self._forward_packed_group(
-                packed.data, packed.lengths, layout.slot_offsets, layout.token_slots, layout.total_slots, total_out
+                rows, packed.lengths, layout.slot_offsets, layout.token_slots, layout.total_slots, total_out
             )
             out_lengths = out_lengths.to(torch.int64)
             return PackedEncoderActivations.from_validated(

@@ -144,13 +144,18 @@ def _same_features_on(lengths, slots, rows, device):
     return dynamic, bounded
 
 
-def _check_bounded_equals_dynamic(case, device, momentum=0.1):
+def _check_bounded_equals_dynamic(case, device, momentum=0.1, batch_norm_bias=True):
     """Bounded against dynamic in float32 training: outputs, gradients and the batch norm state."""
     lengths, encoder_lengths = CASES[case]
     dynamic, bounded = _same_features_on(lengths, slots=5, rows=256, device=device)
     torch.manual_seed(6)
-    encoder_a = _encoder().to(device).train()
-    encoder_b = _encoder().to(device).train()
+    encoder_a = _encoder().train()
+    encoder_b = _encoder().train()
+    if not batch_norm_bias:
+        for encoder in (encoder_a, encoder_b):
+            for layer in encoder.layers:
+                layer.conv.batch_norm = torch.nn.BatchNorm1d(16, bias=False)
+    encoder_a, encoder_b = encoder_a.to(device), encoder_b.to(device)
     encoder_b.load_state_dict(encoder_a.state_dict())
     for encoder in (encoder_a, encoder_b):
         for layer in encoder.layers:
@@ -520,6 +525,80 @@ class TestPackedCapacityMode:
             results.append([features.data, from_features.data, encoded.data, *gradients])
         for with_zeros, with_nan in zip(*results):
             assert torch.isfinite(with_nan).all() and torch.equal(with_nan, with_zeros)
+
+    def test_batch_norm_without_bias_equals_dynamic(self):
+        _check_bounded_equals_dynamic("several", "cpu", batch_norm_bias=False)
+
+    def test_normalization_block_keeps_its_call_without_a_capacity(self):
+        """A block with ``forward_packed(frames)`` only serves the packed front end without a capacity."""
+
+        class FramesOnly(torch.nn.Module):
+            def __init__(self, num_features):
+                super().__init__()
+
+            def forward(self, features, lengths):
+                return features
+
+            def forward_packed(self, frames):
+                return frames - 1.0
+
+        preprocessor = AudioToMelSpectrogramPreprocessor(
+            sample_rate=SAMPLE_RATE, features=16, n_fft=512, normalize=FramesOnly, dither=0.0, pad_to=0
+        )
+        reference = AudioToMelSpectrogramPreprocessor(
+            sample_rate=SAMPLE_RATE, features=16, n_fft=512, normalize=None, dither=0.0, pad_to=0
+        )
+        batch = _dynamic_batch(_waveforms(self.lengths).float(), self.lengths)
+        features, expected = preprocessor.forward_packed(*batch), reference.forward_packed(*batch)
+        torch.testing.assert_close(features.data, expected.data - 1.0)
+
+    @pytest.mark.parametrize("fill", [float("nan"), float("inf")])
+    def test_subsampling_with_non_finite_slack(self, fill):
+        """The subsampling called on its own: outputs and parameter gradients as with zeros in the slack rows."""
+        encoder = _encoder()
+        results = []
+        for slack in (0.0, fill):
+            _, bounded = _same_features_on([12, 7], slots=3, rows=32, device="cpu")
+            data = bounded.data.clone()
+            data[19:] = slack
+            encoder.zero_grad()
+            subsampled = encoder.pre_encode.forward_packed(bounded.with_data(data))
+            subsampled.data[: int(subsampled.cu_seqlens[-1])].square().sum().backward()
+            results.append(
+                [subsampled.data, *(parameter.grad.clone() for parameter in encoder.pre_encode.parameters())]
+            )
+        for with_zeros, with_fill in zip(*results):
+            assert torch.isfinite(with_fill).all() and torch.equal(with_fill, with_zeros)
+
+    @pytest.mark.parametrize("fill", [float("nan"), float("inf")])
+    def test_encoder_without_subsampling_with_non_finite_slack(self, fill):
+        """Pre-encoded states go to the row-wise layers directly: the encoder zeroes their slack rows itself."""
+        encoder = _encoder().train()
+        results = []
+        for slack in (0.0, fill):
+            _, bounded = _same_features_on([12, 7], slots=3, rows=32, device="cpu")
+            data = bounded.data.clone()
+            data[19:] = slack
+            module = copy.deepcopy(encoder)
+            encoded = module.forward_sequence_packed(bounded.with_data(data), None, bypass_pre_encode=True)
+            encoded.data[:19].square().sum().backward()
+            gradients = [parameter.grad for parameter in module.layers.parameters()]
+            results.append([encoded.data, *gradients])
+        for with_zeros, with_fill in zip(*results):
+            assert torch.isfinite(with_fill).all() and torch.equal(with_fill, with_zeros)
+
+    @pytest.mark.parametrize(
+        "options",
+        [{"stochastic_depth_drop_prob": 0.5}, {"att_context_size": [[-1, -1], [4, 2]]}],
+        ids=["depth", "context"],
+    )
+    def test_bounded_training_refuses_host_draws(self, options):
+        """Stochastic depth and a random attention context are drawn on the host; evaluation draws nothing."""
+        _, bounded = _same_features_on([128, 3, 50], slots=5, rows=256, device="cpu")
+        encoder = _encoder(**options)
+        with pytest.raises(NotImplementedError, match="drawn on the host"):
+            encoder.train().forward_sequence_packed(bounded)
+        assert encoder.eval().forward_sequence_packed(bounded).bounded
 
     def test_capacity_check(self):
         capacity = PackedCapacity(utterances=3, samples=100, max_samples=60)

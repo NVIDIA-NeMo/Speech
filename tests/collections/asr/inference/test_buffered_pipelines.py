@@ -1,0 +1,183 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+
+from pathlib import Path
+
+import pytest
+import torch
+from omegaconf import OmegaConf
+
+from nemo.collections.asr.inference.factory.pipeline_builder import PipelineBuilder
+from nemo.collections.asr.inference.pipelines.buffered_ctc_pipeline import BufferedCTCPipeline
+from nemo.collections.asr.inference.streaming.framing.request import Frame
+
+CONFIG_DIR = Path(__file__).parents[4] / "examples" / "asr" / "conf" / "asr_streaming_inference"
+# A hybrid RNNT/CTC model, so one checkpoint serves both buffered pipelines.
+HYBRID_MODEL = "nvidia/parakeet-tdt_ctc-110m"
+PIPELINES = [("rnnt", True), ("rnnt", False), ("ctc", None)]
+
+
+def _buffered_pipeline(
+    decoding_type: str,
+    left_padding_size: float,
+    chunk_size: float,
+    right_padding_size: float,
+    stateful: bool | None = None,
+    sample_rate: int | None = None,
+):
+    cfg = OmegaConf.load(CONFIG_DIR / f"buffered_{decoding_type}.yaml")
+    cfg.asr.model_name = HYBRID_MODEL
+    cfg.asr.device = "cpu"
+    cfg.asr.compute_dtype = "float32"
+    cfg.streaming.left_padding_size = left_padding_size
+    cfg.streaming.chunk_size = chunk_size
+    cfg.streaming.right_padding_size = right_padding_size
+    if stateful is not None:
+        cfg.streaming.stateful = stateful
+    if sample_rate is not None:
+        cfg.streaming.sample_rate = sample_rate
+    return PipelineBuilder.build_pipeline(cfg)
+
+
+@pytest.mark.with_downloads
+@pytest.mark.unit
+@pytest.mark.parametrize("decoding_type, stateful", PIPELINES)
+def test_whole_frame_contexts_are_counted_exactly(decoding_type, stateful):
+    # 0.56 s is 7 frames of 0.08 s, but 0.56 / 0.08 is 7.000000000000001 in floating point.
+    pipeline = _buffered_pipeline(
+        decoding_type,
+        left_padding_size=5.6,
+        chunk_size=0.56,
+        right_padding_size=0.56,
+        stateful=stateful,
+    )
+
+    assert pipeline.tokens_per_frame == 7
+    assert pipeline.mid_delay == 14
+    if stateful:
+        assert pipeline.chunk_size == pytest.approx(0.56)
+        assert pipeline.right_padding_size == pytest.approx(0.56)
+
+
+@pytest.mark.with_downloads
+@pytest.mark.unit
+def test_stateful_rnnt_pipeline_rounds_partial_frames_up():
+    pipeline = _buffered_pipeline("rnnt", left_padding_size=5.6, chunk_size=0.5, right_padding_size=0.56)
+
+    frames = (pipeline.tokens_per_left_padding, pipeline.tokens_per_frame, pipeline.tokens_per_right_padding)
+    assert frames == (70, 7, 7)
+    assert pipeline.chunk_size == pytest.approx(0.56)
+
+
+@pytest.mark.with_downloads
+@pytest.mark.unit
+@pytest.mark.parametrize("decoding_type, stateful", PIPELINES)
+def test_shipped_contexts_keep_their_frame_counts(decoding_type, stateful):
+    cfg = OmegaConf.load(CONFIG_DIR / f"buffered_{decoding_type}.yaml").streaming
+    pipeline = _buffered_pipeline(
+        decoding_type,
+        cfg.left_padding_size,
+        cfg.chunk_size,
+        cfg.right_padding_size,
+        stateful=stateful,
+    )
+
+    assert (pipeline.tokens_per_frame, pipeline.mid_delay) == (60, 80)
+    assert pipeline.expected_feature_buffer_len == 800
+
+
+@pytest.mark.with_downloads
+@pytest.mark.unit
+@pytest.mark.parametrize("decoding_type, stateful", PIPELINES)
+def test_buffered_pipelines_reject_a_window_stride_of_partial_samples(decoding_type, stateful):
+    # A 10 ms window stride is 220.5 samples at 22.05 kHz.
+    with pytest.raises(ValueError, match="not a whole number of samples"):
+        _buffered_pipeline(
+            decoding_type,
+            left_padding_size=5.6,
+            chunk_size=0.56,
+            right_padding_size=0.56,
+            stateful=stateful,
+            sample_rate=22050,
+        )
+
+
+# Contexts that are whole frames of 1280 samples, but whose sum in seconds is just below a whole sample:
+# 0.08 + 0.56 + 0.72 s is 21759.99... samples, and 0.0 + 0.08 + 0.48 s is 8959.99... samples.
+RIGHT_PADDED_CASES = [
+    # decoding_type, stateful, contexts (s), buffer samples, padding samples, restored frames, after a second chunk
+    ("rnnt", True, (0.08, 0.56, 0.72), 21760, 12800, 10, (3840, 3)),
+    ("ctc", None, (0.08, 0.56, 0.72), 21760, 12800, 10, (3840, 3)),
+    ("rnnt", True, (0.0, 0.08, 0.48), 8960, 7680, 6, (6400, 5)),
+    ("rnnt", False, (0.0, 0.08, 0.48), 8960, 7680, 6, (6400, 5)),
+]
+
+
+@pytest.mark.with_downloads
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "decoding_type, stateful, contexts, buffer_samples, padding_samples, restored_frames, after_second_chunk",
+    RIGHT_PADDED_CASES,
+)
+def test_right_padded_streams_restore_whole_padding_frames(
+    decoding_type, stateful, contexts, buffer_samples, padding_samples, restored_frames, after_second_chunk
+):
+    left_padding_size, chunk_size, right_padding_size = contexts
+    pipeline = _buffered_pipeline(
+        decoding_type,
+        left_padding_size=left_padding_size,
+        chunk_size=chunk_size,
+        right_padding_size=right_padding_size,
+        stateful=stateful,
+    )
+    chunk_samples = buffer_samples - padding_samples
+    generator = torch.Generator().manual_seed(0)
+
+    def step(frames: list[Frame]) -> list[int]:
+        """Encode one chunk per stream and return the number of leading frames copied from the zero buffer."""
+        if isinstance(pipeline, BufferedCTCPipeline):
+            output = pipeline.compute_logprobs_from_frames(frames)
+            zero_output = pipeline.zero_log_probs
+        else:
+            output = pipeline.encode_frames(frames)[0].transpose(1, 2)
+            zero_output = pipeline.zero_encoded.T
+        restored = []
+        for stream_output in output:
+            num_frames = 0
+            while torch.equal(stream_output[num_frames], zero_output[num_frames]):
+                num_frames += 1
+            restored.append(num_frames)
+        return restored
+
+    def chunk(stream_id: int, is_first: bool, is_last: bool = False, length: int = chunk_samples) -> Frame:
+        samples = torch.zeros(chunk_samples)
+        samples[:length] = 0.1 * torch.randn(length, generator=generator)
+        return Frame(samples=samples, stream_id=stream_id, is_first=is_first, is_last=is_last, length=length)
+
+    bufferer = pipeline.bufferer
+    assert bufferer.buffer_size == buffer_samples
+
+    def left_padding(stream_id: int) -> int:
+        return int(bufferer.left_padding[bufferer.stream_id2slot[stream_id]])
+
+    assert step([chunk(0, is_first=True), chunk(1, is_first=True)]) == [restored_frames] * 2
+    assert [left_padding(i) for i in (0, 1)] == [padding_samples] * 2
+
+    # Stream 1 ends with a padded chunk while stream 0 continues.
+    second_padding_samples, second_restored_frames = after_second_chunk
+    last_chunk = chunk(1, is_first=False, is_last=True, length=chunk_samples // 2)
+    assert step([chunk(0, is_first=False), last_chunk]) == [second_restored_frames] * 2
+    assert left_padding(0) == second_padding_samples
+    assert 1 not in bufferer.stream_id2slot

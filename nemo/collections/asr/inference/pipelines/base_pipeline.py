@@ -45,6 +45,11 @@ from nemo.collections.asr.inference.utils.pipeline_utils import (
 from nemo.collections.asr.inference.utils.progressbar import ProgressBar
 from nemo.collections.asr.inference.utils.text_segment import TextSegment
 from nemo.collections.asr.parts.utils.prompt_language_utils import resolve_prompt_index
+from nemo.collections.asr.parts.utils.streaming_utils import (
+    samples_to_frames,
+    seconds_to_samples,
+    window_stride_to_samples,
+)
 from nemo.collections.common.tokenizers.tokenizer_spec import TokenizerSpec
 
 if TYPE_CHECKING:
@@ -412,17 +417,73 @@ class BasePipeline(PipelineInterface):
         self.nmt_model = nmt_model
         self.nmt_enabled = nmt_model is not None
 
+    def init_buffered_streaming_sizes(self, whole_frames: bool) -> None:
+        """
+        Initialize the frame counts and buffer sizes of buffered streaming from the configured contexts.
+        A context of n whole model frames gives exactly n frames, and a partial frame is rounded up.
+        Args:
+            whole_frames: (bool) Whether to round every context up to whole model frames.
+        """
+        check_existance_of_required_attributes(
+            self,
+            [
+                'sample_rate',
+                'window_stride',
+                'subsampling_factor',
+                'left_padding_size',
+                'chunk_size',
+                'right_padding_size',
+            ],
+        )
+        hop_length = window_stride_to_samples(self.window_stride, self.sample_rate)
+        self.samples_per_frame = hop_length * self.subsampling_factor
+        left, chunk, right = (
+            seconds_to_samples(size_in_secs, self.sample_rate)
+            for size_in_secs in (self.left_padding_size, self.chunk_size, self.right_padding_size)
+        )
+        if whole_frames:
+            left, chunk, right = (
+                samples_to_frames(num_samples, self.samples_per_frame) * self.samples_per_frame
+                for num_samples in (left, chunk, right)
+            )
+
+        self.tokens_per_left_padding = samples_to_frames(left, self.samples_per_frame)
+        self.tokens_per_frame = samples_to_frames(chunk, self.samples_per_frame)
+        self.tokens_per_right_padding = samples_to_frames(right, self.samples_per_frame)
+        self.mid_delay = samples_to_frames(chunk + right, self.samples_per_frame)
+        self.tokens_per_left_padding_float = left / self.samples_per_frame
+        self.tokens_per_frame_float = chunk / self.samples_per_frame
+        self.tokens_per_right_padding_float = right / self.samples_per_frame
+
+        self.left_padding_size = left / self.sample_rate
+        self.chunk_size = chunk / self.sample_rate
+        self.right_padding_size = right / self.sample_rate
+        self.buffer_size_in_samples = left + chunk + right
+        self.buffer_size_in_secs = self.buffer_size_in_samples / self.sample_rate
+        self.expected_feature_buffer_len = self.buffer_size_in_samples // hop_length
+
+    def padding_samples_to_frames(self, num_samples: int | Tensor) -> int:
+        """
+        Convert a number of padding samples to the number of model frames they fill completely.
+        Args:
+            num_samples: (int | Tensor) Number of padding samples.
+        Returns:
+            (int) Number of model frames.
+        """
+        return int(num_samples) // self.samples_per_frame
+
     def init_bufferer_for_buffered_streaming(self) -> None:
         """Initialize the bufferer."""
         check_existance_of_required_attributes(
             self,
-            ['sample_rate', 'buffer_size_in_secs', 'device', 'batch_size'],
+            ['sample_rate', 'buffer_size_in_secs', 'buffer_size_in_samples', 'device', 'batch_size'],
         )
         self.bufferer = StackedAudioBufferer(
             sample_rate=self.sample_rate,
             buffer_size_in_secs=self.buffer_size_in_secs,
             device=self.device,
             num_slots=self.batch_size,
+            buffer_size=self.buffer_size_in_samples,
         )
 
     def align_buffers_for_preprocessing(

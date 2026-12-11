@@ -77,6 +77,9 @@ from nemo.collections.asr.parts.utils.streaming_utils import (
     BatchedFrameASRRNNT,
     BatchedFrameASRTDT,
     LongestCommonSubsequenceBatchedFrameASRRNNT,
+    samples_to_frames,
+    seconds_to_samples,
+    window_stride_to_samples,
 )
 from nemo.collections.asr.parts.utils.transcribe_utils import (
     compute_output_filename,
@@ -259,8 +262,13 @@ def main(cfg: TranscriptionConfig) -> TranscriptionConfig:
     total_buffer = cfg.total_buffer_in_secs
     chunk_len = float(cfg.chunk_len_in_secs)
 
-    tokens_per_chunk = math.ceil(chunk_len / model_stride_in_secs)
-    mid_delay = math.ceil((chunk_len + (total_buffer - chunk_len) / 2) / model_stride_in_secs)
+    sample_rate = model_cfg.sample_rate
+    samples_per_frame = window_stride_to_samples(feature_stride, sample_rate) * asr_model.encoder.subsampling_factor
+    chunk_samples = seconds_to_samples(chunk_len, sample_rate)
+    total_buffer_samples = seconds_to_samples(total_buffer, sample_rate)
+    tokens_per_chunk = samples_to_frames(chunk_samples, samples_per_frame)
+    # The chunk plus half of the padding, counted in half samples.
+    mid_delay = samples_to_frames(chunk_samples + total_buffer_samples, 2 * samples_per_frame)
     logging.info(f"tokens_per_chunk is {tokens_per_chunk}, mid_delay is {mid_delay}")
 
     if cfg.merge_algo == 'middle':

@@ -96,33 +96,10 @@ class BufferedRNNTPipeline(BasePipeline):
         self.chunk_size = cfg.streaming.chunk_size
         self.left_padding_size = cfg.streaming.left_padding_size
         self.right_padding_size = cfg.streaming.right_padding_size
-        self.buffer_size_in_secs = self.chunk_size + self.left_padding_size + self.right_padding_size
-        self.expected_feature_buffer_len = int(self.buffer_size_in_secs / self.window_stride)
-
-        self.mid_delay = math.ceil((self.chunk_size + self.right_padding_size) / self.model_stride_in_secs)
-        self.tokens_per_frame_float = self.chunk_size / self.model_stride_in_secs
-        self.tokens_per_left_padding_float = self.left_padding_size / self.model_stride_in_secs
-        self.tokens_per_right_padding_float = self.right_padding_size / self.model_stride_in_secs
-        self.tokens_per_frame = math.ceil(self.tokens_per_frame_float)
-        self.tokens_per_left_padding = math.ceil(self.tokens_per_left_padding_float)
-        self.tokens_per_right_padding = math.ceil(self.tokens_per_right_padding_float)
-
-        if self.stateful:
-            self.initial_delay = self.right_padding_size / self.model_stride_in_secs
-        else:
-            self.initial_delay = (self.left_padding_size + self.right_padding_size) / self.model_stride_in_secs
-
-        if self.stateful and (
-            abs(self.tokens_per_frame_float - self.tokens_per_frame) > 1e-5
-            or abs(self.tokens_per_left_padding_float - self.tokens_per_left_padding) > 1e-5
-            or abs(self.tokens_per_right_padding_float - self.tokens_per_right_padding) > 1e-5
-        ):
-            self.tokens_per_frame_float = self.tokens_per_frame
-            self.tokens_per_left_padding_float = self.tokens_per_left_padding
-            self.left_padding_size = self.tokens_per_left_padding * self.model_stride_in_secs
-            self.chunk_size = self.tokens_per_frame * self.model_stride_in_secs
-            self.right_padding_size = self.tokens_per_right_padding * self.model_stride_in_secs
-            self.buffer_size_in_secs = self.chunk_size + self.left_padding_size + self.right_padding_size
+        self.init_buffered_streaming_sizes(whole_frames=self.stateful)
+        self.initial_delay = self.tokens_per_right_padding_float
+        if self.stateless:
+            self.initial_delay += self.tokens_per_left_padding_float
 
         self.flush_size_in_secs = cfg.streaming.get("flush_size_in_secs", 0.0)  # 0.0 disables
         self.padding_mode = PaddingMode.from_str(cfg.streaming.padding_mode)
@@ -190,10 +167,9 @@ class BufferedRNNTPipeline(BasePipeline):
             (Tensor) Encoder output for the zero buffer.
         """
         check_existance_of_required_attributes(
-            self, ['buffer_size_in_secs', 'sample_rate', 'device', 'expected_feature_buffer_len']
+            self, ['buffer_size_in_samples', 'sample_rate', 'device', 'expected_feature_buffer_len']
         )
-        buffer_size_in_samples = int(self.buffer_size_in_secs * self.sample_rate)
-        zero_buffer = torch.zeros(1, buffer_size_in_samples, device=self.device)
+        zero_buffer = torch.zeros(1, self.buffer_size_in_samples, device=self.device)
         zero_features, zero_features_len = self.preprocess(
             buffers=zero_buffer,
             buffer_lens=torch.tensor([zero_buffer.shape[1]], device=self.device),
@@ -324,7 +300,7 @@ class BufferedRNNTPipeline(BasePipeline):
             for i in range(encoded.shape[0]):
                 lpad = left_paddings[i]
                 if lpad > 0:
-                    lpad = int(lpad / self.sample_rate / self.model_stride_in_secs)
+                    lpad = self.padding_samples_to_frames(lpad)
                     encoded[i] = encoded[i].roll(lpad, dims=1)
                     encoded[i][:, :lpad] = self.zero_encoded[:, :lpad]
                     encoded_len[i] = torch.clamp(encoded_len[i] + lpad, max=encoded.shape[-1])

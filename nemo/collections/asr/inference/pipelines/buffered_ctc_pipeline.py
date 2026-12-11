@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import math
 from typing import TYPE_CHECKING
 
 import torch
@@ -86,12 +85,8 @@ class BufferedCTCPipeline(BasePipeline):
         self.chunk_size = cfg.streaming.chunk_size
         self.left_padding_size = cfg.streaming.left_padding_size
         self.right_padding_size = cfg.streaming.right_padding_size
-        self.buffer_size_in_secs = self.chunk_size + self.left_padding_size + self.right_padding_size
-        self.expected_feature_buffer_len = int(self.buffer_size_in_secs / self.window_stride)
-        self.tokens_per_frame_float = self.chunk_size / self.model_stride_in_secs
-        self.tokens_per_frame = math.ceil(self.tokens_per_frame_float)
-        self.initial_delay = (self.left_padding_size + self.right_padding_size) / self.model_stride_in_secs
-        self.mid_delay = math.ceil((self.chunk_size + self.right_padding_size) / self.model_stride_in_secs)
+        self.init_buffered_streaming_sizes(whole_frames=False)
+        self.initial_delay = self.tokens_per_left_padding_float + self.tokens_per_right_padding_float
 
         self.stop_history_eou_in_milliseconds = cfg.endpointing.stop_history_eou
         self.residue_tokens_at_end = cfg.endpointing.residue_tokens_at_end
@@ -138,10 +133,9 @@ class BufferedCTCPipeline(BasePipeline):
             (Tensor) Log probabilities for the zero buffer.
         """
         check_existance_of_required_attributes(
-            self, ['asr_model', 'buffer_size_in_secs', 'sample_rate', 'device', 'expected_feature_buffer_len']
+            self, ['asr_model', 'buffer_size_in_samples', 'sample_rate', 'device', 'expected_feature_buffer_len']
         )
-        buffer_size_in_samples = int(self.buffer_size_in_secs * self.sample_rate)
-        zero_buffer = torch.zeros(1, buffer_size_in_samples, device=self.device)
+        zero_buffer = torch.zeros(1, self.buffer_size_in_samples, device=self.device)
         zero_features, zero_features_len = self.preprocess(
             buffers=zero_buffer,
             buffer_lens=torch.tensor([zero_buffer.shape[1]], device=self.device),
@@ -239,7 +233,7 @@ class BufferedCTCPipeline(BasePipeline):
             for i in range(len(log_probs)):
                 lpad = left_paddings[i]
                 if lpad > 0:
-                    lpad = int(lpad / self.sample_rate / self.model_stride_in_secs)
+                    lpad = self.padding_samples_to_frames(lpad)
                     log_probs[i] = log_probs[i].roll(lpad, dims=0)
                     log_probs[i][:lpad, :] = self.zero_log_probs[:lpad, :]
         return log_probs

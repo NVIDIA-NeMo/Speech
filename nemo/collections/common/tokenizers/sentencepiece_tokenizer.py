@@ -187,8 +187,15 @@ class SentencePieceTokenizer(TokenizerSpec, ChatTemplateMixin):
         return state
 
     def __setstate__(self, state: dict) -> None:
-        processor, attributes = state['tokenizer']
-        processor.__dict__.update(attributes)
+        processor = state['tokenizer']
+        # pickles written before __getstate__ existed hold the processor alone
+        if isinstance(processor, tuple):
+            processor, attributes = processor
+            processor.__dict__.update(attributes)
+        elif not isinstance(processor, sentencepiece.SentencePieceProcessor):
+            raise TypeError(
+                f"cannot unpickle a SentencePieceTokenizer with a {type(processor).__qualname__} processor"
+            )
         self.__dict__.update(state)
         self.tokenizer = processor
 

@@ -211,3 +211,18 @@ class TestSentencePieceTokenizer:
         assert tokenizer_copy.tokenizer.vocab_size == 7
         text = "a b c <sep> e f"
         assert tokenizer_copy.text_to_ids(text) == tokenizer.text_to_ids(text)
+
+    @pytest.mark.unit
+    def test_unpickle_format_without_getstate(self, test_data_dir, monkeypatch):
+        tokenizer = SentencePieceTokenizer(test_data_dir + self.model_name)
+        tokenizer.tokenizer.vocab_size = 7
+        # the format of pickles written before SentencePieceTokenizer defined __getstate__
+        monkeypatch.delattr(SentencePieceTokenizer, "__getstate__")
+        data = pickle.dumps(tokenizer)
+        monkeypatch.undo()
+
+        tokenizer_copy = pickle.loads(data)
+
+        assert tokenizer_copy.tokenizer.vocab_size == 7
+        text = "a b c <sep> e f"
+        assert tokenizer_copy.text_to_ids(text) == tokenizer.text_to_ids(text)

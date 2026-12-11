@@ -630,6 +630,9 @@ class ConformerConvolution(nn.Module):
         else:
             x = self.pointwise_activation(x)
 
+        reason = self.sequence_packed_unsupported_reason()
+        if reason is not None:
+            raise NotImplementedError(reason)
         kernel_available = context is not None and packed_depthwise_conv_kernel_available(x)
         if x.shape[0] == 0:
             # no frame to convolve, and a batch without utterances has a layout without slots,
@@ -690,18 +693,24 @@ class ConformerConvolution(nn.Module):
 
         The encoder asks the convolution block of every layer; this module runs every norm type.
         The gap between the utterances needs a ``depthwise_conv`` whose reach is known and that pads with zeros:
-        an ``nn.Conv1d`` or a subclass, with ``padding_mode='zeros'`` where it pads itself.
+        an ``nn.Conv1d`` or a subclass, with ``padding_mode='zeros'`` where it pads itself
+        (a ``CausalConv1D`` pads zeros in every mode), and without negative padding.
         """
         conv = self.depthwise_conv
         if not isinstance(conv, nn.Conv1d):
             return (
-                f"ConformerConvolution has no sequence-packed form for a depthwise_conv that is no nn.Conv1d "
-                f"(or a subclass), whose kernel size and dilation give the gap between the utterances: {conv!r}."
+                f"ConformerConvolution has no sequence-packed form without an nn.Conv1d (or a subclass) "
+                f"as depthwise_conv, whose kernel size and dilation give the gap between the utterances: {conv!r}."
             )
         if conv.padding_mode != 'zeros' and conv.padding != (0,):
             return (
                 f"ConformerConvolution has no sequence-packed form for a depthwise_conv "
                 f"with padding_mode={conv.padding_mode!r}; use padding_mode='zeros'."
+            )
+        if isinstance(conv, CausalConv1D) and (conv._left_padding < 0 or conv._right_padding < 0):
+            return (
+                f"ConformerConvolution has no sequence-packed form for a depthwise_conv with negative padding "
+                f"({conv._left_padding}, {conv._right_padding})."
             )
         return None
 
@@ -711,6 +720,7 @@ class ConformerConvolution(nn.Module):
         ``dilation * (kernel_size - 1)`` of ``depthwise_conv`` itself,
         which covers its reach over an utterance boundary when it keeps the length with non-negative padding.
         A ``forward`` that reaches further than its ``kernel_size`` and ``dilation`` say is not seen.
+        Raises ``NotImplementedError`` with what ``sequence_packed_unsupported_reason`` names.
         """
         reason = self.sequence_packed_unsupported_reason()
         if reason is not None:

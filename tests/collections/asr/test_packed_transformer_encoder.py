@@ -15,6 +15,7 @@
 import builtins
 import copy
 import gc
+import importlib
 from types import SimpleNamespace
 
 import pytest
@@ -456,6 +457,49 @@ def test_flash_attention_varlen_aten_provider_is_reported(monkeypatch):
         assert provider._sequence_packed_provider == "aten"
     finally:
         transformer_encoder_utils_module._get_flash_attention_varlen.cache_clear()
+
+
+def test_flex_attention_is_compiled_once_on_first_cuda_use(monkeypatch):
+    compile_calls = []
+
+    def compile_(fn, **kwargs):
+        compile_calls.append((fn, kwargs))
+        return object()
+
+    monkeypatch.setattr(torch, "compile", compile_)
+    transformer_encoder_utils_module._compiled_flex_attention.cache_clear()
+    try:
+        cpu_attention = transformer_encoder_utils_module._get_flex_attention(torch.zeros(1))
+        assert cpu_attention is transformer_encoder_utils_module.flex_attention
+        assert compile_calls == []
+        cuda_input = SimpleNamespace(is_cuda=True)
+        cuda_attention = transformer_encoder_utils_module._get_flex_attention(cuda_input)
+        assert transformer_encoder_utils_module._get_flex_attention(cuda_input) is cuda_attention
+        assert compile_calls == [(transformer_encoder_utils_module.flex_attention, {"dynamic": True})]
+    finally:
+        transformer_encoder_utils_module._compiled_flex_attention.cache_clear()
+
+
+def test_flex_attention_module_import_does_not_compile(monkeypatch):
+    def compile_(fn, **kwargs):
+        raise AssertionError(f"torch.compile({fn.__name__}) ran at import")
+
+    monkeypatch.setattr(torch, "compile", compile_)
+    importlib.reload(transformer_encoder_utils_module)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA FlexAttention")
+@pytest.mark.gpu
+def test_outer_compile_of_encoder_is_one_graph():
+    torch.manual_seed(0)
+    encoder = _make_encoder(position="rope").cuda()
+    audio = torch.randn(3, 8, 41, device="cuda")
+    lengths = torch.tensor([41, 30, 17], device="cuda")
+    torch._dynamo.reset()
+    with torch.no_grad():
+        expected, _ = encoder(audio_signal=audio, length=lengths)
+        compiled, _ = torch.compile(encoder, fullgraph=True, backend="eager")(audio_signal=audio, length=lengths)
+    torch.testing.assert_close(compiled, expected)
 
 
 def test_sequence_packed_adds_no_state_dict_keys_and_loads_strictly():

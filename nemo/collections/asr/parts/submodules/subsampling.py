@@ -886,7 +886,7 @@ class ConvSubsampling(torch.nn.Module):
         pool = None
         if self.packed_channels_last and self._packed_first_stage_triton and x.is_cuda:
             pool = _first_stage_pool_width(layers)  # the layers may have been replaced
-        if pool is not None:
+        if pool is not None and not any(_has_hooks(layer) for layer in layers[:3]):
             conv = layers[0]
             fused = _first_stage_fused(conv, pool, x)  # the rows outside the utterances are still zero
             if fused is not None:

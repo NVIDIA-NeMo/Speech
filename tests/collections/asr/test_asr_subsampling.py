@@ -965,6 +965,7 @@ class TestPackedFirstStageKernelConvSubsampling:
             "pool_subclass",
             "convolution_without_bias",
             "convolution_with_reflect_padding",
+            "activation_with_hook",
         ],
     )
     def test_cases_without_the_kernel_run_the_layers(self, case):
@@ -993,6 +994,10 @@ class TestPackedFirstStageKernelConvSubsampling:
             module.conv[2] = Pool(kernel_size=(1, 2), stride=(1, 2))
         if case == "convolution_without_bias":
             module.conv[0] = torch.nn.Conv2d(1, module.conv[0].out_channels, 3, padding=1, bias=False)
+        if case == "activation_with_hook":
+            # a layer of its own: the default activation is one object for all modules
+            module.conv[1] = torch.nn.ReLU()
+            module.conv[1].register_forward_hook(lambda *arguments: None)
         if case == "convolution_with_reflect_padding":
             module.conv[0] = torch.nn.Conv2d(1, module.conv[0].out_channels, 3, padding=1, padding_mode="reflect")
         module = module.cuda()

@@ -327,6 +327,31 @@ def collect_attention_readout(
             positions[indices.clamp_max(positions.numel() - 1)] != rows
         ):
             raise ValueError('Attention readout queries are unavailable in this decoder call')
+        packet = None
+        if (
+            request.use_attention_composition
+            and adapter is None
+            and (attention_mask is None or not attention_mask.requires_grad)
+        ):
+            with torch.no_grad():
+                packet = _collect_attention_composition(
+                    query.detach()[turn.batch_index],
+                    key.detach()[turn.batch_index],
+                    positions,
+                    rows,
+                    keys,
+                    turn.intermediate_positions,
+                    request,
+                    turn_index,
+                    layer_index,
+                    attention_mask,
+                    sliding_window,
+                    query.new_zeros(query.size(1), 0, keys.numel() + 1).float(),
+                )
+        # Sharing is safe only when both original branches use exactly the same
+        # query chunks. Adapters change the direct Q/K and require separate work.
+        reuse = packet is not None and torch.equal(packet.queries, rows)
+        cached_probabilities = []
         chunks = []
         for start in range(0, rows.numel(), request.query_chunk_size):
             selected = indices[start : start + request.query_chunk_size]
@@ -352,33 +377,56 @@ def collect_attention_readout(
                 )
                 q, k = adapter.project_query(q, context, language=turn.language), projected_keys[cache_key]
             args = (q, k, absolute, keys, mask, sliding_window)
-            evidence = (
-                checkpoint(_attention_readout_chunk, *args, use_reentrant=False)
-                if (torch.is_grad_enabled() and (q.requires_grad or k.requires_grad))
-                else _attention_readout_chunk(*args)
-            )
+            if reuse:
+                with torch.no_grad():
+                    cached = _shared_readout_probabilities(*args, packet.intermediate_positions)
+                cached_probabilities.append(cached)
+                evidence = (
+                    _ReplayReadoutAttention.apply(*args, cached.direct)
+                    if torch.is_grad_enabled() and (q.requires_grad or k.requires_grad)
+                    else cached.direct
+                )
+            else:
+                evidence = (
+                    checkpoint(_attention_readout_chunk, *args, use_reentrant=False)
+                    if (torch.is_grad_enabled() and (q.requires_grad or k.requires_grad))
+                    else _attention_readout_chunk(*args)
+                )
             if attention_mask is not None and attention_mask.ndim == 2:
                 evidence = evidence * attention_mask[turn.batch_index, absolute].bool()[None, :, None]
             chunks.append(evidence)
         direct = torch.cat(chunks, dim=1) if chunks else query.new_zeros(query.size(1), 0, keys.numel() + 1).float()
-        result.append(
-            _collect_attention_composition(
-                query[turn.batch_index],
-                key[turn.batch_index],
-                positions,
-                rows,
-                keys,
-                turn.intermediate_positions,
-                request,
-                turn_index,
-                layer_index,
-                attention_mask,
-                sliding_window,
-                direct,
+        if packet is not None:
+            # Create attached native views after the direct branches, matching
+            # the original graph's BF16 key-gradient accumulation order.
+            result.append(
+                packet._replace(
+                    direct=direct,
+                    query=query[turn.batch_index],
+                    key=key[turn.batch_index],
+                    weights=request.composition_head_weights[turn_index][layer_index].to(query.device),
+                    cached_probabilities=tuple(cached_probabilities),
+                )
             )
-            if request.use_attention_composition
-            else direct
-        )
+        else:
+            result.append(
+                _collect_attention_composition(
+                    query[turn.batch_index],
+                    key[turn.batch_index],
+                    positions,
+                    rows,
+                    keys,
+                    turn.intermediate_positions,
+                    request,
+                    turn_index,
+                    layer_index,
+                    attention_mask,
+                    sliding_window,
+                    direct,
+                )
+                if request.use_attention_composition
+                else direct
+            )
     return tuple(result)
 
 
@@ -854,6 +902,13 @@ class AttentionReadout(nn.Module):
         routes, composed = [], []
         indices = torch.searchsorted(packet.positions, packet.queries)
         heads = torch.arange(packet.query.size(0), device=packet.query.device)
+        starts = range(0, packet.queries.numel(), self.query_chunk_size)
+        reuse = bool(packet.cached_probabilities) and len(packet.cached_probabilities) == len(starts)
+        if reuse:
+            reuse = all(
+                cached.direct.size(1) == min(self.query_chunk_size, packet.queries.numel() - start)
+                for cached, start in zip(packet.cached_probabilities, starts)
+            )
         for start in range(0, packet.queries.numel(), self.query_chunk_size):
             end = start + self.query_chunk_size
             selected, absolute = indices[start:end], packet.queries[start:end]
@@ -884,12 +939,20 @@ class AttentionReadout(nn.Module):
                 audio,
                 valid,
             )
-            values = (
-                checkpoint(_attention_composition_chunk, *args, use_reentrant=False)
-                if torch.is_grad_enabled()
-                and any(isinstance(value, torch.Tensor) and value.requires_grad for value in args)
-                else _attention_composition_chunk(*args)
-            )
+            if reuse:
+                cached = packet.cached_probabilities[start // self.query_chunk_size]
+                values = (
+                    _ReplayCompositionAttention.apply(*args, cached)
+                    if torch.is_grad_enabled() and (args[0].requires_grad or args[1].requires_grad)
+                    else _composition_from_probabilities(cached, *args[7:])
+                )
+            else:
+                values = (
+                    checkpoint(_attention_composition_chunk, *args, use_reentrant=False)
+                    if torch.is_grad_enabled()
+                    and any(isinstance(value, torch.Tensor) and value.requires_grad for value in args)
+                    else _attention_composition_chunk(*args)
+                )
             routes.append(values[0])
             if lower is not None:
                 composed.append(values[1])
@@ -2490,6 +2553,15 @@ class _AttentionCompositionFeatures(NamedTuple):
     attention_mask: torch.Tensor | None
     batch_index: int
     sliding_window: int | None
+    cached_probabilities: tuple = ()
+
+
+class _ReadoutProbabilities(NamedTuple):
+    """Compact native attention, independent of trainable head/route mixtures."""
+
+    direct: torch.Tensor
+    phonemes: torch.Tensor
+    valid_rows: torch.Tensor
 
 
 def _collect_attention_composition(
@@ -2584,6 +2656,125 @@ def _attention_composition_chunk(
         valid_rows = row_valid & (probabilities.sum((0, 2)) > 0)
         blank = (1.0 - selected.sum(-1, keepdim=True)).clamp_min(0.0) * valid_rows[None, audio, None]
         return routes, torch.cat((selected, blank), dim=-1)
+
+
+def _shared_readout_probabilities(query, key, rows, text_keys, mask, sliding_window, intermediates):
+    """Evaluate native attention once, retaining only text/phoneme probabilities.
+
+    This is called without autograd. Attached branches replay their original
+    backward separately, preserving the native-dtype gradient accumulation.
+    """
+    with torch.autocast(device_type=query.device.type, enabled=False):
+        scores = query.float() @ key.float().transpose(-1, -2) / math.sqrt(query.size(-1))
+        key_positions = torch.arange(key.size(1), device=key.device)[None, None, :]
+        visible = (key_positions <= rows[None, :, None]) & _mask_visibility(mask)
+        if sliding_window is not None:
+            visible &= key_positions > rows[None, :, None] - sliding_window
+        if mask.dtype != torch.bool:
+            scores = scores + mask.float()
+        valid = visible.any(-1, keepdim=True)
+        probabilities = scores.masked_fill(~visible, -torch.inf).masked_fill(~valid, 0.0).softmax(-1)
+        probabilities = probabilities.masked_fill(~visible, 0.0)
+        text = probabilities.index_select(-1, text_keys)
+        blank = (1.0 - text.sum(-1, keepdim=True)).clamp_min(0.0) * valid
+        return _ReadoutProbabilities(
+            torch.cat((text, blank), dim=-1),
+            probabilities.index_select(-1, intermediates),
+            probabilities.sum((0, 2)) > 0,
+        )
+
+
+def _composition_from_probabilities(cached, weights, lower, gate, audio, row_valid):
+    """Train route mixtures independently of the frozen attention calculation."""
+    with torch.autocast(device_type=cached.direct.device.type, enabled=False):
+        # Match the original index_select layout as well as its values. A
+        # strided text view can select a different GEMM accumulation kernel.
+        text_probabilities = cached.direct[..., :-1].contiguous()
+        text = (
+            torch.einsum('hqt,rh->rqt', text_probabilities, weights[0].float()) * row_valid[None, :, None]
+            if lower is None or gate is not None
+            else text_probabilities.new_zeros(weights.size(1), 0, text_probabilities.size(-1))
+        )
+        if lower is None:
+            return text, text.new_zeros(text.size(0), 0, text.size(-1) + 1)
+        phonemes = torch.einsum('hqp,rh->rqp', cached.phonemes, weights[1].float())
+        indirect = (phonemes @ lower) * row_valid[None, :, None]
+        routes = text if gate is None else (1.0 - gate[:, None, None]) * text + gate[:, None, None] * indirect
+        selected = indirect.index_select(1, audio)
+        valid_rows = row_valid & cached.valid_rows
+        blank = (1.0 - selected.sum(-1, keepdim=True)).clamp_min(0.0) * valid_rows[None, audio, None]
+        return routes, torch.cat((selected, blank), dim=-1)
+
+
+def _save_readout_replay(ctx, args):
+    # Save tensors through autograd's hooks so outer decoder checkpointing can
+    # release/reconstruct them normally. Do not retain a dense probability map.
+    ctx.tensor_positions = tuple(index for index, value in enumerate(args) if isinstance(value, torch.Tensor))
+    ctx.other_arguments = {index: value for index, value in enumerate(args) if not isinstance(value, torch.Tensor)}
+    ctx.argument_count = len(args)
+    ctx.save_for_backward(*(args[index] for index in ctx.tensor_positions))
+
+
+def _readout_replay_backward(ctx, function, grad_outputs, differentiable):
+    args = [ctx.other_arguments.get(index) for index in range(ctx.argument_count)]
+    for index, value in zip(ctx.tensor_positions, ctx.saved_tensors):
+        args[index] = value
+    selected = [index for index in differentiable if ctx.needs_input_grad[index]]
+    create_graph = torch.is_grad_enabled()
+    with torch.enable_grad():
+        outputs = function(*args)
+        if isinstance(outputs, torch.Tensor):
+            outputs = (outputs,)
+        active = [
+            (value, gradient)
+            for value, gradient in zip(outputs, grad_outputs)
+            if value.requires_grad and gradient is not None
+        ]
+        gradients = (
+            torch.autograd.grad(
+                tuple(value for value, _ in active),
+                tuple(args[index] for index in selected),
+                grad_outputs=tuple(gradient for _, gradient in active),
+                allow_unused=True,
+                create_graph=create_graph,
+            )
+            if active
+            else (None,) * len(selected)
+        )
+    result = [None] * (ctx.argument_count + 1)
+    for index, gradient in zip(selected, gradients):
+        result[index] = gradient
+    return tuple(result)
+
+
+class _ReplayReadoutAttention(torch.autograd.Function):
+    """Reuse forward probabilities but retain the original direct Q/K edge."""
+
+    @staticmethod
+    def forward(ctx, query, key, rows, text_keys, mask, sliding_window, cached_direct):
+        _save_readout_replay(ctx, (query, key, rows, text_keys, mask, sliding_window))
+        return cached_direct
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return _readout_replay_backward(ctx, _attention_readout_chunk, (grad_output,), (0, 1))
+
+
+class _ReplayCompositionAttention(torch.autograd.Function):
+    """Replay the original composed branch only when Q/K need gradients."""
+
+    @staticmethod
+    def forward(ctx, *args):
+        original, cached = args[:-1], args[-1]
+        # An unused route output must not create zero gradients for parameters
+        # that the original graph left unused (important for optimizer state).
+        ctx.set_materialize_grads(False)
+        _save_readout_replay(ctx, original)
+        return _composition_from_probabilities(cached, *original[7:])
+
+    @staticmethod
+    def backward(ctx, *grad_outputs):
+        return _readout_replay_backward(ctx, _attention_composition_chunk, grad_outputs, (0, 1, 7, 8, 9))
 
 
 def _cached_composition_rows(cached, positions, keys, prototype):

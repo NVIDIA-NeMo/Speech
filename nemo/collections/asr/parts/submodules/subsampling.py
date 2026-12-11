@@ -32,7 +32,7 @@ from nemo.core.utils.optional_libs import TRITON_AVAILABLE, triton_required
 from nemo.utils import logging
 
 if TRITON_AVAILABLE:
-    from nemo.collections.asr.parts.triton.conv_relu_pool import conv3x3_relu_pool2, conv3x3_relu_pool2_supported
+    from nemo.collections.asr.parts.triton.conv_relu_pool import conv_relu_pool, conv_relu_pool_supported
     from nemo.collections.asr.parts.triton.depthwise_conv import dw_conv2d
     from nemo.collections.asr.parts.triton.subsampling import fused_conv_relu_dw
 
@@ -294,7 +294,7 @@ class ConvSubsampling(torch.nn.Module):
             one value for all stages, or one per stage together with `conv_strides`
         activation (Module): activation function, default is nn.ReLU()
         use_triton: Triton kernels: for "dw_striding" in `forward`, and in `forward_packed` for a first stage
-            with time stride 1, a ReLU, a `freq_pools` of 2 and at most 64 channels, with `packed_channels_last`;
+            of a convolution, a ReLU and a `freq_pools` of 2 to 8, with `packed_channels_last`;
             `None` uses them when Triton is available
         conv_strides: for "striding", the time stride of each 3x3 stage instead of stride 2 on both axes;
             the frequency axis is then reduced only by `freq_pools`,
@@ -683,18 +683,14 @@ class ConvSubsampling(torch.nn.Module):
         # [dw, pw, act], with ReLU baked in; a factor of 2 stops after [conv, act], leaving no
         # depthwise to fuse.
         supported = subsampling == 'dw_striding' and self._sampling_num >= 2 and isinstance(activation, nn.ReLU)
-        # `forward_packed` has a kernel for the first stage [conv, act, pool] of a `conv_strides` stack
-        packed_first_stage_supported = (
-            packed_channels_last
-            and _is_fused_first_stage(layers[:3])
-            and layers[0].out_channels <= 64  # MAX_CHANNELS of the kernel
-        )
+        # `forward_packed` has a kernel for a first stage [conv from one channel, ReLU, pool over features]
+        packed_first_stage_supported = packed_channels_last and _first_stage_pool_width(layers) is not None
         if use_triton and not (supported or packed_first_stage_supported):
             logging.warning(
                 "use_triton=True was requested, but the fused kernels only cover dw_striding with "
                 "subsampling_factor >= 4 and a ReLU activation, and the sequence-packed first stage of "
-                "conv_strides with packed_channels_last, a time stride of 1, a ReLU, a frequency pool of 2 "
-                "and at most 64 channels, falling back to PyTorch instead."
+                "conv_strides with packed_channels_last, a ReLU and a frequency pool of 2 to 8, "
+                "falling back to PyTorch instead."
             )
         if self.conv2d_subsampling:
             self.conv.fuse_triton = supported and (TRITON_AVAILABLE if use_triton is None else use_triton)
@@ -886,16 +882,16 @@ class ConvSubsampling(torch.nn.Module):
         current_lengths = lengths.to(torch.int64)
         current_offsets = slot_offsets
         layers = list(self.conv)
-        if (
-            self.packed_channels_last
-            and self._packed_first_stage_triton
-            and x.is_cuda
-            and _is_fused_first_stage(layers[:3])  # the layers may have been replaced
-        ):
-            fused = _first_stage_fused(layers[0], x)  # the rows outside the utterances are still zero
+        pool = None
+        if self.packed_channels_last and self._packed_first_stage_triton and x.is_cuda:
+            pool = _first_stage_pool_width(layers)  # the layers may have been replaced
+        if pool is not None:
+            conv = layers[0]
+            fused = _first_stage_fused(conv, pool, x)  # the rows outside the utterances are still zero
             if fused is not None:
-                # the convolution, the ReLU and the pool, which all keep the time axis
                 x, layers = fused, layers[3:]
+                # the ReLU and the pool keep the time axis
+                current_lengths, current_offsets = _packed_time_axis_after(conv, current_lengths, current_offsets)
         for layer in layers:
             x = x * self._packed_stage_mask(x, current_offsets, current_lengths)
             # exactly these types: a subclass may change its forward, which the helpers would skip
@@ -909,11 +905,7 @@ class ConvSubsampling(torch.nn.Module):
                 x = _max_pool2d_tiled(layer, x)
             else:
                 x = layer(x)
-            if hasattr(layer, 'stride') and layer.stride != (1, 1):
-                current_lengths = calculate_conv_output_size(
-                    current_lengths, layer.kernel_size[0], layer.stride[0], _layer_padding(layer)
-                )
-                current_offsets = torch.div(current_offsets, layer.stride[0], rounding_mode='floor')
+            current_lengths, current_offsets = _packed_time_axis_after(layer, current_lengths, current_offsets)
         x = x * self._packed_stage_mask(x, current_offsets, current_lengths)
 
         total_out = int(current_lengths.sum().item())
@@ -1398,33 +1390,55 @@ def _conv2d_one_channel(conv: nn.Conv2d, x: torch.Tensor) -> torch.Tensor:
     return out.view(x.shape[0], height, width, conv.out_channels).permute(0, 3, 1, 2)
 
 
-def _is_fused_first_stage(layers: list[nn.Module]) -> bool:
-    """Whether the layers are the convolution, the ReLU and the max-pool that `_first_stage_fused` computes."""
-    if len(layers) != 3:
-        return False
-    conv, activation, pool = layers
+def _packed_time_axis_after(
+    layer: nn.Module, lengths: torch.Tensor, slot_offsets: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The valid lengths and the slot offsets of the utterances after a layer of the packed convolution stack."""
+    if not hasattr(layer, 'stride') or layer.stride == (1, 1):
+        return lengths, slot_offsets
+    lengths = calculate_conv_output_size(lengths, layer.kernel_size[0], layer.stride[0], _layer_padding(layer))
+    return lengths, torch.div(slot_offsets, layer.stride[0], rounding_mode='floor')
+
+
+def _first_stage_pool_width(layers: list[nn.Module]) -> int | None:
+    """The pool width when the first three layers are a stage that `_first_stage_fused` computes, or None.
+
+    The stage is a convolution from one channel with a bias and zero padding, of any stride and dilation
+    and at most 63 taps, a ReLU, and a max-pool whose windows of 2 to 8 values tile the feature axis alone.
+    A first stage without a pool is left to the layers: the kernel is not faster there.
+    """
+    if len(layers) < 3:
+        return None
+    conv, activation, pool = layers[:3]
     # exactly these types: a subclass may change its forward, which the kernel would skip
     if not (type(conv) is nn.Conv2d and type(activation) is nn.ReLU and type(pool) is nn.MaxPool2d):
-        return False
-    return (
-        (conv.in_channels, conv.kernel_size, conv.stride, conv.padding) == (1, (3, 3), (1, 1), (1, 1))
-        and (conv.dilation, conv.groups, conv.padding_mode) == ((1, 1), 1, "zeros")
-        and conv.bias is not None
-        and (pool.kernel_size, pool.stride, pool.padding, pool.dilation, pool.ceil_mode)
-        == ((1, 2), (1, 2), 0, 1, False)
-    )
+        return None
+    if (conv.in_channels, conv.groups, conv.padding_mode) != (1, 1, "zeros") or conv.bias is None:
+        return None
+    if isinstance(conv.padding, str):  # "same" and "valid"
+        return None
+    if conv.kernel_size[0] * conv.kernel_size[1] > 63:  # MAX_TAPS of the kernel
+        return None
+    if not isinstance(pool.kernel_size, tuple) or pool.kernel_size[0] != 1:
+        return None
+    if not 2 <= pool.kernel_size[1] <= 8:  # MAX_POOL of the kernel
+        return None
+    if (pool.stride, pool.padding, pool.dilation, pool.ceil_mode) != (pool.kernel_size, 0, 1, False):
+        return None
+    return pool.kernel_size[1]
 
 
 @triton_required
-def _first_stage_fused(conv: nn.Conv2d, x: torch.Tensor) -> torch.Tensor | None:
-    """``conv(x)``, a ReLU and a max-pool over pairs of features as one Triton kernel, or None where it does not run."""
+def _first_stage_fused(conv: nn.Conv2d, pool: int, x: torch.Tensor) -> torch.Tensor | None:
+    """``conv(x)``, a ReLU and a max-pool over ``pool`` features as one Triton kernel; None where it does not run."""
     dtype = x.dtype
     if torch.is_autocast_enabled(x.device.type) and dtype != torch.float64:  # autocast leaves float64 alone
         dtype = torch.get_autocast_dtype(x.device.type)
     features, weight, bias = x[0, 0].to(dtype), conv.weight[:, 0].to(dtype), conv.bias.to(dtype)
-    if not conv3x3_relu_pool2_supported(features, weight, bias):
+    geometry = (conv.stride, conv.padding, conv.dilation, pool)
+    if not conv_relu_pool_supported(features, weight, bias, *geometry):
         return None
-    out = conv3x3_relu_pool2(features, weight, bias)
+    out = conv_relu_pool(features, weight, bias, *geometry)
     return out.unsqueeze(0).permute(0, 3, 1, 2)  # the strides of a channels-last tensor, also for the batch axis
 
 

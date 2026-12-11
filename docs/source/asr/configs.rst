@@ -1128,7 +1128,7 @@ with ``torch.backends.cudnn.allow_tf32`` off the two agree to float32 rounding.
 
 With Triton installed, one kernel computes the first stage (convolution, ReLU and max-pool) on CUDA,
 which is faster and stores no convolution output, also under ``torch.compile``.
-The stage needs a time stride of 1, a ReLU, a ``freq_pools`` of 2 and at most 64 channels,
+The stage needs a ReLU and a ``freq_pools`` of 2 to 8, with any time stride and any number of channels,
 and the features must be float32, bfloat16 or float16 and require no gradient; everything else runs the layers above.
 ``use_triton: false`` in the same ``pre_encode`` section turns the kernel off, as does ``packed_channels_last: false``;
 the encoder's ``use_triton`` does not reach a ``pre_encode`` block.

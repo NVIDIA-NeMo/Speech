@@ -710,22 +710,57 @@ class TestPackedFirstStageKernelConvSubsampling:
 
     @pytest.mark.unit
     @pytest.mark.parametrize("use_triton", [None, True, False])
-    def test_option_covers_a_first_stage_with_time_stride_1_and_pool_2(self, use_triton):
+    def test_option_covers_a_first_stage_with_a_pool(self, use_triton):
         expected = TRITON_AVAILABLE if use_triton is None else use_triton
         assert _strided_subsampling(use_triton=use_triton)._packed_first_stage_triton is expected
-        for other in [
+        for covered in [
             dict(conv_strides=[2, 3, 1]),
-            dict(freq_pools=[1, 2, 1]),
             dict(freq_pools=[4, 1, 1]),
+            dict(conv_channels=[65, 3, 3]),
+        ]:
+            assert (
+                _build_strided_conv_subsampling(use_triton=use_triton, **covered)._packed_first_stage_triton
+                is expected
+            )
+        for other in [
+            dict(freq_pools=[1, 2, 1]),
+            dict(freq_pools=[16, 1, 1], feat_in=32),
             dict(activation=torch.nn.SiLU()),
             dict(activation=type("ReLU", (torch.nn.ReLU,), {})()),
-            dict(conv_channels=[65, 3, 3]),
             dict(packed_channels_last=False),
         ]:
             assert _build_strided_conv_subsampling(use_triton=use_triton, **other)._packed_first_stage_triton is False
         assert ConvSubsampling("dw_striding", 4, 8, 12, 4, use_triton=use_triton)._packed_first_stage_triton is False
         # a stack of two layers
         assert ConvSubsampling("striding", 2, 8, 12, 4, use_triton=use_triton)._packed_first_stage_triton is False
+
+    @pytest.mark.unit
+    def test_first_stage_detection(self):
+        conv, relu, pool = torch.nn.Conv2d(1, 4, 3, padding=1), torch.nn.ReLU(), torch.nn.MaxPool2d((1, 3), (1, 3))
+        detect = subsampling_module._first_stage_pool_width
+        assert detect([conv, relu, pool]) == 3 and detect([conv, relu, pool, conv]) == 3
+        assert detect([torch.nn.Conv2d(1, 300, (5, 7), (2, 3), (0, 4), (2, 1)), relu, pool]) == 3
+        for other in [
+            [conv, relu],
+            [conv, relu, conv],
+            [conv, pool, relu],
+            [torch.nn.Conv2d(2, 4, 3), relu, pool],
+            [torch.nn.Conv2d(1, 4, 3, bias=False), relu, pool],
+            [torch.nn.Conv2d(1, 4, 3, padding="same"), relu, pool],
+            [torch.nn.Conv2d(1, 4, 3, padding=1, padding_mode="reflect"), relu, pool],
+            [conv, torch.nn.SiLU(), pool],
+            [conv, relu, torch.nn.MaxPool2d(2)],
+            [conv, relu, torch.nn.MaxPool2d((1, 1))],
+            [conv, relu, torch.nn.MaxPool2d((1, 9), (1, 9))],
+            [torch.nn.Conv2d(1, 4, 8), relu, pool],
+            [conv, relu, torch.nn.MaxPool2d((2, 2), (2, 2))],
+            [conv, relu, torch.nn.MaxPool2d((1, 3), (1, 2))],
+            [conv, relu, torch.nn.MaxPool2d((1, 3), (1, 3), padding=(0, 1))],
+            [conv, relu, torch.nn.MaxPool2d((1, 3), (1, 3), dilation=(1, 2))],
+            [conv, relu, torch.nn.MaxPool2d((1, 3), (1, 3), ceil_mode=True)],
+            [conv, relu, torch.nn.AvgPool2d((1, 3), (1, 3))],
+        ]:
+            assert detect(other) is None, other
 
     @pytest.mark.unit
     def test_requesting_the_kernels_for_another_stack_warns(self):
@@ -767,7 +802,7 @@ class TestPackedFirstStageKernelConvSubsampling:
             module = _strided_subsampling(use_triton=use_triton).cuda()
             with (
                 mock.patch.object(
-                    subsampling_module, "conv3x3_relu_pool2", wraps=subsampling_module.conv3x3_relu_pool2
+                    subsampling_module, "conv_relu_pool", wraps=subsampling_module.conv_relu_pool
                 ) as kernel,
                 torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast),
             ):
@@ -797,8 +832,52 @@ class TestPackedFirstStageKernelConvSubsampling:
         """The next convolution and its compiled backward take the layout from the strides."""
         conv = torch.nn.Conv2d(1, 4, 3, padding=1).cuda()
         x = torch.randn(1, 1, 10, 8, device="cuda")
-        out = subsampling_module._first_stage_fused(conv, x)
+        out = subsampling_module._first_stage_fused(conv, 2, x)
         assert out.shape == (1, 4, 10, 4) and out.is_contiguous(memory_format=torch.channels_last)
+
+    @pytest.mark.unit
+    @pytest.mark.run_only_on('GPU')
+    @pytest.mark.skipif(not TRITON_AVAILABLE, reason="requires Triton")
+    @pytest.mark.parametrize(
+        "case, geometry",
+        [
+            ("time_stride_2_pool_3", ((2, 1), (1, 1), (1, 1), 3)),
+            ("kernel_3x5_feature_stride_2_dilation_2", ((1, 2), (1, 4), (1, 2), 2)),
+        ],
+    )
+    def test_kernel_matches_the_layers_for_other_first_stages(self, case, geometry):
+        """Stacks that the options build and first convolutions put in afterwards, in float32."""
+        torch.manual_seed(2)
+        if case == "time_stride_2_pool_3":
+            module = _build_strided_conv_subsampling(conv_strides=[2, 3, 1], freq_pools=[3, 1, 1])
+        else:
+            module = _build_strided_conv_subsampling()
+            channels = module.conv[0].out_channels
+            # half the feature bins before the pool, which the output layer does not expect
+            module.conv[0] = torch.nn.Conv2d(1, channels, (3, 5), stride=(1, 2), padding=(1, 4), dilation=(1, 2))
+            module.out = torch.nn.Linear(module.out.in_features // 2, module.out.out_features, bias=False)
+        module = module.cuda()
+        lengths = torch.tensor([37, 1, 12, 36, 6])
+        packed = pack_encoder_output(_packed_test_features(lengths).float().cuda(), lengths.cuda())
+
+        def run(use_triton):
+            module.zero_grad()
+            module._packed_first_stage_triton = use_triton
+            with mock.patch.object(
+                subsampling_module, "conv_relu_pool", wraps=subsampling_module.conv_relu_pool
+            ) as kernel:
+                out = module.forward_packed(packed)
+            assert kernel.called is use_triton
+            if use_triton:
+                assert kernel.call_args.args[3:] == geometry
+            out.data.square().sum().backward()
+            return out.lengths.tolist(), [out.data] + [parameter.grad.clone() for parameter in module.parameters()]
+
+        assert module._packed_first_stage_triton
+        (lengths_kernel, kernel_values), (lengths_layers, layer_values) = run(True), run(False)
+        assert lengths_kernel == lengths_layers
+        for got, want in zip(kernel_values, layer_values):
+            torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-5)
 
     @pytest.mark.unit
     @pytest.mark.run_only_on('GPU')
@@ -812,8 +891,8 @@ class TestPackedFirstStageKernelConvSubsampling:
             "convolution_subclass",
             "relu_subclass",
             "pool_subclass",
-            "dilated_convolution",
             "convolution_without_bias",
+            "convolution_with_reflect_padding",
         ],
     )
     def test_cases_without_the_kernel_run_the_layers(self, case):
@@ -840,10 +919,10 @@ class TestPackedFirstStageKernelConvSubsampling:
             module.conv[1] = ReLU()
         if case == "pool_subclass":
             module.conv[2] = Pool(kernel_size=(1, 2), stride=(1, 2))
-        if case == "dilated_convolution":  # the same output shape
-            module.conv[0] = torch.nn.Conv2d(1, module.conv[0].out_channels, 3, padding=2, dilation=2)
         if case == "convolution_without_bias":
             module.conv[0] = torch.nn.Conv2d(1, module.conv[0].out_channels, 3, padding=1, bias=False)
+        if case == "convolution_with_reflect_padding":
+            module.conv[0] = torch.nn.Conv2d(1, module.conv[0].out_channels, 3, padding=1, padding_mode="reflect")
         module = module.cuda()
         if case == "packed_channels_last_off":
             module.packed_channels_last = False
@@ -853,7 +932,7 @@ class TestPackedFirstStageKernelConvSubsampling:
             features.requires_grad_()
         assert module._packed_first_stage_triton
         with mock.patch.object(
-            subsampling_module, "conv3x3_relu_pool2", wraps=subsampling_module.conv3x3_relu_pool2
+            subsampling_module, "conv_relu_pool", wraps=subsampling_module.conv_relu_pool
         ) as kernel:
             actual = module.forward_packed(pack_encoder_output(features, lengths.cuda())).data
         assert not kernel.called
@@ -870,29 +949,32 @@ class TestPackedFirstStageKernelConvSubsampling:
         packed = pack_encoder_output(_packed_test_features(lengths.cpu()).float().cuda(), lengths)
         layout = packed_slot_layout(packed, alignment=module.subsampling_factor, gap=module.subsampling_factor)
         arguments = (packed.data, packed.lengths, layout.slot_offsets, layout.token_slots, layout.total_slots)
-        kernel = subsampling_module.conv3x3_relu_pool2
+        kernel = subsampling_module.conv_relu_pool
         calls = []
 
         def counted(*arguments):  # a plain function, which the compiler traces, unlike a mock
             calls.append(None)
             return kernel(*arguments)
 
-        def gradients(output):
-            return torch.autograd.grad(output.float().square().sum(), list(module.parameters()))
+        def run(function, autocast):
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
+                out, out_lengths = function(*arguments)
+            assert out.dtype == (torch.bfloat16 if autocast else torch.float32)
+            gradients = torch.autograd.grad(out.float().square().sum(), list(module.parameters()))
+            return out_lengths.tolist(), [out.float(), *(gradient.float() for gradient in gradients)]
 
         with (
             torch._dynamo.config.patch(capture_scalar_outputs=True),
-            mock.patch.object(subsampling_module, "conv3x3_relu_pool2", counted),
-            torch.autocast("cuda", dtype=torch.bfloat16),
+            mock.patch.object(subsampling_module, "conv_relu_pool", counted),
         ):
-            compiled = torch.compile(module._forward_packed_group, fullgraph=True)
-            actual, actual_lengths = compiled(*arguments)
+            compiled_lengths, compiled = run(torch.compile(module._forward_packed_group, fullgraph=True), True)
             assert calls
-            expected, expected_lengths = module._forward_packed_group(*arguments)
-        assert actual.dtype == torch.bfloat16 and actual_lengths.tolist() == expected_lengths.tolist()
-        torch.testing.assert_close(actual, expected)
-        for got, want in zip(gradients(actual), gradients(expected)):
-            torch.testing.assert_close(got, want, rtol=1e-2, atol=1e-2)
+        eager_lengths, eager = run(module._forward_packed_group, True)
+        reference_lengths, reference = run(module._forward_packed_group, False)
+        assert compiled_lengths == eager_lengths == reference_lengths
+        # the compiled graph may round bfloat16 differently, so both are compared with the float32 run
+        for got, same_dtype, want in zip(compiled, eager, reference):
+            assert (got - want).norm() <= 1.5 * (same_dtype - want).norm() + 1e-3 * want.norm()
 
 
 class TestConvSubsamplingForwardModes:

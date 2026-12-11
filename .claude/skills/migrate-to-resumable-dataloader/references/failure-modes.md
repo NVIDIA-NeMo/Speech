@@ -4,17 +4,17 @@ Failure signatures, triggers, and fixes for indexed + resumable Lhotse
 migrations. These are generic patterns; verify exact file names and line numbers
 against the user's checkout before citing them in a report.
 
-## §1 - Compressed JSONL, Shar cuts, or tar paths
+## §1 - Unsupported compression or missing gzip support
 
-**Signature**: index build raises a `ValueError` saying the source requires
-uncompressed JSONL or tar data but received a compressed path such as
-`*.jsonl.gz` or `*.tar.gz`.
+**Signature**: an indexed reader rejects a compressed tar or non-gzip JSONL, or
+gzip JSONL fails with an `ImportError` for `indexed_gzip` or a missing `.gzidx`.
 
-**Trigger**: an indexed source points at compressed cuts, manifests, or tar
-files. Sidecar offsets require stable byte positions in seekable files.
+**Trigger**: unsupported compression, missing `lhotse[gzip]`, or a missing
+`.gzidx` sidecar.
 
-**Fix**: re-export or materialize the source in an uncompressed seekable format.
-For Shar-style data, export cuts as plain JSONL when sidecar indexing is needed.
+**Fix**: keep gzip JSONL as is. Install `lhotse[gzip]` for index builds and
+training, and build `.idx` plus `.gzidx` in the same mirror. Unpack compressed
+tars and convert other compressed JSONL. Remote gzip needs a seekable backend.
 
 ## §2 - `extra_fields` or `slice_length` on indexed NeMo entries
 

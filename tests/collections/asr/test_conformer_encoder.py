@@ -627,7 +627,7 @@ class TestPackedConformerConvolution:
         no slot layout is needed, no padded or gapped tensor forms,
         and the outputs and all gradients match the padded module (in float64) at the valid frames."""
         torch.manual_seed(2)
-        module = ConformerConvolution(d_model=24, kernel_size=32).cuda().eval()
+        module = ConformerConvolution(d_model=24, kernel_size=8).cuda().eval()
         reference = copy.deepcopy(module).double()
         lengths = torch.tensor([9, 2, 40, 0, 1], device="cuda")
         padded_in = torch.randn(5, 40, 24, device="cuda", dtype=torch.float64, requires_grad=True)

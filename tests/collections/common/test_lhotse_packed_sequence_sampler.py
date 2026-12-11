@@ -248,6 +248,61 @@ def test_packing_buffer_size_defaults_to_1024_when_unset(tmp_path):
     assert sampler.packing_buffer_size == 1024
 
 
+@pytest.mark.parametrize(
+    "batch_size, packing_buffer_size, batch_tokens, warns",
+    [
+        (1000, None, 50_000, True),  # the default buffer of 1024 is above batch_size
+        (1000, 1000, 50_000, False),
+        (1000, 400, 50_000, False),
+        (None, None, 50_000, False),
+        (64, 1024, 4096, False),  # selecting a batch stays cheap
+        (1, 1024, 16_000_000, False),  # a single example per batch needs no search
+    ],
+)
+def test_batch_size_below_packing_buffer_warns_about_selection_cost(
+    tmp_path, monkeypatch, batch_size, packing_buffer_size, batch_tokens, warns
+):
+    cuts_path = tmp_path / "cuts.jsonl"
+    _make_cuts().to_file(cuts_path)
+    config = make_structured_with_schema_warnings(
+        OmegaConf.create(
+            {
+                "cuts_path": str(cuts_path),
+                "force_finite": True,
+                "num_workers": 0,
+                "use_multimodal_sampling": True,
+                "pretokenize": False,
+                "batch_tokens": batch_tokens,
+                "batch_size": batch_size,
+                "packing_buffer_size": packing_buffer_size,
+                "token_equivalent_duration": 1.0,
+                "audio_token_estimator": {
+                    "preprocessor": {"n_fft": 16000, "hop_length": 16000, "stft_pad_amount": 8000},
+                    "subsampling": [],
+                },
+                "use_packed_sequence_sampling": True,
+                "measure_total_length": False,
+                "seed": 0,
+                "shard_seed": 0,
+            }
+        )
+    )
+    seen = []
+    monkeypatch.setattr(
+        "nemo.collections.common.data.lhotse.dataloader.logging.warning",
+        lambda message, *args, **kwargs: seen.append(message),
+    )
+
+    get_lhotse_sampler_from_config(config, global_rank=0, world_size=1, tokenizer=object())
+
+    cost_warnings = [message for message in seen if "packing_buffer_size" in message]
+    assert len(cost_warnings) == (1 if warns else 0)
+    if warns:
+        assert "batch_size=1000 is below packing_buffer_size=1024" in cost_warnings[0]
+        assert "6.0 GiB" in cost_warnings[0]
+        assert "batch_size=null" in cost_warnings[0]
+
+
 def test_packing_buffer_legacy_alias_accepts_structured_input():
     legacy_config = OmegaConf.create({"shuffle_buffer_size": 7})
     OmegaConf.set_struct(legacy_config, True)

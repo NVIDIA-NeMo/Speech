@@ -615,7 +615,7 @@ class ConformerConvolution(nn.Module):
 
         Args:
             x: input signals, shape ``(T_total, d_model)``.
-            layout: gapped layout of the utterances with at least ``kernel_size - 1`` empty frames after each,
+            layout: gapped layout of the utterances with at least ``packed_layout_gap()`` empty frames after each,
                 so the depthwise convolution reads zeros beyond an utterance,
                 as it does beyond the masked padding of a padded batch; needed where the kernel is not available.
             context: packing metadata of the batch (the utterance starts and lengths),
@@ -660,7 +660,7 @@ class ConformerConvolution(nn.Module):
                 packed = PackedEncoderActivations.from_validated(
                     x, context.lengths, context.cu_seqlens, context.max_seqlen
                 )
-                layout = packed_slot_layout(packed, gap=self.kernel_size - 1)
+                layout = packed_slot_layout(packed, gap=self.packed_layout_gap())
             # one channel-first sequence over the gapped slots; the empty slots are the zero padding between utterances
             slots = layout.scatter(x).transpose(0, 1).unsqueeze(0)
             slots = self.depthwise_conv(slots)
@@ -691,6 +691,22 @@ class ConformerConvolution(nn.Module):
         The encoder asks the convolution block of every layer; this module runs every norm type.
         """
         return None
+
+    def packed_layout_gap(self) -> int:
+        """Empty frames that the gapped layout of ``forward_packed`` needs after every utterance.
+
+        As many as ``depthwise_conv`` reaches over an utterance boundary:
+        at most ``dilation * (kernel_size - 1)`` frames for a convolution that keeps the length.
+        These are the module's own values, which differ from this block's ``kernel_size`` for a replaced module.
+        A ``forward`` that reaches further than they say is not seen.
+        """
+        conv = self.depthwise_conv
+        if not isinstance(conv, nn.Conv1d):
+            raise ValueError(
+                f"ConformerConvolution.forward_packed needs a depthwise_conv that is an nn.Conv1d, "
+                f"whose kernel size and dilation give the gap between the utterances, got {conv!r}."
+            )
+        return conv.dilation[0] * (conv.kernel_size[0] - 1)
 
     def _kernel_computes_depthwise_conv(self) -> bool:
         """Whether the Triton kernel computes what ``depthwise_conv`` does.

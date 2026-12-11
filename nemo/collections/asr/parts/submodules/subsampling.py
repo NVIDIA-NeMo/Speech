@@ -18,6 +18,7 @@ from collections.abc import Sequence
 
 import torch
 import torch.nn as nn
+import torch.utils.checkpoint
 from torch.nn import LayerNorm
 
 from nemo.collections.asr.parts.packed_sequence import (
@@ -296,6 +297,9 @@ class ConvSubsampling(torch.nn.Module):
             and the product of the strides must equal `subsampling_factor`
         freq_pools: with `conv_strides`, a max-pool over the frequency axis after each stage, 1 for none
         out_bias: bias of the output projection
+        packed_channels_last: `forward_packed` runs its convolutions channels-last,
+            which is faster on a GPU under `torch.compile` and can be slower without it;
+            `False` runs the layers as they are, with their hooks. `forward` is unchanged
 
     Note:
         1D convolution stacks ('striding_conv1d', 'dw_striding_conv1d') run without masking
@@ -316,9 +320,11 @@ class ConvSubsampling(torch.nn.Module):
         conv_strides: Sequence[int] | None = None,
         freq_pools: Sequence[int] | None = None,
         out_bias: bool = True,
+        packed_channels_last: bool = True,
     ):
         super(ConvSubsampling, self).__init__()
         self._subsampling = subsampling
+        self.packed_channels_last = packed_channels_last
         # per-stage channel lists arrive as plain lists or as OmegaConf sequences from Hydra instantiation
         channels_per_stage = isinstance(conv_channels, Sequence) and not isinstance(conv_channels, str)
         if channels_per_stage and conv_strides is None:
@@ -866,7 +872,17 @@ class ConvSubsampling(torch.nn.Module):
         current_offsets = slot_offsets
         for layer in self.conv:
             x = x * self._packed_stage_mask(x, current_offsets, current_lengths)
-            x = layer(x)
+            # exactly these types: a subclass may change its forward, which the helpers would skip
+            if self.packed_channels_last and type(layer) is nn.Conv2d:
+                if layer.in_channels == 1:
+                    # recomputed in the backward, as the unfolded input is the largest tensor the forward would keep
+                    x = torch.utils.checkpoint.checkpoint(_conv2d_one_channel, layer, x, use_reentrant=False)
+                else:
+                    x = _conv2d_channels_last(layer, x)
+            elif self.packed_channels_last and type(layer) is nn.MaxPool2d:
+                x = _max_pool2d_tiled(layer, x)
+            else:
+                x = layer(x)
             if hasattr(layer, 'stride') and layer.stride != (1, 1):
                 current_lengths = calculate_conv_output_size(
                     current_lengths, layer.kernel_size[0], layer.stride[0], _layer_padding(layer)
@@ -1339,6 +1355,40 @@ def _layer_padding(layer):
     if isinstance(layer.padding, int):  # pooling layers keep one value for both axes
         return layer.padding, layer.padding
     return layer.padding[0], layer.padding[0]
+
+
+def _conv2d_one_channel(conv: nn.Conv2d, x: torch.Tensor) -> torch.Tensor:
+    """``conv(x)`` for a convolution from one input channel, as a matrix product over the unfolded input."""
+    if torch.is_autocast_enabled(x.device.type) and x.dtype != torch.float64:  # autocast leaves float64 alone
+        x = x.to(torch.get_autocast_dtype(x.device.type))  # the unfolded input then has half the bytes
+    patches = nn.functional.unfold(x, conv.kernel_size, conv.dilation, conv.padding, conv.stride)
+    out = nn.functional.linear(patches.transpose(1, 2), conv.weight.flatten(1), conv.bias)
+    height, width = (
+        (size + 2 * padding - dilation * (kernel - 1) - 1) // stride + 1
+        for size, padding, dilation, kernel, stride in zip(
+            x.shape[2:], conv.padding, conv.dilation, conv.kernel_size, conv.stride
+        )
+    )
+    return out.view(x.shape[0], height, width, conv.out_channels).permute(0, 3, 1, 2)
+
+
+def _conv2d_channels_last(conv: nn.Conv2d, x: torch.Tensor) -> torch.Tensor:
+    """``conv(x)`` with a channels-last weight."""
+    weight = conv.weight.contiguous(memory_format=torch.channels_last)
+    return nn.functional.conv2d(x, weight, conv.bias, conv.stride, conv.padding, conv.dilation, conv.groups)
+
+
+def _max_pool2d_tiled(pool: nn.MaxPool2d, x: torch.Tensor) -> torch.Tensor:
+    """``pool(x)`` for windows that tile the input; equal maxima share the gradient, ``pool`` gives it to the first."""
+    # TODO(albertz): call ``pool`` again when Inductor's max-pool backward is fast on channels-last views
+    if pool.kernel_size != pool.stride or pool.padding != 0 or pool.dilation != 1 or pool.ceil_mode:
+        raise NotImplementedError(f"packed_channels_last needs max-pool windows that tile the input, got {pool}")
+    kernel_height, kernel_width = pool.kernel_size
+    height, width = x.shape[2] // kernel_height, x.shape[3] // kernel_width
+    if height == 0 or width == 0:
+        raise ValueError(f"The input {tuple(x.shape[2:])} is smaller than the window of {pool}")
+    x = x[:, :, : height * kernel_height, : width * kernel_width]
+    return x.unflatten(3, (width, kernel_width)).unflatten(2, (height, kernel_height)).amax((3, 5))
 
 
 def _time_axis(value):

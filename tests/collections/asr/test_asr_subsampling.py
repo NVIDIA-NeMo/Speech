@@ -12,8 +12,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import contextlib
 import os
 import tempfile
+from unittest import mock
 
 import onnx
 import pytest
@@ -21,7 +23,7 @@ import torch
 from omegaconf import ListConfig
 
 from nemo.collections.asr.models import ASRModel
-from nemo.collections.asr.parts.packed_sequence import pack_encoder_output
+from nemo.collections.asr.parts.packed_sequence import pack_encoder_output, packed_slot_layout
 from nemo.collections.asr.parts.submodules import subsampling as subsampling_module
 from nemo.collections.asr.parts.submodules.subsampling import (
     ConvSubsampling,
@@ -445,7 +447,7 @@ def _valid_frames(padded, lengths):
     return padded[mask]
 
 
-def _strided_subsampling():
+def _strided_subsampling(**kwargs):
     return ConvSubsampling(
         subsampling="striding",
         subsampling_factor=6,
@@ -455,6 +457,7 @@ def _strided_subsampling():
         conv_strides=[1, 3, 2],
         freq_pools=[2, 1, 1],
         out_bias=False,
+        **kwargs,
     )
 
 
@@ -533,6 +536,172 @@ class TestPackedConvSubsampling:
         packed = pack_encoder_output(torch.randn(1, 10, 8), torch.tensor([10]))
         with pytest.raises(NotImplementedError, match="reads beyond the 2 empty frames"):
             module.forward_packed(packed)
+
+
+class TestPackedChannelsLastConvSubsampling:
+    """packed_channels_last: the packed forward computes what the padded forward does with either setting."""
+
+    @pytest.mark.unit
+    def test_on_by_default(self):
+        assert ConvSubsampling("striding", 4, 8, 12, 4).packed_channels_last is True
+        assert ConvSubsampling("striding", 4, 8, 12, 4, packed_channels_last=False).packed_channels_last is False
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("packed_channels_last", [True, False])
+    @pytest.mark.parametrize(
+        "module",
+        [
+            _strided_subsampling,
+            lambda **kwargs: ConvSubsampling("striding", 4, 8, 12, 4, **kwargs),
+            lambda **kwargs: ConvSubsampling("dw_striding", 8, 8, 12, 4, **kwargs),
+        ],
+        ids=["strides_1_3_2_pool", "striding_4", "dw_striding_8"],
+    )
+    def test_matches_padded_outputs_and_gradients(self, module, packed_channels_last):
+        module = module(packed_channels_last=packed_channels_last).double()
+        lengths = torch.tensor([37, 1, 12, 36, 6])
+        features = _packed_test_features(lengths).requires_grad_()
+        padded_out, padded_lengths = module(x=features, lengths=lengths)
+        _valid_frames(padded_out, padded_lengths).square().sum().backward()
+        padded_grads = {name: parameter.grad.clone() for name, parameter in module.named_parameters()}
+        module.zero_grad()
+        packed_features = features.detach().clone().requires_grad_()
+        packed_out = module.forward_packed(pack_encoder_output(packed_features, lengths))
+
+        assert packed_out.lengths.tolist() == padded_lengths.tolist()
+        torch.testing.assert_close(packed_out.data, _valid_frames(padded_out, padded_lengths))
+        packed_out.data.square().sum().backward()
+        torch.testing.assert_close(_valid_frames(packed_features.grad, lengths), _valid_frames(features.grad, lengths))
+        for name, parameter in module.named_parameters():
+            torch.testing.assert_close(parameter.grad, padded_grads[name], msg=name)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("packed_channels_last", [True, False])
+    def test_option_selects_the_path(self, packed_channels_last):
+        module = _strided_subsampling(packed_channels_last=packed_channels_last).double()
+        packed = pack_encoder_output(_packed_test_features(torch.tensor([9, 5])), torch.tensor([9, 5]))
+        with contextlib.ExitStack() as stack:
+            used = [
+                stack.enter_context(mock.patch.object(owner, name, wraps=getattr(owner, name)))
+                for owner, name in [
+                    (subsampling_module, "_conv2d_one_channel"),
+                    (subsampling_module, "_conv2d_channels_last"),
+                    (subsampling_module, "_max_pool2d_tiled"),
+                    (torch.utils.checkpoint, "checkpoint"),
+                ]
+            ]
+            module.forward_packed(packed)
+        assert [helper.called for helper in used] == [packed_channels_last] * 4
+
+    @pytest.mark.unit
+    def test_a_convolution_subclass_keeps_its_forward(self):
+        class Doubling(torch.nn.Conv2d):
+            def forward(self, x):
+                return 2 * super().forward(x)
+
+        module = _strided_subsampling().double()
+        conv = module.conv[3]
+        module.conv[3] = Doubling(conv.in_channels, conv.out_channels, conv.kernel_size, conv.stride, conv.padding)
+        module.conv[3].double().load_state_dict(conv.state_dict())
+        lengths = torch.tensor([9, 5])
+        packed = pack_encoder_output(_packed_test_features(lengths), lengths)
+        module.packed_channels_last = False
+        expected = module.forward_packed(packed).data
+        module.packed_channels_last = True
+        torch.testing.assert_close(module.forward_packed(packed).data, expected)
+
+    @pytest.mark.unit
+    def test_convolution_loop_compiles_as_one_graph(self):
+        module = _strided_subsampling().double()
+        lengths = torch.tensor([37, 1, 12])
+        packed = pack_encoder_output(_packed_test_features(lengths), lengths)
+        layout = packed_slot_layout(packed, alignment=module.subsampling_factor, gap=module.subsampling_factor)
+        arguments = (packed.data, packed.lengths, layout.slot_offsets, layout.token_slots, layout.total_slots)
+        with torch._dynamo.config.patch(capture_scalar_outputs=True):
+            compiled = torch.compile(module._forward_packed_group, backend="aot_eager", fullgraph=True)
+            actual, actual_lengths = compiled(*arguments)
+        expected, expected_lengths = module._forward_packed_group(*arguments)
+        torch.testing.assert_close(actual, expected)
+        assert actual_lengths.tolist() == expected_lengths.tolist()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("bias", [True, False])
+    def test_one_channel_convolution_matches_conv2d(self, bias):
+        """The matrix product over the unfolded input is the convolution, with stride, padding and dilation."""
+        conv = torch.nn.Conv2d(1, 5, (3, 5), stride=(2, 3), padding=(1, 2), dilation=(2, 1), bias=bias).double()
+        x = torch.randn(2, 1, 17, 23, dtype=torch.float64)
+        torch.testing.assert_close(subsampling_module._conv2d_one_channel(conv, x), conv(x))
+
+    @pytest.mark.unit
+    def test_float64_module_under_autocast_keeps_working(self):
+        """Autocast leaves float64 alone, so the activation must not be cast to the autocast dtype."""
+        lengths = torch.tensor([9, 5])
+        packed = pack_encoder_output(_packed_test_features(lengths), lengths)
+        module = _strided_subsampling().double()
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            actual = module.forward_packed(packed).data
+        module.packed_channels_last = False
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            expected = module.forward_packed(packed).data
+        torch.testing.assert_close(actual, expected)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("kernel", [(1, 2), (2, 3)])
+    def test_tiled_max_pool_matches_max_pool2d(self, kernel):
+        """Windows that tile the input, with a remainder at the end of an axis that the pool drops."""
+        pool = torch.nn.MaxPool2d(kernel_size=kernel, stride=kernel)
+        x = torch.randn(2, 3, 9, 11, dtype=torch.float64)
+        x[0, 1, 2, 3] = float("nan")
+        torch.testing.assert_close(subsampling_module._max_pool2d_tiled(pool, x), pool(x), equal_nan=True)
+
+    @pytest.mark.unit
+    def test_tiled_max_pool_shares_the_gradient_of_equal_maxima(self):
+        pool = torch.nn.MaxPool2d(kernel_size=(1, 2), stride=(1, 2))
+        x = torch.tensor([[[[1.0, 1.0, 2.0, 0.5]]]], requires_grad=True)
+        subsampling_module._max_pool2d_tiled(pool, x).sum().backward()
+        assert x.grad.flatten().tolist() == [0.5, 0.5, 1.0, 0.0]
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "pool",
+        [
+            torch.nn.MaxPool2d((3, 3), stride=(2, 2)),
+            torch.nn.MaxPool2d((2, 2), padding=1),
+            torch.nn.MaxPool2d((2, 2), ceil_mode=True),
+        ],
+        ids=["overlapping", "padded", "ceil_mode"],
+    )
+    def test_max_pool_windows_that_do_not_tile_are_refused(self, pool):
+        with pytest.raises(NotImplementedError, match="tile the input"):
+            subsampling_module._max_pool2d_tiled(pool, torch.randn(1, 2, 8, 8))
+
+    @pytest.mark.unit
+    def test_max_pool_window_larger_than_the_input_is_refused(self):
+        pool = torch.nn.MaxPool2d((1, 4), stride=(1, 4))
+        with pytest.raises(ValueError, match="smaller than the window"):
+            subsampling_module._max_pool2d_tiled(pool, torch.randn(1, 2, 8, 3))
+
+    @pytest.mark.unit
+    @pytest.mark.run_only_on('GPU')
+    def test_bfloat16_autocast_error_equals_the_previous_paths(self):
+        lengths = torch.tensor([37, 1, 12, 36, 6])
+        packed = pack_encoder_output(_packed_test_features(lengths).float().cuda(), lengths.cuda())
+
+        def run(packed_channels_last, autocast):
+            torch.manual_seed(1)
+            module = _strided_subsampling(packed_channels_last=packed_channels_last).cuda()
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
+                out = module.forward_packed(packed).data
+            out.float().square().sum().backward()
+            return out.float(), module.conv[0].weight.grad.float()
+
+        reference = run(False, autocast=False)
+        errors = {
+            flag: [(got - want).norm() / want.norm() for got, want in zip(run(flag, autocast=True), reference)]
+            for flag in (False, True)
+        }
+        for new, previous in zip(errors[True], errors[False]):
+            assert new <= 1.5 * previous
 
 
 class TestConvSubsamplingForwardModes:

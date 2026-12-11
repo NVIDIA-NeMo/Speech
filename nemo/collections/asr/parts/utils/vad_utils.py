@@ -498,28 +498,58 @@ def filter_short_segments(segments: torch.Tensor, threshold: float) -> torch.Ten
 
 
 def percentile(data: torch.Tensor, perc: int) -> float:
-    """
-    Calculate percentile given data
+    """Return the nearest-rank percentile value from a non-empty sequence.
+
+    Args:
+        data: 1-D sequence or tensor of numeric values.
+        perc: Percentile rank in ``[0, 100]``.
+
+    Returns:
+        The nearest-rank value at ``perc`` as a Python float.
+
+    Raises:
+        ValueError: If ``data`` is empty or ``perc`` is outside ``[0, 100]``.
     """
     size = len(data)
-    return float(sorted(data)[int(math.ceil((size * perc) / 100)) - 1])
+    if size == 0:
+        raise ValueError("Cannot compute percentile of an empty sequence.")
+    if not 0 <= perc <= 100:
+        raise ValueError(f"Percentile must be between 0 and 100, got {perc}.")
+    idx = max(0, int(math.ceil((size * perc) / 100)) - 1)
+    return float(sorted(data)[idx])
 
 
 def cal_vad_onset_offset(
     scale: str, onset: float, offset: float, sequence: torch.Tensor = None
 ) -> Tuple[float, float]:
-    """
-    Calculate onset and offset threshold given different scale.
+    """Compute onset and offset VAD thresholds under the requested scaling mode.
+
+    Args:
+        scale: Scaling mode (``"absolute"``, ``"relative"``, or ``"percentile"``).
+        onset: Normalized onset threshold factor.
+        offset: Normalized offset threshold factor.
+        sequence: Frame-level prediction sequence required for ``"relative"`` and ``"percentile"`` scales.
+
+    Returns:
+        Tuple of ``(onset, offset)`` thresholds as Python floats.
+
+    Raises:
+        ValueError: If ``scale`` is unsupported or ``sequence`` is missing/empty when required.
     """
     if scale == "absolute":
         mini = 0
         maxi = 1
-    elif scale == "relative":
-        mini = min(sequence)
-        maxi = max(sequence)
-    elif scale == "percentile":
-        mini = percentile(sequence, 1)
-        maxi = percentile(sequence, 99)
+    elif scale in ("relative", "percentile"):
+        if sequence is None or len(sequence) == 0:
+            raise ValueError(f"Non-empty `sequence` is required when scale='{scale}'.")
+        if scale == "relative":
+            mini = min(sequence)
+            maxi = max(sequence)
+        else:
+            mini = percentile(sequence, 1)
+            maxi = percentile(sequence, 99)
+    else:
+        raise ValueError(f"Unsupported scale '{scale}'. Expected one of 'absolute', 'relative', or 'percentile'.")
 
     onset = mini + onset * (maxi - mini)
     offset = mini + offset * (maxi - mini)

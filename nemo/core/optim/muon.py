@@ -28,6 +28,7 @@ One optimizer instance handles both kinds,
 so one learning-rate schedule drives both with a fixed ratio.
 """
 
+import itertools
 import math
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
@@ -35,6 +36,8 @@ import torch
 from torch.distributed.tensor import DTensor, Replicate, Shard
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 from torch.optim.optimizer import Optimizer
+
+from nemo.core.optim.param_axes import ParamAxes, check_param_axes
 
 __all__ = ['Muon', 'update_scale', 'zeropower_via_newtonschulz5']
 
@@ -84,6 +87,9 @@ class Muon(Optimizer):
     so the relative decay per step is the same fraction of the respective learning rate;
     set ``weight_decay: 0.0`` on a parameter group to exclude it.
 
+    ``split_blocks`` and ``select_by_role`` read the parameter group option ``param_axes``,
+    the axes a module declares for its parameters, see :func:`nemo.core.optim.param_axes.apply_param_axes`.
+
     ``foreach=True`` (the default) runs one batched Newton-Schulz iteration per matrix shape
     and the remaining arithmetic as ``torch._foreach`` operations:
     faster, with transient memory for the stacked matrices of the largest shape group.
@@ -113,9 +119,17 @@ class Muon(Optimizer):
         adam_eps: term added to the AdamW denominator
         adam_lr_ratio: the AdamW learning rate is ``lr * adam_lr_ratio``
         adam_dim_threshold: matrices with a dimension of at least this size fall back to AdamW
-        use_muon: force (``True``) or exclude (``False``) the Muon update; ``None`` selects by shape
+        use_muon: force (``True``) or exclude (``False``) the Muon update;
+            ``None`` selects by shape, or by role with ``select_by_role``
         foreach: the multi-tensor step (``True``) or the per-parameter loop (``False``), see above
         capturable: keep the AdamW step count on the device, for a step captured in a CUDA graph, see above
+        split_blocks: orthogonalize and scale each declared block on its own,
+            so a matrix that stacks several projections gets the update of the separate matrices;
+            an error when no Muon parameter declares blocks, and for a sharded ``DTensor`` parameter with blocks
+        select_by_role: in place of the shape rule and ``adam_dim_threshold``,
+            a parameter takes the Muon update when it has an output and an input axis, whatever its size,
+            convolution filters included;
+            a parameter with two or more dimensions then needs declared axes or an explicit ``use_muon``
     """
 
     def __init__(
@@ -134,6 +148,8 @@ class Muon(Optimizer):
         use_muon: Optional[bool] = None,
         foreach: bool = True,
         capturable: bool = False,
+        split_blocks: bool = False,
+        select_by_role: bool = False,
     ) -> None:
         _validate_lr(lr)
         if not 0.0 <= momentum < 1.0:
@@ -166,6 +182,9 @@ class Muon(Optimizer):
             use_muon=use_muon,
             foreach=foreach,
             capturable=capturable,
+            split_blocks=split_blocks,
+            select_by_role=select_by_role,
+            param_axes=None,
         )
         super().__init__(params, defaults)
         for group in self.param_groups:
@@ -178,9 +197,72 @@ class Muon(Optimizer):
                         raise ValueError(
                             f"use_muon=True needs at least two dimensions, got shape {tuple(param.shape)}"
                         )
+        self._check_split_blocks(self.param_groups)
+
+    def add_param_group(self, param_group: Dict[str, Any]) -> None:
+        """Adds a parameter group, as in ``torch.optim``, and checks its ``param_axes`` against its parameters.
+
+        Args:
+            param_group: the parameters and the group's options
+        """
+        super().add_param_group(param_group)
+        try:
+            self._check_param_axes(self.param_groups[-1])
+        except ValueError:
+            self.param_groups.pop()
+            raise
+
+    def _check_param_axes(self, group: Dict[str, Any]) -> None:
+        if group['select_by_role'] and group['use_muon'] is None and group['param_axes'] is None:
+            undeclared = [tuple(param.shape) for param in group['params'] if param.ndim >= 2]
+            if undeclared:
+                raise ValueError(
+                    f"select_by_role=True, but parameters of these shapes have no declared axes: {undeclared}; "
+                    "declare them (nemo.core.optim.param_axes.set_param_axes) or set use_muon on their parameter group"
+                )
+        for param in group['params']:
+            if group['param_axes'] is not None:
+                group['param_axes'] = check_param_axes(param.shape, group['param_axes'])
+            if (
+                group['split_blocks']
+                and isinstance(param, DTensor)
+                and len(_block_indices(group['param_axes'])) > 1
+                and self._selects_muon(param, group)
+            ):
+                # the blocks of a sharded parameter would have to be cut out of the gathered matrix
+                raise ValueError(
+                    "split_blocks=True does not support sharded DTensor parameters (e.g. FSDP2), "
+                    f"got one of shape {tuple(param.shape)} with param_axes={group['param_axes']!r}"
+                )
+            if group['select_by_role'] and group['use_muon'] is None and self._selects_muon(param, group):
+                roles = [role for role, _ in group['param_axes']]
+                if roles[0] != 'output' or 'output' in roles[1:]:
+                    # the matrix of a parameter is (size(0), -1)
+                    raise ValueError(
+                        "select_by_role=True needs the output axis first, "
+                        f"got param_axes={group['param_axes']!r}; set use_muon on its parameter group"
+                    )
+
+    def _check_split_blocks(self, groups: Sequence[Dict[str, Any]]) -> None:
+        split_groups = [group for group in groups if group['split_blocks']]
+        if split_groups and not any(
+            any(parts is not None and len(parts) > 1 for _, parts in group['param_axes'])
+            for group in split_groups
+            if group['param_axes'] is not None and any(self._selects_muon(param, group) for param in group['params'])
+        ):
+            raise ValueError(
+                "split_blocks=True, but no Muon parameter declares blocks in param_axes: "
+                "declare them (nemo.core.optim.param_axes.set_param_axes) "
+                "and build the groups with nemo.core.optim.param_axes.apply_param_axes"
+            )
 
     def __setstate__(self, state: Dict[str, Any]) -> None:
         super().__setstate__(state)
+        # an optimizer pickled before these options existed
+        for options in [self.defaults] + self.param_groups:
+            options.setdefault('split_blocks', False)
+            options.setdefault('select_by_role', False)
+            options.setdefault('param_axes', None)
         for group in self.param_groups:
             # an optimizer state saved before the options existed has neither in its parameter groups
             group.setdefault('foreach', True)
@@ -188,18 +270,37 @@ class Muon(Optimizer):
         self._convert_step_counts()
 
     def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
-        """Loads the optimizer state; ``foreach`` and ``capturable`` stay as this instance was constructed.
+        """Loads the optimizer state; ``foreach``, ``capturable`` and ``param_axes`` stay as this instance has them.
 
         The other group options, the learning rate included, come from the state dict, as in ``torch.optim``.
+        ``foreach`` and ``capturable`` describe how this instance executes and ``param_axes`` describes the model,
+        not the saved training, so they stay,
+        and so do ``split_blocks`` and ``select_by_role`` when the state was saved before they existed.
+        A state whose options do not fit the axes of this instance is an error.
 
         Args:
             state_dict: an optimizer state as :meth:`state_dict` returns it
         """
-        # the two options describe how this instance executes, not the saved training
-        options = [(group['foreach'], group['capturable']) for group in self.param_groups]
+        saved_groups = state_dict['param_groups']
+        kept = [
+            {
+                key: group[key]
+                for key in ('foreach', 'capturable', 'param_axes', 'split_blocks', 'select_by_role')
+                if key not in ('split_blocks', 'select_by_role') or key not in saved_group
+            }
+            for group, saved_group in zip(self.param_groups, saved_groups)
+        ]
+        if len(saved_groups) == len(self.param_groups):
+            loaded = [
+                {**saved_group, **options, 'params': group['params']}
+                for group, saved_group, options in zip(self.param_groups, saved_groups, kept)
+            ]
+            for group in loaded:
+                self._check_param_axes(group)
+            self._check_split_blocks(loaded)
         super().load_state_dict(state_dict)
-        for group, (foreach, capturable) in zip(self.param_groups, options):
-            group['foreach'], group['capturable'] = foreach, capturable
+        for group, options in zip(self.param_groups, kept):
+            group.update(options)
         self._convert_step_counts()
 
     def _convert_step_counts(self) -> None:
@@ -217,20 +318,48 @@ class Muon(Optimizer):
                     param_state['step'] = int(param_state['step'])
 
     @staticmethod
-    def selects_muon(param: torch.Tensor, *, use_muon: Optional[bool], adam_dim_threshold: int) -> bool:
+    def selects_muon(
+        param: torch.Tensor,
+        *,
+        use_muon: Optional[bool],
+        adam_dim_threshold: int,
+        select_by_role: bool = False,
+        param_axes: Optional[ParamAxes] = None,
+    ) -> bool:
         """Whether ``param`` takes the Muon update under the given group options.
 
         Args:
             param: the parameter
             use_muon: the group's ``use_muon`` option, see the class docstring
             adam_dim_threshold: the group's ``adam_dim_threshold`` option
+            select_by_role: the group's ``select_by_role`` option
+            param_axes: the group's ``param_axes`` option
 
         Returns:
             True for the Muon update, False for the AdamW fallback
         """
         if use_muon is not None:
             return bool(use_muon)
-        return param.ndim == 2 and max(param.shape) < adam_dim_threshold
+        if not select_by_role:
+            return param.ndim == 2 and max(param.shape) < adam_dim_threshold
+        if param.ndim < 2:
+            return False
+        if param_axes is None:
+            raise ValueError(
+                f"select_by_role=True, but a parameter of shape {tuple(param.shape)} has no declared axes: "
+                "declare them (nemo.core.optim.param_axes.set_param_axes) or set use_muon on its parameter group"
+            )
+        roles = [role for role, _ in param_axes]
+        return 'output' in roles and 'input' in roles
+
+    def _selects_muon(self, param: torch.Tensor, group: Dict[str, Any]) -> bool:
+        return self.selects_muon(
+            param,
+            use_muon=group['use_muon'],
+            adam_dim_threshold=group['adam_dim_threshold'],
+            select_by_role=group['select_by_role'],
+            param_axes=group['param_axes'],
+        )
 
     @torch.no_grad()
     def step(self, closure: Optional[Callable[[], float]] = None) -> Optional[float]:
@@ -259,9 +388,7 @@ class Muon(Optimizer):
             for param in group['params']:
                 if param.grad is None:
                     continue
-                if self.selects_muon(
-                    param, use_muon=group['use_muon'], adam_dim_threshold=group['adam_dim_threshold']
-                ):
+                if self._selects_muon(param, group):
                     muon_params.append(param)
                 else:
                     adamw_params.append(param)
@@ -287,6 +414,7 @@ class Muon(Optimizer):
                 ns_steps=group['ns_steps'],
                 weight_decay=group['weight_decay'],
                 scale_mode=group['scale_mode'],
+                blocks=_block_indices(group['param_axes']) if group['split_blocks'] else [()],
             )
             adamw_options = dict(
                 lr=lr * group['adam_lr_ratio'],
@@ -387,6 +515,7 @@ def _muon_update(
     ns_steps: int,
     weight_decay: float,
     scale_mode: str,
+    blocks: Sequence[Tuple[slice, ...]],
 ) -> None:
     if 'momentum_buffer' not in state:
         state['momentum_buffer'] = torch.zeros_like(param)
@@ -398,19 +527,37 @@ def _muon_update(
     if sharded:
         # the whole matrix in bfloat16, the iteration's precision; every rank keeps its own shard below
         update = _full_matrices(_local(update, param).bfloat16().unsqueeze(0), param).squeeze(0)
-    matrix = update if update.ndim == 2 else update.reshape(update.size(0), -1)
-    orthogonal = zeropower_via_newtonschulz5(matrix, steps=ns_steps).reshape_as(update)
-    target = param
-    if sharded:
-        orthogonal = _local_part(orthogonal, param).to(param.dtype)
-        target = param.to_local()
+    local = param.to_local() if sharded else param
     if weight_decay != 0:
-        target.mul_(1 - lr * weight_decay)
-    scale = update_scale(matrix.shape, scale_mode)
-    if isinstance(lr, torch.Tensor):
-        target.addcmul_(orthogonal, lr, value=-scale)
-    else:
-        target.add_(orthogonal, alpha=-lr * scale)
+        local.mul_(1 - lr * weight_decay)
+    # a sharded parameter is one block, see Muon._check_param_axes
+    for index in blocks:
+        block, target = _block(update, index), _block(local, index)
+        matrix = block if block.ndim == 2 else block.reshape(block.size(0), -1)
+        orthogonal = zeropower_via_newtonschulz5(matrix, steps=ns_steps).reshape_as(block)
+        if sharded:
+            orthogonal = _local_part(orthogonal, param).to(param.dtype)
+        scale = update_scale(matrix.shape, scale_mode)
+        if isinstance(lr, torch.Tensor):
+            target.addcmul_(orthogonal, lr, value=-scale)
+        else:
+            target.add_(orthogonal, alpha=-lr * scale)
+
+
+def _block_indices(param_axes: Optional[ParamAxes]) -> List[Tuple[slice, ...]]:
+    # the blocks are the grid over all axes' parts
+    if param_axes is None:
+        return [()]
+    axis_slices = []
+    for _, parts in param_axes:
+        ends = list(itertools.accumulate(parts)) if parts is not None else [None]
+        axis_slices.append([slice(start, end) for start, end in zip([0] + ends, ends)])
+    return list(itertools.product(*axis_slices))
+
+
+def _block(tensor: torch.Tensor, index: Tuple[slice, ...]) -> torch.Tensor:
+    # the whole tensor itself for the one block of an unsplit parameter, else a view
+    return tensor[index] if index else tensor
 
 
 def _muon_update_foreach(
@@ -424,6 +571,7 @@ def _muon_update_foreach(
     ns_steps: int,
     weight_decay: float,
     scale_mode: str,
+    blocks: Sequence[Tuple[slice, ...]],
 ) -> None:
     for param, state in zip(params, states):
         if 'momentum_buffer' not in state:
@@ -440,24 +588,30 @@ def _muon_update_foreach(
         torch._foreach_mul_(params, 1 - lr * weight_decay)
     # one batched Newton-Schulz iteration per matrix shape; torch.stack needs one device and dtype per batch,
     # and the shards of one batch of sharded parameters are gathered together, so they share one layout
-    batches: Dict[Tuple[Any, ...], List[int]] = {}
-    for index, layout in enumerate(layouts):
-        rows, columns = layout.size(0), math.prod(layout.shape[1:])
+    # the matrices are the blocks of the parameters: the whole parameter, or its declared blocks with `split_blocks`
+    # (a sharded parameter is one block, see Muon._check_param_axes)
+    batches: Dict[Tuple[Any, ...], List[Tuple[int, Tuple[slice, ...]]]] = {}
+    for position, layout in enumerate(layouts):
         # shards are gathered in their parameter's own shape, so one batch of them needs one whole shape
         sharding = (layout.device_mesh, layout.placements, layout.shape) if isinstance(layout, DTensor) else None
-        batches.setdefault((layout.device, layout.dtype, rows, columns, sharding), []).append(index)
-    for (_, _, rows, columns, sharding), indices in batches.items():
+        for index in blocks:
+            shape = _block(layout, index).shape
+            rows, columns = shape[0], math.prod(shape[1:])
+            batches.setdefault((layout.device, layout.dtype, rows, columns, sharding), []).append((position, index))
+    for (_, _, rows, columns, sharding), entries in batches.items():
 
         def stacked(tensors: List[torch.Tensor]) -> torch.Tensor:
             # whole tensors of different shapes (e.g. (d, d) and (d, d, 1)) share a batch as (rows, columns)
             if sharding is not None:
-                return torch.stack([tensors[index] for index in indices])
-            return torch.stack([tensors[index].reshape(rows, columns) for index in indices])
+                return torch.stack([tensors[position] for position, _ in entries])
+            return torch.stack(
+                [_block(tensors[position], index).reshape(rows, columns) for position, index in entries]
+            )
 
         update = stacked(grads if nesterov else bufs)
         if nesterov:
             update.add_(stacked(bufs), alpha=momentum)
-        layout = layouts[indices[0]]
+        layout = layouts[entries[0][0]]
         if sharding is not None:
             # the whole matrices in bfloat16, the iteration's precision; every rank keeps its own shards below
             update = _full_matrices(update.bfloat16(), layout)
@@ -471,9 +625,10 @@ def _muon_update_foreach(
             alpha = 1.0
         else:
             alpha = -lr * scale
+        targets = [_block(params[position], index) for position, index in entries]
         torch._foreach_add_(
-            [params[index] for index in indices],
-            [matrix.reshape_as(params[index]) for index, matrix in zip(indices, orthogonal.unbind(0))],
+            targets,
+            [matrix.reshape_as(target) for target, matrix in zip(targets, orthogonal.unbind(0))],
             alpha=alpha,
         )
 

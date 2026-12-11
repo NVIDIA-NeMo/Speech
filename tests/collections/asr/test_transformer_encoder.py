@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import dataclasses
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -22,8 +23,10 @@ from omegaconf import OmegaConf
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 
 from nemo.collections.asr.models.configs import CacheAwareStreamingConfig
+from nemo.collections.asr.modules.transformer.transformer_modules import GatedPositionWiseFF
 from nemo.collections.asr.modules.transformer_encoder import (
     FeatureStacking,
+    FeedForward,
     StreamingTransformerEncoder,
     TransformerEncoder,
     TransformerEncoderConfig,
@@ -32,6 +35,8 @@ from nemo.collections.asr.modules.transformer_encoder import (
 )
 from nemo.collections.asr.parts.mixins.streaming import StreamingEncoder
 from nemo.collections.asr.parts.submodules.multi_head_attention import RotaryPositionalEncoding
+from nemo.collections.asr.parts.submodules.subsampling import WindowConvSubsampling
+from nemo.core.utils.optional_libs import TRITON_AVAILABLE
 
 
 class TestTransformerEncoderConfig:
@@ -52,6 +57,16 @@ class TestTransformerEncoderConfig:
         assert cfg.self_attention_model == "rel_pos"
         assert cfg.rope_base == 10000.0
         assert cfg.rotary_fraction == 1.0
+
+    @pytest.mark.unit
+    def test_positional_arguments_keep_their_fields(self):
+        cfg = TransformerEncoderConfig(128, 512, 8, 17, 0.1, False, False, 4.0, False, 8, "causal", "rope")
+        assert cfg.pre_block_norm is False
+        assert cfg.subsampling_factor == 8
+        assert cfg.attn_mode == "causal"
+        assert cfg.self_attention_model == "rope"
+        assert cfg.ff_activation == "gelu"
+        FeedForward(cfg)
 
     @pytest.mark.unit
     def test_custom_config(self):
@@ -125,6 +140,323 @@ class TestFeatureStacking:
         out, out_lengths = stacking(x, lengths)
         assert out.shape == (B, stacking.compute_num_out_frames(T), 256)
         assert out_lengths[0].item() == stacking.compute_num_out_frames(T)
+
+
+class TestSwiGLUFeedForward:
+    @pytest.mark.unit
+    def test_default_activation_is_gelu(self):
+        assert TransformerEncoderConfig().ff_activation == "gelu"
+        enc = TransformerEncoder(feat_in=32, d_model=64, n_heads=4, n_layers=1)
+        assert sorted(k for k, _ in enc.layers[0].ffn.named_parameters()) == [
+            'net.0.bias',
+            'net.0.weight',
+            'net.3.bias',
+            'net.3.weight',
+        ]
+
+    @pytest.mark.unit
+    def test_parameter_count_matches_gelu_at_expansion_2_7(self):
+        d_model = 1280
+        gelu = FeedForward(TransformerEncoderConfig(d_model=d_model, ff_expansion=4.0))
+        swiglu = FeedForward(TransformerEncoderConfig(d_model=d_model, ff_expansion=2.7, ff_activation="swiglu"))
+        n_swiglu = sum(p.numel() for p in swiglu.parameters())
+        n_gelu = sum(p.numel() for p in gelu.parameters())
+        assert n_swiglu == 3 * d_model * int(2.7 * d_model)
+        assert abs(n_swiglu - n_gelu) / n_gelu < 0.02
+
+    @pytest.mark.unit
+    def test_swiglu_matches_reference_formula(self):
+        torch.manual_seed(0)
+        ffn = FeedForward(TransformerEncoderConfig(d_model=32, ff_expansion=1.5, ff_activation="swiglu")).eval()
+        x = torch.randn(2, 5, 32)
+        gate_w, up_w = ffn.net.dense_in.weight.chunk(2, dim=0)
+        expected = (torch.nn.functional.silu(x @ gate_w.T) * (x @ up_w.T)) @ ffn.net.dense_out.weight.T
+        with torch.no_grad():
+            torch.testing.assert_close(ffn(x), expected)
+        assert ffn.net.dense_in.bias is None and ffn.net.dense_out.bias is None
+
+    @pytest.mark.unit
+    def test_feed_forward_uses_gated_position_wise_ff(self):
+        ffn = FeedForward(
+            TransformerEncoderConfig(d_model=32, ff_expansion=2.0, ff_activation="swiglu", drop_rate=0.3)
+        )
+        assert isinstance(ffn.net, GatedPositionWiseFF)
+        assert ffn.net.dense_out.in_features == 64
+        assert ffn.net.hidden_dropout.p == 0.3
+        assert ffn.net.layer_dropout.p == 0.0
+
+    @pytest.mark.unit
+    def test_invalid_activation_raises(self):
+        with pytest.raises(ValueError, match="ff_activation"):
+            TransformerEncoder(feat_in=32, d_model=64, n_heads=4, n_layers=1, ff_activation="relu")
+
+    @pytest.mark.unit
+    def test_encoder_forward(self):
+        enc = TransformerEncoder(
+            feat_in=32, d_model=64, n_heads=4, n_layers=2, ff_expansion=2.7, ff_activation="swiglu"
+        ).eval()
+        with torch.no_grad():
+            out, out_len = enc(torch.randn(2, 32, 40), torch.tensor([40, 30]))
+        assert out.shape == (2, 64, 10)
+        assert out_len.tolist() == [10, 8]
+        assert torch.isfinite(out).all()
+
+
+class TestWindowConvSubsampling:
+    @pytest.mark.unit
+    @pytest.mark.parametrize("subsampling_factor, feat_in", [(2, 80), (4, 80), (8, 128)])
+    def test_output_shape_and_lengths(self, subsampling_factor, feat_in):
+        stem = WindowConvSubsampling(subsampling_factor, feat_in, 96, conv_channels=16)
+        out, out_lengths = stem(torch.randn(2, feat_in, 403), torch.tensor([403, 397]))
+        expected_t = (403 + subsampling_factor - 1) // subsampling_factor
+        assert out.shape == (2, expected_t, 96)
+        assert out_lengths.tolist() == [expected_t, (397 + subsampling_factor - 1) // subsampling_factor]
+        assert stem.get_sampling_frames() == subsampling_factor
+        assert stem.get_streaming_cache_size() == 0
+
+    @pytest.mark.unit
+    def test_dw_striding_geometry(self):
+        """8 x 128 windows reduce to 1 x 16 with ``conv_channels`` maps, a 4096-wide projection at 256."""
+        stem = WindowConvSubsampling(8, 128, 1280, conv_channels=256)
+        assert stem.out.in_features == 256 * 16
+        convs = [m for m in stem.conv if isinstance(m, torch.nn.Conv2d)]
+        assert [m.groups for m in convs] == [1, 256, 1, 256, 1]
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("subsampling_factor", [0, 1, 3, 6])
+    def test_invalid_subsampling_factor_raises(self, subsampling_factor):
+        with pytest.raises(ValueError, match="power of 2"):
+            WindowConvSubsampling(subsampling_factor, 80, 64)
+
+    @pytest.mark.unit
+    def test_triton_requires_a_depthwise_stage(self):
+        with pytest.raises(ValueError, match="subsampling_factor >= 4"):
+            WindowConvSubsampling(2, 80, 64, use_triton=True)
+        assert not WindowConvSubsampling(2, 80, 64).conv.fuse_triton
+
+    @pytest.mark.unit
+    def test_windows_are_independent(self):
+        """Perturbing one window changes only that window's output frame."""
+        torch.manual_seed(0)
+        stem = WindowConvSubsampling(8, 32, 48, conv_channels=8).eval()
+        x = torch.randn(1, 32, 8 * 6)
+        perturbed = x.clone()
+        perturbed[:, :, 8 * 3 : 8 * 4] += 3.0
+        with torch.no_grad():
+            base, _ = stem(x, torch.tensor([48]))
+            other, _ = stem(perturbed, torch.tensor([48]))
+        changed = (base - other).abs().amax(dim=-1)[0] > 1e-6
+        assert changed.tolist() == [False, False, False, True, False, False]
+
+    @pytest.mark.unit
+    def test_window_chunking_matches_single_pass(self):
+        """Splitting the windows to respect the 32-bit conv limit does not change the result."""
+        torch.manual_seed(0)
+        stem = WindowConvSubsampling(4, 16, 32, conv_channels=8).eval()
+        x, lengths = torch.randn(2, 16, 4 * 7), torch.tensor([28, 28])
+        with torch.no_grad():
+            single, _ = stem(x, lengths)
+            stem._max_windows_per_conv = 3
+            chunked, _ = stem(x, lengths)
+        torch.testing.assert_close(single, chunked)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("subsampling_factor", [2, 8])
+    def test_unmasked_conv_matches_masked(self, subsampling_factor):
+        torch.manual_seed(0)
+        stem = WindowConvSubsampling(subsampling_factor, 32, 48, conv_channels=8).eval()
+        assert stem.conv.all_frames_valid
+        windows = torch.randn(5, subsampling_factor, 32)
+        lengths = torch.full((5,), subsampling_factor)
+        with torch.no_grad():
+            unmasked, unmasked_lengths = stem.conv(windows, lengths)
+            stem.conv.all_frames_valid = False
+            masked, masked_lengths = stem.conv(windows, lengths)
+        torch.testing.assert_close(unmasked, masked, rtol=0, atol=0)
+        torch.testing.assert_close(unmasked_lengths, masked_lengths, rtol=0, atol=0)
+
+    @pytest.mark.unit
+    def test_pytorch_path_skips_masking(self, monkeypatch):
+        def fail_mask(*args, **kwargs):
+            raise AssertionError("window_conv applied a mask")
+
+        monkeypatch.setattr("nemo.collections.asr.parts.submodules.subsampling.apply_channel_mask", fail_mask)
+        stem = WindowConvSubsampling(8, 32, 48, conv_channels=8)
+        out, _ = stem(torch.randn(2, 32, 50), torch.tensor([50, 31]))
+        out.sum().backward()
+        assert out.shape == (2, 7, 48)
+
+    @pytest.mark.unit
+    def test_window_chunks_fit_the_cuda_grid(self, monkeypatch):
+        """65536 windows are split so that no conv call launches more than 65535 grid blocks."""
+        stem = WindowConvSubsampling(2, 2, 4, conv_channels=1).eval()
+        conv_batches = []
+        conv_forward = stem.conv.forward
+
+        def recording_forward(x, lengths):
+            conv_batches.append(x.size(0))
+            return conv_forward(x, lengths)
+
+        monkeypatch.setattr(stem.conv, "forward", recording_forward)
+        with torch.no_grad():
+            out, _ = stem(torch.randn(1, 2, 2 * 65536), torch.tensor([2 * 65536]))
+        assert out.shape == (1, 65536, 4)
+        assert sum(conv_batches) == 65536
+        assert max(conv_batches) <= 65535
+
+    @pytest.mark.unit
+    def test_encoder_builds_window_conv(self):
+        enc = TransformerEncoder(
+            feat_in=80, d_model=64, n_heads=4, n_layers=1, subsampling="window_conv", subsampling_conv_channels=16
+        ).eval()
+        assert isinstance(enc.pre_encode, WindowConvSubsampling)
+        assert enc.pre_encode.conv_channels == 16
+        with torch.no_grad():
+            out, out_len = enc(torch.randn(2, 80, 41), torch.tensor([41, 33]))
+        assert out.shape == (2, 64, 11)
+        assert out_len.tolist() == [11, 9]
+
+    @pytest.mark.unit
+    def test_checkpoint_wrapped_frontend_forward(self):
+        enc = TransformerEncoder(
+            feat_in=80, d_model=64, n_heads=4, n_layers=1, subsampling="window_conv", subsampling_conv_channels=16
+        ).eval()
+        x, lengths = torch.randn(1, 80, 40), torch.tensor([40])
+        with torch.no_grad():
+            reference, _ = enc(x, lengths)
+            enc.pre_encode = checkpoint_wrapper(enc.pre_encode)
+            wrapped, _ = enc(x, lengths)
+        torch.testing.assert_close(reference, wrapped)
+
+    @pytest.mark.unit
+    def test_packed_input_raises(self):
+        enc = TransformerEncoder(feat_in=80, d_model=64, n_heads=4, n_layers=1, subsampling="window_conv")
+        with pytest.raises(TypeError, match="feature_stacking"):
+            enc._prepare_packed_input(object(), bypass_pre_encode=False)
+
+    @pytest.mark.unit
+    def test_unknown_subsampling_raises(self):
+        with pytest.raises(ValueError, match="window_conv"):
+            TransformerEncoder(feat_in=80, d_model=64, n_heads=4, n_layers=1, subsampling="dw_striding")
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "att_context_style, att_context_size, chunk", [("sliding_window", [3, 0], 2), ("chunked_limited", [4, 1], 2)]
+    )
+    def test_streaming_matches_full_forward(self, att_context_style, att_context_size, chunk):
+        """``window_conv`` keeps the exact cache-aware streaming of ``feature_stacking``."""
+        torch.manual_seed(0)
+        sub, batch = 4, 2
+        enc = StreamingTransformerEncoder(
+            feat_in=32,
+            d_model=64,
+            n_heads=4,
+            n_layers=2,
+            drop_rate=0.0,
+            dropout_pre_encoder=0.0,
+            dropout_emb=0.0,
+            self_attention_model="rope",
+            subsampling="window_conv",
+            subsampling_conv_channels=16,
+            subsampling_factor=sub,
+            att_context_style=att_context_style,
+            att_context_size=att_context_size,
+            ff_activation="swiglu",
+        ).eval()
+        n_chunks = 4
+        x = torch.randn(batch, 32, sub * chunk * n_chunks)
+        with torch.no_grad():
+            full, _ = enc(audio_signal=x, length=torch.full((batch,), x.size(-1)))
+            streamed, _ = TestStreamingTransformerEncoder._stream_sequence(enc, x, sub * chunk, n_chunks, batch, False)
+        torch.testing.assert_close(streamed, full, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "config_name",
+    [
+        "transformer_stacking_ctc_bpe",
+        "transformer_stacking_rnnt_bpe",
+        "transformer_stacking_tdt_bpe",
+        "transformer_stacking_rnnt_bpe_streaming",
+    ],
+)
+def test_example_configs_accept_new_encoder_options(config_name):
+    from hydra import compose, initialize_config_dir
+    from hydra.utils import instantiate
+
+    config_dir = Path(__file__).parents[3] / "examples" / "asr" / "conf" / "transformer"
+    overrides = [
+        "model.encoder.ff_activation=swiglu",
+        "model.encoder.subsampling=window_conv",
+        "model.encoder.subsampling_conv_channels=8",
+        "model.encoder.d_model=32",
+        "model.encoder.n_heads=2",
+        "model.encoder.n_layers=1",
+    ]
+    with initialize_config_dir(config_dir=str(config_dir), version_base=None):
+        cfg = compose(config_name=config_name, overrides=overrides)
+    encoder = instantiate(cfg.model.encoder)
+    assert isinstance(encoder.pre_encode, WindowConvSubsampling)
+    assert encoder.pre_encode.conv_channels == 8
+    assert isinstance(encoder.layers[0].ffn.net, GatedPositionWiseFF)
+
+
+@pytest.mark.gpu
+@pytest.mark.run_only_on('GPU')
+@pytest.mark.skipif(not TRITON_AVAILABLE, reason="Triton is not available")
+def test_window_conv_triton_matches_torch(monkeypatch):
+    """The fused kernels give the PyTorch stack's outputs and weight gradients.
+
+    The fused weight gradients accumulate through atomics in another order and precision than
+    cuDNN, so gradients are compared by their largest error relative to the gradient's scale.
+    """
+    import copy
+
+    monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+    torch.manual_seed(0)
+    fused = WindowConvSubsampling(8, 128, 64, conv_channels=32).cuda()
+    reference = copy.deepcopy(fused)
+    reference.conv.fuse_triton = False
+    assert fused.conv.fuse_triton
+    x = torch.randn(3, 128, 203, device='cuda')
+    lengths = torch.tensor([203, 150, 77], device='cuda')
+    out_fused, len_fused = fused(x, lengths)
+    out_ref, len_ref = reference(x, lengths)
+    assert torch.equal(len_fused, len_ref)
+    torch.testing.assert_close(out_fused, out_ref, atol=1e-4, rtol=1e-4)
+    out_fused.square().sum().backward()
+    out_ref.square().sum().backward()
+    for (name, p_fused), (_, p_ref) in zip(fused.named_parameters(), reference.named_parameters()):
+        rel = (p_fused.grad - p_ref.grad).abs().max() / p_ref.grad.abs().max()
+        assert rel < 2e-2, f"{name}: relative gradient error {rel.item():.2e}"
+
+
+@pytest.mark.gpu
+@pytest.mark.run_only_on('GPU')
+def test_swiglu_window_conv_bf16_training_step():
+    enc = TransformerEncoder(
+        feat_in=128,
+        d_model=64,
+        n_heads=4,
+        n_layers=2,
+        subsampling="window_conv",
+        subsampling_factor=8,
+        subsampling_conv_channels=32,
+        ff_activation="swiglu",
+        ff_expansion=2.7,
+        self_attention_model="rope",
+    ).cuda()
+    enc.train()
+    x = torch.randn(2, 128, 400, device='cuda')
+    with torch.autocast('cuda', dtype=torch.bfloat16):
+        out, out_len = enc(audio_signal=x, length=torch.tensor([400, 317], device='cuda'))
+    assert out_len.tolist() == [50, 40]
+    out.float().square().mean().backward()
+    for name, p in enc.named_parameters():
+        if name.startswith(("pre_encode.", "layers.0.ffn.")):
+            assert p.grad is not None and p.grad.abs().sum() > 0, name
 
 
 class TestRotaryPositionalEncoding:

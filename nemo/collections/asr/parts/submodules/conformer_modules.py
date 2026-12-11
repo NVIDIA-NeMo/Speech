@@ -32,10 +32,16 @@ from nemo.collections.asr.parts.submodules.multi_head_attention import (
 )
 from nemo.collections.asr.parts.submodules.packed_attention import PackedAttentionContext
 from nemo.collections.asr.parts.utils.activations import Swish
-from nemo.collections.common.parts.utils import ModuleBlock, activation_registry, block_binds, build_module
+from nemo.collections.common.parts.utils import (
+    ModuleBlock,
+    SquaredReLU,
+    activation_registry,
+    block_binds,
+    build_module,
+)
 from nemo.core.classes.mixins import AccessMixin
 from nemo.core.classes.mixins.adapter_mixin_strategies import ResidualAddAdapterStrategy
-from nemo.core.utils.optional_libs import TRITON_AVAILABLE
+from nemo.core.utils.optional_libs import QUACK_AVAILABLE, QUACK_INSTALLATION_MESSAGE, TRITON_AVAILABLE
 
 if TRITON_AVAILABLE:
     from nemo.collections.asr.parts.triton.packed_depthwise_conv import (
@@ -282,8 +288,7 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
         """
         residual = x
         x = self.norm_feed_forward1(x)
-        x = self.feed_forward1(x)
-        residual = residual + self.dropout(x) * self.fc_factor
+        residual = self._add_feed_forward(self.feed_forward1, x, residual)
 
         x = self.norm_self_att(residual)
         if self.self_attention_model == 'rel_pos':
@@ -320,8 +325,7 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
         residual = residual + self.dropout(x)
 
         x = self.norm_feed_forward2(residual)
-        x = self.feed_forward2(x)
-        residual = residual + self.dropout(x) * self.fc_factor
+        residual = self._add_feed_forward(self.feed_forward2, x, residual)
 
         x = self.norm_out(residual)
 
@@ -377,8 +381,7 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
 
         residual = x
         x = self.norm_feed_forward1(x)
-        x = self.feed_forward1(x)
-        residual = residual + self.dropout(x) * self.fc_factor
+        residual = self._add_feed_forward(self.feed_forward1, x, residual)
 
         x = self.norm_self_att(residual)
         x = self.self_attn.forward_packed(x, attention_context, pos_emb=pos_emb)
@@ -401,8 +404,7 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
         residual = residual + self.dropout(x)
 
         x = self.norm_feed_forward2(residual)
-        x = self.feed_forward2(x)
-        residual = residual + self.dropout(x) * self.fc_factor
+        residual = self._add_feed_forward(self.feed_forward2, x, residual)
 
         x = self.norm_out(residual)
         if self.is_adapter_available():
@@ -444,6 +446,12 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
                     "padded batch rows and has no sequence-packed form: set l2_lambda: 0 on its adapter_strategy."
                 )
         return None
+
+    def _add_feed_forward(self, feed_forward: nn.Module, x: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
+        # only ConformerFeedForward has the option that takes the residual add into the block
+        if isinstance(feed_forward, ConformerFeedForward) and feed_forward.gemm_epilogue and self.dropout.p == 0:
+            return feed_forward.forward_residual(x, residual, self.fc_factor)
+        return residual + self.dropout(feed_forward(x)) * self.fc_factor
 
 
 def packed_depthwise_conv_kernel_available(x: torch.Tensor) -> bool:
@@ -786,9 +794,26 @@ class ConformerFeedForward(nn.Module):
         activation: the activation module, or its name in the activation registry
             (`swish`, `relu`, `gelu`, `squared_relu`, ...); default `Swish`
         use_bias: bias in both linear layers
+        gemm_epilogue: compute the activation and the layer's residual add inside the matrix products,
+            which keeps less memory for the backward pass and is faster for large inputs.
+            Applies to CUDA input in half precision (`bfloat16` or `float16`, also by autocast),
+            not in tracing and export; requires `quack-kernels`, `squared_relu`, no bias and no dropout.
+        gemm_epilogue_autotune: with `gemm_epilogue`, in training mode,
+            benchmark kernel variants at the first call for an input shape and use the fastest from then on.
+            That takes minutes per shape, so it is for training with one fixed input shape.
     """
 
-    def __init__(self, d_model, d_ff, dropout, activation: nn.Module | str = Swish(), use_bias=True):
+    def __init__(
+        self,
+        d_model,
+        d_ff,
+        dropout,
+        activation: nn.Module | str = Swish(),
+        use_bias=True,
+        *,
+        gemm_epilogue: bool = False,
+        gemm_epilogue_autotune: bool = False,
+    ):
         super(ConformerFeedForward, self).__init__()
         self.d_model = d_model
         self.d_ff = d_ff
@@ -799,13 +824,84 @@ class ConformerFeedForward(nn.Module):
         self.activation = activation
         self.dropout = nn.Dropout(p=dropout)
         self.linear2 = nn.Linear(d_ff, d_model, bias=self.use_bias)
+        if gemm_epilogue:
+            if not isinstance(activation, SquaredReLU) or use_bias or dropout != 0:
+                raise ValueError(
+                    "ConformerFeedForward: gemm_epilogue=True requires activation='squared_relu', use_bias=False"
+                    f" and dropout=0, got activation={activation!r}, use_bias={use_bias!r}, dropout={dropout!r}"
+                )
+            if not QUACK_AVAILABLE:
+                raise ModuleNotFoundError(f"ConformerFeedForward(gemm_epilogue=True): {QUACK_INSTALLATION_MESSAGE}")
+        elif gemm_epilogue_autotune:
+            raise ValueError("ConformerFeedForward: gemm_epilogue_autotune=True requires gemm_epilogue=True")
+        self.gemm_epilogue = gemm_epilogue
+        self.gemm_epilogue_autotune = gemm_epilogue_autotune
 
     def forward(self, x):
+        dtype = self._gemm_epilogue_dtype(x)
+        if dtype is not None:
+            return self._gemm_epilogue_forward(x, dtype).reshape(x.shape)
         x = self.linear1(x)
         x = self.activation(x)
         x = self.dropout(x)
         x = self.linear2(x)
         return x
+
+    def forward_residual(self, x: torch.Tensor, residual: torch.Tensor, factor: float) -> torch.Tensor:
+        """The residual connection around the module, ``residual + factor * self(x)``.
+
+        Args:
+            x: input, shape ``(..., d_model)``.
+            residual: of the shape of ``x``.
+            factor: scale of the module output, a Python number.
+
+        Returns:
+            The sum, of the shape of ``x``.
+        """
+        if residual.shape != x.shape:
+            raise ValueError(
+                f"ConformerFeedForward.forward_residual: residual of shape {tuple(residual.shape)}"
+                f" for x of shape {tuple(x.shape)}"
+            )
+        if not isinstance(factor, (int, float)):
+            raise TypeError(f"ConformerFeedForward.forward_residual: factor must be a number, got {factor!r}")
+        dtype = self._gemm_epilogue_dtype(x)
+        if dtype is None or residual.dtype not in (torch.float32, dtype):
+            return residual + self(x) * factor
+        residual = residual.reshape(-1, self.d_model)
+        return self._gemm_epilogue_forward(x, dtype, residual=residual, scale=float(factor)).reshape(x.shape)
+
+    def _gemm_epilogue_dtype(self, x: torch.Tensor) -> torch.dtype | None:
+        """The dtype for the fused matrix products, or None where the input takes the plain path."""
+        if not self.gemm_epilogue or not x.is_cuda or x.numel() == 0:
+            return None
+        if torch.jit.is_tracing() or torch.compiler.is_exporting():
+            return None
+        # autocast leaves float64 as it is
+        autocast = torch.is_autocast_enabled('cuda') and x.dtype != torch.float64
+        dtype = torch.get_autocast_dtype('cuda') if autocast else x.dtype
+        if dtype in (torch.float32, torch.float64):
+            return None
+        # imported here: QuACK is optional and slow to import
+        from nemo.collections.asr.parts.quack.feed_forward import SQUARED_RELU_FEED_FORWARD_DTYPES
+
+        return dtype if dtype in SQUARED_RELU_FEED_FORWARD_DTYPES else None
+
+    def _gemm_epilogue_forward(
+        self, x: torch.Tensor, dtype: torch.dtype, *, residual: torch.Tensor | None = None, scale: float = 1.0
+    ) -> torch.Tensor:
+        from nemo.collections.asr.parts.quack.feed_forward import squared_relu_feed_forward
+
+        if x.shape[-1] != self.d_model:
+            raise ValueError(f"ConformerFeedForward: input of shape {tuple(x.shape)} for d_model={self.d_model}")
+        return squared_relu_feed_forward(
+            x.reshape(-1, self.d_model).to(dtype),
+            self.linear1.weight.to(dtype),
+            self.linear2.weight.to(dtype),
+            residual=residual,
+            scale=scale,
+            autotune=self.gemm_epilogue_autotune and self.training,
+        )
 
     def reset_parameters_ff(self):
         ffn1_max = self.d_model**-0.5

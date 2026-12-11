@@ -17,6 +17,7 @@ import functools
 import inspect
 import os
 import random
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -34,6 +35,7 @@ from nemo.collections.asr.parts.packed_sequence import (
     packed_slot_layout,
     unpack_encoder_output,
 )
+from nemo.collections.asr.parts.submodules import conformer_modules
 from nemo.collections.asr.parts.submodules import packed_attention as packed_attention_module
 from nemo.collections.asr.parts.submodules.conformer_modules import (
     ConformerConvolution,
@@ -48,7 +50,7 @@ from nemo.collections.asr.parts.submodules.multi_head_attention import (
 )
 from nemo.collections.asr.parts.submodules.subsampling import ConvSubsampling
 from nemo.collections.asr.parts.utils.streaming_utils import CacheAwareStreamingAudioBuffer
-from nemo.core.utils.optional_libs import TRITON_AVAILABLE
+from nemo.core.utils.optional_libs import QUACK_AVAILABLE, TRITON_AVAILABLE
 
 
 class TestStochasticDepth:
@@ -497,6 +499,281 @@ class TestConformerBlockComposition:
         # a standalone convolution module with an odd kernel keeps symmetric padding
         conv = ConformerConvolution(d_model=16, kernel_size=5)
         assert (conv.depthwise_conv._left_padding, conv.depthwise_conv._right_padding) == (2, 2)
+
+
+class TestConformerFeedForwardGemmEpilogue:
+    """``gemm_epilogue=True`` computes what the plain module and the layer's residual add compute."""
+
+    requires_quack = pytest.mark.skipif(
+        not (torch.cuda.is_available() and QUACK_AVAILABLE), reason="requires CUDA and QuACK"
+    )
+
+    @staticmethod
+    def _modules(**kwargs) -> tuple[ConformerFeedForward, ConformerFeedForward]:
+        torch.manual_seed(0)
+        block = functools.partial(ConformerFeedForward, 64, 256, 0.0, activation="squared_relu", use_bias=False)
+        plain, fused = block(), block(gemm_epilogue=True, **kwargs)
+        fused.load_state_dict(plain.state_dict())
+        return plain, fused
+
+    @staticmethod
+    def _spy(monkeypatch, side_effect=None) -> mock.Mock:
+        """A mock in place of the kernel function, which calls it unless ``side_effect`` is given."""
+        from nemo.collections.asr.parts.quack import feed_forward
+
+        if side_effect is None:
+            side_effect = feed_forward.squared_relu_feed_forward
+        kernel = mock.Mock(side_effect=side_effect)
+        monkeypatch.setattr(feed_forward, "squared_relu_feed_forward", kernel)
+        return kernel
+
+    @staticmethod
+    def _relative_errors(reference: list[torch.Tensor], actual: list[torch.Tensor]) -> list[float]:
+        return [((a.float() - r).norm() / r.norm()).item() for r, a in zip(reference, actual, strict=True)]
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "kwargs",
+        [{"activation": "swish", "use_bias": False}, {"use_bias": True}, {"use_bias": False, "dropout": 0.1}],
+    )
+    def test_unsupported_configuration_raises(self, kwargs):
+        kwargs = {"activation": "squared_relu", "dropout": 0.0, **kwargs}
+        with pytest.raises(ValueError, match="gemm_epilogue=True requires"):
+            ConformerFeedForward(16, 32, gemm_epilogue=True, **kwargs)
+
+    @pytest.mark.unit
+    def test_autotune_without_gemm_epilogue_raises(self):
+        with pytest.raises(ValueError, match="gemm_epilogue_autotune=True requires gemm_epilogue=True"):
+            ConformerFeedForward(16, 32, 0.0, gemm_epilogue_autotune=True)
+
+    @pytest.mark.unit
+    def test_missing_quack_raises(self, monkeypatch):
+        monkeypatch.setattr(conformer_modules, "QUACK_AVAILABLE", False)
+        with pytest.raises(ModuleNotFoundError, match="quack-kernels"):
+            self._modules()
+
+    @pytest.mark.unit
+    def test_cpu_input_takes_plain_path(self, monkeypatch):
+        monkeypatch.setattr(conformer_modules, "QUACK_AVAILABLE", True)
+        plain, fused = self._modules()
+        x, residual = torch.randn(3, 5, 64), torch.randn(3, 5, 64)
+        torch.testing.assert_close(fused(x), plain(x), rtol=0.0, atol=0.0)
+        expected = residual + plain(x) * 0.5
+        torch.testing.assert_close(fused.forward_residual(x, residual, 0.5), expected, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(plain.forward_residual(x, residual, 0.5), expected, rtol=0.0, atol=0.0)
+        with pytest.raises(ValueError, match="residual of shape"):
+            fused.forward_residual(x, residual[:1], 0.5)
+        with pytest.raises(TypeError, match="factor must be a number"):
+            fused.forward_residual(x, residual, torch.tensor(0.5))
+
+    @pytest.mark.unit
+    @pytest.mark.gpu
+    @requires_quack
+    def test_float32_and_empty_cuda_input_take_plain_path(self, monkeypatch):
+        kernel = self._spy(monkeypatch)
+        plain, fused = (module.cuda() for module in self._modules())
+        x = torch.randn(3, 5, 64, device="cuda")
+        torch.testing.assert_close(fused(x), plain(x), rtol=0.0, atol=0.0)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            assert fused(x[:0]).shape == (0, 5, 64)
+            assert fused.double()(x.double()).dtype == torch.float64
+        kernel.assert_not_called()
+
+    @pytest.mark.unit
+    @pytest.mark.gpu
+    @requires_quack
+    def test_residual_of_another_half_dtype_is_added_outside_the_kernel(self, monkeypatch):
+        kernel = self._spy(monkeypatch)
+        plain, fused = (module.cuda() for module in self._modules())
+        x = torch.randn(3, 5, 64, device="cuda")
+        residual = torch.randn(3, 5, 64, device="cuda", dtype=torch.float16)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            expected = plain.forward_residual(x, residual, 0.5)
+            actual = fused.forward_residual(x, residual, 0.5)
+        assert [kwargs["residual"] for _, kwargs in kernel.call_args_list] == [None]
+        assert actual.dtype == expected.dtype
+        torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.03 * expected.abs().max().item())
+
+    @pytest.mark.unit
+    @pytest.mark.gpu
+    @requires_quack
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    @pytest.mark.parametrize("autocast", [True, False])
+    @pytest.mark.parametrize("with_residual", [False, True])
+    @pytest.mark.parametrize("shape", [(3, 50, 64), (150, 64)])
+    def test_error_against_float32_as_plain_module(self, dtype, autocast, with_residual, shape, monkeypatch):
+        kernel = self._spy(monkeypatch)
+        plain, fused = (module.cuda() for module in self._modules())
+        # every second row of a larger tensor
+        x = torch.randn(2 * shape[0], *shape[1:], device="cuda")[::2]
+        residual = torch.randn(2 * shape[0], *shape[1:], device="cuda")[::2]
+
+        def run(module: ConformerFeedForward, half: bool) -> list[torch.Tensor]:
+            module = copy.deepcopy(module)
+            inputs = [x, residual]
+            if half and not autocast:
+                module, inputs = module.to(dtype), [value.to(dtype) for value in inputs]
+            inputs = [value.detach().requires_grad_() for value in inputs]
+            with torch.autocast("cuda", dtype=dtype, enabled=half and autocast):
+                out = module.forward_residual(*inputs, 0.5) if with_residual else module(inputs[0])
+            leaves = inputs[: 1 + with_residual] + list(module.parameters())
+            return [out.float()] + [grad.float() for grad in torch.autograd.grad(out.float().square().sum(), leaves)]
+
+        reference = run(plain, half=False)
+        plain_errors = self._relative_errors(reference, run(plain, half=True))
+        assert kernel.call_count == 0
+        fused_errors = self._relative_errors(reference, run(fused, half=True))
+        assert kernel.call_count == 1
+        # both half-precision paths round, at different places: the fused one must not be clearly worse
+        for plain_error, fused_error in zip(plain_errors, fused_errors, strict=True):
+            assert fused_error <= 2 * plain_error + 1e-4
+
+    @pytest.mark.unit
+    @pytest.mark.gpu
+    @requires_quack
+    def test_layer_error_against_float32_as_plain_layer(self, monkeypatch):
+        kernel = self._spy(monkeypatch)
+        torch.manual_seed(0)
+        block = functools.partial(ConformerFeedForward, activation="squared_relu", use_bias=False)
+        kwargs = {"d_model": 64, "d_ff": 256, "n_heads": 4, "dropout": 0.0, "dropout_att": 0.0}
+        plain = ConformerLayer(**kwargs, feed_forward=block).cuda()
+        fused = ConformerLayer(**kwargs, feed_forward=functools.partial(block, gemm_epilogue=True))
+        fused.load_state_dict(plain.state_dict())
+        fused.cuda()
+        x = torch.randn(2, 30, 64, device="cuda")
+        pos_emb = torch.randn(1, 59, 64, device="cuda")
+        # a loss that the final layer norm does not make constant
+        loss_weights = torch.randn(2, 30, 64, device="cuda")
+
+        def run(layer: ConformerLayer, half: bool) -> list[torch.Tensor]:
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=half):
+                out = layer(x, pos_emb=pos_emb)
+            loss = (out.float() * loss_weights).sum()
+            return [out.float()] + list(torch.autograd.grad(loss, list(layer.parameters())))
+
+        reference, plain_half, fused_half = run(plain, half=False), run(plain, half=True), run(fused, half=True)
+        # a gradient that is zero up to rounding, as the one of the key bias, has no relative error
+        keep = [index for index, value in enumerate(reference) if value.norm() > 1e-3]
+        names = ["output"] + [name for name, _ in plain.named_parameters()]
+        assert {"feed_forward1.linear1.weight", "feed_forward2.linear2.weight"} <= {names[index] for index in keep}
+        reference = [reference[index] for index in keep]
+        plain_errors = self._relative_errors(reference, [plain_half[index] for index in keep])
+        fused_errors = self._relative_errors(reference, [fused_half[index] for index in keep])
+        assert kernel.call_count == 2
+        assert all(kwargs["residual"] is not None for _, kwargs in kernel.call_args_list)
+        for plain_error, fused_error in zip(plain_errors, fused_errors, strict=True):
+            assert fused_error <= 2 * plain_error + 1e-4
+
+    @pytest.mark.unit
+    @pytest.mark.gpu
+    @requires_quack
+    def test_layer_dropout_keeps_the_residual_add_in_the_layer(self, monkeypatch):
+        kernel = self._spy(monkeypatch, side_effect=lambda x, weight1, weight2, **kwargs: x.new_zeros(x.shape))
+        block = functools.partial(
+            ConformerFeedForward, activation="squared_relu", use_bias=False, dropout=0.0, gemm_epilogue=True
+        )
+        layer = ConformerLayer(d_model=64, d_ff=256, n_heads=4, dropout=0.1, feed_forward=block).cuda()
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            layer(torch.randn(2, 30, 64, device="cuda"), pos_emb=torch.randn(1, 59, 64, device="cuda"))
+        assert [kwargs["residual"] for _, kwargs in kernel.call_args_list] == [None, None]
+
+    @pytest.mark.unit
+    @pytest.mark.gpu
+    @requires_quack
+    def test_sequence_packed_encoder_runs_the_kernels(self, monkeypatch):
+        kernel = self._spy(monkeypatch)
+        torch.manual_seed(8)
+        block = functools.partial(ConformerFeedForward, activation="squared_relu", use_bias=False)
+        plain = _packed_encoder(self_attention_model="rel_pos", d_model=32, n_heads=2).cuda()
+        fused = _packed_encoder(
+            self_attention_model="rel_pos",
+            d_model=32,
+            n_heads=2,
+            feed_forward=functools.partial(block, gemm_epilogue=True),
+        )
+        fused.load_state_dict(plain.state_dict())
+        fused.cuda()
+        lengths = torch.tensor([300, 7, 150, 1, 260], device="cuda")
+        features = _packed_test_features(lengths, dtype=torch.float32, device="cuda")
+        reference = [plain.forward_sequence_packed(features, lengths).data]
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            plain_half = [plain.forward_sequence_packed(features, lengths).data]
+            fused_half = [fused.forward_sequence_packed(features, lengths).data]
+        assert kernel.call_count == 4
+        assert all(kwargs["residual"] is not None for _, kwargs in kernel.call_args_list)
+        (plain_error,), (fused_error,) = (self._relative_errors(reference, half) for half in (plain_half, fused_half))
+        assert fused_error <= 2 * plain_error + 1e-4
+
+    @pytest.mark.unit
+    @pytest.mark.gpu
+    @requires_quack
+    def test_kernel_function_takes_strided_operands(self):
+        from nemo.collections.asr.parts.quack.feed_forward import squared_relu_feed_forward
+
+        torch.manual_seed(0)
+        x, residual = (torch.randn(20, 64, device="cuda", dtype=torch.bfloat16)[::2] for _ in range(2))
+        weight1 = torch.randn(256, 64, device="cuda", dtype=torch.bfloat16)
+        weight2 = torch.randn(64, 256, device="cuda", dtype=torch.bfloat16)
+        assert not x.is_contiguous() and not residual.is_contiguous()
+        actual = squared_relu_feed_forward(x, weight1, weight2, residual=residual, scale=0.5)
+        expected = squared_relu_feed_forward(x.clone(), weight1, weight2, residual=residual.clone(), scale=0.5)
+        torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
+
+    @pytest.mark.unit
+    @pytest.mark.gpu
+    @requires_quack
+    def test_tracing_takes_plain_path(self, monkeypatch):
+        kernel = self._spy(monkeypatch)
+        _, fused = self._modules()
+        fused.cuda().to(torch.bfloat16)
+        x = torch.randn(3, 5, 64, device="cuda", dtype=torch.bfloat16)
+        traced = torch.jit.trace(fused, x, check_trace=False)
+        assert kernel.call_count == 0
+        torch.testing.assert_close(traced(x).float(), fused(x).float(), rtol=0.0, atol=0.05)
+        assert kernel.call_count == 1
+
+    @pytest.mark.unit
+    @pytest.mark.gpu
+    @requires_quack
+    @pytest.mark.parametrize(
+        "change, message",
+        [
+            ({"x": torch.float32}, "x must be CUDA"),
+            ({"x": "cpu"}, "x must be CUDA"),
+            ({"x": (0, 64), "residual": (0, 64)}, "non-empty"),
+            ({"weight1": torch.float32}, "weight1 must be"),
+            ({"weight2": (32, 128)}, "matching shapes"),
+            ({"residual": torch.float64}, "residual must be"),
+            ({"residual": (1, 64)}, "residual must be"),
+        ],
+    )
+    def test_kernel_function_rejects_unsupported_operands(self, change, message):
+        from nemo.collections.asr.parts.quack.feed_forward import squared_relu_feed_forward
+
+        shapes = {"x": (10, 64), "weight1": (256, 64), "weight2": (64, 256), "residual": (10, 64)}
+        operands = {name: torch.randn(shape, device="cuda", dtype=torch.bfloat16) for name, shape in shapes.items()}
+        for name, value in change.items():
+            if isinstance(value, tuple):
+                operands[name] = torch.randn(value, device="cuda", dtype=torch.bfloat16)
+            else:
+                operands[name] = operands[name].to(value)
+        with pytest.raises(ValueError, match=message):
+            squared_relu_feed_forward(
+                operands["x"], operands["weight1"], operands["weight2"], residual=operands["residual"]
+            )
+
+    @pytest.mark.unit
+    @pytest.mark.gpu
+    @requires_quack
+    def test_autotune_in_training_mode_only(self, monkeypatch):
+        kernel = self._spy(monkeypatch, side_effect=lambda x, weight1, weight2, **kwargs: x.new_zeros(x.shape))
+        _, fused = self._modules(gemm_epilogue_autotune=True)
+        fused.cuda()
+        x = torch.randn(3, 5, 64, device="cuda", dtype=torch.bfloat16)
+        fused(x)
+        fused.eval()
+        fused(x)
+        assert [kwargs["autotune"] for _, kwargs in kernel.call_args_list] == [True, False]
 
 
 class TestConformerConvolutionPointwise:

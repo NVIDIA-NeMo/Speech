@@ -23,9 +23,8 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoi
 
 from nemo.collections.asr.modules import transformer_encoder_utils as transformer_encoder_utils_module
 from nemo.collections.asr.modules.transformer_encoder import (
-    MultiHeadAttention,
+    StreamingTransformerEncoder,
     TransformerEncoder,
-    TransformerEncoderConfig,
 )
 from nemo.collections.asr.parts.packed_sequence import (
     PackedEncoderActivations,
@@ -37,6 +36,7 @@ from nemo.collections.asr.parts.packed_sequence import (
     split_packed_data,
     unpack_encoder_output,
 )
+from nemo.collections.asr.parts.submodules import packed_attention as packed_attention_module
 
 
 def _supports_cuda_varlen_flash_attention():
@@ -48,6 +48,26 @@ def _supports_cuda_varlen_flash_attention():
 requires_cuda_varlen_flash_attention = pytest.mark.skipif(
     not _supports_cuda_varlen_flash_attention(), reason="requires an SM80+ CUDA varlen FlashAttention provider"
 )
+
+
+def _record_flash_attention(monkeypatch):
+    """Record the arguments of every variable-length FlashAttention call of the packed attention."""
+    calls = []
+    select = packed_attention_module._flash_attention_varlen
+
+    def recording_select(q):
+        provider = select(q)
+        if provider is None:
+            return None
+
+        def recording_provider(*args, **kwargs):
+            calls.append(kwargs)
+            return provider(*args, **kwargs)
+
+        return recording_provider
+
+    monkeypatch.setattr(packed_attention_module, "_flash_attention_varlen", recording_select)
+    return calls
 
 
 def test_packed_encoder_output_round_trip_and_positions():
@@ -201,8 +221,6 @@ def test_sequence_packed_matches_padded_valid_outputs_cpu(position, attention, q
     valid = torch.arange(padded.shape[-1])[None, :] < output_lengths[:, None]
     torch.testing.assert_close(restored[valid], padded.transpose(1, 2)[valid], rtol=1e-5, atol=1e-6)
     assert packed.total_tokens == int(output_lengths.sum())
-    assert encoder.layers[0].attn._last_sequence_packed_backend == "flex_attention_reference"
-    assert encoder.layers[0].attn._last_sequence_packed_provider is None
 
 
 @pytest.mark.parametrize("position", ["rope", "abs_pos", "no_pos", "rel_pos"])
@@ -310,6 +328,175 @@ def test_sequence_packed_boundaries_isolate_other_utterances_and_causal_future()
     torch.testing.assert_close(original.data[:4], mutated.data[:4], rtol=1e-5, atol=1e-6)
 
 
+_RESTRICTED_ATTENTION_CONFIGS = {
+    "causal_tail": {"causal_tail_len": 3},
+    "causal_tail_blocks": {"causal_tail_len": 4, "causal_tail_block_size": 2},
+    "causal_tail_long": {"causal_tail_len": 40, "causal_tail_block_size": 4},
+    "sliding_window": {"att_context_size": [4, 0]},
+    "sliding_window_lookahead": {"att_context_size": [2, 1]},
+    "sliding_window_right_only": {"att_context_size": [-1, 2]},
+    "sliding_window_left_only": {"att_context_size": [3, -1]},
+    "chunked_limited": {"att_context_size": [4, 1], "att_context_style": "chunked_limited"},
+    "chunked_limited_partial_left": {"att_context_size": [5, 1], "att_context_style": "chunked_limited"},
+    "chunked_limited_unlimited_left": {"att_context_size": [-1, 2], "att_context_style": "chunked_limited"},
+    "chunked_limited_unlimited_right": {"att_context_size": [4, -1], "att_context_style": "chunked_limited"},
+}
+
+
+def _make_restricted_encoder(config: str, *, position: str):
+    kwargs = _RESTRICTED_ATTENTION_CONFIGS[config]
+    encoder_cls = StreamingTransformerEncoder if "att_context_size" in kwargs else TransformerEncoder
+    return encoder_cls(
+        feat_in=8,
+        d_model=32,
+        n_heads=2,
+        n_layers=2,
+        subsampling_factor=2,
+        drop_rate=0.0,
+        dropout_pre_encoder=0.0,
+        dropout_emb=0.0,
+        self_attention_model=position,
+        qkv_bias=True,
+        sync_max_audio_length=False,
+        **kwargs,
+    ).eval()
+
+
+@pytest.mark.parametrize("position", ["rope", "rel_pos", "abs_pos", "no_pos"])
+@pytest.mark.parametrize("config", sorted(_RESTRICTED_ATTENTION_CONFIGS))
+def test_sequence_packed_applies_restricted_attention_cpu(config, position):
+    torch.manual_seed(0)
+    encoder = _make_restricted_encoder(config, position=position)
+    audio = torch.randn(3, 8, 24)
+    lengths = torch.tensor([24, 17, 6])
+
+    with torch.no_grad():
+        padded, output_lengths = encoder(audio, lengths)
+        packed = encoder.forward_sequence_packed(audio, lengths)
+
+    restored = unpack_encoder_output(packed, total_length=padded.shape[-1])
+    valid = torch.arange(padded.shape[-1])[None, :] < output_lengths[:, None]
+    torch.testing.assert_close(restored[valid], padded.transpose(1, 2)[valid], rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("config", ["causal_tail", "sliding_window", "chunked_limited"])
+def test_sequence_packed_restricted_attention_gradients_match_export_path_cpu(config):
+    """CPU FlexAttention has no backward; the export path of the padded forward is the differentiable reference."""
+    torch.manual_seed(0)
+    padded_encoder = _make_restricted_encoder(config, position="rel_pos").train()
+    packed_encoder = copy.deepcopy(padded_encoder)
+    padded_input = torch.randn(3, 10, 32, requires_grad=True)
+    packed_input = padded_input.detach().clone().requires_grad_()
+    lengths = torch.tensor([10, 0, 7])
+
+    padded, _ = padded_encoder.forward_internal(padded_input, lengths, bypass_pre_encode=True, for_export=True)
+    packed = packed_encoder.forward_sequence_packed(packed_input, lengths, bypass_pre_encode=True)
+    valid = torch.arange(10)[None, :] < lengths[:, None]
+    projection = torch.randn_like(packed.data)
+    (padded.transpose(1, 2)[valid] * projection).sum().backward()
+    (packed.data * projection).sum().backward()
+
+    torch.testing.assert_close(packed.data, padded.transpose(1, 2)[valid], rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(packed_input.grad[valid], padded_input.grad[valid], rtol=1e-5, atol=1e-6)
+    for name, parameter in packed_encoder.named_parameters():
+        torch.testing.assert_close(
+            parameter.grad, dict(padded_encoder.named_parameters())[name].grad, rtol=1e-5, atol=1e-6
+        )
+
+
+@pytest.mark.parametrize("attention", ["full", "causal"])
+@pytest.mark.parametrize("config", [None] + sorted(_RESTRICTED_ATTENTION_CONFIGS))
+def test_packed_attention_context_keys_match_the_padded_mask(config, attention):
+    """The keys of every token in the packed context are the keys the padded forward's mask lets it attend to."""
+    if config is not None and attention == "causal":
+        pytest.skip("the restricted patterns are defined on full attention")
+    encoder = (
+        _make_encoder(position="rope", attention=attention)
+        if config is None
+        else _make_restricted_encoder(config, position="rope")
+    )
+    lengths = torch.tensor([37, 0, 1, 12, 5])
+    packed = pack_encoder_output(torch.zeros(5, 37, 1), lengths)
+    starts, ends = encoder._packed_attention_context(packed).key_spans()
+    mask_mod = encoder._build_mask_mod(lengths)
+    positions = torch.arange(37)
+    for token, (sequence, position) in enumerate(
+        zip(packed_sequence_ids(packed), packed_encoder_position_ids(packed))
+    ):
+        offset = int(packed.cu_seqlens[sequence])
+        allowed = mask_mod(sequence, 0, position, positions)
+        expected = positions[allowed]
+        assert expected.tolist() == list(range(int(starts[token]) - offset, int(ends[token]) - offset))
+
+
+def test_sequence_packed_rel_pos_extends_the_position_table():
+    torch.manual_seed(0)
+    encoder = TransformerEncoder(
+        feat_in=8,
+        d_model=32,
+        n_heads=2,
+        n_layers=2,
+        subsampling_factor=2,
+        drop_rate=0.0,
+        dropout_pre_encoder=0.0,
+        dropout_emb=0.0,
+        self_attention_model="rel_pos",
+        causal_tail_len=3,
+        # between the longest utterance and the FlexAttention table length
+        pos_emb_max_len=64,
+        sync_max_audio_length=False,
+    ).eval()
+    encoded = torch.randn(2, 40, 32)
+    lengths = torch.tensor([40, 23])
+
+    with torch.no_grad():
+        packed = encoder.forward_sequence_packed(encoded, lengths, bypass_pre_encode=True)
+        padded, _ = encoder(encoded, lengths, bypass_pre_encode=True)
+
+    valid = torch.arange(40)[None, :] < lengths[:, None]
+    torch.testing.assert_close(packed.data, padded.transpose(1, 2)[valid], rtol=1e-5, atol=1e-6)
+
+
+def test_sequence_packed_multi_context_training_draws_one_context_per_forward(monkeypatch):
+    encoder = StreamingTransformerEncoder(
+        feat_in=8,
+        d_model=32,
+        n_heads=2,
+        n_layers=2,
+        subsampling_factor=2,
+        drop_rate=0.0,
+        dropout_pre_encoder=0.0,
+        dropout_emb=0.0,
+        qkv_bias=True,
+        sync_max_audio_length=False,
+        att_context_size=[[4, 0], [2, 1]],
+    ).train()
+    draws = []
+    sample = encoder._sample_att_context_size
+
+    def record_draw():
+        draws.append(sample())
+        return draws[-1]
+
+    monkeypatch.setattr(encoder, "_sample_att_context_size", record_draw)
+    torch.manual_seed(0)
+    encoded = torch.randn(2, 12, 32)
+    lengths = torch.tensor([12, 5])
+    for step in range(4):
+        with torch.no_grad():
+            packed = encoder.forward_sequence_packed(encoded, lengths, bypass_pre_encode=True)
+        # one draw per forward, none by the layers
+        assert len(draws) == 2 * step + 1
+        # the padded forward with the context the packed forward drew
+        monkeypatch.setattr(encoder, "att_context_size", draws[-1])
+        encoder.eval()
+        with torch.no_grad():
+            padded, _ = encoder(encoded, lengths, bypass_pre_encode=True)
+        encoder.train()
+        valid = torch.arange(12)[None, :] < lengths[:, None]
+        torch.testing.assert_close(packed.data, padded.transpose(1, 2)[valid], rtol=1e-5, atol=1e-6)
+
+
 def test_sequence_packed_fused_qkv_matches_default_and_preserves_checkpoint_keys():
     torch.manual_seed(0)
     encoder = _make_encoder(position="rope", qk_norm=True)
@@ -369,43 +556,6 @@ def test_sequence_packed_layers_receive_only_valid_tokens(monkeypatch):
     assert observed == [(11, encoder.d_model)]
 
 
-def test_sequence_packed_varlen_dispatch_contract(monkeypatch):
-    cfg = TransformerEncoderConfig(d_model=32, n_heads=2, self_attention_model="no_pos", qkv_bias=False)
-    attention = MultiHeadAttention(cfg)
-    recorded = {}
-
-    def fake_flash(q, k, v, cu_q, cu_k, max_q, max_k, **kwargs):
-        recorded.update(q=q, k=k, v=v, cu_q=cu_q, cu_k=cu_k, max_q=max_q, max_k=max_k, kwargs=kwargs)
-        return v
-
-    monkeypatch.setattr(
-        transformer_encoder_utils_module,
-        "_select_flash_attention_varlen",
-        lambda q, *, static_eligible: fake_flash,
-    )
-    lengths = torch.tensor([3, 2])
-    cu_seqlens = torch.tensor([0, 3, 5], dtype=torch.int32)
-
-    output = attention.forward_sequence_packed(
-        torch.randn(5, 32),
-        lengths=lengths,
-        cu_seqlens=cu_seqlens,
-        max_seqlen=3,
-        causal=True,
-        sequence_offsets=(0, 3, 5),
-    )
-
-    assert output.shape == (5, 32)
-    for name in ("q", "k", "v"):
-        assert recorded[name].shape == (5, 2, 16)
-        assert recorded[name].is_contiguous()
-    assert recorded["cu_q"] is recorded["cu_k"] is cu_seqlens
-    assert recorded["cu_q"].dtype == torch.int32 and recorded["cu_q"].is_contiguous()
-    assert recorded["max_q"] == recorded["max_k"] == 3
-    assert recorded["kwargs"] == {"dropout_p": 0.0, "softmax_scale": None, "causal": True}
-    assert attention._last_sequence_packed_provider == "external"
-
-
 def test_sequence_packed_flash_device_probe_is_cached(monkeypatch):
     provider = object()
     capability_probes = []
@@ -430,8 +580,12 @@ def test_sequence_packed_flash_device_probe_is_cached(monkeypatch):
     monkeypatch.setattr(transformer_encoder_utils_module, "_get_flash_attention_varlen", get_provider)
     transformer_encoder_utils_module._get_flash_attention_varlen_for_device.cache_clear()
     try:
-        assert transformer_encoder_utils_module._can_use_flash_attention_varlen_layout(tensor, head_dim=16)
-        assert transformer_encoder_utils_module._can_use_flash_attention_varlen_layout(tensor, head_dim=16)
+        assert (
+            transformer_encoder_utils_module._select_flash_attention_varlen(tensor, static_eligible=True) is provider
+        )
+        assert (
+            transformer_encoder_utils_module._select_flash_attention_varlen(tensor, static_eligible=True) is provider
+        )
         assert capability_probes == [torch.device("cuda:0")]
         assert provider_probes == [None]
     finally:
@@ -490,9 +644,44 @@ def test_sequence_packed_supports_activation_checkpoint_wrapped_layers():
     assert set(encoder.state_dict()) == state_keys
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="FlexAttention backward requires CUDA")
+@pytest.mark.parametrize("position", ["rope", "rel_pos"])
+@pytest.mark.gpu
+def test_sequence_packed_checkpoint_wrapped_causal_layers_match_unwrapped_fp32(position):
+    torch.manual_seed(0)
+    encoder = _make_encoder(position=position, attention="causal").cuda().train()
+    padded_encoder = copy.deepcopy(encoder)
+    wrapped = copy.deepcopy(encoder)
+    for idx, layer in enumerate(wrapped.layers):
+        wrapped.layers[idx] = checkpoint_wrapper(layer)
+    inputs = torch.randn(3, 8, 12, device="cuda")
+    lengths = torch.tensor([12, 3, 7], device="cuda")
+
+    padded, output_lengths = padded_encoder(inputs, lengths)
+    valid = torch.arange(padded.shape[-1], device="cuda")[None, :] < output_lengths[:, None]
+    padded = padded.transpose(1, 2)[valid]
+    # a fixed projection: the final LayerNorm makes a loss like the mean square nearly constant
+    projection = torch.randn_like(padded)
+    (padded * projection).sum().backward()
+    outputs, gradients = [], []
+    for model in (encoder, wrapped):
+        packed = model.forward_sequence_packed(inputs, lengths)
+        (packed.data * projection).sum().backward()
+        outputs.append(packed.data)
+        gradients.append([parameter.grad for parameter in model.parameters()])
+
+    torch.testing.assert_close(outputs[0], padded, rtol=1e-5, atol=1e-5)
+    for grad, padded_parameter in zip(gradients[0], padded_encoder.parameters()):
+        torch.testing.assert_close(grad, padded_parameter.grad, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(outputs[1], outputs[0])
+    for wrapped_grad, grad in zip(gradients[1], gradients[0]):
+        torch.testing.assert_close(wrapped_grad, grad)
+
+
 @requires_cuda_varlen_flash_attention
 @pytest.mark.gpu
-def test_sequence_packed_thd_cuda_matches_padded_outputs_and_gradients():
+def test_sequence_packed_thd_cuda_matches_padded_outputs_and_gradients(monkeypatch):
+    flash_calls = _record_flash_attention(monkeypatch)
     torch.manual_seed(0)
     padded_encoder = _make_encoder(position="rope", qk_norm=True).to(device="cuda", dtype=torch.bfloat16).train()
     packed_encoder = copy.deepcopy(padded_encoder)
@@ -523,8 +712,7 @@ def test_sequence_packed_thd_cuda_matches_padded_outputs_and_gradients():
             rtol=3e-2,
             atol=3e-2,
         )
-    assert packed_encoder.layers[0].attn._last_sequence_packed_backend == "flash_attention_varlen"
-    assert packed_encoder.layers[0].attn._last_sequence_packed_provider in {"aten", "external"}
+    assert flash_calls
     assert packed.data.shape == (int(lengths.sum()), packed_encoder.d_model)
 
 
@@ -539,7 +727,8 @@ def test_sequence_packed_thd_cuda_matches_padded_outputs_and_gradients():
     ],
 )
 @pytest.mark.gpu
-def test_sequence_packed_cuda_fast_path_matrix(dtype, position, attention, qk_norm, rotary_fraction):
+def test_sequence_packed_cuda_fast_path_matrix(dtype, position, attention, qk_norm, rotary_fraction, monkeypatch):
+    flash_calls = _record_flash_attention(monkeypatch)
     torch.manual_seed(0)
     encoder = _make_encoder(
         position=position,
@@ -557,8 +746,79 @@ def test_sequence_packed_cuda_fast_path_matrix(dtype, position, attention, qk_no
     restored = unpack_encoder_output(packed, total_length=padded.shape[-1])
     valid = torch.arange(padded.shape[-1], device="cuda")[None, :] < output_lengths[:, None]
     torch.testing.assert_close(restored[valid], padded.transpose(1, 2)[valid], rtol=3e-2, atol=3e-2)
-    assert encoder.layers[0].attn._last_sequence_packed_backend == "flash_attention_varlen"
-    assert encoder.layers[0].attn._last_sequence_packed_provider in {"aten", "external"}
+    # causal attention runs by FlashAttention's causal flag
+    assert flash_calls and all(call["causal"] == (attention == "causal") for call in flash_calls)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA FlexAttention")
+@pytest.mark.parametrize("config", ["causal_tail", "sliding_window", "chunked_limited"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.gpu
+def test_sequence_packed_cuda_restricted_attention_half_precision(config, dtype):
+    torch.manual_seed(0)
+    encoder = _make_restricted_encoder(config, position="rope").to(device="cuda", dtype=dtype)
+    inputs = torch.randn(3, 12, 32, device="cuda", dtype=dtype)
+    lengths = torch.tensor([12, 0, 9], device="cuda")
+
+    with torch.no_grad():
+        padded, output_lengths = encoder(inputs, lengths, bypass_pre_encode=True)
+        packed = encoder.forward_sequence_packed(inputs, lengths, bypass_pre_encode=True)
+
+    restored = unpack_encoder_output(packed, total_length=padded.shape[-1])
+    valid = torch.arange(padded.shape[-1], device="cuda")[None, :] < output_lengths[:, None]
+    torch.testing.assert_close(restored[valid], padded.transpose(1, 2)[valid], rtol=3e-2, atol=3e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA FlexAttention")
+@pytest.mark.parametrize("config", ["causal_tail", "chunked_limited"])
+@pytest.mark.parametrize("position", ["rope", "rel_pos"])
+@pytest.mark.gpu
+def test_sequence_packed_cuda_restricted_attention_bf16_autocast_training(config, position):
+    """The training precision: fp32 weights under bf16 autocast, outputs and gradients against the padded forward."""
+    torch.manual_seed(0)
+    padded_encoder = _make_restricted_encoder(config, position=position).cuda().train()
+    packed_encoder = copy.deepcopy(padded_encoder)
+    padded_input = torch.randn(2, 10, 32, device="cuda", requires_grad=True)
+    packed_input = padded_input.detach().clone().requires_grad_()
+    lengths = torch.tensor([10, 7], device="cuda")
+    valid = torch.arange(10, device="cuda")[None, :] < lengths[:, None]
+    projection = torch.randn(int(lengths.sum()), 32, device="cuda")
+
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        padded, _ = padded_encoder(padded_input, lengths, bypass_pre_encode=True)
+        packed = packed_encoder.forward_sequence_packed(packed_input, lengths, bypass_pre_encode=True)
+    (padded.transpose(1, 2)[valid].float() * projection).sum().backward()
+    (packed.data.float() * projection).sum().backward()
+
+    torch.testing.assert_close(packed.data.float(), padded.transpose(1, 2)[valid].float(), rtol=5e-2, atol=5e-2)
+    torch.testing.assert_close(packed_input.grad[valid], padded_input.grad[valid], rtol=5e-2, atol=5e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA FlexAttention")
+@pytest.mark.parametrize("config", ["causal_tail", "sliding_window", "chunked_limited"])
+@pytest.mark.parametrize("position", ["rope", "rel_pos"])
+@pytest.mark.gpu
+def test_sequence_packed_cuda_restricted_attention_gradients_match_padded(config, position):
+    torch.manual_seed(0)
+    padded_encoder = _make_restricted_encoder(config, position=position).cuda().train()
+    packed_encoder = copy.deepcopy(padded_encoder)
+    padded_input = torch.randn(2, 10, 32, device="cuda", requires_grad=True)
+    packed_input = padded_input.detach().clone().requires_grad_()
+    lengths = torch.tensor([10, 7], device="cuda")
+
+    padded, _ = padded_encoder(padded_input, lengths, bypass_pre_encode=True)
+    packed = packed_encoder.forward_sequence_packed(packed_input, lengths, bypass_pre_encode=True)
+    valid = torch.arange(10, device="cuda")[None, :] < lengths[:, None]
+    projection = torch.randn_like(packed.data)
+    (padded.transpose(1, 2)[valid] * projection).sum().backward()
+    (packed.data * projection).sum().backward()
+
+    torch.testing.assert_close(packed.data, padded.transpose(1, 2)[valid], rtol=2e-4, atol=2e-5)
+    torch.testing.assert_close(packed_input.grad[valid], padded_input.grad[valid], rtol=2e-4, atol=2e-5)
+    for name, parameter in packed_encoder.named_parameters():
+        torch.testing.assert_close(
+            parameter.grad, dict(padded_encoder.named_parameters())[name].grad, rtol=2e-4, atol=2e-5
+        )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA FlexAttention")
@@ -582,12 +842,12 @@ def test_sequence_packed_cuda_fp32_relative_position_fallback_gradients():
         packed_grad = dict(packed_encoder.named_parameters())[f"layers.0.attn.{suffix}"].grad
         padded_grad = dict(padded_encoder.named_parameters())[f"layers.0.attn.{suffix}"].grad
         torch.testing.assert_close(packed_grad, padded_grad, rtol=2e-4, atol=2e-5)
-    assert packed_encoder.layers[0].attn._last_sequence_packed_backend == "flex_attention_reference"
 
 
 @requires_cuda_varlen_flash_attention
 @pytest.mark.gpu
-def test_sequence_packed_reduces_forward_backward_peak_memory_for_uneven_batch():
+def test_sequence_packed_reduces_forward_backward_peak_memory_for_uneven_batch(monkeypatch):
+    flash_calls = _record_flash_attention(monkeypatch)
     torch.manual_seed(0)
     encoder = TransformerEncoder(
         feat_in=64,
@@ -630,8 +890,7 @@ def test_sequence_packed_reduces_forward_backward_peak_memory_for_uneven_batch()
     padded_peak = run(sequence_packed=False, measure=True)
     packed_peak = run(sequence_packed=True, measure=True)
 
-    assert encoder.layers[0].attn._last_sequence_packed_backend == "flash_attention_varlen"
-    assert encoder.layers[0].attn._last_sequence_packed_provider in {"aten", "external"}
+    assert flash_calls
     assert packed_peak < padded_peak * 0.7, (
         f"Expected native THD to materially reduce peak activation memory; "
         f"padded={padded_peak:,} bytes, packed={packed_peak:,} bytes."

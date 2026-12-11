@@ -856,6 +856,9 @@ class TestPackedConformerEncoder:
         finally:
             encoder.reset_registry()
             encoder.set_access_enabled(access_enabled=False, guid=guid)
+            # the access configuration is global: later tests must not see this capture
+            encoder.access_cfg.pop("interctc")
+            encoder.access_cfg["detach"] = False
             encoder.interctc_capture_at_layers = None
 
     @pytest.mark.unit

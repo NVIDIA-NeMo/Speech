@@ -770,6 +770,33 @@ class TestSequencePackedInterCTC:
         assert empty.data.shape == (0, len(PACKED_VOCABULARY) + 1) and empty.lengths.tolist() == []
 
     @pytest.mark.unit
+    def test_decoder_forward_packed_refuses_a_subclass_that_overrides_only_forward(self):
+        class ScaledDecoder(ConvASRDecoder):
+            def forward(self, encoder_output):
+                return super().forward(encoder_output=3 * encoder_output)
+
+        class ScaledPackedDecoder(ScaledDecoder):
+            def forward_packed(self, encoder_output):
+                scaled = PackedEncoderActivations.from_validated(
+                    3 * encoder_output.data,
+                    encoder_output.lengths,
+                    encoder_output.cu_seqlens,
+                    encoder_output.max_seqlen,
+                )
+                return super().forward_packed(scaled)
+
+        states = torch.randn(2, 5, 32)
+        lengths = torch.tensor([5, 2])
+        packed = pack_encoder_output(states, lengths)
+        with pytest.raises(NotImplementedError, match="ScaledDecoder overrides forward but not forward_packed"):
+            ScaledDecoder(feat_in=32, num_classes=4).forward_packed(packed)
+        decoder = ScaledPackedDecoder(feat_in=32, num_classes=4)
+        valid = torch.arange(5)[None, :] < lengths[:, None]
+        torch.testing.assert_close(
+            decoder.forward_packed(packed).data, decoder(encoder_output=states.transpose(1, 2))[valid]
+        )
+
+    @pytest.mark.unit
     @pytest.mark.parametrize("enabled", [True, False])
     def test_decoder_forward_packed_applies_adapters(self, enabled):
         """Adapters act on the last axis: the packed head applies the enabled ones as the padded forward does."""

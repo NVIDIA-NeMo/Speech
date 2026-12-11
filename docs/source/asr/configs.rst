@@ -932,7 +932,8 @@ Note that the final-layer CTC loss weight is automatically computed to normalize
 all weight to 1 (0.6 in the example above).
 
 InterCTC also works when the Conformer encoder runs without padding, through ``forward_sequence_packed``.
-The models' own ``training_step`` runs the padded encoder; a step that runs the packed encoder looks like this:
+The models' own ``training_step`` runs the padded encoder; a step that runs the packed encoder looks like this,
+with ``features`` and ``feature_lengths`` from the preprocessor:
 
 .. code-block:: python
 
@@ -950,9 +951,8 @@ Requirements and limits of the packed form:
 
 * The CTC decoder and the loss need a ``forward_packed`` method. ``ConvASRDecoder`` and ``CTCLoss`` have one;
   ``TransformerCTCDecoder`` has one for the Conv-only head without upsampling and raises otherwise.
-* With ``compute_wer=True`` the WER of an intermediate layer is decoded from its best label per frame.
-  The ``greedy`` and ``greedy_batch`` decoding strategies accept that, unless they preserve alignments or confidences
-  or score with a fusion model (n-gram LM, boosting tree);
+* ``compute_wer=True`` needs the ``greedy`` or ``greedy_batch`` decoding strategy
+  without preserved alignments, confidences or a fusion model (n-gram LM, boosting tree);
   those options and the beam search strategies raise ``NotImplementedError``.
 * An enabled adapter on the CTC decoder whose strategy has ``l2_lambda`` above zero
   raises ``NotImplementedError`` in training mode.

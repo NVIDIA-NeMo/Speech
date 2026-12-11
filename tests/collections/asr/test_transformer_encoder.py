@@ -22,6 +22,7 @@ import torch
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 
 from nemo.collections.asr.models.configs import CacheAwareStreamingConfig
+from nemo.collections.asr.modules import transformer_encoder_utils as transformer_encoder_utils_module
 from nemo.collections.asr.modules.transformer.transformer_modules import GatedPositionWiseFF
 from nemo.collections.asr.modules.transformer_encoder import (
     FeatureStacking,
@@ -30,6 +31,7 @@ from nemo.collections.asr.modules.transformer_encoder import (
     TransformerEncoder,
     TransformerEncoderConfig,
     _make_chunked_limited_mod,
+    _make_padding_mod,
     _make_sliding_window_mod,
 )
 from nemo.collections.asr.parts.mixins.streaming import StreamingEncoder
@@ -829,6 +831,10 @@ class TestTransformerEncoder:
             causal_tail_block_size=causal_tail_block_size,
         )
         mask_mod = model._build_mask_mod(torch.tensor(lengths, dtype=torch.int64))
+        if causal_tail_len == 0:
+            # None: each query attends to its whole utterance, only padding is masked
+            assert mask_mod is None
+            mask_mod = _make_padding_mod(torch.tensor(lengths, dtype=torch.int64))
 
         actual = mask_mod(
             torch.tensor(batch_idx),
@@ -1377,7 +1383,9 @@ class TestSelfAttentionModel:
         def allowed(mod, q, kv):
             return bool(mod(torch.tensor(0), torch.tensor(0), torch.tensor(q), torch.tensor(kv)))
 
-        full_mod = full._build_mask_mod(length)
+        # None: each query attends to its whole utterance, only padding is masked
+        assert full._build_mask_mod(length) is None
+        full_mod = _make_padding_mod(length)
         causal_mod = causal._build_mask_mod(length)
         # Full: any valid (non-pad) key is attendable, including future keys.
         assert allowed(full_mod, 1, 3)
@@ -1387,6 +1395,95 @@ class TestSelfAttentionModel:
         # Causal: future keys are masked, past/present allowed.
         assert allowed(causal_mod, 3, 1)
         assert not allowed(causal_mod, 1, 3)
+
+
+@pytest.mark.skipif(not TRITON_AVAILABLE, reason="the rel_pos kernel needs Triton")
+class TestRelPosTritonKernel:
+    """rel_pos attention over a padding-only mask runs the Triton kernel on CUDA, with FlexAttention's results."""
+
+    @staticmethod
+    def _spy(monkeypatch):
+        calls = []
+        kernel_attention = transformer_encoder_utils_module._rel_pos_kernel_attention
+
+        def spy(*args, **kwargs):
+            calls.append(kwargs["max_seqlen"])
+            return kernel_attention(*args, **kwargs)
+
+        monkeypatch.setattr(transformer_encoder_utils_module, "_rel_pos_kernel_attention", spy)
+        return calls
+
+    @staticmethod
+    def _outputs_and_gradients(model, x, lengths, autocast, **kwargs):
+        """Valid outputs and parameter gradients of a fixed random projection loss, as float32."""
+        model.zero_grad()
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
+            out, out_lengths = model(audio_signal=x, length=lengths, **kwargs)
+        valid = torch.arange(out.shape[-1], device="cuda")[None, :] < out_lengths[:, None]
+        valid_out = out.transpose(1, 2)[valid].float()
+        projection = torch.randn(valid_out.shape, generator=torch.Generator().manual_seed(1)).cuda()
+        (valid_out * projection).sum().backward()
+        return [valid_out.detach()] + [p.grad.float() for p in model.parameters() if p.grad is not None]
+
+    @pytest.mark.run_only_on('GPU')
+    @pytest.mark.gpu
+    @pytest.mark.parametrize(
+        "qk_norm, autocast, tolerance", [(False, False, 1e-4), (True, False, 1e-4), (False, True, 5e-2)]
+    )
+    def test_padded_kernel_matches_flex_attention(self, monkeypatch, qk_norm, autocast, tolerance):
+        torch.manual_seed(0)
+        model = TransformerEncoder(
+            feat_in=16, d_model=64, n_heads=4, n_layers=2, drop_rate=0.0, qkv_bias=True, qk_norm=qk_norm
+        ).cuda()
+        with torch.no_grad():
+            for layer in model.layers:
+                layer.attn.pos_bias_u.normal_()
+                layer.attn.pos_bias_v.normal_()
+        x = torch.randn(3, 16, 90, device="cuda")
+        lengths = torch.tensor([90, 61, 17], device="cuda")
+        calls = self._spy(monkeypatch)
+
+        kernel = self._outputs_and_gradients(model, x, lengths, autocast)
+        assert calls == [23, 23]
+        monkeypatch.setattr(transformer_encoder_utils_module, "_can_use_rel_pos_kernel", lambda x: False)
+        flex = self._outputs_and_gradients(model, x, lengths, autocast)
+        assert calls == [23, 23]
+        for kernel_tensor, flex_tensor in zip(kernel, flex):
+            scale = flex_tensor.abs().max().clamp(min=1.0)
+            torch.testing.assert_close(kernel_tensor / scale, flex_tensor / scale, rtol=0.0, atol=tolerance)
+
+    @pytest.mark.run_only_on('GPU')
+    @pytest.mark.gpu
+    def test_length_beyond_input_counts_as_full(self, monkeypatch):
+        torch.manual_seed(0)
+        model = TransformerEncoder(feat_in=16, d_model=64, n_heads=4, n_layers=1, drop_rate=0.0).cuda()
+        x = torch.randn(3, 20, 64, device="cuda")
+        lengths = torch.tensor([25, 20, 7], device="cuda")
+        calls = self._spy(monkeypatch)
+        kernel = self._outputs_and_gradients(model, x, lengths, False, bypass_pre_encode=True)
+        assert calls == [20]
+        monkeypatch.setattr(transformer_encoder_utils_module, "_can_use_rel_pos_kernel", lambda x: False)
+        flex = self._outputs_and_gradients(model, x, lengths, False, bypass_pre_encode=True)
+        for kernel_tensor, flex_tensor in zip(kernel, flex):
+            torch.testing.assert_close(kernel_tensor, flex_tensor, rtol=1e-4, atol=1e-4)
+
+    @pytest.mark.run_only_on('GPU')
+    @pytest.mark.gpu
+    @pytest.mark.parametrize(
+        "encoder_class, kwargs, uses_kernel",
+        [
+            (TransformerEncoder, {"attn_mode": "causal"}, False),
+            (TransformerEncoder, {"causal_tail_len": 3}, False),
+            (StreamingTransformerEncoder, {"att_context_size": [4, 0]}, False),
+            (StreamingTransformerEncoder, {"att_context_size": [-1, -1]}, True),
+        ],
+    )
+    def test_kernel_only_for_padding_only_mask(self, monkeypatch, encoder_class, kwargs, uses_kernel):
+        model = encoder_class(feat_in=16, d_model=64, n_heads=4, n_layers=1, **kwargs).cuda()
+        calls = self._spy(monkeypatch)
+        with torch.no_grad():
+            model(audio_signal=torch.randn(2, 16, 40, device="cuda"), length=torch.tensor([40, 30], device="cuda"))
+        assert bool(calls) == uses_kernel
 
 
 class TestSlidingWindowMod:

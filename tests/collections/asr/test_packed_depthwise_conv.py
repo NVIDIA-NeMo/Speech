@@ -28,9 +28,9 @@ requires_kernel = pytest.mark.skipif(
     not (torch.cuda.is_available() and TRITON_AVAILABLE), reason="requires CUDA and Triton"
 )
 
-# (kernel size, left padding, channels): a short kernel with an odd channel count, a causal kernel,
-# and a channel count below a block; the Conformer's 32 taps compile for most of a minute, so one test runs them
-SHAPES = [(5, 2, 44), (4, 3, 16), (8, 3, 6)]
+# (kernel size, left padding, channels): an odd kernel, a causal kernel, a few channels, more than one channel block;
+# short kernels only: 32 taps compile for about 40 s, so the production batch test alone runs them
+SHAPES = [(5, 2, 44), (4, 3, 16), (8, 3, 6), (5, 2, 300)]
 LENGTHS = [37, 0, 1, 64, 5, 100, 33]
 
 

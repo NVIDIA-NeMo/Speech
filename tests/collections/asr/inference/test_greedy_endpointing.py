@@ -161,6 +161,31 @@ class TestGreedyEndpointing:
             assert eou_detected_at == 5
 
     @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "timesteps, expected",
+        [
+            # two large gaps, 7 - 1 - 1 = 5 and 14 - 8 - 1 = 5: the rightmost one decides, 8 + 1 + 4 // 2 = 11
+            ([0, 1, 7, 8, 14, 15], (True, 11)),
+            # a gap of exactly stop_history_eou (4) frames is not an end of utterance
+            ([9, 14, 15], (False, -1)),
+            # trailing silence 16 - 9 - 1 = 6 > 4 wins over the earlier gap: 9 + 1 + 4 // 2 = 12
+            ([0, 8, 9], (True, 12)),
+            # the only large gap is between the first two tokens, 14 - 3 - 1 = 10: 3 + 1 + 4 // 2 = 6
+            ([3, 14, 15], (True, 6)),
+        ],
+    )
+    @pytest.mark.parametrize("as_tensor", [False, True])
+    def test_detect_eou_given_timestamps_on_lists_and_tensors(self, timesteps, expected, as_tensor):
+        endpointing = RNNTGreedyEndpointing(
+            vocabulary=["a", "b", "c"], ms_per_timestep=20, stop_history_eou=80, residue_tokens_at_end=0
+        )
+        tokens = [0] * len(timesteps)
+        if as_tensor:
+            timesteps, tokens = torch.tensor(timesteps), torch.tensor(tokens)
+
+        assert endpointing.detect_eou_given_timestamps(timesteps, tokens, alignment_length=16) == expected
+
+    @pytest.mark.unit
     def test_rnnt_vad_endpointing_disabled(self):
         rnnt_endpointing = RNNTGreedyEndpointing(
             vocabulary=["a", "b", "c"],

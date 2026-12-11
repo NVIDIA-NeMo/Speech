@@ -38,9 +38,9 @@ from nemo.collections.asr.inference.streaming.text.text_processing import Stream
 from nemo.collections.asr.inference.utils.bpe_decoder import BPEDecoder
 from nemo.collections.asr.inference.utils.context_manager import CacheAwareContextManager
 from nemo.collections.asr.inference.utils.pipeline_utils import (
+    TokenTextTable,
     check_existance_of_required_attributes,
     get_leading_punctuation_regex_pattern,
-    ids_to_text_without_stripping,
 )
 from nemo.collections.asr.inference.utils.progressbar import ProgressBar
 from nemo.collections.asr.inference.utils.text_segment import TextSegment
@@ -327,14 +327,16 @@ class BasePipeline(PipelineInterface):
             tokenizer (TokenizerSpec): Used to convert tokens into text
             leading_regex_pattern (str): Regex pattern for the punctuation marks.
         """
-        word_separator = self.get_sep()
+        token_text_table = getattr(self, '_token_text_table', None)
+        if token_text_table is None or token_text_table.tokenizer is not tokenizer:
+            token_text_table = self._token_text_table = TokenTextTable(tokenizer, self.get_sep())
         for request in requests:
             state = self.get_state(request.stream_id)
             # state tokens represent all tokens accumulated since the EOU
             # incomplete segment tokens are the remaining tokens on the right side of the buffer after EOU
             all_tokens = state.tokens + state.incomplete_segment_tokens
             if len(all_tokens) > 0:
-                pt_string = ids_to_text_without_stripping(all_tokens, tokenizer, word_separator)
+                pt_string = token_text_table.ids_to_text(all_tokens)
                 if leading_regex_pattern:
                     pt_string = re.sub(leading_regex_pattern, r'\1', pt_string)
                 state.partial_transcript = pt_string
@@ -343,7 +345,7 @@ class BasePipeline(PipelineInterface):
 
             current_step_tokens = state.current_step_tokens
             if len(current_step_tokens) > 0:
-                step_transcript = ids_to_text_without_stripping(current_step_tokens, tokenizer, word_separator)
+                step_transcript = token_text_table.ids_to_text(current_step_tokens)
                 state.current_step_transcript = step_transcript
             else:
                 state.current_step_transcript = ""

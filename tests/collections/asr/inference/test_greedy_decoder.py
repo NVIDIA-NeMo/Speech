@@ -134,6 +134,28 @@ class TestRNNTGreedyDecoder:
         assert output["tokens"] == [0, 1, 2, 3]
         assert output["confidences"] == [0.0, 0.0, 0.0, 0.0]
 
+    @pytest.mark.unit
+    def test_call_on_lists_returns_the_part_after_the_offset(self):
+        """A hypothesis given as lists yields the tokens after `offset`, each placed at its frame of the chunk."""
+        decoder = RNNTGreedyDecoder(["a", "b", "c", "d"])
+        timestamps, tokens = [0, 3, 6, 9], [1, 2, 3, 0]
+
+        output, cur_labels, new_offset = decoder(
+            global_timestamps=timestamps,
+            tokens=tokens,
+            length=4,
+            offset=2,
+            confidences=torch.tensor([0.125, 0.25, 0.5, 0.75]),
+        )
+
+        assert (output["tokens"], output["timesteps"], output["confidences"]) == ([3, 0], [6, 9], [0.5, 0.75])
+        assert (output["last_token"], output["last_token_idx"]) == (0, 9)
+        assert cur_labels == [4, 0, 3, 4]
+        assert new_offset == 4
+        # the output is the caller's to change
+        output["timesteps"][0] = -1
+        assert timestamps == [0, 3, 6, 9]
+
 
 class TestClippedRNNTGreedyDecoder:
 
@@ -209,3 +231,56 @@ class TestClippedRNNTGreedyDecoder:
 
         assert clipped_output["tokens"] == [0, 1, 2, 3]
         assert clipped_output["confidences"] == [0.0, 0.0, 0.0, 0.0]
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "eou, expected_tokens, expected_timesteps, expected_confidences, expected_tail, expected_end",
+        [
+            # no end of utterance: the clip range [2, 6) of local timesteps keeps the tokens at 2 and 3, not the one at 6
+            ((False, -1), [2, 3], [12, 13], [0.25, 0.125], [2, 0, 1], 6),
+            # end of utterance at local frame 8 extends the range to [2, 8), which also takes the tokens at 6 and 7
+            ((True, 8), [2, 3, 2, 0], [12, 13, 16, 17], [0.25, 0.125, 0.375, 0.75], [1], 8),
+        ],
+    )
+    def test_clip_on_local_timesteps_with_an_endpointer(
+        self, eou, expected_tokens, expected_timesteps, expected_confidences, expected_tail, expected_end
+    ):
+        """Tokens are clipped on timesteps local to the buffer and returned with global timesteps."""
+        endpointer = _RecordingEndpointer(eou)
+        decoder = ClippedRNNTGreedyDecoder(vocabulary=["a", "b", "c", "d"], tokens_per_frame=4, endpointer=endpointer)
+
+        clipped_output, tail_output, is_eou, start_idx, end_idx = decoder(
+            global_timesteps=torch.tensor([10, 12, 13, 16, 17, 19]),
+            tokens=torch.tensor([1, 2, 3, 2, 0, 1]),
+            clip_start=2,
+            clip_end=6,
+            alignment_length=10,
+            is_start=False,
+            return_tail_result=True,
+            timestamp_offset=10,
+            confidences=[0.5, 0.25, 0.125, 0.375, 0.75, 0.875],
+        )
+
+        # the endpointer sees the tokens from the start of the range on, with local timesteps
+        assert endpointer.seen == ([2, 3, 6, 7, 9], [2, 3, 2, 0, 1], 10)
+        assert clipped_output["tokens"] == expected_tokens
+        assert clipped_output["timesteps"] == expected_timesteps
+        assert clipped_output["confidences"] == expected_confidences
+        assert (clipped_output["last_token"], clipped_output["last_token_idx"]) == (
+            expected_tokens[-1],
+            expected_timesteps[-1],
+        )
+        assert tail_output["tokens"] == expected_tail
+        assert (is_eou, start_idx, end_idx) == (eou[0], 2, expected_end)
+
+
+class _RecordingEndpointer:
+    """Endpointer stub that returns a fixed decision and records what it was asked about."""
+
+    def __init__(self, decision):
+        self.decision = decision
+        self.seen = None
+
+    def detect_eou_given_timestamps(self, timesteps, tokens, alignment_length, stop_history_eou=None):
+        self.seen = (list(timesteps), list(tokens), alignment_length)
+        return self.decision

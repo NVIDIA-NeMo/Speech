@@ -113,13 +113,13 @@ class GreedyEndpointing:
 
     def detect_eou_given_timestamps(
         self,
-        timesteps: torch.Tensor,
-        tokens: torch.Tensor,
+        timesteps: torch.Tensor | list,
+        tokens: torch.Tensor | list[int],
         alignment_length: int,
         stop_history_eou: int | None = None,
     ) -> tuple[bool, int]:
         """
-        Detect end of utterance (EOU) given timestamps and tokens using tensor operations.
+        Detect end of utterance (EOU) given timestamps and tokens.
         Args:
             timesteps (torch.Tensor): timestamps of the tokens
             tokens (torch.Tensor): tokens
@@ -146,26 +146,21 @@ class GreedyEndpointing:
         if self.residue_tokens_at_end > 0:
             alignment_length = max(0, alignment_length - self.residue_tokens_at_end)
 
+        if isinstance(timesteps, torch.Tensor):
+            timesteps = timesteps.tolist()
+
         # Check trailing silence at the end
-        last_timestamp = timesteps[-1].item()
+        last_timestamp = timesteps[-1]
         trailing_silence = max(0, alignment_length - last_timestamp - 1)
         if trailing_silence > stop_history_eou:
             eou_detected = True
             eou_detected_at = last_timestamp + 1 + stop_history_eou // 2
             return eou_detected, eou_detected_at
 
-        # Check gaps between consecutive non-silent tokens
-        if len(timesteps) > 1:
-            gaps = timesteps[1:] - timesteps[:-1] - 1
-            large_gap_mask = gaps > stop_history_eou
-            if large_gap_mask.any():
-                # Get the last (rightmost) large gap index for backwards compatibility
-                large_gap_indices = torch.where(large_gap_mask)[0]
-                gap_idx = large_gap_indices[-1].item()
-
-                eou_detected = True
-                eou_detected_at = timesteps[gap_idx].item() + 1 + stop_history_eou // 2
-                return eou_detected, eou_detected_at
+        # Check gaps between consecutive non-silent tokens, the last (rightmost) large gap wins
+        for i in range(len(timesteps) - 1, 0, -1):
+            if timesteps[i] - timesteps[i - 1] - 1 > stop_history_eou:
+                return True, timesteps[i - 1] + 1 + stop_history_eou // 2
         return eou_detected, eou_detected_at
 
     def detect_eou_vad(

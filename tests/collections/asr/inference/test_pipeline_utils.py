@@ -28,6 +28,8 @@ from nemo.collections.asr.inference.utils.pipeline_utils import (
     filter_tokens_from_greedy_output,
     get_leading_punctuation_regex_pattern,
     get_repeated_punctuation_regex_pattern,
+    roll_right_and_fill,
+    update_punctuation_and_language_tokens_timestamps,
 )
 
 BLANK_ID = 1024
@@ -268,3 +270,78 @@ class TestIncompleteLangTagPattern:
     def test_fullmatch_identifies_a_word_that_is_only_a_fragment(self, word, is_fragment):
         """The word-granularity path drops the whole word; the segment path substrings it out."""
         assert bool(INCOMPLETE_LANG_TAG.fullmatch(word)) is is_fragment
+
+
+# token IDs for the timestamp tests: 5, 6, 7 are word pieces, 1 is the lone "▁", 20 and 21 punctuation, 30 a language tag
+UNDERSCORE = 1
+TOKENS_TO_MOVE = {20, 21, 30}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "tokens, timestamps, expected",
+    [
+        ([5, 20, 6, 21], [3, 9, 12, 20], [3, 3, 12, 12]),
+        # "▁" in front of a punctuation mark moves with it
+        ([5, 1, 20, 6], [2, 7, 8, 11], [2, 2, 2, 11]),
+        # "▁" after a punctuation mark belongs to the next word and stays
+        ([5, 20, 1, 6], [2, 7, 8, 11], [2, 2, 8, 11]),
+        # "▁" alone between two words is not moved
+        ([5, 1, 6], [2, 7, 9], [2, 7, 9]),
+        # nothing in front of the mark: it moves to frame 0
+        ([20, 5], [4, 6], [0, 6]),
+        # no word to attach to
+        ([1, 20, 30], [4, 5, 6], [4, 5, 6]),
+        ([5, 20, 30, 21, 6, 21], [1, 5, 6, 7, 9, 15], [1, 1, 1, 1, 9, 9]),
+        ([5, 6, 7], [1, 5, 6], [1, 5, 6]),
+    ],
+)
+def test_punctuation_and_language_tokens_take_the_timestamp_of_the_preceding_word(tokens, timestamps, expected):
+    timestamp = torch.tensor(timestamps)
+    updated = update_punctuation_and_language_tokens_timestamps(
+        torch.tensor(tokens), timestamp, TOKENS_TO_MOVE, UNDERSCORE
+    )
+    assert updated.tolist() == expected
+    assert timestamp.tolist() == timestamps
+
+
+@pytest.mark.unit
+def test_punctuation_timestamps_reject_tokens_and_timestamps_of_different_lengths():
+    with pytest.raises(ValueError):
+        update_punctuation_and_language_tokens_timestamps(
+            torch.tensor([5, 20]), torch.tensor([1, 2, 3]), TOKENS_TO_MOVE, UNDERSCORE
+        )
+
+
+@pytest.mark.unit
+def test_roll_right_and_fill_rolls_each_row_by_its_own_shift_along_the_time_dimension_in_the_middle():
+    # [B=4, T=4, V=2]: row b holds 100*b + 10*t + v
+    x = torch.tensor([[[100 * b + 10 * t + v for v in range(2)] for t in range(4)] for b in range(4)])
+    untouched = x[1].clone()
+    fill = torch.tensor([[-1, -2], [-3, -4], [-5, -6], [-7, -8]])
+    out = roll_right_and_fill(x, torch.tensor([1, 0, 3, 6]), fill, dim=1)
+    assert out[0].tolist() == [[-1, -2], [0, 1], [10, 11], [20, 21]]
+    assert torch.equal(out[1], untouched)
+    assert out[2].tolist() == [[-1, -2], [-3, -4], [-5, -6], [200, 201]]
+    # a shift longer than the row leaves only the fill
+    assert out[3].tolist() == fill.tolist()
+    assert out is x
+
+
+@pytest.mark.unit
+def test_roll_right_and_fill_rolls_along_the_last_dimension_and_keeps_the_dtype_of_the_batch():
+    # [B=2, D=2, T=5]: row b holds 100*b + 10*d + t
+    x = torch.tensor([[[100.0 * b + 10 * d + t for t in range(5)] for d in range(2)] for b in range(2)]).half()
+    fill = torch.tensor([[-1.0, -2.0, -3.0, -4.0, -5.0], [-6.0, -7.0, -8.0, -9.0, -10.0]])
+    out = roll_right_and_fill(x, torch.tensor([0, 2]), fill, dim=2)
+    assert out.dtype == torch.half
+    assert out[0].tolist() == [[0, 1, 2, 3, 4], [10, 11, 12, 13, 14]]
+    assert out[1].tolist() == [[-1, -2, 100, 101, 102], [-6, -7, 110, 111, 112]]
+
+
+@pytest.mark.unit
+def test_roll_right_and_fill_leaves_a_batch_without_shifts_alone():
+    x = torch.arange(12).reshape(2, 3, 2)
+    expected = x.clone()
+    out = roll_right_and_fill(x, torch.tensor([0, 0]), torch.full((3, 2), -1), dim=1)
+    assert torch.equal(out, expected)

@@ -113,6 +113,68 @@ def test_final_sentinel_for_parked_stream_queues_one_public_terminal_chunk() -> 
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free
 
 
+def test_final_sentinel_queued_during_the_last_segment_ends_the_stream_with_one_public_terminal_chunk() -> None:
+    """A stream whose final sentinel is already queued ends at its segment limit instead of pausing there.
+
+    The codec sender then gets the terminal chunk from the stream's last step, the order the server produces.
+    """
+    scheduler = _mixed_scheduler()
+    free = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
+    sender, _ = _native_sender()
+    adapter = CFGPairingTransferFilter(sender)
+    scheduler.add_request(_chunk(initial=True))
+    final = _chunk()
+    final.resumable = False
+    scheduler.add_request(final)
+    for _ in range(2):
+        step = scheduler.schedule()
+        # Attach the sender for results only: scheduling then needs no receiving connector.
+        scheduler.chunk_transfer_adapter = adapter
+        outputs = scheduler.update_from_output(step, _batch_output(step))
+        scheduler.chunk_transfer_adapter = None
+    assert all(not output.is_segment_finished for output in outputs[0].outputs)
+    queued = [(task["request"].request_id, task["is_finished"]) for task in sender._pending_save_reqs]
+    assert queued[-1] == ("stream", True)
+    assert [finished for _, finished in queued].count(True) == 1
+    assert not scheduler.requests and not scheduler.cfg_pairs and not scheduler._cfg_streams
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free
+
+
+def test_acoustic_tail_limit_ends_the_stream_with_one_public_terminal_chunk_before_the_final_sentinel() -> None:
+    """A stream whose acoustic tail stops at its limit ends there, although the final sentinel has not arrived.
+
+    The codec sender gets no segment end for the tail: the terminal chunk comes from the tail's last step. A stream
+    paused there would send the terminal chunk after a segment end, and the last stage would drop its audio. The
+    final sentinel then arrives late and is dropped.
+    """
+    scheduler = _mixed_scheduler()
+    free = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
+    sender, _ = _native_sender()
+    adapter = CFGPairingTransferFilter(sender)
+    scheduler.add_request(_chunk(initial=True))
+    for tail in (False, True):
+        if tail:
+            scheduler.add_request(_tail())
+            sender._pending_save_reqs.clear()
+        for _ in range(2):
+            step = scheduler.schedule()
+            # Attach the sender for results only: scheduling then needs no receiving connector.
+            scheduler.chunk_transfer_adapter = adapter
+            outputs = scheduler.update_from_output(step, _batch_output(step))
+            scheduler.chunk_transfer_adapter = None
+    assert [(output.request_id, output.is_segment_finished) for output in outputs[0].outputs] == [("stream", False)]
+    assert outputs[0].outputs[0].finish_reason is not None
+    queued = [
+        (task["request"].request_id, task["is_segment_finished"], task["is_finished"])
+        for task in sender._pending_save_reqs
+    ]
+    assert queued == [("stream", False, True)]
+    assert not scheduler.requests and not scheduler.cfg_pairs and not scheduler._cfg_streams
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free
+    scheduler.add_request(_request("stream", prompt=[0], info={}, resumable=False))
+    assert not scheduler.requests and not scheduler._cfg_streams
+
+
 def test_parked_stream_is_not_unfinished_engine_work() -> None:
     """A parked pair waits for input without keeping the engine busy; new text makes it work again."""
     scheduler = _mixed_scheduler()
@@ -526,6 +588,25 @@ def _chunk(
         info.update(speaker_id="eng", use_cfg=True, cfg_scale=2.5, temperature=0.7, top_k=80, max_stream_tokens=12)
     request = _request(request_id, info=info, prompt=None if initial else [0], resumable=True)
     request.max_tokens = request.sampling_params.max_tokens = 2
+    return request
+
+
+def _tail(
+    *,
+    request_id: str = "stream",
+    max_tokens: int = 2,
+) -> OmniRequest:
+    """Build the acoustic tail of a paired stream: an update without text.
+
+    Args:
+        request_id: Public request identity.
+        max_tokens: Frames the tail may generate.
+
+    Returns:
+        The configured tail update.
+    """
+    request = _request(request_id, info={"text_token": []}, prompt=[0], resumable=True)
+    request.max_tokens = request.sampling_params.max_tokens = max_tokens
     return request
 
 

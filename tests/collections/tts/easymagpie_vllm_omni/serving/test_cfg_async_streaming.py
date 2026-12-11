@@ -627,6 +627,51 @@ def test_internal_async_parked_sentinel_flushes_codec_before_retirement(
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free
 
 
+def test_async_acoustic_tail_limit_ends_the_stream_before_the_final_sentinel(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify a stream ends at the limit of its acoustic tail, with its terminal chunk, before the final sentinel.
+
+    Args:
+        monkeypatch: Pytest fixture used to build the async scheduler.
+    """
+    from easymagpie_vllm_omni.cfg_pairing import CFGPairingTransferFilter
+    from test_cfg_streaming import _tail
+    from test_stage_processors import _native_sender
+
+    scheduler = async_scheduler(monkeypatch)
+    free = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
+    _admit(scheduler, _chunk(initial=True))
+    sender, _ = _native_sender()
+    adapter = CFGPairingTransferFilter(sender)
+    for tail in (False, True):
+        if tail:
+            _admit(scheduler, _tail())
+            sender._pending_save_reqs.clear()
+        for _ in range(2):
+            step = scheduler.schedule()
+            # Attach the sender for results only: scheduling then needs no receiving connector.
+            scheduler.chunk_transfer_adapter = adapter
+            outputs = scheduler.update_from_output(step, _batch_output(step))
+            scheduler.chunk_transfer_adapter = None
+    assert [(output.request_id, output.is_segment_finished) for output in outputs[0].outputs] == [("stream", False)]
+    assert outputs[0].outputs[0].finish_reason is not None
+    queued = [
+        (task["request"].request_id, task["is_segment_finished"], task["is_finished"])
+        for task in sender._pending_save_reqs
+        if "_easymagpie_retire_sender" not in task
+    ]
+    assert queued == [("stream", False, True)]
+    assert not scheduler.requests and not scheduler.cfg_pairs and not scheduler._cfg_streams
+    # The text segment paused once; the tail ended the stream without a pause.
+    assert scheduler.cfg_step_stats.segment_pauses == 1 and scheduler.cfg_step_stats.eos_stream_ends == 0
+    # The final sentinel arrives late and is dropped without raising.
+    scheduler.add_request(_request("stream", prompt=[0], info={}, resumable=False))
+    assert "stream" not in scheduler.requests and scheduler._cfg_failure is None
+    cleanup = scheduler.schedule()
+    scheduler.update_from_output(cleanup, _batch_output(cleanup))
+    assert not scheduler._cfg_retiring and not scheduler.deferred_frees
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free
+
+
 @pytest.mark.parametrize("count", [1, 4])
 def test_stream_batches_keep_lookahead_and_every_running_history(
     monkeypatch: pytest.MonkeyPatch,

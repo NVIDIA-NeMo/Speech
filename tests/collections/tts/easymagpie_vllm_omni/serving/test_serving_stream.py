@@ -21,6 +21,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+import torch
 from easymagpie_vllm_omni.serving_adapter import _build_adapter_cls
 from easymagpie_vllm_omni.serving_stream import EasyMagpieInputStream, EasyMagpieStreamingSpeechHandler
 from easymagpie_vllm_omni.tokenizer import EasyMagpieTextTokenizer
@@ -219,10 +220,19 @@ async def test_cfg_input_stream_rejects_text_that_exhausts_the_history_bound() -
 
 
 @pytest.mark.asyncio
-async def test_cfg_input_stream_waits_for_acoustic_tail_before_final_sentinel() -> None:
-    """Verify CFG input stream waits for acoustic tail before final sentinel."""
+@pytest.mark.parametrize("use_cfg", [False, True])
+async def test_input_stream_ends_right_after_the_acoustic_tail(use_cfg: bool) -> None:
+    """Verify the final sentinel follows the acoustic tail without waiting for Stage 0 to finish it.
+
+    Stage 0 then ends the stream on its last step. A sentinel that arrives after the tail has ended loses the last
+    audio frames of a stream that stopped at its token limit.
+
+    Args:
+        use_cfg: Whether the stream requests CFG.
+    """
+    info = {"speaker_id": "eng", "use_cfg": True} if use_cfg else {"speaker_id": "eng"}
     stream = EasyMagpieInputStream(
-        prefill_prompt={"prompt_token_ids": [0], "additional_information": {"speaker_id": "eng", "use_cfg": True}},
+        prefill_prompt={"prompt_token_ids": [0], "additional_information": info},
         sampling_params=SamplingParams(max_tokens=20),
         text_eos_id=99,
         max_new_tokens=20,
@@ -231,21 +241,51 @@ async def test_cfg_input_stream_waits_for_acoustic_tail_before_final_sentinel() 
     await stream.finish()
     inputs = stream.inputs()
     boundary = SimpleNamespace(stage_id=0, outputs=[SimpleNamespace(token_ids=[0], finish_reason="length")])
-    await anext(inputs)  # initial text
-    stream.observe_output(boundary)
-    await anext(inputs)  # text EOS
-    stream.observe_output(boundary)
-    await anext(inputs)  # acoustic tail
-    exhausted = asyncio.create_task(anext(inputs, None))
     try:
-        await asyncio.sleep(0)
-        assert not exhausted.done(), "Final sentinel must wait for acoustic completion"
+        await anext(inputs)  # initial text
         stream.observe_output(boundary)
-        assert await exhausted is None
+        await anext(inputs)  # text EOS
+        stream.observe_output(boundary)
+        tail = await anext(inputs)
+        assert tail.prompt["additional_information"] == {"text_token": []}
+        # Stage 0 reports nothing for the tail here: the iterator must end without it.
+        assert await asyncio.wait_for(anext(inputs, None), timeout=1) is None
     finally:
-        exhausted.cancel()
-        await asyncio.gather(exhausted, return_exceptions=True)
         await inputs.aclose()
+
+
+@pytest.mark.parametrize("codec_lags", [False, True])
+def test_codec_stream_end_is_a_finished_output_with_its_audio_when_the_final_sentinel_came_first(
+    codec_lags: bool,
+) -> None:
+    """Verify vLLM-Omni delivers the codec's last audio when the final sentinel reached the codec stage first.
+
+    The input stream sends the sentinel right after the acoustic tail for this reason.
+
+    Args:
+        codec_lags: Whether the codec reports the end of the previous segment only after the sentinel arrived.
+    """
+    from vllm.v1.engine import FinishReason
+    from vllm_omni.outputs.output_processor import MultimodalOutputProcessor
+
+    processor = MultimodalOutputProcessor(tokenizer=None, log_stats=False, engine_core_output_type="audio")
+    segment_end = _codec_output([], finish_reason=FinishReason.STOP, segment_finished=True)
+    processor.add_request(_codec_input(resumable=True), None)  # first text
+    outputs = []
+    if not codec_lags:
+        outputs += processor.process_outputs([segment_end]).request_outputs
+    processor.add_request(_codec_input(resumable=True), None)  # acoustic tail
+    processor.add_request(_codec_input(resumable=False), None)  # final sentinel
+    if codec_lags:
+        outputs += processor.process_outputs([segment_end]).request_outputs
+    outputs += processor.process_outputs([_codec_output([0.0, 1.0, 2.0])]).request_outputs
+    outputs += processor.process_outputs([_codec_output([3.0, 4.0], finish_reason=FinishReason.STOP)]).request_outputs
+
+    audio = [getattr(output.outputs[0], "multimodal_output", None) for output in outputs]
+    samples = torch.cat([payload["audio"].reshape(-1) for payload in audio if payload and "audio" in payload])
+    torch.testing.assert_close(samples, torch.arange(5.0))
+    assert [output.finished for output in outputs] == [False] * (len(outputs) - 1) + [True]
+    assert audio[-1] is not None and audio[-1]["audio"].numel() == 2
 
 
 @pytest.mark.asyncio
@@ -832,3 +872,49 @@ async def test_handler_tokenizes_ipa_span_split_across_text_events():
     assert websocket.json_messages[-2]["text_tokens"] == 4
     assert websocket.json_messages[-2]["type"] == "audio.done"
     assert websocket.json_messages[-1] == {"type": "session.done", "total_sentences": 1}
+
+
+def _codec_input(*, resumable: bool):
+    """Build the request the codec stage receives for a text update, or for the final sentinel.
+
+    Args:
+        resumable: False for the final sentinel.
+
+    Returns:
+        The engine request.
+    """
+    from vllm.v1.engine import EngineCoreRequest
+
+    return EngineCoreRequest(
+        request_id="stream",
+        prompt_token_ids=[0],
+        mm_features=None,
+        sampling_params=SamplingParams(max_tokens=8, output_kind=RequestOutputKind.DELTA, detokenize=False),
+        pooling_params=None,
+        arrival_time=0.0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+        resumable=resumable,
+        external_req_id="stream",
+    )
+
+
+def _codec_output(samples: list[float], *, finish_reason: Any = None, segment_finished: bool = False):
+    """Build a codec engine output.
+
+    Args:
+        samples: Audio samples of the output; empty for an output without audio.
+        finish_reason: Finish reason of a segment end or of the stream end.
+        segment_finished: Whether the finish ends a segment, not the stream.
+
+    Returns:
+        The engine output.
+    """
+    from vllm_omni.engine import OmniEngineCoreOutput
+
+    output = OmniEngineCoreOutput(request_id="stream", new_token_ids=[], finish_reason=finish_reason)
+    if samples:
+        output.multimodal_output = {"model_outputs": torch.tensor(samples), "sr": torch.tensor(32000)}
+    output.is_segment_finished = segment_finished
+    return output

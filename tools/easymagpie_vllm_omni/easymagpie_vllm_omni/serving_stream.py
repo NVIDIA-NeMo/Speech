@@ -301,11 +301,8 @@ class EasyMagpieInputStream:
                 tail_max_tokens,
             ),
         )
-        if bounded:
-            # Exhausting the iterator sends a final sentinel to every stage.
-            # Let Stage 0 finish its acoustic tail before that sentinel can
-            # close a codec stage still processing an earlier text segment.
-            await self._wait_for_segment_completion()
+        # Exhausting the iterator sends the final sentinel. It must reach the stages while Stage 0 still generates
+        # the tail: a sentinel for a stream that already stopped at its limit loses the last audio frames.
 
     async def _next_input(self) -> list[int] | object:
         """Read queued tokens or return completion after pending input drains.

@@ -465,6 +465,22 @@ def test_segment_limit_keeps_stream_resumable_with_its_queued_update(monkeypatch
     assert request.resumable is True and list(request.streaming_queue) == ["update"]
 
 
+def test_acoustic_tail_limit_ends_incremental_text_stream_before_the_final_sentinel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The limit of the acoustic tail ends the utterance; the stream does not pause for the final sentinel.
+
+    Args:
+        monkeypatch: Fixture for replacing dependencies during the test.
+    """
+    scheduler = object.__new__(EasyMagpieARAsyncScheduler)
+    request = _stopped_stream(last_token=0, text_stream=True, info={"text_token": []})
+    monkeypatch.setattr(OmniARAsyncScheduler, "_handle_stopped_request", lambda self, req: not req.resumable)
+
+    assert scheduler._handle_stopped_request(request) is True
+    assert request.resumable is False
+
+
 @pytest.mark.parametrize("resumable", [False, True])
 def test_late_placeholder_input_for_a_finished_stream_is_dropped(
     monkeypatch: pytest.MonkeyPatch,
@@ -609,6 +625,7 @@ def _stopped_stream(
     last_token: int,
     text_stream: bool,
     queue: Iterable[Any] = (),
+    info: dict[str, Any] | None = None,
 ) -> SimpleNamespace:
     """Build a resumable Stage-0 request that has just stopped on ``last_token``.
 
@@ -616,6 +633,7 @@ def _stopped_stream(
         last_token: Last sampled token; 7 is the configured stop token.
         text_stream: Whether the request is an incremental text stream.
         queue: Streaming updates pending when the request stops.
+        info: Metadata of the segment that stopped, or None for a request without metadata.
 
     Returns:
         A request namespace with output tokens, sampling parameters, and a streaming queue.
@@ -627,4 +645,5 @@ def _stopped_stream(
         sampling_params=SimpleNamespace(stop_token_ids=[7], ignore_eos=False),
         eos_token_id=None,
         _easymagpie_text_stream=text_stream,
+        additional_information=info,
     )

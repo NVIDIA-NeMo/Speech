@@ -576,7 +576,7 @@ class EasyMagpieCFGScheduler(_CFGHistoryScheduler):
             self.waiting.add_request(request)
 
     def _handle_stopped_request(self, request: Request) -> bool:
-        """Pause a stream at its segment limit, or end it at acoustic EOS or the final sentinel.
+        """Pause a stream at a text-segment limit; end it at acoustic EOS, the final sentinel or the tail's limit.
 
         Every CFG stream is one utterance: retained dialogue replies are outside its
         contract. Both branches of a pair receive the public branch's sampled token,

@@ -190,8 +190,9 @@ def _reference(
                 )
             )
             ended = not scheduler.requests
-        # Only acoustic EOS, or the final sentinel queued behind the last segment, ends the stream here.
-        assert ended == (early_stop or (queued and index + 1 == len(segments)))
+        # Acoustic EOS ends the stream here, and so does the limit of the last segment, the acoustic tail: with the
+        # final sentinel queued behind it or not. A paced client's sentinel then arrives late and is dropped.
+        assert ended == (early_stop or index + 1 == len(segments))
         if not queued and not ended:
             assert all(r.status == RequestStatus.WAITING_FOR_STREAMING_REQ for r in scheduler.requests.values())
     if not queued:

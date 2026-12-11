@@ -89,7 +89,7 @@ def adapter(model_dir: Path) -> Any:
     Returns:
         The adapter instance with cached model metadata and stubbed tokenizer hooks.
     """
-    stage = SimpleNamespace(engine_args=SimpleNamespace(model_stage="easymagpie", scheduler_cls=None))
+    stage = SimpleNamespace(model_stage="easymagpie", scheduler_cls=None)
     instance = _build_adapter_cls()(SimpleNamespace(engine_client=SimpleNamespace(stage_configs=[stage])))
     instance._model_path_cache = str(model_dir)
     instance._model_config_cache = {"text_vocab_size": 100}

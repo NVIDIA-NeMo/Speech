@@ -181,6 +181,29 @@ def test_update_queued_for_a_preempted_session_is_applied_after_resume() -> None
     assert engine.segment_stops[session_id] >= 1, "the queued update must start a new segment after the resume"
 
 
+def test_text_stream_ends_at_the_limit_of_its_acoustic_tail_before_the_final_sentinel() -> None:
+    """An incremental text stream ends when its acoustic tail stops at the limit; it does not wait for the sentinel.
+
+    The sender gets a segment end for the text segment only, and the terminal chunk from the tail's last step. A
+    stream paused after its tail would send the terminal chunk after a segment end, and the last stage would drop its
+    audio. The final sentinel then arrives late and is dropped.
+    """
+    engine = _Engine(num_blocks=64, model=False)
+    engine.add("session", max_tokens=3, resumable=True, info={"text_token": [2, 3, 4], "text_token_start": 0})
+    engine.run_until(lambda: engine.scheduler.requests["session"].status == RequestStatus.WAITING_FOR_STREAMING_REQ)
+    engine.add("session", prompt=1, max_tokens=2, resumable=True, info={"text_token": []})
+    engine.run()
+
+    assert "session" not in engine.scheduler.requests, "the stream paused after its acoustic tail"
+    tasks = [task for task in engine.adapter._pending_save_reqs if task["request"].request_id == "session"]
+    assert [task["is_finished"] for task in tasks].count(True) == 1 and tasks[-1]["is_finished"]
+    assert engine.segment_stops["session"] == 1, "only the text segment ends with a segment boundary"
+    assert len(engine.sent("session")) == 5
+    assert engine.free_blocks == engine.idle_free_blocks
+    engine.add("session", prompt=1, resumable=False)
+    assert "session" not in engine.scheduler.requests and not engine.scheduler.has_unfinished_requests()
+
+
 @pytest.mark.parametrize("update_before_pause", [True, False])
 def test_session_preempted_while_its_step_ends_the_segment_keeps_its_history(update_before_pause: bool) -> None:
     """A session preempted while its in-flight step ends a segment pauses with nothing computed; it must resume.
@@ -315,8 +338,9 @@ class _Engine:
             prompt: Prompt token count.
             max_tokens: Segment token limit.
             **flags: ``resumable`` for streaming sessions. A non-resumable request with a known session id is the
-                closing sentinel of that session.
+                closing sentinel of that session. ``info`` replaces the default request metadata.
         """
+        info = flags.get("info", {"speaker_id": "eng", "text_tokens": [2, 3]})
         self.scheduler.add_request(
             OmniRequest(
                 request_id=request_id,
@@ -324,7 +348,7 @@ class _Engine:
                 prompt_token_ids=[0] * prompt,
                 sampling_params=SamplingParams(max_tokens=max_tokens, temperature=0, detokenize=False),
                 pooling_params=None,
-                additional_information=serialize_additional_information({"speaker_id": "eng", "text_tokens": [2, 3]}),
+                additional_information=serialize_additional_information(info),
                 resumable=bool(flags.get("resumable")),
             )
         )

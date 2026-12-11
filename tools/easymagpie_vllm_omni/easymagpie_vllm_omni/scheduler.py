@@ -69,8 +69,8 @@ class EasyMagpieARAsyncScheduler(OmniARAsyncScheduler):
         super().add_request(request)
 
     def _handle_stopped_request(self, request: Request) -> bool:
-        # Acoustic EOS of an incremental text stream ends the session; see stream_policy.
-        # A segment limit, or the EOS of a dialogue reply, still waits for more input.
+        # Acoustic EOS of an incremental text stream, or the limit of its acoustic tail, ends the session; see
+        # stream_policy. A text-segment limit, or the EOS of a dialogue reply, still waits for more input.
         end_stream_at_terminal_stop(request, eos_ends_stream=getattr(request, "_easymagpie_text_stream", False))
         return super()._handle_stopped_request(request)
 

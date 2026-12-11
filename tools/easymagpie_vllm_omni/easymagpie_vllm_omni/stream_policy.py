@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Stage-0 streaming stop policy shared by the EasyMagpie CFG and non-CFG schedulers.
 
-A resumable request pauses at each text-segment limit and resumes with the next text update. Two stops end the
+A resumable request pauses at each text-segment limit and resumes with the next text update. Three stops end the
 session instead:
 
 * **Acoustic EOS of an utterance stream.** An utterance stream feeds the text of one utterance incrementally (the
@@ -11,6 +11,9 @@ session instead:
   is generated after EOS. A dialogue session instead ends one reply per EOS and resumes its retained state with the
   next reply.
 * **The input iterator's final sentinel** at the head of the update queue.
+* **The limit of the acoustic tail.** The tail is the last segment of an utterance stream, so its stop ends the
+  stream even when the final sentinel has not arrived yet. A stream paused there would send its last codec chunk
+  after its last segment end, and the last stage would drop the audio of that chunk.
 
 For utterance streams this policy is also what makes async lookahead exact. The scheduler knows each segment limit
 and never schedules past it. EOS is the only stop it cannot predict, and EOS is terminal. A speculative successor
@@ -23,7 +26,15 @@ from __future__ import annotations
 import enum
 from typing import Any
 
-__all__ = ["StreamStop", "end_stream_at_terminal_stop", "is_acoustic_eos", "is_late_stream_input"]
+from vllm_omni.engine.serialization import deserialize_additional_information
+
+__all__ = [
+    "StreamStop",
+    "end_stream_at_terminal_stop",
+    "is_acoustic_eos",
+    "is_acoustic_tail",
+    "is_late_stream_input",
+]
 
 
 class StreamStop(enum.Enum):
@@ -31,6 +42,7 @@ class StreamStop(enum.Enum):
 
     ACOUSTIC_EOS = "acoustic_eos"
     FINAL_INPUT = "final_input"
+    ACOUSTIC_TAIL = "acoustic_tail"
 
 
 def end_stream_at_terminal_stop(
@@ -62,6 +74,9 @@ def end_stream_at_terminal_stop(
     if queue and queue[0] is None:
         request.resumable = False
         return StreamStop.FINAL_INPUT
+    if not queue and is_acoustic_tail(request):
+        request.resumable = False
+        return StreamStop.ACOUSTIC_TAIL
     return None
 
 
@@ -86,6 +101,22 @@ def is_acoustic_eos(request: Any) -> bool:
         return True
     eos_token_id = getattr(request, "eos_token_id", None)
     return eos_token_id is not None and last == eos_token_id and not getattr(params, "ignore_eos", False)
+
+
+def is_acoustic_tail(request: Any) -> bool:
+    """Return whether a request's current segment is the acoustic tail of an utterance stream.
+
+    The tail is the update with an empty ``text_token`` chunk. It follows the text EOS and takes the stream's
+    remaining frame budget; only the final sentinel follows it.
+
+    Args:
+        request: Stage-0 request.
+
+    Returns:
+        Whether the segment the request is generating is the acoustic tail.
+    """
+    info = deserialize_additional_information(getattr(request, "additional_information", None))
+    return "text_token" in info and not info["text_token"]
 
 
 def is_late_stream_input(

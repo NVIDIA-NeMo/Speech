@@ -289,21 +289,20 @@ def _build_adapter_cls() -> type:
                 text_prefill_num=text_prefill_num,
             )
 
-        def _talker_args(self) -> Any:
-            """Return the engine arguments of the talker stage.
+        def _talker_stage(self) -> Any:
+            """Return the stage config of the talker stage.
 
             Returns:
-                Talker stage engine arguments, or None if no talker stage is configured.
+                Talker stage config, or None if no talker stage is configured.
             """
             engine = getattr(self.ctx, "engine_client", None)
             for stage in getattr(engine, "stage_configs", None) or []:
-                args = getattr(stage, "engine_args", None)
-                if getattr(args, "model_stage", None) == _TALKER_STAGE:
-                    return args
+                if getattr(stage, "model_stage", None) == _TALKER_STAGE:
+                    return stage
             return None
 
         def _uses_cfg_scheduler(self) -> bool:
-            return getattr(self._talker_args(), "scheduler_cls", None) in (_CFG_SCHEDULER, _ASYNC_CFG_SCHEDULER)
+            return getattr(self._talker_stage(), "scheduler_cls", None) in (_CFG_SCHEDULER, _ASYNC_CFG_SCHEDULER)
 
         def _acoustic_info(self, request: OpenAICreateSpeechRequest) -> dict[str, Any]:
             """Validate acoustic request settings and the converted CFG artifact contract.

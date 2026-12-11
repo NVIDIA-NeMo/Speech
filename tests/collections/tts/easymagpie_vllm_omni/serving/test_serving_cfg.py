@@ -41,10 +41,8 @@ def adapter(tmp_path: Path) -> Any:
         A serving adapter configured for a synthetic registered speaker.
     """
     stage = SimpleNamespace(
-        engine_args=SimpleNamespace(
-            model_stage="easymagpie",
-            scheduler_cls="easymagpie_vllm_omni.cfg_scheduler.EasyMagpieCFGScheduler",
-        )
+        model_stage="easymagpie",
+        scheduler_cls="easymagpie_vllm_omni.cfg_scheduler.EasyMagpieCFGScheduler",
     )
     instance = _build_adapter_cls()(SimpleNamespace(engine_client=SimpleNamespace(stage_configs=[stage])))
     instance._model_path_cache = str(tmp_path)
@@ -70,11 +68,43 @@ def async_adapter(adapter: Any) -> Any:
     Returns:
         The adapter with the async CFG scheduler, ``max_model_len=512``, and a default of 128 new tokens.
     """
-    args = adapter.ctx.engine_client.stage_configs[0].engine_args
-    args.scheduler_cls = "easymagpie_vllm_omni.cfg_async_scheduler.EasyMagpieCFGAsyncScheduler"
-    args.max_model_len = 512
+    stage = adapter.ctx.engine_client.stage_configs[0]
+    stage.scheduler_cls = "easymagpie_vllm_omni.cfg_async_scheduler.EasyMagpieCFGAsyncScheduler"
+    stage.max_model_len = 512
     adapter.ctx.engine_client.default_sampling_params_list = [SamplingParams(max_tokens=128)]
     return adapter
+
+
+@pytest.mark.parametrize(
+    ("profile", "uses_cfg"),
+    [("easymagpie.yaml", False), ("easymagpie_cfg.yaml", True), ("easymagpie_cfg_async.yaml", True)],
+)
+def test_cfg_profile_detected_from_resolved_stage_configs(tmp_path: Path, profile: str, uses_cfg: bool) -> None:
+    """Detect the CFG profile from the stage configs that the engine resolves from a shipped deploy file.
+
+    Args:
+        tmp_path: Temporary directory provided by pytest.
+        profile: Deploy file under ``deploy/``.
+        uses_cfg: Whether the profile runs a CFG scheduler.
+    """
+    from conftest import EASYMAGPIE_ROOT
+    from vllm.plugins import load_general_plugins
+    from vllm_omni.engine.omni_engine_base import load_and_resolve_stage_configs
+
+    load_general_plugins()
+    config = {"model_type": "nemotron_h", "architectures": ["EasyMagpieTTSForConditionalGeneration"]}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    resolved = load_and_resolve_stage_configs(
+        str(tmp_path),
+        {},
+        trust_remote_code=True,
+        deploy_config_path=str(EASYMAGPIE_ROOT / "deploy" / profile),
+        stage_overrides=None,
+        strategy_config_path=None,
+    )
+    engine_client = SimpleNamespace(stage_configs=resolved.stage_configs)
+    instance = _build_adapter_cls()(SimpleNamespace(engine_client=engine_client))
+    assert instance._uses_cfg_scheduler() is uses_cfg
 
 
 @pytest.mark.asyncio
@@ -221,7 +251,7 @@ def test_cfg_rejected_before_generation(
     """
     request = OpenAICreateSpeechRequest(input="hello", extra_params={"use_cfg": True})
     if unsupported == "profile":
-        adapter.ctx.engine_client.stage_configs[0].engine_args.scheduler_cls = "other.Scheduler"
+        adapter.ctx.engine_client.stage_configs[0].scheduler_cls = "other.Scheduler"
         expected = "easymagpie_cfg"
     elif unsupported == "artifact":
         adapter._model_config_cache.pop("cfg_capability")
@@ -455,7 +485,7 @@ def test_conditional_stream_on_original_pipeline_remains_unbounded(adapter: Any)
     Args:
         adapter: Wrapped codec transfer adapter or adapter test fixture.
     """
-    adapter.ctx.engine_client.stage_configs[0].engine_args.scheduler_cls = "other.Scheduler"
+    adapter.ctx.engine_client.stage_configs[0].scheduler_cls = "other.Scheduler"
     spec = adapter.build_streaming_spec(OpenAICreateSpeechRequest(input=""))
     assert "max_stream_tokens" not in spec.prefill_prompt["additional_information"]
     assert "use_cfg" not in spec.prefill_prompt["additional_information"]

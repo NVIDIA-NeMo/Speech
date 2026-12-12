@@ -22,6 +22,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from omegaconf import MISSING, DictConfig, ListConfig, OmegaConf
 
+from nemo.collections.asr.parts.packed_sequence import PackedEncoderActivations
 from nemo.collections.asr.parts.submodules.jasper import (
     JasperBlock,
     MaskedConv1d,
@@ -40,6 +41,7 @@ from nemo.collections.asr.parts.utils import adapter_utils
 from nemo.core.classes.common import typecheck
 from nemo.core.classes.exportable import Exportable
 from nemo.core.classes.mixins import AccessMixin, adapter_mixins
+from nemo.core.classes.mixins.adapter_mixin_strategies import ResidualAddAdapterStrategy
 from nemo.core.classes.module import NeuralModule
 from nemo.core.neural_types import (
     AcousticEncodedRepresentation,
@@ -461,12 +463,65 @@ class ConvASRDecoder(NeuralModule, Exportable, adapter_mixins.AdapterModuleMixin
             encoder_output = encoder_output.transpose(1, 2)  # [B, T, C]
             encoder_output = self.forward_enabled_adapters(encoder_output)
             encoder_output = encoder_output.transpose(1, 2)  # [B, C, T]
+        return self._log_softmax(self.decoder_layers(encoder_output).transpose(1, 2))
 
-        if self.temperature != 1.0:
-            return torch.nn.functional.log_softmax(
-                self.decoder_layers(encoder_output).transpose(1, 2) / self.temperature, dim=-1
+    def forward_packed(self, encoder_output: PackedEncoderActivations) -> PackedEncoderActivations:
+        """Log probabilities of token-flat encoder states, equal to ``forward`` at the valid frames.
+
+        Enabled adapters run as in ``forward``;
+        raises ``NotImplementedError`` for an adapter whose strategy computes the ``l2_lambda`` auxiliary loss.
+        A subclass that overrides ``forward`` has to override this method as well.
+
+        Args:
+            encoder_output: encoder states of all utterances, data of shape ``(sum(T_i), feat_in)``.
+
+        Returns:
+            The log probabilities with the sequence metadata of the input,
+            data of shape ``(sum(T_i), num_classes_with_blank)``.
+        """
+        mro = type(self).__mro__
+        forward_owner = next(cls for cls in mro if 'forward' in vars(cls))
+        packed_owner = next(cls for cls in mro if 'forward_packed' in vars(cls))
+        if forward_owner is not packed_owner and issubclass(forward_owner, packed_owner):
+            raise NotImplementedError(
+                f"{forward_owner.__name__} overrides forward but not forward_packed, "
+                "so the packed head would not match it."
             )
-        return torch.nn.functional.log_softmax(self.decoder_layers(encoder_output).transpose(1, 2), dim=-1)
+        if not isinstance(encoder_output, PackedEncoderActivations):
+            raise TypeError(
+                "forward_packed expects PackedEncoderActivations as encoder_output, "
+                f"got {type(encoder_output).__name__}; padded (B, D, T) states go to forward."
+            )
+        if encoder_output.data.shape[-1] != self._feat_in:
+            raise ValueError(
+                f"Packed encoder_output must have feature width {self._feat_in}, got {encoder_output.data.shape[-1]}."
+            )
+        data = encoder_output.data
+        if self.is_adapter_available():
+            for name in self.get_enabled_adapters():
+                adapter = self.adapter_layer[name]
+                strategy = adapter.adapter_strategy
+                if isinstance(strategy, ResidualAddAdapterStrategy) and strategy.computes_auxiliary_loss(
+                    adapter, module=self
+                ):
+                    # the auxiliary loss sums over the frames of an utterance, which token-flat states do not have
+                    raise NotImplementedError(
+                        f"The l2_lambda auxiliary loss of adapter {name!r} has no sequence-packed form: "
+                        "set l2_lambda to 0 or run the padded forward."
+                    )
+            # adapters act on the last axis, so no transpose as in forward
+            data = self.forward_enabled_adapters(data)
+        conv = self.decoder_layers[0]
+        logits = F.linear(data, conv.weight.squeeze(-1), conv.bias)
+        return PackedEncoderActivations.from_validated(
+            self._log_softmax(logits), encoder_output.lengths, encoder_output.cu_seqlens, encoder_output.max_seqlen
+        )
+
+    def _log_softmax(self, logits: torch.Tensor) -> torch.Tensor:
+        """Log probabilities of logits with the classes in the last axis."""
+        if self.temperature != 1.0:
+            logits = logits / self.temperature
+        return F.log_softmax(logits, dim=-1)
 
     def input_example(self, max_batch=1, max_dim=256):
         """

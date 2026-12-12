@@ -24,6 +24,7 @@ import pytest
 import torch
 from lhotse import CutSet, MonoCut, NumpyFilesWriter, Recording, compute_num_samples
 from lhotse.audio import AudioLoadingError
+from lhotse.augmentation import Speed
 from lhotse.cut import Cut, MixedCut, PaddingCut
 from lhotse.dataset import RoundRobinSampler, ZipSampler
 from lhotse.shar import JsonlShardWriter
@@ -2168,6 +2169,39 @@ def test_dataloader_with_noise_lhotse_jsonl(cutset_path: Path):
     cut = batch[1]
     assert isinstance(cut, MixedCut)
     assert -5.0 < cut.tracks[1].snr < 5.0
+
+
+def test_dataloader_speed_perturbation_keeps_noise_speed(cutset_path: Path):
+    config = OmegaConf.create(
+        {
+            "cuts_path": str(cutset_path),
+            "noise_path": str(cutset_path),
+            "noise_mix_prob": 1.0,
+            "perturb_speed": True,
+            "batch_size": 2,
+            "seed": 0,
+            "shard_seed": 0,
+        }
+    )
+    dl = get_lhotse_dataloader_from_config(
+        config=config,
+        global_rank=0,
+        world_size=1,
+        dataset=Identity(),
+    )
+
+    batches = [batch for batch in islice(dl, 10)]
+    speech_speeds = set()
+    for batch in batches:
+        for cut in batch:
+            assert isinstance(cut, MixedCut)
+            speech_speeds.update(
+                t.factor for t in cut.tracks[0].cut.recording.transforms or [] if isinstance(t, Speed)
+            )
+            # Noise is mixed in after the speed perturbation, so it keeps its own speed.
+            for track in cut.tracks[1:]:
+                assert [t for t in track.cut.recording.transforms or [] if isinstance(t, Speed)] == []
+    assert speech_speeds == {0.9, 1.1}
 
 
 def test_dataloader_with_noise_nemo_tar(cutset_path: Path, nemo_tarred_manifest_path_multi: Path):

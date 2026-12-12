@@ -597,10 +597,17 @@ class TestConformerFeedForwardGemmEpilogue:
     @pytest.mark.unit
     @pytest.mark.gpu
     @requires_quack
-    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-    @pytest.mark.parametrize("autocast", [True, False])
-    @pytest.mark.parametrize("with_residual", [False, True])
-    @pytest.mark.parametrize("shape", [(3, 50, 64), (150, 64)])
+    @pytest.mark.parametrize(
+        "dtype, autocast, with_residual, shape",
+        [
+            (torch.bfloat16, autocast, with_residual, shape)
+            for autocast in (True, False)
+            for with_residual in (False, True)
+            for shape in ((3, 50, 64), (150, 64))
+        ]
+        # QuACK compiles every kernel once per dtype, for seconds each: float16 runs once
+        + [(torch.float16, True, True, (150, 64))],
+    )
     def test_error_against_float32_as_plain_module(self, dtype, autocast, with_residual, shape, monkeypatch):
         kernel = self._spy(monkeypatch)
         plain, fused = (module.cuda() for module in self._modules())

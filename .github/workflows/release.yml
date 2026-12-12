@@ -81,7 +81,7 @@ jobs:
       !cancelled() && !failure()
       && !(needs.pre-flight.outputs.docs_only == 'true'
            || needs.pre-flight.outputs.is_deployment_workflow == 'true')
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_release_library.yml@8a0e0cb1f7a053bf9ea7e35b986b2f30523aaa21 # v1.4.3 with the release writer
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_release_library.yml@03bd115e6985e28e983e8b44a33fe2f756192af3 # v1.4.3 with the release writer
     with:
       release-ref: ${{ inputs.release-ref || github.sha }}
       python-package: nemo

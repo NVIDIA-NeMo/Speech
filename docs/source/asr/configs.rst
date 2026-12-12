@@ -1069,6 +1069,39 @@ Asking for ``use_triton: true`` on a configuration the kernels do not cover logs
 Asking for it without Triton installed raises on the first forward pass that would have used the kernels.
 
 
+Fused Feed-Forward Kernels Config
+---------------------------------
+
+With ``gemm_epilogue: true``, off by default, the feed-forward modules of
+:ref:`nemo.collections.asr.modules.ConformerEncoder <conformer-encoder-api>` run as fused
+`QuACK <https://pypi.org/project/quack-kernels/>`_ kernels (``pip install 'quack-kernels>=0.6.4'``),
+which lowers the memory of training and makes large batches faster.
+With small batches, or under ``torch.compile`` without CUDA graph replay, they can be slower than the PyTorch path.
+Weights and checkpoints are identical either way, and the results match up to rounding.
+
+The option requires the ``squared_relu`` activation, no bias and a dropout of 0 in the feed-forward modules,
+which get the encoder's ``dropout`` unless their section sets its own, and raises at construction otherwise.
+The kernels run for CUDA inputs in ``bfloat16`` or ``float16``, for example by autocast;
+other inputs, tracing and export use the PyTorch path.
+
+.. code-block:: yaml
+
+   model:
+      # ...
+      encoder:
+        # ...
+        dropout: 0.0
+        feed_forward:
+          _target_: nemo.collections.asr.parts.submodules.conformer_modules.ConformerFeedForward
+          _partial_: true
+          activation: squared_relu
+          use_bias: false
+          gemm_epilogue: true
+
+``gemm_epilogue_autotune: true`` additionally benchmarks kernel variants in training, once per input shape.
+That takes several minutes for each new shape, so use it only when all training batches have one shape.
+
+
 Per-Stage Time Strides in Convolutional Subsampling
 ---------------------------------------------------
 

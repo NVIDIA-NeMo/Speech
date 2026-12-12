@@ -863,6 +863,37 @@ class TestSequencePackedInterCTC:
         decoder.train().set_enabled_adapters(enabled=False)
         assert decoder.forward_packed(states).data.shape[0] == 7
 
+    @pytest.mark.unit
+    @pytest.mark.parametrize("loss_off", ["access_cfg", "frozen"])
+    def test_decoder_forward_packed_runs_when_the_strategy_skips_the_adapter_l2_loss(self, loss_off):
+        """With ``l2_lambda`` above zero the strategy computes no loss for a frozen adapter
+        or with the ``compute_adapter_loss`` access setting off: the packed head runs as the padded one."""
+        decoder = _packed_interctc_model().decoder
+        strategy = ResidualAddAdapterStrategyConfig(l2_lambda=0.1)
+        decoder.add_adapter(name='adapter', cfg=LinearAdapterConfig(in_features=32, dim=4, adapter_strategy=strategy))
+        decoder.double().train()
+        torch.manual_seed(3)
+        for parameter in decoder.parameters():
+            # the adapter's output layer starts at zero, which would hide it
+            torch.nn.init.normal_(parameter, std=0.5)
+        adapter = decoder.adapter_layer['adapter']
+        lengths = torch.tensor([5, 0, 2])
+        states = torch.randn(3, 5, 32, dtype=torch.float64)
+        valid = torch.arange(5)[None, :] < lengths[:, None]
+        if loss_off == "frozen":
+            adapter.requires_grad_(False)
+        else:
+            AccessMixin.update_access_cfg({"compute_adapter_loss": False})
+        try:
+            padded = decoder(encoder_output=states.transpose(1, 2))
+            packed = decoder.forward_packed(pack_encoder_output(states, lengths))
+            # the padded head registers no auxiliary loss either
+            assert not AccessMixin.get_module_registry(adapter)
+        finally:
+            adapter.access_cfg.pop("compute_adapter_loss", None)
+            adapter.reset_registry()
+        torch.testing.assert_close(packed.data, padded[valid])
+
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

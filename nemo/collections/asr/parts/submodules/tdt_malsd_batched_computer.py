@@ -35,7 +35,7 @@ from nemo.collections.asr.parts.utils.batched_beam_decoding_utils import (
     PruningMode,
     seed_batched_hyps_from_state,
 )
-from nemo.collections.common.parts.optional_cuda_graphs import WithOptionalCudaGraphs
+from nemo.collections.common.parts.optional_cuda_graphs import WithOptionalCudaGraphs, cuda_graph_setup_device
 from nemo.core.utils.cuda_python_utils import (
     NeMoCUDAPythonException,
     check_cuda_python_cuda_graphs_conditional_nodes_supported,
@@ -954,8 +954,7 @@ class ModifiedALSDBatchedTDTComputer(WithOptionalCudaGraphs, ConfidenceMethodMix
 
         # init or reinit graph
         if self.state is None or self.state.need_reinit(encoder_output):
-            # streams and graphs are created on the current device: make it the device of the encoder output
-            with torch.cuda.device(encoder_output.device):
+            with cuda_graph_setup_device(encoder_output.device):
                 self._graph_reinitialize(encoder_output, encoder_output_length)
 
         # Copy biasing model IDs before per-chunk init (continuation needs them for fusion score refresh).

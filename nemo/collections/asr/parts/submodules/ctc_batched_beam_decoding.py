@@ -23,7 +23,7 @@ from nemo.collections.asr.parts.context_biasing import GPUBoostingTreeModel
 from nemo.collections.asr.parts.submodules.ngram_lm import NGramGPULanguageModel
 from nemo.collections.asr.parts.utils.asr_confidence_utils import ConfidenceMethodMixin
 from nemo.collections.asr.parts.utils.batched_beam_decoding_utils import BatchedBeamHyps
-from nemo.collections.common.parts.optional_cuda_graphs import WithOptionalCudaGraphs
+from nemo.collections.common.parts.optional_cuda_graphs import WithOptionalCudaGraphs, cuda_graph_setup_device
 from nemo.core.utils.cuda_python_utils import (
     NeMoCUDAPythonException,
     check_cuda_python_cuda_graphs_conditional_nodes_supported,
@@ -434,7 +434,8 @@ class BatchedBeamCTCComputer(WithOptionalCudaGraphs, ConfidenceMethodMixin):
 
         # init or reinit graph
         if self.state is None or self.state.need_reinit(decoder_outputs):
-            self._graph_reinitialize(decoder_outputs, decoder_output_lengths)
+            with cuda_graph_setup_device(decoder_outputs.device):
+                self._graph_reinitialize(decoder_outputs, decoder_output_lengths)
 
         # set length to zero for elements outside the current batch
         self.state.decoder_output_lengths.fill_(0)

@@ -53,6 +53,8 @@ def _wrapper():
         # cached with left context (not what the pipeline sets up): the 4 left frames are dropped after the cap, so
         # the encoder's 16 frames become 14, then 10, of which valid_out_len 6 are the head
         (True, 4, 12, 6, (6, 10)),
+        # cached with more left context than the encoder keeps: nothing is left of a stream that is not last
+        (True, 16, 5, 0, (6, 0)),
     ],
 )
 def test_non_last_requests_of_a_mixed_batch_keep_the_frames_a_step_of_their_own_would(
@@ -70,6 +72,39 @@ def test_non_last_requests_of_a_mixed_batch_keep_the_frames_a_step_of_their_own_
     assert torch.equal(heads[1], log_probs[1, :expected_head])
     assert torch.equal(tails[1], log_probs[1, expected_tail[0] : expected_tail[1]])
     assert tails[0] is None
+
+
+@pytest.mark.unit
+def test_a_mixed_batch_has_no_tail_without_valid_out_len():
+    log_probs = torch.arange(2 * 16).reshape(2, 16, 1).float()
+
+    heads, tails = _wrapper().split_mixed_log_probs(
+        log_probs, [True, False], None, None, return_tail_result=True, has_cache=True
+    )
+
+    assert tails is None
+    assert [head.shape[0] for head in heads] == [16, 14]  # the encoder caps the stream that is not last at 14
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("return_tail_result", [True, False])
+def test_a_batch_of_non_last_streams_returns_a_tail_only_when_asked(return_tail_result):
+    pipeline, _ = _build(use_cache=False)
+    signal = torch.stack([_features(stream, seed=2) for stream in range(2)])
+
+    heads, tail, _ = pipeline.asr_model.stream_step(
+        signal,
+        torch.full((2,), STEP_FRAMES),
+        context=CacheAwareContext(),
+        drop_extra_pre_encoded=0,
+        drop_left_context=UNCACHED_LEFT_CONTEXT,
+        valid_out_len=UNCACHED_VALID_OUT_LEN,
+        return_tail_result=return_tail_result,
+    )
+
+    assert heads.shape[1] == UNCACHED_VALID_OUT_LEN
+    # 6 frames, 2 of them left context, 3 of the remaining 4 are the head
+    assert (tail is None) if not return_tail_result else tail.shape[1] == 1
 
 
 @pytest.mark.unit

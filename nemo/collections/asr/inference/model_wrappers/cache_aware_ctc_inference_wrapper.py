@@ -157,9 +157,9 @@ class CacheAwareCTCInferenceWrapper(CacheAwareASRInferenceWrapper):
             )
         elif valid_out_len and not keep_all_outputs:
             # drop right context if any
-            log_probs = all_log_probs[:, :valid_out_len, :]
+            log_probs, tail = self.head_and_tail(all_log_probs, valid_out_len)
             if return_tail_result:
-                tail_log_probs = all_log_probs[:, valid_out_len:, :]
+                tail_log_probs = tail
         else:
             log_probs = all_log_probs
 
@@ -232,6 +232,20 @@ class CacheAwareCTCInferenceWrapper(CacheAwareASRInferenceWrapper):
             )
         return log_probs, tail_log_probs, new_context
 
+    @staticmethod
+    def head_and_tail(log_probs: Tensor, valid_out_len: int | None) -> tuple[Tensor, Tensor | None]:
+        """
+        Split the output of a step along time: valid_out_len frames are the head, the right context after them the tail.
+        Args:
+            log_probs: (Tensor) log probabilities, [T, V] or [B, T, V].
+            valid_out_len: (int | None) number of valid output frames; without it everything is the head.
+        Returns:
+            (tuple[Tensor, Tensor | None]) the head and the tail, as views. The tail is None without valid_out_len.
+        """
+        if not valid_out_len:
+            return log_probs, None
+        return log_probs[..., :valid_out_len, :], log_probs[..., valid_out_len:, :]
+
     def split_mixed_log_probs(
         self,
         log_probs: Tensor,
@@ -244,44 +258,30 @@ class CacheAwareCTCInferenceWrapper(CacheAwareASRInferenceWrapper):
         """
         Cut the log probabilities of a step that kept every output into what each stream would have had in a step of
         its own: all frames for a stream on its last chunk, the head (and the tail) for the others.
+
+        A step of a stream that is not last differs in two ways: with caches the encoder returns at most its own
+        valid_out_len frames, of which the left context is then dropped; and valid_out_len splits what is left into
+        the head and the tail, as `head_and_tail` does in a step of non-last streams alone.
         Args:
             log_probs: (Tensor) log probabilities of the whole batch, shape [B, T, V], the left context dropped.
             is_last: (list[bool]) for each stream whether it is on its last chunk.
             drop_left_context: (int | None) number of left context frames that were dropped.
             valid_out_len: (int | None) number of valid output frames.
             return_tail_result: (bool) whether to return tail result or not.
-            has_cache: (bool) whether the step ran with caches.
+            has_cache: (bool) whether the step ran with caches; without them the encoder does not cap its output.
         Returns:
             (tuple[list[Tensor], list[Tensor | None] | None]) the log probabilities and the tail log probabilities, one
             entry per stream, as views. The tail is None unless it is asked for and there is one.
         """
-        head, tail = self.non_final_frames(log_probs.shape[1], drop_left_context, valid_out_len, has_cache)
-        heads = [row if last else row[:head] for row, last in zip(log_probs, is_last)]
-        if not (return_tail_result and tail is not None):
-            return heads, None
-        tails = [None if last else row[tail[0] : tail[1]] for row, last in zip(log_probs, is_last)]
-        return heads, tails
-
-    def non_final_frames(
-        self, num_frames: int, drop_left_context: int | None, valid_out_len: int | None, has_cache: bool = True
-    ) -> tuple[int, tuple[int, int] | None]:
-        """
-        Frames of a stream that is not on its last chunk, in the output of a step that kept every output.
-        It is what a step of non-last streams alone would return: the encoder drops the right context beyond its own
-        valid_out_len, the left context is dropped, and valid_out_len keeps the head, the rest being the tail.
-        Args:
-            num_frames: (int) number of frames of the kept output, after the left context was dropped.
-            drop_left_context: (int | None) number of left context frames that were dropped.
-            valid_out_len: (int | None) number of valid output frames.
-            has_cache: (bool) whether the step ran with caches; without them the encoder does not cap its output.
-        Returns:
-            (tuple[int, tuple[int, int] | None]) number of head frames, and the (start, end) of the tail frames, if any.
-        """
-        encoder_frames = num_frames + (drop_left_context or 0)
+        kept = log_probs.shape[1]
         encoder_valid_out_len = self.asr_model.encoder.streaming_cfg.valid_out_len
         if has_cache and encoder_valid_out_len > 0:
-            encoder_frames = min(encoder_frames, encoder_valid_out_len)
-        kept = max(encoder_frames - (drop_left_context or 0), 0)
-        if not valid_out_len:
-            return kept, None
-        return min(kept, valid_out_len), (valid_out_len, kept)
+            kept = min(kept, max(encoder_valid_out_len - (drop_left_context or 0), 0))
+        pieces = [
+            (row, None) if last else self.head_and_tail(row[:kept], valid_out_len)
+            for row, last in zip(log_probs, is_last)
+        ]
+        heads = [head for head, _ in pieces]
+        if not (return_tail_result and valid_out_len):
+            return heads, None
+        return heads, [tail for _, tail in pieces]

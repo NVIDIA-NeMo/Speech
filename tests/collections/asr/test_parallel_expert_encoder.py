@@ -3650,10 +3650,13 @@ def test_nested_capture_failure_keeps_outer_garbage_collection_paused(monkeypatc
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
     monkeypatch.setattr(torch.cuda, "stream", lambda other: contextlib.nullcontext())
     monkeypatch.setattr(torch.cuda, "CUDAGraph", object)
-    monkeypatch.setattr(torch.cuda, "graph", lambda graph, pool=None: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "graph", lambda graph, pool=None, stream=None: contextlib.nullcontext())
     monkeypatch.setattr(
         "nemo.collections.common.parts.optional_cuda_graphs._unlimited_block_splitting", contextlib.nullcontext
     )
+    # the capture stream is cached per device: keep this test's fake stream out of the cache other tests read
+    monkeypatch.setattr("nemo.collections.common.parts.optional_cuda_graphs._CAPTURE_STREAMS", {})
     previous = gc.isenabled()
     (gc.enable if gc_enabled else gc.disable)()
     outer_calls = []

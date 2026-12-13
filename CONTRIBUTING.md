@@ -110,8 +110,6 @@ Changes confined to `.github/workflows/` do not require committed regression tes
 - Name a test after the behavior it checks, not after the bug that was fixed, and keep PR numbers out of names and docstrings.
 - Use the shared fixtures (for example ``test_data_dir``) instead of building paths by hand.
 
-For GPU ASR shard timeout investigation, see the [ASR runtime diagnostics](tests/ASR_RUNTIME_DIAGNOSTICS.md).
-
 ## Running the Github CI
 
 CI is powered by [copy-pr-bot](https://github.com/apps/copy-pr-bot), which mirrors each PR to a `pull-request/<number>` branch and triggers the workflow on push.

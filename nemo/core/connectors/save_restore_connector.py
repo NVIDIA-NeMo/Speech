@@ -41,9 +41,6 @@ from nemo.utils.model_utils import inject_model_parallel_rank
 from nemo.utils.msc_utils import import_multistorageclient, is_multistorageclient_url
 from nemo.utils.tar_utils import is_safe_tar_member, safe_extract
 
-# tarfile's 16 KiB default makes checkpoint payload extraction perform many small reads.
-_TAR_COPY_BUFFER_SIZE = 1024 * 1024
-
 
 class SaveRestoreConnector:
     """
@@ -760,7 +757,7 @@ class SaveRestoreConnector:
             # can be older checkpoint => try compressed tar
             tar_header = "r:gz"
 
-        tar = tarfile.open(path2file, tar_header, copybufsize=_TAR_COPY_BUFFER_SIZE)
+        tar = tarfile.open(path2file, tar_header, copybufsize=1024 * 1024)
         try:
             yield tar
         finally:
@@ -811,7 +808,7 @@ class SaveRestoreConnector:
             except tarfile.ReadError:
                 # can be older checkpoint => try compressed tar
                 tar_header = "r:gz"
-            tar = tarfile.open(downloaded_file_path, tar_header, copybufsize=_TAR_COPY_BUFFER_SIZE)
+            tar = tarfile.open(downloaded_file_path, tar_header, copybufsize=1024 * 1024)
             if members is None:
                 SaveRestoreConnector._safe_extract(tar, out_folder)
             else:

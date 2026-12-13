@@ -16,6 +16,7 @@ import contextlib
 import copy
 import gc
 import glob
+import json
 import os
 import subprocess
 import sys
@@ -36,7 +37,6 @@ from nemo.core.utils.cuda_python_utils import (
     use_conditional_node_mempool,
 )
 from nemo.core.utils.optional_libs import TRITON_AVAILABLE
-
 
 # These tests move the model to CUDA before calling transcribe(), so avoid forking DataLoader workers afterwards.
 CUDA_GRAPH_TRANSCRIBE_NUM_WORKERS = 0
@@ -600,16 +600,17 @@ def test_change_devices(loop_labels: bool, stt_en_fastconformer_transducer_large
 @pytest.mark.unit
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 2, reason="Test requires 2 GPUs")
 @pytest.mark.gpu
-@pytest.mark.parametrize("decoder_kind", ["rnnt_label_looping", "tdt_label_looping", "rnnt_malsd", "tdt_malsd"])
-# "default" is the mode the decoder picks itself: the full graph, or the graphs without loops when it cannot compile
-@pytest.mark.parametrize("graphs_mode", ["default", "no_while_loops"])
-def test_cuda_graph_decoding_on_second_gpu_leaves_first_gpu_untouched(decoder_kind: str, graphs_mode: str):
-    # a CUDA context lives as long as its process: only a fresh process can show that none was created
-    result = subprocess.run(
-        [sys.executable, "-c", _DECODE_ON_SECOND_GPU_SCRIPT, decoder_kind, graphs_mode], capture_output=True, text=True
-    )
+def test_cuda_graph_setup_on_second_gpu_leaves_first_gpu_untouched():
+    # a CUDA context lives as long as its process: only a fresh process can show that none was created, and one
+    # process runs every configuration because importing NeMo takes longer than decoding
+    result = subprocess.run([sys.executable, "-c", _GRAPHS_ON_SECOND_GPU_SCRIPT], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
-    assert result.stdout.splitlines()[-1] == "context_on_cuda0=False current_device=0 same_as_no_graphs=True"
+    report = json.loads(result.stdout.splitlines()[-1])
+    # configurations after the first one that opens a context on cuda:0 are masked by it
+    assert report["first_configuration_with_context_on_cuda0"] is None, report
+    assert report["current_device"] == 0, report
+    assert report["differs_from_eager"] == [], report
+    assert report["warmup_streams"] == {"rnnt_label_looping": ["cuda:1"], "tdt_label_looping": ["cuda:1"]}, report
 
 
 def _full_graph_decode_fn(decoder_kind: str, test_data_dir: str) -> Callable[[], list[torch.Tensor]]:
@@ -711,13 +712,21 @@ def _full_graph_decode_fn(decoder_kind: str, test_data_dir: str) -> Callable[[],
     return decode_transducer
 
 
-# decodes twice on cuda:1 with CUDA graphs, then reports the state of cuda:0 and the parity with decoding without graphs
-_DECODE_ON_SECOND_GPU_SCRIPT = """
-import sys
+# Sets up the CUDA graphs of every decoder and encoder step on cuda:1, each configuration after the previous one, and
+# reports the first one that leaves a CUDA context on cuda:0, with the configurations whose output differs from eager.
+_GRAPHS_ON_SECOND_GPU_SCRIPT = """
+import json
+import os
+import tempfile
+import types
 
 import torch
 
 from nemo.collections.asr.modules import RNNTDecoder, RNNTJoint
+from nemo.collections.asr.modules.conformer_encoder import ConformerEncoder
+from nemo.collections.asr.parts.submodules.ctc_batched_beam_decoding import BatchedBeamCTCComputer
+from nemo.collections.asr.parts.submodules.ctc_greedy_decoding import GreedyBatchedCTCInfer
+from nemo.collections.asr.parts.submodules.rnnt_greedy_decoding import GreedyBatchedRNNTInfer
 from nemo.collections.asr.parts.submodules.rnnt_malsd_batched_computer import ModifiedALSDBatchedRNNTComputer
 from nemo.collections.asr.parts.submodules.tdt_malsd_batched_computer import ModifiedALSDBatchedTDTComputer
 from nemo.collections.asr.parts.submodules.transducer_decoding.rnnt_label_looping import (
@@ -726,49 +735,270 @@ from nemo.collections.asr.parts.submodules.transducer_decoding.rnnt_label_loopin
 from nemo.collections.asr.parts.submodules.transducer_decoding.tdt_label_looping import (
     GreedyBatchedTDTLabelLoopingComputer,
 )
+from nemo.collections.asr.modules.online_encoder_graphs import _ASRWindowGraphs, _StreamingStepGraphs
+from nemo.collections.common.parts.optional_cuda_graphs import capture_cuda_graph
 
-decoder_kind, graphs_mode = sys.argv[1:]
 torch.manual_seed(0)
 device = torch.device("cuda:1")
 vocab_size, hidden_size, durations = 5, 8, [0, 1, 2, 4]
-decoder = RNNTDecoder(prednet={"pred_hidden": hidden_size, "pred_rnn_layers": 1}, vocab_size=vocab_size)
-joint = RNNTJoint(
-    jointnet={
-        "encoder_hidden": hidden_size,
-        "pred_hidden": hidden_size,
-        "joint_hidden": hidden_size,
-        "activation": "relu",
-    },
-    num_classes=vocab_size,
-    num_extra_outputs=len(durations) if decoder_kind.startswith("tdt") else 0,
-)
-decoder, joint = decoder.to(device).eval(), joint.to(device).eval()
-encoder_output = torch.randn(4, 16, hidden_size, device=device)
 lengths = torch.tensor([16, 5, 11, 8], device=device)
+encoder_output = torch.randn(4, 16, hidden_size, device=device)
+log_probs = torch.randn(4, 16, vocab_size + 1, device=device).log_softmax(dim=-1)
+joint_config = dict(encoder_hidden=hidden_size, pred_hidden=hidden_size, joint_hidden=hidden_size, activation="relu")
+decoder = RNNTDecoder(prednet={"pred_hidden": hidden_size, "pred_rnn_layers": 1}, vocab_size=vocab_size)
+joint = RNNTJoint(jointnet=joint_config, num_classes=vocab_size)
+tdt_joint = RNNTJoint(jointnet=joint_config, num_classes=vocab_size, num_extra_outputs=len(durations))
+decoder, joint, tdt_joint = decoder.to(device).eval(), joint.to(device).eval(), tdt_joint.to(device).eval()
 
 
-def decode(mode):
-    common = dict(decoder=decoder, joint=joint, blank_index=vocab_size, max_symbols_per_step=10)
-    if decoder_kind == "rnnt_label_looping":
-        computer = GreedyBatchedRNNTLabelLoopingComputer(**common)
-    elif decoder_kind == "tdt_label_looping":
-        computer = GreedyBatchedTDTLabelLoopingComputer(durations=durations, **common)
-    elif decoder_kind == "rnnt_malsd":
-        computer = ModifiedALSDBatchedRNNTComputer(beam_size=4, allow_cuda_graphs=True, **common)
-    else:
-        computer = ModifiedALSDBatchedTDTComputer(durations=durations, beam_size=4, allow_cuda_graphs=True, **common)
+def tiny_arpa():
+    tokens = [chr(100 + i) for i in range(vocab_size)]
+    lines = ["\\\\data\\\\", f"ngram 1={vocab_size + 3}", "ngram 2=2", "", "\\\\1-grams:"]
+    lines += ["-1.0\\t<unk>\\t0", "0\\t<s>\\t-0.5", "-1.0\\t</s>\\t0"] + [f"-1.2\\t{t}\\t-0.3" for t in tokens]
+    lines += ["", "\\\\2-grams:", f"-0.5\\t{tokens[0]} {tokens[1]}", f"-0.6\\t{tokens[1]} {tokens[2]}", "", "\\\\end\\\\", ""]
+    path = os.path.join(tempfile.mkdtemp(), "tiny.arpa")
+    with open(path, "w") as f:
+        f.write("\\n".join(lines))
+    return path
+
+
+def transducer(computer_class, joint_model, mode, **kwargs):
+    computer = computer_class(
+        decoder=decoder, joint=joint_model, blank_index=vocab_size, max_symbols_per_step=10, **kwargs
+    )
+    if mode == "no_graphs":
+        computer.force_cuda_graphs_mode(mode="no_graphs")
+    elif mode != "default":
+        computer.force_cuda_graphs_mode(mode=mode)
+    return computer
+
+
+def decode_label_looping(mode):
+    return transducer(GreedyBatchedRNNTLabelLoopingComputer, joint, mode)(encoder_output, lengths)[0].transcript
+
+
+def decode_tdt_label_looping(mode):
+    computer = transducer(GreedyBatchedTDTLabelLoopingComputer, tdt_joint, mode, durations=durations)
+    return computer(encoder_output, lengths)[0].transcript
+
+
+def decode_rnnt_malsd(mode):
+    computer = transducer(ModifiedALSDBatchedRNNTComputer, joint, mode, beam_size=4, allow_cuda_graphs=True)
+    return computer(encoder_output, lengths)[0].transcript_wb
+
+
+def decode_tdt_malsd(mode):
+    computer = transducer(
+        ModifiedALSDBatchedTDTComputer, tdt_joint, mode, durations=durations, beam_size=4, allow_cuda_graphs=True
+    )
+    return computer(encoder_output, lengths)[0].transcript_wb
+
+
+def warmup_stream_devices(computer_class, joint_model, **kwargs):
+    computer = transducer(computer_class, joint_model, "no_while_loops", **kwargs)
+    computer(encoder_output, lengths)
+    created, make_stream = [], torch.cuda.Stream
+
+    def recording_stream(*args, **kwargs):
+        stream = make_stream(*args, **kwargs)
+        # torch wraps its existing streams in the same class, with a stream_id: only new streams count
+        if "stream_id" not in kwargs:
+            created.append(stream)
+        return stream
+
+    torch.cuda.Stream = recording_stream
+    try:
+        computer._warmup_for_cuda_graphs()
+    finally:
+        torch.cuda.Stream = make_stream
+    return [str(stream.device) for stream in created]
+
+
+def decode_ctc_beam(mode):
+    computer = BatchedBeamCTCComputer(blank_index=vocab_size, beam_size=4, allow_cuda_graphs=True)
     if mode != "default":
         computer.force_cuda_graphs_mode(mode=mode)
-    with torch.inference_mode():
-        computer(encoder_output, lengths)
-        hyps, _ = computer(encoder_output, lengths)
-    if decoder_kind.endswith("malsd"):
-        return hyps.transcript_wb.cpu()
-    return torch.cat([hyps.transcript, hyps.current_lengths.unsqueeze(1)], dim=1).cpu()
+    return computer(log_probs, lengths).transcript_wb
 
 
-with_graphs = decode(graphs_mode)
-context_on_cuda0, current_device = torch._C._cuda_hasPrimaryContext(0), torch.cuda.current_device()
-same_as_no_graphs = torch.equal(with_graphs, decode("no_graphs"))
-print(f"context_on_cuda0={context_on_cuda0} current_device={current_device} same_as_no_graphs={same_as_no_graphs}")
+lm_path = tiny_arpa()
+
+
+def decode_ctc_greedy_lm(mode):
+    computer = GreedyBatchedCTCInfer(
+        blank_id=vocab_size, ngram_lm_model=lm_path, ngram_lm_alpha=0.2, allow_cuda_graphs=mode != "no_graphs"
+    )
+    if mode not in ("default", "no_graphs"):
+        computer.force_cuda_graphs_mode(mode=mode)
+    (hyps,) = computer(decoder_output=log_probs, decoder_lengths=lengths)
+    return [torch.as_tensor(hyp.y_sequence) for hyp in hyps]
+
+
+def decode_rnnt_frame_looping(mode):
+    computer = GreedyBatchedRNNTInfer(
+        decoder_model=decoder,
+        joint_model=joint,
+        blank_index=vocab_size,
+        max_symbols_per_step=10,
+        loop_labels=False,
+        use_cuda_graph_decoder=mode != "no_graphs",
+    )
+    (hyps,) = computer(encoder_output=encoder_output.transpose(1, 2), encoded_lengths=lengths)
+    return [torch.as_tensor(hyp.y_sequence) for hyp in hyps]
+
+
+def stream_encoder(mode):
+    torch.manual_seed(1)
+    encoder = ConformerEncoder(
+        feat_in=80,
+        n_layers=2,
+        d_model=64,
+        n_heads=4,
+        ff_expansion_factor=2,
+        subsampling="dw_striding",
+        subsampling_factor=8,
+        subsampling_conv_channels=32,
+        causal_downsampling=True,
+        self_attention_model="rel_pos",
+        att_context_size=[[8, 1], [8, 0]],
+        att_context_style="chunked_limited",
+        conv_kernel_size=5,
+        conv_context_size="causal",
+    )
+    encoder = encoder.to(device).eval()
+    encoder.setup_streaming_params()
+    chunk_length = encoder.streaming_cfg.chunk_size[1] + encoder.streaming_cfg.pre_encode_cache_size[1]
+    chunks = [torch.randn(2, 80, chunk_length, device=device) for _ in range(6)]
+    lengths_in_chunk = torch.full((2,), chunk_length, dtype=torch.int64, device=device)
+    if mode != "no_graphs":
+        encoder.set_streaming_cuda_graphs(enabled=True, warmup_steps=2)
+    cache_channel, cache_time, cache_length = encoder.get_initial_cache_state(batch_size=2)
+    outputs = []
+    for chunk in chunks:
+        out = encoder.cache_aware_stream_step(
+            processed_signal=chunk,
+            processed_signal_length=lengths_in_chunk,
+            cache_last_channel=cache_channel,
+            cache_last_time=cache_time,
+            cache_last_channel_len=cache_length,
+            keep_all_outputs=False,
+            drop_extra_pre_encoded=encoder.streaming_cfg.drop_extra_pre_encoded,
+        )
+        outputs.append(out[0].clone())
+        _, _, cache_channel, cache_time, cache_length = out
+    return outputs
+
+
+def replay_captured_graph(mode):
+    x, out = torch.ones(8, device=device), torch.zeros(8, device=device)
+    if mode == "no_graphs":
+        return x * 2
+    graph, _ = capture_cuda_graph(lambda: out.copy_(x * 2), device=device)
+    x.fill_(5.0)
+    out.zero_()
+    graph.replay()
+    return out / 5
+
+
+class ScaleEncoder(torch.nn.Module):
+    def forward(self, audio_signal, length):
+        return audio_signal * 2, length
+
+
+def replay_online_asr_window_graph(mode):
+    first = torch.arange(72.0, device=device).view(3, 4, 6)
+    second = first.flip(0) / 3
+    window_lengths = torch.full((3,), 6, device=device)
+    if mode == "no_graphs":
+        return second
+    cache = _ASRWindowGraphs()
+    cache(ScaleEncoder(), first, window_lengths, capture_now=True)
+    assert len(cache.graphs) == 1, "the graph was not captured: the encoder ran eagerly"
+    return cache(ScaleEncoder(), second, window_lengths) / 2
+
+
+def replay_online_streaming_step_graph(mode):
+    first = torch.arange(30.0, device=device).view(2, 5, 3)
+    second = first.flip(0) / 3
+    chunk_lengths = torch.full((2,), 5, device=device)
+
+    def step(state, chunk, chunk_length):
+        state.spkcache = state.spkcache + 1
+        return state, chunk * 2
+
+    if mode == "no_graphs":
+        return second
+    state = types.SimpleNamespace(spkcache=torch.zeros(2, 4, device=device), spkcache_compressed=False)
+    cache = _StreamingStepGraphs()
+    cache(step, state, first, chunk_lengths, extra_key=(), capture_now=True)
+    assert len(cache.graphs) == 1, "the graph was not captured: the step ran eagerly"
+    return cache(step, state, second, chunk_lengths, extra_key=())[1] / 2
+
+
+def cannot_compile_conditional_nodes(error):
+    while error is not None:
+        if "UNSUPPORTED_PTX_VERSION" in str(error):
+            return True
+        error = error.__cause__ or error.__context__
+    return False
+
+
+def same(first, second):
+    if isinstance(first, torch.Tensor):
+        return torch.equal(first.cpu(), second.cpu())
+    return len(first) == len(second) and all(same(a, b) for a, b in zip(first, second))
+
+
+# the CTC decoders run without while loops: the full graph needs conditional nodes, which not every driver compiles
+# (the frame-looping decoder always needs them, so it is last: a failed capture can leave the device busy)
+configurations = [
+    (name, fn, modes)
+    for name, fn, modes in [
+        ("rnnt_label_looping", decode_label_looping, ["default", "no_while_loops"]),
+        ("tdt_label_looping", decode_tdt_label_looping, ["default", "no_while_loops"]),
+        ("rnnt_malsd", decode_rnnt_malsd, ["default", "no_while_loops"]),
+        ("tdt_malsd", decode_tdt_malsd, ["default", "no_while_loops"]),
+        ("ctc_beam", decode_ctc_beam, ["no_while_loops"]),
+        ("ctc_greedy_ngram_lm", decode_ctc_greedy_lm, ["no_while_loops"]),
+        ("streaming_encoder", stream_encoder, ["graphs"]),
+        ("capture_cuda_graph", replay_captured_graph, ["graphs"]),
+        ("online_asr_window_graphs", replay_online_asr_window_graph, ["graphs"]),
+        ("online_streaming_step_graphs", replay_online_streaming_step_graph, ["graphs"]),
+        ("rnnt_frame_looping", decode_rnnt_frame_looping, ["graphs"]),
+    ]
+]
+first_with_context, differs, not_run = None, [], {}
+with torch.inference_mode():
+    for name, fn, modes in configurations:
+        for mode in modes:
+            label = f"{name}/{mode}"
+            try:
+                with_graphs = fn(mode)
+                graphs_ran = True
+            except Exception as e:
+                # only the frame-looping graph, and only for a driver that cannot compile conditional nodes
+                if name != "rnnt_frame_looping" or not cannot_compile_conditional_nodes(e):
+                    raise
+                with_graphs, graphs_ran, not_run[label] = None, False, type(e).__name__
+            if first_with_context is None and torch._C._cuda_hasPrimaryContext(0):
+                first_with_context = label
+            if graphs_ran and not same(with_graphs, fn("no_graphs")):
+                differs.append(label)
+# the warmup runs last: with cuda:0 current, leaving its stream block opens a context there whatever the stream's device
+with torch.inference_mode():
+    warmup_streams = dict(
+        rnnt_label_looping=warmup_stream_devices(GreedyBatchedRNNTLabelLoopingComputer, joint),
+        tdt_label_looping=warmup_stream_devices(GreedyBatchedTDTLabelLoopingComputer, tdt_joint, durations=durations),
+    )
+print(
+    json.dumps(
+        dict(
+            first_configuration_with_context_on_cuda0=first_with_context,
+            current_device=torch.cuda.current_device(),
+            differs_from_eager=differs,
+            warmup_streams=warmup_streams,
+            not_run=not_run,
+        )
+    )
+)
 """

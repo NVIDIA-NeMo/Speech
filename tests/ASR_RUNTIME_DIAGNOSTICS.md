@@ -28,3 +28,10 @@ Compare the same commit, image, selected test IDs and cache state before changin
 a thread setting or model setup. Measure repeated controls to separate the change
 from runtime noise. Passing on rerun does not identify a cache or thread problem.
 The final pytest report remains authoritative for pass, failure and skip results.
+
+## Checkpoint extraction
+
+Checkpoint extraction keeps the same contents, selected members and path/link
+validation for local and Multi-Storage Client restores. Corrupt payloads still
+raise an error. A full ASR shard run is needed to measure the effect on its
+runtime; a local archive-copy measurement does not characterize CI storage.

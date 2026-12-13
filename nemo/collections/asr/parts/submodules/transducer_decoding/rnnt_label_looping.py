@@ -956,15 +956,15 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
         num_runs = 11 if is_ddp else 3
         self.state.encoder_output_projected.fill_(0.0)
         self.state.encoder_output_length.fill_(1)
-        s = torch.cuda.Stream()
-        s.wait_stream(torch.cuda.current_stream())
+        s = torch.cuda.Stream(self.state.device)
+        s.wait_stream(torch.cuda.current_stream(device=self.state.device))
         with torch.cuda.stream(s):
             for _ in range(num_runs):
                 self._before_outer_loop()
                 self._before_inner_loop_get_joint_output()
                 self._inner_loop_step_find_next_non_blank()
                 self._after_inner_loop_step()
-        torch.cuda.current_stream().wait_stream(s)
+        torch.cuda.current_stream(device=self.state.device).wait_stream(s)
         self.state.encoder_output_length.fill_(0)
 
     def _partial_graphs_compile(self):

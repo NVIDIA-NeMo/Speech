@@ -620,6 +620,35 @@ def test_cuda_graph_setup_on_second_gpu_leaves_first_gpu_untouched():
     assert report["warmup_streams"] == {"rnnt_label_looping": ["cuda:1"], "tdt_label_looping": ["cuda:1"]}, report
 
 
+_GRAPHS_ON_TWO_GPUS_SCRIPT = """
+import json
+import torch
+from nemo.collections.common.parts.optional_cuda_graphs import capture_cuda_graph
+
+replayed = {}
+# cuda:1 first: the first capture of a process used to fix the GPU every later capture ran on
+for device in ("cuda:1", "cuda:0"):
+    static_input = torch.zeros(4, device=device)
+    graph, output = capture_cuda_graph(lambda: static_input * 2, device=device)
+    static_input.fill_(5)
+    graph.replay()
+    torch.cuda.synchronize(device)
+    replayed[device] = output.tolist()
+print(json.dumps(replayed))
+"""
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 2, reason="Test requires 2 GPUs")
+@pytest.mark.gpu
+def test_graphs_captured_on_two_gpus_in_one_process_replay_on_their_own_device():
+    # a fresh process: PyTorch creates its default capture stream at the first capture, on the GPU that is current then
+    result = subprocess.run([sys.executable, "-c", _GRAPHS_ON_TWO_GPUS_SCRIPT], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    # 5 * 2 on both GPUs: a graph captured on the wrong GPU records nothing and replays as zeros
+    assert json.loads(result.stdout.splitlines()[-1]) == {"cuda:1": [10.0] * 4, "cuda:0": [10.0] * 4}
+
+
 def _full_graph_decode_fn(decoder_kind: str, test_data_dir: str) -> Callable[[], list[torch.Tensor]]:
     """Build a decoder in full-graph mode and return a function that decodes the same random inputs on every call."""
     from nemo.collections.asr.modules import RNNTDecoder, RNNTJoint

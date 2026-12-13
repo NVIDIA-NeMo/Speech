@@ -116,6 +116,19 @@ def cuda_graph_setup_device(device: Optional[torch.device | str | int]):
         yield
 
 
+# PyTorch's own default capture stream is created once, on the GPU that is current at the first capture, and then
+# reused for every GPU: a graph for another GPU captured on it records nothing.
+_CAPTURE_STREAMS: dict[int, torch.cuda.Stream] = {}
+
+
+def _capture_stream() -> torch.cuda.Stream:
+    """Stream the graphs of the current device are captured on; one per device, shared by all graphs on it."""
+    index = torch.cuda.current_device()
+    if index not in _CAPTURE_STREAMS:
+        _CAPTURE_STREAMS[index] = torch.cuda.Stream()
+    return _CAPTURE_STREAMS[index]
+
+
 def capture_cuda_graph(
     fn: Callable[[], Any], pool=None, device: Optional[torch.device | str | int] = None
 ) -> tuple[torch.cuda.CUDAGraph, Any]:
@@ -140,7 +153,7 @@ def capture_cuda_graph(
             fn()
         torch.cuda.current_stream().wait_stream(side)
         graph = torch.cuda.CUDAGraph()
-        with _unlimited_block_splitting(), torch.cuda.graph(graph, pool=pool):
+        with _unlimited_block_splitting(), torch.cuda.graph(graph, pool=pool, stream=_capture_stream()):
             outputs = fn()
     return graph, outputs
 

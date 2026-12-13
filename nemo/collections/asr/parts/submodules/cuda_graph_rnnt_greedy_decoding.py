@@ -20,6 +20,7 @@ import numpy as np
 import torch
 
 from nemo.collections.asr.parts.utils import rnnt_utils
+from nemo.collections.common.parts.optional_cuda_graphs import cuda_graph_setup_device
 from nemo.core.utils.cuda_python_utils import (
     check_cuda_python_cuda_graphs_conditional_nodes_supported,
     create_conditional_node_mempool,
@@ -344,7 +345,8 @@ class RNNTGreedyDecodeCudaGraph:
             # again on the new device.
             if self.device != x.device:
                 self.first_call = True
-            self._reinitialize(max_time, batch_size, x, out_len)
+            with cuda_graph_setup_device(x.device):
+                self._reinitialize(max_time, batch_size, x, out_len)
 
         self.encoder_output[: x.shape[0], : x.shape[1], ...].copy_(x)
         self.encoder_output_length[: out_len.shape[0]].copy_(out_len)

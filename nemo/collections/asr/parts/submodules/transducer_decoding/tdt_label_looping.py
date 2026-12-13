@@ -31,6 +31,7 @@ from nemo.collections.asr.parts.submodules.transducer_decoding.label_looping_bas
     SeparateGraphsLabelLooping,
 )
 from nemo.collections.asr.parts.utils.asr_confidence_utils import ConfidenceMethodMixin
+from nemo.collections.common.parts.optional_cuda_graphs import cuda_graph_setup_device
 from nemo.core.utils.cuda_python_utils import (
     CUDA_GRAPH_COMPILE_ERROR_TYPES,
     create_conditional_node_mempool,
@@ -820,8 +821,7 @@ class GreedyBatchedTDTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBase
         # init or reinit graph
         if self.state is None or self.state.need_reinit(encoder_output):
             # Collecting an unreachable graph or conditional-node pool can invalidate an active capture.
-            # streams and graphs are created on the current device: make it the device of the encoder output
-            with disable_gc(), torch.cuda.device(device):
+            with disable_gc(), cuda_graph_setup_device(device):
                 self._graph_reinitialize(encoder_output)
 
         # copy (projected) encoder output and lengths

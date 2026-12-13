@@ -39,7 +39,7 @@ from typing import Any
 
 import torch
 
-from nemo.collections.common.parts.optional_cuda_graphs import WithOptionalCudaGraphs
+from nemo.collections.common.parts.optional_cuda_graphs import WithOptionalCudaGraphs, cuda_graph_setup_device
 from nemo.utils import logging
 from nemo.utils.enum import PrettyStrEnum
 
@@ -224,7 +224,8 @@ class CudaGraphsStreamingEncoderStep(WithOptionalCudaGraphs):
         self._key_counts[key] = self._key_counts.get(key, 0) + 1
         if self._key_counts[key] > self.warmup_steps and len(self._graphs) < self.max_graphs:
             try:
-                captured = self._capture(key, eager_kwargs, processed_signal)
+                with cuda_graph_setup_device(processed_signal.device):
+                    captured = self._capture(key, eager_kwargs, processed_signal)
             except Exception as e:  # noqa: BLE001 - any capture failure must not break inference
                 if not self.cuda_graphs_allow_fallback:
                     raise RuntimeError(

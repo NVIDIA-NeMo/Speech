@@ -311,42 +311,16 @@ class CacheAwareCTCPipeline(BasePipeline):
             drop_left_context=self.drop_left_context,
             valid_out_len=self.valid_out_len,
             return_tail_result=self.return_tail_result,
-            keep_all_outputs_mask=(
-                None
-                if keep_all_outputs_mask is None
-                else torch.tensor(keep_all_outputs_mask, device=self.device, dtype=torch.bool)
-            ),
+            keep_all_outputs_mask=keep_all_outputs_mask,
         )
 
-        if log_probs is not None:
+        if isinstance(log_probs, Tensor):
             log_probs = normalize_log_probs(log_probs)
+        else:
+            log_probs = [normalize_log_probs(row[None])[0] for row in log_probs]
         self.context_manager.update_cache(stream_ids, new_context)
         self.context_manager.reset_slots(stream_ids, eos_flags)
-        if keep_all_outputs_mask is not None:
-            log_probs, tail_log_probs = self.split_mixed_log_probs(log_probs, keep_all_outputs_mask)
         self.decode_log_probs(requests, log_probs, tail_log_probs, ready_state_ids)
-
-    def split_mixed_log_probs(
-        self, log_probs: Tensor, is_last: list[bool]
-    ) -> tuple[list[Tensor], list[Tensor | None] | None]:
-        """
-        Cut the log probabilities of a step that kept every output into what each request would have had in a step
-        of its own: all frames for a request on its last chunk, the head (and the tail) for the others.
-        Args:
-            log_probs: (Tensor) Log probabilities of the whole batch, shape [B, T, V].
-            is_last: (list[bool]) For each request whether it is on its last chunk.
-        Returns:
-            (tuple[list[Tensor], list[Tensor | None] | None]) The log probabilities and the tail log probabilities,
-            one entry per request, as views. The tail is None unless it is asked for and there is one.
-        """
-        head, tail = self.asr_model.non_final_frames(
-            log_probs.shape[1], self.drop_left_context, self.valid_out_len, self.use_cache
-        )
-        heads = [row if last else row[:head] for row, last in zip(log_probs, is_last)]
-        if not (self.return_tail_result and tail is not None):
-            return heads, None
-        tails = [None if last else row[tail[0] : tail[1]] for row, last in zip(log_probs, is_last)]
-        return heads, tails
 
     def step_arguments(
         self, right_paddings: list[int] | Tensor, is_last: list[bool]

@@ -28,22 +28,16 @@ from nemo.collections.asr.inference.streaming.endpointing.greedy.greedy_ctc_endp
 from nemo.collections.asr.inference.streaming.framing.request import Frame
 from nemo.collections.asr.inference.streaming.framing.request_options import ASRRequestOptions
 from nemo.collections.asr.inference.streaming.state.cache_aware_ctc_state import CacheAwareCTCStreamingState
-from nemo.collections.asr.inference.utils.context_manager import CacheAwareContextManager
+from nemo.collections.asr.inference.utils.context_manager import CacheAwareContext, CacheAwareContextManager
 from nemo.collections.asr.modules.conformer_encoder import ConformerEncoder
 
 LEFT_CONTEXT = 70
 
 
-def _pipeline(use_cache, num_left_context):
+def _wrapper():
     wrapper = object.__new__(CacheAwareCTCInferenceWrapper)
     wrapper.asr_model = SimpleNamespace(encoder=SimpleNamespace(streaming_cfg=SimpleNamespace(valid_out_len=14)))
-    pipeline = object.__new__(CacheAwareCTCPipeline)
-    pipeline.asr_model = wrapper
-    pipeline.use_cache = use_cache
-    pipeline.drop_left_context = num_left_context or None
-    pipeline.valid_out_len = 13
-    pipeline.return_tail_result = True
-    return pipeline
+    return wrapper
 
 
 @pytest.mark.unit
@@ -56,15 +50,20 @@ def _pipeline(use_cache, num_left_context):
         (False, LEFT_CONTEXT, 16, 13, (13, 16)),
         # uncached without left context: no cap either
         (False, 0, 16, 13, (13, 16)),
+        # cached with left context (not what the pipeline sets up): the 4 left frames are dropped after the cap, so
+        # the encoder's 16 frames become 14, then 10, of which valid_out_len 6 are the head
+        (True, 4, 12, 6, (6, 10)),
     ],
 )
 def test_non_last_requests_of_a_mixed_batch_keep_the_frames_a_step_of_their_own_would(
     use_cache, left_context, frames, expected_head, expected_tail
 ):
-    pipeline = _pipeline(use_cache, left_context)
     log_probs = torch.arange(2 * frames).reshape(2, frames, 1).float()
+    valid_out_len = expected_tail[0]  # the tail starts where the head ends
 
-    heads, tails = pipeline.split_mixed_log_probs(log_probs, [True, False])
+    heads, tails = _wrapper().split_mixed_log_probs(
+        log_probs, [True, False], left_context or None, valid_out_len, return_tail_result=True, has_cache=use_cache
+    )
 
     assert heads[0].shape[0] == frames  # the last request keeps everything
     assert heads[1].shape[0] == expected_head
@@ -410,3 +409,37 @@ def test_mixed_batch_gives_what_separate_steps_give_with_a_real_encoder(style, u
     # the encoder cap of "regular" holds for every stream, in any other case the streams differ in what they keep
     if style != "regular" or not use_cache:
         assert len(set(mixed_spy.frames)) > 1
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("use_cache", [True, False])
+@pytest.mark.parametrize("is_last", [[True, False, False], [False, True, False], [False, False, True]])
+def test_the_mask_of_a_mixed_step_decides_which_streams_are_cut_like_a_step_of_their_own(use_cache, is_last):
+    """Every stream gets what it gets in a scalar step of its own: the cut follows the mask, not the batch position."""
+    pipeline, encoder = _build(use_cache)
+    wrapper = pipeline.asr_model
+    signal = torch.stack([_features(stream, seed=2) for stream in range(3)])
+    # a left context with caches is not what the pipeline sets up, but the wrapper takes it: the encoder caps its
+    # 6 frames at 4 for a stream that is not last, then 2 are dropped on the left
+    step = dict(drop_extra_pre_encoded=0, drop_left_context=2, valid_out_len=3, return_tail_result=True)
+
+    def run(streams, **keep):
+        context = pipeline.context_manager.get_context(streams)
+        return wrapper.stream_step(
+            signal[streams], torch.full((len(streams),), STEP_FRAMES), context=context, **step, **keep
+        )
+
+    heads, tails, _ = run([0, 1, 2], keep_all_outputs_mask=is_last)
+    assert encoder.calls == [True]  # one encoder call served the three streams
+
+    last_frames = STEP_FRAMES - 2
+    head_frames, tail_frames = (2, 0) if use_cache else (3, 1)  # worked out from the sizes above
+    assert [head.shape[0] for head in heads] == [last_frames if last else head_frames for last in is_last]
+    assert [None if tail is None else tail.shape[0] for tail in tails] == [
+        None if last else tail_frames for last in is_last
+    ]
+    for stream, last in enumerate(is_last):
+        head, tail, _ = run([stream], keep_all_outputs=last)  # a step of this stream alone
+        assert torch.allclose(heads[stream], head[0])
+        if not last:
+            assert torch.allclose(tails[stream], tail[0])

@@ -29,6 +29,7 @@ from nemo.collections.asr.inference.streaming.framing.request import Frame
 from nemo.collections.asr.inference.streaming.framing.request_options import ASRRequestOptions
 from nemo.collections.asr.inference.streaming.state.cache_aware_ctc_state import CacheAwareCTCStreamingState
 from nemo.collections.asr.inference.utils.context_manager import CacheAwareContextManager
+from nemo.collections.asr.modules.conformer_encoder import ConformerEncoder
 
 LEFT_CONTEXT = 70
 
@@ -134,40 +135,49 @@ class _FakeEncoder:
 
 
 class _FakeDecoder:
-    def __init__(self):
+    def __init__(self, dim=5):
         generator = torch.Generator().manual_seed(7)
-        self.weight = torch.randn(5, BLANK + 1, generator=generator) * 3
+        self.weight = torch.randn(dim, BLANK + 1, generator=generator) * 3
 
     def __call__(self, encoder_output):
         return torch.log_softmax(encoder_output.transpose(1, 2) @ self.weight, dim=-1)
 
 
-def _build(use_cache, num_streams=3):
-    """A CTC pipeline over the real wrapper (step, left context, tail), context manager, decoder and endpointer."""
+def _build(use_cache, num_streams=3, encoder=None, decoder=None, left_context=None, valid_out_len=None):
+    """A CTC pipeline over the real wrapper (step, left context, tail), context manager, decoder and endpointer.
+
+    The encoder is a fake one unless a real one is given, with its decoder, and what the pipeline keeps without caches.
+    """
     wrapper = object.__new__(CacheAwareCTCInferenceWrapper)
-    encoder = _FakeEncoder()
-    wrapper.asr_model = SimpleNamespace(encoder=encoder, decoder=_FakeDecoder())
+    real_encoder = encoder is not None
+    encoder = encoder or _FakeEncoder()
+    left_context = UNCACHED_LEFT_CONTEXT if left_context is None else left_context
+    valid_out_len = UNCACHED_VALID_OUT_LEN if valid_out_len is None else valid_out_len
+    wrapper.asr_model = SimpleNamespace(encoder=encoder, decoder=decoder or _FakeDecoder())
     wrapper.device = torch.device("cpu")
     wrapper.device_str = "cpu"
     wrapper.use_amp = False
     wrapper.compute_dtype = wrapper.cast_dtype = torch.float32
-    wrapper.drop_extra_pre_encoded = 0
-    wrapper.get_initial_cache_state = lambda slots: (
-        torch.zeros(2, slots, 3, 2),
-        torch.zeros(2, slots, 2, 2),
-        torch.zeros(slots, dtype=torch.long),
-    )
+    wrapper.drop_extra_pre_encoded = encoder.streaming_cfg.drop_extra_pre_encoded if real_encoder else 0
+    if real_encoder:
+        wrapper.get_initial_cache_state = lambda slots: encoder.get_initial_cache_state(batch_size=slots)
+    else:
+        wrapper.get_initial_cache_state = lambda slots: (
+            torch.zeros(2, slots, 3, 2),
+            torch.zeros(2, slots, 2, 2),
+            torch.zeros(slots, dtype=torch.long),
+        )
 
     pipeline = object.__new__(CacheAwareCTCPipeline)
     pipeline.asr_model = wrapper
     pipeline.device = wrapper.device
     pipeline.use_cache = use_cache
-    pipeline.drop_left_context = None if use_cache else UNCACHED_LEFT_CONTEXT
-    pipeline.valid_out_len = None if use_cache else UNCACHED_VALID_OUT_LEN
+    pipeline.drop_left_context = None if use_cache else left_context
+    pipeline.valid_out_len = None if use_cache else valid_out_len
     pipeline.return_tail_result = True
     pipeline.blank_id = BLANK
     # real setup: the frames a step moves on by equal what it keeps, valid_out_len without caches
-    pipeline.tokens_per_frame = ENCODER_VALID_OUT_LEN if use_cache else UNCACHED_VALID_OUT_LEN
+    pipeline.tokens_per_frame = encoder.streaming_cfg.valid_out_len if use_cache else valid_out_len
     pipeline.context_manager = CacheAwareContextManager(wrapper, num_slots=num_streams, use_cache=use_cache)
     pipeline.greedy_ctc_decoder = CTCGreedyDecoder(vocabulary=list("abcd"))
     vocabulary = list("abcd")
@@ -197,22 +207,24 @@ class _DecoderSpy:
     def __init__(self, decoder):
         self.decoder = decoder
         self.frames = []
+        self.log_probs = []
 
     def __call__(self, log_probs, **kwargs):
         self.frames.append(log_probs.shape[0])
+        self.log_probs.append(log_probs.clone())
         return self.decoder(log_probs, **kwargs)
 
 
-def _features(stream_id, seed):
+def _features(stream_id, seed, shape=(FEATURES, STEP_FRAMES)):
     generator = torch.Generator().manual_seed(100 * seed + stream_id)
-    return torch.rand(FEATURES, STEP_FRAMES, generator=generator)
+    return torch.rand(*shape, generator=generator)
 
 
-def _step(pipeline, stream_ids, is_last, seed):
+def _step(pipeline, stream_ids, is_last, seed, shape=(FEATURES, STEP_FRAMES)):
     """One transcribe_step_for_frames call; the features of a stream depend on (stream, seed) only."""
     frames, buffers, paddings = [], [], []
     for stream_id, last in zip(stream_ids, is_last):
-        buffers.append(_features(stream_id, seed))
+        buffers.append(_features(stream_id, seed, shape))
         paddings.append(PAD if last else NON_LAST_PAD)
         frames.append(Frame(samples=torch.zeros(1), stream_id=stream_id, is_last=last))
     pipeline.bufferer = SimpleNamespace(update=lambda _: (buffers, paddings))
@@ -240,7 +252,7 @@ def _snapshot(pipeline):
     }
 
 
-def _assert_same(got, expected):
+def _assert_same(got, expected, atol=0.0):
     assert got["labels"] == expected["labels"]
     assert got["tokens"] == expected["tokens"]
     assert got["tail"] == expected["tail"]
@@ -248,7 +260,7 @@ def _assert_same(got, expected):
     assert got["finalized"] == expected["finalized"]
     if expected["cache"] is not None:
         for got_cache, expected_cache in zip(got["cache"], expected["cache"]):
-            assert torch.equal(got_cache, expected_cache)
+            assert torch.allclose(got_cache, expected_cache, rtol=0, atol=atol)
 
 
 @pytest.mark.unit
@@ -309,3 +321,92 @@ def test_batch_of_one_kind_keeps_the_scalar_encoder_call(use_cache, last):
     _step(pipeline, [0, 1, 2], [last] * 3, seed=2)
 
     assert encoder.calls == [last]
+
+
+# --- the same, with a real cache-aware encoder, whose output sizes nothing here computes ---
+
+REAL_FEATURES, SUBSAMPLING, REAL_LEFT_CONTEXT = 8, 4, 6
+
+
+def _real_encoder(style):
+    torch.manual_seed(0)
+    encoder = ConformerEncoder(
+        feat_in=REAL_FEATURES,
+        n_layers=2,
+        d_model=16,
+        feat_out=-1,
+        subsampling="dw_striding",
+        subsampling_factor=SUBSAMPLING,
+        subsampling_conv_channels=8,
+        ff_expansion_factor=2,
+        self_attention_model="rel_pos",
+        n_heads=2,
+        conv_kernel_size=5,
+        att_context_size=[REAL_LEFT_CONTEXT, 1],
+        att_context_style=style,
+        causal_downsampling=True,
+        conv_context_size="causal",
+        dropout=0.0,
+        dropout_pre_encoder=0.0,
+        dropout_emb=0.0,
+        dropout_att=0.0,
+    ).eval()
+    encoder.setup_streaming_params()
+    return encoder
+
+
+def _build_real(style, use_cache):
+    """A pipeline over a real encoder, and the shape of the features one step takes.
+
+    With caches a step takes two chunks, so that the encoder has more frames than its valid_out_len for the streams
+    whose right context it is asked to drop; without, the pipeline's own sizes.
+    """
+    encoder = _real_encoder(style)
+    cfg = encoder.streaming_cfg
+    chunk = cfg.chunk_size[1]
+    if use_cache:
+        shape = (REAL_FEATURES, cfg.pre_encode_cache_size[1] + 2 * chunk)
+    else:
+        shape = (REAL_FEATURES, chunk + REAL_LEFT_CONTEXT * SUBSAMPLING)
+    pipeline, _ = _build(
+        use_cache,
+        encoder=encoder,
+        decoder=_FakeDecoder(dim=16),
+        left_context=REAL_LEFT_CONTEXT,
+        valid_out_len=-(-chunk // SUBSAMPLING),
+    )
+    return pipeline, shape
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("style", ["chunked_limited", "regular"])
+@pytest.mark.parametrize("use_cache", [True, False])
+@pytest.mark.parametrize("is_last", [[True, False, False], [False, True, False], [False, False, True]])
+def test_mixed_batch_gives_what_separate_steps_give_with_a_real_encoder(style, use_cache, is_last):
+    """Whatever the encoder caps, drops or keeps by its own rules, one call for a mixed batch matches two calls."""
+    streams = [0, 1, 2]
+    mixed, shape = _build_real(style, use_cache)
+    separate, _ = _build_real(style, use_cache)
+    for pipeline in (mixed, separate):
+        _step(pipeline, streams, [False] * 3, seed=1, shape=shape)
+    mixed.greedy_ctc_decoder = mixed_spy = _DecoderSpy(mixed.greedy_ctc_decoder)
+    separate.greedy_ctc_decoder = separate_spy = _DecoderSpy(separate.greedy_ctc_decoder)
+
+    _step(mixed, streams, is_last, seed=2, shape=shape)
+    for last in (True, False):
+        group = [stream for stream, flag in zip(streams, is_last) if flag == last]
+        _step(separate, group, [last] * len(group), seed=2, shape=shape)
+
+    _assert_same(_snapshot(mixed), _snapshot(separate), atol=1e-5)
+
+    # the same frames were decoded, stream by stream and in the same numbers
+    def ordered(log_probs):
+        return sorted(log_probs, key=lambda x: (tuple(x.shape), float(x.sum())))
+
+    got, expected = ordered(mixed_spy.log_probs), ordered(separate_spy.log_probs)
+    assert [tuple(x.shape) for x in got] == [tuple(x.shape) for x in expected]
+    for x, y in zip(got, expected):
+        assert torch.allclose(x, y, rtol=0, atol=1e-4)
+    # the encoder cap of "regular" holds for every stream, in any other case the streams differ in what they keep
+    if style != "regular" or not use_cache:
+        assert len(set(mixed_spy.frames)) > 1

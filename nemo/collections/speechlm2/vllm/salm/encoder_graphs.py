@@ -25,6 +25,7 @@ last window is padded to a multiple of ``last_window_bucket`` frames, so a few w
 shapes cover every length. Rows are padded to the bucket with copies of the first row and frames with zeros, which
 the encoder masks by length like the padding of any shorter row in a batch.
 """
+
 from __future__ import annotations
 
 import contextlib
@@ -278,7 +279,7 @@ class EncoderGraphRunner:
                 states = dataclasses.replace(states, **fields)
             return emb, emb_len, states
 
-        graph, (emb, emb_len, states) = capture_cuda_graph(run, pool=self.pool)
+        graph, (emb, emb_len, states) = capture_cuda_graph(run, pool=self.pool, device=device)
         self.graphs[rows, frames] = (graph, x, x_len, emb, emb_len, states)
         logger.info("Captured encoder CUDA graph for %d rows x %d frames", rows, frames)
 

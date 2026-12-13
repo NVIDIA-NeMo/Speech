@@ -373,6 +373,7 @@ class AcousticCodesPredictor(torch.nn.Module):
         cfg_scale: float = 1.0,
         sanitize_logits: bool = False,
         predict: Optional[torch.Tensor] = None,
+        force_eos: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Sample every acoustic-code channel without using backbone code predictions.
 
@@ -386,6 +387,11 @@ class AcousticCodesPredictor(torch.nn.Module):
             cfg_scale: Classifier-free guidance scale.
             sanitize_logits: Whether to replace non-finite logits and clamp their range before sampling.
             predict: Optional boolean mask selecting batch rows for which codes should be generated.
+            force_eos: Optional boolean mask of shape ``(batch,)`` forcing every predicted bank to the
+                public audio EOS ID. With CFG this selects conditional streams, not the doubled batch.
+                Ordinary sampling is retained, but forced IDs are used before later-bank conditioning
+                so predictor caches and emitted EOS codes describe the same history. Rows disabled by
+                ``predict`` retain their mask codes.
 
         Returns:
             Sampled codes with shape ``(batch, frames, num_audio_codebooks)``.
@@ -397,6 +403,13 @@ class AcousticCodesPredictor(torch.nn.Module):
         assert predict.shape == (
             num_streams,
         ), f"expected predict mask with shape {(num_streams,)}, got {tuple(predict.shape)}"
+        forced_rows = None
+        if force_eos is not None:
+            if not isinstance(force_eos, torch.Tensor) or force_eos.dtype != torch.bool:
+                raise ValueError('force_eos must be a boolean tensor with shape (batch,)')
+            if force_eos.shape != (num_streams,):
+                raise ValueError(f'expected force_eos shape {(num_streams,)}, got {tuple(force_eos.shape)}')
+            forced_rows = force_eos.to(device=hidden_states.device).view(-1, 1, 1)
 
         codes = torch.full(
             (num_streams, hidden_states.size(1), self.num_audio_codebooks),
@@ -423,6 +436,8 @@ class AcousticCodesPredictor(torch.nn.Module):
 
             sampled = self._sample_codes(logits, temperature=temperature, topk=topk)
             sampled = torch.where(sampled == self.codebook_size, self.audio_eos_id, sampled)
+            if forced_rows is not None:
+                sampled = torch.where(forced_rows, torch.full_like(sampled, self.audio_eos_id), sampled)
             previous_codes = torch.where(
                 predicted_rows,
                 sampled,

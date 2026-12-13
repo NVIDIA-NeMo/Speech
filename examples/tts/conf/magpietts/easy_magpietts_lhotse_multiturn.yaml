@@ -50,6 +50,18 @@ model:
     query_hidden_size: 144
     key_hidden_size: 16
 
+  # Independent turn-completion classifier; no ASR/alignment teacher required.
+  use_eos_head: false
+  eos_head:
+    hidden_dim: 128
+    initial_probability: 0.00625
+    detach_inputs: true
+    loss_weight: 1.0
+    pos_weight: 20.0
+    # Native inference may add head-triggered EOS after held-out calibration.
+    # Ordinary codec EOS is still honored; vLLM integration is separate.
+    use_for_stopping: false
+    threshold: 0.5
   use_timestamp_head: false
   timestamp_head:
     projection_size: 128

@@ -65,6 +65,7 @@ from nemo.collections.tts.modules.magpietts_modules import (
     remove_special_tokens,
     worker_init_fn,
 )
+from nemo.collections.tts.modules.nemotron_tts.v2.eos_head import compute_eos_head_loss
 from nemo.collections.tts.modules.nemotron_tts.v2.timestamp_head import (
     IGNORE_INDEX,
     TIMESTAMP_LABELS,
@@ -151,6 +152,11 @@ class ProcessBatchOutput:
     timestamp_mask: Optional[torch.Tensor] = None
     timestamp_metrics: Optional[dict] = None
     timestamp_diagnostics: Optional[List[dict]] = None
+    eos_head_loss: Optional[torch.Tensor] = None
+    eos_head_logits: Optional[torch.Tensor] = None
+    eos_head_targets: Optional[torch.Tensor] = None
+    eos_head_mask: Optional[torch.Tensor] = None
+    eos_head_metrics: Optional[dict] = None
     ctc_timestamp_loss: Optional[torch.Tensor] = None
     ctc_timestamp_metrics: Optional[dict] = None
     ctc_timestamp_diagnostics: Optional[List[dict]] = None
@@ -258,7 +264,7 @@ class NemotronTTSModel(NemotronTTSBase):
         super().train(mode)
         if getattr(self, 'attention_readout_config', {}).get('freeze_tts', False):
             for name, module in self.named_children():
-                if name != 'attention_readout':
+                if name not in ('attention_readout', 'eos_head'):
                     module.eval()
         return self
 
@@ -268,6 +274,8 @@ class NemotronTTSModel(NemotronTTSBase):
             return
         self.requires_grad_(False)
         self.attention_readout.requires_grad_(True)
+        if getattr(self, 'use_eos_head', False):
+            self.eos_head.requires_grad_(True)
         self.train(self.training)
         count = sum(parameter.numel() for parameter in self.attention_readout.parameters())
         logging.info(f'Frozen TTS for attention readout training: {count:,} trainable parameters')
@@ -2524,6 +2532,7 @@ class NemotronTTSModel(NemotronTTSBase):
         return_timestamp_diagnostics: bool = False,
         return_ctc_timestamp_diagnostics: bool = False,
         return_attention_readout_diagnostics: bool = False,
+        acoustic_loss_mask: Optional[torch.Tensor] = None,
     ) -> ProcessBatchOutput:
         """
         Simplified batch processing using channel-based embedding architecture.
@@ -2566,6 +2575,7 @@ class NemotronTTSModel(NemotronTTSBase):
             audio_codes_are_stacked: Input audio codes are exact stacked rollout actions, including EOS.
             return_aligned_text_diagnostics: Collect bounded, detached BPE-head validation examples.
             timestamp_batch: Original batch containing GT waveforms and reference texts for the frozen teacher.
+            acoustic_loss_mask: Optional per-sample acoustic-supervision flags for the independent EOS head.
             return_timestamp_diagnostics: Collect up to three detached validation word-boundary examples.
             return_ctc_timestamp_diagnostics: Collect up to three teacher/student CTC emission comparisons.
             return_attention_readout_diagnostics: Collect bounded ASR/readout validation comparisons.
@@ -2987,6 +2997,7 @@ class NemotronTTSModel(NemotronTTSBase):
                 agent_mask_target=agent_mask if self.cfg.get("mask_user_on_loss", False) else None,
             )
         loss = self.parallel_codebook_loss_scale * codebook_loss
+        eos_head_loss = eos_head_logits = eos_head_targets = eos_head_mask = eos_head_metrics = None
         if use_readout:
             readout_loss = sum(parameter.float().sum() * 0.0 for parameter in self.attention_readout.parameters())
             readout_metrics.update(valid_frames=0, accuracy=0.0, text_mass=0.0)
@@ -3267,6 +3278,20 @@ class NemotronTTSModel(NemotronTTSBase):
             if readout_boundary_loss is not None:
                 loss = loss + self.attention_readout_config['boundary_head']['loss_weight'] * readout_boundary_loss
 
+        # Preserve the complete synthesis loss graph and its forward order.
+        # The optional detached objective is added only after existing losses.
+        if getattr(self, 'use_eos_head', False) and not return_policy_logits:
+            eos_head_loss, eos_head_logits, eos_head_targets, eos_head_mask, eos_head_metrics = (
+                self._compute_eos_head_loss(
+                    pred_embeddings,
+                    audio_codes_target,
+                    audio_codes_lens_target,
+                    agent_mask=agent_mask,
+                    acoustic_loss_mask=acoustic_loss_mask,
+                )
+            )
+            loss = loss + self.eos_head_config['loss_weight'] * eos_head_loss
+
         return ProcessBatchOutput(
             loss=loss,
             codebook_loss=codebook_loss,
@@ -3294,6 +3319,11 @@ class NemotronTTSModel(NemotronTTSBase):
             timestamp_mask=timestamp_mask,
             timestamp_metrics=timestamp_metrics,
             timestamp_diagnostics=timestamp_diagnostics,
+            eos_head_loss=eos_head_loss,
+            eos_head_logits=eos_head_logits,
+            eos_head_targets=eos_head_targets,
+            eos_head_mask=eos_head_mask,
+            eos_head_metrics=eos_head_metrics,
             ctc_timestamp_loss=ctc_timestamp_loss,
             ctc_timestamp_metrics=ctc_timestamp_metrics,
             ctc_timestamp_diagnostics=ctc_timestamp_diagnostics,
@@ -3307,17 +3337,135 @@ class NemotronTTSModel(NemotronTTSBase):
             attention_readout_diagnostics=readout_diagnostics,
         )
 
+    def _compute_eos_head_loss(
+        self, pred_embeddings, audio_targets, target_lengths, agent_mask=None, acoustic_loss_mask=None
+    ):
+        """Supervise turn completion on the native, already-delayed acoustic prediction grid."""
+        steps = pred_embeddings.size(1)
+        targets = (audio_targets[:, :, :steps] == self.audio_eos_id).any(dim=1)
+        valid = torch.arange(steps, device=pred_embeddings.device)[None, :] < target_lengths[:, None]
+        real_audio = ((audio_targets[:, :, :steps] >= 0) & (audio_targets[:, :, :steps] < self.codebook_size)).all(
+            dim=1
+        )
+        valid &= real_audio | targets
+        if agent_mask is not None:
+            valid &= agent_mask[:, :steps].bool()
+        if acoustic_loss_mask is not None:
+            enabled = torch.as_tensor(acoustic_loss_mask, device=pred_embeddings.device, dtype=torch.bool)
+            if enabled.numel() != pred_embeddings.size(0):
+                raise ValueError('acoustic_loss_mask must contain one flag per sample')
+            valid &= enabled.reshape(-1, 1)
+        hidden = pred_embeddings.detach() if self.eos_head_config['detach_inputs'] else pred_embeddings
+        logits = self.eos_head(hidden)
+        loss, metrics = compute_eos_head_loss(
+            logits,
+            targets,
+            valid,
+            pos_weight=self.eos_head_config['pos_weight'],
+            threshold=self.eos_head_config['threshold'],
+        )
+        with torch.no_grad():
+            first = targets & (targets.long().cumsum(dim=1) == 1) & valid
+            later = targets & ~first & valid
+            threshold = self.eos_head_config['threshold']
+            predicted = logits.float() >= math.log(threshold / (1.0 - threshold))
+            metrics.update(
+                first_end_frames=first.sum(),
+                first_end_hits=(predicted & first).sum(),
+                later_end_frames=later.sum(),
+                later_end_hits=(predicted & later).sum(),
+            )
+        return loss, logits, targets, valid, metrics
+
+    def _log_eos_head_losses(self, output, mode, batch_size):
+        """Reduce counts/sums before computing ratios, including empty ranks and batches."""
+        metrics = output.eos_head_metrics
+        if metrics is None:
+            return
+        names = (
+            'loss_sum',
+            'valid_frames',
+            'positive_frames',
+            'negative_frames',
+            'true_positives',
+            'false_positives',
+            'false_negatives',
+            'positive_loss_sum',
+            'negative_loss_sum',
+            'first_end_frames',
+            'first_end_hits',
+            'later_end_frames',
+            'later_end_hits',
+        )
+        totals = torch.stack([metrics[name].detach().to(dtype=torch.float64) for name in names])
+        if mode == 'val':
+            if not hasattr(self, '_eos_head_validation_totals'):
+                self._eos_head_validation_totals = torch.zeros_like(totals)
+            self._eos_head_validation_totals += totals
+            return
+        if torch.distributed.is_initialized():
+            torch.distributed.all_reduce(totals)
+        self.log_dict(
+            self._eos_head_metric_values(totals, mode),
+            on_step=True,
+            on_epoch=False,
+            batch_size=batch_size,
+            sync_dist=False,
+        )
+
+    def _eos_head_metric_values(self, totals, mode):
+        (
+            loss_sum,
+            valid,
+            positives,
+            negatives,
+            tp,
+            fp,
+            fn,
+            positive_sum,
+            negative_sum,
+            first,
+            first_hits,
+            later,
+            later_hits,
+        ) = totals
+        loss = loss_sum / valid.clamp_min(1)
+        return {
+            f'{mode}/eos_head_loss': loss,
+            f'{mode}/eos_head_loss_weighted': self.eos_head_config['loss_weight'] * loss,
+            f'{mode}/eos_head_positive_loss': positive_sum / positives.clamp_min(1),
+            f'{mode}/eos_head_negative_loss': negative_sum / negatives.clamp_min(1),
+            f'{mode}/eos_head_supervised_frames': valid,
+            f'{mode}/eos_head_end_count': positives,
+            f'{mode}/eos_head_positive_fraction': positives / valid.clamp_min(1),
+            f'{mode}/eos_head_end_precision': tp / (tp + fp).clamp_min(1),
+            f'{mode}/eos_head_end_recall': tp / (tp + fn).clamp_min(1),
+            f'{mode}/eos_head_end_f1': 2 * tp / (2 * tp + fp + fn).clamp_min(1),
+            f'{mode}/eos_head_false_positive_rate': fp / negatives.clamp_min(1),
+            f'{mode}/eos_head_false_positive_count': fp,
+            f'{mode}/eos_head_first_end_count': first,
+            f'{mode}/eos_head_first_end_recall': first_hits / first.clamp_min(1),
+            f'{mode}/eos_head_later_end_count': later,
+            f'{mode}/eos_head_later_end_recall': later_hits / later.clamp_min(1),
+        }
+
     def configure_gradient_clipping(self, optimizer, gradient_clip_val=None, gradient_clip_algorithm=None):
-        """Keep detached readout gradients out of the synthesis clipping norm."""
-        if not (getattr(self, 'use_attention_readout', False) and self._attention_readout_inputs_detached()):
+        """Keep each detached auxiliary branch out of the synthesis clipping norm."""
+        isolated_groups = []
+        if getattr(self, 'use_attention_readout', False) and self._attention_readout_inputs_detached():
+            isolated_groups.append({id(parameter) for parameter in self.attention_readout.parameters()})
+        if getattr(self, 'use_eos_head', False) and self.eos_head_config['detach_inputs']:
+            isolated_groups.append({id(parameter) for parameter in self.eos_head.parameters()})
+        if not isolated_groups:
             return super().configure_gradient_clipping(optimizer, gradient_clip_val, gradient_clip_algorithm)
-        readout_ids = {id(parameter) for parameter in self.attention_readout.parameters()}
+        isolated_ids = set().union(*isolated_groups)
         parameters = [parameter for group in optimizer.param_groups for parameter in group['params']]
-        for clip_readout in (False, True):
+        for active_ids in [None, *isolated_groups]:
             held = [
                 (parameter, parameter.grad)
                 for parameter in parameters
-                if (id(parameter) in readout_ids) != clip_readout and parameter.grad is not None
+                if parameter.grad is not None
+                and (id(parameter) in isolated_ids if active_ids is None else id(parameter) not in active_ids)
             ]
             try:
                 for parameter, _ in held:
@@ -3550,6 +3698,9 @@ class NemotronTTSModel(NemotronTTSBase):
             task=batch["task"] if self.cfg.get("use_multiturn_dataset", False) else None,
             agent_mask=batch["agent_mask"] if self.cfg.get("use_multiturn_dataset", False) else None,
             user_audio_embedded=user_audio_embedded,
+            **(
+                {'acoustic_loss_mask': batch.get('acoustic_loss_mask')} if getattr(self, 'use_eos_head', False) else {}
+            ),
             timestamp_batch=(
                 batch
                 if (
@@ -3567,6 +3718,8 @@ class NemotronTTSModel(NemotronTTSBase):
         self.log('train/codebook_loss', codebook_loss, prog_bar=True, sync_dist=True)
         self.log('train/loss', loss, prog_bar=True, sync_dist=True)
         self._log_alignment_losses(batch_output, 'train', batch['text'].size(0))
+        if getattr(self, 'use_eos_head', False):
+            self._log_eos_head_losses(batch_output, 'train', batch['text'].size(0))
         if getattr(self, 'use_asr_word_start_attention', False):
             self._log_asr_word_start_attention_losses(batch_output, 'train', batch['text'].size(0))
         if getattr(self, 'use_attention_readout', False):
@@ -3689,6 +3842,9 @@ class NemotronTTSModel(NemotronTTSBase):
             task=batch["task"] if "task" in batch else None,
             agent_mask=batch["agent_mask"] if "agent_mask" in batch else None,
             return_aligned_text_diagnostics=log_aligned_text,
+            **(
+                {'acoustic_loss_mask': batch.get('acoustic_loss_mask')} if getattr(self, 'use_eos_head', False) else {}
+            ),
             timestamp_batch=(
                 batch
                 if (
@@ -3705,6 +3861,8 @@ class NemotronTTSModel(NemotronTTSBase):
             **({'return_attention_readout_diagnostics': True} if log_readout else {}),
         )
         self._log_alignment_losses(batch_output, 'val', batch['text'].size(0))
+        if getattr(self, 'use_eos_head', False):
+            self._log_eos_head_losses(batch_output, 'val', batch['text'].size(0))
         if getattr(self, 'use_asr_word_start_attention', False):
             self._log_asr_word_start_attention_losses(batch_output, 'val', batch['text'].size(0))
         if getattr(self, 'use_attention_readout', False):
@@ -3995,6 +4153,8 @@ class NemotronTTSModel(NemotronTTSBase):
             self._generate_codec_silence_buffer()
 
     def on_validation_epoch_start(self) -> None:
+        if getattr(self, 'use_eos_head', False):
+            self._eos_head_validation_totals = torch.zeros(13, dtype=torch.float64, device=self.device)
         if getattr(self, 'use_tts_ctc_head', False):
             self._tts_ctc_validation_totals = torch.zeros(6, dtype=torch.long, device=self.device)
         if getattr(self, 'use_ctc_timestamp_head', False):
@@ -4007,6 +4167,11 @@ class NemotronTTSModel(NemotronTTSBase):
             self.trainer.strategy.model.require_backward_grad_sync = False
 
     def on_validation_epoch_end(self):
+        if getattr(self, 'use_eos_head', False):
+            totals = self._eos_head_validation_totals
+            if torch.distributed.is_initialized():
+                torch.distributed.all_reduce(totals)
+            self.log_dict(self._eos_head_metric_values(totals, 'val'), on_step=False, on_epoch=True, sync_dist=False)
         if getattr(self, 'use_tts_ctc_head', False):
             totals = self._tts_ctc_validation_totals
             if torch.distributed.is_initialized():

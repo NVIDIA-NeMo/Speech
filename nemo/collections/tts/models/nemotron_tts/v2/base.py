@@ -56,6 +56,7 @@ from nemo.collections.tts.modules.magpietts_modules import (
     add_special_tokens,
 )
 from nemo.collections.tts.modules.nemotron_tts.v2 import AcousticCodesPredictor
+from nemo.collections.tts.modules.nemotron_tts.v2.eos_head import EOSHead
 from nemo.collections.tts.modules.nemotron_tts.v2.timestamp_head import (
     IGNORE_INDEX,
     CTCTimestampHead,
@@ -461,6 +462,7 @@ class NemotronTTSBase(ModelPT):
 
         # ModelPT constructs the dataloaders during initialization.
         self.use_timestamp_head = bool(cfg.get('use_timestamp_head', False))
+        self.use_eos_head = bool(cfg.get('use_eos_head', False))
         self.use_ctc_timestamp_head = bool(cfg.get('use_ctc_timestamp_head', False))
         self.use_tts_ctc_head = bool(cfg.get('use_tts_ctc_head', False))
         self.use_tts_ctc_word_intervals = self.use_tts_ctc_head and bool(
@@ -676,6 +678,58 @@ class NemotronTTSBase(ModelPT):
                 distillation_weight=0.0,
             )
         self._init_attention_readout(cfg)
+        self._init_eos_head(cfg)
+
+    def _init_eos_head(self, cfg):
+        """Add an optional pointwise stop classifier without changing synthesis initialization."""
+        self.eos_head_config = dict(cfg.get('eos_head') or {})
+        if not self.use_eos_head:
+            if self.eos_head_config.get('use_for_stopping', False):
+                raise ValueError('eos_head.use_for_stopping requires use_eos_head=true')
+            return
+        defaults = dict(
+            hidden_dim=128,
+            initial_probability=0.00625,
+            detach_inputs=True,
+            loss_weight=1.0,
+            pos_weight=20.0,
+            use_for_stopping=False,
+            threshold=0.5,
+        )
+        unknown = self.eos_head_config.keys() - defaults.keys()
+        if unknown:
+            raise ValueError(f'Unknown eos_head options: {sorted(unknown)}')
+        settings = {**defaults, **self.eos_head_config}
+        for name in ('detach_inputs', 'use_for_stopping'):
+            if type(settings[name]) is not bool:
+                raise ValueError(f'eos_head.{name} must be a boolean')
+        if type(settings['hidden_dim']) is not int or settings['hidden_dim'] < 1:
+            raise ValueError('eos_head.hidden_dim must be a positive integer')
+        for name in ('initial_probability', 'loss_weight', 'pos_weight', 'threshold'):
+            value = settings[name]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError(f'eos_head.{name} must be finite')
+            settings[name] = float(value)
+        if settings['loss_weight'] < 0 or settings['pos_weight'] <= 0:
+            raise ValueError('eos_head.loss_weight must be nonnegative and pos_weight must be positive')
+        for name in ('initial_probability', 'threshold'):
+            if not 0.0 < settings[name] < 1.0:
+                raise ValueError(f'eos_head.{name} must be strictly between zero and one')
+        if self.frame_stacking_factor != 1:
+            raise ValueError('The frame-level EOS head requires frame_stacking_factor=1')
+        self.eos_head_config = settings
+        # A new auxiliary head must not shift the generator's initialization or
+        # the following training/sampling RNG stream when restoring old weights.
+        default_device = torch.get_default_device()
+        rng_devices = []
+        if default_device.type == 'cuda':
+            rng_devices = [default_device.index if default_device.index is not None else torch.cuda.current_device()]
+        with torch.random.fork_rng(devices=rng_devices):
+            self.eos_head = EOSHead(
+                self.decoder.config.hidden_size,
+                hidden_dim=settings['hidden_dim'],
+                initial_probability=settings['initial_probability'],
+            )
 
     def _init_attention_readout(self, cfg):
         """Construct a passive readout over every main-backbone attention head."""
@@ -1353,6 +1407,7 @@ class NemotronTTSBase(ModelPT):
                         'text_aligner',
                         'aligned_text_head',
                         'timestamp_head',
+                        'eos_head',
                         'ctc_timestamp_head',
                         'tts_ctc_head',
                         'attention_readout',
@@ -3101,6 +3156,21 @@ class NemotronTTSBase(ModelPT):
         self, state: StreamingState, needs_audio: Optional[torch.Tensor] = None
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Predict audio codes from the last hidden state."""
+        eos_options = {}
+        if (
+            getattr(self, 'use_eos_head', False)
+            and self.eos_head_config['use_for_stopping']
+            and state.gt_audio_embeddings is None
+        ):
+            # Conditional CFG states occupy the first B rows. Use the causal
+            # backbone representation, not projected audio or earlier-bank IDs.
+            hidden = state.last_hidden[: state.config.batch_size, -1, :]
+            threshold = self.eos_head_config['threshold']
+            stop = self.eos_head(hidden).float() >= math.log(threshold / (1.0 - threshold))
+            stop &= ~state.finished
+            if needs_audio is not None:
+                stop &= needs_audio
+            eos_options['force_eos'] = stop
         audio_codes_next = self.acoustic_codes_predictor.predict_codes(
             hidden_states=state.last_hidden[:, -1:, :],
             cache=state.acoustic_codes_predictor_cache,
@@ -3110,6 +3180,7 @@ class NemotronTTSBase(ModelPT):
             cfg_scale=state.config.cfg_scale,
             sanitize_logits=True,
             predict=needs_audio,
+            **eos_options,
         )
         audio_codes_next = audio_codes_next.squeeze(1)
         return audio_codes_next, audio_codes_next

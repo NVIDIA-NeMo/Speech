@@ -1537,7 +1537,7 @@ class TestPackedRelPosAttentionKernel:
         monkeypatch.setattr(kernel_module, "_tiles_in_use", {})
         self._run(q, k, v, pos_query, pos_emb, starts, lens, max_seqlen, scale)
         entry = kernel_module._tiles_in_use[key]  # the entry this GPU runs without interference
-        oversized = (64, 128, 8, 64)  # 64 pipeline stages of key and value tiles exceed any shared memory
+        oversized = (64, 128, 8, 16)  # 16 pipeline stages of key and value tiles exceed any shared memory
         monkeypatch.setattr(kernel_module, "_tiles_in_use", {})
         monkeypatch.setattr(kernel_module, "FORWARD_TILES", (oversized,) + kernel_module.FORWARD_TILES)
         kernel = self._run(q, k, v, pos_query, pos_emb, starts, lens, max_seqlen, scale)

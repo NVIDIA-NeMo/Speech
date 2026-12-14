@@ -185,3 +185,6 @@ onelogger.*
 
 # agents
 .claude/settings.local.json
+
+# Validation outputs written by speechlm2 tests and training
+validation_logs/

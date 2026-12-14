@@ -838,15 +838,14 @@ class TestPackedConformerEncoder:
 
     @pytest.mark.unit
     def test_batch_norm_training_semantics(self):
-        """Training-mode BatchNorm differs by the padded frames; it agrees without padding and with LayerNorm."""
+        """Training-mode BatchNorm agrees with the padded forward, with and without padding, as LayerNorm does."""
         torch.manual_seed(6)
         encoder = _packed_encoder().double().train()
         uneven = torch.tensor([50, 7, 31])
         features = _packed_test_features(uneven)
         padded_out, padded_lengths = encoder(audio_signal=features, length=uneven)
         packed = encoder.forward_sequence_packed(features, uneven)
-        difference = (packed.data - _valid_frames(padded_out, padded_lengths)).abs().max()
-        assert difference > 1e-6
+        torch.testing.assert_close(packed.data, _valid_frames(padded_out, padded_lengths))
 
         even = torch.tensor([50, 50, 50])
         padded_out, padded_lengths = encoder(audio_signal=features, length=even)
@@ -868,8 +867,7 @@ class TestPackedConformerEncoder:
 
         The empty paths of the frontend and the attention alone did not carry the batch through the layers:
         the depthwise convolution cannot run over the empty slot layout and now skips it.
-        The running statistics of the batch normalization stay untouched in training mode
-        (the batch counter advances as in every training step).
+        The running statistics and the batch counter of the batch normalization stay untouched in training mode.
         """
         default_encoder = ConformerEncoder(
             feat_in=8, n_layers=1, d_model=16, n_heads=2, subsampling_factor=4, subsampling_conv_channels=4
@@ -896,7 +894,7 @@ class TestPackedConformerEncoder:
         Two input frames at the sixfold subsampling leave one valid frame (and an empty utterance beside it):
         the frame is normalized to the bias, the running mean moves towards the frame,
         the running variance keeps its value, and the step completes forward and backward with finite gradients.
-        The padded forward of the same batch normalizes over the valid and the padded frame together.
+        The padded forward of the same batch gives the same frame.
         """
         torch.manual_seed(7)
         encoder = _packed_encoder().double().train()
@@ -1172,7 +1170,6 @@ class TestPackedConformerEncoderAttentionContext:
             "chunked_limited",
             [[6, 2], [6, 0], [6, 5], [-1, -1]],
             att_context_probs=[0.25, 0.25, 0.25, 0.25],
-            # layer normalization: batch normalization in training differs by the padded frames
             conv=functools.partial(ConformerConvolution, kernel_size=4, norm_type="layer_norm"),
         )
         padded_encoder = padded_encoder.double().train()
@@ -1336,7 +1333,6 @@ class TestPackedConformerEncoderAttentionContextCuda:
             [[42, 13], [42, 6], [42, 1], [-1, -1]],
             d_model=32,
             n_heads=2,
-            # layer normalization: batch normalization in training differs by the padded frames
             conv=functools.partial(ConformerConvolution, kernel_size=4, norm_type="layer_norm"),
         )
         padded_encoder = padded_encoder.cuda().train()

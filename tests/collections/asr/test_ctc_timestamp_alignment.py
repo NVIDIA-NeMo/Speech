@@ -259,6 +259,51 @@ def test_banded_ctc_refinement_caps_words_without_mutating_input():
     assert _refine_word_timestamps(result)['word_timestamp_refinement']['unmatched_words'] == 3
 
 
+def test_untagged_alignment_uses_all_speakers_and_preserves_diarization(monkeypatch):
+    from nemo.collections.speechlm2.parts import ctc_timestamp_utils as utils
+
+    class Tokenizer:
+        def text_to_ids(self, text):
+            return [{'first': 0, 'second': 1}[word] for word in text.split()]
+
+    aligner = MultiSpeakerSOTWordTimestampAligner(tokenizer=Tokenizer(), blank_id=2, refinement_end_blend=1.0)
+    # Each word's acoustic peak belongs to a different diarization speaker.
+    logp = torch.full((1, 12, 3), -20.0)
+    logp[..., 2] = 0
+    logp[0, 2, 0] = logp[0, 9, 1] = 20
+    speaker_probs = torch.tensor([[[1.0, 0.0], [1.0, 0.0], [0.0, 0.0], [0.0, 1.0], [0.0, 1.0]]])
+    diarization = torch.zeros(1, 2, 120, dtype=torch.bool)
+    diarization[0, 0, :40] = True
+    diarization[0, 1, 80:] = True
+    common = dict(audio_durations=[1.2], diarization_labels=diarization)
+    priors = []
+    search = utils._banded_ctc_search
+
+    def capture(logp, labels, positions, prior, *args, **kwargs):
+        priors.append(prior)
+        return search(logp, labels, positions, prior, *args, **kwargs)
+
+    monkeypatch.setattr(utils, '_banded_ctc_search', capture)
+    (plain,) = align_prepared_batch(aligner.prepare_alignment(logp, speaker_probs, ['first second'], **common))
+    (tagged,) = align_prepared_batch(
+        aligner.prepare_alignment(logp, speaker_probs, ['<SPK:0> first second'], **common)
+    )
+
+    words = plain['speaker_word_timestamps'][0]
+    assert [word['word'] for word in words] == ['first', 'second']
+    assert words[0]['start'] < 0.4 < 0.8 <= words[1]['start']
+    assert plain['speaker_tag_to_sortformer_column'] == {0: None}
+    assert plain['alignment_diagnostics']['banded'][0]['retained_frames'] == 12
+    assert plain['word_timestamp_refinement']['unmatched_words'] == 0
+    assert [word['end'] for word in words] == pytest.approx([0.4, 1.2])
+    assert priors[0][2] == priors[0][9] == 0
+    assert priors[0][5] < 0
+    assert {segment['speaker'] for segment in plain['diarization_timestamps']} == {0, 1}
+    assert plain['diarization_timestamps'] == tagged['diarization_timestamps']
+    assert tagged['speaker_tag_to_sortformer_column'][0] in (0, 1)
+    assert tagged['alignment_diagnostics']['banded'][0]['retained_frames'] < 12
+
+
 def test_banded_ctc_serialized_worker_config_and_empty_support():
     class Tokenizer:
         def text_to_ids(self, text):

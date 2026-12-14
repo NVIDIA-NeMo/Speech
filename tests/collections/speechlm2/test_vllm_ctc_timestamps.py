@@ -2358,13 +2358,49 @@ def test_a_failed_chat_completion_releases_the_capture_on_the_core_that_holds_it
     assert dp_server.engine.stores() == [{}, {}, {}]
 
 
-def test_transcripts_without_speaker_tags_are_reported(aligner, caplog):
+def test_transcripts_without_speaker_tags_reach_alignment(aligner):
     _capture(1, 4, ["hash-a"])
     ct._record_request_hashes([("req", "hash-a")])
 
     _align_one("req", "hello world", release=True)
 
-    assert "no <spk:N> speaker tags" in caplog.text
+    assert aligner.calls[-1][1] == ["hello world"]
+
+
+@pytest.mark.parametrize(
+    'mode,failed,expected',
+    [('none', False, None), ('none', True, 'alignment_failed'), ('token_distribution', True, None)],
+)
+def test_public_result_distinguishes_failed_untagged_stream_from_empty_transcript(mode, failed, expected):
+    result = ct._public_result(
+        {
+            'speaker_word_timestamps': {},
+            'diarization_timestamps': [{'speaker': 1, 'start': 0.16, 'end': 0.64}],
+            'speaker_tag_to_sortformer_column': {0: None} if failed else {},
+            'speaker_assignment_mode': mode,
+            'alignment_diagnostics': {'failed_streams': [{'speaker': 0}] if failed else []},
+        }
+    )
+    assert result['words'] == []
+    assert result['error'] == expected
+    assert result['diarization'] == [{'speaker': 1, 'start': 0.16, 'end': 0.64}]
+
+
+def test_serialized_alignment_batch_keeps_untagged_and_tagged_streams_distinct():
+    from nemo.collections.speechlm2.parts.ctc_timestamp_utils import MultiSpeakerSOTWordTimestampAligner
+
+    class Tokenizer:
+        def text_to_ids(self, text):
+            return [0] * len(text.split())
+
+    aligner = MultiSpeakerSOTWordTimestampAligner(tokenizer=Tokenizer(), blank_id=1)
+    logp = torch.tensor([[[0.0, 1.0], [1.0, 0.0], [0.0, 1.0]]]).expand(2, -1, -1)
+    batch = aligner.prepare_alignment(logp, torch.ones(2, 3, 1), ['hi', '<spk:0> hi'], audio_durations=[0.24, 0.24])
+    packed = ct._pack_reply({'count': 2, 'batches': [{'items': [0, 1], 'prepared': batch}]})
+    plain, tagged = ct.align_prepared_requests(packed)
+    assert _words(plain) == _words(tagged) == ['hi']
+    assert plain['speaker_tag_to_diarization_speaker'] == {'0': None}
+    assert tagged['speaker_tag_to_diarization_speaker'] == {'0': 0}
 
 
 def test_prepared_transcripts_lose_special_tokens_but_keep_speaker_tags(aligner):

@@ -878,7 +878,7 @@ class MultiSpeakerSOTWordTimestampAligner:
             Dict[str, Any]: ``config``, the hyperparameters alignment uses, from which
                 :func:`align_prepared_batch` rebuilds an aligner; ``num_speaker_columns``;
                 ``diarization_frame_seconds``; ``diarization_max_speaker_count``; and ``records``,
-                per record: ``words``, speaker ``streams`` with renumbered ``labels``,
+                per record: ``words``, ``has_speaker_tags``, speaker ``streams`` with renumbered ``labels``,
                 ``ctc_log_probs`` shaped ``(ctc_length, columns)``, ``ctc_length``, ``ctc_step``,
                 ``speaker_probs`` shaped ``(speaker_length, speakers)``, ``speaker_length``,
                 ``sortformer_step``, ``diarization_labels`` shaped ``(speakers, diarization_length)``,
@@ -1039,6 +1039,7 @@ class MultiSpeakerSOTWordTimestampAligner:
             records.append(
                 {
                     "words": words,
+                    "has_speaker_tags": self._SPEAKER_TAG_RE.search(transcript) is not None,
                     "streams": streams,
                     "ctc_log_probs": None,
                     "ctc_length": ctc_length,
@@ -2563,10 +2564,8 @@ def _refine_word_timestamps(
 def _align_banded_ctc(aligner, prepared):
     """
     Align a prepared batch with the single-pass ``banded`` backend.
-    Per record, speaker tags are mapped to Sortformer columns by :func:`_one_pass_speaker_mapping`,
-    and each stream is searched by :func:`_banded_ctc_search` over frames whose mapped activity is at
-    least the configured support threshold, with the log activity as a prior. Streams with no legal path are reported in
-    ``failed_streams``, and word timestamps are refined by :func:`_refine_word_timestamps`.
+    Tagged streams use their mapped speaker's frames. Untagged text uses the full timeline with
+    a merged speech activity prior. Streams with no legal path are reported in ``failed_streams``.
 
     Args:
         aligner (MultiSpeakerSOTWordTimestampAligner): Aligner supplying hyperparameters and helpers.
@@ -2583,26 +2582,36 @@ def _align_banded_ctc(aligner, prepared):
         frames = record['ctc_length']
         probs = record['speaker_probs']
         tags = [s['speaker_tag'] for s in record['streams']]
-        if probs is None:
+        untagged = not record['has_speaker_tags']
+        speech = None
+        if untagged or probs is None:
             speaker = None
             mapping = {tag: None for tag in tags}
+            if untagged and probs is not None and probs.numel():
+                union = probs.clamp(0, 1).amax(dim=1, keepdim=True)
+                speech = aligner._resample_speaker_probs(union, frames)[:, 0].numpy()
         else:
             speaker = aligner._resample_speaker_probs(probs.clamp(0, 1), frames)
             mapping = _one_pass_speaker_mapping(
                 ctc, record['streams'], speaker.numpy(), aligner.speaker_activity_threshold, greedy
             )
         rows, scores, failures = [], {}, []
+        weight = prepared['config']['speaker_logprob_weight']
         for stream in record['streams']:
             labels = np.asarray(stream['labels'], np.int64)
             column = mapping[stream['speaker_tag']]
-            activity = (
-                np.ones(frames)
-                if speaker is None
-                else (np.zeros(frames) if column is None else speaker[:, column].numpy())
-            )
-            # Support selection is separate from the native VAD label threshold.
-            positions = np.flatnonzero(activity >= aligner.support_activity_threshold)
-            prior = prepared['config']['speaker_logprob_weight'] * np.log(np.maximum(activity, aligner.epsilon))
+            if untagged:
+                positions = np.arange(frames)
+                # Keep missed speech and CTC blank transitions available across VAD gaps.
+                prior = None if speech is None else weight * np.log(np.maximum(speech, aligner.epsilon))
+            else:
+                activity = (
+                    np.ones(frames)
+                    if speaker is None
+                    else (np.zeros(frames) if column is None else speaker[:, column].numpy())
+                )
+                positions = np.flatnonzero(activity >= aligner.support_activity_threshold)
+                prior = weight * np.log(np.maximum(activity, aligner.epsilon))
             path, score, _ = _banded_ctc_search(
                 ctc,
                 labels,
@@ -2656,16 +2665,21 @@ def _align_banded_ctc(aligner, prepared):
                     labels=labels,
                 )
             )
-        diarization = (
-            []
-            if record['diarization_labels'] is None
-            else aligner.diarization_segments(
-                record['diarization_labels'],
+        diarization = []
+        vad_segments, vad_mapping = diarization, mapping
+        if (diarization_labels := record['diarization_labels']) is not None:
+            segment_kwargs = dict(
                 frame_seconds=prepared['diarization_frame_seconds'],
                 time_offset=record['time_offset'],
                 audio_duration=record['audio_duration'],
             )
-        )
+            diarization = aligner.diarization_segments(diarization_labels, **segment_kwargs)
+            vad_segments = diarization
+            if untagged:
+                vad_segments = aligner.diarization_segments(
+                    diarization_labels.any(dim=0, keepdim=True), **segment_kwargs
+                )
+                vad_mapping = {tag: 0 for tag in tags}
         result = aligner._result(
             rows=rows,
             mapping=mapping,
@@ -2690,8 +2704,8 @@ def _align_banded_ctc(aligner, prepared):
                 record['ctc_step'],
                 record['time_offset'],
                 record['audio_duration'],
-                diarization,
-                mapping,
+                vad_segments,
+                vad_mapping,
                 calibration,
                 aligner=aligner,
             )
@@ -2701,19 +2715,19 @@ def _align_banded_ctc(aligner, prepared):
                 'estimated_grid_seconds': aligner.boundary_grid_seconds,
                 'outside_words': sum(w.get('_outside_diarization', False) for w in rows),
             }
-        result['speaker_assignment_mode'] = 'token_distribution'
+        result['speaker_assignment_mode'] = 'none' if untagged else 'token_distribution'
         result['alignment_diagnostics']['failed_streams'] = failures
         result['alignment_diagnostics']['one_pass'] = True
         result['alignment_diagnostics']['banded'] = diagnostics
-        results.append(
-            _refine_word_timestamps(
-                result,
-                prepared['config']['max_word_frames'],
-                onset_snap_seconds=aligner.onset_snap_seconds,
-                end_blend=aligner.refinement_end_blend,
-                min_onset_spacing_seconds=aligner.boundary_min_onset_spacing_seconds,
-            )
+        result = _refine_word_timestamps(
+            {**result, 'diarization_timestamps': vad_segments, 'speaker_tag_to_sortformer_column': vad_mapping},
+            prepared['config']['max_word_frames'],
+            onset_snap_seconds=aligner.onset_snap_seconds,
+            end_blend=aligner.refinement_end_blend,
+            min_onset_spacing_seconds=aligner.boundary_min_onset_spacing_seconds,
         )
+        result.update(diarization_timestamps=diarization, speaker_tag_to_sortformer_column=mapping)
+        results.append(result)
     return results
 
 

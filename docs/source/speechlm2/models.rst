@@ -190,6 +190,13 @@ for speaker attribution. Non-streaming responses include a top-level
 ``ctc_timestamps`` object with ``words``, ``diarization``,
 ``speaker_tag_to_diarization_speaker`` and ``error``.
 
+Transcripts without speaker tags align in transcript order across the audio,
+using speech activity from all diarization speakers. The word speaker label
+``"0"`` identifies the untagged stream and maps to ``null``, not to a diarization
+speaker. The ``diarization`` field still reports each speaker separately.
+If an untagged transcript cannot be aligned, ``error`` is ``"alignment_failed"``;
+an empty transcript is not an alignment failure.
+
 Streaming responses use the same opt-in, together with ``stream=true``:
 
 .. code-block:: json

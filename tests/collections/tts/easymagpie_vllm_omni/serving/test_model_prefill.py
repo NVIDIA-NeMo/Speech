@@ -696,6 +696,36 @@ def test_batched_decode_preprocess_preserves_independent_request_state(phoneme_f
 
 
 @torch.inference_mode()
+def test_mrv2_decode_hook_returns_five_values_and_addresses_rows_by_request(phoneme_feedback_model):
+    """vLLM-Omni 0.34 expects five values and may hand over a cohort with a gap in the flat batch."""
+    model = phoneme_feedback_model
+    model.num_codebooks = 2
+    model.speech_delay = 1
+    ids = torch.zeros(2, dtype=torch.long)
+    infos = [
+        {"req_id": "a", "decode_offset": 1, "text_tokens": [2]},
+        {"req_id": "b", "decode_offset": 4, "text_tokens": [3]},
+    ]
+    model._mrv2_batch_rows = {"a": 0, "b": 2}  # row 1 belongs to a request that is not decoding
+
+    result_ids, embeds, hidden, text_step, updates = model.preprocess_decode_batch_mrv2(
+        input_ids=ids, input_embeds=torch.zeros(2, model.embedding_dim), req_infos=infos
+    )
+
+    assert result_ids is ids
+    assert embeds.shape == (2, model.embedding_dim)
+    assert hidden.shape[0] == text_step.shape[0] == 2
+    assert [u["decode_offset"] for u in updates] == [2, 5]
+    assert model._dec_text_mask.tolist()[1] == 0  # the gap row was not touched
+
+
+def test_model_declares_the_vllm_omni_034_runner_contract():
+    """Without these, 0.34 drops FULL decode graphs (eager predictor, ~7x slower steps) and withholds the codes."""
+    assert EasyMagpieTTSForConditionalGeneration.mrv2_forward_returns_tensor is True
+    assert EasyMagpieTTSForConditionalGeneration.postprocess_requires_multimodal_outputs is True
+
+
+@torch.inference_mode()
 def test_resumed_phoneme_eos_is_fed_once_then_masks_the_channel(phoneme_feedback_model):
     from vllm_omni.worker.gpu_model_runner import OmniGPUModelRunner
 

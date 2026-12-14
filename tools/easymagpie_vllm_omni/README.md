@@ -49,7 +49,7 @@ and pass `--hparams_file_from_wandb`.
 
 ### Setup the serving environment
 
-Serving needs a GPU, matching **vLLM 0.32 / vLLM-Omni 0.32** versions,
+Serving needs a GPU, matching **vLLM 0.34 / vLLM-Omni 0.34** versions,
 **Transformers 5.16.1**, and this package.
 It does not need NeMo after conversion:
 

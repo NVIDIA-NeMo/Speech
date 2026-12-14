@@ -66,6 +66,49 @@ def packed_half_snake(inputs: torch.Tensor, alpha: torch.Tensor) -> torch.Tensor
 
 
 @triton.jit
+def _packed_add_half_snake_kernel(
+    lhs_ptr,
+    rhs_ptr,
+    alpha_ptr,
+    output_ptr,
+    numel,
+    channels: tl.constexpr,
+    snake_channels: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < numel
+    channel = offsets % channels
+    values = tl.load(lhs_ptr + offsets, mask=mask).to(tl.float32) + tl.load(rhs_ptr + offsets, mask=mask).to(tl.float32)
+    alpha = tl.load(alpha_ptr + channel, mask=mask & (channel < snake_channels), other=1.0).to(tl.float32)
+    sine = tl.sin(alpha * values)
+    periodic = values + sine * sine / (alpha + 1.0e-9)
+    leaky = tl.where(values >= 0.0, values, values * 0.01)
+    tl.store(output_ptr + offsets, tl.where(channel < snake_channels, periodic, leaky), mask=mask)
+
+
+def packed_add_half_snake(lhs: torch.Tensor, rhs: torch.Tensor, alpha: torch.Tensor) -> torch.Tensor:
+    """``packed_half_snake(lhs + rhs)`` in one pass: the residual add of a codec block fused into its output activation."""
+    lhs = lhs.contiguous()
+    rhs = rhs.contiguous()
+    if lhs.shape != rhs.shape:
+        raise ValueError(f"residual operands differ in shape: {tuple(lhs.shape)} vs {tuple(rhs.shape)}")
+    outputs = torch.empty_like(lhs)
+    block = 256
+    _packed_add_half_snake_kernel[(triton.cdiv(lhs.numel(), block),)](
+        lhs,
+        rhs,
+        alpha,
+        outputs,
+        lhs.numel(),
+        lhs.shape[1],
+        alpha.numel(),
+        BLOCK=block,
+    )
+    return outputs
+
+
+@triton.jit
 def _gather_packed_state_inputs_kernel(
     input_ptr,
     state_ptr,

@@ -17,15 +17,23 @@ connectors:
       connector_get_max_wait_first_chunk: 3000
       connector_get_max_wait: 300
       # Native vLLM state pages retain the decoder's exact causal history.
-      # Two startup chunks provide playback headroom before steady-state streaming.
+      # A short first chunk lowers time to first audio; the second chunk restores playback headroom.
       codec_chunk_frames: 8
-      codec_startup_chunk_frames: [6, 6]
+      # One frame first: one fewer talker step before audio (c=32 TTFA p90 -6%, WER unchanged).
+      codec_startup_chunk_frames: [1, 6]
 
 stages:
   # Keep engine settings flat at the stage level; nested settings are not parsed.
   - stage_id: 0
+    # Up to 64 concurrent streams as two talker replicas of 32. Each replica prefills and decodes its own
+    # streams in parallel, so a burst of simultaneous requests is admitted in two half-size prefill steps
+    # (c=32 TTFA p90 about -30% at the same RTFx). The KV cache is sized explicitly (2 GiB per replica holds
+    # about 50k tokens, several times what 32 typical utterances need) instead of filling a share of the GPU;
+    # gpu_memory_utilization is then only a ceiling for the startup checks.
+    num_replicas: 2
     max_num_seqs: 32
-    gpu_memory_utilization: 0.5
+    gpu_memory_utilization: 0.36
+    kv_cache_memory_bytes: 2147483648
     enforce_eager: false
     async_scheduling: true
     enable_prefix_caching: false
@@ -36,6 +44,9 @@ stages:
     output_connectors:
       to_stage_1: connector_of_shared_memory
     mamba_ssm_cache_dtype: float32
+    # Capture CUDA graphs up to 1024 tokens so the prefill bursts of many simultaneous requests (500-700 tokens)
+    # replay a graph instead of running eagerly; the default stops at 128 tokens (2 x max_num_seqs).
+    cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 160, 192, 256, 320, 384, 448, 512, 640, 768, 1024]
     # vLLM multimodal profiling uses the tokenizer to locate expanded audio placeholders.
     skip_tokenizer_init: false
     default_sampling_params:
@@ -44,8 +55,11 @@ stages:
       max_tokens: 2048
 
   - stage_id: 1
-    max_num_seqs: 32
-    gpu_memory_utilization: 0.35
+    max_num_seqs: 64
+    # The codec's per-request state is small, so 256 MiB is ample; a ratio-based size would reserve gigabytes
+    # of unused KV cache for it.
+    gpu_memory_utilization: 0.04
+    kv_cache_memory_bytes: 268435456
     # FP16 is faster, but introduces audible codec artifacts.
     dtype: float32
     enforce_eager: true
@@ -58,6 +72,9 @@ stages:
     devices: "0"
     input_connectors:
       from_stage_0: connector_of_shared_memory
+    engine_extras:
+      # Gives back the GPU memory the startup profiling pass leaves cached when EASYMAGPIE_CODEC_RELEASE_CACHE=1.
+      worker_cls: easymagpie_vllm_omni.runner.EasyMagpieCodecGPUGenerationWorker
     default_sampling_params:
       temperature: 0.0
       max_tokens: 65536

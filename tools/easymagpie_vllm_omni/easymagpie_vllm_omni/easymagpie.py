@@ -35,7 +35,12 @@ from typing import Any, Optional
 
 import torch
 from easymagpie_vllm_omni.acoustic_predictor import create_acoustic_predictor
-from easymagpie_vllm_omni.backbone_patches import patch_moe_routed_scale, patch_shared_expert_activation
+from easymagpie_vllm_omni.backbone_patches import (
+    patch_mamba_autotune_fastpath,
+    patch_mamba_streaming_decode,
+    patch_moe_routed_scale,
+    patch_shared_expert_activation,
+)
 from easymagpie_vllm_omni.codec.encoder import EasyMagpieCodecEncoder
 from easymagpie_vllm_omni.codec.encoder_config import EasyMagpieCodecEncoderConfig
 from easymagpie_vllm_omni.config import NO_AUDIO_FRAME, EasyMagpieOmniArch
@@ -151,6 +156,13 @@ class EasyMagpieTTSForConditionalGeneration(
     # Keep token-id views available to the custom Omni preprocess hook.
     requires_raw_input_tokens: bool = True
     have_multimodal_outputs: bool = True
+    # forward returns only the hidden-state tensor (codes are built after replay in make_omni_output), so
+    # vLLM-Omni >= 0.34 may capture FULL decode CUDA graphs (talker backbone and acoustic predictor in one graph)
+    # instead of falling back to PIECEWISE-only graphs with an eager predictor (about 7x slower per decode step).
+    mrv2_forward_returns_tensor: bool = True
+    # Model Runner V2 (vLLM-Omni >= 0.34) passes multimodal_outputs (the sampled codes) to postprocess
+    # only when the model asks for it; the V1 runner always passed them.
+    postprocess_requires_multimodal_outputs: bool = True
 
     # Stage 1 (Code2Wav) consumes only the sampled codes (multimodal outputs),
     # never the backbone hidden states. Opt out of attaching ``hidden`` to the
@@ -199,6 +211,12 @@ class EasyMagpieTTSForConditionalGeneration(
         )
         patch_shared_expert_activation(self.backbone)
         patch_moe_routed_scale(self.backbone)
+        # The streaming-input path keeps extending the prompt, so vLLM's Mamba2 metadata builder would classify
+        # every single-token decode step as a prefill, which breaks the FULL decode CUDA graph (stale
+        # state_indices_tensor_d) and leaves the talker backbone running eagerly (about 34 ms per step instead of
+        # about 4 ms on vLLM-Omni 0.34). Force single-token extends to classify as decodes.
+        patch_mamba_streaming_decode()
+        patch_mamba_autotune_fastpath()
 
         # ── Architecture-selected acoustic predictor ───────────────────
         with set_model_tag(arch.acoustic_predictor_type):
@@ -876,6 +894,42 @@ class EasyMagpieTTSForConditionalGeneration(
             input_ids, start, [_flatten_preprocess_info(i) for i in req_infos]
         )
         return input_ids, embeds, updates
+
+    def preprocess_decode_batch_mrv2(
+        self, *, input_ids: torch.Tensor, input_embeds: torch.Tensor, req_infos: list[dict[str, Any]]
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[dict[str, Any]]]:
+        """vLLM-Omni 0.34 (Model Runner V2) decode hook: five values, rows addressed by the runner's row map.
+
+        Wraps :meth:`preprocess_decode_batch`. A 0.34 cohort may be non-contiguous in the flat token batch, so rows
+        come from ``_mrv2_batch_rows`` (installed by the runner) and each contiguous run is prepared separately.
+        Decode rows feed a zero embedding, so the model has no MTP/text-step outputs: the runner only checks that
+        both side tensors keep the request axis.
+        """
+        rows_of = getattr(self, "_mrv2_batch_rows", None)
+        count = len(req_infos)
+        if rows_of is None:
+            _, embeds, updates = self.preprocess_decode_batch(input_ids=input_ids, req_infos=req_infos)
+        else:
+            starts = [rows_of[info["req_id"]] for info in req_infos]
+            embeds_parts: list[torch.Tensor] = []
+            updates = []
+            run_begin = 0
+            for index in range(1, count + 1):
+                if index < count and starts[index] == starts[index - 1] + 1:
+                    continue
+                run = req_infos[run_begin:index]
+                run_embeds, run_updates = self._preprocess_decode_rows(
+                    input_ids, starts[run_begin], [_flatten_preprocess_info(i) for i in run]
+                )
+                embeds_parts.append(run_embeds)
+                updates.extend(run_updates)
+                run_begin = index
+            embeds = embeds_parts[0] if len(embeds_parts) == 1 else torch.cat(embeds_parts, dim=0)
+        side = getattr(self, "_mrv2_side_rows", None)
+        if side is None or side.shape[0] < count or side.device != input_ids.device:
+            side = torch.zeros((max(count, 64), 1), dtype=embeds.dtype, device=input_ids.device)
+            self._mrv2_side_rows = side
+        return input_ids, embeds, side[:count], side[:count], updates
 
     @staticmethod
     def _batch_slot_offset(input_ids_view: torch.Tensor, fallback: int) -> int:

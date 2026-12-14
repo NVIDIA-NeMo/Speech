@@ -24,6 +24,9 @@ from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from typing import Any
 
+import importlib.util
+import os
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -46,6 +49,86 @@ from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 # layers in uniform Mamba-style cache groups.
 # This works for both smaller v1 codec and larger v2 codec.
 CODEC_STATE_ELEMENTS = 6144
+
+# vLLM-Omni 0.34 (Model Runner V2) runs generation stages without attention metadata and replaces every codec chunk as
+# a fresh prompt, so vLLM can no longer carry the codec's recurrent state between chunks. There the model owns one state
+# slot per stream (as upstream's stateful codecs do) and builds the step metadata itself. 0.26 keeps vLLM-managed pages.
+OWNED_CODEC_STATE = importlib.util.find_spec("vllm_omni.worker.gpu_generation_model_runner") is None
+
+
+@dataclass
+class OwnedCodecStateMetadata:
+    """The subset of ``Mamba1AttentionMetadata`` the codec layers read, for model-owned state.
+
+    Every scheduled request is a prefill entry over its own state slot: ``has_initial_states_p`` says whether the slot
+    already holds the stream's history from an earlier chunk.
+    """
+
+    num_prefills: int
+    num_prefill_tokens: int
+    num_reqs: int
+    query_start_loc_p: torch.Tensor
+    state_indices_tensor_p: torch.Tensor
+    has_initial_states_p: torch.Tensor
+    codec_max_query_len: int
+    num_decodes: int = 0
+    num_decode_tokens: int = 0
+    state_indices_tensor_d: torch.Tensor | None = None
+    nums_dict: dict | None = None
+    codec_uniform: bool = False
+
+
+def polyphase_deconv_enabled() -> bool:
+    """Opt-in (``EASYMAGPIE_CODEC_POLYPHASE_DECONV=1``): run the uniform-batch transposed convolutions as batched matmuls.
+
+    The codec's ``ConvTranspose1d`` has ``kernel_size == 2 * stride`` and ``groups == out_channels``, so output block
+    ``t`` is ``x[t] @ W0 + x[t-1] @ W1`` per group. That avoids cuDNN's data-gradient kernels, whose algorithm
+    choice on torch 2.14 / cuDNN 9.25 is slow for these shapes and builds a plan for every new batch shape.
+    """
+    return os.environ.get("EASYMAGPIE_CODEC_POLYPHASE_DECONV", "0").lower() in ("1", "true", "yes", "on")
+
+
+def polyphase_deconv(joined: torch.Tensor, weight_cat: torch.Tensor, bias: torch.Tensor, stride: int) -> torch.Tensor:
+    """Causal transposed convolution of ``joined`` ``[B, 1 + T, C_in]`` -> ``[B, T * stride, C_out]``.
+
+    ``weight_cat`` is ``[C_out, 2 * r, stride]`` with ``r = C_in / C_out``: the first ``r`` rows hold the taps applied to
+    the current frame, the last ``r`` the taps applied to the previous frame. Equivalent to the cropped
+    ``ConvTranspose1d`` output ``conv(joined)[:, stride:-stride]``.
+    """
+    batch, length, c_in = joined.shape
+    c_out, two_r, _ = weight_cat.shape
+    frames = length - 1
+    x = joined.view(batch, length, c_out, two_r // 2)
+    stacked = torch.cat((x[:, 1:], x[:, :-1]), dim=-1).permute(2, 0, 1, 3).reshape(c_out, batch * frames, two_r)
+    out = torch.baddbmm(bias.view(c_out, 1, 1).expand(c_out, 1, stride), stacked, weight_cat)
+    return out.view(c_out, batch, frames, stride).permute(1, 2, 3, 0).reshape(batch, frames * stride, c_out)
+
+
+def fused_residual_enabled() -> bool:
+    """Opt-in (``EASYMAGPIE_CODEC_FUSED_RESIDUAL=1``): fuse each codec block's residual add into its output HalfSnake."""
+    return os.environ.get("EASYMAGPIE_CODEC_FUSED_RESIDUAL", "0").lower() in ("1", "true", "yes", "on")
+
+
+def single_output_conv_enabled() -> bool:
+    """Opt-in (``EASYMAGPIE_CODEC_GEMM_POST_CONV=1``): compute the codec's one-output-channel convolution as a GEMM.
+
+    The final ``Conv1d(C, 1, K)`` runs at the full audio sample rate. cuDNN handles a single output channel with a
+    generic kernel whose time grows linearly with the batch (0.9 ms at 20 streams x 8 frames, 2.9 ms at 64), while one
+    ``[B * L, C] @ [C, K]`` GEMM followed by a K-tap shifted sum takes 0.13 / 0.44 ms and is closer to fp32.
+    """
+    return os.environ.get("EASYMAGPIE_CODEC_GEMM_POST_CONV", "0").lower() in ("1", "true", "yes", "on")
+
+
+def conv1d_single_output_gemm(joined: torch.Tensor, weight_ck: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
+    """``Conv1d(C, 1, K)`` over ``joined`` ``[B, T + K - 1, C]`` -> ``[B, T, 1]`` (``weight_ck`` is ``[C, K]``)."""
+    batch, length, channels = joined.shape
+    taps = weight_ck.shape[1]
+    frames = length - taps + 1
+    z = (joined.reshape(batch * length, channels) @ weight_ck).view(batch, length, taps)
+    out = z[:, 0:frames, 0]
+    for k in range(1, taps):
+        out = out + z[:, k : k + frames, k]
+    return (out + bias).unsqueeze(-1)
 
 
 @dataclass
@@ -140,11 +223,20 @@ class PackedHalfSnake(nn.Module):
 class CodecStateLayer(nn.Module, AttentionLayerBase):
     """Base class for a cache-owning packed codec layer."""
 
+    _owned_count = 0
+
     def __init__(self, *, time_factor: int, dtype: torch.dtype, prefix: str) -> None:
         super().__init__()
         self.time_factor = int(time_factor)
         self.dtype = dtype
         self.kv_cache = [torch.tensor([])]
+        self._owned_metadata: OwnedCodecStateMetadata | None = None
+
+        if OWNED_CODEC_STATE:
+            # Not an attention layer for vLLM: no KV spec, no cache binding. The model allocates ``kv_cache[0]``.
+            self.prefix = f"easymagpie_codec_state.{CodecStateLayer._owned_count}"
+            CodecStateLayer._owned_count += 1
+            return
 
         compilation = get_current_vllm_config().compilation_config
         # vLLM's cache binder requires one unique integer in every state-layer
@@ -179,6 +271,13 @@ class CodecStateLayer(nn.Module, AttentionLayerBase):
         )
 
     def _metadata(self) -> Mamba1AttentionMetadata | None:
+        if OWNED_CODEC_STATE:
+            # The model publishes per-step metadata through the forward context (as vLLM does on 0.26), so uniform
+            # groups and codec CUDA graphs can substitute their own per-layer metadata.
+            raw = get_forward_context().attn_metadata
+            if isinstance(raw, dict) and self.prefix in raw:
+                return raw[self.prefix]
+            return self._owned_metadata
         raw = get_forward_context().attn_metadata
         if raw is None:
             return None
@@ -271,6 +370,9 @@ class PackedCausalConv1d(CodecStateLayer):
         self.conv = nn.Conv1d(in_channels, out_channels, kernel_size)
         self.in_channels = in_channels
         self.history = kernel_size - 1
+        self._gemm_single_output = out_channels == 1 and single_output_conv_enabled()
+        self._weight_ck: torch.Tensor | None = None
+        self._weight_ck_key: tuple | None = None
         self.activation = PackedHalfSnake(out_channels) if activate else nn.Identity()
         if self.history * self.in_channels > CODEC_STATE_ELEMENTS:
             raise ValueError("codec convolution history exceeds the uniform state page")
@@ -323,9 +425,18 @@ class PackedCausalConv1d(CodecStateLayer):
             time_factor=self.time_factor,
         )
         # Singleton height exposes the time-major gather directly to channels-last convolution.
-        outputs = F.conv2d(joined.transpose(1, 2).unsqueeze(2), self.conv.weight.unsqueeze(2), self.conv.bias).squeeze(
-            2
-        )
+        if self._gemm_single_output and joined.dtype == torch.float32:
+            weight = self.conv.weight
+            key = (weight.data_ptr(), weight._version, weight.device)
+            if self._weight_ck is None or self._weight_ck_key != key:
+                self._weight_ck = weight.detach()[0].contiguous()
+                self._weight_ck_key = key
+            # [B, T, 1] -> [B, 1, T]: the layout the conv2d branch below produces.
+            outputs = conv1d_single_output_gemm(joined, self._weight_ck, self.conv.bias).transpose(1, 2)
+        else:
+            outputs = F.conv2d(
+                joined.transpose(1, 2).unsqueeze(2), self.conv.weight.unsqueeze(2), self.conv.bias
+            ).squeeze(2)
 
         update_packed_state(
             inputs,
@@ -443,6 +554,23 @@ class PackedCausalConvTranspose1d(CodecStateLayer):
             groups=out_channels,
         )
         self.activation = PackedHalfSnake(out_channels)
+        self._polyphase = polyphase_deconv_enabled()
+        self._weight_cat: torch.Tensor | None = None
+        self._weight_cat_key: tuple | None = None
+
+    def _polyphase_weights(self) -> torch.Tensor:
+        """Per-group taps ``[C_out, 2r, stride]``, rebuilt only if the conv weight was replaced (e.g. after loading)."""
+        weight = self.conv.weight
+        key = (weight.data_ptr(), weight._version, weight.dtype, weight.device)
+        if self._weight_cat is None or self._weight_cat_key != key:
+            c_out, stride = self.conv.out_channels, self.stride
+            ratio = self.in_channels // c_out
+            w = weight.detach()
+            self._weight_cat = torch.cat(
+                (w[:, 0, :stride].reshape(c_out, ratio, stride), w[:, 0, stride:].reshape(c_out, ratio, stride)), dim=1
+            ).contiguous()
+            self._weight_cat_key = key
+        return self._weight_cat
 
     def _one(self, inputs: torch.Tensor, page: torch.Tensor, has_initial: bool) -> torch.Tensor:
         state = page[: self.in_channels].view(1, self.in_channels)
@@ -484,8 +612,11 @@ class PackedCausalConvTranspose1d(CodecStateLayer):
             history=1,
             is_decode=is_decode,
         )
-        outputs = self.conv(joined.transpose(1, 2))[:, :, self.stride : -self.stride]
-        outputs = outputs.transpose(1, 2).contiguous()
+        if self._polyphase:
+            outputs = polyphase_deconv(joined, self._polyphase_weights(), self.conv.bias, self.stride)
+        else:
+            outputs = self.conv(joined.transpose(1, 2))[:, :, self.stride : -self.stride]
+            outputs = outputs.transpose(1, 2).contiguous()
 
         update_packed_state(
             inputs,
@@ -601,9 +732,15 @@ class PackedResidualBlock(nn.Module):
             prefix=f"{prefix}.skip_conv",
         )
         self.output_activation = PackedHalfSnake(channels)
+        self._fused_residual = fused_residual_enabled()
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
-        return self.output_activation(inputs + self.skip_conv(self.input_conv(inputs)))
+        skip = self.skip_conv(self.input_conv(inputs))
+        if self._fused_residual and inputs.is_cuda:
+            from easymagpie_vllm_omni.codec.kernels import packed_add_half_snake
+
+            return packed_add_half_snake(inputs, skip, self.output_activation.alpha)
+        return self.output_activation(inputs + skip)
 
 
 class PackedResNetDecoder(nn.Module):

@@ -743,6 +743,17 @@ def convert(args) -> None:
     )
     if encoder_path is not None:
         configure_codec_reference_speaker_encoder(args.outdir, config)
+    if config['acoustic_predictor_type'] == 'acoustic_codes_predictor':
+        import inspect
+
+        from easymagpie_vllm_omni.timestamps import bundle_timestamp_runtime
+
+        from nemo.collections.tts.modules import attention_alignment
+
+        config.update(bundle_timestamp_runtime(args.outdir, inspect.getsourcefile(attention_alignment)))
+        config['timestamp_config'] = dict(model.timestamp_config, enabled=False)
+        config['text_bos_id'] = int(model.bos_id)
+        config['text_pad_id'] = int(model.pad_id)
     with open(os.path.join(args.outdir, "config.json"), "w") as f:
         json.dump(config, f, indent=2)
     logging.info("Saved config.json")

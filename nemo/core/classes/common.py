@@ -22,6 +22,7 @@ import hashlib
 import inspect
 import os
 import shutil
+import sys
 import traceback
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
@@ -41,6 +42,7 @@ from huggingface_hub import hf_hub_download, snapshot_download, try_to_load_from
 from omegaconf import DictConfig, OmegaConf
 
 import nemo
+from nemo.constants import NEMO_ENV_ALLOWED_TARGET_PREFIXES
 from nemo.core.classes.mixins.hf_io_mixin import HuggingFaceFileIO
 from nemo.core.config.templates.model_card import NEMO_DEFAULT_MODEL_CARD_TEMPLATE
 from nemo.core.connectors.save_restore_connector import SaveRestoreConnector
@@ -50,7 +52,15 @@ from nemo.utils.cloud import maybe_download_from_cloud
 from nemo.utils.data_utils import resolve_cache_dir
 from nemo.utils.model_utils import import_class_by_path, maybe_update_config_version
 
-__all__ = ['Typing', 'FileIO', 'Model', 'Serialization', 'typecheck', 'PretrainedModelInfo']
+__all__ = [
+    'Typing',
+    'FileIO',
+    'Model',
+    'Serialization',
+    'typecheck',
+    'PretrainedModelInfo',
+    'add_allowed_target_prefixes',
+]
 
 _TYPECHECK_ENABLED = True
 _TYPECHECK_SEMANTIC_CHECK_ENABLED = True
@@ -115,14 +125,101 @@ ALLOWED_LEGACY_FALLBACK_TARGETS = {
     "src.multi_classification_models.EncDecMultiClassificationModel",
 }
 
+# Module prefixes the user trusts in addition to the lists above, see `add_allowed_target_prefixes`.
+_ADDED_TARGET_PREFIXES: set[str] = set()
+# Read once, at import time: a later read would let a config grant trust to itself through `hydra.job.env_set`.
+_ENV_TARGET_PREFIXES: str = os.environ.get(NEMO_ENV_ALLOWED_TARGET_PREFIXES, "")
+_MODULE_PREFIX_FORM = "expected a dotted module name such as 'my_blocks.layers'"
+
 
 class UnsafeTargetError(ValueError):
-    """Raised when config-driven instantiation requests a disallowed target."""
+    """Raised when config-driven instantiation requests a disallowed target or the allow-list setting is invalid."""
+
+
+def add_allowed_target_prefixes(*prefixes: str) -> None:
+    """
+    Trust the given modules as config targets, in addition to NeMo's own allow-list.
+
+    A config can then call every class and function defined under these modules, with arguments of its choosing,
+    so add only packages you trust with every config and `.nemo` file you load.
+    The environment variable `NEMO_ALLOWED_TARGET_PREFIXES` takes the same names, comma-separated;
+    it is read once, when NeMo is imported, so set it before the process starts.
+
+    Args:
+        prefixes: module names such as `"my_blocks"` or `"my_blocks.layers"`; their submodules are included.
+            Modules of the Python standard library are refused.
+    """
+    names = []
+    for prefix in prefixes:
+        if not isinstance(prefix, str):
+            raise TypeError(f"A module prefix must be a string, got {prefix!r}.")
+        problem = _module_prefix_problem(prefix)
+        if problem is not None:
+            raise ValueError(f"Invalid module prefix {prefix!r}: {problem}.")
+        names.append(_module_name_of_prefix(prefix))
+    _ADDED_TARGET_PREFIXES.update(names)
+
+
+def _module_prefix_problem(prefix: str) -> str | None:
+    """Return why `prefix` cannot be trusted as a module prefix, or None if it can."""
+    name = _module_name_of_prefix(prefix)
+    if not name or not all(part.isidentifier() for part in name.split(".")):
+        return _MODULE_PREFIX_FORM
+    if name.split(".")[0] in sys.stdlib_module_names:
+        return "modules of the Python standard library cannot be trusted"
+    return None
+
+
+def _module_name_of_prefix(prefix: str) -> str:
+    return prefix.strip().rstrip(".")
+
+
+def _added_prefixes() -> set[str]:
+    prefixes = set(_ADDED_TARGET_PREFIXES)
+    for prefix in _ENV_TARGET_PREFIXES.split(","):
+        if not prefix.strip():
+            continue
+        problem = _module_prefix_problem(prefix)
+        if problem is not None:
+            # Not a plain ValueError: `from_config_dict` falls back to another class on those.
+            raise UnsafeTargetError(
+                f"Invalid module prefix {prefix.strip()!r} in "
+                f"{NEMO_ENV_ALLOWED_TARGET_PREFIXES}={_ENV_TARGET_PREFIXES!r} (comma-separated module names): "
+                f"{problem}."
+            )
+        prefixes.add(_module_name_of_prefix(prefix))
+    return prefixes
+
+
+def _is_under_module_prefix(name: str, prefixes: set[str]) -> bool:
+    return any(name == prefix or name.startswith(prefix + ".") for prefix in prefixes)
 
 
 def _is_target_allowed(target: str) -> bool:
     """
     Return True if the Hydra `_target_` should be allowed to be instantiated.
+    """
+    added_prefixes = _added_prefixes()  # read first, so that an invalid setting fails for every target
+    return _is_listed_target_allowed(target) or _is_added_target_allowed(target, added_prefixes)
+
+
+def _is_added_target_allowed(target: str, prefixes: set[str]) -> bool:
+    """
+    Return True if `target` lies under one of `prefixes` and resolves to an object defined under one.
+    """
+    if not _is_under_module_prefix(target, prefixes):
+        return False
+    try:
+        obj = hydra.utils.get_object(target)
+    except (ImportError, ValueError):
+        return False
+    module_name = getattr(obj, "__module__", "") or ""
+    return _is_under_module_prefix(module_name, prefixes)
+
+
+def _is_listed_target_allowed(target: str) -> bool:
+    """
+    Return True if the Hydra `_target_` is allowed by NeMo's own allow-lists above.
     """
     # cheap prefix check
     if not any(target.startswith(prefix) for prefix in ALLOWED_TARGET_PREFIXES):
@@ -336,10 +433,21 @@ def _is_target_allowed(target: str) -> bool:
 
 
 def _unsafe_target_error(target_path: str, config_key: str) -> ValueError:
+    if _is_under_module_prefix(target_path, _added_prefixes()):
+        hint = (
+            "The target is under a trusted prefix but does not resolve to a class or function "
+            "defined in a trusted module; a prefix names a module, not a class."
+        )
+    else:
+        hint = (
+            f"To trust another installed package, name it in the environment variable "
+            f"{NEMO_ENV_ALLOWED_TARGET_PREFIXES} before the process starts "
+            f"or call nemo.core.classes.common.add_allowed_target_prefixes()."
+        )
     return UnsafeTargetError(
         f"Instantiation of unsafe target '{target_path}' is blocked. "
         f"The '{config_key}' must point to a class or function within an approved namespace. "
-        f"This restriction is in place to prevent potential arbitrary code execution."
+        f"This restriction is in place to prevent potential arbitrary code execution. {hint}"
     )
 
 

@@ -46,6 +46,12 @@ Base Mixin classes
     :noindex:
 
 
+Allowed config targets
+----------------------
+
+.. autofunction:: nemo.core.classes.common.add_allowed_target_prefixes
+
+
 Base Connector classes
 ----------------------
 

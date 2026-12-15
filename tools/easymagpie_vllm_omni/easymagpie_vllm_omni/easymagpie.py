@@ -29,6 +29,7 @@ one or more ``text_token`` ids per decode chunk and terminate the stream with ``
 from __future__ import annotations
 
 import bisect
+import contextlib
 import os
 from collections.abc import Callable, Iterable
 from typing import Any, Optional
@@ -69,6 +70,33 @@ from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.utils.device_copy import index_to_device
 
 logger = init_logger(__name__)
+
+# Opt-in: the predictor runs eagerly on prefill and mixed steps, where vLLM's default IR priority under inductor
+# ("native") executes each RMSNorm as separate PyTorch ops. Route those calls to the fused vLLM C kernels instead.
+# Decode-only steps (captured graphs) are unchanged. Not bit-identical: the fused kernel reduces in a different order.
+_PREDICTOR_FUSED_NORM = os.environ.get("EASYMAGPIE_PREDICTOR_FUSED_NORM", "0") == "1"
+
+
+def _eager_predictor_norms():
+    """Scope fused RMSNorm kernels around an eager predictor call when enabled."""
+    if not _PREDICTOR_FUSED_NORM:
+        return contextlib.nullcontext()
+    from vllm import ir
+
+    stack = contextlib.ExitStack()
+    stack.enter_context(ir.ops.rms_norm.set_priority(["vllm_c", "native"]))
+    stack.enter_context(ir.ops.fused_add_rms_norm.set_priority(["vllm_c", "native"]))
+    return stack
+
+
+def _predictor_input(hidden_states: torch.Tensor) -> torch.Tensor:
+    """Give the predictor its own copy of the backbone output when fused norms are on.
+
+    The vLLM C ``fused_add_rms_norm`` is in place: it overwrites its residual argument, and NemotronH layers alias
+    the block input as that residual. The backbone output is read again after the predictor (phoneme prediction), so
+    the predictor must not share it.
+    """
+    return hidden_states.clone() if _PREDICTOR_FUSED_NORM else hidden_states
 
 # Placeholder token id stuffed into the per-step ``input_ids`` returned by
 # ``preprocess`` — the model never consumes ``input_ids`` (decode behaviour is
@@ -645,7 +673,8 @@ class EasyMagpieTTSForConditionalGeneration(
             if decode_idx is not None and num_req == 0:
                 # Pure prefill: advance all global predictor caches without
                 # projecting/sampling logits that no request will consume.
-                self.code_predictor.advance(hidden_states, positions=positions)
+                with _eager_predictor_norms():
+                    self.code_predictor.advance(_predictor_input(hidden_states), positions=positions)
                 codes = None
             else:
                 predict = torch.zeros(num_tokens, dtype=torch.bool, device=hidden_states.device)
@@ -654,7 +683,13 @@ class EasyMagpieTTSForConditionalGeneration(
                 else:
                     valid = decode_idx[:num_req]
                     predict[valid] = self._dec_audio_valid[valid] == 1
-                codes = self.code_predictor.generate_codes(hidden_states, positions=positions, predict=predict)
+                if decode_idx is None:
+                    codes = self.code_predictor.generate_codes(hidden_states, positions=positions, predict=predict)
+                else:
+                    with _eager_predictor_norms():
+                        codes = self.code_predictor.generate_codes(
+                            _predictor_input(hidden_states), positions=positions, predict=predict
+                        )
             if decode_idx is None:
                 assert codes is not None
                 self._out_codes[:num_tokens].copy_(codes)

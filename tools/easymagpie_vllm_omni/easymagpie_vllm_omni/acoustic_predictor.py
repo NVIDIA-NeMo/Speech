@@ -15,12 +15,14 @@
 """Architecture-specific acoustic-code predictors for EasyMagpie serving."""
 from __future__ import annotations
 
+import os
 from collections.abc import Iterable, Sequence
 
 import torch
 from easymagpie_vllm_omni.config import NUM_SPECIAL_AUDIO_TOKENS, EasyMagpieOmniArch
 from easymagpie_vllm_omni.local_transformer import EasyMagpieLocalTransformerPredictor
 from torch import nn
+from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.activation import get_act_fn
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -29,6 +31,10 @@ from vllm.model_executor.models.nemotron_h import NemotronHAttentionDecoderLayer
 
 _DEFAULT_TOP_K = 80
 _MIN_SAMPLING_TEMPERATURE = 1e-4
+
+# Opt-in: run the 16-block predictor loop through vLLM's torch.compile + piecewise CUDA graphs
+# (AcousticCodesLoop) for prefill, mixed and decode steps instead of eagerly.
+_PREDICTOR_COMPILE = os.environ.get("EASYMAGPIE_PREDICTOR_COMPILE", "0") == "1"
 
 
 class CodecLatentAudioEmbedder(nn.Module):
@@ -158,6 +164,37 @@ class AcousticCodesPredictorBlock(nn.Module):
         return logits.unsqueeze(1)
 
 
+# dynamic_arg_dims is explicit because this module uses PEP 563 string
+# annotations. Every tensor argument except temperature is [num_tokens, ...].
+@support_torch_compile(dynamic_arg_dims={"hidden_states": 0, "positions": 0, "predict": 0, "noise": 0})
+class AcousticCodesLoop(nn.Module):
+    """Compiled v2 predictor loop: every block, logits and sampling in one graph.
+
+    The predictor's attention layers are vLLM splitting ops, so the loop runs as
+    piecewise CUDA graphs between them. Pure-prefill steps call it with an
+    all-false predict mask, which feeds MASK codes between blocks exactly as
+    advance does; their sampled codes are discarded.
+    """
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__()
+        # Tuple so nn.Module does not register the parent (no duplicate params).
+        self._predictor_ref: tuple = ()
+
+    def bind_predictor(self, predictor: "EasyMagpieAcousticCodesPredictor") -> None:
+        self._predictor_ref = (predictor,)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        predict: torch.Tensor,
+        noise: torch.Tensor,
+        temperature: torch.Tensor,
+    ) -> torch.Tensor:
+        return self._predictor_ref[0]._codes_loop(hidden_states, positions, predict, noise, temperature)
+
+
 class EasyMagpieAcousticCodesPredictor(nn.Module):
     """NemotronTTS v2 predictor backed by vLLM-managed global KV caches."""
 
@@ -170,6 +207,7 @@ class EasyMagpieAcousticCodesPredictor(nn.Module):
         self.audio_embedder = CodecLatentAudioEmbedder(arch)
         self.num_codebooks = arch.num_stacked_codebooks
         self.num_output_tokens = arch.codebook_size + 1
+        self.register_buffer("_temperature_buf", torch.full((1,), 0.7, dtype=torch.float32), persistent=False)
         self.temperature = 0.7
         self.top_k = _DEFAULT_TOP_K
         self._sample_top_k = min(self.top_k, self.num_output_tokens)
@@ -195,6 +233,28 @@ class EasyMagpieAcousticCodesPredictor(nn.Module):
             torch.zeros(max_num_tokens, self.num_codebooks, self._sample_top_k, dtype=torch.float32),
             persistent=False,
         )
+        self._code_loop: AcousticCodesLoop | None = None
+        if _PREDICTOR_COMPILE:
+            # Piecewise CUDA graphs replay from captured input addresses, so every
+            # tensor fed to the compiled loop must live in a persistent buffer.
+            self.register_buffer(
+                "_loop_hidden",
+                torch.zeros(max_num_tokens, predictor_config.hidden_size, dtype=vllm_config.model_config.dtype),
+                persistent=False,
+            )
+            self.register_buffer("_loop_predict", torch.zeros(max_num_tokens, dtype=torch.bool), persistent=False)
+            self._code_loop = AcousticCodesLoop(vllm_config=vllm_config, prefix=f"{prefix}.code_loop")
+            self._code_loop.bind_predictor(self)
+
+    @property
+    def temperature(self) -> float:
+        return self._temperature
+
+    @temperature.setter
+    def temperature(self, value: float) -> None:
+        # Set during preprocessing, outside graphs; captured graphs read the buffer.
+        self._temperature = float(value)
+        self._temperature_buf.fill_(max(self._temperature, _MIN_SAMPLING_TEMPERATURE))
 
     def embed_audio_frame(self, codes: torch.Tensor) -> torch.Tensor:
         return self.audio_embedder.embed_audio_frame(codes)
@@ -203,6 +263,12 @@ class EasyMagpieAcousticCodesPredictor(nn.Module):
     def advance(self, hidden_states: torch.Tensor, *, positions: torch.Tensor) -> None:
         """Populate every predictor cache using MASK conditioning between blocks."""
         num_tokens = hidden_states.shape[0]
+        if getattr(self, "_code_loop", None) is not None:
+            predict = self._loop_predict[:num_tokens]
+            predict.zero_()
+            # Noise only feeds discarded samples here, so it is not refreshed.
+            self._run_code_loop(hidden_states, positions, predict)
+            return
         previous_codes = None
         previous_indices = None
         for block in self.blocks:
@@ -235,8 +301,35 @@ class EasyMagpieAcousticCodesPredictor(nn.Module):
         noise = self._gumbel_buf[:num_tokens]
         noise.uniform_(1e-20, 1.0 - 1e-20)
         noise.log_().neg_().log_().neg_()
+        if getattr(self, "_code_loop", None) is not None:
+            static_predict = self._loop_predict[:num_tokens]
+            static_predict.copy_(predict)
+            return self._run_code_loop(hidden_states, positions, static_predict)
         temperature = max(float(self.temperature), _MIN_SAMPLING_TEMPERATURE)
+        return self._codes_loop(hidden_states, positions, predict, noise, temperature)
 
+    def _run_code_loop(self, hidden_states: torch.Tensor, positions: torch.Tensor, predict: torch.Tensor) -> torch.Tensor:
+        """Copy the backbone output into the persistent input and run the compiled loop.
+
+        The copy also keeps the caller's tensor (read again by the phoneme head)
+        out of the compiled graph's residual stream.
+        """
+        assert self._code_loop is not None
+        num_tokens = hidden_states.shape[0]
+        static_hidden = self._loop_hidden[:num_tokens]
+        static_hidden.copy_(hidden_states)
+        return self._code_loop(static_hidden, positions, predict, self._gumbel_buf[:num_tokens], self._temperature_buf)
+
+    def _codes_loop(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        predict: torch.Tensor,
+        noise: torch.Tensor,
+        temperature: torch.Tensor | float,
+    ) -> torch.Tensor:
+        """Run every block, sampling rows in ``predict`` and feeding MASK elsewhere."""
+        num_tokens = hidden_states.shape[0]
         codes = torch.full(
             (num_tokens, self.num_codebooks),
             self.arch.mask_token_id,

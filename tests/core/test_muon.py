@@ -72,6 +72,7 @@ class TestMuon:
         assert parsed['adam_lr_ratio'] == config.optimizers.MuonParams().adam_lr_ratio
         assert parsed['scale_mode'] == 'fan_in'
         assert parsed['use_muon'] is None
+        assert parsed['distribute_orthogonalization'] is False
 
     @pytest.mark.unit
     def test_parameter_selection(self):
@@ -299,11 +300,12 @@ class TestMuon:
             assert matrix.detach().pow(2).mean().sqrt().item() == pytest.approx(0.2, rel=0.15)
 
     @pytest.mark.unit
-    @pytest.mark.parametrize('foreach', [False, True])
+    @pytest.mark.parametrize(('foreach', 'distribute_work'), [(False, False), (True, False), (True, True)])
     @pytest.mark.parametrize('tensor_rate', [False, True])
-    def test_sharded_update_equals_unsharded(self, foreach, tensor_rate):
-        # FSDP2-style sharding over two CPU ranks: every rank's shard of the update equals the unsharded update
-        torch.multiprocessing.spawn(_sharded_worker, args=(2, _free_port(), foreach, tensor_rate), nprocs=2, join=True)
+    def test_sharded_update_equals_unsharded(self, foreach, distribute_work, tensor_rate):
+        torch.multiprocessing.spawn(
+            _sharded_worker, args=(2, _free_port(), foreach, distribute_work, tensor_rate), nprocs=2, join=True
+        )
 
     @pytest.mark.unit
     @pytest.mark.parametrize('foreach', [False, True])
@@ -434,11 +436,12 @@ class TestMuonForeach:
     def test_state_dict_moves_between_the_forms(self):
         for first, second in ((False, True), (True, False)):
             parameters = _layered_parameters()
-            optimizer = _layered_optimizer(parameters, foreach=first)
+            optimizer = _layered_optimizer(parameters, foreach=first, distribute_orthogonalization=first)
             _run_layered(optimizer, parameters, steps=2)
             continued_params = copy.deepcopy(parameters)
-            continued = _layered_optimizer(continued_params, foreach=second)
+            continued = _layered_optimizer(continued_params, foreach=second, distribute_orthogonalization=second)
             continued.load_state_dict(copy.deepcopy(optimizer.state_dict()))
+            assert all(group['distribute_orthogonalization'] is second for group in continued.param_groups)
             _set_gradients(parameters, 600)
             _set_gradients(continued_params, 600)
             optimizer.step()
@@ -452,7 +455,7 @@ class TestMuonForeach:
     @pytest.mark.parametrize('foreach', [None, False, True])
     @pytest.mark.parametrize('capturable', [False, True])
     def test_state_dict_saved_without_the_options_loads(self, capturable, foreach):
-        # a state saved by the Muon before these options has neither `foreach` nor `capturable` in its groups
+        # Older optimizer checkpoints omit execution options.
         parameters = _layered_parameters()
         optimizer = _layered_optimizer(parameters, foreach=False)
         _run_layered(optimizer, parameters, steps=2)
@@ -460,21 +463,28 @@ class TestMuonForeach:
         for group in saved['param_groups']:
             del group['foreach']
             del group['capturable']
+            del group['distribute_orthogonalization']
         restored_params = copy.deepcopy(parameters)
         # the destination's choice is kept, the default is the multi-tensor form
         options = {} if foreach is None else {'foreach': foreach}
-        restored = _layered_optimizer(restored_params, capturable=capturable, **options)
+        restored = _layered_optimizer(
+            restored_params, capturable=capturable, distribute_orthogonalization=True, **options
+        )
         restored.load_state_dict(saved)
         assert all(group['foreach'] is (foreach is not False) for group in restored.param_groups)
         assert all(group['capturable'] is capturable for group in restored.param_groups)
+        assert all(group['distribute_orthogonalization'] for group in restored.param_groups)
         # an unpickled optimizer of that time gets the default as well
         legacy = copy.deepcopy(optimizer.__getstate__())
-        for group in legacy['param_groups']:
+        for group in [legacy['defaults'], *legacy['param_groups']]:
             del group['foreach']
             del group['capturable']
+            del group['distribute_orthogonalization']
         unpickled = Muon.__new__(Muon)
         unpickled.__setstate__(legacy)
+        unpickled.add_param_group({'params': [torch.nn.Parameter(torch.ones(2, 2))]})
         assert all(group['foreach'] is True and group['capturable'] is False for group in unpickled.param_groups)
+        assert all(group['distribute_orthogonalization'] is False for group in unpickled.param_groups)
         assert isinstance(restored.state[restored_params['bias_0']]['step'], torch.Tensor) is capturable
         _set_gradients(parameters, 650)
         _set_gradients(restored_params, 650)
@@ -950,7 +960,9 @@ def _free_port() -> int:
         return sock.getsockname()[1]
 
 
-def _sharded_worker(rank: int, world_size: int, port: int, foreach: bool, tensor_rate: bool) -> None:
+def _sharded_worker(
+    rank: int, world_size: int, port: int, foreach: bool, distribute_work: bool, tensor_rate: bool
+) -> None:
     import torch.distributed as dist
     from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
@@ -962,6 +974,9 @@ def _sharded_worker(rank: int, world_size: int, port: int, foreach: bool, tensor
         generator = torch.Generator().manual_seed(0)
         # odd dimensions split unevenly, as FSDP2 does for dimensions not divisible by the world size
         layouts = {
+            'even_0': ((48, 32), [Shard(0)]),
+            'even_1': ((48, 32), [Shard(0)]),
+            'even_2': ((48, 32), [Shard(0)]),
             'rows_0': ((49, 32), [Shard(0)]),  # Muon, batched with rows_1
             'rows_1': ((49, 32), [Shard(0)]),
             'columns': ((32, 49), [Shard(1)]),  # Muon, sharded along the columns
@@ -990,6 +1005,7 @@ def _sharded_worker(rank: int, world_size: int, port: int, foreach: bool, tensor
                 scale_mode='rms',
                 weight_decay=WEIGHT_DECAY,
                 foreach=foreach,
+                distribute_orthogonalization=distribute_work,
             )
 
         reference = {name: torch.nn.Parameter(tensor.clone()) for name, tensor in full.items()}
@@ -997,12 +1013,20 @@ def _sharded_worker(rank: int, world_size: int, port: int, foreach: bool, tensor
         opt_ref, opt_sh = optimizer(reference), optimizer(sharded)
         for step, step_grads in enumerate(grads):
             for name in layouts:
-                # the second step has no gradient for two parameters, so their AdamW step count falls behind
-                missing = step == 1 and name in ('bias', 'rows_1')
+                # Skipping gradients changes the Muon batch size and the AdamW step count.
+                missing = step == 1 and name in ('bias', 'rows_1', 'even_2')
                 reference[name].grad = None if missing else step_grads[name].clone()
                 sharded[name].grad = None if missing else distribute(name, step_grads[name])
             opt_ref.step()
-            opt_sh.step()
+            with mock.patch(
+                'nemo.core.optim.muon.zeropower_via_newtonschulz5', wraps=zeropower_via_newtonschulz5
+            ) as ns:
+                opt_sh.step()
+            if foreach:
+                batches = [call.args[0].size(0) for call in ns.call_args_list if call.args[0].shape[-2:] == (48, 32)]
+                count = 2 if step == 1 else 3
+                expected = (count + 1 - rank) // 2 if distribute_work else count
+                assert batches == [expected]
         for name, param in sharded.items():
             state = opt_sh.state[param]
             if isinstance(param, DTensor):

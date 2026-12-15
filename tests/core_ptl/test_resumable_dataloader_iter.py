@@ -85,6 +85,7 @@ class _BaseParityModel(pl.LightningModule):
                 "epoch": int(self.current_epoch),
                 "batch_idx": int(batch_idx),
                 "global_step": int(self.global_step),
+                "log_step": self.trainer.fit_loop.epoch_loop._batches_that_stepped,
             }
         )
         return self._loss(batch)
@@ -230,6 +231,7 @@ def test_resume_boundary_does_not_replay_old_epoch_batch(tmp_path):
         "epoch": 1,
         "batch_idx": 0,
         "global_step": 5,
+        "log_step": 5,
     }
 
 
@@ -302,3 +304,4 @@ def test_timer_checkpoint_resume_has_consistent_progress_and_no_sample_drift(tmp
 
     assert _project(first, "sample_id") == [idx % 5 for idx in range(saved_step)]
     assert _project(resumed, "sample_id") == [(saved_step + idx) % 5 for idx in range(3)]
+    assert _project(resumed, "log_step") == _project(resumed, "global_step") == list(range(saved_step, saved_step + 3))

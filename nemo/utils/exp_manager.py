@@ -1598,11 +1598,19 @@ def _flush_in_flight_batch_progress(trainer: lightning.pytorch.Trainer) -> None:
     :meth:`StatelessTimer._check_time_remaining` for the off-by-one it avoids.
     """
     try:
-        batch_progress = trainer.fit_loop.epoch_loop.batch_progress
+        epoch_loop = trainer.fit_loop.epoch_loop
+        batch_progress = epoch_loop.batch_progress
     except AttributeError:
         return
     if batch_progress.current.ready > batch_progress.current.completed:
         batch_progress.increment_completed()
+        # Lightning 2.6 normally advances the logger after the batch-end hooks.
+        # Flushing marks this batch complete, so restart will skip that increment.
+        if (
+            batch_progress.current.processed == batch_progress.current.ready
+            and trainer.lightning_module.automatic_optimization
+        ):
+            epoch_loop._batches_that_stepped = trainer.global_step
 
 
 def _save_last_checkpoint_and_exit(trainer: lightning.pytorch.Trainer, reason: str) -> None:

@@ -39,6 +39,21 @@ from torch.optim.optimizer import Optimizer
 __all__ = ['Muon', 'update_scale', 'zeropower_via_newtonschulz5']
 
 SCALE_MODES = ('fan_in', 'fan_out', 'rms', 'none')
+# https://github.com/NoahAmsel/PolarExpress/blob/f717e2c6b3ef6f67a5e00ab7f5371a85377e6fbe/polar_express.py
+# optimal_composition(l=1e-3, num_iters=10, degree=5, safety_factor_eps=1e-2, cushion=0.02)
+_PE_COEFFS = (
+    (8.2373124905, -23.1577474146, 16.6805684114),
+    (4.0824419991, -2.8930477353, 0.5252849257),
+    (3.9263479923, -2.8547468035, 0.5318022423),
+    (3.2982187133, -2.4245419810, 0.4863200836),
+    (2.2970369435, -1.6366255813, 0.4002628456),
+    (1.8763805351, -1.2347896578, 0.3589188750),
+    (1.8564423486, -1.2132449881, 0.3568003488),
+    (1.8564366930, -1.2132397424, 0.3568006413),
+    (1.8564311670, -1.2132289082, 0.3567953310),
+    (1.8749954776, -1.2499909552, 0.3749954776),
+)
+
 # Moonlight (Liu et al., 2025, https://arxiv.org/abs/2502.16982): 0.2 * sqrt(max(rows, columns)) gives the
 # orthogonalized update the root mean square 0.2 of a typical AdamW update.
 RMS_MATCH = 0.2
@@ -107,6 +122,7 @@ class Muon(Optimizer):
         momentum: momentum factor of the gradient buffer
         nesterov: apply the momentum buffer in Nesterov form
         ns_steps: number of Newton-Schulz iterations
+        coefficient_type: coefficient schedule, ``'standard'`` or ``'polar_express'``
         weight_decay: decoupled weight decay
         scale_mode: ``'fan_in'``, ``'fan_out'``, ``'rms'`` or ``'none'``, see above
         adam_betas: coefficients of the AdamW moving averages
@@ -134,8 +150,11 @@ class Muon(Optimizer):
         use_muon: Optional[bool] = None,
         foreach: bool = True,
         capturable: bool = False,
+        *,
+        coefficient_type: str = 'standard',
     ) -> None:
         _validate_lr(lr)
+        _validate_coefficient_type(coefficient_type)
         if not 0.0 <= momentum < 1.0:
             raise ValueError(f"Invalid momentum: {momentum}")
         if ns_steps < 1:
@@ -157,6 +176,7 @@ class Muon(Optimizer):
             momentum=momentum,
             nesterov=nesterov,
             ns_steps=ns_steps,
+            coefficient_type=coefficient_type,
             weight_decay=weight_decay,
             scale_mode=scale_mode,
             adam_betas=tuple(adam_betas),
@@ -170,6 +190,7 @@ class Muon(Optimizer):
         super().__init__(params, defaults)
         for group in self.param_groups:
             _validate_lr(group['lr'])
+            _validate_coefficient_type(group['coefficient_type'])
             if group['scale_mode'] not in SCALE_MODES:
                 raise ValueError(f"Unknown scale_mode {group['scale_mode']!r}, expected one of {SCALE_MODES}")
             if group['use_muon']:
@@ -182,9 +203,10 @@ class Muon(Optimizer):
     def __setstate__(self, state: Dict[str, Any]) -> None:
         super().__setstate__(state)
         for group in self.param_groups:
-            # an optimizer state saved before the options existed has neither in its parameter groups
             group.setdefault('foreach', True)
             group.setdefault('capturable', False)
+            _validate_coefficient_type(group.setdefault('coefficient_type', 'standard'))
+        self.defaults.setdefault('coefficient_type', 'standard')
         self._convert_step_counts()
 
     def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
@@ -285,6 +307,7 @@ class Muon(Optimizer):
                 momentum=group['momentum'],
                 nesterov=group['nesterov'],
                 ns_steps=group['ns_steps'],
+                coefficient_type=group['coefficient_type'],
                 weight_decay=group['weight_decay'],
                 scale_mode=group['scale_mode'],
             )
@@ -318,12 +341,14 @@ class Muon(Optimizer):
         return loss
 
 
-def zeropower_via_newtonschulz5(grad: torch.Tensor, steps: int = 5) -> torch.Tensor:
+def zeropower_via_newtonschulz5(
+    grad: torch.Tensor, steps: int = 5, *, coefficient_type: str = 'standard'
+) -> torch.Tensor:
     """Approximate the orthogonal factor of a matrix or of a batch of matrices with a quintic Newton-Schulz iteration.
 
     For the singular value decomposition ``grad = U S V^T`` the result approximates ``U V^T``:
-    the iteration pushes the singular values towards one, not exactly onto it,
-    with the modded-nanogpt coefficients,
+    the iteration pushes the singular values towards one, not exactly onto it.
+    By default it uses the modded-nanogpt coefficients,
     which are tuned for a fast start of the iteration rather than for convergence to exactly orthogonal factors.
     The iteration runs in bfloat16 on the wide orientation of the matrix (rows <= columns),
     so transposing the input transposes the result;
@@ -333,22 +358,30 @@ def zeropower_via_newtonschulz5(grad: torch.Tensor, steps: int = 5) -> torch.Ten
     Args:
         grad: a matrix of shape (rows, columns) or a batch of matrices of shape (n, rows, columns), any float dtype
         steps: number of Newton-Schulz iterations
+        coefficient_type: ``'standard'`` uses fixed coefficients. ``'polar_express'`` uses a different polynomial
+            at each step and repeats the tenth for further steps.
 
     Returns:
         the approximately semi-orthogonal matrix or matrices, same shape and dtype as ``grad``
     """
     if grad.ndim not in (2, 3):
         raise ValueError(f"Expected a matrix or a batch of matrices, got a tensor of shape {tuple(grad.shape)}")
-    a, b, c = 3.4445, -4.7750, 2.0315
+    _validate_coefficient_type(coefficient_type)
     x = grad.bfloat16()
     transpose = grad.size(-2) > grad.size(-1)
     if transpose:
         x = x.mT
-    x = x / (x.norm(dim=(-2, -1), keepdim=True) + 1e-7)
-    for _ in range(steps):
-        aa = x @ x.mT
-        bb = b * aa + c * (aa @ aa)
-        x = a * x + bb @ x
+    if coefficient_type == 'polar_express':
+        x = x / (x.norm(dim=(-2, -1), keepdim=True) * 1.01 + 1e-7)
+        for i in range(steps):
+            x = _polar_express_step(x, i)
+    else:
+        a, b, c = 3.4445, -4.7750, 2.0315
+        x = x / (x.norm(dim=(-2, -1), keepdim=True) + 1e-7)
+        for _ in range(steps):
+            aa = x @ x.mT
+            bb = b * aa + c * (aa @ aa)
+            x = a * x + bb @ x
     if transpose:
         x = x.mT
     return x.to(grad.dtype)
@@ -385,6 +418,7 @@ def _muon_update(
     momentum: float,
     nesterov: bool,
     ns_steps: int,
+    coefficient_type: str,
     weight_decay: float,
     scale_mode: str,
 ) -> None:
@@ -399,7 +433,7 @@ def _muon_update(
         # the whole matrix in bfloat16, the iteration's precision; every rank keeps its own shard below
         update = _full_matrices(_local(update, param).bfloat16().unsqueeze(0), param).squeeze(0)
     matrix = update if update.ndim == 2 else update.reshape(update.size(0), -1)
-    orthogonal = zeropower_via_newtonschulz5(matrix, steps=ns_steps).reshape_as(update)
+    orthogonal = zeropower_via_newtonschulz5(matrix, ns_steps, coefficient_type=coefficient_type).reshape_as(update)
     target = param
     if sharded:
         orthogonal = _local_part(orthogonal, param).to(param.dtype)
@@ -422,6 +456,7 @@ def _muon_update_foreach(
     momentum: float,
     nesterov: bool,
     ns_steps: int,
+    coefficient_type: str,
     weight_decay: float,
     scale_mode: str,
 ) -> None:
@@ -461,7 +496,9 @@ def _muon_update_foreach(
         if sharding is not None:
             # the whole matrices in bfloat16, the iteration's precision; every rank keeps its own shards below
             update = _full_matrices(update.bfloat16(), layout)
-        orthogonal = zeropower_via_newtonschulz5(update.reshape(-1, rows, columns), steps=ns_steps)
+        orthogonal = zeropower_via_newtonschulz5(
+            update.reshape(-1, rows, columns), ns_steps, coefficient_type=coefficient_type
+        )
         if sharding is not None:
             orthogonal = _local_part(orthogonal.reshape(-1, *layout.shape), layout).to(layout.dtype)
         scale = update_scale((rows, columns), scale_mode)
@@ -659,6 +696,18 @@ def _float32_range(tensor: torch.Tensor) -> torch.Tensor:
 def _initial_step(param: torch.Tensor, capturable: bool) -> Union[int, torch.Tensor]:
     # float32 whatever the default dtype is: a half-precision count stops advancing at 256 or 2048
     return torch.zeros((), device=param.device, dtype=torch.float32) if capturable else 0
+
+
+def _polar_express_step(x: torch.Tensor, i: int) -> torch.Tensor:
+    a, b, c = _PE_COEFFS[min(i, len(_PE_COEFFS) - 1)]
+    aa = x @ x.mT
+    bb = b * aa + (c * aa) @ aa
+    return a * x + bb @ x
+
+
+def _validate_coefficient_type(coefficient_type: str) -> None:
+    if coefficient_type not in ('standard', 'polar_express'):
+        raise ValueError(f"Unknown coefficient_type {coefficient_type!r}, expected 'standard' or 'polar_express'")
 
 
 def _validate_lr(lr: Union[float, torch.Tensor]) -> None:

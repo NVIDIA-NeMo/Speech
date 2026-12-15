@@ -72,6 +72,55 @@ class TestMuon:
         assert parsed['adam_lr_ratio'] == config.optimizers.MuonParams().adam_lr_ratio
         assert parsed['scale_mode'] == 'fan_in'
         assert parsed['use_muon'] is None
+        assert parsed['coefficient_type'] == 'standard'
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize('foreach', [False, True])
+    def test_coefficient_type_per_group(self, foreach):
+        params, baseline = _parameters(), _parameters()
+        options = optim.parse_optimizer_args(
+            'muon', {'name': 'auto', 'lr': LR, 'foreach': foreach, 'coefficient_type': 'polar_express'}
+        )
+        optimizer = Muon(
+            [
+                {'params': [params['hidden'], params['bias']]},
+                {'params': [params['tall']], 'coefficient_type': 'standard'},
+            ],
+            **options,
+        )
+        _run(optimizer, params, steps=2)
+        _run(Muon(baseline.parameters(), lr=LR, foreach=foreach), baseline, steps=2)
+        assert not torch.equal(params['hidden'], baseline['hidden'])
+        assert torch.equal(params['tall'], baseline['tall'])
+        assert torch.equal(params['bias'], baseline['bias'])
+
+    @pytest.mark.unit
+    def test_invalid_coefficient_type(self):
+        matrix = torch.zeros(2, 3)
+        with pytest.raises(ValueError, match='coefficient_type'):
+            Muon([matrix], coefficient_type='unknown')
+        with pytest.raises(ValueError, match='coefficient_type'):
+            Muon([{'params': [matrix], 'coefficient_type': 'unknown'}])
+        with pytest.raises(ValueError, match='coefficient_type'):
+            zeropower_via_newtonschulz5(matrix, coefficient_type='unknown')
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        'steps, expected',
+        [(5, [1.0625, 1.078125, 0.84375, 0.0096435546875, 0.0]), (11, [1.0, 1.0, 1.0, 0.38671875, 0.0])],
+    )
+    def test_polar_express_reference(self, steps, expected):
+        # The tiny singular value still changes on step 11 in the authors' bfloat16 reference.
+        matrix = torch.diag(torch.tensor([1.0, 0.25, 0.001, 1e-5, 0.0]))
+        target = torch.diag(torch.tensor(expected))
+        wide = torch.nn.functional.pad(matrix, (0, 3))
+        wide_target = torch.nn.functional.pad(target, (0, 3))
+        for x, y in ((matrix, target), (wide, wide_target), (wide.T, wide_target.T)):
+            batch = torch.stack([x, torch.zeros_like(x)])
+            actual = zeropower_via_newtonschulz5(batch, steps, coefficient_type='polar_express')
+            torch.testing.assert_close(actual, torch.stack([y, torch.zeros_like(y)]), atol=0, rtol=0.01)
+            single = zeropower_via_newtonschulz5(x, steps, coefficient_type='polar_express')
+            torch.testing.assert_close(single, y, atol=0, rtol=0.01)
 
     @pytest.mark.unit
     def test_parameter_selection(self):
@@ -227,9 +276,10 @@ class TestMuon:
         assert 'momentum_buffer' in optimizer.state[parameters['conv']]
 
     @pytest.mark.unit
-    def test_state_dict_round_trip(self):
+    @pytest.mark.parametrize('coefficient_type', ['standard', 'polar_express'])
+    def test_state_dict_round_trip(self, coefficient_type):
         parameters = _parameters()
-        optimizer = Muon(parameters.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
+        optimizer = Muon(parameters.parameters(), lr=LR, weight_decay=WEIGHT_DECAY, coefficient_type=coefficient_type)
         _run(optimizer, parameters, steps=2)
         saved_parameters = copy.deepcopy(parameters)
         saved_state = copy.deepcopy(optimizer.state_dict())
@@ -237,6 +287,7 @@ class TestMuon:
 
         restored = Muon(saved_parameters.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
         restored.load_state_dict(saved_state)
+        assert restored.param_groups[0]['coefficient_type'] == coefficient_type
         _run(restored, saved_parameters, steps=1, first_seed=102)
         for name in parameters:
             assert torch.equal(saved_parameters[name], parameters[name]), name
@@ -389,11 +440,13 @@ class TestMuonForeach:
 
     @pytest.mark.unit
     @pytest.mark.parametrize('scale_mode', ['fan_in', 'rms'])
-    def test_foreach_matches_the_loop_on_mixed_shape_groups(self, scale_mode):
+    @pytest.mark.parametrize('coefficient_type', ['standard', 'polar_express'])
+    def test_foreach_matches_the_loop_on_mixed_shape_groups(self, scale_mode, coefficient_type):
         loop_params = _layered_parameters()
         foreach_params = _layered_parameters()
-        loop = _layered_optimizer(loop_params, foreach=False, scale_mode=scale_mode)
-        foreach = _layered_optimizer(foreach_params, foreach=True, scale_mode=scale_mode)
+        options = dict(scale_mode=scale_mode, coefficient_type=coefficient_type)
+        loop = _layered_optimizer(loop_params, foreach=False, **options)
+        foreach = _layered_optimizer(foreach_params, foreach=True, **options)
         _run_layered(loop, loop_params, steps=3)
         _run_layered(foreach, foreach_params, steps=3)
         _assert_same_result(loop, foreach, loop_params, foreach_params)
@@ -452,7 +505,7 @@ class TestMuonForeach:
     @pytest.mark.parametrize('foreach', [None, False, True])
     @pytest.mark.parametrize('capturable', [False, True])
     def test_state_dict_saved_without_the_options_loads(self, capturable, foreach):
-        # a state saved by the Muon before these options has neither `foreach` nor `capturable` in its groups
+        # A legacy state has no execution options or coefficient schedule.
         parameters = _layered_parameters()
         optimizer = _layered_optimizer(parameters, foreach=False)
         _run_layered(optimizer, parameters, steps=2)
@@ -460,20 +513,27 @@ class TestMuonForeach:
         for group in saved['param_groups']:
             del group['foreach']
             del group['capturable']
+            del group['coefficient_type']
         restored_params = copy.deepcopy(parameters)
-        # the destination's choice is kept, the default is the multi-tensor form
+        # Execution options come from the destination, while the saved update uses standard coefficients.
         options = {} if foreach is None else {'foreach': foreach}
-        restored = _layered_optimizer(restored_params, capturable=capturable, **options)
+        restored = _layered_optimizer(
+            restored_params, capturable=capturable, coefficient_type='polar_express', **options
+        )
         restored.load_state_dict(saved)
+        assert all(group['coefficient_type'] == 'standard' for group in restored.param_groups)
         assert all(group['foreach'] is (foreach is not False) for group in restored.param_groups)
         assert all(group['capturable'] is capturable for group in restored.param_groups)
         # an unpickled optimizer of that time gets the default as well
         legacy = copy.deepcopy(optimizer.__getstate__())
+        del legacy['defaults']['coefficient_type']
         for group in legacy['param_groups']:
             del group['foreach']
             del group['capturable']
+            del group['coefficient_type']
         unpickled = Muon.__new__(Muon)
         unpickled.__setstate__(legacy)
+        assert unpickled.defaults['coefficient_type'] == 'standard'
         assert all(group['foreach'] is True and group['capturable'] is False for group in unpickled.param_groups)
         assert isinstance(restored.state[restored_params['bias_0']]['step'], torch.Tensor) is capturable
         _set_gradients(parameters, 650)
@@ -579,12 +639,12 @@ def _assert_close_result(
                 torch.testing.assert_close(other_state[key], value, **CAPTURABLE_TOLERANCE, msg=name)
 
 
-def _optimizer_with_tensor_learning_rate(device: str, foreach: bool = True) -> Tuple[torch.nn.ParameterDict, Muon]:
+def _optimizer_with_tensor_learning_rate(device: str, **options) -> Tuple[torch.nn.ParameterDict, Muon]:
     """A capturable layered optimizer with a tensor learning rate on `device`; the gradients are allocated."""
     parameters = _layered_parameters().to(device)
     for param in parameters.values():
         param.grad = torch.zeros_like(param)
-    optimizer = _layered_optimizer(parameters, foreach=foreach, capturable=True)
+    optimizer = _layered_optimizer(parameters, capturable=True, **options)
     for group in optimizer.param_groups:
         group['lr'] = torch.tensor(LR, device=device)
     return parameters, optimizer
@@ -845,7 +905,8 @@ class TestMuonCapturable:
 
     @pytest.mark.unit
     @pytest.mark.parametrize('foreach', [False, True])
-    def test_compiled_step_traces_as_one_graph(self, foreach):
+    @pytest.mark.parametrize('coefficient_type', ['standard', 'polar_express'])
+    def test_compiled_step_traces_as_one_graph(self, foreach, coefficient_type):
         # the capture checks are skipped while Dynamo traces (`torch.cuda.is_current_stream_capturing` has no trace)
         graphs = []
 
@@ -853,8 +914,9 @@ class TestMuonCapturable:
             graphs.append(graph_module)
             return graph_module.forward
 
-        eager_params, eager = _optimizer_with_tensor_learning_rate('cpu', foreach=foreach)
-        compiled_params, compiled = _optimizer_with_tensor_learning_rate('cpu', foreach=foreach)
+        options = dict(foreach=foreach, coefficient_type=coefficient_type)
+        eager_params, eager = _optimizer_with_tensor_learning_rate('cpu', **options)
+        compiled_params, compiled = _optimizer_with_tensor_learning_rate('cpu', **options)
         schedule = [(1000, LR), (1001, LR), (1002, LR / 2), (1003, LR / 4)]
         # one eager step creates the state, as the warm-up before a capture does; the compiled step runs the rest
         _feed(compiled_params, compiled, *schedule[0])
@@ -887,9 +949,10 @@ class TestMuonCapturable:
     @pytest.mark.unit
     @pytest.mark.gpu
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph capture needs a GPU")
-    def test_captured_step_replays_with_new_gradients_and_learning_rate(self):
-        eager_params, eager = _optimizer_with_tensor_learning_rate('cuda')
-        captured_params, captured = _optimizer_with_tensor_learning_rate('cuda')
+    @pytest.mark.parametrize('coefficient_type', ['standard', 'polar_express'])
+    def test_captured_step_replays_with_new_gradients_and_learning_rate(self, coefficient_type):
+        eager_params, eager = _optimizer_with_tensor_learning_rate('cuda', coefficient_type=coefficient_type)
+        captured_params, captured = _optimizer_with_tensor_learning_rate('cuda', coefficient_type=coefficient_type)
         schedule = [(1000, LR), (1001, LR), (1002, LR / 2), (1003, LR / 4), (1004, LR / 8), (1005, LR / 16)]
         # warm-up on a side stream, then the capture, then replays with new gradients and learning rates
         stream = torch.cuda.Stream()

@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from typing import Any, Dict, Optional, Tuple
 
@@ -246,6 +246,7 @@ class MuonParams(OptimizerParams):
         momentum: momentum factor of the gradient buffer
         nesterov: apply the momentum buffer in Nesterov form
         ns_steps: number of Newton-Schulz iterations
+        coefficient_type: coefficient schedule, ``'standard'`` or ``'polar_express'``
         weight_decay: decoupled weight decay
         scale_mode: shape factor of the orthogonalized update, ``'fan_in'``, ``'fan_out'``, ``'rms'`` or ``'none'``
         adam_betas: coefficients of the AdamW moving averages
@@ -260,6 +261,7 @@ class MuonParams(OptimizerParams):
     momentum: float = 0.95
     nesterov: bool = True
     ns_steps: int = 5
+    coefficient_type: str = field(default='standard', kw_only=True)
     weight_decay: float = 0
     scale_mode: str = 'fan_in'
     adam_betas: Tuple[float, float] = (0.9, 0.95)

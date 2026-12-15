@@ -473,6 +473,13 @@ Optimizers
     name: novograd opt: <class 'nemo.core.optim.novograd.Novograd'>
     name: muon opt: <class 'nemo.core.optim.muon.Muon'>
 
+Muon uses fixed quintic coefficients by default (``coefficient_type: standard``).
+Set ``coefficient_type: polar_express`` under ``model.optim`` or pass ``coefficient_type="polar_express"`` to ``Muon``
+to use the per-iteration coefficients from `Polar Express <https://arxiv.org/abs/2505.16932>`_.
+Both methods use ``ns_steps`` iterations (default 5). Polar Express repeats its tenth polynomial for any further steps.
+You can override ``coefficient_type`` per parameter group. It only affects the Muon update.
+Resuming training restores the saved schedule. Older checkpoints use ``standard``.
+
 ``muon`` (Muon with an AdamW fallback) decides per parameter by shape:
 a matrix below ``adam_dim_threshold`` in both dimensions takes the Muon update, every other parameter AdamW.
 The shape alone does not tell an embedding from a hidden matrix,

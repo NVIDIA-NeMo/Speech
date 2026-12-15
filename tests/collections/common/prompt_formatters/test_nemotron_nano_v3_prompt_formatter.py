@@ -335,7 +335,7 @@ def test_nemotron_nano_v3_inference_multiturn_thinking_enabled(bpe_tokenizer_wit
 # ──────────────────────────────────────────────────────────────────────
 
 MODEL_ID = "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16"
-CI_CACHED_MODEL_PATH = "/home/TestData_/HF_HOME/hub/models--nvidia--NVIDIA-Nemotron-3-Nano-30B-A3B-BF16"
+CI_CACHED_MODEL_PATH = f"/home/TestData_/HF_HOME/hub/models--{MODEL_ID.replace('/', '--')}"
 
 
 @pytest.fixture(scope="module")

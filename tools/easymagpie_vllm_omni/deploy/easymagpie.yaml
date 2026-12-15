@@ -46,7 +46,9 @@ stages:
     mamba_ssm_cache_dtype: float32
     # Capture CUDA graphs up to 1024 tokens so the prefill bursts of many simultaneous requests (500-700 tokens)
     # replay a graph instead of running eagerly; the default stops at 128 tokens (2 x max_num_seqs).
-    cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 160, 192, 256, 320, 384, 448, 512, 640, 768, 1024]
+    # vLLM-Omni 0.34 reads the capture sizes from the compilation config, not from the stage.
+    compilation_config:
+      cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 160, 192, 256, 320, 384, 448, 512, 640, 768, 1024]
     # vLLM multimodal profiling uses the tokenizer to locate expanded audio placeholders.
     skip_tokenizer_init: false
     default_sampling_params:

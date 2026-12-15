@@ -14,7 +14,7 @@
 
 import math
 from dataclasses import replace
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import torch
 
@@ -109,7 +109,7 @@ class AcousticCodesPredictorBlock(torch.nn.Module):
         attention_mask = self._offset_causal_mask(hidden_states, cache)
         for layer in self.layers:
             hidden_states = layer(hidden_states, cache_params=cache, attention_mask=attention_mask)
-        return self.norm(hidden_states)
+        return self.norm(hidden_states).to(self.norm.weight.dtype)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Project only the code channels assigned to this predictor block.
@@ -199,6 +199,7 @@ class AcousticCodesPredictor(torch.nn.Module):
         self.codebook_size = codebook_size
         self.num_output_tokens = codebook_size + 1
         self.prediction_schedule = prediction_schedule
+        self.sampling_in_fp32 = False
 
         blocks = []
         first_code = 0
@@ -279,7 +280,7 @@ class AcousticCodesPredictor(torch.nn.Module):
             supervised = has_target & loss_mask.to(device=target_codes.device, dtype=torch.bool).unsqueeze(-1)
 
         compact_targets = torch.where(target_codes == self.audio_eos_id, self.codebook_size, target_codes)
-        loss_sum = hidden_states.new_zeros(())
+        loss_sum = hidden_states.new_zeros((), dtype=torch.float32)
         num_predictions = torch.zeros((), dtype=torch.long, device=target_codes.device)
         previous_codes = None
         previous_codebook_indices = None
@@ -304,7 +305,7 @@ class AcousticCodesPredictor(torch.nn.Module):
                 torch.full_like(block_targets, _IGNORE_INDEX),
             )
             loss_sum = loss_sum + torch.nn.functional.cross_entropy(
-                logits.reshape(-1, self.num_output_tokens),
+                logits.reshape(-1, self.num_output_tokens).float(),
                 step_targets.reshape(-1),
                 ignore_index=_IGNORE_INDEX,
                 reduction='sum',
@@ -319,6 +320,219 @@ class AcousticCodesPredictor(torch.nn.Module):
             previous_codebook_indices = block.codebook_indices
 
         return loss_sum / num_predictions.clamp(min=1)
+
+    @staticmethod
+    def _transform_po_logits(
+        logits: torch.Tensor,
+        temperature: Optional[float] = None,
+        topk: Optional[int] = None,
+        sanitize_logits: bool = True,
+    ) -> torch.Tensor:
+        """Transform compact predictor logits in FP32 to match rollout sampling support."""
+        logits = logits.float()
+        if sanitize_logits:
+            logits = torch.nan_to_num(logits, nan=0.0, posinf=100.0, neginf=-100.0)
+            logits = logits.clamp(min=-100.0, max=100.0)
+        if topk is not None and 0 < topk < logits.size(-1):
+            cutoff = logits.topk(topk, dim=-1).values[..., -1:]
+            logits = logits.masked_fill(logits < cutoff, float('-inf'))
+        if temperature is not None:
+            logits = logits / temperature
+        return logits
+
+    def compute_po_components(
+        self,
+        hidden_states: torch.Tensor,
+        target_codes: torch.Tensor,
+        lengths: torch.Tensor,
+        advantages: torch.Tensor,
+        group_validities: torch.Tensor,
+        loss_mask: Optional[torch.Tensor] = None,
+        reference_predictor: Optional["AcousticCodesPredictor"] = None,
+        reference_hidden_states: Optional[torch.Tensor] = None,
+        sampling_temperature: Optional[float] = None,
+        sampling_topk: Optional[int] = None,
+        loss_type: str = "grpo",
+        max_decoder_steps: int = 220,
+        sanitize_logits: bool = True,
+        kl_on_invalid_groups: bool = False,
+        token_norm_denom: Optional[float] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute block-by-block GRPO/DR-GRPO loss, exact forward KL, and entropy.
+
+        Iterates over ``self.blocks`` (and ``reference_predictor.blocks`` in lockstep
+        when provided) so only one block's compact ``(B, T, num_codes, codebook_size + 1)``
+        logits are materialized at a time, avoiding the memory cost of holding all 16
+        codebooks' logits simultaneously.
+        """
+        assert target_codes.size(-1) == sum(self.prediction_schedule), (
+            f"target has {target_codes.size(-1)} codes, but acoustic_codes_predictor_schedule "
+            f"predicts {sum(self.prediction_schedule)}"
+        )
+        use_reference = reference_predictor is not None and reference_hidden_states is not None
+        if use_reference and len(reference_predictor.blocks) != len(self.blocks):
+            raise ValueError(
+                f"Reference predictor has {len(reference_predictor.blocks)} blocks, expected {len(self.blocks)}"
+            )
+
+        target_codes = target_codes.long()
+        time_mask = get_mask_from_lengths(lengths, x=target_codes[:, :, 0])
+        has_target = time_mask.unsqueeze(-1) & (
+            ((target_codes >= 0) & (target_codes < self.codebook_size)) | (target_codes == self.audio_eos_id)
+        )
+        if loss_mask is None:
+            supervised = has_target
+        else:
+            assert (
+                loss_mask.shape == target_codes.shape[:2]
+            ), f"loss mask has shape {tuple(loss_mask.shape)}, expected {tuple(target_codes.shape[:2])}"
+            supervised = has_target & loss_mask.to(device=target_codes.device, dtype=torch.bool).unsqueeze(-1)
+
+        compact_targets = torch.where(target_codes == self.audio_eos_id, self.codebook_size, target_codes)
+        adv = advantages.float()
+        group_mask = group_validities.float()
+        total_po_loss = hidden_states.new_zeros((), dtype=torch.float32)
+        total_kl = hidden_states.new_zeros((), dtype=torch.float32)
+        total_entropy = hidden_states.new_zeros((), dtype=torch.float32)
+        previous_codes = None
+        previous_codebook_indices = None
+        ref_hidden_states = reference_hidden_states
+
+        for block_idx, block in enumerate(self.blocks):
+            if previous_codes is not None:
+                hidden_states = hidden_states + self._embed(previous_codes, previous_codebook_indices)
+                if use_reference:
+                    with torch.no_grad():
+                        ref_hidden_states = ref_hidden_states + reference_predictor._embed(
+                            previous_codes, previous_codebook_indices
+                        )
+            hidden_states = block(hidden_states)
+            logits = block.compute_logits(hidden_states)
+
+            ref_logits = None
+            if use_reference:
+                with torch.no_grad():
+                    ref_block = reference_predictor.blocks[block_idx]
+                    ref_hidden_states = ref_block(ref_hidden_states)
+                    ref_logits = ref_block.compute_logits(ref_hidden_states)
+
+            first_code = block.codebook_indices[0]
+            last_code = block.codebook_indices[-1] + 1
+            block_is_supervised = supervised[:, :, first_code:last_code]
+            block_has_target = has_target[:, :, first_code:last_code]
+            block_targets = compact_targets[:, :, first_code:last_code]
+            safe_targets = torch.where(block_is_supervised, block_targets, torch.zeros_like(block_targets))
+
+            with torch.amp.autocast('cuda', enabled=False):
+                stream_logits = self._transform_po_logits(
+                    logits,
+                    temperature=sampling_temperature,
+                    topk=sampling_topk,
+                    sanitize_logits=sanitize_logits,
+                )
+                log_probs = stream_logits.log_softmax(dim=-1)
+                probs = log_probs.exp()
+                per_token_logps = log_probs.gather(-1, safe_targets.unsqueeze(-1)).squeeze(-1)
+                per_token_po_loss = -(torch.exp(per_token_logps - per_token_logps.detach()) * adv[:, None, None])
+                per_token_po_loss = per_token_po_loss * group_mask[:, None, None]
+
+                safe_log_probs = torch.where(probs > 0, log_probs, torch.zeros_like(log_probs))
+                per_token_entropy = -(probs * safe_log_probs).sum(dim=-1)
+
+                if ref_logits is not None:
+                    with torch.no_grad():
+                        ref_stream_logits = self._transform_po_logits(
+                            ref_logits,
+                            temperature=sampling_temperature,
+                            topk=sampling_topk,
+                            sanitize_logits=sanitize_logits,
+                        )
+                        ref_log_probs = ref_stream_logits.log_softmax(dim=-1)
+                    log_ratio = torch.nan_to_num(log_probs - ref_log_probs, nan=0.0, posinf=0.0, neginf=0.0)
+                    per_token_kl = (probs * log_ratio).sum(dim=-1).clamp_min(0.0)
+                    if not kl_on_invalid_groups:
+                        per_token_kl = per_token_kl * group_mask[:, None, None]
+                else:
+                    per_token_kl = None
+
+                for local_code_idx in range(block.num_codes):
+                    stream_mask = block_is_supervised[:, :, local_code_idx].float()
+                    denom = stream_mask.sum(dim=1).clamp_min(1e-8)
+                    if loss_type == "grpo":
+                        stream_po_loss = ((per_token_po_loss[:, :, local_code_idx] * stream_mask).sum(dim=1) / denom).mean()
+                    elif loss_type == "token_grpo":
+                        tok_denom = (
+                            stream_mask.new_tensor(max(token_norm_denom * stream_mask.size(0), 1.0))
+                            if token_norm_denom is not None
+                            else stream_mask.sum().clamp_min(1.0)
+                        )
+                        stream_po_loss = (per_token_po_loss[:, :, local_code_idx] * stream_mask).sum() / tok_denom
+                    elif loss_type == "dr_grpo":
+                        total_tokens = per_token_po_loss.size(0) * max_decoder_steps
+                        stream_po_loss = (per_token_po_loss[:, :, local_code_idx] * stream_mask).sum() / max(
+                            total_tokens, 1
+                        )
+                    else:
+                        raise ValueError(f"Unknown loss function: {loss_type}")
+
+                    stream_entropy = ((per_token_entropy[:, :, local_code_idx] * stream_mask).sum(dim=1) / denom).mean()
+                    if per_token_kl is not None:
+                        if loss_type == "token_grpo":
+                            tok_denom = (
+                                stream_mask.new_tensor(max(token_norm_denom * stream_mask.size(0), 1.0))
+                                if token_norm_denom is not None
+                                else stream_mask.sum().clamp_min(1.0)
+                            )
+                            stream_kl = (per_token_kl[:, :, local_code_idx] * stream_mask).sum() / tok_denom
+                        else:
+                            stream_kl = ((per_token_kl[:, :, local_code_idx] * stream_mask).sum(dim=1) / denom).mean()
+                    else:
+                        stream_kl = hidden_states.new_zeros((), dtype=torch.float32)
+
+                    total_po_loss = total_po_loss + stream_po_loss
+                    total_kl = total_kl + stream_kl
+                    total_entropy = total_entropy + stream_entropy
+
+            previous_codes = torch.where(
+                block_has_target,
+                target_codes[:, :, first_code:last_code],
+                torch.full_like(block_targets, self.mask_token_id),
+            )
+            previous_codebook_indices = block.codebook_indices
+
+        num_streams = max(self.num_audio_codebooks, 1)
+        return total_po_loss / num_streams, total_kl / num_streams, total_entropy / num_streams
+
+    @torch.no_grad()
+    def advance_with_codes(
+        self,
+        hidden_states: torch.Tensor,
+        target_codes: torch.Tensor,
+        cache: List[HybridMambaAttentionDynamicCache],
+        use_cfg: bool = False,
+    ) -> None:
+        """Populate every predictor block's cache using ground-truth codes (e.g., GT-prefix replay)."""
+        target_codes = target_codes.long()
+        has_target = ((target_codes >= 0) & (target_codes < self.codebook_size)) | (target_codes == self.audio_eos_id)
+        previous_codes = None
+        previous_codebook_indices = None
+        for block, block_cache in zip(self.blocks, cache):
+            if previous_codes is not None:
+                embedded = self._embed(previous_codes, previous_codebook_indices)
+                if use_cfg:
+                    embedded = embedded.repeat(2, 1, 1)
+                hidden_states = hidden_states + embedded
+            hidden_states = block(hidden_states, cache=block_cache)
+            first_code = block.codebook_indices[0]
+            last_code = block.codebook_indices[-1] + 1
+            block_codes = target_codes[:, :, first_code:last_code]
+            block_has_target = has_target[:, :, first_code:last_code]
+            previous_codes = torch.where(
+                block_has_target,
+                block_codes,
+                torch.full_like(block_codes, self.mask_token_id),
+            )
+            previous_codebook_indices = block.codebook_indices
 
     @torch.no_grad()
     def advance(
@@ -425,8 +639,11 @@ class AcousticCodesPredictor(torch.nn.Module):
 
     def _sample_codes(self, logits: torch.Tensor, temperature: float, topk: int) -> torch.Tensor:
         """Sample from the top-k logits, or use argmax when temperature is zero."""
-        cutoff = logits.topk(min(topk, self.num_output_tokens), dim=-1).values[..., -1:]
-        logits = logits.masked_fill(logits < cutoff, float('-inf'))
+        if self.sampling_in_fp32:
+            logits = logits.float()
+        if topk is not None and 0 < topk < self.num_output_tokens:
+            cutoff = logits.topk(topk, dim=-1).values[..., -1:]
+            logits = logits.masked_fill(logits < cutoff, float('-inf'))
         if temperature <= 0.0:
             return logits.argmax(dim=-1)
         probs = torch.softmax(logits / temperature, dim=-1)

@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from collections import Counter
+from copy import deepcopy
 from io import BytesIO
 from itertools import islice
 from pathlib import Path
@@ -26,6 +27,8 @@ from lhotse import CutSet, MonoCut, NumpyFilesWriter, Recording, compute_num_sam
 from lhotse.audio import AudioLoadingError
 from lhotse.cut import Cut, MixedCut, PaddingCut
 from lhotse.dataset import RoundRobinSampler, ZipSampler
+from lhotse.indexing import create_jsonl_index
+from lhotse.lazy import get_graph_origin
 from lhotse.shar import JsonlShardWriter
 from lhotse.testing.dummies import dummy_recording
 from lhotse.testing.random import deterministic_rng
@@ -2818,6 +2821,85 @@ def test_force_iterable_dataset(cutset_path: Path):
     assert len(batches_iter) == 2 * len(batches_map)
     # assertion that this is in fact the same data (same ids)
     assert set(c.id for b in batches_iter for c in b) == set(c.id for b in batches_map for c in b)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("split", [3, 10, 13])
+def test_finite_blend_resumes_repeating_untarred_singleton(nemo_manifest_path, tmp_path, split):
+    manifest = tmp_path / "manifest.jsonl"
+    manifest.write_bytes(nemo_manifest_path.read_bytes())
+    create_jsonl_index(manifest)
+    source = {"type": "nemo", "manifest_filepath": str(manifest)}
+    group = {"type": "group", "input_cfg": [source], "tags": {"part": "repeated"}}
+    config = {
+        "input_cfg": [
+            {"type": "group", "force_finite": False, "input_cfg": [group]},
+            {**source, "tags": {"part": "finite"}},
+        ],
+        "indexed": True,
+        "shard_seed": 42,
+        "force_iterable_dataset": True,
+        "force_finite": True,
+    }
+
+    cuts, _ = cutset_module.read_cutset_from_config(config)
+    stream = iter(cuts)
+    # Save before, exactly at, and after the last yield of the first pass.
+    prefix = []
+    for cut in islice(stream, split + 10):
+        prefix.append(cut)
+        if sum(c.part == "repeated" for c in prefix) == split:
+            break
+    state = deepcopy(cuts.data.state_dict())
+    expected = list(islice(stream, 45))
+    resumed, _ = cutset_module.read_cutset_from_config(config)
+    resumed.data.load_state_dict(state)
+    actual = list(islice(resumed, 45))
+    assert [(c.part, c.id) for c in actual] == [(c.part, c.id) for c in expected]
+    assert len(actual) == 45
+    repeated = [c.id for c in prefix + actual if c.part == "repeated"]
+    assert len(prefix + actual) - len(repeated) == 10
+    assert len(set(repeated[:10])) == 10
+    assert repeated[:10] == repeated[10:20] == repeated[20:30]
+    for cut in actual:
+        replay = resumed.data[get_graph_origin(cut)]
+        assert (replay.part, replay.id) == (cut.part, cut.id)
+
+
+@pytest.mark.unit
+def test_repeating_empty_untarred_source_does_not_stall_sibling(nemo_manifest_path, tmp_path):
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text('{"_skipme": true}\n')
+    config = {
+        "input_cfg": [
+            {"type": "nemo", "manifest_filepath": str(empty), "force_finite": False},
+            {"type": "nemo", "manifest_filepath": str(nemo_manifest_path)},
+        ],
+        "shard_seed": 42,
+        "force_iterable_dataset": True,
+        "force_finite": True,
+    }
+    cuts, _ = cutset_module.read_cutset_from_config(config)
+    assert len(list(islice(cuts, 11))) == 10
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("options", [{"force_map_dataset": True}, {"metadata_only": True}, {"force_finite": True}])
+def test_untarred_singleton_stays_finite(nemo_manifest_path, options):
+    config = {
+        "input_cfg": [
+            {
+                "type": "group",
+                "force_finite": options.get("force_finite", False),
+                "input_cfg": [{"type": "nemo", "manifest_filepath": str(nemo_manifest_path)}],
+            }
+        ],
+        "force_iterable_dataset": not options.get("force_map_dataset", False),
+        "force_finite": True,
+        **options,
+    }
+    cuts, _ = cutset_module.read_cutset_from_config(config)
+    assert len(list(islice(cuts, 11))) == 10
 
 
 @pytest.mark.unit

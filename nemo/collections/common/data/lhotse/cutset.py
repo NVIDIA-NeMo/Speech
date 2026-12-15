@@ -316,7 +316,7 @@ def read_dataset_config(config) -> tuple[CutSet, bool]:
     return cuts, is_tarred
 
 
-def parse_group(grp_cfg: DictConfig, propagate_attrs: dict) -> [CutSet, bool]:
+def parse_group(grp_cfg: DictConfig, propagate_attrs: dict, *, repeat_singleton: bool = False) -> tuple[CutSet, bool]:
     """Parse a group configuration, potentially combining multiple datasets."""
     assert grp_cfg.type in get_known_config_data_types(), f"Unknown item type in dataset config list: {grp_cfg.type=}"
 
@@ -326,10 +326,18 @@ def parse_group(grp_cfg: DictConfig, propagate_attrs: dict) -> [CutSet, bool]:
     if grp_cfg.type != "group":
         parser_fn = get_parser_fn(grp_cfg.type)
         cuts, is_tarred = parser_fn(grp_cfg)
+        # An unpacked list of NeMo buckets already goes through mux() in the reader.
+        bucketed = (
+            isinstance(grp_cfg.get("manifest_filepath"), (list, tuple, ListConfig))
+            and grp_cfg.get("index_pack") is None
+        )
+        if repeat_singleton and not is_tarred and not bucketed:
+            cuts = cuts.repeat(preserve_id=True)
     else:
         cuts, is_tarred = parse_and_combine_datasets(
             grp_cfg.input_cfg,
             propagate_attrs=propagate_attrs,
+            repeat_singleton=repeat_singleton,
         )
     # Attach extra tags to every utterance dynamically, if provided.
     if (extra_tags := grp_cfg.get("tags")) is not None:
@@ -660,7 +668,10 @@ def count_input_cfg_levels(config: Union[DictConfig, dict]) -> int:
 
 @data_type_parser("group")
 def parse_and_combine_datasets(
-    config_list: Union[list[DictConfig], ListConfig, str, Path], propagate_attrs: dict
+    config_list: Union[list[DictConfig], ListConfig, str, Path],
+    propagate_attrs: dict,
+    *,
+    repeat_singleton: bool = False,
 ) -> tuple[CutSet, bool]:
     """Parse a list of dataset configurations, potentially combining multiple datasets."""
     cuts = []
@@ -718,8 +729,16 @@ def parse_and_combine_datasets(
             else:
                 next_propagate_attrs[k] = item[k]
 
-        # Load the item (which may also be another group) as a CutSet.
-        item_cuts, item_is_tarred = parse_group(item, next_propagate_attrs)
+        # A finite mux leaves repetition to its children. Carry an override through
+        # single-child groups until a mux or a reader can take responsibility for it.
+        repeat_child = (
+            (propagate_attrs["force_finite"] or (repeat_singleton and len(config_list) == 1))
+            and not item.force_finite
+            and item.force_iterable_dataset
+            and not propagate_attrs["metadata_only"]
+            and not item.metadata_only
+        )
+        item_cuts, item_is_tarred = parse_group(item, next_propagate_attrs, repeat_singleton=repeat_child)
         cuts.append(item_cuts)
         tarred_status.append(item_is_tarred)
         if (w := item.get("weight")) is not None:

@@ -61,10 +61,7 @@ defaults:
   run:
     shell: bash -x -e -u -o pipefail {0}
 
-permissions:
-  id-token: write
-  contents: write
-  pull-requests: write
+permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
@@ -73,6 +70,9 @@ concurrency:
 jobs:
   pre-flight:
     if: github.event_name != 'workflow_dispatch'
+    permissions:
+      contents: read
+      pull-requests: read
     uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml@cf5acebace78c7c339bc1f804357a991336f1c4d # v1.8.10
 
   release:
@@ -81,6 +81,10 @@ jobs:
       !cancelled() && !failure()
       && !(needs.pre-flight.outputs.docs_only == 'true'
            || needs.pre-flight.outputs.is_deployment_workflow == 'true')
+    permissions:
+      id-token: write
+      contents: write
+      pull-requests: write
     uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_release_library.yml@03bd115e6985e28e983e8b44a33fe2f756192af3 # v1.4.3 with the release writer
     with:
       release-ref: ${{ inputs.release-ref || github.sha }}
@@ -110,6 +114,7 @@ jobs:
     needs: [pre-flight, release]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    permissions: {}
     steps:
       - name: Result
         env:

@@ -212,10 +212,7 @@ for n, cut in zip(range(8), CutSet.from_shar(fields=fields)):
 
 The decoded length should match `cut.duration` within one codec frame (40 ms).
 
-Compute: speaker embeddings, codec codes and the optional ASR check run on a GPU in minutes for ~5 h of audio (about
-20–30 min with the ASR check). Without a GPU, speaker embeddings take a few minutes and codec codes ~15–20 min per
-~5 h voice on 16 CPU cores (drop `.cuda()` and load with `map_location="cpu"` in the snippets); the ASR check needs a
-GPU. Silence fixes, the text checks and IPA run on CPU. Listening checks are for the user: prepare short lists
+Use a GPU for speaker embeddings, codec codes and the optional ASR check. For CPU embedding extraction and codec encoding, remove `.cuda()` and use `map_location="cpu"` in the snippets. Silence fixes, the text checks and IPA run on CPU. Listening checks are for the user: prepare short lists
 (clipped clips, initialisms and loanwords with espeak-ng's reading, decoded samples next to
 their originals, the proposed reference clips, and the dropped utterances if the ASR check ran) and ask the user to
 listen before training. If the jobs run as a queued chain that cannot wait for the answer, stop the chain before

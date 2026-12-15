@@ -5,13 +5,15 @@
 - Task (task file, e.g. `references/new-voices-supported-language/README.md`):
 - Voice(s), language (real / synthetic):
 - Product use (typical inputs: long sentences, numbers, one-word replies):
+- Serving requirement (custom and released voices together, or a dedicated model):
+- Selected method and reason:
 - Release checkpoint:
 - User's target, if any (e.g. CER no higher than X, not worse than the release):
 
 ## Setup
 
 - NeMo Speech tree + commit (no git checkout: the installed `nemo-toolkit` version, `pip show nemo-toolkit`):
-- Learning rates: two (default; `Parameter Group 0` and `1` in the log) or one 5e-6 (alternative; why):
+- Trainable parameters and learning rates for the selected method:
 - Container / image (default `nvcr.io/nvidia/nemo-speech:26.07.00`):
 - Codec, phoneme tokenizer, text tokenizer paths:
 - Model caches (`HF_HOME`, `NEMO_CACHE_DIR`; online or offline):
@@ -36,11 +38,11 @@
 
 - GPU / CPU cores / host RAM / disk:
 - Load log: restored tensors (expected count from the task file):
-- Optimizer log (per-module LRs: `Parameter Group 0` with `model.optim.lr`, `Parameter Group 1` with the module's LR):
+- Optimizer log (trainable groups and learning rate for each):
 
 ## Runs
 
-| Run | Data | Encoder LR / rest LR | max_steps / val interval / patience | Stopped at | Kept checkpoints (val_loss) | Broken outputs / cumulative CER / SSIM per checkpoint | Chosen step | Notes |
+| Run | Data | Learning rate(s) | max_steps / val interval / patience | Stopped at | Candidate checkpoints or embeddings (val_loss) | Broken outputs / cumulative CER / SSIM per checkpoint | Chosen step | Notes |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | | | | | | | | | |
 
@@ -48,20 +50,20 @@
 ## Evaluation (standalone, CFG off, 3 repeats; means over the repeats; no pass / fail, the user judges)
 
 - ASR per language (default or other; same for every model):
-- Release as shipped evaluated on the same sets (always):
+- Release as shipped evaluated on the same sets (record pending if the final release is unavailable):
 
 One row per voice (several voices in one model: every number is per voice).
 
 | Model / voice | SSIM pred↔gt | SSIM gt↔context | Cumulative CER | CER real recordings | Regressions vs release (optional, count) | Broken outputs per set (runaway / empty / silent / far too long) | Hard CER / % repeat / % missing | One-word % failed (automatic / after listening) / % silent |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Release as shipped (same reference clips) | (low by design) | | | | – | | | |
+| Release as shipped (same reference clips) |  | | | | – | | | |
 | Fine-tuned, <voice> | | | | | | | | |
 
 - Number scoring (non-English hard set): converter used, CER with / without closest-reading matching:
 
 - Scripts that write vowels as combining marks (e.g. Hindi): CER with combining marks kept (fine-tuned / real
   recordings; hard and one-word sets):
-- Reference clip for serving, per voice (chosen by the user, or "not chosen"):
+- Serving artifact per voice (reference clip for full fine-tuning, or voice key and embedding table for embedding-only):
 
 ## Error analysis
 

@@ -21,8 +21,7 @@ sf.write(path, audio[0, :audio_len[0]].cpu().numpy(), model.output_sample_rate)
   clips are repeated), so pass the clip as it is.
 - Write the input text in spoken form, as in the training transcripts (numbers, symbols and abbreviations written out,
   the same respellings): the model does not normalise text.
-- The voice is chosen only by the reference clip (there is no speaker id); with several voices in one model, pass the
-  voice's own clip.
+- For full fine-tuning with reference audio, pass the target voice's clip. For an embedding-only voice, select its fitted tensor by key and follow [embedding-only evaluation](embedding-only.md).
 
 ## Standalone evaluator
 
@@ -70,10 +69,7 @@ python examples/tts/magpietts_inference.py \
   a CSV with a t-interval over the repeats; generated audio in `audio/repeat_<i>/predicted_audio_<j>.wav` (j = manifest
   line). CER and SSIM values are fractions. The filewise JSON is sorted by CER, not by manifest line: match its items
   by the `<j>` in each `pred_audio_filepath`.
-- Run time on one 80 GB GPU, per model, 3 repeats, batch 16: ~100-utterance test set ~10–15 min, ~300-item hard set
-  ~30–40 min, ~300-item one-word set ~15–20 min. Run one evaluation per GPU at a time: memory grows with long outputs,
-  and on the hard set one evaluation can reach ~55–60 GB. With several GPUs, run sets and models as separate jobs in
-  parallel.
+- Run one evaluation per GPU at a time. Memory use grows with output length. With several GPUs, independent evaluation sets can run in parallel.
 
 ## Metrics
 
@@ -158,7 +154,7 @@ Numbers use the mean over the 3 repeats (`<set>_metrics_<i>.json`, i = 0, 1, 2) 
 several. Every task reports, from standalone evaluation with 3 repeats: SSIM (`ssim_pred_gt_avg`, with
 `ssim_gt_context_avg` as the real-recording reference), test-set CER (cumulative, with `cer_gt_audio_cumulative`),
 broken outputs (count only), and optionally the hard and one-word sets below, each next to the **release as shipped** evaluated on the
-same sets with the same reference clips, ASR and settings (always run).
+same sets with the same reference clips, ASR and settings. Record this comparison as pending when the final release is unavailable.
 
 **Regressions** (optional: when the user wants the analysis, or the CER is above the release's): match the release's and the fine-tuned model's filewise items by the `<j>` in `pred_audio_filepath`;
 list the sentences the release reads correctly in every repeat (CER 0 after number matching) and the fine-tuned model

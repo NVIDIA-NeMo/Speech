@@ -1,6 +1,6 @@
 ---
 name: nemo-speech-tts-finetune
-description: "Guide NeMo Speech users through fine-tuning NemotronTTS checkpoints, currently for new voices in a language the checkpoint speaks, from data preparation to an evaluated .nemo checkpoint. Use to prepare TTS fine-tuning data, train and select a checkpoint, export and evaluate it against the real recordings and the release, or diagnose a fine-tuned voice that sounds wrong."
+description: "Guide NeMo Speech users through fine-tuning NemotronTTS checkpoints, currently for new voices in a language the checkpoint speaks, from data preparation to an evaluated checkpoint or per-voice embedding. Use to prepare TTS fine-tuning data, train and select a checkpoint, export and evaluate it against the real recordings and the release, or diagnose a fine-tuned voice that sounds wrong."
 license: Apache-2.0
 ---
 
@@ -30,6 +30,22 @@ freely, and, only if the task needs a different model or training setup, its own
 `examples/tts/conf/magpietts/`. Changing one task's files never changes another task. When a fix applies to every
 task (e.g. the container launcher in `setup.md`), apply it in each task folder and compare the folders' copies (`diff`).
 
+## Choose the fine-tuning method for new voices
+
+Explain both methods in the user's language. Full fine-tuning adapts the model weights and produces a dedicated checkpoint. Embedding-only learns a per-voice tensor with a default length of T=64 context positions and the checkpoint's embedding width. Only that tensor learns, which limits how much it can change pronunciation or delivery.
+
+- **Customer and released voices on one model.** Use embedding-only tuning when both must share a checkpoint or the deployed model weights must stay fixed. Each customer voice adds one learned embedding. The model weights and released voice embeddings stay unchanged.
+- **Voice applications with short replies or number readback.** Try embedding-only tuning first. On held-out customer scripts, check that each phone number or verification code is read correctly from start to finish. Listen separately to short replies for clarity and voice quality. If quality falls short and a dedicated checkpoint is acceptable, try full fine-tuning and compare on the same scripts.
+- **Voices in a new domain or voices with an expressive style, such as character voices in games or animation.** Use **full fine-tuning** for expressive voices or when minimizing reading errors is the priority. The model weights can adapt to the recordings. Check reading errors on difficult lines and short replies, and listen for voice likeness and expressive delivery. Deploy the tuned checkpoint for the voices in the training data.
+
+If the use case is clear, follow [embedding-only tuning](references/new-voices-supported-language/embedding-only.md) or [full fine-tuning](references/new-voices-supported-language/training.md) as indicated above. A requirement to keep the weights fixed takes precedence for every use case. If the user explicitly requests a method, follow it when compatible with their serving requirement. Clarify any conflict before training.
+
+If the user only provides recordings and asks to fine-tune, explain the trade-offs and ask one question before starting:
+
+> How will you use the new voice: alongside the released voices on one model, in an application that gives short replies or reads back numbers, or in a dedicated model for a different use?
+
+Use the answer to choose the method. Inspect the checkpoint's speaker-encoder setting to determine initialization after choosing the method.
+
 ## Defaults common to all tasks
 
 These apply unless the task file says otherwise.
@@ -46,14 +62,12 @@ These apply unless the task file says otherwise.
   - For those, tell the user what is needed (e.g. long session recordings: cut them into utterances and align the text
     precisely, for example with NeMo Forced Aligner in `tools/nemo_forced_aligner`) and continue once the data is ready.
 
-- Start from the checkpoint the user actually has (for NemotronTTS customers: the release, which ships **without a
-  speaker encoder**); compare only against models the user can run.
-- Training entrypoint `examples/tts/easy_magpietts.py --config-name=easy_magpietts_finetuning` (a standalone
-  config with the released checkpoint's architecture and fine-tuning settings; TODO: the config is added with the
-  model release) and per-run overrides;
+- Start from the customer's checkpoint. Inspect the archived architecture, speaker-encoder setting and accompanying voice catalog. Use a compatible release checkout. When comparing methods, initialize both from the same customer checkpoint. If it lacks a speaker encoder, full fine-tuning initializes a new encoder and embedding-only directly learns the voice tensor on the frozen model.
+- Full fine-tuning entrypoint `examples/tts/easy_magpietts.py --config-name=easy_magpietts_finetuning` (a standalone
+  config for a matching frame-major checkpoint with a pretrained speaker encoder) and per-run overrides;
   `trainer.max_steps`; 1 GPU per run by default (data under ~50 h), more GPUs optional.
 - Data as Lhotse Shar with pre-computed codec codes.
-- Checkpoint selection: early stopping on validation loss, 2 lowest-loss checkpoints kept, then the one without broken
+- Full fine-tuning checkpoint selection: early stopping on validation loss, 2 lowest-loss checkpoints kept, then the one without broken
   outputs and with the lowest standalone validation cumulative CER (`references/new-voices-supported-language/training.md`).
 - Inference and evaluation with **CFG off**, temperature 0.7, top-k 80, predicted phonemes.
 - Report final quality from standalone evaluation (`examples/tts/magpietts_inference.py`), never only from
@@ -62,11 +76,15 @@ These apply unless the task file says otherwise.
 
 ## Core commands and docs
 
+Both training commands require `examples/tts/conf/magpietts/easy_magpietts_finetuning.yaml`.
+The config will be added with the model release. Check that it is present before launching training.
+
 | Step | Entry point |
 | --- | --- |
 | Lhotse Shar | `scripts/magpietts/create_lhotse_shar_from_nemo_manifest.py` |
 | Codec codes | `scripts/magpietts/extend_lhotse_shards_with_audio_codes.py` |
-| Training | `examples/tts/easy_magpietts.py --config-name=easy_magpietts_finetuning` |
+| Full fine-tuning | `examples/tts/easy_magpietts.py --config-name=easy_magpietts_finetuning` |
+| Embedding-only tuning | `examples/tts/fit_voice_embedding_nemotron_tts.py --config-name=easy_magpietts_finetuning` |
 | Evaluation | `examples/tts/magpietts_inference.py` |
 
 Check the repository's own docs before version-sensitive claims: `docs/source/tts/easymagpietts-finetuning.rst` (the
@@ -80,7 +98,7 @@ section for that stage. Paths below are for the new-voices task; another task ha
 1. Setup (container, NeMo version, checkpoint, codec, tokenizers, model caches): `references/new-voices-supported-language/setup.md`.
 2. Data (quality checks, manifests, IPA / text-channel routing, reference clips, Lhotse Shar, codec codes):
    `references/new-voices-supported-language/data.md`.
-3. Training, checkpoint selection, export: `references/new-voices-supported-language/training.md`.
+3. For full fine-tuning, follow [training and checkpoint selection](references/new-voices-supported-language/training.md). For an additional voice on the frozen model, follow [fitting and selecting the embedding](references/new-voices-supported-language/embedding-only.md).
 4. Evaluation (inference settings, metrics, hard / one-word sets): `references/new-voices-supported-language/evaluation.md`.
 5. Task-specific choices, evaluation report and iteration: the task file.
 
@@ -95,22 +113,9 @@ commands and the ledger.
 **User:** "I have 2 hours of recordings of our support agent's voice in English (wav + transcripts). Make the
 NemotronTTS release speak in that voice."
 
-**Agent:**
-1. Task = new voices in a supported language, here one voice (`references/new-voices-supported-language/README.md`).
-2. Setup: checks the container, the NeMo version (per-module LR support, `optim_param_group_rules`), the release checkpoint, codec and tokenizers.
-3. Data: asks whether to run the optional ASR check of the transcripts,
-   converts the audio to mono, cuts long leading silence and fixes trailing silence, holds out ~100 validation and
-   ~100 test utterances (fewer when data is scarce), asks for 150–200 short utterances (or uses the short clips the
-   user already has), builds the manifests with IPA and reference clips, proposes 5 fixed reference clips for the user
-   to keep, swap or replace with their own, then Lhotse Shar and codec codes; decodes a sample for the user to listen
-   to.
-4. Training: one joint fine-tuning run with the task file's values; confirms the restored-tensor count and
-   the two optimizer parameter groups in the log.
-5. Selection and export: evaluates the 2 kept checkpoints on the validation set, exports the chosen one to `.nemo`.
-6. Evaluation: test set × 3 repeats for the fine-tuned model and for the release as shipped; reports voice
-   similarity, CER next to the real recordings and the release, and the count of broken outputs; if asked, the list
-   of sentences the release reads correctly but the fine-tuned voice does not, and the hard and one-word sets; fills the ledger and says what
-   to try for what the report shows. No pass / fail: the user judges, against their own target if they gave one.
+**Agent:** “Full fine-tuning adapts the model weights and gives you a separate checkpoint. Embedding-only keeps the released voices on the same model, but only the voice embedding learns. How will you use the new voice: alongside released voices, in an application that gives short replies or reads back numbers, or in a dedicated model for another use?”
+
+Use the answer to select the method, then follow its training and evaluation instructions.
 
 **User:** "The fine-tuned voice says 'Yes.' and 'Thanks.' badly." **Agent:** checks whether the training data has
 short utterances; if not, adds 150–200 of them and retrains (`references/new-voices-supported-language/README.md`, "What to try").

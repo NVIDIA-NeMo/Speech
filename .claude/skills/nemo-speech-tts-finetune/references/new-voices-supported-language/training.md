@@ -3,16 +3,20 @@
 The task's values (learning rates, `max_steps`, validation interval, expected load log) are in the task file
 (`references/new-voices-supported-language/README.md`).
 
+This page covers full fine-tuning. For a frozen model and separate per-voice artifacts follow [embedding-only tuning](embedding-only.md).
+
 ## Config
 
-`examples/tts/conf/magpietts/easy_magpietts_finetuning.yaml` is a standalone config (no `defaults:` list) for
+`examples/tts/conf/magpietts/easy_magpietts_finetuning.yaml` will be added with the model release as a standalone config (no `defaults:` list) for
 fine-tuning the released checkpoint: the checkpoint's architecture, its training settings,
 Lhotse Shar training data and one validation set. The model section must match the
 checkpoint; do not edit it. The config also sets checkpointing and early stopping. Per-run values stay `???` and are set on the command line;
 so are the learning rates and the constant-LR schedule: the config keeps the pretraining defaults there (`lr` 1e-4,
 LR × 0.998 per epoch).
 
-TODO: the config is added with the model release.
+Verify that the packaged configuration matches the archive, including local-transformer order and speaker-encoder architecture.
+
+The command below is for a checkpoint with a pretrained speaker encoder. Restore it at the same learning rate as the rest of the model. When the checkpoint has no speaker encoder, enable the new encoder and add the two parameter-group overrides described in the task file. Preserve the local-transformer order from the checkpoint.
 
 ## Train (one-voice example; values from `references/new-voices-supported-language/README.md`)
 
@@ -25,8 +29,6 @@ python examples/tts/easy_magpietts.py --config-name=easy_magpietts_finetuning \
   model.validation_ds.dataset.dataset_meta.val.language=<code from the language table, references/new-voices-supported-language/data.md> \
   model.use_speaker_encoder=true \
   model.optim.lr=5e-6 '~model.optim.sched' \
-  '+model.optim_param_group_rules.speaker_encoder.param_names=[speaker_encoder.*]' \
-  '+model.optim_param_group_rules.speaker_encoder.lr=5e-5' \
   trainer.max_steps=20000 trainer.val_check_interval=50 \
   exp_manager.explicit_log_dir=<work>/runs/<voice>_ft
 ```
@@ -46,7 +48,7 @@ keep their random initialisation). `+` adds a key absent from the config (`pretr
 | checkpointing (config) | validation loss (min), early stopping after 5 checks without improvement, 2 lowest-loss checkpoints kept plus a `-last` copy, weights only, file names `step=<N>-val_loss=<L>.ckpt` (the checkpoint choice reads them) |
 | `exp_manager.explicit_log_dir` | a new directory per run: the config does not resume (weights-only checkpoints), and a second run in the same directory writes its checkpoints next to the first run's. A run that dies cannot be continued: evaluate its kept checkpoints, or restart from the release in a new directory. Write your own files (job log, notes) elsewhere, e.g. `<work>/logs/`: files already in the directory when training starts are moved into `run_0/` |
 
-Give the job a time limit of 2–3× the task file's run-time estimate, within the cluster's limit; a run that hits
+Estimate the job time from throughput on the target hardware and allow for validation within the cluster limit. A run that hits
 `trainer.max_steps` or the time limit without early stopping still leaves usable kept checkpoints. A job killed at its
 time limit is reported as failed (SLURM `TIMEOUT`), so a next step chained with `afterok` never starts: chain with
 `afterany` and start the next step if kept checkpoints exist. Checks run after training in the same job must not turn a
@@ -58,7 +60,7 @@ dropped.
 
 ### Load-log checks (first minutes)
 
-- restored-tensor count as the task file expects (new voice: `994 / 1001 ... (994 exact, 0 partial, 0 skipped due to incompatible shape)`);
+- exact restore of the pretrained tensors, with missing keys confined to a deliberately added module;
 - with per-module LRs: `Optimizer config = AdamW (` followed by `Parameter Group 0` (`lr: 5e-06`) and
   `Parameter Group 1` (`lr: 5e-05`); with the task file's one-learning-rate alternative, which drops the
   `optim_param_group_rules` overrides, only `Parameter Group 0`;
@@ -138,7 +140,7 @@ model.save_to(out)
 ```
 
 `load_state_dict` is strict: it fails if the checkpoint and the config disagree. The `.nemo` holds the same tensors as
-the checkpoint (new voice: 1001, of which the speaker encoder's are new). Evaluate the `.nemo` on the test set
+the target checkpoint architecture. Evaluate the `.nemo` on the test set
 (`--nemo_files`); this `.nemo` is the voice's model.
 
 The `.nemo` stores the codec and phoneme-tokenizer paths of the training machine (as the release does): ship both files

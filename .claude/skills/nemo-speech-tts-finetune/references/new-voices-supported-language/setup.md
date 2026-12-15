@@ -4,14 +4,14 @@
 
 | Item | Notes |
 | --- | --- |
-| Checkpoint (`.nemo`) | The one the user has. NemotronTTS customers: the release, which ships **without a speaker encoder**. TODO: download link after the release. |
+| Checkpoint (`.nemo`) | Use the customer's checkpoint and its matching codec, tokenizers and model implementation. The released-voice check also requires the final checkpoint and its matching voice package. Check encoder availability and local-transformer order in the archive. |
 | Audio codec | The audio codec released with the checkpoint (`.nemo`). TODO: download link after the release. |
 | Phoneme tokenizer | The IPA phoneme tokenizer released with the checkpoint (`.json`), built on espeak-ng 1.52 phonemes. TODO: download link after the release. |
 | Text tokenizer | `nemotron_nano_30b` = HF `nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16` (tokenizer files only; downloaded automatically). |
 | NeMo Speech | Recommended: a version that includes commit `d2a01114d` (per-module learning rates, `model.optim_param_group_rules`, PR #16426; below); without it the task file's one-learning-rate alternative applies. |
 | Environment | The NeMo Speech container (below) with the NeMo checkout installed in it, plus espeak-ng 1.52.0 for data preparation. |
 | GPU | Default: 1 GPU (80 GB, `model.train_ds.dataset.tts_data.batch_duration=100` on the command line) per run for fine-tuning data under ~50 h. More GPUs: optional. GPUs with less memory are untested. |
-| CPU, host memory | 8–16 CPU cores and 64 GB RAM per job (training uses ~25 GB, data and evaluation steps less, export ~40 GB). |
+| CPU, host memory | 8–16 CPU cores and 64 GB RAM per job as a starting allocation. |
 
 ## Environment
 
@@ -74,7 +74,7 @@ On a single machine with Docker:
 - the container runs as root (`--user` does not work because the install writes to `/opt/venv`), so files it writes to
   mounted directories, the checkout included (`nemo_toolkit.egg-info`, `__pycache__`), are root-owned: give them back
   at the end of every job, failed ones too, symlinks included (`chown -h`);
-- long steps (training ~1 h, evaluations) must survive a dropped SSH session and the agent's command time limits: run
+- long steps (training and evaluation) must survive a dropped SSH session and the agent's command time limits: run
   each step in its own detached container and follow its log;
 - install espeak-ng to a prefix on a mounted directory (e.g. `/work/opt/espeak-ng-1.52`) so it is built once, and
   extend `PATH` / `LD_LIBRARY_PATH` in each job; do not replace them (`-e PATH=...` drops the image's own entries);
@@ -157,7 +157,7 @@ only with the one-learning-rate alternative).
 ## Fine-tuning config
 
 `examples/tts/conf/magpietts/easy_magpietts_finetuning.yaml` (`references/new-voices-supported-language/training.md`). Set the codec and
-phoneme-tokenizer paths on the command line. TODO: the config is added with the model release.
+phoneme-tokenizer paths on the command line.
 
 ## Model downloads and caches
 

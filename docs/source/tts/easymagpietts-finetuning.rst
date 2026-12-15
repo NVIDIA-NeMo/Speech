@@ -4,7 +4,7 @@
 NemotronTTS Finetuning
 ======================
 
-Finetuning a pretrained NemotronTTS checkpoint adapts the model to new speakers in a language it already speaks, without training from scratch. The pretrained model has already learned general speech patterns, prosody, and acoustic modeling, so finetuning requires far less data and compute than pretraining. Finetuning initializes a new speaker encoder and trains it together with the rest of the model. This guide covers data preparation and training for one or several new speakers in one model.
+Use this recipe to add new voices in a language your pretrained NemotronTTS checkpoint already supports. Embedding-only tuning learns one embedding per new voice, so you can serve custom and released voices on the same frozen model. Full fine-tuning updates the model weights and produces a dedicated checkpoint for your voices. See :ref:`Choose a fine-tuning method <nemotron-tts-choose-method>` for guidance on which approach fits your use case.
 
 
 Prerequisites
@@ -99,12 +99,58 @@ The training input config lists the shards: the range ends at the number of shar
 
 .. _nemotron-tts-new-speakers:
 
-New Speakers in an Existing Language
-####################################
+Fine-Tuning for New Speakers in an Existing Language
+####################################################
 
-.. TODO: add examples/tts/conf/magpietts/easy_magpietts_finetuning.yaml once the final model is released.
+.. _nemotron-tts-choose-method:
 
-``examples/tts/conf/magpietts/easy_magpietts_finetuning.yaml`` is a standalone config for finetuning: the checkpoint's architecture, Lhotse Shar training data, one validation set, and validation-loss checkpointing with early stopping. Per-run values, the learning rates and their constant schedule are set on the command line (the config keeps the pretraining defaults for these):
+Choose a fine-tuning method
+---------------------------
+
+- **Customer and released voices on one model.** Use embedding-only tuning when both must share a checkpoint or the deployed model weights must stay fixed. Each customer voice adds one learned embedding. The model weights and released voice embeddings stay unchanged.
+- **Voice applications with short replies or number readback.** Try embedding-only tuning first. On held-out customer scripts, check that each phone number or verification code is read correctly from start to finish. Listen separately to short replies for clarity and voice quality. If quality falls short and a dedicated checkpoint is acceptable, try full fine-tuning and compare on the same scripts.
+- **Voices in a new domain or voices with an expressive style, such as character voices in games or animation.** Use **full fine-tuning** for expressive voices or when minimizing reading errors is the priority. The model weights can adapt to the recordings. Check reading errors on difficult lines and short replies, and listen for voice likeness and expressive delivery. Deploy the tuned checkpoint for the voices in the training data.
+
+Voice Embedding-Only Tuning
+---------------------------
+
+Embedding-only tuning learns one tensor per speaker and keeps the model weights frozen.
+The same tensor conditions every utterance for that voice.
+
+Run once per speaker with the training input config and a separate validation manifest.
+
+.. note::
+
+   Both training commands require ``easy_magpietts_finetuning.yaml``. The config will be added to
+   ``examples/tts/conf/magpietts/`` with the model release.
+
+.. code-block:: bash
+
+    python examples/tts/fit_voice_embedding_nemotron_tts.py \
+        --config-name=easy_magpietts_finetuning \
+        --checkpoint "$CHECKPOINT" --codec "$CODEC" --tokenizer "$IPA_TOKENIZER" \
+        --input-cfg "$SPEAKER_TRAIN_CFG" --validation-manifest "$SPEAKER_VAL" \
+        --voice "$VOICE_KEY" --language "$LANGUAGE" --output "$FIT_DIR" \
+        --context-length 64 --batch-size 4 --learning-rate 0.01 --max-steps 20000 --validate-every 250
+
+Key training choices
+~~~~~~~~~~~~~~~~~~~~
+
+- **Embedding size and initialization.** ``--context-length 64`` gives each voice 64 learned context positions.
+  At a checkpoint width of 1536, the tensor has shape ``64 × 1536`` (98,304 trainable parameters).
+  ``--init-std`` sets the standard deviation of its Gaussian initialization (default 0.02).
+- **Optimizer.** Adam updates only the voice embedding at a constant learning rate (``--learning-rate 0.01``).
+- **Training data.** ``--batch-size 4`` batches four utterances from the same speaker per update. The recipe
+  reuses the full fine-tuning dataloaders with the CER and context-speaker-similarity filters disabled.
+- **Steps and validation.** The default run trains for 20,000 optimizer steps (``--max-steps``).
+  Every 250 steps (``--validate-every``), validation writes the current embedding to ``step<step>.pt``.
+- **Shared settings.** The fine-tuning config supplies the seed, precision and gradient clipping.
+  Use ``--seed`` to override the seed for data sampling and embedding initialization.
+
+Full Fine-Tuning
+----------------
+
+``examples/tts/conf/magpietts/easy_magpietts_finetuning.yaml`` will be provided with the model release. It configures full fine-tuning: the checkpoint's architecture, Lhotse Shar training data, one validation set, and validation-loss checkpointing with early stopping. Per-run values, the learning rates and their constant schedule are set on the command line (the config keeps the pretraining defaults for these):
 
 .. code-block:: bash
 
@@ -120,8 +166,6 @@ New Speakers in an Existing Language
         model.validation_ds.dataset.dataset_meta.val.language=en \
         model.use_speaker_encoder=true \
         model.optim.lr=5e-6 \
-        '+model.optim_param_group_rules.speaker_encoder.param_names=[speaker_encoder.*]' \
-        '+model.optim_param_group_rules.speaker_encoder.lr=5e-5' \
         '~model.optim.sched' \
         trainer.max_steps=20000 \
         trainer.val_check_interval=50 \
@@ -129,17 +173,18 @@ New Speakers in an Existing Language
 
 ``model.validation_ds.dataset.dataset_meta.val.language`` is the speakers' language code (``en`` in this example), the same as the ``language`` field of the manifest.
 
-Key training choices:
+Key training choices
+~~~~~~~~~~~~~~~~~~~~
 
-- **Two learning rates** (default): ``5e-6`` for the pretrained weights (``model.optim.lr``) and ``5e-5`` for the new speaker encoder: the rule ``speaker_encoder`` of ``model.optim_param_group_rules`` selects the parameters whose names match ``speaker_encoder.*`` and sets their ``lr``. The ``+`` prefix is needed because ``optim_param_group_rules`` is not in the config. The training log then shows two optimizer parameter groups (``Parameter Group 0`` with ``lr: 5e-06``, ``Parameter Group 1`` with ``lr: 5e-05``).
-- **One learning rate** (alternative, when per-module learning rates are not available): train the whole model at ``5e-6`` and drop the ``optim_param_group_rules`` overrides. Quality is close to two learning rates, but one-word inputs read slightly worse and speaker similarity can be slightly lower.
+- **Two learning rates for a newly initialized encoder**: ``5e-6`` for the pretrained weights (``model.optim.lr``) and ``5e-5`` for the new speaker encoder: the rule ``speaker_encoder`` of ``model.optim_param_group_rules`` selects the parameters whose names match ``speaker_encoder.*`` and sets their ``lr``. The ``+`` prefix is needed because ``optim_param_group_rules`` is not in the config. The training log then shows two optimizer parameter groups (``Parameter Group 0`` with ``lr: 5e-06``, ``Parameter Group 1`` with ``lr: 5e-05``).
+- **One learning rate for a pretrained encoder**: train the whole model at ``5e-6`` and drop the ``optim_param_group_rules`` overrides.
 - ``+pretrained_model`` loads the pretrained weights. The ``+`` prefix is required because the key is not in the base config.
 - ``~model.optim.sched`` removes the learning rate schedule so the LR stays constant during finetuning.
-- **New speaker encoder** (``model.use_speaker_encoder=true``): created and randomly initialized; ``+pretrained_model`` loads every other weight (without it, training starts from random weights with no error).
+- **Speaker encoder** (``model.use_speaker_encoder=true``): restore its weights when present in the checkpoint. Check the restoration log before training.
 
 
-Key Hyperparameter Reference
-############################
+Full Fine-Tuning Hyperparameter Reference
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. list-table::
    :widths: 40 20 40
@@ -153,10 +198,10 @@ Key Hyperparameter Reference
      - Much lower than pretraining LR to preserve learned features
    * - ``model.optim_param_group_rules.speaker_encoder.lr``
      - ``5e-5``
-     - Higher than ``model.optim.lr`` because the speaker encoder is initialized from scratch
+     - Applies when the checkpoint lacks a speaker encoder and a new one is initialized
    * - ``model.use_speaker_encoder``
      - ``true``
-     - New speaker encoder
+     - Restore the speaker encoder when present, otherwise initialize one
    * - ``model.train_ds.dataset.tts_data.batch_duration``
      - ``100``
      - In seconds. Adjust based on your GPU memory

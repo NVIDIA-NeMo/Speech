@@ -14,7 +14,7 @@
 # limitations under the License.
 
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, TypeAlias
 
 from nemo.collections.asr.inference.utils.enums import ASROutputGranularity
@@ -30,7 +30,7 @@ class ASRRequestOptions:
 
     enable_itn: bool | None = None
     stop_history_eou: int | None = None
-    stop_history_eou_end: int | None = None
+    stop_history_eou_end: int | None = field(default=None, kw_only=True)
     asr_output_granularity: ASROutputGranularity | str | None = None
     language_code: str | None = None
     enable_nmt: bool | None = None

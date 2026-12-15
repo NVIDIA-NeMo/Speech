@@ -61,10 +61,12 @@ class VoiceModel(EasyMagpieTTSModel):
         # Expand [context positions, embedding width] to a batch view of the same trainable tensor.
         embedding = self.voice_embedding.unsqueeze(0).expand(batch, -1, -1)
         return super().prepare_context_tensors(
-            context_text_tokens=context_text_tokens, context_text_tokens_lens=context_text_tokens_lens,
+            context_text_tokens=context_text_tokens,
+            context_text_tokens_lens=context_text_tokens_lens,
             precomputed_context_audio_embedding=embedding,
             precomputed_context_audio_embedding_lens=context_text_tokens_lens.new_full((batch,), embedding.shape[1]),
-            training_mode=kwargs.get("training_mode"), dropout_conditional_input=False,
+            training_mode=kwargs.get("training_mode"),
+            dropout_conditional_input=False,
         )
 
     def configure_optimizers(self):
@@ -92,8 +94,15 @@ class ExportVoice(pl.Callback):
             raise ValueError(f"Non-finite embedding or validation loss at step {step}")
         path = self.output / f"step{step}.pt"
         # Finish the temporary file before making this step visible to readers and the validation log.
-        torch.save({"checkpoint_sha256": self.base_hash, "step": step, "val_loss": loss,
-                    "audio_embeddings": {self.name: {"embedding": tensor}}}, path.with_suffix(".tmp"))
+        torch.save(
+            {
+                "checkpoint_sha256": self.base_hash,
+                "step": step,
+                "val_loss": loss,
+                "audio_embeddings": {self.name: {"embedding": tensor}},
+            },
+            path.with_suffix(".tmp"),
+        )
         path.with_suffix(".tmp").replace(path)
         with (self.output / "validation.jsonl").open("a") as f:
             print(json.dumps(dict(step=step, loss=loss, file=path.name)), file=f)
@@ -115,22 +124,30 @@ def main():
     p.add_argument("--voice", required=True, help="Voice key used to retrieve the saved embedding at inference.")
     p.add_argument("--language", required=True, help="Language code of the validation utterances, e.g. en.")
     p.add_argument(
-        "--config-name", default="easy_magpietts_finetuning",
+        "--config-name",
+        default="easy_magpietts_finetuning",
         help="YAML config name in conf/magpietts (default: %(default)s).",
     )
     p.add_argument("--context-length", type=int, default=64, help="Learned context positions (default: %(default)s).")
     p.add_argument("--batch-size", type=int, default=4, help="Training utterances per batch (default: %(default)s).")
     p.add_argument(
-        "--init-std", type=float, default=0.02,
+        "--init-std",
+        type=float,
+        default=0.02,
         help="Standard deviation for Gaussian embedding initialization (default: %(default)s).",
     )
-    p.add_argument("--seed", type=int, help="Override the seed for training, data sampling and embedding initialization.")
+    p.add_argument(
+        "--seed", type=int, help="Override the seed for training, data sampling and embedding initialization."
+    )
     p.add_argument("--max-steps", type=int, default=20000, help="Number of optimizer steps (default: %(default)s).")
     p.add_argument(
         "--validate-every", type=int, default=250, help="Steps between validation runs (default: %(default)s)."
     )
     p.add_argument(
-        "--learning-rate", type=float, default=0.01, help="Adam learning rate for the embedding (default: %(default)s)."
+        "--learning-rate",
+        type=float,
+        default=0.01,
+        help="Adam learning rate for the embedding (default: %(default)s).",
     )
     a = p.parse_args()
     if not (0 < a.validate_every <= a.max_steps) or not (math.isfinite(a.learning_rate) and a.learning_rate > 0):
@@ -175,18 +192,30 @@ def main():
         cfg.run_val_inference = False
         cfg.use_multilingual_asr = False
         cfg.use_utmos = False
-        trainer = pl.Trainer(accelerator="gpu", devices=1, precision=recipe.trainer.precision, max_steps=a.max_steps,
-                             max_epochs=-1, check_val_every_n_epoch=None, val_check_interval=a.validate_every,
-                             gradient_clip_val=recipe.trainer.gradient_clip_val, num_sanity_val_steps=0,
-                             enable_checkpointing=False,
-                             logger=False, enable_progress_bar=False, default_root_dir=str(a.output),
-                             callbacks=[ExportVoice(a.output, a.voice, base_hash)])
+        trainer = pl.Trainer(
+            accelerator="gpu",
+            devices=1,
+            precision=recipe.trainer.precision,
+            max_steps=a.max_steps,
+            max_epochs=-1,
+            check_val_every_n_epoch=None,
+            val_check_interval=a.validate_every,
+            gradient_clip_val=recipe.trainer.gradient_clip_val,
+            num_sanity_val_steps=0,
+            enable_checkpointing=False,
+            logger=False,
+            enable_progress_bar=False,
+            default_root_dir=str(a.output),
+            callbacks=[ExportVoice(a.output, a.voice, base_hash)],
+        )
         model = VoiceModel(cfg=cfg, trainer=trainer)
         # Verify the pretrained tensors before registering the new speaker-specific parameter.
         state = torch.load(archive.extractfile(members["model_weights.ckpt"]), map_location="cpu", weights_only=True)
         expected = model.state_dict()
         if state.keys() != expected.keys():
-            raise ValueError(f"Weight keys differ: missing={expected.keys()-state.keys()}, extra={state.keys()-expected.keys()}")
+            raise ValueError(
+                f"Weight keys differ: missing={expected.keys()-state.keys()}, extra={state.keys()-expected.keys()}"
+            )
         model.load_state_dict(state, strict=True)
         for name, value in model.state_dict().items():
             if value.shape != state[name].shape or not torch.equal(value.cpu(), state[name].to(value.dtype)):
@@ -204,9 +233,19 @@ def main():
     changed = not torch.equal(initial, model.voice_embedding.detach().cpu())
     if before != after or not changed or trainer.global_step != a.max_steps:
         raise RuntimeError("Frozen backbone, embedding update or training-step verification failed")
-    (a.output / "verified.json").write_text(json.dumps(dict(
-        checkpoint_sha256=base_hash, backbone_before=before, backbone_after=after,
-        embedding_updated=changed, steps=trainer.global_step, shape=list(initial.shape)), indent=2))
+    (a.output / "verified.json").write_text(
+        json.dumps(
+            dict(
+                checkpoint_sha256=base_hash,
+                backbone_before=before,
+                backbone_after=after,
+                embedding_updated=changed,
+                steps=trainer.global_step,
+                shape=list(initial.shape),
+            ),
+            indent=2,
+        )
+    )
 
 
 if __name__ == "__main__":

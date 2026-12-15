@@ -51,6 +51,10 @@ stages:
       cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 160, 192, 256, 320, 384, 448, 512, 640, 768, 1024]
     # vLLM multimodal profiling uses the tokenizer to locate expanded audio placeholders.
     skip_tokenizer_init: false
+    engine_extras:
+      # vLLM 0.34's default worker cannot run its startup sampler profiling on the talker's two-token stop
+      # vocabulary; the EasyMagpie worker builds the matching runner and skips the incompatible warmup.
+      worker_cls: easymagpie_vllm_omni.runner.EasyMagpieGPUARWorker
     default_sampling_params:
       temperature: 0.0
       detokenize: false

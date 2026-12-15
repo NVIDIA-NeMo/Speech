@@ -17,6 +17,7 @@ import tempfile
 import time
 from collections import Counter
 from dataclasses import dataclass, fields
+from fnmatch import fnmatchcase
 from functools import partial
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -24,7 +25,7 @@ import numpy as np
 import soundfile as sf
 import torch
 from lightning.pytorch import Trainer
-from omegaconf import DictConfig
+from omegaconf import DictConfig, ListConfig
 from torch import nn
 
 from nemo.collections.audio.parts.utils.transforms import resample
@@ -828,7 +829,12 @@ class NemotronTTSBase(ModelPT):
                 child.load_state_dict(new_state_dict)
 
     def setup_optimizer_param_groups(self):
-        """Exclude frozen eval/inference-only models from the optimizer."""
+        """Exclude inference-only models and optionally route Muon exclusions to AdamW.
+
+        For Muon, embeddings and ``cfg.muon_exclude_patterns`` (case-sensitive
+        shell patterns matching full parameter names) use the AdamW fallback.
+        Other optimizers retain the original single group and parameter order.
+        """
         modules_to_exclude = set(self._get_state_dict_keys_to_exclude())
 
         excluded_param_ids = set()
@@ -845,6 +851,41 @@ class NemotronTTSBase(ModelPT):
         )
 
         self._optimizer_param_groups = [{"params": trainable_params}]
+
+        optim_cfg = self.cfg.get('optim', None) or {}
+        optimizer_target = optim_cfg.get('_target_') or optim_cfg.get('name', '')
+        optimizer_name = getattr(optimizer_target, '__name__', str(optimizer_target).rsplit('.', 1)[-1]).lower()
+        if optimizer_name != 'muon':
+            # Preserve membership, including frozen parameters, for optimizer checkpoint compatibility.
+            return
+
+        patterns = self.cfg.get('muon_exclude_patterns', [])
+        if not isinstance(patterns, (list, tuple, ListConfig)) or not all(isinstance(p, str) for p in patterns):
+            raise ValueError('model.muon_exclude_patterns must be a list of parameter-name glob strings')
+
+        embedding_ids = {
+            id(param)
+            for module in self.modules()
+            if isinstance(module, nn.Embedding)
+            for param in module.parameters(recurse=False)
+        }
+        default_params, adam_params = [], []
+        for name, param in self.named_parameters():
+            if not param.requires_grad or id(param) in excluded_param_ids:
+                continue
+            exclude = id(param) in embedding_ids or any(fnmatchcase(name, pattern) for pattern in patterns)
+            (adam_params if exclude else default_params).append(param)
+
+        # The default group inherits Muon's shape rule and any explicitly configured optimizer options.
+        self._optimizer_param_groups = [
+            group
+            for group in ({'params': default_params}, {'params': adam_params, 'use_muon': False})
+            if group['params']
+        ]
+        logging.info(
+            f'Muon parameter groups: {len(default_params)} default tensors, '
+            f'{len(adam_params)} tensors forced to AdamW (embeddings or exclusion patterns)'
+        )
 
     def setup_training_data(self, train_data_config=None):
         """No-op training-data hook for the inference-only base model."""

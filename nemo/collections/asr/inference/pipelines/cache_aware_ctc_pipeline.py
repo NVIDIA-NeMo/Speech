@@ -98,8 +98,10 @@ class CacheAwareCTCPipeline(BasePipeline):
             )
         self.word_boundary_tolerance = cfg.streaming.word_boundary_tolerance
         self.stop_history_eou_in_milliseconds = cfg.endpointing.stop_history_eou
-        # A saved config without the key keeps the single threshold: -1 disables the end threshold.
-        self.stop_history_eou_end_in_milliseconds = cfg.endpointing.get("stop_history_eou_end", -1)
+        # A saved config without the key keeps its single threshold, for the end of the buffer too.
+        self.stop_history_eou_end_in_milliseconds = cfg.endpointing.get(
+            "stop_history_eou_end", self.stop_history_eou_in_milliseconds
+        )
         validate_eou_thresholds(self.stop_history_eou_in_milliseconds, self.stop_history_eou_end_in_milliseconds)
         self.return_tail_result = cfg.return_tail_result
 

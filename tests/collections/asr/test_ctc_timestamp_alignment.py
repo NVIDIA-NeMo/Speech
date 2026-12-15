@@ -286,7 +286,7 @@ def test_untagged_alignment_uses_all_speakers_and_preserves_diarization(monkeypa
     monkeypatch.setattr(utils, '_banded_ctc_search', capture)
     (plain,) = align_prepared_batch(aligner.prepare_alignment(logp, speaker_probs, ['first second'], **common))
     (tagged,) = align_prepared_batch(
-        aligner.prepare_alignment(logp, speaker_probs, ['<SPK:0> first second'], **common)
+        aligner.prepare_alignment(logp, speaker_probs, ['<SPK:0> first <spk:1> second'], **common)
     )
 
     words = plain['speaker_word_timestamps'][0]
@@ -302,6 +302,78 @@ def test_untagged_alignment_uses_all_speakers_and_preserves_diarization(monkeypa
     assert plain['diarization_timestamps'] == tagged['diarization_timestamps']
     assert tagged['speaker_tag_to_sortformer_column'][0] in (0, 1)
     assert tagged['alignment_diagnostics']['banded'][0]['retained_frames'] < 12
+
+
+@pytest.mark.parametrize(
+    ('text', 'extra_speech', 'mode'),
+    [
+        ('<spk:4> first <spk:7> second <spk:4> third', 0, 'serialized'),
+        ('<spk:4> first second third', 11, 'serialized'),
+        ('<spk:4> first second third', 10, 'banded'),
+        ('<spk:4> first second third', 9, 'banded'),
+        ('<spk:4> first second third', (8, 8), 'banded'),
+        ('<spk:4> first <spk:7> second <spk:4> third', 11, 'banded'),
+        ('first second third', 11, 'banded'),
+        ('<spk:4> first <spk:7> second <spk:4> third', None, 'banded'),
+    ],
+)
+def test_serialized_fallback_depends_on_text_and_native_speaker_counts(text, extra_speech, mode):
+    class Tokenizer:
+        def text_to_ids(self, text):
+            return [{'first': 0, 'second': 1, 'third': 2}[word] for word in text.split()]
+
+    aligner = MultiSpeakerSOTWordTimestampAligner(tokenizer=Tokenizer(), blank_id=3)
+    logp = torch.full((1, 25, 4), -20.0)
+    logp[..., 3] = 0
+    logp[0, 4, 0] = logp[0, 12, 1] = logp[0, 20, 2] = 20
+    # Unmatched speaker overlaps the main speaker, so the denominator is 100
+    # speech frames in all cases. The third column is padding, not a speaker.
+    native = torch.zeros(1, 3, 100, dtype=torch.bool)
+    native[0, 0] = True
+    if isinstance(extra_speech, tuple):
+        for column, frames in enumerate(extra_speech, start=1):
+            native[0, column, -frames:] = True
+    elif extra_speech:
+        native[0, 1, -extra_speech:] = True
+    probs = native.transpose(1, 2).float()
+    prepared = aligner.prepare_alignment(
+        logp, probs, [text], audio_durations=[1.0], diarization_labels=None if extra_speech is None else native
+    )
+    (result,) = align_prepared_batch(prepared)
+    assert result['alignment_mode'] == mode
+    if mode == 'serialized':
+        rows = sorted((w for ws in result['speaker_word_timestamps'].values() for w in ws), key=lambda w: w['start'])
+        assert [w['word'] for w in rows] == ['first', 'second', 'third']
+        assert [w['speaker'] for w in rows] == ([4, 7, 4] if extra_speech == 0 else [4, 4, 4])
+        assert [w['start'] for w in rows] == pytest.approx([0.16, 0.48, 0.80])
+        assert set(result['speaker_tag_to_sortformer_column'].values()) == {None}
+        assert result['diarization_timestamps'] == aligner.diarization_segments(
+            native[0], frame_seconds=0.01, time_offset=0.0, audio_duration=1.0
+        )
+
+
+def test_failed_serialized_candidate_keeps_tagged_alignment():
+    class Tokenizer:
+        def text_to_ids(self, text):
+            return [{'first': 0, 'second': 1}[word] for word in text.split()]
+
+    aligner = MultiSpeakerSOTWordTimestampAligner(tokenizer=Tokenizer(), blank_id=2)
+    batch = aligner.prepare_alignment(
+        torch.tensor([[[0.0, -20.0, -20.0]]]),
+        torch.ones(1, 1, 1),
+        ['<spk:0> first <spk:1> second'],
+        audio_durations=[0.04],
+        diarization_labels=torch.ones(1, 1, 4, dtype=torch.bool),
+    )
+    (result,) = align_prepared_batch(batch)
+    assert result['alignment_mode'] == 'banded'
+    assert result['alignment_diagnostics']['serialized_fallback'] == {
+        'text_speakers': 2,
+        'diarization_speakers': 1,
+        'reason': 'more_text_speakers',
+        'applied': False,
+    }
+    assert [w['word'] for w in result['speaker_word_timestamps'][0]] == ['first']
 
 
 def test_banded_ctc_serialized_worker_config_and_empty_support():

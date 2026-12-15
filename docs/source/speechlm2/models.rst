@@ -197,6 +197,15 @@ speaker. The ``diarization`` field still reports each speaker separately.
 If an untagged transcript cannot be aligned, ``error`` is ``"alignment_failed"``;
 an empty transcript is not an alignment failure.
 
+Tagged transcripts can switch to one CTC-only timeline if the text has more
+speakers than diarization, or if it has fewer speakers and the unmatched
+speaker tracks cover more than 10% of the total speech time. Only diarization
+tracks with speech are counted. Overlapping activity is counted once when
+measuring speech duration. Matching counts do not trigger the switch. An
+unsuccessful serialized search leaves the existing tagged alignment in place.
+A successful switch keeps the transcript tags and native diarization, but
+leaves the tag-to-diarization mappings unassigned.
+
 Streaming responses use the same opt-in, together with ``stream=true``:
 
 .. code-block:: json

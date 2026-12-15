@@ -2403,6 +2403,31 @@ def test_serialized_alignment_batch_keeps_untagged_and_tagged_streams_distinct()
     assert tagged['speaker_tag_to_diarization_speaker'] == {'0': 0}
 
 
+def test_packed_speaker_count_fallback_keeps_repeated_tags_in_transcript_order():
+    from nemo.collections.speechlm2.parts.ctc_timestamp_utils import MultiSpeakerSOTWordTimestampAligner
+
+    class Tokenizer:
+        def text_to_ids(self, text):
+            return [0] * len(text.split())
+
+    aligner = MultiSpeakerSOTWordTimestampAligner(tokenizer=Tokenizer(), blank_id=1)
+    logp = torch.tensor([[0.0, 1.0], [1.0, 0.0]] * 3).unsqueeze(0)
+    batch = aligner.prepare_alignment(
+        logp,
+        torch.ones(1, 6, 1),
+        ['<spk:4> one <spk:7> two <spk:4> three'],
+        audio_durations=[0.24],
+        diarization_labels=torch.ones(1, 1, 24, dtype=torch.bool),
+    )
+    packed = ct._pack_reply({'count': 1, 'batches': [{'items': [0], 'prepared': batch}]})
+    (result,) = ct.align_prepared_requests(packed)
+    assert _words(result) == ['one', 'two', 'three']
+    assert [word['speaker'] for word in result['words']] == ['4', '7', '4']
+    assert result['speaker_tag_to_diarization_speaker'] == {'4': None, '7': None}
+    assert result['diarization'] == [{'speaker': 0, 'start': 0.0, 'end': 0.24}]
+    assert result['error'] is None
+
+
 def test_prepared_transcripts_lose_special_tokens_but_keep_speaker_tags(aligner):
     ct.register_aligner(aligner, ["<|im_end|>", "<spk:0>"])
     _capture(1, 4, ["hash-a"])

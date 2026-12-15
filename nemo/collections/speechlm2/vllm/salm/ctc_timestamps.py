@@ -1227,6 +1227,9 @@ def _public_result(result: dict) -> dict:
     Times are rounded to milliseconds; further digits are float noise from frame
     arithmetic.
     """
+    rows = (word for speaker_words in (result.get("speaker_word_timestamps") or {}).values() for word in speaker_words)
+    if result.get("alignment_mode") == "serialized":
+        rows = sorted(rows, key=lambda word: word["start"])
     words = [
         {
             "word": word["word"],
@@ -1234,11 +1237,10 @@ def _public_result(result: dict) -> dict:
             "end": _seconds(word["end"]),
             "speaker": str(word["speaker"]),
         }
-        for speaker_words in (result.get("speaker_word_timestamps") or {}).values()
-        for word in speaker_words
+        for word in rows
     ]
-    untagged = result.get("speaker_assignment_mode") == "none"
-    if not untagged:
+    transcript_order = result.get("speaker_assignment_mode") == "none"
+    if not transcript_order:
         words.sort(key=lambda w: (w["start"], w["end"]))
     mapping = {
         str(tag): None if column is None else int(column)
@@ -1249,7 +1251,7 @@ def _public_result(result: dict) -> dict:
         "words": words,
         "diarization": _public_diarization(result.get("diarization_timestamps") or ()),
         "speaker_tag_to_diarization_speaker": mapping,
-        "error": "alignment_failed" if untagged and failed_streams and not words else None,
+        "error": "alignment_failed" if transcript_order and failed_streams and not words else None,
     }
 
 

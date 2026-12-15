@@ -20,10 +20,24 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+import torch
 from easymagpie_vllm_omni.serving_adapter import _build_adapter_cls
 from easymagpie_vllm_omni.serving_stream import EasyMagpieInputStream, EasyMagpieStreamingSpeechHandler
 from easymagpie_vllm_omni.tokenizer import EasyMagpieTextTokenizer
 from vllm.sampling_params import RequestOutputKind, SamplingParams
+
+
+@pytest.mark.asyncio
+async def test_timestamp_audio_lists_are_independent_deltas():
+    from easymagpie_vllm_omni.serving_stream import _streaming_pcm_deltas
+
+    async def outputs():
+        for _ in range(3):
+            yield SimpleNamespace(multimodal_output={'audio': [torch.ones(2560) * 0.1], 'sr': 32000})
+
+    chunks = [chunk async for chunk in _streaming_pcm_deltas(outputs(), 32000)]
+    assert len(chunks) == 3
+    assert sum(map(len, chunks)) == 3 * 2560 * 2
 
 
 def test_input_stream_default_pacing_tolerates_loaded_service_queueing():
@@ -65,6 +79,7 @@ async def test_input_stream_builds_one_resumable_request_from_token_chunks():
     assert chunks[0].prompt["prompt_token_ids"] == [0, 0]
     assert chunks[0].prompt["additional_information"] == {
         "speaker_id": "eng",
+        "streaming_initial_prompt_len": 2,
         "text_token": [10, 11, 12],
         "text_token_start": 0,
     }
@@ -97,6 +112,7 @@ async def test_input_stream_accumulates_tokens_until_first_prefill_is_complete()
 
     assert chunks[0].prompt["additional_information"] == {
         "speaker_id": "eng",
+        "streaming_initial_prompt_len": 6,
         "text_prefill_num": 4,
         "prefill_text_tokens": [10, 11, 12, 13],
         "text_token": [10, 11, 12, 13, 14],
@@ -262,7 +278,7 @@ async def test_input_stream_preserves_one_token_chunks_with_absolute_offsets():
     chunks = [chunk async for chunk in stream.inputs()]
 
     assert [chunk.prompt["additional_information"] for chunk in chunks] == [
-        {"text_token": [10], "text_token_start": 0},
+        {"streaming_initial_prompt_len": 1, "text_token": [10], "text_token_start": 0},
         {"text_token": [11], "text_token_start": 1},
         {"text_token": [12], "text_token_start": 2},
         {"text_token": [99], "text_token_start": 3},
@@ -434,7 +450,14 @@ async def test_handler_tokenizes_ipa_span_split_across_text_events():
             SamplingParams(max_tokens=20, output_kind=RequestOutputKind.DELTA),
         ]
 
+        emitted_audio_chunks = 0
+
         def generate(self, *, prompt, **_kwargs):
+            assert all(
+                actual is not default
+                for actual, default in zip(_kwargs["sampling_params_list"], self.default_sampling_params_list)
+            )
+
             async def outputs():
                 async for chunk in prompt:
                     count = chunk.sampling_params.max_tokens
@@ -442,6 +465,8 @@ async def test_handler_tokenizes_ipa_span_split_across_text_events():
                         stage_id=0,
                         outputs=[SimpleNamespace(token_ids=[1] * count, finish_reason="length")],
                     )
+                    self.emitted_audio_chunks += 1
+                    yield SimpleNamespace(stage_id=1, multimodal_output={"audio": [torch.ones(8) * 0.1], "sr": 22050})
 
             return outputs()
 
@@ -489,8 +514,8 @@ async def test_handler_tokenizes_ipa_span_split_across_text_events():
 
         @staticmethod
         async def _generate_pcm_chunks(generator, _request_id):
-            async for _output in generator:
-                yield b"\x01\x02"
+            pytest.fail("DELTA audio lists must not use the upstream cumulative-list serializer")
+            yield b""
 
     websocket = FakeWebSocket()
     handler = EasyMagpieStreamingSpeechHandler(FakeSpeechService())
@@ -498,8 +523,151 @@ async def test_handler_tokenizes_ipa_span_split_across_text_events():
 
     assert websocket.accepted
     assert websocket.audio_chunks
+    assert len(websocket.audio_chunks) == FakeSpeechService.engine_client.emitted_audio_chunks
     assert websocket.json_messages[0]["type"] == "audio.start"
     assert websocket.json_messages[-2]["sentence_text"] == "x<bop>ab<eop>y"
     assert websocket.json_messages[-2]["text_tokens"] == 4
     assert websocket.json_messages[-2]["type"] == "audio.done"
     assert websocket.json_messages[-1] == {"type": "session.done", "total_sentences": 1}
+
+
+@pytest.mark.asyncio
+async def test_streaming_audio_lists_are_independent_deltas():
+    from easymagpie_vllm_omni.serving_stream import _streaming_pcm_deltas
+
+    async def outputs():
+        yield SimpleNamespace(stage_id=0, outputs=[])
+        for _ in range(3):
+            yield SimpleNamespace(multimodal_output={"audio": [torch.ones(2560) * 0.1], "sr": 32000})
+
+    chunks = [chunk async for chunk in _streaming_pcm_deltas(outputs(), 32000)]
+    assert len(chunks) == 3
+    assert sum(map(len, chunks)) == 3 * 2560 * 2
+
+
+@pytest.mark.asyncio
+async def test_streaming_audio_rejects_a_sample_rate_change():
+    from easymagpie_vllm_omni.serving_stream import _streaming_pcm_deltas
+
+    async def outputs():
+        yield SimpleNamespace(multimodal_output={"audio": [torch.ones(16)], "sr": 22050})
+
+    with pytest.raises(ValueError, match="session sample rate"):
+        _ = [chunk async for chunk in _streaming_pcm_deltas(outputs(), 32000)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("token_count", [1, 2, 3])
+async def test_input_stream_finalizes_short_prefill_without_losing_text(token_count):
+    prompt = {
+        "prompt_token_ids": [0] * 6,
+        "additional_information": {"speaker_id": "eng", "text_prefill_num": 4},
+    }
+    stream = EasyMagpieInputStream(
+        prefill_prompt=prompt,
+        sampling_params=SamplingParams(max_tokens=32, output_kind=RequestOutputKind.DELTA),
+        text_eos_id=99,
+        max_new_tokens=32,
+        text_prefill_num=4,
+        pace_timeout_s=0.0,
+    )
+    tokens = list(range(10, 10 + token_count))
+    await stream.put_tokens(tokens)
+    await stream.finish()
+    chunks = [chunk async for chunk in stream.inputs()]
+
+    assert len(chunks) == 2
+    first = chunks[0].prompt
+    assert first["prompt_token_ids"] == [0] * 6
+    assert first["additional_information"] == {
+        "speaker_id": "eng",
+        "text_prefill_num": 4,
+        "streaming_initial_prompt_len": 6,
+        "text_token": tokens + [99],
+        "text_token_start": 0,
+        "prefill_text_tokens": tokens + [99],
+    }
+    assert chunks[0].sampling_params.max_tokens == 1
+    assert chunks[1].prompt["additional_information"] == {"text_token": []}
+    assert prompt["additional_information"] == {"speaker_id": "eng", "text_prefill_num": 4}
+    assert tokens == list(range(10, 10 + token_count))
+
+
+@pytest.mark.asyncio
+async def test_handler_flushes_pending_text_before_raw_tokens():
+    class BufferedEncoder:
+        clean = True
+
+        def __init__(self):
+            self.pending = []
+
+        def push(self, text):
+            assert text == "hello"
+            self.pending = [10, 11]
+            return []
+
+        def finish(self):
+            result, self.pending = self.pending, []
+            return result
+
+    class WebSocket:
+        def __init__(self):
+            self.received = iter(
+                [
+                    {"type": "session.config", "voice": "eng", "stream_audio": True, "response_format": "pcm"},
+                    {"type": "input.text", "text": "hello"},
+                    {"type": "input.tokens", "tokens": [12, 13]},
+                    {"type": "input.done"},
+                ]
+            )
+            self.messages = []
+
+        async def accept(self):
+            pass
+
+        async def receive_text(self):
+            return json.dumps(next(self.received))
+
+        async def send_json(self, value):
+            self.messages.append(value)
+
+        async def send_bytes(self, value):
+            assert value
+
+    class Engine:
+        default_sampling_params_list = [SamplingParams(max_tokens=20), SamplingParams(max_tokens=20)]
+
+        def __init__(self):
+            self.text_ids = []
+
+        def generate(self, *, prompt, **kwargs):
+            async def output():
+                async for chunk in prompt:
+                    self.text_ids.extend(chunk.prompt["additional_information"].get("text_token", []))
+                    yield SimpleNamespace(
+                        stage_id=0,
+                        outputs=[
+                            SimpleNamespace(token_ids=[1] * chunk.sampling_params.max_tokens, finish_reason="length")
+                        ],
+                    )
+                    yield SimpleNamespace(stage_id=1, multimodal_output={"audio": [torch.ones(8) * 0.1], "sr": 22050})
+
+            return output()
+
+        async def abort(self, request_id):
+            pytest.fail("A completed stream must not be aborted")
+
+    engine = Engine()
+    spec = SimpleNamespace(
+        prefill_prompt={"prompt_token_ids": [0]},
+        tokenizer=SimpleNamespace(incremental_encoder=BufferedEncoder, text_vocab_size=100),
+        text_eos_id=99,
+        sample_rate=22050,
+    )
+    adapter = SimpleNamespace(build_streaming_spec=lambda request: spec)
+    service = SimpleNamespace(_tts_model_type="easymagpie", engine_client=engine, _get_tts_adapter=lambda: adapter)
+    websocket = WebSocket()
+    await EasyMagpieStreamingSpeechHandler(service).handle_session(websocket)
+
+    assert engine.text_ids == [10, 11, 12, 13, 99]
+    assert websocket.messages[-1]["type"] == "session.done"

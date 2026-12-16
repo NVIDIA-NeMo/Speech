@@ -18,7 +18,7 @@ def test_transformer_onnx_parity(tmp_path, position, mask):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("subsampling", ["stacking", "stacking_norm", None])
+@pytest.mark.parametrize("subsampling", ["window_conv", "stacking", "stacking_norm", None])
 def test_transformer_onnx_subsampling(tmp_path, subsampling):
     _check_export(tmp_path, subsampling=subsampling)
 

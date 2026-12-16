@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import ast
+import unicodedata
 import warnings
 from pathlib import Path
 
@@ -104,9 +105,14 @@ class DirectHydraInstantiateVisitor(ast.NodeVisitor):
 def test_hydra_instantiate_is_only_called_by_safe_instantiate():
     violations = []
     for path in _iter_python_files():
+        source = path.read_text(encoding="utf-8")
+        # Python normalizes identifiers before resolving imports, including aliases.
+        normalized = unicodedata.normalize("NFKC", source)
+        if "hydra" not in normalized or "instantiate" not in normalized:
+            continue
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", SyntaxWarning)
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            tree = ast.parse(source, filename=str(path))
         visitor = DirectHydraInstantiateVisitor(path)
         visitor.visit(tree)
         violations.extend((path.relative_to(REPO_ROOT), lineno, call_name) for lineno, call_name in visitor.violations)

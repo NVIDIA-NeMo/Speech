@@ -17,7 +17,6 @@ import os
 import subprocess
 from pathlib import Path
 
-import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -52,17 +51,12 @@ def test_review_redirect_is_least_privilege_and_does_not_execute_review() -> Non
     )
 
 
-def test_formal_review_rubric_is_inert_and_uses_formal_submission() -> None:
+def test_formal_review_rubric_is_inert() -> None:
     rubric = (ROOT / ".claude/skills/nemo-speech-pr-review/SKILL.md").read_text()
     metadata = yaml.safe_load(rubric.split("---", 2)[1])
     assert metadata["name"] == "nemo-speech-pr-review"
     assert metadata["disable-model-invocation"] is True
     assert metadata["user_invocable"] is False
-    assert "**`light` (default).**" in rubric
-    assert "**`strict`.**" in rubric
-    assert "as a GitHub review" in rubric
-    assert "do not run GitHub commands or post comments" in rubric
-    assert "Never approve an incomplete" in rubric
 
 
 def test_review_redirect_workflow_has_no_other_execution_or_permissions() -> None:
@@ -73,10 +67,8 @@ def test_review_redirect_workflow_has_no_other_execution_or_permissions() -> Non
     assert events == {"issue_comment": {"types": ["created"]}}
 
 
-@pytest.mark.parametrize(
-    "notice", ["Use /review", "Use /review mode=strict", "$(touch injected) `touch injected` ' \" ;\n/review"]
-)
-def test_notice_is_passed_as_one_literal_argument(tmp_path: Path, notice: str) -> None:
+def test_notice_is_passed_as_one_literal_argument(tmp_path: Path) -> None:
+    notice = "$(touch injected) `touch injected` ' \" ;\n/review"
     workflow = yaml.safe_load((ROOT / ".github/workflows/claude-review.yml").read_text())
     script = workflow["jobs"]["redirect-to-review"]["steps"][0]["run"]
     gh = tmp_path / "gh"

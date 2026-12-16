@@ -53,8 +53,11 @@ class FusedBatchNorm1d(nn.Module):
         # init projection params from original batch norm
         # so, for inference mode output is the same
         std = torch.sqrt(bn.running_var.data + bn.eps)
-        fused_bn.weight.data = bn.weight.data / std
-        fused_bn.bias.data = bn.bias.data - bn.running_mean.data * fused_bn.weight.data
+        # a batch norm can have neither weight nor bias (affine=False), or a weight and no bias (bias=False)
+        fused_bn.weight.data = 1.0 / std if bn.weight is None else bn.weight.data / std
+        fused_bn.bias.data = -bn.running_mean.data * fused_bn.weight.data
+        if bn.bias is not None:
+            fused_bn.bias.data += bn.bias.data
         return fused_bn
 
     def forward(self, x: torch.Tensor):

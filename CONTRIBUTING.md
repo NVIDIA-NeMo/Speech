@@ -108,7 +108,10 @@ Changes confined to `.github/workflows/` do not require committed regression tes
 - Build the object under test through its constructor (with a small stub for heavy dependencies) rather than with ``object.__new__`` and
   hand-set attributes, and make fakes behave like the real class, so that the test fails for the reason you test.
 - Name a test after the behavior it checks, not after the bug that was fixed, and keep PR numbers out of names and docstrings.
-- Use the shared fixtures (for example ``test_data_dir``) instead of building paths by hand.
+- Request the session fixture ``test_data_dir`` in any test or fixture that reads the shared test archive.
+  Pytest prepares the archive on first use. Collection and tests with synthetic inputs can run without it.
+  To use an existing ``tests/.data/test_data.tar.gz`` offline, pass ``--use_local_test_data``.
+  Mark tests that download pretrained models with ``@pytest.mark.with_downloads`` so pytest can skip them before setup.
 
 ## Running the Github CI
 

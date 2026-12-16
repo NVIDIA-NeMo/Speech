@@ -16,7 +16,9 @@
 import json
 import os
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -24,6 +26,10 @@ from huggingface_hub import PyTorchModelHubMixin
 from lhotse import CutSet, SupervisionSegment
 from lhotse.testing.dummies import dummy_cut, dummy_recording
 from omegaconf import DictConfig
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Whitespace
+from transformers import PreTrainedTokenizerFast
 
 from nemo.collections.common.data.utils import move_data_to_device
 from nemo.collections.speechlm2.data.duplex_ear_tts_dataset import (
@@ -177,12 +183,12 @@ test_eartts_config = {
             "num_quantizers": 31,
             "wav_to_token_ratio": 1764,
         },
+        "num_delay_speech_tokens": 2,
         "tts_config": {
             "use_gated_fusion_for_text_audio": True,
             "disable_eos_prediction": True,
             "use_bos_eos_emb": True,
             "use_subword_flag_emb": True,
-            "num_delay_speech_tokens": 2,
             "backbone_type": "gemma3_text",
             "backbone_model_class": None,
             "backbone_config_class": None,
@@ -330,11 +336,45 @@ def test_codec_silence_tokens_are_computed_lazily(monkeypatch):
 
 
 @pytest.fixture(scope="module")
-def model(cuda_default_device):
-    model = DuplexEARTTS(test_eartts_config)
+def model(cuda_default_device, tmp_path_factory):
+    cfg = deepcopy(test_eartts_config)
+    cfg["exp_manager"]["explicit_log_dir"] = str(tmp_path_factory.mktemp("eartts_logs"))
+    model = DuplexEARTTS(cfg)
     if torch.cuda.is_available():
         model.to("cuda")
     return model
+
+
+@pytest.fixture()
+def small_model(cuda_default_device, tmp_path: Path) -> DuplexEARTTS:
+    """Build the real generation path without pretrained assets or production-sized layers."""
+    tokens = ["<unk>", "<s>", "</s>", "<SPECIAL_12>", "hi", "hello"]
+    vocab = {token: idx for idx, token in enumerate(dict.fromkeys([*tokens, *"".join(tokens)]))}
+    tokenizer = Tokenizer(WordLevel(vocab, unk_token="<unk>"))
+    tokenizer.pre_tokenizer = Whitespace()
+    tokenizer_path = tmp_path / "tokenizer"
+    PreTrainedTokenizerFast(
+        tokenizer_object=tokenizer, unk_token="<unk>", bos_token="<s>", eos_token="</s>", pad_token="<SPECIAL_12>"
+    ).save_pretrained(tokenizer_path)
+
+    cfg = deepcopy(test_eartts_config)
+    cfg["exp_manager"]["explicit_log_dir"] = str(tmp_path)
+    cfg["model"]["tokenizer_path"] = str(tokenizer_path)
+    codec_cfg = cfg["model"]["codec_config"]
+    codec_cfg.update(latent_size=16, base_hidden_size=16, num_quantizers=4, codebook_size=16)
+    tts_cfg = cfg["model"]["tts_config"]
+    tts_cfg.update(latent_size=16, num_quantizers=4, codebook_size=16)
+    for backbone_cfg in (tts_cfg["backbone_config"], tts_cfg["cas_config"]["backbone_config"]["encoder"]):
+        backbone_cfg.update(
+            hidden_size=64,
+            intermediate_size=128,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            head_dim=16,
+            vocab_size=len(vocab),
+        )
+    tts_cfg["mog_head_config"].update(intermediate_size=128, low_rank=8, num_predictions=16)
+    return DuplexEARTTS(cfg).eval()
 
 
 @pytest.fixture(scope="module")
@@ -768,9 +808,11 @@ def test_eartts_offline_generation_rejects_malformed_text_lengths(model, subword
         )
 
 
+@pytest.mark.gpu
 @pytest.mark.parametrize("num_delay_speech_tokens", [0, 2])
-def test_eartts_evaluation_scores_each_row_on_its_own_audio_length(model, monkeypatch, num_delay_speech_tokens):
+def test_eartts_evaluation_scores_each_row_on_its_own_audio_length(small_model, num_delay_speech_tokens):
     """run_evaluation_one_batch scores each row on its own codec frames after the prompt, as the row alone."""
+    model = small_model
     dataset = DuplexEARTTSDataset(
         model.tokenizer,
         add_text_bos_and_eos_in_each_turn=True,
@@ -803,16 +845,21 @@ def test_eartts_evaluation_scores_each_row_on_its_own_audio_length(model, monkey
     batch = move_data_to_device(dataset[CutSet(cuts)], device=model.device)
     assert batch["target_token_lens"][0] > batch["target_token_lens"][1]
 
-    model.eval()
-    model.on_validation_epoch_start()
+    # Check the scoring inputs, not pretrained ASR or speaker-model quality.
     seen = {}
-    asr_bleu_update = model.asr_bleu.update
 
-    def spy(**kwargs):
+    def spy(**kwargs) -> list[str]:
         seen.update(kwargs)
-        return asr_bleu_update(**kwargs)
+        return ["hello"] * len(kwargs["pred_audio_lens"])
 
-    monkeypatch.setattr(model.asr_bleu, "update", spy)
+    model.asr_bleu = Mock()
+    model.asr_bleu.asr.transcribe.side_effect = lambda audios, **kwargs: [
+        SimpleNamespace(text="hello") for _ in audios
+    ]
+    model.asr_bleu.update.side_effect = spy
+    model.intelligibility = Mock()
+    model.secs = Mock()
+    model.results_logger = Mock()
     model.run_evaluation_one_batch("dummy_val_set", batch)
     batched_lens = seen["pred_audio_lens"].tolist()
 

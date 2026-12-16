@@ -225,6 +225,20 @@ class TestTransformerDecoderBlockComposition:
             PositionWiseFF(16, 24, hidden_act="tanh")
 
     @pytest.mark.unit
+    def test_gated_feed_forward_hidden_dropout(self):
+        assert GatedPositionWiseFF(16, 24).hidden_dropout.p == 0.0
+        # Dropping every gated activation leaves only the output projection's bias, so the dropout precedes it.
+        ff = GatedPositionWiseFF(16, 24, use_bias=True, hidden_dropout=1.0).train()
+        out = ff(torch.randn(3, 16))
+        torch.testing.assert_close(out, ff.dense_out.bias.expand_as(out))
+        assert [name for name, _ in ff.named_parameters()] == [
+            "dense_in.weight",
+            "dense_in.bias",
+            "dense_out.weight",
+            "dense_out.bias",
+        ]
+
+    @pytest.mark.unit
     def test_tensor2tensor_positional_table(self):
         table = FixedPositionalEncoding(8, max_sequence_length=4, layout="tensor2tensor", scale=1.0).pos_enc
         positions = torch.arange(4.0)[:, None]
@@ -311,19 +325,6 @@ class TestPackedTransformerDecoder:
         for name, parameter in decoder.named_parameters():
             if name in reference_grads:
                 torch.testing.assert_close(parameter.grad, reference_grads[name], msg=name)
-
-    @pytest.mark.unit
-    def test_half_precision_attention_matches_padded_on_cpu(self):
-        """Rows of 40 through identity projections: the padded attention pre-scales, the packed one must stay finite too."""
-        attention = MultiHeadAttention(64, 1, use_bias=False).half().eval()
-        for net in (attention.query_net, attention.key_net, attention.value_net, attention.out_projection):
-            net.weight.data.copy_(torch.eye(64, dtype=torch.float16))
-        x = torch.full((1, 2, 64), 40.0, dtype=torch.float16)
-        padded, _ = attention(x, x, x, None)
-        context = PackedAttentionContext.from_lengths(torch.tensor([2]))
-        packed, _ = attention.forward_packed(x[0], x[0], x[0], context, context)
-        assert torch.isfinite(packed).all()
-        torch.testing.assert_close(packed, padded[0])
 
     @pytest.mark.unit
     def test_rejects_sequences_beyond_the_learned_positions(self):

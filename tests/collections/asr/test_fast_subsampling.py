@@ -283,6 +283,30 @@ def test_input_that_requires_a_gradient_takes_the_pytorch_path():
 @pytest.mark.unit
 @pytest.mark.skipif(not CUDA_TRITON_AVAILABLE, reason="CUDA and Triton are required")
 @pytest.mark.gpu
+def test_compiled_subsampling_takes_the_pytorch_path(fp32_reference, monkeypatch):
+    """torch.compile cannot trace the Triton launch, so a compiled module bypasses the fused kernel."""
+    module = _build().eval()
+    assert module.conv.fuse_triton
+    x, lengths = _inputs(batch=2, time=520, ragged=True)
+    with torch.no_grad():
+        expected, expected_lengths, _ = _run(module, x, lengths, use_triton=False)
+    module.conv.fuse_triton = True
+
+    def fused_kernel_was_reached(*args, **kwargs):
+        raise AssertionError("the compiled subsampling reached the fused kernel")
+
+    monkeypatch.setattr(module.conv, "_forward_fused", fused_kernel_was_reached)
+    torch._dynamo.reset()
+    with torch.no_grad():
+        out, out_lengths = torch.compile(module, backend="eager")(x, lengths)
+
+    assert torch.equal(out_lengths, expected_lengths)
+    torch.testing.assert_close(out, expected, rtol=0, atol=1e-6)
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(not CUDA_TRITON_AVAILABLE, reason="CUDA and Triton are required")
+@pytest.mark.gpu
 def test_triton_subsampling_is_invariant_to_padding_and_batch_size(fp32_reference):
     """Valid frames do not depend on how much padding shares the batch, nor on batch size.
 

@@ -16,7 +16,7 @@
 import math
 import random
 from dataclasses import dataclass
-from typing import Optional, Sequence
+from typing import List, Mapping, Optional, Sequence
 
 import torch
 import torch.nn as nn
@@ -25,6 +25,8 @@ from torch.nn.attention.flex_attention import and_masks, create_block_mask
 
 from nemo.collections.asr.models.configs import CacheAwareStreamingConfig
 from nemo.collections.asr.modules import transformer_encoder_utils as _transformer_utils
+from nemo.collections.asr.modules.transformer.transformer_modules import GatedPositionWiseFF
+from nemo.collections.asr.parts.mixins.language_conditioning import LanguageConditioningMixin
 from nemo.collections.asr.parts.mixins.streaming import StreamingEncoder
 from nemo.collections.asr.parts.packed_sequence import (
     PackedEncoderActivations,
@@ -37,7 +39,11 @@ from nemo.collections.asr.parts.submodules.multi_head_attention import (
     RelPositionMultiHeadAttention,
     RotaryPositionalEncoding,
 )
-from nemo.collections.asr.parts.submodules.subsampling import FeatureStacking, StackingSubsampling
+from nemo.collections.asr.parts.submodules.subsampling import (
+    FeatureStacking,
+    StackingSubsampling,
+    WindowConvSubsampling,
+)
 from nemo.core.classes.exportable import Exportable
 from nemo.core.classes.module import freeze, unfreeze
 from nemo.core.neural_types import AcousticEncodedRepresentation, LengthsType, NeuralType, SpectrogramType
@@ -95,6 +101,10 @@ class TransformerEncoderConfig:
             ``self_attention_model='rope'``.
         rotary_fraction: Fraction of the per-head dim to rotate. Only used when
             ``self_attention_model='rope'``.
+        ff_activation: FFN type. ``"gelu"`` (default) is ``Linear -> GELU -> Linear``. ``"swiglu"``
+            is :class:`GatedPositionWiseFF` with its gated, bias-free SwiGLU defaults (Shazeer 2020). It
+            has three matrices instead of two, so ``ff_expansion=2.7`` keeps the parameter count of
+            ``"gelu"`` at ``ff_expansion=4.0``.
     """
 
     feat_in: int = 128
@@ -113,6 +123,7 @@ class TransformerEncoderConfig:
     self_attention_model: str = "rel_pos"
     rope_base: float = 10000.0
     rotary_fraction: float = 1.0
+    ff_activation: str = "gelu"
 
 
 def _make_padding_mod(lengths):
@@ -231,18 +242,38 @@ def _make_chunked_limited_mod(left, right):
 _SUPPORTED_ATTENTION_MODES = ("full", "causal")
 _SUPPORTED_SELF_ATTENTION_MODELS = ("abs_pos", "rel_pos", "no_pos", "rope")
 _SUPPORTED_ATT_CONTEXT_STYLES = ("sliding_window", "chunked_limited")
+_SUPPORTED_FF_ACTIVATIONS = ("gelu", "swiglu")
+_SUPPORTED_SUBSAMPLINGS = ("feature_stacking", "window_conv", "stacking", "stacking_norm")
+# Frontends that take ``(B, C, T)`` features and transpose internally, matched by class name.
+_CHANNELS_FIRST_PRE_ENCODERS = ("FeatureStacking", "WindowConvSubsampling")
 
 
 class FeedForward(nn.Module):
     def __init__(self, cfg: TransformerEncoderConfig):
         super().__init__()
+        if cfg.ff_activation not in _SUPPORTED_FF_ACTIVATIONS:
+            raise ValueError(
+                f"ff_activation='{cfg.ff_activation}' is not supported. Supported values: {_SUPPORTED_FF_ACTIVATIONS}."
+            )
         ff_hidden = int(cfg.ff_expansion * cfg.d_model)
-        self.net = nn.Sequential(
-            nn.Linear(cfg.d_model, ff_hidden),
-            nn.GELU(),
-            nn.Dropout(cfg.drop_rate),
-            nn.Linear(ff_hidden, cfg.d_model),
-        )
+        if cfg.ff_activation == "swiglu":
+            # TransformerBlock drops out the branch output, so only the hidden dropout is set here.
+            self.net = GatedPositionWiseFF(
+                cfg.d_model,
+                ff_hidden,
+                ffn_dropout=0.0,
+                hidden_act="swish",
+                gate_act="identity",
+                use_bias=False,
+                hidden_dropout=cfg.drop_rate,
+            )
+        else:
+            self.net = nn.Sequential(
+                nn.Linear(cfg.d_model, ff_hidden),
+                nn.GELU(),
+                nn.Dropout(cfg.drop_rate),
+                nn.Linear(ff_hidden, cfg.d_model),
+            )
 
     def forward(self, x):
         return self.net(x)
@@ -806,9 +837,12 @@ class TransformerEncoder(nn.Module, Exportable):
         n_layers: Number of Transformer blocks.
         feat_out: Output feature dimension. Defaults to ``d_model``.
         subsampling: Subsampling method. Supports ``feature_stacking`` for the
-            Transformer-native ``FeatureStacking`` module, plus ``stacking`` and
-            ``stacking_norm`` for linear frame stacking.
+            Transformer-native ``FeatureStacking`` module, ``window_conv`` for
+            ``WindowConvSubsampling`` (a convolutional stem within each aligned window of
+            ``subsampling_factor`` frames, which streams exactly like ``feature_stacking``), plus
+            ``stacking`` and ``stacking_norm`` for linear frame stacking.
         subsampling_factor: Subsampling factor for the pre-encoder.
+        subsampling_conv_channels: Conv channels of the ``window_conv`` frontend.
         drop_rate: Dropout probability.
         dropout_pre_encoder: Dropout probability after positional encoding. Defaults to ``drop_rate``.
         dropout_emb: Dropout probability for positional embeddings.
@@ -824,6 +858,9 @@ class TransformerEncoder(nn.Module, Exportable):
             projection; FFN input/output stays at ``d_model``. Typical value ``4.0``; ``float``
             allows sub-1x experts for MoE. Equivalent to ``intermediate_size / hidden_size`` in
             HuggingFace and ``dim_feedforward / d_model`` in PyTorch's ``nn.TransformerEncoderLayer``.
+        ff_activation: FFN type, ``"gelu"`` (default) or the gated ``"swiglu"``. SwiGLU has three
+            bias-free matrices instead of two, so ``ff_expansion=2.7`` matches the parameter count of
+            ``"gelu"`` at ``ff_expansion=4.0``.
         pre_block_norm: If True (default), apply LayerNorm to embeddings before the first
             Transformer block (BERT/ViT-style). Set False to match pre-norm Transformers
             such as Whisper or GPT-2 — required when loading pretrained weights from those
@@ -904,6 +941,8 @@ class TransformerEncoder(nn.Module, Exportable):
         causal_tail_len: int = 0,
         causal_tail_block_size: int = 1,
         final_norm: bool = True,
+        ff_activation: str = "gelu",
+        subsampling_conv_channels: int = 256,
     ):
         super().__init__()
         if d_model % n_heads != 0:
@@ -946,6 +985,7 @@ class TransformerEncoder(nn.Module, Exportable):
             qkv_bias=qkv_bias,
             qk_norm=qk_norm,
             ff_expansion=ff_expansion,
+            ff_activation=ff_activation,
             pre_block_norm=pre_block_norm,
             subsampling_factor=subsampling_factor,
             attn_mode=attn_mode,
@@ -967,6 +1007,13 @@ class TransformerEncoder(nn.Module, Exportable):
 
         if subsampling == 'feature_stacking':
             self.pre_encode = FeatureStacking(subsampling_factor, feat_in, d_model)
+        elif subsampling == 'window_conv':
+            self.pre_encode = WindowConvSubsampling(
+                subsampling_factor=subsampling_factor,
+                feat_in=feat_in,
+                feat_out=d_model,
+                conv_channels=subsampling_conv_channels,
+            )
         elif subsampling and subsampling_factor > 1:
             if subsampling in ['stacking', 'stacking_norm']:
                 self.pre_encode = StackingSubsampling(
@@ -977,8 +1024,7 @@ class TransformerEncoder(nn.Module, Exportable):
                 )
             else:
                 raise ValueError(
-                    f"subsampling='{subsampling}' is not supported. "
-                    "Currently only 'feature_stacking', 'stacking', and 'stacking_norm' are available."
+                    f"subsampling='{subsampling}' is not supported. Supported values: {_SUPPORTED_SUBSAMPLINGS}."
                 )
         else:
             self.pre_encode = nn.Linear(feat_in, d_model)
@@ -1113,20 +1159,7 @@ class TransformerEncoder(nn.Module, Exportable):
             )
 
         if not bypass_pre_encode:
-            # Unwrap activation-checkpointing (CheckpointWrapper) and match by name: both
-            # the wrapper and duplicate module copies defeat isinstance(FeatureStacking).
-            pre_encode_module = getattr(self.pre_encode, "_checkpoint_wrapped_module", self.pre_encode)
-            is_feature_stacking = type(pre_encode_module).__name__ == "FeatureStacking"
-            if is_feature_stacking:
-                # FeatureStacking takes raw (B, C, T) and transposes internally.
-                x, length = self.pre_encode(audio_signal, length)
-            else:
-                x = torch.transpose(audio_signal, 1, 2)
-            if isinstance(pre_encode_module, nn.Linear):
-                x = self.pre_encode(x)
-            elif not is_feature_stacking:
-                x, length = self.pre_encode(x=x, lengths=length)
-            length = length.to(torch.int64)
+            x, length = self._run_pre_encode(audio_signal, length)
         else:
             x = audio_signal
             length = length.to(torch.int64)
@@ -1345,19 +1378,7 @@ class TransformerEncoder(nn.Module, Exportable):
             )
 
         if not bypass_pre_encode:
-            # Unwrap activation-checkpointing (CheckpointWrapper) and match by name: both
-            # the wrapper and duplicate module copies defeat isinstance(FeatureStacking).
-            pre_encode_module = getattr(self.pre_encode, "_checkpoint_wrapped_module", self.pre_encode)
-            is_feature_stacking = type(pre_encode_module).__name__ == "FeatureStacking"
-            if is_feature_stacking:
-                x, length = self.pre_encode(audio_signal, length)
-            else:
-                x = torch.transpose(audio_signal, 1, 2)
-            if isinstance(pre_encode_module, nn.Linear):
-                x = self.pre_encode(x)
-            elif not is_feature_stacking:
-                x, length = self.pre_encode(x=x, lengths=length)
-            length = length.to(torch.int64)
+            x, length = self._run_pre_encode(audio_signal, length)
         else:
             x = audio_signal
             length = length.to(torch.int64)
@@ -1386,6 +1407,19 @@ class TransformerEncoder(nn.Module, Exportable):
                 )
             packed = self.pre_encode(audio_signal)
         return self._apply_packed_position(packed)
+
+    def _run_pre_encode(self, audio_signal, length):
+        """Subsample ``(B, C, T)`` features to ``(B, T', d_model)`` with ``int64`` lengths."""
+        # Unwrap activation-checkpointing (CheckpointWrapper) and match by name: both the wrapper
+        # and duplicate module copies defeat isinstance checks.
+        pre_encode_module = getattr(self.pre_encode, "_checkpoint_wrapped_module", self.pre_encode)
+        if type(pre_encode_module).__name__ in _CHANNELS_FIRST_PRE_ENCODERS:
+            x, length = self.pre_encode(audio_signal, length)
+        elif isinstance(pre_encode_module, nn.Linear):
+            x = self.pre_encode(torch.transpose(audio_signal, 1, 2))
+        else:
+            x, length = self.pre_encode(x=torch.transpose(audio_signal, 1, 2), lengths=length)
+        return x, length.to(torch.int64)
 
     def _apply_packed_position(self, packed: PackedEncoderActivations):
         """Apply the configured positional encoding directly to token-flat states."""
@@ -1420,10 +1454,11 @@ class TransformerEncoder(nn.Module, Exportable):
 
 
 @experimental
-class StreamingTransformerEncoder(TransformerEncoder, StreamingEncoder):
+class StreamingTransformerEncoder(LanguageConditioningMixin, TransformerEncoder, StreamingEncoder):
     """``TransformerEncoder`` with bounded-context attention and cache-aware streaming.
 
-    Adds two things on top of the base FlexAttention :class:`TransformerEncoder`:
+    Adds two things on top of the base FlexAttention :class:`TransformerEncoder`, plus optional
+    language conditioning (see ``num_languages``):
 
     1. **Bounded-context attention** in the full-sequence (training) forward, in one of two
        styles selected by ``att_context_style``:
@@ -1470,6 +1505,11 @@ class StreamingTransformerEncoder(TransformerEncoder, StreamingEncoder):
             :meth:`set_default_att_context_size` pinned — so validation loss and cache-aware
             inference stay deterministic. Pick the inference size with
             ``transcribe_speech.py att_context_size=[70,13]``.
+
+            Under ``chunked_limited`` the contexts can also be given as
+            ``{left: <frames or list>, chunk_sizes: [<frames>, ...]}``: every left context is combined
+            with every chunk size into ``[left, chunk - 1]``, left contexts outermost. For example
+            ``{left: 70, chunk_sizes: [2, 7, 14]}`` is ``[[70, 1], [70, 6], [70, 13]]``.
         att_context_probs: Sampling weights over the entries of a multi-context ``att_context_size``.
             Defaults to uniform. Must be the same length as ``att_context_size`` and sum to 1.
         att_context_style: ``"sliding_window"`` (default) or ``"chunked_limited"``. Mirrors the
@@ -1482,6 +1522,16 @@ class StreamingTransformerEncoder(TransformerEncoder, StreamingEncoder):
             that recomputes the mel spectrogram per chunk does: with no look-back the first ~2 mel
             frames of every chunk are built from reflect-padded audio instead of the true preceding
             samples. Set to ``subsampling_factor`` to give the STFT window its context back.
+        num_languages: Rows of the language embedding table. ``0`` (default) builds no language
+            conditioning, and the encoder is exactly the unconditioned one. Otherwise a per-language
+            bias, ``output_language_proj(language_embedding(language))``, is added to the encoder
+            output in the full forward, in every streaming step and in export. The projection is
+            zero-initialized, so conditioning starts as an exact identity.
+        auto_language_id: Row standing for "language not specified": used by calls that carry no
+            language when none was set with :meth:`set_inference_language`. Required when
+            ``num_languages > 0``.
+        language_embed_dim: Width of the language embedding table. Defaults to ``d_model``.
+        language_embed_init_std: Standard deviation of the table's normal initialization.
         ``*args``, ``**kwargs``: Forwarded to :class:`TransformerEncoder` (``attn_mode`` is managed
             internally and ignored).
     """
@@ -1493,6 +1543,10 @@ class StreamingTransformerEncoder(TransformerEncoder, StreamingEncoder):
         att_context_probs=None,
         att_context_style="sliding_window",
         pre_encode_cache_size: int = 0,
+        num_languages: int = 0,
+        auto_language_id: Optional[int] = None,
+        language_embed_dim: Optional[int] = None,
+        language_embed_init_std: float = 0.02,
         **kwargs,
     ):
         # This encoder's attention pattern is governed by ``att_context_size`` /
@@ -1528,13 +1582,81 @@ class StreamingTransformerEncoder(TransformerEncoder, StreamingEncoder):
         # Purely a label for introspection/logging: ``_build_mask_mod`` below fully
         # overrides the base's mask selection, so ``attn_mode`` is never consulted here.
         self.attn_mode = att_context_style
+        self._att_context_size_override = None
+        self.init_language_conditioning(
+            d_model=self.d_model,
+            num_languages=num_languages,
+            auto_language_id=auto_language_id,
+            language_embed_dim=language_embed_dim,
+            language_embed_init_std=language_embed_init_std,
+        )
+        self.output_language_proj = self.make_language_projection(self._feat_out)
+
+    def forward(self, audio_signal, length, bypass_pre_encode=False, att_context_size=None, language_ids=None):
+        """Full-sequence forward with optional per-call attention context and language.
+
+        Args:
+            audio_signal: Input features ``(B, C, T)``, or pre-encoded states ``(B, T, D)`` when
+                ``bypass_pre_encode`` is True.
+            length: Valid input length of each sample.
+            bypass_pre_encode: Whether ``audio_signal`` already contains encoder-width states.
+            att_context_size: ``[left, right]`` context for this call only, overriding both training
+                sampling and the pinned eval context; ``[-1, -1]`` gives full attention.
+            language_ids: ``(B,)`` language rows. ``None`` uses the inference language, or
+                ``auto_language_id`` when none is set. Must be ``None`` without language conditioning.
+
+        Returns:
+            Encoded states ``(B, D, T')`` and their lengths.
+        """
+        language_ids = self.resolve_language_ids(language_ids, audio_signal.size(0), audio_signal.device)
+        if att_context_size is not None:
+            att_context_size = [int(v) for v in att_context_size]
+            if len(att_context_size) != 2:
+                raise ValueError(f"att_context_size must be a [left, right] pair, but got {att_context_size}.")
+        self._att_context_size_override = att_context_size
+        try:
+            encoded, encoded_len = super().forward(audio_signal, length, bypass_pre_encode=bypass_pre_encode)
+        finally:
+            self._att_context_size_override = None
+        return self._add_output_language_bias(encoded, language_ids), encoded_len
+
+    def forward_for_export(self, audio_signal, length):
+        """Export forward. The inference language is baked into the graph as a constant.
+
+        The exported graph takes no language input: it is conditioned on the language set with
+        :meth:`set_inference_language` at export time, or on ``auto_language_id`` when none is set.
+        """
+        encoded, encoded_len = super().forward_for_export(audio_signal, length)
+        language_ids = self.resolve_language_ids(None, audio_signal.size(0), audio_signal.device)
+        if language_ids is not None and not getattr(self, "_export_language_logged", False):
+            if self.inference_language_id is None:
+                logging.info("Exporting with the auto language id %d baked in.", self.auto_language_id)
+            else:
+                logging.info("Exporting with language id %d baked in.", self.inference_language_id)
+            self._export_language_logged = True
+        return self._add_output_language_bias(encoded, language_ids), encoded_len
+
+    def forward_sequence_packed(self, *args, **kwargs) -> PackedEncoderActivations:
+        if self.use_language_conditioning:
+            raise NotImplementedError("Sequence-packed forward does not support language conditioning.")
+        contexts = self.att_context_size_all if self.training else [self.att_context_size]
+        limited = [list(context) for context in contexts if list(context) != [-1, -1]]
+        if limited:
+            raise NotImplementedError(
+                f"Sequence-packed forward runs full attention only, but att_context_size has {limited} "
+                f"({self.att_context_style}); use forward()."
+            )
+        return super().forward_sequence_packed(*args, **kwargs)
 
     def _calc_context_sizes(self, att_context_size, att_context_probs):
         """Normalize ``att_context_size`` to a list of ``[left, right]`` pairs plus sampling probs.
 
         Accepts a single pair or a list of pairs, mirroring ``ConformerEncoder._calc_context_sizes``
-        so the two encoders read the same config.
+        so the two encoders read the same config, or a ``{left, chunk_sizes}`` mapping under
+        ``chunked_limited``.
         """
+        if isinstance(att_context_size, Mapping):
+            att_context_size = self._expand_chunked_contexts(att_context_size)
         sizes = list(att_context_size)
         if not sizes:
             raise ValueError("att_context_size must not be empty.")
@@ -1576,6 +1698,40 @@ class StreamingTransformerEncoder(TransformerEncoder, StreamingEncoder):
             if not math.isclose(sum(probs), 1.0, rel_tol=1e-6):
                 raise ValueError(f"att_context_probs must sum to 1, but sums to {sum(probs)}.")
         return normalized, probs
+
+    def _expand_chunked_contexts(self, contexts: Mapping) -> List[List[int]]:
+        """``{left, chunk_sizes}`` -> ``[left, chunk - 1]`` pairs, every left context with every chunk size."""
+        if self.att_context_style != "chunked_limited":
+            raise ValueError(
+                "att_context_size as {left, chunk_sizes} requires att_context_style='chunked_limited', "
+                f"got '{self.att_context_style}'."
+            )
+        given = dict(contexts)
+        left, chunk_sizes = given.get("left"), given.get("chunk_sizes")
+        if set(given) != {"left", "chunk_sizes"} or left in (None, []) or not chunk_sizes:
+            raise ValueError(
+                "att_context_size must be {left: <frames> or [<frames>, ...], chunk_sizes: [<frames>, ...]}, "
+                f"got {given}."
+            )
+        lefts = list(left) if isinstance(left, Sequence) and not isinstance(left, str) else [left]
+        chunk_sizes = (
+            list(chunk_sizes) if isinstance(chunk_sizes, Sequence) and not isinstance(chunk_sizes, str) else None
+        )
+        values = lefts + (chunk_sizes or [])
+        if chunk_sizes is None or any(isinstance(v, bool) or not isinstance(v, int) for v in values):
+            raise ValueError(
+                f"att_context_size needs integer frame counts, with chunk_sizes a list; got left={left}, "
+                f"chunk_sizes={given['chunk_sizes']}."
+            )
+        if any(value < 0 for value in lefts) or any(chunk < 1 for chunk in chunk_sizes):
+            raise ValueError(
+                f"att_context_size needs left contexts >= 0 and chunk sizes >= 1, got left={lefts}, "
+                f"chunk_sizes={chunk_sizes}."
+            )
+        pairs = [[value, chunk - 1] for value in lefts for chunk in chunk_sizes]
+        if len({tuple(pair) for pair in pairs}) != len(pairs):
+            raise ValueError(f"att_context_size repeats a context: left={lefts}, chunk_sizes={chunk_sizes}.")
+        return pairs
 
     def _sample_att_context_size(self):
         """The ``[left, right]`` context for this forward.
@@ -1638,7 +1794,10 @@ class StreamingTransformerEncoder(TransformerEncoder, StreamingEncoder):
         # Called exactly once per full-sequence forward, so sampling here gives one context per
         # batch. The cache-aware path never comes through here — it reads ``att_context_size``
         # directly — so streaming is unaffected by multi-context training.
-        left, right = self._sample_att_context_size()
+        if self._att_context_size_override is not None:
+            left, right = self._att_context_size_override
+        else:
+            left, right = self._sample_att_context_size()
         pad_mod = _make_padding_mod(length)
         if self.att_context_style == "chunked_limited" and right >= 0:
             return and_masks(_make_chunked_limited_mod(left, right), pad_mod)
@@ -1790,6 +1949,13 @@ class StreamingTransformerEncoder(TransformerEncoder, StreamingEncoder):
                 pass ``0`` explicitly for the first step, whose buffer has no real look-back to
                 strip (this is what ``calc_drop_extra_pre_encoded`` in
                 ``speech_to_text_cache_aware_streaming_infer.py`` does).
+
+        Without a cache, an input longer than one ``chunked_limited`` chunk is encoded as a whole
+        utterance, exactly as chunk-by-chunk streaming would encode it. Such a call returns ``None``
+        caches, since it cannot be continued as a stream.
+
+        With language conditioning, every step is conditioned on the language set with
+        :meth:`set_inference_language`, or on ``auto_language_id`` when none is set.
         """
         encoded, encoded_len, new_cache_last_channel, new_cache_last_channel_len = self._streaming_step(
             processed_signal,
@@ -1799,6 +1965,8 @@ class StreamingTransformerEncoder(TransformerEncoder, StreamingEncoder):
             bypass_pre_encode,
             drop_extra_pre_encoded,
         )
+        language_ids = self.resolve_language_ids(None, encoded.size(0), encoded.device)
+        encoded = self._add_output_language_bias(encoded, language_ids)
         # This (convolution-free) encoder has no time cache; pass ``cache_last_time`` through as-is.
         return encoded, encoded_len, new_cache_last_channel, cache_last_time, new_cache_last_channel_len
 
@@ -1823,14 +1991,7 @@ class StreamingTransformerEncoder(TransformerEncoder, StreamingEncoder):
                 device=audio_signal.device,
             )
         if not bypass_pre_encode:
-            if isinstance(self.pre_encode, FeatureStacking):
-                x, length = self.pre_encode(audio_signal, length)
-            else:
-                x = torch.transpose(audio_signal, 1, 2)
-            if isinstance(self.pre_encode, nn.Linear):
-                x = self.pre_encode(x)
-            elif not isinstance(self.pre_encode, FeatureStacking):
-                x, length = self.pre_encode(x=x, lengths=length)
+            x, length = self._run_pre_encode(audio_signal, length)
         else:
             x = audio_signal
         length = length.to(torch.int64)
@@ -1848,12 +2009,21 @@ class StreamingTransformerEncoder(TransformerEncoder, StreamingEncoder):
             length = (length - drop_extra_pre_encoded).clamp(min=0)
 
         B, C, _ = x.shape
+        whole_utterance = cache_last_channel is None
         if cache_last_channel is None:
             cache_last_channel, _, cache_last_channel_len = self.get_initial_cache_state(
                 batch_size=B, dtype=x.dtype, device=x.device
             )
         right = self.att_context_size[1]
         cache_size = self.cache_size
+        if whole_utterance and self.att_context_style == "chunked_limited" and right >= 0 and C > right + 1:
+            self.update_max_seq_length(seq_length=C, device=x.device)
+            self._att_context_size_override = list(self.att_context_size)
+            try:
+                x, length = self.forward_internal(x, length, bypass_pre_encode=True)
+            finally:
+                self._att_context_size_override = None
+            return x, length, None, None
         if self.att_context_style == "chunked_limited" and right >= 0 and C > right + 1:
             raise ValueError(
                 f"chunked_limited streaming needs the streaming chunk to fit inside one attention "
@@ -1936,3 +2106,8 @@ class StreamingTransformerEncoder(TransformerEncoder, StreamingEncoder):
             return ok
 
         return create_block_mask(mask_mod, B=cache_valid_len.shape[0], H=1, Q_LEN=C, KV_LEN=num_kv, device=device)
+
+    def _add_output_language_bias(self, encoded, language_ids):
+        """Add the output language bias to channels-first ``(B, D, T)`` encoder states."""
+        bias = self.language_bias(self.output_language_proj, language_ids)
+        return encoded if bias is None else encoded + bias.unsqueeze(-1)

@@ -202,12 +202,27 @@ def test_thai_units_use_newmm_without_crossing_turns(language):
     assert [w['speaker_tag'] for w in units] == [0, 0, 0, 0, 1, 1, 1]
 
 
-def test_character_tokenization_rejects_unknown_characters():
+def test_character_timestamp_alignment_preserves_unknown_character():
     processor = SimpleNamespace(
-        piece_to_id=lambda _: 0, unk_id=lambda: 0, encode=lambda _: [0], id_to_piece=lambda _: '?'
+        piece_to_id=lambda _: 0, unk_id=lambda: 0, encode=lambda _: [0], id_to_piece=lambda _: '<unk>'
+    )
+    aligner = MultiSpeakerSOTWordTimestampAligner(
+        tokenizer=SimpleNamespace(tokenizer=processor), blank_id=3, timestamp_language='ja'
+    )
+    log_probs = torch.log_softmax(torch.tensor([[[-8.0, -8.0, -8.0, 0.0], [0.0, -8.0, -8.0, -8.0]]]), dim=-1)
+    prepared = aligner.prepare_alignment(log_probs, None, ['怯'], audio_durations=[0.08])
+    assert prepared['records'][0]['words'][0]['token_ids'] == [0]
+    (result,) = align_prepared_batch(prepared)
+    assert [word['word'] for word in result['speaker_word_timestamps'][0]] == ['怯']
+
+
+@pytest.mark.parametrize('encoded', [[], [-1], [3]])
+def test_character_tokenization_rejects_invalid_ids(encoded):
+    processor = SimpleNamespace(
+        piece_to_id=lambda _: 0, unk_id=lambda: 0, encode=lambda _: encoded, id_to_piece=lambda _: '<unk>'
     )
     with pytest.raises(ValueError, match='Unrepresentable character'):
-        _character_token_ids(processor, '你', 3)
+        _character_token_ids(processor, '怯', 3)
 
 
 @pytest.mark.parametrize("target", [[1, 2], [1, 1]])

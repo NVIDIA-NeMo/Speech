@@ -3064,7 +3064,7 @@ def _character_token_ids(processor, character, blank_id):
     """
     Represent a character with existing CTC pieces, without introducing word-boundary pieces.
     Uses the character's own piece when it exists, else its encoding without bare ``▁`` pieces. The
-    IDs must be known, non-blank, and decode back to the character.
+    IDs must be valid and non-blank. Known pieces must decode back to the character.
 
     Args:
         processor (Any): SentencePiece processor of the CTC tokenizer.

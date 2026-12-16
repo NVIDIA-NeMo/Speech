@@ -98,7 +98,8 @@ class ASRRequestOptions:
             default_asr_output_granularity (ASROutputGranularity | str): Default output granularity.
             default_language_code (str | None): Default language code for prompt-enabled models.
             biasing_cfg: Default biasing config or None
-            default_stop_history_eou_end (int | None): Default end-of-buffer stop history EOU.
+            default_stop_history_eou_end (int | None): Default end-of-buffer stop history EOU, -1 disables it.
+                Used as is unless the stream sets a larger stop_history_eou, which then also becomes its end threshold.
         Returns:
             ASRRequestOptions: Augmented options.
         """
@@ -115,7 +116,12 @@ class ASRRequestOptions:
             target_language = self._with_default(self.target_language, default_target_language)
 
         stop_history_eou = self._with_default(self.stop_history_eou, default_stop_history_eou)
-        stop_history_eou_end = self._with_default(self.stop_history_eou_end, default_stop_history_eou_end)
+        stop_history_eou_end = self.stop_history_eou_end
+        if stop_history_eou_end is None:
+            stop_history_eou_end = default_stop_history_eou_end
+            if stop_history_eou_end is not None and stop_history_eou_end > 0 and self.stop_history_eou is not None:
+                # A per-stream regular threshold above the default end one raises the end threshold with it.
+                stop_history_eou_end = max(self.stop_history_eou, stop_history_eou_end)
         granularity = self._with_default(self.asr_output_granularity, default_asr_output_granularity)
         language_code = self._with_default(self.language_code, default_language_code)
 

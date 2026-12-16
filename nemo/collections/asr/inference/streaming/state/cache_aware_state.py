@@ -181,6 +181,14 @@ class CacheAwareStreamingState(StreamingState):
         self.timesteps = self.timesteps[:k]
         self.confidences = self.confidences[:k]
 
+    def get_carryover(self) -> tuple[list, list, list]:
+        """Return the (tokens, timesteps, confidences) held back past the last EoU."""
+        return self._carryover_tokens, self._carryover_timesteps, self._carryover_confidences
+
+    def set_carryover(self, tokens: list, timesteps: list, confidences: list) -> None:
+        """Replace the (tokens, timesteps, confidences) held back past the last EoU."""
+        self._carryover_tokens, self._carryover_timesteps, self._carryover_confidences = tokens, timesteps, confidences
+
     def restore_carryover(self) -> None:
         """
         Restore the tokens that survived past the EoU as the start of the next utterance. Must be

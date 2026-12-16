@@ -38,6 +38,7 @@ from nemo.collections.asr.inference.streaming.state.cache_aware_rnnt_state impor
 )
 from nemo.collections.asr.inference.utils.endpointing_utils import (
     derive_cache_aware_eou_buffer_size,
+    read_cache_aware_eou_thresholds,
     validate_eou_thresholds,
 )
 from nemo.collections.asr.inference.utils.per_stream_biasing import (
@@ -183,12 +184,9 @@ class CacheAwareRNNTPipeline(BasePipeline):
             self.drop_left_context = left_context_size
             self.valid_out_len = self.tokens_per_frame
 
-        self.stop_history_eou_in_milliseconds = cfg.endpointing.stop_history_eou
-        # A saved config without the key keeps its single threshold, for the end of the buffer too.
-        self.stop_history_eou_end_in_milliseconds = cfg.endpointing.get(
-            "stop_history_eou_end", self.stop_history_eou_in_milliseconds
+        self.stop_history_eou_in_milliseconds, self.stop_history_eou_end_in_milliseconds = (
+            read_cache_aware_eou_thresholds(cfg.endpointing)
         )
-        validate_eou_thresholds(self.stop_history_eou_in_milliseconds, self.stop_history_eou_end_in_milliseconds)
         self.word_boundary_tolerance = cfg.streaming.word_boundary_tolerance
         self.return_tail_result = cfg.return_tail_result
         self.length_norm_power = self.asr_model.asr_model_cfg.decoding.beam.length_norm_power
@@ -423,7 +421,7 @@ class CacheAwareRNNTPipeline(BasePipeline):
             state.prepare_finalize(resume_global, is_token_start_of_word=self.endpointer.is_token_utterance_start)
             fold_at = old_start + len(state.tokens)
             state.set_eou_search_start(resume_global)
-            carryover = (state._carryover_tokens, state._carryover_timesteps, state._carryover_confidences)
+            carryover = state.get_carryover()
 
         if eou_detected:
             # The beam history keeps the raw carryover (language tags included) so the decoder offset stays valid.
@@ -431,9 +429,7 @@ class CacheAwareRNNTPipeline(BasePipeline):
                 cum_tokens, cum_ts, cum_conf, fold_at=fold_at, carryover=carryover, beam_size=beam_size
             )
             if carryover is not None and self._lang_tag_filtering_enabled():
-                state._carryover_tokens, state._carryover_timesteps, state._carryover_confidences = (
-                    self._filter_language_tag_triple(*carryover)
-                )
+                state.set_carryover(*self._filter_language_tag_triple(*carryover))
 
         if self._lang_tag_filtering_enabled() and state.tokens:
             # `refresh_publish_tokens` rebuilds the tokens from the raw beam stream, so language tags

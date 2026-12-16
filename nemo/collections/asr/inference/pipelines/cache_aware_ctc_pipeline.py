@@ -35,6 +35,7 @@ from nemo.collections.asr.inference.streaming.framing.request_options import ASR
 from nemo.collections.asr.inference.streaming.state.cache_aware_ctc_state import CacheAwareCTCStreamingState
 from nemo.collections.asr.inference.utils.endpointing_utils import (
     derive_cache_aware_eou_buffer_size,
+    read_cache_aware_eou_thresholds,
     validate_eou_thresholds,
 )
 from nemo.collections.asr.inference.utils.pipeline_utils import (
@@ -97,12 +98,9 @@ class CacheAwareCTCPipeline(BasePipeline):
                 f"Number of slots in the context manager must be >= batch_size: {self.num_slots} < {self.batch_size}"
             )
         self.word_boundary_tolerance = cfg.streaming.word_boundary_tolerance
-        self.stop_history_eou_in_milliseconds = cfg.endpointing.stop_history_eou
-        # A saved config without the key keeps its single threshold, for the end of the buffer too.
-        self.stop_history_eou_end_in_milliseconds = cfg.endpointing.get(
-            "stop_history_eou_end", self.stop_history_eou_in_milliseconds
+        self.stop_history_eou_in_milliseconds, self.stop_history_eou_end_in_milliseconds = (
+            read_cache_aware_eou_thresholds(cfg.endpointing)
         )
-        validate_eou_thresholds(self.stop_history_eou_in_milliseconds, self.stop_history_eou_end_in_milliseconds)
         self.return_tail_result = cfg.return_tail_result
 
         self.pre_encode_cache_size = self.asr_model.get_pre_encode_cache_size()

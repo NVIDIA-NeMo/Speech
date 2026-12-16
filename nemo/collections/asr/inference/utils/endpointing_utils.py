@@ -52,6 +52,24 @@ def validate_eou_thresholds(stop_history_eou_ms: int, stop_history_eou_end_ms: i
         )
 
 
+def read_cache_aware_eou_thresholds(endpointing_cfg) -> tuple[int, int]:
+    """
+    Read the (regular, end-of-buffer) EoU thresholds of a cache-aware pipeline from its endpointing config.
+
+    A saved config without `stop_history_eou_end` keeps its single threshold for the end of the buffer too.
+    Args:
+        endpointing_cfg: the `endpointing` section of the pipeline config
+    Returns:
+        tuple[int, int]: regular and end-of-buffer thresholds in ms
+    Raises:
+        ValueError: if the end threshold is enabled and smaller than the regular one.
+    """
+    stop_history_eou = endpointing_cfg.stop_history_eou
+    stop_history_eou_end = endpointing_cfg.get("stop_history_eou_end", stop_history_eou)
+    validate_eou_thresholds(stop_history_eou, stop_history_eou_end)
+    return stop_history_eou, stop_history_eou_end
+
+
 def derive_cache_aware_eou_buffer_size(
     silence_threshold_ms: int,
     tokens_per_frame: int,

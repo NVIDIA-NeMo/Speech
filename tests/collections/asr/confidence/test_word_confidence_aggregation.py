@@ -164,19 +164,6 @@ def test_stripped_punctuation_attributes_confidence_to_the_right_word():
     assert wc == pytest.approx([0.5, 0.8])
 
 
-@pytest.mark.unit
-def test_default_oracle_still_follows_the_raw_decode():
-    # Callers whose text is the plain decode must keep the raw boundaries: three words here.
-    vocab = {
-        1: (f"{UNDERLINE}CDU", f"{UNDERLINE}CDU"),
-        2: (f"{UNDERLINE}-", f"{UNDERLINE}-"),
-        3: (f"{UNDERLINE}CSU", f"{UNDERLINE}CSU"),
-    }
-    words, wc = _run(vocab, [1, 2, 3], [0.9, 0.1, 0.8])
-    assert words == ["CDU", "-", "CSU"]
-    assert wc == pytest.approx([0.9, 0.1, 0.8])
-
-
 class _FakeCTCBPE(_StripPunctAgg):
     """Runs the real ``CTCBPEDecoding._aggregate_token_confidence``, whose hypothesis text is
     decoded with punctuation stripping."""

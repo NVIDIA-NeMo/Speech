@@ -138,6 +138,47 @@ class TestRNNTGreedyDecoder:
 class TestClippedRNNTGreedyDecoder:
 
     @pytest.mark.unit
+    def test_seam_overlap_redecodes_a_token_that_shifted_one_frame_earlier(self):
+        """A token seen at frame 76 one step ago may be decoded at frame 68 now; one frame of lookback keeps it."""
+        decoder = ClippedRNNTGreedyDecoder(vocabulary=["a", "b", "c"], tokens_per_frame=7, seam_overlap_frames=1)
+        tokens = torch.tensor([0, 1, 2])
+        timesteps = torch.tensor([67, 68, 70])
+
+        clipped_output, _, _, start_idx, end_idx = decoder(
+            global_timesteps=timesteps,
+            tokens=tokens,
+            clip_start=68,
+            clip_end=76,
+            alignment_length=84,
+            is_start=False,
+            state_start_idx=69,
+            state_end_idx=76,
+        )
+
+        assert (start_idx, end_idx) == (68, 76)
+        assert clipped_output["tokens"] == [1, 2]
+
+    @pytest.mark.unit
+    def test_without_seam_overlap_the_window_starts_at_the_previous_end(self):
+        decoder = ClippedRNNTGreedyDecoder(vocabulary=["a", "b", "c"], tokens_per_frame=7)
+        tokens = torch.tensor([0, 1, 2])
+        timesteps = torch.tensor([67, 68, 70])
+
+        clipped_output, _, _, start_idx, end_idx = decoder(
+            global_timesteps=timesteps,
+            tokens=tokens,
+            clip_start=69,
+            clip_end=76,
+            alignment_length=84,
+            is_start=False,
+            state_start_idx=69,
+            state_end_idx=76,
+        )
+
+        assert (start_idx, end_idx) == (69, 76)
+        assert clipped_output["tokens"] == [2]
+
+    @pytest.mark.unit
     def test_confidence_passthrough(self):
         """Per-token confidences are clipped with the same mask as tokens/timesteps."""
         vocab = ["a", "b", "c", "d"]

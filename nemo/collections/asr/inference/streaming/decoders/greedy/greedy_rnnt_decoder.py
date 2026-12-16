@@ -98,7 +98,14 @@ class ClippedRNNTGreedyDecoder:
     Decodes the tokens within a given clip range and returns the clipped tokens and timestamps.
     """
 
-    def __init__(self, vocabulary: list[str], tokens_per_frame: int, conf_func: Callable = None, endpointer=None):
+    def __init__(
+        self,
+        vocabulary: list[str],
+        tokens_per_frame: int,
+        conf_func: Callable = None,
+        endpointer=None,
+        seam_overlap_frames: int = 0,
+    ):
         """
         Initialize the ClippedRNNTGreedyDecoder
         Args:
@@ -106,10 +113,12 @@ class ClippedRNNTGreedyDecoder:
             tokens_per_frame (int): number of tokens per frame
             conf_func (Callable): function to compute confidence
             endpointer (Any): endpointer to detect EOU
+            seam_overlap_frames (int): frames before the previous end that are decoded again at each seam
         """
         self.greedy_decoder = RNNTGreedyDecoder(vocabulary, conf_func)
         self.endpointer = endpointer
         self.tokens_per_frame = tokens_per_frame
+        self.seam_overlap_frames = seam_overlap_frames
 
     @staticmethod
     def extract_clipped_and_tail_single_pass(
@@ -191,7 +200,7 @@ class ClippedRNNTGreedyDecoder:
         eou_detected_at = alignment_length
         start_idx, end_idx = state_start_idx, state_end_idx
         if end_idx > clip_start:
-            end_idx -= self.tokens_per_frame
+            end_idx -= self.tokens_per_frame + self.seam_overlap_frames
             start_idx = end_idx
         if is_start:
             start_idx, end_idx = clip_start, clip_start

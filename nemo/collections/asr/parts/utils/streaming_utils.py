@@ -45,6 +45,51 @@ from nemo.core.neural_types import LengthsType, MelSpectrogramType, NeuralType
 MIN_MERGE_SUBSEQUENCE_LEN = 1
 
 
+def seconds_to_samples(seconds: float, sample_rate: int) -> int:
+    """
+    Convert a duration in seconds to the nearest whole number of samples.
+    Args:
+        seconds: (float) Duration in seconds
+        sample_rate: (int) Sample rate in Hz
+    Returns:
+        (int) Number of samples
+    """
+    return round(seconds * sample_rate)
+
+
+def window_stride_to_samples(window_stride: float, sample_rate: int) -> int:
+    """
+    Convert the feature window stride to samples, as the preprocessor does.
+    Args:
+        window_stride: (float) Window stride in seconds
+        sample_rate: (int) Sample rate in Hz
+    Returns:
+        (int) Window stride in samples
+    Raises:
+        ValueError: If the window stride is not a whole number of samples.
+    """
+    hop_length = int(window_stride * sample_rate)
+    # Both sides are the float nearest to their exact value, so they match only for a stride of whole samples.
+    if hop_length / sample_rate != window_stride:
+        raise ValueError(
+            f"Window stride {window_stride} s is not a whole number of samples at {sample_rate} Hz, "
+            "so model frames cannot be counted exactly."
+        )
+    return hop_length
+
+
+def samples_to_frames(num_samples: int, samples_per_frame: int) -> int:
+    """
+    Count the frames needed to cover a number of samples, rounding a partial frame up.
+    Args:
+        num_samples: (int) Number of samples
+        samples_per_frame: (int) Number of samples in one frame
+    Returns:
+        (int) Number of frames
+    """
+    return -(-num_samples // samples_per_frame)
+
+
 def print_alignment(alignment):
     """
     Print an alignment matrix of the shape (m + 1, n + 1)

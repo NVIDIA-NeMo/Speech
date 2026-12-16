@@ -187,7 +187,7 @@ class StreamingState:
         self.confidences.extend(current_confidences)
         self.timesteps = merge_timesteps(self.timesteps, current_timesteps)
 
-    def update_state(self, completed_output: dict, eou_detected: bool) -> None:
+    def update_state(self, completed_output: dict, eou_detected: bool, overlap_search_th: int | None = None) -> None:
         """
         Update the state with the completed output
         Args:
@@ -211,19 +211,18 @@ class StreamingState:
                 state_timesteps=self.timesteps,
                 new_tokens=completed_output["tokens"],
                 new_timesteps=timesteps,
-                overlap_search_th=OVERLAP_SEARCH_TH,
+                overlap_search_th=OVERLAP_SEARCH_TH if overlap_search_th is None else overlap_search_th,
                 close_in_time_th=CLOSE_IN_TIME_TH,
             )
 
         # In case when the tokens are empty after EoU,
-        # we need to check if the last token is the same as the first token of the completed output
-        if (
-            self.eou_detected_before
-            and self.last_token == completed_output["tokens"][0]
-            and self.last_token_idx is not None
-            and abs(self.last_token_idx - timesteps[0]) <= CLOSE_IN_TIME_TH
-        ):
-            overlap = max(overlap, 1)
+        # we need to check if the last token is among the first tokens of the completed output
+        if self.eou_detected_before and self.last_token_idx is not None:
+            limit = 1 if overlap_search_th is None else overlap_search_th
+            for i, (token, timestep) in enumerate(zip(completed_output["tokens"][:limit], timesteps)):
+                if token == self.last_token and abs(self.last_token_idx - timestep) <= CLOSE_IN_TIME_TH:
+                    overlap = max(overlap, i + 1)
+                    break
 
         self._update_state(completed_output, overlap)
         self.eou_detected_before = eou_detected

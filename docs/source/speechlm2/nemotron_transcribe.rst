@@ -42,7 +42,7 @@ the :doc:`general serving guide <vllm_serving>` explains which extras can be com
    uv sync --locked --extra asr --extra vllm --no-install-project
    uv pip install --python .venv/bin/python --no-deps -e .
    # Audio decoding and OpenCV dependencies for the serving environment.
-   uv pip install --python .venv/bin/python --no-deps av==19.0.2 opencv-python-headless==5.0.0.93
+   uv pip install --no-config --python .venv/bin/python --no-deps av==19.0.2 opencv-python-headless==5.0.0.93
    source .venv/bin/activate
    hf download nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B \
      --local-dir ./NVIDIA-Nemotron-3.5-Transcribe-30B-A4B

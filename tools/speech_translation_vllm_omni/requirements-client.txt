@@ -1,0 +1,6 @@
+aiortc>=1.14,<2
+av
+httpx
+numpy
+onnxruntime
+sounddevice

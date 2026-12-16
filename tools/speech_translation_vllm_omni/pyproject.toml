@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "speech-translation-vllm-omni"
+version = "0.1.0"
+description = "Speech-to-speech RNNT and EasyMagpie translation in one vLLM Omni engine"
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.26", "PyYAML>=6", "safetensors>=0.8", "transformers>=5.5.3"]
+
+[project.optional-dependencies]
+serve = [
+    "aiortc>=1.14,<2",
+    "python-multipart",
+    "sentencepiece",
+    "vllm==0.24.0",
+    "vllm-omni==0.24.0",
+    "webrtcvad-wheels",
+]
+
+[project.entry-points."vllm.general_plugins"]
+speech_translation_omni = "speech_translation_vllm_omni.plugin:register"
+
+[tool.setuptools.packages.find]
+include = ["speech_translation_vllm_omni*"]

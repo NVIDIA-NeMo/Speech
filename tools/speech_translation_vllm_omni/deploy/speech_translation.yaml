@@ -1,0 +1,76 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+pipeline: rnnt_easymagpie
+async_chunk: true
+trust_remote_code: true
+dtype: bfloat16
+
+connectors:
+  connector_of_shared_memory:
+    name: SharedMemoryConnector
+    extra:
+      shm_threshold_bytes: 65536
+      connector_get_sleep_s: 0.01
+      connector_get_max_wait_first_chunk: 3000
+      connector_get_max_wait: 300
+      codec_chunk_frames: 6
+      codec_startup_chunk_frames: [3, 4]
+
+stages:
+  - stage_id: 0
+    devices: "0"
+    gpu_memory_utilization: 0.095
+    max_num_seqs: 4
+    max_num_batched_tokens: 512
+    max_model_len: 4096
+    # EasyMagpie v2 uses CUDA graphs for acoustic decode.
+    enforce_eager: false
+    async_scheduling: true
+    enable_prefix_caching: false
+    enable_chunked_prefill: true
+    mamba_ssm_cache_dtype: float32
+    output_connectors:
+      to_stage_1: connector_of_shared_memory
+    engine_extras:
+      worker_cls: speech_translation_vllm_omni.tts.runner.EasyMagpieGPUARWorker
+      compilation_config:
+        max_cudagraph_capture_size: 4
+    default_sampling_params:
+      temperature: 0.0
+      detokenize: false
+      max_tokens: 2048
+
+  - stage_id: 1
+    devices: "0"
+    dtype: float32
+    gpu_memory_utilization: 0.045
+    max_num_seqs: 4
+    max_num_batched_tokens: 512
+    max_model_len: 512
+    enforce_eager: true
+    async_scheduling: false
+    enable_prefix_caching: false
+    enable_chunked_prefill: false
+    input_connectors:
+      from_stage_0: connector_of_shared_memory
+    default_sampling_params:
+      temperature: 0.0
+      max_tokens: 65536
+
+  - stage_id: 2
+    devices: "0"
+    load_format: nemo_rnnt
+    gpu_memory_utilization: 0.025
+    max_num_seqs: 1
+    max_num_batched_tokens: 32
+    max_model_len: 32
+    enforce_eager: true
+    async_scheduling: false
+    enable_prefix_caching: false
+    skip_tokenizer_init: true
+    engine_extras:
+      worker_cls: speech_translation_vllm_omni.worker.RNNTWorker
+    default_sampling_params:
+      detokenize: false
+      max_tokens: 1

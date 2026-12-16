@@ -31,6 +31,8 @@ import abc
 import glob
 import hashlib
 import json
+import math
+import numbers
 import os
 import shutil
 import time
@@ -159,6 +161,8 @@ class EasyMagpieInferenceConfig(BaseInferenceConfig):
         phoneme_input_type: Type of phoneme input ('gt' or 'predicted').
         phoneme_sampling_method: Method of sampling phonemes ('argmax' or 'multinomial').
         dropout_text_input: Whether to dropout text input.
+        eos_head_stopping: Enable the restored V2 EOS head as an additional stop signal.
+        eos_head_threshold: Probability threshold for EOS-head stopping.
     """
 
     model_inference_parameters: EasyModelInferenceParameters = field(default_factory=EasyModelInferenceParameters)
@@ -168,6 +172,20 @@ class EasyMagpieInferenceConfig(BaseInferenceConfig):
     precomputed_context_audio_embeddings_path: Optional[str] = None
     save_timestamps: bool = False
     codec_decode_batch_size: Optional[int] = None
+    eos_head_stopping: bool = False
+    eos_head_threshold: float = 0.5
+
+    def __post_init__(self):
+        if type(self.eos_head_stopping) is not bool:
+            raise ValueError('eos_head_stopping must be a boolean')
+        threshold = self.eos_head_threshold
+        if (
+            isinstance(threshold, bool)
+            or not isinstance(threshold, numbers.Real)
+            or not math.isfinite(threshold)
+            or not 0.0 < threshold < 1.0
+        ):
+            raise ValueError('eos_head_threshold must be finite and strictly between zero and one')
 
     def build_identifier(self) -> str:
         parts = [
@@ -179,6 +197,8 @@ class EasyMagpieInferenceConfig(BaseInferenceConfig):
         ]
         if self.save_timestamps:
             parts.append('Timestamps')
+        if self.eos_head_stopping:
+            parts.append(f'EOSHeadTrue_Threshold{float(self.eos_head_threshold)}')
         return "_".join(parts)
 
 
@@ -203,6 +223,8 @@ class BaseInferenceRunner(abc.ABC):
         """
         self.model = model
         self.config = config
+        if isinstance(config, EasyMagpieInferenceConfig):
+            _configure_eos_head_stopping(model, config)
         decode_batch_size = getattr(config, "codec_decode_batch_size", None)
         if decode_batch_size is not None:
             if decode_batch_size < 0:
@@ -2382,6 +2404,30 @@ class EasyMagpieMultiturnUserAudioInferenceRunner(BaseInferenceRunner):
                 gt_stereo,
                 sample_rate,
             )
+
+
+def _configure_eos_head_stopping(model, config: EasyMagpieInferenceConfig):
+    """Apply evaluation controls to the native runtime dictionary after weight restoration."""
+    settings = getattr(model, 'eos_head_config', None)
+    if config.eos_head_stopping:
+        if (
+            getattr(model, 'cfg', {}).get('model_type') != 'v2'
+            or not getattr(model, 'use_eos_head', False)
+            or getattr(model, 'eos_head', None) is None
+            or not isinstance(settings, dict)
+        ):
+            raise ValueError('--eos_head_stopping requires a Nemotron-TTS V2 checkpoint with an enabled EOS head')
+        if not getattr(model, '_eos_head_weights_restored', False):
+            raise ValueError(
+                '--eos_head_stopping requires restored EOS-head checkpoint weights; weights were not restored'
+            )
+    if isinstance(settings, dict):
+        settings['use_for_stopping'] = config.eos_head_stopping
+        settings['threshold'] = float(config.eos_head_threshold)
+    logging.info(
+        f'EOS-head stopping: {config.eos_head_stopping}, threshold: {float(config.eos_head_threshold)}; '
+        'acoustic EOS remains enabled'
+    )
 
 
 def _timestamp_input_ids(model, tokens):

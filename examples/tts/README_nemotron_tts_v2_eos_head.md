@@ -87,6 +87,49 @@ restoration report before evaluating head-based stopping.
 
 ## Comparison recipes
 
+### NeMo evaluation CLI
+
+`examples/tts/magpietts_inference.py` disables EOS-head stopping by default,
+including when the checkpoint configuration had enabled it. Keep the trained
+head loaded with `use_eos_head=true`; the evaluation controls change its runtime
+stopping behavior without changing its weights or the synthesis model.
+
+Add these options to a decoder-only evaluation command:
+
+```bash
+# Enable the restored head, retaining native acoustic EOS as another stop signal.
+--model_type easy_magpie --eos_head_stopping --eos_head_threshold 0.5
+
+# Disable head-based stopping explicitly (also the default).
+--model_type easy_magpie --no-eos_head_stopping
+```
+
+Hyphenated aliases `--eos-head-stopping`, `--no-eos-head-stopping`, and
+`--eos-head-threshold` are also accepted. Thresholds must be finite and strictly
+between zero and one. Enabling the option requires a V2 checkpoint with an enabled
+head whose parameters were restored; an initialized auxiliary head without
+checkpoint weights is rejected. Both ordinary and multiturn user-audio inference
+apply the controls after restoration, to `model.eos_head_config`.
+
+Enabled evaluation identifiers include `EOSHeadTrue_Threshold0.5`, with the selected
+threshold, so their audio and metrics do not share the baseline cache. Disabled
+evaluation retains the existing output identifier. These controls are for native
+NeMo evaluation; they do not enable EOS-head stopping in vLLM.
+
+The project `run_all_evals_for_checkpoint_new_runner_with_retries_v2.sh` runner
+accepts the same enable/disable and threshold flags. It also accepts environment
+settings `EOS_HEAD_STOPPING=true|false` (default `false`) and `EOS_HEAD_THRESHOLD`
+(default `0.5`). Its inference checkout must contain these evaluation controls.
+
+```bash
+EOS_HEAD_STOPPING=true EOS_HEAD_THRESHOLD=0.7 bash run_all_evals_for_checkpoint_new_runner_with_retries_v2.sh CHECKPOINT.nemo
+```
+
+Enabling stopping does not retrain the head. Compare complete generated speech,
+premature cutoffs, missing turn endings, and stop latency when selecting a threshold.
+
+### Training comparisons
+
 Two new recipes are generated from the current reconstructed two-turn and
 multiple-turn SFT recipes. Each new filename, experiment name, Slurm job name,
 and documented self-call ends with `_binary_eos_head`.

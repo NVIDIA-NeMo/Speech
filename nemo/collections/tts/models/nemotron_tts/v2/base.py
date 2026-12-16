@@ -718,6 +718,7 @@ class NemotronTTSBase(ModelPT):
         if self.frame_stacking_factor != 1:
             raise ValueError('The frame-level EOS head requires frame_stacking_factor=1')
         self.eos_head_config = settings
+        self._eos_head_weights_restored = False
         # A new auxiliary head must not shift the generator's initialization or
         # the following training/sampling RNG stream when restoring old weights.
         default_device = torch.get_default_device()
@@ -1383,6 +1384,9 @@ class NemotronTTSBase(ModelPT):
             state_dict: State dictionary containing model parameters.
             strict: Whether to require an exact key match for the top-level load.
         """
+        loaded_eos_head = False
+        if getattr(self, 'use_eos_head', False):
+            self._eos_head_weights_restored = False
         check_text_embedding_matches_tokenizer(
             state_dict,
             text_embedding=getattr(self, 'text_embedding', None),
@@ -1418,6 +1422,10 @@ class NemotronTTSBase(ModelPT):
                     logging.info(f'Source TTS weights have no {name}; keeping its configured initialization')
                     continue
                 child.load_state_dict(new_state_dict)
+                if name == 'eos_head':
+                    loaded_eos_head = True
+        if getattr(self, 'use_eos_head', False):
+            self._eos_head_weights_restored = loaded_eos_head
 
     def setup_optimizer_param_groups(self):
         """Exclude frozen eval/inference-only models from the optimizer."""

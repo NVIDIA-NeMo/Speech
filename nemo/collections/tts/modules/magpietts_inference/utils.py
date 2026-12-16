@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import random
 import shutil
@@ -1424,6 +1425,20 @@ def _add_easy_magpie_args(parser: argparse.ArgumentParser) -> None:
         help='Maximum codec decode batch size; 0 decodes the full batch (default: checkpoint setting)',
     )
     group.add_argument(
+        '--eos_head_stopping',
+        '--eos-head-stopping',
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help='Enable the restored Nemotron-TTS V2 EOS head for stopping (default: disabled)',
+    )
+    group.add_argument(
+        '--eos_head_threshold',
+        '--eos-head-threshold',
+        type=_parse_eos_head_threshold,
+        default=0.5,
+        help='EOS-head stopping probability threshold, strictly between 0 and 1 (default: 0.5)',
+    )
+    group.add_argument(
         '--save_timestamps',
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -1462,6 +1477,8 @@ def _build_inference_params_from_args(param_cls: type, args):
 
 
 def _build_magpie_config(args) -> MagpieInferenceConfig:
+    if getattr(args, 'eos_head_stopping', False):
+        raise ValueError('--eos_head_stopping requires the decoder-only --model_type easy_magpie')
     return MagpieInferenceConfig(
         model_inference_parameters=_build_inference_params_from_args(ModelInferenceParameters, args),
         batch_size=args.batch_size,
@@ -1495,6 +1512,8 @@ def _build_easy_magpie_config(args, model_type: str = 'v1') -> EasyMagpieInferen
         precomputed_context_audio_embeddings_path=args.precomputed_context_audio_embeddings_path,
         save_timestamps=getattr(args, 'save_timestamps', False),
         codec_decode_batch_size=getattr(args, 'codec_decode_batch_size', None),
+        eos_head_stopping=getattr(args, 'eos_head_stopping', False),
+        eos_head_threshold=getattr(args, 'eos_head_threshold', 0.5),
         default_tokenizer_name=args.tokenizer_name,
     )
     if cfg_cls is EasyMagpieMultiturnUserAudioInferenceConfig:
@@ -1513,3 +1532,14 @@ def _select_runner_cls(args):
     if args.easy_magpie_inference_mode == 'multiturn_user_audio':
         return EasyMagpieMultiturnUserAudioInferenceRunner
     return EasyMagpieInferenceRunner
+
+
+def _parse_eos_head_threshold(value):
+    """Reject invalid stop thresholds before evaluation loads checkpoint weights."""
+    try:
+        threshold = float(value)
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError('EOS-head threshold must be a number between 0 and 1') from exc
+    if not math.isfinite(threshold) or not 0.0 < threshold < 1.0:
+        raise argparse.ArgumentTypeError('EOS-head threshold must be finite and strictly between 0 and 1')
+    return threshold

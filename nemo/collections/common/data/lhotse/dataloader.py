@@ -224,6 +224,7 @@ class LhotseDataLoadingConfig:
     prefetch_factor: int | None = None
     pin_memory: bool = False
     channel_selector: int | str | None = None
+    mono_downmix: bool | None = None  # None preserves the dataset default.
 
     # 4. Optional Lhotse data augmentation.
     #   a. On-the-fly noise/audio mixing.
@@ -691,7 +692,7 @@ def get_lhotse_dataloader_from_single_config(
     """
     logging.info("We will be using a Lhotse DataLoader.")
     config = make_structured_with_schema_warnings(config)
-    dataset = configure_dataset_audio_loading(dataset, config.fault_tolerant_audio_loading)
+    dataset = configure_dataset_audio_loading(dataset, config.fault_tolerant_audio_loading, config.mono_downmix)
     dataset = configure_dataset_checkpointed_rng(dataset, config.use_stateful_dataloader, rank=global_rank)
 
     # First, resolve the random seed in case a string value was provided.
@@ -786,6 +787,7 @@ def get_lhotse_dataloader_from_multi_config(
             "force_finite",
             "use_stateful_dataloader",
             "fault_tolerant_audio_loading",
+            "mono_downmix",
             # Indexed dataloading flags must propagate too — otherwise a
             # top-level ``indexed: true`` / ``indexes_root: /tmp/idx`` on the
             # train_ds namespace silently fails to reach sub-configs, and the
@@ -811,7 +813,9 @@ def get_lhotse_dataloader_from_multi_config(
         )
 
     shared_opts = gather_shared_opts()
-    dataset = configure_dataset_audio_loading(dataset, shared_opts.fault_tolerant_audio_loading)
+    dataset = configure_dataset_audio_loading(
+        dataset, shared_opts.fault_tolerant_audio_loading, shared_opts.mono_downmix
+    )
     dataset = configure_dataset_checkpointed_rng(dataset, shared_opts.use_stateful_dataloader, rank=global_rank)
     fix_random_seed(shared_opts.seed)
 

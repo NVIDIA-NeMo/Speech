@@ -252,6 +252,8 @@ def test_stateless_rnnt_decodes_one_frame_before_the_previous_end_and_stateful_d
     # 70 + 7 + 7 = 84 frames; the chunk ends 14 frames before the buffer end, so it is [69, 76) without the lookback.
     assert stateless.get_cut_off_range(84, is_last=False) == (68, 76)
     assert stateless.greedy_rnnt_decoder.seam_overlap_frames == 1
+    # A chunk of whole frames is reported at the same seam that the window moves by.
+    assert stateless.greedy_rnnt_decoder.whole_chunk_frames == stateless.greedy_rnnt_decoder.tokens_per_frame == 7
     assert stateful.greedy_rnnt_decoder.seam_overlap_frames == 0
     assert (stateless.overlap_search_th, stateful.overlap_search_th) == (8, None)
 
@@ -279,6 +281,34 @@ def test_stateless_rnnt_keeps_a_word_decoded_again_at_the_seam_once():
     decode(False, [EX, AM, PLE, COMMA, EACH], [68, 68, 68, 68, 73])
 
     assert state.tokens == [FOR, EX, AM, PLE, COMMA, EACH]
+
+
+@pytest.mark.with_downloads
+@pytest.mark.unit
+def test_stateless_rnnt_keeps_a_word_decoded_again_after_an_eou_with_a_partial_frame_chunk_once():
+    # 0.5 s is 6.25 frames: the window moves back 7 frames, but the previous window ended 6.25 frames back.
+    pipeline = _buffered_pipeline(
+        "rnnt", left_padding_size=5.6, chunk_size=0.5, right_padding_size=0.56, stateful=False
+    )
+    Y, CON = 11, 12
+    state = RNNTStreamingState()
+    state.options = SimpleNamespace(stop_history_eou=800)
+    start, end = pipeline.get_cut_off_range(84, is_last=False)
+    assert (start, end) == (68, 76)
+
+    # The previous step committed 'y' at frame 75 of a window that ended at 76, then detected an EOU.
+    state.update_state({"tokens": [Y], "timesteps": [75], "confidences": [0.5]}, eou_detected=True)
+    state.set_last_token(Y, 75)
+    state.update_from_decoder_results(68, end)
+    state.increment_global_offset(pipeline.tokens_per_frame_float)
+
+    # Frame 69 now spans frames 75.25 to 76.25 of the previous window, so 'y' was decoded again.
+    request = Frame(samples=torch.zeros(1), stream_id=0, is_first=False, length=1)
+    pipeline.run_greedy_decoder(
+        state, request, torch.tensor([69, 72]), torch.tensor([Y, CON]), start, end, alignment_length=84
+    )
+
+    assert state.tokens == [Y, CON]
 
 
 def _frame_warnings(warning: mock.MagicMock) -> list[str]:

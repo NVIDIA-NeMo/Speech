@@ -105,6 +105,7 @@ class ClippedRNNTGreedyDecoder:
         conf_func: Callable = None,
         endpointer=None,
         seam_overlap_frames: int = 0,
+        whole_chunk_frames: int | None = None,
     ):
         """
         Initialize the ClippedRNNTGreedyDecoder
@@ -114,11 +115,14 @@ class ClippedRNNTGreedyDecoder:
             conf_func (Callable): function to compute confidence
             endpointer (Any): endpointer to detect EOU
             seam_overlap_frames (int): frames before the previous end that are decoded again at each seam
+            whole_chunk_frames (int | None): whole model frames in the chunk, rounded down; tokens_per_frame
+                when None. A frame that overlaps the previous window only partly counts as decoded before.
         """
         self.greedy_decoder = RNNTGreedyDecoder(vocabulary, conf_func)
         self.endpointer = endpointer
         self.tokens_per_frame = tokens_per_frame
         self.seam_overlap_frames = seam_overlap_frames
+        self.whole_chunk_frames = tokens_per_frame if whole_chunk_frames is None else whole_chunk_frames
 
     @staticmethod
     def extract_clipped_and_tail_single_pass(
@@ -201,11 +205,14 @@ class ClippedRNNTGreedyDecoder:
         is_eou = is_last
         eou_detected_at = alignment_length
         start_idx, end_idx = state_start_idx, state_end_idx
+        # Frames before the previous end overlap the previous window; only a seam overlap decodes them again
+        previous_end_idx = end_idx
         if end_idx > clip_start:
             end_idx -= self.tokens_per_frame
             start_idx = end_idx - self.seam_overlap_frames
-        # Tokens before the previous end were already decoded once; only a seam overlap decodes them again
-        previous_end_idx = end_idx if self.seam_overlap_frames > 0 and not is_start else None
+            previous_end_idx -= self.whole_chunk_frames
+        if self.seam_overlap_frames == 0 or is_start:
+            previous_end_idx = None
         if is_start:
             start_idx, end_idx = clip_start, clip_start
         elif end_idx <= clip_start:

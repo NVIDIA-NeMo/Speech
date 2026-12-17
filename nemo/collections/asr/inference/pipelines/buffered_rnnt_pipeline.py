@@ -145,13 +145,16 @@ class BufferedRNNTPipeline(BasePipeline):
 
     def init_greedy_rnnt_decoder(self) -> None:
         """Initialize the greedy RNNT decoder."""
-        check_existance_of_required_attributes(self, ['vocabulary', 'conf_func', 'endpointer', 'context_frames'])
+        check_existance_of_required_attributes(
+            self, ['vocabulary', 'conf_func', 'endpointer', 'context_frames', 'context_samples', 'samples_per_frame']
+        )
         self.greedy_rnnt_decoder = ClippedRNNTGreedyDecoder(
             vocabulary=self.vocabulary,
             conf_func=self.conf_func,
             endpointer=self.endpointer,
             tokens_per_frame=self.context_frames.chunk,
             seam_overlap_frames=self.seam_overlap_frames,
+            whole_chunk_frames=self.context_samples.chunk // self.samples_per_frame,
         )
 
     def init_decoding_computer(self) -> None:

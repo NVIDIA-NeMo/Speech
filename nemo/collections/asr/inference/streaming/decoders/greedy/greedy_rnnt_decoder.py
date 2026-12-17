@@ -189,7 +189,9 @@ class ClippedRNNTGreedyDecoder:
                 `tokens`. If None, zero confidence is returned for each clipped token.
         Returns:
             tuple[dict, dict, bool, int, int]:
-                clipped output, tail output, is_eou, updated start_idx, updated end_idx
+                clipped output, tail output, is_eou, updated start_idx, updated end_idx.
+                With a seam overlap, the clipped output's "previous_end_idx" is the frame where the previous
+                window ended; tokens before it were decoded again. It is None without a seam overlap.
         """
         # Initialize end-of-utterance state based on input parameters
         if timestamp_offset:
@@ -202,6 +204,8 @@ class ClippedRNNTGreedyDecoder:
         if end_idx > clip_start:
             end_idx -= self.tokens_per_frame
             start_idx = end_idx - self.seam_overlap_frames
+        # Tokens before the previous end were already decoded once; only a seam overlap decodes them again
+        previous_end_idx = end_idx if self.seam_overlap_frames > 0 and not is_start else None
         if is_start:
             start_idx, end_idx = clip_start, clip_start
         elif end_idx <= clip_start:
@@ -259,6 +263,7 @@ class ClippedRNNTGreedyDecoder:
             "confidences": clipped_confidences,
             "last_token": None,
             "last_token_idx": None,
+            "previous_end_idx": (previous_end_idx + timestamp_offset if previous_end_idx is not None else None),
         }
 
         # Set last_token and last_token_idx if there are tokens

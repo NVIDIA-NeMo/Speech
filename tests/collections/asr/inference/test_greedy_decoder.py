@@ -157,6 +157,8 @@ class TestClippedRNNTGreedyDecoder:
 
         assert (start_idx, end_idx) == (68, 76)
         assert clipped_output["tokens"] == [1, 2]
+        # The previous window ended at frame 69 of this window, so only the token at 68 was decoded again.
+        assert clipped_output["previous_end_idx"] == 69
 
     @pytest.mark.unit
     def test_without_seam_overlap_the_window_starts_at_the_previous_end(self):
@@ -177,6 +179,7 @@ class TestClippedRNNTGreedyDecoder:
 
         assert (start_idx, end_idx) == (69, 76)
         assert clipped_output["tokens"] == [2]
+        assert clipped_output["previous_end_idx"] is None
 
     @pytest.mark.unit
     def test_seam_overlap_does_not_accumulate_after_the_end_moved_into_the_right_context(self):

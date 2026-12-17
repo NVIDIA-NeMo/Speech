@@ -78,6 +78,29 @@ class TestStreamingStateAfterEou:
         assert state.tokens == [CON]
 
     @pytest.mark.unit
+    def test_new_words_after_an_eou_that_end_with_the_last_token_are_kept(self):
+        """'the' was committed at frame 59 and the window ended at 60, so 'and the' at 60 and 61 is new text."""
+        THE, AND = 7, 10
+        state = self._state_after_eou(THE, 59)
+
+        output = _output([AND, THE], [60, 61])
+        output["previous_end_idx"] = 60
+        state.update_state(output, eou_detected=False, overlap_search_th=8)
+
+        assert state.tokens == [AND, THE]
+
+    @pytest.mark.unit
+    def test_a_word_decoded_again_before_the_previous_end_after_an_eou_is_kept_once(self):
+        THE, Y, CON = 7, 8, 9
+        state = self._state_after_eou(Y, 19)
+
+        output = _output([THE, Y, CON], [19, 19, 20])
+        output["previous_end_idx"] = 20
+        state.update_state(output, eou_detected=False, overlap_search_th=8)
+
+        assert state.tokens == [CON]
+
+    @pytest.mark.unit
     def test_the_same_token_far_in_time_after_an_eou_is_new_text(self):
         THE, Y, CON = 7, 8, 9
         state = self._state_after_eou(Y, 19)

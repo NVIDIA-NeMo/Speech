@@ -200,8 +200,8 @@ class ClippedRNNTGreedyDecoder:
         eou_detected_at = alignment_length
         start_idx, end_idx = state_start_idx, state_end_idx
         if end_idx > clip_start:
-            end_idx -= self.tokens_per_frame + self.seam_overlap_frames
-            start_idx = end_idx
+            end_idx -= self.tokens_per_frame
+            start_idx = end_idx - self.seam_overlap_frames
         if is_start:
             start_idx, end_idx = clip_start, clip_start
         elif end_idx <= clip_start:

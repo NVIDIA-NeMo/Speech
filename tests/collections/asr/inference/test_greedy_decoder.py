@@ -179,6 +179,45 @@ class TestClippedRNNTGreedyDecoder:
         assert clipped_output["tokens"] == [2]
 
     @pytest.mark.unit
+    def test_seam_overlap_does_not_accumulate_after_the_end_moved_into_the_right_context(self):
+        """
+        Contexts of 20 / 2 / 22 frames: the chunk is [18, 21) with one frame of lookback in a 44-frame buffer.
+        An end of utterance extends the first window to frame 39, so later windows start in the right context.
+        """
+
+        class _Endpointer:
+            def __init__(self):
+                self.calls = 0
+
+            def detect_eou_given_timestamps(self, timesteps, tokens, alignment_length, stop_history_eou):
+                self.calls += 1
+                return (True, 39) if self.calls == 1 else (False, -1)
+
+        decoder = ClippedRNNTGreedyDecoder(
+            vocabulary=["a", "b", "c"], tokens_per_frame=2, endpointer=_Endpointer(), seam_overlap_frames=1
+        )
+        emitted, ends = [], []
+        start_idx, end_idx = 0, 0
+        # The audio moves two frames per step, so the token at local frame 32 is at 30, 28, ..., 18 afterwards.
+        for step, token_frame in enumerate(range(32, 16, -2)):
+            clipped_output, _, _, start_idx, end_idx = decoder(
+                global_timesteps=torch.tensor([token_frame]),
+                tokens=torch.tensor([0]),
+                clip_start=18,
+                clip_end=21,
+                alignment_length=44,
+                is_start=step == 0,
+                state_start_idx=start_idx,
+                state_end_idx=end_idx,
+            )
+            emitted.extend(clipped_output["tokens"])
+            ends.append(end_idx)
+
+        assert emitted == [0]
+        # The saved end stays at the same audio frame: it moves back by the two frames the audio moved.
+        assert ends == [39, 37, 35, 33, 31, 29, 27, 25]
+
+    @pytest.mark.unit
     def test_confidence_passthrough(self):
         """Per-token confidences are clipped with the same mask as tokens/timesteps."""
         vocab = ["a", "b", "c", "d"]

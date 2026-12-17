@@ -460,8 +460,9 @@ class BasePipeline(PipelineInterface):
             if num_samples % self.samples_per_frame != 0:
                 frame_secs = self.samples_per_frame / self.sample_rate
                 logging.warning(
-                    f"{name}={num_samples / self.sample_rate:.3f}s is not a multiple of the model frame "
-                    f"({frame_secs:.3f}s = window_stride * subsampling_factor). Use a multiple of {frame_secs:.3f}s."
+                    f"{name}={num_samples / self.sample_rate:.3f}s ({num_samples} samples) is not a multiple of "
+                    f"the model frame ({frame_secs:.3f}s = {self.samples_per_frame} samples = "
+                    f"window_stride * subsampling_factor). Use a multiple of {frame_secs:.3f}s."
                 )
         if whole_frames:
             context_samples = ContextSize(

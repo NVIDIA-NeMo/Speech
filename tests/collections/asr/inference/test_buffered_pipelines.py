@@ -296,9 +296,10 @@ def test_a_context_that_is_not_a_multiple_of_the_model_frame_is_warned_about(dec
 
     messages = _frame_warnings(warning)
     assert len(messages) == 3
-    assert messages[0].startswith("left_padding_size=5.650s is not a multiple of the model frame (0.080s")
-    assert messages[1].startswith("chunk_size=0.500s is not a multiple of the model frame (0.080s")
-    assert messages[2].startswith("right_padding_size=0.580s is not a multiple of the model frame (0.080s")
+    frame = "the model frame (0.080s = 1280 samples"
+    assert messages[0].startswith(f"left_padding_size=5.650s (90400 samples) is not a multiple of {frame}")
+    assert messages[1].startswith(f"chunk_size=0.500s (8000 samples) is not a multiple of {frame}")
+    assert messages[2].startswith(f"right_padding_size=0.580s (9280 samples) is not a multiple of {frame}")
 
 
 @pytest.mark.with_downloads
@@ -309,7 +310,11 @@ def test_a_context_one_sample_longer_than_a_whole_frame_is_warned_about():
             "rnnt", left_padding_size=5.6, chunk_size=0.5600625, right_padding_size=0.56, stateful=False
         )
 
-    assert len(_frame_warnings(warning)) == 1
+    # The seconds alone, 0.560s and 0.080s, would hide the extra sample.
+    assert _frame_warnings(warning) == [
+        "chunk_size=0.560s (8961 samples) is not a multiple of the model frame "
+        "(0.080s = 1280 samples = window_stride * subsampling_factor). Use a multiple of 0.080s."
+    ]
 
 
 @pytest.mark.with_downloads

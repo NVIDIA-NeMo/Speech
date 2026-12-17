@@ -79,6 +79,8 @@ class SALM(LightningModule, HFHubMixin):
         self.llm = load_pretrained_hf(
             self.cfg.pretrained_llm,
             pretrained_weights=self.cfg.pretrained_weights,
+            # Set by exported checkpoints (from_pretrained builds the LLM in it); training configs leave fp32.
+            dtype=getattr(torch, self.cfg.get("torch_dtype") or "float32"),
             trust_remote_code=self.cfg.get("trust_remote_code", False),
         )
         # Note: we have to "move out" the token embedding outside of LLM to avoid

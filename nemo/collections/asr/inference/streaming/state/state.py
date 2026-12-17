@@ -227,7 +227,8 @@ class StreamingState:
             for i, (token, timestep) in enumerate(zip(completed_output["tokens"][:limit], timesteps)):
                 if previous_end_idx is not None and timestep > previous_end_idx + self.global_offset:
                     # Only tokens decoded again can repeat the last token. They can shift one frame later,
-                    # onto the previous end; any later token is new text.
+                    # onto the previous end; any later token is new text. A word the speaker really repeats
+                    # on that frame looks the same as one decoded again and is dropped.
                     break
                 if token == self.last_token and abs(self.last_token_idx - timestep) <= CLOSE_IN_TIME_TH:
                     overlap = max(overlap, i + 1)

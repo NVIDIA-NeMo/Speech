@@ -112,6 +112,23 @@ class TestStreamingStateAfterEou:
 
         assert state.tokens == [CON]
 
+    @pytest.mark.parametrize("timestep, expected_kept", [(60, False), (61, True)])
+    @pytest.mark.unit
+    def test_the_same_token_right_after_the_previous_end_after_an_eou(self, timestep, expected_kept):
+        """'had' was committed at frame 59 and the previous window ended at 60.
+
+        At frame 60 a second 'had' cannot be told apart from the first one decoded again, so it is dropped,
+        even if the speaker said it twice. One frame later it can only be new text and is kept.
+        """
+        HAD, CON = 7, 9
+        state = self._state_after_eou(HAD, 59)
+
+        output = _output([HAD, CON], [timestep, timestep + 1])
+        output["previous_end_idx"] = 60
+        state.update_state(output, eou_detected=False, overlap_search_th=8)
+
+        assert state.tokens == ([HAD, CON] if expected_kept else [CON])
+
     @pytest.mark.unit
     def test_the_same_token_far_in_time_after_an_eou_is_new_text(self):
         THE, Y, CON = 7, 8, 9

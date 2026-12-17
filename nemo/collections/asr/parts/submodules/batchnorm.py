@@ -83,7 +83,7 @@ class MaskedBatchNorm1d(nn.Module):
 
     Args:
         num_features: Size of the feature axis D.
-        eps: Added to the variance before the square root.
+        eps: Added to the variance before the square root; the batch statistics need a positive value.
         momentum: Weight of the current batch in the update of the running statistics;
             None gives the cumulative average over all batches, as in ``torch.nn.BatchNorm1d``.
         affine: Whether to learn a scale and a shift per feature.
@@ -184,6 +184,7 @@ def masked_batch_norm(
     (the torch modules, and the default of ``MaskedBatchNorm1d``, whose ``unbiased_running_var`` is read here),
     the biased one needs one.
     Other batches leave the state as it is.
+    ``norm.eps`` must be positive, as for the torch modules with batch statistics.
     A ``torch.nn.SyncBatchNorm`` in training mode takes the statistics over the valid positions of all processes.
 
     Args:
@@ -209,6 +210,8 @@ def masked_batch_norm(
             f"valid must be a boolean mask of shape {tuple(x.shape[:-1])}, "
             f"got {valid.dtype} with shape {tuple(valid.shape)}."
         )
+    if norm.eps <= 0:  # as torch's batch norm with batch statistics; a constant channel would give 0 * inf
+        raise ValueError(f"The batch statistics need a positive eps, got {norm.eps}.")
     group = None
     synchronized = False
     if (

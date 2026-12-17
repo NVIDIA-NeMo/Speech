@@ -684,7 +684,7 @@ class ConformerConvolution(nn.Module):
         if isinstance(norm, MASKED_BATCH_NORM_TYPES):
             batch_statistics = norm.training or norm.running_mean is None
             if (norm.training and isinstance(norm, nn.SyncBatchNorm)) or (batch_statistics and x.shape[0] <= 1):
-                # one path in every process of a synchronized norm; torch refuses one frame and counts a batch without any
+                # one path in every process of a synchronized norm; torch refuses one frame and counts an empty batch
                 x = masked_batch_norm(norm, x, valid=None)
             else:
                 x = norm(x)

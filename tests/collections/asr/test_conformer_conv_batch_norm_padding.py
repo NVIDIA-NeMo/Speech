@@ -177,6 +177,24 @@ class TestConformerConvolutionBatchNormPadding:
             torch.testing.assert_close(value, padded_module.batch_norm.state_dict()[name], msg=name)
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("eps", [0.0, -1.0])
+    def test_nonpositive_eps_is_refused_in_training(self, eps):
+        """As ``BatchNorm1d`` in training mode; the state of the batch norm stays as it is."""
+        module = ConformerConvolution(6, 4, use_bias=False, norm_eps=eps).train()
+        state = copy.deepcopy(module.batch_norm.state_dict())
+        x = torch.zeros(2, 3, 6)
+        pad_mask = torch.tensor([[False, False, False], [False, True, True]])
+        packed = pack_encoder_output(x, torch.tensor([3, 1]))
+        with pytest.raises(ValueError, match="positive eps"):
+            module(x, pad_mask=pad_mask)
+        with pytest.raises(ValueError, match="positive eps"):
+            module(x)
+        with pytest.raises(ValueError, match="eps"):
+            module.forward_packed(packed.data, packed_slot_layout(packed, gap=3))
+        for name in ("running_mean", "running_var"):
+            assert torch.equal(module.batch_norm.state_dict()[name], state[name]), name
+
+    @pytest.mark.unit
     def test_no_valid_frame_in_training(self):
         """The state of the batch norm stays as it is, as in the packed forward."""
         _, padded_module = self._modules()

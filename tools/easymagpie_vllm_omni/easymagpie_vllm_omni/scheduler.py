@@ -98,6 +98,9 @@ class EasyMagpieARAsyncScheduler(OmniARAsyncScheduler):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        from easymagpie_vllm_omni.graceful_sender_drain import bind_graceful_sender_drain
+
+        bind_graceful_sender_drain(self.chunk_transfer_adapter)
         # Opt-in v1 admission policy: separate prefill and decode steps so cold prefills do not stall running streams.
         self.phase_admission_enabled = os.environ.get("EASYMAGPIE_PHASE_ADMISSION", "0") == "1"
         self.phase_admission_phase = "mixed"
@@ -273,7 +276,7 @@ class EasyMagpieARAsyncScheduler(OmniARAsyncScheduler):
         if stopped:
             # After super() has decremented the placeholder for the stopping
             # token, ``num_output_placeholders`` is the number of *other* async
-            # tokens still in flight for this request — the value omni's stop
+            # tokens still in flight for this request â€” the value omni's stop
             # handler should have used but overwrites with a hardcoded 1. Record
             # it so update_from_output can restore the correct accounting. Only
             # tracked while inside update_from_output, so there is no per-step
@@ -340,7 +343,7 @@ class EasyMagpieARAsyncScheduler(OmniARAsyncScheduler):
         # (``num_computed_tokens >= num_tokens``), the upstream scheduler computes
         # ``num_new_tokens == 0`` and trips ``assert num_new_tokens > 0``. Roll
         # back one token so there is always something to recompute and sample from
-        # — the same "recompute the last token" corrective vLLM applies on a full
+        # â€” the same "recompute the last token" corrective vLLM applies on a full
         # prompt cache hit (see Scheduler._update_waiting_for_remote_kv).
         if session.num_computed_tokens >= session.num_tokens:
             session.num_computed_tokens = session.num_tokens - 1

@@ -3,6 +3,7 @@
 """Architecture-specific acoustic-code predictors for EasyMagpie serving."""
 from __future__ import annotations
 
+import os
 from collections.abc import Iterable, Sequence
 from copy import copy
 
@@ -62,7 +63,50 @@ class CodecLatentAudioEmbedder(nn.Module):
         special = self.audio_special_embeddings(self._special_rows(self.channels, codes))
         return embedded + (special * is_special.unsqueeze(-1)).sum(dim=1)
 
+    @torch.no_grad()
+    def prepare_codebook_lookup(self):
+        weight = self.audio_code_projection.weight
+        if weight.device.type != 'cuda' or weight.dtype != torch.bfloat16 or torch.cuda.is_current_stream_capturing():
+            return False
+        if (
+            self.num_codebooks
+            * (self.codebook_size + NUM_SPECIAL_AUDIO_TOKENS)
+            * self.embedding_dim
+            * weight.element_size()
+            > 256 * 1024**2
+        ):
+            return False
+        ids = torch.arange(self.codebook_size + NUM_SPECIAL_AUDIO_TOKENS, device=weight.device).unsqueeze(-1)
+        table = torch.stack([self._embed_codebooks_original(ids, (channel,)) for channel in range(self.num_codebooks)])
+        from easymagpie_vllm_omni.fused_embedding_lookup import validate_lookup
+
+        valid = validate_lookup(self, table)
+        print('CODEBOOK_EMBEDDING_LOOKUP_VALIDATED', valid, flush=True)
+        self.register_buffer('_codebook_lookup', table if valid else None, persistent=False)
+        if not valid:
+            return False
+        return True
+
     def embed_codebooks(self, codes: torch.Tensor, codebook_indices: Sequence[int]) -> torch.Tensor:
+        table = getattr(self, '_codebook_lookup', None)
+        if (
+            table is not None
+            and table.dtype == self.audio_code_projection.weight.dtype == torch.bfloat16
+            and table.device == codes.device == self.audio_code_projection.weight.device
+            and len(codebook_indices) == 1
+            and 0 <= codebook_indices[0] < self.num_codebooks
+            and codes.ndim == 2
+            and codes.shape[1] == 1
+            and 0 < codes.shape[0] <= 32
+            and codes.is_cuda
+            and codes.dtype == torch.long
+        ):
+            from easymagpie_vllm_omni.fused_embedding_lookup import lookup_codebook
+
+            return lookup_codebook(table, codes, codebook_indices[0], self.codebook_size)
+        return self._embed_codebooks_original(codes, codebook_indices)
+
+    def _embed_codebooks_original(self, codes: torch.Tensor, codebook_indices: Sequence[int]) -> torch.Tensor:
         """Embed selected predictor channels using their slices of the shared projection."""
         if codes.shape[-1] != len(codebook_indices):
             raise ValueError(f"got {codes.shape[-1]} codes for {len(codebook_indices)} codebook indices")
@@ -164,6 +208,8 @@ class EasyMagpieAcousticCodesPredictor(nn.Module):
         self.audio_embedder = CodecLatentAudioEmbedder(arch)
         self.num_codebooks = arch.num_stacked_codebooks
         self.num_output_tokens = arch.codebook_size + 1
+        self._fused_sampling = os.environ.get("EASYMAGPIE_FUSED_ACOUSTIC_SAMPLING", "0") == "1"
+        self._selected_sampling = os.environ.get("EASYMAGPIE_SELECTED_ACOUSTIC_SAMPLING", "0") == "1"
         self.temperature = 0.7
         self.top_k = _DEFAULT_TOP_K
         self._sample_top_k = min(self.top_k, self.num_output_tokens)
@@ -238,18 +284,25 @@ class EasyMagpieAcousticCodesPredictor(nn.Module):
         *,
         positions: torch.Tensor,
         predict: torch.Tensor | None = None,
+        sample_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Advance every cache row and sample only rows in ``predict``."""
+        if predict is None:
+            sample_indices = None
         if getattr(self, "uses_longform_sampling", False):
             self._prepare_cfg_pairs(predict, positions)
             hidden_states = hidden_states.clone()
         if getattr(self, "audio_eos_policy", "any") == "any":
-            return self._generate_codes_pass(hidden_states, positions=positions, predict=predict)
+            return self._generate_codes_pass(
+                hidden_states, positions=positions, predict=predict, sample_indices=sample_indices
+            )
         if predict is None:
             predict = torch.ones(hidden_states.shape[0], dtype=torch.bool, device=hidden_states.device)
         # Predictor attention/MLP kernels may update their residual input in place.
         original_hidden = hidden_states.clone()
-        codes = self._generate_codes_pass(hidden_states, positions=positions, predict=predict)
+        codes = self._generate_codes_pass(
+            hidden_states, positions=positions, predict=predict, sample_indices=sample_indices
+        )
         votes = (codes == self.arch.audio_eos_id).sum(dim=-1)
         majority = votes * 2 > self.num_codebooks
         normalized = torch.where(majority[:, None], torch.full_like(codes, self.arch.audio_eos_id), codes)
@@ -298,12 +351,14 @@ class EasyMagpieAcousticCodesPredictor(nn.Module):
         *,
         positions: torch.Tensor,
         predict: torch.Tensor | None = None,
+        sample_indices: torch.Tensor | None = None,
         eos_free: bool = False,
         preserve_codes: torch.Tensor | None = None,
         retry: torch.Tensor | None = None,
     ) -> torch.Tensor:
         num_tokens = hidden_states.shape[0]
         if predict is None:
+            sample_indices = None
             predict = torch.ones(num_tokens, dtype=torch.bool, device=hidden_states.device)
         if predict.shape != (num_tokens,):
             raise ValueError(f"expected predict mask {(num_tokens,)}, got {tuple(predict.shape)}")
@@ -319,6 +374,19 @@ class EasyMagpieAcousticCodesPredictor(nn.Module):
             dtype=torch.long,
             device=hidden_states.device,
         )
+        selected = (
+            sample_indices
+            if getattr(self, '_selected_sampling', False)
+            and self._fused_sampling
+            and hidden_states.is_cuda
+            and sample_indices is not None
+            and sample_indices.is_cuda
+            and sample_indices.device == hidden_states.device
+            and 0 < 2 * sample_indices.numel() < num_tokens
+            and preserve_codes is None
+            and not getattr(self, 'cfg_pairs', ())
+            else None
+        )
         previous_codes = None
         previous_indices = None
         code_offset = 0
@@ -332,29 +400,76 @@ class EasyMagpieAcousticCodesPredictor(nn.Module):
                 from easymagpie_vllm_omni.cfg import blend_cfg_logits, synchronize_cfg_codes
 
                 logits = blend_cfg_logits(logits, pairs)
-            logits = torch.nan_to_num(logits, nan=0.0, posinf=100.0, neginf=-100.0).clamp(-100.0, 100.0)
+            if selected is not None and logits.is_contiguous():
+                from easymagpie_vllm_omni.selected_acoustic_sampling import (
+                    sample_selected_topk,
+                    sanitize_selected_logits,
+                )
+
+                sampled_logits = sanitize_selected_logits(logits, selected)
+                if eos_free:
+                    sampled_logits[..., self.arch.codebook_size] = -torch.inf
+                values, indices = torch.topk(sampled_logits, self._sample_top_k, dim=-1)
+                previous_codes = sample_selected_topk(
+                    values,
+                    indices,
+                    noise[:, code_offset : code_offset + block.num_codes],
+                    predict,
+                    codes,
+                    selected,
+                    code_offset,
+                    temperature,
+                    self.arch.codebook_size,
+                    self.arch.audio_eos_id,
+                    self.arch.mask_token_id,
+                )
+                previous_indices = block.codebook_indices
+                code_offset += block.num_codes
+                continue
+            if self._fused_sampling and logits.is_cuda and logits.is_contiguous():
+                from easymagpie_vllm_omni.fused_acoustic_sampling import sanitize_logits
+
+                logits = sanitize_logits(logits)
+            else:
+                logits = torch.nan_to_num(logits, nan=0.0, posinf=100.0, neginf=-100.0).clamp(-100.0, 100.0)
             if eos_free:
                 logits[..., self.arch.codebook_size] = -torch.inf
             values, indices = torch.topk(logits, self._sample_top_k, dim=-1)
-            picked = (values / temperature + noise[:, code_offset : code_offset + block.num_codes]).argmax(
-                dim=-1, keepdim=True
-            )
-            sampled = indices.gather(-1, picked).squeeze(-1)
-            if pairs:
-                sampled = synchronize_cfg_codes(sampled, pairs)
-            sampled = torch.where(sampled == self.arch.codebook_size, self.arch.audio_eos_id, sampled)
-            previous_codes = torch.where(
-                predict.unsqueeze(-1),
-                sampled,
-                torch.full_like(sampled, self.arch.mask_token_id),
-            )
-            if preserve_codes is not None:
-                previous_codes = torch.where(
-                    retry[:, None],
-                    previous_codes,
-                    preserve_codes[:, code_offset : code_offset + block.num_codes],
+            if self._fused_sampling and values.is_cuda and not pairs and preserve_codes is None:
+                from easymagpie_vllm_omni.fused_acoustic_sampling import sample_topk
+
+                previous_codes = sample_topk(
+                    values,
+                    indices,
+                    noise[:, code_offset : code_offset + block.num_codes],
+                    predict,
+                    codes,
+                    code_offset,
+                    temperature,
+                    self.arch.codebook_size,
+                    self.arch.audio_eos_id,
+                    self.arch.mask_token_id,
                 )
-            codes[:, code_offset : code_offset + block.num_codes] = previous_codes
+            else:
+                picked = (values / temperature + noise[:, code_offset : code_offset + block.num_codes]).argmax(
+                    dim=-1, keepdim=True
+                )
+                sampled = indices.gather(-1, picked).squeeze(-1)
+                if pairs:
+                    sampled = synchronize_cfg_codes(sampled, pairs)
+                sampled = torch.where(sampled == self.arch.codebook_size, self.arch.audio_eos_id, sampled)
+                previous_codes = torch.where(
+                    predict.unsqueeze(-1),
+                    sampled,
+                    torch.full_like(sampled, self.arch.mask_token_id),
+                )
+                if preserve_codes is not None:
+                    previous_codes = torch.where(
+                        retry[:, None],
+                        previous_codes,
+                        preserve_codes[:, code_offset : code_offset + block.num_codes],
+                    )
+                codes[:, code_offset : code_offset + block.num_codes] = previous_codes
             previous_indices = block.codebook_indices
             code_offset += block.num_codes
         return codes

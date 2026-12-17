@@ -1,6 +1,12 @@
 # V2 streaming attention timestamps
 
-This opt-in path follows NeMo's `AttentionTimestampTracker`, applies the same
+On vLLM 0.35.0 / vLLM-Omni 0.34.0, the native CLI and standard launcher now
+default to the fused chunk readout and foreground CPU original-score lattice.
+See [the default serving configuration](#default-serving-configuration) and
+[chunk extraction details](CHUNK_TIMESTAMPS.md). Older runtimes retain their
+explicit legacy entry point. Client timestamp options and schemas are unchanged.
+
+The per-request timestamp API follows NeMo's `AttentionTimestampTracker`, applies the same
 causal monotonic decoder, and preserves missing/forced/provisional states.
 The acoustic predictor's separate attention layers do not participate.
 
@@ -188,3 +194,83 @@ Implementation checks, with no model weights or benchmark corpus required:
 python -m pytest tools/easymagpie_vllm_omni/tests/test_streaming_lattice.py
 python -m pytest tools/easymagpie_vllm_omni/tests/test_batched_key_history.py  # CUDA
 ```
+
+## Default serving configuration
+
+The selected fast approach is the default, including chunked timestamp extraction:
+
+```bash
+python -m pip install -e ./tools/easymagpie_vllm_omni
+bash tools/easymagpie_vllm_omni/scripts/run_server.sh /path/to/converted_model 8091
+```
+
+`run_server_fast.sh` and `run_server_fused_timestamps.sh` are compatible aliases
+for the same defaults. The native Python CLI also chooses this deployment when
+none is specified:
+
+```bash
+VLLM_PLUGINS=easymagpie_omni python -m easymagpie_vllm_omni.cli serve /path/to/converted_model --omni
+```
+
+The supported runtime is vLLM **0.35.0** with vLLM-Omni **0.34.0**. Use a converted
+checkpoint with the trained causal encoder, `timestamp_decoder=lattice_original_scores`,
+and the bundled timestamp runtime. The selected path requires tensor/pipeline
+parallelism one, one codec frame per AR step, and no Q/K readout adapters.
+The launcher rejects incompatible chunk schedules before starting the engine.
+
+Defaults live in [`serving_defaults.py`](easymagpie_vllm_omni/serving_defaults.py),
+which runs before engine/worker imports. Explicit environment values remain
+available for fallback and debugging. Defaults are applied only to the supported
+native runtime; ordinary plugin discovery for unrelated models does not select
+this profile.
+
+| Component | Default |
+|---|---|
+| Causal timestamp encoder/fusion | Chunked, fused CUDA graphs |
+| Timestamp output finalization | Foreground runner callback |
+| Alignment decoding | Original-score CPU lattice with native record builders |
+| Codec | Existing native decoder, chunks **6/6/8**, uniform groups and CUDA graphs |
+| Codec graph warmup | Largest batches first, up to batch 32; eager fallback for other shapes |
+| Acoustic sampling | Fused implementation preserving full RNG consumption and unsupported-case fallback |
+| Codebook embedding | Validated lookup table, with original computation as fallback |
+| Readout metadata | Cohort metadata and retained source-pointer descriptors |
+| Query dispatch / selected-row sampling | Native/full-row with timestamps; GPU/selected-row without timestamps |
+| WebSocket compression | Enabled with default negotiated parameters; `zlib-ng` backend when available |
+
+`zlib-ng` is a regular package dependency; the old `[fast-inference]` extra remains
+an installation-compatible alias. Compression level, window size and context
+takeover retain the default protocol settings. Decoded JSON and PCM are unchanged.
+Native CPU lattice compilation requires a C compiler on the first use; its cache
+is keyed by source hash. Float64 scores, first-index ties, blank probability,
+Unicode offsets and public interval records retain the original semantics.
+
+Audio-only serving uses the same fast implementation with observation disabled:
+
+```bash
+EASYMAGPIE_FAST_TIMESTAMPS=0 bash tools/easymagpie_vllm_omni/scripts/run_server.sh /path/to/converted_model 8091
+```
+
+This selects the shipped no-timestamp deployment and enables its GPU query and
+selected-row sampling defaults. Both deployments keep the same backbone/codec
+precision, seed and codec chunks. GPU query dispatch and selected-row sampling
+retain the original computation for unsupported layouts, CFG and retry paths.
+
+Set `EASYMAGPIE_CHUNK_TIMESTAMP_HEAD=0` for the per-step readout, or
+`EASYMAGPIE_CHUNK_FUSION_GRAPH=0` for the chunked Torch gather/forward fallback.
+Other retained optimizations have corresponding `EASYMAGPIE_*` flags in the
+central defaults module. Restart the service after changing a profile.
+
+The model's five autoregressive speech-delay steps are unchanged. Chunking uses
+only each observation's captured current/past inputs and retains every frame.
+It needs no extra codec frames beyond the existing audio chunk. The lattice
+uses a causal free-endpoint prefix path: boundaries remain provisional and may
+revise as new frames arrive. No lookahead does not mean irrevocable timestamps.
+
+Incremental serving continues to request both AR progress and audio terminal
+outputs. Audio delivery is immediate for available codec chunks; final cleanup
+waits for both stages so the last observations/audio are not lost. Explicit
+abort and error paths still cancel normally. No alternate audio codec path or
+extra timestamp output worker is selected.
+
+For the older 0.26 setup, use `scripts/run_server_legacy.sh` explicitly. The
+supported native defaults do not modify that runtime or its installed files.

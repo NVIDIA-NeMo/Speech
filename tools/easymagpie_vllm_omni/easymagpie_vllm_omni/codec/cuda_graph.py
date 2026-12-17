@@ -18,7 +18,6 @@ from typing import Any
 import torch
 from easymagpie_vllm_omni.codec.packed import CodecStateLayer, CodecStateMetadata
 from vllm.forward_context import get_forward_context, set_forward_context
-
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -50,7 +49,7 @@ def uniform_codec_metadata(batch: int, frames: int, device: torch.device) -> Cod
     """Build a uniform prefill for graph warmup using existing pages 0..B-1."""
     if batch < 1 or frames < 1:
         raise ValueError("codec graph batch and frame counts must be positive")
-    return CodecStateMetadata(
+    values = dict(
         num_prefills=batch,
         num_prefill_tokens=batch * frames,
         num_decodes=0,
@@ -71,6 +70,12 @@ def uniform_codec_metadata(batch: int, frames: int, device: torch.device) -> Cod
         codec_uniform=True,
         codec_max_query_len=frames,
     )
+    # Mamba metadata removed unused scheduling fields in vLLM 0.35.
+    # Keep the exact required routing/state tensors on both releases.
+    from dataclasses import fields
+
+    supported = {field.name for field in fields(CodecStateMetadata)}
+    return CodecStateMetadata(**{key: value for key, value in values.items() if key in supported})
 
 
 @dataclass
@@ -307,7 +312,7 @@ class CodecCudaGraphs:
             output = entry.output.clone()
             self._record(codes.device)
             self.replays += 1
-            if self.replays % 2000 == 0:
+            if self.replays == 1 or self.replays % 2000 == 0:
                 logger.info("codec graphs: %s", {k: v for k, v in self.status().items() if k != "warmed_shapes"})
             return output
 

@@ -22,6 +22,15 @@ _CODEC_TARGET = "easymagpie_vllm_omni.codec.model:EasyMagpieCodecForConditionalG
 
 def register() -> None:
     """Register model architectures in both vLLM registries."""
+    import os
+
+    from easymagpie_vllm_omni.serving_defaults import configure_supported_runtime
+
+    # General plugins can also be discovered while serving unrelated models.
+    if 'EASYMAGPIE_FAST_TIMESTAMPS' in os.environ or 'easymagpie_omni' in os.environ.get('VLLM_PLUGINS', '').split(
+        ','
+    ):
+        configure_supported_runtime()
     from easymagpie_vllm_omni.compat_latest import install_protocol_aliases
 
     install_protocol_aliases()

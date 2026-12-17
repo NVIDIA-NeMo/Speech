@@ -17,6 +17,24 @@ class EasyMagpieModelState(OmniMambaHybridModelState):
             else getattr(self, '_streaming_buffers', {}).pop(new_req_data.req_id, None)
         )
         super().add_request(req_index, new_req_data)
+        observer = getattr(self.model, '_timestamp_observer', None)
+        head = getattr(observer, 'chunk_head', None)
+        if head is not None:
+            params = getattr(new_req_data, 'sampling_params', None)
+            maximum = getattr(params, 'max_tokens', None)
+            prompt = getattr(new_req_data, 'prompt_token_ids', None) or []
+            fresh = buffer.buffers[req_index]
+            streaming = 'streaming_initial_prompt_len' in fresh or (
+                previous is not None and 'streaming_initial_prompt_len' in previous
+            )
+            if maximum is not None:
+                if not streaming:
+                    head.register_limit(new_req_data.req_id, min(maximum, observer.max_len - len(prompt)))
+                elif 'streaming_initial_prompt_len' in fresh:
+                    head.register_limit(new_req_data.req_id, observer.max_len - len(prompt))
+                elif fresh.get('text_token') == []:
+                    head.register_tail_limit(new_req_data.req_id, maximum)
+
         if previous is not None and 'streaming_initial_prompt_len' in previous:
             fresh = buffer.buffers[req_index]
             previous.update(fresh)

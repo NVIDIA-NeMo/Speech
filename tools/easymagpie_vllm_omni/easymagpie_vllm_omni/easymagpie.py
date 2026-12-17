@@ -263,6 +263,7 @@ class EasyMagpieTTSForConditionalGeneration(
         # by ``speech_delay`` decode steps; 0/0 == lock-step). ──
         self.phonemes_delay = int(getattr(arch, "streaming_phonemes_delay", 0) or 0)
         self.speech_delay = int(getattr(arch, "streaming_speech_delay", 0) or 0)
+        self._gpu_query_dispatch = os.environ.get("EASYMAGPIE_GPU_QUERY_DISPATCH", "0") == "1"
 
         # Phoneme channel (optional — only built when the checkpoint has one).
         self.has_phoneme = arch.phoneme_vocab_size > 0 and arch.phoneme_stacking_factor > 0
@@ -632,6 +633,7 @@ class EasyMagpieTTSForConditionalGeneration(
           its sampling mask. ``indices`` is CUDA-graph padded and
           ``num_requests`` is its unpadded count.
         """
+        self._query_dispatch_for_sampling = False
         ctx = get_forward_context()
         attn_metadata = ctx.attn_metadata
         if attn_metadata is None:
@@ -642,6 +644,19 @@ class EasyMagpieTTSForConditionalGeneration(
         # Decode-only batch (or layout unavailable) -> all rows use the decode-shaped path.
         if max_query_len is None or max_query_len == 1 or start_loc is None:
             return None, 0, None
+
+        if getattr(self, '_gpu_query_dispatch', False):
+            from easymagpie_vllm_omni.gpu_query_dispatch import query_dispatch_from_metadata
+
+            sizes = (
+                self.vllm_config.compilation_config.cudagraph_capture_sizes
+                if self.vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+                else ()
+            )
+            dispatch = query_dispatch_from_metadata(attn_metadata, start_loc, sizes)
+            if dispatch is not None:
+                self._query_dispatch_for_sampling = True
+                return dispatch
 
         tokens_per_req = start_loc[1:] - start_loc[:-1]
         is_decode = tokens_per_req == 1
@@ -659,6 +674,10 @@ class EasyMagpieTTSForConditionalGeneration(
             decode_token_indices = torch.nn.functional.pad(
                 decode_token_indices, (0, padded_num_requests - num_requests)
             )
+        # Sampling selection accepts the original ordered indices as well.
+        # Keep native query synchronization independently of the optional GPU
+        # partition, while avoiding top-k work on rows that cannot emit audio.
+        self._query_dispatch_for_sampling = True
         return decode_token_indices, num_requests, prefill_last_indices
 
     # ------------------------------------------------------------------
@@ -729,7 +748,16 @@ class EasyMagpieTTSForConditionalGeneration(
                 else:
                     valid = decode_idx[:num_req]
                     predict[valid] = self._dec_audio_valid[valid].bool()
-                codes = self.code_predictor.generate_codes(hidden_states, positions=positions, predict=predict)
+                codes = self.code_predictor.generate_codes(
+                    hidden_states,
+                    positions=positions,
+                    predict=predict,
+                    sample_indices=(
+                        valid
+                        if decode_idx is not None and getattr(self, '_query_dispatch_for_sampling', False)
+                        else None
+                    ),
+                )
             if decode_idx is None:
                 assert codes is not None
                 self._out_codes[:num_tokens].copy_(codes)
@@ -863,6 +891,10 @@ class EasyMagpieTTSForConditionalGeneration(
     # ------------------------------------------------------------------
     # multimodal output plumbing
     # ------------------------------------------------------------------
+
+    def make_omni_output_mrv2(self, model_outputs, **_):
+        """Use native MRv2 output creation without unused per-request span metadata."""
+        return self.make_omni_output(model_outputs)
 
     def make_omni_output(self, model_outputs, **_: Any) -> OmniOutput:
         """Surface the sampled codes (``BT x num_codebooks``).
@@ -2130,6 +2162,19 @@ class EasyMagpieTTSForConditionalGeneration(
         if hasattr(self.code_predictor, "init_forbidden_mask"):
             self.code_predictor.init_forbidden_mask()
 
+        if os.environ.get('EASYMAGPIE_CODEBOOK_EMBEDDING_LOOKUP') == '1':
+            embedder = getattr(self.code_predictor, 'audio_embedder', None)
+            if embedder is not None and hasattr(embedder, 'prepare_codebook_lookup'):
+                ready = embedder.prepare_codebook_lookup()
+                print('CODEBOOK_EMBEDDING_LOOKUP_READY', ready, flush=True)
+        if getattr(self.code_predictor, '_selected_sampling', False):
+            from easymagpie_vllm_omni.selected_acoustic_sampling import warm_selected_sampling
+
+            warm_selected_sampling(self.code_predictor)
+        if getattr(self, '_gpu_query_dispatch', False):
+            from easymagpie_vllm_omni.gpu_query_dispatch import warm_query_dispatch
+
+            warm_query_dispatch(next(self.parameters()).device, self.vllm_config.scheduler_config.max_num_seqs)
         logger.info("Loaded %d weights for EasyMagpieTTSForConditionalGeneration", len(loaded))
         return loaded
 

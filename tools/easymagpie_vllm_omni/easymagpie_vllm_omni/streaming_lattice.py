@@ -76,18 +76,7 @@ class WordLattice:
         frames = len(self.back)
         if self.native is not None:
             path, first, stop = self.native.snapshot(self.dp, self.count, frames)
-            records = [dict(start=None, end=None, observed_until=None, status='unaligned') for _ in range(self.count)]
-            for index in range(self.count):
-                if first[index] < 0:
-                    continue
-                begin, end = int(first[index]), int(stop[index])
-                active = end == frames and not self.closed
-                records[index] = dict(
-                    start=self.starts[begin],
-                    end=None if active else self.ends[end - 1],
-                    observed_until=self.ends[end - 1],
-                    status='active' if active else 'final' if self.closed else 'provisional',
-                )
+            records = self.native.module.word_spans(first, stop, self.starts, self.ends, self.closed)
             return records, path
         path = np.empty(frames, dtype=np.int32)
         if frames:
@@ -120,6 +109,11 @@ class OriginalScoreLattice:
         self.previous_tokens = {}
         self.previous_words = []
         self.fast_publish = os.environ.get('EASYMAGPIE_FAST_LATTICE_PUBLISH') == '1'
+        self.native_records = (
+            os.environ.get('EASYMAGPIE_NATIVE_LATTICE_RECORDS', '0') == '1'
+            and self.lattice.native is not None
+            and self.fast_publish
+        )
         self.record_signatures = {}
         self.force_token_refresh = True
         self.mapping_key = None
@@ -172,14 +166,19 @@ class OriginalScoreLattice:
         total = float(probabilities.sum() + blank)
         if not math.isclose(total, 1.0, abs_tol=2e-5):
             raise ValueError('Expected full-cache readout probabilities, not text-renormalized scores')
-        for probability, index in zip(probabilities / total, indices):
-            registration = decoder.registrations[int(index)]
-            token_index = int(registration['input_token_index'])
-            if token_index >= len(decoder.offsets) or token_index in decoder._unknown_offsets:
-                raise ValueError('Original-score lattice requires lossless offsets for every consumed text token')
-            found = owners[token_index]
-            for owner in found:
-                mass[owner] += probability / len(found)
+        if self.native_records:
+            from easymagpie_vllm_omni.lattice_native_records import pool_words
+
+            mass = pool_words(self, decoder, probabilities, indices, total, owners)
+        else:
+            for probability, index in zip(probabilities / total, indices):
+                registration = decoder.registrations[int(index)]
+                token_index = int(registration['input_token_index'])
+                if token_index >= len(decoder.offsets) or token_index in decoder._unknown_offsets:
+                    raise ValueError('Original-score lattice requires lossless offsets for every consumed text token')
+                found = owners[token_index]
+                for owner in found:
+                    mass[owner] += probability / len(found)
         seconds = decoder._codec_frame_seconds
         if count:
             with np.errstate(divide='ignore'):
@@ -244,6 +243,13 @@ class OriginalScoreLattice:
             frames.append(frame)
             if decoder.settings['retain_frame_history']:
                 decoder.frames.append(frame)
+        changed_inputs = {int(i) for i in changed}
+        if self.native_records:
+            from easymagpie_vllm_omni.lattice_native_records import characters
+
+            character_times = characters(decoder, changed_inputs)
+        else:
+            character_times = decoder._characters(changed_inputs)
         return dict(
             type='alignment.delta',
             schema_version=1,
@@ -252,7 +258,7 @@ class OriginalScoreLattice:
             frames=frames,
             events=[],
             token_timestamps=changed,
-            character_timestamps=decoder._characters({int(i) for i in changed}),
+            character_timestamps=character_times,
             words=words,
             decoder='lattice_original_scores',
             version=len(path),
@@ -267,6 +273,10 @@ class OriginalScoreLattice:
         )
 
     def _publish_tokens_incremental(self, decoder, spans, owners, now):
+        if self.native_records:
+            from easymagpie_vllm_omni.lattice_native_records import publish_tokens
+
+            return publish_tokens(self, decoder, spans, owners, now)
         # Only interval/status changes affect a token record. In particular,
         # observed_until is carried in the word row, never the token schema.
         tokens = dict(self.previous_tokens)

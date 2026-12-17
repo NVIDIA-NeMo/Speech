@@ -367,9 +367,12 @@ class EasyMagpieStreamingSpeechHandler(OmniStreamingSpeechHandler):
                 prompt=input_stream.inputs(),
                 request_id=request_id,
                 sampling_params_list=sampling_params_list,
-                # Stage 0 is marked final_output only to expose pacing deltas;
-                # completion must still be governed solely by stage-1 audio.
-                output_modalities=["audio"],
+                # Require both terminal streams before retiring AR state.
+                # Direct codec delivery may finish first; audio-only requests
+                # must also keep in-flight AR work alive until its terminal.
+                # Resumable text-segment stops aren't terminal stages in Omni.
+                # Audio remains the E2E stage and is delivered immediately.
+                output_modalities=["audio", "latent"],
             )
 
             async def observed_generator():

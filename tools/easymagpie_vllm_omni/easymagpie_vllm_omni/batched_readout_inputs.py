@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """One GPU preparation launch for a cohort's Q/K, text and phoneme metadata."""
+
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -120,11 +123,16 @@ def prepare_readout_inputs(entries, fusion_entries=None):
     if fused_evidence:
         row_width += 18
     rows, text, references = [], [], []
+    cached_channels = os.environ.get('EASYMAGPIE_READOUT_POINTER_CACHE', '0') == '1'
+    if cached_channels:
+        from easymagpie_vllm_omni.readout_metadata import channel_pointers
     largest_phonemes = largest_text = work = 1
-    qnums = tuple(q.numel() for q in entries[0][4])
+    qnums = tuple(q.numel() for q in entries[0][0].q)
     knums = tuple(k.size(1) * k.size(2) for k in entries[0][5])
     dtype = entries[0][4][0].dtype
-    for ordinal, (graph, index, offset, nt, queries, keys, same, text_update, copy_channels) in enumerate(entries):
+    for ordinal, entry in enumerate(entries):
+        graph, index, offset, nt, queries, keys, same, text_update, copy_channels = entry[:9]
+        query_start, key_length = entry[9:] if len(entry) == 11 else (0, keys[0].size(0))
         previous = getattr(index, 'last_stream', None)
         if previous is not None and previous.cuda_stream != stream.cuda_stream and previous.cuda_stream not in waited:
             stream.wait_stream(previous)
@@ -133,7 +141,7 @@ def prepare_readout_inputs(entries, fusion_entries=None):
         positions, count_pointer = _index_pointers(index, stream)
         cap = graph.phonemes.numel()
         start = offset if same else 0
-        count = keys[0].size(0) - offset if same else 0
+        count = key_length - offset if same else 0
         row = [
             static[0],
             positions,
@@ -151,9 +159,31 @@ def prepare_readout_inputs(entries, fusion_entries=None):
             len(text_update),
             row_width * len(entries) + len(text),
         ]
-        for layer, (q, k) in enumerate(zip(queries, keys)):
-            row.extend((q.data_ptr(), static[6 + layer], k.data_ptr(), static[6 + layers + layer]))
-            references.extend((q, k))
+        if cached_channels:
+            descriptors = channel_pointers(index, graph, queries, keys)
+            for layer, ((q, k), (query_pointer, query_stride, key_pointer)) in enumerate(
+                zip(zip(queries, keys), descriptors)
+            ):
+                row.extend(
+                    (
+                        query_pointer + query_start * query_stride,
+                        static[6 + layer],
+                        key_pointer,
+                        static[6 + layers + layer],
+                    )
+                )
+                references.extend((q, k))
+        else:
+            for layer, (q, k) in enumerate(zip(queries, keys)):
+                row.extend(
+                    (
+                        q.data_ptr() + query_start * q.stride(0) * q.element_size(),
+                        static[6 + layer],
+                        k.data_ptr(),
+                        static[6 + layers + layer],
+                    )
+                )
+                references.extend((q, k))
         references.append(index.last_flag)
         if fusion_entries is not None:
             fused_graph, out, *_ = fusion_entries[ordinal]
@@ -171,8 +201,11 @@ def prepare_readout_inputs(entries, fusion_entries=None):
         largest_phonemes = max(largest_phonemes, cap)
         largest_text = max(largest_text, len(text_update))
         work = max(work, max(qnums), count * max(knums))
+    recorded = set()
     for value in references:
-        value.record_stream(stream)
+        if id(value) not in recorded:
+            value.record_stream(stream)
+            recorded.add(id(value))
     table = torch.tensor(rows + text, dtype=torch.long, pin_memory=True).to(device, non_blocking=True)
     _prepare[(len(entries), triton.cdiv(work, 256))](
         table,

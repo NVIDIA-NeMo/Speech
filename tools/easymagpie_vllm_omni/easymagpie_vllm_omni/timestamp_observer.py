@@ -96,6 +96,11 @@ class V2TimestampObserver:
                 raise ValueError('The exported timestamp frame clock does not match the converted codec')
             self.codec_frame_seconds = seconds
         self.stacking = model.arch.frame_stacking_factor
+        self.chunk_head = (
+            self.fast_readout.device_step_graphs.fusion.chunked if self.fast_readout is not None else None
+        )
+        if self.chunk_head is not None and self.stacking != 1:
+            raise ValueError('Chunk timestamps currently require one codec frame per AR step')
         self._queries = []
         self._states: dict[str, _RequestState] = {}
         self.output_packets = []
@@ -256,8 +261,15 @@ class V2TimestampObserver:
                     stored[offset : offset + length].copy_(current[start : start + length])
                 state.key_length += length
         self.fast_readout.device_step_graphs.defer = True
-        readouts = {i: self._readout_query(q, include_blank=True) for i, q in active}
-        self.fast_readout.device_step_graphs.flush()
+        self._direct_readout_views = len(active) >= 4
+        steps = self.fast_readout.device_step_graphs
+        if steps.cohort_metadata and self._direct_readout_views:
+            steps.cohort_stream = torch.cuda.current_stream(self._key[0].device)
+        try:
+            readouts = {i: self._readout_query(q, include_blank=True) for i, q in active}
+            steps.flush()
+        finally:
+            steps.cohort_stream = None
         packets = []
         lattice_items = []
         indices = []
@@ -309,6 +321,9 @@ class V2TimestampObserver:
                 lattice_items.append((state.gpu_lattice, posterior, physical, state.gpu_owners))
                 indices.append(i)
             else:
+                if self.chunk_head is not None:
+                    packet = self.chunk_head.enqueue(request_id, packet, posterior)
+                    posterior = self.chunk_head.dummy
                 progress.append(packet)
                 progress_values.append(posterior)
                 progress_physical.append(physical)
@@ -352,6 +367,21 @@ class V2TimestampObserver:
         request_id, start, length, offset, *_ = query
         state = self._states[request_id]
         if self.fast_readout is not None:
+            values = None
+            if getattr(self, '_direct_readout_views', False) and length == 1 and not query[4]:
+                values = self.fast_readout.observe_existing_single(
+                    self._query,
+                    state.keys,
+                    start=start,
+                    key_length=state.key_length,
+                    offset=offset,
+                    text_positions=state.positions,
+                    language=state.language,
+                    cache=state.fast_cache,
+                    device_phonemes=state.device_phonemes,
+                )
+            if values is not None:
+                return values if include_blank else values[:-1]
             values = self.fast_readout.observe(
                 tuple(q[start : start + length] for q in self._query),
                 tuple(k[: state.key_length] for k in state.keys),
@@ -413,6 +443,8 @@ class V2TimestampObserver:
 
     def discard_requests(self, request_ids):
         """Release K history on completion, cancellation and generation-cap termination."""
+        if self.chunk_head is not None:
+            self.chunk_head.cancel(request_ids)
         for request_id in request_ids:
             state = self._states.pop(request_id, None)
             if state is not None:

@@ -1,6 +1,5 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
 """Opt-in compression level, preserving negotiated per-message-deflate settings."""
+
 import atexit
 import importlib
 import json
@@ -35,6 +34,9 @@ def _save():
 
 def install_ws_compression():
     global _registered
+    from easymagpie_vllm_omni.ws_compression_backend import install_fast_compression
+
+    install_fast_compression()
     if not (
         os.environ.get('EASYMAGPIE_WS_COMPRESSION_LEVEL_FILE') or os.environ.get('EASYMAGPIE_WS_COMPRESSION_LEVEL')
     ):

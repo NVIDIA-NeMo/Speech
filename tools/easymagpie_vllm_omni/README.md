@@ -15,12 +15,24 @@ Model definition and pipeline registration live in
 [`vllm_plugin_easymagpie_omni/`](vllm_plugin_easymagpie_omni/).
 Deployment knobs are in [`deploy/easymagpie.yaml`](deploy/easymagpie.yaml).
 
-### Fused timestamp serving on vLLM 0.35 / Omni 0.34
+### Default native serving: fused chunk head + CPU lattice
 
-For the fused GPU causal readout with original-score **CPU lattice**, use the
-[dedicated instructions and launcher](TIMESTAMPS.md#fused-gpu-readout-with-the-original-score-cpu-lattice).
-This path retains default WebSocket compression, zero audio lookahead and the
-6/6/8-frame codec chunks. The setup below documents the legacy 0.26 runtime.
+The default is the selected fast vLLM **0.35.0** / vLLM-Omni **0.34.0** approach:
+
+```bash
+python -m pip install -e ./tools/easymagpie_vllm_omni
+bash tools/easymagpie_vllm_omni/scripts/run_server.sh /path/to/converted_model 8091
+```
+
+This selects chunked causal timestamps, the foreground original-score CPU
+lattice, the retained codec/sampling optimizations and default WebSocket
+compression. Codec chunks stay **6/6/8**, with no additional audio lookahead.
+No fast-path environment flags are required. See the [configuration and
+fallbacks](TIMESTAMPS.md#default-serving-configuration) and
+[extraction details](CHUNK_TIMESTAMPS.md).
+
+The setup below documents the older 0.26 runtime; its launcher is now
+`scripts/run_server_legacy.sh`.
 
 ### Convert a checkpoint
 
@@ -308,7 +320,7 @@ token/frame and character/time dictionaries. See [TIMESTAMPS.md](TIMESTAMPS.md)
 for the opt-in deployment field, streaming response and clock conventions.
 
 ```bash
-bash ./scripts/run_server.sh ./converted_model 8091
+bash ./scripts/run_server_legacy.sh ./converted_model 8091
 ```
 
 This starts `vllm serve` with the EasyMagpie plugin on port 8091. Two serving

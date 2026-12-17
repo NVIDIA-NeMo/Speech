@@ -42,7 +42,7 @@ def pack_device_alignment_packet(packet, probabilities, *, include_blank=False):
     return torch.cat((device, probabilities.view(torch.uint8)))
 
 
-def decode_alignment_bytes(raw):
+def decode_alignment_bytes(raw, *, packet_callback=None):
     records, offset = [], 0
     while offset < len(raw):
         if len(raw) - offset < 4:
@@ -65,6 +65,8 @@ def decode_alignment_bytes(raw):
                 raise ValueError('Invalid binary alignment posterior length')
             envelope = json.loads(raw[start:values_start])
             packet = envelope['packet']
+            if packet_callback is not None:
+                packet_callback(packet)
             count = (end - values_start) // 4
             if packet.pop('_gpu_lattice_snapshot', False):
                 debug_words = packet.pop('_gpu_debug_posterior_words', None)

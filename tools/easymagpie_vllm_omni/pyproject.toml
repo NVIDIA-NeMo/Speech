@@ -11,7 +11,12 @@ dependencies = [
     # The heavy runtime deps (vllm, vllm-omni, torch) are provided by the
     # target vllm_omni_env. Treat this as "install into an already-bootstrapped
     # vllm_omni_env"; do not install into NeMo's nemo_virtual_environment.
+    "zlib-ng==1.1.0",
 ]
+
+[project.optional-dependencies]
+# Compatibility extra: the selected serving profile is installed by default.
+fast-inference = []
 
 [project.entry-points."vllm.general_plugins"]
 easymagpie_omni = "vllm_plugin_easymagpie_omni:register"
@@ -21,3 +26,12 @@ include = ["easymagpie_vllm_omni*", "vllm_plugin_easymagpie_omni*"]
 
 [tool.setuptools.package-data]
 easymagpie_vllm_omni = ["lattice_native.c"]
+
+[tool.setuptools.data-files]
+"share/easymagpie_vllm_omni/deploy" = [
+    "deploy/easymagpie_fused_timestamps.yaml",
+    "deploy/easymagpie_fused_no_timestamps.yaml",
+]
+
+[tool.pytest.ini_options]
+markers = ["unit: implementation tests without model weights"]

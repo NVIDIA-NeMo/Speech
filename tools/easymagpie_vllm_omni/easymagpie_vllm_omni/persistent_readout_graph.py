@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Persistent per-stream GPU history; cohort graph replay and batched posterior gather."""
+
 from __future__ import annotations
 
 import os
@@ -40,6 +41,8 @@ class PersistentReadoutStepGraphs:
         self.capture_supported = True
         self.retired = []
         self.pending_inputs = []
+        self.cohort_metadata = os.environ.get('EASYMAGPIE_COHORT_READOUT_METADATA', '0') == '1'
+        self.cohort_stream = None
 
     def release(self, cache):
         graph = getattr(cache, 'persistent_graph', None)
@@ -49,7 +52,7 @@ class PersistentReadoutStepGraphs:
 
     @torch.no_grad()
     def observe(self, queries, keys, offset, text_positions, phoneme_positions, language, cache, index):
-        stream = torch.cuda.current_stream(queries[0].device)
+        stream = self.cohort_stream or torch.cuda.current_stream(queries[0].device)
         previous_stream = getattr(index, 'last_stream', None)
         if previous_stream is not None and previous_stream.cuda_stream != stream.cuda_stream:
             stream.wait_stream(previous_stream)
@@ -61,7 +64,15 @@ class PersistentReadoutStepGraphs:
         if same:
             graph = previous
         else:
-            graph = self.free[key].pop() if self.free[key] else _Step(self.head, queries, keys, key[:3], language)
+            if self.free[key]:
+                graph = self.free[key].pop()
+            elif self.fusion.chunked is not None:
+                from easymagpie_vllm_omni.chunk_timestamp_head import GPU_CAPTURE_LOCK
+
+                with GPU_CAPTURE_LOCK:
+                    graph = _Step(self.head, queries, keys, key[:3], language)
+            else:
+                graph = _Step(self.head, queries, keys, key[:3], language)
             graph_stream = getattr(graph, 'last_consumer_stream', None)
             if graph_stream is not None and graph_stream.cuda_stream != stream.cuda_stream:
                 stream.wait_stream(graph_stream)
@@ -116,6 +127,75 @@ class PersistentReadoutStepGraphs:
             self.flush()
         return out
 
+    def observe_existing_single(
+        self, queries, keys, start, key_length, offset, text_positions, language, cache, index
+    ):
+        """Reuse a prepared stream without allocating six input tensor views.
+
+        Return None for initialization, resizing or unsupported layouts; the
+        caller then uses the original complete observe path. Sources retain
+        their original tensor ownership and are addressed with a row offset.
+        """
+        graph = getattr(cache, 'persistent_graph', None)
+        if graph is None or not text_positions or index.last_observed != offset or key_length != offset + 1:
+            return None
+        nt = len(text_positions)
+        np = index.upper_bound
+        key = (_capacity(key_length), _capacity(nt), _capacity(np), language, queries[0].dtype)
+        if cache.persistent_key != key:
+            return None
+        # Only immutable tuples owned by the observer are reusable. Their
+        # tensor buffers have fixed metadata; writes change values, not layout.
+        # Strong references prevent object identity recycling across requests.
+        marker = getattr(cache, 'validated_single_layout', None)
+        reusable = self.cohort_metadata and isinstance(queries, tuple) and isinstance(keys, tuple)
+        hit = reusable and marker is not None and marker[0] is queries and marker[1] is keys and marker[2] is graph
+        if not hit:
+            if queries[0].dtype not in (torch.bfloat16, torch.float16, torch.float32):
+                return None
+            if len(queries) != len(graph.q) or len(keys) != len(graph.k):
+                return None
+            if any(
+                q.dtype != queries[0].dtype
+                or q.device != graph.meta.device
+                or q.stride(1) != q.size(2)
+                or q.stride(2) != 1
+                or not 0 <= start < q.size(0)
+                for q in queries
+            ):
+                return None
+            if any(
+                k.dtype != queries[0].dtype
+                or k.device != graph.meta.device
+                or not k.is_contiguous()
+                or not offset < key_length <= k.size(0)
+                for k in keys
+            ):
+                return None
+            if reusable:
+                marker = (queries, keys, graph, min(q.size(0) for q in queries), min(k.size(0) for k in keys))
+                cache.validated_single_layout = marker
+        elif not 0 <= start < marker[3] or not offset < key_length <= marker[4]:
+            return None
+        stream = self.cohort_stream or torch.cuda.current_stream(graph.meta.device)
+        previous = getattr(graph, 'last_consumer_stream', None)
+        if previous is not None and previous.cuda_stream != stream.cuda_stream:
+            stream.wait_stream(previous)
+        text_update = []
+        if cache.graph_text_count != nt:
+            text_update = list(text_positions)
+            cache.graph_text_count = nt
+        self.pending_inputs.append(
+            (graph, index, offset, nt, queries, keys, True, text_update, True, start, key_length)
+        )
+        cache.routes = graph.routes
+        cache.history = graph.history
+        out = graph.history.new_empty(nt + 1)
+        self.pending.append((graph, out, nt, cache, np))
+        if not self.defer:
+            self.flush()
+        return out
+
     def flush(self):
         pending, self.pending = self.pending, []
         inputs, self.pending_inputs = self.pending_inputs, []
@@ -129,5 +209,10 @@ class PersistentReadoutStepGraphs:
             shared_table = prepare_readout_inputs(inputs, pending)
         if pending:
             self.fusion.run(pending, shared_table)
-            for graph, *_ in pending:
-                graph.last_consumer_stream = torch.cuda.current_stream(graph.meta.device)
+            if self.cohort_metadata:
+                stream = self.cohort_stream or torch.cuda.current_stream(pending[0][0].meta.device)
+                for graph, *_ in pending:
+                    graph.last_consumer_stream = stream
+            else:
+                for graph, *_ in pending:
+                    graph.last_consumer_stream = torch.cuda.current_stream(graph.meta.device)

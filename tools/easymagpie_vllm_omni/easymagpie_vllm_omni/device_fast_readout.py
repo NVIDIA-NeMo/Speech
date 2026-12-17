@@ -27,6 +27,26 @@ class DeviceAwareFastCausalReadout:
         self.device_step_graphs = PersistentReadoutStepGraphs(readout)
 
     @torch.no_grad()
+    def observe_existing_single(
+        self, queries, keys, *, start, key_length, offset, text_positions, language, cache, device_phonemes
+    ):
+        if (
+            device_phonemes is None
+            or cache.prepared is None
+            or cache.language != language
+            or cache.last_position != offset - 1
+        ):
+            return None
+        language_id = self.readout.language_index(language) if self.readout.use_language_conditioning else 0
+        result = self.device_step_graphs.observe_existing_single(
+            queries, keys, start, key_length, offset, text_positions, language_id, cache, device_phonemes
+        )
+        if result is not None:
+            cache.last_position = offset
+            cache.device_route_bound = True
+        return result
+
+    @torch.no_grad()
     def observe(
         self,
         queries,
@@ -152,6 +172,10 @@ class DeviceAwareFastCausalReadout:
                 (text[None] <= physical[:, None], torch.ones_like(physical[:, None], dtype=torch.bool)), -1
             )
             visible &= (dense.sum(0).sum(-1) > 0)[:, None]
+            if self.device_step_graphs.fusion.chunked is not None:
+                cache.history = dense[:, -receptive:] if receptive else dense[:, :0]
+                cache.last_position = offset + length - 1
+                return None
             values = self.fusion(dense, language_id, context_bias, visible)[receptive:]
             cache.history = dense[:, -receptive:] if receptive else dense[:, :0]
         else:

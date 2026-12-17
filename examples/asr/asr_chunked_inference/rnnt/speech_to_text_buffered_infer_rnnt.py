@@ -61,7 +61,6 @@ python speech_to_text_buffered_infer_rnnt.py \
 """
 import copy
 import glob
-import math
 import os
 from dataclasses import dataclass, field
 from typing import Optional
@@ -77,6 +76,7 @@ from nemo.collections.asr.parts.utils.streaming_utils import (
     BatchedFrameASRRNNT,
     BatchedFrameASRTDT,
     LongestCommonSubsequenceBatchedFrameASRRNNT,
+    buffered_rnnt_frame_counts,
 )
 from nemo.collections.asr.parts.utils.transcribe_utils import (
     compute_output_filename,
@@ -259,8 +259,9 @@ def main(cfg: TranscriptionConfig) -> TranscriptionConfig:
     total_buffer = cfg.total_buffer_in_secs
     chunk_len = float(cfg.chunk_len_in_secs)
 
-    tokens_per_chunk = math.ceil(chunk_len / model_stride_in_secs)
-    mid_delay = math.ceil((chunk_len + (total_buffer - chunk_len) / 2) / model_stride_in_secs)
+    tokens_per_chunk, mid_delay, lcs_delay = buffered_rnnt_frame_counts(
+        chunk_len, total_buffer, feature_stride, asr_model.encoder.subsampling_factor, model_cfg.sample_rate
+    )
     logging.info(f"tokens_per_chunk is {tokens_per_chunk}, mid_delay is {mid_delay}")
 
     if cfg.merge_algo == 'middle':
@@ -284,7 +285,7 @@ def main(cfg: TranscriptionConfig) -> TranscriptionConfig:
             alignment_basepath=cfg.lcs_alignment_dir,
         )
         # Set the LCS algorithm delay.
-        frame_asr.lcs_delay = math.floor(((total_buffer - chunk_len)) / model_stride_in_secs)
+        frame_asr.lcs_delay = lcs_delay
 
     elif cfg.merge_algo == 'tdt':
         frame_asr = BatchedFrameASRTDT(

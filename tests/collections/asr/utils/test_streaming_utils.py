@@ -23,6 +23,7 @@ from nemo.collections.asr.parts.preprocessing.features import ZERO_LEVEL_SPEC_DB
 from nemo.collections.asr.parts.utils import streaming_utils
 from nemo.collections.asr.parts.utils.streaming_utils import (
     CacheAwareStreamingAudioBuffer,
+    buffered_rnnt_frame_counts,
     samples_to_frames,
     seconds_to_samples,
     window_stride_to_samples,
@@ -204,3 +205,21 @@ class TestExactFrameCounts:
     def test_window_stride_of_partial_samples_raises(self, window_stride, sample_rate):
         with pytest.raises(ValueError, match="not a whole number of samples"):
             window_stride_to_samples(window_stride, sample_rate)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "chunk_len, total_buffer, expected_counts",
+        [
+            # 0.56 / 0.08 is 7.000000000000001 in floating point.
+            (0.56, 4.0, (7, 29, 43)),
+            # (2.8 - 0.24) / 0.08 is 31.999999999999996 in floating point.
+            (0.24, 2.8, (3, 19, 32)),
+            # The shipped defaults.
+            (1.6, 4.0, (20, 35, 30)),
+            # A partial frame rounds the chunk and the middle delay up and the LCS delay down.
+            (0.5, 2.0, (7, 16, 18)),
+        ],
+    )
+    def test_buffered_rnnt_frame_counts(self, chunk_len, total_buffer, expected_counts):
+        counts = buffered_rnnt_frame_counts(chunk_len, total_buffer, 0.01, self.SUBSAMPLING_FACTOR, self.SAMPLE_RATE)
+        assert counts == expected_counts

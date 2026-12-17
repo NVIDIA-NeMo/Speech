@@ -41,3 +41,25 @@ def test_disabled_longform_ignores_continuation_codec_options():
     rows = torch.tensor([[17, 17]])
     assert _replace_terminal_control(rows, config) is rows
     assert _prefix_skip_samples(config, None, [2], None) == [0]
+
+
+def test_previous_sentence_context_is_trimmed_across_chunks_per_request():
+    config = SimpleNamespace(longform=True, prefix_silence_frames=5, samples_per_frame=6)
+    # Request A has2 prior frames; B has10. Each request keeps its own absolute
+    # codec clock, independent of how chunks are batched or scheduled.
+    infos = [
+        {'meta': {'codec_left_context_frames': 7}},
+        {'meta': {'codec_left_context_frames': 15}},
+        {'meta': {'codec_left_context_frames': 99}},
+    ]
+    positions = torch.tensor([5, 6, 7, 13, 14, 15])
+    assert _prefix_skip_samples(config, positions, [3, 3], [(0, 3), (3, 6), (6, 6)], infos) == [12, 12]
+    assert _prefix_skip_samples(config, torch.tensor([7, 8]), [2], None, infos[:1]) == [0]
+
+
+def test_previous_current_context_rejects_negative_trim_metadata():
+    import pytest
+
+    config = SimpleNamespace(samples_per_frame=6)
+    with pytest.raises(ValueError, match='nonnegative integer'):
+        _prefix_skip_samples(config, torch.arange(2), [2], None, [{'meta': {'codec_left_context_frames': -1}}])

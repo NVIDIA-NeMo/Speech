@@ -75,6 +75,25 @@ The response is `application/x-ndjson`:
 
 The regular audio endpoint's default byte response is unchanged.
 
+For sentence continuation, the same endpoints accept `previous_text`,
+`previous_audio_tokens` (finalized predicted speech frames by codebooks), and
+`previous_phoneme_tokens` together in `extra_params`. Use an opt-in native
+continuation deployment and `codec_context: "previous_current"`. Omit history
+on the first request. `return_generation_state: true` adds one final
+`generation.state` event with this request's speech codes, actual predicted
+phonemes and stop reason; pass that state to the next request without waveform
+re-encoding. `/v1/audio/speech` also supports this NDJSON state option without
+timestamps. These options do not change its default binary response.
+
+The observer registers only current text positions after historical prefill,
+while retaining attention to historical keys in the posterior denominator.
+Current-sentence PCM and timestamps restart at zero. The codec's warmup and
+previous-sentence prefix, and the terminal speech EOS control event, do not
+advance that clock. The same rule applies to fused chunk timestamps. See the
+[continuation recipe](README.md#sentence-by-sentence-continuation-v2-opt-in).
+This state-return option is available through HTTP and direct Omni calls;
+the existing incremental WebSocket protocol is unchanged.
+
 ## Incremental WebSocket
 
 Use the existing `/v1/audio/speech/stream` protocol with

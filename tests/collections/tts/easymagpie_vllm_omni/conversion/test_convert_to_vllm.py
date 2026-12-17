@@ -334,7 +334,10 @@ def test_build_config_exports_multiturn_text_metadata(monkeypatch):
     assert config["forced_audio_user_speaking_end_id"] == 38
     assert "audio_input_token_id" not in config
     assert "max_audio_seconds" not in config
-    assert "codec_input_sample_rate" not in config
+    # Precomputed USER/history tokens still need their sample/frame clock even
+    # when serving omits the waveform encoder.
+    assert config["codec_input_sample_rate"] == converter.EasyMagpieOmniArch.codec_input_sample_rate
+    assert config["codec_samples_per_frame"] == converter.EasyMagpieOmniArch.codec_samples_per_frame
     assert "reference_speaker_encoder_n_layers" not in config
 
     with pytest.raises(ValueError, match="use_speaker_encoder=True"):

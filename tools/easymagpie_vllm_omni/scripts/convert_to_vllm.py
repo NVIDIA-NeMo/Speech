@@ -62,6 +62,7 @@ import logging
 import os
 import subprocess
 import sys
+import tarfile
 from math import prod
 from pathlib import Path
 
@@ -88,6 +89,7 @@ _TTS_PREFIXES = (
     "phoneme_embeddings.",
     "phoneme_final_proj.",
     "task_embedding.",
+    "eos_head.",
 )
 
 # The backbone token-embedding table is never consumed at runtime (the model
@@ -203,6 +205,13 @@ def parse_args():
         help="Batch size for pre-computing per-subword text embeddings.",
     )
     parser.add_argument("--device", default="cuda")
+    parser.add_argument(
+        "--eos-head-stopping",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable the checkpoint's trained EOS head; omitted preserves its native setting.",
+    )
+    parser.add_argument("--eos-head-threshold", type=float, default=None)
     return parser.parse_args()
 
 
@@ -414,6 +423,10 @@ def build_config(
     config["condition_on_user_speech"] = bool(cfg.get("condition_on_user_speech", False))
     config["use_user_speaking_token"] = bool(cfg.get("use_user_speaking_token", False))
     config["use_user_speaking_end_token"] = bool(cfg.get("use_user_speaking_end_token", False))
+    config["codec_input_sample_rate"] = int(getattr(model, 'sample_rate', EasyMagpieOmniArch.codec_input_sample_rate))
+    config["codec_samples_per_frame"] = int(
+        getattr(model, 'codec_model_samples_per_frame', EasyMagpieOmniArch.codec_samples_per_frame)
+    )
     config["codec_encoder_bundled"] = bundle_audio_encoders
     if bundle_audio_encoders:
         config["audio_input_token_id"] = 1
@@ -438,6 +451,14 @@ def build_config(
     config["num_audio_codebooks"] = int(model.num_audio_codebooks)
     config["codebook_size"] = int(model.codebook_size)
     config["frame_stacking_factor"] = int(model.frame_stacking_factor)
+    if bool(getattr(model, 'use_eos_head', cfg.get('use_eos_head', False))):
+        eos = dict(getattr(model, 'eos_head_config', None) or cfg.get('eos_head') or {})
+        config.update(
+            use_eos_head=True,
+            eos_head_hidden_dim=int(eos.get('hidden_dim', 128)),
+            eos_head_use_for_stopping=bool(eos.get('use_for_stopping', False)),
+            eos_head_threshold=float(eos.get('threshold', 0.5)),
+        )
 
     enable_phoneme_text_input = bool(getattr(model, "enable_phoneme_text_input", False))
     config["enable_phoneme_text_input"] = enable_phoneme_text_input
@@ -464,6 +485,8 @@ def build_config(
         # consumed by the in-engine phoneme stream (BOS seeding, EOS-stop, UNK).
         config["phoneme_bos_id"] = int(model.phoneme_tokenizer.bos_token_id)
         config["phoneme_eos_id"] = int(model.phoneme_tokenizer.eos_token_id)
+        pad_id = getattr(model.phoneme_tokenizer, 'pad_token_id', None)
+        config['phoneme_pad_id'] = None if pad_id is None else int(pad_id)
         unk_id = getattr(model.phoneme_tokenizer, "unk_token_id", None)
         if unk_id is not None:
             config["phoneme_unk_id"] = int(unk_id)
@@ -545,6 +568,30 @@ def export_attention_readout(model, outdir: str | Path) -> dict:
 def select_weights(state_dict: dict, hidden_dim: int, dtype: torch.dtype) -> dict:
     """Select + rename checkpoint weights into the vLLM ``load_weights`` layout."""
     weights: dict = {}
+    head = {name: value for name, value in state_dict.items() if name.startswith('eos_head.')}
+    if head:
+        expected = {
+            'eos_head.norm.weight',
+            'eos_head.norm.bias',
+            'eos_head.projection.0.weight',
+            'eos_head.projection.0.bias',
+            'eos_head.projection.2.weight',
+            'eos_head.projection.2.bias',
+        }
+        if set(head) != expected:
+            raise ValueError("The EOS head must export all six native tensors")
+        width = head['eos_head.projection.0.weight'].shape[0]
+        shapes = [(hidden_dim,), (hidden_dim,), (width, hidden_dim), (width,), (1, width), (1,)]
+        names = [
+            'eos_head.norm.weight',
+            'eos_head.norm.bias',
+            'eos_head.projection.0.weight',
+            'eos_head.projection.0.bias',
+            'eos_head.projection.2.weight',
+            'eos_head.projection.2.bias',
+        ]
+        if any(tuple(head[name].shape) != shape for name, shape in zip(names, shapes)):
+            raise ValueError("EOS-head tensor shapes do not match the causal backbone width")
 
     # Backbone: keep all ``decoder.*`` except the unused token-embedding table.
     for key, value in state_dict.items():
@@ -568,6 +615,32 @@ def select_weights(state_dict: dict, hidden_dim: int, dtype: torch.dtype) -> dic
             weights[key] = value.to(dtype) if value.is_floating_point() else value
 
     return weights
+
+
+def restore_checkpoint_eos_head(args) -> dict:
+    """Recover the six trained tensors if an older NeMo loader omits the head.
+
+    Only the explicitly supplied trusted checkpoint is read. Its original file
+    remains untouched, and no initialized/untrained replacement is exported.
+    """
+    if args.checkpoint_file:
+        checkpoint = torch.load(args.checkpoint_file, map_location='cpu', weights_only=False)
+    else:
+        with tarfile.open(args.nemo_file, 'r:*') as archive:
+            members = [
+                member
+                for member in archive.getmembers()
+                if member.isfile() and Path(member.name).name == 'model_weights.ckpt'
+            ]
+            if len(members) != 1:
+                raise ValueError("Expected exactly one model_weights.ckpt in the supplied NeMo archive")
+            with archive.extractfile(members[0]) as stream:
+                checkpoint = torch.load(stream, map_location='cpu', weights_only=False)
+    state = checkpoint.get('state_dict', checkpoint)
+    head = {name: value.detach().clone() for name, value in state.items() if name.startswith('eos_head.')}
+    if len(head) != 6:
+        raise ValueError("The source checkpoint does not contain six trained EOS-head tensors")
+    return head
 
 
 def resolve_codec_layout(model) -> tuple[int, list[int], int]:
@@ -776,9 +849,30 @@ def convert(args) -> None:
         max_audio_seconds=args.max_audio_seconds,
         codec_num_levels_per_group=num_levels_per_group,
     )
-    if args.bundle_audio_encoders:
+    if getattr(args, 'eos_head_stopping', None) is not None:
+        if args.eos_head_stopping and not config.get('use_eos_head', False):
+            raise ValueError("--eos-head-stopping requires a checkpoint with trained EOS-head weights")
+        config['eos_head_use_for_stopping'] = args.eos_head_stopping
+    if getattr(args, 'eos_head_threshold', None) is not None:
+        if not config.get('use_eos_head', False) or not 0.0 < args.eos_head_threshold < 1.0:
+            raise ValueError("EOS-head threshold requires a trained head and a value strictly between zero and one")
+        config['eos_head_threshold'] = args.eos_head_threshold
+    if config.get('use_eos_head', False):
+        # The head supplements the same native ANY-codebook fallback used by NeMo.
+        config['easymagpie_audio_eos_policy'] = 'any'
+    if args.bundle_audio_encoders or (config.get('condition_on_user_speech') and config.get('use_multiturn_dataset')):
         model._generate_codec_silence_buffer()
         config["codec_silence_codes"] = model._codec_sil_codes_buffer.detach().long().reshape(-1).cpu().tolist()
+        if config.get('condition_on_user_speech') and config.get('use_multiturn_dataset'):
+            samples = round(0.4 * model.sample_rate)
+            user, lengths = model._codec_helper.audio_to_codes(
+                torch.zeros(1, samples, device=model.device), torch.tensor([samples], device=model.device)
+            )
+            if model._codec_converter is not None:
+                user = model._codec_converter.convert_original_to_new(audio_tokens=user, audio_lens=lengths).long()
+            if int(lengths[0]) != 5:
+                raise ValueError("Native continuation requires exactly five codec frames for 0.4 seconds")
+            config['user_silence_codes'] = user[0, :, :5].transpose(0, 1).cpu().long().tolist()
     encoder_path = convert_codec_artifacts(
         args.codec_model_path,
         args.outdir,
@@ -817,9 +911,13 @@ def convert(args) -> None:
 
     # ── 3. weights ───────────────────────────────────────────────────────
     state_dict = model.state_dict()
+    if config.get('use_eos_head', False) and not any(name.startswith('eos_head.') for name in state_dict):
+        state_dict.update(restore_checkpoint_eos_head(args))
     if encoder_path is not None:
         append_reference_speaker_encoder_weights(encoder_path, state_dict)
     weights = select_weights(state_dict, hidden_dim, dtype)
+    if config.get('use_eos_head', False) and sum(name.startswith('eos_head.') for name in weights) != 6:
+        raise ValueError("Conversion must preserve all six trained EOS-head tensors")
     weights["text_embedding.weight"] = text_table.to(dtype)
 
     safetensors_path = os.path.join(args.outdir, "model.safetensors")

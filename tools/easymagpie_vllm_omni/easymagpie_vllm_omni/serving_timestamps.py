@@ -15,6 +15,7 @@ from easymagpie_vllm_omni.compat_latest import install_protocol_aliases
 install_protocol_aliases()
 
 from easymagpie_vllm_omni.audio_output import extract_audio_from_stage_output
+from easymagpie_vllm_omni.generation_state import GenerationStateCollector
 from easymagpie_vllm_omni.timestamps import StreamingAlignmentDecoder, unpack_alignment_packets
 from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -29,18 +30,28 @@ logger = logging.getLogger(__name__)
 
 async def create_aligned_speech(request: OpenAICreateSpeechRequest, raw_request: Request):
     """Stream PCM chunks and causal timestamp deltas; finish with complete timestamp dictionaries."""
+    return await create_generation_stream(request, raw_request, with_timestamps=True)
+
+
+async def create_generation_stream(request: OpenAICreateSpeechRequest, raw_request: Request, *, with_timestamps=False):
+    """Serve opt-in prediction state as NDJSON without changing binary speech responses."""
     service = raw_request.app.state.openai_serving_speech
     if service is None or getattr(service, '_tts_model_type', None) != 'easymagpie':
         return JSONResponse({'error': 'This endpoint requires an EasyMagpie V2 speech server'}, status_code=400)
     if request.speed not in (None, 1.0):
         return JSONResponse({'error': 'Attention timestamps require speed=1.0'}, status_code=400)
-    extra = dict(request.extra_params or {}, return_timestamps=True)
+    extra = dict(request.extra_params or {})
+    if with_timestamps:
+        extra['return_timestamps'] = True
+    with_timestamps = bool(extra.get('return_timestamps'))
+    return_state = bool(extra.get('return_generation_state'))
     # This frontend choice must never reach worker metadata or alter which
     # trained posterior channels are extracted (including the blank channel).
     decoder_override = extra.pop('alignment_decoder', None)
     if decoder_override not in (None, 'native', 'lattice_original_scores'):
         return JSONResponse({'error': 'alignment_decoder must be native or lattice_original_scores'}, status_code=400)
-    extra['_alignment_decoder'] = decoder_override
+    if decoder_override is not None:
+        extra['_alignment_decoder'] = decoder_override
     request = request.model_copy(update={'extra_params': extra, 'stream': True, 'response_format': 'pcm'})
     adapter = service._get_tts_adapter()
     error = adapter.validate(request)
@@ -55,13 +66,29 @@ async def create_aligned_speech(request: OpenAICreateSpeechRequest, raw_request:
     params[0].max_tokens = request.max_new_tokens or params[0].max_tokens
     for value in params:
         value.output_kind = RequestOutputKind.DELTA
-    prepared = await adapter.build(request, params, False)
-    alignment = StreamingAlignmentDecoder(
-        adapter._model_path(),
-        tokenizer=adapter._model_tokenizer(),
-        text=request.input,
-        decoder_override=decoder_override,
+    try:
+        prepared = await adapter.build(request, params, False)
+    except (TypeError, ValueError) as error:
+        return JSONResponse({'error': str(error)}, status_code=400)
+    alignment = (
+        StreamingAlignmentDecoder(
+            adapter._model_path(),
+            tokenizer=adapter._model_tokenizer(),
+            text=request.input,
+            decoder_override=decoder_override,
+        )
+        if with_timestamps
+        else None
     )
+    state = None
+    if return_state:
+        config = adapter._model_config()
+        state = GenerationStateCollector(
+            codebook_size=config['codebook_size'],
+            phoneme_eos_id=config.get('phoneme_eos_id'),
+            phoneme_bos_id=config.get('phoneme_bos_id'),
+            phoneme_pad_id=config.get('phoneme_pad_id'),
+        )
     request_id = 'speech-aligned-' + random_uuid()
 
     async def stream():
@@ -75,7 +102,7 @@ async def create_aligned_speech(request: OpenAICreateSpeechRequest, raw_request:
                     'type': 'speech.start',
                     'request_id': request_id,
                     'format': 'pcm_s16le',
-                    'timings_are_estimates': True,
+                    'timings_are_estimates': with_timestamps,
                 }
             )
             generator = service.engine_client.generate(
@@ -88,7 +115,9 @@ async def create_aligned_speech(request: OpenAICreateSpeechRequest, raw_request:
                 async for output in generator:
                     if await raw_request.is_disconnected():
                         return
-                    for packet in unpack_alignment_packets(output):
+                    if state is not None:
+                        state.update(output)
+                    for packet in unpack_alignment_packets(output) if alignment is not None else ():
                         delta = alignment.update(packet)
                         if delta is not None:
                             delta.setdefault('decoder', alignment.decoder)
@@ -115,15 +144,18 @@ async def create_aligned_speech(request: OpenAICreateSpeechRequest, raw_request:
                         }
                     )
                     total_samples += len(pcm) // 2
-            if not observed:
+            if alignment is not None and not observed:
                 raise RuntimeError('The V2 worker returned no attention observations')
-            if not total_samples:
+            if not total_samples and state is None:
                 raise RuntimeError('The V2 worker returned no audio samples')
-            result = alignment.finalize(total_samples / sample_rate if sample_rate else 0.0)
-            result.setdefault('decoder', alignment.decoder)
-            result.setdefault('lookahead_frames', 0)
-            result.update(request_id=request_id, audio_sample_rate=sample_rate, audio_samples=total_samples)
-            yield _line(result)
+            if alignment is not None:
+                result = alignment.finalize(total_samples / sample_rate if sample_rate else 0.0)
+                result.setdefault('decoder', alignment.decoder)
+                result.setdefault('lookahead_frames', 0)
+                result.update(request_id=request_id, audio_sample_rate=sample_rate, audio_samples=total_samples)
+                yield _line(result)
+            if state is not None:
+                yield _line(dict(state.finalize(request.input), request_id=request_id))
             yield _line(
                 {
                     'type': 'speech.done',

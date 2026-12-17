@@ -131,7 +131,30 @@ def _build_adapter_cls() -> type:
 
         def _arch(self) -> EasyMagpieOmniArch:
             if self._arch_cache is None:
-                self._arch_cache = EasyMagpieOmniArch.from_hf_config(SimpleNamespace(**self._model_config()))
+                config = dict(self._model_config())
+                client = getattr(self.ctx, 'engine_client', None)
+                live = getattr(getattr(client, 'model_config', None), 'hf_config', None)
+                if live is not None and hasattr(live, 'to_dict'):
+                    live_config = live.to_dict()
+                    if live_config.get('model_type') and live_config.get('model_type') == config.get('model_type'):
+                        config.update(live_config)
+                # The deployment intentionally enables continuation on Stage0
+                # without rewriting the converted checkpoint's regular config.
+                # Never use Stage1 codec overrides as talker capabilities.
+                stages = getattr(client, 'stage_configs', None) or []
+                if stages:
+                    stage = stages[0]
+                    args = (
+                        stage.get('engine_args', {})
+                        if isinstance(stage, dict)
+                        else getattr(stage, 'engine_args', None)
+                    )
+                    overrides = (
+                        args.get('hf_overrides') if isinstance(args, dict) else getattr(args, 'hf_overrides', None)
+                    )
+                    if isinstance(overrides, dict):
+                        config.update(overrides)
+                self._arch_cache = EasyMagpieOmniArch.from_hf_config(SimpleNamespace(**config))
             return self._arch_cache
 
         def _text_stream_metadata(self) -> tuple[int, int]:
@@ -153,6 +176,18 @@ def _build_adapter_cls() -> type:
             extra = request.extra_params
             if extra is not None and not isinstance(extra, dict):
                 return "extra_params must be a JSON object/dict"
+            continuation_error = _validate_continuation_options(extra or {})
+            if continuation_error:
+                return continuation_error
+            if (extra or {}).get('codec_context') == 'previous_current' and self._arch().frame_stacking_factor != 1:
+                return 'The previous_current codec window requires frame_stacking_factor=1'
+            if _has_continuation_history(extra or {}):
+                if request.ref_audio is not None:
+                    return 'Continuation history currently requires a known voice'
+                try:
+                    self._arch().require_native_history_prefill()
+                except (RuntimeError, ValueError) as error:
+                    return str(error)
             if extra and extra.get('return_timestamps'):
                 if not self.timestamps_enabled():
                     return 'Start the V2 server with hf_overrides.easymagpie_timestamps=true for timestamps'
@@ -210,11 +245,44 @@ def _build_adapter_cls() -> type:
                         raise ValueError('GPU lattice tokenizer IDs mismatch')
                     prompt['additional_information']['_gpu_lattice_mapping'] = mapping
 
+            for key in ('return_generation_state', 'codec_context', 'codec_previous_audio_tokens'):
+                if key in extra:
+                    prompt['additional_information'][key] = extra[key]
+
             ref_audio = request.ref_audio
             if ref_audio is None:
                 speaker_id = (request.voice or _DEFAULT_SPEAKER).strip()
                 prompt["prompt_token_ids"] = [0] * (self._prompt_len(speaker_id) + text_prefill_num)
                 prompt["additional_information"]["speaker_id"] = speaker_id
+                if (
+                    _has_continuation_history(extra)
+                    or extra.get('codec_context')
+                    or extra.get('return_generation_state')
+                ):
+                    from easymagpie_vllm_omni.longform import build_turn_prompt
+
+                    arch = self._arch()
+                    history_prompt = build_turn_prompt(
+                        request.input,
+                        arch=arch,
+                        speaker_id=speaker_id,
+                        conditioning_rows=self._prompt_len(speaker_id),
+                        previous_audio_tokens=extra.get('previous_audio_tokens'),
+                        previous_text=extra.get('previous_text'),
+                        previous_phoneme_tokens=extra.get('previous_phoneme_tokens'),
+                        temperature=float(extra.get('temperature', _DEFAULT_TEMPERATURE)),
+                        top_k=int(extra.get('top_k', _DEFAULT_TOP_K)),
+                        return_generation_state=extra.get('return_generation_state', False),
+                        codec_context=extra.get('codec_context'),
+                        codec_previous_audio_tokens=extra.get('codec_previous_audio_tokens'),
+                    )
+                    history_prompt['additional_information'].update(prompt['additional_information'])
+                    prompt = history_prompt
+                if extra.get('codec_context') == 'previous_current' and 'codec_previous_audio_tokens' not in extra:
+                    if _has_continuation_history(extra):
+                        prompt['additional_information']['codec_previous_audio_tokens'] = extra[
+                            'previous_audio_tokens'
+                        ]
                 return PreparedRequest(prompt=prompt, tts_params={}, model_type=MODEL_TYPE)
 
             arch = self._arch()
@@ -326,6 +394,27 @@ def _patch_streaming_handler() -> None:
     api_server.OmniStreamingSpeechHandler = EasyMagpieStreamingSpeechHandler
 
 
+def _patch_generation_state_handler() -> None:
+    """Keep ordinary binary audio responses; prediction-state requests use NDJSON."""
+    import importlib
+
+    serving = importlib.import_module(_SERVING_MODULE)
+    original = serving.OmniOpenAIServingSpeech.create_speech
+    if getattr(original, '_easymagpie_generation_state', False):
+        return
+
+    async def create_speech(self, request, raw_request=None, *args, **kwargs):
+        extra = request.extra_params or {}
+        if self._tts_model_type == MODEL_TYPE and extra.get('return_generation_state'):
+            from easymagpie_vllm_omni.serving_timestamps import create_generation_stream
+
+            return await create_generation_stream(request, raw_request)
+        return await original(self, request, raw_request, *args, **kwargs)
+
+    create_speech._easymagpie_generation_state = True
+    serving.OmniOpenAIServingSpeech.create_speech = create_speech
+
+
 def apply_serving_patches(force: bool = False) -> None:
     """Install speech support in the API-server process."""
     import sys
@@ -336,6 +425,7 @@ def apply_serving_patches(force: bool = False) -> None:
         _patch_detection()
         _register_adapter()
         _patch_streaming_handler()
+        _patch_generation_state_handler()
         from easymagpie_vllm_omni.serving_timestamps import register_alignment_endpoint
 
         register_alignment_endpoint()
@@ -345,3 +435,27 @@ def apply_serving_patches(force: bool = False) -> None:
         )
     except Exception:  # never let a serving-layer change break model/pipeline loading
         logger.exception("EasyMagpie: failed to install /v1/audio/speech serving support.")
+
+
+def _has_continuation_history(extra):
+    return any(key in extra for key in ('previous_text', 'previous_audio_tokens', 'previous_phoneme_tokens'))
+
+
+def _validate_continuation_options(extra):
+    mode = extra.get('continuation_history')
+    if mode not in (None, 'native_previous_turn'):
+        return "continuation_history must be native_previous_turn"
+    if mode is not None or _has_continuation_history(extra):
+        if not isinstance(extra.get('previous_text'), str) or not extra['previous_text'].strip():
+            return 'Continuation requires nonempty previous_text'
+        if not isinstance(extra.get('previous_audio_tokens'), list) or not extra['previous_audio_tokens']:
+            return 'Continuation requires nonempty previous_audio_tokens'
+        if not isinstance(extra.get('previous_phoneme_tokens'), list):
+            return 'Continuation requires previous_phoneme_tokens as an actual prediction list'
+    if 'return_generation_state' in extra and not isinstance(extra['return_generation_state'], bool):
+        return 'return_generation_state must be a boolean'
+    if extra.get('codec_context') not in (None, 'previous_current'):
+        return 'codec_context must be previous_current'
+    if 'codec_previous_audio_tokens' in extra and extra.get('codec_context') != 'previous_current':
+        return 'codec_previous_audio_tokens requires codec_context=previous_current'
+    return None

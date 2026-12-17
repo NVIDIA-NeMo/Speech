@@ -13,13 +13,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
+
 import pytest
 import torch
 from easymagpie_vllm_omni.codec.config import EasyMagpieCodecConfig
-from easymagpie_vllm_omni.codec.packed import CODEC_STATE_ELEMENTS, CodecStateLayer, PackedEasyMagpieCodec
+from easymagpie_vllm_omni.codec.packed import (
+    CODEC_STATE_ELEMENTS,
+    CodecStateLayer,
+    Mamba1AttentionMetadata,
+    PackedEasyMagpieCodec,
+)
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.forward_context import set_forward_context
-from vllm.v1.attention.backends.mamba1_attn import Mamba1AttentionMetadata
 
 
 def tiny_config() -> EasyMagpieCodecConfig:
@@ -39,8 +45,26 @@ def tiny_config() -> EasyMagpieCodecConfig:
     )
 
 
+def _metadata(**values):
+    # vLLM0.35 folded Mamba1 into BaseMamba and removed these optional prefix
+    # bookkeeping fields. Preserve real state-page inputs and only omit
+    # explicitly unused None fields when the actual constructor lacks them.
+    parameters = inspect.signature(Mamba1AttentionMetadata).parameters
+    for name in (
+        'num_computed_tokens_p',
+        'block_idx_last_scheduled_token',
+        'block_idx_first_scheduled_token_p',
+        'block_idx_last_computed_token',
+        'block_idx_last_scheduled_token_prev_step',
+    ):
+        if name not in parameters:
+            assert values.get(name) is None
+            values.pop(name, None)
+    return Mamba1AttentionMetadata(**values)
+
+
 def metadata(frames: int, *, has_initial: bool, device: torch.device | str = "cpu") -> Mamba1AttentionMetadata:
-    result = Mamba1AttentionMetadata(
+    result = _metadata(
         num_prefills=1,
         num_prefill_tokens=frames,
         num_decodes=0,
@@ -70,7 +94,7 @@ def decode_metadata(
     device: torch.device | str = "cpu",
 ) -> Mamba1AttentionMetadata:
     num_decodes = len(pages)
-    result = Mamba1AttentionMetadata(
+    result = _metadata(
         num_prefills=0,
         num_prefill_tokens=0,
         num_decodes=num_decodes,
@@ -94,7 +118,7 @@ def decode_metadata(
 
 
 def mixed_metadata(prefill_frames: int, *, device: torch.device | str = "cpu") -> Mamba1AttentionMetadata:
-    result = Mamba1AttentionMetadata(
+    result = _metadata(
         num_prefills=1,
         num_prefill_tokens=prefill_frames,
         num_decodes=1,

@@ -115,7 +115,7 @@ def talker2code2wav_token_only(
     from vllm_omni.inputs.data import OmniTokensPrompt
 
     code2wav_inputs: list = []
-    for talker_output in source_outputs:
+    for index, talker_output in enumerate(source_outputs):
         if not talker_output.finished:
             continue
         output = talker_output.outputs[0]
@@ -131,6 +131,10 @@ def talker2code2wav_token_only(
             num_frames = int(audio.shape[0]) if audio.ndim == 2 else 0
         else:
             num_frames = 0
+        info = _source_information(prompt, talker_output, index)
+        if num_frames and info.get('codec_context') == 'previous_current':
+            previous = info.get('codec_previous_audio_tokens', info.get('previous_audio_tokens'))
+            num_frames += 5 + (len(previous) if previous is not None else 0)
 
         code2wav_inputs.append(
             OmniTokensPrompt(
@@ -149,7 +153,7 @@ def talker2code2wav_full_payload(transfer_manager, multimodal_output, request, i
     ``is_finished`` is part of the transfer-adapter callback contract.
     """
     pooling_output = multimodal_output
-    del transfer_manager, is_finished
+    del is_finished
     rid = getattr(request, "request_id", "?")
     if not isinstance(pooling_output, dict):
         logger.warning(
@@ -190,9 +194,16 @@ def talker2code2wav_full_payload(transfer_manager, multimodal_output, request, i
     if seq_len > 0 and audio.ndim == 2 and int(audio.shape[0]) > seq_len:
         audio = audio[-seq_len:]
 
+    info = deserialize_additional_information(getattr(request, 'additional_information', None))
+    context_meta = {}
+    if info.get('codec_context') == 'previous_current':
+        prefix_frames, silence = _codec_prefix_config(transfer_manager)
+        prefix = _codec_context_prefix(transfer_manager, info, audio[0], prefix_frames, silence)
+        audio = torch.cat((torch.stack(prefix), audio.to(device='cpu', dtype=torch.long)), dim=0)
+        context_meta['codec_left_context_frames'] = len(prefix)
     return {
         "codes": {"audio": audio.to(device="cpu", dtype=torch.long).contiguous()},
-        "meta": {"finished": torch.tensor(True, dtype=torch.bool)},
+        "meta": {"finished": torch.tensor(True, dtype=torch.bool), **context_meta},
     }
 
 
@@ -363,15 +374,19 @@ def talker2code2wav_async_chunk(
             else:
                 frame_row = frame.detach().to(device="cpu", dtype=torch.long).reshape(-1).contiguous()
             prefix_frames, silence = _codec_prefix_config(transfer_manager)
-            if prefix_frames:
-                prefix_done = _persistent_state(transfer_manager, "_emp_codec_prefix_done")
-                if not prefix_done[request_id]:
-                    if silence.numel() != frame_row.numel():
-                        raise ValueError("codec silence codes do not match the generated codebook count")
-                    for _ in range(prefix_frames):
-                        frame_buffer[request_id].append(silence)
-                        transfer_manager.code_prompt_token_ids[request_id].append(silence)
-                    prefix_done[request_id] = 1
+            prefix_done = _persistent_state(transfer_manager, "_emp_codec_prefix_done")
+            if not prefix_done[request_id]:
+                if info is None:
+                    info = deserialize_additional_information(getattr(request, 'additional_information', None))
+                window = info.get('codec_context') == 'previous_current'
+                if prefix_frames or window:
+                    prefix = _codec_context_prefix(transfer_manager, info, frame_row, prefix_frames, silence)
+                    for row in prefix:
+                        frame_buffer[request_id].append(row)
+                        transfer_manager.code_prompt_token_ids[request_id].append(row)
+                    if window:
+                        _persistent_state(transfer_manager, '_emp_codec_context_frames')[request_id] = len(prefix)
+                prefix_done[request_id] = 1
             frame_buffer[request_id].append(frame_row)
             # Keep the framework buffer populated too (some connector bookkeeping
             # counts active requests by its non-empty per-request lists).
@@ -434,6 +449,9 @@ def talker2code2wav_async_chunk(
         prefix_done = getattr(transfer_manager, "_emp_codec_prefix_done", None)
         if prefix_done is not None:
             prefix_done.pop(request_id, None)
+        context_frames = getattr(transfer_manager, '_emp_codec_context_frames', None)
+        if context_frames is not None:
+            context_frames.pop(request_id, None)
 
     if length <= 0:
         if not true_finished:
@@ -482,6 +500,7 @@ def talker2code2wav_async_chunk(
     if drop > 0:
         del buffer[:drop]
         base_state[request_id] = new_end
+    codec_context_frames = getattr(transfer_manager, '_emp_codec_context_frames', {}).get(request_id)
     if true_finished:
         _cleanup()
 
@@ -491,6 +510,7 @@ def talker2code2wav_async_chunk(
             left_context_size=0,
             finished=torch.tensor(true_finished, dtype=torch.bool),
             codec_streaming=not reset_codec,
+            **({'codec_left_context_frames': codec_context_frames} if codec_context_frames is not None else {}),
         ),
     )
 
@@ -539,3 +559,43 @@ def _codec_prefix_config(transfer_manager):
             raise ValueError("codec warm-up requires a vector of valid silence codes")
     transfer_manager._emp_codec_prefix_cfg = (frames, silence)
     return frames, silence
+
+
+def _codec_context_prefix(transfer_manager, info, frame, prefix_frames, silence):
+    """Decode five silence frames and at most one previous finalized sentence."""
+    window = info.get('codec_context') == 'previous_current'
+    if window:
+        prefix_frames = 5
+        if silence is None:
+            config = getattr(getattr(transfer_manager, 'config', None), 'hf_config', None)
+            values = info.get('codec_silence_codes', getattr(config, 'codec_silence_codes', []))
+            silence = torch.as_tensor(values, dtype=torch.long)
+    if silence is None or silence.ndim != 1 or silence.numel() != frame.numel() or bool(silence.lt(0).any()):
+        raise ValueError('Codec context requires one valid silence code per generated codebook')
+    rows = [silence] * prefix_frames
+    if window:
+        previous = info.get('codec_previous_audio_tokens', info.get('previous_audio_tokens'))
+        if previous is not None:
+            previous = torch.as_tensor(previous)
+            if previous.ndim != 2 or previous.shape[1] != frame.numel():
+                raise ValueError('codec_previous_audio_tokens must be [frames, codebooks]')
+            if previous.dtype == torch.bool or previous.is_floating_point() or bool(previous.lt(0).any()):
+                raise ValueError('codec_previous_audio_tokens must contain finalized integer speech codes')
+            config = getattr(getattr(transfer_manager, 'config', None), 'hf_config', None)
+            vocabulary = getattr(config, 'codebook_size', None)
+            if vocabulary is not None and bool(previous.ge(vocabulary).any()):
+                raise ValueError('codec_previous_audio_tokens must exclude EOS and other control rows')
+            rows.extend(previous.to(device='cpu', dtype=torch.long).unbind(0))
+    return rows
+
+
+def _source_information(prompt, output, index):
+    source = prompt[index] if isinstance(prompt, (list, tuple)) else prompt
+    info = (
+        source.get('additional_information')
+        if isinstance(source, Mapping)
+        else getattr(source, 'additional_information', None)
+    )
+    if info is None:
+        info = getattr(output, 'additional_information', None)
+    return deserialize_additional_information(info)

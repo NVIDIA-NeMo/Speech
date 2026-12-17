@@ -447,6 +447,11 @@ class BasePipeline(PipelineInterface):
                 for size_in_secs in (self.left_padding_size, self.chunk_size, self.right_padding_size)
             )
         )
+        if context_samples.chunk <= 0:
+            raise ValueError(
+                f"chunk_size={self.chunk_size}s is {context_samples.chunk} samples at {self.sample_rate} Hz. "
+                "The chunk must hold at least one sample."
+            )
         for name, num_samples in (
             ("left_padding_size", context_samples.left),
             ("chunk_size", context_samples.chunk),

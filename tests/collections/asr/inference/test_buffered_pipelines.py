@@ -148,6 +148,31 @@ def test_requests_hold_the_whole_chunk_in_samples(decoding_type, stateful, chunk
     ]
 
 
+@pytest.mark.with_downloads
+@pytest.mark.unit
+@pytest.mark.parametrize("decoding_type, stateful", PIPELINES)
+@pytest.mark.parametrize("chunk_size", [0.00001, 0.0, -0.08])
+def test_a_chunk_of_no_samples_is_rejected(decoding_type, stateful, chunk_size):
+    # 0.00001 s is 0.16 samples at 16 kHz, which rounds to zero.
+    with pytest.raises(ValueError, match="at least one sample"):
+        _buffered_pipeline(
+            decoding_type, left_padding_size=5.6, chunk_size=chunk_size, right_padding_size=0.56, stateful=stateful
+        )
+
+
+@pytest.mark.with_downloads
+@pytest.mark.unit
+@pytest.mark.parametrize("decoding_type, stateful", PIPELINES)
+def test_left_and_right_contexts_of_zero_are_accepted(decoding_type, stateful):
+    pipeline = _buffered_pipeline(
+        decoding_type, left_padding_size=0.0, chunk_size=0.56, right_padding_size=0.0, stateful=stateful
+    )
+
+    frames = pipeline.context_frames
+    assert (frames.left, frames.chunk, frames.right) == (0, 7, 0)
+    assert pipeline.buffer_size_in_samples == 8960
+
+
 # Contexts that are whole frames of 1280 samples, but whose sum in seconds is just below a whole sample:
 # 0.08 + 0.56 + 0.72 s is 21759.99... samples, and 0.0 + 0.08 + 0.48 s is 8959.99... samples.
 RIGHT_PADDED_CASES = [

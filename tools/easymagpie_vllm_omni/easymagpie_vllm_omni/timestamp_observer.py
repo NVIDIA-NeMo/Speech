@@ -232,13 +232,27 @@ class V2TimestampObserver:
         if prefill:
             prefix_count = int(info.get('text_prefill_num', 0) or 0)
             first_text_position = int(info['_omni_prompt_len']) - prefix_count
+            if text_start_position is None:
+                text_start_position = update.get(
+                    'timestamp_current_text_start', info.get('timestamp_current_text_start')
+                )
             if text_start_position is not None:
                 first_text_position = int(text_start_position)
-                prefix_count = int(info['_omni_prompt_len']) - first_text_position
+                prefix_count = int(
+                    update.get(
+                        'timestamp_current_text_count',
+                        info.get('timestamp_current_text_count', int(info['_omni_prompt_len']) - first_text_position),
+                    )
+                )
+                if not 0 <= first_text_position <= first_text_position + prefix_count <= int(info['_omni_prompt_len']):
+                    raise ValueError('Current timestamp text rows must lie inside the request prefill')
                 prefix = tokens[:prefix_count] or info.get('prefill_text_tokens') or []
             else:
                 prefix = info.get('prefill_text_tokens') or tokens[:prefix_count]
-            for position in range(max(offset, first_text_position), offset + length):
+            # Historical text and neutral USER-tail rows remain causal keys,
+            # but only this response's consumed text is an alignment source.
+            prefix_end = min(offset + length, first_text_position + prefix_count)
+            for position in range(max(offset, first_text_position), prefix_end):
                 index = position - first_text_position
                 if index < len(prefix):
                     self._register_token(state, index, int(prefix[index]), position)
@@ -250,6 +264,9 @@ class V2TimestampObserver:
         queries, self._queries = self._queries, []
         self.output_packets = [torch.empty(0, dtype=torch.uint8) for _ in queries]
         active = [(i, q) for i, q in enumerate(queries) if q[-1]]
+        if self.readout is None:
+            self._finish_selected_head(active)
+            return
         from easymagpie_vllm_omni.batched_key_history import copy_key_history
 
         if not copy_key_history(active, self._states, self._key, self.max_len):
@@ -260,16 +277,19 @@ class V2TimestampObserver:
                 for stored, current in zip(state.keys, self._key):
                     stored[offset : offset + length].copy_(current[start : start + length])
                 state.key_length += length
-        self.fast_readout.device_step_graphs.defer = True
+        steps = self.fast_readout.device_step_graphs if self.fast_readout is not None else None
         self._direct_readout_views = len(active) >= 4
-        steps = self.fast_readout.device_step_graphs
-        if steps.cohort_metadata and self._direct_readout_views:
+        if steps is not None:
+            steps.defer = True
+        if steps is not None and steps.cohort_metadata and self._direct_readout_views:
             steps.cohort_stream = torch.cuda.current_stream(self._key[0].device)
         try:
             readouts = {i: self._readout_query(q, include_blank=True) for i, q in active}
-            steps.flush()
+            if steps is not None:
+                steps.flush()
         finally:
-            steps.cohort_stream = None
+            if steps is not None:
+                steps.cohort_stream = None
         packets = []
         lattice_items = []
         indices = []
@@ -363,6 +383,60 @@ class V2TimestampObserver:
             for i, packet in zip(progress_indices, packed):
                 self.output_packets[i] = packet
 
+    def _finish_selected_head(self, active):
+        """Preserve the passive selected-GQA-head path without a trained readout."""
+        for _, (request_id, start, length, offset, *_rest) in active:
+            state = self._states[request_id]
+            if offset + length > self.max_len:
+                raise ValueError('Timestamp key history exceeded max_model_len')
+            state.keys[offset : offset + length].copy_(self._key[start : start + length])
+            state.key_length += length
+        audio_queries = [(i, q) for i, q in active if not q[4] and q[5] >= self.model.speech_delay]
+        if not audio_queries:
+            return
+        indices = [q[1] + q[2] - 1 for _, q in audio_queries]
+        codes = self.model._out_codes[indices].detach().cpu().tolist()
+        for (packet_index, query), code_row in zip(audio_queries, codes, strict=True):
+            request_id, start, length, *_ = query
+            state = self._states[request_id]
+            eos = [
+                s
+                for s in range(self.stacking)
+                if any(
+                    code_row[c * self.stacking + s] == self.model.audio_eos_id
+                    for c in range(self.model.arch.num_audio_codebooks)
+                )
+            ]
+            valid = min(eos) if eos else self.stacking
+            q = self._query[start + length - 1].float().reshape(1, -1)
+            k = state.keys[: state.key_length].float()
+            logits = (q @ k.transpose(0, 1)).reshape(-1) * self.scaling
+            if state.positions_gpu is None:
+                state.positions_gpu = torch.tensor(state.positions, device=k.device, dtype=torch.long)
+            # Keep every historical causal key in the denominator. Only the
+            # current response's registered occurrences receive timestamps.
+            probabilities = torch.softmax(logits, dim=-1).nan_to_num(0.0).index_select(0, state.positions_gpu)
+            self.output_packets[packet_index] = pack_alignment_packet(
+                {
+                    'type': 'attention.observation',
+                    'sequence': state.sequence,
+                    'attention_block': self.block_index,
+                    'attention_head': self.head,
+                    'codec_frame_seconds': self.codec_frame_seconds,
+                    'codec_frame_start': state.codec_frames,
+                    'valid_codec_frames': valid,
+                    'registrations': state.pending_registrations,
+                    'token_indices': list(range(len(state.positions))),
+                    'probabilities': probabilities.cpu().tolist(),
+                    'audio_eos': bool(eos),
+                }
+            )
+            state.pending_registrations = []
+            state.sequence += 1
+            state.codec_frames += valid
+            if eos:
+                state.closed = True
+
     def _readout_query(self, query, include_blank=False):
         request_id, start, length, offset, *_ = query
         state = self._states[request_id]
@@ -447,7 +521,7 @@ class V2TimestampObserver:
             self.chunk_head.cancel(request_ids)
         for request_id in request_ids:
             state = self._states.pop(request_id, None)
-            if state is not None:
+            if state is not None and self.fast_readout is not None:
                 self.fast_readout.device_step_graphs.release(state.fast_cache)
 
     def _register_token(self, state, input_index, token_id, key_position):
@@ -489,9 +563,20 @@ class _RequestState:
 
 
 def patch_alignment_transport() -> None:
-    """Expose and drain the alignment tensor in vLLM-Omni 0.24 without accumulating old deltas."""
+    """Expose opt-in alignment/prediction deltas without accumulating old rows."""
     from vllm_omni.outputs import output_modality
     from vllm_omni.utils import mm_outputs
 
-    mm_outputs._CLIENT_MM_ROOT_KEYS = mm_outputs._CLIENT_MM_ROOT_KEYS | {'alignment'}
-    output_modality.DRAINABLE_MODALITIES.add('alignment')
+    keys = {
+        'alignment',
+        'generation_audio_codes',
+        'generation_audio_valid',
+        'generation_audio_eos',
+        'generation_phoneme_tokens',
+        'generation_phoneme_valid',
+        'generation_head_triggered',
+    }
+    mm_outputs._CLIENT_MM_ROOT_KEYS = mm_outputs._CLIENT_MM_ROOT_KEYS | keys
+    output_modality.DRAINABLE_MODALITIES.update(keys)
+    for key in keys - {'alignment'}:
+        output_modality.register_key_accumulation_strategy(key, output_modality.TensorAccumulationStrategy.CONCAT_DIM0)

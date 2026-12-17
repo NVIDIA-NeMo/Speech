@@ -15,6 +15,7 @@
 """EasyMagpieTTS architecture configuration for vLLM-Omni."""
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from math import prod
 from typing import Any
@@ -100,7 +101,15 @@ class EasyMagpieOmniArch:
     phoneme_bos_id: int | None = None
     phoneme_eos_id: int | None = None
     phoneme_unk_id: int | None = None
+    phoneme_pad_id: int | None = None
     phoneme_confidence_unk_threshold: float = 0.0
+
+    # Optional checkpoint-trained pointwise acoustic stop head. These defaults
+    # preserve artifacts/checkpoints that use only native acoustic EOS tokens.
+    use_eos_head: bool = False
+    eos_head_hidden_dim: int = 128
+    eos_head_use_for_stopping: bool = False
+    eos_head_threshold: float = 0.5
 
     # Number of task embeddings; zero disables task conditioning.
     num_task_embeddings: int = 0
@@ -118,11 +127,40 @@ class EasyMagpieOmniArch:
 
     longform: bool = False
     codec_silence_codes: list[int] = field(default_factory=list)
+    user_silence_codes: list[list[int]] = field(default_factory=list)
 
     extra: dict[str, Any] = field(default_factory=dict)
 
     def validate(self, *, text_vocab_size: int | None = None) -> None:
         """Reject architecture variants the current vLLM implementation cannot serve."""
+
+        if type(self.use_eos_head) is not bool or type(self.eos_head_use_for_stopping) is not bool:
+            raise ValueError("EOS-head enable/stopping options must be booleans")
+        if self.eos_head_use_for_stopping and not self.use_eos_head:
+            raise ValueError("eos_head_use_for_stopping requires use_eos_head")
+        if type(self.eos_head_hidden_dim) is not int or self.eos_head_hidden_dim < 1:
+            raise ValueError("eos_head_hidden_dim must be a positive integer")
+        if (
+            isinstance(self.eos_head_threshold, bool)
+            or not isinstance(self.eos_head_threshold, (int, float))
+            or not math.isfinite(self.eos_head_threshold)
+            or not 0.0 < self.eos_head_threshold < 1.0
+        ):
+            raise ValueError("eos_head_threshold must be strictly between zero and one")
+        if self.use_eos_head and (
+            self.acoustic_predictor_type != 'acoustic_codes_predictor' or self.frame_stacking_factor != 1
+        ):
+            raise ValueError("EOS-head inference requires the v2 acoustic predictor and frame stacking one")
+        if self.user_silence_codes and (
+            len(self.user_silence_codes) != 5
+            or any(len(row) != self.num_stacked_codebooks for row in self.user_silence_codes)
+            or any(
+                type(code) is not int or not 0 <= code < self.codebook_size
+                for row in self.user_silence_codes
+                for code in row
+            )
+        ):
+            raise ValueError("user_silence_codes must contain five complete model-domain codec frames")
 
         positive_fields = (
             "hidden_dim",
@@ -201,6 +239,10 @@ class EasyMagpieOmniArch:
                     raise ValueError(f"{name}={token_id} must be in [0, {self.phoneme_vocab_size})")
             if len(set(phoneme_ids.values())) != len(phoneme_ids):
                 raise ValueError("phoneme BOS, EOS, and UNK token ids must be distinct")
+            if self.phoneme_pad_id is not None and (
+                type(self.phoneme_pad_id) is not int or self.phoneme_pad_id >= self.phoneme_vocab_size
+            ):
+                raise ValueError("phoneme_pad_id must be an integer padding sentinel or phoneme vocabulary index")
         if not 0.0 <= self.phoneme_confidence_unk_threshold <= 1.0:
             raise ValueError("phoneme_confidence_unk_threshold must be in [0, 1]")
 
@@ -456,6 +498,7 @@ class EasyMagpieOmniArch:
             "acoustic_predictor_type",
             "longform",
             "codec_silence_codes",
+            "user_silence_codes",
             "use_codec_latent_audio_embedding",
             "codec_num_levels_per_group",
             "phoneme_stacking_factor",
@@ -480,7 +523,12 @@ class EasyMagpieOmniArch:
             "phoneme_bos_id",
             "phoneme_eos_id",
             "phoneme_unk_id",
+            "phoneme_pad_id",
             "phoneme_confidence_unk_threshold",
+            "use_eos_head",
+            "eos_head_hidden_dim",
+            "eos_head_use_for_stopping",
+            "eos_head_threshold",
             "num_task_embeddings",
             "local_transformer_n_layers",
             "local_transformer_n_heads",
@@ -518,6 +566,27 @@ class EasyMagpieOmniArch:
         self.require_user_audio_prefill()
         if not self.longform:
             raise RuntimeError("previous_audio requires longform=true in Stage-0 hf_overrides")
+
+    def require_native_history_prefill(self) -> None:
+        """Validate finalized-token continuation without requiring raw encoders."""
+        if not (
+            self.longform
+            and self.acoustic_predictor_type == 'acoustic_codes_predictor'
+            and self.frame_stacking_factor == self.phoneme_stacking_factor == 1
+            and self.streaming_speech_delay == 5
+            and self.streaming_phonemes_delay == 3
+            and self.use_multiturn_dataset
+            and self.condition_on_user_speech
+            and self.use_user_speaking_token
+            and self.use_user_speaking_end_token
+        ):
+            raise ValueError("Native history requires v2 single-frame multiturn conditioning with 5/3 delays")
+        if len(self.user_silence_codes) != 5 or any(
+            len(row) != self.num_stacked_codebooks
+            or any(type(code) is not int or not 0 <= code < self.codebook_size for code in row)
+            for row in self.user_silence_codes
+        ):
+            raise ValueError("Native history requires the exact five-frame encoding of 0.4s USER silence")
 
 
 EASYMAGPIE_SMALLMAMBA = EasyMagpieOmniArch()

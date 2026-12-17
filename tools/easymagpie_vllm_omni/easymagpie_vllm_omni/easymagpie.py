@@ -33,6 +33,7 @@ from easymagpie_vllm_omni.compat_latest import install_protocol_aliases
 install_protocol_aliases()
 
 import bisect
+import math
 import os
 from collections.abc import Callable, Iterable
 from typing import Any, Optional
@@ -283,6 +284,19 @@ class EasyMagpieTTSForConditionalGeneration(
             self.phoneme_unk_id = int(arch.resolved_phoneme_unk_id)
             self.phoneme_confidence_unk_threshold = float(arch.phoneme_confidence_unk_threshold)
 
+        self.eos_head = None
+        if arch.use_eos_head:
+            from easymagpie_vllm_omni.eos_head import EOSHead
+
+            default_device = torch.get_default_device()
+            devices = (
+                []
+                if default_device.type != 'cuda'
+                else [default_device.index if default_device.index is not None else torch.cuda.current_device()]
+            )
+            with torch.random.fork_rng(devices=devices):
+                self.eos_head = EOSHead(self.hidden_dim, arch.eos_head_hidden_dim)
+
         # ── Persistent, address-stable scratch buffers ─────────────────
         max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         dtype = vllm_config.model_config.dtype
@@ -293,6 +307,12 @@ class EasyMagpieTTSForConditionalGeneration(
         self._dec_text_mask = torch.zeros(max_num_tokens, dtype=torch.long)
         self._dec_audio_codes = torch.zeros(max_num_tokens, self.num_codebooks, dtype=torch.long)
         self._dec_audio_valid = torch.zeros(max_num_tokens, dtype=torch.long)
+        self._native_teacher_spans: dict[int, torch.Tensor] = {}
+        self._generation_state_ever_requested = False
+        self._generation_state_batch_requested = False
+        self._generation_state_rows = torch.zeros(max_num_tokens, dtype=torch.bool)
+        self._generation_phoneme_valid = torch.zeros(max_num_tokens, dtype=torch.bool)
+        self._generation_head_triggered = torch.zeros(max_num_tokens, dtype=torch.bool)
         if self.has_phoneme:
             self._dec_phoneme_tokens = torch.zeros(max_num_tokens, arch.phoneme_stacking_factor, dtype=torch.long)
             self._dec_phoneme_valid = torch.zeros(max_num_tokens, dtype=torch.long)
@@ -710,6 +730,8 @@ class EasyMagpieTTSForConditionalGeneration(
         # Reset per-token stop flags for this step (so prefill / warm-up rows stay
         # "continue"); decode positions get set below by :meth:`_flag_audio_eos`.
         self._token_stop[:num_tokens].zero_()
+        if getattr(self, '_generation_head_triggered', None) is not None:
+            self._generation_head_triggered[:num_tokens].zero_()
         logits_index = kwargs.get("logits_index")
 
         decode_idx, num_req, prefill_last_idx = self._get_query_dispatch()
@@ -732,6 +754,20 @@ class EasyMagpieTTSForConditionalGeneration(
             inputs_embeds=combined,
         )
 
+        history_conditions = {}
+        spans = getattr(self, '_native_teacher_spans', None)
+        if spans:
+            teacher = torch.full(
+                (num_tokens, self.num_codebooks),
+                self.arch.mask_token_id,
+                device=hidden_states.device,
+                dtype=torch.long,
+            )
+            for start, targets in spans.items():
+                teacher[start : start + len(targets)].copy_(targets)
+            spans.clear()
+            history_conditions['teacher_codes'] = teacher
+
         # v1's stateless local transformer only runs on decode rows. The v2
         # predictor owns global attention caches, so every backbone row must pass
         # through every predictor block; non-audio rows advance with MASK tokens.
@@ -739,7 +775,7 @@ class EasyMagpieTTSForConditionalGeneration(
             if decode_idx is not None and num_req == 0:
                 # Pure prefill: advance all global predictor caches without
                 # projecting/sampling logits that no request will consume.
-                self.code_predictor.advance(hidden_states, positions=positions)
+                self.code_predictor.advance(hidden_states, positions=positions, **history_conditions)
                 codes = None
             else:
                 predict = torch.zeros(num_tokens, dtype=torch.bool, device=hidden_states.device)
@@ -748,6 +784,12 @@ class EasyMagpieTTSForConditionalGeneration(
                 else:
                     valid = decode_idx[:num_req]
                     predict[valid] = self._dec_audio_valid[valid].bool()
+                if getattr(self, 'eos_head', None) is not None and self.arch.eos_head_use_for_stopping:
+                    threshold = self.arch.eos_head_threshold
+                    history_conditions['force_eos'] = (
+                        self.eos_head(hidden_states).float() >= math.log(threshold / (1.0 - threshold))
+                    ) & predict
+                    self._generation_head_triggered[:num_tokens].copy_(history_conditions['force_eos'])
                 codes = self.code_predictor.generate_codes(
                     hidden_states,
                     positions=positions,
@@ -757,6 +799,7 @@ class EasyMagpieTTSForConditionalGeneration(
                         if decode_idx is not None and getattr(self, '_query_dispatch_for_sampling', False)
                         else None
                     ),
+                    **history_conditions,
                 )
             if decode_idx is None:
                 assert codes is not None
@@ -792,6 +835,8 @@ class EasyMagpieTTSForConditionalGeneration(
         # first decode step. It does not need an acoustic-code prediction.
         if self.has_phoneme and prefill_last_idx is not None and prefill_last_idx.numel() > 0:
             self._predict_phonemes(hidden_states, prefill_last_idx)
+            if getattr(self, '_generation_phoneme_valid', None) is not None:
+                self._generation_phoneme_valid[prefill_last_idx] = self._generation_state_rows[prefill_last_idx]
 
         # Re-index _token_stop into _sample_stop.
         # this only happens for mixed/prefill, since for capture logits_index is None,
@@ -860,6 +905,10 @@ class EasyMagpieTTSForConditionalGeneration(
             replace = underconfident & (~eos_step)
             preds = torch.where(replace, torch.full_like(preds, self.phoneme_unk_id), preds)
 
+        if getattr(self, '_generation_phoneme_valid', None) is not None:
+            self._generation_phoneme_valid[idx] = (
+                self._dec_phoneme_valid[idx].bool() & self._generation_state_rows[idx]
+            )
         self._dec_phoneme_tokens[idx] = preds
         self._dec_phoneme_valid[idx] = 1
 
@@ -909,13 +958,44 @@ class EasyMagpieTTSForConditionalGeneration(
           dotted key, which CONCATenates across decode steps into the full
           acoustic sequence for the Stage-1 producer / async-chunk streamer
           (see :mod:`easymagpie_vllm_omni.stage_processors`).
+
+        Prediction-state tensors are optional per batch. In a mixed batch the
+        shared tensor schema includes them for every physical row, with false
+        validity for requests that did not opt in. Later ordinary-only batches
+        emit no prediction-state keys or their additional tensor copies.
         """
         if isinstance(model_outputs, OmniOutput):
+            self._generation_state_batch_requested = False
             return model_outputs
         hidden = model_outputs
         num_tokens = int(hidden.shape[0])
         audio_codes = self._out_codes[:num_tokens].clone()
         alignment = {}
+        # Preprocess accumulates this host flag across the current batch only.
+        # Keep output allocation outside graph replay and restore the ordinary
+        # response shape as soon as no request in the batch opts in.
+        generation_requested = getattr(self, '_generation_state_batch_requested', False)
+        self._generation_state_batch_requested = False
+        if generation_requested:
+            alignment.update(
+                generation_audio_codes=audio_codes.clone(),
+                generation_audio_valid=(
+                    self._dec_audio_valid[:num_tokens].bool() & self._generation_state_rows[:num_tokens]
+                ),
+                generation_audio_eos=(
+                    (audio_codes == self.audio_eos_id).any(dim=-1)
+                    & self._dec_audio_valid[:num_tokens].bool()
+                    & self._generation_state_rows[:num_tokens]
+                ),
+                generation_head_triggered=(
+                    self._generation_head_triggered[:num_tokens] & self._generation_state_rows[:num_tokens]
+                ),
+            )
+            if self.has_phoneme:
+                alignment.update(
+                    generation_phoneme_tokens=self._dec_phoneme_tokens[:num_tokens].clone(),
+                    generation_phoneme_valid=self._generation_phoneme_valid[:num_tokens].clone(),
+                )
         observer = getattr(self, '_timestamp_observer', None)
         if observer is not None:
             # vLLM-Omni invokes make_omni_output AFTER the original model
@@ -996,6 +1076,7 @@ class EasyMagpieTTSForConditionalGeneration(
             info_dict = dict(info_dict, _omni_is_prefill=False)
 
         start = int(info_dict.get('_easymagpie_batch_start', self._batch_slot_offset(input_ids, start)))
+        self._prepare_generation_state_rows(start, span_len, bool(info_dict.get('return_generation_state')))
         role = info_dict.get("cfg_role")
         query_info = getattr(self, "_cfg_query_info", None)
         if query_info is not None:
@@ -1020,7 +1101,10 @@ class EasyMagpieTTSForConditionalGeneration(
             self._dec_audio_valid[start:stop].zero_()
             if self.has_phoneme:
                 self._dec_phoneme_valid[start:stop].zero_()
-            result = self._preprocess_prefill(input_ids, input_embeds, span_len, device, info_dict)
+            if info_dict.get('continuation_history') == 'native_previous_turn':
+                result = self._preprocess_native_history(input_ids, start, span_len, device, info_dict)
+            else:
+                result = self._preprocess_prefill(input_ids, input_embeds, span_len, device, info_dict)
         else:
             result = self._preprocess_decode(input_ids, start, device, info_dict)
         if query_info is not None and role == "uncond":
@@ -1040,6 +1124,15 @@ class EasyMagpieTTSForConditionalGeneration(
             )
             observer.register_query(input_ids, info_dict, result[2], start, **readout_inputs)
         return result
+
+    def _prepare_generation_state_rows(self, start, span_len, requested):
+        """Register this batch's opt-in rows outside CUDA graph replay."""
+        if requested:
+            self._generation_state_ever_requested = True
+            self._generation_state_batch_requested = True
+        if getattr(self, '_generation_state_ever_requested', False):
+            self._generation_state_rows[start : start + span_len].fill_(requested)
+            self._generation_phoneme_valid[start : start + span_len].zero_()
 
     def create_omni_model_state(self, vllm_config, encoder_cache, device):
         """Use Omni's supported MRv2 factory rather than patching its runner."""
@@ -1101,6 +1194,8 @@ class EasyMagpieTTSForConditionalGeneration(
         offset = int(info_dict['_omni_num_computed_tokens'])
         values = dict(phoneme_positions=(), text_start_position=update.get('_timestamp_text_start_position'))
         readout = self._timestamp_observer.readout
+        if readout is None:
+            return values
         if not info_dict['_omni_is_prefill']:
             flag = info_dict.get('_timestamp_phoneme_content_gpu')
             if flag is None:
@@ -1166,6 +1261,15 @@ class EasyMagpieTTSForConditionalGeneration(
             text_token_start = info_dict.get("text_token_start")
             base_tokens = [] if int(text_token_start or 0) == 0 else text_tokens
             text_tokens, text_tokens_changed = _merge_streaming_text_chunk(base_tokens, incoming, text_token_start)
+
+        if info_dict.get('native_first_turn') and 'prefill_text_tokens' not in info_dict:
+            # Direct token prompts carry the complete text instead of the HTTP
+            # adapter's explicit prefix. These rows precede decode_offset=4,
+            # so omitting them would permanently skip the first target tokens.
+            info_dict = dict(
+                info_dict,
+                prefill_text_tokens=text_tokens[: int(info_dict.get('text_prefill_num', 0) or 0)],
+            )
 
         prompt_len = int(info_dict["_omni_prompt_len"])
         reference_prefilled = bool(info_dict.get("speaker_reference_prefilled", False))
@@ -2068,6 +2172,7 @@ class EasyMagpieTTSForConditionalGeneration(
         "phoneme_final_proj.": "phoneme_final_proj.",
         "text_embedding.": "text_embedding.",
         "task_embedding.": "task_embedding.",
+        "eos_head.": "eos_head.",
     }
 
     def _validate_audio_encoder_artifacts(self) -> None:
@@ -2116,6 +2221,8 @@ class EasyMagpieTTSForConditionalGeneration(
             if mapped is None:
                 # Unrelated checkpoint section (codec, speaker encoder, CAS, etc.).
                 continue
+            if mapped.startswith('eos_head.') and getattr(self, 'eos_head', None) is None:
+                raise RuntimeError("Checkpoint contains an EOS head but use_eos_head is disabled")
             if mapped.startswith("codec_encoder.") and self.codec_encoder is None:
                 continue
             if mapped.startswith("task_embedding.") and self.task_embedding is None:
@@ -2123,6 +2230,8 @@ class EasyMagpieTTSForConditionalGeneration(
                 continue
             target = own_params.get(mapped)
             if target is None:
+                if mapped.startswith('eos_head.'):
+                    raise RuntimeError(f"Unexpected EOS-head tensor: {name}")
                 logger.warning("EasyMagpieTTS: no parameter for checkpoint key %s -> %s", name, mapped)
                 continue
             # The local-transformer FFN ships as kernel-1 ``Conv1d`` weights
@@ -2138,6 +2247,11 @@ class EasyMagpieTTSForConditionalGeneration(
             with torch.no_grad():
                 target.data.copy_(tensor.to(target.dtype))
             loaded.add(mapped)
+
+        if getattr(self, 'eos_head', None) is not None:
+            expected = {'eos_head.' + name for name, _ in self.eos_head.named_parameters()}
+            if not expected <= loaded:
+                raise RuntimeError(f"Missing trained EOS-head tensors: {sorted(expected - loaded)}")
 
         # ``NemotronHModel.load_weights`` (the inner model) does *not* apply the
         # HF->vLLM renaming that lives on the ``NemotronHForCausalLM`` wrapper, so
@@ -2177,6 +2291,32 @@ class EasyMagpieTTSForConditionalGeneration(
             warm_query_dispatch(next(self.parameters()).device, self.vllm_config.scheduler_config.max_num_seqs)
         logger.info("Loaded %d weights for EasyMagpieTTSForConditionalGeneration", len(loaded))
         return loaded
+
+    def _preprocess_native_history(self, input_ids, start, span_len, device, info):
+        from easymagpie_vllm_omni.native_history import build_native_history_prefill
+
+        if not info.get('speaker_id'):
+            raise ValueError("Native previous-turn continuation requires a fixed speaker_id")
+        self._maybe_set_code_sampling_params(info)
+        conditioning = self._build_prefill_embeds(device, info, include_text_prefill=False)
+        rows, targets, current_start, text_tokens = build_native_history_prefill(self, conditioning, info)
+        offset = int(info['_omni_num_computed_tokens'])
+        if len(rows) != int(info['_omni_prompt_len']) or offset + span_len > len(rows):
+            raise ValueError("Native history prompt must reserve conditioning + N speech frames + 10 rows")
+        if int(info.get('timestamp_current_text_start', current_start)) != current_start:
+            raise ValueError("Timestamp current-text start does not match native history packing")
+        self._native_teacher_spans[start] = targets[offset : offset + span_len]
+        update = dict(
+            decode_offset=4,
+            text_tokens=text_tokens,
+            user_audio_prefilled=True,
+            phoneme_ended=False,
+            last_phoneme_token=None,
+            timestamp_current_text_start=current_start,
+            timestamp_current_text_count=4,
+            _timestamp_text_start_position=current_start,
+        )
+        return torch.full_like(input_ids, _DUMMY_TOKEN_ID), rows[offset : offset + span_len], update
 
     def _build_previous_audio_rows(self, codes: torch.Tensor) -> torch.Tensor:
         """Reconstruct native assistant history, excluding only its decoded EOS tail."""

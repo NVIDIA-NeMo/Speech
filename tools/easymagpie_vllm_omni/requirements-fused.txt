@@ -1,0 +1,8 @@
+flashinfer-python==0.7.6.post1
+PyYAML==6.0.5
+safetensors==0.8.0
+soundfile==0.14.0
+# Current serving profile. Do not apply the legacy 0.26 runtime patches here.
+vllm==0.35.0
+vllm-omni==0.34.0
+zlib-ng==1.1.0

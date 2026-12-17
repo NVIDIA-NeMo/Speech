@@ -109,3 +109,19 @@ def test_payload_codes_trim_terminal_chunk_on_host_without_gpu_reads():
     assert frame_counts == [2, 3]
     assert valid_samples == [12, 12]
     assert codes.shape == (5, 16)
+
+
+def test_previous_current_window_does_not_render_terminal_eos_as_extra_silence():
+    model = _fake_model()
+    model.config.longform = True
+    model.config.include_terminal_eos_frame = True
+    model.config.silence_codes = [0] * 16
+    info = _payload(4)
+    info['codes']['audio'][-1].fill_(1025)
+    info['meta'] = {'codec_left_context_frames': 2}
+    codes, frames, valid = EasyMagpieCodecForConditionalGeneration._payload_codes(
+        model, [info], torch.device('cpu'), None
+    )
+    assert frames == [4]
+    assert valid == [18]
+    assert codes[-1].tolist() == [1025] * 16

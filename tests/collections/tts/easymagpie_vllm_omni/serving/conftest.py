@@ -36,6 +36,13 @@ SCRIPTS_DIR = EASYMAGPIE_ROOT / "scripts"
 sys.path.insert(0, str(EASYMAGPIE_ROOT))
 sys.path.insert(0, str(SCRIPTS_DIR))
 
+if _HAS_SERVING_DEPENDENCIES:
+    # A GPU test may import Omni before loading a model/plugin. Match the
+    # supported CLI's bootstrap order, including allocator callback aliases.
+    from easymagpie_vllm_omni.compat_latest import install_protocol_aliases
+
+    install_protocol_aliases()
+
 # Equal dimensions exercise the identity projection path.
 _DEFAULT_ARCH: dict = dict(
     hidden_dim=64,

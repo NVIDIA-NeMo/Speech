@@ -82,6 +82,64 @@ def test_codec_silence_prefix_is_inserted_once_and_released_at_request_end():
     assert request.external_req_id not in manager._emp_codec_prefix_done
 
 
+def test_previous_current_codec_window_contains_only_one_previous_sentence():
+    manager = _manager()
+    manager.config.hf_config.streaming_speech_delay = 0
+    manager.config.hf_config.codebook_size = 1024
+    manager.config.hf_config.codec_silence_codes = [9, 9]
+    manager.connector.config['extra']['codec_chunk_frames'] = 3
+    request = _Request()
+    request.additional_information = {
+        'codec_context': 'previous_current',
+        'codec_previous_audio_tokens': [[1, 2], [3, 4]],
+    }
+    payloads = [talker2code2wav_async_chunk(manager, _output(value), request) for value in [5, 6, 7]]
+    request.finished = True
+    request.resumable = False
+    payloads.append(talker2code2wav_async_chunk(manager, None, request, is_finished=True))
+    payloads = [payload for payload in payloads if payload is not None]
+    assert torch.cat([payload.codes.audio for payload in payloads]).tolist() == (
+        [[9, 9]] * 5 + [[1, 2], [3, 4], [5, 105], [6, 106], [7, 107]]
+    )
+    assert all(payload.meta.codec_left_context_frames == 7 for payload in payloads)
+    assert all(payload.meta.left_context_size == 0 for payload in payloads)
+    assert request.external_req_id not in manager._emp_codec_context_frames
+
+
+def test_previous_current_codec_context_rejects_eos_in_finalized_history():
+    manager = _manager()
+    manager.config.hf_config.streaming_speech_delay = 0
+    manager.config.hf_config.codebook_size = 16
+    manager.config.hf_config.codec_silence_codes = [9, 9]
+    request = _Request()
+    request.additional_information = {
+        'codec_context': 'previous_current',
+        'codec_previous_audio_tokens': [[1, 2], [17, 17]],
+    }
+    with pytest.raises(ValueError, match='exclude EOS'):
+        talker2code2wav_async_chunk(manager, _output(5), request)
+
+
+def test_sync_codec_window_payload_and_scheduled_placeholders_agree():
+    from easymagpie_vllm_omni.stage_processors import talker2code2wav_full_payload, talker2code2wav_token_only
+
+    manager = _manager()
+    manager.config.hf_config.codec_silence_codes = [9, 9]
+    manager.config.hf_config.codebook_size = 1024
+    info = {'codec_context': 'previous_current', 'codec_previous_audio_tokens': [[1, 2], [3, 4]]}
+    audio = torch.tensor([[5, 6], [7, 8], [1025, 1025]])
+    output = SimpleNamespace(
+        finished=True,
+        outputs=[SimpleNamespace(multimodal_output={'audio_codes': audio}, cumulative_token_ids=[])],
+    )
+    prompt = talker2code2wav_token_only([output], {'additional_information': info})[0]
+    request = SimpleNamespace(additional_information=info, output_token_ids=[])
+    payload = talker2code2wav_full_payload(manager, {'codes.audio': audio}, request)
+    assert len(prompt['prompt_token_ids']) == len(payload['codes']['audio']) == 10
+    assert payload['codes']['audio'].tolist() == [[9, 9]] * 5 + [[1, 2], [3, 4]] + audio.tolist()
+    assert payload['meta']['codec_left_context_frames'] == 7
+
+
 def test_async_codec_state_stays_continuous_across_resumable_segments():
     manager = _manager()
     request = _Request()
@@ -92,7 +150,9 @@ def test_async_codec_state_stays_continuous_across_resumable_segments():
     request.output_token_ids = [0, 0]
     request.finished = True
     warmup_flush = talker2code2wav_async_chunk(manager, _output(2), request, is_finished=True)
-    assert warmup_flush.codes.audio.numel() == 0
+    # A resumable boundary with no speech must leave the codec waiting for the
+    # next text segment; only true request completion sends an empty terminal.
+    assert warmup_flush is None
     manager.code_prompt_token_ids.pop(request.external_req_id, None)
 
     # The framework buffer is reset per segment, but the processor's request

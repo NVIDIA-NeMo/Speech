@@ -20,6 +20,9 @@ Deployment knobs are in [`deploy/easymagpie.yaml`](deploy/easymagpie.yaml).
 The default is the selected fast vLLM **0.35.0** / vLLM-Omni **0.34.0** approach:
 
 ```bash
+python3.12 -m venv .venv-vllm035
+source .venv-vllm035/bin/activate
+python -m pip install -r tools/easymagpie_vllm_omni/requirements-fused.txt
 python -m pip install -e ./tools/easymagpie_vllm_omni
 bash tools/easymagpie_vllm_omni/scripts/run_server.sh /path/to/converted_model 8091
 ```
@@ -33,6 +36,9 @@ fallbacks](TIMESTAMPS.md#default-serving-configuration) and
 
 The setup below documents the older 0.26 runtime; its launcher is now
 `scripts/run_server_legacy.sh`.
+Keep serving in its own environment. The current release-pair compatibility
+bridge runs before spawned-worker imports through the standard launcher and
+sentence CLI; the legacy runtime patch installer is not used for this profile.
 
 ### Convert a checkpoint
 
@@ -139,101 +145,121 @@ inspect the generated speech before proceeding to continuation changes.
 
 ### Sentence-by-sentence continuation (v2, opt-in)
 
-Export a v2 checkpoint with `--bundle-audio-encoders` and a fixed named speaker,
-then create a separate continuation deployment:
+Use vLLM **0.35.0** with vLLM-Omni **0.34.0** for the current fused serving
+configuration. Export a v2 multiturn checkpoint and a fixed named speaker using
+the existing converter. An EOS-head checkpoint exports its six head tensors
+strictly; `--eos-head-stopping --eos-head-threshold 0.5` selects head-enabled
+stopping. Other exports retain their checkpoint defaults. Generated-code
+continuation does not require bundled audio encoders.
+
+Create a separate continuation deployment; the base file and converted model
+remain unchanged:
 
 ```bash
 python tools/easymagpie_vllm_omni/scripts/prepare_longform_deployment.py \
   --model /path/to/converted_model \
-  --base-config tools/easymagpie_vllm_omni/deploy/easymagpie_baseline.yaml \
-  --out /path/to/longform.yaml
+  --base-config tools/easymagpie_vllm_omni/deploy/easymagpie_fused_timestamps.yaml \
+  --history-mode predicted --cfg-scale 1 --out /path/to/longform.yaml
 python tools/easymagpie_vllm_omni/scripts/synthesize_longform.py \
   --model /path/to/converted_model --deploy-config /path/to/longform.yaml \
-  --text-file /path/to/text.txt --speaker-id megan --language en \
+  --text-file /path/to/text.txt --speaker-id megan --language en --timestamps \
   --out /path/to/longform_outputs
 ```
 
-`build_longform_prompt` accepts separate `user_audio` and `previous_audio`
-parameters. User audio is exactly 0.4 seconds of silence. Each subsequent
-request receives only the preceding sentence's generated waveform as
-`previous_audio`; it is encoded into assistant audio embeddings, independently
-of the fixed speaker reference. The prompt explicitly labels audio roles with
-`mm_processor_kwargs={"audio_roles": ["previous", "user"]}` (only `"user"`
-on the first sentence). The processor and model require
-`hf_overrides.longform=true` for this new role; ordinary requests
-retain their existing behavior.
+The default `predicted` history mode uses one preceding sentence. The first
+request follows ordinary known-speaker inference, with no USER audio. Later
+requests prefill the preceding AGENT's text, actual predicted phonemes and
+finalized speech codes, followed by the native 0.4-second silent USER boundary
+and current text. The converter encodes that exact silence separately. Each
+sentence gets fresh LM and acoustic-predictor caches, `[EN]` (or the selected
+language), and the same named speaker embedding.
 
-Alternatively, pass `previous_audio_tokens` to `build_longform_prompt` instead
-of `previous_audio`. It accepts integer, time-major `[frames, codebooks]` codec
-indices, with an optional final all-codebook EOS row. Pass the generated speech
-frames only, excluding the five codec warm-up frames. This bypasses waveform
-re-encoding; the model embeds the codec indices through its existing audio
-embedder and reconstructs the same assistant-history prefix. The helper reserves
-the corresponding prompt rows and supplies the tokens in
-`additional_information.previous_audio_tokens`. Supplying both forms is rejected.
-The language, fixed speaker and 0.4-second silent user input are required for
-either form. The sentence runner uses waveform history by default.
+The existing `build_longform_prompt` API, also named `build_turn_prompt`, takes
+three optional history parameters together:
 
-Longform reuses `pipeline: easymagpie`, its existing model, worker, multimodal
-processor, acoustic predictor and codec. The `longform` parameter defaults to
-false. Enabling it selects native continuation prefill and history conditioning
-inside those same implementations; requests on regular deployments retain their
-existing behavior. No parallel longform model or pipeline is registered.
-The launcher sets
-`EASYMAGPIE_ENABLE_LONGFORM=1` before registering the plugin or creating engines.
-Custom direct-API clients must set that variable before importing vLLM and
-registering the plugin, and use the generated longform deployment. Use
-`EasyMagpieOmniArch` from `config` when building prompts directly.
-Run this deployment in its own process: acoustic CFG requires upstream process-wide
-scheduler hooks. Regular deployments leave the variable unset and continue
-using `pipeline: easymagpie`, their original workers, and their existing model
-and codec defaults. Neither converted model files nor base deployment files
-are modified by the longform deployment generator.
+```python
+prompt = build_turn_prompt(
+    text, arch=arch, speaker_id='megan', conditioning_rows=conditioning_rows,
+    previous_text=previous['text'],
+    previous_audio_tokens=previous['audio_codes'],
+    previous_phoneme_tokens=previous['phoneme_tokens'],
+    language='en', temperature=0.7, top_k=80,
+    return_generation_state=True, codec_context='previous_current',
+)
+```
 
-The runner splits only at sentence endings, preserves commas, includes the
-language tag, and uses a fresh request ID and empty model caches each turn.
-`longform=true` matches the native v2 blank prefix and
-raw-user edge-frame crop. Four target warmup rows are prefetched; the fifth
-runs autoregressively with the first predicted phoneme. That non-speech step
-is discarded by the sender, while every generated speech frame is retained.
-Previous-audio embeddings reconstruct the native audio-only turn prefix,
-including its user-speaking boundary; the previous decoded EOS tail is excluded
-only from history, without trimming the output waveform.
-Raw audio items are encoded independently at their own lengths. The codec's
-noncausal replicate padding makes a short user-silence clip's tokens depend on
-batch padding when it is encoded together with a longer previous sentence.
-The opt-in deployment uses native CFG 2.5, with synchronized conditional and
-unconditional requests and guidance applied at every acoustic-code head. Both
-histories receive the same sampled codes; phonemes come from the conditional
-backbone. The unconditional history drops the reference, target text, phonemes,
-and user waveform while retaining audio inputs. Set `--cfg-scale 1` on the
-deployment generator for an unguided comparison. Ordinary single-turn requests
-retain their existing unguided behavior.
+Omit the three history arguments for the first request. Speech codes are
+integer `[frames, codebooks]` model-domain values, with warmup and EOS already
+excluded. They are reused exactly, without another token trim or codec-vocabulary
+conversion. Historical EOS is added after all speech frames when constructing
+the training-compatible prefill. The acoustic predictor is teacher-forced with
+the same history. Do not decode and re-encode generated audio, or replace the
+actual predicted phonemes with a phonemizer's output.
 
-The deployment uses strict-majority EOS: more than half the codebooks
-ends the sentence; minority EOS frames are redrawn with EOS forbidden. It uses
-eager Stage-0 execution for this retry path. The codec decodes five native
-silence-code warmup frames per request and excludes only that decoded prefix;
-the final EOS frame is decoded as native silence. There are no fades, filters,
-tail cleanup, or generated-speech token trims. `turns.json` records exact join
-sample offsets, text, and per-sentence timings; `joined.wav` is a direct
-concatenation of generated sentences.
+The generated deployment enables native history with the Stage-0
+`longform: true` model override. Leave `EASYMAGPIE_ENABLE_LONGFORM` unset for
+predicted-code continuation: that historical switch installs paired-CFG hooks
+for the legacy guided interface. `synthesize_longform.py` selects the appropriate
+setting for its history mode.
+Consume every output with `GenerationStateCollector` before extracting audio;
+Stage-0 prediction deltas can arrive without a waveform. `finalize(text)` returns
+the next request's `audio_codes`, `phoneme_tokens`, and stop reason. The CLI saves
+this state for each sentence and attempts every sentence after a generation
+limit; it retains the last nonempty history if a prediction is empty.
 
-This recipe currently uses one concurrent parent request (two internal model
-sequences with CFG) and matching codec input and
-output sample rates. The previous waveform must fit the exported raw-audio
-duration limit (30 seconds by default); increase `--max-audio-seconds` when
-exporting if complete sentences need a longer limit. The serving sampler uses
-temperature 0.7 and top-k 80; `--temperature` overrides acoustic sampling for
-controlled comparisons. The language model runs in BF16 and the codec in FP32;
-native FP32 inference is not numerically identical.
+For a standalone Python entry point, initialize the supported runtime at module
+scope, before importing `vllm_omni`, as the shipped CLI does. Spawned workers
+re-import the entry point before unpickling Omni targets; initialization only
+inside an async function is too late for those workers:
 
-Longform continuation does not guarantee transcript fidelity. In a 65-sentence
-75.5k-checkpoint test with the Megan reference, one sentence replayed the
-reference recording's words. The same failure was present in the earlier native
-continuation output and persisted in lower-temperature vLLM retries. Automated
-waveform and same-code codec checks cannot guarantee the absence of perceptible
-clicks; listen to the output as well as checking the transcript.
+```python
+from easymagpie_vllm_omni.serving_defaults import configure_supported_runtime
+from easymagpie_vllm_omni.compat_latest import install_protocol_aliases, install_omni_runtime_hooks
+
+configure_supported_runtime()
+install_protocol_aliases()
+install_omni_runtime_hooks()
+```
+
+Provide `--deploy-config` or set `EASYMAGPIE_DEPLOY_CONFIG` to the dedicated
+deployment before launching the process. Keep compilation caches persistent
+across launches; a cold runtime can take several minutes to compile GPU kernels.
+The sentence CLI allows 1,800 seconds per stage for startup; override this with
+`--stage-init-timeout`. This changes startup waiting only, not the generation
+limit, EOS handling or sampling. Direct `AsyncOmni` callers can set
+`stage_init_timeout` and a sufficiently large total `init_timeout` explicitly.
+
+The optional codec window decodes five silence-code warmup frames, the previous
+sentence and current sentence, then excludes only the warmup and previous
+sentence from returned PCM. It does not decode the full history. EOS is a control
+event and produces no extra PCM frame. There are no fades, filters or waveform
+cleanup. The codec window is independent of the LM history arguments; callers
+can supply `codec_previous_audio_tokens` explicitly. This window requires
+frame stacking factor one. `turns.json` records text, exact join sample offsets,
+stop reason and timing; `joined.wav` directly concatenates the sentence outputs.
+
+For an EOS-head export, stopping uses the configured binary-head threshold and
+forces the EOS token before subsequent codebook conditioning. The predicted
+deployment also retains the native fallback of any codebook emitting EOS.
+Temperature defaults to 0.7, top-k to 80, and CFG is off. The ordinary deployment
+and default requests retain their existing inference behavior. No additional
+model class or pipeline is registered.
+
+HTTP clients use the same optional history fields in `extra_params`. Set
+`return_generation_state: true` on `/v1/audio/speech` to receive NDJSON audio
+and a final `generation.state`; without it, the normal binary response is
+unchanged. `/v1/audio/speech/alignments` can return both state and timestamps.
+Prediction state is requested per request. Later ordinary-only batches emit no
+prediction payload. Mixed direct-Omni batches share tensor keys, with false
+validity masks on rows that did not request state; consume only valid rows.
+Timestamp text positions and the audio clock belong only to the current
+sentence, including on the fused chunk path. The existing incremental WebSocket
+protocol is unchanged; this history-state API is HTTP/direct-Omni only.
+
+The earlier waveform/audio-only interface remains available for explicitly
+requested comparisons with `--history-mode waveform` on both scripts. That
+mode requires `--bundle-audio-encoders` and retains its legacy USER-first,
+CFG and EOS behavior. It is not used by the predicted-history recipe.
 
 ### Quick start — offline synthesis
 

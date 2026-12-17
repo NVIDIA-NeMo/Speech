@@ -139,7 +139,11 @@ class EasyMagpieCodecForConditionalGeneration(nn.Module):
                     f"scheduled {scheduled_frames} placeholders for request {index}, "
                     f"but its codec payload has {rows.shape[0]} frames"
                 )
-            rows = _replace_terminal_control(rows, self.config)
+            # The previous+current window exports speech only. Its EOS remains
+            # a terminal control row rather than an additional silence frame.
+            context_frames = (info.get('meta') or {}).get('codec_left_context_frames')
+            if context_frames is None:
+                rows = _replace_terminal_control(rows, self.config)
             packed.append(rows)
             frame_counts.append(int(rows.shape[0]))
             valid_sample_counts.append(self._valid_sample_count(rows))
@@ -216,7 +220,9 @@ class EasyMagpieCodecForConditionalGeneration(nn.Module):
         packed_audio = self.codec(codes) if groups is None else groups.run(codes, frame_counts)
         outputs: list[torch.Tensor] = []
         skip_samples = (
-            _prefix_skip_samples(self.config, positions, frame_counts, request_token_spans)
+            _prefix_skip_samples(
+                self.config, positions, frame_counts, request_token_spans, runtime_additional_information
+            )
             if codec_codes is not None or runtime_additional_information
             else [0] * len(frame_counts)
         )
@@ -259,9 +265,22 @@ def _replace_terminal_control(rows, config):
     return rows
 
 
-def _prefix_skip_samples(config, positions, frame_counts, request_token_spans):
+def _prefix_skip_samples(config, positions, frame_counts, request_token_spans, runtime_infos=None):
     prefix = int(getattr(config, "prefix_silence_frames", 0)) if getattr(config, "longform", False) else 0
-    if not prefix:
+    prefixes = [prefix] * len(frame_counts)
+    if runtime_infos is not None:
+        active_infos = runtime_infos
+        if request_token_spans is not None:
+            active_infos = [info for info, (a, b) in zip(runtime_infos, request_token_spans, strict=True) if b > a]
+        if len(active_infos) != len(frame_counts):
+            raise ValueError('Codec context metadata does not match active requests')
+        for index, info in enumerate(active_infos):
+            count = (info.get('meta') or {}).get('codec_left_context_frames')
+            if count is not None:
+                if isinstance(count, bool) or int(count) != count or count < 0:
+                    raise ValueError('codec_left_context_frames must be a nonnegative integer')
+                prefixes[index] = int(count)
+    if not any(prefixes):
         return [0] * len(frame_counts)
     if positions is None:
         raise ValueError("codec prefix trimming requires absolute frame positions")
@@ -276,8 +295,8 @@ def _prefix_skip_samples(config, positions, frame_counts, request_token_spans):
     if len(starts) != len(frame_counts):
         raise ValueError("codec frame spans do not match active requests")
     return [
-        max(0, min(count, prefix - int(positions[start].item()))) * config.samples_per_frame
-        for start, count in zip(starts, frame_counts, strict=True)
+        max(0, min(count, context - int(positions[start].item()))) * config.samples_per_frame
+        for start, count, context in zip(starts, frame_counts, prefixes, strict=True)
     ]
 
 

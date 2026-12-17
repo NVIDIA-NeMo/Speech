@@ -17,6 +17,9 @@ def install_protocol_aliases():
     Alias the actual new protocol module and preserve Omni's allocation-lifetime
     tracking through the native class hooks. No installed runtime files change.
     Older supported deployments retain their own imports.
+
+    Direct multiprocessing entrypoints must also call this at module import,
+    before spawned workers unpickle an Omni target, rather than only in main().
     """
     try:
         versions = (importlib.metadata.version('vllm'), importlib.metadata.version('vllm-omni'))

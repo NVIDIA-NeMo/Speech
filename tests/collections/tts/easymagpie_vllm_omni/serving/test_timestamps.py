@@ -130,9 +130,26 @@ def test_readout_blank_wire_packets_match_native_frames_and_close_spans_before_s
 
 
 @pytest.mark.parametrize('blank_threshold', [None, 0.5])
-def test_v2_observer_transports_blank_only_when_enabled_and_excludes_cfg_unconditional_rows(blank_threshold):
+def test_native_observer_preserves_posterior_and_excludes_unconditional_rows_without_fast_readout(
+    blank_threshold, monkeypatch
+):
+    from easymagpie_vllm_omni import device_progress_wire
     from easymagpie_vllm_omni.timestamp_observer import V2TimestampObserver, _RequestState
 
+    def reference_wire(packets, probabilities, indices, closed, codes, *, stacking, audio_eos):
+        # This CPU unit test covers observer dispatch/posterior/lifecycle. The
+        # production CUDA wire is exercised by the real GPU/HTTP smoke; use
+        # the existing reference serializer only at that function boundary.
+        result = []
+        for packet, posterior in zip(packets, probabilities, strict=True):
+            result.append(
+                pack_alignment_packet(
+                    dict(packet, probabilities=posterior[:-1].tolist(), blank_probability=float(posterior[-1]))
+                )
+            )
+        return result
+
+    monkeypatch.setattr(device_progress_wire, 'pack_device_progress_packets', reference_wire)
     observer = V2TimestampObserver.__new__(V2TimestampObserver)
     observer.model = SimpleNamespace(
         speech_delay=0,
@@ -141,6 +158,9 @@ def test_v2_observer_transports_blank_only_when_enabled_and_excludes_cfg_uncondi
         _out_codes=torch.tensor([[3], [4]]),
     )
     observer.readout = SimpleNamespace(num_heads=2, readout_type='causal_encoder')
+    observer.fast_readout = None
+    observer.chunk_head = None
+    observer._fused_wire = False
     observer.blank_threshold = blank_threshold
     observer.block_index = observer.head = None
     observer.blocks = [(4, None), (12, None), (20, None)]
@@ -149,6 +169,8 @@ def test_v2_observer_transports_blank_only_when_enabled_and_excludes_cfg_uncondi
     observer.max_len = 4
     observer._key = (torch.ones(2, 1, 1),)
     observer._states = {'a': _RequestState(keys=(torch.empty(4, 1, 1),), positions=[0])}
+    observer._states['a'].gpu_lattice = None
+    observer._states['a'].gpu_closed = torch.zeros((), dtype=torch.bool)
     observer._queries = [('a', 0, 1, 0, False, 0, True), ('unconditional', 1, 1, 0, False, 0, False)]
     observer._readout_query = lambda query, include_blank=False: torch.tensor(
         [0.05, 0.95] if include_blank else [0.05]
@@ -159,10 +181,8 @@ def test_v2_observer_transports_blank_only_when_enabled_and_excludes_cfg_uncondi
     assert observer.output_packets[1].numel() == 0
     packet = unpack_alignment_packets(SimpleNamespace(multimodal_output={'alignment': observer.output_packets[0]}))[0]
     assert packet['probabilities'] == pytest.approx([0.05])
-    if blank_threshold is None:
-        assert 'blank_probability' not in packet
-    else:
-        assert packet['blank_probability'] == pytest.approx(0.95)
+    # Decoder threshold choices must not rewrite the trained posterior.
+    assert packet['blank_probability'] == pytest.approx(0.95)
 
 
 def test_missing_occurrences_keep_null_times(model, tokenizer):
@@ -406,7 +426,7 @@ def test_audio_clock_cannot_be_rewritten_after_streaming(model, tokenizer):
 
 def test_transport_alignment_payload_is_a_drained_client_tensor():
     from easymagpie_vllm_omni.timestamp_observer import patch_alignment_transport
-    from vllm_omni.engine.output_modality import DRAINABLE_MODALITIES
+    from vllm_omni.outputs.output_modality import DRAINABLE_MODALITIES
     from vllm_omni.utils.mm_outputs import partition_flat_payload, to_payload_element
 
     patch_alignment_transport()

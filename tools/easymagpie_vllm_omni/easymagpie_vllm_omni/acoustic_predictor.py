@@ -257,8 +257,11 @@ class EasyMagpieAcousticCodesPredictor(nn.Module):
         return self.audio_embedder.embed_audio_frame(codes)
 
     @torch.no_grad()
-    def advance(self, hidden_states: torch.Tensor, *, positions: torch.Tensor) -> None:
-        """Populate every predictor cache using MASK conditioning between blocks."""
+    def advance(
+        self, hidden_states: torch.Tensor, *, positions: torch.Tensor, teacher_codes: torch.Tensor | None = None
+    ) -> None:
+        """Populate caches, optionally teacher-forcing historical acoustic targets."""
+        self._validate_history_conditions(hidden_states, teacher_codes=teacher_codes)
         if getattr(self, "uses_longform_sampling", False):
             self._prepare_cfg_pairs(None, positions)
             hidden_states = hidden_states.clone()
@@ -269,11 +272,15 @@ class EasyMagpieAcousticCodesPredictor(nn.Module):
             if previous_codes is not None:
                 hidden_states = hidden_states + self.audio_embedder.embed_codebooks(previous_codes, previous_indices)
             hidden_states = block(hidden_states, positions)
-            previous_codes = torch.full(
-                (num_tokens, block.num_codes),
-                self.arch.mask_token_id,
-                dtype=torch.long,
-                device=hidden_states.device,
+            previous_codes = (
+                torch.full(
+                    (num_tokens, block.num_codes),
+                    self.arch.mask_token_id,
+                    dtype=torch.long,
+                    device=hidden_states.device,
+                )
+                if teacher_codes is None
+                else teacher_codes[:, list(block.codebook_indices)]
             )
             previous_indices = block.codebook_indices
 
@@ -285,23 +292,35 @@ class EasyMagpieAcousticCodesPredictor(nn.Module):
         positions: torch.Tensor,
         predict: torch.Tensor | None = None,
         sample_indices: torch.Tensor | None = None,
+        force_eos: torch.Tensor | None = None,
+        teacher_codes: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Advance every cache row and sample only rows in ``predict``."""
+        self._validate_history_conditions(hidden_states, teacher_codes=teacher_codes, force_eos=force_eos)
         if predict is None:
             sample_indices = None
         if getattr(self, "uses_longform_sampling", False):
             self._prepare_cfg_pairs(predict, positions)
             hidden_states = hidden_states.clone()
-        if getattr(self, "audio_eos_policy", "any") == "any":
+        if getattr(self, "audio_eos_policy", "any") == "any" or force_eos is not None:
             return self._generate_codes_pass(
-                hidden_states, positions=positions, predict=predict, sample_indices=sample_indices
+                hidden_states,
+                positions=positions,
+                predict=predict,
+                sample_indices=sample_indices,
+                force_eos=force_eos,
+                teacher_codes=teacher_codes,
             )
         if predict is None:
             predict = torch.ones(hidden_states.shape[0], dtype=torch.bool, device=hidden_states.device)
         # Predictor attention/MLP kernels may update their residual input in place.
         original_hidden = hidden_states.clone()
         codes = self._generate_codes_pass(
-            hidden_states, positions=positions, predict=predict, sample_indices=sample_indices
+            hidden_states,
+            positions=positions,
+            predict=predict,
+            sample_indices=sample_indices,
+            teacher_codes=teacher_codes,
         )
         votes = (codes == self.arch.audio_eos_id).sum(dim=-1)
         majority = votes * 2 > self.num_codebooks
@@ -321,6 +340,7 @@ class EasyMagpieAcousticCodesPredictor(nn.Module):
             eos_free=True,
             preserve_codes=codes,
             retry=retry,
+            teacher_codes=teacher_codes,
         )
         return torch.where(retry[:, None], corrected, normalized)
 
@@ -355,6 +375,8 @@ class EasyMagpieAcousticCodesPredictor(nn.Module):
         eos_free: bool = False,
         preserve_codes: torch.Tensor | None = None,
         retry: torch.Tensor | None = None,
+        force_eos: torch.Tensor | None = None,
+        teacher_codes: torch.Tensor | None = None,
     ) -> torch.Tensor:
         num_tokens = hidden_states.shape[0]
         if predict is None:
@@ -385,6 +407,8 @@ class EasyMagpieAcousticCodesPredictor(nn.Module):
             and 0 < 2 * sample_indices.numel() < num_tokens
             and preserve_codes is None
             and not getattr(self, 'cfg_pairs', ())
+            and force_eos is None
+            and teacher_codes is None
             else None
         )
         previous_codes = None
@@ -435,7 +459,14 @@ class EasyMagpieAcousticCodesPredictor(nn.Module):
             if eos_free:
                 logits[..., self.arch.codebook_size] = -torch.inf
             values, indices = torch.topk(logits, self._sample_top_k, dim=-1)
-            if self._fused_sampling and values.is_cuda and not pairs and preserve_codes is None:
+            if (
+                self._fused_sampling
+                and values.is_cuda
+                and not pairs
+                and preserve_codes is None
+                and force_eos is None
+                and teacher_codes is None
+            ):
                 from easymagpie_vllm_omni.fused_acoustic_sampling import sample_topk
 
                 previous_codes = sample_topk(
@@ -470,9 +501,35 @@ class EasyMagpieAcousticCodesPredictor(nn.Module):
                         preserve_codes[:, code_offset : code_offset + block.num_codes],
                     )
                 codes[:, code_offset : code_offset + block.num_codes] = previous_codes
+            # Native EOS-head decisions override this bank before its codes
+            # condition the next bank. Non-audio prefill positions stay MASK.
+            if force_eos is not None:
+                previous_codes = torch.where(
+                    (force_eos & predict)[:, None],
+                    torch.full_like(previous_codes, self.arch.audio_eos_id),
+                    previous_codes,
+                )
+                codes[:, code_offset : code_offset + block.num_codes] = previous_codes
+            if teacher_codes is not None:
+                previous_codes = torch.where(
+                    predict[:, None], previous_codes, teacher_codes[:, list(block.codebook_indices)]
+                )
             previous_indices = block.codebook_indices
             code_offset += block.num_codes
         return codes
+
+    def _validate_history_conditions(self, hidden_states, *, teacher_codes=None, force_eos=None):
+        count = hidden_states.shape[0]
+        if teacher_codes is not None:
+            if teacher_codes.shape != (count, self.num_codebooks) or teacher_codes.dtype != torch.long:
+                raise ValueError("teacher_codes must be long [tokens, codebooks]")
+            if teacher_codes.device != hidden_states.device:
+                raise ValueError("teacher_codes must share the hidden-state device")
+        if force_eos is not None:
+            if force_eos.shape != (count,) or force_eos.dtype != torch.bool:
+                raise ValueError("force_eos must be bool [tokens]")
+            if force_eos.device != hidden_states.device:
+                raise ValueError("force_eos must share the hidden-state device")
 
     def _prepare_cfg_pairs(self, predict, positions):
         provider_ref = getattr(self, "cfg_pair_provider", None)

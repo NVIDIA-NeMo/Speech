@@ -7,7 +7,8 @@
 [![Code style: black](https://img.shields.io/badge/code%20style-black-000000.svg)](https://github.com/psf/black)
 
 # **NVIDIA NeMo Speech**
-Explore open-weight checkpoints and demos in the [Nemotron Speech collection on Hugging Face](https://huggingface.co/collections/nvidia/nemotron-speech).
+Checkout our [HuggingFace🤗 collection](https://huggingface.co/collections/nvidia/nemotron-speech) for the latest open
+weight checkpoints and demos!
 
 ## Updates
 

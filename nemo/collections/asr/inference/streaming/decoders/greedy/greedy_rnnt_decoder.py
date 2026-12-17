@@ -178,7 +178,7 @@ class ClippedRNNTGreedyDecoder:
         Args:
             global_timesteps (torch.Tensor): global timestamps since the start of the stream
             tokens (torch.Tensor): tokens
-            clip_start (int): start index of the clip
+            clip_start (int): start index of the clip, including the seam overlap frames
             clip_end (int): end index of the clip
             alignment_length (int): length of the alignment
             is_last (bool): is the last frame or not.
@@ -215,7 +215,8 @@ class ClippedRNNTGreedyDecoder:
             previous_end_idx = None
         if is_start:
             start_idx, end_idx = clip_start, clip_start
-        elif end_idx <= clip_start:
+        elif end_idx <= clip_start + self.seam_overlap_frames:
+            # The previous window ended where the chunk starts, so this step decodes the whole clip
             start_idx, end_idx = clip_start, clip_end
 
         if len(timesteps) == 0 or len(tokens) == 0:

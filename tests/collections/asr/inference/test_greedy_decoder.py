@@ -221,6 +221,42 @@ class TestClippedRNNTGreedyDecoder:
         assert ends == [39, 37, 35, 33, 31, 29, 27, 25]
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("seam_overlap_frames", [0, 1])
+    def test_end_of_utterance_inside_the_chunk_is_kept_with_a_seam_overlap(self, seam_overlap_frames):
+        """
+        The pipeline widens the clip by the seam overlap: the chunk is [19, 21), the clip [19 - overlap, 21).
+        The previous window ended at the previous clip end, which is frame 19 now. An end of utterance found
+        at frame 20 finalizes this step, with or without the overlap.
+        """
+
+        class _Endpointer:
+            def detect_eou_given_timestamps(self, timesteps, tokens, alignment_length, stop_history_eou):
+                return True, 20
+
+        decoder = ClippedRNNTGreedyDecoder(
+            vocabulary=["a", "b", "c"],
+            tokens_per_frame=2,
+            endpointer=_Endpointer(),
+            seam_overlap_frames=seam_overlap_frames,
+        )
+        clip_start = 19 - seam_overlap_frames
+
+        clipped_output, _, is_eou, start_idx, end_idx = decoder(
+            global_timesteps=torch.tensor([18, 19]),
+            tokens=torch.tensor([0, 1]),
+            clip_start=clip_start,
+            clip_end=21,
+            alignment_length=44,
+            is_start=False,
+            state_start_idx=clip_start,
+            state_end_idx=21,
+        )
+
+        assert is_eou
+        assert (start_idx, end_idx) == (clip_start, 21)
+        assert clipped_output["tokens"] == ([0, 1] if seam_overlap_frames else [1])
+
+    @pytest.mark.unit
     def test_confidence_passthrough(self):
         """Per-token confidences are clipped with the same mask as tokens/timesteps."""
         vocab = ["a", "b", "c", "d"]

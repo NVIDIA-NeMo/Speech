@@ -54,6 +54,12 @@ from nemo.core.neural_types import AudioSignal, LabelsType, LengthsType, MaskTyp
 from nemo.utils import logging
 
 
+def _load_embed_from_llm_key(module, state_dict, prefix, *args):
+    llm_key = f"{prefix}llm.model.{module._embed_attr}.weight"
+    if f"{prefix}embed_tokens.weight" not in state_dict and llm_key in state_dict:
+        state_dict[f"{prefix}embed_tokens.weight"] = state_dict.pop(llm_key)
+
+
 class SALM(LightningModule, HFHubMixin):
     def __init__(self, cfg) -> None:
         assert isinstance(cfg, dict), (
@@ -77,8 +83,13 @@ class SALM(LightningModule, HFHubMixin):
         )
         # Note: we have to "move out" the token embedding outside of LLM to avoid
         #       messing up FSDP/TP hooks.
-        self.embed_tokens = self.llm.model.embed_tokens
-        del self.llm.model.embed_tokens
+        #       Its name in the LLM depends on the architecture: embed_tokens, embeddings (NemotronH).
+        self.embed_tokens = self.llm.get_input_embeddings()
+        self._embed_attr = next(n for n, m in self.llm.model.named_children() if m is self.embed_tokens)
+        delattr(self.llm.model, self._embed_attr)
+        # Checkpoints with the LoRA merged keep the embedding at its LLM key: load it into embed_tokens
+        # (the non-strict load would skip it silently).
+        self.register_load_state_dict_pre_hook(_load_embed_from_llm_key)
 
         maybe_install_lora(self)
         # Load the pretrained streaming ASR model and copy its parameters into the audio perception module.

@@ -214,15 +214,11 @@ def update_perception_output_dim(model):
 @contextmanager
 def move_embedding(model):
     """Temporarily restores the embedding layer into HF LLM. Supports LoRA models."""
-    if isinstance(model.llm, PeftModel):
-        model.llm.base_model.model.model.embed_tokens = model.embed_tokens
-    else:
-        model.llm.model.embed_tokens = model.embed_tokens
+    llm = model.llm.base_model.model if isinstance(model.llm, PeftModel) else model.llm
+    attr = getattr(model, "_embed_attr", "embed_tokens")
+    setattr(llm.model, attr, model.embed_tokens)
     yield
-    if isinstance(model.llm, PeftModel):
-        del model.llm.base_model.model.model.embed_tokens
-    else:
-        del model.llm.model.embed_tokens
+    delattr(llm.model, attr)
 
 
 def setup_audio_codec(model: torch.nn.Module):

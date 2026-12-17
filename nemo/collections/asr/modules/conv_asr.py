@@ -470,7 +470,7 @@ class ConvASRDecoder(NeuralModule, Exportable, adapter_mixins.AdapterModuleMixin
 
         Enabled adapters run as in ``forward``;
         raises ``NotImplementedError`` for an adapter whose strategy computes the ``l2_lambda`` auxiliary loss.
-        A subclass that overrides ``forward`` has to override this method as well.
+        A subclass or a mixin that overrides ``forward`` has to override this method as well, in the same class.
 
         Args:
             encoder_output: encoder states of all utterances, data of shape ``(sum(T_i), feat_in)``.
@@ -482,7 +482,8 @@ class ConvASRDecoder(NeuralModule, Exportable, adapter_mixins.AdapterModuleMixin
         mro = type(self).__mro__
         forward_owner = next(cls for cls in mro if 'forward' in vars(cls))
         packed_owner = next(cls for cls in mro if 'forward_packed' in vars(cls))
-        if forward_owner is not packed_owner and issubclass(forward_owner, packed_owner):
+        # by position, not by issubclass: a mixin in front of this class overrides forward without being a subclass
+        if mro.index(forward_owner) < mro.index(packed_owner):
             raise NotImplementedError(
                 f"{forward_owner.__name__} overrides forward but not forward_packed, "
                 "so the packed head would not match it."

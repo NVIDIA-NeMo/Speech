@@ -284,6 +284,26 @@ class InterCTCMixin:
             loss_value = None
         captured_tensors = self.get_captured_interctc_tensors()
 
+        # every refusal of a sequence-packed capture comes before the loss is changed in place,
+        # so that a caller can retry with the same loss tensor
+        loss = self.get_interctc_param('loss')
+        for layer_idx, intermediate_result in zip(self.get_interctc_param('apply_at_layers'), captured_tensors):
+            if not isinstance(intermediate_result[0], PackedEncoderActivations):
+                continue
+            if compute_loss and not hasattr(loss, 'forward_packed'):
+                raise NotImplementedError(
+                    f"The encoder captured layer {layer_idx} sequence-packed, "
+                    f"and {type(loss).__name__} has no forward_packed for it."
+                )
+            if compute_wer:
+                reason = _label_decoding_unsupported_reason(self.get_interctc_param('wer'))
+                if reason is not None:
+                    raise NotImplementedError(
+                        f"The WER of the sequence-packed capture of layer {layer_idx} is decoded "
+                        f"from per-frame labels, and {reason}: use the greedy or greedy_batch strategy without "
+                        "preserved alignments, confidences and fusion models, or pass compute_wer=False."
+                    )
+
         if compute_loss:
             loss_value *= self.get_interctc_param('main_loss_weight')
 
@@ -296,13 +316,7 @@ class InterCTCMixin:
             packed = isinstance(predictions, PackedEncoderActivations)
             if compute_loss:
                 if packed:
-                    loss = self.get_interctc_param('loss')
-                    if not hasattr(loss, 'forward_packed'):
-                        raise NotImplementedError(
-                            f"The encoder captured layer {layer_idx} sequence-packed, "
-                            f"and {type(loss).__name__} has no forward_packed for it."
-                        )
-                    inter_loss_value = loss.forward_packed(
+                    inter_loss_value = self.get_interctc_param('loss').forward_packed(
                         log_probs=predictions, targets=transcript, target_lengths=transcript_len
                     )
                 else:
@@ -316,16 +330,10 @@ class InterCTCMixin:
                 loss_value += inter_loss_value * loss_weight
             if compute_wer:
                 if packed:
-                    reason = _label_decoding_unsupported_reason(self.get_interctc_param('wer'))
-                    if reason is not None:
-                        raise NotImplementedError(
-                            f"The WER of the sequence-packed capture of layer {layer_idx} is decoded "
-                            f"from per-frame labels, and {reason}: use the greedy or greedy_batch strategy without "
-                            "preserved alignments, confidences and fusion models, or pass compute_wer=False."
-                        )
                     # the metric decodes padded input: it gets the (B, T) best labels, not the log probabilities
                     labels = predictions.with_data(predictions.data.argmax(dim=-1, keepdim=True))
-                    predictions = unpack_encoder_output(labels).squeeze(-1)
+                    # at least one column: the metric skips a batch without frames and would drop its references
+                    predictions = unpack_encoder_output(labels, total_length=max(1, labels.max_seqlen)).squeeze(-1)
                 self.get_interctc_param('wer').update(
                     predictions=predictions,
                     targets=transcript,

@@ -101,6 +101,18 @@ class TestStreamingStateAfterEou:
         assert state.tokens == [CON]
 
     @pytest.mark.unit
+    def test_a_word_decoded_again_one_frame_later_at_the_previous_end_after_an_eou_is_kept_once(self):
+        """'the y' ended on frame 59, the last frame of the previous window; it is decoded at frame 60 now."""
+        THE, Y, CON = 7, 8, 9
+        state = self._state_after_eou(Y, 59)
+
+        output = _output([THE, Y, CON], [60, 60, 61])
+        output["previous_end_idx"] = 60
+        state.update_state(output, eou_detected=False, overlap_search_th=8)
+
+        assert state.tokens == [CON]
+
+    @pytest.mark.unit
     def test_the_same_token_far_in_time_after_an_eou_is_new_text(self):
         THE, Y, CON = 7, 8, 9
         state = self._state_after_eou(Y, 19)

@@ -193,7 +193,7 @@ class StreamingState:
         Args:
             completed_output: (dict) The completed output to update the state with. An optional
                 "previous_end_idx" marks the frame where the previous window ended; after an EOU, only tokens
-                before it can repeat the last committed token.
+                up to and including it can repeat the last committed token.
             eou_detected: (bool) Whether EOU was detected
             overlap_search_th: (int | None) The most leading tokens that can repeat committed tokens;
                 None for the default
@@ -225,8 +225,9 @@ class StreamingState:
             limit = 1 if overlap_search_th is None else overlap_search_th
             previous_end_idx = completed_output.get("previous_end_idx")
             for i, (token, timestep) in enumerate(zip(completed_output["tokens"][:limit], timesteps)):
-                if previous_end_idx is not None and timestep >= previous_end_idx + self.global_offset:
-                    # Only tokens decoded again can repeat the last token; later tokens are new text
+                if previous_end_idx is not None and timestep > previous_end_idx + self.global_offset:
+                    # Only tokens decoded again can repeat the last token. They can shift one frame later,
+                    # onto the previous end; any later token is new text.
                     break
                 if token == self.last_token and abs(self.last_token_idx - timestep) <= CLOSE_IN_TIME_TH:
                     overlap = max(overlap, i + 1)

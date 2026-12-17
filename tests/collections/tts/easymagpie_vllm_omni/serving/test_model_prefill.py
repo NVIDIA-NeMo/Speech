@@ -19,12 +19,54 @@ import torch
 from easymagpie_vllm_omni.codec.encoder import EasyMagpieCodecEncoderOutput
 from easymagpie_vllm_omni.config import NO_AUDIO_FRAME
 from easymagpie_vllm_omni.easymagpie import EasyMagpieTTSForConditionalGeneration
+from easymagpie_vllm_omni.v1 import model as v1
+from easymagpie_vllm_omni.v2 import model as v2
 from torch import nn
 from vllm.config import CUDAGraphMode
 
 
-def test_text_prefill_embeddings_add_phoneme_bos_at_position_three():
-    model = EasyMagpieTTSForConditionalGeneration.__new__(EasyMagpieTTSForConditionalGeneration)
+@pytest.fixture(
+    params=[v1.EasyMagpieTTSForConditionalGeneration, v2.EasyMagpieTTSForConditionalGeneration],
+    ids=["v1", "v2"],
+)
+def model_class(request):
+    return request.param
+
+
+@pytest.mark.parametrize(
+    ("hf_config", "expected_class"),
+    [
+        ({}, v1.EasyMagpieTTSForConditionalGeneration),
+        ({"acoustic_predictor_type": "local_transformer"}, v1.EasyMagpieTTSForConditionalGeneration),
+        ({"acoustic_predictor_type": "acoustic_codes_predictor"}, v2.EasyMagpieTTSForConditionalGeneration),
+    ],
+)
+def test_registry_constructs_configured_model(hf_config, expected_class, monkeypatch):
+    def init_model(self, *, vllm_config, prefix):
+        self.loaded_config = vllm_config
+        self.prefix = prefix
+
+    config = SimpleNamespace(model_config=SimpleNamespace(hf_config=SimpleNamespace(**hf_config)))
+    monkeypatch.setattr(expected_class, "__init__", init_model)
+
+    model = EasyMagpieTTSForConditionalGeneration(vllm_config=config, prefix="stage0")
+
+    assert type(model) is expected_class
+    assert model.loaded_config is config
+    assert model.prefix == "stage0"
+
+
+def test_registry_rejects_unknown_predictor():
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(acoustic_predictor_type="unknown"))
+    )
+
+    with pytest.raises(ValueError, match="Unsupported EasyMagpie acoustic_predictor_type"):
+        EasyMagpieTTSForConditionalGeneration(vllm_config=config)
+
+
+def test_text_prefill_embeddings_add_phoneme_bos_at_position_three(model_class):
+    model = model_class.__new__(model_class)
     nn.Module.__init__(model)
     model.arch = SimpleNamespace(text_prefill_num=4, phoneme_stacking_factor=1)
     model.embedding_dim = 3
@@ -68,8 +110,8 @@ class _FakeReferenceCodecEncoder(nn.Module):
         )
 
 
-def test_embed_multimodal_returns_reference_embeddings_when_codec_encoder_is_present():
-    model = EasyMagpieTTSForConditionalGeneration.__new__(EasyMagpieTTSForConditionalGeneration)
+def test_embed_multimodal_returns_reference_embeddings_when_codec_encoder_is_present(model_class):
+    model = model_class.__new__(model_class)
     nn.Module.__init__(model)
     model.arch = SimpleNamespace(
         ensure_reference_audio_available=lambda: None,
@@ -97,8 +139,8 @@ def test_embed_multimodal_returns_reference_embeddings_when_codec_encoder_is_pre
     torch.testing.assert_close(model.codec_encoder.audio_lens, torch.tensor([4]))
 
 
-def test_embed_multimodal_rejects_reference_audio_when_codec_encoder_is_absent():
-    model = EasyMagpieTTSForConditionalGeneration.__new__(EasyMagpieTTSForConditionalGeneration)
+def test_embed_multimodal_rejects_reference_audio_when_codec_encoder_is_absent(model_class):
+    model = model_class.__new__(model_class)
     nn.Module.__init__(model)
     model.arch = SimpleNamespace(
         ensure_reference_audio_available=lambda: (_ for _ in ()).throw(RuntimeError("no reference-audio encoder"))
@@ -112,10 +154,9 @@ def test_embed_multimodal_rejects_reference_audio_when_codec_encoder_is_absent()
         )
 
 
-def _raw_reference_prefill_model():
-    model = EasyMagpieTTSForConditionalGeneration.__new__(EasyMagpieTTSForConditionalGeneration)
+def _raw_reference_prefill_model(model_class):
+    model = model_class.__new__(model_class)
     nn.Module.__init__(model)
-    model._maybe_set_lt_sampling_params = lambda info: None
     model._build_reference_audio_prefill_chunk = lambda **kwargs: (
         torch.full((kwargs["span_len"], 2), 7.0),
         2,
@@ -129,8 +170,8 @@ def _raw_reference_prefill_model():
     return model
 
 
-def test_prefill_infers_raw_reference_when_speaker_id_is_absent():
-    model = _raw_reference_prefill_model()
+def test_prefill_infers_raw_reference_when_speaker_id_is_absent(model_class):
+    model = _raw_reference_prefill_model(model_class)
 
     _, rows, _ = model._preprocess_prefill(
         input_ids=torch.tensor([1, 1]),
@@ -148,8 +189,7 @@ def test_prefill_infers_raw_reference_when_speaker_id_is_absent():
 
 @pytest.mark.parametrize("key", ["top_k", "topk"])
 def test_v2_prefill_rejects_non_default_top_k(key):
-    model = _raw_reference_prefill_model()
-    model.arch = SimpleNamespace(acoustic_predictor_type="acoustic_codes_predictor")
+    model = _raw_reference_prefill_model(v2.EasyMagpieTTSForConditionalGeneration)
     model.code_predictor = SimpleNamespace(top_k=80)
     ids = torch.ones(2, dtype=torch.long)
     info = {"_omni_num_computed_tokens": 0, "_omni_prompt_len": 2, key: 1}
@@ -159,8 +199,8 @@ def test_v2_prefill_rejects_non_default_top_k(key):
     model._preprocess_prefill(ids, None, len(ids), ids.device, {**info, key: 80})
 
 
-def test_reference_prefill_rejects_non_default_task_mode():
-    model = _reference_prefill_model()
+def test_reference_prefill_rejects_non_default_task_mode(model_class):
+    model = _reference_prefill_model(model_class)
 
     with pytest.raises(ValueError, match="Only task_mode_id=0"):
         model._build_reference_audio_prefill_chunk(
@@ -173,8 +213,8 @@ def test_reference_prefill_rejects_non_default_task_mode():
         )
 
 
-def _reference_prefill_model():
-    model = EasyMagpieTTSForConditionalGeneration.__new__(EasyMagpieTTSForConditionalGeneration)
+def _reference_prefill_model(model_class):
+    model = model_class.__new__(model_class)
     nn.Module.__init__(model)
     model.arch = SimpleNamespace(
         audio_input_token_id=1,
@@ -196,8 +236,8 @@ def _reference_prefill_model():
     return model
 
 
-def test_reference_and_user_prefill_overlays_task_before_reference_boundary_is_known():
-    model = _reference_prefill_model()
+def test_reference_and_user_prefill_overlays_task_before_reference_boundary_is_known(model_class):
+    model = _reference_prefill_model(model_class)
     model.arch.audio_input_token_id = 1
     model.task_embedding = nn.Embedding(1, 3)
     model.num_task_embeddings = 1
@@ -221,8 +261,8 @@ def test_reference_and_user_prefill_overlays_task_before_reference_boundary_is_k
     torch.testing.assert_close(rows[1], torch.ones(3))
 
 
-def test_reference_audio_prefill_rejects_non_default_task_mode():
-    model = _reference_prefill_model()
+def test_reference_audio_prefill_rejects_non_default_task_mode(model_class):
+    model = _reference_prefill_model(model_class)
 
     with pytest.raises(ValueError, match="Only task_mode_id=0"):
         model._build_reference_audio_prefill_chunk(
@@ -235,8 +275,8 @@ def test_reference_audio_prefill_rejects_non_default_task_mode():
         )
 
 
-def test_reference_prefill_rejects_initial_user_only_layout_without_speaker_id():
-    model = _reference_prefill_model()
+def test_reference_prefill_rejects_initial_user_only_layout_without_speaker_id(model_class):
+    model = _reference_prefill_model(model_class)
 
     with pytest.raises(ValueError, match="must place reference audio before context rows"):
         model._build_reference_audio_prefill_chunk(
@@ -250,8 +290,8 @@ def test_reference_prefill_rejects_initial_user_only_layout_without_speaker_id()
         )
 
 
-def test_reference_audio_prefill_preserves_speaker_rows_and_is_chunk_invariant():
-    model = _reference_prefill_model()
+def test_reference_audio_prefill_preserves_speaker_rows_and_is_chunk_invariant(model_class):
+    model = _reference_prefill_model(model_class)
     info = {
         "context_text": "[EN]",
         "text_prefill_num": 4,
@@ -305,11 +345,10 @@ def test_reference_audio_prefill_preserves_speaker_rows_and_is_chunk_invariant()
     )
 
 
-def test_reference_only_prefill_state_remains_reference_layout_across_scheduler_chunks():
-    model = _reference_prefill_model()
+def test_reference_only_prefill_state_remains_reference_layout_across_scheduler_chunks(model_class):
+    model = _reference_prefill_model(model_class)
     model.speech_delay = 2
     model._combined_embeddings = torch.zeros(1, 3)
-    model._maybe_set_lt_sampling_params = lambda info: None
     base_info = {
         "_omni_prompt_len": 7,
         "context_text": "[EN]",
@@ -353,8 +392,8 @@ def test_reference_only_prefill_state_remains_reference_layout_across_scheduler_
     )
 
 
-def test_user_audio_prefill_composition_is_chunk_invariant():
-    model = EasyMagpieTTSForConditionalGeneration.__new__(EasyMagpieTTSForConditionalGeneration)
+def test_user_audio_prefill_composition_is_chunk_invariant(model_class):
+    model = model_class.__new__(model_class)
     nn.Module.__init__(model)
     model.speech_delay = 2
     model.embedding_dim = 3
@@ -423,8 +462,8 @@ class _FakeCombinedCodecEncoder(nn.Module):
         )
 
 
-def test_embed_multimodal_batches_reference_and_variable_user_audio():
-    model = EasyMagpieTTSForConditionalGeneration.__new__(EasyMagpieTTSForConditionalGeneration)
+def test_embed_multimodal_batches_reference_and_variable_user_audio(model_class):
+    model = model_class.__new__(model_class)
     nn.Module.__init__(model)
     model.arch = SimpleNamespace(
         audio_user_speaking_id=37,
@@ -458,8 +497,8 @@ def test_embed_multimodal_batches_reference_and_variable_user_audio():
     torch.testing.assert_close(outputs[1][1], torch.tensor([38.0, 39.0]))
 
 
-def test_reference_and_user_audio_prefill_is_chunk_invariant():
-    model = _reference_prefill_model()
+def test_reference_and_user_audio_prefill_is_chunk_invariant(model_class):
+    model = _reference_prefill_model(model_class)
     model.speech_delay = 2
     info = {
         "context_text": "[EN]",
@@ -509,8 +548,8 @@ def test_reference_and_user_audio_prefill_is_chunk_invariant():
     )
 
 
-def test_user_audio_prefill_detection_handles_resumed_audio_only():
-    model = EasyMagpieTTSForConditionalGeneration.__new__(EasyMagpieTTSForConditionalGeneration)
+def test_user_audio_prefill_detection_handles_resumed_audio_only(model_class):
+    model = model_class.__new__(model_class)
     nn.Module.__init__(model)
     model.arch = SimpleNamespace(condition_on_user_speech=True, audio_input_token_id=1)
 
@@ -520,8 +559,8 @@ def test_user_audio_prefill_detection_handles_resumed_audio_only():
     assert not model._is_user_audio_prefill_chunk(input_ids=torch.tensor([0]), offset=8, **common)
 
 
-def test_user_audio_prefill_detection_keeps_legacy_text_prefill_unchanged():
-    model = EasyMagpieTTSForConditionalGeneration.__new__(EasyMagpieTTSForConditionalGeneration)
+def test_user_audio_prefill_detection_keeps_legacy_text_prefill_unchanged(model_class):
+    model = model_class.__new__(model_class)
     nn.Module.__init__(model)
     model.arch = SimpleNamespace(condition_on_user_speech=True, audio_input_token_id=1)
 
@@ -534,8 +573,8 @@ def test_user_audio_prefill_detection_keeps_legacy_text_prefill_unchanged():
     )
 
 
-def test_first_agent_decode_uses_user_speaking_end_token():
-    model = EasyMagpieTTSForConditionalGeneration.__new__(EasyMagpieTTSForConditionalGeneration)
+def test_first_agent_decode_uses_user_speaking_end_token(model_class):
+    model = model_class.__new__(model_class)
     nn.Module.__init__(model)
     model.arch = SimpleNamespace(
         phoneme_stacking_factor=0,
@@ -552,7 +591,7 @@ def test_first_agent_decode_uses_user_speaking_end_token():
 
 
 @pytest.mark.parametrize("computed, expected", [(70, "prefill"), (72, "decode")])
-def test_text_resume_uses_decode_after_initial_context(computed, expected):
+def test_text_resume_uses_decode_after_initial_context(model_class, computed, expected):
     model = SimpleNamespace(
         _batch_slot_offset=lambda _ids, start: start,
         _dec_text_mask=torch.ones(1),
@@ -561,7 +600,7 @@ def test_text_resume_uses_decode_after_initial_context(computed, expected):
         _preprocess_prefill=lambda *args: "prefill",
         _preprocess_decode_rows=lambda *args: ("decode", ({},)),
     )
-    result = EasyMagpieTTSForConditionalGeneration.preprocess(
+    result = model_class.preprocess(
         model,
         torch.zeros(1, dtype=torch.long),
         None,
@@ -573,12 +612,12 @@ def test_text_resume_uses_decode_after_initial_context(computed, expected):
     assert (result[1] if isinstance(result, tuple) else result) == expected
 
 
-def test_async_omni_output_slices_each_request_in_a_padded_batch():
+def test_async_omni_output_slices_each_request_in_a_padded_batch(model_class):
     from vllm_omni.worker.output.payload_build import build_omni_mm_payload
 
     hidden = torch.zeros(40, 8)
     model = SimpleNamespace(_out_codes=torch.arange(80).view(40, 2), _single_stage_audio=False)
-    output = EasyMagpieTTSForConditionalGeneration.make_omni_output(
+    output = model_class.make_omni_output(
         model, hidden, request_token_spans=[(index, index + 1) for index in range(34)]
     )
 
@@ -599,22 +638,20 @@ def test_async_omni_output_slices_each_request_in_a_padded_batch():
     torch.testing.assert_close(per_request["codes.audio"], model._out_codes[33:34])
 
 
-def test_runner_owns_the_feedback_snapshots():
+def test_runner_owns_the_feedback_snapshots(model_class):
     from vllm_omni.worker.gpu_model_runner import OmniGPUModelRunner
 
     model = SimpleNamespace(
         has_phoneme=True,
         _dec_phoneme_state=torch.tensor([[5, 6, 0], [4, 7, 1]]),
-        gpu_resident_buffer_keys=EasyMagpieTTSForConditionalGeneration.gpu_resident_buffer_keys,
+        gpu_resident_buffer_keys=model_class.gpu_resident_buffer_keys,
     )
     runner = object.__new__(OmniGPUModelRunner)
     runner.model = model
     runner.requests = {"id": SimpleNamespace()}
     runner.model_intermediate_buffer = {}
     codes = torch.tensor([[1, 2], [3, 4]])
-    output = EasyMagpieTTSForConditionalGeneration.postprocess(
-        model, torch.zeros(2, 3), multimodal_outputs={"codes": {"audio": codes}}
-    )
+    output = model_class.postprocess(model, torch.zeros(2, 3), multimodal_outputs={"codes": {"audio": codes}})
 
     runner._update_intermediate_buffer("id", output)
     codes.zero_()
@@ -625,8 +662,8 @@ def test_runner_owns_the_feedback_snapshots():
 
 
 @pytest.fixture
-def phoneme_feedback_model():
-    model = EasyMagpieTTSForConditionalGeneration.__new__(EasyMagpieTTSForConditionalGeneration)
+def phoneme_feedback_model(model_class):
+    model = model_class.__new__(model_class)
     nn.Module.__init__(model)
     model.arch = SimpleNamespace(phoneme_stacking_factor=2, phoneme_vocab_size=8, audio_bos_id=1)
     model.has_phoneme = True
@@ -637,7 +674,6 @@ def phoneme_feedback_model():
     model.audio_eos_id = 9
     model.embedding_dim = 2
     model.code_predictor = SimpleNamespace(
-        requires_all_tokens=True,
         embed_audio_frame=lambda codes: torch.zeros_like(codes, dtype=torch.float32),
         generate_codes=lambda hidden, **kwargs: torch.zeros_like(hidden, dtype=torch.long),
         advance=lambda *args, **kwargs: None,
@@ -757,7 +793,8 @@ def test_prefill_refreshes_the_last_phoneme(phoneme_feedback_model, prefill_rows
     query_start = torch.tensor([0, 1, ids.numel()] if has_decode else [0, ids.numel()])
     metadata = SimpleNamespace(max_query_len=prefill_rows, query_start_loc=query_start)
     monkeypatch.setattr(
-        "easymagpie_vllm_omni.easymagpie.get_forward_context", lambda: SimpleNamespace(attn_metadata=metadata)
+        f"{type(model).__module__}.get_forward_context",
+        lambda: SimpleNamespace(attn_metadata=metadata, batch_descriptor=None),
     )
     model.backbone = lambda **kwargs: torch.tensor([[1, 2], [3, 4], [5, 6]][-ids.numel() :])
     hidden = model(ids, torch.arange(ids.numel()), inputs_embeds=combined)
@@ -766,12 +803,10 @@ def test_prefill_refreshes_the_last_phoneme(phoneme_feedback_model, prefill_rows
     torch.testing.assert_close(feedback, torch.tensor([[5, 6, int(not user_audio)]]))
 
 
-@pytest.mark.parametrize("cached_predictor", [False, True])
 @pytest.mark.parametrize("query_lengths", [(1, 1), (1, 2)])
 @torch.inference_mode()
-def test_singleton_prefill_emits_no_audio_frame(phoneme_feedback_model, cached_predictor, query_lengths, monkeypatch):
+def test_singleton_prefill_emits_no_audio_frame(phoneme_feedback_model, query_lengths, monkeypatch):
     model = phoneme_feedback_model
-    model.code_predictor.requires_all_tokens = cached_predictor
     model._preprocess_prefill = lambda ids, embeds, *_: (ids, embeds, {})
     model.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE))
     model.backbone = lambda **kwargs: kwargs["inputs_embeds"]
@@ -779,7 +814,7 @@ def test_singleton_prefill_emits_no_audio_frame(phoneme_feedback_model, cached_p
     query_start_loc = torch.tensor([0, 1, ids.numel()])
     metadata = SimpleNamespace(max_query_len=max(query_lengths), query_start_loc=query_start_loc)
     ctx = SimpleNamespace(attn_metadata=metadata, batch_descriptor=None)
-    monkeypatch.setattr("easymagpie_vllm_omni.easymagpie.get_forward_context", lambda: ctx)
+    monkeypatch.setattr(f"{type(model).__module__}.get_forward_context", lambda: ctx)
 
     embeddings = torch.ones(ids.numel(), 2)
     model._dec_audio_valid.fill_(1)

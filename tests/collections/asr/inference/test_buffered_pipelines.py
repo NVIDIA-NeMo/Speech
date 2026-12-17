@@ -26,6 +26,7 @@ from nemo.collections.asr.inference.factory.pipeline_builder import PipelineBuil
 from nemo.collections.asr.inference.pipelines import base_pipeline
 from nemo.collections.asr.inference.pipelines.buffered_ctc_pipeline import BufferedCTCPipeline
 from nemo.collections.asr.inference.streaming.framing.request import Frame
+from nemo.collections.asr.inference.streaming.framing.request_options import ASRRequestOptions
 from nemo.collections.asr.inference.streaming.state.rnnt_state import RNNTStreamingState
 
 CONFIG_DIR = Path(__file__).parents[4] / "examples" / "asr" / "conf" / "asr_streaming_inference"
@@ -117,6 +118,34 @@ def test_buffered_pipelines_reject_a_window_stride_of_partial_samples(decoding_t
             stateful=stateful,
             sample_rate=22050,
         )
+
+
+@pytest.mark.with_downloads
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "decoding_type, stateful, chunk_size, chunk_samples",
+    [
+        # 16.04 s rounds up to 201 frames, 257280 samples; int(16.08 * 16000) is 257279.
+        ("rnnt", True, 16.04, 257280),
+        # int(1.005 * 16000) is 16079.
+        ("rnnt", False, 1.005, 16080),
+        ("ctc", None, 1.005, 16080),
+    ],
+)
+def test_requests_hold_the_whole_chunk_in_samples(decoding_type, stateful, chunk_size, chunk_samples):
+    pipeline = _buffered_pipeline(
+        decoding_type, left_padding_size=5.6, chunk_size=chunk_size, right_padding_size=0.56, stateful=stateful
+    )
+    request_generator = pipeline.get_request_generator()
+    request_generator.set_audio_filepaths(
+        ["/nonexistent/a.wav"], [ASRRequestOptions()], audio_samples=[torch.zeros(chunk_samples)]
+    )
+
+    requests = [request for batch in request_generator for request in batch]
+
+    assert [(request.size, request.valid_size, request.is_last) for request in requests] == [
+        (chunk_samples, chunk_samples, True)
+    ]
 
 
 # Contexts that are whole frames of 1280 samples, but whose sum in seconds is just below a whole sample:

@@ -345,6 +345,7 @@ class BufferedCTCPipeline(BasePipeline):
         request_generator = ContinuousBatchedFrameStreamer(
             n_frames_per_stream=1,
             frame_size_in_secs=self.chunk_size,
+            frame_size=self.context_samples.chunk,
             sample_rate=self.sample_rate,
             batch_size=self.batch_size,
             pad_last_frame=True,

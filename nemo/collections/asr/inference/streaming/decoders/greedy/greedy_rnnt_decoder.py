@@ -209,7 +209,7 @@ class ClippedRNNTGreedyDecoder:
         previous_end_idx = end_idx
         if end_idx > clip_start:
             end_idx -= self.tokens_per_frame
-            start_idx = end_idx - self.seam_overlap_frames
+            start_idx = max(end_idx - self.seam_overlap_frames, 0)
             previous_end_idx -= self.whole_chunk_frames
         if self.seam_overlap_frames == 0 or is_start:
             previous_end_idx = None

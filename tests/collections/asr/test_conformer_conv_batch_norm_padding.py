@@ -195,6 +195,27 @@ class TestConformerConvolutionBatchNormPadding:
             assert torch.equal(module.batch_norm.state_dict()[name], state[name]), name
 
     @pytest.mark.unit
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+    def test_padded_frame_overflow_in_float16_stays_out_of_the_gradients(self):
+        """The valid frames are constant, so the padded frame is normalized to 256 / sqrt(eps), beyond float16."""
+        dtype = torch.float16
+        module = ConformerConvolution(1, 3, use_bias=False)
+        with torch.no_grad():
+            module.pointwise_conv1.weight.copy_(torch.tensor([1.0, 0.0]).view(2, 1, 1))
+            module.depthwise_conv.weight.copy_(torch.tensor([16.0, 0.0, 0.0]).view(1, 1, 3))
+            module.pointwise_conv2.weight.copy_(torch.tensor([1.0]).view(1, 1, 1))
+        module = module.to(device="cuda", dtype=dtype).train()
+        x = torch.tensor([0.0, 32.0, 0.0], device="cuda", dtype=dtype).view(1, 3, 1).requires_grad_()
+        pad_mask = torch.tensor([[False, False, True]], device="cuda")
+        out = module(x, pad_mask=pad_mask)
+        assert torch.isfinite(out).all()
+        out[~pad_mask].sum().backward()
+        assert torch.isfinite(x.grad).all()
+        for name, parameter in module.named_parameters():
+            assert parameter.grad is not None and torch.isfinite(parameter.grad).all(), name
+
+    @pytest.mark.unit
     def test_no_valid_frame_in_training(self):
         """The state of the batch norm stays as it is, as in the packed forward."""
         _, padded_module = self._modules()

@@ -593,6 +593,10 @@ class ConformerConvolution(nn.Module):
         elif isinstance(norm, MASKED_BATCH_NORM_TYPES) and (norm.training or norm.running_mean is None):
             # batch statistics: from the valid frames only, as in forward_packed
             x = masked_batch_norm(norm, x.transpose(1, 2), valid=None if pad_mask is None else ~pad_mask)
+            if pad_mask is not None:
+                # A padded frame can be far outside the statistics of the valid frames and overflow in half precision,
+                # which would reach the valid frames' gradients through the activation.
+                x = x.masked_fill(pad_mask.unsqueeze(-1), 0.0)
         else:
             x = norm(x)
             x = x.transpose(1, 2)

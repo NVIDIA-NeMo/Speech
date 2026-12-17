@@ -26,7 +26,7 @@ from torch import Tensor
 from torch.distributed.fsdp import fully_shard, register_fsdp_forward_method
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor.parallel import loss_parallel
-from transformers import GenerationConfig
+from transformers import AutoConfig, GenerationConfig
 
 from nemo.collections.common.prompts import PromptFormatter
 from nemo.collections.common.tokenizers import AutoTokenizer
@@ -143,10 +143,11 @@ class SALMAutomodel(LightningModule, HFHubMixin):
 
     @property
     def embed_tokens(self):
-        """Navigate to the LLM's embedding layer (kept inside the LLM)."""
+        """Navigate to the LLM's embedding layer (kept inside the LLM): its name depends on the
+        architecture (embed_tokens, embeddings for NemotronH)."""
         if self.llm is None:
             return None
-        return self.llm.model.embed_tokens
+        return self.llm.get_input_embeddings()
 
     def _embed_tokens(self, input_ids: torch.Tensor) -> torch.Tensor:
         """Embed token IDs using the LLM's embedding table.
@@ -1483,13 +1484,22 @@ class SALMAutomodel(LightningModule, HFHubMixin):
             # MTP head in config.json. Explicitly override its depth to zero so
             # users who omit the block or set ``mtp.enabled: false`` do not pay
             # the MTP memory/compute cost during SpeechLM fine-tuning.
-            automodel_kwargs["num_nextn_predict_layers"] = 0
+            # Only for configs that define the field: configs without MTP (e.g. dense Nemotron)
+            # reject it in the model __init__ with a TypeError.
+            llm_config = AutoConfig.from_pretrained(
+                self.cfg.pretrained_llm, trust_remote_code=self.cfg.get("trust_remote_code", False)
+            )
+            if hasattr(llm_config, "num_nextn_predict_layers"):
+                automodel_kwargs["num_nextn_predict_layers"] = 0
 
         self.llm = load_pretrained_automodel_llm(
             self.cfg.pretrained_llm,
             pretrained_weights=pretrained_llm_weights,
             dtype=dtype,
             trust_remote_code=self.cfg.get("trust_remote_code", False),
+            # force_hf: build the HF model, as in training, not automodel's own implementation
+            # (for NemotronH its parameter names differ: the embedding and final norm would not load).
+            force_hf=self.cfg.get("force_hf", False),
             **automodel_kwargs,
         )
         if mtp_requested and use_repeated_layer:

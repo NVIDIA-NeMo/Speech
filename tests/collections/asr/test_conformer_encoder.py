@@ -892,8 +892,8 @@ class TestPackedConformerEncoder:
         """``BatchNorm1d`` refuses one value per channel in training; the packed convolution module defines it.
 
         Two input frames at the sixfold subsampling leave one valid frame (and an empty utterance beside it):
-        the frame is normalized to the bias, the running mean moves towards the frame,
-        the running variance keeps its value, and the step completes forward and backward with finite gradients.
+        the frame is normalized to the bias, the running statistics and the batch counter keep their values
+        (one frame supplies no variance), and the step completes forward and backward with finite gradients.
         The padded forward of the same batch gives the same frame.
         """
         torch.manual_seed(7)
@@ -908,9 +908,9 @@ class TestPackedConformerEncoder:
             assert parameter.grad is not None and torch.isfinite(parameter.grad).all(), name
         for name, module in encoder.named_modules():
             if isinstance(module, torch.nn.BatchNorm1d):
-                assert int(module.num_batches_tracked) == 1, name
+                assert int(module.num_batches_tracked) == 0, name
                 assert torch.equal(module.running_var, torch.ones_like(module.running_var)), name
-                assert module.running_mean.abs().sum() > 0, name
+                assert torch.equal(module.running_mean, torch.zeros_like(module.running_mean)), name
         padded_out, padded_lengths = encoder(audio_signal=features.detach(), length=lengths)
         assert padded_lengths.tolist() == [1, 0] and torch.isfinite(padded_out).all()
 
@@ -919,8 +919,9 @@ class TestPackedConformerEncoder:
         frame = torch.randn(1, 6, dtype=torch.float64, requires_grad=True)
         normalized = masked_batch_norm(conv.batch_norm, frame, valid=None)
         torch.testing.assert_close(normalized.detach(), conv.batch_norm.bias.detach()[None])
-        torch.testing.assert_close(conv.batch_norm.running_mean, 0.1 * frame.detach()[0])
+        assert torch.equal(conv.batch_norm.running_mean, torch.zeros(6, dtype=torch.float64))
         assert torch.equal(conv.batch_norm.running_var, torch.ones(6, dtype=torch.float64))
+        assert conv.batch_norm.num_batches_tracked == 0
         normalized.sum().backward()
         assert frame.grad is not None and not frame.grad.any() and conv.batch_norm.weight.grad is not None
 

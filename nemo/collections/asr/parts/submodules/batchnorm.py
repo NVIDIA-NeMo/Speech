@@ -77,8 +77,8 @@ class MaskedBatchNorm1d(nn.Module):
     and moves the running statistics towards them;
     evaluation normalizes with the running statistics.
     The batch statistics are those of ``masked_batch_norm``:
-    one valid frame moves the running mean and, with ``unbiased_running_var=False``, the running variance,
-    and a batch without valid frames leaves the state as it is.
+    a batch without valid frames leaves the state as it is,
+    and so does a batch with one valid frame, unless ``unbiased_running_var=False``.
     The statistics are those of one process; ``SyncBatchNorm`` conversion does not reach this class.
 
     Args:
@@ -177,10 +177,13 @@ def masked_batch_norm(
     The result of ``torch.nn.BatchNorm1d`` in training mode on the valid positions alone,
     for the output, the gradients and the running statistics.
     The other positions are normalized with the same statistics.
-    With one valid position its output is the bias (zero without one) and the running mean moves;
-    the running variance stays with the unbiased estimate
-    (the torch modules, and the default of ``MaskedBatchNorm1d``, whose ``unbiased_running_var`` is read here).
-    Without any valid position the state stays as it is.
+    With one valid position its output is the bias (zero without one).
+    The running statistics and the batch counter move only with a batch that supplies a variance estimate,
+    so the cumulative average (``momentum=None``) does not depend on the order of the batches:
+    the unbiased estimate needs two valid positions
+    (the torch modules, and the default of ``MaskedBatchNorm1d``, whose ``unbiased_running_var`` is read here),
+    the biased one needs one.
+    Other batches leave the state as it is.
     A ``torch.nn.SyncBatchNorm`` in training mode takes the statistics over the valid positions of all processes.
 
     Args:
@@ -240,12 +243,6 @@ def masked_batch_norm(
     var = squares / safe_count
     if norm.training and norm.track_running_stats and norm.running_mean is not None:
         with torch.no_grad():
-            # a batch counts when it has a valid position
-            norm.num_batches_tracked += (count > 0).to(norm.num_batches_tracked.dtype)
-            if norm.momentum is None:  # cumulative moving average
-                momentum = 1.0 / norm.num_batches_tracked.clamp_min(1).to(values.dtype)
-            else:
-                momentum = norm.momentum
             # the unbiased variance needs two valid positions; the torch modules have no option for the biased one
             if not isinstance(norm, MaskedBatchNorm1d) or norm.unbiased_running_var:
                 estimate = var * (count / (count - 1).clamp_min(1.0))
@@ -253,7 +250,14 @@ def masked_batch_norm(
             else:
                 estimate = var
                 enough = count > 0
-            norm.running_mean += torch.where(count > 0, (mean - norm.running_mean) * momentum, 0.0)
+            # A batch counts when it supplies a variance estimate, for the mean as well:
+            # one counter weights both cumulative averages.
+            norm.num_batches_tracked += enough.to(norm.num_batches_tracked.dtype)
+            if norm.momentum is None:  # cumulative moving average
+                momentum = 1.0 / norm.num_batches_tracked.clamp_min(1).to(values.dtype)
+            else:
+                momentum = norm.momentum
+            norm.running_mean += torch.where(enough, (mean - norm.running_mean) * momentum, 0.0)
             norm.running_var += torch.where(enough, (estimate - norm.running_var) * momentum, 0.0)
     scale = torch.rsqrt(var + norm.eps)
     if norm.affine:

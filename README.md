@@ -7,28 +7,22 @@
 [![Code style: black](https://img.shields.io/badge/code%20style-black-000000.svg)](https://github.com/psf/black)
 
 # **NVIDIA NeMo Speech**
-Checkout our [HuggingFace🤗 collection](https://huggingface.co/collections/nvidia/nemotron-speech) for the latest open
-weight checkpoints and demos!
+Explore open-weight checkpoints and demos in the [Nemotron Speech collection on Hugging Face](https://huggingface.co/collections/nvidia/nemotron-speech).
 
 ## Updates
 
-> NeMo Speech 3.0 is now available as [release v3.0.0](https://github.com/NVIDIA-NeMo/Speech/releases/tag/v3.0.0)
-> and in the [26.07.00 NeMo Speech NGC container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-speech?version=26.07.00).
-> The final NeMo release before the repository split was
-> [v2.7.3](https://github.com/NVIDIA-NeMo/Speech/releases/tag/v2.7.3), available in the
-> [26.04 NeMo NGC container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo?version=26.04).
+**2026-12 · NeMo Speech v3.1.0 is available.** This release expands SpeechLM serving and fine-tuning, speeds up
+cache-aware streaming ASR, and adds new text-to-speech controls. [Release notes](https://github.com/NVIDIA-NeMo/Speech/releases/tag/v3.1.0)
 
-- 2026-10: [Nemotron 3.5 Transcribe](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B)
-    is now available: an open-weight, offline speech LLM for 40 languages and recordings up to one hour.
-    Control transcription with instructions and vocabulary context, request speaker-attributed transcripts with
-    word timestamps, translate speech, and ask questions about audio. Start with the
-    [NeMo Speech quickstart](https://docs.nvidia.com/nemo/speech/nightly/speechlm2/nemotron_transcribe.html)
-    or try the [demo](https://huggingface.co/spaces/nvidia/nemotron-transcribe).
+- 2026-10 · **NVIDIA Nemotron 3.5 Transcribe.** This open-weight speech LLM transcribes complete recordings up to
+    one hour long in 40 languages. Guide the transcript with instructions and vocabulary, request speaker labels and
+    word timestamps, or translate speech. [Model card and weights](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B) ·
+    [Quickstart for `main`](https://docs.nvidia.com/nemo/speech/nightly/speechlm2/nemotron_transcribe.html) · [Interactive demo](https://huggingface.co/spaces/nvidia/nemotron-transcribe)
 - 2026-07: [MagpieTTS v2607](https://huggingface.co/nvidia/magpie_tts_multilingual_357m) has been released with support
     for 3 new languages (Ar, Ko, Pt) + 9 existing languages (En, Es, De, Fr, Vi, It, Zh, Hi, Ja). Try out
     [the demo](https://huggingface.co/spaces/nvidia/magpie_tts_multilingual_demo)!
 - 2026-06: [Nemotron-3.5-ASR-Streaming-0.6B](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) has been released with 40 languages supported, controllable latency 80ms-1s, and 240-2400 1xH100 concurrent streams. Built on cache-aware Fastconformer architecture.
-- 2026-04: [Parakeet-unified-en-0.6b](https://huggingface.co/nvidia/parakeet-unified-en-0.6b) has been released with high-quality offline and streaming (with a minimum latency of 160ms) inference in one model for English language with punctuation and capitalization support. 
+- 2026-04: [Parakeet-unified-en-0.6b](https://huggingface.co/nvidia/parakeet-unified-en-0.6b) has been released with high-quality offline and streaming (with a minimum latency of 160ms) inference in one model for English language with punctuation and capitalization support.
 - 2026-03: [Nemotron 3 VoiceChat](https://build.nvidia.com/nvidia/nemotron-voicechat/modelcard) is now released in Early Access. Built on the Nemotron Nano v2 LLM backbone with Nemotron speech and TTS decoder, VoiceChat delivers full-duplex, natural, interruptible conversations with low latency. Try out [the demo](https://build.nvidia.com/nvidia/nemotron-voicechat) and apply for [early access](https://developer.nvidia.com/nemotron-voicechat-early-access).
 - 2026-03: [Nemotron-Speech-Streaming v2603](https://huggingface.co/nvidia/nemotron-speech-streaming-en-0.6b) has been
     updated. It has been trained on a larger and more diverse corpus, resulting in lower WER across all latency modes.
@@ -39,8 +33,6 @@ weight checkpoints and demos!
 - 2026-01: Nemotron-Speech-Streaming was released: One checkpoint that enables users to pick their optimal point
     on the latency-accuracy Pareto curve!
 - 2026-01: [MagpieTTS v2512](https://huggingface.co/nvidia/magpie_tts_multilingual_357m/tree/v2512) was released.
-- 2026: This repo has pivoted to focus on audio, speech, and multimodal LLMs. For the final pre-split NeMo release with
-    support for additional modalities, see [v2.7.3](https://github.com/NVIDIA-NeMo/Speech/releases/tag/v2.7.3).
 - 2025-08: [Parakeet V3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) and
     [Canary V2](https://huggingface.co/nvidia/canary-1b-v2) have been released with speech recognition and translation
     support for 25 European languages.
@@ -49,9 +41,8 @@ weight checkpoints and demos!
 
 ## Introduction
 
-NVIDIA NeMo Speech is built for researchers and PyTorch developers working on Speech models including Automatic Speech
-Recognition (ASR), Text to Speech (TTS), and Speech LLMs. It is designed to help you efficiently create, customize, and
-deploy new AI models by leveraging existing code and pre-trained model checkpoints.
+NVIDIA NeMo Speech is a PyTorch toolkit for training, customizing, and deploying automatic speech recognition (ASR),
+text-to-speech (TTS), and speech language models. It provides pretrained checkpoints, training recipes, and inference tools.
 
 For technical documentation, please see the
 [NeMo Speech Developer Documentation](https://docs.nvidia.com/nemo/speech/nightly/).
@@ -76,8 +67,10 @@ can have the risk of arbitrary code execution.
 
 | Version | Description |
 | ------- | ----------- |
-| 3.0.0 (latest release) | [NeMo Speech 3.0.0 documentation](https://docs.nvidia.com/nemo/speech/3.0.0/) |
+| 3.0.0 (previous release) | [NeMo Speech 3.0.0 documentation](https://docs.nvidia.com/nemo/speech/3.0.0/) |
 | Nightly | [Documentation for the latest `main` branch](https://docs.nvidia.com/nemo/speech/nightly/) |
+
+For the final release before the repository split, see [NeMo v2.7.3](https://github.com/NVIDIA-NeMo/Speech/releases/tag/v2.7.3).
 
 ## Install NeMo Speech
 
@@ -97,8 +90,9 @@ This installs our supported stack (Python 3.13, PyTorch 2.12, CUDA 13.2) into `.
 
 ### Docker (turnkey, our supported stack)
 
-The latest prebuilt NeMo Speech image is the
-[26.07.00 NGC container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-speech?version=26.07.00):
+The commands below use the [26.07.00 NGC container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-speech?version=26.07.00)
+for NeMo Speech 3.0.0. For v3.1.0, follow the source installation steps above and check out the
+[`v3.1.0` tag](https://github.com/NVIDIA-NeMo/Speech/tree/v3.1.0) before running `uv sync`.
 
 ```bash
 docker pull nvcr.io/nvidia/nemo-speech:26.07.00

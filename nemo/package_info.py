@@ -22,7 +22,7 @@ from importlib.metadata import version as _dist_version
 
 MAJOR = 3
 MINOR = 1
-PATCH = 2
+PATCH = 0
 PRE_RELEASE = ""
 
 # Use the following formatting: (major, minor, patch, pre-release)

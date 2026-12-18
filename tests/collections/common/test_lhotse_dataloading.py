@@ -3630,3 +3630,37 @@ def test_prefetch_factor_reaches_dataloader(cutset_path, multi_config, num_worke
     loader = get_lhotse_dataloader_from_config(config, global_rank=0, world_size=1, dataset=Identity())
     assert loader.num_workers == num_workers
     assert loader.prefetch_factor == expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("external", [False, True])
+def test_explicit_finite_override_reaches_nested_singleton_noise(nemo_manifest_path, tmp_path, external):
+    manifest = tmp_path / "noise.jsonl"
+    manifest.write_bytes(nemo_manifest_path.read_bytes())
+    create_jsonl_index(manifest)
+    source = {"type": "nemo", "manifest_filepath": str(manifest)}
+    items = [{"type": "group", "force_finite": False, "input_cfg": [{**source, "force_finite": False}]}]
+    if external:
+        path = tmp_path / "noise.yaml"
+        OmegaConf.save(OmegaConf.create(items), path)
+        items = str(path)
+    noise = {"input_cfg": items, "force_iterable_dataset": True}
+    cuts = cutset_module.guess_parse_cutset(noise, force_finite=True, use_stateful_dataloader=True)
+    assert len(list(islice(cuts, 11))) == 10
+
+    config = OmegaConf.create(
+        {
+            "input_cfg": [source],
+            "noise_path": noise,
+            "noise_mix_prob": 1.0,
+            "noise_snr": [-5.0, 5.0],
+            "batch_size": 2,
+            "seed": 0,
+            "shard_seed": 0,
+            "force_finite": True,
+            "force_iterable_dataset": True,
+            "use_stateful_dataloader": True,
+        }
+    )
+    loader = get_lhotse_dataloader_from_config(config=config, global_rank=0, world_size=1, dataset=Identity())
+    assert len(next(iter(loader))) == 2

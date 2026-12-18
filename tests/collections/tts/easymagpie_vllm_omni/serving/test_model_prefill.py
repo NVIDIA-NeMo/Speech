@@ -756,6 +756,22 @@ def test_batched_decode_preprocess_preserves_independent_request_state(phoneme_f
     assert model._dec_audio_codes.tolist() == [[0, 0], [5, 5], [2, 3]]
 
 
+def test_batched_decode_consumes_repeated_text_chunk_once(phoneme_feedback_model):
+    model = phoneme_feedback_model
+    ids = torch.zeros(1, dtype=torch.long)
+    info = {"decode_offset": 1, "text_tokens": [2], "text_token": [4, 6], "text_token_start": 1}
+
+    for offset, token, valid in [(1, 4, 1), (2, 6, 1), (3, 0, 0)]:
+        _, _, (update,) = model.preprocess_decode_batch(input_ids=ids, req_infos=[info])
+
+        assert update["decode_offset"] == offset + 1
+        assert ("text_tokens" in update) == (offset == 1)
+        assert model._dec_text_tokens[0].item() == token
+        assert model._dec_text_mask[0].item() == valid
+        info.update(update)
+        assert info["text_tokens"] == [2, 4, 6]
+
+
 @torch.inference_mode()
 def test_resumed_phoneme_eos_is_fed_once_then_masks_the_channel(phoneme_feedback_model):
     from vllm_omni.worker.gpu_model_runner import OmniGPUModelRunner

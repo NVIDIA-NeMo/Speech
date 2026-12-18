@@ -15,16 +15,10 @@
 from __future__ import annotations
 
 import pytest
-from easymagpie_vllm_omni.v1 import model as v1
-from easymagpie_vllm_omni.v2 import model as v2
+from easymagpie_vllm_omni.request_hooks import merge_streaming_text_chunk
 
 
-@pytest.fixture(params=[v1, v2], ids=["v1", "v2"])
-def merge_streaming_text_chunk(request):
-    return request.param._merge_streaming_text_chunk
-
-
-def test_absolute_streaming_chunks_append_once_across_lookahead_repeats(merge_streaming_text_chunk):
+def test_absolute_streaming_chunks_append_once_across_lookahead_repeats():
     tokens, appended = merge_streaming_text_chunk([], [10], 0)
     assert tokens == [10]
     assert appended
@@ -52,8 +46,6 @@ def test_absolute_streaming_chunks_append_once_across_lookahead_repeats(merge_st
         ([99], 0, "Conflicting streaming text chunk"),
     ],
 )
-def test_absolute_streaming_chunks_reject_missing_or_inconsistent_positions(
-    merge_streaming_text_chunk, incoming, start, message
-):
+def test_absolute_streaming_chunks_reject_missing_or_inconsistent_positions(incoming, start, message):
     with pytest.raises(ValueError, match=message):
         merge_streaming_text_chunk([10], incoming, start)

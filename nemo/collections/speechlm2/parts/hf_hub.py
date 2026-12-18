@@ -22,6 +22,15 @@ from transformers.utils import cached_file
 
 SAFETENSORS_SINGLE_FILE = "model.safetensors"
 LLM_BACKBONE_DIR = "llm_backbone"
+TOKENIZER_FILES = (
+    "tokenizer.json",
+    "special_tokens_map.json",
+    "tokenizer.model",
+    "vocab.json",
+    "merges.txt",
+    "added_tokens.json",
+    "chat_template.jinja",
+)
 
 
 class HFHubMixin(
@@ -264,6 +273,9 @@ def _inject_local_artifact_paths(cfg: dict, model_id: str, cached_file_kwargs: d
     """
     resolved_tokenizer_file = cached_file(model_id, "tokenizer_config.json", **cached_file_kwargs)
     if resolved_tokenizer_file is not None and ("pretrained_llm" in cfg or "pretrained_lm_name" in cfg):
+        # tokenizer_config.json alone is not loadable: fetch the vocab files next to it.
+        for name in TOKENIZER_FILES:
+            cached_file(model_id, name, **cached_file_kwargs)
         cfg["tokenizer_path"] = str(Path(resolved_tokenizer_file).parent)
 
     resolved_llm_config_file = cached_file(model_id, f"{LLM_BACKBONE_DIR}/{CONFIG_NAME}", **cached_file_kwargs)

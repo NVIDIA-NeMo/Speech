@@ -28,11 +28,9 @@
 import torch
 
 
-@torch.jit.script
 def unravel_index(index: int, shape: torch.Tensor):
     """
     Unravel the index input to fit the given shape.
-    This function is needed for torch.jit.script compatibility.
 
     Args:
         index (int): The index to unravel.
@@ -50,11 +48,9 @@ def unravel_index(index: int, shape: torch.Tensor):
     return torch.flip(out, dims=(0,))
 
 
-@torch.jit.script
 class LinearSumAssignmentSolver(object):
     """
     A Solver class for the linear sum assignment (LSA) problem.
-    Designed for torch.jit.script compatibility in NeMo.
 
     The LSA problem is also referred to as bipartite matching problem. An LSA problem is described
     by a matrix `cost_mat`, where each cost_mat[i,j] is the cost of matching vertex i of the first partite
@@ -288,7 +284,6 @@ class LinearSumAssignmentSolver(object):
         return 4
 
 
-@torch.jit.script
 def linear_sum_assignment(cost_matrix: torch.Tensor, max_size: int = 100):
     """
     Launch the linear sum assignment algorithm on a cost matrix.
@@ -320,8 +315,6 @@ def linear_sum_assignment(cost_matrix: torch.Tensor, max_size: int = 100):
     f_int: int = 0 if 0 in cost_matrix.shape else 1
 
     # while step is not Done (step 0):
-    # NOTE: torch.jit.scipt does not support getattr with string argument.
-    # Do not use getattr(lap_solver, f"_step{f_int}")()
     while f_int != 0:
         if f_int == 1:
             f_int = lap_solver._step1()

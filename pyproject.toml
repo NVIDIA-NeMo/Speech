@@ -32,6 +32,7 @@ dependencies = [
     "cuda-bindings ; platform_system != 'Darwin'",
     "numpy>=1.22",
     "onnx>=1.7.0",
+    "onnxscript>=0.3",
     "scikit-learn",
     "setuptools>=70.0.0",
     "smart-open",

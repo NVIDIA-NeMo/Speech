@@ -460,8 +460,6 @@ def perform_clustering(
             Clustering parameters provided through config that contains max_num_speakers (int),
             oracle_num_speakers (bool), max_rp_threshold(float), sparse_search_volume(int)
             and enhance_count_threshold (int).
-        use_torch_script (bool):
-            Boolean that determines whether to use torch.jit.script for speaker clustering
         device (torch.device):
             Device we are running on ('cpu', 'cuda').
         verbose (bool):
@@ -485,10 +483,6 @@ def perform_clustering(
         cuda = False
 
     speaker_clustering = LongFormSpeakerClustering(cuda=cuda)
-
-    if clustering_params.get('export_script_module', False):
-        speaker_clustering = torch.jit.script(speaker_clustering)
-        torch.jit.save(speaker_clustering, 'speaker_clustering_script.pt')
 
     for uniq_id, audio_rttm_values in tqdm(AUDIO_RTTM_MAP.items(), desc='clustering', leave=True, disable=not verbose):
         uniq_embs_and_timestamps = embs_and_timestamps[uniq_id]
@@ -1012,8 +1006,6 @@ def get_subsegments(
 def get_subsegments_scriptable(offset: float, window: float, shift: float, duration: float) -> List[List[float]]:
     """
     This function returns subsegments from a segment of an audio file.
-    Although this implementation is inefficient due to the use of a for-loop for segmentation,
-    it is designed to be torch-jit-scriptable.
     Use `get_subsegments` for a more efficient implementation.
 
     Args:

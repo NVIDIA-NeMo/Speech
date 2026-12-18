@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
 
 import numpy as np
 import pytest
@@ -38,10 +37,8 @@ from nemo.collections.asr.parts.utils.online_clustering import (
     run_reducer,
     stitch_cluster_labels,
 )
-from nemo.collections.asr.parts.utils.optimization_utils import LinearSumAssignmentSolver
 from nemo.collections.asr.parts.utils.optimization_utils import linear_sum_assignment as nemo_linear_sum_assignment
 from nemo.collections.asr.parts.utils.speaker_utils import (
-    OnlineSegmentor,
     check_ranges,
     fl2int,
     get_new_cursor_for_update,
@@ -348,39 +345,6 @@ class TestDiarizationSequneceUtilFunctions:
             min_count_per_cluster=mspb,
         )
         assert all(class_target_vol == torch.tensor([2, 0, 0, 0]))
-
-
-class TestClassExport:
-    @pytest.mark.unit
-    def test_online_segmentor_class_export(self):
-        _OnlineSegmentor = torch.jit.script(OnlineSegmentor)
-        online_segmentor = _OnlineSegmentor(sample_rate=16000)
-        assert isinstance(online_segmentor, OnlineSegmentor)
-
-    @pytest.mark.unit
-    def test_online_segmentor_instance_export(self):
-        online_segmentor = OnlineSegmentor(sample_rate=16000)
-        online_segmentor = torch.jit.script(online_segmentor)
-        isinstance(online_segmentor, torch.jit._script.RecursiveScriptClass)
-
-    @pytest.mark.unit
-    def test_online_speaker_clustering_instance_export(self):
-        online_clus = OnlineSpeakerClustering(
-            max_num_speakers=8,
-            max_rp_threshold=0.15,
-            sparse_search_volume=30,
-            history_buffer_size=150,
-            current_buffer_size=150,
-            cuda=True,
-        )
-        online_clus = torch.jit.script(online_clus)
-        isinstance(online_clus, torch.jit._script.RecursiveScriptClass)
-
-    @pytest.mark.unit
-    def test_offline_speaker_clustering_instance_export(self):
-        offline_speaker_clustering = SpeakerClustering(maj_vote_spk_count=False, min_samples_for_nmesc=0, cuda=True)
-        offline_speaker_clustering = torch.jit.script(offline_speaker_clustering)
-        isinstance(offline_speaker_clustering, torch.jit._script.RecursiveScriptClass)
 
 
 class TestGetSubsegments:
@@ -731,50 +695,18 @@ class TestSpeakerClustering:
     Test speaker clustering module
     """
 
-    @pytest.mark.unit
-    @pytest.mark.parametrize("cuda", [True, False])
-    def test_offline_clus_script_save_load(self, cuda):
-        exported_filename = 'speaker_clustering_script.pt'
-        speaker_clustering_python = SpeakerClustering(maj_vote_spk_count=False, cuda=cuda)
-        speaker_clustering_scripted_source = torch.jit.script(speaker_clustering_python)
-        torch.jit.save(speaker_clustering_scripted_source, exported_filename)
-        assert os.path.exists(exported_filename)
-        os.remove(exported_filename)
-        assert not os.path.exists(exported_filename)
-
-    @pytest.mark.unit
-    @pytest.mark.parametrize("cuda", [True, False])
-    def test_online_clus_script_save_load(self, cuda):
-        exported_filename = 'speaker_clustering_script.pt'
-        speaker_clustering_python = OnlineSpeakerClustering(
-            max_num_speakers=8,
-            max_rp_threshold=0.15,
-            sparse_search_volume=30,
-            history_buffer_size=150,
-            current_buffer_size=150,
-            cuda=cuda,
-        )
-        speaker_clustering_scripted_source = torch.jit.script(speaker_clustering_python)
-        torch.jit.save(speaker_clustering_scripted_source, exported_filename)
-        assert os.path.exists(exported_filename)
-        os.remove(exported_filename)
-        assert not os.path.exists(exported_filename)
-
     @pytest.mark.run_only_on('GPU')
     @pytest.mark.unit
     @pytest.mark.parametrize("n_spks", [1, 2, 3, 4, 5, 6, 7])
     @pytest.mark.parametrize("total_sec, SSV, perturb_sigma, seed", [(30, 10, 0.1, 0)])
-    @pytest.mark.parametrize("jit_script", [False, True])
     @pytest.mark.gpu
-    def test_offline_speaker_clustering(self, n_spks, total_sec, SSV, perturb_sigma, seed, jit_script, cuda=True):
+    def test_offline_speaker_clustering(self, n_spks, total_sec, SSV, perturb_sigma, seed, cuda=True):
         spk_dur = total_sec / n_spks
         em, ts, mc, mw, spk_ts, gt = generate_toy_data(
             n_spks=n_spks, spk_dur=spk_dur, perturb_sigma=perturb_sigma, torch_seed=seed
         )
         offline_speaker_clustering = SpeakerClustering(maj_vote_spk_count=False, cuda=cuda)
         assert isinstance(offline_speaker_clustering, SpeakerClustering)
-        if jit_script:
-            offline_speaker_clustering = torch.jit.script(offline_speaker_clustering)
 
         Y_out = offline_speaker_clustering.forward_infer(
             embeddings_in_scales=em,
@@ -799,9 +731,8 @@ class TestSpeakerClustering:
     @pytest.mark.unit
     @pytest.mark.parametrize("n_spks", [1, 2, 3, 4, 5, 6, 7])
     @pytest.mark.parametrize("total_sec, SSV, perturb_sigma, seed", [(30, 10, 0.1, 0)])
-    @pytest.mark.parametrize("jit_script", [False, True])
-    def test_offline_speaker_clustering_cpu(self, n_spks, total_sec, SSV, perturb_sigma, seed, jit_script, cuda=False):
-        self.test_offline_speaker_clustering(n_spks, total_sec, SSV, perturb_sigma, seed, jit_script, cuda=cuda)
+    def test_offline_speaker_clustering_cpu(self, n_spks, total_sec, SSV, perturb_sigma, seed, cuda=False):
+        self.test_offline_speaker_clustering(n_spks, total_sec, SSV, perturb_sigma, seed, cuda=cuda)
 
     @pytest.mark.run_only_on('CPU')
     @pytest.mark.unit
@@ -845,10 +776,9 @@ class TestSpeakerClustering:
     @pytest.mark.run_only_on('GPU')
     @pytest.mark.unit
     @pytest.mark.parametrize("max_num_speakers", [2, 3])
-    @pytest.mark.parametrize("jit_script", [False, True])
     @pytest.mark.gpu
     def test_offline_speaker_clustering_enhanced_count_respects_max_num_speakers_gpu(
-        self, max_num_speakers, jit_script, cuda=True
+        self, max_num_speakers, cuda=True
     ):
         torch.manual_seed(0)
         n_spks, samples_per_spk, emb_dim = 8, 3, 16
@@ -858,8 +788,6 @@ class TestSpeakerClustering:
         timestamps = torch.stack([segment_starts, segment_starts + 1], dim=1)
 
         offline_speaker_clustering = SpeakerClustering(maj_vote_spk_count=False, min_samples_for_nmesc=0, cuda=cuda)
-        if jit_script:
-            offline_speaker_clustering = torch.jit.script(offline_speaker_clustering)
 
         Y_out = offline_speaker_clustering.forward_infer(
             embeddings_in_scales=emb,
@@ -880,12 +808,9 @@ class TestSpeakerClustering:
     @pytest.mark.run_only_on('CPU')
     @pytest.mark.unit
     @pytest.mark.parametrize("max_num_speakers", [2, 3])
-    @pytest.mark.parametrize("jit_script", [False, True])
-    def test_offline_speaker_clustering_enhanced_count_respects_max_num_speakers_cpu(
-        self, max_num_speakers, jit_script
-    ):
+    def test_offline_speaker_clustering_enhanced_count_respects_max_num_speakers_cpu(self, max_num_speakers):
         self.test_offline_speaker_clustering_enhanced_count_respects_max_num_speakers_gpu(
-            max_num_speakers=max_num_speakers, jit_script=jit_script, cuda=False
+            max_num_speakers=max_num_speakers, cuda=False
         )
 
     @pytest.mark.run_only_on('GPU')
@@ -931,7 +856,6 @@ class TestSpeakerClustering:
     @pytest.mark.parametrize("n_spks, SSV, enhanced_count_thres, min_samples_for_nmesc", [(2, 5, 40, 6)])
     @pytest.mark.parametrize("spk_dur, chunk_cluster_count, embeddings_per_chunk", [(120, 4, 50), (240, 4, 100)])
     @pytest.mark.parametrize("seed", [0])
-    @pytest.mark.parametrize("jit_script", [False, True])
     def test_longform_speaker_clustering_cpu(
         self,
         n_spks,
@@ -941,17 +865,13 @@ class TestSpeakerClustering:
         min_samples_for_nmesc,
         chunk_cluster_count,
         embeddings_per_chunk,
-        jit_script,
         seed,
     ):
         em, ts, mc, mw, spk_ts, gt = generate_toy_data(
             n_spks=n_spks, spk_dur=spk_dur, perturb_sigma=0.1, torch_seed=seed
         )
         longform_speaker_clustering = LongFormSpeakerClustering(cuda=False)
-        if jit_script:
-            longform_speaker_clustering = torch.jit.script(longform_speaker_clustering)
-        else:
-            assert isinstance(longform_speaker_clustering, LongFormSpeakerClustering)
+        assert isinstance(longform_speaker_clustering, LongFormSpeakerClustering)
         Y_out = longform_speaker_clustering.forward_infer(
             embeddings_in_scales=em,
             timestamps_in_scales=ts,
@@ -978,7 +898,6 @@ class TestSpeakerClustering:
     @pytest.mark.parametrize("n_spks, SSV, enhanced_count_thres, min_samples_for_nmesc", [(2, 5, 40, 6)])
     @pytest.mark.parametrize("spk_dur, chunk_cluster_count, embeddings_per_chunk", [(120, 4, 50), (240, 4, 100)])
     @pytest.mark.parametrize("seed", [0])
-    @pytest.mark.parametrize("jit_script", [False, True])
     @pytest.mark.gpu
     def test_longform_speaker_clustering_gpu(
         self,
@@ -989,7 +908,6 @@ class TestSpeakerClustering:
         min_samples_for_nmesc,
         chunk_cluster_count,
         embeddings_per_chunk,
-        jit_script,
         seed,
     ):
         em, ts, mc, mw, spk_ts, gt = generate_toy_data(
@@ -997,10 +915,7 @@ class TestSpeakerClustering:
         )
         longform_speaker_clustering = LongFormSpeakerClustering(cuda=True)
 
-        if jit_script:
-            longform_speaker_clustering = torch.jit.script(longform_speaker_clustering)
-        else:
-            assert isinstance(longform_speaker_clustering, LongFormSpeakerClustering)
+        assert isinstance(longform_speaker_clustering, LongFormSpeakerClustering)
 
         Y_out = longform_speaker_clustering.forward_infer(
             embeddings_in_scales=em,
@@ -1028,9 +943,8 @@ class TestSpeakerClustering:
     @pytest.mark.parametrize("n_spks", [1, 2, 3])
     @pytest.mark.parametrize("total_sec, buffer_size, sigma", [(30, 30, 0.1)])
     @pytest.mark.parametrize("seed", [0])
-    @pytest.mark.parametrize("jit_script", [False, True])
     @pytest.mark.gpu
-    def test_online_speaker_clustering(self, n_spks, total_sec, buffer_size, sigma, seed, jit_script, cuda=True):
+    def test_online_speaker_clustering(self, n_spks, total_sec, buffer_size, sigma, seed, cuda=True):
         step_per_frame = 2
         spk_dur = total_sec / n_spks
         em, ts, mc, _, _, gt = generate_toy_data(n_spks, spk_dur=spk_dur, perturb_sigma=sigma, torch_seed=seed)
@@ -1053,8 +967,6 @@ class TestSpeakerClustering:
             current_buffer_size=current_buffer_size,
             cuda=cuda,
         )
-        if jit_script:
-            online_clus = torch.jit.script(online_clus)
 
         n_frames = int(emb_gen.shape[0] / step_per_frame)
         evaluation_list = []
@@ -1091,19 +1003,11 @@ class TestSpeakerClustering:
     @pytest.mark.run_only_on('CPU')
     @pytest.mark.unit
     @pytest.mark.parametrize("n_spks, total_sec, buffer_size, sigma, seed", [(3, 30, 30, 0.1, 0)])
-    @pytest.mark.parametrize("jit_script", [False, True])
-    def test_online_speaker_clustering_cpu(self, n_spks, total_sec, buffer_size, sigma, seed, jit_script, cuda=False):
-        self.test_online_speaker_clustering(n_spks, total_sec, buffer_size, sigma, seed, jit_script, cuda)
+    def test_online_speaker_clustering_cpu(self, n_spks, total_sec, buffer_size, sigma, seed, cuda=False):
+        self.test_online_speaker_clustering(n_spks, total_sec, buffer_size, sigma, seed, cuda)
 
 
 class TestLinearSumAssignmentAlgorithm:
-    @pytest.mark.unit
-    def test_lsa_solver_export_test(self):
-        cost_matrix = torch.randint(0, 10, (3, 3))
-        solver = LinearSumAssignmentSolver(cost_matrix)
-        solver = torch.jit.script(solver)
-        assert isinstance(solver, torch.jit._script.RecursiveScriptClass)
-
     @pytest.mark.unit
     @pytest.mark.parametrize(
         "cost_matrix",

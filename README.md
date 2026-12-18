@@ -133,6 +133,12 @@ pip install 'nemo-toolkit[asr,tts,cu13]' --extra-index-url https://download.pyto
 pip install 'nemo-toolkit[asr,tts,cu12]' --extra-index-url https://download.pytorch.org/whl/cu129   # CUDA 12.x
 ```
 
+## Export a model
+
+Use `model.export("model.onnx")` for deployment. Speech uses the PyTorch Dynamo ONNX exporter and defaults to opset 18. Keep any external weight files alongside the graph. For transducers, see the [RNNT ONNX example](examples/asr/export/transducer/infer_transducer_onnx.py).
+
+The export API no longer accepts `.ts` or `.pt` filenames. Re-export from the original model checkpoint. Saving and loading training checkpoints is unchanged.
+
 ## Contribute to NeMo Speech
 
 We welcome community contributions! Please refer to

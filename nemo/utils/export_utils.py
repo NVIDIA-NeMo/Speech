@@ -96,14 +96,6 @@ class ExportFormat(Enum):
     """Which format to use when exporting a Neural Module for deployment"""
 
     ONNX = 1
-    TORCHSCRIPT = 2
-
-
-_EXT_DICT = {
-    ".pt": ExportFormat.TORCHSCRIPT,
-    ".ts": ExportFormat.TORCHSCRIPT,
-    ".onnx": ExportFormat.ONNX,
-}
 
 
 class TorchRMSNorm(nn.Module):
@@ -141,11 +133,9 @@ class LinearWithBiasSkip(nn.Module):
 
 
 def get_export_format(filename: str):
-    _, ext = os.path.splitext(filename)
-    try:
-        return _EXT_DICT[ext.lower()]
-    except KeyError:
-        raise ValueError(f"Export file {filename} extension does not correspond to any export format!")
+    if os.path.splitext(filename)[1].lower() != ".onnx":
+        raise ValueError(f"Unsupported export filename {filename!r}. Use the .onnx extension.")
+    return ExportFormat.ONNX
 
 
 def augment_filename(output: str, prepend: str):
@@ -204,22 +194,6 @@ def to_onnxrt_input(ort_input_names, input_names, input_dict, input_list):
     return odict
 
 
-def verify_torchscript(model, output, input_examples, check_tolerance=0.01):
-    all_good = True
-    for input_example in input_examples:
-        input_list, input_dict = parse_input_example(input_example)
-        # We disable autocast here to make sure exported TS will run under Triton or other C++ env
-        with torch.amp.autocast('cuda', enabled=False):
-            output_example = model.forward(*input_list, **input_dict)
-            ts_model = torch.jit.load(output)
-            all_good = all_good and run_ts_and_compare(
-                ts_model, input_list, input_dict, output_example, check_tolerance
-            )
-    status = "SUCCESS" if all_good else "FAIL"
-    logging.info(f"Torchscript generated at {output} verified with torchscript forward : " + status)
-    return all_good
-
-
 def verify_runtime(model, output, input_examples, input_names, check_tolerance=0.01):
     onnx_model = onnx.load(output)
     ort_input_names = [node.name for node in onnx_model.graph.input]
@@ -245,29 +219,6 @@ def verify_runtime(model, output, input_examples, input_names, check_tolerance=0
         all_good = all_good and run_ort_and_compare(sess, ort_input, output_example, check_tolerance)
     status = "SUCCESS" if all_good else "FAIL"
     logging.info(f"ONNX generated at {output} verified with onnxruntime : " + status)
-    return all_good
-
-
-def run_ts_and_compare(ts_model, ts_input_list, ts_input_dict, output_example, check_tolerance=0.01):
-    # Verify the model can be read, and is valid
-    ts_out = ts_model(*ts_input_list, **ts_input_dict)
-
-    all_good = True
-    for i, out in enumerate(ts_out):
-        expected = output_example[i]
-
-        if torch.is_tensor(expected):
-            tout = out.to('cpu')
-            logging.debug(f"Checking output {i}, shape: {expected.shape}:\n")
-            this_good = True
-            try:
-                if not torch.allclose(tout, expected.cpu(), rtol=check_tolerance, atol=check_tolerance):
-                    this_good = False
-            except Exception:  # there may ne size mismatch and it may be OK
-                this_good = False
-            if not this_good:
-                logging.info(f"Results mismatch! PyTorch(expected):\n{expected}\nTorchScript:\n{tout}")
-                all_good = False
     return all_good
 
 
@@ -499,13 +450,6 @@ def replace_modules(
     return model
 
 
-def script_module(m: nn.Module):
-    return torch.jit.script(m)
-
-
-script_replacements = {}
-
-
 def replace_for_export(model: nn.Module) -> nn.Module:
     """
     Top-level function to replace 'default set' of modules in model, called from _prepare_for_export.
@@ -521,8 +465,6 @@ def replace_for_export(model: nn.Module) -> nn.Module:
 
     replace_modules(model, default_Apex_replacements)
     replace_modules(model, default_replacements)
-    # This one has to be the last
-    replace_modules(model, script_replacements)
 
 
 def add_casts_around_norms(model: nn.Module):
@@ -541,25 +483,3 @@ def add_casts_around_norms(model: nn.Module):
         "MaskedInstanceNorm1d": wrap_module(MaskedInstanceNorm1d, CastToFloatAll),
     }
     replace_modules(model, default_cast_replacements)
-
-
-def rename_onnx_io(output, input_names, output_names):
-    onnx_model = onnx.load(output)
-    rename_map = {}
-    for inp, name in zip(onnx_model.graph.input, input_names):
-        rename_map[inp.name] = name
-    for out, name in zip(onnx_model.graph.output, output_names):
-        rename_map[out.name] = name
-    for n in onnx_model.graph.node:
-        for inp in range(len(n.input)):
-            if n.input[inp] in rename_map:
-                n.input[inp] = rename_map[n.input[inp]]
-        for out in range(len(n.output)):
-            if n.output[out] in rename_map:
-                n.output[out] = rename_map[n.output[out]]
-
-    for i in range(len(input_names)):
-        onnx_model.graph.input[i].name = input_names[i]
-    for i in range(len(output_names)):
-        onnx_model.graph.output[i].name = output_names[i]
-    onnx.save(onnx_model, output)

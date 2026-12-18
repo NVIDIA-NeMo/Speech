@@ -24,6 +24,7 @@ import nemo.core.neural_types.elements as nelements
 from nemo.core.classes import Exportable, NeuralModule, typecheck
 from nemo.core.classes.mixins import AdapterModuleMixin
 from nemo.core.neural_types import FloatType, NeuralType, VoidType
+from nemo.utils.export_utils import ExportFormat
 
 
 def get_all_neural_types() -> list[Type[nelements.ElementType]]:
@@ -116,11 +117,11 @@ class DummyModuleWithIOTypes(NeuralModule):
         return x
 
 
-class TestTorchJitCompatibility:
+class TestEagerModules:
     @pytest.mark.unit
     def test_simple_linear(self):
         """Test basic module derived from NeuralModule"""
-        module = torch.jit.script(SimpleLinear())
+        module = SimpleLinear()
         x = torch.zeros(2, 10)
         result = module(x)
         assert result.shape == (2, 20)
@@ -129,7 +130,7 @@ class TestTorchJitCompatibility:
     @pytest.mark.unit
     def test_simple_linear_exportable(self):
         """Test basic module derived from NeuralModule and Exportable"""
-        module = torch.jit.script(SimpleLinearExportable())
+        module = SimpleLinearExportable()
         x = torch.zeros(2, 10)
         result = module(x)
         assert result.shape == (2, 20)
@@ -138,7 +139,7 @@ class TestTorchJitCompatibility:
     @pytest.mark.unit
     def test_simple_linear_with_adapter_mixin(self):
         """Test basic module derived from NeuralModule and Adapter Mixin"""
-        module = torch.jit.script(SimpleLinearWithAdapterMixin())
+        module = SimpleLinearWithAdapterMixin()
         x = torch.zeros(2, 10)
         result = module(x)
         assert result.shape == (2, 20)
@@ -147,9 +148,9 @@ class TestTorchJitCompatibility:
     @pytest.mark.unit
     def test_simple_linear_with_types(self):
         """Test basic module derived from NeuralModule containing types"""
-        module = torch.jit.script(SimpleLinearWithTypes())
+        module = SimpleLinearWithTypes()
         x = torch.zeros(2, 10)
-        result = module(x)
+        result = module(x=x)
         assert result.shape == (2, 20)
         assert torch.allclose(result, torch.zeros_like(result))
 
@@ -158,24 +159,27 @@ class TestTorchJitCompatibility:
         "neural_type",
         get_all_neural_types(),
     )
-    def test_element_compilable(self, neural_type: Type[nelements.ElementType]):
-        """
-        Tests that all NeuralType Elements are compilable by TorchScript (and be used in modules/functions).
-        """
+    def test_element_identity(self, neural_type: Type[nelements.ElementType]):
+        element = neural_type()
+        assert NeuralType(elements_type=element).elements_type is element
+        assert repr(element) == neural_type.__name__
 
-        @torch.jit.script
-        def identity(x: torch.Tensor):
-            if isinstance(neural_type(), nelements.VoidType):
-                return x
-            else:
-                return x + 1
-
-        _ = identity(torch.tensor(1.0))
+    @pytest.mark.unit
+    @pytest.mark.parametrize("extension", [".ts", ".pt"])
+    def test_unsupported_export_preserves_training_state(self, tmp_path, extension):
+        module = SimpleLinearExportable()
+        assert module.supported_export_formats == [ExportFormat.ONNX]
+        path = tmp_path / f"model{extension}"
+        with pytest.raises(ValueError, match=r"\.onnx"):
+            module.export(str(path), input_example=(torch.zeros(2, 10),))
+        assert module.training
+        assert module.linear.weight.requires_grad
+        assert not path.exists()
 
     @pytest.mark.unit
     def test_dummy_module_with_io_types(self):
         """Test module with input/output types"""
-        module = torch.jit.script(DummyModuleWithIOTypes())
+        module = DummyModuleWithIOTypes()
         x = torch.rand(2, 10)
         result = module(x)
         assert result.shape == x.shape
@@ -184,9 +188,9 @@ class TestTorchJitCompatibility:
     @pytest.mark.unit
     def test_chain_with_types(self):
         """Test applying 2 modules consecutively with input/output types"""
-        dummy_module = torch.jit.script(DummyModuleWithIOTypes())
-        module = torch.jit.script(SimpleLinearWithTypes())
+        dummy_module = DummyModuleWithIOTypes()
+        module = SimpleLinearWithTypes()
         x = torch.zeros(2, 10)
-        result = module(dummy_module(x))
+        result = module(x=dummy_module(x))
         assert result.shape == (2, 20)
         assert torch.allclose(result, torch.zeros_like(result))

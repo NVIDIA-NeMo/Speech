@@ -85,6 +85,25 @@ Key differences from SALM:
   ``SALM`` via ``model.encoder_chunk_size_seconds`` in ``salm.yaml`` (defaults to
   ``null`` there to preserve existing behavior).
 
+Gradient accumulation and training metrics
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+With ``trainer.accumulate_grad_batches`` greater than one,
+``SALMAutomodel`` clears gradients once at the start of each update.
+The training objective keeps Lightning's microbatch scaling.
+
+For each optimizer update, ``loss`` and ``loss_global`` report the sum of
+main-head cross-entropies divided by the number of supervised tokens
+across data and context parallel ranks and all accumulated microbatches.
+Auxiliary losses are excluded. Use ``loss_local`` for the reporting rank's
+mean. ``num_frames_global`` and ``num_frames`` give the corresponding token
+counts. An empty set of targets reports zero loss and zero tokens.
+
+``optimizer_step`` counts completed updates starting at one. With FSDP
+gradient clipping enabled, ``grad_norm`` reports the norm before clipping.
+``grad_clip_fraction`` gives the fraction of updates clipped since the
+previous logging boundary or the start of the current run.
+
 CTC word timestamps
 ~~~~~~~~~~~~~~~~~~~
 

@@ -37,7 +37,8 @@ dependencies = [
     "smart-open",
     "tensorboard",
     "text-unidecode",
-    "torch>=2.7.0",
+    # Speech imports TorchScript decorators removed in PyTorch 2.16.
+    "torch>=2.7.0,<2.16",
     "tqdm>=4.41.0",
     "wrapt",
 ]

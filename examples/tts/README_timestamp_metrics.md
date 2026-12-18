@@ -76,14 +76,12 @@ cannot alter later TTS sampling repeats.
 | `timestamp_start_mae_ms` | Mean absolute predicted-minus-reference word-start difference, in milliseconds. |
 | `timestamp_end_mae_ms` | Mean absolute word-end difference, in milliseconds. |
 | `timestamp_boundary_mae_ms` | Mean absolute error over both boundaries. |
-| `timestamp_start_bias_ms`, `timestamp_end_bias_ms` | Signed mean difference; negative means early and positive means late. |
-| `timestamp_total_words`, `timestamp_covered_words` | Coverage denominator and numerator. |
-| `timestamp_compared_words`, `timestamp_reference_words` | Number of valid prediction/reference pairs and usable reference units. |
-| `timestamp_reference_failures`, `timestamp_invalid_intervals` | Explicit reference failures and invalid prediction intervals. |
 
 Units follow the aligner's language policy: whitespace words normally, lexical
 characters for Chinese/Japanese, and the existing segmenter for Thai.
 Punctuation-only units are excluded. Repeated occurrences remain distinct.
+Summary JSON/CSV reports only the four metrics above. Counts, signed errors and
+reference-failure details remain in per-word/per-file diagnostic artifacts.
 Missing predictions remain in the coverage denominator. Reference failures do
 not erase prediction coverage, but cannot contribute an invented zero error.
 MAE/bias are conditional on valid paired intervals and are NaN when none exist.

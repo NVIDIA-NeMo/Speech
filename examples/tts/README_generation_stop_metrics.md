@@ -14,10 +14,6 @@ speaker context, and audio prefill do not add denominator entries.
 | Metric | Meaning |
 |---|---|
 | `eou_stop_fail_rate` | Percentage of all generated turns ending at the step cap without accepted EOS. |
-| `generation_max_steps_count` | Number of such capped turns. |
-| `generation_turn_count` | All generated assistant turns in the evaluated set. |
-| `generation_status_count` | Turns with known EOS or step-limit termination. |
-| `generation_unknown_stop_count` | Turns missing valid termination metadata; normally zero for new V2 runs. |
 
 Per-file rows retain `generation_stop_reason` (`eos`, `max_decoder_steps`, or
 `unknown`), `generation_eos_predicted`, `generation_hit_max_decoder_steps`,
@@ -38,12 +34,13 @@ EOS ends that response. EOS follows the active stopping configuration
 All generated turns stay in the denominator. Missing legacy metadata is
 reported as unknown and makes the overall percentage NaN, rather than treating
 unknowns as success or quietly reporting a percentage on a smaller subset.
-Counts remain available. Dataset aggregation sums turns; it does not average
+Only `eou_stop_fail_rate` is reported as an aggregate metric; per-file stop
+metadata remains available for auditing. Dataset aggregation sums turns; it does not average
 conversation percentages. Ordinary repeat confidence intervals are retained.
 
 The cluster recipe selects the unified validated source for all 37 existing
 dataset configurations. Results and retry/success markers use a new
-`GenerationStopMetricsV1` suffix, so old evaluations without stop metadata do
+`GenerationStopMetricsV2_Compact` suffix, so old evaluations without stop metadata do
 not masquerade as complete new results. No additional flag, ASR model, or
 per-frame GPU work is required. The implementation records metadata only and
 does not change sampling, EOS behavior, codec output, or the step limit.

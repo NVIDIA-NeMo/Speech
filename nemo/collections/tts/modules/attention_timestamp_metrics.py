@@ -23,8 +23,9 @@ TIMESTAMP_METRIC_COLUMNS = (
     'timestamp_start_mae_ms',
     'timestamp_end_mae_ms',
     'timestamp_boundary_mae_ms',
-    'timestamp_start_bias_ms',
-    'timestamp_end_bias_ms',
+)
+
+_TIMESTAMP_COUNT_COLUMNS = (
     'timestamp_total_words',
     'timestamp_covered_words',
     'timestamp_compared_words',
@@ -195,7 +196,7 @@ def aggregate_timestamp_metrics(filewise_metrics):
     rows = [row for row in filewise_metrics if 'timestamp_total_words' in row]
     if not rows:
         return {}
-    keys = [key for key in rows[0] if key.endswith('_sum_ms') or key in TIMESTAMP_METRIC_COLUMNS[6:]]
+    keys = [key for key in rows[0] if key.endswith('_sum_ms') or key in _TIMESTAMP_COUNT_COLUMNS]
     result = {
         key: (math.fsum(row[key] for row in rows) if key.endswith('_sum_ms') else sum(row[key] for row in rows))
         for key in keys

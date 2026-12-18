@@ -32,10 +32,7 @@ def test_percentage_is_over_turns_and_not_average_of_conversation_percentages():
     first = [generation_filewise_metrics(dict(generation_stop=generation_stop_status(False, 10, 10)))]
     second = [generation_filewise_metrics(dict(generation_stop=generation_stop_status(True, 10, 10)))] * 3
     metrics = aggregate_generation_metrics(first + second)
-    assert metrics['eou_stop_fail_rate'] == 25.0
-    assert metrics['generation_max_steps_count'] == 1
-    assert metrics['generation_turn_count'] == metrics['generation_status_count'] == 4
-    assert metrics['generation_unknown_stop_count'] == 0
+    assert metrics == {'eou_stop_fail_rate': 25.0}
 
 
 def test_missing_or_early_unexplained_stop_is_not_assumed_success():
@@ -45,8 +42,7 @@ def test_missing_or_early_unexplained_stop_is_not_assumed_success():
         generation_filewise_metrics(dict(generation_stop=generation_stop_status(False, 10, 10))),
     ]
     metrics = aggregate_generation_metrics(rows)
-    assert metrics['generation_turn_count'] == 3 and metrics['generation_unknown_stop_count'] == 2
-    assert metrics['generation_max_steps_count'] == 1
+    assert set(metrics) == {'eou_stop_fail_rate'}
     assert math.isnan(metrics['eou_stop_fail_rate'])
     assert math.isnan(aggregate_generation_metrics([])['eou_stop_fail_rate'])
 
@@ -162,3 +158,12 @@ def test_grouped_multiturn_csv_and_experiment_header_keep_regular_percentage(tmp
         saved = list(csv.DictReader(stream))
     assert float(saved[0]['eou_stop_fail_rate']) == 50.0
     assert 'eou_stop_fail_rate' in utils.EXPERIMENT_METRICS_CSV_COLUMNS
+    assert utils.GENERATION_METRIC_COLUMNS == ('eou_stop_fail_rate',)
+    assert [key for key in utils.EXPERIMENT_METRICS_CSV_COLUMNS if key.startswith('timestamp_')] == [
+        'timestamp_word_coverage',
+        'timestamp_start_mae_ms',
+        'timestamp_end_mae_ms',
+        'timestamp_boundary_mae_ms',
+    ]
+    assert not any(key.startswith('generation_') for key in utils.EXPERIMENT_METRICS_CSV_COLUMNS)
+    assert not any(key.startswith('generation_') and key.endswith('_count') for key in saved[0])

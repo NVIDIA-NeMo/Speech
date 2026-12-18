@@ -3,13 +3,7 @@
 """Regular generation-stop metrics, independent of ASR and timestamp extraction."""
 import math
 
-GENERATION_METRIC_COLUMNS = (
-    'eou_stop_fail_rate',
-    'generation_max_steps_count',
-    'generation_turn_count',
-    'generation_status_count',
-    'generation_unknown_stop_count',
-)
+GENERATION_METRIC_COLUMNS = ('eou_stop_fail_rate',)
 
 
 def generation_stop_status(eos_predicted, decoder_steps, max_decoder_steps):
@@ -50,7 +44,7 @@ def generation_filewise_metrics(record):
 def aggregate_generation_metrics(filewise):
     """Percentage over all generated turns; incomplete legacy data gives NaN.
 
-    Counts remain available when some statuses are unknown. Missing records are
+    Missing records are
     never treated as successful EOS stops or removed from the turn denominator.
     """
     total = len(filewise)
@@ -59,8 +53,4 @@ def aggregate_generation_metrics(filewise):
     known = eos + capped
     return dict(
         eou_stop_fail_rate=100.0 * capped / total if total and known == total else math.nan,
-        generation_max_steps_count=capped,
-        generation_turn_count=total,
-        generation_status_count=known,
-        generation_unknown_stop_count=total - known,
     )

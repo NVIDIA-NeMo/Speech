@@ -68,9 +68,12 @@ def test_aggregation_is_word_weighted_not_utterance_weighted(metrics):
             )
         )
     result = metrics.aggregate_timestamp_metrics(values)
-    assert result['timestamp_total_words'] == 10
+    assert set(result) == set(metrics.TIMESTAMP_METRIC_COLUMNS)
+    assert len(result) == 4
+    assert result['timestamp_word_coverage'] == 1.0
+    assert result['timestamp_start_mae_ms'] == pytest.approx(100)
+    assert result['timestamp_end_mae_ms'] == pytest.approx(100)
     assert result['timestamp_boundary_mae_ms'] == pytest.approx(100)
-    assert result['timestamp_start_bias_ms'] == pytest.approx(100)
     assert metrics.aggregate_timestamp_metrics([{}]) == {}
 
 

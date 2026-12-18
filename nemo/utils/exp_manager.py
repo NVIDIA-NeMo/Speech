@@ -1710,9 +1710,18 @@ class SkipResumeTrainingValidationLoop(_TrainingEpochLoop):
 
     def on_advance_end(self, data_fetcher) -> None:
         """Clear the one-shot restart-validation skip after normal epoch-loop bookkeeping."""
+        # A timer checkpoint may already include the last optimizer step.
+        # Keep Lightning's bookkeeping, but do not count that update twice.
+        already_counted = (
+            self._skip_resume_validation_once
+            and self.trainer.lightning_module.automatic_optimization
+            and self._batches_that_stepped == self.trainer.global_step
+        )
         try:
             return super().on_advance_end(data_fetcher)
         finally:
+            if already_counted:
+                self._batches_that_stepped = self.trainer.global_step
             self._skip_resume_validation_once = False
 
     def _should_check_val_fx(self, data_fetcher) -> bool:

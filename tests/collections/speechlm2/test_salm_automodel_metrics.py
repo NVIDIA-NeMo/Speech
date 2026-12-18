@@ -138,7 +138,7 @@ class _TinySALM(SALMAutomodel):
         self._use_fsdp = False
         self._garbage_collection = GarbageCollectionManager(None)
 
-    def configure_model(self):
+    def configure_model(self, *args, **kwargs):
         pass
 
     def configure_optimizers(self):
@@ -192,3 +192,37 @@ def _check_distributed_metrics(rank, rendezvous):
             assert not logged["loss"].requires_grad
     finally:
         dist.destroy_process_group()
+
+
+class _UnsizedBatches(torch.utils.data.IterableDataset):
+    def __iter__(self):
+        for target in (0, 1, 1):
+            yield {"input_ids": torch.tensor([target])}
+
+
+@pytest.mark.unit
+def test_incomplete_iterable_window_does_not_cross_epochs(tmp_path):
+    model = _TinySALM()
+    reference = model.scores.detach().clone().requires_grad_()
+    optimizer = torch.optim.SGD([reference], lr=0.1)
+    for _ in range(2):
+        optimizer.zero_grad()
+        F.cross_entropy(reference.expand(2, -1), torch.tensor([0, 1])).backward()
+        optimizer.step()
+
+    logger = CSVLogger(tmp_path)
+    trainer = pl.Trainer(
+        accelerator="cpu",
+        max_epochs=2,
+        accumulate_grad_batches=2,
+        enable_checkpointing=False,
+        enable_progress_bar=False,
+        enable_model_summary=False,
+        logger=logger,
+        log_every_n_steps=1,
+    )
+    trainer.fit(model, train_dataloaders=torch.utils.data.DataLoader(_UnsizedBatches(), batch_size=1))
+    assert trainer.global_step == 2
+    torch.testing.assert_close(model.scores, reference)
+    with (Path(logger.log_dir) / "metrics.csv").open() as stream:
+        assert [float(row["num_frames_global"]) for row in csv.DictReader(stream)] == [2, 2]

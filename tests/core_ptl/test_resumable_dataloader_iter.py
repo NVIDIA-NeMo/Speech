@@ -305,3 +305,25 @@ def test_timer_checkpoint_resume_has_consistent_progress_and_no_sample_drift(tmp
     assert _project(first, "sample_id") == [idx % 5 for idx in range(saved_step)]
     assert _project(resumed, "sample_id") == [(saved_step + idx) % 5 for idx in range(3)]
     assert _project(resumed, "log_step") == _project(resumed, "global_step") == list(range(saved_step, saved_step + 3))
+
+
+@pytest.mark.unit
+def test_timer_resume_on_validation_boundary_preserves_log_step(tmp_path):
+    class StopAtValidation(pl.Callback):
+        def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
+            if trainer.global_step == 2:
+                from nemo.utils.exp_manager import _save_last_checkpoint_and_exit
+
+                _save_last_checkpoint_and_exit(trainer, "test shutdown at validation boundary")
+
+    checkpoint = _make_checkpoint_callback(tmp_path)
+    first = _make_trainer(tmp_path, max_steps=4, callbacks=[checkpoint, StopAtValidation()])
+    first.val_check_interval = 2
+    first.fit(_DataloaderIterStepModel(seen=[]))
+    assert checkpoint.last_model_path
+    seen = []
+    resumed = _make_trainer(tmp_path, max_steps=4)
+    resumed.val_check_interval = 2
+    resumed.fit(_DataloaderIterStepModel(seen=seen), ckpt_path=checkpoint.last_model_path)
+    assert _project(seen, "sample_id") == [2, 3]
+    assert _project(seen, "log_step") == _project(seen, "global_step") == [2, 3]

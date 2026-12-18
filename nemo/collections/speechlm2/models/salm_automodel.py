@@ -70,7 +70,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
     _train_ce_totals: Tensor | None = None
     _clip_count: Tensor | None = None
     _clip_updates: int = 0
-    _last_zeroed_step: int | None = None
+    _last_zeroed_step: tuple[int, int] | None = None
 
     def __init__(self, cfg) -> None:
         assert isinstance(cfg, dict), (
@@ -564,17 +564,28 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         self._clip_updates = 0
         self._garbage_collection.on_fit_start()
 
+    def on_train_epoch_end(self) -> None:
+        # An unsized iterator can end mid-window without an optimizer step.
+        self._train_ce_totals = None
+        super().on_train_epoch_end()
+
     def optimizer_zero_grad(self, epoch: int, batch_idx: int, optimizer: torch.optim.Optimizer) -> None:
         """Clear gradients only once per accumulation window."""
-        if self.trainer.accumulate_grad_batches == 1 or self._last_zeroed_step != self.global_step:
+        if self.trainer.accumulate_grad_batches == 1 or self._last_zeroed_step != (
+            self.current_epoch,
+            self.global_step,
+        ):
             super().optimizer_zero_grad(epoch, batch_idx, optimizer)
-            self._last_zeroed_step = self.global_step
+            self._last_zeroed_step = (self.current_epoch, self.global_step)
 
     def on_before_backward(self, loss: Tensor) -> None:
         """Clear stale gradients when Lightning missed the first microbatch."""
         # With training_step(dataloader_iter), Lightning 2.6 schedules zero_grad
         # using the previous batch index, before read_batch fetches the next one.
-        if self.trainer.accumulate_grad_batches > 1 and self._last_zeroed_step != self.global_step:
+        if self.trainer.accumulate_grad_batches > 1 and self._last_zeroed_step != (
+            self.current_epoch,
+            self.global_step,
+        ):
             self.optimizer_zero_grad(self.current_epoch, self._current_batch_idx, self.trainer.optimizers[0])
 
     def optimizer_step(self, epoch, batch_idx, optimizer, optimizer_closure=None) -> None:

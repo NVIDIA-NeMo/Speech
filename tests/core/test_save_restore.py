@@ -1452,3 +1452,36 @@ def test_load_state_dict_honors_force_no_weights_only(tmp_path, monkeypatch):
 
     assert torch.equal(state["w"], torch.zeros(2))
     assert state["meta"].value == 11
+
+
+@pytest.mark.unit
+def test_make_nemo_file_from_folder_with_multistorageclient_tar_closed(tmp_path, monkeypatch):
+    """Verify that the tar archive is fully closed before msc.upload_file is invoked (#16723)."""
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    (source_dir / "model_config.yaml").write_text("model: test\n")
+    (source_dir / "weights.ckpt").write_bytes(b"x" * 1024)
+
+    is_closed_during_upload = []
+
+    class MockMSC:
+        def upload_file(self, filename, filepath):
+            # If the tar archive is still open during upload, tarfile will be unclosed or actively held
+            with tarfile.open(filepath, "r:") as tar:
+                # Able to open and read full tar archive cleanly
+                names = [m.name for m in tar.getmembers()]
+                assert "./model_config.yaml" in names or "model_config.yaml" in names
+            is_closed_during_upload.append(True)
+
+    monkeypatch.setattr(
+        save_restore_connector,
+        "import_multistorageclient",
+        lambda: MockMSC(),
+    )
+
+    save_restore_connector.SaveRestoreConnector._make_nemo_file_from_folder_with_multistorageclient(
+        "msc://remote/test.nemo", str(source_dir)
+    )
+
+    assert is_closed_during_upload == [True]
+

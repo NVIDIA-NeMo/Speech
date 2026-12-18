@@ -118,7 +118,15 @@ class ClippedRNNTGreedyDecoder:
     Decodes the tokens within a given clip range and returns the clipped tokens and timestamps.
     """
 
-    def __init__(self, vocabulary: list[str], tokens_per_frame: int, conf_func: Callable = None, endpointer=None):
+    def __init__(
+        self,
+        vocabulary: list[str],
+        tokens_per_frame: int,
+        conf_func: Callable = None,
+        endpointer=None,
+        seam_overlap_frames: int = 0,
+        whole_chunk_frames: int | None = None,
+    ):
         """
         Initialize the ClippedRNNTGreedyDecoder
         Args:
@@ -126,10 +134,15 @@ class ClippedRNNTGreedyDecoder:
             tokens_per_frame (int): number of tokens per frame
             conf_func (Callable): function to compute confidence
             endpointer (Any): endpointer to detect EOU
+            seam_overlap_frames (int): frames before the previous end that are decoded again at each seam
+            whole_chunk_frames (int | None): whole model frames in the chunk, rounded down; tokens_per_frame
+                when None. A frame that overlaps the previous window only partly counts as decoded before.
         """
         self.greedy_decoder = RNNTGreedyDecoder(vocabulary, conf_func)
         self.endpointer = endpointer
         self.tokens_per_frame = tokens_per_frame
+        self.seam_overlap_frames = seam_overlap_frames
+        self.whole_chunk_frames = tokens_per_frame if whole_chunk_frames is None else whole_chunk_frames
 
     @staticmethod
     def extract_clipped_and_tail_single_pass(
@@ -185,7 +198,7 @@ class ClippedRNNTGreedyDecoder:
         Args:
             global_timesteps (torch.Tensor): global timestamps since the start of the stream
             tokens (torch.Tensor): tokens
-            clip_start (int): start index of the clip
+            clip_start (int): start index of the clip, including the seam overlap frames
             clip_end (int): end index of the clip
             alignment_length (int): length of the alignment
             is_last (bool): is the last frame or not.
@@ -200,7 +213,9 @@ class ClippedRNNTGreedyDecoder:
                 `tokens`. If None, zero confidence is returned for each clipped token.
         Returns:
             tuple[dict, dict, bool, int, int]:
-                clipped output, tail output, is_eou, updated start_idx, updated end_idx
+                clipped output, tail output, is_eou, updated start_idx, updated end_idx.
+                With a seam overlap, the clipped output's "previous_end_idx" is the frame where the previous
+                window ended; tokens before it were decoded again. It is None without a seam overlap.
         """
         # Initialize end-of-utterance state based on input parameters
         if timestamp_offset:
@@ -210,12 +225,18 @@ class ClippedRNNTGreedyDecoder:
         is_eou = is_last
         eou_detected_at = alignment_length
         start_idx, end_idx = state_start_idx, state_end_idx
+        # Frames before the previous end overlap the previous window; only a seam overlap decodes them again
+        previous_end_idx = end_idx
         if end_idx > clip_start:
             end_idx -= self.tokens_per_frame
-            start_idx = end_idx
+            start_idx = max(end_idx - self.seam_overlap_frames, 0)
+            previous_end_idx -= self.whole_chunk_frames
+        if self.seam_overlap_frames == 0 or is_start:
+            previous_end_idx = None
         if is_start:
             start_idx, end_idx = clip_start, clip_start
-        elif end_idx <= clip_start:
+        elif end_idx <= clip_start + self.seam_overlap_frames:
+            # The previous window ended where the chunk starts, so this step decodes the whole clip
             start_idx, end_idx = clip_start, clip_end
 
         if len(timesteps) == 0 or len(tokens) == 0:
@@ -270,6 +291,7 @@ class ClippedRNNTGreedyDecoder:
             "confidences": clipped_confidences,
             "last_token": None,
             "last_token_idx": None,
+            "previous_end_idx": (previous_end_idx + timestamp_offset if previous_end_idx is not None else None),
         }
 
         # Set last_token and last_token_idx if there are tokens

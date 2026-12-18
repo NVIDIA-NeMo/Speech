@@ -187,12 +187,16 @@ class StreamingState:
         self.confidences.extend(current_confidences)
         self.timesteps = merge_timesteps(self.timesteps, current_timesteps)
 
-    def update_state(self, completed_output: dict, eou_detected: bool) -> None:
+    def update_state(self, completed_output: dict, eou_detected: bool, overlap_search_th: int | None = None) -> None:
         """
         Update the state with the completed output
         Args:
-            completed_output: (dict) The completed output to update the state with
+            completed_output: (dict) The completed output to update the state with. An optional
+                "previous_end_idx" marks the frame where the previous window ended; after an EOU, only tokens
+                up to and including it can repeat the last committed token.
             eou_detected: (bool) Whether EOU was detected
+            overlap_search_th: (int | None) The most leading tokens that can repeat committed tokens;
+                None for the default
         """
 
         if len(completed_output) == 0 or len(completed_output["tokens"]) == 0:
@@ -211,19 +215,24 @@ class StreamingState:
                 state_timesteps=self.timesteps,
                 new_tokens=completed_output["tokens"],
                 new_timesteps=timesteps,
-                overlap_search_th=OVERLAP_SEARCH_TH,
+                overlap_search_th=OVERLAP_SEARCH_TH if overlap_search_th is None else overlap_search_th,
                 close_in_time_th=CLOSE_IN_TIME_TH,
             )
 
         # In case when the tokens are empty after EoU,
-        # we need to check if the last token is the same as the first token of the completed output
-        if (
-            self.eou_detected_before
-            and self.last_token == completed_output["tokens"][0]
-            and self.last_token_idx is not None
-            and abs(self.last_token_idx - timesteps[0]) <= CLOSE_IN_TIME_TH
-        ):
-            overlap = max(overlap, 1)
+        # we need to check if the last token is among the first tokens of the completed output
+        if self.eou_detected_before and self.last_token_idx is not None:
+            limit = 1 if overlap_search_th is None else overlap_search_th
+            previous_end_idx = completed_output.get("previous_end_idx")
+            for i, (token, timestep) in enumerate(zip(completed_output["tokens"][:limit], timesteps)):
+                if previous_end_idx is not None and timestep > previous_end_idx + self.global_offset:
+                    # Only tokens decoded again can repeat the last token. They can shift one frame later,
+                    # onto the previous end; any later token is new text. A word the speaker really repeats
+                    # on that frame looks the same as one decoded again and is dropped.
+                    break
+                if token == self.last_token and abs(self.last_token_idx - timestep) <= CLOSE_IN_TIME_TH:
+                    overlap = max(overlap, i + 1)
+                    break
 
         self._update_state(completed_output, overlap)
         self.eou_detected_before = eou_detected

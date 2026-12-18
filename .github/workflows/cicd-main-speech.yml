@@ -576,7 +576,7 @@ jobs:
             script: L2_Model_Support_nvidia__se_der_sb_16k_small
             timeout: 15
           - runner: ${{ inputs.runner }}
-            script: L2_Model_Support_nvidia__sr_ssl_flowmatching_16k_430m
+            script: L2_Model_Support_nvidia__sr_ssl_flowmatching_16k_430m # pragma: allowlist secret
             timeout: 15
           - runner: ${{ inputs.runner }}
             script: L2_Model_Support_mel_codec_44khz_medium

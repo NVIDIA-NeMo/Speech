@@ -793,7 +793,6 @@ def to_device_recursive(e, device: torch.device):
         return e
 
 
-@torch.jit.script
 def batch_from_ragged(
     text: torch.Tensor,
     pitch: torch.Tensor,

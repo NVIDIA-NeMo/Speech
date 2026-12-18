@@ -359,17 +359,16 @@ def test_falls_back_when_triton_is_unavailable(monkeypatch):
 
 @pytest.mark.unit
 @pytest.mark.skipif(not CUDA_TRITON_AVAILABLE, reason="CUDA and Triton are required")
-@pytest.mark.parametrize("dynamo", [False, True])
 @pytest.mark.gpu
-def test_export_takes_the_pytorch_path(tmp_path, dynamo):
-    """Both exporters trace on tensors a Triton launch cannot read."""
+def test_export_takes_the_pytorch_path(tmp_path):
+    """Export must avoid launching Triton kernels on fake tensors."""
     onnx = pytest.importorskip("onnx")
     module = _build().eval()
     assert module.conv.fuse_triton
     x, lengths = _inputs(batch=2, time=264)
     path = str(tmp_path / "subsampling.onnx")
 
-    torch.onnx.export(module, (x, lengths), path, dynamo=dynamo)
+    torch.onnx.export(module, (x, lengths), path, dynamo=True)
 
     # The five convolutions of the PyTorch stack; the fused path launches kernels instead.
     convolutions = [node for node in onnx.load(path).graph.node if node.op_type == "Conv"]

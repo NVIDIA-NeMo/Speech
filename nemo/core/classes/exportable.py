@@ -16,21 +16,18 @@ from abc import ABC
 from typing import Dict, List, Optional, Union
 
 import torch
-from lightning.pytorch.core.module import _jit_is_scripting
 
 from nemo.core.classes import typecheck
 from nemo.core.neural_types import NeuralType
 from nemo.core.utils.neural_type_utils import get_dynamic_axes, get_io_names
-from nemo.utils import logging, monkeypatched
+from nemo.utils import logging
 from nemo.utils.export_utils import (
     ExportFormat,
     augment_filename,
     get_export_format,
     parse_input_example,
-    rename_onnx_io,
     replace_for_export,
     verify_runtime,
-    verify_torchscript,
     wrap_forward_method,
 )
 
@@ -40,7 +37,7 @@ __all__ = ['ExportFormat', 'Exportable']
 class Exportable(ABC):
     """
     This interface should be implemented by classes derived from nemo.core.NeuralModule or nemo.core.ModelPT.
-    It gives these entities the ability to be exported for deployment to formats such as ONNX.
+    It gives these entities the ability to be exported for deployment to ONNX.
 
     Usage:
         # exporting pre-trained model to ONNX file for deployment.
@@ -73,21 +70,20 @@ class Exportable(ABC):
         use_dynamo=False,
     ):
         """
-        Exports the model to the specified format. The format is inferred from the file extension of the output file.
+        Export the model to ONNX with the PyTorch Dynamo exporter.
 
         Args:
-            output (str): Output file name. File extension be .onnx, .pt, or .ts, and is used to select export
-                path of the model.
+            output (str): Output file name ending in .onnx.
             input_example (list or dict): Example input to the model's forward function. This is used to
-                trace the model and export it to ONNX/TorchScript. If the model takes multiple inputs, then
+                trace the model and export it to ONNX. If the model takes multiple inputs, then
                 input_example should be a list of input examples. If the model takes named inputs, then
                 input_example should be a dictionary of input examples.
             verbose (bool): If True, will print out a detailed description of the model's export steps, along with
                 the internal trace logs of the export process.
             do_constant_folding (bool): If True, will execute constant folding optimization on the model's graph
                 before exporting. This is ONNX specific.
-            onnx_opset_version (int): The ONNX opset version to export the model to. If None, will use a reasonable
-                default version.
+            onnx_opset_version (int): The ONNX opset version to export the model to. If None, use
+                opset 18.
             check_trace (bool): If True, will verify that the model's output matches the output of the traced
                 model, upto some tolerance.
             dynamic_axes (dict): A dictionary mapping input and output names to their dynamic axes. This is
@@ -98,11 +94,11 @@ class Exportable(ABC):
             check_tolerance (float): The tolerance to use when checking the model's output against the traced
                 model's output. This is only used if check_trace is True. Note the high tolerance is used because
                 the traced model is not guaranteed to be 100% accurate.
-            export_modules_as_functions (bool): If True, will export the model's submodules as functions. This is
-                ONNX specific.
+            export_modules_as_functions (bool): Must be False. Dynamo exports submodules inline.
             keep_initializers_as_inputs (bool): If True, will keep the model's initializers as inputs in the ONNX
                 graph. This is ONNX specific.
-            use_dynamo (bool): If True, use onnx.dynamo_export() instead of onnx.export(). This is ONNX specific.
+            use_dynamo (bool): Interpret dynamic_axes as torch.export dynamic_shapes when True.
+                Both modes use the Dynamo exporter.
 
         Returns:
             A tuple of two outputs.
@@ -153,6 +149,9 @@ class Exportable(ABC):
         my_args = locals().copy()
         my_args.pop('self')
 
+        if export_modules_as_functions:
+            raise ValueError("Dynamo ONNX export requires export_modules_as_functions=False. Submodules are inlined.")
+        format = get_export_format(output)
         self.eval()
         for param in self.parameters():
             param.requires_grad = False
@@ -163,12 +162,10 @@ class Exportable(ABC):
                 exportables.append(m)
 
         qual_name = self.__module__ + '.' + self.__class__.__qualname__
-        format = get_export_format(output)
         output_descr = f"{qual_name} exported to {format}"
 
-        # Pytorch's default opset version is too low, using reasonable latest one
         if onnx_opset_version is None:
-            onnx_opset_version = 17
+            onnx_opset_version = 18
 
         try:
             # Disable typechecks
@@ -177,8 +174,8 @@ class Exportable(ABC):
             # Allow user to completely override forward method to export
             forward_method, old_forward_method = wrap_forward_method(self)
 
-            # Set module mode
-            with torch.inference_mode(), torch.no_grad(), torch.jit.optimized_execution(True), _jit_is_scripting():
+            # Capture the model at its own precision even inside a CUDA autocast context.
+            with torch.inference_mode(), torch.autocast("cuda", enabled=False):
 
                 if input_example is None:
                     input_example = self.input_module.input_example()
@@ -187,7 +184,7 @@ class Exportable(ABC):
                 my_args.pop('output')
                 my_args.pop('input_example')
 
-                # Run (posibly overridden) prepare methods before calling forward()
+                # Prepare nested modules before the top-level export.
                 for ex in exportables:
                     ex._prepare_for_export(**my_args, noreplace=True)
                 self._prepare_for_export(output=output, input_example=input_example, **my_args)
@@ -205,85 +202,31 @@ class Exportable(ABC):
                     else:
                         check_trace_input = check_trace
 
-                if format == ExportFormat.TORCHSCRIPT:
-                    jitted_model = torch.jit.trace_module(
-                        self,
-                        {"forward": tuple(input_list) + tuple(input_dict.values())},
-                        strict=True,
-                        check_trace=check_trace,
-                        check_tolerance=check_tolerance,
-                    )
-                    jitted_model = torch.jit.freeze(jitted_model)
-                    if verbose:
-                        logging.info(f"JIT code:\n{jitted_model.code}")
-                    jitted_model.save(output)
-                    jitted_model = torch.jit.load(output)
+                if dynamic_axes is None:
+                    dynamic_axes = self.dynamic_shapes_for_export(use_dynamo)
+                typecheck.enable_wrapping(enabled=False)
+                program = torch.onnx.export(
+                    self,
+                    tuple(input_list),
+                    kwargs=input_dict,
+                    input_names=input_names,
+                    output_names=output_names,
+                    verbose=verbose,
+                    do_constant_folding=do_constant_folding,
+                    dynamic_axes=None if use_dynamo else dynamic_axes,
+                    dynamic_shapes=dynamic_axes if use_dynamo else None,
+                    opset_version=onnx_opset_version,
+                    dynamo=True,
+                )
+                self._prepare_onnx_graph(program.model.graph)
+                program.save(
+                    output,
+                    keep_initializers_as_inputs=bool(keep_initializers_as_inputs),
+                    external_data=False,
+                )
 
-                    if check_trace:
-                        verify_torchscript(jitted_model, output, check_trace_input, check_tolerance)
-                elif format == ExportFormat.ONNX:
-                    # dynamic axis is a mapping from input/output_name => list of "dynamic" indices
-                    if dynamic_axes is None:
-                        dynamic_axes = self.dynamic_shapes_for_export(use_dynamo)
-                    # When using dynamo export, use dynamic_shapes instead of dynamic_axes
-                    if use_dynamo:
-                        dynamic_shapes = dynamic_axes
-                    if use_dynamo:
-                        typecheck.enable_wrapping(enabled=False)
-                        # https://github.com/pytorch/pytorch/issues/126339
-                        with monkeypatched(torch.nn.RNNBase, "flatten_parameters", lambda *args: None):
-                            logging.info(f"Running export.export, dynamic shapes:{dynamic_shapes}\n")
-
-                            # We have to use different types of arguments for dynamo_export to achieve
-                            # same external weights behaviour as onnx.export :
-                            # https://github.com/pytorch/pytorch/issues/126479
-                            # https://github.com/pytorch/pytorch/issues/126269
-                            mem_params = sum([param.nelement() * param.element_size() for param in self.parameters()])
-                            mem_bufs = sum([buf.nelement() * buf.element_size() for buf in self.buffers()])
-                            mem = mem_params + mem_bufs
-
-                            if mem > 2 * 1000 * 1000 * 1000:
-                                ex_model = torch.export.export(
-                                    self,
-                                    tuple(input_list),
-                                    kwargs=input_dict,
-                                    dynamic_shapes=dynamic_shapes,
-                                    strict=False,
-                                )
-                                ex_model = ex_model.run_decompositions()
-                                model_state = ex_model.state_dict
-                            else:
-                                model_state = None
-                                ex_model = self
-
-                            options = torch.onnx.ExportOptions(dynamic_shapes=True, op_level_debug=True)
-                            ex = torch.onnx.dynamo_export(ex_model, *input_list, **input_dict, export_options=options)
-                            ex.save(output, model_state=model_state)
-
-                            del ex
-                            del ex_model
-                            # Rename I/O after save - don't want to risk modifying ex._model_proto
-                            rename_onnx_io(output, input_names, output_names)
-                    else:
-                        torch.onnx.export(
-                            self,
-                            input_example,
-                            output,
-                            input_names=input_names,
-                            output_names=output_names,
-                            verbose=verbose,
-                            do_constant_folding=do_constant_folding,
-                            dynamic_axes=dynamic_axes,
-                            opset_version=onnx_opset_version,
-                            keep_initializers_as_inputs=keep_initializers_as_inputs,
-                            export_modules_as_functions=export_modules_as_functions,
-                            dynamo=False,  # Use legacy TorchScript-based exporter for LSTM compatibility
-                        )
-
-                    if check_trace:
-                        verify_runtime(self, output, check_trace_input, input_names, check_tolerance=check_tolerance)
-                else:
-                    raise ValueError(f'Encountered unknown export format {format}.')
+                if check_trace:
+                    verify_runtime(self, output, check_trace_input, input_names, check_tolerance=check_tolerance)
         finally:
             typecheck.enable_wrapping(enabled=True)
             typecheck.set_typecheck_enabled(enabled=True)
@@ -305,7 +248,7 @@ class Exportable(ABC):
     @property
     def supported_export_formats(self) -> List[ExportFormat]:
         """Implement this method to return a set of export formats supported. Default is all types."""
-        return [ExportFormat.ONNX, ExportFormat.TORCHSCRIPT]
+        return [ExportFormat.ONNX]
 
     def _prepare_for_export(self, **kwargs):
         """
@@ -314,6 +257,10 @@ class Exportable(ABC):
         """
         if not 'noreplace' in kwargs:
             replace_for_export(self)
+
+    def _prepare_onnx_graph(self, graph):
+        """Override to refine ONNX graph metadata before serialization and verification."""
+        pass
 
     def _export_teardown(self):
         """

@@ -110,7 +110,7 @@ jobs:
       contents: read
       id-token: write
       pull-requests: read
-    uses: ./.github/workflows/_build_container.yml
+    uses: $/.github/workflows/_build_container.yml
     with:
       image-name: nemo_container_easymagpie_vllm
       dockerfile: tools/easymagpie_vllm_omni/Dockerfile.ci
@@ -230,7 +230,7 @@ jobs:
           path: ${{ github.run_id }}
           persist-credentials: false
       - name: main
-        uses: ./.github/actions/test-template
+        uses: $/.github/actions/test-template
         with:
           runner: ${{ runner.name }}
           script: ${{ matrix.script }}
@@ -257,7 +257,7 @@ jobs:
           path: ${{ github.run_id }}
           persist-credentials: false
       - name: main
-        uses: ./.github/actions/test-template
+        uses: $/.github/actions/test-template
         with:
           runner: ${{ runner.name }}
           script: L0_Unit_Tests_GPU_TTS_EasyMagpie_vLLM
@@ -277,7 +277,7 @@ jobs:
       contents: read
       id-token: write
       pull-requests: read
-    uses: ./.github/workflows/_build_container.yml
+    uses: $/.github/workflows/_build_container.yml
     with:
       image-name: nemo_container_transcribe_vllm
       dockerfile: tests/functional_tests/Dockerfile.nemotron35_transcribe_vllm
@@ -290,12 +290,15 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: Checkout NeMo
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           path: ${{ github.run_id }}
+          persist-credentials: false
       - name: main
-        uses: ./.github/actions/test-template
+        uses: $/.github/actions/test-template
         with:
           runner: ${{ runner.name }}
           script: SPEECHLM_Nemotron35_Transcribe_Inference
@@ -483,7 +486,7 @@ jobs:
           path: ${{ github.run_id }}
           persist-credentials: false
       - name: main
-        uses: ./.github/actions/test-template
+        uses: $/.github/actions/test-template
         with:
           runner: ${{ runner.name }}
           script: ${{ matrix.script }}
@@ -627,7 +630,7 @@ jobs:
           path: ${{ github.run_id }}
           persist-credentials: false
       - name: main
-        uses: ./.github/actions/test-template
+        uses: $/.github/actions/test-template
         with:
           runner: ${{ runner.name }}
           script: ${{ matrix.script }}

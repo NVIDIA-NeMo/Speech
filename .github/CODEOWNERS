@@ -1,3 +1,8 @@
+# Last matching pattern wins, so keep the specific rules below the general ones.
+
+# Default: every path needs a speech maintainer.
+*  @NVIDIA-NeMo/speech_maintainers
+
 # Keep CI and dependency ownership separate from approving-review eligibility.
 .github/ @ko3n1g @chtruong814 @kajalj22 @balasaajay
 docker/ @ko3n1g @chtruong814 @kajalj22 @balasaajay
@@ -5,3 +10,77 @@ requirements/ @ko3n1g @chtruong814 @kajalj22 @balasaajay
 pyproject.toml @ko3n1g @chtruong814 @kajalj22 @balasaajay
 setup.py @ko3n1g @chtruong814 @kajalj22 @balasaajay
 uv.lock @ko3n1g @chtruong814 @kajalj22 @balasaajay
+
+# ASR
+/nemo/collections/asr/ @nithinraok @pzelasko @albertz @artbataev
+/examples/asr/ @nithinraok @pzelasko @albertz @artbataev
+/tutorials/asr/ @nithinraok @pzelasko @albertz @artbataev
+/docs/source/asr/ @nithinraok @pzelasko @albertz @artbataev
+/tests/collections/asr/ @nithinraok @pzelasko @albertz @artbataev
+/scripts/speech_recognition/ @nithinraok @pzelasko @albertz @artbataev
+/scripts/asr_context_biasing/ @nithinraok @pzelasko @albertz @artbataev
+/scripts/asr_eou/ @nithinraok @pzelasko @albertz @artbataev
+/scripts/asr_language_modeling/ @nithinraok @pzelasko @albertz @artbataev
+
+# ASR streaming inference pipelines
+/nemo/collections/asr/inference/ @naymaraq @nithinraok
+/tests/collections/asr/inference/ @naymaraq @nithinraok
+/examples/asr/asr_streaming_inference/ @naymaraq @nithinraok
+/examples/asr/conf/asr_streaming_inference/ @naymaraq @nithinraok
+/docs/source/asr/inference.rst @naymaraq @nithinraok
+
+# TTS
+/nemo/collections/tts/ @blisc @paarthneekhara @XuesongYang @rfejgin @rlangman @vklimkov-nvidia
+/examples/tts/ @blisc @paarthneekhara @XuesongYang @rfejgin @rlangman @vklimkov-nvidia
+/tutorials/tts/ @blisc @paarthneekhara @XuesongYang @rfejgin @rlangman @vklimkov-nvidia
+/docs/source/tts/ @blisc @paarthneekhara @XuesongYang @rfejgin @rlangman @vklimkov-nvidia
+/tests/collections/tts/ @blisc @paarthneekhara @XuesongYang @rfejgin @rlangman @vklimkov-nvidia
+/scripts/magpietts/ @blisc @paarthneekhara @XuesongYang @rfejgin @rlangman @vklimkov-nvidia
+/scripts/tts/ @blisc @paarthneekhara @XuesongYang @rfejgin @rlangman @vklimkov-nvidia
+/scripts/tts_dataset_files/ @blisc @paarthneekhara @XuesongYang @rfejgin @rlangman @vklimkov-nvidia
+/scripts/ssl_tts/ @blisc @paarthneekhara @XuesongYang @rfejgin @rlangman @vklimkov-nvidia
+
+# SpeechLM2
+/nemo/collections/speechlm2/ @pzelasko @DongjiGao
+/examples/speechlm2/ @pzelasko @DongjiGao
+/tutorials/speechlm2/ @pzelasko @DongjiGao
+/docs/source/speechlm2/ @pzelasko @DongjiGao
+/tests/collections/speechlm2/ @pzelasko @DongjiGao
+/scripts/speechlm2/ @pzelasko @DongjiGao
+
+# SpeechLM2 duplex models
+/nemo/collections/speechlm2/models/duplex_*.py @pzelasko @Edresson
+/nemo/collections/speechlm2/models/nemotron_voicechat.py @pzelasko @Edresson
+/nemo/collections/speechlm2/modules/ear_tts*.py @pzelasko @Edresson
+/nemo/collections/speechlm2/data/duplex_*.py @pzelasko @Edresson
+/examples/speechlm2/*duplex* @pzelasko @Edresson
+/examples/speechlm2/*eartts* @pzelasko @Edresson
+/examples/speechlm2/nemotron_voicechat* @pzelasko @Edresson
+/examples/speechlm2/conf/*duplex* @pzelasko @Edresson
+/examples/speechlm2/conf/*eartts* @pzelasko @Edresson
+/examples/speechlm2/conf/nemotron_voicechat.yaml @pzelasko @Edresson
+/tests/collections/speechlm2/test_duplex_*.py @pzelasko @Edresson
+
+# Lhotse dataloading
+/nemo/collections/common/data/ @pzelasko @albertz
+/tests/collections/common/data/ @pzelasko @albertz
+/tests/collections/common/test_lhotse_dataloading_duplex.py @pzelasko @albertz
+/scripts/dataloading/ @pzelasko @albertz
+
+# Audio
+/nemo/collections/audio/ @racoiaws @anteju
+/examples/audio/ @racoiaws @anteju
+/tutorials/audio/ @racoiaws @anteju
+/docs/source/audio/ @racoiaws @anteju
+/tests/collections/audio/ @racoiaws @anteju
+/scripts/audio_to_audio/ @racoiaws @anteju
+
+# Tools
+/tools/asr_evaluator/ @stevehuang52 @pzelasko
+/tools/ctc_segmentation/ @erastorgueva-nv @nithinraok
+/tools/customization_dataset_preparation/ @artbataev @pzelasko
+/tools/easymagpie_vllm_omni/ @vklimkov-nvidia @paarthneekhara
+/tools/nemo_forced_aligner/ @erastorgueva-nv @pzelasko
+/tools/rir_corpus_generator/ @racoiaws
+/tools/speech_data_explorer/ @Jorjeous @pzelasko
+/tools/speech_data_simulator/ @tango4j @stevehuang52

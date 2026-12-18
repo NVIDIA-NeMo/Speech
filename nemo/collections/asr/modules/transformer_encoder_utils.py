@@ -35,7 +35,7 @@ def _causal_mask(b, h, q_idx, kv_idx):
 
 
 def _apply_packed_rope(rope, q, k, position_ids):
-    """Apply rotary embeddings to token-flat query and key tensors."""
+    """Apply rotary embeddings to query and key tensors ending in (time, heads, head_dim)."""
     cos = rope.cos.index_select(0, position_ids).unsqueeze(1).to(q.dtype)
     sin = rope.sin.index_select(0, position_ids).unsqueeze(1).to(q.dtype)
     return rope._apply_rotary(q, cos, sin), rope._apply_rotary(k, cos.to(k.dtype), sin.to(k.dtype))

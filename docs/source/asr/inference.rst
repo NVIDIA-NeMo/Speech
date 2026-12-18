@@ -27,6 +27,18 @@ Loading Checkpoints
 Exporting a Transformer Encoder to ONNX
 ---------------------------------------
 
+.. note::
+
+    NeMo Speech has dropped TorchScript support (``torch.jit.script``).
+    The export API no longer accepts ``.ts`` or ``.pt`` filenames.
+    To migrate, load the original NeMo checkpoint and export it to ONNX.
+    Training checkpoints are unaffected.
+
+    Dynamo exports submodules inline. Leave ``export_modules_as_functions`` set to ``False``.
+    For RNNT inference, replace the scripted loader with ``ONNXGreedyBatchedRNNTInfer``.
+    For speaker diarization, remove ``clustering.parameters.export_script_module``
+    or set it to ``False``.
+
 Export an offline Transformer encoder with NeMo's existing API:
 
 .. code-block:: python

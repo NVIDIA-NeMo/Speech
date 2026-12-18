@@ -94,8 +94,7 @@ class Exportable(ABC):
             check_tolerance (float): The tolerance to use when checking the model's output against the traced
                 model's output. This is only used if check_trace is True. Note the high tolerance is used because
                 the traced model is not guaranteed to be 100% accurate.
-            export_modules_as_functions (bool): If True, will export the model's submodules as functions. This is
-                ONNX specific.
+            export_modules_as_functions (bool): Must be False. Dynamo exports submodules inline.
             keep_initializers_as_inputs (bool): If True, will keep the model's initializers as inputs in the ONNX
                 graph. This is ONNX specific.
             use_dynamo (bool): Interpret dynamic_axes as torch.export dynamic_shapes when True.
@@ -150,6 +149,8 @@ class Exportable(ABC):
         my_args = locals().copy()
         my_args.pop('self')
 
+        if export_modules_as_functions:
+            raise ValueError("Dynamo ONNX export requires export_modules_as_functions=False. Submodules are inlined.")
         format = get_export_format(output)
         self.eval()
         for param in self.parameters():
@@ -217,7 +218,6 @@ class Exportable(ABC):
                     dynamic_shapes=dynamic_axes if use_dynamo else None,
                     opset_version=onnx_opset_version,
                     keep_initializers_as_inputs=keep_initializers_as_inputs,
-                    export_modules_as_functions=export_modules_as_functions,
                     dynamo=True,
                     external_data=False,
                 )

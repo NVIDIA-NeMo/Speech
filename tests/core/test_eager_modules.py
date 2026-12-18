@@ -165,6 +165,16 @@ class TestEagerModules:
         assert repr(element) == neural_type.__name__
 
     @pytest.mark.unit
+    def test_module_functions_rejected_before_export(self, tmp_path):
+        module = SimpleLinearExportable()
+        path = tmp_path / "model.onnx"
+        with pytest.raises(ValueError, match="export_modules_as_functions"):
+            module.export(str(path), input_example=(torch.zeros(2, 10),), export_modules_as_functions=True)
+        assert module.training
+        assert module.linear.weight.requires_grad
+        assert not path.exists()
+
+    @pytest.mark.unit
     @pytest.mark.parametrize("extension", [".ts", ".pt"])
     def test_unsupported_export_preserves_training_state(self, tmp_path, extension):
         module = SimpleLinearExportable()

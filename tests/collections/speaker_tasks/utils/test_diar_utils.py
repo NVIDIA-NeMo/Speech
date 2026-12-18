@@ -17,9 +17,11 @@
 import numpy as np
 import pytest
 import torch
+from omegaconf import DictConfig
 from scipy.optimize import linear_sum_assignment as scipy_linear_sum_assignment
 
 from nemo.collections.asr.data.audio_to_label import repeat_signal
+from nemo.collections.asr.models.clustering_diarizer import ClusteringDiarizer
 from nemo.collections.asr.parts.utils.longform_clustering import LongFormSpeakerClustering
 from nemo.collections.asr.parts.utils.offline_clustering import (
     SpeakerClustering,
@@ -53,6 +55,7 @@ from nemo.collections.asr.parts.utils.speaker_utils import (
     is_overlap,
     merge_float_intervals,
     merge_int_intervals,
+    perform_clustering,
     tensor_to_list,
 )
 
@@ -688,6 +691,44 @@ class TestClusteringUtilFunctions:
         longform_speaker_clustering = LongFormSpeakerClustering(cuda=False)
         output = longform_speaker_clustering.unpack_labels(Y_aggr, window_range_list, absolute_merge_mapping, org_len)
         assert torch.equal(output, expected_result)
+
+
+@pytest.mark.unit
+def test_diarizer_rejects_script_export_before_loading_models():
+    cfg = DictConfig({"diarizer": {"clustering": {"parameters": {"export_script_module": True}}}})
+    with pytest.raises(ValueError, match="export_script_module"):
+        ClusteringDiarizer(cfg)
+
+
+@pytest.mark.unit
+def test_clustering_rejects_script_export():
+    with pytest.raises(ValueError, match="export_script_module"):
+        perform_clustering({}, {}, None, {"export_script_module": True}, torch.device("cpu"))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("options", [{}, {"export_script_module": False}])
+def test_clustering_without_script_export(options):
+    params = DictConfig(
+        dict(
+            oracle_num_speakers=False,
+            max_num_speakers=2,
+            max_rp_threshold=0.15,
+            sparse_search_volume=10,
+            chunk_cluster_count=2,
+            embeddings_per_chunk=10,
+            **options,
+        )
+    )
+    sample = {
+        "embeddings": torch.tensor([[1.0, 0.0]]),
+        "timestamps": torch.tensor([[0.0, 1.0]]),
+        "multiscale_segment_counts": torch.tensor([1]),
+        "multiscale_weights": torch.tensor([[1.0]]),
+    }
+    _, hypotheses = perform_clustering({"sample": sample}, {"sample": {}}, None, params, torch.device("cpu"))
+    assert hypotheses[0][0] == "sample"
+    assert len(hypotheses[0][1]) == 1
 
 
 class TestSpeakerClustering:

@@ -441,6 +441,12 @@ def generate_cluster_labels(segment_ranges: List[str], cluster_labels: List[int]
     return diar_hyp, lines
 
 
+def validate_clustering_params(clustering_params):
+    """Reject requests to create a scripted speaker clustering module."""
+    if clustering_params.get("export_script_module", False):
+        raise ValueError("TorchScript export is no longer supported. Remove export_script_module or set it to False.")
+
+
 def perform_clustering(
     embs_and_timestamps, AUDIO_RTTM_MAP, out_rttm_dir, clustering_params, device, verbose: bool = True
 ):
@@ -472,6 +478,7 @@ def perform_clustering(
             hypothesis annotations for score calculation.
 
     """
+    validate_clustering_params(clustering_params)
     all_hypothesis = []
     all_reference = []
     no_references = False

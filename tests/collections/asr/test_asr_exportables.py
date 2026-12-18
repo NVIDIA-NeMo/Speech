@@ -26,6 +26,7 @@ from nemo.collections.asr.models import (
     EncDecRNNTModel,
     EncDecSpeakerLabelModel,
 )
+from nemo.collections.asr.modules.conformer_encoder import ConformerEncoder
 from nemo.collections.asr.modules.transformer.transformer import TransformerDecoderNM
 from nemo.collections.asr.parts.utils import asr_module_utils
 from nemo.collections.common.parts.adapter_modules import LinearAdapterConfig
@@ -36,6 +37,16 @@ NUMBA_RNNT_LOSS_AVAILABLE = numba_utils.numba_cuda_is_supported(__NUMBA_MINIMUM_
 
 
 class TestExportable:
+    @pytest.mark.unit
+    def test_conformer_default_export(self, tmp_path):
+        encoder = ConformerEncoder(feat_in=4, n_layers=1, d_model=8, n_heads=2, subsampling=None).eval()
+        path = str(tmp_path / "conformer.onnx")
+        encoder.export(path, input_example=(torch.randn(2, 4, 16), torch.tensor([16, 12])))
+        graph = onnx.load(path)
+        onnx.checker.check_model(graph, full_check=True)
+        assert [port.name for port in graph.graph.input] == ["audio_signal", "length"]
+        assert "bypass_pre_encode" in encoder.input_types
+
     @pytest.mark.run_only_on('GPU')
     @pytest.mark.unit
     @pytest.mark.gpu

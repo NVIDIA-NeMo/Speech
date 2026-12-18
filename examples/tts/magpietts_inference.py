@@ -181,6 +181,7 @@ def run_inference_and_evaluation(
         # markers for CER/WER is set per dataset only (strip_text_annotations_for_metrics key, default off).
         eval_config_for_dataset = resolve_evaluation_config_for_dataset(eval_config, meta)
         language = eval_config_for_dataset.language
+        runner.timestamp_language = language
         if not skip_evaluation:
             logging.info(
                 f"Dataset {dataset}: language={language}, "
@@ -406,6 +407,14 @@ def main(argv=None):
         if args.easy_magpie_inference_mode == 'multiturn_user_audio' and args.batch_size > 1:
             parser.error("--easy_magpie_inference_mode multiturn_user_audio requires --batch_size 1.")
 
+    if args.with_timestamp_metrics:
+        if args.model_type != 'easy_magpie':
+            parser.error('--with_timestamp_metrics requires --model_type easy_magpie with the V2 timestamp API')
+        if args.timestamp_aligner_batch_size < 1:
+            parser.error('--timestamp_aligner_batch_size must be positive')
+        if args.run_evaluation and not args.timestamp_aligner_path:
+            parser.error('--with_timestamp_metrics requires --timestamp_aligner_path for evaluation')
+
     if args.deterministic:
         seed_all(seed=9)
 
@@ -442,6 +451,9 @@ def main(argv=None):
         with_utmosv2=not args.disable_utmosv2,
         with_fcd=not args.disable_fcd,
         codec_model_path=args.codecmodel_path if not args.disable_fcd else None,
+        with_timestamp_metrics=args.with_timestamp_metrics,
+        timestamp_aligner_path=args.timestamp_aligner_path,
+        timestamp_aligner_batch_size=args.timestamp_aligner_batch_size,
         with_prosody_metrics=args.with_prosody_metrics,
         prosody_model_size=args.prosody_model_size,
         asr_batch_size=args.asr_batch_size,

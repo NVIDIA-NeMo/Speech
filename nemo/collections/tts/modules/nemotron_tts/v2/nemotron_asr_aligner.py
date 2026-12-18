@@ -632,13 +632,15 @@ def _normalize_features(features, lengths, normalize_type):
 
 def _resample_turns(audio, source_lengths, indices, sample_rate):
     if sample_rate != 16000:
-        from torchaudio.functional import resample
+        from nemo.collections.audio.parts.utils.transforms import Resample
+
+        resampler = Resample(orig_freq=sample_rate, new_freq=16000, dtype=torch.float32).to(audio.device)
 
     waveforms = []
     for index in indices:
         waveform = audio[index, : source_lengths[index]].detach().float()
         if sample_rate != 16000:
-            waveform = resample(waveform, orig_freq=sample_rate, new_freq=16000)
+            waveform = resampler(waveform)
         waveforms.append(waveform)
     lengths = torch.tensor([waveform.numel() for waveform in waveforms], device=audio.device, dtype=torch.long)
     return pad_sequence(waveforms, batch_first=True), lengths

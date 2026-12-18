@@ -37,6 +37,7 @@ from nemo.collections.asr.metrics.wer import word_error_rate_detail
 from nemo.collections.tts.metrics.eou_classifier import EoUClassification, EoUClassifier, EoUType
 from nemo.collections.tts.metrics.frechet_codec_distance import FrechetCodecDistance
 from nemo.collections.tts.metrics.prosody import compute_prosody_distances
+from nemo.collections.tts.modules.generation_metrics import aggregate_generation_metrics, generation_filewise_metrics
 from nemo.collections.tts.modules.magpietts_inference.evaluation_config import (
     ASR_MODEL_TYPES,
     EVALSET_ENTRY_KEYS,
@@ -528,6 +529,9 @@ def evaluate_dir(
     eou_batch_size=32,
     device="cuda",
     eou_model_name=None,
+    with_timestamp_metrics=False,
+    timestamp_aligner_path=None,
+    timestamp_aligner_batch_size=4,
 ):
     """Compute per-file evaluation metrics for a directory of generated audio.
 
@@ -554,6 +558,19 @@ def evaluate_dir(
     # Resolve ground-truth and context audio paths for all records
     gt_audio_paths = [_resolve_path(audio_dir, r.get('audio_filepath')) for r in records]
     context_audio_paths = [_resolve_path(audio_dir, r.get('context_audio_filepath')) for r in records]
+
+    timestamp_results = None
+    if with_timestamp_metrics:
+        from nemo.collections.tts.modules.attention_timestamp_metrics import evaluate_timestamp_metrics
+
+        timestamp_results = evaluate_timestamp_metrics(
+            audio_file_lists,
+            records,
+            snapshot_path=timestamp_aligner_path,
+            language=language,
+            device=device,
+            batch_size=timestamp_aligner_batch_size,
+        )
 
     # 2. Load models
     models = load_evaluation_models(
@@ -802,6 +819,7 @@ def evaluate_dir(
             'total_gen_audio_seconds': file_duration,
             'predicted_codes_path': codes_file_lists[ridx] if has_codes else None,
         }
+        metric_row.update(generation_filewise_metrics(record))
         timestamp_path = os.path.splitext(pred_audio_filepath)[0] + '.timestamps.json'
         if os.path.isfile(timestamp_path):
             metric_row['timestamps_filepath'] = os.path.abspath(timestamp_path)
@@ -809,6 +827,8 @@ def evaluate_dir(
             metric_row['pred_gt_esim'] = pred_gt_esim
             metric_row['pred_gt_ems'] = pred_gt_ems
             metric_row.update(prosody_distance_metrics)
+        if timestamp_results is not None:
+            metric_row.update(timestamp_results[ridx])
         filewise_metrics.append(metric_row)
 
     return filewise_metrics
@@ -832,6 +852,9 @@ def evaluate(
     eou_batch_size=32,
     device="cuda",
     eou_model_name=None,
+    with_timestamp_metrics=False,
+    timestamp_aligner_path=None,
+    timestamp_aligner_batch_size=4,
 ):
     """Evaluate generated audio, computing both per-file and global metrics.
 
@@ -871,6 +894,9 @@ def evaluate(
         eou_batch_size=eou_batch_size,
         device=device,
         eou_model_name=eou_model_name,
+        with_timestamp_metrics=with_timestamp_metrics,
+        timestamp_aligner_path=timestamp_aligner_path,
+        timestamp_aligner_batch_size=timestamp_aligner_batch_size,
     )
 
     gt_audio_paths = None
@@ -894,7 +920,14 @@ def evaluate(
     if (language or "").replace("_", "-").lower().split("-")[0] == "ja":
         filewise_metrics_to_save[2:2] = KATAKANA_METRICS_TO_SAVE
 
-    filtered_filewise = [{k: m[k] for k in filewise_metrics_to_save if k in m} for m in filewise_metrics]
+    filtered_filewise = [
+        {
+            k: value
+            for k, value in metrics.items()
+            if k in filewise_metrics_to_save or k.startswith(('timestamp_', 'generation_'))
+        }
+        for metrics in filewise_metrics
+    ]
     return avg_metrics, filtered_filewise
 
 
@@ -925,6 +958,9 @@ def evaluate_with_config(manifest_path, audio_dir, generated_audio_dir, config: 
         eou_model_name=config.eou_model_name,
         asr_batch_size=config.asr_batch_size,
         eou_batch_size=config.eou_batch_size,
+        with_timestamp_metrics=config.with_timestamp_metrics,
+        timestamp_aligner_path=config.timestamp_aligner_path,
+        timestamp_aligner_batch_size=config.timestamp_aligner_batch_size,
     )
 
 
@@ -1052,6 +1088,7 @@ def compute_global_metrics(
     avg_metrics['total_gen_audio_seconds'] = sum(m['total_gen_audio_seconds'] for m in filewise_metrics)
 
     # EoU classification rates
+    avg_metrics.update(aggregate_generation_metrics(filewise_metrics))
     eou_types = [m.get('eou_type') for m in filewise_metrics]
     if eou_types[0] is not None:
         eou_counts = Counter(eou_types)
@@ -1071,6 +1108,11 @@ def compute_global_metrics(
         )
     else:
         avg_metrics['frechet_codec_distance'] = float('nan')
+
+    if any("timestamp_total_words" in row for row in filewise_metrics):
+        from nemo.collections.tts.modules.attention_timestamp_metrics import aggregate_timestamp_metrics
+
+        avg_metrics.update(aggregate_timestamp_metrics(filewise_metrics))
 
     pprint.pprint(avg_metrics)
     return avg_metrics

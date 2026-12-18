@@ -61,6 +61,9 @@ class EvaluationConfig:
             Distance metric.
         with_prosody_metrics: Whether to compute ESIM/EMS plus pitch,
             intensity, and speech-rate distance metrics.
+        with_timestamp_metrics: Score original-score word lattice coverage and raw CTC boundary errors.
+        timestamp_aligner_path: Local Nemotron 3.5 Transcribe snapshot for forced alignment.
+        timestamp_aligner_batch_size: Maximum number of generated waveforms per reference batch.
         prosody_model_size: Emotion encoder size ("small" or "large").
         strip_text_annotations_for_metrics: Whether to strip annotation/control markers (``<tag>``, ``{tag}``,
             ``[tag]``, ``--``, ``...``, ``*``) from reference and ASR hypothesis text before text metrics.
@@ -84,6 +87,9 @@ class EvaluationConfig:
     with_utmosv2: bool = True
     with_fcd: bool = True
     codec_model_path: str = None
+    with_timestamp_metrics: bool = False
+    timestamp_aligner_path: Optional[str] = None
+    timestamp_aligner_batch_size: int = 4
     with_prosody_metrics: bool = False
     prosody_model_size: str = "small"
     strip_text_annotations_for_metrics: bool = False

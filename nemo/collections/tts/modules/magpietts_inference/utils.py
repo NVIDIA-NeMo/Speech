@@ -45,6 +45,8 @@ from nemo.collections.tts.models.magpietts import ModelInferenceParameters
 from nemo.collections.tts.models.nemotron_tts.v2.base import (
     EasyModelInferenceParameters as easymagpie_inference_parameters_v2,
 )
+from nemo.collections.tts.modules.attention_timestamp_metrics import TIMESTAMP_METRIC_COLUMNS
+from nemo.collections.tts.modules.generation_metrics import GENERATION_METRIC_COLUMNS, aggregate_generation_metrics
 from nemo.collections.tts.modules.magpietts_inference.evaluation_config import ASR_MODEL_TYPES
 from nemo.collections.tts.modules.magpietts_inference.inference import (
     BaseInferenceRunner,
@@ -679,6 +681,7 @@ EXPERIMENT_METRICS_CSV_COLUMNS = (
     "katakana_cer_cumulative",
     "num_empty_reference_texts",
 )
+EXPERIMENT_METRICS_CSV_COLUMNS += TIMESTAMP_METRIC_COLUMNS + GENERATION_METRIC_COLUMNS
 EXPERIMENT_METRICS_CSV_HEADER = ",".join(("checkpoint_name", "dataset") + EXPERIMENT_METRICS_CSV_COLUMNS)
 
 
@@ -826,6 +829,8 @@ def _group_multiturn_filewise_metrics_by_sample(filewise_metrics: list) -> list:
                 "speaker": group["speaker"],
                 "rank": group["rank"],
                 "num_turns": len(turns),
+                **aggregate_generation_metrics(turns),
+                "generation_stop_reason_turns": [r.get('generation_stop_reason', 'unknown') for r in turns],
                 # Sample-level averages over all turns.
                 "cer": _mean_finite(cer_turns),
                 "cer_pred_gt_audio": _mean_finite(cer_pred_gt_audio_turns),
@@ -891,6 +896,8 @@ def _write_grouped_multiturn_filewise_metrics_csv(csv_path: str, grouped_rows: l
         "speaker",
         "rank",
         "num_turns",
+        *GENERATION_METRIC_COLUMNS,
+        "generation_stop_reason_turns",
         "cer",
         "cer_pred_gt_audio",
         "wer",
@@ -1329,6 +1336,17 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
             'For offline use, download the model locally and pass the directory path here.'
         ),
     )
+    eval_group.add_argument(
+        '--with_timestamp_metrics',
+        '--with-timestamp-metrics',
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help='Compute word coverage and raw Nemotron 3.5 CTC start/end MAE; captures causal word-lattice inputs',
+    )
+    eval_group.add_argument(
+        '--timestamp_aligner_path', type=str, default=None, help='Local Nemotron 3.5 Transcribe snapshot'
+    )
+    eval_group.add_argument('--timestamp_aligner_batch_size', type=int, default=4)
     eval_group.add_argument('--num_repeats', type=int, default=1)
     eval_group.add_argument('--confidence_level', type=float, default=0.95)
     eval_group.add_argument('--disable_utmosv2', action='store_true')
@@ -1493,7 +1511,8 @@ def _build_easy_magpie_config(args, model_type: str = 'v1') -> EasyMagpieInferen
         phoneme_sampling_method=args.phoneme_sampling_method,
         dropout_text_input=args.dropout_text_input,
         precomputed_context_audio_embeddings_path=args.precomputed_context_audio_embeddings_path,
-        save_timestamps=getattr(args, 'save_timestamps', False),
+        save_timestamps=getattr(args, 'save_timestamps', False) or getattr(args, 'with_timestamp_metrics', False),
+        save_timestamp_posteriors=getattr(args, 'with_timestamp_metrics', False),
         codec_decode_batch_size=getattr(args, 'codec_decode_batch_size', None),
         default_tokenizer_name=args.tokenizer_name,
     )

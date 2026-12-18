@@ -49,6 +49,7 @@ from nemo.collections.tts.modules.audio_codec_modules import (
     GroupFiniteScalarQuantizer,
     VectorQuantizerIndexConverter,
 )
+from nemo.collections.tts.modules.generation_metrics import generation_stop_status
 from nemo.collections.tts.modules.magpietts_modules import (
     CharAwareSubwordEncoder,
     CodecHelper,
@@ -238,6 +239,8 @@ class InferBatchOutput:
     tts_ctc_tokens: Optional[torch.Tensor] = None
     tts_ctc_probabilities: Optional[torch.Tensor] = None
     tts_ctc_lens: Optional[torch.Tensor] = None
+
+    generation_status: Optional[List[dict]] = None
 
 
 @dataclass
@@ -3462,6 +3465,11 @@ class NemotronTTSBase(ModelPT):
 
             tts_generation_time = time.time() - generation_start_time
 
+            generation_status = [
+                generation_stop_status(finished, len(state.all_predictions), max_decoder_steps)
+                for finished in state.finished.detach().cpu().tolist()
+            ]
+
             # Finalize and decode audio
             finalize_output = self.streaming_finalize(state, use_inference_mode=use_inference_mode)
 
@@ -3507,6 +3515,7 @@ class NemotronTTSBase(ModelPT):
                 predicted_codes=finalize_output.audio_codes,
                 predicted_codes_lens=finalize_output.audio_codes_len,
                 rtf_metrics=rtf_metrics,
+                generation_status=generation_status,
                 predicted_phoneme_tokens=predicted_phoneme_tokens,
                 predicted_phoneme_tokens_lens=predicted_phoneme_tokens_lens,
                 phoneme_prediction_start_idx=phoneme_prediction_start_idx_out,

@@ -47,6 +47,7 @@ from nemo.collections.tts.data.text_to_speech_dataset import ChunkedTTSInference
 from nemo.collections.tts.models.easy_magpietts_inference import EasyModelInferenceParameters
 from nemo.collections.tts.models.magpietts import ModelInferenceParameters
 from nemo.collections.tts.modules.attention_alignment import save_token_timestamps
+from nemo.collections.tts.modules.generation_metrics import generation_stop_status
 from nemo.collections.tts.parts.utils.tts_dataset_utils import (
     _select_text_for_tts_input,
     _validate_probability,
@@ -167,6 +168,7 @@ class EasyMagpieInferenceConfig(BaseInferenceConfig):
     dropout_text_input: bool = False
     precomputed_context_audio_embeddings_path: Optional[str] = None
     save_timestamps: bool = False
+    save_timestamp_posteriors: bool = False
     codec_decode_batch_size: Optional[int] = None
 
     def build_identifier(self) -> str:
@@ -179,6 +181,8 @@ class EasyMagpieInferenceConfig(BaseInferenceConfig):
         ]
         if self.save_timestamps:
             parts.append('Timestamps')
+        if self.save_timestamp_posteriors:
+            parts.append('WordLatticeMetrics')
         return "_".join(parts)
 
 
@@ -213,7 +217,10 @@ class BaseInferenceRunner(abc.ABC):
         save_timestamps = bool(getattr(config, 'save_timestamps', False))
         configure = getattr(model, 'configure_timestamps', None)
         if callable(configure):
-            configure(enabled=save_timestamps)
+            options = {}
+            if config.save_timestamp_posteriors:
+                options.update(retain_posteriors=True, retain_frame_history=True)
+            configure(enabled=save_timestamps, **options)
         elif save_timestamps:
             raise ValueError('--save_timestamps requires the Nemotron-TTS V2 timestamp API')
 
@@ -348,6 +355,7 @@ class BaseInferenceRunner(abc.ABC):
             "predicted_audio*.wav",
             "cross_attn_map_*.png",
             "predicted_audio*.timestamps.json",
+            "predicted_audio*.timestamp_metrics.json",
             "timestamps_manifest.jsonl",
         ]
         for pattern in patterns:
@@ -1124,6 +1132,9 @@ class EasyMagpieInferenceRunner(BaseInferenceRunner):
 
                 original = manifest_records[item_idx]
                 original["predicted_audio_filepath"] = os.path.abspath(audio_path)
+                statuses = getattr(output, 'generation_status', None)
+                if statuses is not None:
+                    original['generation_stop'] = statuses[idx]
                 if self.config.save_timestamps:
                     traces = getattr(output, 'timestamps', None)
                     expected_ids = _timestamp_input_ids(
@@ -1135,6 +1146,10 @@ class EasyMagpieInferenceRunner(BaseInferenceRunner):
                         tokenizer=self.model.tokenizer,
                         expected_input_text=original.get('text', original.get('original_text')),
                         expected_input_token_ids=expected_ids,
+                        word_lattice=self.config.save_timestamp_posteriors,
+                        timestamp_language=_timestamp_metric_language(
+                            batch, idx, getattr(self, 'timestamp_language', None)
+                        ),
                     )
 
                 if save_context_audio and item_idx < len(manifest_records):
@@ -1574,6 +1589,7 @@ class EasyMagpieMultiturnUserAudioInferenceRunner(BaseInferenceRunner):
 
                 turn_offset = state.text_tokens_seen.clone()
                 steps = 0
+                stopped_by_eos = False
                 while steps < max_decoder_steps:
                     steps += 1
                     state.finished.zero_()
@@ -1598,6 +1614,7 @@ class EasyMagpieMultiturnUserAudioInferenceRunner(BaseInferenceRunner):
                     )
 
                     if bool(text_exhausted[0].item()) and bool(state.finished[0].item()):
+                        stopped_by_eos = True
                         break
 
                 state.audio_prediction_end_idx.fill_(-1)
@@ -1617,6 +1634,7 @@ class EasyMagpieMultiturnUserAudioInferenceRunner(BaseInferenceRunner):
                 turn_phoneme_outputs.append(
                     {
                         "turn_id": turn_id,
+                        "generation_stop": generation_stop_status(stopped_by_eos, steps, max_decoder_steps),
                         "predicted_phoneme_text": predicted_phoneme_text,
                         "predicted_phoneme_tokens": predicted_phoneme_tokens,
                         "predicted_phoneme_token_labels": predicted_phoneme_token_labels,
@@ -2186,6 +2204,7 @@ class EasyMagpieMultiturnUserAudioInferenceRunner(BaseInferenceRunner):
                         "predicted_phoneme_tokens": phoneme_output.get("predicted_phoneme_tokens", []),
                         "predicted_phoneme_token_labels": phoneme_output.get("predicted_phoneme_token_labels", []),
                         "speaker": str(sample_idx),
+                        "generation_stop": phoneme_output.get('generation_stop'),
                         "source_sample_idx": sample_idx,
                         "turn_id": int(turn_id),
                     }
@@ -2201,6 +2220,10 @@ class EasyMagpieMultiturnUserAudioInferenceRunner(BaseInferenceRunner):
                         end_time=end_sample / sample_rate,
                         expected_input_text=turn_manifest_records[-1]['text'],
                         expected_input_token_ids=phoneme_output.get('timestamp_input_token_ids'),
+                        word_lattice=self.config.save_timestamp_posteriors,
+                        timestamp_language=_timestamp_metric_language(
+                            batch, 0, getattr(self, 'timestamp_language', None)
+                        ),
                     )
                 logging.info(
                     f"[MT_USER_AUDIO_TURN] rank={rank}/{world_size} "
@@ -2390,3 +2413,10 @@ def _timestamp_input_ids(model, tokens):
     pad_id = getattr(model, 'pad_id', None)
     values = tokens.detach().cpu().tolist() if isinstance(tokens, torch.Tensor) else list(tokens)
     return [int(token_id) for token_id in values if 0 <= int(token_id) < bos_id and int(token_id) != pad_id]
+
+
+def _timestamp_metric_language(batch, index, fallback):
+    languages = batch.get('languages')
+    if isinstance(languages, (list, tuple)) and index < len(languages) and languages[index]:
+        return str(languages[index])
+    return fallback

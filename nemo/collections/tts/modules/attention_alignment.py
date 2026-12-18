@@ -2039,11 +2039,15 @@ def build_token_timestamps(
     return result
 
 
-def save_token_timestamps(audio_path, trace, tokenizer=None, **kwargs):
+def save_token_timestamps(audio_path, trace, tokenizer=None, *, word_lattice=False, timestamp_language=None, **kwargs):
     """Atomically save ``<audio stem>.timestamps.json`` and return its absolute path."""
     audio_path = Path(audio_path).resolve()
     destination = audio_path.with_suffix('.timestamps.json')
     record = build_token_timestamps(trace, tokenizer=tokenizer, **kwargs)
+    if word_lattice:
+        from nemo.collections.tts.modules.attention_timestamp_metrics import prepare_word_alignment
+
+        prepare_word_alignment(record, tokenizer, timestamp_language)
     record['predicted_audio_filepath'] = str(audio_path)
     temporary = destination.with_suffix('.json.tmp')
     temporary.write_text(json.dumps(record, ensure_ascii=False, indent=2, allow_nan=False) + '\n', encoding='utf-8')
@@ -2144,6 +2148,7 @@ def resolve_timestamp_config(config: Mapping[str, Any] | None = None) -> dict[st
         progress_threshold=0.5,
         skip_penalty=6.0,
         retain_frame_history=True,
+        retain_posteriors=False,
         blank_threshold=None,
     )
     if config is not None and not isinstance(config, Mapping):
@@ -2156,6 +2161,10 @@ def resolve_timestamp_config(config: Mapping[str, Any] | None = None) -> dict[st
         raise ValueError('timestamp_config.enabled must be a boolean')
     if type(values['retain_frame_history']) is not bool:
         raise ValueError('timestamp_config.retain_frame_history must be a boolean')
+    if type(values['retain_posteriors']) is not bool:
+        raise ValueError('timestamp_config.retain_posteriors must be a boolean')
+    if values['retain_posteriors'] and not values['retain_frame_history']:
+        raise ValueError('Retained posteriors require retained frame history')
     if values['layer'] != 'middle' and (type(values['layer']) is not int or values['layer'] < 0):
         raise ValueError('timestamp_config.layer must be middle or a nonnegative main-backbone attention ordinal')
     if type(values['head']) is not int or values['head'] < 0:
@@ -2164,7 +2173,7 @@ def resolve_timestamp_config(config: Mapping[str, Any] | None = None) -> dict[st
         **{
             key: value
             for key, value in values.items()
-            if key not in ('enabled', 'layer', 'head', 'retain_frame_history')
+            if key not in ('enabled', 'layer', 'head', 'retain_frame_history', 'retain_posteriors')
         }
     )
     return values
@@ -2302,7 +2311,11 @@ class StreamingTimestampSession:
             raise ValueError('Each timestamp readout turn requires one probability matrix')
         length = max((int(turn.key_positions.max()) + 1 for turn in request.turns), default=0)
         raw = torch.zeros(self.batch_size, length)
-        blanks = [None] * self.batch_size if self.config['blank_threshold'] is not None else None
+        blanks = (
+            [None] * self.batch_size
+            if self.config['blank_threshold'] is not None or self.config['retain_posteriors']
+            else None
+        )
         for turn, values in zip(request.turns, probabilities):
             self._validate_row(turn.batch_index)
             if values.shape != (1, turn.key_positions.numel() + 1):
@@ -2413,6 +2426,17 @@ class StreamingTimestampSession:
                 codec_frame_end=self._ends[row] - self._origins[row],
                 valid_codec_frames=valid_frames,
             )
+            if self.config['retain_posteriors']:
+                values = [float(raw[position]) for _, position in positions]
+                frame.update(
+                    posterior_token_indices=[index for index, _ in positions],
+                    posterior_probabilities=values,
+                    posterior_blank_probability=(
+                        float(self._raw_blank[row])
+                        if self._raw_blank is not None and self._raw_blank[row] is not None
+                        else max(0.0, 1.0 - math.fsum(values))
+                    ),
+                )
             self._frame_counts[row] += 1
             self._frames.append(frame)
             if self.config['retain_frame_history']:
@@ -2485,7 +2509,7 @@ class StreamingTimestampSession:
         settings = {
             key: value
             for key, value in self.config.items()
-            if key not in ('enabled', 'layer', 'head', 'retain_frame_history')
+            if key not in ('enabled', 'layer', 'head', 'retain_frame_history', 'retain_posteriors')
         }
         return dict(
             turn_index=turn_index,

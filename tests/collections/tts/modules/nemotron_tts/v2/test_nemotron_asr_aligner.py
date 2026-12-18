@@ -291,12 +291,20 @@ def test_alignment_helper_forwards_cuda_device_without_changing_public_spans():
 def test_resampling_trims_each_turn_and_keeps_fp32(monkeypatch):
     calls = []
 
-    def resample(waveform, orig_freq, new_freq):
-        calls.append((waveform.clone(), orig_freq, new_freq))
-        assert waveform.dtype == torch.float32
-        return waveform[::2]
+    from nemo.collections.audio.parts.utils import transforms
 
-    monkeypatch.setitem(sys.modules, 'torchaudio.functional', SimpleNamespace(resample=resample))
+    class Resample(torch.nn.Module):
+        def __init__(self, orig_freq, new_freq, dtype):
+            super().__init__()
+            assert dtype == torch.float32
+            self.orig_freq, self.new_freq = orig_freq, new_freq
+
+        def forward(self, waveform):
+            calls.append((waveform.clone(), self.orig_freq, self.new_freq))
+            assert waveform.dtype == torch.float32
+            return waveform[::2]
+
+    monkeypatch.setattr(transforms, 'Resample', Resample)
     audio = torch.tensor([[1, 2, 3, 4, 90, 90], [5, 6, 7, 8, 9, 10]], dtype=torch.bfloat16)
 
     waveforms, lengths = module._resample_turns(audio, [4, 6], [0, 1], 32000)

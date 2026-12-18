@@ -1730,13 +1730,34 @@ class NemotronTTSBase(ModelPT):
         return state.timestamp_session.drain_frames(batch_indices)
 
     def get_timestamps(
-        self, state: StreamingState, finalize: bool = False, audio_lengths: Optional[torch.Tensor] = None
+        self,
+        state: StreamingState,
+        finalize: bool = False,
+        audio_lengths: Optional[torch.Tensor] = None,
+        audio_content_codec_frames: Optional[torch.Tensor] = None,
     ) -> Optional[List[Dict[str, Any]]]:
         """Read per-item snapshots; optional waveform lengths are measured in samples."""
         if state.timestamp_session is None:
             return None
-        seconds = None if audio_lengths is None else audio_lengths / self.output_sample_rate
-        return state.timestamp_session.snapshots(finalize=finalize, audio_lengths=seconds)
+        # Convert integer sample counts on the CPU so division uses Python's
+        # double precision. GPU FP32 reciprocal multiplication can otherwise
+        # move a correct waveform clock by more than the timestamp tolerance.
+        seconds = (
+            None
+            if audio_lengths is None
+            else [length / self.output_sample_rate for length in audio_lengths.detach().cpu().tolist()]
+        )
+        traces = state.timestamp_session.snapshots(finalize=finalize, audio_lengths=seconds)
+        if audio_content_codec_frames is not None and seconds is not None:
+            content_lengths = audio_content_codec_frames.detach().cpu().tolist()
+            if len(traces) != len(content_lengths) or len(traces) != len(seconds):
+                raise ValueError('Timestamp decoder-padding metadata has inconsistent batch lengths')
+            frame_seconds = self.codec_model_samples_per_frame / self.sample_rate
+            for trace, frames, duration in zip(traces, content_lengths, seconds):
+                content_end = frames * frame_seconds
+                if duration - content_end > 0.5 / self.output_sample_rate:
+                    trace['decoder_padding_interval'] = dict(start=content_end, end=duration)
+        return traces
 
     def get_timestamp_turn_indices(self, state: StreamingState) -> Optional[List[int]]:
         """Read current response ordinals without materializing timestamp history."""
@@ -3245,6 +3266,7 @@ class NemotronTTSBase(ModelPT):
 
             # No need to remove EOS - end_indices already point to the frame before EOS
             # Decode to audio (codes are already unstacked: B, C, T)
+            generated_codec_frames = predicted_codes_lens
             predicted_codes, predicted_codes_lens = self._prepare_codes_for_decode(
                 predicted_codes, predicted_codes_lens
             )
@@ -3260,7 +3282,9 @@ class NemotronTTSBase(ModelPT):
                 audio_codes_len=predicted_codes_lens,
                 phoneme_tokens=phoneme_tokens_list,
                 phoneme_text=phoneme_text_list,
-                timestamps=self.get_timestamps(state, finalize=True, audio_lengths=audio_len),
+                timestamps=self.get_timestamps(
+                    state, finalize=True, audio_lengths=audio_len, audio_content_codec_frames=generated_codec_frames
+                ),
                 aligned_text_tokens=aligned_text_tokens,
                 aligned_text_tokens_lens=aligned_text_tokens_lens,
                 timestamp_classes=timestamp_classes,

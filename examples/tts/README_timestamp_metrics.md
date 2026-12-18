@@ -53,7 +53,10 @@ causal prefix; earlier provisional boundaries can revise. It does not measure
 irrevocable streaming timestamps or publication latency. No fitted time offset
 is applied: the native timestamp API already places the five AR warmup/delay
 steps outside the saved-audio origin. Crops and partial final frames retain the
-saved waveform's clock. Full posterior rows are discarded after word decoding.
+saved waveform's clock. Final durations are derived from integer waveform
+sample counts using double-precision division; GPU float32 rounding is not
+used as the authoritative audio clock. Full posterior rows are discarded after
+word decoding.
 The native multiturn runner saves the terminal EOS codec step as silence even
 though the timestamp API records no attention interval for that step. This
 bounded tail (at most one decoder step) stays unassigned and is reported as
@@ -97,3 +100,9 @@ references, differences and source metadata. Per-file metric JSON also retains
 word-error details if normal audio cleanup is requested. The teacher is released
 before the other evaluation models load; enabling metrics adds forced-alignment
 compute and timestamp capture cost, without changing sampling settings.
+
+Short codec inputs retain the decoder's existing minimum-length padding. The
+export records its `decoder_padding_interval` explicitly, crops it to each
+saved turn, and leaves that interval unassigned to words. Unexplained clock
+gaps still fail validation; this does not change generated audio or extend
+word boundaries into decoder padding.

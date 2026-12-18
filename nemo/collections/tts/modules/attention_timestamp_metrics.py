@@ -103,7 +103,23 @@ def prepare_word_alignment(record, tokenizer, language=None):
     terminal_silence = (
         'source_turn_index' in record and 0 <= unobserved_tail <= float(record.get('frame_step_seconds', 0)) + 1e-6
     )
-    if not math.isfinite(duration) or duration < 0 or (abs(unobserved_tail) > 1e-6 and not terminal_silence):
+    # Codec decoding pads short sequences to its minimum input length. Only
+    # accept an explicitly recorded interval adjoining the observed frames;
+    # never stretch the final word into this unobserved decoder padding.
+    padding = record.get('decoder_padding_interval')
+    decoder_padding = (
+        isinstance(padding, dict)
+        and math.isfinite(float(padding.get('start', math.nan)))
+        and math.isfinite(float(padding.get('end', math.nan)))
+        and abs(float(padding['start']) - previous_end) <= 1e-6
+        and abs(float(padding['end']) - duration) <= 1e-6
+        and float(padding['end']) > float(padding['start']) >= 0
+    )
+    if (
+        not math.isfinite(duration)
+        or duration < 0
+        or (abs(unobserved_tail) > 1e-6 and not terminal_silence and not decoder_padding)
+    ):
         raise ValueError(
             'Timestamp posterior frame clock differs from the saved waveform: '
             f'audio={duration:.9f}s, observed_end={previous_end:.9f}s, '
@@ -130,7 +146,11 @@ def prepare_word_alignment(record, tokenizer, language=None):
         language=language,
         unit_policy='Nemotron3.5 timestamp units; punctuation-only units excluded',
         unobserved_audio_tail_seconds=max(0.0, unobserved_tail),
-        tail_policy='native_multiturn_terminal_codec_step_without_attention' if terminal_silence else None,
+        tail_policy=(
+            'codec_decoder_padding_without_attention'
+            if decoder_padding
+            else 'native_multiturn_terminal_codec_step_without_attention' if terminal_silence else None
+        ),
         words=words,
     )
     for frame in frames:

@@ -1907,6 +1907,12 @@ def build_token_timestamps(
         ),
         confidence_is_calibrated=False,
     )
+    if 'decoder_padding_interval' in result:
+        padding = _crop_interval(result['decoder_padding_interval'], start_time, end_time)
+        if padding is None:
+            result.pop('decoder_padding_interval')
+        else:
+            result['decoder_padding_interval'] = padding
     if turn_index is not None:
         result['source_turn_index'] = turn_index
     turns = [

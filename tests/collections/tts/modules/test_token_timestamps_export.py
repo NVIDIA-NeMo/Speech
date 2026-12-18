@@ -422,3 +422,14 @@ def _trace():
             _token(3, 3, []),
         ],
     )
+
+
+def test_decoder_padding_is_cropped_rebased_and_removed_outside_turn():
+    trace = _trace()
+    duration = trace['audio_duration_seconds']
+    trace['decoder_padding_interval'] = dict(start=duration - 0.08, end=duration)
+    result = build_token_timestamps(trace, _tokenizer(), start_time=duration - 0.16)
+    assert result['decoder_padding_interval']['start'] == pytest.approx(0.08)
+    assert result['decoder_padding_interval']['end'] == pytest.approx(0.16)
+    result = build_token_timestamps(trace, _tokenizer(), end_time=duration - 0.16)
+    assert 'decoder_padding_interval' not in result

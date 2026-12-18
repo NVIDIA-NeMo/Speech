@@ -374,3 +374,30 @@ def _record(text, offsets, probabilities):
             for index, values in enumerate(probabilities)
         ],
     )
+
+
+@pytest.mark.parametrize('frame_count', [0, 1, 3])
+def test_explicit_decoder_padding_is_unassigned(metrics, monkeypatch, frame_count):
+    monkeypatch.setattr(metrics, '_alignment_units', lambda *_: [dict(word='up')])
+    record = _record('up', [(0, 2)], [[0.98]] * frame_count)
+    for index, frame in enumerate(record['frames']):
+        frame.update(start=index * 0.08, end=(index + 1) * 0.08)
+    record.update(
+        audio_duration_seconds=0.32,
+        frame_step_seconds=0.08,
+        decoder_padding_interval=dict(start=frame_count * 0.08, end=0.32),
+    )
+    metrics.prepare_word_alignment(record, _tokenizer('up', [(0, 2)]), 'en')
+    alignment = record['word_alignment']
+    assert alignment['tail_policy'] == 'codec_decoder_padding_without_attention'
+    assert alignment['words'][0]['end'] == (frame_count * 0.08 if frame_count else None)
+
+
+@pytest.mark.parametrize('start,end', [(0.1, 0.32), (0.24, 0.4), (float('nan'), 0.32)])
+def test_inconsistent_decoder_padding_does_not_hide_clock_errors(metrics, monkeypatch, start, end):
+    monkeypatch.setattr(metrics, '_alignment_units', lambda *_: [dict(word='up')])
+    record = _record('up', [(0, 2)], [[0.98]])
+    record['frames'][0].update(start=0.0, end=0.24)
+    record.update(audio_duration_seconds=0.32, decoder_padding_interval=dict(start=start, end=end))
+    with pytest.raises(ValueError, match='frame clock'):
+        metrics.prepare_word_alignment(record, _tokenizer('up', [(0, 2)]), 'en')

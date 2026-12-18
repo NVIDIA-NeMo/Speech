@@ -15,6 +15,7 @@
 
 import pytest
 import torch
+from functorch.compile import aot_function, make_boxed_func
 
 from nemo.collections.asr.losses import ctc as ctc_module
 from nemo.collections.asr.losses.ctc import CTCLoss
@@ -340,6 +341,116 @@ class TestPackedCTCLossKernel:
             torch.testing.assert_close(static_loss, expected_loss, atol=1e-5, rtol=1e-5)
             torch.testing.assert_close(static_grad, expected_grad, atol=1e-5, rtol=1e-5)
             assert static_loss[3].item() == 0.0
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_operator_checks(self, dtype):
+        # the fake implementation against the kernel's outputs, the schema and the registered backward;
+        # distinct labels and full-length targets, so that the gradient and every alpha are reproducible
+        torch.manual_seed(29)
+        lengths = torch.tensor([8, 5, 4], device="cuda")
+        target_lengths = torch.tensor([3, 3, 3], device="cuda")
+        targets = torch.tensor([[1, 2, 3], [2, 0, 1], [0, 3, 2]], device="cuda")
+        logits = torch.randn(3, 8, 5, device="cuda", dtype=dtype)
+        packed = pack_encoder_output(logits.log_softmax(-1).requires_grad_(), lengths)
+        args = (packed.data, packed.cu_seqlens, packed.lengths, targets, target_lengths, 4, 7)
+        results = torch.library.opcheck(torch.ops.nemo_asr.packed_ctc_loss_fwd, args)
+        assert set(results.values()) == {"SUCCESS"}
+
+    @pytest.mark.unit
+    def test_consumer_without_gradient(self):
+        # a consumer that returns no gradient for the loss leaves the log probabilities without one
+        from nemo.collections.asr.parts.triton.ctc_loss import packed_ctc_loss
+
+        class AddWithoutFirstGradient(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, first, second):
+                return first + second
+
+            @staticmethod
+            def backward(ctx, grad_output):
+                return None, grad_output
+
+        logits, lengths, targets, target_lengths = self._small_case("cuda")
+        logits.requires_grad_()
+        packed = pack_encoder_output(logits.log_softmax(-1), lengths)
+        loss = packed_ctc_loss(packed.data, packed.cu_seqlens, packed.lengths, targets, target_lengths, blank=4)
+        other = torch.ones(3, device="cuda", requires_grad=True)
+        AddWithoutFirstGradient.apply(loss, other).sum().backward()
+        assert logits.grad is None
+        torch.testing.assert_close(other.grad, torch.ones_like(other))
+
+    @pytest.mark.unit
+    def test_strided_inputs(self):
+        from nemo.collections.asr.parts.triton.ctc_loss import packed_ctc_loss
+
+        logits, lengths, targets, target_lengths = self._small_case("cuda")
+        packed = pack_encoder_output(logits.log_softmax(-1), lengths)
+        results = []
+        for strided in (False, True):
+            leaf = packed.data.repeat_interleave(2, dim=1).requires_grad_()
+            wide_targets = targets.repeat_interleave(2, dim=1)
+            log_probs, labels = leaf[:, ::2], wide_targets[:, ::2]
+            if not strided:
+                log_probs, labels = log_probs.contiguous(), labels.contiguous()
+            loss = packed_ctc_loss(log_probs, packed.cu_seqlens, packed.lengths, labels, target_lengths, blank=4)
+            loss.sum().backward()
+            results.append((loss.detach(), leaf.grad))
+        torch.testing.assert_close(results[1][0], results[0][0], atol=0.0, rtol=0.0)
+        torch.testing.assert_close(results[1][1], results[0][1], atol=1e-6, rtol=1e-6)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    @pytest.mark.parametrize("zero_infinity", [False, True])
+    def test_ahead_of_time_trace(self, zero_infinity, dtype):
+        # a trace on fake tensors launches no kernel and reads no length: it records the two operators,
+        # and gives the eager loss and gradient, also for other contents of the same shapes
+        from nemo.collections.asr.parts.triton.ctc_loss import packed_ctc_loss
+
+        def losses(logits, cu_seqlens, lengths, targets, target_lengths, check_lengths=False):
+            return packed_ctc_loss(
+                logits.log_softmax(-1),
+                cu_seqlens,
+                lengths,
+                targets,
+                target_lengths,
+                blank=5,
+                zero_infinity=zero_infinity,
+                check_lengths=check_lengths,
+            )
+
+        recorded = []
+
+        def record(graph_module, example_inputs):
+            recorded.append({node.target for node in graph_module.graph.nodes})
+            return make_boxed_func(graph_module)
+
+        traced = aot_function(losses, fw_compiler=record, bw_compiler=record)
+        torch.manual_seed(23)
+        cu_seqlens = torch.tensor([0, 9, 16, 20], dtype=torch.int32, device="cuda")
+        lengths = torch.tensor([9, 7, 4], device="cuda")
+        weights = torch.tensor([0.5, 1.0, 2.0], device="cuda")
+        # the last utterance of the second batch has four labels on four frames, two of them equal: no alignment
+        batches = [
+            (torch.randint(0, 5, (3, 8), device="cuda"), torch.tensor([4, 3, 2], device="cuda")),
+            (torch.tensor([[1, 2, 3, 4, 0, 1, 2, 3], [0] * 8, [3, 3, 1, 2, 0, 0, 0, 0]], device="cuda"), [8, 0, 4]),
+        ]
+        for targets, target_lengths in batches:
+            target_lengths = torch.as_tensor(target_lengths, device="cuda")
+            logits = torch.randn(20, 6, device="cuda", dtype=dtype)
+            results = []
+            for function, kwargs in ((traced, {}), (losses, {"check_lengths": True})):
+                leaf = logits.clone().requires_grad_()
+                loss = function(leaf, cu_seqlens, lengths, targets, target_lengths, **kwargs)
+                (loss * weights).sum().backward()
+                results.append((loss.detach(), leaf.grad))
+            (traced_loss, traced_grad), (eager_loss, eager_grad) = results
+            torch.testing.assert_close(traced_loss, eager_loss, atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(traced_grad, eager_grad, atol=1e-5, rtol=1e-5, equal_nan=True)
+        assert torch.isposinf(eager_loss[2]) != zero_infinity
+        forward_graph, backward_graph = recorded
+        assert torch.ops.nemo_asr.packed_ctc_loss_fwd.default in forward_graph
+        assert torch.ops.nemo_asr.packed_ctc_loss_bwd.default in backward_graph
 
     @pytest.mark.unit
     def test_rejects_target_lengths_beyond_width(self):

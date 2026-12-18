@@ -395,3 +395,40 @@ def test_packed_waveform_cp_slices_before_local_frontend(monkeypatch):
     assert perception.last_input_signal_shape == (1, 2)
     assert perception.last_input_signal_length == [2]
     assert len(embs) == 2
+
+
+def test_packed_waveform_cp_cuts_speaker_targets_to_the_local_rows(monkeypatch):
+    """A rank pads its packed audio to its own rows only, so its speaker targets get the same width."""
+    perception = _TrainablePerceptionStub()
+    audios = torch.tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    audio_lens = torch.tensor([2, 5], dtype=torch.long)
+    audio_cu_seqlens = torch.tensor([0, 2, 7], dtype=torch.long)
+    spk_targets = torch.arange(20, dtype=torch.float32).reshape(2, 5, 2)
+    spk_target_lengths = torch.tensor([2, 5], dtype=torch.long)
+
+    def fake_all_gather(local_stack, group):
+        return (local_stack, torch.zeros_like(local_stack))
+
+    def fake_lens_all_gather(gathered_lens, local_lens, group):
+        gathered_lens[0].copy_(local_lens)
+        gathered_lens[1].copy_(local_lens)
+
+    monkeypatch.setattr("nemo.collections.speechlm2.parts.cp_helpers.dist.get_rank", lambda group: 0)
+    monkeypatch.setattr("nemo.collections.speechlm2.parts.cp_helpers.dist.all_reduce", lambda *args, **kwargs: None)
+    monkeypatch.setattr("nemo.collections.speechlm2.parts.cp_helpers.dist.all_gather", fake_lens_all_gather)
+    monkeypatch.setattr("nemo.collections.speechlm2.parts.cp_helpers.differentiable_all_gather", fake_all_gather)
+
+    encode_audio_with_cp_distribution(
+        perception,
+        audios,
+        audio_lens,
+        audio_cu_seqlens=audio_cu_seqlens,
+        chunk_size_seconds=None,
+        sampling_rate=16000,
+        cp_mesh=_FakeCpMesh(),
+        spk_targets=spk_targets,
+        spk_target_lengths=spk_target_lengths,
+    )
+
+    assert perception.last_input_signal_shape == (1, 2)
+    assert torch.equal(perception.spk_targets_calls[-1], spk_targets[:1, :2])

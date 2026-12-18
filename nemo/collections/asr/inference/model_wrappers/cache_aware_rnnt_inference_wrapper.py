@@ -15,6 +15,7 @@
 
 import copy
 
+import numpy as np
 import torch
 from torch import Tensor
 
@@ -27,8 +28,15 @@ from nemo.collections.asr.inference.utils.per_stream_biasing import multi_biasin
 from nemo.collections.asr.models import EncDecHybridRNNTCTCModel, EncDecRNNTModel
 from nemo.collections.asr.parts.mixins.streaming import StreamingEncoder
 from nemo.collections.asr.parts.submodules.rnnt_malsd_batched_computer import ModifiedALSDBatchedRNNTComputer
+from nemo.collections.asr.parts.submodules.transducer_decoding import (
+    GreedyBatchedRNNTLabelLoopingComputer,
+    GreedyBatchedTDTLabelLoopingComputer,
+)
 from nemo.collections.asr.parts.utils.batched_beam_decoding_utils import export_batched_beam_hyps_to_cpu_lists
 from nemo.collections.asr.parts.utils.rnnt_utils import Hypothesis
+from nemo.utils import logging
+
+GREEDY_LABEL_LOOPING_COMPUTERS = (GreedyBatchedRNNTLabelLoopingComputer, GreedyBatchedTDTLabelLoopingComputer)
 
 
 class CacheAwareRNNTInferenceWrapper(CacheAwareASRInferenceWrapper):
@@ -206,10 +214,86 @@ class CacheAwareRNNTInferenceWrapper(CacheAwareASRInferenceWrapper):
             keep_all_outputs_mask=keep_all_outputs_mask,
         )
 
-        best_hyp = self.asr_model.decoding.rnnt_decoder_predictions_tensor(
-            encoded, encoded_len, return_hypotheses=True, partial_hypotheses=previous_hypotheses
-        )
+        computer = getattr(self.asr_model.decoding.decoding, "decoding_computer", None)
+        if isinstance(computer, GREEDY_LABEL_LOOPING_COMPUTERS) and not computer.record_all_steps:
+            return self._label_looping_step(computer, encoded, encoded_len, previous_hypotheses), new_context
+
+        # the pipeline reads tokens, timestamps and confidences, so the per-step text of the hypotheses is skipped
+        with torch.inference_mode():
+            best_hyp = self.asr_model.decoding.decoding(
+                encoder_output=encoded, encoded_lengths=encoded_len, partial_hypotheses=previous_hypotheses
+            )[0]
         return best_hyp, new_context
+
+    def _label_looping_step(
+        self,
+        computer: GreedyBatchedRNNTLabelLoopingComputer | GreedyBatchedTDTLabelLoopingComputer,
+        encoded: Tensor,
+        encoded_len: Tensor,
+        previous_hypotheses: list[Hypothesis | None] | None,
+    ) -> list[Hypothesis]:
+        """
+        Decode one chunk with the greedy label-looping computer and extend the hypotheses of the streams in place.
+        Args:
+            computer: greedy label-looping decoding computer of the model.
+            encoded: (Tensor) encoder output of shape [B, D, T].
+            encoded_len: (Tensor) encoder output lengths of shape [B].
+            previous_hypotheses: (list[Hypothesis | None] | None) hypotheses of the streams so far, None for a new stream.
+        Returns:
+            (list[Hypothesis]) hypotheses of the streams since their start; tokens and timestamps are lists.
+        """
+        batch_size = encoded.shape[0]
+        if previous_hypotheses is None:
+            previous_hypotheses = [None] * batch_size
+        carries = [None if hyp is None else hyp.dec_state for hyp in previous_hypotheses]
+        batched_state = None if all(c is None for c in carries) else computer.merge_to_batched_state(carries)
+
+        multi_biasing_ids = None
+        if computer.per_stream_biasing_enabled:
+            multi_biasing_ids = np.full([batch_size], fill_value=-1)
+            for i, hyp in enumerate(previous_hypotheses):
+                if hyp is None or not hyp.has_biasing_request():
+                    continue
+                if hyp.biasing_cfg.multi_model_id is None:
+                    logging.warning(f"Boosting tree requested in index {i}, not compiled, skipping")
+                    continue
+                multi_biasing_ids[i] = hyp.biasing_cfg.multi_model_id
+            multi_biasing_ids = torch.from_numpy(multi_biasing_ids).to(device=encoded.device)
+
+        with torch.inference_mode():
+            batched_hyps, batched_state = computer(
+                x=encoded.transpose(1, 2),
+                out_len=encoded_len,
+                prev_batched_state=batched_state,
+                multi_biasing_ids=multi_biasing_ids,
+            )
+            carries = computer.split_batched_state(batched_state)
+
+        lengths, tokens, timestamps, _, confidences = batched_hyps.get_data_without_blank()
+        lengths = lengths[:batch_size].tolist()
+        max_length = max(lengths)
+        scores = batched_hyps.scores[:batch_size].tolist()
+        # one host copy per field for the batch, instead of one tensor slice per stream
+        tokens = tokens[:batch_size, :max_length].tolist()
+        timestamps = timestamps[:batch_size, :max_length].tolist()
+        if confidences is not None:
+            confidences = confidences[:batch_size, :max_length].tolist()
+
+        hyps = []
+        for i, hyp in enumerate(previous_hypotheses):
+            if hyp is None:
+                hyp = Hypothesis(score=0.0, y_sequence=[])
+            length = lengths[i]
+            hyp.score += scores[i]
+            hyp.y_sequence.extend(tokens[i][:length])
+            hyp.timestamp.extend(timestamps[i][:length])
+            if confidences is not None:
+                if hyp.non_blank_step_confidence_precomputed is None:
+                    hyp.non_blank_step_confidence_precomputed = []
+                hyp.non_blank_step_confidence_precomputed.extend(confidences[i][:length])
+            hyp.dec_state = carries[i]
+            hyps.append(hyp)
+        return hyps
 
     def malsd_stream_step(
         self,

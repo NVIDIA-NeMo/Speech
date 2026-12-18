@@ -37,6 +37,7 @@ from nemo.collections.asr.inference.utils.pipeline_utils import (
     get_confidence_utils,
     normalize_features,
     normalize_log_probs,
+    roll_right_and_fill,
 )
 
 if TYPE_CHECKING:
@@ -236,12 +237,8 @@ class BufferedCTCPipeline(BasePipeline):
 
         # Roll back the log probabilities to the right
         if self.right_padding:
-            for i in range(len(log_probs)):
-                lpad = left_paddings[i]
-                if lpad > 0:
-                    lpad = int(lpad / self.sample_rate / self.model_stride_in_secs)
-                    log_probs[i] = log_probs[i].roll(lpad, dims=0)
-                    log_probs[i][:lpad, :] = self.zero_log_probs[:lpad, :]
+            shifts = (left_paddings / self.sample_rate / self.model_stride_in_secs).long()
+            log_probs = roll_right_and_fill(log_probs, shifts, self.zero_log_probs, dim=1)
         return log_probs
 
     def compute_logprobs_from_frames(self, frames: list[Frame]) -> Tensor:

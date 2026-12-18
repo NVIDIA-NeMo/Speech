@@ -41,29 +41,21 @@ MARGINV = 20
 
 def seconds_to_ass_format(seconds_float):
     seconds_float = float(seconds_float)
-    mm, ss_decimals = divmod(seconds_float, 60)
-    hh, mm = divmod(mm, 60)
+    # Round to centiseconds *before* splitting into h/m/s so a remainder of
+    # e.g. 59.996 carries into the minute instead of formatting as "60.00"
+    # (an out-of-spec ASS timestamp).
+    centiseconds = round(seconds_float * 100)
+    hh, rem = divmod(centiseconds, 360000)
+    mm, ss = divmod(rem, 6000)
 
-    hh = str(round(hh))
-    if len(hh) == 1:
-        hh = '0' + hh
-
-    mm = str(round(mm))
-    if len(mm) == 1:
-        mm = '0' + mm
-
-    ss_decimals = f"{ss_decimals:.2f}"
-    if len(ss_decimals.split(".")[0]) == 1:
-        ss_decimals = "0" + ss_decimals
-
-    srt_format_time = f"{hh}:{mm}:{ss_decimals}"
+    srt_format_time = f"{hh:02d}:{mm:02d}:{ss // 100:02d}.{ss % 100:02d}"
 
     return srt_format_time
 
 
 def rgb_list_to_hex_bgr(rgb_list):
     r, g, b = rgb_list
-    return f"{b:x}{g:x}{r:x}"
+    return f"{b:02x}{g:02x}{r:02x}"
 
 
 def make_ass_files(

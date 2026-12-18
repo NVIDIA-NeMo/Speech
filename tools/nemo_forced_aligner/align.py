@@ -206,14 +206,14 @@ def main(cfg: AlignmentConfig):
 
     for rgb_list in [
         cfg.ass_file_config.text_already_spoken_rgb,
-        cfg.ass_file_config.text_already_spoken_rgb,
-        cfg.ass_file_config.text_already_spoken_rgb,
+        cfg.ass_file_config.text_being_spoken_rgb,
+        cfg.ass_file_config.text_not_yet_spoken_rgb,
     ]:
         if len(rgb_list) != 3:
             raise ValueError(
                 "cfg.ass_file_config.text_already_spoken_rgb,"
                 " cfg.ass_file_config.text_being_spoken_rgb,"
-                " and cfg.ass_file_config.text_already_spoken_rgb all need to contain"
+                " and cfg.ass_file_config.text_not_yet_spoken_rgb all need to contain"
                 " exactly 3 elements."
             )
 

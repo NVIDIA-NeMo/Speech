@@ -908,6 +908,21 @@ class ModelPT(LightningModule, Model):
         else:
             return [self._optimizer], [self._scheduler]
 
+    def training_loss(self, batch: Any) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+        """The tensor part of ``training_step``, which ``CUDAGraphCallback(compile_step=...)`` compiles.
+
+        A model that supports the compiled step overrides this method and calls it from ``training_step``.
+        It must not log, read the trainer or copy a tensor value to the host.
+        Calls from outside ``training_step`` are not compiled.
+
+        Args:
+            batch: The training batch.
+
+        Returns:
+            The loss and the scalar tensors to log, by name.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not implement training_loss")
+
     def propagate_model_guid(self):
         """
         Propagates the model GUID to all submodules, recursively.

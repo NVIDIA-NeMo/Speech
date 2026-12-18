@@ -38,10 +38,11 @@ import os
 import time
 from dataclasses import dataclass
 from types import MethodType
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 import lightning.pytorch as pl
 import torch
+import torch._functorch.config
 from lightning.pytorch import LightningModule
 from lightning.pytorch.callbacks import Callback
 from lightning.pytorch.loops.optimization.automatic import ClosureResult
@@ -50,7 +51,11 @@ from lightning.pytorch.utilities.signature_utils import is_param_in_hook_signatu
 from lightning.pytorch.utilities.types import STEP_OUTPUT
 from torch.nn.parallel import DistributedDataParallel
 
+from nemo.core.classes.modelPT import ModelPT
+
 __all__ = ["CUDAGraphCallback"]
+
+COMPILE_STEP_MODES = ("torch_compile",)
 
 
 def struct_copy_one(src):
@@ -216,7 +221,18 @@ def get_training_step(state):
     """Create the training-step wrapper for the capture state; it forwards all arguments to the module's step."""
 
     def training_step(self, *args, **kwargs):
-        results = self.__orig_training_step__(*args, **kwargs)
+        compiled_calls = state.compiled_calls
+        state.in_training_step = True
+        try:
+            results = self.__orig_training_step__(*args, **kwargs)
+        finally:
+            state.in_training_step = False
+        if state.compile_step is not None and state.compiled_calls == compiled_calls:
+            raise RuntimeError(
+                f"compile_step={state.compile_step!r} is set, "
+                f"but the training_step of {type(self).__name__} does not call training_loss, "
+                "so nothing would be compiled"
+            )
         if state.output is None:
             state.output = struct_copy_one(results)
 
@@ -242,6 +258,22 @@ def get_training_step_signature_source(step):
             break
         step = step.__wrapped__
     return getattr(step, "__func__", step)
+
+
+def get_compiled_training_loss(state: "CUDAGraphState", pl_module: ModelPT) -> Callable:
+    """Create the replacement of ``training_loss``: one compiled graph inside the training step, as it is outside."""
+    training_loss = pl_module.training_loss
+    compiled = torch.compile(training_loss, dynamic=False, fullgraph=True)
+
+    def compiled_training_loss(*args, **kwargs):
+        if not state.in_training_step:
+            return training_loss(*args, **kwargs)
+        state.compiled_calls += 1
+        # Lightning runs the backward outside of autocast; the default would trace it under the forward's autocast
+        with torch._functorch.config.patch(backward_pass_autocast="off"):
+            return compiled(*args, **kwargs)
+
+    return compiled_training_loss
 
 
 def get_amp_autocast_init(state):
@@ -279,16 +311,34 @@ class CUDAGraphState:
     stream: torch.cuda.Stream = None
     graph: torch.cuda.CUDAGraph = None
     output: Any = None  # static forward output
+    compile_step: Optional[str] = None
+    compiled_calls: int = 0
+    in_training_step: bool = False
 
 
 class CUDAGraphCallback(Callback):
     """Full iteration CUDA graph callback.
 
     Dataloader and LR scheduler are not included in the CUDA graph with this callback.
+
+    Args:
+        capture_iteration: The iteration at which the graph is captured, after that many eager iterations,
+            at least 12. -1 disables the callback.
+        compile_step: ``"torch_compile"`` runs the model's ``training_loss`` through ``torch.compile`` as one graph,
+            so the captured graph holds the compiled forward and backward (see ``ModelPT.training_loss``).
+            A graph break raises. Needs ``capture_iteration``, PyTorch 2.9 or newer and automatic optimization.
     """
 
-    def __init__(self, capture_iteration=-1):
+    def __init__(self, capture_iteration: int = -1, compile_step: Optional[str] = None):
         super().__init__()
+
+        if compile_step is not None and compile_step not in COMPILE_STEP_MODES:
+            raise ValueError(f"compile_step must be None or one of {COMPILE_STEP_MODES}, got {compile_step!r}")
+        if compile_step is not None and capture_iteration < 0:
+            raise ValueError(f"compile_step={compile_step!r} needs a capture_iteration, got {capture_iteration}")
+        # PyTorch 2.9 added the setting that keeps the compiled backward out of the forward's autocast
+        if compile_step is not None and not hasattr(torch._functorch.config, "backward_pass_autocast"):
+            raise RuntimeError(f"compile_step={compile_step!r} needs PyTorch 2.9 or newer, got {torch.__version__}")
 
         # Required by CUDA graph with DDP
         # Ref: https://pytorch.org/docs/stable/notes/cuda.html#usage-with-distributeddataparallel
@@ -298,12 +348,30 @@ class CUDAGraphCallback(Callback):
             raise Exception("CUDAGraphCallback should be initialized before process group.")
         os.environ["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = "0"
 
-        self.state = CUDAGraphState(capture_iteration=capture_iteration)
+        self.state = CUDAGraphState(capture_iteration=capture_iteration, compile_step=compile_step)
 
     def setup(self, trainer: "pl.Trainer", pl_module: "pl.LightningModule", stage: str) -> None:
         """Called when fit, validate, test, predict, or tune begins."""
         if self.state.capture_iteration < 0:
             return
+
+        if self.state.compile_step is not None:
+            if not isinstance(pl_module, ModelPT):
+                raise TypeError(
+                    f"compile_step={self.state.compile_step!r} compiles ModelPT.training_loss, "
+                    f"but {type(pl_module).__name__} is not a ModelPT"
+                )
+            if type(pl_module).training_loss is ModelPT.training_loss:
+                raise NotImplementedError(
+                    f"compile_step={self.state.compile_step!r} is set, "
+                    f"but {type(pl_module).__name__} does not implement training_loss"
+                )
+            # a manual backward runs inside the training step: under its autocast, and never captured
+            if not pl_module.automatic_optimization:
+                raise NotImplementedError(
+                    f"compile_step={self.state.compile_step!r} needs automatic optimization, "
+                    f"but {type(pl_module).__name__} optimizes manually"
+                )
 
         # Hack to avoid CUDA graph issue with AMP, PyTorch Lightning doesn't support
         # changing autocast arguments for now.
@@ -401,6 +469,10 @@ class CUDAGraphCallback(Callback):
         optimizer_step = get_optimizer_step(self.state)
         pl_module.optimizer_step = MethodType(optimizer_step, pl_module)
 
+        if self.state.compile_step is not None:
+            pl_module.__orig_training_loss__ = pl_module.training_loss
+            pl_module.training_loss = get_compiled_training_loss(self.state, pl_module)
+
     def on_train_end(self, trainer: "pl.Trainer", pl_module: "pl.LightningModule") -> None:
         """Called when the train ends."""
         if self.state.capture_iteration < 0:
@@ -427,6 +499,10 @@ class CUDAGraphCallback(Callback):
 
         pl_module.optimizer_step = pl_module.__orig_optimizer_step__
         del pl_module.__orig_optimizer_step__
+
+        if self.state.compile_step is not None:
+            pl_module.training_loss = pl_module.__orig_training_loss__
+            del pl_module.__orig_training_loss__
 
     def on_train_epoch_start(self, trainer: "pl.Trainer", pl_module: "pl.LightningModule") -> None:
         """Called when the train epoch begins."""

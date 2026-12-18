@@ -56,6 +56,8 @@ Training
 
 Training Magpie-TTS requires preparing your dataset in NeMo's manifest format, where each entry specifies the audio file path, transcript, and optional speaker information. The model expects pre-computed audio codec tokens, which can be generated using the accompanying audio codec model. For voice cloning, you should also include context audio segments that the model will learn to condition on.
 
+For multiturn EasyMagpie training, provide context audio, cached context codes, or a target turn that can supply the audio context. If a cut requires audio context and the target turn cannot supply it, the loader reports the cut ID and stops. Text-conditioned cuts can omit audio context.
+
 The training script uses Hydra for configuration management, making it easy to customize model architecture, training hyperparameters, and dataset settings. The default configuration provides a solid starting point with a 6-layer encoder and 12-layer decoder, though these can be scaled up for higher quality or down for faster iteration.
 
 .. code-block:: bash

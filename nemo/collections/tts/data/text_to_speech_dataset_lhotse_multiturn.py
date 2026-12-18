@@ -22,6 +22,7 @@ import torch
 import torch.nn.functional as F
 import torch.utils.data
 from lhotse import CutSet, Seconds, compute_num_frames
+from lhotse.audio import AudioLoadingError
 from lhotse.cut import Cut
 from lhotse.dataset.collation import collate_audio, collate_matrices, collate_vectors
 from lhotse.utils import ifnone
@@ -583,34 +584,45 @@ class MagpieTTSLhotseMultiturnDataset(StatefulRandomMixin, torch.utils.data.Data
     def _load_fallback_context(
         self, cut: Cut, context_text: Union[str, None]
     ) -> tuple[Union[torch.Tensor, None], Union[torch.Tensor, None]]:
+        use_target_codes = self.load_cached_codes_if_available and cut.has_custom("target_codes")
+        if context_text is not None:
+            if use_target_codes:
+                return None, torch.zeros([0, self.num_audio_codebooks], dtype=torch.int32)
+            return torch.zeros(self.codec_model_samples_per_frame, dtype=torch.float32), None
+
         matching_supervisions = [s for s in cut.supervisions if s.speaker in self.output_roles]
+        if not matching_supervisions:
+            raise ValueError(f"Cannot recover required context audio for cut '{cut.id}': no eligible output turn.")
 
-        if self.load_cached_codes_if_available and cut.has_custom("target_codes"):
-            if context_text is None and len(matching_supervisions) > 0:
-                sup = self.rng.choice(matching_supervisions)
-                codes_array = cut.target_codes.load().astype(np.int32)
-                start_frame = int(max(0, sup.start) * self.sample_rate / self.codec_model_samples_per_frame)
-                num_frames = int(sup.duration * self.sample_rate / self.codec_model_samples_per_frame)
-                context_audio_codes = torch.from_numpy(codes_array)[:, start_frame : start_frame + num_frames].T
-                context_audio_codes = self._align_codebooks(context_audio_codes)
-            else:
-                context_audio_codes = torch.zeros([0, self.num_audio_codebooks], dtype=torch.int32)
-            return None, context_audio_codes
-
-        if context_text is None and len(matching_supervisions) > 0:
-            sup = self.rng.choice(matching_supervisions)
-            with fp32_precision():
-                turn_cut = cut.resample(self.sample_rate, recording_field="target_audio").truncate(
-                    offset=max(0, sup.start), duration=sup.duration
+        sup = self.rng.choice(matching_supervisions)
+        if use_target_codes:
+            codes_array = cut.target_codes.load().astype(np.int32)
+            start_frame = int(max(0, sup.start) * self.sample_rate / self.codec_model_samples_per_frame)
+            num_frames = int(sup.duration * self.sample_rate / self.codec_model_samples_per_frame)
+            context_audio_codes = torch.from_numpy(codes_array)[:, start_frame : start_frame + num_frames].T
+            if not context_audio_codes.numel():
+                raise ValueError(
+                    f"Cannot recover required context audio for cut '{cut.id}': target turn has no codes."
                 )
-                context_audio_array = turn_cut.load_custom("target_audio").squeeze(0)
-            if self.volume_norm:
-                context_audio_array = normalize_volume(context_audio_array)
-            context_audio = torch.from_numpy(context_audio_array)
-        else:
-            context_audio = torch.zeros(self.codec_model_samples_per_frame, dtype=torch.float32)
+            return None, self._align_codebooks(context_audio_codes)
 
-        return context_audio, None
+        if not cut.has_custom("target_audio"):
+            raise ValueError(f"Cannot recover required context audio for cut '{cut.id}': missing target_audio.")
+        with fp32_precision():
+            turn_cut = cut.resample(self.sample_rate, recording_field="target_audio").truncate(
+                offset=max(0, sup.start), duration=sup.duration
+            )
+            try:
+                context_audio_array = turn_cut.load_custom("target_audio").squeeze(0)
+            except AudioLoadingError as exc:
+                raise ValueError(
+                    f"Cannot recover required context audio for cut '{cut.id}': cannot load target_audio."
+                ) from exc
+        if context_audio_array.size == 0:
+            raise ValueError(f"Cannot recover required context audio for cut '{cut.id}': target turn has no samples.")
+        if self.volume_norm:
+            context_audio_array = normalize_volume(context_audio_array)
+        return torch.from_numpy(context_audio_array), None
 
     def _load_context_audio_or_codes(
         self, cut: Cut, context_text: Union[str, None]

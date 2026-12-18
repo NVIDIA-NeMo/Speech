@@ -37,6 +37,7 @@ from nemo.collections.asr.parts.packed_sequence import (
     split_packed_data,
     unpack_encoder_output,
 )
+from nemo.core.utils.optional_libs import TRITON_AVAILABLE
 
 
 def _supports_cuda_varlen_flash_attention():
@@ -275,13 +276,23 @@ def test_sequence_packed_token_flat_feature_stacking_preserves_activation_checkp
 
 @pytest.mark.parametrize(("position", "qk_norm"), [("rope", True), ("rel_pos", False)])
 @pytest.mark.parametrize("fused_qkv", [False, True])
-def test_sequence_packed_all_empty_keeps_attention_parameters_in_backward(position, qk_norm, fused_qkv):
-    encoder = _make_encoder(position=position, qk_norm=qk_norm).train()
-    inputs = torch.empty(2, 0, encoder.d_model, requires_grad=True)
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=[pytest.mark.gpu, pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")],
+        ),
+    ],
+)
+def test_sequence_packed_all_empty_keeps_attention_parameters_in_backward(position, qk_norm, fused_qkv, device):
+    encoder = _make_encoder(position=position, qk_norm=qk_norm).to(device).train()
+    inputs = torch.empty(2, 0, encoder.d_model, device=device, requires_grad=True)
 
     packed = encoder.forward_sequence_packed(
         inputs,
-        torch.zeros(2, dtype=torch.long),
+        torch.zeros(2, dtype=torch.long, device=device),
         bypass_pre_encode=True,
         fused_qkv=fused_qkv,
     )
@@ -563,7 +574,9 @@ def test_sequence_packed_cuda_fast_path_matrix(dtype, position, attention, qk_no
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA FlexAttention")
 @pytest.mark.gpu
-def test_sequence_packed_cuda_fp32_relative_position_fallback_gradients():
+def test_sequence_packed_cuda_fp32_relative_position_fallback_gradients(monkeypatch):
+    # the per-utterance FlexAttention reference, which causal attention and installs without Triton use
+    monkeypatch.setattr(transformer_encoder_utils_module, "_can_use_rel_pos_kernel", lambda x: False)
     torch.manual_seed(0)
     padded_encoder = _make_encoder(position="rel_pos").cuda().train()
     packed_encoder = copy.deepcopy(padded_encoder)
@@ -583,6 +596,64 @@ def test_sequence_packed_cuda_fp32_relative_position_fallback_gradients():
         padded_grad = dict(padded_encoder.named_parameters())[f"layers.0.attn.{suffix}"].grad
         torch.testing.assert_close(packed_grad, padded_grad, rtol=2e-4, atol=2e-5)
     assert packed_encoder.layers[0].attn._last_sequence_packed_backend == "flex_attention_reference"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.gpu
+def test_sequence_packed_cuda_causal_relative_position_keeps_reference():
+    torch.manual_seed(0)
+    encoder = _make_encoder(position="rel_pos", attention="causal").cuda()
+    with torch.no_grad():
+        for layer in encoder.layers:
+            layer.attn.pos_bias_u.normal_()
+            layer.attn.pos_bias_v.normal_()
+    inputs = torch.randn(2, 8, 32, device="cuda")
+    lengths = torch.tensor([8, 3], device="cuda")
+
+    with torch.no_grad():
+        padded, _ = encoder(inputs, lengths, bypass_pre_encode=True)
+        packed = encoder.forward_sequence_packed(inputs, lengths, bypass_pre_encode=True)
+
+    valid = torch.arange(8, device="cuda")[None, :] < lengths[:, None]
+    torch.testing.assert_close(packed.data, padded.transpose(1, 2)[valid], rtol=1e-4, atol=1e-5)
+    assert encoder.layers[0].attn._last_sequence_packed_backend == "flex_attention_reference"
+    assert encoder._packed_rel_pos_warned
+
+
+@pytest.mark.skipif(not TRITON_AVAILABLE, reason="the rel_pos kernel needs Triton")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.gpu
+@pytest.mark.parametrize("autocast, tolerance", [(False, 1e-4), (True, 5e-2)])
+def test_sequence_packed_cuda_relative_position_kernel_gradients(monkeypatch, autocast, tolerance):
+    torch.manual_seed(0)
+    padded_encoder = _make_encoder(position="rel_pos").cuda().train()
+    with torch.no_grad():
+        for layer in padded_encoder.layers:
+            layer.attn.pos_bias_u.normal_()
+            layer.attn.pos_bias_v.normal_()
+    packed_encoder = copy.deepcopy(padded_encoder)
+    padded_input = torch.randn(2, 8, 32, device="cuda", requires_grad=True)
+    packed_input = padded_input.detach().clone().requires_grad_()
+    lengths = torch.tensor([8, 3], device="cuda")
+    valid = torch.arange(8, device="cuda")[None, :] < lengths[:, None]
+    projection = torch.randn(int(lengths.sum()), 32, generator=torch.Generator().manual_seed(1)).cuda()
+
+    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
+        packed = packed_encoder.forward_sequence_packed(packed_input, lengths, bypass_pre_encode=True).data.float()
+        # the padded reference on FlexAttention
+        monkeypatch.setattr(transformer_encoder_utils_module, "_can_use_rel_pos_kernel", lambda x: False)
+        padded = padded_encoder(padded_input, lengths, bypass_pre_encode=True)[0].transpose(1, 2)[valid].float()
+    (packed * projection).sum().backward()
+    (padded * projection).sum().backward()
+
+    pairs = [(packed, padded), (packed_input.grad[valid], padded_input.grad[valid])]
+    for name, padded_parameter in padded_encoder.named_parameters():
+        if padded_parameter.grad is not None:
+            pairs.append((dict(packed_encoder.named_parameters())[name].grad, padded_parameter.grad))
+    for packed_tensor, padded_tensor in pairs:
+        scale = padded_tensor.abs().max().clamp(min=1.0)
+        torch.testing.assert_close(packed_tensor / scale, padded_tensor / scale, rtol=0.0, atol=tolerance)
+    assert packed_encoder.layers[0].attn._last_sequence_packed_backend == "rel_pos_triton"
 
 
 @requires_cuda_varlen_flash_attention

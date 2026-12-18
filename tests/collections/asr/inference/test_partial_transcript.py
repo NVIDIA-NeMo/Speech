@@ -38,6 +38,7 @@ class CountingTokenizer:
 
 class Pipeline(BasePipeline):
     def __init__(self, states):
+        super().__init__()
         self._state_pool = states
 
     def create_state(self, options):

@@ -129,6 +129,7 @@ class _FakeLabelLoopingComputer(GreedyBatchedRNNTLabelLoopingComputer):
     per_stream_biasing_enabled = False
 
     def __init__(self):
+        super().__init__(decoder=None, joint=None, blank_index=0, allow_cuda_graphs=False)
         self.merged = None
         self.prev_batched_state = "unset"
 

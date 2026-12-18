@@ -345,6 +345,9 @@ class CUDAGraphCallback(Callback):
         # Now that CUDA device has been set, we can init stream and graph now
         self.state.stream = torch.cuda.Stream()
         self.state.graph = torch.cuda.CUDAGraph()
+        # Every fit captures anew, with output buffers for its own module.
+        self.state.current_iteration = 0
+        self.state.output = None
 
     def on_fit_end(self, trainer: "pl.Trainer", pl_module: "pl.LightningModule") -> None:
         """Called when fit ends."""

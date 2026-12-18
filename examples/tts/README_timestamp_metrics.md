@@ -59,6 +59,9 @@ though the timestamp API records no attention interval for that step. This
 bounded tail (at most one decoder step) stays unassigned and is reported as
 `word_alignment.unobserved_audio_tail_seconds`; the last word is never extended
 to cover it. Larger gaps still fail validation.
+An immediate EOS can leave only that terminal silence and no attention frames.
+Such a response reports zero word coverage and unobserved word intervals, rather
+than failing evaluation or inventing word boundaries.
 
 The reference uses preserved **raw `ctc_start` and `ctc_end`** values, rather than
 the training helper's artificial first-word-zero/next-onset partition.

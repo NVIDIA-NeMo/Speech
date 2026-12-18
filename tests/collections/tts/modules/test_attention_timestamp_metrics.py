@@ -91,6 +91,30 @@ def test_repeated_occurrences_and_missing_tail_are_preserved(metrics, monkeypatc
     assert record['frames'][0]['query_position'] == 5 and first['start'] == 0
 
 
+def test_multiturn_eos_only_audio_reports_missing_words_instead_of_crashing(metrics, monkeypatch):
+    monkeypatch.setattr(metrics, '_alignment_units', lambda *_: [dict(word='one')])
+    record = _record('one', [(0, 3)], [])
+    record.update(source_turn_index=0, frame_step_seconds=0.08, audio_duration_seconds=0.08)
+    metrics.prepare_word_alignment(record, _tokenizer('one', [(0, 3)]), 'en')
+    word = record['word_alignment']['words'][0]
+    assert word['start'] is None and word['end'] is None
+    assert record['word_alignment']['unobserved_audio_tail_seconds'] == 0.08
+    scored = metrics.score_word_alignment(record, dict(words=[], error='too_short'))
+    assert scored['timestamp_word_coverage'] == 0.0
+    assert math.isnan(scored['timestamp_boundary_mae_ms'])
+
+
+@pytest.mark.parametrize('multiturn,duration', [(True, 0.16), (False, 0.08)])
+def test_empty_trace_does_not_hide_unexplained_missing_audio(metrics, monkeypatch, multiturn, duration):
+    monkeypatch.setattr(metrics, '_alignment_units', lambda *_: [dict(word='one')])
+    record = _record('one', [(0, 3)], [])
+    record.update(frame_step_seconds=0.08, audio_duration_seconds=duration)
+    if multiturn:
+        record['source_turn_index'] = 0
+    with pytest.raises(ValueError, match='frame clock.*observed_end='):
+        metrics.prepare_word_alignment(record, _tokenizer('one', [(0, 3)]), 'en')
+
+
 def test_multiturn_terminal_silence_does_not_extend_the_last_word(metrics, monkeypatch):
     monkeypatch.setattr(metrics, '_alignment_units', lambda *_: [dict(word='one')])
     record = _record('one', [(0, 3)], [[0.99]])

@@ -98,14 +98,18 @@ def prepare_word_alignment(record, tokenizer, language=None):
     unobserved_tail = duration - previous_end
     # The native multiturn runner retains the terminal EOS codec step as
     # silence, while observe_audio deliberately records zero frames for EOS.
+    # An immediate EOS can therefore leave a one-step waveform and no frames.
     # Keep that audio on its original clock without extending any word into it.
     terminal_silence = (
-        'source_turn_index' in record
-        and bool(frames)
-        and 0 <= unobserved_tail <= float(record.get('frame_step_seconds', 0)) + 1e-6
+        'source_turn_index' in record and 0 <= unobserved_tail <= float(record.get('frame_step_seconds', 0)) + 1e-6
     )
     if not math.isfinite(duration) or duration < 0 or (abs(unobserved_tail) > 1e-6 and not terminal_silence):
-        raise ValueError('Timestamp posterior frame clock differs from the saved waveform')
+        raise ValueError(
+            'Timestamp posterior frame clock differs from the saved waveform: '
+            f'audio={duration:.9f}s, observed_end={previous_end:.9f}s, '
+            f'unobserved_tail={unobserved_tail:.9f}s, frames={len(frames)}, '
+            f'turn={record.get("source_turn_index")}'
+        )
     path = np.empty(len(backs), dtype=np.int32)
     if backs:
         path[-1] = scores.argmax()

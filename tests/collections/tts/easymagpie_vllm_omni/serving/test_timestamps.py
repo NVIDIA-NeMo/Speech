@@ -80,6 +80,23 @@ def test_streaming_delta_is_available_before_final_audio(model, tokenizer):
     assert '1' not in delta['token_timestamps']
 
 
+@pytest.mark.parametrize('retain_posteriors', [False, True])
+def test_native_session_metadata_does_not_leak_into_tracker_constructor(model, tokenizer, retain_posteriors):
+    config = json.loads((model / 'config.json').read_text())
+    config['timestamp_config']['retain_posteriors'] = retain_posteriors
+    (model / 'config.json').write_text(json.dumps(config))
+
+    decoder = StreamingAlignmentDecoder(model, tokenizer, 'a')
+    assert decoder.settings['retain_posteriors'] is retain_posteriors
+    delta = decoder.update(observation(0, [1.0], [registration(0, ord('a'))]))
+    assert delta['character_timestamps']['0']['character'] == 'a'
+    final = decoder.finalize(0.08)
+    assert final['tracker_settings']['retain_posteriors'] is retain_posteriors
+    assert final['token_timestamps']['0']['start'] == pytest.approx(0.0)
+    assert final['token_timestamps']['0']['end'] == pytest.approx(0.08)
+    assert final['character_timestamps']['0']['end'] == pytest.approx(0.08)
+
+
 def test_readout_blank_wire_packets_match_native_frames_and_close_spans_before_silence(model, tokenizer):
     config = json.loads((model / 'config.json').read_text())
     config.update(frame_stacking_factor=2, timestamp_config={'confirmation_frames': 1, 'blank_threshold': 0.5})

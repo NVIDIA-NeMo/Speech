@@ -60,6 +60,7 @@ def _predictor(votes, policy="majority", books=4):
     model.temperature = 0.7
     model._sample_top_k = 4
     model._gumbel_buf = torch.zeros(1, books, 4)
+    model._fused_sampling = False
     model.blocks = nn.ModuleList([_Block(i, i < votes) for i in range(books)])
     model.audio_embedder = SimpleNamespace(
         embed_codebooks=lambda codes, indices: codes.float().sum(-1, keepdim=True).expand(-1, 2)

@@ -165,7 +165,11 @@ class StreamingAlignmentDecoder:
         settings = self.runtime.resolve_timestamp_config(config.get('timestamp_config'))
         self.settings = settings
         self.tracker = self.runtime.AttentionTimestampTracker(
-            **{k: v for k, v in settings.items() if k not in ('enabled', 'layer', 'head', 'retain_frame_history')},
+            **{
+                k: v
+                for k, v in settings.items()
+                if k not in ('enabled', 'layer', 'head', 'retain_frame_history', 'retain_posteriors')
+            },
             record_frames=True,
         )
         self.tokenizer = tokenizer

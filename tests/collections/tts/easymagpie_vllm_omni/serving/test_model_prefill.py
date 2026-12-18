@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -54,6 +55,30 @@ def test_registry_constructs_configured_model(hf_config, expected_class, monkeyp
     assert type(model) is expected_class
     assert model.loaded_config is config
     assert model.prefix == "stage0"
+
+
+def test_registry_exposes_the_vllm_class_interface(model_class):
+    from vllm.model_executor.models.registry import _ModelInfo
+
+    registry_class = EasyMagpieTTSForConditionalGeneration
+
+    assert not issubclass(registry_class, model_class)
+    assert _ModelInfo.from_model_cls(registry_class) == _ModelInfo.from_model_cls(model_class)
+    assert registry_class._processor_factory == model_class._processor_factory
+    assert registry_class.get_mamba_state_copy_func() == model_class.get_mamba_state_copy_func()
+
+
+def test_registry_uses_versioned_artifact_metadata(model_class, tmp_path, monkeypatch):
+    hf_config = {}
+    if model_class is v2.EasyMagpieTTSForConditionalGeneration:
+        hf_config["acoustic_predictor_type"] = "acoustic_codes_predictor"
+    (tmp_path / "config.json").write_text(json.dumps(hf_config))
+    monkeypatch.setattr(model_class, "get_prompt_len", staticmethod(lambda *args, **kwargs: 42))
+    monkeypatch.setattr(model_class, "audio_eos_stop_token_id", staticmethod(lambda config: 7))
+
+    registry_class = EasyMagpieTTSForConditionalGeneration
+    assert registry_class.get_prompt_len("speaker", str(tmp_path), tokenize=lambda _: []) == 42
+    assert registry_class.audio_eos_stop_token_id(SimpleNamespace(**hf_config)) == 7
 
 
 def test_registry_rejects_unknown_predictor():

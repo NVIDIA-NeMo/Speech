@@ -37,7 +37,7 @@ import torch
 from easymagpie_vllm_omni.backbone_patches import patch_moe_routed_scale, patch_shared_expert_activation
 from easymagpie_vllm_omni.codec.encoder import EasyMagpieCodecEncoder
 from easymagpie_vllm_omni.codec.encoder_config import EasyMagpieCodecEncoderConfig
-from easymagpie_vllm_omni.config import NO_AUDIO_FRAME, EasyMagpieOmniArch
+from easymagpie_vllm_omni.config import NO_AUDIO_FRAME, EasyMagpieOmniArch, estimate_speaker_prompt_len
 from easymagpie_vllm_omni.local_transformer import EasyMagpieLocalTransformerPredictor
 from easymagpie_vllm_omni.multimodal import (
     EasyMagpieDummyInputsBuilder,
@@ -1359,43 +1359,7 @@ class EasyMagpieTTSForConditionalGeneration(
         ids = tok.encode(text, add_special_tokens=False)
         return list(ids) + [self.text_eos_id]
 
-    @staticmethod
-    def estimate_prompt_len(
-        speaker_embedding: torch.Tensor,
-        *,
-        tokenize: Callable[[str], Iterable[int]],
-        context_text: str = _DEFAULT_CONTEXT_TEXT,
-        has_task_embedding: bool = False,
-    ) -> int:
-        """Compute the speaker-conditioning prefill length for a custom voice.
-
-        The engine assembles the prefill context as
-        ``[task_embedding? | speaker_embedding | context_text_embedded]``, so the
-        this base length plus ``text_prefill_num`` target rows. The caller must
-        pass that total as the placeholder length so it matches the assembled
-        embedding (otherwise vLLM pads / truncates and quality drops). The base
-        length is a pure function of
-        lengths, so it stays static — callable in the request-building process
-        without an engine instance.
-
-        For a **known speaker** the caller holds only a ``speaker_id`` (not the
-        tensor); use :meth:`get_prompt_len`, which loads the embedding from the
-        checkpoint dir and calls this method.
-
-        Args:
-            speaker_embedding: ``(T_audio, embedding_dim)`` speaker-encoded
-                context-audio embedding (only its length is used).
-            tokenize: callable turning ``context_text`` into its subword ids
-                (e.g. ``lambda t: tokenizer.encode(t)``) — must match the
-                tokenizer the engine loads from ``model_path``.
-            context_text: conditioning string (default ``"[EN]"``).
-            has_task_embedding: whether the checkpoint prepends a task /
-                "service token" embedding (``num_task_embeddings > 0``).
-        """
-        t_audio = int(speaker_embedding.shape[0])
-        ctx_len = len(list(tokenize(context_text or _DEFAULT_CONTEXT_TEXT)))
-        task_len = 1 if has_task_embedding else 0
-        return task_len + t_audio + ctx_len
+    estimate_prompt_len = staticmethod(estimate_speaker_prompt_len)
 
     @classmethod
     def get_prompt_len(cls, speaker_id: str, model_path: str, *, tokenize: Callable[[str], Iterable[int]]) -> int:

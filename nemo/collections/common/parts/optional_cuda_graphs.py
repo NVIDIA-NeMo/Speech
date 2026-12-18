@@ -96,7 +96,42 @@ class WithOptionalCudaGraphs(abc.ABC):
         raise NotImplementedError
 
 
-def capture_cuda_graph(fn: Callable[[], Any], pool=None) -> tuple[torch.cuda.CUDAGraph, Any]:
+@contextlib.contextmanager
+def cuda_graph_setup_device(device: Optional[torch.device | str | int]):
+    """
+    Make ``device`` the current CUDA device while CUDA graphs are set up on it.
+
+    Streams, graphs and the stream restored on leaving a ``with torch.cuda.stream(...)`` block belong to the
+    *current* device, which stays ``cuda:0`` when a model is moved to another GPU. Setting up graphs for tensors on
+    ``cuda:1`` then opens a CUDA context on GPU 0, or captures on the wrong device. The previous current device is
+    restored on exit. Does nothing for a CPU device or ``None``.
+
+    Args:
+        device: Device of the tensors the graphs are built for.
+    """
+    if device is None or torch.device(device).type != "cuda":
+        yield
+        return
+    with torch.cuda.device(device):
+        yield
+
+
+# PyTorch's own default capture stream is created once, on the GPU that is current at the first capture, and then
+# reused for every GPU: a graph for another GPU captured on it records nothing.
+_CAPTURE_STREAMS: dict[int, torch.cuda.Stream] = {}
+
+
+def _capture_stream() -> torch.cuda.Stream:
+    """Stream the graphs of the current device are captured on; one per device, shared by all graphs on it."""
+    index = torch.cuda.current_device()
+    if index not in _CAPTURE_STREAMS:
+        _CAPTURE_STREAMS[index] = torch.cuda.Stream()
+    return _CAPTURE_STREAMS[index]
+
+
+def capture_cuda_graph(
+    fn: Callable[[], Any], pool=None, device: Optional[torch.device | str | int] = None
+) -> tuple[torch.cuda.CUDAGraph, Any]:
     """
     Capture ``fn()`` into a CUDA graph and return the graph with the outputs of the captured call.
 
@@ -107,16 +142,18 @@ def capture_cuda_graph(fn: Callable[[], Any], pool=None) -> tuple[torch.cuda.CUD
     Args:
         fn: Callable to capture; it reads its inputs from tensors that callers update before each replay.
         pool: Optional memory pool handle shared with other graphs (``torch.cuda.graph_pool_handle()``).
+        device: Device of the tensors ``fn`` works on. Defaults to the current device, which is wrong for a model
+            on another GPU: pass the tensors' device there.
     """
     # Graph destruction can release a shared pool while side-stream work still uses it.
-    with disable_gc():
+    with disable_gc(), cuda_graph_setup_device(device):
         side = torch.cuda.Stream()
         side.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(side):
             fn()
         torch.cuda.current_stream().wait_stream(side)
         graph = torch.cuda.CUDAGraph()
-        with _unlimited_block_splitting(), torch.cuda.graph(graph, pool=pool):
+        with _unlimited_block_splitting(), torch.cuda.graph(graph, pool=pool, stream=_capture_stream()):
             outputs = fn()
     return graph, outputs
 

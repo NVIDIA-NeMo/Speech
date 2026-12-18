@@ -31,6 +31,7 @@ from nemo.collections.asr.parts.submodules.transducer_decoding.label_looping_bas
     SeparateGraphsLabelLooping,
 )
 from nemo.collections.asr.parts.utils.asr_confidence_utils import ConfidenceMethodMixin
+from nemo.collections.common.parts.optional_cuda_graphs import cuda_graph_setup_device
 from nemo.core.utils.cuda_python_utils import (
     CUDA_GRAPH_COMPILE_ERROR_TYPES,
     create_conditional_node_mempool,
@@ -752,7 +753,7 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
         # init or reinit graph
         if self.state is None or self.state.need_reinit(encoder_output):
             # Collecting an unreachable graph or conditional-node pool can invalidate an active capture.
-            with disable_gc():
+            with disable_gc(), cuda_graph_setup_device(device):
                 self._graph_reinitialize(encoder_output)
 
         # copy (projected) encoder output and lengths
@@ -955,15 +956,15 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
         num_runs = 11 if is_ddp else 3
         self.state.encoder_output_projected.fill_(0.0)
         self.state.encoder_output_length.fill_(1)
-        s = torch.cuda.Stream()
-        s.wait_stream(torch.cuda.current_stream())
+        s = torch.cuda.Stream(self.state.device)
+        s.wait_stream(torch.cuda.current_stream(device=self.state.device))
         with torch.cuda.stream(s):
             for _ in range(num_runs):
                 self._before_outer_loop()
                 self._before_inner_loop_get_joint_output()
                 self._inner_loop_step_find_next_non_blank()
                 self._after_inner_loop_step()
-        torch.cuda.current_stream().wait_stream(s)
+        torch.cuda.current_stream(device=self.state.device).wait_stream(s)
         self.state.encoder_output_length.fill_(0)
 
     def _partial_graphs_compile(self):

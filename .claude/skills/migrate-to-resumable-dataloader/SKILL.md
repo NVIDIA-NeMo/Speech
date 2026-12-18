@@ -13,11 +13,14 @@ storage backend, and resume topology all interact.
 ## Core concepts
 
 - Indexed sources need `.idx` sidecars for random access into JSONL, tar, and
-  supported Shar-style data. Build these once per blend/source set.
+  supported Shar-style data. Gzip JSONL also needs a `.gzidx` sidecar and
+  `lhotse[gzip]` installed where you build indexes and where you train. Build
+  these once per blend/source set.
 - For datasets with very many shards, an optional dataset-level `.idxpack`
   combines existing sidecars into one memory-mapped catalog. Prefer one pack
   per independently configured outer `input_cfg`; do not create one global
-  pack for an entire mixture.
+  pack for an entire mixture. Gzip JSONL packs (version 4) embed the `.gzidx`
+  data and need no loose sidecars.
 - `use_stateful_dataloader: true` lets Lightning checkpoint the dataloader
   iterator state, but only if seeds, worker counts, and distributed topology are
   stable across chunks.
@@ -37,7 +40,7 @@ storage backend, and resume topology all interact.
 |---|---|---|---|
 | Training YAML | yes | argument or `--config=` | Inspect `data.train_ds`, `data.validation_ds`, `trainer`, `exp_manager`, and any model fields that affect resume. |
 | Launcher script | no | argument or auto-detect from project conventions | Check per-chunk seed policy, resume topology invariance, Python path setup, AIStore env vars, and optional index staging. |
-| Data-blend YAML | no | resolved from `data.train_ds.input_cfg` when possible | Check indexability: compressed paths, non-seekable paths, unsupported `extra_fields`, `slice_length`, and mixed indexed/non-indexed chains. |
+| Data-blend YAML | no | resolved from `data.train_ds.input_cfg` when possible | Check indexability: unsupported compression, non-seekable paths, unsupported `extra_fields`, `slice_length`, and mixed indexed/non-indexed chains. |
 | Runtime context | no | argument, config file, or user-provided notes | Detect storage backend, AIStore endpoint availability, container constraints, and index mirror destination. |
 
 ## Outputs
@@ -80,6 +83,13 @@ Run every relevant check in:
 Each finding should include severity, field/path, current value, recommended
 value, and a short rationale.
 
+For gzip JSONL: keep the `.jsonl.gz` paths, set `indexed: true`, install
+`lhotse[gzip]`, and build `.idx` plus `.gzidx` with `build_indexes.py`. Remote
+gzip sources need a seekable backend.
+
+Gzip idxpacks (version 4) need local sources and can't be relocated; rebuild
+the pack when source paths change.
+
 Severities:
 
 - **fatal**: automatic patching is not possible; user must preprocess data or
@@ -111,12 +121,14 @@ Use `templates/migration-report.md`. Include:
 
 Use `templates/pre-flight-checklist.md` when present. Required steps:
 
-- Build `.idx` sidecars for every training/validation/test blend involved.
+- Build `.idx` sidecars for every training/validation/test blend involved,
+  including `.gzidx` companions for gzip JSONL.
 - When startup would open many loose sidecars, build and validate one `.idxpack`
   per supported outer dataset after the sidecars exist. Record the owning
   `input_cfg` entry and output filename explicitly.
 - Verify `indexes_root` points at the same stable mirror used by the runtime, or
   that explicit node-local index staging populates it before training starts.
+  For gzip JSONL, stage `.gzidx` too (not needed with a pack).
 - If AIStore is in play: verify `aistore` SDK availability, `AIS_ENDPOINT`, and
   whether `USE_AIS_GET_BATCH` or `USE_AIS_INDIVIDUAL_GETS` is required.
 - Verify one invariant seed across resumable chunks.

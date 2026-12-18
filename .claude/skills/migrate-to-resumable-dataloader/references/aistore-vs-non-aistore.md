@@ -34,6 +34,8 @@ Index building:
 
 - The index builder reads remote tar files through AIStore byte-range capable
   paths and writes `.idx` sidecars to the configured index mirror.
+- Gzip JSONL needs `lhotse[gzip]`, a seekable backend, and `.idx` plus
+  `.gzidx` in the mirror. Gzip packs need local sources.
 - A successful index build proves byte-range access worked for the indexed
   source paths. It does not prove the batch endpoint will later serve every
   object successfully.

@@ -60,6 +60,9 @@ Check outputs, lengths and transcripts with your intended runtime and precision,
 
 Preprocessing, decoding, streaming caches and ``bypass_pre_encode`` are outside this interface.
 For RNNT/TDT, ``model.export("model.onnx")`` exports the encoder and combined prediction/joint network separately.
+Keep each exported ``.onnx`` file alongside its external ``.onnx.data`` weights, if present.
+Use ``check_trace=True`` with ONNX Runtime installed to compare the exported outputs with PyTorch.
+The RNNT greedy loader expects the blank token last. TDT decoding also requires the duration outputs.
 
 
 Building a TensorRT Engine for a Transformer Encoder

@@ -28,10 +28,12 @@ from nemo.collections.asr.models import (
 )
 from nemo.collections.asr.modules.conformer_encoder import ConformerEncoder
 from nemo.collections.asr.modules.transformer.transformer import TransformerDecoderNM
+from nemo.collections.asr.parts.submodules.rnnt_greedy_decoding import ONNXGreedyBatchedRNNTInfer
 from nemo.collections.asr.parts.utils import asr_module_utils
 from nemo.collections.common.parts.adapter_modules import LinearAdapterConfig
 from nemo.core.utils import numba_utils
 from nemo.core.utils.numba_utils import __NUMBA_MINIMUM_VERSION__
+from nemo.utils import export_utils
 
 NUMBA_RNNT_LOSS_AVAILABLE = numba_utils.numba_cuda_is_supported(__NUMBA_MINIMUM_VERSION__)
 
@@ -46,6 +48,48 @@ class TestExportable:
         onnx.checker.check_model(graph, full_check=True)
         assert [port.name for port in graph.graph.input] == ["audio_signal", "length"]
         assert "bypass_pre_encode" in encoder.input_types
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("runtime", [False, True])
+    def test_verify_external_weights(self, tmp_path, monkeypatch, runtime):
+        if runtime:
+            pytest.importorskip("onnxruntime")
+        model = torch.nn.Linear(3, 2).eval()
+        x = torch.randn(2, 3)
+        path = tmp_path / "linear.onnx"
+        torch.onnx.export(model, (x,), str(path), input_names=["x"], dynamo=True)
+        graph = onnx.load(path)
+        onnx.save_model(graph, path, save_as_external_data=True, location="weights.bin", size_threshold=0)
+        assert (tmp_path / "weights.bin").is_file()
+
+        # Loading the whole graph into a protobuf would fail for weights larger than 2 GiB.
+        monkeypatch.setattr(export_utils, "ort_available", runtime)
+        monkeypatch.setattr(onnx, "load", lambda *args, **kwargs: pytest.fail("Expected path-based verification"))
+        result = export_utils.verify_runtime(model, str(path), [(x,)], ["x"])
+        assert result is (True if runtime else None)
+
+    @pytest.mark.unit
+    def test_rnnt_batched_onnx_inference(self, tmp_path, citrinet_rnnt_model):
+        pytest.importorskip("onnxruntime")
+        model = citrinet_rnnt_model.eval()
+        paths, _ = model.export(str(tmp_path / "model.onnx"))
+        encoder = onnx.load(paths[0])
+        onnx.save_model(encoder, paths[0], save_as_external_data=True, location="encoder.bin", size_threshold=1024)
+        loader = ONNXGreedyBatchedRNNTInfer(*paths, max_symbols_per_step=2)
+        assert loader._blank_index == model.decoder.blank_idx
+        assert any(weight.external_data for weight in loader.encoder_model.graph.initializer)
+        target_dims = loader.decoder_joint_inputs[1].type.tensor_type.shape.dim
+        logits_dims = loader.decoder_joint_outputs[0].type.tensor_type.shape.dim
+        assert logits_dims[2].dim_param == target_dims[1].dim_param != ""
+        assert isinstance(loader.decoder_joint.get_outputs()[0].shape[2], str)
+        for state in loader.decoder_joint_outputs[-2:]:
+            dims = state.type.tensor_type.shape.dim
+            assert len(dims) == 3 and dims[1].dim_param
+        for batch in (1, 3):
+            states = loader._get_initial_states(batch)
+            assert [tuple(s.shape) for s in states] == [(1, batch, 256)] * 2
+            hypotheses = loader(torch.randn(batch, 80, 32), torch.full((batch,), 32))
+            assert len(hypotheses) == batch
 
     @pytest.mark.run_only_on('GPU')
     @pytest.mark.unit

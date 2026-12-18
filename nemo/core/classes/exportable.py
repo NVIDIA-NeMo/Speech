@@ -205,10 +205,9 @@ class Exportable(ABC):
                 if dynamic_axes is None:
                     dynamic_axes = self.dynamic_shapes_for_export(use_dynamo)
                 typecheck.enable_wrapping(enabled=False)
-                torch.onnx.export(
+                program = torch.onnx.export(
                     self,
                     tuple(input_list),
-                    output,
                     kwargs=input_dict,
                     input_names=input_names,
                     output_names=output_names,
@@ -217,8 +216,12 @@ class Exportable(ABC):
                     dynamic_axes=None if use_dynamo else dynamic_axes,
                     dynamic_shapes=dynamic_axes if use_dynamo else None,
                     opset_version=onnx_opset_version,
-                    keep_initializers_as_inputs=keep_initializers_as_inputs,
                     dynamo=True,
+                )
+                self._prepare_onnx_graph(program.model.graph)
+                program.save(
+                    output,
+                    keep_initializers_as_inputs=bool(keep_initializers_as_inputs),
                     external_data=False,
                 )
 
@@ -254,6 +257,10 @@ class Exportable(ABC):
         """
         if not 'noreplace' in kwargs:
             replace_for_export(self)
+
+    def _prepare_onnx_graph(self, graph):
+        """Override to refine ONNX graph metadata before serialization and verification."""
+        pass
 
     def _export_teardown(self):
         """

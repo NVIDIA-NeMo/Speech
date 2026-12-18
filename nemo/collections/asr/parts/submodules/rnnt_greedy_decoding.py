@@ -1469,36 +1469,21 @@ class ONNXGreedyBatchedRNNTInfer(ExportedModelGreedyBatchedRNNTInfer):
         except (ModuleNotFoundError, ImportError):
             raise ImportError("`onnx` or `onnxruntime` could not be imported, please install the libraries.\n")
 
+        providers = ['CPUExecutionProvider']
         if torch.cuda.is_available():
-            # Try to use onnxruntime-gpu
-            providers = ['TensorrtExecutionProvider', 'CUDAExecutionProvider']
-        else:
-            # Fall back to CPU and onnxruntime-cpu
-            providers = ['CPUExecutionProvider']
+            available = onnxruntime.get_available_providers()
+            providers = [
+                p for p in ('TensorrtExecutionProvider', 'CUDAExecutionProvider') if p in available
+            ] + providers
 
-        onnx_session_opt = onnxruntime.SessionOptions()
-        onnx_session_opt.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_ALL
+        def load_graph(path):
+            # Keep external weights on disk until the runtime opens the graph.
+            onnx.checker.check_model(path, full_check=True)
+            model = onnx.load(path, load_external_data=False)
+            return model, onnxruntime.InferenceSession(path, providers=providers)
 
-        onnx_model = onnx.load(self.encoder_model_path)
-        onnx.checker.check_model(onnx_model, full_check=True)
-        self.encoder_model = onnx_model
-        self.encoder = onnxruntime.InferenceSession(
-            onnx_model.SerializeToString(), providers=providers, provider_options=onnx_session_opt
-        )
-
-        onnx_model = onnx.load(self.decoder_joint_model_path)
-        onnx.checker.check_model(onnx_model, full_check=True)
-        self.decoder_joint_model = onnx_model
-        self.decoder_joint = onnxruntime.InferenceSession(
-            onnx_model.SerializeToString(), providers=providers, provider_options=onnx_session_opt
-        )
-
-        logging.info("Successfully loaded encoder, decoder and joint onnx models !")
-
-        # Will be populated at runtime
-        self._blank_index = None
-        self.max_symbols_per_step = max_symbols_per_step
-
+        self.encoder_model, self.encoder = load_graph(self.encoder_model_path)
+        self.decoder_joint_model, self.decoder_joint = load_graph(self.decoder_joint_model_path)
         self._setup_encoder_input_output_keys()
         self._setup_decoder_joint_input_output_keys()
         self._setup_blank_index()
@@ -1512,32 +1497,16 @@ class ONNXGreedyBatchedRNNTInfer(ExportedModelGreedyBatchedRNNTInfer):
         self.decoder_joint_outputs = list(self.decoder_joint_model.graph.output)
 
     def _setup_blank_index(self):
-        # ASSUME: Single input with no time length information
-        dynamic_dim = 257
-        shapes = self.encoder_inputs[0].type.tensor_type.shape.dim
-        ip_shape = []
-        for shape in shapes:
-            if hasattr(shape, 'dim_param') and 'dynamic' in shape.dim_param:
-                ip_shape.append(dynamic_dim)  # replace dynamic axes with constant
-            else:
-                ip_shape.append(int(shape.dim_value))
-
-        enc_logits, encoded_length = self.run_encoder(
-            audio_signal=torch.randn(*ip_shape), length=torch.randint(0, 1, size=(dynamic_dim,))
-        )
-
-        # prepare states
-        states = self._get_initial_states(batchsize=dynamic_dim)
-
-        # run decoder 1 step
-        joint_out, states = self.run_decoder_joint(enc_logits, None, None, *states)
-        log_probs, lengths = joint_out
-
-        self._blank_index = log_probs.shape[-1] - 1  # last token of vocab size is blank token
-        logging.info(
-            f"Enc-Dec-Joint step was evaluated, \
-                blank token id = {self._blank_index}; vocab size = {log_probs.shape[-1]}"
-        )
+        # RNNT reserves the last joint output for the blank token.
+        vocab_size = self.decoder_joint.get_outputs()[0].shape[-1]
+        if not isinstance(vocab_size, int):
+            # Older graphs may leave the vocabulary dimension symbolic. Probe just one decoder step.
+            batch, features, _ = self.decoder_joint.get_inputs()[0].shape
+            batch = batch if isinstance(batch, int) else 1
+            frame = np.zeros((batch, features, 1), dtype=np.float32)
+            outputs, _ = self.run_decoder_joint(frame, None, None, *self._get_initial_states(batch))
+            vocab_size = outputs[0].shape[-1]
+        self._blank_index = vocab_size - 1
 
     def run_encoder(self, audio_signal, length):
         if hasattr(audio_signal, 'cpu'):
@@ -1593,24 +1562,12 @@ class ONNXGreedyBatchedRNNTInfer(ExportedModelGreedyBatchedRNNTInfer):
         return dec_out, new_states
 
     def _get_initial_states(self, batchsize):
-        # ASSUME: LSTM STATES of shape (layers, batchsize, dim)
-        input_state_nodes = [ip for ip in self.decoder_joint_inputs if 'state' in ip.name]
-        num_states = len(input_state_nodes)
-        if num_states == 0:
-            return
-
+        # LSTM states are [layers, batch, hidden]. Symbolic dimension names vary by exporter.
         input_states = []
-        for state_id in range(num_states):
-            node = input_state_nodes[state_id]
-            ip_shape = []
-            for shape_idx, shape in enumerate(node.type.tensor_type.shape.dim):
-                if hasattr(shape, 'dim_param') and 'dynamic' in shape.dim_param:
-                    ip_shape.append(batchsize)  # replace dynamic axes with constant
-                else:
-                    ip_shape.append(int(shape.dim_value))
-
-            input_states.append(torch.zeros(*ip_shape))
-
+        for node in self.decoder_joint_inputs:
+            if 'state' in node.name:
+                layers, _, hidden = node.type.tensor_type.shape.dim
+                input_states.append(torch.zeros(layers.dim_value, batchsize, hidden.dim_value))
         return input_states
 
 

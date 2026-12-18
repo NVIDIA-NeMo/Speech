@@ -37,6 +37,13 @@ class LhotseAudioLoadingDatasetMixin:
             dataset.load_audio.ais_batch_loader.skip_failed_fetches = enabled
         return dataset
 
+    def with_audio_loading_threads(self, threads: int):
+        """Return a shallow dataset copy whose audio loader reads each batch with ``threads`` threads."""
+        dataset = copy(self)
+        dataset.load_audio = copy(self.load_audio)
+        dataset.load_audio.num_workers = threads
+        return dataset
+
     def load_audio_with_cuts(self, cuts):
         """Load audio and always return ``(audio, lengths, surviving_cuts)``."""
         loaded = self.load_audio(cuts)
@@ -46,7 +53,19 @@ class LhotseAudioLoadingDatasetMixin:
         return audio, audio_lens, cuts
 
 
-def configure_dataset_audio_loading(dataset, enabled: bool):
-    """Apply a loader-level audio policy when the dataset exposes the protocol."""
+def configure_dataset_audio_loading(dataset, enabled: bool, threads: int = 0):
+    """Apply the loader-level audio policy and thread count; ``threads > 0`` requires the dataset protocol."""
+    if threads < 0:
+        raise ValueError(f"audio_loading_threads must be non-negative (got {threads}).")
     configure = getattr(dataset, "with_fault_tolerant_audio_loading", None)
-    return configure(enabled) if callable(configure) else dataset
+    if callable(configure):
+        dataset = configure(enabled)
+    if threads > 0:
+        configure_threads = getattr(dataset, "with_audio_loading_threads", None)
+        if not callable(configure_threads):
+            raise ValueError(
+                f"audio_loading_threads={threads} is not supported by {type(dataset).__name__}: "
+                "the dataset must define with_audio_loading_threads (see LhotseAudioLoadingDatasetMixin)."
+            )
+        dataset = configure_threads(threads)
+    return dataset

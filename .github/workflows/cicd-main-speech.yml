@@ -54,105 +54,21 @@ permissions:
   contents: read
 
 jobs:
-  easymagpie-vllm-serving-changes:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      run: ${{ steps.decision.outputs.run }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Get PR info
-        id: get-pr-info
-        if: startsWith(github.ref, 'refs/heads/pull-request/')
-        uses: nv-gha-runners/get-pr-info@090577647b8ddc4e06e809e264f7881650ecdccf # main
-      - name: Get changed files
-        id: changed-files
-        uses: step-security/changed-files@3dbe17c78367e7d60f00d78ae6781a35be47b4a1 # v45.0.1
-        with:
-          sha: ${{ github.sha }}
-          base_sha: ${{ fromJSON(steps.get-pr-info.outputs.pr-info || '{}').base.sha || github.event.pull_request.base.sha }}
-          files: |
-            .github/actions/test-template/action.yml
-            .github/workflows/cicd-main-speech.yml
-            tools/easymagpie_vllm_omni/**
-            tests/collections/tts/easymagpie_vllm_omni/conversion/**
-            tests/collections/tts/easymagpie_vllm_omni/serving/**
-            tests/functional_tests/L0_Unit_Tests_GPU_TTS_EasyMagpie_vLLM.sh
-      - name: Decide whether to run serving tests
-        id: decision
-        env:
-          ANY_CHANGED: ${{ steps.changed-files.outputs.any_changed }}
-          EVENT_NAME: ${{ github.event_name }}
-          TESTS_TO_RUN: ${{ inputs.test_to_run }}
-        run: |
-          run="$ANY_CHANGED"
-
-          if [[ "$EVENT_NAME" == "schedule" ]]; then
-            run=false
-          elif [[ "$EVENT_NAME" == "workflow_dispatch" ]] && \
-              jq -e 'index("all") != null or index("L0_Unit_Tests_GPU_TTS_EasyMagpie_vLLM") != null' \
-                <<<"$TESTS_TO_RUN" >/dev/null; then
-            run=true
-          fi
-
-          echo "run=$run" | tee -a "$GITHUB_OUTPUT"
-
-  easymagpie-vllm-serving-build:
-    needs: [easymagpie-vllm-serving-changes]
-    if: needs.easymagpie-vllm-serving-changes.outputs.run == 'true'
+  easymagpie-vllm-serving:
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [v1, v2]
     permissions:
       contents: read
       id-token: write
       pull-requests: read
-    uses: ./.github/workflows/_build_container.yml
+    uses: ./.github/workflows/_easymagpie-serving.yml
     with:
-      image-name: nemo_container_easymagpie_vllm
-      dockerfile: tools/easymagpie_vllm_omni/Dockerfile.ci
+      version: ${{ matrix.version }}
+      test_to_run: ${{ inputs.test_to_run }}
+      container-image: ${{ inputs.container-image }}
       runner: ${{ inputs.runner }}
-
-  easymagpie-codec-contract:
-    needs: [easymagpie-vllm-serving-changes]
-    if: needs.easymagpie-vllm-serving-changes.outputs.run == 'true'
-    runs-on: ${{ inputs.runner }}
-    name: EasyMagpie codec parity contract
-    steps:
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Pull Speech image
-        env:
-          CONTAINER_IMAGE: ${{ inputs.container-image }}
-        run: docker pull "$CONTAINER_IMAGE"
-      - name: Generate contract with Speech decoder
-        env:
-          CONTAINER_IMAGE: ${{ inputs.container-image }}
-        run: |
-          mkdir -p .ci-artifacts/easymagpie-codec-contract
-          docker run \
-            --rm \
-            --shm-size=8g \
-            --env NEMO_HOME=/tmp/nemo_home \
-            --volume "$(pwd):/workspace" \
-            --workdir /workspace \
-            "$CONTAINER_IMAGE" \
-            bash -c "python tests/collections/tts/easymagpie_vllm_omni/conversion/generate_codec_contract.py \
-              .ci-artifacts/easymagpie-codec-contract"
-          du -h .ci-artifacts/easymagpie-codec-contract/*
-      - name: Upload codec contract
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          name: easymagpie-codec-contract
-          path: .ci-artifacts/easymagpie-codec-contract
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 0
 
   unit-tests:
     strategy:
@@ -241,33 +157,6 @@ jobs:
           timeout: ${{ matrix.timeout || 10 }}
           cpu-only: ${{ matrix.cpu-only || false }}
           is_optional: ${{ matrix.is-optional || false }}
-
-  easymagpie-vllm-serving-tests:
-    needs: [easymagpie-vllm-serving-build, easymagpie-codec-contract]
-    runs-on: ${{ inputs.runner }}
-    name: L0_Unit_Tests_GPU_TTS_EasyMagpie_vLLM
-    steps:
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Checkout NeMo
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          path: ${{ github.run_id }}
-          persist-credentials: false
-      - name: main
-        uses: ./.github/actions/test-template
-        with:
-          runner: ${{ runner.name }}
-          script: L0_Unit_Tests_GPU_TTS_EasyMagpie_vLLM
-          is_unit_test: true
-          tests_to_run: ${{ inputs.test_to_run }}
-          image: ${{ needs.easymagpie-vllm-serving-build.outputs.image }}
-          test-data-path: ${{ vars.DEFAULT_TEST_DATA_PATH || '/mnt/datadrive/TestData' }}
-          timeout: 15
-          download-artifact-name: easymagpie-codec-contract
-          download-artifact-path: .ci_artifacts/easymagpie-codec-contract
 
   nemotron35-transcribe-vllm-build:
     if: >-

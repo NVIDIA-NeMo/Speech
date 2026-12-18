@@ -920,7 +920,8 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         the fusion (see the smoke test).
 
         A limited attention context (``att_context_size`` with any ``att_context_style``, drawn per forward
-        in training mode as in ``forward``, and ``rel_pos_local_attn`` without global tokens)
+        in training mode as in ``forward``, which a bounded batch refuses like stochastic depth,
+        and ``rel_pos_local_attn`` without global tokens)
         narrows the keys of every frame inside its utterance; on CUDA it runs through FlexAttention,
         whose block mask skips the keys outside the context.
 
@@ -949,12 +950,33 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         self._check_sequence_packed_support()
         cur_att_context_size = self._current_att_context_size()
         packed = self._packed_input(audio_signal, length, bypass_pre_encode)
+        linear_pre_encode = isinstance(_unwrap_checkpoint(self.pre_encode), nn.Linear)
+        if packed.bounded and self.training:
+            # host draws: a captured step would repeat the draw of its capture
+            if any(p > 0.0 for p in self.layer_drop_probs):
+                raise NotImplementedError(
+                    "capacity mode trains without stochastic depth (stochastic_depth_drop_prob: 0): "
+                    "the layers to drop are drawn on the host."
+                )
+            if len(self.att_context_size_all) > 1:
+                raise NotImplementedError(
+                    "capacity mode trains with one att_context_size, "
+                    f"got {self.att_context_size_all}: the context of a step is drawn on the host."
+                )
+        if packed.bounded and (bypass_pre_encode or linear_pre_encode):
+            # the row-wise layers compute on the slack rows: zeroed by selection here,
+            # a non-finite value there cannot reach a parameter gradient (the subsampling zeroes its own input)
+            packed = packed.with_data(torch.where(packed.valid_rows().unsqueeze(1), packed.data, 0.0))
 
         if not bypass_pre_encode:
-            if isinstance(_unwrap_checkpoint(self.pre_encode), nn.Linear):
+            if linear_pre_encode:
                 # the input's padding metadata describes features, not the projected states
                 packed = PackedEncoderActivations.from_validated(
-                    self.pre_encode(packed.data), packed.lengths, packed.cu_seqlens, packed.max_seqlen
+                    self.pre_encode(packed.data),
+                    packed.lengths,
+                    packed.cu_seqlens,
+                    packed.max_seqlen,
+                    bounded=packed.bounded,
                 )
             else:
                 packed = _forward_packed_module(self.pre_encode, packed)
@@ -965,7 +987,12 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         )
         # the relative-position table covers the length the attention backend reads:
         # the longest utterance for the Triton kernel, the rounded kernel shape for FlexAttention
-        self.update_max_seq_length(seq_length=attention_context.rel_pos_max_seqlen, device=packed.data.device)
+        if packed.bounded:
+            # capacity mode: the bound is a host constant, no collective and no device read
+            if attention_context.rel_pos_max_seqlen > self.max_audio_length:
+                self.set_max_audio_length(attention_context.rel_pos_max_seqlen)
+        else:
+            self.update_max_seq_length(seq_length=attention_context.rel_pos_max_seqlen, device=packed.data.device)
         x = packed.data
         if self.self_attention_model == 'rope':
             if self.xscale:
@@ -1026,7 +1053,9 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         if self.out_proj is not None:
             x = self.out_proj(x)
         # encoder outputs pad with zeros, whatever padding metadata the input carried
-        return PackedEncoderActivations.from_validated(x, packed.lengths, packed.cu_seqlens, packed.max_seqlen)
+        return PackedEncoderActivations.from_validated(
+            x, packed.lengths, packed.cu_seqlens, packed.max_seqlen, bounded=packed.bounded
+        )
 
     @property
     def supports_sequence_packed_output(self) -> bool:

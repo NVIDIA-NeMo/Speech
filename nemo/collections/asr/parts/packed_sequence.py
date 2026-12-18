@@ -23,6 +23,7 @@ from torch.utils._pytree import GetAttrKey, register_pytree_node
 from nemo.utils import logging, logging_mode
 
 __all__ = [
+    "PackedCapacity",
     "PackedEncoderActivations",
     "PackedSlotLayout",
     "forward_padded_fallback",
@@ -35,6 +36,58 @@ __all__ = [
     "split_encoder_output",
     "unpack_encoder_output",
 ]
+
+
+@dataclass(frozen=True)
+class PackedCapacity:
+    """Fixed sizes of a packed waveform batch, for buffers whose shapes never change (CUDA-graph capture).
+
+    Args:
+        utterances: slots for utterances, at least the utterances of any batch (unused slots have length zero).
+        samples: rows of the waveform buffer, at least the samples of any batch.
+        max_samples: samples of the longest utterance any batch may hold.
+    """
+
+    utterances: int
+    samples: int
+    max_samples: int
+
+    def __post_init__(self) -> None:
+        if self.utterances < 1 or self.samples < 1 or not 1 <= self.max_samples <= self.samples:
+            raise ValueError(f"capacities must be positive with max_samples <= samples, got {self}.")
+
+    def check(self, lengths: Tensor, *, min_samples: int = 1) -> None:
+        """Raise unless a batch whose utterances have these sample counts fits the capacities.
+
+        The bounded forward checks nothing about its content, so the code that fills the buffers calls this.
+        It copies the lengths to the CPU, so it runs outside a CUDA graph capture.
+
+        Args:
+            lengths: samples per utterance, shape ``(B,)`` in an integer dtype; zero marks an unused slot.
+            min_samples: the fewest samples of an utterance in use,
+                the caller's bound for an utterance that still gives an encoder frame.
+        """
+        if not isinstance(lengths, Tensor):
+            raise TypeError(f"lengths must be a tensor, got {type(lengths).__name__}.")
+        if isinstance(min_samples, bool) or not isinstance(min_samples, int):
+            raise TypeError(f"min_samples must be an int, got {type(min_samples).__name__}.")
+        if min_samples < 0:
+            raise ValueError(f"min_samples must not be negative, got {min_samples}.")
+        if lengths.ndim != 1 or lengths.dtype == torch.bool or lengths.is_floating_point() or lengths.is_complex():
+            raise ValueError(f"lengths must be integers of shape (B,), got {lengths.dtype} {tuple(lengths.shape)}.")
+        host_lengths = lengths.tolist()
+        if len(host_lengths) > self.utterances:
+            raise ValueError(f"{len(host_lengths)} utterances exceed the capacity of {self.utterances}.")
+        if host_lengths and (min(host_lengths) < 0 or max(host_lengths) > self.max_samples):
+            raise ValueError(
+                f"the utterances have {min(host_lengths)} to {max(host_lengths)} samples, "
+                f"outside [0, max_samples={self.max_samples}]."
+            )
+        if any(0 < length < min_samples for length in host_lengths):
+            shortest = min(length for length in host_lengths if length > 0)
+            raise ValueError(f"an utterance has {shortest} samples, fewer than min_samples={min_samples}.")
+        if sum(host_lengths) > self.samples:
+            raise ValueError(f"{sum(host_lengths)} samples exceed the capacity of {self.samples}.")
 
 
 @dataclass(frozen=True)
@@ -53,6 +106,15 @@ class PackedEncoderActivations:
         padded_length: Optional dense time dimension associated with the packed
             data. Frontends preserve it solely for dense-compatible augmentation
             RNG ranges; packed kernels continue to use ``max_seqlen``.
+        bounded: Capacity mode: ``data`` holds a fixed number of rows of which the first
+            ``cu_seqlens[-1]`` are the valid tokens and the rest is slack, ``max_seqlen`` is an
+            upper bound of the lengths and unused utterance slots have length zero.
+            The kernels copy nothing of the batch from the GPU to the CPU,
+            so a step that runs on kernels only can be captured as a CUDA graph;
+            per-utterance kernels read the lengths and never touch the slack rows,
+            row-wise kernels compute on them and their consumers mask them.
+            The paths without a kernel do copy lengths or row counts to the CPU, as their docstrings say
+            (``packed_attention``, ``CTCLoss.forward_packed``, ``unpack_encoder_output``).
 
     The representation deliberately has an ASR-specific name rather than reusing
     :class:`torch.nn.utils.rnn.PackedSequence`: the latter stores sort/unsort metadata
@@ -65,6 +127,7 @@ class PackedEncoderActivations:
     max_seqlen: int
     padding_value: float | Tensor = 0.0
     padded_length: int | None = None
+    bounded: bool = False
 
     def __post_init__(self) -> None:
         _validate_packed_encoder_activations(self)
@@ -78,6 +141,7 @@ class PackedEncoderActivations:
         max_seqlen: int,
         padding_value: float | Tensor = 0.0,
         padded_length: int | None = None,
+        bounded: bool = False,
     ) -> "PackedEncoderActivations":
         """Construct without validation from metadata that a validating constructor already checked.
 
@@ -85,7 +149,20 @@ class PackedEncoderActivations:
         the validation of the public constructor compares ``cu_seqlens`` with ``lengths`` on the device
         and reads the token count back, host synchronizations the hot path and a CUDA-graph capture cannot afford.
         """
-        return _new_packed_encoder_activations(data, lengths, cu_seqlens, max_seqlen, padding_value, padded_length)
+        return _new_packed_encoder_activations(
+            data, lengths, cu_seqlens, max_seqlen, padding_value, padded_length, bounded
+        )
+
+    @property
+    def total_valid(self) -> Tensor:
+        """Number of valid tokens as a device scalar (``cu_seqlens[-1]``), the content of a bounded batch."""
+
+        return self.cu_seqlens[-1]
+
+    def valid_rows(self) -> Tensor:
+        """Boolean mask of the rows that hold valid tokens, shape ``(T_total,)``."""
+
+        return torch.arange(self.data.shape[0], device=self.data.device) < self.cu_seqlens[-1].to(torch.int64)
 
     @property
     def batch_size(self) -> int:
@@ -95,7 +172,7 @@ class PackedEncoderActivations:
 
     @property
     def total_tokens(self) -> int:
-        """Number of valid (unpadded) encoder tokens."""
+        """Number of rows of ``data``: the valid tokens, or the capacity of a bounded batch."""
 
         return int(self.data.shape[0])
 
@@ -116,6 +193,7 @@ class PackedEncoderActivations:
             self.max_seqlen,
             padding_value=self.padding_value,
             padded_length=self.padded_length,
+            bounded=self.bounded,
         )
 
     def detach(self) -> "PackedEncoderActivations":
@@ -132,6 +210,7 @@ class PackedEncoderActivations:
             self.max_seqlen,
             padding_value=padding_value,
             padded_length=self.padded_length,
+            bounded=self.bounded,
         )
 
 
@@ -162,6 +241,7 @@ class PackedSlotLayout:
     token_slots: Tensor
     lengths: Tensor | None = None
     sequence_ids: Tensor | None = None
+    token_valid: Tensor | None = None
 
     def scatter(self, data: Tensor) -> Tensor:
         """Place token-flat data ``(T_total, ...)`` into its slots; every other slot is zero."""
@@ -181,6 +261,7 @@ def _packed_encoder_activations_flatten(packed: PackedEncoderActivations):
         packed.max_seqlen,
         packed.padding_value,
         packed.padded_length,
+        packed.bounded,
     ]
     return values, None
 
@@ -194,6 +275,7 @@ def _packed_encoder_activations_flatten_with_keys(packed: PackedEncoderActivatio
         "max_seqlen",
         "padding_value",
         "padded_length",
+        "bounded",
     )
     keyed_values = [(GetAttrKey(name), value) for name, value in zip(names, values, strict=True)]
     return keyed_values, context
@@ -251,6 +333,7 @@ def unpack_encoder_output(packed: PackedEncoderActivations, *, total_length: int
 
     ``total_length`` defaults to ``packed.max_seqlen``. A larger value is useful at
     legacy boundaries that must preserve an externally chosen padded width.
+    For a bounded batch the number of valid rows is copied to the CPU, to leave the slack rows out.
     """
 
     if total_length is None:
@@ -264,7 +347,11 @@ def unpack_encoder_output(packed: PackedEncoderActivations, *, total_length: int
     else:
         output = packed.data.new_full((packed.batch_size, total_length, packed.data.shape[-1]), packed.padding_value)
     if packed.total_tokens:
-        output[_length_mask(packed.lengths, total_length)] = packed.data
+        data = packed.data
+        if packed.bounded:
+            # the slack rows of a bounded batch are not tokens (the row count is copied to the CPU)
+            data = data[: int(packed.cu_seqlens[-1].item())]
+        output[_length_mask(packed.lengths, total_length)] = data
     return output
 
 
@@ -355,6 +442,17 @@ def packed_slot_layout(packed: PackedEncoderActivations, *, alignment: int = 1, 
         raise ValueError(f"gap must be non-negative, got {gap}.")
     slot_lengths = torch.div(packed.lengths + (gap + alignment - 1), alignment, rounding_mode="floor") * alignment
     slot_offsets = torch.cumsum(slot_lengths, dim=0) - slot_lengths
+    if packed.bounded:
+        # the slots of any batch fit the capacity rows plus the rounding of every utterance;
+        # the last slot of one extra aligned block at the end takes the slack rows, which no utterance reads
+        total_slots = packed.total_tokens + packed.batch_size * (gap + alignment - 1) + alignment
+        sequence_ids = packed_sequence_ids(packed)
+        token_valid = sequence_ids < packed.batch_size
+        clamped = sequence_ids.clamp(max=max(packed.batch_size - 1, 0))
+        token_slots = torch.where(
+            token_valid, slot_offsets[clamped] + packed_encoder_position_ids(packed), total_slots - 1
+        )
+        return PackedSlotLayout(slot_offsets, slot_lengths, total_slots, token_slots, token_valid=token_valid)
     total_slots = int(slot_lengths.sum().item())
     sequence_ids = packed_sequence_ids(packed)
     token_slots = slot_offsets[sequence_ids] + packed_encoder_position_ids(packed)
@@ -442,6 +540,19 @@ def _validate_packed_encoder_activations(packed: PackedEncoderActivations) -> No
         raise ValueError("data, lengths, and cu_seqlens must be on the same device.")
     if packed.cu_seqlens.numel() != packed.lengths.numel() + 1:
         raise ValueError("cu_seqlens must have exactly batch_size + 1 entries.")
+    if packed.bounded:
+        # nothing is copied to the CPU: the lengths stay on the GPU by design
+        max_seqlen = packed.max_seqlen
+        if not isinstance(max_seqlen, int) or isinstance(max_seqlen, bool):
+            raise TypeError(f"max_seqlen must be an int for a bounded batch, got {type(max_seqlen).__name__}.")
+        if not 0 <= max_seqlen <= torch.iinfo(torch.int32).max:
+            raise ValueError(f"max_seqlen must be a bound in [0, 2**31 - 1], got {max_seqlen}.")
+        if isinstance(packed.padding_value, Tensor) and packed.padding_value.shape != (
+            packed.batch_size,
+            packed.data.shape[1],
+        ):
+            raise ValueError("tensor padding_value must have shape (batch_size, D).")
+        return
     expected = lengths_to_cu_seqlens(packed.lengths)
     if not torch.equal(packed.cu_seqlens, expected):
         raise ValueError("cu_seqlens must start at zero and have differences equal to lengths.")
@@ -468,7 +579,9 @@ def _validate_packed_encoder_activations(packed: PackedEncoderActivations) -> No
         )
 
 
-def _new_packed_encoder_activations(data, lengths, cu_seqlens, max_seqlen, padding_value=0.0, padded_length=None):
+def _new_packed_encoder_activations(
+    data, lengths, cu_seqlens, max_seqlen, padding_value=0.0, padded_length=None, bounded=False
+):
     """Construct from metadata that a public constructor already validated."""
     packed = object.__new__(PackedEncoderActivations)
     object.__setattr__(packed, "data", data)
@@ -477,4 +590,5 @@ def _new_packed_encoder_activations(data, lengths, cu_seqlens, max_seqlen, paddi
     object.__setattr__(packed, "max_seqlen", max_seqlen)
     object.__setattr__(packed, "padding_value", padding_value)
     object.__setattr__(packed, "padded_length", padded_length)
+    object.__setattr__(packed, "bounded", bounded)
     return packed

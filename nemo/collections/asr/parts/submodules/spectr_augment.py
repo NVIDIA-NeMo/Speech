@@ -264,7 +264,11 @@ class SpecAugment(nn.Module, Typing):
                 input_spec.lengths, max_length=max_length, num_freq_bins=data.shape[1]
             )
             if freq_mask is not None:
-                data = data.masked_fill(freq_mask[packed_sequence_ids(input_spec)], self.mask_value)
+                sequence_ids, token_rows = _token_utterances(input_spec)
+                freq_mask = freq_mask[sequence_ids]
+                if token_rows is not None:
+                    freq_mask = freq_mask & token_rows.unsqueeze(1)
+                data = data.masked_fill(freq_mask, self.mask_value)
             if time_ranges is not None:
                 time_mask = _covered(*time_ranges, offsets=input_spec.cu_seqlens[:-1].long(), total=data.shape[0])
                 data = data.masked_fill(time_mask[:, None], self.mask_value)
@@ -539,7 +543,11 @@ class SpecCutout(nn.Module, Typing):
 
     @torch.no_grad()
     def forward_packed(self, input_spec: PackedEncoderActivations) -> PackedEncoderActivations:
-        """Apply sequence-local rectangular masks to token-flat features."""
+        """Apply sequence-local rectangular masks to token-flat features.
+
+        The rectangles are drawn on the host, over the padded length of the batch
+        (the bound of a bounded batch), so the call cannot run under CUDA-graph capture.
+        """
         if input_spec.total_tokens == 0 or self.rect_masks == 0:
             return input_spec
         batch_size = input_spec.batch_size
@@ -577,19 +585,33 @@ def _apply_packed_axis_masks(data, packed, *, num_masks, width, axis, mask_value
         width = torch.clamp(width * packed.lengths, max=axis_length).unsqueeze(1)
     mask_width = (torch.rand((batch_size, num_masks), device=data.device, dtype=torch.float32) * width).long()
     mask_start = torch.rand((batch_size, num_masks), device=data.device, dtype=torch.float32)
+    sequence_ids, token_rows = _token_utterances(packed)
     if axis == SpecAugment.TIME_AXIS:
         mask_start = (mask_start * (packed.lengths.unsqueeze(1) - mask_width)).long()
         token_indices = torch.arange(packed.total_tokens, device=data.device)
-        sequence_ids = torch.bucketize(token_indices, packed.cu_seqlens[1:], right=True)
         positions = (token_indices - packed.cu_seqlens[sequence_ids]).unsqueeze(1)
         mask = ((positions >= mask_start[sequence_ids]) & (positions < (mask_start + mask_width)[sequence_ids])).any(1)
-        return data.masked_fill(mask.unsqueeze(1), mask_value)
-    mask_start = (mask_start * (axis_length - mask_width)).long()
-    bins = torch.arange(axis_length, device=data.device)
-    mask = ((bins >= mask_start.unsqueeze(-1)) & (bins < (mask_start + mask_width).unsqueeze(-1))).any(1)
-    token_indices = torch.arange(packed.total_tokens, device=data.device)
-    sequence_ids = torch.bucketize(token_indices, packed.cu_seqlens[1:], right=True)
-    return data.masked_fill(mask[sequence_ids], mask_value)
+        mask = mask.unsqueeze(1)
+    else:
+        mask_start = (mask_start * (axis_length - mask_width)).long()
+        bins = torch.arange(axis_length, device=data.device)
+        mask = ((bins >= mask_start.unsqueeze(-1)) & (bins < (mask_start + mask_width).unsqueeze(-1))).any(1)
+        mask = mask[sequence_ids]
+    if token_rows is not None:
+        mask = mask & token_rows.unsqueeze(1)
+    return data.masked_fill(mask, mask_value)
+
+
+def _token_utterances(packed: PackedEncoderActivations) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """The utterance of every row, and for a bounded batch the mask of the rows that hold tokens.
+
+    The slack rows of a bounded batch belong to no utterance:
+    they get the last utterance's index, which keeps every lookup in range, and the mask leaves them out.
+    """
+    sequence_ids = packed_sequence_ids(packed)
+    if not packed.bounded:
+        return sequence_ids, None
+    return sequence_ids.clamp(max=packed.batch_size - 1), sequence_ids < packed.batch_size
 
 
 def _is_int(value: object) -> bool:
@@ -626,7 +648,7 @@ def _apply_packed_range_masks(
 ):
     if packed.total_tokens == 0:
         return data
-    sequence_ids = torch.repeat_interleave(torch.arange(packed.batch_size, device=data.device), packed.lengths)
+    sequence_ids, token_rows = _token_utterances(packed)
     positions = packed_encoder_position_ids(packed)
     bins = torch.arange(data.shape[1], device=data.device)
     time_mask = (positions[:, None] >= time_start[sequence_ids]) & (
@@ -638,4 +660,6 @@ def _apply_packed_range_masks(
         mask = (time_mask.unsqueeze(1) & freq_mask).any(2)
     else:
         mask = time_mask.any(1).unsqueeze(1) | freq_mask.any(2)
+    if token_rows is not None:
+        mask = mask & token_rows.unsqueeze(1)
     return data.masked_fill(mask, mask_value)

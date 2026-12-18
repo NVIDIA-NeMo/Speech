@@ -1306,6 +1306,8 @@ class TransformerEncoder(nn.Module, Exportable):
             )
             self._packed_rel_pos_warned = True
         if isinstance(audio_signal, PackedEncoderActivations):
+            if audio_signal.bounded:
+                raise NotImplementedError("TransformerEncoder has no capacity mode: it takes no bounded batch.")
             if (
                 length is not None
                 and length is not audio_signal.lengths

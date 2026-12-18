@@ -35,11 +35,8 @@ from nemo.core.neural_types import (
     NeuralType,
     SpectrogramType,
 )
-from nemo.core.utils.optional_libs import NUMBA_CUDA_AVAILABLE
+from nemo.core.utils import optional_libs
 from nemo.utils import logging, logging_mode
-
-if NUMBA_CUDA_AVAILABLE:
-    from nemo.collections.asr.parts.numba.spec_augment import SpecAugmentNumba, spec_augment_launch_heuristics
 
 __all__ = [
     'AudioToMelSpectrogramPreprocessor',
@@ -596,7 +593,9 @@ class SpectrogramAugmentation(NeuralModule):
         # Retain the requested backend even on hosts without Numba CUDA support.
         self.use_numba_spec_augment = use_numba_spec_augment
         # Check if numba is supported, and use a Numba kernel if it is
-        if use_numba_spec_augment and NUMBA_CUDA_AVAILABLE:
+        if use_numba_spec_augment and optional_libs.NUMBA_CUDA_AVAILABLE:
+            from nemo.collections.asr.parts.numba.spec_augment import SpecAugmentNumba
+
             logging.info('Numba CUDA SpecAugment kernel is being used')
             self.spec_augment_numba = SpecAugmentNumba(
                 freq_masks=freq_masks,
@@ -653,7 +652,12 @@ class SpectrogramAugmentation(NeuralModule):
 
         # To run the Numba kernel, correct numba version is required as well as
         # tensor must be on GPU and length must be provided
-        if self.spec_augment_numba is not None and spec_augment_launch_heuristics(augmented_spec, length):
+        use_numba = False
+        if self.spec_augment_numba is not None:
+            from nemo.collections.asr.parts.numba.spec_augment import spec_augment_launch_heuristics
+
+            use_numba = spec_augment_launch_heuristics(augmented_spec, length)
+        if use_numba:
             augmented_spec = self.spec_augment_numba(input_spec=augmented_spec, length=length)
         else:
             augmented_spec = self.spec_augment(input_spec=augmented_spec, length=length)

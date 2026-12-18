@@ -906,9 +906,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         through a Triton kernel on CUDA (over gapped slots elsewhere), and the self-attention over all tokens
         with the utterance boundaries, so no padded frame is computed.
         At the valid frames the result equals ``forward`` up to floating-point summation order,
-        with two documented differences in the normalization of the convolution modules:
-        batch normalization takes its training statistics from the valid frames only,
-        while the padded forward includes the padded frames;
+        with one documented difference in the normalization of the convolution modules:
         instance and group normalization take the statistics of every utterance from its own frames, in both modes,
         while the padded forward of a batch counts the padded frames of the shorter utterances into theirs
         (see ``ConformerConvolution.forward_packed``).

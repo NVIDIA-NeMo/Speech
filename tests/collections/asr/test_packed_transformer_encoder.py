@@ -12,13 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import builtins
 import copy
 import gc
+import importlib.util
+import sys
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch._dynamo
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 
 from nemo.collections.asr.modules import transformer_encoder_utils as transformer_encoder_utils_module
@@ -441,21 +443,85 @@ def test_sequence_packed_flash_device_probe_is_cached(monkeypatch):
 def test_flash_attention_varlen_aten_provider_is_reported(monkeypatch):
     if getattr(torch.ops.aten, "_flash_attention_forward", None) is None:
         pytest.skip("PyTorch build does not expose the ATen FlashAttention operator")
-    original_import = builtins.__import__
-
-    def import_without_external_flash(name, *args, **kwargs):
-        if name == "flash_attn":
-            raise ImportError("simulate flash-attn not installed")
-        return original_import(name, *args, **kwargs)
-
+    monkeypatch.setattr(transformer_encoder_utils_module, "_EXTERNAL_FLASH_ATTN_INSTALLED", False)
     transformer_encoder_utils_module._get_flash_attention_varlen.cache_clear()
-    monkeypatch.setattr(builtins, "__import__", import_without_external_flash)
     try:
         provider = transformer_encoder_utils_module._get_flash_attention_varlen()
         assert provider is not None
         assert provider._sequence_packed_provider == "aten"
     finally:
         transformer_encoder_utils_module._get_flash_attention_varlen.cache_clear()
+
+
+@pytest.mark.parametrize("broken", [None, SimpleNamespace()], ids=["import_fails", "no_varlen_function"])
+def test_flash_attention_varlen_falls_back_when_the_installed_package_does_not_import(monkeypatch, broken):
+    if getattr(torch.ops.aten, "_flash_attention_forward", None) is None:
+        pytest.skip("PyTorch build does not expose the ATen FlashAttention operator")
+    monkeypatch.setitem(sys.modules, "flash_attn", broken)
+    monkeypatch.setattr(transformer_encoder_utils_module, "_EXTERNAL_FLASH_ATTN_INSTALLED", True)
+    transformer_encoder_utils_module._get_flash_attention_varlen.cache_clear()
+    try:
+        assert transformer_encoder_utils_module._get_flash_attention_varlen()._sequence_packed_provider == "aten"
+    finally:
+        transformer_encoder_utils_module._get_flash_attention_varlen.cache_clear()
+
+
+@pytest.mark.parametrize("entry, installed", [(None, False), (SimpleNamespace(), True)], ids=["blocked", "stub"])
+def test_flash_attention_install_is_detected_when_the_module_loads(monkeypatch, entry, installed):
+    """An entry of sys.modules decides, also one that find_spec refuses (a stub without a spec)."""
+    monkeypatch.setitem(sys.modules, "flash_attn", entry)
+    spec = importlib.util.spec_from_file_location(
+        "transformer_encoder_utils_fresh", transformer_encoder_utils_module.__file__
+    )
+    fresh = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fresh)
+    assert fresh._EXTERNAL_FLASH_ATTN_INSTALLED is installed
+
+
+def test_flash_attention_varlen_external_provider_is_preferred(monkeypatch):
+    external = object()
+    monkeypatch.setitem(sys.modules, "flash_attn", SimpleNamespace(flash_attn_varlen_func=external))
+    monkeypatch.setattr(transformer_encoder_utils_module, "_EXTERNAL_FLASH_ATTN_INSTALLED", True)
+    transformer_encoder_utils_module._get_flash_attention_varlen.cache_clear()
+    try:
+        assert transformer_encoder_utils_module._get_flash_attention_varlen() is external
+    finally:
+        transformer_encoder_utils_module._get_flash_attention_varlen.cache_clear()
+
+
+@requires_cuda_varlen_flash_attention
+@pytest.mark.gpu
+def test_sequence_packed_attention_compiles_without_a_graph_break_without_the_external_package(monkeypatch):
+    """Dynamo inlines the cached provider lookup into the compiled caller instead of reading its cache."""
+    if getattr(torch.ops.aten, "_flash_attention_forward", None) is None:
+        pytest.skip("PyTorch build does not expose the ATen FlashAttention operator")
+    # The external package is unimportable from here on, so the lookup must not import it.
+    monkeypatch.setitem(sys.modules, "flash_attn", None)
+    monkeypatch.setattr(transformer_encoder_utils_module, "_EXTERNAL_FLASH_ATTN_INSTALLED", False)
+    transformer_encoder_utils_module._get_flash_attention_varlen_for_device.cache_clear()
+    transformer_encoder_utils_module._get_flash_attention_varlen.cache_clear()
+    cfg = TransformerEncoderConfig(d_model=32, n_heads=2, self_attention_model="no_pos", qkv_bias=False)
+    attention = MultiHeadAttention(cfg).to(device="cuda", dtype=torch.bfloat16).eval()
+    x = torch.randn(5, 32, device="cuda", dtype=torch.bfloat16)
+    lengths = torch.tensor([3, 2], device="cuda")
+    cu_seqlens = torch.tensor([0, 3, 5], dtype=torch.int32, device="cuda")
+    arguments = dict(lengths=lengths, cu_seqlens=cu_seqlens, max_seqlen=3, causal=True, sequence_offsets=(0, 3, 5))
+    torch._dynamo.reset()
+    try:
+        with torch.no_grad():
+            expected = attention.forward_sequence_packed(x, **arguments)
+            assert attention._last_sequence_packed_provider == "aten"
+            attention._last_sequence_packed_provider = None
+            explanation = torch._dynamo.explain(attention.forward_sequence_packed)(x, **arguments)
+            assert explanation.graph_break_count == 0, [reason.reason for reason in explanation.break_reasons]
+            torch._dynamo.reset()
+            output = torch.compile(attention.forward_sequence_packed, fullgraph=True)(x, **arguments)
+        torch.testing.assert_close(output, expected)
+        assert attention._last_sequence_packed_provider == "aten"
+    finally:
+        transformer_encoder_utils_module._get_flash_attention_varlen_for_device.cache_clear()
+        transformer_encoder_utils_module._get_flash_attention_varlen.cache_clear()
+        torch._dynamo.reset()
 
 
 def test_sequence_packed_adds_no_state_dict_keys_and_loads_strictly():

@@ -21,6 +21,7 @@ import torch
 
 from nemo.collections.asr.inference.streaming.text.text_processing import INCOMPLETE_LANG_TAG
 from nemo.collections.asr.inference.utils.pipeline_utils import (
+    ceil_frames,
     check_existance_of_required_attributes,
     drop_trailing_features,
     filter_token_sequences,
@@ -99,6 +100,15 @@ class TestPipelineUtils:
 
         with pytest.raises(ValueError):
             check_existance_of_required_attributes(TestClass, ['test_attr'])
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "seconds, expected_frames",
+        [(0.0, 0), (0.08, 1), (0.4, 5), (0.56, 7), (1.12, 14), (2.24, 28), (8.88, 111), (0.1, 2), (0.57, 8)],
+    )
+    def test_ceil_frames(self, seconds, expected_frames):
+        # 0.01 * 8: the model stride as get_model_stride computes it for 8x subsampling
+        assert ceil_frames(seconds, 0.01 * 8) == expected_frames
 
 
 class TestFilterTokenTriples:

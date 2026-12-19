@@ -1613,12 +1613,10 @@ class EasyMagpieMultiturnUserAudioInferenceRunner(BaseInferenceRunner):
                         use_inference_mode=True,
                     )
 
-                    # An enabled EOS head is an explicit stop signal, including
-                    # before the input text is exhausted. Continuing would append
-                    # audio after the first EOS endpoint used by timestamps.
-                    if bool(state.finished[0].item()) and (
-                        getattr(self.config, 'eos_head_stopping', False) or bool(text_exhausted[0].item())
-                    ):
+                    # Match native single-turn inference: audio EOS ends this
+                    # response, whether it comes from the codec or the optional
+                    # EOS head. Continuing would outlive the timestamp endpoint.
+                    if bool(state.finished[0].item()):
                         stopped_by_eos = True
                         break
 

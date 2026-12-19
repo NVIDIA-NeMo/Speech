@@ -114,6 +114,7 @@ again, and the final per-dataset CSV is rebuilt atomically without duplicate
 rows. Resume requires evaluation enabled and output cleanup disabled. It does
 not restore the generator RNG state from a previous process.
 
-With EOS-head stopping enabled, multiturn generation honors EOS before text
-exhaustion, matching the timestamp endpoint instead of appending extra frames.
-The EOS-head-off behavior is unchanged.
+Multiturn generation ends at the first audio EOS, with or without the optional
+EOS head, matching native single-turn inference and the timestamp endpoint.
+Unread input words remain uncovered; premature stops remain visible in CER
+and word coverage instead of appending audio beyond the timestamp endpoint.

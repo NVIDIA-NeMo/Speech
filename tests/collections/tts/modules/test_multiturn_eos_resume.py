@@ -50,7 +50,7 @@ def _turn_loop(eos_head, eos_steps, cap=12):
     return calls, env['stopped_by_eos']
 
 
-@pytest.mark.parametrize('enabled,expected', [(True, 1), (False, 7)])
+@pytest.mark.parametrize('enabled,expected', [(True, 1), (False, 1)])
 def test_eos_head_honors_stop_before_text_exhaustion(enabled, expected):
     calls, stopped = _turn_loop(enabled, {1, 7})
     assert len(calls) == expected
@@ -205,3 +205,8 @@ def test_completed_repeats_bypass_generation_and_rebuild_exactly_three_rows(resu
         rows = list(csv.DictReader(stream))
     assert [float(row['cer']) for row in rows] == [0, 1, 2]
     assert result == (1.0, 0.5)
+
+
+def test_natural_audio_eos_before_text_exhaustion_stops_the_turn():
+    calls, stopped = _turn_loop(False, {2, 7})
+    assert len(calls) == 2 and stopped

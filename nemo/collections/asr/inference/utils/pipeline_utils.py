@@ -14,6 +14,7 @@
 # limitations under the License.
 
 
+import math
 import os
 import re
 from functools import partial, wraps
@@ -313,6 +314,20 @@ def seconds_to_frames(seconds: float | int | Iterable[float | int], model_stride
         return [int(s / model_stride_in_secs) for s in seconds]
 
     raise ValueError(f"Invalid type for seconds: {type(seconds)}")
+
+
+def ceil_frames(seconds: float, model_stride_in_secs: float) -> int:
+    """
+    Number of model frames needed to cover `seconds`, rounding up partial frames.
+    Floating point error is ignored, so a whole number of frames is not rounded up
+    (e.g. 0.56 / 0.08 == 7.000000000000001 gives 7, not 8).
+    Args:
+        seconds: (float) Duration in seconds
+        model_stride_in_secs: (float) Stride of the model in seconds
+    Returns:
+        (int) Number of frames
+    """
+    return math.ceil(seconds / model_stride_in_secs - BIG_EPSILON)
 
 
 def filter_token_triples(

@@ -1001,7 +1001,18 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
             cuts = cuts.map(partial(tokenize, tokenizer=tokenizer), apply_fn=None)
 
     # 2. Optional augmentations.
-    # 2.a. Noise mixing.
+    # 2.a. On-the-fly speed perturbation.
+    #    mux here ensures it's uniformly distributed throughout sampling,
+    #    and applying it here (before sampler/dataset) ensures optimal
+    #    bucket allocation. It comes before noise mixing, so the noise keeps its own speed.
+    if config.perturb_speed:
+        cuts = CutSet.mux(
+            cuts,
+            cuts.perturb_speed(0.9),
+            cuts.perturb_speed(1.1),
+        )
+
+    # 2.b. Noise mixing.
     if config.noise_path is not None:
         # With use_stateful_dataloader, the noise shards are shuffled with the data's shard_seed (unless noise_path
         # sets its own), so the noise order, and therefore the mixed audio, is reproducible and replayed exactly on
@@ -1031,17 +1042,6 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
             seed=config.shard_seed,
             random_mix_offset=True,
             preserve_id="left",
-        )
-
-    # 2.b. On-the-fly speed perturbation.
-    #    mux here ensures it's uniformly distributed throughout sampling,
-    #    and applying it here (before sampler/dataset) ensures optimal
-    #    bucket allocation.
-    if config.perturb_speed:
-        cuts = CutSet.mux(
-            cuts,
-            cuts.perturb_speed(0.9),
-            cuts.perturb_speed(1.1),
         )
 
     # 2.d: truncation/slicing

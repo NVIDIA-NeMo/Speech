@@ -1348,6 +1348,11 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     )
     eval_group.add_argument('--timestamp_aligner_batch_size', type=int, default=4)
     eval_group.add_argument('--num_repeats', type=int, default=1)
+    eval_group.add_argument(
+        '--resume',
+        action='store_true',
+        help='Reuse complete repeat metric checkpoints; retry incomplete repeats without duplicating CSV rows',
+    )
     eval_group.add_argument('--confidence_level', type=float, default=0.95)
     eval_group.add_argument('--disable_utmosv2', action='store_true')
     eval_group.add_argument(

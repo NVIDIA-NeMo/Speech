@@ -106,3 +106,14 @@ export records its `decoder_padding_interval` explicitly, crops it to each
 saved turn, and leaves that interval unassigned to words. Unexplained clock
 gaps still fail validation; this does not change generated audio or extend
 word boundaries into decoder padding.
+
+
+For interrupted evaluations, `--resume` reuses a repeat only when both its
+aggregate and per-file metric JSON files are complete. Partial repeats run
+again, and the final per-dataset CSV is rebuilt atomically without duplicate
+rows. Resume requires evaluation enabled and output cleanup disabled. It does
+not restore the generator RNG state from a previous process.
+
+With EOS-head stopping enabled, multiturn generation honors EOS before text
+exhaustion, matching the timestamp endpoint instead of appending extra frames.
+The EOS-head-off behavior is unchanged.

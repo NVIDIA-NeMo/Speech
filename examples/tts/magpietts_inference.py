@@ -59,6 +59,7 @@ import argparse
 import json
 import os
 import shutil
+import tempfile
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -118,6 +119,7 @@ def run_inference_and_evaluation(
     violin_plot_metrics: Optional[List[str]] = None,
     clean_up_disk: bool = False,
     skip_evaluation: bool = False,
+    resume: bool = False,
 ) -> Tuple[Optional[float], Optional[float]]:
     """Run inference and optional evaluation on specified datasets.
 
@@ -139,10 +141,13 @@ def run_inference_and_evaluation(
         violin_plot_metrics: Metrics to include in violin plots.
         clean_up_disk: Whether to clean up output directory after completion.
         skip_evaluation: Whether to skip evaluation (inference only mode).
+        resume: Reuse complete repeat metrics and rebuild the CSV without duplicate rows.
 
     Returns:
         Tuple of (mean CER across datasets, mean SSIM across datasets).
     """
+    if resume and (skip_evaluation or clean_up_disk):
+        raise ValueError('--resume requires evaluation and retained output directories')
     if violin_plot_metrics is None:
         violin_plot_metrics = list(DEFAULT_VIOLIN_METRICS)
 
@@ -218,6 +223,16 @@ def run_inference_and_evaluation(
         filewise_metrics_all_repeats = []
 
         for repeat_idx in range(num_repeats):
+            if resume:
+                completed = _load_completed_repeat(
+                    eval_dir, dataset, repeat_idx, require_timestamps=eval_config_for_dataset.with_timestamp_metrics
+                )
+                if completed is not None:
+                    logging.info(f'Reusing completed repeat {repeat_idx + 1}/{num_repeats} for {dataset}')
+                    if rank == 0:
+                        metrics_all_repeats.append(completed[0])
+                        filewise_metrics_all_repeats.extend(completed[1])
+                    continue
             repeat_log_msg = f"Repeat {repeat_idx + 1}/{num_repeats} for dataset {dataset}"
             if is_distributed:
                 repeat_log_msg += f", rank {rank}/{world_size}"
@@ -346,6 +361,9 @@ def run_inference_and_evaluation(
 
         if skip_evaluation or not metrics_all_repeats:
             continue
+
+        if resume:
+            _rewrite_repeat_metrics_csv(per_run_csv, full_checkpoint_name, dataset, metrics_all_repeats)
 
         # Store for combined plot
         all_datasets_filewise_metrics[dataset] = filewise_metrics_all_repeats
@@ -514,6 +532,7 @@ def main(argv=None):
                 violin_plot_metrics=args.violin_plot_metrics,
                 clean_up_disk=args.clean_up_disk,
                 skip_evaluation=not args.run_evaluation,
+                resume=args.resume,
             )
 
     else:  # nemo mode
@@ -554,6 +573,7 @@ def main(argv=None):
                 violin_plot_metrics=args.violin_plot_metrics,
                 clean_up_disk=args.clean_up_disk,
                 skip_evaluation=not args.run_evaluation,
+                resume=args.resume,
             )
 
     # Check quality targets
@@ -568,6 +588,39 @@ def main(argv=None):
         logging.info(f"SSIM {ssim:.4f} meets target {args.ssim_target:.4f}")
 
     logging.info("Inference and evaluation completed successfully.")
+
+
+def _load_completed_repeat(eval_dir, dataset, repeat_idx, *, require_timestamps=False):
+    """Reuse only complete, readable aggregate and per-file repeat checkpoints."""
+    metrics_path = Path(eval_dir) / f'{dataset}_metrics_{repeat_idx}.json'
+    filewise_path = Path(eval_dir) / f'{dataset}_filewise_metrics_{repeat_idx}.json'
+    try:
+        with metrics_path.open() as stream:
+            metrics = json.load(stream)
+        with filewise_path.open() as stream:
+            filewise = json.load(stream)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+    if not isinstance(metrics, dict) or not metrics or not isinstance(filewise, list) or not filewise:
+        return None
+    required = {'cer_cumulative', 'ssim_pred_context_avg'}
+    if require_timestamps:
+        required.update(
+            {'timestamp_word_coverage', 'timestamp_start_mae_ms', 'timestamp_end_mae_ms', 'timestamp_boundary_mae_ms'}
+        )
+    if not required.issubset(metrics) or not all(isinstance(item, dict) for item in filewise):
+        return None
+    return metrics, filewise
+
+
+def _rewrite_repeat_metrics_csv(path, checkpoint, dataset, repeats):
+    """Atomically rebuild this dataset's repeat rows, avoiding append duplicates on resume."""
+    with tempfile.TemporaryDirectory(dir=Path(path).parent, prefix='.resume_metrics_') as staging:
+        temporary = Path(staging) / Path(path).name
+        write_csv_header_if_needed(str(temporary), EXPERIMENT_METRICS_CSV_HEADER)
+        for metrics in repeats:
+            append_metrics_to_csv(str(temporary), checkpoint, dataset, metrics)
+        os.replace(temporary, path)
 
 
 if __name__ == '__main__':

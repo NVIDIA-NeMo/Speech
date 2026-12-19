@@ -46,7 +46,14 @@ class LhotseAudioLoadingDatasetMixin:
         return audio, audio_lens, cuts
 
 
-def configure_dataset_audio_loading(dataset, enabled: bool):
+def configure_dataset_audio_loading(dataset, enabled: bool, mono_downmix: bool | None = None):
     """Apply a loader-level audio policy when the dataset exposes the protocol."""
     configure = getattr(dataset, "with_fault_tolerant_audio_loading", None)
-    return configure(enabled) if callable(configure) else dataset
+    configured = configure(enabled) if callable(configure) else dataset
+    if mono_downmix is not None:
+        if not hasattr(getattr(configured, "load_audio", None), "mono_downmix"):
+            raise ValueError("mono_downmix requires a dataset with a compatible AudioSamples loader")
+        configured = copy(configured)
+        configured.load_audio = copy(configured.load_audio)
+        configured.load_audio.mono_downmix = mono_downmix
+    return configured

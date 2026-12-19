@@ -951,6 +951,51 @@ the actual encoder execution mode::
 Do not enable the option merely because the LLM is packed if the dominant
 encoder path still pads to the longest example.
 
+Elastic loading for a fixed global order
+----------------------------------------
+
+Use ``ElasticCutLoader`` with a finite, indexable sequence of Lhotse cuts
+when the number of data-parallel ranks or workers may change. Each
+position must yield the same cut independently of rank and worker.
+Include the input revision, sampling rules, seed, epoch and transform
+versions in ``schedule_id``. Pass the same group used to average gradients.
+
+.. code-block:: python
+
+    from nemo.collections.common.data.lhotse import ElasticCutLoader
+
+    data = ElasticCutLoader(
+        cuts, dataset, schedule_id=revision, global_batch_size=64,
+        rank=dp_rank, world_size=dp_size, dp_group=dp_group, num_workers=2,
+    )
+    if checkpoint is not None:
+        data.load_state_dict(checkpoint["data"])
+    for batch in data:
+        optimizer.zero_grad()
+        loss = mean_loss_per_example(model, batch) * data.loss_scale
+        loss.backward()
+        optimizer.step()
+        data.commit_step()
+
+Save ``data.state_dict()`` with the corresponding model, optimizer, RNG
+and scheduler state. For gradient accumulation, commit once after all
+microbatches in a successful optimizer step. An interrupted iterator
+replays positions since the last commit. Every rank must iterate and
+commit together. A failed read aborts the step on all participating
+ranks. Use datasets that raise on errors and preserve all cuts.
+
+The target global batch size stays fixed across restarts. The last two
+batches can be redistributed to keep every rank active. Resume with
+fewer ranks if the remaining suffix is shorter than the world size.
+The loss scaling above applies to a local per-example mean with DDP.
+Token-weighted losses need their own global normalization. Model state
+resharding and checkpoint publication remain the trainer's responsibility.
+Use the existing stateful loader for native sampler and worker state.
+
+For datasets exposing ``AudioSamples``, the optional ``mono_downmix``
+setting controls the loader-local copy in single and blended configurations.
+Leaving it unset keeps the dataset default.
+
 .. _indexed-resumable-dataloading:
 
 Resumable / indexed dataloading

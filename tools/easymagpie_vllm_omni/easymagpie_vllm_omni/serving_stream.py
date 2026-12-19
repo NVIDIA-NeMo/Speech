@@ -24,6 +24,7 @@ from typing import Any, cast
 from fastapi import WebSocket, WebSocketDisconnect
 from vllm.engine.protocol import StreamingInput
 from vllm.logger import init_logger
+from vllm.sampling_params import RequestOutputKind
 from vllm.utils import random_uuid
 from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
 from vllm_omni.entrypoints.openai.serving_speech_stream import OmniStreamingSpeechHandler
@@ -99,10 +100,12 @@ class EasyMagpieInputStream:
     async def finish(self) -> None:
         if not self._finished:
             if self._pending_first_tokens:
-                raise ValueError(
-                    f"first input update must contain at least {self.text_prefill_num} text tokens; "
-                    f"received {len(self._pending_first_tokens)}"
-                )
+                # input.done can finalize text shorter than the configured
+                # prefill. The model pads those fixed prefill rows just as it
+                # does for a short complete-text request.
+                await self._input_queue.put(self._pending_first_tokens)
+                self._pending_first_tokens = []
+                self._received_first_update = True
             self._finished = True
             await self._input_queue.put(_DONE)
 
@@ -151,9 +154,16 @@ class EasyMagpieInputStream:
         # EasyMagpieTTSForConditionalGeneration._preprocess_decode).
         text_token_start = 0
 
-        first_token_ids = cast(list[int], first_item)
+        first_token_ids = list(cast(list[int], first_item))
+        # Only finish() can flush fewer tokens than the prefill threshold.
+        # Include EOS in that final prefix without changing the architecture's
+        # fixed prefill length or waiting for text that will never arrive.
+        first_is_final = len(first_token_ids) < self.text_prefill_num
+        if first_is_final and first_token_ids[-1] != self.text_eos_id:
+            first_token_ids.append(self.text_eos_id)
         first_prompt = copy.deepcopy(self.prefill_prompt)
         first_info = first_prompt.setdefault("additional_information", {})
+        first_info["streaming_initial_prompt_len"] = len(first_prompt["prompt_token_ids"])
         first_info["text_token"] = first_token_ids
         first_info["text_token_start"] = text_token_start
         if self.text_prefill_num:
@@ -168,7 +178,7 @@ class EasyMagpieInputStream:
         )
         text_token_start += len(first_token_ids)
 
-        input_done = False
+        input_done = first_is_final
         while True:
             item = await self._input_queue.get()
             if item is _DONE:
@@ -270,9 +280,22 @@ class EasyMagpieStreamingSpeechHandler(OmniStreamingSpeechHandler):
                 stream=True,
             )
             spec = adapter.build_streaming_spec(request)
+            alignment = None
+            if config.word_timestamps:
+                if not adapter.timestamps_enabled():
+                    await self._send_error(
+                        websocket, 'Start the V2 server with hf_overrides.easymagpie_timestamps=true'
+                    )
+                    return
+                from easymagpie_vllm_omni.timestamps import StreamingAlignmentDecoder
+
+                alignment = StreamingAlignmentDecoder(adapter._model_path(), tokenizer=spec.tokenizer)
+                spec.prefill_prompt['additional_information']['return_timestamps'] = True
             text_encoder = spec.tokenizer.incremental_encoder()
-            sampling_params_list = list(self._speech_service.engine_client.default_sampling_params_list)
+            sampling_params_list = copy.deepcopy(self._speech_service.engine_client.default_sampling_params_list)
             sampling_params_list = coerce_param_message_types(sampling_params_list, is_streaming=True)
+            for params in sampling_params_list:
+                params.output_kind = RequestOutputKind.DELTA
             stage0_params = sampling_params_list[0]
             max_new_tokens = config.max_new_tokens or getattr(stage0_params, "max_tokens", 2048)
             input_stream = EasyMagpieInputStream(
@@ -295,6 +318,13 @@ class EasyMagpieStreamingSpeechHandler(OmniStreamingSpeechHandler):
             async def observed_generator():
                 async for output in generator:
                     input_stream.observe_output(output)
+                    if alignment is not None:
+                        from easymagpie_vllm_omni.timestamps import unpack_alignment_packets
+
+                        for packet in unpack_alignment_packets(output):
+                            delta = alignment.update(packet)
+                            if delta is not None:
+                                await websocket.send_json(delta)
                     yield output
 
             await websocket.send_json(
@@ -309,9 +339,9 @@ class EasyMagpieStreamingSpeechHandler(OmniStreamingSpeechHandler):
 
             async def send_audio() -> int:
                 total_bytes = 0
-                async with aclosing(
-                    self._speech_service._generate_pcm_chunks(observed_generator(), request_id)
-                ) as chunks:
+                # The pinned Omni runtime emits DELTA audio lists. The generic
+                # serializer treats lists as cumulative and drops later chunks.
+                async with aclosing(_streaming_pcm_deltas(observed_generator(), spec.sample_rate)) as chunks:
                     async for chunk in chunks:
                         total_bytes += len(chunk)
                         await websocket.send_bytes(chunk)
@@ -365,6 +395,15 @@ class EasyMagpieStreamingSpeechHandler(OmniStreamingSpeechHandler):
                             "input.tokens cannot be used while an input.text marker or IPA span is incomplete.",
                         )
                         continue
+                    # Raw ids establish an explicit tokenization boundary.
+                    # Flush any buffered ordinary text first to preserve order.
+                    buffered_tokens = text_encoder.finish()
+                    if alignment is not None:
+                        alignment.append_stream_text("", buffered_tokens, closes_segment=True)
+                        alignment.append_token_ids(tokens)
+                    if buffered_tokens:
+                        await input_stream.put_tokens(buffered_tokens)
+                        input_token_count += len(buffered_tokens)
                     await input_stream.put_tokens(tokens)
                     input_token_count += len(tokens)
                 elif msg_type == "input.text":
@@ -373,12 +412,18 @@ class EasyMagpieStreamingSpeechHandler(OmniStreamingSpeechHandler):
                         await self._send_error(websocket, "input.text requires a string value")
                         continue
                     tokens = text_encoder.push(text)
+                    if alignment is not None:
+                        # The incremental encoder may hold a word or marker back across
+                        # chunks, so offsets are derived from the whole open segment.
+                        alignment.append_stream_text(text, tokens, deferred=not text_encoder.clean)
                     text_parts.append(text)
                     if tokens:
                         await input_stream.put_tokens(tokens)
                         input_token_count += len(tokens)
                 elif msg_type == "input.done":
                     tokens = text_encoder.finish()
+                    if alignment is not None:
+                        alignment.append_stream_text("", tokens, closes_segment=True)
                     if tokens:
                         await input_stream.put_tokens(tokens)
                         input_token_count += len(tokens)
@@ -391,6 +436,8 @@ class EasyMagpieStreamingSpeechHandler(OmniStreamingSpeechHandler):
                     await self._send_error(websocket, f"Unknown message type: {msg_type}")
 
             total_bytes = await audio_task
+            if alignment is not None:
+                await websocket.send_json(alignment.finalize(total_bytes / (2 * spec.sample_rate)))
             await websocket.send_json(
                 {
                     "type": "audio.done",
@@ -419,3 +466,18 @@ class EasyMagpieStreamingSpeechHandler(OmniStreamingSpeechHandler):
                     await self._speech_service.engine_client.abort(request_id)
                 except Exception:
                     logger.debug("Failed to abort incremental request %s", request_id, exc_info=True)
+
+
+async def _streaming_pcm_deltas(generator, expected_sample_rate):
+    """Serialize every DELTA audio list without applying a cumulative cursor."""
+    import numpy as np
+    from easymagpie_vllm_omni.audio_output import extract_audio_from_stage_output
+
+    async for output in generator:
+        extracted = extract_audio_from_stage_output(output)
+        if extracted is None:
+            continue
+        waveform, rate = extracted
+        if rate != expected_sample_rate:
+            raise ValueError("The incremental audio sample rate differs from the session sample rate")
+        yield (np.clip(waveform, -1.0, 1.0) * 32767.0).astype('<i2').tobytes()

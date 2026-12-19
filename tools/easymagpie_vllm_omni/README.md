@@ -49,7 +49,7 @@ and pass `--hparams_file_from_wandb`.
 
 ### Setup the serving environment
 
-Serving needs a GPU, matching **vLLM 0.32 / vLLM-Omni 0.32** versions,
+Serving needs a GPU, matching **vLLM 0.34 / vLLM-Omni 0.34** versions,
 **Transformers 5.16.1**, and this package.
 It does not need NeMo after conversion:
 
@@ -151,6 +151,10 @@ user-audio history.
 
 ### Serve over HTTP and WebSocket
 
+V2 checkpoints with a trained alignment head can also return causal streaming
+token/frame and character/time dictionaries. See [TIMESTAMPS.md](TIMESTAMPS.md)
+for the opt-in deployment field, streaming response and clock conventions.
+
 ```bash
 bash ./scripts/run_server.sh ./converted_model 8091
 ```
@@ -177,6 +181,18 @@ least `phoneme_delay + 1` tokens are available. Marker strings and IPA spans may
 cross `input.text` messages. An unclosed IPA span is rejected at `input.done`;
 `input.tokens` remains an exact tokenization bypass and is accepted only when
 there is no incomplete text marker or IPA span.
+
+Each `input.text` message must contain only the new text fragment, not the
+cumulative text received so far. Fragments may end inside a word: the adapter
+buffers unfinished words and retains leading whitespace so BPE tokenization
+does not depend on network chunk boundaries. Completed words are released as
+their boundaries become known; `input.done` flushes the final fragment. Raw
+`input.tokens` updates bypass this text buffering and flush preceding ordinary
+text before their ids are appended. Deliberate repeated words are preserved.
+
+For example, send `Thanks for `, then `calling, `, then `we'll get back to you
+shortly.`, followed by `input.done`. Append each binary PCM audio message once;
+do not replay the accumulated audio buffer on every update.
 
 Query the HTTP endpoint from any OpenAI-compatible client:
 

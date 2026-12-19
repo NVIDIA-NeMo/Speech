@@ -689,6 +689,31 @@ class TestSequencePackedInterCTC:
             AccessMixin.set_access_enabled(access_enabled=False, guid=model.model_guid)
 
     @pytest.mark.unit
+    def test_losses_and_gradients_of_a_batch_without_frames_match_padded(self):
+        """With no frame in the whole batch the main and the intermediate losses are zero, and backward runs."""
+        padded_model, packed_model = _padded_and_packed_models()
+        features, _, targets, target_lengths = _interctc_batch((64, 9))
+        batch = (features, torch.zeros(2, dtype=torch.long), targets, target_lengths)
+        padded_loss, padded_metrics = _interctc_step(padded_model, *batch, packed=False)
+        packed_loss, packed_metrics = _interctc_step(packed_model, *batch, packed=True)
+        assert float(padded_loss.detach()) == 0.0
+        torch.testing.assert_close(packed_loss, padded_loss)
+        assert {"inter_ctc_loss_l0", "inter_ctc_loss_l1"} <= set(padded_metrics)
+        for name, value in padded_metrics.items():
+            torch.testing.assert_close(packed_metrics[name], value, msg=name)
+        padded_loss.backward()
+        packed_loss.backward()
+        padded_parameters = dict(padded_model.named_parameters())
+        for name, parameter in packed_model.named_parameters():
+            reference = padded_parameters[name].grad
+            if reference is None or parameter.grad is None:
+                # a parameter that no frame reaches has no gradient on one path and a zero gradient on the other
+                present = parameter.grad if reference is None else reference
+                assert present is None or not present.any(), name
+                continue
+            torch.testing.assert_close(parameter.grad, reference, msg=name)
+
+    @pytest.mark.unit
     @pytest.mark.parametrize("strategy", ["greedy", "greedy_batch"])
     def test_wer_of_a_batch_without_frames_counts_the_references(self, strategy):
         """With no frame in the whole batch every reference word is a deletion, as on the padded path."""
@@ -696,7 +721,7 @@ class TestSequencePackedInterCTC:
         features, _, targets, target_lengths = _interctc_batch((64, 9))
         lengths = torch.zeros(2, dtype=torch.long)
         results = []
-        # without the main loss of _interctc_step: the padded CTC loss has no form for a batch without frames
+        # the metric alone, without any loss
         for model, packed in ((padded_model.eval(), False), (packed_model.eval(), True)):
             AccessMixin.set_access_enabled(access_enabled=True, guid=model.model_guid)
             try:

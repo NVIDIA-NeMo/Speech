@@ -12,14 +12,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Architecture-specific acoustic-code predictors for EasyMagpie serving."""
+"""Sequence-cached acoustic-code predictor for EasyMagpieTTS v2 serving."""
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 
 import torch
 from easymagpie_vllm_omni.config import NUM_SPECIAL_AUDIO_TOKENS, EasyMagpieOmniArch
-from easymagpie_vllm_omni.local_transformer import EasyMagpieLocalTransformerPredictor
 from torch import nn
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.activation import get_act_fn
@@ -161,8 +160,6 @@ class AcousticCodesPredictorBlock(nn.Module):
 class EasyMagpieAcousticCodesPredictor(nn.Module):
     """NemotronTTS v2 predictor backed by vLLM-managed global KV caches."""
 
-    requires_all_tokens: bool = True
-
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         arch = EasyMagpieOmniArch.from_hf_config(vllm_config.model_config.hf_config)
@@ -288,13 +285,3 @@ class EasyMagpieAcousticCodesPredictor(nn.Module):
                 loader(param, tensor)
                 loaded.add(name)
         return loaded
-
-
-def create_acoustic_predictor(*, vllm_config: VllmConfig, prefix: str = "") -> nn.Module:
-    """Construct the predictor selected by the converted artifact."""
-    arch = EasyMagpieOmniArch.from_hf_config(vllm_config.model_config.hf_config)
-    if arch.acoustic_predictor_type == "local_transformer":
-        return EasyMagpieLocalTransformerPredictor(vllm_config=vllm_config, prefix=prefix)
-    if arch.acoustic_predictor_type == "acoustic_codes_predictor":
-        return EasyMagpieAcousticCodesPredictor(vllm_config=vllm_config, prefix=prefix)
-    raise ValueError(f"unsupported acoustic predictor {arch.acoustic_predictor_type!r}")

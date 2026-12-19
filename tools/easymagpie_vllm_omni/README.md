@@ -3,16 +3,19 @@
 Streaming TTS for **NemotronTTS** (Nemotron-H backbone + architecture-selected
 acoustic predictor over a neural audio codec) via [vLLM-Omni](https://github.com/vllm-project/vllm-omni).
 
-EasyMagpieTTS decomposes into EasyMagpie LM and SpectralCodec-BWE-22kHz:
+EasyMagpieTTS predicts acoustic tokens and decodes waveforms in two stages.
 
 | Stage | Role |
 |-------|------|
 | **0 — EasyMagpie LM** | Nemotron-H backbone + v1 local transformer or v2 acoustic predictor with global cache → stacked acoustic codes |
-| **1 — SpectralCodec-BWE-22kHz** | Stateful native vLLM codec → 22.05 kHz waveform |
+| **1 — Neural codec** | Stateful native vLLM codec → waveform at the codec's output rate |
 
-Model definition and pipeline registration live in
-[`easymagpie_vllm_omni/`](easymagpie_vllm_omni/) and
-[`vllm_plugin_easymagpie_omni/`](vllm_plugin_easymagpie_omni/).
+The [v1 model](easymagpie_vllm_omni/v1/model.py) serves artifacts with a
+local transformer. The [v2 model](easymagpie_vllm_omni/v2/model.py) serves
+artifacts with the sequence-cached acoustic predictor. Both use the same
+plugin, deployment, scheduler, and codec. The plugin selects the model
+at load time using `acoustic_predictor_type` in the artifact config.
+Older artifacts without that field use v1.
 Deployment knobs are in [`deploy/easymagpie.yaml`](deploy/easymagpie.yaml).
 
 ### Convert a checkpoint
@@ -27,11 +30,11 @@ Pass `--bundle-audio-encoders` only when you intend to package the codec encoder
 and reference-speaker Transformer together. This one opt-in enables request-time
 raw audio and therefore zero-shot voice cloning; it does not control the decoder.
 Run conversion in the **NeMo environment** from the repository root. Prepending
-the repository root to `PYTHONPATH` is important when the environment has an
-editable NeMo install pointing at a different checkout:
+this checkout and the sidecar to `PYTHONPATH` ensures the converter loads
+their source when the environment has an editable install.
 
 ```bash
-PYTHONPATH="$PWD" python tools/easymagpie_vllm_omni/scripts/convert_to_vllm.py \
+PYTHONPATH="$PWD:$PWD/tools/easymagpie_vllm_omni" python tools/easymagpie_vllm_omni/scripts/convert_to_vllm.py \
   --nemo_file /path/to/emptts.nemo \
   --codec_model_path /path/to/25fps_spectral_codec.nemo \
   --phoneme_tokenizer_path /path/to/bpe_ipa_tokenizer.json \

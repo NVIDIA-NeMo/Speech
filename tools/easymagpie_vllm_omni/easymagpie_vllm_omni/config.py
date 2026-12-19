@@ -15,9 +15,13 @@
 """EasyMagpieTTS architecture configuration for vLLM-Omni."""
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from math import prod
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from torch import Tensor
 
 # Each audio codebook appends BOS, EOS, context, mask, and reserved tokens.
 NUM_SPECIAL_AUDIO_TOKENS: int = 8
@@ -487,3 +491,20 @@ class EasyMagpieOmniArch:
 
 
 EASYMAGPIE_SMALLMAMBA = EasyMagpieOmniArch()
+
+
+def estimate_speaker_prompt_len(
+    speaker_embedding: Tensor,
+    *,
+    tokenize: Callable[[str], Iterable[int]],
+    context_text: str = "[EN]",
+    has_task_embedding: bool = False,
+) -> int:
+    """Count the speaker, context text, and optional task rows in a prompt.
+
+    Add the checkpoint's text prefill length to size the target-text rows.
+    """
+    speaker_frames = int(speaker_embedding.shape[0])
+    context_tokens = len(list(tokenize(context_text or "[EN]")))
+    task_rows = 1 if has_task_embedding else 0
+    return task_rows + speaker_frames + context_tokens

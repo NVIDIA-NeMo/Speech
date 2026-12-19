@@ -15,25 +15,25 @@
 from __future__ import annotations
 
 import pytest
-from easymagpie_vllm_omni.easymagpie import _merge_streaming_text_chunk
+from easymagpie_vllm_omni.request_hooks import merge_streaming_text_chunk
 
 
 def test_absolute_streaming_chunks_append_once_across_lookahead_repeats():
-    tokens, appended = _merge_streaming_text_chunk([], [10], 0)
+    tokens, appended = merge_streaming_text_chunk([], [10], 0)
     assert tokens == [10]
     assert appended
 
-    tokens, appended = _merge_streaming_text_chunk(tokens, [11, 12], 1)
+    tokens, appended = merge_streaming_text_chunk(tokens, [11, 12], 1)
     assert tokens == [10, 11, 12]
     assert appended
 
     # The async runner may expose this same segment again on later decode steps.
-    tokens, appended = _merge_streaming_text_chunk(tokens, [11, 12], 1)
+    tokens, appended = merge_streaming_text_chunk(tokens, [11, 12], 1)
     assert tokens == [10, 11, 12]
     assert not appended
 
     # A partially overlapping repeat is also safe and appends only the new tail.
-    tokens, appended = _merge_streaming_text_chunk(tokens, [12, 13], 2)
+    tokens, appended = merge_streaming_text_chunk(tokens, [12, 13], 2)
     assert tokens == [10, 11, 12, 13]
     assert appended
 
@@ -48,4 +48,4 @@ def test_absolute_streaming_chunks_append_once_across_lookahead_repeats():
 )
 def test_absolute_streaming_chunks_reject_missing_or_inconsistent_positions(incoming, start, message):
     with pytest.raises(ValueError, match=message):
-        _merge_streaming_text_chunk([10], incoming, start)
+        merge_streaming_text_chunk([10], incoming, start)

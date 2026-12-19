@@ -668,19 +668,21 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
         """
         Split batched state into list of items, each item contains state for one hypothesis.
         This is used to pass state between invocations of the algorithm.
+        Items are copies: decoding from the batched state again (which can update it in place) does not change them.
 
         Args:
             state: batched decoding state
         """
         state_items: list[LabelLoopingStateItem] = []
-        for i, predictor_state in enumerate(self.decoder.batch_split_states(state.predictor_states)):
+        predictor_states = self.decoder.batch_split_states(self.decoder.clone_state(state.predictor_states))
+        for i, predictor_state in enumerate(predictor_states):
             state_items.append(
                 LabelLoopingStateItem(
                     predictor_state=predictor_state,
-                    predictor_output=state.predictor_outputs[i],
-                    label=state.labels[i],
-                    decoded_length=state.decoded_lengths[i],
-                    fusion_state_list=([fusion_state[i] for fusion_state in state.fusion_states_list]),
+                    predictor_output=state.predictor_outputs[i].clone(),
+                    label=state.labels[i].clone(),
+                    decoded_length=state.decoded_lengths[i].clone(),
+                    fusion_state_list=([fusion_state[i].clone() for fusion_state in state.fusion_states_list]),
                     time_jump=None,
                 )
             )

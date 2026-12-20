@@ -46,6 +46,7 @@ jobs:
       pull-requests: read
     outputs:
       run: ${{ steps.decision.outputs.run }}
+      run_conversion: ${{ steps.decision.outputs.run_conversion }}
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -62,23 +63,30 @@ jobs:
         with:
           sha: ${{ github.sha }}
           base_sha: ${{ fromJSON(steps.get-pr-info.outputs.pr-info || '{}').base.sha || github.event.pull_request.base.sha }}
-          files: |
-            .github/actions/test-template/action.yml
-            .github/workflows/cicd-main-speech.yml
-            .github/workflows/_easymagpie-serving.yml
-            tools/easymagpie_vllm_omni_${{ inputs.version }}/**
-      - name: Decide whether to run serving tests
+          files_yaml: |
+            serving:
+              - .github/actions/test-template/action.yml
+              - .github/workflows/cicd-main-speech.yml
+              - .github/workflows/_easymagpie-serving.yml
+              - tools/easymagpie_vllm_omni_${{ inputs.version }}/**
+            nemo:
+              - nemo/collections/tts/**
+              - nemo/collections/common/parts/utils.py
+      - name: Decide whether to run serving and conversion tests
         id: decision
         env:
-          ANY_CHANGED: ${{ steps.changed-files.outputs.any_changed }}
+          SERVING_CHANGED: ${{ steps.changed-files.outputs.serving_any_changed }}
+          NEMO_CHANGED: ${{ steps.changed-files.outputs.nemo_any_changed }}
           EVENT_NAME: ${{ github.event_name }}
           TESTS_TO_RUN: ${{ inputs.test_to_run }}
           VERSION: ${{ inputs.version }}
         run: |
-          run="$ANY_CHANGED"
+          run="$SERVING_CHANGED"
+          run_conversion="$NEMO_CHANGED"
 
           if [[ "$EVENT_NAME" == "schedule" ]]; then
             run=false
+            run_conversion=false
           elif [[ "$EVENT_NAME" == "workflow_dispatch" ]] && \
               jq -e --arg test "L0_Unit_Tests_GPU_TTS_EasyMagpie_vLLM_${VERSION}" '
                 index("all") != null or index("L0_Unit_Tests_GPU_TTS_EasyMagpie_vLLM") != null or index($test) != null
@@ -87,7 +95,11 @@ jobs:
             run=true
           fi
 
+          if [[ "$run" == "true" ]]; then
+            run_conversion=true
+          fi
           echo "run=$run" | tee -a "$GITHUB_OUTPUT"
+          echo "run_conversion=$run_conversion" | tee -a "$GITHUB_OUTPUT"
 
   easymagpie-vllm-serving-build:
     needs: [easymagpie-vllm-serving-changes]
@@ -96,7 +108,7 @@ jobs:
       contents: read
       id-token: write
       pull-requests: read
-    uses: ./.github/workflows/_build_container.yml
+    uses: $/.github/workflows/_build_container.yml
     with:
       image-name: nemo_container_easymagpie_vllm_${{ inputs.version }}
       dockerfile: tools/easymagpie_vllm_omni_${{ inputs.version }}/Dockerfile.ci
@@ -104,7 +116,7 @@ jobs:
 
   easymagpie-codec-contract:
     needs: [easymagpie-vllm-serving-changes]
-    if: needs.easymagpie-vllm-serving-changes.outputs.run == 'true'
+    if: needs.easymagpie-vllm-serving-changes.outputs.run_conversion == 'true'
     runs-on: ${{ inputs.runner }}
     name: EasyMagpie ${{ inputs.version }} conversion and codec contract
     steps:
@@ -120,8 +132,8 @@ jobs:
         env:
           CONTAINER_IMAGE: ${{ inputs.container-image }}
           VERSION: ${{ inputs.version }}
+          RUN_SERVING: ${{ needs.easymagpie-vllm-serving-changes.outputs.run }}
         run: |
-          mkdir -p .ci-artifacts/easymagpie-codec-contract
           conversion_suite="tools/easymagpie_vllm_omni_${VERSION}/tests/conversion"
           docker run \
             --rm \
@@ -130,11 +142,18 @@ jobs:
             --volume "$(pwd):/workspace" \
             --workdir /workspace \
             "$CONTAINER_IMAGE" \
-            bash -c "PYTHONPATH=/workspace python -m pytest --confcutdir '$conversion_suite' '$conversion_suite' \
-              && PYTHONPATH=/workspace python '$conversion_suite/generate_codec_contract.py' \
-              .ci-artifacts/easymagpie-codec-contract"
-          du -h .ci-artifacts/easymagpie-codec-contract/*
+            bash -ec '
+              export PYTHONPATH=/workspace
+              python -m pytest --confcutdir "$1" "$1"
+              if [[ "$2" == "true" ]]; then
+                contract=.ci-artifacts/easymagpie-codec-contract
+                mkdir -p "$contract"
+                python "$1/generate_codec_contract.py" "$contract"
+                du -h "$contract"/*
+              fi
+            ' -- "$conversion_suite" "$RUN_SERVING"
       - name: Upload codec contract
+        if: needs.easymagpie-vllm-serving-changes.outputs.run == 'true'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: easymagpie-codec-contract-${{ inputs.version }}
@@ -158,7 +177,7 @@ jobs:
           path: ${{ github.run_id }}
           persist-credentials: false
       - name: main
-        uses: ./.github/actions/test-template
+        uses: $/.github/actions/test-template
         with:
           runner: ${{ runner.name }}
           script: run_serving_ci

@@ -24,13 +24,23 @@ import types
 
 import pytest
 
+from easymagpie_vllm_omni import EASYMAGPIE_SMALLMAMBA
 from easymagpie_vllm_omni.config import (
-    EASYMAGPIE_SMALLMAMBA,
     NUM_SPECIAL_AUDIO_TOKENS,
     SPECIAL_AUDIO_EOS,
     SPECIAL_AUDIO_MASK,
     EasyMagpieOmniArch,
 )
+
+
+@pytest.mark.parametrize("arch", [EasyMagpieOmniArch(), EASYMAGPIE_SMALLMAMBA], ids=["constructor", "exported"])
+def test_default_profile_matches_the_tested_v2_codec(arch):
+    arch.validate()
+    assert arch.use_codec_latent_audio_embedding
+    assert arch.codec_num_levels_per_group == [4] * 6
+    assert arch.codebook_size == 4096
+    assert (arch.num_audio_codebooks, arch.frame_stacking_factor) == (16, 1)
+    assert (arch.codec_input_sample_rate, arch.codec_samples_per_frame) == (32_000, 2560)
 
 
 def test_derived_codebook_counts():
@@ -75,6 +85,7 @@ def test_text_eos_id_supports_appended_multiturn_token():
 def _v2_config(**overrides):
     fields = {
         "acoustic_predictor_type": "acoustic_codes_predictor",
+        "codebook_size": 1024,
         "use_codec_latent_audio_embedding": True,
         "codec_num_levels_per_group": [8, 8, 4, 4],
     }
@@ -146,7 +157,7 @@ def test_from_hf_config_validates_text_eos_id():
 
 
 def test_audio_row_counts_come_from_converted_codec_metadata():
-    arch = EasyMagpieOmniArch(codec_samples_per_frame=640, frame_stacking_factor=2)
+    arch = EasyMagpieOmniArch(codec_input_sample_rate=16000, codec_samples_per_frame=640, frame_stacking_factor=2)
 
     assert arch.codec_input_sample_rate == 16000
     assert arch.reference_audio_num_rows(32_000) == 27
@@ -207,3 +218,12 @@ def test_from_hf_config_rejects_other_sidecar_version():
 def test_from_hf_config_rejects_untagged_v1_artifact():
     with pytest.raises(ValueError, match="The EasyMagpie v2 sidecar requires acoustic_predictor_type"):
         EasyMagpieOmniArch.from_hf_config(types.SimpleNamespace())
+
+
+@pytest.mark.parametrize("field", ["codebook_size", "use_codec_latent_audio_embedding", "codec_num_levels_per_group"])
+def test_v2_artifact_requires_explicit_codec_metadata(field):
+    config = _v2_config()
+    del config[field]
+
+    with pytest.raises(ValueError, match=field):
+        EasyMagpieOmniArch.from_hf_config(types.SimpleNamespace(**config))

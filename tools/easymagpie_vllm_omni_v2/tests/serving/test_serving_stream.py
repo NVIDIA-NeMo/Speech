@@ -235,6 +235,7 @@ def test_adapter_treats_null_text_eos_as_legacy_vocab_offset():
         "acoustic_predictor_type": "acoustic_codes_predictor",
         "use_codec_latent_audio_embedding": True,
         "codec_num_levels_per_group": [8, 8, 4, 4],
+        "codebook_size": 1024,
         "text_vocab_size": 100,
         "text_eos_id": None,
         "streaming_phonemes_delay": 3,

@@ -45,14 +45,14 @@ class EasyMagpieOmniArch:
     embedding_dim: int = 1536
     audio_embedding_dim: int = 1536
 
-    num_audio_codebooks: int = 8
-    codebook_size: int = 1024
-    frame_stacking_factor: int = 2
+    num_audio_codebooks: int = 16
+    codebook_size: int = 4096
+    frame_stacking_factor: int = 1
 
     acoustic_predictor_type: str = "acoustic_codes_predictor"
 
-    use_codec_latent_audio_embedding: bool = False
-    codec_num_levels_per_group: list[int] = field(default_factory=list)
+    use_codec_latent_audio_embedding: bool = True
+    codec_num_levels_per_group: list[int] = field(default_factory=lambda: [4] * 6)
 
     phoneme_stacking_factor: int = 1
     phoneme_vocab_size: int = 2051
@@ -74,8 +74,8 @@ class EasyMagpieOmniArch:
     # Conversion opt-in. When true, the converted artifact includes both the
     # codec encoder and the reference-speaker Transformer needed for raw audio.
     codec_encoder_bundled: bool = False
-    codec_input_sample_rate: int = 16000
-    codec_samples_per_frame: int = 640
+    codec_input_sample_rate: int = 32000
+    codec_samples_per_frame: int = 2560
     reference_speaker_encoder_n_layers: int = 1
     reference_speaker_encoder_d_ffn: int = 3072
     reference_speaker_encoder_n_heads: int = 12
@@ -401,8 +401,8 @@ class EasyMagpieOmniArch:
     def from_hf_config(cls, hf_config: Any) -> "EasyMagpieOmniArch":
         """Build an arch description from a vLLM ``hf_config``.
 
-        Attributes present on ``hf_config`` override the defaults; unknown
-        attributes are ignored.
+        The v2 codec layout comes from the converted artifact. Other
+        recognized attributes override the defaults.
         """
         defaults = cls()
         kwargs: dict[str, Any] = {
@@ -449,6 +449,10 @@ class EasyMagpieOmniArch:
         ):
             if hasattr(hf_config, f):
                 kwargs[f] = getattr(hf_config, f)
+        if kwargs["acoustic_predictor_type"] == defaults.acoustic_predictor_type:
+            for name in ("codebook_size", "use_codec_latent_audio_embedding", "codec_num_levels_per_group"):
+                if name not in kwargs:
+                    raise ValueError(f"v2 artifacts must specify {name}")
         # ``hidden_size`` is the canonical HF name for the backbone width.
         if "hidden_dim" not in kwargs and hasattr(hf_config, "hidden_size"):
             kwargs["hidden_dim"] = hf_config.hidden_size

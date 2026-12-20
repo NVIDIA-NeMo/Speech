@@ -20,8 +20,10 @@ import pytest
 
 from nemo.collections.asr.parts.utils.eou_utils import (
     EOUResult,
+    aggregate_eou_metrics,
     cal_eou_metrics_from_frame_labels,
     evaluate_eou,
+    get_percentiles,
     get_SegLST_from_frame_labels,
 )
 
@@ -214,3 +216,52 @@ class TestEvaluateEOUCounts:
         assert result.false_negatives == 0
         assert result.missing == 0
         assert len(result.early_cutoff) == 1
+
+    @pytest.mark.unit
+    def test_skipped_unpredicted_references_counted_as_missing_and_fn(self):
+        """References skipped before a later prediction must be counted as missing and false negatives."""
+        reference = [
+            {"start_time": 0.0, "end_time": 1.0},
+            {"start_time": 2.0, "end_time": 3.0},
+            {"start_time": 5.0, "end_time": 6.0},
+        ]
+        prediction = [{"start_time": 5.0, "end_time": 6.0, "eou_prob": 0.9}]
+
+        result = evaluate_eou(prediction=prediction, reference=reference, threshold=None, collar=0.1)
+
+        assert result.true_positives == 1
+        assert result.false_positives == 0
+        assert result.false_negatives == 2
+        assert result.missing == 2
+        agg = aggregate_eou_metrics([result])
+        assert agg['miss_rate'] == pytest.approx(2 / 3)
+
+    @pytest.mark.unit
+    def test_skipped_mixed_missed_and_early_cutoff_references(self):
+        """Skipping a missed reference counts it, while skipping an early-cutoff reference does not."""
+        reference = [
+            {"start_time": 0.0, "end_time": 1.0},
+            {"start_time": 2.0, "end_time": 4.0},
+            {"start_time": 5.0, "end_time": 6.0},
+        ]
+        prediction = [
+            {"start_time": 2.0, "end_time": 3.0, "eou_prob": 0.9},
+            {"start_time": 5.0, "end_time": 6.0, "eou_prob": 0.9},
+        ]
+
+        result = evaluate_eou(prediction=prediction, reference=reference, threshold=None, collar=0.1)
+
+        assert result.true_positives == 1
+        assert result.false_positives == 1
+        assert result.false_negatives == 1
+        assert result.missing == 1
+
+    @pytest.mark.unit
+    def test_get_percentiles_empty_returns_dict(self):
+        """Empty inputs must return a percentile dictionary with zero values matching the return type."""
+        assert get_percentiles([], [50, 90, 95], tag='latency') == {
+            'latency_p50': 0.0,
+            'latency_p90': 0.0,
+            'latency_p95': 0.0,
+        }
+        assert get_percentiles([], [50, 90]) == {'p50': 0.0, 'p90': 0.0}

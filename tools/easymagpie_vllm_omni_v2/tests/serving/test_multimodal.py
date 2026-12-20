@@ -105,7 +105,8 @@ def test_reference_audio_placeholder_uses_actual_codec_row_count():
         0
     ].resolve(0)
 
-    assert update.content.full == [1] * 27
+    # One second spans 13 v2 codec rows plus the two reference boundaries.
+    assert update.content.full == [1] * 15
 
 
 def test_capable_checkpoint_expands_inferred_reference_and_user_outputs():
@@ -129,7 +130,7 @@ def test_capable_checkpoint_expands_inferred_reference_and_user_outputs():
         None,
     )[0]
 
-    assert replacement.resolve(0).content.full == [1] * 27
+    assert replacement.resolve(0).content.full == [1] * 15
     assert replacement.resolve(1).content.full == [1] * 6
 
 

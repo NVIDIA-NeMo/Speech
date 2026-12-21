@@ -77,6 +77,8 @@ different environment variables to be set.
 Each test has a 300-second timeout, set through `pytest-timeout` in `[tool.pytest.ini_options]` in `pyproject.toml`. A test that hangs or
 runs longer fails on its own instead of exhausting the CI job timeout. Keep unit tests far below this limit. Put long-running checks, such as
 inference with a large released checkpoint, behind `@pytest.mark.run_only_on('GPU')` or in a functional test.
+For a checkpoint-backed integration test, set a bounded `@pytest.mark.timeout(...)` that includes model loading and
+evaluation when the default is too short. Keep the global unit-test timeout unchanged.
 
 ### GPU tests
 

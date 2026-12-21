@@ -71,6 +71,8 @@ EMPHASIS_REFERENCE = (
 class TestMagpieTTSInferenceCLI:
     """Tests for MagpieTTS inference command-line interface options."""
 
+    # Checkpoint loading, synthesis and evaluation share this end-to-end budget.
+    @pytest.mark.timeout(600)
     @pytest.mark.run_only_on('GPU')
     @pytest.mark.parametrize(
         "disable_flag,metric_key",

@@ -292,6 +292,7 @@ jobs:
             script: SPEECHLM_HF_Training_DuplexS2S
           - runner: ${{ inputs.runner }}
             script: SPEECHLM_HF_Training_DuplexS2SSpeechDecoder
+            timeout: 20
           - runner: ${{ inputs.runner }}
             script: SPEECHLM_HF_Training_SALM
             timeout: 20

@@ -94,8 +94,6 @@ ALLOWED_TARGET_PREFIXES = [
 ALLOWED_CALLABLE_PREFIXES = [
     "nemo.collections.common.tokenizers",
     "nemo.collections.common.parts",
-    "nemo.collections.asr.modules",
-    "nemo.collections.asr.parts",
     "nemo.collections.audio.parts",
     "nemo.collections.speechlm",
     "nemo.collections.llm",
@@ -103,6 +101,10 @@ ALLOWED_CALLABLE_PREFIXES = [
     "megatron.core",
     "tests.collections.llm.common",
 ]
+
+ALLOWED_EXACT_CALLABLE_TARGETS = {
+    "nemo.collections.asr.modules.transformer.transformer_utils.get_nemo_transformer",
+}
 
 ALLOWED_ADAPTER_STRATEGY_PREFIXES = [
     "nemo.core.classes.mixins.adapter_mixin_strategies",
@@ -421,12 +423,11 @@ def _is_listed_target_allowed(target: str) -> bool:
             except (ImportError, TypeError):
                 return False
 
-    # If it's a callable function: allow only if in approved submodules.
     if callable(obj) and not isinstance(obj, type):
         module_name = getattr(obj, "__module__", "") or ""
-        if any(module_name.startswith(p) for p in ALLOWED_CALLABLE_PREFIXES):
+        if inspect.isfunction(obj) and f"{module_name}.{obj.__qualname__}" in ALLOWED_EXACT_CALLABLE_TARGETS:
             return True
-        return False
+        return any(module_name.startswith(p) for p in ALLOWED_CALLABLE_PREFIXES)
 
     # otherwise disallow
     return False

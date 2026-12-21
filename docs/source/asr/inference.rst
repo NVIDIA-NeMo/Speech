@@ -24,16 +24,76 @@ Loading Checkpoints
     model = nemo_asr.models.ASRModel.from_pretrained("nvidia/parakeet-tdt-0.6b-v2")
 
 
-Model export changes
---------------------
+Exporting ASR models to ONNX
+----------------------------
 
-NeMo Speech no longer supports TorchScript or ONNX export. TorchScript is deprecated
-as of PyTorch 2.16. Calls to ``model.export()``, ``model.to_torchscript()``, and
-``model.to_onnx()`` raise ``NotImplementedError`` before writing any files.
+Install the optional export packages alongside your ASR installation with
+``pip install 'nemo_toolkit[asr,onnx]'``. In a source checkout, add ``--extra onnx``
+to your usual ``uv sync`` command. For numerical verification with ``check_trace=True``,
+install ``onnxruntime`` or ``onnxruntime-gpu``. Without a runtime, this option checks
+the ONNX graph structure only.
 
-Use ``model.save_to("model.nemo")`` to save a NeMo checkpoint and the model class's
-``restore_from()`` to reload it. Existing ONNX transducer graphs can still be used
-with ``ONNXGreedyBatchedRNNTInfer`` if you install ``onnx`` and ``onnxruntime``.
+NeMo uses the PyTorch Dynamo exporter with ONNX opset 18 by default.
+Use a separate model instance for deployment because export prepares modules in place.
+
+.. note::
+
+    NeMo Speech has dropped TorchScript support. PyTorch 2.16 removed ``torch.jit.script``.
+    The export API no longer accepts ``.ts`` or ``.pt`` filenames.
+    To migrate, load the original NeMo checkpoint and export it to ONNX.
+    Training checkpoints are unaffected.
+
+    Dynamo exports submodules inline. Leave ``export_modules_as_functions`` set to ``False``.
+    For RNNT inference, replace the scripted loader with ``ONNXGreedyBatchedRNNTInfer``.
+    For speaker diarization, remove ``clustering.parameters.export_script_module``
+    or set it to ``False``.
+
+Cache-aware streaming Conformer RNN-T
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Load a cache-aware RNN-T checkpoint and enable its streaming interface before export.
+
+.. code-block:: python
+
+    model.eval()
+    model.set_export_config({"cache_support": True})
+    paths, _ = model.export("streaming.onnx", check_trace=True)
+    encoder_path, decoder_joint_path = paths
+
+The encoder consumes preprocessed features, their valid lengths, and three batch-first cache inputs
+(``cache_last_channel``, ``cache_last_time``, ``cache_last_channel_len``). Initialize the caches to zero
+for a new stream. Pass the three corresponding cache outputs to the next chunk in the same order.
+Batch size and feature frame count can vary within the model's streaming constraints.
+The attention context and convolution kernel determine cache capacities.
+Keep each graph alongside its external ``.onnx.data`` weights, if present.
+The offline RNNT greedy example does not manage streaming caches.
+
+Offline Transformer encoder
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Export the encoder separately from the preprocessor and decoder.
+
+.. code-block:: python
+
+    model.eval()
+    encoder = model.encoder
+    encoder.set_max_audio_length(5000)
+    encoder.export("encoder.onnx")
+
+Set the maximum length to cover the longest feature sequence you need; the exported positional cache cannot grow later.
+Batch size and sequence length may vary within that limit.
+
+Inputs are ``audio_signal`` of shape ``(batch, features, frames)`` and int64 ``length`` of shape ``(batch,)``.
+Outputs are ``outputs`` of shape ``(batch, channels, encoded_frames)`` and int64 ``encoded_lengths``.
+
+Export uses scaled dot-product attention with the encoder's weights, positional encodings and masks.
+Ordinary training and inference retain FlexAttention.
+Check outputs, lengths and transcripts with your intended runtime and precision, since rounding can affect recognition.
+
+Preprocessing, decoding, streaming caches and ``bypass_pre_encode`` are outside this interface.
+For RNNT/TDT, ``model.export("model.onnx")`` exports the encoder and combined prediction/joint network separately.
+Keep each exported ``.onnx`` file alongside its external ``.onnx.data`` weights, if present.
+The RNNT greedy loader expects the blank token last. TDT decoding also requires the duration outputs.
 
 
 Building a TensorRT Engine for a Transformer Encoder
@@ -48,13 +108,12 @@ To run the offline encoder with TensorRT, compile it directly into a standalone 
 
 The script captures the encoder with ``torch.export`` and converts the whole graph in FP32 with TF32 disabled.
 Unsupported operations fail the conversion; the plan has no PyTorch fallback.
-The plan takes ``audio_signal`` of shape ``(batch, features, frames)`` and int64 ``length`` of shape ``(batch,)``.
-It returns ``outputs`` of shape ``(batch, channels, encoded_frames)`` and int64 ``encoded_lengths``.
+The plan has the same inputs and outputs as the ONNX export above.
 
 Batch size and padded frame count are dynamic within the limits given by ``--min-frames``, ``--opt-frames``, ``--max-frames``, ``--opt-batch`` and ``--max-batch``.
 Building requires a CUDA device and matching PyTorch, Torch-TensorRT and TensorRT versions, and running the plan requires TensorRT only.
 The script refuses to overwrite an existing ``--engine`` file.
-Build the plan for the GPU and TensorRT version that will run it, and compare its outputs with the PyTorch results at the same precision.
+Build the plan for the GPU and TensorRT version that will run it, and compare its outputs with the ONNX or PyTorch results at the same precision.
 The `example README <https://github.com/NVIDIA-NeMo/Speech/blob/main/examples/asr/export/README_torch_tensorrt.md>`_ lists the validated versions, the limits of the conversion and the minimum frame count with feature stacking.
 
 

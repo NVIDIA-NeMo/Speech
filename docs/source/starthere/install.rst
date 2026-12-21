@@ -68,6 +68,8 @@ Available collection extras (combine with one CUDA extra above):
      - Speech language models (includes NeMo Automodel)
    * - ``all``
      - All of the collections above
+   * - ``onnx``
+     - Optional ONNX export with PyTorch Dynamo. Add ``--extra onnx`` to your sync command or install ``nemo_toolkit[asr,onnx]`` with pip. Install ``onnxruntime`` separately for numerical verification.
    * - ``cu12`` / ``cu13``
      - Our pinned CUDA 12.x / 13.x PyTorch build **plus** the matching CUDA Python deps (``cuda-python``, ``numba-cuda``). Linux; pick at most one.
 

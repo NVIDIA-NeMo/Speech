@@ -12,6 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import os
+import tempfile
 
 import pytest
 import torch
@@ -296,14 +298,43 @@ class TestConvSubsamplingStrides:
         assert out_lengths.tolist() == reference_lengths.tolist()
 
     @pytest.mark.unit
-    def test_torch_export(self):
+    def test_export_to_onnx(self):
+        onnx = pytest.importorskip("onnx")
+        pytest.importorskip("onnxscript")
         torch.manual_seed(0)
         module = _build_strided_conv_subsampling()
         features = torch.randn(2, 50, 8)
         lengths = torch.tensor([50, 31])
-        captured = torch.export.export(module, (features, lengths)).module()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            filename = os.path.join(tmpdir, 'subsampling.onnx')
+            torch.onnx.export(
+                module,
+                (features, lengths),
+                filename,
+                input_names=['features', 'lengths'],
+                output_names=['outputs', 'out_lengths'],
+                dynamic_axes={
+                    'features': {0: 'batch', 1: 'time'},
+                    'lengths': {0: 'batch'},
+                    'outputs': {0: 'batch', 1: 'time'},
+                    'out_lengths': {0: 'batch'},
+                },
+                opset_version=17,
+                dynamo=True,
+            )
+            onnx_model = onnx.load(filename)
+            onnx.checker.check_model(onnx_model, full_check=True)  # throws when failed
+            assert [node.name for node in onnx_model.graph.input] == ['features', 'lengths']
+            try:
+                import onnxruntime
+            except ImportError:
+                return
+            session = onnxruntime.InferenceSession(filename, providers=['CPUExecutionProvider'])
+            outputs, out_lengths = session.run(None, {'features': features.numpy(), 'lengths': lengths.numpy()})
         with torch.no_grad():
-            torch.testing.assert_close(captured(features, lengths), module(x=features, lengths=lengths))
+            reference, reference_lengths = module(x=features, lengths=lengths)
+        torch.testing.assert_close(torch.from_numpy(outputs), reference, atol=1e-5, rtol=1e-5)
+        assert out_lengths.tolist() == reference_lengths.tolist()
 
     @pytest.mark.unit
     def test_production_configuration(self):

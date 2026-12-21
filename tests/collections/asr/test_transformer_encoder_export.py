@@ -1,29 +1,32 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""PyTorch graph parity for the offline Transformer encoder, including dynamic padded batches."""
+"""ONNX parity for the offline Transformer encoder, including dynamic padded batches."""
 
+import numpy as np
 import pytest
 import torch
 
-from examples.asr.export.build_torch_trt_encoder import EncoderExport
 from nemo.collections.asr.modules.transformer_encoder import TransformerEncoder
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("position", ["rope", "rel_pos", "abs_pos", "no_pos"])
 @pytest.mark.parametrize("mask", ["full", "causal", "tail"])
-def test_transformer_export_parity(position, mask):
-    _check_export(position=position, mask=mask)
+def test_transformer_onnx_parity(tmp_path, position, mask):
+    _check_export(tmp_path, position=position, mask=mask)
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("subsampling", ["window_conv", "stacking", "stacking_norm", None])
-def test_transformer_export_subsampling(subsampling):
-    _check_export(subsampling=subsampling)
+def test_transformer_onnx_subsampling(tmp_path, subsampling):
+    _check_export(tmp_path, subsampling=subsampling)
 
 
-def _check_export(position="rope", mask="full", subsampling="feature_stacking"):
+def _check_export(tmp_path, position="rope", mask="full", subsampling="feature_stacking"):
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxscript")
+    ort = pytest.importorskip("onnxruntime")
     torch.manual_seed(42)
     model = TransformerEncoder(
         feat_in=8,
@@ -52,16 +55,10 @@ def _check_export(position="rope", mask="full", subsampling="feature_stacking"):
             torch.nn.init.normal_(layer.attn.pos_bias_v, std=0.1)
     state = {name: value.clone() for name, value in model.state_dict().items()}
     example = (torch.randn(2, 8, 16), torch.tensor([16, 9]))
+    path = tmp_path / "encoder.onnx"
     with torch.no_grad():
         expected = model(*example)
-        batch_dim = torch.export.Dim("batch", min=1, max=4)
-        frames_dim = torch.export.Dim("frames", min=7, max=128)
-        captured = torch.export.export(
-            EncoderExport(model),
-            example,
-            dynamic_shapes=({0: batch_dim, 2: frames_dim}, {0: batch_dim}),
-            prefer_deferred_runtime_asserts_over_guards=True,
-        ).module()
+        model.export(str(path), input_example=example, onnx_opset_version=17)
         # Export must not leave the regular forward using the export implementation.
         actual = model(*example)
         torch.testing.assert_close(actual[0], expected[0], rtol=0, atol=0)
@@ -70,6 +67,13 @@ def _check_export(position="rope", mask="full", subsampling="feature_stacking"):
     for name, value in model.state_dict().items():
         torch.testing.assert_close(value, state[name], rtol=0, atol=0)
 
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 1
+    session = ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
+    assert [v.name for v in session.get_inputs()] == ["audio_signal", "length"]
+    assert [v.name for v in session.get_outputs()] == ["outputs", "encoded_lengths"]
+    assert isinstance(session.get_inputs()[0].shape[0], str)
+    assert isinstance(session.get_inputs()[0].shape[2], str)
     # Change batch size, length, padding remainder and mask values without re-export.
     for batch, frames, lengths in [
         (2, 16, [16, 9]),
@@ -84,9 +88,10 @@ def _check_export(position="rope", mask="full", subsampling="feature_stacking"):
             export_output = model.forward_for_export(audio, length)
         torch.testing.assert_close(export_output[0], expected[0], rtol=2e-5, atol=2e-5)
         torch.testing.assert_close(export_output[1], expected[1], rtol=0, atol=0)
-        with torch.no_grad():
-            actual = captured(audio, length)
-        torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-5)
+        actual = session.run(None, {"audio_signal": audio.numpy(), "length": length.numpy()})
+        assert np.isfinite(actual[0]).all()
+        np.testing.assert_allclose(actual[0], expected[0].numpy(), rtol=2e-5, atol=2e-5)
+        np.testing.assert_array_equal(actual[1], expected[1].numpy())
 
 
 class TestExportWithoutCollectives:

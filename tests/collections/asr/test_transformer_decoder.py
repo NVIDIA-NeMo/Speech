@@ -173,7 +173,7 @@ class TestTransformerDecoderBlockComposition:
         torch.testing.assert_close(norm.weight.grad.float(), reference.weight.grad, rtol=2e-2, atol=5e-2)
 
     @pytest.mark.unit
-    def test_export_covers_rotary_positions_beyond_the_example(self):
+    def test_export_covers_rotary_positions_beyond_the_example(self, tmp_path):
         # the exported graph holds the rotary table as a constant,
         # so it must cover every position the decoder supports, not only the example's key length
         decoder = _composed_decoder(max_sequence_length=8)
@@ -187,28 +187,31 @@ class TestTransformerDecoderBlockComposition:
             encoder_states = torch.randn(1, 9, 16)
             encoder_mask = torch.ones(1, 9, dtype=torch.int64)
             decoder_mems = torch.randn(1, decoder.num_states, length - 1, 16)
-            return dict(
-                input_ids=input_ids,
-                decoder_mask=decoder_mask,
-                encoder_embeddings=encoder_states,
-                encoder_mask=encoder_mask,
-                decoder_mems=decoder_mems,
-            )
+            return input_ids, decoder_mask, encoder_states, encoder_mask, decoder_mems
 
-        decoder._prepare_for_export()
-        tokens = torch.export.Dim("tokens", min=3, max=8)
-        exported = torch.export.export(
-            decoder,
-            (),
-            kwargs=example(4),
-            dynamic_shapes=({1: tokens}, {1: tokens}, {}, {}, {2: tokens - 1}),
-        ).module()
+        pytest.importorskip("onnxscript")
+        ReferenceEvaluator = pytest.importorskip("onnx.reference").ReferenceEvaluator
+
+        path = str(tmp_path / "decoder.onnx")
+        decoder.export(path, input_example=example(4), check_trace=False)
+        exported = ReferenceEvaluator(path)
         for length in (4, 5, 8):
-            inputs = example(length)
+            input_ids, decoder_mask, encoder_states, encoder_mask, decoder_mems = example(length)
             with torch.no_grad():
-                expected = decoder(**inputs)
-                actual = exported(**inputs)
-            torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-5)
+                # export switched the module to returning the states of every layer, as the graph does
+                expected = decoder(
+                    input_ids=input_ids,
+                    decoder_mask=decoder_mask,
+                    encoder_embeddings=encoder_states,
+                    encoder_mask=encoder_mask,
+                    decoder_mems=decoder_mems,
+                )
+            inputs = dict(
+                zip(decoder.input_names, (input_ids, decoder_mask, encoder_states, encoder_mask, decoder_mems))
+            )
+            actual = exported.run(None, {name: inputs[name].numpy() for name in exported.input_names})
+            assert len(actual) == 1
+            torch.testing.assert_close(torch.from_numpy(actual[0]), expected, atol=2e-5, rtol=2e-5)
 
     @pytest.mark.unit
     def test_gated_feed_forward(self):

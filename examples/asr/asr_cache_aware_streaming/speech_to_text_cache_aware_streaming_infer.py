@@ -59,6 +59,7 @@ You may drop the 'debug_mode' and 'compare_vs_offline' to speedup the streaming 
 If compare_vs_offline is not used, then significantly larger batch_size can be used.
 Setting `pad_and_drop_preencoded` would perform the caching for all steps including the first step.
 It may result in slightly different outputs from the sub-sampling module compared to offline mode for some techniques like striding and sw_striding.
+Enabling it would make it easier to export the model to ONNX.
 
 For customization details (phrases list, n-gram LM) see details in the documentation:
 https://docs.nvidia.com/nemo-framework/user-guide/latest/nemotoolkit/asr/asr_language_modeling_and_customization.html

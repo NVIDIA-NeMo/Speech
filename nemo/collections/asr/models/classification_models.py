@@ -1394,7 +1394,8 @@ class EncDecFrameClassificationModel(_EncDecBaseModel):
         self, input, length=None, cache_last_channel=None, cache_last_time=None, cache_last_channel_len=None
     ):
         """
-        Run a forward pass with optional streaming caches.
+        This forward is used when we need to export the model to ONNX format.
+        Inputs cache_last_channel and cache_last_time are needed to be passed for exporting streaming models.
         Args:
             input: Tensor that represents a batch of raw audio signals,
                 of shape [B, T]. T here represents timesteps.

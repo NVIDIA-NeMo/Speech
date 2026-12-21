@@ -1104,7 +1104,7 @@ class TransformerEncoder(nn.Module, Exportable):
     def forward_for_export(
         self, audio_signal: torch.Tensor, length: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Encode padded features using scaled dot-product attention.
+        """Encode padded features using ONNX-compatible attention.
 
         Batch and time dimensions are dynamic.
         For positional encodings, call set_max_audio_length before export to provision the largest supported sequence.
@@ -1113,8 +1113,9 @@ class TransformerEncoder(nn.Module, Exportable):
         # Grow the positional cache locally for the example call.
         # update_max_seq_length would all_reduce,
         # and export often runs on rank 0 only, so the collective would wait for ranks that never join.
-        if not torch.compiler.is_exporting() and audio_signal.size(2) > self.max_audio_length:
-            self.set_max_audio_length(audio_signal.size(2))
+        if not torch.onnx.is_in_onnx_export():
+            if audio_signal.size(2) > self.max_audio_length:
+                self.set_max_audio_length(audio_signal.size(2))
         return self.forward_internal(audio_signal, length, for_export=True)
 
     def forward(self, audio_signal, length, bypass_pre_encode=False):

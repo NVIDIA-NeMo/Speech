@@ -1029,12 +1029,26 @@ class SortformerEncLabelModel(ModelPT, ExportableEncDecModel, SpkDiarizationMixi
         return chunk, chunk_lengths, spkcache, spkcache_lengths, fifo, fifo_lengths
 
     def streaming_export(self, output: str, input_example=None, batch_size: int = 1):
-        """Report the removal of streaming export without allocating example inputs."""
+        """
+        Export the streaming graph with explicit inputs or model-sized defaults.
+
+        Args:
+            output (str): Output filename whose extension selects the export format.
+            input_example (Optional[Tuple[torch.Tensor, ...]]): Six streaming input tensors used to trace the model.
+                If ``None``, model-sized examples are generated.
+            batch_size (int): Batch size for generated input examples. Ignored when ``input_example`` is provided.
+
+        Returns:
+            exported_outputs (List[str]): Output paths returned by ``Exportable.export`` for the exported subnets.
+            export_descriptions (List[str]): Descriptions returned by ``Exportable.export`` for the exported subnets.
+        """
+        if input_example is None:
+            input_example = self.streaming_input_examples(batch_size=batch_size)
         return self.export(output, input_example=input_example)
 
     def forward_for_export(self, chunk, chunk_lengths, spkcache, spkcache_lengths, fifo, fifo_lengths):
         """
-        Run a streaming forward pass with explicit state tensors.
+        This forward pass is for ONNX model export.
 
         Args:
             chunk (torch.Tensor): Tensor containing audio waveform.

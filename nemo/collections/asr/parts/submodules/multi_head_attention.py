@@ -861,7 +861,7 @@ class RelPositionMultiHeadAttentionLongformer(RelPositionMultiHeadAttention):
         # (batch_size, seq_len, head, max_num_global_attn_indices)
         attn_probs_from_global_key = torch.einsum("blhd,bshd->blhs", (query, key_only_global))
 
-        # Bring the indexed dimensions together.
+        # need to transpose since ONNX export only supports consecutive indexing: https://pytorch.org/docs/stable/onnx.html#writes-sets
         attn_probs_from_global_key = attn_probs_from_global_key.transpose(1, 3)
         attn_probs_from_global_key[
             is_local_index_no_global_attn_nonzero[0], is_local_index_no_global_attn_nonzero[1], :, :
@@ -961,7 +961,7 @@ class RelPositionMultiHeadAttentionLongformer(RelPositionMultiHeadAttention):
         global_attn_scores = torch.bmm(global_q_from_global, global_k.transpose(1, 2))
         global_attn_scores = global_attn_scores.view(batch_size, self.h, max_num_global_attn_indices, seq_len)
 
-        # Bring the indexed dimensions together.
+        # need to transpose since ONNX export only supports consecutive indexing: https://pytorch.org/docs/stable/onnx.html#writes-sets
         global_attn_scores = global_attn_scores.transpose(1, 2)
         global_attn_scores[
             is_local_index_no_global_attn_nonzero[0], is_local_index_no_global_attn_nonzero[1], :, :
@@ -1357,7 +1357,13 @@ class RelPositionalEncoding(PositionalEncoding):
         center_pos = self.pe.size(1) // 2 + 1
         start_pos = center_pos - input_len
         end_pos = center_pos + input_len - 1
-        pos_emb = self.pe[:, start_pos:end_pos]
+        # With a cached prefix, a symbolic slice can lose its length during Dynamo capture.
+        # Building the indices explicitly preserves the relative-position length (2 * input_len - 1).
+        if cache_len and torch.compiler.is_exporting():
+            positions = torch.arange(2 * input_len - 1, device=x.device) + start_pos
+            pos_emb = self.pe.index_select(1, positions)
+        else:
+            pos_emb = self.pe[:, start_pos:end_pos]
         if self.dropout_emb:
             pos_emb = self.dropout_emb(pos_emb)
         return self.dropout(x), pos_emb

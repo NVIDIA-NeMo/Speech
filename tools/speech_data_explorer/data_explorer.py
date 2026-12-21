@@ -2672,28 +2672,27 @@ if comparison_mode:
 
 
 @app.callback(
-    Output('_diff', 'srcDoc'),
-    [
-        Input('datatable', 'selected_rows'),
-        Input('datatable', 'data'),
-    ],
+    Output('__diff', 'srcDoc'),
+    [Input('datatable-advanced-filtering-2', 'selected_rows'), Input('datatable-advanced-filtering-2', 'data')],
 )
+@app.callback(Output('_diff', 'srcDoc'), [Input('datatable', 'selected_rows'), Input('datatable', 'data')])
 def show_diff(idx, data):
     if not idx:
         raise PreventUpdate
     row = data[idx[0]]
-    return _render_transcript_diff(row['text'], row[fld_nm])
+    reference, prediction = row['text'], row[fld_nm]
+    max_transcript_chars = 20_000
+    if max(len(reference), len(prediction)) > max_transcript_chars:
+        return '<p>Transcript is too long to display a diff.</p>'
 
-
-@app.callback(
-    Output('__diff', 'srcDoc'),
-    [
-        Input('datatable-advanced-filtering-2', 'selected_rows'),
-        Input('datatable-advanced-filtering-2', 'data'),
-    ],
-)
-def show_comparison_diff(idx, data):
-    return show_diff(idx, data)
+    reference_words = '\n'.join(reference.split()) + '\n'
+    prediction_words = '\n'.join(prediction.split()) + '\n'
+    diff = diff_match_patch.diff_match_patch()
+    diff.Diff_Timeout = 1.0
+    reference_encoded, prediction_encoded, words = diff.diff_linesToChars(reference_words, prediction_words)
+    edits = diff.diff_main(reference_encoded, prediction_encoded, False)
+    diff.diff_charsToLines(edits, words)
+    return diff.diff_prettyHtml([(operation, text.replace('\n', ' ')) for operation, text in edits])
 
 
 @app.callback(Output('signal-graph', 'figure'), [Input('datatable', 'selected_rows'), Input('datatable', 'data')])
@@ -2866,21 +2865,6 @@ def update_player(idx, data):
     except Exception as ex:
         app.logger.error(f'ERROR in audio player: {ex}')
         return ''
-
-
-def _render_transcript_diff(reference, prediction):
-    max_transcript_chars = 20_000
-    if max(len(reference), len(prediction)) > max_transcript_chars:
-        return '<p>Transcript is too long to display a diff.</p>'
-
-    reference_words = '\n'.join(reference.split()) + '\n'
-    prediction_words = '\n'.join(prediction.split()) + '\n'
-    diff = diff_match_patch.diff_match_patch()
-    diff.Diff_Timeout = 1.0
-    reference_encoded, prediction_encoded, words = diff.diff_linesToChars(reference_words, prediction_words)
-    edits = diff.diff_main(reference_encoded, prediction_encoded, False)
-    diff.diff_charsToLines(edits, words)
-    return diff.diff_prettyHtml([(operation, text.replace('\n', ' ')) for operation, text in edits])
 
 
 if __name__ == '__main__':

@@ -36,6 +36,7 @@ from nemo.collections.asr.parts.utils.speaker_utils import (
     parse_scale_configs,
     perform_clustering,
     segments_manifest_to_subsegments_manifest,
+    validate_clustering_params,
     validate_vad_manifest,
     write_rttm2manifest,
 )
@@ -80,6 +81,8 @@ class ClusteringDiarizer(torch.nn.Module, Model, DiarizationMixin):
 
         # Diarizer set up
         self._diarizer_params = self._cfg.diarizer
+        self._cluster_params = self._diarizer_params.clustering.parameters
+        validate_clustering_params(self._cluster_params)
 
         # init vad model
         self.has_vad_model = False
@@ -92,9 +95,6 @@ class ClusteringDiarizer(torch.nn.Module, Model, DiarizationMixin):
         self.multiscale_embeddings_and_timestamps = {}
         self._init_speaker_model(speaker_model)
         self._speaker_params = self._cfg.diarizer.speaker_embeddings.parameters
-
-        # Clustering params
-        self._cluster_params = self._diarizer_params.clustering.parameters
 
     @classmethod
     def list_available_models(cls):

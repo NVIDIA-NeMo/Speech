@@ -1258,7 +1258,12 @@ class EnglishTextProcessor(TextProcessor):
                 cache_dir = resolve_cache_dir() / "text_normalization" / version("nemo_text_processing")
                 cache_dir.mkdir(parents=True, exist_ok=True)
                 with FileLock(str(cache_dir / "en.lock")):
-                    self.normalizer = Normalizer(lang="en", input_case=input_case, cache_dir=str(cache_dir))
+                    try:
+                        self.normalizer = Normalizer(lang="en", input_case=input_case, cache_dir=str(cache_dir))
+                    except OSError:
+                        self.normalizer = Normalizer(
+                            lang="en", input_case=input_case, cache_dir=str(cache_dir), overwrite_cache=True
+                        )
             except (OSError, PackageNotFoundError) as error:
                 logging.warning(f"English normalization cache is unavailable; compiling without a cache: {error}")
                 self.normalizer = Normalizer(lang="en", input_case=input_case)

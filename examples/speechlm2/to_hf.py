@@ -721,9 +721,14 @@ def main(cfg: HfExportConfig) -> None:
 
         dist.barrier()
     else:
+        from nemo.collections.speechlm2.models.duplex_s2s_speech_decoder_model import DuplexS2SSpeechDecoderModel
+
         model_cfg["init_configure_model"] = True
         model_cfg["pretrained_weights"] = False
-        model = cls(model_cfg)
+        init_kwargs = {}
+        if cls is DuplexS2SSpeechDecoderModel and cfg.checkpoint_format == "lightning":
+            init_kwargs["skip_llm_initialization"] = True
+        model = cls(model_cfg, **init_kwargs)
         load_checkpoint(model, cfg.ckpt_path, cfg.checkpoint_format)
         # A single rank loads the full model without reconstructing the training mesh.
         # It still needs the dtype-aware serializer to preserve protected FP32 weights.

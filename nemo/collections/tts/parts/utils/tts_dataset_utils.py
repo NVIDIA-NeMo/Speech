@@ -26,6 +26,7 @@ import re
 import traceback
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -33,6 +34,7 @@ import librosa
 import numpy as np
 import torch
 from einops import rearrange
+from filelock import FileLock
 from scipy import ndimage
 from torch.special import gammaln
 from transformers import WhisperForConditionalGeneration, WhisperProcessor
@@ -43,6 +45,7 @@ from nemo.collections.asr.parts.preprocessing.segment import AudioSegment
 from nemo.collections.audio.parts.utils.transforms import resample
 from nemo.collections.common.parts.utils import mask_sequence_tensor
 from nemo.collections.tts.g2p.models.base import BaseG2p
+from nemo.utils.data_utils import resolve_cache_dir
 
 try:
     from nemo_text_processing.text_normalization.normalize import Normalizer
@@ -1237,6 +1240,8 @@ class JapaneseTextProcessor(NoSpaceTextProcessor):
 class EnglishTextProcessor(TextProcessor):
     """English text processing, which catches some edge cases not covered by normal text normalization.
 
+    Compiled grammars are cached in the NeMo cache directory for the installed text-processing version.
+
     English TN does not work on abbreviations when a period is missing. For example, "mr." will be normalized to "mister",
     but "mr" will not be. This class manually normalizes abbreviations commonly found in public datasets and ASR transcriptions.
     """
@@ -1249,7 +1254,10 @@ class EnglishTextProcessor(TextProcessor):
             logging.warning("`nemo_text_processing` is not installed, will skip default text normalization")
             self.normalizer = None
         else:
-            self.normalizer = Normalizer(lang="en", input_case=input_case)
+            cache_dir = resolve_cache_dir() / "text_normalization" / version("nemo_text_processing")
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            with FileLock(str(cache_dir / "en.lock")):
+                self.normalizer = Normalizer(lang="en", input_case=input_case, cache_dir=str(cache_dir))
 
     def normalize_text(self, text: str) -> str:
         if self.normalizer is not None:

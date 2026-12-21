@@ -218,3 +218,10 @@ References
 .. [3] `ALIGN2SPEAK: IMPROVING TTS FOR LOW RESOURCE LANGUAGES VIA ASR-GUIDED ONLINE PREFERENCE OPTIMIZATION <https://arxiv.org/pdf/2509.21718?>`__
 
 .. [4] `FRAME-STACKED LOCAL TRANSFORMERS FOR EFFICIENT MULTI-CODEBOOK SPEECH GENERATION <https://arxiv.org/pdf/2509.19592>`__
+
+English evaluation cache
+------------------------
+
+English evaluation stores compiled text-normalization grammars in the NeMo cache
+directory. Set ``NEMO_CACHE_DIR`` to a writable directory to control its location.
+Repeated evaluations reuse the grammars for the installed text-processing version.

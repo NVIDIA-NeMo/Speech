@@ -1258,3 +1258,30 @@ class TestNemoTranscriberWithPrompt:
         model = EncDecRNNTBPEModel(cfg=build_config(test_data_dir, prompt_enabled=False))
         with pytest.raises(ValueError, match="does not support prompting"):
             self._make_transcriber(monkeypatch, model)
+
+
+@pytest.mark.unit
+@pytest.mark.run_only_on('CPU')
+class TestEnglishTextProcessorCache:
+    @pytest.mark.skipif(not tts_dataset_utils.PYNINI_AVAILABLE, reason='nemo_text_processing is not installed')
+    def test_cached_grammars_preserve_normalized_text(self, monkeypatch, tmp_path):
+        monkeypatch.setenv('NEMO_CACHE_DIR', str(tmp_path))
+        texts = ('I paid $12.50.', 'Meet at 10:30 a.m.', 'Dr. Smith has 3 cats.')
+        expected = ('I paid twelve dollars fifty cents.', 'Meet at ten thirty AM', 'doctor Smith has three cats.')
+
+        processor = tts_dataset_utils.EnglishTextProcessor()
+        assert tuple(processor.normalize_text(text) for text in texts) == expected
+        grammars = sorted(tmp_path.rglob('*.far'))
+        assert grammars, 'English normalization must cache its compiled grammars'
+        modified = {path: path.stat().st_mtime_ns for path in grammars}
+
+        reloaded = tts_dataset_utils.get_text_processor('en-US')
+        assert reloaded is not processor
+        assert tuple(reloaded.normalize_text(text) for text in texts) == expected
+        assert {path: path.stat().st_mtime_ns for path in grammars} == modified
+
+    def test_missing_optional_normalizer_keeps_text_cleanup(self, monkeypatch):
+        monkeypatch.setattr(tts_dataset_utils, 'PYNINI_AVAILABLE', False)
+        processor = tts_dataset_utils.EnglishTextProcessor()
+        assert processor.normalizer is None
+        assert processor.process_text_for_wer('Dr Smith has cats.') == 'doctor smith has cats'

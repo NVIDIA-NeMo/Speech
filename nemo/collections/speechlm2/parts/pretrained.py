@@ -22,6 +22,7 @@ from omegaconf import OmegaConf, open_dict
 from peft import PeftModel
 from safetensors.torch import load_file
 from transformers import AutoConfig, AutoModelForCausalLM
+from transformers.initialization import no_init_weights
 
 from nemo.collections.asr.models import ASRModel
 from nemo.collections.asr.modules.parallel_expert_encoder import ParallelExpertEncoderPT
@@ -68,8 +69,6 @@ def load_pretrained_hf(
     else:
         config = AutoConfig.from_pretrained(model_path_or_name, trust_remote_code=trust_remote_code)
         if skip_initialization:
-            from transformers.initialization import no_init_weights
-
             with no_init_weights():
                 model = AutoModelForCausalLM.from_config(
                     config, torch_dtype=dtype, trust_remote_code=trust_remote_code

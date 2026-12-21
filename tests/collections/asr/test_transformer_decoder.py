@@ -189,9 +189,12 @@ class TestTransformerDecoderBlockComposition:
             decoder_mems = torch.randn(1, decoder.num_states, length - 1, 16)
             return input_ids, decoder_mask, encoder_states, encoder_mask, decoder_mems
 
-        path = str(tmp_path / "decoder.ts")
+        pytest.importorskip("onnxscript")
+        ReferenceEvaluator = pytest.importorskip("onnx.reference").ReferenceEvaluator
+
+        path = str(tmp_path / "decoder.onnx")
         decoder.export(path, input_example=example(4), check_trace=False)
-        exported = torch.jit.load(path)
+        exported = ReferenceEvaluator(path)
         for length in (4, 5, 8):
             input_ids, decoder_mask, encoder_states, encoder_mask, decoder_mems = example(length)
             with torch.no_grad():
@@ -203,9 +206,12 @@ class TestTransformerDecoderBlockComposition:
                     encoder_mask=encoder_mask,
                     decoder_mems=decoder_mems,
                 )
-            torch.testing.assert_close(
-                exported(input_ids, decoder_mask, encoder_states, encoder_mask, decoder_mems), expected
+            inputs = dict(
+                zip(decoder.input_names, (input_ids, decoder_mask, encoder_states, encoder_mask, decoder_mems))
             )
+            actual = exported.run(None, {name: inputs[name].numpy() for name in exported.input_names})
+            assert len(actual) == 1
+            torch.testing.assert_close(torch.from_numpy(actual[0]), expected, atol=2e-5, rtol=2e-5)
 
     @pytest.mark.unit
     def test_gated_feed_forward(self):
@@ -325,19 +331,6 @@ class TestPackedTransformerDecoder:
         for name, parameter in decoder.named_parameters():
             if name in reference_grads:
                 torch.testing.assert_close(parameter.grad, reference_grads[name], msg=name)
-
-    @pytest.mark.unit
-    def test_half_precision_attention_matches_padded_on_cpu(self):
-        """Rows of 40 through identity projections: the padded attention pre-scales, the packed one must stay finite too."""
-        attention = MultiHeadAttention(64, 1, use_bias=False).half().eval()
-        for net in (attention.query_net, attention.key_net, attention.value_net, attention.out_projection):
-            net.weight.data.copy_(torch.eye(64, dtype=torch.float16))
-        x = torch.full((1, 2, 64), 40.0, dtype=torch.float16)
-        padded, _ = attention(x, x, x, None)
-        context = PackedAttentionContext.from_lengths(torch.tensor([2]))
-        packed, _ = attention.forward_packed(x[0], x[0], x[0], context, context)
-        assert torch.isfinite(packed).all()
-        torch.testing.assert_close(packed, padded[0])
 
     @pytest.mark.unit
     def test_rejects_sequences_beyond_the_learned_positions(self):

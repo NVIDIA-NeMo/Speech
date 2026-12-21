@@ -63,8 +63,10 @@ def normalize_batch(x, seq_len, normalize_type):
         # When doing stream capture to a graph, item() is not allowed
         # becuase it calls cudaStreamSynchronize(). Therefore, we are
         # sacrificing some error checking when running with cuda graphs.
+        # An export cannot trace the data-dependent check either.
         if (
             torch.cuda.is_available()
+            and not torch.compiler.is_exporting()
             and not torch.cuda.is_current_stream_capturing()
             and torch.any(seq_len == 1).item()
         ):

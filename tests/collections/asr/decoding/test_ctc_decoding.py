@@ -383,6 +383,7 @@ class TestCTCDecoding:
     @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required for test.')
     @pytest.mark.parametrize('lengths_on_cpu', [True, False])
     @pytest.mark.parametrize('input_is_labels', [True, False])
+    @pytest.mark.gpu
     def test_greedy_decoding_waits_for_device_to_host_copy(self, input_is_labels: bool, lengths_on_cpu: bool):
         blank_id = 128
         generator = torch.Generator(device='cuda').manual_seed(2 * input_is_labels + lengths_on_cpu)

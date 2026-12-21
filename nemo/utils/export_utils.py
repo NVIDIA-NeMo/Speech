@@ -23,6 +23,7 @@ from typing import Callable, Dict, Optional, Type
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils._pytree import tree_leaves
 
 from nemo.utils import CastToFloat, CastToFloatAll, logging
 from nemo.utils.megatron_utils import ApexGuardDefaults
@@ -210,9 +211,9 @@ def verify_runtime(model, output, input_examples, input_names, check_tolerance=0
     for input_example in input_examples:
         input_list, input_dict = parse_input_example(input_example)
         output_example = model.forward(*input_list, **input_dict)
-        if not isinstance(output_example, tuple):
-            output_example = (output_example,)
-        ort_input = to_onnxrt_input(ort_input_names, input_names, input_dict, input_list)
+        # The ONNX graph has flat ports even when PyTorch uses nested LSTM states.
+        output_example = tree_leaves(output_example)
+        ort_input = to_onnxrt_input(ort_input_names, input_names, input_dict, tree_leaves(input_list))
         all_good = all_good and run_ort_and_compare(sess, ort_input, output_example, check_tolerance)
     status = "SUCCESS" if all_good else "FAIL"
     logging.info(f"ONNX generated at {output} verified with onnxruntime : " + status)

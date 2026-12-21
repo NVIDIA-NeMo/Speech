@@ -27,6 +27,7 @@ from nemo.collections.asr.models import (
     EncDecSpeakerLabelModel,
 )
 from nemo.collections.asr.modules.conformer_encoder import ConformerEncoder
+from nemo.collections.asr.modules.rnnt import RNNTDecoder, RNNTJoint
 from nemo.collections.asr.modules.transformer.transformer import TransformerDecoderNM
 from nemo.collections.asr.parts.submodules.rnnt_greedy_decoding import ONNXGreedyBatchedRNNTInfer
 from nemo.collections.asr.parts.utils import asr_module_utils
@@ -121,9 +122,55 @@ class TestExportable:
         assert result is (True if runtime else None)
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("use_dynamo", [False, True])
+    def test_standalone_tdt_decoder_and_joiner(self, tmp_path, onnx, use_dynamo):
+        ort = pytest.importorskip("onnxruntime")
+        torch.manual_seed(42)
+        decoder = RNNTDecoder(prednet={"pred_hidden": 8, "pred_rnn_layers": 2}, vocab_size=5).eval()
+        joint = RNNTJoint(
+            jointnet={"encoder_hidden": 12, "pred_hidden": 8, "joint_hidden": 16, "activation": "relu"},
+            num_classes=5,
+            num_extra_outputs=3,
+        ).eval()
+
+        def export_session(module, name):
+            path = str(tmp_path / name)
+            module.export(path, check_trace=True, use_dynamo=use_dynamo)
+            onnx.checker.check_model(path, full_check=True)
+            return ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+
+        def run(session, *inputs):
+            feed = {port.name: x.numpy() for port, x in zip(session.get_inputs(), inputs, strict=True)}
+            return tuple(torch.from_numpy(y) for y in session.run(None, feed))
+
+        prediction = export_session(decoder, "decoder.onnx")
+        joiner = export_session(joint, "joiner.onnx")
+        assert isinstance(prediction.get_outputs()[0].shape[2], str)
+        for state in prediction.get_outputs()[2:]:
+            assert isinstance(state.shape[1], str)
+        assert isinstance(joiner.get_outputs()[0].shape[2], str)
+        with torch.no_grad():
+            for batch, frames, tokens in [(1, 1, 1), (3, 5, 2)]:
+                targets = torch.randint(0, 5, (batch, tokens), dtype=torch.int32)
+                lengths = torch.full((batch,), tokens, dtype=torch.int32)
+                states = tuple(torch.randn(2, batch, 8) for _ in range(2))
+                encoded = torch.randn(batch, 12, frames)
+                expected, next_states = decoder.predict(targets, state=states, add_sos=False)
+                actual = run(prediction, targets, lengths, *states)
+                torch.testing.assert_close(actual, (expected.transpose(1, 2), lengths, *next_states))
+                logits = joint.joint(encoded.transpose(1, 2), expected)
+                torch.testing.assert_close(run(joiner, encoded, actual[0]), (logits,))
+
+    @pytest.mark.unit
     def test_rnnt_batched_onnx_inference(self, tmp_path, citrinet_rnnt_model, onnx):
         pytest.importorskip("onnxruntime")
         model = citrinet_rnnt_model.eval()
+        # Force a known nonblank at every valid step, including frames whose features are zero.
+        with torch.no_grad():
+            projection = model.joint.joint_net[-1]
+            projection.weight.zero_()
+            projection.bias.zero_()
+            projection.bias[7] = 1
         paths, _ = model.export(str(tmp_path / "model.onnx"))
         encoder = onnx.load(paths[0])
         onnx.save_model(encoder, paths[0], save_as_external_data=True, location="encoder.bin", size_threshold=1024)
@@ -137,11 +184,28 @@ class TestExportable:
         for state in loader.decoder_joint_outputs[-2:]:
             dims = state.type.tensor_type.shape.dim
             assert len(dims) == 3 and dims[1].dim_param
-        for batch in (1, 3):
-            states = loader._get_initial_states(batch)
-            assert [tuple(s.shape) for s in states] == [(1, batch, 256)] * 2
-            hypotheses = loader(torch.randn(batch, 80, 32), torch.full((batch,), 32))
-            assert len(hypotheses) == batch
+        # Compress keeps every logit but prevents shape inference from recovering a static
+        # vocabulary size. This exercises blank discovery from an actual decoder step.
+        graph = onnx.load(paths[1])
+        logits = graph.graph.output[0]
+        vocab = model.decoder.blank_idx + 1
+        mask = onnx.helper.make_tensor("keep", onnx.TensorProto.BOOL, [vocab], [True] * vocab)
+        graph.graph.initializer.append(mask)
+        graph.graph.node.append(onnx.helper.make_node("Compress", [logits.name, "keep"], ["scores"], axis=-1))
+        logits.name = "scores"
+        logits.type.tensor_type.shape.dim[-1].dim_param = "vocabulary"
+        symbolic_path = str(tmp_path / "symbolic.onnx")
+        onnx.save(graph, symbolic_path)
+        symbolic = ONNXGreedyBatchedRNNTInfer(paths[0], symbolic_path, max_symbols_per_step=2)
+        assert isinstance(symbolic.decoder_joint.get_outputs()[0].shape[-1], str)
+        for decoder in (loader, symbolic):
+            assert decoder._blank_index == model.decoder.blank_idx
+            for batch in (1, 3):
+                states = decoder._get_initial_states(batch)
+                assert [tuple(s.shape) for s in states] == [(1, batch, 256)] * 2
+                hypotheses = decoder(torch.zeros(batch, 80, 8), torch.tensor([8, 5, 2][:batch]))
+                # Encoder stride two, two symbols per frame. Padding must not produce tokens.
+                assert [h.y_sequence.tolist() for h in hypotheses] == [[7] * 8, [7] * 6, [7] * 2][:batch]
 
     @pytest.mark.run_only_on('GPU')
     @pytest.mark.unit

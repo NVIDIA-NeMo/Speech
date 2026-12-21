@@ -48,8 +48,27 @@ Use a separate model instance for deployment because export prepares modules in 
     For speaker diarization, remove ``clustering.parameters.export_script_module``
     or set it to ``False``.
 
+Standalone RNN-T and TDT components
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For runtimes that load the encoder, LSTM prediction network and joiner separately,
+export each component from an evaluation-mode model.
+
+.. code-block:: python
+
+    model.eval()
+    model.encoder.export("encoder.onnx")
+    model.decoder.export("decoder.onnx")
+    model.joint.export("joiner.onnx")
+
+The decoder takes token IDs, token lengths and two separate LSTM state tensors (hidden and cell).
+Carry both returned states into the next decoding step. The joiner takes encoder and prediction
+features in batch, channel, time order. For TDT, the last dimension of the logits also includes
+the duration scores. Keep any external weights alongside the corresponding graph.
+
+
 Cache-aware streaming Conformer RNN-T
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Load a cache-aware RNN-T checkpoint and enable its streaming interface before export.
 
@@ -69,7 +88,7 @@ Keep each graph alongside its external ``.onnx.data`` weights, if present.
 The offline RNNT greedy example does not manage streaming caches.
 
 Offline Transformer encoder
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Export the encoder separately from the preprocessor and decoder.
 

@@ -125,6 +125,7 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(
 DATA_PAGE_SIZE = 10
 # key in the manifest file that contains the text
 TEXT_KEY = 'text'
+_MANIFEST_ROW_ID = '_manifest_row_id'
 
 # Global S3 client (initialized lazily)
 _s3_client = None
@@ -1886,6 +1887,10 @@ def update_wordstable(page_current, sort_by, filter_query):
     ]
 
 
+for manifest_row_id, row in enumerate(data):
+    row[_MANIFEST_ROW_ID] = manifest_row_id
+
+
 samples_layout = [
     dbc.Row(dbc.Col(html.H5('Data'), class_name='text-secondary'), class_name='mt-3'),
     html.Hr(),
@@ -2024,6 +2029,7 @@ if comparison_mode:
         return da.to_dict('records')
 
     data_with_metrics = write_metrics(data, model_name_1, model_name_2)
+    comparison_fields = [k for k in data_with_metrics[0] if k != _MANIFEST_ROW_ID]
     if args.show_statistics is not None:
         textdiffstyle = {'border': 'none', 'width': '100%', 'height': '100%'}
     else:
@@ -2282,7 +2288,7 @@ if comparison_mode:
                                         id='datatable-advanced-filtering-2',
                                         columns=[
                                             {'name': k.replace('_', ' '), 'id': k, 'hideable': True}
-                                            for k in data_with_metrics[0]
+                                            for k in comparison_fields
                                         ],
                                         data=data_with_metrics,
                                         editable=False,
@@ -2337,7 +2343,7 @@ if comparison_mode:
                                 ),
                             ]
                         )
-                        for k in data_with_metrics[0]
+                        for k in comparison_fields
                     ]
                 ),
             ],
@@ -2662,13 +2668,13 @@ def show_item(idx, data):
 if comparison_mode:
 
     @app.callback(
-        [Output('__' + k, 'children') for k in data_with_metrics[0]],
+        [Output('__' + k, 'children') for k in comparison_fields],
         [Input('datatable-advanced-filtering-2', 'selected_rows'), Input('datatable-advanced-filtering-2', 'data')],
     )
     def show_item(idx, data):
         if len(idx) == 0:
             raise PreventUpdate
-        return [data[idx[0]][k] for k in data_with_metrics[0]]
+        return [data[idx[0]][k] for k in comparison_fields]
 
 
 @app.callback(
@@ -2737,82 +2743,16 @@ def show_diff(
     return diff_html
 
 
-@app.callback(Output('signal-graph', 'figure'), [Input('datatable', 'selected_rows'), Input('datatable', 'data')])
-def plot_signal(idx, data):
-    if len(idx) == 0:
-        raise PreventUpdate
-    figs = make_subplots(rows=2, cols=1, subplot_titles=('Waveform', 'Spectrogram'))
-    try:
-        tar_path = data[idx[0]].get('_tar_path')
-        audio, fs = load_audio_data(
-            data[idx[0]]['audio_filepath'], args.audio_base_path, tar_path, args.dali_index_base
-        )
-        if 'offset' in data[idx[0]]:
-            audio = audio[
-                int(data[idx[0]]['offset'] * fs) : int((data[idx[0]]['offset'] + data[idx[0]]['duration']) * fs)
-            ]
-        time_stride = 0.01
-        hop_length = int(fs * time_stride)
-        n_fft = 512
-        # linear scale spectrogram
-        s = librosa.stft(y=audio, n_fft=n_fft, hop_length=hop_length)
-        s_db = librosa.power_to_db(S=np.abs(s) ** 2, ref=np.max, top_db=100)
-        figs.add_trace(
-            go.Scatter(
-                x=np.arange(audio.shape[0]) / fs,
-                y=audio,
-                line={'color': 'green'},
-                name='Waveform',
-                hovertemplate='Time: %{x:.2f} s<br>Amplitude: %{y:.2f}<br><extra></extra>',
-            ),
-            row=1,
-            col=1,
-        )
-        figs.add_trace(
-            go.Heatmap(
-                z=s_db,
-                colorscale=[
-                    [0, 'rgb(30,62,62)'],
-                    [0.5, 'rgb(30,128,128)'],
-                    [1, 'rgb(30,255,30)'],
-                ],
-                colorbar=dict(yanchor='middle', lenmode='fraction', y=0.2, len=0.5, ticksuffix=' dB'),
-                dx=time_stride,
-                dy=fs / n_fft / 1000,
-                name='Spectrogram',
-                hovertemplate='Time: %{x:.2f} s<br>Frequency: %{y:.2f} kHz<br>Magnitude: %{z:.2f} dB<extra></extra>',
-            ),
-            row=2,
-            col=1,
-        )
-        figs.update_layout({'margin': dict(l=0, r=0, t=20, b=0, pad=0), 'height': 500})
-        figs.update_xaxes(title_text='Time, s', row=1, col=1)
-        figs.update_yaxes(title_text='Amplitude', row=1, col=1)
-        figs.update_xaxes(title_text='Time, s', row=2, col=1)
-        figs.update_yaxes(title_text='Frequency, kHz', row=2, col=1)
-    except Exception as ex:
-        app.logger.error(f'ERROR in plot signal: {ex}')
-
-    return figs
-
-
 @app.callback(
     Output('signal-graph-1', 'figure'),
     [Input('datatable-advanced-filtering-2', 'selected_rows'), Input('datatable-advanced-filtering-2', 'data')],
 )
-def plot_signal(idx, data):
-    if len(idx) == 0:
-        raise PreventUpdate
+@app.callback(Output('signal-graph', 'figure'), [Input('datatable', 'selected_rows'), Input('datatable', 'data')])
+def plot_signal(selected_rows, table_rows):
+    row = _resolve_table_row(selected_rows, table_rows)
     figs = make_subplots(rows=2, cols=1, subplot_titles=('Waveform', 'Spectrogram'))
     try:
-        tar_path = data[idx[0]].get('_tar_path')
-        audio, fs = load_audio_data(
-            data[idx[0]]['audio_filepath'], args.audio_base_path, tar_path, args.dali_index_base
-        )
-        if 'offset' in data[idx[0]]:
-            audio = audio[
-                int(data[idx[0]]['offset'] * fs) : int((data[idx[0]]['offset'] + data[idx[0]]['duration']) * fs)
-            ]
+        audio, fs = _load_row_audio(row)
         time_stride = 0.01
         hop_length = int(fs * time_stride)
         n_fft = 512
@@ -2856,48 +2796,17 @@ def plot_signal(idx, data):
         app.logger.error(f'ERROR in plot signal: {ex}')
 
     return figs
-
-
-@app.callback(Output('player', 'src'), [Input('datatable', 'selected_rows'), Input('datatable', 'data')])
-def update_player(idx, data):
-    if len(idx) == 0:
-        raise PreventUpdate
-    try:
-        tar_path = data[idx[0]].get('_tar_path')
-        signal, sr = load_audio_data(
-            data[idx[0]]['audio_filepath'], args.audio_base_path, tar_path, args.dali_index_base
-        )
-        if 'offset' in data[idx[0]]:
-            signal = signal[
-                int(data[idx[0]]['offset'] * sr) : int((data[idx[0]]['offset'] + data[idx[0]]['duration']) * sr)
-            ]
-        with io.BytesIO() as buf:
-            # convert to PCM .wav
-            sf.write(buf, signal, sr, format='WAV')
-            buf.seek(0)
-            encoded = base64.b64encode(buf.read())
-        return 'data:audio/wav;base64,{}'.format(encoded.decode())
-    except Exception as ex:
-        app.logger.error(f'ERROR in audio player: {ex}')
-        return ''
 
 
 @app.callback(
     Output('player-1', 'src'),
     [Input('datatable-advanced-filtering-2', 'selected_rows'), Input('datatable-advanced-filtering-2', 'data')],
 )
-def update_player(idx, data):
-    if len(idx) == 0:
-        raise PreventUpdate
+@app.callback(Output('player', 'src'), [Input('datatable', 'selected_rows'), Input('datatable', 'data')])
+def update_player(selected_rows, table_rows):
+    row = _resolve_table_row(selected_rows, table_rows)
     try:
-        tar_path = data[idx[0]].get('_tar_path')
-        signal, sr = load_audio_data(
-            data[idx[0]]['audio_filepath'], args.audio_base_path, tar_path, args.dali_index_base
-        )
-        if 'offset' in data[idx[0]]:
-            signal = signal[
-                int(data[idx[0]]['offset'] * sr) : int((data[idx[0]]['offset'] + data[idx[0]]['duration']) * sr)
-            ]
+        signal, sr = _load_row_audio(row)
         with io.BytesIO() as buf:
             # convert to PCM .wav
             sf.write(buf, signal, sr, format='WAV')
@@ -2907,6 +2816,33 @@ def update_player(idx, data):
     except Exception as ex:
         app.logger.error(f'ERROR in audio player: {ex}')
         return ''
+
+
+def _resolve_table_row(selected_rows, table_rows):
+    """Resolve the selected table position to a row in the server's loaded manifest."""
+    if not isinstance(selected_rows, list) or len(selected_rows) != 1 or not isinstance(table_rows, list):
+        raise PreventUpdate
+    position = selected_rows[0]
+    if type(position) is not int or not 0 <= position < len(table_rows):
+        raise PreventUpdate
+    table_row = table_rows[position]
+    if not isinstance(table_row, dict):
+        raise PreventUpdate
+    manifest_row_id = table_row.get(_MANIFEST_ROW_ID)
+    if type(manifest_row_id) is not int or not 0 <= manifest_row_id < len(data):
+        raise PreventUpdate
+    return data[manifest_row_id]
+
+
+def _load_row_audio(row):
+    audio, sample_rate = load_audio_data(
+        row['audio_filepath'], args.audio_base_path, row.get('_tar_path'), args.dali_index_base
+    )
+    if 'offset' in row:
+        start = int(row['offset'] * sample_rate)
+        stop = int((row['offset'] + row['duration']) * sample_rate)
+        audio = audio[start:stop]
+    return audio, sample_rate
 
 
 if __name__ == '__main__':

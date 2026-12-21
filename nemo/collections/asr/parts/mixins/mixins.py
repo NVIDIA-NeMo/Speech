@@ -1037,6 +1037,10 @@ class PromptStreamingMixin:
         self._inference_prompt_index = self.resolve_prompt_language(target_lang)
         logging.info(f"Inference prompt set to '{target_lang}' (index {self._inference_prompt_index})")
 
+    def set_inference_language_prompt(self, target_lang: Optional[str]):
+        """Same as :meth:`set_inference_prompt`; the name shared with language-conditioned models."""
+        self.set_inference_prompt(target_lang)
+
     def _apply_prompt_to_encoded(self, encoded: Tensor) -> Tensor:
         """
         Inject the language-ID prompt into encoder output during streaming.

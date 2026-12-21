@@ -53,7 +53,8 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml@d0878a142525ff79366ca96fbc0b306cd8d64670 # v1.9.0
+      id-token: write
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml@8f1d0be4ca56756c0e8990fe0adce8e32bb5dba8
     with:
       default_runner_prefix: ${{ vars.DEFAULT_RUNNER_PREFIX }}
       non_nvidia_runner_prefix: ${{ needs.ephemeral-runner-routing.outputs.runner_label_base }}
@@ -62,9 +63,9 @@ jobs:
       default_registry: ${{ vars.DEFAULT_CONTAINER_REGISTRY }}
       non_nvidia_registry: ${{ vars.NON_NVIDIA_CONTAINER_REGISTRY }}
       sso_users_filename: ${{ vars.SSO_USERS_FILENAME }}
-      workflow_ref: 6d72fc11d03aa5133e103c5a5499c1ea9e1a0cc6 # main
+      workflow_ref: 8f1d0be4ca56756c0e8990fe0adce8e32bb5dba8
     secrets:
-      NVIDIA_MANAGEMENT_ORG_PAT: ${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}
+      OIDC_EXCHANGE_URL: ${{ secrets.OIDC_EXCHANGE_URL }}
 
   configure:
     runs-on: ubuntu-latest
@@ -151,7 +152,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: ./.github/workflows/code-linting.yml
+    uses: $/.github/workflows/code-linting.yml
     with:
       skip_docs: ${{ needs.configure.outputs.skip_docs }}
       skip_linting: ${{ needs.configure.outputs.skip_linting }}
@@ -171,7 +172,7 @@ jobs:
           echo "Running CI tests"
 
   cicd-test-container-build:
-    uses: ./.github/workflows/_build_container.yml
+    uses: $/.github/workflows/_build_container.yml
     needs: [pre-flight, configure, code-linting, cicd-wait-in-queue]
     permissions:
       contents: read
@@ -279,7 +280,7 @@ jobs:
           persist-credentials: false
 
       - name: main
-        uses: ./.github/actions/test-template
+        uses: $/.github/actions/test-template
         with:
           runner: ${{ runner.name }}
           script: L0_Setup_Test_Data_And_Models
@@ -291,7 +292,7 @@ jobs:
     needs: [pre-flight, configure, cicd-test-container-build]
     permissions:
       contents: read
-    uses: ./.github/workflows/cicd-main-unit-tests.yml
+    uses: $/.github/workflows/cicd-main-unit-tests.yml
     if: |
       needs.configure.outputs.test_to_run != '[]'
       && needs.configure.outputs.components_to_run != '[]'
@@ -318,7 +319,7 @@ jobs:
       contents: read
       id-token: write
       pull-requests: read
-    uses: ./.github/workflows/cicd-main-speech.yml
+    uses: $/.github/workflows/cicd-main-speech.yml
     if: |
       (
         needs.configure.outputs.test_to_run != '[]'

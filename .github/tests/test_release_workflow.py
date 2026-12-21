@@ -17,6 +17,18 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = yaml.safe_load(next((ROOT / ".github/workflows").glob("release.y*ml")).read_text())
 JOBS = WORKFLOW["jobs"]
+FINALIZE_SECRETS = (
+    "OIDC_EXCHANGE_URL",
+    "SLACK_WEBHOOK",
+    "AWS_ASSUME_ROLE_ARN",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AKAMAI_HOST",
+    "AKAMAI_CLIENT_TOKEN",
+    "AKAMAI_CLIENT_SECRET",
+    "AKAMAI_ACCESS_TOKEN",
+    "S3_BUCKET_NAME",
+)
 
 
 def evaluate(expression: str, context: dict[str, object]) -> bool:
@@ -146,6 +158,41 @@ class ReleaseGuards(unittest.TestCase):
             self.assertNotIn("run", step)
             self.assertNotIn("password", step.get("with", {}))
             self.assertNotIn("checkout", step["uses"])
+
+
+class ReleaseCredentials(unittest.TestCase):
+    """Hold each release job to its template's grants and pass secrets by name."""
+
+    def test_workflow_default_grants_nothing(self) -> None:
+        """The workflow default grants no scope, so every job declares its own."""
+        self.assertEqual(WORKFLOW["permissions"], {})
+        for job_id, job in JOBS.items():
+            with self.subTest(job=job_id):
+                self.assertIn("permissions", job)
+
+    def test_release_template_grants(self) -> None:
+        """Pre-flight, bump and finalize hold exactly the grants their pinned templates need."""
+        self.assertEqual(JOBS["pre-flight"].get("permissions"), {"contents": "read", "pull-requests": "read"})
+        self.assertEqual(JOBS["bump"]["permissions"], {"contents": "read", "id-token": "write"})
+        self.assertEqual(
+            JOBS["finalize"]["permissions"],
+            {"contents": "read", "pull-requests": "read", "id-token": "write"},
+        )
+
+    def test_release_secrets_by_name(self) -> None:
+        """Pre-flight, bump and finalize receive only the secrets their templates read, by name."""
+        self.assertNotIn("secrets", JOBS["pre-flight"])
+        self.assertEqual(JOBS["bump"]["secrets"], {"OIDC_EXCHANGE_URL": "${{ secrets.OIDC_EXCHANGE_URL }}"})
+        self.assertEqual(
+            JOBS["finalize"]["secrets"],
+            {name: f"${{{{ secrets.{name} }}}}" for name in FINALIZE_SECRETS},
+        )
+
+    def test_no_job_inherits_secrets(self) -> None:
+        """No release job hands every secret to a called workflow."""
+        for job_id, job in JOBS.items():
+            with self.subTest(job=job_id):
+                self.assertNotEqual(job.get("secrets"), "inherit")
 
 
 if __name__ == "__main__":

@@ -64,6 +64,10 @@ class ModelPT(LightningModule, Model):
     Interface for Pytorch-lightning based NeMo models
     """
 
+    def to_torchscript(self, *args, **kwargs):
+        """Reject the legacy Lightning entry point after TorchScript removal."""
+        raise NotImplementedError("TorchScript is deprecated as of PyTorch 2.16. Use model.export('model.onnx').")
+
     def __init__(self, cfg: DictConfig, trainer: Trainer = None):
         """
         Base class from which all NeMo models should inherit

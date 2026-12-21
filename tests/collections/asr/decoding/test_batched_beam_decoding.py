@@ -837,30 +837,11 @@ class TestCTCDecoding:
     @pytest.mark.with_downloads
     @pytest.mark.unit
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="Test is only GPU-based decoding")
-    @pytest.mark.parametrize(
-        "beam_config",
-        [
-            {"allow_cuda_graphs": False, "ngram_lm_alpha": 0.3, "beam_beta": 1.0},
-            {"allow_cuda_graphs": False, "ngram_lm_alpha": 0.3, "beam_beta": 1.0},
-        ],
-    )
-    @pytest.mark.parametrize("batch_size", [4])
-    @pytest.mark.parametrize("beam_size", [4])
     @pytest.mark.gpu
-    def test_ctc_beam_decoding_kenlm(
-        self,
-        kenlm_model_path,
-        test_audio_filenames,
-        ctc_model,
-        get_ctc_output,
-        beam_config,
-        device,
-        batch_size,
-        beam_size,
-    ):
+    def test_ctc_beam_decoding_kenlm(self, kenlm_model_path, test_audio_filenames, ctc_model, get_ctc_output):
         device = torch.device("cuda")
-        beam_config["ngram_lm_model"] = kenlm_model_path
-
+        batch_size = 4
+        beam_size = 4
         num_samples = min(batch_size, len(test_audio_filenames))
         model = ctc_model.to(device)
         decoder_output, decoder_lengths = get_ctc_output
@@ -873,14 +854,17 @@ class TestCTCDecoding:
             blank_index=vocab_size,
             beam_size=beam_size,
             return_best_hypothesis=True,
-            **beam_config,
+            allow_cuda_graphs=False,
+            ngram_lm_model=kenlm_model_path,
+            ngram_lm_alpha=0.3,
+            beam_beta=1.0,
         )
 
         print_unit_test_info(
             strategy="beam_batch",
             batch_size=batch_size,
             beam_size=beam_size,
-            allow_cuda_graphs=beam_config.get('allow_cuda_graphs', True),
+            allow_cuda_graphs=False,
             device=device,
         )
 

@@ -34,7 +34,11 @@ from nemo.collections.asr.parts.packed_sequence import (
 )
 from nemo.collections.asr.parts.preprocessing.features import ZERO_LEVEL_SPEC_DB_VAL
 from nemo.collections.asr.parts.submodules.causal_convs import CausalConv1D
-from nemo.collections.asr.parts.submodules.conformer_modules import ConformerLayer, build_self_attention
+from nemo.collections.asr.parts.submodules.conformer_modules import (
+    ConformerLayer,
+    build_self_attention,
+    packed_depthwise_conv_kernel_available,
+)
 from nemo.collections.asr.parts.submodules.multi_head_attention import (
     LocalAttRelPositionalEncoding,
     MultiHeadAttention,
@@ -232,12 +236,15 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
     which keeps all activations token-flat with explicit utterance boundaries; see that method for its contract.
     """
 
-    def input_example(self, max_batch=1, max_dim=256):
+    def input_example(self, max_batch=None, max_dim=256):
         """
         Generates input examples for tracing etc.
         Returns:
             A tuple of input examples.
         """
+        # A singleton example can specialize the attention reshape to batch size one during capture.
+        if max_batch is None:
+            max_batch = 2 if self.export_cache_support else 1
         dev = next(self.parameters()).device
         if self.export_cache_support:
             window_size = max_dim
@@ -298,7 +305,6 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
                 "cache_last_channel": NeuralType(('B', 'D', 'T', 'D'), ChannelType(), optional=True),
                 "cache_last_time": NeuralType(('B', 'D', 'D', 'T'), ChannelType(), optional=True),
                 "cache_last_channel_len": NeuralType(tuple('B'), LengthsType(), optional=True),
-                "bypass_pre_encode": NeuralType(tuple(), BoolType(), optional=True),
             }
         )
 
@@ -601,6 +607,15 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         # will be set in self.forward() if defined in AccessMixin config
         self.interctc_capture_at_layers = None
 
+    def dynamic_shapes_for_export(self, use_dynamo=False):
+        shapes = super().dynamic_shapes_for_export(use_dynamo)
+        if self.export_cache_support:
+            # Attention context and convolution kernel fix the cache capacities.
+            # Only the batch axis varies. The active lengths are tensor inputs.
+            for name in ("cache_last_channel", "cache_last_time"):
+                shapes[name] = {0: shapes[name][0]} if use_dynamo else [0]
+        return shapes
+
     def forward_for_export(
         self, audio_signal, length, cache_last_channel=None, cache_last_time=None, cache_last_channel_len=None
     ):
@@ -898,8 +913,9 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
     ) -> PackedEncoderActivations:
         """Encode a batch with every activation token-flat, keeping the utterance boundaries explicit.
 
-        The subsampling and the depthwise convolutions run over gapped per-utterance slots
-        and the self-attention over all tokens with a block mask of the utterances, so no padded frame is computed.
+        The subsampling runs over gapped per-utterance slots, the depthwise convolutions over the token-flat rows
+        through a Triton kernel on CUDA (over gapped slots elsewhere), and the self-attention over all tokens
+        with the utterance boundaries, so no padded frame is computed.
         At the valid frames the result equals ``forward`` up to floating-point summation order,
         with two documented differences in the normalization of the convolution modules:
         batch normalization takes its training statistics from the valid frames only,
@@ -996,9 +1012,14 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
             if self.pos_enc.dropout_emb:
                 pos_emb = self.pos_enc.dropout_emb(pos_emb)
 
-        # one gapped layout for all depthwise convolutions, wide enough for the largest kernel
-        conv_gap = max(layer.conv.kernel_size for layer in self.layers) - 1
-        conv_layout = packed_slot_layout(packed, gap=conv_gap)
+        # the depthwise convolutions take the boundaries from the context where their Triton kernel runs;
+        # elsewhere, or for a block without the context argument, they run over one gapped layout
+        conv_layout = None
+        if not (
+            packed_depthwise_conv_kernel_available(x) and all(layer.conv_takes_packed_context for layer in self.layers)
+        ):
+            conv_gap = max(layer.conv.kernel_size for layer in self.layers) - 1
+            conv_layout = packed_slot_layout(packed, gap=conv_gap)
 
         for lth, (drop_prob, layer) in enumerate(zip(self.layer_drop_probs, self.layers)):
             original_signal = x

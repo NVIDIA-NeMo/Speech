@@ -32,11 +32,13 @@
 #    have to ensure that data is copied to static tensors. Otherwise this
 #    can also lead to silent failure.
 
+import functools
+import inspect
 import os
 import time
 from dataclasses import dataclass
 from types import MethodType
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import lightning.pytorch as pl
 import torch
@@ -211,10 +213,10 @@ def get_optimizer_step(state):
 
 
 def get_training_step(state):
-    """Create the training-step function for the current capture state."""
+    """Create the training-step wrapper for the capture state; it forwards all arguments to the module's step."""
 
-    def training_step(self, batch):
-        results = self.__orig_training_step__(batch)
+    def training_step(self, *args, **kwargs):
+        results = self.__orig_training_step__(*args, **kwargs)
         if state.output is None:
             state.output = struct_copy_one(results)
 
@@ -226,13 +228,37 @@ def get_training_step(state):
     return training_step
 
 
+def get_training_step_signature_source(step):
+    """Return the level of the step's decorator chain whose signature says whether the step takes the batch index.
+
+    A level with ``*args`` and no parameter for the index does not say it and is skipped.
+    """
+    seen = set()
+    while id(step) not in seen:
+        seen.add(id(step))
+        spec = inspect.getfullargspec(step)
+        undecided = spec.varargs is not None and len(spec.args) <= 2 and "batch_idx" not in spec.args
+        if not undecided or not callable(getattr(step, "__wrapped__", None)):
+            break
+        step = step.__wrapped__
+    return getattr(step, "__func__", step)
+
+
 def get_amp_autocast_init(state):
-    def amp_autocast_init(self, *args, **kwargs):
-        if "cache_enabled" not in kwargs:
-            kwargs["cache_enabled"] = False
-        if state.current_iteration == 0:
-            rank_zero_info("CUDAGraphCallback: disable autocast cache.")
-        return self.__orig_init__(*args, **kwargs)
+    """Create the replacement of ``torch.autocast.__init__`` that turns the cache off unless the caller asks for it."""
+
+    def amp_autocast_init(
+        self,
+        device_type: str,
+        dtype: Optional[torch.dtype] = None,
+        enabled: bool = True,
+        cache_enabled: Optional[bool] = None,
+    ):
+        if cache_enabled is None:
+            cache_enabled = False
+            if state.current_iteration == 0:
+                rank_zero_info("CUDAGraphCallback: disable autocast cache.")
+        return self.__orig_init__(device_type, dtype=dtype, enabled=enabled, cache_enabled=cache_enabled)
 
     return amp_autocast_init
 
@@ -366,6 +392,8 @@ class CUDAGraphCallback(Callback):
         # Save model outputs to static buffer for PL states reconstruct
         pl_module.__orig_training_step__ = pl_module.training_step
         training_step = get_training_step(self.state)
+        # Lightning reads this signature to decide whether it passes the batch index
+        functools.update_wrapper(training_step, get_training_step_signature_source(pl_module.training_step))
         pl_module.training_step = MethodType(training_step, pl_module)
 
         # Capture CUDA graph from model forward propagation to optimizer step

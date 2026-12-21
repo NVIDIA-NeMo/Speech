@@ -1357,7 +1357,12 @@ class RelPositionalEncoding(PositionalEncoding):
         center_pos = self.pe.size(1) // 2 + 1
         start_pos = center_pos - input_len
         end_pos = center_pos + input_len - 1
-        pos_emb = self.pe[:, start_pos:end_pos]
+        # Explicit indices preserve the symbolic length needed by rel_shift during Dynamo capture.
+        if torch.compiler.is_exporting():
+            positions = torch.arange(2 * input_len - 1, device=x.device) + start_pos
+            pos_emb = self.pe.index_select(1, positions)
+        else:
+            pos_emb = self.pe[:, start_pos:end_pos]
         if self.dropout_emb:
             pos_emb = self.dropout_emb(pos_emb)
         return self.dropout(x), pos_emb

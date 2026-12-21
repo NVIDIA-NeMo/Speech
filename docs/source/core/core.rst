@@ -693,6 +693,29 @@ as shown below we can update this config prior to restoring the model.
     # OR
     model = model_class.from_pretrained('name_of_the_model', override_config_path=config)
 
+Allowed Config Targets
+~~~~~~~~~~~~~~~~~~~~~~
+
+NeMo instantiates a ``_target_`` of a model config only from its own namespaces and a short list of libraries,
+so that a ``.nemo`` file from an untrusted source cannot run arbitrary code; every other target raises ``UnsafeTargetError``.
+To use a class or function of another package, for example a custom attention block,
+name the package in the environment variable ``NEMO_ALLOWED_TARGET_PREFIXES`` (comma-separated module names)
+or call :func:`~nemo.core.classes.common.add_allowed_target_prefixes` before the model is built:
+
+.. code-block:: Python
+
+    from nemo.core.classes import ModelPT
+    from nemo.core.classes.common import add_allowed_target_prefixes
+
+    add_allowed_target_prefixes("my_blocks")
+    model = ModelPT.restore_from('/path/to/model.nemo')
+
+A config can then call every class and function defined in that package, with arguments of its choosing,
+so add only packages you trust with every config and ``.nemo`` file you load.
+The environment variable is read once, when NeMo is imported, so set it before the process starts;
+``hydra_runner`` refuses a config that changes it through ``hydra.job.env_set``.
+Modules of the Python standard library are refused.
+
 Register Artifacts
 ------------------
 

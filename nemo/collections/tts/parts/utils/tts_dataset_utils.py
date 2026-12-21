@@ -26,7 +26,7 @@ import re
 import traceback
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -1254,10 +1254,14 @@ class EnglishTextProcessor(TextProcessor):
             logging.warning("`nemo_text_processing` is not installed, will skip default text normalization")
             self.normalizer = None
         else:
-            cache_dir = resolve_cache_dir() / "text_normalization" / version("nemo_text_processing")
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            with FileLock(str(cache_dir / "en.lock")):
-                self.normalizer = Normalizer(lang="en", input_case=input_case, cache_dir=str(cache_dir))
+            try:
+                cache_dir = resolve_cache_dir() / "text_normalization" / version("nemo_text_processing")
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                with FileLock(str(cache_dir / "en.lock")):
+                    self.normalizer = Normalizer(lang="en", input_case=input_case, cache_dir=str(cache_dir))
+            except (OSError, PackageNotFoundError) as error:
+                logging.warning(f"English normalization cache is unavailable; compiling without a cache: {error}")
+                self.normalizer = Normalizer(lang="en", input_case=input_case)
 
     def normalize_text(self, text: str) -> str:
         if self.normalizer is not None:

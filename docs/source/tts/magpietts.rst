@@ -225,3 +225,4 @@ English evaluation cache
 English evaluation stores compiled text-normalization grammars in the NeMo cache
 directory. Set ``NEMO_CACHE_DIR`` to a writable directory to control its location.
 Repeated evaluations reuse the grammars for the installed text-processing version.
+If the cache is unavailable, evaluation compiles the grammars without caching.

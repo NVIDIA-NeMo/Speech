@@ -1285,3 +1285,17 @@ class TestEnglishTextProcessorCache:
         processor = tts_dataset_utils.EnglishTextProcessor()
         assert processor.normalizer is None
         assert processor.process_text_for_wer('Dr Smith has cats.') == 'doctor smith has cats'
+
+    @pytest.mark.parametrize('unavailable_path', ['directory', 'lock'])
+    @pytest.mark.skipif(not tts_dataset_utils.PYNINI_AVAILABLE, reason='nemo_text_processing is not installed')
+    def test_unavailable_cache_preserves_normalized_text(self, monkeypatch, tmp_path, unavailable_path):
+        cache_root = tmp_path / 'cache'
+        monkeypatch.setenv('NEMO_CACHE_DIR', str(cache_root))
+        if unavailable_path == 'directory':
+            cache_root.write_text('Cache storage is unavailable.')
+        else:
+            cache_dir = cache_root / 'text_normalization' / tts_dataset_utils.version('nemo_text_processing')
+            cache_dir.mkdir(parents=True)
+            (cache_dir / 'en.lock').mkdir()
+        processor = tts_dataset_utils.EnglishTextProcessor()
+        assert processor.normalize_text('Dr. Smith has 3 cats.') == 'doctor Smith has three cats.'

@@ -83,5 +83,26 @@ def test_sde_load_manifest_with_predictions(tmp_path, monkeypatch):
     assert sde.wmr == pytest.approx(4 / 7 * 100, abs=0.01)
 
 
+def test_sde_limits_transcript_diff_display(tmp_path, monkeypatch):
+    for module in ("dash", "dash_bootstrap_components", "diff_match_patch", "kaldialign", "librosa", "plotly"):
+        pytest.importorskip(module)
+
+    manifest = tmp_path / "manifest.json"
+    entry = {"audio_filepath": "sample.wav", "duration": 1.0, "text": "First draft", "pred_text": "Final draft"}
+    manifest.write_text(json.dumps(entry) + "\n")
+    monkeypatch.setattr(sys, "argv", [str(SDE_SCRIPT), str(manifest)])
+    spec = importlib.util.spec_from_file_location("_sde_data_explorer_under_test", SDE_SCRIPT)
+    sde = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sde)
+
+    for output in ("_diff.srcDoc", "__diff.srcDoc"):
+        callback = sde.app.callback_map[output]["callback"].__wrapped__
+        rendered = callback([0], [entry])
+        assert "<del" in rendered and "<ins" in rendered
+        long_transcript = "Example transcript. " * 1100
+        long_entry = {**entry, "text": long_transcript, "pred_text": long_transcript}
+        assert "Transcript is too long to display a diff." in callback([0], [long_entry])
+
+
 def _normalize(name):
     return name.strip().lower().replace("-", "_")

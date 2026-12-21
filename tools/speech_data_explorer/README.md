@@ -95,6 +95,8 @@ python data_explorer.py s3://bucket/manifest.json \
 
 ## Comparing Two ASR Models
 
+The highlighted transcript diff is available when the reference and prediction each contain at most 20,000 characters. Longer transcripts remain available as text.
+
 ### Single manifest with two prediction fields
 
 If your manifest contains two `pred_text_*` fields (e.g. `pred_text_contextnet`

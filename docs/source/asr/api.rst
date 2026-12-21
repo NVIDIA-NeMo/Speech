@@ -35,6 +35,11 @@ Model Classes
     :members: transcribe, set_inference_prompt, initialize_prompt_feature, change_vocabulary, setup_training_data, setup_optimization, setup_validation_data, setup_test_data, register_artifact
 
 
+.. autoclass:: nemo.collections.asr.models.EncDecUnifiedRNNTBPEModel
+    :show-inheritance:
+    :members: transcribe, forward, set_inference_mode, inference_mode, set_inference_language_prompt, language_to_id, change_vocabulary, setup_training_data, setup_optimization, setup_validation_data, setup_test_data, register_artifact
+
+
 .. autoclass:: nemo.collections.asr.models.EncDecMultiTalkerRNNTBPEModel
     :show-inheritance:
     :members: transcribe, change_vocabulary, setup_training_data, setup_optimization, setup_validation_data, setup_test_data, register_artifact
@@ -141,6 +146,28 @@ The packed path covers the training forward and backward and leaves out what the
 * a sequence without encoder states gets a zero cross-attention context, where the padded ``forward`` attends uniformly over its masked frames.
 
 
+.. _transformer-decoder-dropout:
+
+Dropout options of the Transformer decoder
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Besides the dropout rates on the embedding, the attention scores and the sub-layer outputs, the decoder has two options, both off by default:
+
+* ``ffn_hidden_dropout``: a dropout inside the feed-forward, between its activation and its second projection.
+* ``dropout_broadcast``: the dropouts on the sub-layer outputs and inside the feed-forward draw one mask over the features per sequence and use it at every position,
+  so a dropped feature is missing for the whole sequence. The padded and the sequence-packed forward follow the same rule.
+
+.. code-block:: yaml
+
+    transf_decoder:
+      _target_: nemo.collections.asr.modules.transformer.get_nemo_transformer
+      config_dict:
+        # ...
+        ffn_dropout: 0.1
+        ffn_hidden_dropout: 0.1
+        dropout_broadcast: true
+
+
 .. _rnn-encoder-api:
 
 .. autoclass:: nemo.collections.asr.modules.RNNEncoder
@@ -192,6 +219,14 @@ Mixins
     :members:
 
 .. autoclass:: nemo.collections.asr.parts.mixins.interctc_mixin.InterCTCMixin
+    :show-inheritance:
+    :members:
+
+.. autoclass:: nemo.collections.asr.parts.mixins.language_conditioning.LanguageConditioningMixin
+    :show-inheritance:
+    :members:
+
+.. autoclass:: nemo.collections.asr.parts.mixins.language_conditioned_model.LanguageConditionedModelMixin
     :show-inheritance:
     :members:
 

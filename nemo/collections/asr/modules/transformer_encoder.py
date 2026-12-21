@@ -1113,7 +1113,7 @@ class TransformerEncoder(nn.Module, Exportable):
         # Grow the positional cache locally for the example call.
         # update_max_seq_length would all_reduce,
         # and export often runs on rank 0 only, so the collective would wait for ranks that never join.
-        if not torch.jit.is_tracing() and not torch.onnx.is_in_onnx_export():
+        if not torch.onnx.is_in_onnx_export():
             if audio_signal.size(2) > self.max_audio_length:
                 self.set_max_audio_length(audio_signal.size(2))
         return self.forward_internal(audio_signal, length, for_export=True)

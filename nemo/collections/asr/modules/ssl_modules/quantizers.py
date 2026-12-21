@@ -18,7 +18,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from nemo.core import NeuralModule
-from nemo.core.classes import Exportable, NeuralModule, typecheck
+from nemo.core.classes import Exportable, NeuralModule
 from nemo.core.neural_types import LabelsType, NeuralType, SpectrogramType
 
 
@@ -36,6 +36,9 @@ class RandomProjectionVectorQuantizer(NeuralModule, Exportable):
         freeze: bool = True,
         squeeze_single: bool = False,
         combine_time_steps: int = 1,
+        normalize_input: bool = False,
+        xavier_normal_init: bool = True,
+        normalize_codebooks: bool = False,
     ):
         """Vector quantization using random projection proposed in BEST-RQ paper:
         'Self-Supervised Learning with Random-Projection Quantizer for Speech Recognition'
@@ -45,10 +48,13 @@ class RandomProjectionVectorQuantizer(NeuralModule, Exportable):
             code_dim: dimension of the codebook features
             num_classes: number of classes
             num_books: number of codebooks
-            dist_fn: distance function to use, one of "l2" or "cosine"
+            dist_fn: lookup metric: "l2" uses squared distances; "cosine" uses dot-product scores
             time_ahead: if Ture, the input is of shape (B, T, D), otherwise (B, D, T)
             freeze: whether to freeze the projection matrix
             squeeze_single: if True, squeeze codebook dimension if num_books is 1
+            normalize_input: if True, standardize input features with non-affine LayerNorm before projection
+            xavier_normal_init: if True (default), initialize the projection with Xavier normal; otherwise Xavier uniform
+            normalize_codebooks: normalize codebook vectors on every lookup; defaults to False for legacy checkpoints
         """
         super().__init__()
 
@@ -60,19 +66,29 @@ class RandomProjectionVectorQuantizer(NeuralModule, Exportable):
         self.num_classes = num_classes
         self.num_books = num_books
         self.dist_fn = dist_fn
+        self.normalize_codebooks = normalize_codebooks
         self.time_ahead = time_ahead
         self.squeeze_single = squeeze_single
         self.combine_time_steps = combine_time_steps
+        self.input_norm = nn.LayerNorm(self.feat_in, elementwise_affine=False) if normalize_input else nn.Identity()
 
         # (B, T, D) -> (B, T, num_books, code_dim)
         self.proj = nn.Linear(self.feat_in * combine_time_steps, self.num_books * self.code_dim, bias=False)
-        torch.nn.init.xavier_normal_(self.proj.weight)
+        if xavier_normal_init:
+            torch.nn.init.xavier_normal_(self.proj.weight)
+        else:
+            torch.nn.init.xavier_uniform_(self.proj.weight)
 
         # (num_books, num_classes, hid_dim)
-        codebooks = torch.randn(self.num_books, self.num_classes, self.code_dim).double()
-        torch.nn.init.normal_(codebooks, mean=0, std=1)
+        codebooks = torch.randn(self.num_books, self.num_classes, self.code_dim)
         codebooks = F.normalize(codebooks, dim=-1)
         self.codebooks = nn.Parameter(codebooks)
+        # Pre-computed offset for multi-book embedding lookup: [0, num_classes, 2*num_classes, ...]
+        self.register_buffer(
+            'book_offsets',
+            self.num_classes * torch.arange(self.num_books).reshape(1, 1, self.num_books),
+            persistent=False,
+        )
         if freeze:
             self.freeze()
 
@@ -106,7 +122,6 @@ class RandomProjectionVectorQuantizer(NeuralModule, Exportable):
             "xid": NeuralType(('B', 'T', 'H'), LabelsType()),
         }
 
-    @typecheck()
     def forward(self, input_signal):
         """
         Args:
@@ -121,6 +136,8 @@ class RandomProjectionVectorQuantizer(NeuralModule, Exportable):
 
         B, T, _ = input_signal.size()
 
+        input_signal = self.input_norm(input_signal)
+
         if self.combine_time_steps > 1:
             input_signal = input_signal.contiguous().reshape(B, T // self.combine_time_steps, -1)
             T = T // self.combine_time_steps
@@ -128,25 +145,21 @@ class RandomProjectionVectorQuantizer(NeuralModule, Exportable):
         # (B, T, D) -> (B, T, num_books*code_dim)
         x = self.proj(input_signal)
 
-        # normalize each feature vector
-        # (B, T, num_books*code_dim) -> (B, T, num_books, code_dim)
-        x = F.normalize(x.view(B, T, self.num_books, self.code_dim), dim=-1)
-
-        # get tokens (xid) of shape (B, T, num_books)
-        if self.dist_fn == "cosine":
-            # (B, T, num_books, code_dim) -> (B, T, num_books, num_classes)
-            xid = torch.einsum('btdh,dch->btdc', x, self.codebooks)
-            # (B, T, num_books, num_classes) -> (B, T, num_books)
-            xid = xid.max(dim=-1)[1]
-        elif self.dist_fn == "l2":
-            # (B, T, num_books, code_dim) -> (B, T, num_books, code_dim, num_classes)
-            xid = x.unsqueeze(-1) - self.codebooks.transpose(1, 2).unsqueeze(0).unsqueeze(0)
-            xid = xid.norm(dim=-2).argmin(dim=-1)
-        else:
-            raise ValueError(f"Unknown distance function {self.dist_fn}, must be one of {self.DIST_FN_LIST}")
+        # Keep target selection stable under mixed precision, including near-tied codebook entries.
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            lookup_dtype = torch.promote_types(torch.promote_types(x.dtype, self.codebooks.dtype), torch.float32)
+            x = F.normalize(x.to(lookup_dtype).view(B, T, self.num_books, self.code_dim), dim=-1)
+            lookup_codebooks = self.codebooks.to(lookup_dtype)
+            if self.normalize_codebooks:
+                lookup_codebooks = F.normalize(lookup_codebooks, dim=-1)
+            scores = torch.einsum('btdh,dch->btdc', x, lookup_codebooks)
+            if self.dist_fn == "l2":
+                # The query norm is constant across entries, so omit it when ranking squared distances.
+                scores = 2 * scores - lookup_codebooks.square().sum(dim=-1)
+            xid = scores.argmax(dim=-1)
 
         # xid2: (B, T, num_books) -> (B, T, num_books)
-        xid2 = xid + self.num_classes * torch.arange(self.num_books, device=xid.device).unsqueeze(0).unsqueeze(0)
+        xid2 = xid + self.book_offsets
         # xid2: (B, T, num_books) -> (B*num_books, T)
         xid2 = xid2.transpose(1, 2).contiguous().view(-1, T)
 

@@ -31,9 +31,17 @@ from nemo.collections.asr.parts.submodules.transducer_decoding.label_looping_bas
     SeparateGraphsLabelLooping,
 )
 from nemo.collections.asr.parts.utils.asr_confidence_utils import ConfidenceMethodMixin
-from nemo.core.utils.cuda_python_utils import CUDA_GRAPH_COMPILE_ERROR_TYPES, cu_call, run_nvrtc, with_conditional_node
+from nemo.core.utils.cuda_python_utils import (
+    CUDA_GRAPH_COMPILE_ERROR_TYPES,
+    create_conditional_node_mempool,
+    cu_call,
+    run_nvrtc,
+    use_conditional_node_mempool,
+    with_conditional_node,
+)
 from nemo.core.utils.optional_libs import CUDA_PYTHON_AVAILABLE, cuda_python_required
 from nemo.utils import logging
+from nemo.utils.gc_utils import disable_gc
 
 if CUDA_PYTHON_AVAILABLE:
     from cuda.bindings import runtime as cudart
@@ -191,6 +199,7 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
 
     separate_graphs: Optional[SeparateGraphsLabelLooping]
     full_graph: Optional[torch.cuda.CUDAGraph]
+    full_graph_mempool: Optional[torch.cuda.MemPool]
     state: Optional[LabelLoopingState]
 
     def __init__(
@@ -268,6 +277,7 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
 
         self.state = None
         self.full_graph = None
+        self.full_graph_mempool = None
         self.separate_graphs = None
 
         self.cuda_graphs_mode = None
@@ -278,6 +288,7 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
         """Reset state to release memory (for CUDA graphs implementations)"""
         self.state = None
         self.full_graph = None
+        self.full_graph_mempool = None
         self.separate_graphs = None
 
     def _get_step_confidence(self, logits: torch.Tensor) -> Optional[torch.Tensor]:
@@ -740,7 +751,9 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
 
         # init or reinit graph
         if self.state is None or self.state.need_reinit(encoder_output):
-            self._graph_reinitialize(encoder_output)
+            # Collecting an unreachable graph or conditional-node pool can invalidate an active capture.
+            with disable_gc():
+                self._graph_reinitialize(encoder_output)
 
         # copy (projected) encoder output and lengths
         self.state.encoder_output_projected[:current_batch_size, :current_max_time, ...].copy_(encoder_output)
@@ -1002,10 +1015,12 @@ class GreedyBatchedRNNTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBas
         stream_for_graph = torch.cuda.Stream(self.state.device)
         stream_for_graph.wait_stream(torch.cuda.default_stream(self.state.device))
         self.full_graph = torch.cuda.CUDAGraph()
+        self.full_graph_mempool = create_conditional_node_mempool(self.state.device)
         with (
             torch.cuda.stream(stream_for_graph),
             torch.inference_mode(),
             torch.cuda.graph(self.full_graph, stream=stream_for_graph, capture_error_mode="thread_local"),
+            use_conditional_node_mempool(self.full_graph_mempool, self.state.device),
         ):
             self._before_outer_loop()
 

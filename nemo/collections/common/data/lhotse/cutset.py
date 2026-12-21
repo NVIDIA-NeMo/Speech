@@ -36,6 +36,7 @@ from lhotse.serialization import load_yaml
 from lhotse.utils import fastcopy
 from omegaconf import DictConfig, ListConfig, OmegaConf
 
+from nemo.collections.common.data.lhotse.indexed_adapters import require_prebuilt_indexes
 from nemo.collections.common.data.lhotse.nemo_adapters import (
     LazyNeMoIterator,
     LazyNeMoTarredIterator,
@@ -67,10 +68,10 @@ def temperature_reweighting(weights: List[Union[float, int]], temperature: float
 
     Args:
         weights: List of dataset weights (can be hours, sample counts, or probabilities).
-                 Values can be any positive float/int, not limited to [0, 1].
+                 Values must be nonnegative, with at least one positive value. Zeros remain disabled.
         temperature: Scaling factor.
                      - 1.0: preserves original weight ratios
-                     - 0.0: equalizes all weights (w^0 = 1)
+                     - 0.0: equalizes positive weights; zero weights remain zero
                      - <1.0: oversamples smaller datasets
                      - >1.0: amplifies weight differences
 
@@ -86,9 +87,13 @@ def temperature_reweighting(weights: List[Union[float, int]], temperature: float
     if len(weights) == 0:
         return []
     weights = np.asarray(weights)
-    if np.any(weights <= 0):
-        raise ValueError(f"All weights must be positive (> 0), got: {weights.tolist()}")
-    weights = weights**temperature
+    positive = weights > 0
+    if np.any(weights < 0) or not np.any(positive):
+        raise ValueError(f"Weights must be nonnegative with at least one positive value, got: {weights.tolist()}")
+    # Keep disabled graph slots addressable for saved packing-buffer origins.
+    # They must remain disabled even when temperature=0 (where 0**0 is 1).
+    weights = np.where(positive, weights, 1) ** temperature
+    weights[~positive] = 0
     return (weights / weights.sum()).tolist()
 
 
@@ -136,6 +141,12 @@ def read_cutset_from_config(config: Union[DictConfig, dict]) -> Tuple[CutSet, bo
     # First, check if the dataset is specified in the new configuration format and use it if possible.
     if not isinstance(config, DictConfig):
         config = DictConfig(config)
+
+    # A stateful loader requires indexed inputs, so an unset ``indexed`` means ``True`` there.
+    # Resolve on a copy so the caller's config stays unset.
+    if config.get("use_stateful_dataloader", False) and config.get("indexed") is None:
+        config = deepcopy(config)
+        config.indexed = True
 
     if config.get("input_cfg") is not None:
         cuts, is_tarred = read_dataset_config(config)
@@ -553,7 +564,7 @@ def read_share_gpt_webdataset_as_conversation(config) -> tuple[CutSet, bool]:
 
 def _resolve_shar_inputs(path: Union[str, Path], only_metadata: bool) -> dict:
     if only_metadata:
-        return dict(fields={"cuts": sorted(Path(path).glob("cuts.*"))})
+        return dict(fields={"cuts": sorted(p for p in Path(path).glob("cuts.*") if p.suffix != ".idx")})
     else:
         return dict(in_dir=path)
 
@@ -701,7 +712,8 @@ def parse_and_combine_datasets(
                     )
                 item[k] = v
                 next_propagate_attrs[k] = v
-            elif k not in item:
+            elif k not in item or (k == "indexed" and item[k] is None):
+                # ``indexed: null`` on an entry means "unset": inherit, like an absent key.
                 item[k] = v
             else:
                 next_propagate_attrs[k] = item[k]
@@ -776,6 +788,8 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
         if config.get("cuts_path") is not None:
             warnings.warn("Note: lhotse.cuts_path will be ignored because lhotse.shar_path was provided.")
         if isinstance(config.shar_path, (str, Path)):
+            if indexed:
+                _require_prebuilt_shar_indexes(_resolve_shar_inputs(config.shar_path, metadata_only), indexes_root)
             cuts = CutSet.from_shar(
                 **_resolve_shar_inputs(config.shar_path, metadata_only),
                 shuffle_shards=True,
@@ -783,6 +797,7 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
                 slice_length=config.get("slice_length", None),
                 indexed=indexed,
                 indexes_root=indexes_root,
+                auto_create_index=False,
             )
             if not metadata_only and not force_finite:
                 cuts = cuts.repeat(preserve_id=True)
@@ -794,6 +809,8 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
             for item in config.shar_path:
                 if isinstance(item, (str, Path)):
                     path = item
+                    if indexed:
+                        _require_prebuilt_shar_indexes(_resolve_shar_inputs(path, metadata_only), indexes_root)
                     cs = CutSet.from_shar(
                         **_resolve_shar_inputs(path, metadata_only),
                         shuffle_shards=True,
@@ -801,6 +818,7 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
                         slice_length=config.get("slice_length", None),
                         indexed=indexed,
                         indexes_root=indexes_root,
+                        auto_create_index=False,
                     )
                     weight = len(cs)
                 else:
@@ -811,6 +829,8 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
                         f"We got: '{item}'"
                     )
                     path, weight = item
+                    if indexed:
+                        _require_prebuilt_shar_indexes(_resolve_shar_inputs(path, metadata_only), indexes_root)
                     cs = CutSet.from_shar(
                         **_resolve_shar_inputs(path, metadata_only),
                         shuffle_shards=True,
@@ -818,6 +838,7 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
                         slice_length=config.get("slice_length", None),
                         indexed=indexed,
                         indexes_root=indexes_root,
+                        auto_create_index=False,
                     )
                 cutsets.append(cs)
                 weights.append(weight)
@@ -837,6 +858,8 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
             )
             if metadata_only:
                 fields = {"cuts": fields["cuts"]}
+            if indexed:
+                _require_prebuilt_shar_indexes({"fields": fields}, indexes_root)
             cuts = CutSet.from_shar(
                 fields=fields,
                 shuffle_shards=True,
@@ -844,6 +867,7 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
                 slice_length=config.get("slice_length", None),
                 indexed=indexed,
                 indexes_root=indexes_root,
+                auto_create_index=False,
             )
             if not metadata_only and not force_finite:
                 cuts = cuts.repeat(preserve_id=True)
@@ -860,6 +884,9 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
 
         indexes_root = config.get("indexes_root", None)
         from_file_kwargs = {"indexed": config.get("indexed", None)}
+        # Lhotse reads indexed when indexed=None and an index path is given.
+        if from_file_kwargs["indexed"] or (from_file_kwargs["indexed"] is None and indexes_root is not None):
+            require_prebuilt_indexes([path], indexes_root)
         if indexes_root is not None:
             from_file_kwargs["index_path"] = index_file_path(path, indexes_root)
         cuts = CutSet.from_file(path, **from_file_kwargs).map(partial(resolve_relative_paths, manifest_path=path))
@@ -880,6 +907,8 @@ def read_parquet_manifest(config: DictConfig) -> tuple[CutSet, bool]:
     - sampling_rate: default sampling rate if not present (default: 16000)
     - shuffle: whether to shuffle shards (default: False)
     - shard_seed: seed for shuffling (default: "trng")
+    - fault_tolerant_audio_loading: True (default) skips rows whose audio fails to decode; False raises.
+      Malformed rows always raise.
     """
     # 1. Get the path(s)
     paths = config.manifest_filepath
@@ -910,6 +939,7 @@ def read_parquet_manifest(config: DictConfig) -> tuple[CutSet, bool]:
             lang_field=lang_field,
             sampling_rate=sampling_rate,
             indexed=indexed,
+            fault_tolerant_audio_loading=config.get("fault_tolerant_audio_loading", True),
         )
         iterators.append(adapter)
 
@@ -1180,6 +1210,11 @@ def read_lhotse_magpietts_data_as_s2s_duplex(config) -> Tuple[CutSet, bool]:
         config: Dictionary containing parser options:
             - add_extra_end_silence (bool): Whether to add extra silence at the end.
             - extra_end_silence_range (List[float]): Range of extra silence duration.
+            - extra_end_silence_seed (int, optional): When set, the extra silence duration is drawn from an RNG
+              seeded with ``(extra_end_silence_seed, cut.id)``, so it is a pure function of the cut and is
+              reproduced exactly after resuming a ``StatefulDataLoader`` checkpoint (a given cut then gets the
+              same extra silence in every epoch). Set it for exact resume. When omitted (default), the duration
+              is drawn from the global ``random`` module as before, which is not restored on resume.
             - max_cer (float): Maximum allowed character error rate.
             - min_context_speaker_similarity (float): Minimum similarity score.
             - target_speaker (str, optional): Target speaker filter.
@@ -1192,6 +1227,7 @@ def read_lhotse_magpietts_data_as_s2s_duplex(config) -> Tuple[CutSet, bool]:
 
     add_extra_end_sil = config.get("add_extra_end_silence", False)
     extra_end_silence_range = config.get("extra_end_silence_range", [0.5, 6.0])
+    extra_end_silence_seed = config.get("extra_end_silence_seed")
     sample_rate = config.get("sample_rate", 22050)
 
     max_cer = config.get("max_cer", 0.03)
@@ -1248,7 +1284,10 @@ def read_lhotse_magpietts_data_as_s2s_duplex(config) -> Tuple[CutSet, bool]:
 
         # Optionally add extra silence
         if add_extra_end_sil:
-            sil_duration = random.uniform(*extra_end_silence_range)
+            silence_rng = (
+                random if extra_end_silence_seed is None else random.Random(f"{extra_end_silence_seed}:{cut.id}")
+            )
+            sil_duration = silence_rng.uniform(*extra_end_silence_range)
             cut_target = cut_target.pad(duration=total_duration + sil_duration, direction="right")
             cut_source = cut_source.pad(duration=total_duration + sil_duration, direction="right")
             cut_source = cut_source.to_mono().move_to_memory(audio_format='wav')
@@ -1280,6 +1319,7 @@ def read_lhotse_magpietts_data_as_s2s_duplex(config) -> Tuple[CutSet, bool]:
         return (
             len(cut.supervisions) == 0
             or not cut.supervisions[0].has_custom("context_speaker_similarity")
+            or cut.supervisions[0].context_speaker_similarity is None
             or cut.supervisions[0].context_speaker_similarity >= min_context_speaker_similarity
         )
 
@@ -1921,13 +1961,22 @@ def mux(
 ) -> CutSet:
     """
     Helper function to call the right multiplexing method flavour in lhotse.
-    The result is always an infinitely iterable ``CutSet``, but depending on whether ``max_open_streams`` is set,
-    it will select a more appropriate multiplexing strategy.
+    Unless ``force_finite`` is set, the result is infinitely iterable. ``max_open_streams`` selects
+    the multiplexing strategy. Finite mixtures omit disabled sources so iteration stops after all
+    positive-weight sources are exhausted; infinite mixtures retain source slots for graph restoration.
     """
     if max_open_streams is not None:
         assert not force_finite, "max_open_streams and metadata_only/force_finite options are not compatible"
         cuts = CutSet.infinite_mux(*cutsets, weights=weights, seed=seed, max_open_streams=max_open_streams)
     else:
+        if force_finite and weights is not None:
+            # Lhotse's finite mux otherwise keeps disabled sources active after
+            # all positive-weight sources end, then samples an all-zero mixture.
+            enabled = [(cs, weight) for cs, weight in zip(cutsets, weights) if weight > 0]
+            if not enabled:
+                raise ValueError("Finite mixtures require at least one positive weight.")
+            cutsets, weights = zip(*enabled)
+            weights = list(weights)
         if not force_finite:
             cutsets = [cs.repeat(preserve_id=True) for cs in cutsets]
         if len(cutsets) == 1:
@@ -1938,7 +1987,12 @@ def mux(
     return cuts
 
 
-def guess_parse_cutset(inp: Union[str, dict, omegaconf.DictConfig]) -> CutSet:
+def guess_parse_cutset(
+    inp: Union[str, dict, omegaconf.DictConfig],
+    shard_seed: Union[int, str, None] = None,
+    force_finite: bool = False,
+    use_stateful_dataloader: bool = False,
+) -> CutSet:
     """
     Utility function that supports opening a CutSet from:
     * a string path to YAML input spec (see :func:`read_dataset_config` for details)
@@ -1948,12 +2002,26 @@ def guess_parse_cutset(inp: Union[str, dict, omegaconf.DictConfig]) -> CutSet:
         :class:`nemo.collections.common.data.lhotse.dataloader.LhotseDataLoadingConfig`
 
     It's intended to be used in a generic context where we are not sure which way the user will specify the inputs.
+
+    ``shard_seed``, when given, is used for shard shuffling unless ``inp`` sets its own ``shard_seed``
+    (the default is ``"trng"``, which makes the shard order differ between runs).
+
+    ``force_finite=True`` reads the inputs once instead of repeating them indefinitely, whatever ``inp`` sets.
+
+    ``use_stateful_dataloader=True`` makes an unset ``indexed`` mean ``True``, as in the main data config.
     """
     from nemo.collections.common.data.lhotse.dataloader import make_structured_with_schema_warnings
 
     if isinstance(inp, (dict, omegaconf.DictConfig)):
         try:
-            config = make_structured_with_schema_warnings(OmegaConf.from_dotlist([f"{k}={v}" for k, v in inp.items()]))
+            dotlist = [f"{k}={v}" for k, v in inp.items()]
+            if shard_seed is not None and "shard_seed" not in inp:
+                dotlist.append(f"shard_seed={shard_seed}")
+            config = make_structured_with_schema_warnings(OmegaConf.from_dotlist(dotlist))
+            if force_finite:
+                config.force_finite = True
+            if use_stateful_dataloader:
+                config.use_stateful_dataloader = True
             cuts, _ = read_cutset_from_config(config)
             return cuts
         except Exception as e:
@@ -1970,6 +2038,12 @@ def guess_parse_cutset(inp: Union[str, dict, omegaconf.DictConfig]) -> CutSet:
         else:
             # Assume anything else is a NeMo non-tarred manifest
             config = make_structured_with_schema_warnings(OmegaConf.from_dotlist([f"manifest_filepath={inp}"]))
+        if shard_seed is not None:
+            config.shard_seed = shard_seed
+        if force_finite:
+            config.force_finite = True
+        if use_stateful_dataloader:
+            config.use_stateful_dataloader = True
         cuts, _ = read_cutset_from_config(config)
         return cuts
     else:
@@ -2095,3 +2169,20 @@ def read_nemo_tarred_to_duplex(config) -> tuple[CutSet, bool]:
     cuts = cuts.map(convert_fn)
 
     return cuts, is_tarred
+
+
+def _require_prebuilt_shar_indexes(shar_inputs: dict, indexes_root) -> None:
+    """Raise :class:`MissingIndexError` listing every missing ``.idx`` of a local Shar input.
+
+    Shard files are found like ``build_indexes.py`` finds them. Remote directories are skipped here; Lhotse
+    rejects their missing indexes because NeMo passes ``auto_create_index=False``.
+    """
+    if (fields := shar_inputs.get("fields")) is not None:
+        files = [str(p) for paths in fields.values() for p in paths]
+    else:
+        in_dir = str(shar_inputs["in_dir"])
+        if "://" in in_dir or not Path(in_dir).is_dir():
+            return
+        files = [str(p) for p in sorted(Path(in_dir).iterdir()) if p.suffix in (".jsonl", ".tar")]
+    files = [f for f in files if f.endswith((".jsonl", ".tar"))]
+    require_prebuilt_indexes(files, indexes_root)

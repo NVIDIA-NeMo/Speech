@@ -12,33 +12,58 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import itertools
+import random
+import tracemalloc
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
-from lhotse import CutSet
+from lhotse import CutSet, SupervisionSegment
 from lhotse.dataset import DynamicBucketingSampler, DynamicCutSampler
 from lhotse.dataset.iterable_dataset import IdentityDataset, IterableDatasetWrapper
 from lhotse.indexing import create_jsonl_index
 from lhotse.lazy import LazyIndexedManifestIterator
 from lhotse.testing.dummies import dummy_cut
+from lhotse.utils import fastcopy
 from omegaconf import OmegaConf
 
 from nemo.collections.common.data.lhotse.audio_token_estimator import AudioTokenEstimator
 from nemo.collections.common.data.lhotse.dataloader import (
     _auto_detect_bucketing_and_validate_batch_size,
+    get_lhotse_dataloader_from_config,
     get_lhotse_sampler_from_config,
     make_structured_with_schema_warnings,
+    tokenize_with_prompt,
 )
 from nemo.collections.common.data.lhotse.packed_sequence_sampler import (
     PackedSequenceDynamicBucketingSampler,
     PackedSequenceDynamicCutSampler,
+    _fit_output_cap,
     _select_best_fit_indices,
 )
-from nemo.collections.common.data.lhotse.sampling import MultimodalSamplingConstraint
+from nemo.collections.common.data.lhotse.sampling import MultimodalSamplingConstraint, PackedTokenConstraint
+from nemo.collections.common.tokenizers.sentencepiece_tokenizer import SentencePieceTokenizer, create_spt_model
 
 
 def _make_cuts(durations=(7.0, 4.0, 6.0, 3.0)):
     return CutSet.from_cuts(dummy_cut(index, duration=duration) for index, duration in enumerate(durations))
+
+
+def _make_cuts_with_tokens(durations, token_counts):
+    """Cuts whose single supervision carries ``token_counts[i]`` tokens in its ``tokens`` custom field."""
+    cuts = []
+    for index, (duration, count) in enumerate(zip(durations, token_counts)):
+        cut = dummy_cut(index, duration=duration)
+        supervision = SupervisionSegment(
+            id=f"sup-{index}",
+            recording_id=cut.recording_id,
+            start=0.0,
+            duration=duration,
+            custom={"tokens": list(range(count))},
+        )
+        cuts.append(fastcopy(cut, supervisions=[supervision]))
+    return CutSet.from_cuts(cuts)
 
 
 def _make_sampler(
@@ -47,6 +72,7 @@ def _make_sampler(
     batch_size=None,
     quadratic_factor=None,
     packing_buffer_size=4,
+    batch_output_tokens=None,
 ):
     return PackedSequenceDynamicCutSampler(
         *cuts,
@@ -65,6 +91,7 @@ def _make_sampler(
             ),
             batch_size=batch_size,
             batch_tokens=batch_tokens,
+            batch_output_tokens=batch_output_tokens,
             quadratic_factor=quadratic_factor,
             measure_total_length=False,
             use_packed_sequence_sampling=True,
@@ -90,6 +117,7 @@ def _make_bucketed_sampler(
     duration_bins=(100,),
     bucket_batch_size=None,
     concurrent=False,
+    batch_output_tokens=None,
 ):
     return PackedSequenceDynamicBucketingSampler(
         *cuts,
@@ -108,6 +136,7 @@ def _make_bucketed_sampler(
             ),
             batch_size=batch_size,
             batch_tokens=batch_tokens,
+            batch_output_tokens=batch_output_tokens,
             quadratic_factor=quadratic_factor,
             measure_total_length=False,
             use_packed_sequence_sampling=True,
@@ -188,6 +217,37 @@ def test_packed_sequence_config_flag_selects_exact_sampler(tmp_path, packed, sam
     assert sampler.shuffle is not packed
 
 
+def test_packing_buffer_size_defaults_to_1024_when_unset(tmp_path):
+    cuts_path = tmp_path / "cuts.jsonl"
+    _make_cuts().to_file(cuts_path)
+    config = make_structured_with_schema_warnings(
+        OmegaConf.create(
+            {
+                "cuts_path": str(cuts_path),
+                "force_finite": True,
+                "num_workers": 0,
+                "use_multimodal_sampling": True,
+                "pretokenize": False,
+                "batch_tokens": 10,
+                "token_equivalent_duration": 1.0,
+                "audio_token_estimator": {
+                    "preprocessor": {"n_fft": 16000, "hop_length": 16000, "stft_pad_amount": 8000},
+                    "subsampling": [],
+                },
+                "use_packed_sequence_sampling": True,
+                "measure_total_length": False,
+                "seed": 0,
+                "shard_seed": 0,
+            }
+        )
+    )
+
+    sampler, _ = get_lhotse_sampler_from_config(config, global_rank=0, world_size=1, tokenizer=object())
+
+    assert type(sampler) is PackedSequenceDynamicCutSampler
+    assert sampler.packing_buffer_size == 1024
+
+
 def test_packing_buffer_legacy_alias_accepts_structured_input():
     legacy_config = OmegaConf.create({"shuffle_buffer_size": 7})
     OmegaConf.set_struct(legacy_config, True)
@@ -258,6 +318,61 @@ def test_best_fit_subset_is_exact_and_prefers_earlier_candidates():
     assert _select_best_fit_indices([5, 3, 2], capacity=5) == [0]
     assert _select_best_fit_indices([4, 3, 2], capacity=5) == [1, 2]
     assert _select_best_fit_indices([3, 2, 2], capacity=4, max_items=1) == [0]
+
+
+def _best_fit_by_enumeration(lengths, capacity, max_items=None):
+    """The best-fit rule over all subsets: the largest total, then later items left out first."""
+    largest_size = len(lengths) if max_items is None else min(max_items, len(lengths))
+    subsets = [
+        subset
+        for size in range(largest_size + 1)
+        for subset in itertools.combinations(range(len(lengths)), size)
+        if sum(lengths[index] for index in subset) <= capacity
+    ]
+
+    def total(subset):
+        return sum(lengths[index] for index in subset)
+
+    def lateness(subset):
+        return sum(1 << index for index in subset)
+
+    if max_items is not None and max_items < len(lengths):
+        # An item limit below the number of items prefers fewer items before earlier ones.
+        return list(min(subsets, key=lambda subset: (-total(subset), len(subset), lateness(subset))))
+    return list(min(subsets, key=lambda subset: (-total(subset), lateness(subset))))
+
+
+def test_best_fit_subset_matches_enumeration():
+    rng = random.Random(0)
+    for _ in range(300):
+        lengths = [rng.randint(0, 12) * rng.choice((1, 1, 160)) for _ in range(rng.randint(0, 9))]
+        capacity = rng.choice((0, rng.randint(0, 40), rng.randint(0, 4000), sum(lengths) + 1))
+        for max_items in (None, 0, 1, 2, len(lengths)):
+            expected = _best_fit_by_enumeration(lengths, capacity, max_items)
+            assert _select_best_fit_indices(lengths, capacity, max_items=max_items) == expected
+    # No prefix of these items reaches a total near the capacity with few items left out.
+    lengths = [10] + [7] * 12
+    assert _select_best_fit_indices(lengths, capacity=55) == _best_fit_by_enumeration(lengths, capacity=55)
+
+
+@pytest.mark.parametrize("grid, capacity", [(1, 8_000_000), (160, 8_000_037)], ids=["samples", "10ms-grid"])
+def test_best_fit_subset_memory_stays_small_for_sample_budgets(grid, capacity):
+    # 64 utterances of 0.1 to 40 s at 16 kHz, 500 s of audio per batch.
+    rng = random.Random(0)
+    lengths = [rng.randint(1_600 // grid, 640_000 // grid) * grid for _ in range(64)]
+
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    tracemalloc.reset_peak()
+    before = tracemalloc.get_traced_memory()[0]
+    selected = _select_best_fit_indices(lengths, capacity)
+    peak = tracemalloc.get_traced_memory()[1] - before
+    if not was_tracing:
+        tracemalloc.stop()
+
+    assert sum(lengths[index] for index in selected) == capacity - capacity % grid
+    assert peak < 16 * 2**20
 
 
 def test_packed_fixed_bucket_config_selects_packed_sampler_and_preserves_caps(tmp_path):
@@ -573,50 +688,34 @@ def test_bucketed_packed_sampler_indexed_resume_preserves_arbitrary_queue_remova
     assert actual_remaining == expected_remaining == [["dummy-mono-cut-0001", "dummy-mono-cut-0002"]]
 
 
-def test_bucketed_packed_sampler_indexed_concurrent_resume_restarts_and_cleans_producer(
-    tmp_path,
-):
+def test_bucketed_packed_sampler_indexed_input_disables_concurrency_and_resumes_exactly(tmp_path):
     cuts_path = tmp_path / "cuts.jsonl"
     _make_cuts((5.0,) * 20).to_file(cuts_path)
     create_jsonl_index(cuts_path)
 
-    def make_source():
-        return CutSet(LazyIndexedManifestIterator(cuts_path))
+    def make_sampler():
+        return _make_bucketed_sampler(
+            CutSet(LazyIndexedManifestIterator(cuts_path)),
+            buffer_size=8,
+            packing_buffer_size=4,
+            concurrent=True,
+        )
 
-    sampler = _make_bucketed_sampler(
-        make_source(),
-        buffer_size=8,
-        packing_buffer_size=4,
-        concurrent=True,
-    )
+    sampler = make_sampler()
+    # Lhotse turns concurrent bucketing off for checkpointable (indexed) inputs.
+    assert not sampler.concurrent
     iterator = iter(sampler)
     next(iterator)
-
-    original_bucketer = sampler._bucketer
-    assert original_bucketer._producer_thread is not None
-    assert original_bucketer._producer_thread.is_alive()
+    assert sampler._bucketer._producer_thread is None
     state = sampler.state_dict()
-    assert original_bucketer._producer_thread is not None
-    assert original_bucketer._producer_thread.is_alive() or original_bucketer._source_exhausted
     expected_remaining = _batch_ids(_drain(iterator))
 
-    resumed = _make_bucketed_sampler(
-        make_source(),
-        buffer_size=8,
-        packing_buffer_size=4,
-        concurrent=True,
-    )
+    resumed = make_sampler()
     resumed.load_state_dict(deepcopy(state))
-    resumed_iterator = iter(resumed)
-    first_resumed_batch = next(resumed_iterator)
-
-    restored_bucketer = resumed._bucketer
-    assert restored_bucketer._producer_thread is not None
-    assert restored_bucketer._producer_thread.is_alive() or restored_bucketer._source_exhausted
-    actual_remaining = _batch_ids([first_resumed_batch, *_drain(resumed_iterator)])
+    actual_remaining = _batch_ids(_drain(iter(resumed)))
 
     assert actual_remaining == expected_remaining
-    assert restored_bucketer._producer_thread is None
+    assert resumed._bucketer._producer_thread is None
 
 
 def test_packed_sequence_sampler_backfills_and_enforces_exact_token_cap(tmp_path):
@@ -631,6 +730,210 @@ def test_packed_sequence_sampler_backfills_and_enforces_exact_token_cap(tmp_path
     ]
     assert [sum(cut.num_tokens for cut in batch) for batch in batches] == [10, 10]
     assert all(sum(cut.num_tokens for cut in batch) <= 10 for batch in batches)
+
+
+def test_packed_sequence_sampler_enforces_output_token_cap(tmp_path):
+    cuts_path = tmp_path / "cuts.jsonl"
+    _make_cuts_with_tokens((7.0, 4.0, 6.0, 3.0), (8, 2, 2, 2)).to_file(cuts_path)
+
+    # the best fit on the audio budget pairs the anchor with the last cut, which the output cap forbids
+    batches = list(_make_sampler(CutSet.from_jsonl_lazy(cuts_path), batch_output_tokens=9))
+    assert _batch_ids(batches) == [
+        ["dummy-mono-cut-0000"],
+        ["dummy-mono-cut-0001", "dummy-mono-cut-0002"],
+        ["dummy-mono-cut-0003"],
+    ]
+    assert all(sum(cut.num_output_tokens for cut in batch) <= 9 for batch in batches)
+    assert all(sum(cut.num_tokens for cut in batch) <= 10 for batch in batches)
+
+    without_cap = list(_make_sampler(CutSet.from_jsonl_lazy(cuts_path)))
+    assert _batch_ids(without_cap)[0] == ["dummy-mono-cut-0000", "dummy-mono-cut-0003"]
+
+
+def test_packed_sequence_sampler_backfills_within_output_cap(tmp_path):
+    cuts_path = tmp_path / "cuts.jsonl"
+    _make_cuts_with_tokens((5.0, 5.0, 3.0, 2.0), (6, 6, 1, 1)).to_file(cuts_path)
+
+    batches = list(_make_sampler(CutSet.from_jsonl_lazy(cuts_path), batch_output_tokens=8))
+
+    # the exact fit [0, 1] has 12 output tokens; cut 1 is dropped and the two small cuts fill both budgets exactly
+    assert _batch_ids(batches) == [
+        ["dummy-mono-cut-0000", "dummy-mono-cut-0002", "dummy-mono-cut-0003"],
+        ["dummy-mono-cut-0001"],
+    ]
+    assert [sum(cut.num_tokens for cut in batch) for batch in batches] == [10, 5]
+    assert [sum(cut.num_output_tokens for cut in batch) for batch in batches] == [8, 6]
+
+
+def test_bucketed_packed_sampler_enforces_output_token_cap(tmp_path):
+    cuts_path = tmp_path / "cuts.jsonl"
+    _make_cuts_with_tokens((7.0, 4.0, 6.0, 3.0), (8, 2, 2, 2)).to_file(cuts_path)
+
+    batches = _drain(iter(_make_bucketed_sampler(CutSet.from_jsonl_lazy(cuts_path), batch_output_tokens=9)))
+
+    assert _batch_ids(batches) == [
+        ["dummy-mono-cut-0000"],
+        ["dummy-mono-cut-0001", "dummy-mono-cut-0002"],
+        ["dummy-mono-cut-0003"],
+    ]
+
+
+def test_packed_sequence_sampler_rejects_single_example_over_output_cap(tmp_path):
+    cuts_path = tmp_path / "cuts.jsonl"
+    _make_cuts_with_tokens((4.0, 4.0), (12, 2)).to_file(cuts_path)
+
+    with pytest.raises(ValueError, match="output tokens.*exceed batch_output_tokens=10"):
+        list(_make_sampler(CutSet.from_jsonl_lazy(cuts_path), batch_output_tokens=10))
+
+
+def test_fit_output_cap_drops_largest_then_backfills():
+    # the anchor at index 0 leaves 10 budget and 8 output tokens for the tail
+    budgets, outputs = [4, 5, 5, 3, 2], [2, 6, 6, 1, 1]
+    caps = dict(batch_tokens=14, output_cap=10)
+    # the later of two equally large outputs is dropped, then the small candidates fill both budgets
+    assert _fit_output_cap([0, 1], budgets, outputs, max_items=None, **caps) == [0, 2, 3]
+    assert _fit_output_cap([0, 1], budgets, outputs, max_items=2, **caps) == [0, 2]
+    assert _fit_output_cap([0], [4, 5, 3], [2, 4, 4], batch_tokens=14, output_cap=22, max_items=None) == [0, 1]
+    with pytest.raises(ValueError, match="exceed batch_output_tokens=5"):
+        _fit_output_cap([], [4], [6], batch_tokens=14, output_cap=5, max_items=None)
+
+
+def test_packed_token_constraint_tracks_output_tokens():
+    constraint = PackedTokenConstraint(batch_tokens=100, batch_output_tokens=10)
+    example = SimpleNamespace(num_tokens=5, num_output_tokens=6)
+    constraint.add(example)
+    assert not constraint.exceeded() and constraint.close_to_exceeding()
+    constraint.add(example)
+    assert constraint.exceeded()
+    constraint.reset()
+    assert constraint.current_output == 0 and not constraint.exceeded()
+    with pytest.raises(ValueError, match="batch_output_tokens"):
+        PackedTokenConstraint(batch_tokens=100, batch_output_tokens=0)
+    with pytest.raises(ValueError, match="requires use_packed_sequence_sampling"):
+        MultimodalSamplingConstraint(token_equivalent_duration=1.0, batch_tokens=10, batch_output_tokens=5)
+
+
+def test_packed_sequence_config_accepts_output_token_cap(tmp_path):
+    cuts_path = tmp_path / "cuts.jsonl"
+    _make_cuts().to_file(cuts_path)
+    config = make_structured_with_schema_warnings(
+        OmegaConf.create(
+            {
+                "cuts_path": str(cuts_path),
+                "force_finite": True,
+                "shuffle": False,
+                "num_workers": 0,
+                "use_multimodal_sampling": True,
+                "pretokenize": False,
+                "batch_tokens": 10,
+                "batch_output_tokens": 20,
+                "token_equivalent_duration": 1.0,
+                "audio_token_estimator": {
+                    "preprocessor": {"n_fft": 16000, "hop_length": 16000, "stft_pad_amount": 8000},
+                    "subsampling": [],
+                },
+                "use_packed_sequence_sampling": True,
+                "measure_total_length": False,
+                "seed": 0,
+                "shard_seed": 0,
+            }
+        )
+    )
+
+    sampler, _ = get_lhotse_sampler_from_config(config, global_rank=0, world_size=1, tokenizer=object())
+
+    assert sampler.constraint.batch_output_tokens == 20
+    assert sampler.constraint._internal.batch_output_tokens == 20
+
+
+def _make_cuts_with_text(durations, texts):
+    """Cuts whose single supervision carries ``texts[i]``, for tokenization with a prompt format."""
+    cuts = []
+    for index, (duration, text) in enumerate(zip(durations, texts)):
+        cut = dummy_cut(index, duration=duration)
+        supervision = SupervisionSegment(
+            id=f"sup-{index}", recording_id=cut.recording_id, start=0.0, duration=duration, text=text
+        )
+        cuts.append(fastcopy(cut, supervisions=[supervision]))
+    return CutSet.from_cuts(cuts)
+
+
+@pytest.fixture(scope="module")
+def plain_tokenizer(tmp_path_factory):
+    tmpdir = tmp_path_factory.mktemp("packed_sampler_tokenizer")
+    text_path = tmpdir / "text.txt"
+    text_path.write_text("a short answer\na much longer answer with many more words in it\n" * 4)
+    create_spt_model(
+        str(text_path),
+        vocab_size=64,
+        sample_size=-1,
+        do_lower_case=False,
+        output_dir=str(tmpdir),
+        remove_extra_whitespaces=True,
+        bos=True,
+        eos=True,
+    )
+    return SentencePieceTokenizer(str(tmpdir / "tokenizer.model"))
+
+
+def _prompted_packed_config(cuts_path, *, batch_output_tokens, bucketing):
+    options = {
+        "cuts_path": str(cuts_path),
+        "force_finite": True,
+        "shuffle": False,
+        "num_workers": 0,
+        "use_multimodal_sampling": True,
+        "pretokenize": True,
+        "prompt_format": "plain",
+        "batch_tokens": 10,
+        "batch_output_tokens": batch_output_tokens,
+        "token_equivalent_duration": 1.0,
+        "audio_token_estimator": {
+            "preprocessor": {"n_fft": 16000, "hop_length": 16000, "stft_pad_amount": 8000},
+            "subsampling": [],
+        },
+        "use_packed_sequence_sampling": True,
+        "measure_total_length": False,
+        "seed": 0,
+        "shard_seed": 0,
+    }
+    if bucketing:
+        options.update(
+            {"use_bucketing": True, "num_buckets": 2, "bucket_duration_bins": [100], "concurrent_bucketing": False}
+        )
+    return make_structured_with_schema_warnings(OmegaConf.create(options))
+
+
+@pytest.mark.parametrize("bucketing", [False, True])
+def test_output_token_cap_counts_prompted_answer_tokens(tmp_path, plain_tokenizer, bucketing):
+    durations = (7.0, 4.0, 6.0, 3.0)
+    long_answer = "a much longer answer with many more words in it " * 3
+    texts = (long_answer, "a short answer", "a short answer", long_answer)
+    cuts_path = tmp_path / "cuts.jsonl"
+    _make_cuts_with_text(durations, texts).to_file(cuts_path)
+    # the answer lengths the prompt formatter produces: the cuts the audio budget would pair (0 and 3) exceed the cap
+    answer_lengths = [
+        len(tokenize_with_prompt(cut, plain_tokenizer, "plain").answer_ids)
+        for cut in _make_cuts_with_text(durations, texts)
+    ]
+    cap = answer_lengths[0] + answer_lengths[3] - 1
+    assert answer_lengths[1] + answer_lengths[2] <= cap
+
+    config = _prompted_packed_config(cuts_path, batch_output_tokens=cap, bucketing=bucketing)
+    sampler, _ = get_lhotse_sampler_from_config(config, global_rank=0, world_size=1, tokenizer=plain_tokenizer)
+    batches = _drain(iter(sampler))
+
+    assert sorted(cut.id for batch in batches for cut in batch) == sorted(f"dummy-mono-cut-{i:04d}" for i in range(4))
+    assert all(sum(len(cut.answer_ids) for cut in batch) <= cap for batch in batches)
+    assert all(sum(cut.num_tokens for cut in batch) <= 10 for batch in batches)
+    assert not any({"dummy-mono-cut-0000", "dummy-mono-cut-0003"} <= set(cut.id for cut in batch) for batch in batches)
+
+
+def test_output_token_cap_rejects_untokenized_cuts(tmp_path):
+    cuts_path = tmp_path / "cuts.jsonl"
+    _make_cuts().to_file(cuts_path)
+    with pytest.raises(ValueError, match="batch_output_tokens needs tokenized examples"):
+        list(_make_sampler(CutSet.from_jsonl_lazy(cuts_path), batch_output_tokens=9))
 
 
 def test_packed_sequence_sampler_squeezes_around_large_next_candidate(tmp_path):
@@ -755,30 +1058,20 @@ def test_packed_sequence_config_accepts_batch_size_cap(tmp_path):
     assert all(len(batch) <= 2 for batch in sampler)
 
 
-@pytest.mark.parametrize("indexed", [False, True])
-def test_packed_sequence_sampler_resume_preserves_packing_buffer(tmp_path, indexed):
+def test_packed_sequence_sampler_resume_preserves_packing_buffer(tmp_path):
     cuts_path = tmp_path / "cuts.jsonl"
     _make_cuts().to_file(cuts_path)
-    if indexed:
-        create_jsonl_index(cuts_path)
+    create_jsonl_index(cuts_path)
 
-        def make_source():
-            return CutSet(LazyIndexedManifestIterator(cuts_path))
-
-    else:
-
-        def make_source():
-            return CutSet.from_jsonl_lazy(cuts_path)
+    def make_source():
+        return CutSet(LazyIndexedManifestIterator(cuts_path))
 
     sampler = _make_sampler(make_source())
     iterator = iter(sampler)
     assert _batch_ids([next(iterator)]) == [["dummy-mono-cut-0000", "dummy-mono-cut-0003"]]
     state = sampler.state_dict()
     assert state["packing_buffer_size"] == 4
-    if indexed:
-        assert state["packing_buffer_tokens"] == [(1,), (2,)]
-    else:
-        assert state["packing_buffer_tokens"] is None
+    assert state["packing_buffer_tokens"] == [(1,), (2,)]
     expected_remaining = _batch_ids(_drain(iterator))
 
     resumed = _make_sampler(make_source(), packing_buffer_size=1)
@@ -787,6 +1080,44 @@ def test_packed_sequence_sampler_resume_preserves_packing_buffer(tmp_path, index
 
     assert resumed.packing_buffer_size == 4
     assert actual_remaining == expected_remaining == [["dummy-mono-cut-0001", "dummy-mono-cut-0002"]]
+
+
+def test_packed_sequence_sampler_streaming_input_cannot_be_checkpointed(tmp_path):
+    cuts_path = tmp_path / "cuts.jsonl"
+    _make_cuts().to_file(cuts_path)
+    sampler = _make_sampler(CutSet.from_jsonl_lazy(cuts_path))
+    next(iter(sampler))
+    with pytest.raises(RuntimeError, match="checkpointing requires indexed lazy inputs"):
+        sampler.state_dict()
+
+
+@pytest.mark.parametrize("make_sampler", [_make_sampler, _make_bucketed_sampler], ids=["packed", "bucketed"])
+def test_indexed_packed_sampler_pending_roundtrip_and_next_epoch(tmp_path, make_sampler):
+    cuts_path = tmp_path / "cuts.jsonl"
+    _make_cuts((7.0, 4.0, 6.0, 3.0) * 20).to_file(cuts_path)
+    create_jsonl_index(cuts_path)
+
+    def make():
+        return make_sampler(CutSet(LazyIndexedManifestIterator(cuts_path)), packing_buffer_size=8)
+
+    original = make()
+    iterator = iter(original)
+    prefix = _batch_ids([next(iterator) for _ in range(3)])
+    checkpoint = deepcopy(original.state_dict())
+    expected = _batch_ids(_drain(iterator))
+    assert prefix and expected
+
+    # A loaded state saved again before its first batch keeps the pending continuation.
+    pending = make()
+    pending.load_state_dict(deepcopy(checkpoint))
+    checkpoint_again = deepcopy(pending.state_dict())
+    resumed = make()
+    resumed.load_state_dict(checkpoint_again)
+    assert _batch_ids(_drain(iter(resumed))) == expected
+
+    original.set_epoch(1)
+    resumed.set_epoch(1)
+    assert _batch_ids(_drain(iter(resumed))) == _batch_ids(_drain(iter(original)))
 
 
 def test_packed_sequence_sampler_indexed_state_contains_only_origin_tokens(tmp_path):
@@ -895,3 +1226,23 @@ def test_packed_sequence_sampler_rejects_single_example_over_budget():
 def test_packed_sequence_sampler_rejects_invalid_buffer_size():
     with pytest.raises(ValueError, match="positive packing-buffer size"):
         _make_sampler(_make_cuts(), packing_buffer_size=0)
+
+
+@pytest.mark.parametrize("use_bucketing", [False, True])
+def test_stateful_streaming_inputs_rejected_before_worker_start(tmp_path, use_bucketing):
+    cuts_path = tmp_path / "cuts.jsonl"
+    _make_cuts().to_file(cuts_path)
+    config = {
+        "cuts_path": str(cuts_path),
+        "batch_size": 2,
+        "use_bucketing": use_bucketing,
+        "bucket_duration_bins": [5.0] if use_bucketing else None,
+        "num_buckets": 2,
+        "indexed": False,
+        "use_stateful_dataloader": True,
+        "num_workers": 0,
+        "shard_seed": 0,
+        "seed": 0,
+    }
+    with pytest.raises(ValueError, match="use_stateful_dataloader.*indexed"):
+        get_lhotse_dataloader_from_config(config, global_rank=0, world_size=1, dataset=IdentityDataset())

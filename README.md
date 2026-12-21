@@ -12,12 +12,18 @@ weight checkpoints and demos!
 
 ## Updates
 
-> NeMo Speech 3.0 is now available as [release v3.0.0](https://github.com/NVIDIA-NeMo/Speech/releases/tag/v3.0.0)
-> and in the [26.07.00 NeMo Speech NGC container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-speech?version=26.07.00).
+> NeMo Speech 3.1.0 is now available as [release v3.1.0](https://github.com/NVIDIA-NeMo/Speech/releases/tag/v3.1.0)
+> and in the [26.11 NeMo Speech NGC container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-speech?version=26.11).
 > The final NeMo release before the repository split was
 > [v2.7.3](https://github.com/NVIDIA-NeMo/Speech/releases/tag/v2.7.3), available in the
 > [26.04 NeMo NGC container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo?version=26.04).
 
+- 2026-10: [Nemotron 3.5 Transcribe](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B)
+    is now available: an open-weight, offline speech LLM for 40 languages and recordings up to one hour.
+    Control transcription with instructions and vocabulary context, request speaker-attributed transcripts with
+    word timestamps, translate speech, and ask questions about audio. Start with the
+    [NeMo Speech quickstart](https://docs.nvidia.com/nemo/speech/nightly/speechlm2/nemotron_transcribe.html)
+    or try the [demo](https://huggingface.co/spaces/nvidia/nemotron-transcribe).
 - 2026-07: [MagpieTTS v2607](https://huggingface.co/nvidia/magpie_tts_multilingual_357m) has been released with support
     for 3 new languages (Ar, Ko, Pt) + 9 existing languages (En, Es, De, Fr, Vi, It, Zh, Hi, Ja). Try out
     [the demo](https://huggingface.co/spaces/nvidia/magpie_tts_multilingual_demo)!
@@ -70,7 +76,7 @@ can have the risk of arbitrary code execution.
 
 | Version | Description |
 | ------- | ----------- |
-| 3.0.0 (latest release) | [NeMo Speech 3.0.0 documentation](https://docs.nvidia.com/nemo/speech/3.0.0/) |
+| 3.1.0 (latest release) | [NeMo Speech 3.1.0 documentation](https://docs.nvidia.com/nemo/speech/3.1.0/) |
 | Nightly | [Documentation for the latest `main` branch](https://docs.nvidia.com/nemo/speech/nightly/) |
 
 ## Install NeMo Speech
@@ -92,11 +98,11 @@ This installs our supported stack (Python 3.13, PyTorch 2.12, CUDA 13.2) into `.
 ### Docker (turnkey, our supported stack)
 
 The latest prebuilt NeMo Speech image is the
-[26.07.00 NGC container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-speech?version=26.07.00):
+[26.11 NGC container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-speech?version=26.11):
 
 ```bash
-docker pull nvcr.io/nvidia/nemo-speech:26.07.00
-docker run --rm -it --gpus all -v "$PWD:/workspace" nvcr.io/nvidia/nemo-speech:26.07.00 bash
+docker pull nvcr.io/nvidia/nemo-speech:26.11
+docker run --rm -it --gpus all -v "$PWD:/workspace" nvcr.io/nvidia/nemo-speech:26.11 bash
 ```
 
 To build the container from source (CUDA 13 / H100+ by default):

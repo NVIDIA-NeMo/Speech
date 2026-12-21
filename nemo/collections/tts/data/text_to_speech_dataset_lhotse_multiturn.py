@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import multiprocessing
 import random
 import re
 from typing import Dict, List, Union
@@ -26,6 +27,7 @@ from lhotse.dataset.collation import collate_audio, collate_matrices, collate_ve
 from lhotse.utils import ifnone
 from omegaconf import DictConfig
 
+from nemo.collections.common.data.lhotse.stateful_rng import StatefulRandomMixin
 from nemo.collections.common.tokenizers.text_to_speech.tts_tokenizers import IPABPETokenizer
 from nemo.collections.speechlm2.parts.precision import fp32_precision
 from nemo.collections.tts.data.text_to_speech_dataset_lhotse import setup_tokenizers
@@ -37,6 +39,7 @@ from nemo.collections.tts.parts.utils.tts_dataset_utils import (
     has_phoneme_text_spans,
     normalize_volume,
     partially_phonemize_text,
+    set_g2p_rng,
     stack_tensors,
     tokenize_text_with_phoneme_spans,
 )
@@ -78,7 +81,7 @@ def _get_supervision_ipa_text(supervision) -> str:
     return ""
 
 
-class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
+class MagpieTTSLhotseMultiturnDataset(StatefulRandomMixin, torch.utils.data.Dataset):
     """
     A PyTorch Dataset for loading and processing Text-to-Speech data for
     MagpieTTS models using Lhotse CutSets, specifically designed for datasets
@@ -94,6 +97,12 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
 
     Tokenizers (for target text and optional context text) are initialized lazily
     within each dataloader worker process upon first access.
+
+    All random choices (context slicing, challenging text replacement, context shuffling, partial
+    phonemization, phoneme turn dropout, tokenizer choice, G2P ``phoneme_probability``, ...) use the dataset's
+    generator ``self.rng`` (see :class:`~nemo.collections.common.data.lhotse.stateful_rng.StatefulRandomMixin`). With
+    ``use_stateful_dataloader=True`` it is a checkpointed generator, so a run resumed from a ``StatefulDataLoader``
+    checkpoint produces the same batches as an uninterrupted run; otherwise it is the global ``random`` module.
 
     Args:
         sample_rate (int): Target sample rate for loading audio. Audio will be
@@ -135,6 +144,8 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
         phoneme_turn_max_words_to_drop: Turns with this many words or fewer keep empty phoneme string.
         load_normalized_text_percent: Probability in `[0.0, 1.0]` of loading the normalized transcript when
             available. Defaults to `1.0`.
+        context_audio_shuffle_batch_prob: Probability of replacing valid audio contexts with audio contexts
+            from other items in the same training batch. Text contexts are not changed.
     """
 
     def __init__(
@@ -175,6 +186,12 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
         phoneme_turn_dropout_turn_prob: float = 0.0,
         phoneme_turn_max_words_to_drop: int = 2,
         load_normalized_text_percent: float = 1.0,
+        challenging_texts_path: str = None,
+        challenging_text_start_prob: float = 0.0,
+        challenging_text_end_prob: float = 0.0,
+        challenging_text_start_step: int = 0,
+        challenging_text_end_step: int = 0,
+        context_audio_shuffle_batch_prob: float = 0.0,
     ):
         super().__init__()
         self.sample_rate = sample_rate
@@ -218,6 +235,34 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
         self.phoneme_turn_max_words_to_drop = phoneme_turn_max_words_to_drop
         _validate_probability("load_normalized_text_percent", load_normalized_text_percent)
         self.load_normalized_text_percent = load_normalized_text_percent
+        if not 0.0 <= context_audio_shuffle_batch_prob <= 1.0:
+            raise ValueError("context_audio_shuffle_batch_prob must be between 0 and 1.")
+        self.context_audio_shuffle_batch_prob = context_audio_shuffle_batch_prob
+        if not 0.0 <= challenging_text_start_prob <= challenging_text_end_prob <= 1.0:
+            raise ValueError("Challenging text probabilities must satisfy 0 <= start_prob <= end_prob <= 1.")
+        if challenging_text_end_prob > 0.0 and not (0 <= challenging_text_start_step < challenging_text_end_step):
+            raise ValueError("Challenging text steps must satisfy 0 <= start_step < end_step.")
+        self.challenging_text_start_prob = challenging_text_start_prob
+        self.challenging_text_end_prob = challenging_text_end_prob
+        self.challenging_text_start_step = challenging_text_start_step
+        self.challenging_text_end_step = challenging_text_end_step
+        # DataLoader workers inherit this shared value, allowing the trainer
+        # process to advance the schedule without recreating the dataloader.
+        self._training_step = multiprocessing.Value("q", 0, lock=False)
+        self.challenging_texts = []
+        if self.challenging_text_end_prob > 0.0:
+            if not challenging_texts_path:
+                raise ValueError("challenging_texts_path is required when challenging text replacement is enabled.")
+            with open(challenging_texts_path, encoding="utf-8") as input_file:
+                self.challenging_texts = [line.strip() for line in input_file if line.strip()]
+            if not self.challenging_texts:
+                raise ValueError(f"No challenging texts found in {challenging_texts_path}.")
+            logging.info(
+                f"Loaded {len(self.challenging_texts)} challenging texts from {challenging_texts_path}; "
+                f"replacement schedule=({self.challenging_text_start_prob:.4f} at step "
+                f"{self.challenging_text_start_step}) -> ({self.challenging_text_end_prob:.4f} at step "
+                f"{self.challenging_text_end_step})"
+            )
 
         self.frame_length = (
             self.codec_model_samples_per_frame / codec_model_input_sample_rate
@@ -227,6 +272,22 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
         num_codec_frames = int(duration * sample_rate / self.codec_model_samples_per_frame)
         num_audio_samples = num_codec_frames * self.codec_model_samples_per_frame
         return num_audio_samples
+
+    def set_training_step(self, step: int) -> None:
+        self._training_step.value = max(int(step), 0)
+
+    def get_challenging_text_replacement_prob(self, step: int = None) -> float:
+        step = self._training_step.value if step is None else int(step)
+        if step < self.challenging_text_start_step:
+            return 0.0
+        if step >= self.challenging_text_end_step:
+            return self.challenging_text_end_prob
+        progress = (step - self.challenging_text_start_step) / (
+            self.challenging_text_end_step - self.challenging_text_start_step
+        )
+        return self.challenging_text_start_prob + progress * (
+            self.challenging_text_end_prob - self.challenging_text_start_prob
+        )
 
     def _initialize_tokenizers(self):
         if self.text_tokenizer is None:
@@ -257,9 +318,52 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
         batch_tokenizer_names = []
         for cut in cuts:
             if cut.has_custom("tokenizer_names"):
-                batch_tokenizer_names.append(random.choice(cut.tokenizer_names))
+                batch_tokenizer_names.append(self.rng.choice(cut.tokenizer_names))
             else:
                 batch_tokenizer_names.append("english_phoneme")
+
+        challenging_text_prob = self.get_challenging_text_replacement_prob()
+        if self.dataset_type == 'train' and self.rng.random() < challenging_text_prob:
+            candidates = [
+                (cut_idx, cut, supervision)
+                for cut_idx, cut in enumerate(cuts)
+                if str(getattr(cut, "task", "tts")).lower() == "tts" and self._get_language(cut) == "en"
+                for supervision in cut.supervisions
+                if supervision.speaker in self.output_roles
+            ]
+            if candidates:
+                cut_idx, cut, supervision = self.rng.choice(candidates)
+                total_slots = compute_num_frames(cut.duration, self.frame_length, cut.sampling_rate)
+                start_slot = compute_num_frames(supervision.start, self.frame_length, cut.sampling_rate)
+                available_slots = total_slots - start_slot
+                for replacement_text in self.rng.sample(self.challenging_texts, min(32, len(self.challenging_texts))):
+                    replacement_ids = tokenize_text_with_phoneme_spans(
+                        text_tokenizer=self.text_tokenizer,
+                        text_str=replacement_text,
+                        tokenizer_name=batch_tokenizer_names[cut_idx],
+                        enable_phoneme_text_input=self.enable_phoneme_text_input,
+                        phoneme_tokenizer=self.phoneme_tokenizer,
+                        text_phoneme_token_offset=self.text_phoneme_token_offset,
+                        bop_marker=self.phoneme_text_bop_marker,
+                        eop_marker=self.phoneme_text_eop_marker,
+                    )
+                    required_slots = len(replacement_ids) + 1 + int(self.add_text_bos)
+                    if required_slots > available_slots:
+                        continue
+                    uses_normalized_text = supervision.has_custom("normalized_text")
+                    original_text = supervision.normalized_text if uses_normalized_text else supervision.text
+                    supervision.text = replacement_text
+                    if uses_normalized_text:
+                        supervision.normalized_text = replacement_text
+                    supervision.challenging_text_replaced = True
+                    logging.info(
+                        f"[challenging_text_replacement] source="
+                        f"{'normalized_text' if uses_normalized_text else 'text'} "
+                        f"step={self._training_step.value} probability={challenging_text_prob:.4f} "
+                        f"required_slots={required_slots} available_slots={available_slots} "
+                        f"original={original_text[:160]!r} replacement={replacement_text[:160]!r}"
+                    )
+                    break
 
         return cuts, batch_tokenizer_names
 
@@ -350,6 +454,7 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
             ignore_phoneme_languages=self.ignore_phoneme_languages,
             apply_partial_phoneme_text=self.dataset_type == 'train',
             load_normalized_text_percent=self.load_normalized_text_percent,
+            rng=self.rng,
         )
         source_tokens, source_token_lens = collate_token_channel(
             cuts,
@@ -363,6 +468,7 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
             bos_id=self.bos_id,
             interruption_token_id=self.interruption_token_id,
             load_normalized_text_percent=self.load_normalized_text_percent,
+            rng=self.rng,
         )
 
         return {
@@ -387,6 +493,7 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
                 phoneme_turn_dropout_turn_prob=self.phoneme_turn_dropout_turn_prob,
                 phoneme_turn_max_words_to_drop=self.phoneme_turn_max_words_to_drop,
                 apply_turn_dropout=self.dataset_type == 'train',
+                rng=self.rng,
             )
         else:
             target_phoneme_tokens, target_phoneme_lens, phoneme_turn_dropout = None, None, None
@@ -434,7 +541,7 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
     def _sample_context_duration_with_available_limit(self, available_duration_sec: float) -> float:
         effective_duration_max = min(self.context_duration_max, available_duration_sec)
         effective_duration_max = max(self.context_duration_min, effective_duration_max)
-        return random.uniform(self.context_duration_min, effective_duration_max)
+        return self.rng.uniform(self.context_duration_min, effective_duration_max)
 
     def _load_context_codes(self, cut: Cut) -> torch.Tensor:
         context_audio_codes_array = cut.context_codes.load().astype(np.int32)
@@ -446,7 +553,7 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
         _num_frames_to_slice = int(_context_duration_to_slice * self.sample_rate / self.codec_model_samples_per_frame)
 
         if _num_frames_to_slice < context_audio_codes.shape[1]:
-            start_idx = random.randint(0, context_audio_codes.shape[1] - _num_frames_to_slice)
+            start_idx = self.rng.randint(0, context_audio_codes.shape[1] - _num_frames_to_slice)
             context_audio_codes = context_audio_codes[:, start_idx : start_idx + _num_frames_to_slice]
         else:
             _num_repeats = int(np.ceil(_num_frames_to_slice / context_audio_codes.shape[1]))
@@ -465,7 +572,7 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
         _num_samples_to_slice = self.get_num_audio_samples_to_slice(_context_duration_to_slice, self.sample_rate)
 
         if _num_samples_to_slice < len(context_audio_array):
-            start_idx = random.randint(0, len(context_audio_array) - _num_samples_to_slice)
+            start_idx = self.rng.randint(0, len(context_audio_array) - _num_samples_to_slice)
             context_audio_array = context_audio_array[start_idx : start_idx + _num_samples_to_slice]
         else:
             _num_repeats = int(np.ceil(_num_samples_to_slice / len(context_audio_array)))
@@ -478,9 +585,9 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
     ) -> tuple[Union[torch.Tensor, None], Union[torch.Tensor, None]]:
         matching_supervisions = [s for s in cut.supervisions if s.speaker in self.output_roles]
 
-        if self.load_cached_codes_if_available:
-            if context_text is None and len(matching_supervisions) > 0 and cut.has_custom("target_codes"):
-                sup = random.choice(matching_supervisions)
+        if self.load_cached_codes_if_available and cut.has_custom("target_codes"):
+            if context_text is None and len(matching_supervisions) > 0:
+                sup = self.rng.choice(matching_supervisions)
                 codes_array = cut.target_codes.load().astype(np.int32)
                 start_frame = int(max(0, sup.start) * self.sample_rate / self.codec_model_samples_per_frame)
                 num_frames = int(sup.duration * self.sample_rate / self.codec_model_samples_per_frame)
@@ -491,7 +598,7 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
             return None, context_audio_codes
 
         if context_text is None and len(matching_supervisions) > 0:
-            sup = random.choice(matching_supervisions)
+            sup = self.rng.choice(matching_supervisions)
             with fp32_precision():
                 turn_cut = cut.resample(self.sample_rate, recording_field="target_audio").truncate(
                     offset=max(0, sup.start), duration=sup.duration
@@ -527,12 +634,12 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
                 )
                 _num_samples_to_slice = int(_context_duration_to_slice * 16_000)
                 if _num_samples_to_slice < len(audio_array_16khz):
-                    start_idx = random.randint(0, len(audio_array_16khz) - _num_samples_to_slice)
+                    start_idx = self.rng.randint(0, len(audio_array_16khz) - _num_samples_to_slice)
                     audio_array_16khz = audio_array_16khz[start_idx : start_idx + _num_samples_to_slice]
             else:
                 matching_supervisions = [s for s in cut.supervisions if s.speaker in self.output_roles]
                 if len(matching_supervisions) > 0:
-                    sup = random.choice(matching_supervisions)
+                    sup = self.rng.choice(matching_supervisions)
                     turn_cut = cut.resample(16_000, recording_field="target_audio").truncate(
                         offset=max(0, sup.start), duration=sup.duration
                     )
@@ -548,7 +655,7 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
     def _encode_context_text(self, context_text: Union[str, None], language: str) -> tuple[torch.Tensor, bool]:
         if context_text is not None:
             if self.text_context_remapping is not None and context_text in self.text_context_remapping:
-                if self.dataset_type == 'train' and random.random() < self.text_context_remapping_prob:
+                if self.dataset_type == 'train' and self.rng.random() < self.text_context_remapping_prob:
                     context_text = self.text_context_remapping[context_text]
             context_text_tokens = self.text_tokenizer.encode(
                 context_text, tokenizer_name=self.text_conditioning_tokenizer_name
@@ -678,6 +785,93 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
 
         return features
 
+    def _maybe_shuffle_context_audio(self, features: Dict[str, List]) -> None:
+        """Probabilistically replace audio contexts with contexts from other batch items.
+
+        Apply only to training batches, with probability
+        ``context_audio_shuffle_batch_prob``. Eligible items have no text context
+        and contain at least three codec frames or more than one codec frame's
+        worth of waveform samples. Require at least two eligible items and
+        prefer cached codes when they are available for the entire batch.
+
+        For each eligible item, sample another eligible donor, preferring a
+        different language and falling back to the same language when needed.
+        Donors are sampled independently and may be reused. Assign each donor's
+        original context and length, leaving text contexts unchanged.
+
+        Args:
+            features: Mutable batch feature lists containing ``languages``,
+                ``has_text_context``, ``context_audio_codes``,
+                ``context_audio_codes_lens``, ``context_audio``, and
+                ``context_audio_lens``. The selected context lists must cover
+                the entire batch. If text-context flags do not cover the
+                batch, treat all items as having no text context.
+
+        Returns:
+            None. Updates eligible context entries and their lengths in
+            ``features`` in place; leaves the batch unchanged when skipped.
+        """
+        if (
+            self.dataset_type != 'train'
+            or self.context_audio_shuffle_batch_prob <= 0.0
+            or self.rng.random() >= self.context_audio_shuffle_batch_prob
+        ):
+            return
+
+        batch_size = len(features["languages"])
+        has_text_context = features["has_text_context"]
+        if len(has_text_context) != batch_size:
+            has_text_context = [False] * batch_size
+
+        if len(features["context_audio_codes"]) == batch_size:
+            context_key = "context_audio_codes"
+            context_lens_key = "context_audio_codes_lens"
+            minimum_valid_context_len = 3
+        elif len(features["context_audio"]) == batch_size:
+            context_key = "context_audio"
+            context_lens_key = "context_audio_lens"
+            minimum_valid_context_len = self.codec_model_samples_per_frame + 1
+        else:
+            return
+
+        context_lens = features[context_lens_key]
+        eligible_indices = [
+            idx
+            for idx in range(batch_size)
+            if not has_text_context[idx] and context_lens[idx] >= minimum_valid_context_len
+        ]
+        if len(eligible_indices) < 2:
+            return
+
+        languages = features["languages"]
+        donor_indices = {}
+        for target_idx in eligible_indices:
+            candidates = [
+                donor_idx
+                for donor_idx in eligible_indices
+                if donor_idx != target_idx and languages[donor_idx] != languages[target_idx]
+            ]
+            if not candidates:
+                candidates = [donor_idx for donor_idx in eligible_indices if donor_idx != target_idx]
+            donor_indices[target_idx] = self.rng.choice(candidates)
+
+        original_contexts = list(features[context_key])
+        original_context_lens = list(context_lens)
+        for target_idx, donor_idx in donor_indices.items():
+            features[context_key][target_idx] = original_contexts[donor_idx]
+            context_lens[target_idx] = original_context_lens[donor_idx]
+
+        cross_lingual_count = sum(
+            languages[target_idx] != languages[donor_idx] for target_idx, donor_idx in donor_indices.items()
+        )
+        language_pairs = ", ".join(
+            f"{languages[target_idx]}<-{languages[donor_idx]}" for target_idx, donor_idx in donor_indices.items()
+        )
+        logging.info(
+            f"[context_audio_shuffle] shuffled={len(donor_indices)} "
+            f"cross_lingual={cross_lingual_count}/{len(donor_indices)} pairs={language_pairs}"
+        )
+
     def _add_optional_batch_fields(
         self,
         batch_dict: Dict[str, Union[torch.Tensor, List]],
@@ -754,8 +948,16 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
             "source_token_lens": text_data["source_token_lens"],
             "text": text_data["target_text_tokens"],
             "text_lens": text_data["target_token_lens"],
+            # Reference transcripts of the output-role turns, used only as the CER/WER reference for GRPO
+            # rewards, validation metrics, and sample logging; they are never tokenized or fed to the model.
+            # Offline evaluation reads its references from the evaluation manifest instead.
             "raw_texts": [
-                " ".join(s.text for s in cut.supervisions if s.speaker in self.output_roles) for cut in cuts
+                " ".join(
+                    s.normalized_text if s.has_custom("normalized_text") else s.text
+                    for s in cut.supervisions
+                    if s.speaker in self.output_roles
+                )
+                for cut in cuts
             ],
             "task": [getattr(cut, "task", "tts") for cut in cuts],
             "user_audio_turn_splitted": audio_data["user_audio_turn_splitted"],
@@ -785,12 +987,17 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
 
     def __getitem__(self, cuts: CutSet) -> Dict[str, Union[torch.Tensor, List]]:
         self._initialize_tokenizers()
+        # With checkpointed randomness, G2P draws (e.g. phoneme_probability) come from the dataset generator.
+        if self.checkpointed_rng_enabled:
+            set_g2p_rng(self.text_tokenizer, self.rng)
+            set_g2p_rng(self.phoneme_tokenizer, self.rng)
         cuts, batch_tokenizer_names = self._prepare_cuts(cuts)
 
         audio_data = self._collate_audio_channels(cuts)
         text_data = self._collate_text_channels(cuts, batch_tokenizer_names)
         phoneme_data = self._collate_phoneme_tokens(cuts)
         features = self._collect_cut_features(cuts, batch_tokenizer_names, audio_data["target_audio_lens"])
+        self._maybe_shuffle_context_audio(features)
 
         return self._build_batch_dict(cuts, audio_data, text_data, phoneme_data, features)
 
@@ -817,8 +1024,15 @@ def collate_token_channel(
     ignore_phoneme_languages: list[str] = None,
     apply_partial_phoneme_text: bool = False,
     load_normalized_text_percent: float = 1.0,
+    *,
+    rng: random.Random | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Build and collate token channels aligned to the audio frame grid."""
+    """Build and collate token channels aligned to the audio frame grid.
+
+    ``rng`` is the random generator for normalized-text selection and partial phonemization
+    (the global ``random`` module when omitted).
+    """
+    rng = random if rng is None else rng
     tokens = []
 
     for i, c in enumerate(cuts):
@@ -846,6 +1060,7 @@ def collate_token_channel(
                 ignore_phoneme_languages,
                 apply_partial_phoneme_text,
                 load_normalized_text_percent=load_normalized_text_percent,
+                rng=rng,
             )
         )
     token_lens = torch.tensor([len(tt) for tt in tokens])
@@ -902,8 +1117,10 @@ def build_token_channel(
     ignore_phoneme_languages: list[str] = None,
     apply_partial_phoneme_text: bool = False,
     load_normalized_text_percent: float = 1.0,
+    *,
+    rng: random.Random | None = None,
 ) -> torch.Tensor:
-
+    rng = random if rng is None else rng
     total = compute_num_frames(cut.duration, frame_length, cut.sampling_rate)
     tokens = torch.ones(total, dtype=torch.long) * pad_id
 
@@ -913,6 +1130,7 @@ def build_token_channel(
                 text=supervision.text,
                 normalized_text=supervision.normalized_text if supervision.has_custom("normalized_text") else None,
                 load_normalized_text_percent=load_normalized_text_percent,
+                rng=rng,
             )
             text_for_tokens = text
             language = cut.lang if cut.has_custom("lang") else supervision.language
@@ -921,18 +1139,20 @@ def build_token_channel(
                 and enable_phoneme_text_input
                 and partial_phoneme_text_prob > 0.0
                 and language not in (ignore_phoneme_languages or [])
+                and not supervision.has_custom("challenging_text_replaced")
                 and supervision.has_custom("ipa_alignment")
                 and not has_phoneme_text_spans(
                     text,
                     bop_marker=phoneme_text_bop_marker,
                     eop_marker=phoneme_text_eop_marker,
                 )
-                and random.random() < partial_phoneme_text_prob
+                and rng.random() < partial_phoneme_text_prob
             ):
                 sampled_portion = _sample_probability_range(
                     "partial_phoneme_portion",
                     partial_phoneme_portion_min,
                     partial_phoneme_portion_max,
+                    rng=rng,
                 )
                 text_for_tokens = partially_phonemize_text(
                     text=text,
@@ -941,6 +1161,7 @@ def build_token_channel(
                     full_ipa_text=_get_supervision_ipa_text(supervision),
                     bop_marker=phoneme_text_bop_marker,
                     eop_marker=phoneme_text_eop_marker,
+                    rng=rng,
                 )
             raw_ids = tokenize_text_with_phoneme_spans(
                 text_tokenizer=tokenizer,
@@ -1047,7 +1268,10 @@ def collate_phoneme_channel(
     phoneme_turn_dropout_turn_prob: float = 0.0,
     phoneme_turn_max_words_to_drop: int = 2,
     apply_turn_dropout: bool = False,
+    *,
+    rng: random.Random | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    rng = random if rng is None else rng
     tokens = []
     dropout_flags = []
     for i, c in enumerate(cuts):
@@ -1064,6 +1288,7 @@ def collate_phoneme_channel(
             phoneme_turn_dropout_turn_prob=phoneme_turn_dropout_turn_prob,
             phoneme_turn_max_words_to_drop=phoneme_turn_max_words_to_drop,
             apply_turn_dropout=apply_turn_dropout,
+            rng=rng,
         )
         tokens.append(token)
         dropout_flags.append(dropout_applied)
@@ -1084,7 +1309,10 @@ def build_phoneme_channel(
     phoneme_turn_dropout_turn_prob: float = 0.0,
     phoneme_turn_max_words_to_drop: int = 2,
     apply_turn_dropout: bool = False,
+    *,
+    rng: random.Random | None = None,
 ) -> tuple[torch.Tensor, bool]:
+    rng = random if rng is None else rng
     language = (
         cut.lang
         if cut.has_custom("lang")
@@ -1098,12 +1326,12 @@ def build_phoneme_channel(
         apply_turn_dropout
         and phoneme_turn_dropout_batch_prob > 0.0
         and phoneme_turn_dropout_turn_prob > 0.0
-        and random.random() < phoneme_turn_dropout_batch_prob
+        and rng.random() < phoneme_turn_dropout_batch_prob
     )
 
     for supervision in cut.supervisions:
         if supervision.speaker in roles:
-            if apply_dropout and random.random() < phoneme_turn_dropout_turn_prob:
+            if apply_dropout and rng.random() < phoneme_turn_dropout_turn_prob:
                 dropout_applied = True
                 continue
 

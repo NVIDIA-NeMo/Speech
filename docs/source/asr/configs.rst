@@ -157,6 +157,52 @@ and ``time_*`` parameters).
 
 You can use any combination of ``Cutout``, frequency/time ``SpecAugment``, or neither of them.
 
+Length-following SpecAugment
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Setting ``time_masks_per_frames`` selects a second mask policy, in which the number of time masks follows the length of each utterance.
+``time_masks`` then counts masks per ``time_masks_per_frames`` frames:
+an utterance of ``L`` frames gets up to ``time_masks * max(L // time_masks_per_frames, 2)`` time masks, and never more than ``L``.
+The number of masks is drawn per utterance between ``min_time_masks`` and that maximum, and between ``min_freq_masks`` and ``freq_masks`` for frequency masks.
+Every mask starts at a distinct position, is 1 to ``time_width`` or ``freq_width`` wide, and is cut off at the end of the utterance or of the frequency axis.
+The width does not shrink with the utterance, so very short utterances can lose most of their frames.
+
+``mask_schedule`` changes the mask counts of this policy during training.
+Each stage gives a ``step`` and the counts (``freq_masks``, ``time_masks``, ``min_freq_masks``, ``min_time_masks``) that change from that step on.
+A count that a stage leaves out keeps its value of the stage before, and before the first stage the counts given outside the schedule apply.
+
+.. code-block:: yaml
+
+  model:
+    ...
+    spec_augment:
+      _target_: nemo.collections.asr.modules.SpectrogramAugmentation
+      freq_width: 16             # Frequency masks of 1 to 16 bins
+      time_width: 20             # Time masks of 1 to 20 frames
+      time_masks_per_frames: 100 # Count time masks per 100 frames
+      mask_schedule:             # No masks before step 1000
+        - step: 1000             # 0 to 2 frequency masks; up to 1 time mask per 100 frames
+          freq_masks: 2
+          time_masks: 1
+        - step: 2000             # 1 to 3 frequency masks; at least 1 time mask, up to 2 per 100 frames
+          freq_masks: 3
+          min_freq_masks: 1
+          time_masks: 2
+          min_time_masks: 1
+        - step: 3000             # 2 to 5 frequency masks; at least 2 time masks, up to 4 per 100 frames
+          freq_masks: 5
+          min_freq_masks: 2
+          time_masks: 4
+          min_time_masks: 2
+
+The ``step`` is the trainer's global step, which counts optimizer steps, not batches.
+The models derived from ``ASRModel``, such as the CTC, transducer and attention encoder-decoder models, pass it to the augmentation.
+Other models, such as the self-supervised, speaker, speech classification, Sortformer and SpeechLM models, do not:
+their training code has to call ``SpectrogramAugmentation.set_num_updates(step)`` before every training step, and the training raises an error if it never does.
+
+The policy needs an integer ``time_width`` and does not run with ``use_numba_spec_augment: true`` or ``use_vectorized_spec_augment: false``.
+With the short-recording cap of SpeechLM, a short recording gets at most one time mask, whatever ``min_time_masks`` says.
+
 You can also add audio augmentation pipelines via an ``augmentor`` section in ``train_ds``.
 
 .. caution::
@@ -201,6 +247,17 @@ WER is the default metric for all ASR models and measures transcription accuracy
     use_cer: false                  # Set to true for Character Error Rate instead (default: false)
     log_prediction: true            # Whether to log a sample prediction during training (default: true)
     batch_dim_index: 0              # Index of batch dimension in prediction tensors output. Set to 1 for RNNT models.
+    wer_text_normalize: false       # Normalize references and predictions before computing WER/CER (default: false)
+
+Models trained with punctuation and capitalization produce WER that is dominated by casing and punctuation errors.
+For CTC, RNN-T and hybrid RNN-T/CTC models (``EncDecCTCModel``, ``EncDecCTCModelBPE``, ``EncDecRNNTModel``,
+``EncDecRNNTBPEModel``, ``EncDecRNNTBPEModelWithPrompt``, ``EncDecHybridRNNTCTCModel``,
+``EncDecHybridRNNTCTCBPEModel``, ``EncDecHybridRNNTCTCBPEModelWithPrompt``), set ``wer_text_normalize: true`` to
+lowercase the text, remove punctuation and collapse whitespace in both references and predictions before scoring
+(see ``nemo.collections.asr.parts.utils.eval_utils.clean_label``). Typographic apostrophes inside words are treated
+as ASCII apostrophes (``It’s`` matches ``it's``), while contractions stay distinct from other words (``it's`` does not
+match ``its``). For hybrid models the flag also applies to the auxiliary CTC WER. Logged sample predictions and
+returned hypotheses keep the original text.
 
 BLEU Score
 ~~~~~~~~~~
@@ -425,11 +482,58 @@ specify the tokenizer if you want to use sub-word encoding instead of character-
 The encoder section includes the details about the Conformer-CTC encoder architecture. You may find more information in the
 config files and also :ref:`nemo.collections.asr.modules.ConformerEncoder <conformer-encoder-api>`.
 
+With ``fused_qkv: true`` in the ``self_attn`` block, each attention layer holds its query, key and value projections as one weight matrix.
+The layer computes the same function, and the weights of a checkpoint of either layout load into a model of the other.
+An optimizer that updates each weight matrix as a whole, such as ``muon`` (see :ref:`optimizers-label`), then updates the three as one matrix.
+For ``muon`` its ``3 * d_model`` rows must stay below ``adam_dim_threshold``.
+The block names the attention class of the chosen ``self_attention_model`` (``rel_pos``, ``abs_pos`` or ``rope``; local attention has no fused form):
+
+.. code-block:: yaml
+
+    model:
+      encoder:
+        _target_: nemo.collections.asr.modules.ConformerEncoder
+        self_attention_model: rel_pos
+        self_attn:
+          _target_: nemo.collections.asr.parts.submodules.multi_head_attention.RelPositionMultiHeadAttention
+          _partial_: true
+          fused_qkv: true
+
+``model.change_attention_model(self_attn=...)`` with the same block converts a loaded model in place.
+The optimizer state does not carry over between the layouts.
+The ``include`` and ``exclude`` filters of a partial initialization match the checkpoint's parameter names,
+so a fused projection is loaded or skipped as a whole.
+
 
 Conformer-Transducer
 ~~~~~~~~~~~~~~~~~~~~
 
 Please refer to the model page of :ref:`Conformer-Transducer <Conformer-Transducer_model>` for more information on this model.
+
+
+Transformer Encoder Options
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Two opt-in options apply to ``TransformerEncoder`` and ``StreamingTransformerEncoder``:
+
+* ``ff_activation: swiglu`` replaces the default ``Linear -> GELU -> Linear`` feed-forward with
+  ``GatedPositionWiseFF``, the gated, bias-free ``W_down(SiLU(W_gate x) * W_up x)``. It has three
+  matrices instead of two, so ``ff_expansion: 2.7`` keeps the parameter count of the default at
+  ``ff_expansion: 4``.
+* ``subsampling: window_conv`` replaces the linear ``feature_stacking`` projection with the
+  ``dw_striding`` convolutional stem, applied separately to each aligned window of
+  ``subsampling_factor`` frames. ``subsampling_conv_channels`` (default 256) sets its width.
+  Windows never see their neighbours, so streaming chunks aligned to ``subsampling_factor`` are
+  encoded exactly as in a full pass, with no frontend cache. Sequence-packed input is not supported.
+
+.. code-block:: yaml
+
+    encoder:
+      subsampling: window_conv
+      subsampling_factor: 8
+      subsampling_conv_channels: 256
+      ff_activation: swiglu
+      ff_expansion: 2.7
 
 
 Streaming Transformer
@@ -483,8 +587,45 @@ training batch, and evaluation and streaming use the first entry (or whatever
       # recomputes the spectrogram per chunk does.
       pre_encode_cache_size: ${model.encoder.subsampling_factor}
 
+Under ``chunked_limited`` the contexts can also be given as left contexts and chunk sizes, in
+encoder frames. ``left`` is one value or a list; every left context is combined with every chunk
+size into ``[left, chunk - 1]``. For example, ``left: [70, 35]`` with ``chunk_sizes: [14, 2]`` gives
+``[[70, 13], [70, 1], [35, 13], [35, 1]]``. The first combination is the inference default.
+
+.. code-block:: yaml
+
+      att_context_size:
+        left: 70                     # or a list, e.g. [70, 35]
+        chunk_sizes: [14, 7, 2, 1]   # same as [[70, 13], [70, 6], [70, 1], [70, 0]]
+
+Inference tools such as ``set_default_att_context_size`` and the ``att_context_size`` script option
+still take a ``[left, right]`` pair, for example ``[70, 6]`` for a chunk of 7 frames.
+
+Hydra overrides cannot change one form into the other. Override within a form, for example
+``model.encoder.att_context_size.left=[70,35]``, or delete the key and add it back:
+``~model.encoder.att_context_size '+model.encoder.att_context_size=[[70,13],[70,6]]'``.
+
 A ready-to-train RNN-T recipe ships at
 ``examples/asr/conf/transformer/transformer_stacking_rnnt_bpe_streaming.yaml``.
+
+The encoder can optionally be conditioned on the utterance language. With ``num_languages > 0`` it
+learns a per-language bias added to its output; a newly added table leaves the outputs unchanged at
+first. ``language_ids`` passed to ``forward`` select one row per utterance; otherwise the row set
+with ``set_inference_language`` is used, or ``auto_language_id``. Cache-aware streaming and export
+use the inference language. Sequence-packed forward supports neither language conditioning nor
+limited attention contexts.
+
+.. code-block:: yaml
+
+  model:
+    encoder:
+      num_languages: 128          # rows of the language table; 0 (default) disables conditioning
+      auto_language_id: 101       # row of the language-agnostic prompt
+      language_embed_dim: 128     # null -> d_model
+      language_embed_init_std: 0.02
+
+Models map language names to these rows; see
+:ref:`Unified RNN-T Configuration <Unified-RNNT_model__Config>`.
 
 
 Transducer Configurations
@@ -569,6 +710,8 @@ The Joint model config has several essential components which we discuss below :
 * ``fuse_loss_wer``: This flag performs "batch splitting" and then "fused loss + metric" calculation. It will be discussed in detail in the next tutorial that will train a Transducer model.
 
 * ``fused_batch_size``: When the above flag is set to True, the model will have two distinct "batch sizes". The batch size provided in the three data loader configs (``model.*_ds.batch_size``) will now be the ``Acoustic model`` batch size, whereas the ``fused_batch_size`` will be the batch size of the ``Prediction model``, the ``Joint model``, the ``transducer loss`` module and the ``decoding`` module.
+
+* ``turbo_kernel``: Optional memory-efficient Joint kernel used to compute the loss during training, see :ref:`Joint Turbo Kernel <joint-turbo-kernel>`. Disabled by default.
 
 * ``jointnet.joint_hidden``: The hidden intermediate dimension of the joint network.
 
@@ -669,6 +812,98 @@ The fused operation goes as follows :
 
 10) Cleanup step. Compute full batch WER and log. Concatenate loss list and pass to PTL to compute the equivalent of the original (full batch) Joint step. Delete ancillary objects necessary for sub-batching.
 
+.. _joint-turbo-kernel:
+
+Joint Turbo Kernel
+^^^^^^^^^^^^^^^^^^
+
+The Joint output of size ``[B, T, U+1, V]`` is usually the largest tensor in Transducer training, and the same amount of memory
+is required for its gradient. The RNN-T loss, however, needs only the log-probabilities of the target and blank labels,
+two tensors of size ``[B, T, U+1]``. The Joint turbo kernel (``joint.turbo_kernel``) computes these log-probabilities directly
+from the Joint hidden representation ``[B, T, U+1, H]``: the vocabulary projection and log-softmax are fused in a single GPU
+kernel, and the logits are recomputed in the backward pass instead of being stored. The Joint output and its gradient
+are never materialized, so the memory used by the Joint and the loss does not depend on the vocabulary size, and the batch
+does not need to be split, in contrast to the fused batch step described above.
+
+For example, for ``B=64``, ``T=150``, ``U=72``, ``H=640`` in ``bfloat16`` precision, the Joint and the ``turbo_rnnt`` loss
+(forward and backward) use about 3.1 GB of GPU memory with the turbo kernel for any vocabulary size, compared with 4.8 GB
+for the standard Joint with the vocabulary of 1025 tokens, and 23.5 GB with the vocabulary of 8193 tokens. The speed is
+similar to the standard Joint or better (measured on RTX A6000 with
+``tests/collections/asr/turbo_transducer/benchmark_rnnt_joint_multi.py``).
+
+The kernel is used only to compute the loss (in training and validation). Decoding, export and the model checkpoints are
+not affected: the parameters of the Joint are the same, so the kernel can be enabled or disabled for an existing model.
+
+.. code-block:: yaml
+
+  joint:
+    _target_: nemo.collections.asr.modules.RNNTJoint
+    log_softmax: null
+    fuse_loss_wer: false  # incompatible with the turbo kernel
+
+    turbo_kernel:
+      type: fused_vocab  # options: null (disabled), fused_vocab
+      backend: triton  # the only implemented backend
+      use_high_precision_mm: false
+      mm_full_precision: false
+      input_grad_full_precision: false
+      weight_grad_full_precision: false
+      backward_mode: chunked  # options: chunked, atomic (experimental)
+      pruning:  # experimental
+        type: null  # options: null (disabled), backward, two_pass
+        range_size: 16  # target positions per frame; use values 8 or 16
+        start_step: 5000
+
+    jointnet:
+      joint_hidden: ${model.model_defaults.joint_hidden}
+      activation: "relu"
+      dropout: 0.2
+
+  loss:
+    loss_name: "turbo_rnnt"  # the loss must accept target and blank log-probabilities
+
+The ``turbo_kernel`` section has the following parameters (unknown parameters are rejected):
+
+* ``type``: The kernel type. ``null`` (or a missing ``turbo_kernel`` section) disables the kernel, the other parameters are ignored. ``fused_vocab`` fuses the vocabulary projection with log-softmax; the Joint hidden representation is still materialized.
+
+* ``backend``: ``triton`` (default, requires Triton) is the only implemented backend; ``null`` selects it automatically. ``cutile`` is reserved for the planned cuTile backend: requesting it raises ``NotImplementedError``.
+
+* ``mm_full_precision``: With ``bfloat16`` activations (``trainer.precision: bf16``), the vocabulary projection is computed with ``bfloat16`` operands, while the parameters are stored in ``float32``. Set to ``true`` to use ``float32`` operands: more accurate, but slower. Log-softmax is always computed in ``float32``.
+
+* ``use_high_precision_mm``: Use ``float32`` operands and IEEE precision for the matrix multiplication in Triton instead of the default (TF32). Implies ``mm_full_precision``. Mostly useful for testing and debugging.
+
+* ``input_grad_full_precision``, ``weight_grad_full_precision``: Accumulate the gradient for the Joint hidden representation / the weight of the vocabulary projection in ``float32`` instead of the dtype of the activations.
+
+* ``backward_mode``: The algorithm of the backward pass. ``chunked`` (default, also selected by ``null``) processes the lattice by chunks: a GPU kernel computes the gradient for the logits of a chunk into a buffer of a fixed size (128 MiB), and the gradients are computed from it by matrix multiplications. ``atomic`` recomputes the logits and accumulates all gradients in a single GPU kernel with atomic operations, without the buffer. ``atomic`` is experimental: its behavior can change in future releases. It requires Triton 3.4 or higher for ``bfloat16`` gradients, and it was slower than ``chunked`` on the GPUs where both algorithms were compared (RTX A6000, GB300); native ``bfloat16`` atomic operations are available only on the GPUs with compute capability 9.0 or higher (e.g., H100 or newer). Both algorithms compute the same gradients (``input_grad_full_precision`` and ``weight_grad_full_precision`` affect only ``atomic``; ``chunked`` rounds each gradient once).
+
+* ``pruning``: Optional section, a missing section or ``null`` disables pruning. Pruning is experimental: its behavior and parameters can change in future releases, and a warning is logged when it is enabled. With pruning, the Joint is evaluated only for ``range_size`` contiguous target positions (a pruning range) for each frame, since the alignments with non-negligible probability pass only through a narrow band of the lattice. Pruning is applied only in training mode. The section has the following parameters:
+
+  * ``type``: ``null`` (default) disables pruning, the other parameters are ignored.
+
+    ``backward`` computes the forward pass for the full lattice and selects the ranges with the largest gradient of the loss for the target and blank log-probabilities; only the backward pass of the Joint is pruned. The loss value is not changed, but its gradient is approximated. The backward pass is several times faster for large vocabularies.
+
+    ``two_pass`` first evaluates the Joint for the full lattice without gradient (and without dropout) and selects the ranges with the largest probability that an alignment passes through them. The ranges are adjusted to form a connected lattice (as in the pruned RNN-T loss of k2). Then the Joint is evaluated only for the ranges, with gradient. The loss is the loss of the pruned lattice: it is not less than the loss of the full lattice, and its gradient is exact. The activations required for the backward pass are stored only for the ranges, so the memory used by the Joint is several times lower, and the backward pass is faster than with ``backward`` pruning. The RNN-T loss of the full lattice computed by the first pass is logged as ``train_loss_full_lattice``. It is a baseline computed without dropout (and without masking of the prediction network output) and FastEmit scaling, while ``train_loss`` (``train_rnnt_loss`` for Hybrid RNNT-CTC models) is computed for the pruned lattice with the training settings, and ``train_loss`` can include auxiliary losses. The difference between them is therefore only a rough indicator: it does not isolate the probability of the alignments removed by pruning, and it also changes with dropout and the configuration of the loss. ``train_loss_full_lattice`` is not logged for the batches without pruning (before ``start_step``, or if the range covers all target positions). With the consistency loss, it is computed (and normalized) only for the positions inside the ranges. A frame can emit at most ``range_size - 1`` tokens inside its range: the loss is infinite for an utterance with more than ``(range_size - 1) * num_frames`` tokens.
+
+  * ``range_size``: The number of target positions per frame, required if ``type`` is set: at least 1 for ``backward`` and at least 2 for ``two_pass``. If the range covers all target positions of a batch, the full lattice is used.
+
+  * ``start_step``: The first optimizer step with pruning. Before this step the full lattice is used, since the alignments of a randomly initialized model are not reliable. ``null`` (or a non-positive value) enables pruning from the first step. Note that the memory required before ``start_step`` is the memory of training without pruning.
+
+Requirements and limitations:
+
+* A CUDA GPU and the ``turbo_rnnt`` loss (see :ref:`Turbo-RNNT Loss <turbo-rnnt-loss>`) without gradient clamping (``clamp``): clamping is applied to the gradient for the Joint output, which is not materialized. An incompatible loss is rejected when the model is constructed.
+
+* The loss does not depend on the temperature set by the decoding config (``decoding.temperature``): the temperature is applied only in decoding. Note that the Joint output of the standard Joint with ``log_softmax: true`` is scaled by the temperature, so the loss computed from it differs if the temperature is not 1.
+
+* The ``triton`` backend supports Triton 3.3 and newer (the version installed with PyTorch 2.7). The kernels are autotuned: on the first training steps (separately for small and for full-size batches) Triton compiles several variants of each kernel and selects the fastest one for the GPU, which takes up to a minute for large vocabularies. The result is cached on disk (``~/.triton/cache``, or the directory set by the ``TRITON_CACHE_DIR`` environment variable) and reused by the next runs. Triton 3.3 does not cache the results: the kernels are autotuned in each run.
+
+* Not compatible with ``fuse_loss_wer``, ``preserve_memory`` and the Joint with extra outputs (e.g., TDT models).
+
+* Supported by ``RNNTJoint``; ``HATJoint`` and ``SampledRNNTJoint`` do not support the kernel.
+
+* Supported by all ASR models with the RNN-T loss, including Hybrid RNNT-CTC models and the models with prompt conditioning.
+
+A complete example config can be found at ``<NeMo_git_root>/examples/asr/conf/transformer/transformer_stacking_rnnt_bpe.yaml``.
+
 Transducer Decoding
 ~~~~~~~~~~~~~~~~~~~
 
@@ -739,6 +974,46 @@ The loss config is based on a resolver pattern and can be used as follows:
     warprnnt_numba_kwargs:
       fastemit_lambda: 0.0
 
+.. _turbo-rnnt-loss:
+
+Turbo-RNNT Loss
+^^^^^^^^^^^^^^^
+
+``turbo_rnnt`` is a memory-efficient RNN-T loss implemented in Triton (requires a CUDA GPU and Triton 3.3 or newer).
+It first reduces the Joint output to the log-probabilities of the target and blank labels with a fused log-softmax kernel,
+then computes the loss from these small tensors. Computations are performed in ``float32``, but the gradient for the Joint output
+is stored in the dtype of the Joint output, so ``bfloat16`` training does not require upcasting the Joint output to ``float32``.
+This makes the loss significantly faster than ``warprnnt_numba`` and reduces memory usage for ``bfloat16`` training.
+
+.. code-block:: yaml
+
+  loss:
+    loss_name: "turbo_rnnt"
+    turbo_rnnt_kwargs:
+      fastemit_lambda: 0.0
+
+Since the loss does not materialize additional full-size tensors, fused Joint and loss computation (``fuse_loss_wer``) is not
+required to limit the memory used by the loss itself. Fused computation can still reduce the memory used by the Joint output
+and its gradient (they are computed in sub-batches with the padding trimmed), so disable it for faster training when
+the full Joint output fits in memory. To avoid materializing the Joint output without splitting the batch, use
+the :ref:`Joint Turbo Kernel <joint-turbo-kernel>`.
+
+Gradient clamping is supported with the ``clamp`` argument (as for ``warprnnt_numba``): when set to a positive value,
+the gradient of each per-utterance loss for the Joint output is clamped to ``[-clamp, clamp]`` before the reduction of the loss
+is applied, so the result does not depend on the batch size. Clamping is computed in the same kernel as the gradient
+and does not affect the speed or memory usage of the loss.
+
+.. code-block:: yaml
+
+  loss:
+    loss_name: "turbo_rnnt"
+    turbo_rnnt_kwargs:
+      clamp: 1.0
+
+The loss is infinite for an utterance without a valid alignment (e.g., ``-inf`` logits for a target label), and NaN for invalid
+targets (labels outside the vocabulary). Set ``mask_non_finite: true`` in ``turbo_rnnt_kwargs`` to exclude such utterances
+from the loss (zero loss and gradient), and ``warn_non_finite: true`` to log them.
+
 Numba Transducer Warmup
 ^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -750,7 +1025,7 @@ Custom training loops can call ``RNNTLoss.warmup(device)`` before allocating bat
 FastEmit Regularization
 ^^^^^^^^^^^^^^^^^^^^^^^
 
-FastEmit Regularization is supported for the default Numba based WarpRNNT loss. Recently proposed regularization approach - `FastEmit: Low-latency Streaming ASR with Sequence-level Emission Regularization <https://arxiv.org/abs/2010.11148>`_ allows us near-direct control over the latency of transducer models.
+FastEmit Regularization is supported for the default Numba based WarpRNNT loss and for the ``turbo_rnnt`` loss. Recently proposed regularization approach - `FastEmit: Low-latency Streaming ASR with Sequence-level Emission Regularization <https://arxiv.org/abs/2010.11148>`_ allows us near-direct control over the latency of transducer models.
 
 Refer to the above paper for results and recommendations of ``fastemit_lambda``.
 
@@ -831,6 +1106,37 @@ Asking for ``use_triton: true`` on a configuration the kernels do not cover logs
 Asking for it without Triton installed raises on the first forward pass that would have used the kernels.
 
 
+Per-Stage Time Strides in Convolutional Subsampling
+---------------------------------------------------
+
+``ConvSubsampling`` with ``subsampling: striding`` halves time and frequency in every 3x3 stage,
+so its ``subsampling_factor`` is a power of two.
+``conv_strides`` gives each stage its own time stride instead, with the product of the strides as the factor,
+and the stages then keep the frequency axis;
+``freq_pools`` adds an optional max-pool over the frequency axis after each stage (1 for none).
+``conv_channels`` may name the channels per stage, and ``out_bias`` controls the bias of the output projection.
+A factor of 6 reads:
+
+.. code-block:: python
+
+   from nemo.collections.asr.parts.submodules.subsampling import ConvSubsampling
+
+   subsampling = ConvSubsampling(
+       subsampling="striding",
+       subsampling_factor=6,
+       feat_in=80,
+       feat_out=512,
+       conv_channels=[32, 64, 64],
+       conv_strides=[1, 3, 2],
+       freq_pools=[2, 1, 1],
+       out_bias=False,
+   )
+
+The output lengths follow the stages one by one,
+batch chunking (``subsampling_conv_chunking_factor``) applies as for the stride-2 form,
+and the module exports to ONNX.
+
+
 .. _Hybrid-Transducer-CTC-Prompt_model__Config:
 
 Hybrid-Transducer-CTC with Prompt Conditioning Configuration
@@ -863,7 +1169,7 @@ The model introduces several prompt-specific configuration parameters in the ``m
 
 **Dataset Configuration:**
 
-The model requires training data with prompt annotations when using Lhotse datasets:
+The model requires training data with language annotations when using Lhotse datasets:
 
 .. code-block:: yaml
 
@@ -871,20 +1177,35 @@ The model requires training data with prompt annotations when using Lhotse datas
     train_ds:
       use_lhotse: true
       initialize_prompt_feature: true
-      prompt_field: "target_lang"     # Field name for prompt extraction
+      lang_field: target_lang         # Manifest key holding the utterance language
       prompt_dictionary: ${model.model_defaults.prompt_dictionary}
       num_prompts: ${model.model_defaults.num_prompts}
-      
+      default_prompt_mode: unified    # langID | auto | unified
+      unified_auto_ratio: 0.5         # Probability of the "auto" prompt in unified mode
+
     validation_ds:
       use_lhotse: true
       initialize_prompt_feature: true
-      prompt_field: "target_lang"
+      lang_field: target_lang
       prompt_dictionary: ${model.model_defaults.prompt_dictionary}
       num_prompts: ${model.model_defaults.num_prompts}
+      default_prompt_mode: langID
+
+The prompt index for each utterance is chosen by its prompt mode:
+
+- ``langID``: the utterance's language.
+- ``auto``: the language-agnostic ``auto`` prompt.
+- ``unified``: ``auto`` with probability ``unified_auto_ratio``, otherwise the utterance's language.
+  This is the default; it trains one model for both prompted and language-agnostic decoding.
+
+A Lhotse input config can set the mode per dataset with ``tags: {prompt_mode: langID}``; otherwise
+``default_prompt_mode`` applies. Transcription always uses ``langID``.
 
 **Manifest Format:**
 
-Training manifests should include prompt information:
+The language is read from the manifest key named by ``lang_field`` (``lang`` by default; the example
+configs use ``target_lang``). It must be a key of ``prompt_dictionary``, or a bare code such as ``en``
+that matches exactly one locale key; unsupported languages raise an error.
 
 .. code-block:: json
 
@@ -941,7 +1262,7 @@ variant:
         'fr-FR': 2,
         'es-ES': 3,
         # ... additional language codes ...
-        'auto': 127,                   # Per-sample dynamic language (read from manifest)
+        'auto': 127,                   # Language-agnostic prompt
       }
 
 **Dataset Configuration:**
@@ -955,16 +1276,21 @@ The model uses the same index-based Lhotse dataset
     train_ds:
       use_lhotse: true
       initialize_prompt_feature: true
-      prompt_field: "target_lang"     # Field name for per-sample prompt extraction
+      lang_field: target_lang
       prompt_dictionary: ${model.model_defaults.prompt_dictionary}
       num_prompts: ${model.model_defaults.num_prompts}
+      default_prompt_mode: unified    # langID | auto | unified
+      unified_auto_ratio: 0.5
 
     validation_ds:
       use_lhotse: true
       initialize_prompt_feature: true
-      prompt_field: "target_lang"
+      lang_field: target_lang
       prompt_dictionary: ${model.model_defaults.prompt_dictionary}
       num_prompts: ${model.model_defaults.num_prompts}
+      default_prompt_mode: langID
+
+Prompt modes behave as described for the hybrid model.
 
 **Manifest Format:**
 
@@ -1008,3 +1334,151 @@ The standard cache-aware streaming inference script accepts ``target_lang`` (and
       dataset_manifest=<path_to_manifest> \
       target_lang=<en-US|auto|...> \
       strip_lang_tags=true
+
+
+.. _Unified-RNNT_model__Config:
+
+Unified RNN-T Configuration
+---------------------------
+
+The :ref:`unified streaming and offline transducer <Unified-RNNT_model>`
+(``EncDecUnifiedRNNTBPEModel``) trains one set of weights for both decoding modes. It requires a
+:ref:`StreamingTransformerEncoder <streaming-transformer-encoder-api>`; when the streaming view is
+trained the encoder must use ``att_context_style: chunked_limited``, and its ``att_context_size``
+contexts (pairs, or left contexts and chunk sizes) are the streaming contexts sampled per batch. Each
+pair needs a right context of at least 0. The offline view runs the same encoder with full attention.
+
+Set ``preprocessor.normalize: "NA"``: the streaming view sees raw features, as a live stream does,
+and ``unified.offline_feature_normalize`` sets the offline view's normalization. Set
+``joint.fuse_loss_wer: false``, since the loss and WER are reported per view.
+
+**Unified training:**
+
+.. code-block:: yaml
+
+  model:
+    unified:
+      mode: hybrid                      # streaming | offline | dual | hybrid
+      offline_loss_weight: 0.5          # alpha: dual optimizes (1 - alpha) * streaming + alpha * offline
+      offline_mode_prob: null           # hybrid only: P(offline view) per step; null -> offline_loss_weight
+      consistency_loss_weight: 0.0      # beta (dual only): + beta * KL between the views' joint outputs
+      consistency_teacher: symmetric    # symmetric | offline | streaming
+      consistency_reduction: mean_volume
+      consistency_backend: null         # null: Triton on CUDA when available, else torch
+      consistency_after_step: -1        # first optimizer step with the consistency loss is this + 1
+      offline_feature_normalize: per_feature
+      share_spec_augment: true          # mask both views of a dual step identically
+      val_chunk_sizes: [1]              # extra streaming chunk sizes (encoder frames) to validate at
+
+* ``dual`` runs both views in every step, so a step costs about two plain RNN-T steps.
+* ``hybrid`` draws one view per step, with the offline view drawn with probability
+  ``offline_mode_prob``. It costs what a plain RNN-T step costs and has the same expected gradient
+  as ``dual``.
+* ``streaming`` and ``offline`` train a single view.
+
+When training from scratch, start with ``hybrid``, the example config's default. Switch to ``dual``
+to fine-tune with the consistency loss, which needs both views in one step.
+
+The consistency loss is optional, and ``dual`` trains well without it. A weight of 0.1–0.3 can help
+when fine-tuning, mostly at the smallest streaming chunks.
+
+Training logs ``train_loss_<view>`` and ``training_batch_wer_<view>``. Validation runs every
+trained view and logs ``val_wer_<view>``; each ``val_chunk_sizes`` entry adds
+``val_wer_streaming_c<chunk>``. An entry is a chunk size, validated with the largest configured left
+context for that chunk, or a configured ``[left, right]`` pair. ``val_wer``, used for checkpoint
+monitoring, follows the offline view when it is trained. In ``hybrid`` mode ``val_loss`` weights the
+views by how often each is drawn.
+
+**Language conditioning:**
+
+With ``encoder.num_languages > 0`` the encoder is conditioned on the utterance language (see
+:ref:`Streaming Transformer <streaming-transformer-encoder-api>`).
+``model_defaults.language_dictionary`` maps language names to rows of the encoder's language
+table; several names may share a row, and its ``auto`` entry must equal
+``encoder.auto_language_id``. Every split with data needs ``use_lhotse: true`` and a manifest field
+with the language (``lang_field``):
+
+.. code-block:: yaml
+
+  model:
+    model_defaults:
+      language_dictionary: {'en-US': 0, 'en': 0, 'de-DE': 9, 'de': 9, 'auto': 101}
+    train_ds:
+      use_lhotse: true
+      lang_field: target_lang
+      language_prompt_mode: mixed     # language | auto | mixed
+      auto_language_prompt_prob: 0.15 # mixed only: probability of the auto prompt (language dropout)
+    validation_ds:
+      use_lhotse: true
+      lang_field: target_lang
+      language_prompt_mode: language
+    encoder:
+      num_languages: 128
+      auto_language_id: 101
+
+``language_prompt_mode`` selects the language prompt of each utterance:
+
+- ``language`` (default): the utterance language;
+- ``auto``: always the language-agnostic ``auto`` prompt, for example for code-switching data;
+- ``mixed``: ``auto`` with probability ``auto_language_prompt_prob`` (0.5 by default), otherwise the
+  utterance language, so one model learns both prompted and language-agnostic decoding.
+
+A data source can override the mode with a Lhotse ``input_cfg`` tag, named by
+``language_prompt_mode_field`` (default ``prompt_mode``), for example ``tags: {prompt_mode: auto}``.
+The tag also accepts ``langID``, ``auto`` and ``unified``, so data blends written for the prompt
+models above work unchanged. Transcription always uses ``language``.
+
+Quote the language keys in YAML: YAML 1.1 reads a bare ``no`` (Norwegian) as the boolean ``false``,
+which the model rejects.
+
+**Example configuration and training:**
+
+.. code-block:: bash
+
+  python <NeMo_git_root>/examples/asr/asr_transducer/speech_to_text_unified_rnnt_bpe.py \
+      --config-path=<NeMo_git_root>/examples/asr/conf/transformer/ \
+      --config-name=unified_transformer_rnnt_bpe \
+      model.train_ds.manifest_filepath=<path_to_train_manifest> \
+      model.validation_ds.manifest_filepath=<path_to_val_manifest> \
+      model.tokenizer.dir=<path_to_tokenizer>
+
+**Inference:**
+
+``forward`` and ``transcribe()`` use the offline view by default. ``set_inference_mode("streaming")``
+switches them to the streaming view at the context set with ``encoder.set_default_att_context_size``;
+``transcribe_speech.py`` does this when ``att_context_size`` is given. ``set_inference_language_prompt`` sets the language used
+where a batch names none; ``None`` restores ``auto``:
+
+.. code-block:: python
+
+  import nemo.collections.asr as nemo_asr
+
+  model = nemo_asr.models.EncDecUnifiedRNNTBPEModel.restore_from("path/to/model.nemo")
+  model.set_inference_language_prompt("de-DE")
+
+  offline = model.transcribe(["audio.wav"])
+  model.encoder.set_default_att_context_size([56, 3])
+  model.set_inference_mode("streaming")
+  streaming = model.transcribe(["audio.wav"])
+
+``transcribe()`` conditions each utterance on, in order: ``target_lang``, the manifest field named
+by ``lang_field`` (default ``lang``), the language set with ``set_inference_language_prompt``, and
+``auto``. Both are ``transcribe()`` arguments; ``transcribe_speech.py`` takes them as ``target_lang``
+and ``gt_lang_attr_name``. The example config trains on a ``target_lang`` manifest field, so pass
+``gt_lang_attr_name=target_lang`` to evaluate on the same manifests. For cache-aware streaming, the
+simulation script takes one language for all utterances with ``target_lang``:
+
+.. code-block:: bash
+
+  python <NeMo_git_root>/examples/asr/asr_cache_aware_streaming/speech_to_text_cache_aware_streaming_infer.py \
+      model_path=<path_to_nemo_checkpoint> \
+      dataset_manifest=<path_to_manifest> \
+      att_context_size=[56,3] \
+      target_lang=de-DE
+
+With ``compare_vs_offline=true`` the script also reports the offline view: full attention over the
+whole utterance on normalized features. For offline inference, use ``transcribe()`` or
+``transcribe_speech.py`` instead.
+
+Export produces the streaming view at the context set with ``encoder.set_default_att_context_size``,
+with the inference language baked in; exporting the offline view is not supported.

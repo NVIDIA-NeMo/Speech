@@ -63,15 +63,13 @@ class TestSortingUtils:
             (torch.tensor([[0.1], [0.6], [0.0]]), -1, 0.5, torch.tensor([-1, 0, -1])),
             # Test 7: One element matrix
             (torch.tensor([[0.501]]), -1, 0.5, torch.tensor([0], dtype=torch.long)),
-            # Test 8: All values are zero, should return max_cap_val
-            (torch.tensor([[0.0, 0.0], [0.0, 0.0]]), -1, 0.5, torch.tensor([-1, -1])),
-            # Test 9: All values are above threshold
+            # Test 8: All values are above threshold
             (torch.tensor([[0.6, 0.7], [0.8, 0.9]]), -1, 0.5, torch.tensor([0, 0])),
-            # Test 10: Custom max_cap_val different from default
+            # Test 9: Custom max_cap_val different from default
             (torch.tensor([[0.0, 0.0], [0.0, 0.0]]), 99, 0.5, torch.tensor([99, 99])),
-            # Test 11: Matrix with 101 columns, first nonzero value is towards the end
+            # Test 10: Matrix with 101 columns, first nonzero value is towards the end
             (torch.cat([torch.zeros(1, 100), torch.ones(1, 1)], dim=1), -1, 0.5, torch.tensor([100])),
-            # Test 12: Matrix with 1000 columns, all below threshold except one near the middle
+            # Test 11: Matrix with 1000 columns, all below threshold except one near the middle
             (
                 torch.cat([torch.zeros(1, 499), torch.tensor([[0.6]]), torch.zeros(1, 500)], dim=1),
                 -1,

@@ -9,14 +9,13 @@ jobs:
   pre-flight:
     runs-on: ubuntu-latest
     if: github.repository_owner == 'NVIDIA'
+    permissions: {}
     outputs:
       list-of-vms: ${{ steps.main.outputs.main }}
     environment: main
     steps:
       - name: Get list of VMs
         id: main
-        env:
-          GITHUB_TOKEN: ${{ secrets.PAT }}
         run: |
           RUNNERS=$(curl -L \
             -H "Accept: application/vnd.github+json" \
@@ -43,12 +42,16 @@ jobs:
 
   maintenance:
     needs: pre-flight
+    permissions: {}
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.pre-flight.outputs.list-of-vms )}}
-    uses: ./.github/workflows/monitor-single-vm.yml
+    uses: $/.github/workflows/monitor-single-vm.yml
     with:
       vm: ${{ matrix.vm }}
       n_gpus: ${{ matrix.n_gpus }}
-    secrets: inherit  # pragma: allowlist secret
+    secrets:
+      SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK }}
+      SLACK_WEBHOOK_ADMIN: ${{ secrets.SLACK_WEBHOOK_ADMIN }}
+      VM_KEY: ${{ secrets.VM_KEY }}

@@ -1132,9 +1132,8 @@ A factor of 6 reads:
        out_bias=False,
    )
 
-The output lengths follow the stages one by one,
-batch chunking (``subsampling_conv_chunking_factor``) applies as for the stride-2 form,
-and the module exports to ONNX.
+The output lengths follow the stages one by one.
+Batch chunking (``subsampling_conv_chunking_factor``) applies as for the stride-2 form.
 
 
 .. _Hybrid-Transducer-CTC-Prompt_model__Config:

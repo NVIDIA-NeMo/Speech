@@ -39,8 +39,6 @@ class RMSNorm(nn.Module):
     """
     Root mean square normalization (Zhang and Sennrich, 2019) with a learned scale and no bias.
 
-    Written with elementary ops so that ONNX export works:
-    ``torch.nn.RMSNorm`` lowers to ``aten::rms_norm``, which the exporter does not support.
     The mean square is accumulated in float32, as ``torch.nn.functional.rms_norm`` does for half inputs,
     and only the scale is cast back to the input dtype, which the output keeps.
     The state is ``weight``, as in ``torch.nn.RMSNorm``.

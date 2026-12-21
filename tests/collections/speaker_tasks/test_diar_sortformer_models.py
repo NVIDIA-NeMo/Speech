@@ -21,8 +21,6 @@ from types import SimpleNamespace
 from typing import List, Union
 from unittest.mock import patch
 
-import numpy as np
-import onnx
 import pytest
 import torch
 from examples.speaker_tasks.diarization.neural_diarizer.e2e_diarize_speech import (
@@ -31,7 +29,6 @@ from examples.speaker_tasks.diarization.neural_diarizer.e2e_diarize_speech impor
     load_diarization_model,
 )
 from omegaconf import DictConfig, OmegaConf
-from onnx.reference import ReferenceEvaluator
 
 from nemo.collections.asr.losses.aux_diarization_loss import ActivityLoss, PhantomLoss
 from nemo.collections.asr.losses.bce_loss import BCELoss
@@ -1287,35 +1284,14 @@ class TestSortformerEncLabelModelStreaming:
         assert chunk_pre_encode_lengths.tolist() == [pre_encode_frames] * batch_size
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("output_filename, mocked_export_result", [("model.onnx", "exported")])
-    def test_streaming_export_accepts_explicit_input_example(
-        self, sortformer_model, output_filename, mocked_export_result
-    ):
-        input_example = tuple(torch.empty(0) for _ in sortformer_model.input_names)
-        with patch.object(sortformer_model, "export", return_value=mocked_export_result) as export_mock:
-            result = sortformer_model.streaming_export(output_filename, input_example=input_example)
-
-        assert result == mocked_export_result
-        export_mock.assert_called_once_with(output_filename, input_example=input_example)
-
-    @pytest.mark.unit
-    @pytest.mark.parametrize(
-        "output_filename, batch_size, mocked_export_result",
-        [("model.onnx", 2, "exported")],
-    )
-    def test_streaming_export_uses_model_sized_defaults(
-        self, sortformer_model, output_filename, batch_size, mocked_export_result
-    ):
-        input_example = tuple(torch.empty(0) for _ in sortformer_model.input_names)
-        with (
-            patch.object(sortformer_model, "streaming_input_examples", return_value=input_example) as examples_mock,
-            patch.object(sortformer_model, "export", return_value=mocked_export_result) as export_mock,
-        ):
-            result = sortformer_model.streaming_export(output_filename, batch_size=batch_size)
-
-        assert result == mocked_export_result
-        examples_mock.assert_called_once_with(batch_size=batch_size)
-        export_mock.assert_called_once_with(output_filename, input_example=input_example)
+    @pytest.mark.parametrize("input_example", [None, ()])
+    def test_streaming_export_rejected(self, sortformer_model, input_example, tmp_path):
+        path = tmp_path / "model.onnx"
+        with patch.object(sortformer_model, "streaming_input_examples") as examples:
+            with pytest.raises(NotImplementedError, match="ONNX export is no longer supported"):
+                sortformer_model.streaming_export(str(path), input_example=input_example)
+            examples.assert_not_called()
+        assert not path.exists()
 
     @pytest.mark.unit
     @pytest.mark.parametrize("async_streaming", [False, True])
@@ -2444,9 +2420,8 @@ class TestSortformerEncLabelModelHighResolution:
             )
         ],
     )
-    def test_streaming_onnx_export_handles_runtime_state_lengths(
+    def test_streaming_export_handles_runtime_state_lengths(
         self,
-        tmp_path,
         batch_size,
         state_capacity,
         chunk_lengths,
@@ -2477,17 +2452,19 @@ class TestSortformerEncLabelModelHighResolution:
                 for spkcache_lengths, fifo_lengths in runtime_state_lengths
             ]
 
-        output_path = tmp_path / "streaming_sortformer.onnx"
-        model.export(str(output_path), input_example=export_inputs, dynamic_axes={})
-        evaluator = ReferenceEvaluator(onnx.load(output_path))
+        class StreamingGraph(torch.nn.Module):
+            def __init__(self, model):
+                super().__init__()
+                self.model = model
 
-        for (spkcache_lengths, fifo_lengths), expected in zip(runtime_state_lengths, expected_outputs):
-            inputs = (chunk, chunk_lengths, spkcache, spkcache_lengths, fifo, fifo_lengths)
-            actual = evaluator.run(
-                None, {name: value.detach().cpu().numpy() for name, value in zip(model.input_names, inputs)}
-            )
-            for actual_tensor, expected_tensor in zip(actual, expected):
-                np.testing.assert_allclose(actual_tensor, expected_tensor.detach().cpu().numpy(), rtol=1e-4, atol=1e-4)
+            def forward(self, *inputs):
+                return self.model.forward_for_export(*inputs)
+
+        with torch.no_grad():
+            captured = torch.export.export(StreamingGraph(model), export_inputs).module()
+            for (spkcache_lengths, fifo_lengths), expected in zip(runtime_state_lengths, expected_outputs):
+                actual = captured(chunk, chunk_lengths, spkcache, spkcache_lengths, fifo, fifo_lengths)
+                torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
 
     @pytest.mark.unit
     @pytest.mark.parametrize(

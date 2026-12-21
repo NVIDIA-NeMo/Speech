@@ -861,7 +861,7 @@ class RelPositionMultiHeadAttentionLongformer(RelPositionMultiHeadAttention):
         # (batch_size, seq_len, head, max_num_global_attn_indices)
         attn_probs_from_global_key = torch.einsum("blhd,bshd->blhs", (query, key_only_global))
 
-        # need to transpose since ONNX export only supports consecutive indexing: https://pytorch.org/docs/stable/onnx.html#writes-sets
+        # Bring the indexed dimensions together.
         attn_probs_from_global_key = attn_probs_from_global_key.transpose(1, 3)
         attn_probs_from_global_key[
             is_local_index_no_global_attn_nonzero[0], is_local_index_no_global_attn_nonzero[1], :, :
@@ -961,7 +961,7 @@ class RelPositionMultiHeadAttentionLongformer(RelPositionMultiHeadAttention):
         global_attn_scores = torch.bmm(global_q_from_global, global_k.transpose(1, 2))
         global_attn_scores = global_attn_scores.view(batch_size, self.h, max_num_global_attn_indices, seq_len)
 
-        # need to transpose since ONNX export only supports consecutive indexing: https://pytorch.org/docs/stable/onnx.html#writes-sets
+        # Bring the indexed dimensions together.
         global_attn_scores = global_attn_scores.transpose(1, 2)
         global_attn_scores[
             is_local_index_no_global_attn_nonzero[0], is_local_index_no_global_attn_nonzero[1], :, :

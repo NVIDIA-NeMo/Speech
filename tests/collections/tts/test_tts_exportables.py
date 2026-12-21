@@ -12,46 +12,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import os
-import tempfile
-
 import pytest
-import torch
 
 from nemo.collections.tts.models import FastPitchModel, HifiGanModel
 
 
-@pytest.fixture()
-def fastpitch_model():
-    model = FastPitchModel.from_pretrained(model_name="tts_en_fastpitch")
-    model.export_config['enable_volume'] = True
-    # model.export_config['enable_ragged_batches'] = True
-    return model
-
-
-@pytest.fixture()
-def hifigan_model():
-    model = HifiGanModel.from_pretrained(model_name="tts_en_hifigan")
-    return model
-
-
-class TestExportable:
-    @pytest.mark.pleasefixme
-    @pytest.mark.run_only_on('GPU')
-    @pytest.mark.unit
-    def test_FastPitchModel_export_to_onnx(self, fastpitch_model):
-        model = fastpitch_model.cuda()
-        with tempfile.TemporaryDirectory() as tmpdir:
-            filename = os.path.join(tmpdir, 'fp.onnx')
-            model.export(output=filename, verbose=True, onnx_opset_version=14, check_trace=True, use_dynamo=True)
-
-    @pytest.mark.pleasefixme
-    @pytest.mark.with_downloads()
-    @pytest.mark.run_only_on('GPU')
-    @pytest.mark.unit
-    def test_HifiGanModel_export_to_onnx(self, hifigan_model):
-        model = hifigan_model.cuda()
-        assert hifigan_model.generator is not None
-        with tempfile.TemporaryDirectory() as tmpdir:
-            filename = os.path.join(tmpdir, 'hfg.onnx')
-            model.export(output=filename, use_dynamo=True, verbose=True, check_trace=True)
+@pytest.mark.unit
+@pytest.mark.parametrize("model_cls", [FastPitchModel, HifiGanModel])
+def test_legacy_export_rejected_before_model_setup(model_cls, tmp_path):
+    model = model_cls.__new__(model_cls)
+    path = tmp_path / "model.onnx"
+    with pytest.raises(NotImplementedError, match="ONNX export is no longer supported"):
+        model.export(output=str(path), use_dynamo=True, verbose=True, check_trace=True)
+    assert not path.exists()

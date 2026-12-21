@@ -98,8 +98,6 @@ The Automodel backend used for SpeechLM2 **does not require any compiled depende
      - Grouped GEMM kernels for Mixture-of-Experts (MoE) layers
    * - ``deep_ep`` (DeepEP)
      - Expert-parallel communication kernels for MoE (``compiled`` only — see below)
-   * - ``onnx-ir`` + ``onnxscript``
-     - Pinned ONNX export tooling
 
 Choose the variant that matches your GPU (the two are mutually exclusive):
 

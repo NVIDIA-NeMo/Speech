@@ -34,6 +34,7 @@ from omegaconf import DictConfig, OmegaConf, open_dict
 from nemo import package_info
 from nemo.core import optim
 from nemo.core.classes.common import Model, safe_instantiate
+from nemo.core.classes.exportable import Exportable
 from nemo.core.classes.module import NeuralModule
 from nemo.core.connectors.save_restore_connector import SaveRestoreConnector
 from nemo.core.optim import prepare_lr_scheduler
@@ -63,6 +64,10 @@ class ModelPT(LightningModule, Model):
     """
     Interface for Pytorch-lightning based NeMo models
     """
+
+    # Lightning also exposes these entry points directly on models.
+    to_onnx = Exportable.export
+    to_torchscript = Exportable.export
 
     def __init__(self, cfg: DictConfig, trainer: Trainer = None):
         """

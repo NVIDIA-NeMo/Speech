@@ -64,7 +64,7 @@ def build_encoder(
 
     Requires a compatible Torch-TensorRT installation and CUDA device.
     Unsupported operations raise an error; there is no PyTorch fallback in the saved plan.
-    Binding names match NeMo's offline ONNX encoder export.
+    Binding names match the offline encoder interface.
     """
     import torch_tensorrt
 

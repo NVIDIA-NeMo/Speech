@@ -2193,21 +2193,9 @@ class RNNTDecoderJoint(torch.nn.Module, Exportable):
         return mytypes
 
     def input_example(self, max_batch=1, max_dim=1):
-        targets, lengths, (h, c) = self.decoder.input_example(max_batch=max_batch, max_dim=max_dim)
-        encoder_outputs, _ = self.joint.input_example(max_batch=max_batch, max_dim=2)
-        return encoder_outputs, targets, lengths, h, c
-
-    def _prepare_onnx_graph(self, graph):
-        # Dynamo can specialize singleton batch and token axes despite the dynamic LSTM inputs.
-        # Let the runtime infer intermediate shapes so stale hints cannot override the output contract.
-        for node in graph:
-            for value in node.outputs:
-                if not value.is_graph_output():
-                    value.shape = None
-        # Joint logits have shape [batch, frames, tokens, vocabulary].
-        graph.outputs[0].shape[2] = graph.inputs[1].shape[1]
-        for state_in, state_out in zip(graph.inputs[-2:], graph.outputs[-2:]):
-            state_out.shape = state_in.shape
+        decoder_example = self.decoder.input_example(max_batch=max_batch, max_dim=max_dim)
+        state1, state2 = decoder_example[-1]
+        return tuple([self.joint.input_example()[0]]) + decoder_example[:2] + (state1, state2)
 
     @property
     def output_types(self):

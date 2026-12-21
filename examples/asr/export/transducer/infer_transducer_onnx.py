@@ -29,7 +29,7 @@ from nemo.utils import logging
 
 
 """
-Script to compare the outputs of a NeMo Pytorch based RNNT Model and its ONNX exported representation.
+Compare a NeMo RNNT model with existing ONNX graphs. Requires onnx and onnxruntime.
 
 # Compare a NeMo and ONNX model
 python infer_transducer_onnx.py \
@@ -38,18 +38,6 @@ python infer_transducer_onnx.py \
     --pretrained_model="<name of a pretrained model>" \
     --onnx_encoder="<path to onnx encoder file>" \
     --onnx_decoder="<path to onnx decoder-joint file>" \
-    --dataset_manifest="<Either pass a manifest file path here>" \
-    --audio_dir="<Or pass a directory containing preprocessed monochannel audio files>" \
-    --max_symbold_per_step=5 \
-    --batch_size=32 \
-    --log
-    
-# Export and compare a NeMo and ONNX model
-python infer_transducer_onnx.py \
-    --nemo_model="<path to a .nemo file>" \
-    OR
-    --pretrained_model="<name of a pretrained model>" \
-    --export \
     --dataset_manifest="<Either pass a manifest file path here>" \
     --audio_dir="<Or pass a directory containing preprocessed monochannel audio files>" \
     --max_symbold_per_step=5 \
@@ -70,17 +58,14 @@ def parse_arguments():
     parser.add_argument(
         '--pretrained_model', type=str, default=None, required=False, help='Name of a pretrained NeMo file'
     )
-    parser.add_argument('--onnx_encoder', type=str, default=None, required=False, help="Path to onnx encoder model")
-    parser.add_argument(
-        '--onnx_decoder', type=str, default=None, required=False, help="Path to onnx decoder + joint model"
-    )
+    parser.add_argument('--onnx_encoder', type=str, required=True, help="Path to onnx encoder model")
+    parser.add_argument('--onnx_decoder', type=str, required=True, help="Path to onnx decoder + joint model")
     parser.add_argument('--threshold', type=float, default=0.01, required=False)
 
     parser.add_argument('--dataset_manifest', type=str, default=None, required=False, help='Path to dataset manifest')
     parser.add_argument('--audio_dir', type=str, default=None, required=False, help='Path to directory of audio files')
     parser.add_argument('--audio_type', type=str, default='wav', help='File format of audio')
 
-    parser.add_argument('--export', action='store_true', help="Whether to export the model into onnx prior to eval")
     parser.add_argument('--max_symbold_per_step', type=int, default=5, required=False, help='Number of decoding steps')
     parser.add_argument('--batch_size', type=int, default=32, help='Batchsize')
     parser.add_argument('--log', action='store_true', help='Log the predictions between pytorch and onnx')
@@ -101,9 +86,6 @@ def assert_args(args):
             "`nemo_model` and `pretrained_model` cannot both be passed ! Only one can be passed to this script."
         )
 
-    if args.export and (args.onnx_encoder is not None or args.onnx_decoder is not None):
-        raise ValueError("If `export` is set, then `onnx_encoder` and `onnx_decoder` arguments must be None")
-
     if args.audio_dir is None and args.dataset_manifest is None:
         raise ValueError("Both `dataset_manifest` and `audio_dir` cannot be None!")
 
@@ -112,13 +94,6 @@ def assert_args(args):
 
     if int(args.max_symbold_per_step) < 1:
         raise ValueError("`max_symbold_per_step` must be an integer > 0")
-
-
-def export_model_if_required(args, nemo_model):
-    if args.export:
-        nemo_model.export("temp_rnnt.onnx")
-        args.onnx_encoder = "encoder-temp_rnnt.onnx"
-        args.onnx_decoder = "decoder_joint-temp_rnnt.onnx"
 
 
 def resolve_audio_filepaths(args):
@@ -157,8 +132,6 @@ def main():
 
     if torch.cuda.is_available():
         nemo_model = nemo_model.to('cuda')
-
-    export_model_if_required(args, nemo_model)
 
     # Instantiate RNNT Decoding loop
     encoder_model = args.onnx_encoder

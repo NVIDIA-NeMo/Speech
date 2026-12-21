@@ -65,7 +65,6 @@ def main():
         "--use_cer", default=False, action='store_true', help="Use Character Error Rate as the evaluation metric"
     )
     parser.add_argument('--sensitivity', action="store_true", help="Perform sensitivity analysis")
-    parser.add_argument('--onnx', action="store_true", help="Export to ONNX")
     parser.add_argument('--quant-disable-keyword', type=str, nargs='+', help='disable quantizers by keyword')
     args = parser.parse_args()
     torch.set_grad_enabled(False)
@@ -168,23 +167,8 @@ def main():
                     F"WER tolerance {args.wer_tolerance} is met by skipping {len(skipped_layers)} sensitive layers."
                 )
                 print(skipped_layers)
-                export_onnx(args, asr_model)
                 return
         raise ValueError(f"WER tolerance {args.wer_tolerance} can not be met with any layer quantized!")
-
-    export_onnx(args, asr_model)
-
-
-def export_onnx(args, asr_model):
-    if args.onnx:
-        if args.asr_model.endswith("nemo"):
-            onnx_name = args.asr_model.replace(".nemo", ".onnx")
-        else:
-            onnx_name = args.asr_model
-        logging.info(F"Export to {onnx_name}")
-        quant_nn.TensorQuantizer.use_fb_fake_quant = True
-        asr_model.export(onnx_name, onnx_opset_version=13)
-        quant_nn.TensorQuantizer.use_fb_fake_quant = False
 
 
 def evaluate(asr_model, labels_map, wer):

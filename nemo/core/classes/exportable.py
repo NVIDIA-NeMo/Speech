@@ -84,7 +84,7 @@ class Exportable(ABC):
             do_constant_folding (bool): If True, will execute constant folding optimization on the model's graph
                 before exporting. This is ONNX specific.
             onnx_opset_version (int): The ONNX opset version to export the model to. If None, use
-                opset 18.
+                opset 18. Export raises RuntimeError if Dynamo produces a different opset.
             check_trace (bool): If True, will verify that the model's output matches the output of the traced
                 model, upto some tolerance.
             dynamic_axes (dict): A dictionary mapping input and output names to their dynamic axes. This is
@@ -230,6 +230,13 @@ class Exportable(ABC):
                     dynamo=True,
                 )
                 self._prepare_onnx_graph(program.model.graph)
+                actual_opset = program.model.opset_imports.get("")
+                if actual_opset != onnx_opset_version:
+                    raise RuntimeError(
+                        f"Cannot save {output!r}: requested ONNX opset {onnx_opset_version}, "
+                        f"but Dynamo produced opset {actual_opset}. "
+                        "Check the exporter warnings and choose an opset supported by the model and runtime."
+                    )
                 program.save(
                     output,
                     keep_initializers_as_inputs=bool(keep_initializers_as_inputs),

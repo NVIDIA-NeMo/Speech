@@ -34,6 +34,8 @@ install ``onnxruntime`` or ``onnxruntime-gpu``. Without a runtime, this option c
 the ONNX graph structure only.
 
 NeMo uses the PyTorch Dynamo exporter with ONNX opset 18 by default.
+Set ``onnx_opset_version`` to request a specific version. If Dynamo produces a different
+opset, NeMo raises ``RuntimeError`` before saving the affected graph.
 Use a separate model instance for deployment because export prepares modules in place.
 
 .. note::

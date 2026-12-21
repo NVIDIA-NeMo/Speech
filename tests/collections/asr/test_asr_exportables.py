@@ -91,6 +91,53 @@ class TestExportable:
                     state, ort_state = expected[2:], actual[2:]
 
     @pytest.mark.unit
+    def test_mismatched_opset_rejected_before_save(self, tmp_path, monkeypatch, onnx):
+        encoder = ConformerEncoder(feat_in=4, n_layers=1, d_model=8, n_heads=2, subsampling=None).eval()
+        path = tmp_path / "encoder.onnx"
+        export = torch.onnx.export
+
+        def failed_conversion(*args, **kwargs):
+            # Simulate Dynamo retaining opset 18 when its downgrade to 17 fails.
+            assert kwargs["opset_version"] == 17
+            kwargs["opset_version"] = 18
+            return export(*args, **kwargs)
+
+        monkeypatch.setattr(torch.onnx, "export", failed_conversion)
+        with pytest.raises(RuntimeError, match="requested ONNX opset 17.*produced opset 18"):
+            encoder.export(
+                str(path), input_example=(torch.randn(2, 4, 16), torch.tensor([16, 12])), onnx_opset_version=17
+            )
+        assert not list(tmp_path.iterdir())
+
+    @pytest.mark.unit
+    def test_offline_stacking_conformer_onnx_parity(self, tmp_path, onnx):
+        ort = pytest.importorskip("onnxruntime")
+        torch.manual_seed(42)
+        encoder = ConformerEncoder(
+            feat_in=8,
+            n_layers=1,
+            d_model=16,
+            n_heads=2,
+            subsampling="stacking",
+            subsampling_factor=4,
+            self_attention_model="rel_pos",
+        ).eval()
+        path = str(tmp_path / "stacking.onnx")
+        example = (torch.randn(2, 8, 16), torch.tensor([16, 9]))
+        encoder.export(path, input_example=example)
+        session = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+        with torch.no_grad():
+            for audio, lengths in (
+                example,
+                (torch.randn(1, 8, 7), torch.tensor([7])),
+                (torch.randn(3, 8, 23), torch.tensor([23, 13, 1])),
+            ):
+                expected, encoded_lengths = encoder(audio_signal=audio, length=lengths)
+                outputs = session.run(None, {"audio_signal": audio.numpy(), "length": lengths.numpy()})
+                torch.testing.assert_close(torch.from_numpy(outputs[0]), expected, atol=2e-5, rtol=2e-5)
+                torch.testing.assert_close(torch.from_numpy(outputs[1]), encoded_lengths, atol=0, rtol=0)
+
+    @pytest.mark.unit
     def test_conformer_default_export(self, tmp_path, onnx):
         encoder = ConformerEncoder(feat_in=4, n_layers=1, d_model=8, n_heads=2, subsampling=None).eval()
         path = str(tmp_path / "conformer.onnx")

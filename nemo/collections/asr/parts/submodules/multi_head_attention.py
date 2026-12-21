@@ -1357,9 +1357,8 @@ class RelPositionalEncoding(PositionalEncoding):
         center_pos = self.pe.size(1) // 2 + 1
         start_pos = center_pos - input_len
         end_pos = center_pos + input_len - 1
-        # With a cached prefix, a symbolic slice can lose its length during Dynamo capture.
-        # Building the indices explicitly preserves the relative-position length (2 * input_len - 1).
-        if cache_len and torch.compiler.is_exporting():
+        # Explicit indices preserve the symbolic length needed by rel_shift during Dynamo capture.
+        if torch.compiler.is_exporting():
             positions = torch.arange(2 * input_len - 1, device=x.device) + start_pos
             pos_emb = self.pe.index_select(1, positions)
         else:

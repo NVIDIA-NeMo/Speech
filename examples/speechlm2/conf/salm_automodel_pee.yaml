@@ -153,6 +153,7 @@ model:
   perception:
      target: nemo.collections.speechlm2.modules.perception.AudioPerceptionModule
      output_dim: 4096
+     normalize_output: false  # true: unit L2 norm per output embedding (LLMs with unit-norm embeddings, e.g. nGPT)
      modality_adapter:
        _target_: nemo.collections.speechlm2.modules.perception.IdentityConnector
        d_model: 1024
@@ -215,6 +216,11 @@ trainer:
     # with ``checkpoint_wrapper`` before FSDP2 sharding.
     activation_checkpointing_llm: false
     activation_checkpointing_perception: false
+
+    # --- Parameter storage dtype ---
+    # Store parameters (and gradients) in this dtype, e.g. float32, while compute stays in bf16. Requires
+    # trainer.precision: bf16-automodel and an FSDP2 distributed_config. null stores them in bf16.
+    param_storage_dtype: null
 
     # --- FSDP2 distributed config (plain dict, resolved to FSDP2Config automatically) ---
     # distributed_config:

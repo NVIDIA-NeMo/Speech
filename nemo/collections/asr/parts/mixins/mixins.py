@@ -1037,6 +1037,10 @@ class PromptStreamingMixin:
         self._inference_prompt_index = self.resolve_prompt_language(target_lang)
         logging.info(f"Inference prompt set to '{target_lang}' (index {self._inference_prompt_index})")
 
+    def set_inference_language_prompt(self, target_lang: Optional[str]):
+        """Same as :meth:`set_inference_prompt`; the name shared with language-conditioned models."""
+        self.set_inference_prompt(target_lang)
+
     def _apply_prompt_to_encoded(self, encoded: Tensor) -> Tensor:
         """
         Inject the language-ID prompt into encoder output during streaming.
@@ -1068,3 +1072,18 @@ class PromptStreamingMixin:
         out_dtype = encoded.dtype
         encoded = self.prompt_kernel(torch.cat([encoded, prompt], dim=-1)).to(out_dtype)
         return encoded.transpose(1, 2)  # (B, T, D) -> (B, D, T)
+
+    def _transcribe_chunk_batch(self, audio, lengths, cuts, trcfg):
+        """Retain each utterance's language prompt when its chunks share an inference batch."""
+        languages = [
+            (
+                trcfg.target_lang
+                if trcfg.target_lang is not None
+                else (cut.supervisions[0].language if cut is not None and cut.supervisions else None)
+            )
+            for cut in cuts
+        ]
+        indices = torch.tensor(
+            [self.resolve_prompt_language(lang) for lang in languages], device=audio.device, dtype=torch.long
+        )
+        return audio, lengths, None, None, indices

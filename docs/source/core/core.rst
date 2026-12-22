@@ -504,6 +504,23 @@ in Python or, for a model attribute, through ``optim_param_groups``:
                 use_muon: false
                 weight_decay: 0.0
 
+The step runs in its multi-tensor form by default (``foreach: true``):
+one batched Newton-Schulz iteration per matrix shape,
+faster, with transient memory for the stacked matrices of the largest shape group.
+``foreach: false`` selects the per-parameter loop, which computes the same update up to bfloat16 rounding.
+For a step captured in a CUDA graph or compiled with ``torch.compile``,
+pass the learning rate as a one-element tensor on the device and set ``capturable: true``.
+
+.. code-block:: python
+
+    # a step to be captured in a CUDA graph: the schedule fills the tensor learning rate in place
+    optimizer = Muon(model.parameters(), lr=torch.tensor(0.02, device="cuda"), capturable=True)
+
+For FSDP2, set ``distribute_orthogonalization: true`` to share the Newton-Schulz work across shard ranks.
+This option applies to the multi-tensor step when same-shaped matrices are evenly row-sharded along one mesh dimension.
+The batch must contain at least two matrices and enough matrices to use at least half of the shard ranks.
+Other batches use the standard update. The option can be changed when resuming from an optimizer checkpoint.
+
 Optimizer Params
 ~~~~~~~~~~~~~~~~
 
@@ -681,6 +698,29 @@ as shown below we can update this config prior to restoring the model.
     # OR
     model = model_class.from_pretrained('name_of_the_model', override_config_path=config)
 
+Allowed Config Targets
+~~~~~~~~~~~~~~~~~~~~~~
+
+NeMo instantiates a ``_target_`` of a model config only from its own namespaces and a short list of libraries,
+so that a ``.nemo`` file from an untrusted source cannot run arbitrary code; every other target raises ``UnsafeTargetError``.
+To use a class or function of another package, for example a custom attention block,
+name the package in the environment variable ``NEMO_ALLOWED_TARGET_PREFIXES`` (comma-separated module names)
+or call :func:`~nemo.core.classes.common.add_allowed_target_prefixes` before the model is built:
+
+.. code-block:: Python
+
+    from nemo.core.classes import ModelPT
+    from nemo.core.classes.common import add_allowed_target_prefixes
+
+    add_allowed_target_prefixes("my_blocks")
+    model = ModelPT.restore_from('/path/to/model.nemo')
+
+A config can then call every class and function defined in that package, with arguments of its choosing,
+so add only packages you trust with every config and ``.nemo`` file you load.
+The environment variable is read once, when NeMo is imported, so set it before the process starts;
+``hydra_runner`` refuses a config that changes it through ``hydra.job.env_set``.
+Modules of the Python standard library are refused.
+
 Register Artifacts
 ------------------
 
@@ -837,13 +877,16 @@ Profiling
 NeMo offers users two options for profiling: Nsys and CUDA memory profiling. These two options allow users
 to debug performance issues as well as memory issues such as memory leaks.
 
+``start_step`` and ``end_step`` are training batch numbers, counted from the start of training across epochs and
+resumes. Each gradient accumulation micro-batch counts as one batch. Both ends are inclusive.
+
 To enable Nsys profiling, add the following options to the model config:
 
 .. code-block:: yaml
 
     nsys_profile: False
-        start_step: 10  # Global batch to start profiling
-        end_step: 10 # Global batch to end profiling
+        start_step: 10  # First training batch to profile
+        end_step: 10 # Last training batch to profile
         ranks: [0] # Global rank IDs to profile
         gen_shape: False # Generate model and kernel details including input shapes
 
@@ -863,8 +906,8 @@ To enable CUDA memory profiling, add the following options to the model config:
 
     memory_profile:
         enabled: True
-        start_step: 10  # Global batch to start profiling
-        end_step: 10 # Global batch to end profiling
+        start_step: 10  # First training batch to profile
+        end_step: 10 # Last training batch to profile
         rank: 0 # Global rank ID to profile
         output_path: None # Path to store the profile output file
 

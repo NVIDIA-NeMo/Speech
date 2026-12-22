@@ -34,8 +34,6 @@ class LongFormSpeakerClustering(torch.nn.Module):
         to identify `chunk_cluster_count` distinct clusters. The resulting clustering labels are then expanded to match the original
         length of the input embeddings.
 
-        NOTE: torch.jit.script currently does not support inherited methods with a `super()` call.
-
         Args:
             cuda (bool):
                 Flag indicating whether CUDA is available for computation.
@@ -147,12 +145,7 @@ class LongFormSpeakerClustering(torch.nn.Module):
 
     def forward(self, param_dict: Dict[str, torch.Tensor]) -> torch.LongTensor:
         """
-        A function wrapper designed for performing inference using an exported script format.
-
-        Note:
-            A dictionary is used to facilitate inference with the exported jit model in the Triton server.
-            This is done using an easy-to-understand naming convention.
-            See https://github.com/triton-inference-server/server/blob/main/docs/user_guide/model_configuration.md#special-conventions-for-pytorch-backend
+        Run speaker clustering with named tensor inputs.
 
         Args:
             param_dict (dict):
@@ -289,12 +282,7 @@ class LongFormSpeakerClustering(torch.nn.Module):
         absolute_merge_mapping: List[List[torch.Tensor]] = []
         total_window_count = self.get_div_ceil_count(numer=emb.shape[0], denomin=embeddings_per_chunk)
 
-        if not torch.jit.is_scripting():
-            pbar = tqdm(range(total_window_count), desc="Clustering Sub-Windows", leave=True, unit="window")
-        else:
-            pbar = range(total_window_count)
-
-        for win_index in pbar:
+        for win_index in tqdm(range(total_window_count), desc="Clustering Sub-Windows", leave=True, unit="window"):
             # Step-1: Split the embeddings into smaller chunks
             emb_part, offset_index = self.split_embs_to_windows(
                 index=win_index, emb=emb, embeddings_per_chunk=embeddings_per_chunk
@@ -326,8 +314,6 @@ class LongFormSpeakerClustering(torch.nn.Module):
                 pre_clus_labels=Y_part,
                 min_count_per_cluster=min_count_per_cluster,
             )
-            if not torch.jit.is_scripting():
-                pbar.update(1)
 
             # `class_target_vol` is a list of cluster-indices from overclustering
             for spk_idx, merge_quantity in enumerate(list(class_target_vol)):
@@ -342,9 +328,6 @@ class LongFormSpeakerClustering(torch.nn.Module):
                 absolute_merge_mapping.append(absolute_index_mapping)
                 window_range_list.append([window_offset, window_offset + merged_embs.shape[0]])
                 window_offset += merged_embs.shape[0]
-
-        if not torch.jit.is_scripting():
-            pbar.close()
 
         # Concatenate the reduced embeddings then perform high-level clustering
         reduced_embs = torch.cat(total_emb)
@@ -395,8 +378,6 @@ class LongFormSpeakerClustering(torch.nn.Module):
         """
         This function is a wrapper designed for toggling between long-form and short-form speaker clustering.
         The details of short-form clustering is in `SpeakerClustering` class.
-        NOTE: `torch.jit.script` currently does not support `**kwargs` in the function signature therefore,
-        we need to use a wrapper function to handle the arguments.
         """
         if embeddings_per_chunk is not None and torch.max(multiscale_segment_counts) > embeddings_per_chunk:
             return self.long_forward_infer(

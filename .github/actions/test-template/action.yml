@@ -81,8 +81,10 @@ runs:
 
     - name: Docker pull image
       shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
       run: |
-        docker pull ${{ inputs.image }}
+        docker pull "$IMAGE"
 
     - name: Clean repos
       shell: bash
@@ -100,10 +102,11 @@ runs:
         DIR: ${{ github.run_id }}
       with:
         path: ${{ github.run_id }}/${{steps.uuid.outputs.id }}/NeMo
+        persist-credentials: false
 
     - name: Download input artifact
       if: ${{ inputs.download-artifact-name != '' }}
-      uses: actions/download-artifact@v7
+      uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
       with:
         name: ${{ inputs.download-artifact-name }}
         path: >-
@@ -113,7 +116,14 @@ runs:
       shell: bash
       env:
         DIR: ${{ github.run_id }}
+        TEST_RUNNER: ${{ inputs.runner }}
+        CPU_ONLY: ${{ inputs.cpu-only }}
+        WORKDIR_ID: ${{ steps.uuid.outputs.id }}
+        TEST_DATA_PATH: ${{ inputs.test-data-path }}
+        IMAGE: ${{ inputs.image }}
+        TIMEOUT_MINUTES: ${{ inputs.timeout }}
       run: |
+        [[ "$TIMEOUT_MINUTES" =~ ^[0-9]+$ ]] || { echo "::error::timeout must be an integer"; exit 1; }
         mkdir -p $DIR
 
         # Map of runner names to GPU device configurations
@@ -125,17 +135,22 @@ runs:
         )
 
         ARG=("")
-        if [[ "${{ inputs.cpu-only }}" == "false" ]]; then
+        if [[ "$CPU_ONLY" == "false" ]]; then
           ARG=("--runtime=nvidia --gpus all")
         fi
 
+        TEST_RUNNER_Q=$(printf %q "$TEST_RUNNER")
+        WORKDIR_ID_Q=$(printf %q "$WORKDIR_ID")
+        TEST_DATA_PATH_Q=$(printf %q "$TEST_DATA_PATH")
+        IMAGE_Q=$(printf %q "$IMAGE")
+
         cmd=$(cat <<RUN_TEST_EOF
         #!/bin/bash
-        docker container rm -f nemo_container_${{ github.run_id }}_${{ inputs.runner }} || true
+        docker container rm -f nemo_container_${{ github.run_id }}_${TEST_RUNNER_Q} || true
         docker run \
           --rm \
           -d \
-          --name nemo_container_${{ github.run_id }}_${{ inputs.runner }} ${ARG[@]} \
+          --name nemo_container_${{ github.run_id }}_${TEST_RUNNER_Q} ${ARG[@]} \
           --shm-size=64g \
           --env HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-0}" \
           --env HF_DATASETS_OFFLINE="${HF_DATASETS_OFFLINE:-0}" \
@@ -145,9 +160,9 @@ runs:
           --env HF_HOME=/home/TestData/HF_HOME \
           --env RUN_ID=${{ github.run_id }} \
           --env CI_EVENT_NAME=${{ github.event_name }} \
-          --volume $(pwd)/${{ github.run_id }}/${{steps.uuid.outputs.id }}/NeMo:/workspace \
-          --volume ${{ inputs.test-data-path }}:/home/TestData ${{ inputs.image }} \
-          bash -c "sleep $(( ${{ inputs.timeout }} * 60 + 60 ))"
+          --volume $(pwd)/${{ github.run_id }}/${WORKDIR_ID_Q}/NeMo:/workspace \
+          --volume ${TEST_DATA_PATH_Q}:/home/TestData ${IMAGE_Q} \
+          bash -c "sleep $(( ${TIMEOUT_MINUTES} * 60 + 60 ))"
         RUN_TEST_EOF
         )
 
@@ -158,14 +173,24 @@ runs:
       id: create
       env:
         DIR: ${{ github.run_id }}
+        IS_UNIT_TEST: ${{ inputs.is_unit_test }}
+        TEST_RUNNER: ${{ inputs.runner }}
+        TEST_DIR: ${{ inputs.test_dir }}
+        TEST_SCRIPT: ${{ inputs.script }}
+        TIMEOUT_MINUTES: ${{ inputs.timeout }}
       shell: bash
       run: |
-        COVERAGE_PREFIX=$([[ "${{ inputs.is_unit_test }}" == "true" ]] && echo "unit-test" || echo "e2e")
+        [[ "$TIMEOUT_MINUTES" =~ ^[0-9]+$ ]] || { echo "::error::timeout must be an integer"; exit 1; }
+        COVERAGE_PREFIX=$([[ "$IS_UNIT_TEST" == "true" ]] && echo "unit-test" || echo "e2e")
         echo "coverage-prefix=$COVERAGE_PREFIX" | tee -a "$GITHUB_OUTPUT"
 
         mkdir -p $DIR
         rm $DIR/.coverage || true
         rm $DIR/err.log || true
+
+        TEST_RUNNER_Q=$(printf %q "$TEST_RUNNER")
+        TEST_DIR_Q=$(printf %q "$TEST_DIR" | sed -e "s/'/'\\\\''/g")
+        TEST_SCRIPT_Q=$(printf %q "$TEST_SCRIPT" | sed -e "s/'/'\\\\''/g")
 
         cmd=$(cat <<RUN_TEST_EOF
         #!/bin/bash
@@ -173,15 +198,15 @@ runs:
         (
           set -e
 
-          docker exec -t nemo_container_${{ github.run_id }}_${{ inputs.runner }} bash -c '\
-            bash tests/${{ inputs.test_dir }}/${{ inputs.script }}.sh && \
+          docker exec -t nemo_container_${{ github.run_id }}_${TEST_RUNNER_Q} bash -c '\
+            bash tests/${TEST_DIR_Q}/${TEST_SCRIPT_Q}.sh && \
             echo "Finished successfully." || echo "Did not finish."'
         ) 2>&1 | tee $DIR/err.log
 
         RUN_TEST_EOF
         )
 
-        echo "timeout_in_seconds=$(( ${{ inputs.timeout }} * 60 ))" | tee -a "$GITHUB_OUTPUT"
+        echo "timeout_in_seconds=$(( ${TIMEOUT_MINUTES} * 60 ))" | tee -a "$GITHUB_OUTPUT"
         echo "$cmd" | tee "$DIR/job.sh"
 
     - name: Run main script
@@ -201,6 +226,9 @@ runs:
       shell: bash
       env:
         DIR: ${{ github.run_id }}
+        TEST_RUNNER: ${{ inputs.runner }}
+        COVERAGE_PREFIX: ${{ steps.create.outputs.coverage-prefix }}
+        IS_OPTIONAL: ${{ inputs.is_optional }}
       run: |
         cat $DIR/err.log
 
@@ -210,17 +238,17 @@ runs:
         potential_infra_failure=$(cat $DIR/err.log | grep -Eqiw "device" && echo true || echo false)
         echo "potential_infra_failure=$potential_infra_failure" >> "$GITHUB_OUTPUT"
 
-        docker exec nemo_container_${{ github.run_id }}_${{ inputs.runner }} coverage combine
-        docker exec nemo_container_${{ github.run_id }}_${{ inputs.runner }} coverage xml
-        docker cp nemo_container_${{ github.run_id }}_${{ inputs.runner }}:/workspace/.coverage $DIR/.coverage
-        docker cp nemo_container_${{ github.run_id }}_${{ inputs.runner }}:/workspace/coverage.xml $DIR/coverage.xml
+        docker exec "nemo_container_${{ github.run_id }}_${TEST_RUNNER}" coverage combine
+        docker exec "nemo_container_${{ github.run_id }}_${TEST_RUNNER}" coverage xml
+        docker cp "nemo_container_${{ github.run_id }}_${TEST_RUNNER}:/workspace/.coverage" $DIR/.coverage
+        docker cp "nemo_container_${{ github.run_id }}_${TEST_RUNNER}:/workspace/coverage.xml" $DIR/coverage.xml
 
-        coverage_report=coverage-${{ steps.create.outputs.coverage-prefix }}-${{ github.run_id }}-$(python3 -c "import uuid; print(uuid.uuid4())")
+        coverage_report=coverage-"${COVERAGE_PREFIX}"-${{ github.run_id }}-$(python3 -c "import uuid; print(uuid.uuid4())")
         echo "coverage_report=$coverage_report" >> "$GITHUB_OUTPUT"
 
         IS_SUCCESS=$(tail -n 1 $DIR/err.log | grep -q "Finished successfully." && echo "true" || echo "false")
 
-        if [[ "$IS_SUCCESS" == "false" && "${{ inputs.is_optional }}" == "true" ]]; then
+        if [[ "$IS_SUCCESS" == "false" && "$IS_OPTIONAL" == "true" ]]; then
           echo "::warning:: Test failed, but displayed as successful because it is marked as optional."
           IS_SUCCESS=true
         fi
@@ -234,8 +262,10 @@ runs:
 
     - name: Test coverage
       shell: bash -x -e -u -o pipefail {0}
+      env:
+        TEST_RUNNER: ${{ inputs.runner }}
       run: |
-        docker exec -t nemo_container_${{ github.run_id }}_${{ inputs.runner }} coverage report -i
+        docker exec -t "nemo_container_${{ github.run_id }}_${TEST_RUNNER}" coverage report -i
 
     - name: Upload artifacts
       uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -250,7 +280,10 @@ runs:
     - name: Container shutdown
       if: always()
       shell: bash
+      env:
+        TEST_RUNNER: ${{ inputs.runner }}
+        WORKDIR_ID: ${{ steps.uuid.outputs.id }}
       run: |
-        docker exec nemo_container_${{ github.run_id }}_${{ inputs.runner }} bash -c "chown -R $(id -u):$(id -g) /workspace"
-        rm -rf $(pwd)/${{ github.run_id }}/${{steps.uuid.outputs.id }} || true
-        docker container rm -f nemo_container_${{ github.run_id }}_${{ inputs.runner }} || true
+        docker exec "nemo_container_${{ github.run_id }}_${TEST_RUNNER}" bash -c "chown -R $(id -u):$(id -g) /workspace"
+        rm -rf "$(pwd)/${{ github.run_id }}/${WORKDIR_ID}" || true
+        docker container rm -f "nemo_container_${{ github.run_id }}_${TEST_RUNNER}" || true

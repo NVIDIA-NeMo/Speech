@@ -12,8 +12,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import os
-
 import pytest
 import torch
 from lhotse import CutSet, SupervisionSegment
@@ -30,90 +28,37 @@ from nemo.collections.speechlm2.models.salm_asr_decoder import SALMWithAsrDecode
 # Run on CUDA when available, without leaking the default device to other test modules (see conftest.py).
 pytestmark = pytest.mark.usefixtures("cuda_default_device")
 
-# A TinyLlama training or generation step usually takes under a minute on a CPU runner but has exceeded 300 s on
-# busy ones.
-pytestmark = pytest.mark.timeout(600)
-
-
-def resolve_pretrained_models():
-    if os.path.exists("/home/TestData/speechlm/pretrained_models"):
-        # CI pre-cached paths:
-        return {
-            "pretrained_llm": "/home/TestData/speechlm/pretrained_models/TinyLlama--TinyLlama_v1.1",
-            "pretrained_asr": "/home/TestData/speechlm/pretrained_models/parakeet-tdt-0.6b-v2.nemo",
-        }
-    else:
-        # HF URLs:
-        return {
-            "pretrained_asr": "nvidia/parakeet-tdt-0.6b-v2",
-            "pretrained_llm": "TinyLlama/TinyLlama_v1.1",
-        }
-
-
 AUDIO_LOCATOR_TAG = "<|audioplaceholder|>"
 PROMPT = "llama2"
 
 
 @pytest.fixture(scope="module")
-def model(cuda_default_device):
-    cfg = {
-        **resolve_pretrained_models(),
-        "pretrained_weights": True,
-        "prompt_format": PROMPT,
-        "audio_locator_tag": AUDIO_LOCATOR_TAG,
-        "perception": {
-            "target": "nemo.collections.speechlm2.modules.perception.AudioTranscriptionPerceptionModule",
-            "output_dim": 2048,
-            "asr": {
-                "encoder": {
-                    "_target_": "nemo.collections.asr.modules.ConformerEncoder",
-                    "att_context_size": [-1, -1],
-                    "causal_downsampling": False,
-                    "conv_context_size": None,
-                    "conv_kernel_size": 9,
-                    "conv_norm_type": "batch_norm",
-                    "d_model": 1024,
-                    "dropout": 0.1,
-                    "dropout_att": 0.1,
-                    "dropout_emb": 0.0,
-                    "dropout_pre_encoder": 0.1,
-                    "feat_in": 128,
-                    "feat_out": -1,
-                    "ff_expansion_factor": 4,
-                    "n_heads": 8,
-                    "n_layers": 2,
-                    "pos_emb_max_len": 5000,
-                    "self_attention_model": "rel_pos",
-                    "subsampling": "dw_striding",
-                    "subsampling_conv_channels": 256,
-                    "subsampling_factor": 8,
+def model(cuda_default_device, salm_asr_decoder_checkpoints):
+    llm_path, asr_path = salm_asr_decoder_checkpoints
+    with torch.random.fork_rng(devices=[]), torch.device("cpu"):
+        torch.random.default_generator.manual_seed(0)
+        model = SALMWithAsrDecoder(
+            {
+                "pretrained_llm": llm_path,
+                "pretrained_asr": asr_path,
+                "pretrained_weights": True,
+                "prompt_format": PROMPT,
+                "audio_locator_tag": AUDIO_LOCATOR_TAG,
+                "perception": {
+                    "target": "nemo.collections.speechlm2.modules.perception.AudioTranscriptionPerceptionModule",
+                    "output_dim": 32,
+                    "modality_adapter": {
+                        "_target_": "nemo.collections.speechlm2.modules.perception.MultiLayerProjectionConnector",
+                        "target_layer_ids": [0, 1, 3, 4],
+                        "input_dim": 8,
+                        "output_dim": 32,
+                    },
                 },
-                "preprocessor": {
-                    "_target_": "nemo.collections.asr.modules.AudioToMelSpectrogramPreprocessor",
-                    "dither": 1e-05,
-                    "features": 128,
-                    "frame_splicing": 1,
-                    "log": True,
-                    "n_fft": 512,
-                    "normalize": "per_feature",
-                    "pad_to": 0,
-                    "pad_value": 0.0,
-                    "sample_rate": 16000,
-                    "window": "hann",
-                    "window_size": 0.025,
-                    "window_stride": 0.01,
-                },
-            },
-            "modality_adapter": {
-                "_target_": "nemo.collections.speechlm2.modules.perception.MultiLayerProjectionConnector",
-                "target_layer_ids": [7, 15, 19, 23],
-                "input_dim": 1024,
-                "output_dim": 2048,
-            },
-        },
-        "optimizer": {"_target_": "torch.optim.AdamW"},
-    }
-    model = SALMWithAsrDecoder(cfg)
+                "optimizer": {"_target_": "torch.optim.AdamW"},
+            }
+        )
+    assert sum(p.numel() for p in model.parameters()) < 3_000_000
+    assert model.perception.modality_adapter.proj.in_features == 8 * 5
     if torch.cuda.is_available():
         model.to("cuda")
     return model

@@ -14,13 +14,19 @@
 # limitations under the License.
 #
 
+import inspect
+
 import torch
 from torch import nn as nn
 from torch.nn import LayerNorm
 
 from nemo.collections.asr.parts.packed_sequence import PackedSlotLayout
 from nemo.collections.asr.parts.submodules.adapters.attention_adapter_mixin import AttentionAdapterModuleMixin
-from nemo.collections.asr.parts.submodules.batchnorm import FusedBatchNorm1d
+from nemo.collections.asr.parts.submodules.batchnorm import (
+    MASKED_BATCH_NORM_TYPES,
+    FusedBatchNorm1d,
+    masked_batch_norm,
+)
 from nemo.collections.asr.parts.submodules.causal_convs import CausalConv1D
 from nemo.collections.asr.parts.submodules.multi_head_attention import (
     MultiHeadAttention,
@@ -32,8 +38,22 @@ from nemo.collections.asr.parts.submodules.packed_attention import PackedAttenti
 from nemo.collections.asr.parts.utils.activations import Swish
 from nemo.collections.common.parts.utils import ModuleBlock, activation_registry, block_binds, build_module
 from nemo.core.classes.mixins import AccessMixin
+from nemo.core.classes.mixins.adapter_mixin_strategies import ResidualAddAdapterStrategy
+from nemo.core.utils.optional_libs import TRITON_AVAILABLE
 
-__all__ = ['ConformerConvolution', 'ConformerFeedForward', 'ConformerLayer', 'build_self_attention']
+if TRITON_AVAILABLE:
+    from nemo.collections.asr.parts.triton.packed_depthwise_conv import (
+        PACKED_DEPTHWISE_CONV_DTYPES,
+        packed_depthwise_conv1d,
+    )
+
+__all__ = [
+    'ConformerConvolution',
+    'ConformerFeedForward',
+    'ConformerLayer',
+    'build_self_attention',
+    'packed_depthwise_conv_kernel_available',
+]
 
 
 def build_self_attention(
@@ -215,6 +235,13 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
             # a block with its own kernel derives its own padding
             conv_defaults['conv_context_size'] = None
         self.conv = build_module(conv or ConformerConvolution, **conv_defaults)
+        # a block with the earlier two-argument forward_packed keeps that call and the gapped layout:
+        # only a ``context`` parameter after the first two that can be passed by keyword gets the new call
+        conv_forward_packed = getattr(self.conv, 'forward_packed', None)
+        self.conv_takes_packed_context = conv_forward_packed is not None and any(
+            param.name == 'context' and param.kind in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY)
+            for param in list(inspect.signature(conv_forward_packed).parameters.values())[2:]
+        )
 
         # multi-headed self-attention module
         self.norm_self_att = build_module(norm, normalized_shape=d_model)
@@ -325,28 +352,32 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
         x: torch.Tensor,
         *,
         attention_context: PackedAttentionContext,
-        conv_layout: PackedSlotLayout,
+        conv_layout: PackedSlotLayout | None = None,
         pos_emb: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The layer over token-flat input of all utterances, with explicit boundaries instead of padding masks.
 
-        Streaming caches, adapters, local attention and the ``save_encoder_tensors`` capture
+        Streaming caches, local attention with global tokens and the ``save_encoder_tensors`` capture
         are not supported in this form.
+        Enabled adapters run on the token-flat states at the places where ``forward`` runs them,
+        see ``sequence_packed_adapters_unsupported_reason`` for what is refused.
 
         Args:
             x: input signals, shape ``(T_total, d_model)``.
-            attention_context: packing metadata for the self-attention.
-            conv_layout: gapped layout for the depthwise convolution, see ``ConformerConvolution.forward_packed``.
-            pos_emb: relative positional embedding ``(1, 2 * max_seqlen - 1, d_model)`` for ``rel_pos`` attention,
+            attention_context: packing metadata for the self-attention, with the limited attention context if any,
+                and for the depthwise convolution.
+            conv_layout: gapped layout for the depthwise convolution where its Triton kernel does not run
+                (see ``ConformerConvolution.forward_packed``) or the block's ``forward_packed`` takes no ``context``,
                 else None.
+            pos_emb: relative positional embedding ``(1, 2 * max_seqlen - 1, d_model)`` for ``rel_pos`` attention,
+                the one of the window for ``rel_pos_local_attn``, else None.
 
         Returns:
             The layer output, shape ``(T_total, d_model)``.
         """
-        if self.is_adapter_available():
-            raise NotImplementedError("Adapters are not supported in the sequence-packed ConformerLayer.")
-        if self.self_attention_model == 'rel_pos_local_attn':
-            raise NotImplementedError("rel_pos_local_attn has no sequence-packed form.")
+        reason = self.sequence_packed_adapters_unsupported_reason()
+        if reason is not None:
+            raise NotImplementedError(reason)
 
         residual = x
         x = self.norm_feed_forward1(x)
@@ -357,15 +388,77 @@ class ConformerLayer(torch.nn.Module, AttentionAdapterModuleMixin, AccessMixin):
         x = self.self_attn.forward_packed(x, attention_context, pos_emb=pos_emb)
         residual = residual + self.dropout(x)
 
+        if self.is_adapter_available():
+            pack_input = {
+                'x': residual,
+                'loc': 'mha',
+                'pos_emb': pos_emb,
+                'attention_context': attention_context,
+            }
+            residual = self.forward_enabled_adapters(pack_input)['x']
+
         x = self.norm_conv(residual)
-        x = self.conv.forward_packed(x, conv_layout)
+        if self.conv_takes_packed_context:
+            x = self.conv.forward_packed(x, conv_layout, context=attention_context)
+        else:
+            x = self.conv.forward_packed(x, conv_layout)
         residual = residual + self.dropout(x)
 
         x = self.norm_feed_forward2(residual)
         x = self.feed_forward2(x)
         residual = residual + self.dropout(x) * self.fc_factor
 
-        return self.norm_out(residual)
+        x = self.norm_out(residual)
+        if self.is_adapter_available():
+            pack_input = {'x': x, 'loc': 'post'}
+            x = self.forward_enabled_adapters(pack_input)['x']
+        return x
+
+    def sequence_packed_adapters_unsupported_reason(self) -> str | None:
+        """Why ``forward_packed`` cannot run the enabled adapters of this layer, or None when it can.
+
+        Linear adapters are pointwise and run on the token-flat states as they are,
+        and the Conformer attention adapters attend within the utterance boundaries.
+        Without a sequence-packed form: the attention adapters of the Transformer blocks,
+        an attention adapter in a layer whose attention is neither ``rel_pos`` nor ``abs_pos``
+        (``rope``, ``rel_pos_local_attn``), which the padded forward refuses as well,
+        and a residual strategy that computes an auxiliary L2 loss,
+        which sums over the frames of a padded batch row and averages over the rows.
+        Disabled adapters do not run and are never a reason.
+        """
+        # a function-level import as in AttentionAdapterModuleMixin, to prevent a circular import
+        from nemo.collections.asr.modules.transformer import transformer_modules
+
+        for name in self.get_enabled_adapters():
+            adapter = self.adapter_layer[name]
+            if isinstance(adapter, transformer_modules.MultiHeadAttention):
+                return f"The adapter {name!r} ({type(adapter).__name__}) has no sequence-packed form."
+            if isinstance(adapter, MultiHeadAttention) and self.self_attention_model not in ('rel_pos', 'abs_pos'):
+                # forward_single_enabled_adapter_ raises for it, in the padded forward as well
+                return (
+                    f"The attention adapter {name!r} runs with rel_pos and abs_pos attention only, "
+                    f"not with self_attention_model={self.self_attention_model!r}."
+                )
+            strategy = adapter.adapter_strategy
+            if isinstance(strategy, ResidualAddAdapterStrategy) and strategy.computes_auxiliary_loss(
+                adapter, module=self
+            ):
+                return (
+                    f"The auxiliary L2 loss of the adapter {name!r} (l2_lambda={strategy.l2_lambda}) averages over "
+                    "padded batch rows and has no sequence-packed form: set l2_lambda: 0 on its adapter_strategy."
+                )
+        return None
+
+
+def packed_depthwise_conv_kernel_available(x: torch.Tensor) -> bool:
+    """Whether the depthwise convolution of ``ConformerConvolution.forward_packed`` runs its Triton kernel for ``x``.
+
+    The kernel runs on CUDA with Triton installed, in float32, bfloat16 and float16
+    (:mod:`nemo.collections.asr.parts.triton.packed_depthwise_conv`); the encoder then builds no gapped layout
+    unless the block of a layer takes no ``context``.
+    Elsewhere the convolution runs over the gapped layout of the utterances.
+    """
+    return TRITON_AVAILABLE and x.is_cuda and x.dtype in PACKED_DEPTHWISE_CONV_DTYPES
 
 
 class ConformerConvolution(nn.Module):
@@ -493,11 +586,19 @@ class ConformerConvolution(nn.Module):
         if cache is not None:
             x, cache = x
 
+        norm = self.batch_norm
         if self.norm_type == "layer_norm":
             x = x.transpose(1, 2)
-            x = self.batch_norm(x)
+            x = norm(x)
+        elif isinstance(norm, MASKED_BATCH_NORM_TYPES) and (norm.training or norm.running_mean is None):
+            # batch statistics: from the valid frames only, as in forward_packed
+            x = masked_batch_norm(norm, x.transpose(1, 2), valid=None if pad_mask is None else ~pad_mask)
+            if pad_mask is not None:
+                # A padded frame can be far outside the statistics of the valid frames and overflow in half precision,
+                # which would reach the valid frames' gradients through the activation.
+                x = x.masked_fill(pad_mask.unsqueeze(-1), 0.0)
         else:
-            x = self.batch_norm(x)
+            x = norm(x)
             x = x.transpose(1, 2)
 
         x = self.activation(x)
@@ -507,31 +608,41 @@ class ConformerConvolution(nn.Module):
         else:
             return x, cache
 
-    def forward_packed(self, x: torch.Tensor, layout: PackedSlotLayout) -> torch.Tensor:
+    def forward_packed(
+        self,
+        x: torch.Tensor,
+        layout: PackedSlotLayout | None = None,
+        *,
+        context: PackedAttentionContext | None = None,
+    ) -> torch.Tensor:
         """The module over token-flat input of all utterances.
 
-        Batch normalization takes its statistics from the valid frames only.
-        The padded forward includes the padded frames,
-        which hold the bias and the boundary tails of the depthwise convolution,
-        so the two forms differ in training mode by the share of padding in the batch and agree in evaluation mode.
-        Instance and group normalization need per-utterance statistics and are not supported here.
+        The depthwise convolution runs its Triton kernel over the token-flat rows, with the utterance boundaries
+        from ``context`` (see ``packed_depthwise_conv_kernel_available``); where the kernel does not run,
+        it runs over the gapped ``layout``, whose empty frames are the zero padding between the utterances.
+        Batch normalization takes its statistics from the valid frames only, as the padded forward does,
+        so the two forms agree in training and in evaluation mode.
+        Instance and group normalization take the statistics of every utterance from its own frames,
+        in both modes (see ``_utterance_norm_packed``),
+        so an utterance gets the result of the padded forward on that utterance alone;
+        the padded forward of a batch counts the padded frames of the shorter utterances into their statistics.
+        The normalization takes the utterance boundaries from ``context`` where the kernel runs, else from ``layout``.
         Without any frame (a rank whose share of a batch is empty) the convolution is skipped
         and its parameters keep a zero gradient edge;
-        a single valid frame, which ``BatchNorm1d`` refuses to normalize in training mode,
-        is normalized to the bias (see ``_batch_norm_one_frame``).
+        a single valid frame, which ``BatchNorm1d`` refuses when it normalizes with batch statistics,
+        is normalized to the bias (see ``masked_batch_norm``).
 
         Args:
             x: input signals, shape ``(T_total, d_model)``.
             layout: gapped layout of the utterances with at least ``kernel_size - 1`` empty frames after each,
                 so the depthwise convolution reads zeros beyond an utterance,
-                as it does beyond the masked padding of a padded batch.
+                as it does beyond the masked padding of a padded batch; needed where the kernel does not run.
+            context: packing metadata of the batch (the utterance starts and lengths),
+                which the kernel reads the boundaries from; needed where it runs.
 
         Returns:
             The module output, shape ``(T_total, d_model)``.
         """
-        reason = self.sequence_packed_unsupported_reason()
-        if reason is not None:
-            raise NotImplementedError(reason)
         x = self._apply_pointwise(x, self.pointwise_conv1)
         if self.pointwise_activation == 'glu_':
             x = nn.functional.glu(x, dim=-1)
@@ -546,44 +657,114 @@ class ConformerConvolution(nn.Module):
             for parameter in self.depthwise_conv.parameters():
                 anchor = anchor + parameter.sum().to(anchor.dtype) * 0.0
             x = x + anchor
-        else:
+        elif context is not None and packed_depthwise_conv_kernel_available(x):
+            # the kernel over the token-flat rows;
+            # it is opaque to autocast, so the parameters take the activations' dtype here, as nn.Conv1d's would
+            conv = self.depthwise_conv
+            weight = conv.weight.squeeze(1).to(x.dtype)
+            bias = conv.bias.to(x.dtype) if conv.bias is not None else None
+            x = packed_depthwise_conv1d(
+                x,
+                weight,
+                bias,
+                context.seq_starts,
+                context.seq_lens,
+                pad_left=self.conv_context_size[0],
+                check_bounds=False,
+            )
+        elif layout is not None:
             # one channel-first sequence over the gapped slots; the empty slots are the zero padding between utterances
             slots = layout.scatter(x).transpose(0, 1).unsqueeze(0)
             slots = self.depthwise_conv(slots)
             x = layout.gather(slots.squeeze(0).transpose(0, 1))
-
-        if self.norm_type == 'batch_norm' and self.batch_norm.training and x.shape[0] == 1:
-            x = self._batch_norm_one_frame(x)
         else:
-            x = self.batch_norm(x)
+            raise ValueError(
+                "ConformerConvolution.forward_packed needs the gapped layout where the Triton depthwise convolution "
+                "kernel does not run (without Triton, on the CPU, or in float64)."
+            )
+
+        # by the module, not by norm_type: the fused replacement swaps the module of a batch_norm type
+        norm = self.batch_norm
+        if isinstance(norm, MASKED_BATCH_NORM_TYPES):
+            batch_statistics = norm.training or norm.running_mean is None
+            if (norm.training and isinstance(norm, nn.SyncBatchNorm)) or (batch_statistics and x.shape[0] <= 1):
+                # one path in every process of a synchronized norm; torch refuses one frame and counts an empty batch
+                x = masked_batch_norm(norm, x, valid=None)
+            else:
+                x = norm(x)
+        elif isinstance(norm, (nn.InstanceNorm1d, nn.GroupNorm)):
+            x = self._utterance_norm_packed(x, layout, context)
+        elif isinstance(norm, (nn.LayerNorm, FusedBatchNorm1d)):  # per frame, no statistics over frames
+            x = norm(x)
+        else:
+            raise TypeError(
+                "forward_packed covers torch.nn.BatchNorm1d, SyncBatchNorm, InstanceNorm1d, GroupNorm, LayerNorm "
+                f"and FusedBatchNorm1d as the norm module (conv_norm_type), got {type(norm).__name__}."
+            )
         x = self.activation(x)
         return self._apply_pointwise(x, self.pointwise_conv2)
 
     def sequence_packed_unsupported_reason(self) -> str | None:
-        """Why ``forward_packed`` cannot run this module, or None when it can."""
-        if self.norm_type == 'instance_norm' or self.norm_type.startswith('group_norm'):
-            return f"conv_norm_type={self.norm_type} has no sequence-packed form."
+        """Why ``forward_packed`` cannot run this module, or None when it can.
+
+        The encoder asks the convolution block of every layer; this module runs every norm type.
+        """
         return None
 
-    def _batch_norm_one_frame(self, x: torch.Tensor) -> torch.Tensor:
-        """Training-mode batch normalization of a batch that holds one valid frame, which ``BatchNorm1d`` refuses.
+    def _utterance_norm_packed(
+        self,
+        x: torch.Tensor,
+        layout: PackedSlotLayout | None,
+        context: PackedAttentionContext | None = None,
+    ) -> torch.Tensor:
+        """Instance or group normalization of token-flat input ``(T_total, C)``, per utterance.
 
-        The frame is its own batch mean, so its normalized value is zero and the output is the bias,
-        the limit of the training formula for a vanishing batch variance.
-        The running mean moves towards the frame as it does for any batch,
-        and the running variance keeps its value, since one frame has no unbiased variance.
-        The frame and the weight keep their (zero) gradient edges.
+        The utterance lengths and indices are those of ``context`` when it is given, else those of ``layout``
+        (the encoder builds the layout only where the depthwise convolution kernel does not run).
+        Mean and variance of a group are taken over the frames of one utterance and the channels of the group,
+        as ``InstanceNorm1d`` (one channel per group) and ``GroupNorm`` take them over ``(C / G, T)`` of a batch row.
+        float16 and bfloat16 input is normalized in float32 and cast back:
+        without autocast half-precision squares overflow and the sums lose the small terms,
+        and in either case a mean rounded to half precision before the subtraction
+        costs several percent of the output where the mean is large against the spread.
+        A group with a single value, one frame of a one-channel group, which both modules refuse,
+        has no variance and is normalized to the bias (zero without one).
         """
-        batch_norm = self.batch_norm
-        if batch_norm.track_running_stats and batch_norm.running_mean is not None:
-            with torch.no_grad():
-                batch_norm.num_batches_tracked += 1
-                momentum = batch_norm.momentum
-                if momentum is None:  # cumulative moving average
-                    momentum = 1.0 / float(batch_norm.num_batches_tracked)
-                frame = x[0].to(batch_norm.running_mean.dtype)
-                batch_norm.running_mean.mul_(1.0 - momentum).add_(frame, alpha=momentum)
-        return x * 0.0 + batch_norm.weight.to(x.dtype) * 0.0 + batch_norm.bias.to(x.dtype)
+        norm = self.batch_norm
+        num_groups = norm.num_groups if isinstance(norm, nn.GroupNorm) else x.shape[1]
+        # the lengths and utterance indices the context or the layout was built from, the same tensors for every
+        # layer; no step here reads a value back from the device
+        if context is not None:
+            sequence_ids, lengths = context.sequence_ids, context.lengths
+        elif layout is not None:
+            sequence_ids, lengths = layout.sequence_ids, layout.lengths
+            if sequence_ids is None or lengths is None:
+                # a layout built without them: utterances without frames can share their slot start
+                # with the next utterance, so a token belongs to the last utterance that starts at or before its slot
+                sequence_ids = torch.bucketize(layout.token_slots, layout.slot_offsets[1:], right=True)
+                lengths = sequence_ids.new_zeros(layout.slot_offsets.numel())
+                lengths = lengths.index_add_(0, sequence_ids, torch.ones_like(sequence_ids))
+        else:
+            raise ValueError("Instance and group normalization over packed input need the layout or the context.")
+        counts = lengths.clamp(min=1) * (x.shape[1] // num_groups)
+
+        def utterance_mean(values: torch.Tensor) -> torch.Tensor:
+            """(T_total, G, C / G) to the mean over the utterance's frames and the group, per token (T_total, G, 1)."""
+            # the tokens of an utterance are consecutive; segment_reduce adds them in a fixed order,
+            # which index_add on CUDA does not, and the lengths are those of the context or the layout,
+            # so they need no check
+            sums = torch.segment_reduce(values.sum(dim=2), "sum", lengths=lengths, unsafe=True)
+            return _UtteranceValuePerToken.apply(sums / counts.unsqueeze(1), sequence_ids, lengths).unsqueeze(2)
+
+        dtype = x.dtype
+        x = x.to(torch.promote_types(dtype, torch.float32)).unflatten(1, (num_groups, -1))
+        x = x - utterance_mean(x)
+        x = (x * torch.rsqrt(utterance_mean(x.square()) + norm.eps)).flatten(1)
+        if norm.weight is not None:
+            x = x * norm.weight.to(x.dtype)
+        if norm.bias is not None:
+            x = x + norm.bias.to(x.dtype)
+        return x.to(dtype)
 
     def reset_parameters_conv(self):
         pw1_max = pw2_max = self.d_model**-0.5
@@ -639,3 +820,23 @@ class ConformerFeedForward(nn.Module):
             if self.use_bias:
                 nn.init.uniform_(self.linear1.bias, -ffn1_max, ffn1_max)
                 nn.init.uniform_(self.linear2.bias, -ffn2_max, ffn2_max)
+
+
+class _UtteranceValuePerToken(torch.autograd.Function):
+    """One row per utterance ``(B, ...)`` repeated for every token of the utterance, ``(T_total, ...)``.
+
+    The same values as ``values.index_select(0, sequence_ids)``.
+    Its backward adds the token gradients of an utterance with ``segment_reduce``, in a fixed order,
+    where the backward of ``index_select`` is an ``index_add``, whose result on CUDA changes from run to run.
+    """
+
+    @staticmethod
+    def forward(ctx, values: torch.Tensor, sequence_ids: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(lengths)
+        return values.index_select(0, sequence_ids)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, None, None]:
+        (lengths,) = ctx.saved_tensors
+        return torch.segment_reduce(grad_output, "sum", lengths=lengths, unsafe=True), None, None

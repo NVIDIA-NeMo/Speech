@@ -15,10 +15,12 @@
 """Training and validation telemetry for SALMAutomodel."""
 
 from collections import defaultdict
-from typing import TYPE_CHECKING, Any
+from typing import Any, Protocol
 
 import torch
 import torch.distributed as dist
+from lightning import Trainer
+from omegaconf import DictConfig
 from torch import Tensor
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor.parallel import loss_parallel
@@ -30,8 +32,44 @@ from nemo.collections.speechlm2.parts.mtp import (
 )
 from nemo.utils import logging
 
-if TYPE_CHECKING:
-    from nemo.collections.speechlm2.models.salm_automodel import SALMAutomodel
+
+class _MetricSource(Protocol):
+    """Model attributes and Lightning hooks consumed by SALM telemetry."""
+
+    cfg: DictConfig
+    llm: torch.nn.Module
+    lss_loss: torch.nn.Module | None
+    _trainer: Trainer | None
+    _last_batch_num_tokens: Tensor | int
+    _last_batch_num_examples: int
+
+    @property
+    def trainer(self) -> Trainer: ...
+
+    @property
+    def global_step(self) -> int: ...
+
+    @property
+    def text_pad_id(self) -> int: ...
+
+    @property
+    def sampling_rate(self) -> int: ...
+
+    def _get_moe_dp_group(self) -> dist.ProcessGroup | None: ...
+
+    def log(
+        self,
+        name: str,
+        value: Any,
+        *,
+        on_step: bool = ...,
+        on_epoch: bool = ...,
+        prog_bar: bool = ...,
+        sync_dist: bool = ...,
+        batch_size: int = ...,
+    ) -> None: ...
+
+    def log_dict(self, dictionary: dict, *, on_step: bool, batch_size: int) -> None: ...
 
 
 class TrainingMetrics:
@@ -48,7 +86,7 @@ class TrainingMetrics:
 
     def record_batch(
         self,
-        model: "SALMAutomodel",
+        model: _MetricSource,
         batch: dict,
         inputs: dict,
         loss_sum: Tensor,
@@ -97,7 +135,7 @@ class TrainingMetrics:
         totals = torch.stack((ce.reshape(()).double(), num_targets))
         self._totals = totals if self._totals is None else self._totals + totals
 
-    def log_update(self, model: "SALMAutomodel") -> None:
+    def log_update(self, model: _MetricSource) -> None:
         if self._totals is None:
             return
         group = model._get_moe_dp_group()
@@ -110,7 +148,7 @@ class TrainingMetrics:
         # Lightning increments global_step after optimizer_step returns.
         model.log("optimizer_step", model.global_step + 1, on_step=True, on_epoch=False, batch_size=1)
 
-    def log_clipping(self, model: "SALMAutomodel", norm: Tensor, gradient_clip_val: float) -> None:
+    def log_clipping(self, model: _MetricSource, norm: Tensor, gradient_clip_val: float) -> None:
         norm = norm.detach()
         # clip_grads_with_norm_ includes epsilon in its denominator.
         clipped = (norm + 1e-6 > gradient_clip_val).float()
@@ -125,7 +163,7 @@ class TrainingMetrics:
             self._clip_count = None
             self._clip_updates = 0
 
-    def log_batch_debug(self, model: "SALMAutomodel", batch: dict | None, batch_idx: int) -> None:
+    def log_batch_debug(self, model: _MetricSource, batch: dict | None, batch_idx: int) -> None:
         cfg = getattr(model, "cfg", None)
         if cfg is None:
             return
@@ -191,7 +229,7 @@ class ValidationMetrics:
         self.mtp_valid = defaultdict(list)
 
     def record_batch(
-        self, model: "SALMAutomodel", name: str, inputs: dict, forward_outputs: dict, *, include_mtp: bool
+        self, model: _MetricSource, name: str, inputs: dict, forward_outputs: dict, *, include_mtp: bool
     ) -> None:
         num_targets = (inputs["target_ids"] != -100).long().sum()
         with loss_parallel():
@@ -234,7 +272,7 @@ class ValidationMetrics:
             self.mtp_correct[name].append(torch.stack(correct_by_head).detach().to(torch.int64))
             self.mtp_valid[name].append(torch.stack(valid_by_head).detach().to(torch.int64))
 
-    def log_epoch(self, model: "SALMAutomodel") -> None:
+    def log_epoch(self, model: _MetricSource) -> None:
         val_losses = []
         accuracies = []
         reduction_group = model._get_moe_dp_group()
@@ -298,11 +336,11 @@ class ValidationMetrics:
                 )
 
 
-def log_loop_count(model: "SALMAutomodel", count: int) -> None:
+def log_loop_count(model: _MetricSource, count: int) -> None:
     model.log("num_loops", float(count), on_step=True, on_epoch=False, batch_size=1)
 
 
-def record_training_stats(model: "SALMAutomodel", batch: dict, inputs: dict) -> None:
+def record_training_stats(model: _MetricSource, batch: dict, inputs: dict) -> None:
     # Exact work counters consumed by training telemetry callbacks. In BSHD, the attention mask
     # counts every real LLM input position. In THD, packed input metadata must
     # come from pre-CP sequence lengths so CP/TP-local tensor shapes do not
@@ -317,7 +355,7 @@ def record_training_stats(model: "SALMAutomodel", batch: dict, inputs: dict) -> 
     model._last_batch_num_examples = int(num_examples)
 
 
-def setup_moe_metrics(model: "SALMAutomodel") -> None:
+def setup_moe_metrics(model: _MetricSource) -> None:
     moe_metrics_cfg = model.cfg.get("moe_metrics", None)
     if moe_metrics_cfg is not None and moe_metrics_cfg.get("enabled", False):
         from nemo_automodel.components.moe.load_balance_metrics import enable_load_balance_tracking
@@ -325,7 +363,7 @@ def setup_moe_metrics(model: "SALMAutomodel") -> None:
         enable_load_balance_tracking(model.llm)
 
 
-def maybe_log_moe_metrics(model: "SALMAutomodel") -> None:
+def maybe_log_moe_metrics(model: _MetricSource) -> None:
     """Collect and log MoE load balance metrics.
 
     All ranks must call this method (the all-reduce inside

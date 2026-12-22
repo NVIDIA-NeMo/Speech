@@ -124,8 +124,11 @@ class SemiSortBatchSampler(DistributedSampler):
         min_duration: float = np.min(self.durations)
         bound: float = (max_duration - min_duration) * self.randomization_factor / 2
 
+        # All ranks must draw the same order, otherwise samples are skipped or repeated within an epoch.
+        rng = np.random.default_rng(self.seed + self.epoch)
+
         # generate pseudo noise
-        noise: np.array = np.random.uniform(low=-bound, high=bound, size=len(self.durations))
+        noise: np.array = rng.uniform(low=-bound, high=bound, size=len(self.durations))
 
         # sort indices accroding to pseudo noise
         sorted_indices: np.array = np.argsort(self.durations + noise)
@@ -134,7 +137,7 @@ class SemiSortBatchSampler(DistributedSampler):
         tail = 0
         if self.drop_last:
             tail: int = len(sorted_indices) % self.micro_batch_size
-            exclude = np.random.choice(len(sorted_indices), tail, replace=False)
+            exclude = rng.choice(len(sorted_indices), tail, replace=False)
             sorted_indices = np.delete(sorted_indices, exclude)
             logging.warning(f"Drop last is set to True, so {len(exclude)} samples will be dropped.")
 
@@ -160,7 +163,7 @@ class SemiSortBatchSampler(DistributedSampler):
 
         if pad_batches_num != 0:
             # randomly select batch indeces to pad and concatenate them
-            batch_indeces_pad: np.array = np.random.randint(
+            batch_indeces_pad: np.array = rng.integers(
                 low=0,
                 high=len(sorted_indices),
                 size=pad_batches_num * self.micro_batch_size,

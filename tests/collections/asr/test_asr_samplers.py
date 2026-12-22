@@ -88,6 +88,48 @@ class TestASRSamplers:
             assert sorted(indices) == list(range(num_samples))
 
     @pytest.mark.unit
+    @pytest.mark.parametrize('num_samples', [7, 128, 1000])
+    @pytest.mark.parametrize('world_size', [2, 4])
+    @pytest.mark.parametrize('drop_last', [False, True])
+    def test_ssb_sampler_ranks_share_order(self, num_samples, world_size, drop_last):
+        batch_size = 4
+        durations = np.random.default_rng(42).uniform(0.1, 16.7, size=num_samples)
+        random_state = np.random.get_state()
+        try:
+            epochs = []
+            for epoch in range(2):
+                counts = np.zeros(num_samples, dtype=int)
+                rank_batches = []
+                for rank in range(world_size):
+                    sampler = SemiSortBatchSampler(
+                        global_rank=rank,
+                        world_size=world_size,
+                        durations=durations,
+                        batch_size=batch_size,
+                        drop_last=drop_last,
+                        randomization_factor=0.1,
+                        seed=42,
+                    )
+                    sampler.set_epoch(epoch)
+                    # Unseeded processes start from different global states.
+                    np.random.seed(rank)
+                    batches = [batch.tolist() for batch in sampler]
+                    assert len(batches) == len(sampler)
+                    np.add.at(counts, sum(batches, []), 1)
+                    rank_batches.append(batches)
+                epochs.append(rank_batches)
+
+                dropped = num_samples % batch_size if drop_last else 0
+                num_batches = -(-(num_samples - dropped) // batch_size)
+                padding = (-num_batches % world_size) * batch_size
+                assert np.count_nonzero(counts == 0) == dropped
+                assert counts.sum() == num_samples - dropped + padding
+            if num_samples >= 128:
+                assert epochs[0] != epochs[1]
+        finally:
+            np.random.set_state(random_state)
+
+    @pytest.mark.unit
     @pytest.mark.parametrize('batch_size', [1, 3, 16])
     @pytest.mark.parametrize('drop_last', [False, True])
     def test_ssb_sampler_audio_dataloader(self, tmp_path, batch_size, drop_last):

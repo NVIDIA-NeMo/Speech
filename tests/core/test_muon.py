@@ -624,14 +624,29 @@ class TestMuonIteration:
             assert torch.equal(bounded_params[name], unbounded_params[name]), name
 
     @pytest.mark.unit
+    def test_batches_are_bounded_per_rank(self):
+        # the bound holds per rank: ranks that share the work take that many times the matrices per batch
+        square = 4096 * 4096  # three per bound
+        assert optim.muon._batch_sizes(7, square, 1) == [3, 3, 1]
+        assert optim.muon._batch_sizes(96, square, 8) == [24] * 4
+        # shared batches of even sizes leave no rest for every rank
+        assert optim.muon._batch_sizes(29, square, 8) == [15, 14]
+        assert optim.muon._batch_sizes(31, square, 16) == [31]
+        assert optim.muon._batch_sizes(55, square, 16) == [28, 27]
+        # a matrix above the bound: one per rank, or alone
+        assert optim.muon._batch_sizes(32, 4096 * 16384, 8) == [8] * 4
+        # too few to share: as for one rank
+        assert optim.muon._batch_sizes(3, 4096 * 16384, 8) == [1] * 3
+        assert optim.muon._batch_sizes(3, 4096 * 16384, 2) == [2, 1]
+
+    @pytest.mark.unit
     @pytest.mark.parametrize('distribute_work', [False, True])
     @pytest.mark.parametrize('tensor_rate', [False, True])
     def test_sharded_update_equals_unsharded_in_bounded_batches(self, distribute_work, tensor_rate):
-        # a bound of two (48, 32) matrices splits the batches of the sharded and of the unsharded parameters,
-        # (49, 32) matrices into one per batch
+        # a bound of one (48, 32) matrix per rank splits the batches of three: in two and one when shared, else in ones
         torch.multiprocessing.spawn(
             _sharded_worker,
-            args=(2, _free_port(), True, distribute_work, tensor_rate, 2 * 48 * 32),
+            args=(2, _free_port(), True, distribute_work, tensor_rate, 48 * 32),
             nprocs=2,
             join=True,
         )
@@ -1067,7 +1082,7 @@ def _sharded_worker(
         generator = torch.Generator().manual_seed(0)
         # odd dimensions split unevenly, as FSDP2 does for dimensions not divisible by the world size
         layouts = {
-            'even_0': ((48, 32), [Shard(0)]),
+            'even_0': ((48, 32), [Shard(0)]),  # Muon, evenly row-sharded: the batches the ranks can share
             'even_1': ((48, 32), [Shard(0)]),
             'even_2': ((48, 32), [Shard(0)]),
             'rows_0': ((49, 32), [Shard(0)]),  # Muon, batched with rows_1
@@ -1118,7 +1133,9 @@ def _sharded_worker(
             if foreach:
                 batches = [call.args[0].size(0) for call in ns.call_args_list if call.args[0].shape[-2:] == (48, 32)]
                 count = 2 if step == 1 else 3
-                per_batch = batch_elements // (48 * 32) if batch_elements is not None else count
+                # the bound holds per rank, so two ranks that share the work take twice the matrices per batch
+                per_rank = batch_elements // (48 * 32) if batch_elements is not None else count
+                per_batch = per_rank * (2 if distribute_work else 1)
                 sizes = [min(per_batch, count - start) for start in range(0, count, per_batch)]
                 # a batch of one matrix cannot share work
                 expected = [(size + 1 - rank) // 2 if distribute_work and size > 1 else size for size in sizes]

@@ -28,6 +28,7 @@ One optimizer instance handles both kinds,
 so one learning-rate schedule drives both with a fixed ratio.
 """
 
+import itertools
 import math
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
@@ -42,7 +43,8 @@ SCALE_MODES = ('fan_in', 'fan_out', 'rms', 'none')
 # Moonlight (Liu et al., 2025, https://arxiv.org/abs/2502.16982): 0.2 * sqrt(max(rows, columns)) gives the
 # orthogonalized update the root mean square 0.2 of a typical AdamW update.
 RMS_MATCH = 0.2
-# at most this many matrix elements per batch of the multi-tensor Newton-Schulz iteration (a larger matrix alone)
+# at most this many matrix elements per rank and batch of the multi-tensor Newton-Schulz iteration
+# (a larger matrix alone)
 BATCH_ELEMENTS = 48 * 2**20
 
 
@@ -435,16 +437,13 @@ def _muon_update_foreach(
     params = [_local(param, param) for param in params]
     # batched Newton-Schulz iterations per matrix shape; torch.stack needs one device and dtype per batch,
     # and the shards of one batch of sharded parameters are gathered together, so they share one layout
-    batches: Dict[Tuple[Any, ...], List[List[int]]] = {}
+    groups: Dict[Tuple[Any, ...], List[int]] = {}
     for index, layout in enumerate(layouts):
         rows, columns = layout.size(0), math.prod(layout.shape[1:])
         # shards are gathered in their parameter's own shape, so one batch of them needs one whole shape
         sharding = (layout.device_mesh, layout.placements, layout.shape) if isinstance(layout, DTensor) else None
-        parts = batches.setdefault((layout.device, layout.dtype, rows, columns, sharding), [[]])
-        if parts[-1] and (len(parts[-1]) + 1) * rows * columns > BATCH_ELEMENTS:
-            parts.append([])
-        parts[-1].append(index)
-    for (_, _, rows, columns, sharding), parts in batches.items():
+        groups.setdefault((layout.device, layout.dtype, rows, columns, sharding), []).append(index)
+    for (_, _, rows, columns, sharding), group in groups.items():
 
         def stacked(tensors: List[torch.Tensor]) -> torch.Tensor:
             # whole tensors of different shapes (e.g. (d, d) and (d, d, 1)) share a batch as (rows, columns)
@@ -452,9 +451,11 @@ def _muon_update_foreach(
                 return torch.stack(tensors)
             return torch.stack([tensor.reshape(rows, columns) for tensor in tensors])
 
-        layout = layouts[parts[0][0]]
+        layout = layouts[group[0]]
         scale = update_scale((rows, columns), scale_mode)
-        for indices in parts:
+        ranks = _sharing_ranks(layout, distribute_orthogonalization)
+        starts = [0, *itertools.accumulate(_batch_sizes(len(group), rows * columns, ranks))]
+        for indices in [group[start:end] for start, end in zip(starts, starts[1:])]:
             batch_params = [params[index] for index in indices]
             batch_bufs = [bufs[index] for index in indices]
             batch_grads = [grads[index] for index in indices]
@@ -482,6 +483,8 @@ def _muon_update_foreach(
                 [matrix.reshape_as(param) for param, matrix in zip(batch_params, orthogonal.unbind(0))],
                 alpha=alpha,
             )
+            # in eager mode, the next batch's iteration would otherwise run with this result still alive
+            del orthogonal
 
 
 def _adamw_update(
@@ -647,27 +650,53 @@ def _aligned(tensor: torch.Tensor, param: DTensor) -> DTensor:
     return tensor
 
 
+def _sharing_ranks(param: torch.Tensor, distribute: bool) -> int:
+    # the number of shard ranks that can share the iterations of a batch of matrices of `param`, 1 if none can:
+    # evenly row-sharded matrices along one mesh dimension
+    if not distribute or not isinstance(param, DTensor) or param.ndim != 2:
+        return 1
+    axes = [axis for axis, placement in enumerate(param.placements) if isinstance(placement, Shard)]
+    if len(axes) != 1 or param.placements[axes[0]].dim != 0:
+        return 1
+    ranks = param.device_mesh.size(axes[0])
+    return ranks if param.size(0) % ranks == 0 else 1
+
+
+def _batch_sizes(count: int, elements: int, ranks: int) -> List[int]:
+    # batches of `count` matrices of `elements` elements each, at most BATCH_ELEMENTS per rank (a larger matrix alone)
+    per_rank = max(1, BATCH_ELEMENTS // elements)
+    size = per_rank * ranks
+    if ranks > 1:
+        # `ranks` ranks share batches of even sizes, so that no small rest is left to iterate on every rank
+        batches = -(-count // size)
+        sizes = [count // batches + (batch < count % batches) for batch in range(batches)]
+        if all(_shares_work(part, ranks) for part in sizes):
+            return sizes
+    sizes = [size] * (count // size)
+    rest = count % size
+    if rest and ranks > 1 and not _shares_work(rest, ranks):
+        # a rest too small to share is split as for one rank
+        sizes += [per_rank] * (rest // per_rank)
+        rest %= per_rank
+    return sizes + [rest] if rest else sizes
+
+
+def _shares_work(count: int, ranks: int) -> bool:
+    # A single matrix cannot share work. Small batches leave most ranks idle during the exchange.
+    return ranks > 1 and count >= max(2, (ranks + 1) // 2)
+
+
 def _orthogonalize_shards(update: torch.Tensor, param: DTensor, steps: int, distribute: bool) -> torch.Tensor:
     stack = _stacked_dtensor(update.bfloat16(), param)
-    axes = [axis for axis, placement in enumerate(stack.placements) if isinstance(placement, Shard)]
-    if distribute and param.ndim == 2 and len(axes) == 1:
-        axis = axes[0]
-        ranks = stack.device_mesh.size(axis)
-        # A single matrix cannot share work. Small batches leave most ranks idle during the exchange.
-        if (
-            stack.placements[axis].dim == 1
-            and ranks > 1
-            and param.size(0) % ranks == 0
-            and stack.size(0) >= max(2, (ranks + 1) // 2)
-        ):
-            placements = list(stack.placements)
-            placements[axis] = Shard(0)
-            matrices = stack.redistribute(placements=placements)
-            result = zeropower_via_newtonschulz5(matrices.to_local(), steps=steps).contiguous()
-            result = DTensor.from_local(
-                result, stack.device_mesh, placements, shape=stack.shape, stride=stack.stride()
-            )
-            return result.redistribute(placements=stack.placements).to_local().to(param.dtype)
+    ranks = _sharing_ranks(param, distribute)
+    if _shares_work(stack.size(0), ranks):
+        axis = next(axis for axis, placement in enumerate(stack.placements) if isinstance(placement, Shard))
+        placements = list(stack.placements)
+        placements[axis] = Shard(0)
+        matrices = stack.redistribute(placements=placements)
+        result = zeropower_via_newtonschulz5(matrices.to_local(), steps=steps).contiguous()
+        result = DTensor.from_local(result, stack.device_mesh, placements, shape=stack.shape, stride=stack.stride())
+        return result.redistribute(placements=stack.placements).to_local().to(param.dtype)
 
     full = stack.full_tensor()
     result = zeropower_via_newtonschulz5(full.flatten(2), steps=steps).reshape_as(full)

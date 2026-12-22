@@ -516,6 +516,11 @@ pass the learning rate as a one-element tensor on the device and set ``capturabl
     # a step to be captured in a CUDA graph: the schedule fills the tensor learning rate in place
     optimizer = Muon(model.parameters(), lr=torch.tensor(0.02, device="cuda"), capturable=True)
 
+For FSDP2, set ``distribute_orthogonalization: true`` to share the Newton-Schulz work across shard ranks.
+This option applies to the multi-tensor step when same-shaped matrices are evenly row-sharded along one mesh dimension.
+The batch must contain at least two matrices and enough matrices to use at least half of the shard ranks.
+Other batches use the standard update. The option can be changed when resuming from an optimizer checkpoint.
+
 Optimizer Params
 ~~~~~~~~~~~~~~~~
 

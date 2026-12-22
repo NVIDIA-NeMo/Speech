@@ -1422,8 +1422,8 @@ class RotaryPositionalEncoding(torch.nn.Module):
     construction in float32 and moved and converted with the module like its buffers (``.to()``, ``.cuda()``,
     ``.half()``), so a distributed training has nothing to broadcast for them and a checkpoint nothing to store.
     ``forward`` brings them to the queries' device when a wrapper moved the parameters and buffers alone (FSDP
-    does) or a scripted module was moved after scripting, and ``to_empty`` after ``.to("meta")`` rebuilds them
-    for the positions they covered, which the module keeps.
+    does), and ``to_empty`` after ``.to("meta")`` rebuilds them for the positions they covered, which the module
+    keeps.
     They cost ``2 * max_len * d_k * rotary_fraction`` elements per module, 4.9 MiB of float32 for 5,000 positions
     of 128.
 
@@ -1547,39 +1547,16 @@ class RotaryPositionalEncoding(torch.nn.Module):
         t_q = q.size(2)
         t_k = k.size(2)
         cache_len = t_k - t_q
-        # the tables are plain tensors, which a wrapper that moved the parameters and buffers alone (FSDP) and a
-        # scripted module moved after scripting (its `.to()` bypasses `_apply`) leave behind: a device compare
-        # without a sync, in the scripted forward as well
-        if self.cos.device != q.device:
-            self.cos = self.cos.to(q.device)
-            self.sin = self.sin.to(q.device)
-        # growth when a caller skipped extend_pe; a scripted module keeps the size it was scripted with
-        if not torch.jit.is_scripting():
-            self.extend_pe(t_k, q.device)
+        # the tables are plain tensors, which a wrapper that moved the parameters and buffers alone (FSDP) leaves
+        # behind; this brings them to the queries' device and grows them when a caller skipped extend_pe
+        self.extend_pe(t_k, q.device)
 
         # the rows in the Q/K runtime dtype and on their device
-        cos_k = self._rows(self.cos, 0, t_k, k).view(1, 1, t_k, self.d_k_rot)
-        sin_k = self._rows(self.sin, 0, t_k, k).view(1, 1, t_k, self.d_k_rot)
-        cos_q = self._rows(self.cos, cache_len, t_k, q).view(1, 1, t_q, self.d_k_rot)
-        sin_q = self._rows(self.sin, cache_len, t_k, q).view(1, 1, t_q, self.d_k_rot)
+        cos_k = self.cos[:t_k].to(k).view(1, 1, t_k, self.d_k_rot)
+        sin_k = self.sin[:t_k].to(k).view(1, 1, t_k, self.d_k_rot)
+        cos_q = self.cos[cache_len:t_k].to(q).view(1, 1, t_q, self.d_k_rot)
+        sin_q = self.sin[cache_len:t_k].to(q).view(1, 1, t_q, self.d_k_rot)
 
         q = self._apply_rotary(q, cos_q, sin_q)
         k = self._apply_rotary(k, cos_k, sin_k)
         return q, k
-
-    @staticmethod
-    def _rows(table: torch.Tensor, start: int, end: int, like: torch.Tensor) -> torch.Tensor:
-        """Rows ``start`` to ``end`` of a table, on the device and in the dtype of ``like``.
-
-        A trace holds the plain tables as constants of the tracing device and records ``to(other)`` with a
-        constant device as well.
-        Rows allocated like the input and copied from the table follow the input's device, so a traced module
-        moved (or saved and loaded) after tracing reads them where its inputs are; the ONNX exporter has no
-        device and no symbolic for the copy, and eager and scripted modules read a view.
-        """
-        if not torch.jit.is_scripting():
-            if torch.jit.is_tracing() and not torch.onnx.is_in_onnx_export():
-                rows = like.new_empty([end - start, table.size(1)])
-                rows.copy_(table[start:end])
-                return rows
-        return table[start:end].to(like)

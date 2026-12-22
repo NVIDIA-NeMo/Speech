@@ -428,6 +428,11 @@ class CUDAGraphCallback(Callback):
         pl_module.optimizer_step = pl_module.__orig_optimizer_step__
         del pl_module.__orig_optimizer_step__
 
+        # A graph with captured DDP collectives blocks torch.distributed.destroy_process_group().
+        if self.state.graph is not None:
+            self.state.graph.reset()
+            self.state.graph = None
+
     def on_train_epoch_start(self, trainer: "pl.Trainer", pl_module: "pl.LightningModule") -> None:
         """Called when the train epoch begins."""
         pass

@@ -1636,11 +1636,15 @@ class TestPackedFastConformerSmoke:
     while the packed form runs the stack layer by layer, so the two differ by that kernel's precision
     (1.7e-2 at most and 1.8e-4 on average over the two recordings, the same as the fused padded forward's
     deviation from the plain one); with the fusion off they agree to float32 rounding (1.5e-5 at most).
+    The comparison runs with TF32 off in cuDNN,
+    whose TF32 convolutions round the channels-last packed form differently from the padded one
+    (1.6e-4 at most with TF32, 3.1e-5 with ``packed_channels_last`` off).
     """
 
     @pytest.mark.unit
     @pytest.mark.with_downloads
-    def test_parakeet_110m_matches_padded_on_real_audio(self, test_data_dir):
+    def test_parakeet_110m_matches_padded_on_real_audio(self, test_data_dir, monkeypatch):
+        monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
         from nemo.collections.asr.models import ASRModel
         from nemo.collections.asr.parts.preprocessing.segment import AudioSegment
 

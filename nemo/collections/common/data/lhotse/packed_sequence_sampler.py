@@ -27,6 +27,7 @@ from lhotse.dataset.sampling.dynamic_bucketing import BucketSelectionState, Dyna
 from lhotse.lazy import get_graph_origin, resolve_iterator_source
 
 from nemo.collections.common.data.lhotse.sampling import MultimodalSamplingConstraint
+from nemo.utils import logging
 
 
 def _select_best_fit_indices(lengths: Sequence[int], capacity: int, max_items: int | None = None) -> list[int]:
@@ -187,16 +188,17 @@ def _fit_output_cap(
 
 
 class ExactTokenBatcher(DurationBatcher):
-    """Bounded-lookahead best-fit batching for padding-free sequences."""
+    """Bounded-lookahead best-fit batching for padding-free sequences.
+
+    ``packing_buffer_size <= 0`` disables the pool, see :class:`PackedSequenceDynamicCutSampler`.
+    """
 
     def __init__(self, *args, packing_buffer_size: int, **kwargs):
         super().__init__(*args, **kwargs)
-        if packing_buffer_size <= 0:
-            raise ValueError(
-                "packing_buffer_size must be a positive packing-buffer size " f"(got {packing_buffer_size})"
-            )
+        _check_packing_buffer_size(packing_buffer_size, self.constraint)
         self.packing_buffer_size = packing_buffer_size
         self._source_exhausted = False
+        self._warned_small_pool = False
 
     @staticmethod
     def _detuplify(examples):
@@ -211,8 +213,8 @@ class ExactTokenBatcher(DurationBatcher):
     def _measured_example(example_or_tuple):
         return example_or_tuple[0] if isinstance(example_or_tuple, tuple) else example_or_tuple
 
-    def _fill_packing_buffer(self) -> None:
-        while len(self.reuse_cuts_buffer) < self.packing_buffer_size and not self._source_exhausted:
+    def _fill_packing_buffer(self, size: int) -> None:
+        while len(self.reuse_cuts_buffer) < size and not self._source_exhausted:
             try:
                 self.reuse_cuts_buffer.append(next(self.cuts_iter))
             except StopIteration:
@@ -261,7 +263,9 @@ class ExactTokenBatcher(DurationBatcher):
             self.diagnostics.discard(examples[0])
 
     def _collect_batch(self):
-        self._fill_packing_buffer()
+        # without a pool there is no lookahead: the batch reads on while the examples fit
+        fill_in_order = self.packing_buffer_size <= 0
+        self._fill_packing_buffer(1 if fill_in_order else self.packing_buffer_size)
         if not self.reuse_cuts_buffer:
             raise StopIteration()
 
@@ -284,43 +288,84 @@ class ExactTokenBatcher(DurationBatcher):
                 f"batch_tokens={batch_tokens}; increase batch_tokens or quadratic_factor."
             )
 
-        remaining_items = None if max_examples is None else max_examples - 1
-        tail_indices = _select_best_fit_indices(
-            budget_lengths[1:],
-            batch_tokens - anchor_budget,
-            max_items=remaining_items,
-        )
-        if (
-            isinstance(self.constraint, MultimodalSamplingConstraint)
-            and self.constraint.batch_output_tokens is not None
-        ):
-            output_lengths = [self.constraint.measure_output_length(self._measured_example(ex)) for ex in pool]
-            tail_indices = _fit_output_cap(
-                tail_indices,
-                budget_lengths,
-                output_lengths,
-                batch_tokens=batch_tokens,
-                output_cap=self.constraint.batch_output_tokens,
+        if fill_in_order:
+            examples = self._take_examples_in_order()
+        else:
+            remaining_items = None if max_examples is None else max_examples - 1
+            tail_indices = _select_best_fit_indices(
+                budget_lengths[1:],
+                batch_tokens - anchor_budget,
                 max_items=remaining_items,
             )
-        selected_indices = {0, *(index + 1 for index in tail_indices)}
-        examples = [example for index, example in enumerate(pool) if index in selected_indices]
-        deferred = [example for index, example in enumerate(pool) if index not in selected_indices]
-        self.reuse_cuts_buffer.clear()
-        self.reuse_cuts_buffer.extend(deferred)
+            if (
+                isinstance(self.constraint, MultimodalSamplingConstraint)
+                and self.constraint.batch_output_tokens is not None
+            ):
+                output_lengths = [self.constraint.measure_output_length(self._measured_example(ex)) for ex in pool]
+                tail_indices = _fit_output_cap(
+                    tail_indices,
+                    budget_lengths,
+                    output_lengths,
+                    batch_tokens=batch_tokens,
+                    output_cap=self.constraint.batch_output_tokens,
+                    max_items=remaining_items,
+                )
+            selected_indices = {0, *(index + 1 for index in tail_indices)}
+            examples = [example for index, example in enumerate(pool) if index in selected_indices]
+            deferred = [example for index, example in enumerate(pool) if index not in selected_indices]
+            self.reuse_cuts_buffer.clear()
+            self.reuse_cuts_buffer.extend(deferred)
 
         self.constraint.reset()
         for example in examples:
             self.constraint.add(self._measured_example(example))
         if self.constraint.exceeded():
-            raise AssertionError("Best-fit packed batch exceeded its configured constraint.")
+            raise AssertionError("Packed batch exceeded its configured constraint.")
 
         is_final_batch = self._source_exhausted and not self.reuse_cuts_buffer
         if is_final_batch and self.drop_last and not self.constraint.close_to_exceeding():
             self._discard(examples)
             raise StopIteration()
 
+        if (
+            not fill_in_order
+            and not self._warned_small_pool
+            and len(examples) == self.packing_buffer_size
+            and not self.constraint.close_to_exceeding()
+        ):
+            # the whole pool went into a batch with room left: read one example ahead to tell the end of the data
+            self._fill_packing_buffer(1)
+            if self.reuse_cuts_buffer:
+                self._warned_small_pool = True
+                logging.warning(
+                    f"A packed batch took all packing_buffer_size={self.packing_buffer_size} pooled examples "
+                    f"and fills {sum(budget_lengths)} of batch_tokens={batch_tokens}: the pool limits the batch. "
+                    "Increase packing_buffer_size, or set it to 0 to fill batches in reading order."
+                )
+
         return self._detuplify(examples)
+
+    def _take_examples_in_order(self) -> list:
+        self.constraint.reset()
+        examples = []
+        while True:
+            self._fill_packing_buffer(1)
+            if not self.reuse_cuts_buffer:
+                break
+            self._measure_integer_length(self.reuse_cuts_buffer[0])
+            measured = self._measured_example(self.reuse_cuts_buffer[0])
+            if self.constraint.would_exceed(measured):
+                if examples:
+                    break
+                # the token cap was checked for the first example before, so this is the output-token cap
+                raise ValueError(
+                    f"An individual example's output tokens ({self.constraint.measure_output_length(measured)}) "
+                    f"exceed batch_output_tokens={self.constraint.batch_output_tokens}; "
+                    "filter it with max_tokens or raise the cap."
+                )
+            self.constraint.add(measured)
+            examples.append(self.reuse_cuts_buffer.popleft())
+        return examples
 
 
 class PackedSequenceDynamicBucketer(DynamicBucketer):
@@ -622,6 +667,9 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
     already provide an O(1)-memory Feistel permutation. Consequently,
     ``shuffle_buffer_size`` retains its parent-class meaning but has no effect
     on packing lookahead in this sampler.
+
+    ``packing_buffer_size <= 0`` disables the pool: each batch is then filled
+    in reading order and closed before the first example that would exceed a cap.
     """
 
     def __init__(
@@ -632,10 +680,8 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
         shuffle_buffer_size: int = 20000,
         **kwargs,
     ):
-        if packing_buffer_size is None or packing_buffer_size <= 0:
-            raise ValueError(
-                "packing_buffer_size must be a positive packing-buffer size " f"(got {packing_buffer_size})"
-            )
+        if packing_buffer_size is None:
+            raise ValueError("packing_buffer_size must be an integer, 0 or less to disable the pool (got None)")
         # Consume the public `shuffle` argument for config compatibility, but
         # do not allocate DynamicCutSampler's second, reservoir-style buffer.
         del shuffle
@@ -645,6 +691,7 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
             shuffle_buffer_size=shuffle_buffer_size,
             **kwargs,
         )
+        _check_packing_buffer_size(packing_buffer_size, self.constraint)
         self.packing_buffer_size = packing_buffer_size
         self._batcher = None
         self._restored_packing_buffer_tokens = []
@@ -676,9 +723,13 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         packing_buffer_size = state_dict.pop("packing_buffer_size", self.packing_buffer_size)
-        if packing_buffer_size is None or packing_buffer_size <= 0:
-            raise ValueError(
-                "Restored packing_buffer_size must be a positive packing-buffer size " f"(got {packing_buffer_size})"
+        if packing_buffer_size is None:
+            raise ValueError("Restored packing_buffer_size must be an integer (got None)")
+        _check_packing_buffer_size(packing_buffer_size, self.constraint)
+        if packing_buffer_size != self.packing_buffer_size:
+            logging.warning(
+                f"The sampler state was saved with packing_buffer_size={packing_buffer_size}; "
+                f"it replaces the configured packing_buffer_size={self.packing_buffer_size}."
             )
         self.packing_buffer_size = packing_buffer_size
         tokens = state_dict.pop("packing_buffer_tokens", None)
@@ -739,3 +790,17 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
         if self._inject_restored_packing_buffer:
             self._batcher.reuse_cuts_buffer.extend(self._restore_packing_buffer())
         self.cuts_iter = iter(self._batcher)
+
+
+def _check_packing_buffer_size(packing_buffer_size: int, constraint: Any) -> None:
+    if packing_buffer_size > 0:
+        return
+    in_order = f"packing_buffer_size={packing_buffer_size} disables the pool and fills batches in reading order"
+    if not isinstance(constraint, MultimodalSamplingConstraint):
+        raise TypeError(f"{in_order}; that requires a MultimodalSamplingConstraint (got {type(constraint).__name__})")
+    if not constraint.use_packed_sequence_sampling or constraint.bucket_duration_bins is not None:
+        raise ValueError(
+            f"{in_order}; that requires use_packed_sequence_sampling=True and no per-bucket caps "
+            f"(got use_packed_sequence_sampling={constraint.use_packed_sequence_sampling}, "
+            f"bucket_duration_bins={constraint.bucket_duration_bins})"
+        )

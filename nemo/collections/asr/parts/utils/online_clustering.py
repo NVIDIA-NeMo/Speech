@@ -114,7 +114,6 @@ def get_minimal_indices(Y_new: torch.Tensor) -> torch.Tensor:
     return sequence[Y_new]
 
 
-@torch.jit.script
 def stitch_cluster_labels(Y_old: torch.Tensor, Y_new: torch.Tensor) -> torch.Tensor:
     """
     Run Hungarian (linear sum assignment) algorithm to find the best permutation mapping between
@@ -1117,8 +1116,7 @@ class OnlineSpeakerClustering(torch.nn.Module):
         cuda: bool = False,
     ) -> torch.Tensor:
         """
-        Wrapper function for torch.jit.script compatibility.
-        NOTE: jit scripted classes only contain the methods which are included in the computation graph in the forward pass.
+        Run online clustering on the current embeddings.
         """
         Y = self.forward_infer(
             curr_emb=curr_emb,

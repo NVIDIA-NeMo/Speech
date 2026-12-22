@@ -22,10 +22,7 @@ import torch
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 
 from nemo.collections.asr.modules import transformer_encoder_utils as transformer_encoder_utils_module
-from nemo.collections.asr.modules.transformer_encoder import (
-    StreamingTransformerEncoder,
-    TransformerEncoder,
-)
+from nemo.collections.asr.modules.transformer_encoder import StreamingTransformerEncoder, TransformerEncoder
 from nemo.collections.asr.parts.packed_sequence import (
     PackedEncoderActivations,
     pack_encoder_output,

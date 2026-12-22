@@ -116,6 +116,29 @@ def _sharded_worker(rank: int, world_size: int, port: int) -> None:
                 optimizer.step()
             assert torch.allclose(sharded.detach().full_tensor(), plain.detach(), atol=1e-6)
             assert not torch.equal(plain.detach(), full)
+            # sharded parameters without blocks step as whole matrices in a split_blocks group,
+            # also with the orthogonalization shared across the ranks
+            for distribute in (False, True):
+                shards = [torch.nn.Parameter(distribute_tensor(full.clone(), mesh, [Shard(0)])) for _ in range(2)]
+                plains = [torch.nn.Parameter(full.clone()) for _ in range(2)]
+                fused = torch.nn.Parameter(full.clone())
+                split = Muon(
+                    [{'params': shards, 'param_axes': LINEAR_AXES}, {'params': [fused], 'param_axes': FUSED_AXES}],
+                    split_blocks=True,
+                    distribute_orthogonalization=distribute,
+                    foreach=foreach,
+                    lr=0.05,
+                )
+                whole = Muon(plains, foreach=foreach, lr=0.05)
+                for param in shards:
+                    param.grad = distribute_tensor(grad.clone(), mesh, [Shard(0)])
+                for param in plains + [fused]:
+                    param.grad = grad.clone()
+                split.step()
+                whole.step()
+                for shard, plain in zip(shards, plains):
+                    assert torch.allclose(shard.detach().full_tensor(), plain.detach(), atol=1e-6)
+                assert not torch.equal(plains[0].detach(), full)
     finally:
         dist.destroy_process_group()
 

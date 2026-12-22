@@ -223,7 +223,9 @@ class Muon(Optimizer):
             if undeclared:
                 raise ValueError(
                     f"select_by_role=True, but parameters of these shapes have no declared axes: {undeclared}; "
-                    "declare them (nemo.core.optim.param_axes.set_param_axes) or set use_muon on their parameter group"
+                    "pass the modules' axes to the optimizer (optim_param_axes: true in the model config, "
+                    "or nemo.core.optim.param_axes.apply_param_axes), declare the missing ones "
+                    "(nemo.core.optim.param_axes.set_param_axes), or set use_muon on their parameter group"
                 )
         for param in group['params']:
             if group['param_axes'] is not None:
@@ -257,8 +259,8 @@ class Muon(Optimizer):
         ):
             raise ValueError(
                 "split_blocks=True, but no Muon parameter declares blocks in param_axes: "
-                "declare them (nemo.core.optim.param_axes.set_param_axes) "
-                "and build the groups with nemo.core.optim.param_axes.apply_param_axes"
+                "declare them (nemo.core.optim.param_axes.set_param_axes) and pass them to the optimizer "
+                "(optim_param_axes: true in the model config, or nemo.core.optim.param_axes.apply_param_axes)"
             )
 
     def __setstate__(self, state: Dict[str, Any]) -> None:
@@ -353,7 +355,9 @@ class Muon(Optimizer):
         if param_axes is None:
             raise ValueError(
                 f"select_by_role=True, but a parameter of shape {tuple(param.shape)} has no declared axes: "
-                "declare them (nemo.core.optim.param_axes.set_param_axes) or set use_muon on its parameter group"
+                "pass the modules' axes to the optimizer (optim_param_axes: true in the model config, "
+                "or nemo.core.optim.param_axes.apply_param_axes), declare them "
+                "(nemo.core.optim.param_axes.set_param_axes), or set use_muon on its parameter group"
             )
         roles = [role for role, _ in param_axes]
         return 'output' in roles and 'input' in roles
@@ -551,22 +555,6 @@ def _muon_update(
             target.add_(orthogonal, alpha=-lr * scale)
 
 
-def _block_indices(param_axes: Optional[ParamAxes]) -> List[Tuple[slice, ...]]:
-    # the blocks are the grid over all axes' parts
-    if param_axes is None:
-        return [()]
-    axis_slices = []
-    for _, parts in param_axes:
-        ends = list(itertools.accumulate(parts)) if parts is not None else [None]
-        axis_slices.append([slice(start, end) for start, end in zip([0] + ends, ends)])
-    return list(itertools.product(*axis_slices))
-
-
-def _block(tensor: torch.Tensor, index: Tuple[slice, ...]) -> torch.Tensor:
-    # the whole tensor itself for the one block of an unsplit parameter, else a view
-    return tensor[index] if index else tensor
-
-
 def _muon_update_foreach(
     params: List[torch.Tensor],
     grads: List[torch.Tensor],
@@ -595,9 +583,8 @@ def _muon_update_foreach(
     if weight_decay != 0:
         torch._foreach_mul_(params, 1 - lr * weight_decay)
     # one batched Newton-Schulz iteration per matrix shape; torch.stack needs one device and dtype per batch,
-    # and the shards of one batch of sharded parameters are gathered together, so they share one layout
-    # the matrices are the blocks of the parameters: the whole parameter, or its declared blocks with `split_blocks`
-    # (a sharded parameter is one block, see Muon._check_param_axes)
+    # and the shards of one batch of sharded parameters are gathered together, so they share one layout.
+    # With `split_blocks` the matrices are the declared blocks of the parameters.
     batches: Dict[Tuple[Any, ...], List[Tuple[int, Tuple[slice, ...]]]] = {}
     for position, layout in enumerate(layouts):
         # shards are gathered in their parameter's own shape, so one batch of them needs one whole shape
@@ -756,6 +743,22 @@ def _adamw_update_foreach(
                 torch._foreach_add_(step_params, updates)
             else:
                 torch._foreach_addcdiv_(step_params, exp_avgs, denoms, value=-step_size)
+
+
+def _block_indices(param_axes: Optional[ParamAxes]) -> List[Tuple[slice, ...]]:
+    # the blocks are the grid over all axes' parts; `()` stands for a parameter that is one block
+    if param_axes is None or all(parts is None or len(parts) == 1 for _, parts in param_axes):
+        return [()]
+    axis_slices = []
+    for _, parts in param_axes:
+        ends = list(itertools.accumulate(parts)) if parts is not None else [None]
+        axis_slices.append([slice(start, end) for start, end in zip([0] + ends, ends)])
+    return list(itertools.product(*axis_slices))
+
+
+def _block(tensor: torch.Tensor, index: Tuple[slice, ...]) -> torch.Tensor:
+    # the whole tensor itself for the one block of an unsplit parameter, else a view
+    return tensor[index] if index else tensor
 
 
 def _local(tensor: torch.Tensor, param: torch.Tensor) -> torch.Tensor:

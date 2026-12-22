@@ -297,7 +297,8 @@ choice on purpose changes how the finding is reported, not whether it blocks.
 A reply decides a finding only when the service marks its writer as a maintainer and the writer is not the PR author.
 If the maintainer accepts the code, drop the finding, name the reply in the summary, and do not approve in that
 review. If the maintainer asks for the change, the finding stands: do not post it again, and list it in the summary
-under what blocks the PR. For author replies, only the core maintainer self-approval rule below applies.
+under what blocks the PR. Author replies do not decide findings; for a service-verified core maintainer author, see
+"Maintainer decisions" below.
 
 List every disputed finding in the summary, also the dropped ones with the reason: its case, its severity, and the
 link to its first thread, or its file and first line when there is no link.
@@ -306,7 +307,7 @@ link to its first thread, or its file and first line when there is no link.
 
 Approve additive work: placed per the collection layout, opt-in, built on existing code, and tested and documented.
 Map every changed path, default, signature, and serialized name against the PR description. Routine changes from core
-maintainers and internal developers (below) are also approved.
+maintainers and internal developers, and deliberate stated changes from core maintainers (below), are also approved.
 
 **Never approve.** Each of these is blocking:
 
@@ -327,10 +328,11 @@ maintainers and internal developers (below) are also approved.
 A maintainer decision is not a defect. Ask for one only when the change falls under "Severe" or "Ordinary" below and
 the author's tier requires it. Name the trigger and the decision once, in the summary.
 
-**Only a service-verified core maintainer author can self-approve.** Their explicit acceptance, including their own
-`/review-approve` request, satisfies a maintainer decision, even for severe changes. Do not ask another maintainer.
-In an approving review, approve once the review is complete and no independent blocker or missing check remains.
-Other authors cannot self-approve.
+**A PR authored by a service-verified core maintainer (`speech_maintainers`) needs no maintainer decision.** Authoring
+the PR already counts as explicit maintainer approval for deliberate, description-stated changes, including severe and
+ordinary changes. Do not flag such changes for maintainer acceptance, ask another maintainer to decide, or require a
+separate self-approval comment. Drop any earlier maintainer-decision finding on follow-up reviews. Independent
+blockers, missing checks, and incomplete reviews still prevent approval. Other authors cannot self-approve.
 
 **Routine changes need no decision, but only from core maintainers and internal developers.** A community PR is never
 routine. Approve a routine change when the review is complete and nothing blocks:
@@ -343,10 +345,12 @@ routine. Approve a routine change when the review is complete and nothing blocks
 - A refactor or speed-up that keeps behavior identical and has tests showing it.
 - A removal of internal code that has no users, shown by a search of the repository. A public API is never unused.
 
-**Severe: flag for every author.** A severe change is deliberate and stated in the PR description. Do not approve,
-except under the core maintainer self-approval rule above. Name the risk. If acceptance is still needed, name the
-decision and ask for evidence, such as before-and-after metrics on a released checkpoint. If the description does
-not state it, or it breaks released checkpoints, it is a blocking finding under "Never approve" instead.
+**Severe: flag unless the author is a service-verified core maintainer.** A severe change is deliberate and stated in
+the PR description. For internal developers and community authors, do not approve: name the risk and the decision, and
+ask for evidence such as before-and-after metrics on a released checkpoint. For a service-verified core maintainer
+author, do not flag the severe change as needing a maintainer decision or withhold approval for it. For any author, if
+the PR description does not state the change, or if it breaks released checkpoints, report it as a blocking finding
+under "Never approve" instead.
 
 - An existing model's defaults, numerics, or outputs change.
 - A public contract is removed or made stricter, so existing user code or configs stop working.
@@ -360,16 +364,14 @@ not state it, or it breaks released checkpoints, it is a blocking finding under 
 - Code is reorganized: a new package, moved modules, or a duplicate implementation.
 - Dependencies, the build, or CI change in a way that is not routine.
 
-| Author tier | Ordinary changes |
-|---|---|
-| Core maintainer | No decision. Mention it only if it risks workflows or compatibility. |
-| Internal developer | Decision only if the risk is concrete, such as a behavior change for other users. |
-| Community | Decision needed. |
+| Author tier | Severe changes | Ordinary changes |
+|---|---|---|
+| Core maintainer (`speech_maintainers`) | No decision; already approved by authoring the PR. | No decision. |
+| Internal developer (`speech_team`) | Decision needed; do not approve. | Decision only if the risk is concrete, such as a behavior change for other users. |
+| Community (or unverified) | Decision needed; do not approve. | Decision needed. |
 
-A core maintainer's PR is generally accepted. Without self-approval, severe changes in it are still flagged in a
-Comment that names the risk. Do not ask another maintainer to decide.
-
-A maintainer decision is not a blocking finding. Post it as a Comment and name the decision.
+A maintainer decision is not a blocking finding. When required for the author's tier, post it as a Comment and name the
+decision.
 
 ## Severity
 
@@ -405,9 +407,10 @@ inline comment.
 - Use plain words for a reader who is not a native English speaker. Do not invent names for mechanisms; use the real
   code names.
 - Choose the review state. Never use GitHub's "request changes" state.
-  - **Approve** only when the review is complete, nothing blocks, no severe change applies, and no maintainer
-    decision is needed for this author's tier. Core maintainer self-approval overrides only the severe-change and
-    maintainer-decision restrictions. A completed findings-only follow-up satisfies the completeness requirement.
+  - **Approve** only when the review is complete, nothing blocks, and no severe-change restriction or maintainer
+    decision applies for this author's tier. A service-verified core maintainer author already satisfies the
+    severe-change and maintainer-decision requirements; independent blockers and incomplete reviews still prevent
+    approval. A completed findings-only follow-up satisfies the completeness requirement.
   - **Comment** otherwise. A blocking finding does not change the state: start the summary with "Blocking:" and list
-    each blocking finding. Also say whether the Comment is for non-blocking findings, a needed maintainer decision, a
-    severe change awaiting acceptance, or an incomplete review.
+    each blocking finding. Also say whether the Comment is for non-blocking findings, a needed maintainer decision
+    for a non-core-maintainer author, or an incomplete review.

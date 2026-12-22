@@ -68,6 +68,8 @@ Available collection extras (combine with one CUDA extra above):
      - Speech language models (includes NeMo Automodel)
    * - ``all``
      - All of the collections above
+   * - ``onnx``
+     - Optional ONNX export with PyTorch Dynamo. Add ``--extra onnx`` to your sync command or install ``nemo_toolkit[asr,onnx]`` with pip. Install ``onnxruntime`` separately for numerical verification.
    * - ``cu12`` / ``cu13``
      - Our pinned CUDA 12.x / 13.x PyTorch build **plus** the matching CUDA Python deps (``cuda-python``, ``numba-cuda``). Linux; pick at most one.
 
@@ -98,8 +100,6 @@ The Automodel backend used for SpeechLM2 **does not require any compiled depende
      - Grouped GEMM kernels for Mixture-of-Experts (MoE) layers
    * - ``deep_ep`` (DeepEP)
      - Expert-parallel communication kernels for MoE (``compiled`` only — see below)
-   * - ``onnx-ir`` + ``onnxscript``
-     - Pinned ONNX export tooling
 
 Choose the variant that matches your GPU (the two are mutually exclusive):
 

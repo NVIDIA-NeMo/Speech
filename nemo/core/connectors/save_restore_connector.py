@@ -757,7 +757,7 @@ class SaveRestoreConnector:
             # can be older checkpoint => try compressed tar
             tar_header = "r:gz"
 
-        tar = tarfile.open(path2file, tar_header)
+        tar = tarfile.open(path2file, tar_header, copybufsize=1024 * 1024)
         try:
             yield tar
         finally:
@@ -808,7 +808,7 @@ class SaveRestoreConnector:
             except tarfile.ReadError:
                 # can be older checkpoint => try compressed tar
                 tar_header = "r:gz"
-            tar = tarfile.open(downloaded_file_path, tar_header)
+            tar = tarfile.open(downloaded_file_path, tar_header, copybufsize=1024 * 1024)
             if members is None:
                 SaveRestoreConnector._safe_extract(tar, out_folder)
             else:

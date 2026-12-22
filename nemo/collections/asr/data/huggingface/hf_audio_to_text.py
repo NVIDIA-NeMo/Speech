@@ -24,7 +24,7 @@ from datasets import concatenate_datasets
 from datasets.distributed import split_dataset_by_node
 from omegaconf import DictConfig, ListConfig, open_dict
 
-from nemo.collections.asr.data.audio_to_text import _speech_collate_fn
+from nemo.collections.asr.data.audio_to_text import _speech_collate_fn, _TokenizerWrapper
 from nemo.collections.asr.parts.preprocessing.perturb import AudioAugmentor
 from nemo.collections.asr.parts.preprocessing.segment import AudioSegment, ChannelSelectorType
 from nemo.collections.common import tokenizers
@@ -344,30 +344,12 @@ class HFAudioToBPEDataset(_HFAudioTextDataset):
         else:
             pad_id = 0
 
-        class TokenizerWrapper:
-            def __init__(self, tokenizer):
-                if isinstance(tokenizer, tokenizers.aggregate_tokenizer.AggregateTokenizer):
-                    self.is_aggregate = True
-                else:
-                    self.is_aggregate = False
-                self._tokenizer = tokenizer
-
-            def __call__(self, *args):
-                if isinstance(args[0], List) and self.is_aggregate:
-                    t = []
-                    for span in args[0]:
-                        t.extend(self._tokenizer.text_to_ids(span['str'], span['lang']))
-                    return t
-
-                t = self._tokenizer.text_to_ids(*args)
-                return t
-
         super().__init__(
             audio_key=audio_key,
             text_key=text_key,
             sample_rate_key=sample_rate_key,
             hf_data_cfg=hf_data_cfg,
-            parser=TokenizerWrapper(tokenizer),
+            parser=_TokenizerWrapper(tokenizer),
             sample_rate=sample_rate,
             augmentor=augmentor,
             trim=trim,
@@ -669,30 +651,12 @@ class HFIterableAudioToBPEDataset(_HFIterableAudioTextDataset):
         else:
             pad_id = 0
 
-        class TokenizerWrapper:
-            def __init__(self, tokenizer):
-                if isinstance(tokenizer, tokenizers.aggregate_tokenizer.AggregateTokenizer):
-                    self.is_aggregate = True
-                else:
-                    self.is_aggregate = False
-                self._tokenizer = tokenizer
-
-            def __call__(self, *args):
-                if isinstance(args[0], List) and self.is_aggregate:
-                    t = []
-                    for span in args[0]:
-                        t.extend(self._tokenizer.text_to_ids(span['str'], span['lang']))
-                    return t
-
-                t = self._tokenizer.text_to_ids(*args)
-                return t
-
         super().__init__(
             audio_key=audio_key,
             text_key=text_key,
             sample_rate_key=sample_rate_key,
             hf_data_cfg=hf_data_cfg,
-            parser=TokenizerWrapper(tokenizer),
+            parser=_TokenizerWrapper(tokenizer),
             sample_rate=sample_rate,
             augmentor=augmentor,
             trim=trim,

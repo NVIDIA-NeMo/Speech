@@ -1010,3 +1010,84 @@ class TestPackedCapacityTransformerCuda:
             TestPackedCapacityConsumers(), position, "full", False, device="cuda", dtype=torch.float32
         )
         assert backend == "flex_attention_reference"
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not (torch.cuda.is_available() and TRITON_AVAILABLE), reason="requires CUDA and Triton")
+class TestPackedCapacityStepCuda:
+    """The whole chain from the waveform buffers to the gradients, as a training step runs it."""
+
+    capacity = PackedCapacity(num_utterances=5, samples=32_000, max_samples=16_000)
+
+    @pytest.mark.parametrize("compiled", [False, True])
+    @pytest.mark.parametrize("kind", ["conformer", "transformer"])
+    def test_step_is_captured(self, kind, compiled):
+        """A CUDA graph of features, encoder, CTC loss and backward, also under torch.compile.
+
+        The replay follows new contents of the buffers, with other lengths and another number of utterances.
+        """
+        torch.manual_seed(0)
+        if kind == "conformer":
+            encoder, width = _encoder(), 16
+        else:
+            probe = torch.zeros(1, 2, 16, device="cuda", dtype=torch.bfloat16)
+            if transformer_encoder_utils_module._select_flash_attention_varlen(probe, static_eligible=True) is None:
+                pytest.skip("no variable-length FlashAttention provider")
+            encoder, width = _transformer_encoder(), 32
+        preprocessor = _preprocessor().to("cuda").train()
+        encoder = encoder.to("cuda").train()
+        head = torch.nn.Linear(width, 7).to("cuda")
+        loss = CTCLoss(num_classes=6, reduction="mean_batch", zero_infinity=True)
+        parameters = [*encoder.parameters(), *head.parameters()]
+        audio = torch.zeros(self.capacity.samples, device="cuda")
+        lengths = torch.zeros(self.capacity.num_utterances, dtype=torch.int64, device="cuda")
+        targets = torch.zeros((self.capacity.num_utterances, 2), dtype=torch.long, device="cuda")
+        target_lengths = torch.zeros_like(lengths)
+
+        def fill(sample_lengths, seed):
+            content = _waveforms(sample_lengths, seed).float()
+            audio.zero_()
+            audio[: content.numel()] = content
+            lengths.zero_()
+            lengths[: len(sample_lengths)] = torch.tensor(sample_lengths)
+            targets.zero_()
+            targets[: len(sample_lengths)] = torch.tensor([1 + seed, 2])
+            target_lengths.zero_()
+            target_lengths[: len(sample_lengths)] = 2
+
+        def step(audio, lengths, targets, target_lengths):
+            features = preprocessor.forward_packed(
+                audio, lengths, lengths_to_cu_seqlens(lengths), capacity=self.capacity
+            )
+            if kind == "conformer":
+                encoded = encoder.forward_sequence_packed(features)
+            else:
+                # FlashAttention takes half precision; the float32 reference attention copies lengths to the CPU
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    encoded = encoder.forward_sequence_packed(features, None)
+            log_probs = head(encoded.data.float()).log_softmax(-1)
+            value = loss.forward_packed(encoded.with_data(log_probs), targets, target_lengths)
+            return value, *torch.autograd.grad(value, parameters)
+
+        run = torch.compile(step) if compiled else step
+        buffers = (audio, lengths, targets, target_lengths)
+        fill([9_000, 4_100, 12_480], seed=1)
+        for _ in range(2):
+            # the kernels and the compiled code are built outside the capture, which wants no tensor of this graph kept
+            first_loss = float(run(*buffers)[0])
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = run(*buffers)
+        fill([15_000, 700, 3_000, 8_000], seed=2)
+        graph.replay()
+        replayed = [tensor.clone() for tensor in captured]
+        expected = step(*buffers)
+
+        assert abs(float(replayed[0]) - first_loss) > 1e-3
+        tolerance = 1e-4 if kind == "conformer" else 1e-2  # bfloat16 in the Transformer
+        torch.testing.assert_close(replayed[0], expected[0], rtol=tolerance, atol=0.0)
+        # against the largest gradient: some gradients are rounding noise
+        scale = max(float(gradient.abs().max()) for gradient in expected[1:])
+        for actual, wanted in zip(replayed[1:], expected[1:]):
+            assert torch.isfinite(actual).all()
+            assert float((actual - wanted).abs().max()) <= tolerance * scale

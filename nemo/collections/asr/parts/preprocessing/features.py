@@ -830,7 +830,8 @@ def _dither_and_preemphasize_packed(x, lengths, cu_seqlens, preemph, dither):
     # the first sample of every utterance keeps its value; an empty utterance starts where the next one does,
     # so marking every start (one past the end for trailing empty ones) needs no data-dependent selection
     is_start = torch.zeros(samples.numel() + 1, dtype=torch.bool, device=samples.device)
-    is_start[cu_seqlens[:-1]] = True
+    # index_fill_, not an indexed assignment, whose value is copied from the CPU (refused in a CUDA graph capture)
+    is_start.index_fill_(0, cu_seqlens[:-1].to(torch.int64), True)
     return torch.where(is_start[:-1], samples, emphasized)
 
 

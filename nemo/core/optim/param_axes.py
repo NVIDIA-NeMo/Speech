@@ -70,16 +70,18 @@ def apply_param_axes(
 ) -> List[Dict[str, Any]]:
     """Split optimizer parameter groups so that each declared parameter carries its axes as the option ``param_axes``.
 
+    Example::
+
+        optimizer = Muon(apply_param_axes(model, model.parameters()), split_blocks=True)
+
     A parameter's axes come from :func:`set_param_axes` on a module that owns it,
     and a group that already sets ``param_axes`` is kept as it is.
     Without a declaration, only these weights have axes:
     ``torch.nn.Linear`` ``(output, input)``, ``torch.nn.Embedding`` ``(vocab, output)``
     and ``torch.nn.Conv1d``, ``Conv2d`` and ``Conv3d`` with ``groups=1`` ``(output, input, kernel...)``.
-    So declare an output projection yourself: as a ``Linear`` it counts as a hidden matrix.
     A parameter whose owners disagree on the default (a tied embedding and output projection) has none.
-    The split changes the optimizer's parameter groups, for every optimizer:
-    a saved optimizer state fails to load after a changed declaration,
-    or loads onto other parameters when the group counts and sizes still match.
+    The split changes the parameter groups, so an optimizer state saved under other declarations
+    fails to load, or loads onto other parameters when the group counts and sizes still match.
 
     Args:
         module: the module whose parameters the groups hold

@@ -20,13 +20,40 @@ from functools import lru_cache
 import torch
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
+from nemo.utils import logging
 
 _flex_attention_compiled = torch.compile(flex_attention, dynamic=True)
+
+# Tiles that fit fp32 FlexAttention with head sizes up to 128 in about 100 KB of shared memory per block.
+_SMALL_TILE_KERNEL_OPTIONS = {"BLOCK_M": 32, "BLOCK_N": 32, "num_stages": 2}
+_small_tile_keys = set()
 
 
 def _get_flex_attention(x):
     """Select compiled CUDA FlexAttention or its eager CPU implementation."""
-    return _flex_attention_compiled if x.is_cuda else flex_attention
+    return _flex_attention_with_small_tile_fallback if x.is_cuda else flex_attention
+
+
+def _flex_attention_with_small_tile_fallback(q, k, v, **kwargs):
+    """
+    Run compiled FlexAttention with PyTorch's default tiles, or with small tiles where those exceed the GPU's
+    shared memory, e.g. fp32 with head size 80 or 128 on GPUs with about 100 KB per block.
+    """
+    if torch.compiler.is_compiling():
+        return _flex_attention_compiled(q, k, v, **kwargs)
+    key = (q.device, q.dtype, q.shape[-1])
+    if key not in _small_tile_keys:
+        try:
+            return _flex_attention_compiled(q, k, v, **kwargs)
+        except Exception as exc:
+            if "out of resource" not in str(exc):
+                raise
+            _small_tile_keys.add(key)
+            logging.warning(
+                f"FlexAttention ({q.dtype}, head size {q.shape[-1]}) does not fit the shared memory of "
+                f"{torch.cuda.get_device_name(q.device)} with default tiles; using {_SMALL_TILE_KERNEL_OPTIONS}."
+            )
+    return _flex_attention_compiled(q, k, v, kernel_options=_SMALL_TILE_KERNEL_OPTIONS, **kwargs)
 
 
 def _causal_mask(b, h, q_idx, kv_idx):

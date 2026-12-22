@@ -21,8 +21,10 @@ import pytest
 import torch
 from omegaconf import OmegaConf
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
+from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
 from nemo.collections.asr.models.configs import CacheAwareStreamingConfig
+from nemo.collections.asr.modules import transformer_encoder_utils
 from nemo.collections.asr.modules.transformer.transformer_modules import GatedPositionWiseFF
 from nemo.collections.asr.modules.transformer_encoder import (
     FeatureStacking,
@@ -2580,3 +2582,67 @@ class TestStreamingTransformerEncoderLanguageConditioning:
         enc = self._encoder()
         with pytest.raises(ValueError, match="pair"):
             enc(audio_signal=torch.randn(1, 32, 32), length=torch.tensor([32]), att_context_size=[8, 1, 0])
+
+
+class TestFlexAttentionSmallTileFallback:
+    OUT_OF_RESOURCE = "No valid triton configs. OutOfMemoryError: out of resource: triton_tem_fused_flex_attention_0"
+
+    @pytest.fixture
+    def compiled_calls(self, monkeypatch):
+        """Replace the compiled FlexAttention with a fake whose default tiles exceed shared memory."""
+        calls = []
+
+        def fake_compiled(q, k, v, kernel_options=None, **kwargs):
+            calls.append(kernel_options)
+            if kernel_options is None:
+                raise RuntimeError(self.OUT_OF_RESOURCE)
+            return q
+
+        monkeypatch.setattr(transformer_encoder_utils, "_flex_attention_compiled", fake_compiled)
+        monkeypatch.setattr(transformer_encoder_utils, "_small_tile_keys", set())
+        monkeypatch.setattr(torch.cuda, "get_device_name", lambda device=None: "test GPU")
+        return calls
+
+    @pytest.mark.unit
+    def test_retries_with_small_tiles_once_per_dtype_and_head_size(self, compiled_calls):
+        attention = transformer_encoder_utils._flex_attention_with_small_tile_fallback
+        small = transformer_encoder_utils._SMALL_TILE_KERNEL_OPTIONS
+        q = torch.randn(1, 2, 14, 80)
+        assert attention(q, q, q, block_mask=None) is q
+        assert compiled_calls == [None, small]
+        attention(q, q, q, block_mask=None)
+        assert compiled_calls == [None, small, small]
+        attention(q[..., :64], q[..., :64], q[..., :64], block_mask=None)
+        assert compiled_calls == [None, small, small, None, small]
+
+    @pytest.mark.unit
+    def test_other_errors_are_raised(self, monkeypatch):
+        def failing(q, k, v, **kwargs):
+            raise RuntimeError("unrelated compile failure")
+
+        monkeypatch.setattr(transformer_encoder_utils, "_flex_attention_compiled", failing)
+        monkeypatch.setattr(transformer_encoder_utils, "_small_tile_keys", set())
+        q = torch.randn(1, 2, 14, 80)
+        with pytest.raises(RuntimeError, match="unrelated"):
+            transformer_encoder_utils._flex_attention_with_small_tile_fallback(q, q, q)
+        assert not transformer_encoder_utils._small_tile_keys
+
+    @pytest.mark.gpu
+    @pytest.mark.run_only_on('GPU')
+    @pytest.mark.parametrize("head_dim", [64, 80, 128])
+    def test_fp32_streaming_chunk_matches_eager(self, monkeypatch, head_dim):
+        """fp32 with head size 80 or 128 exceeds about 100 KB of shared memory with PyTorch's default tiles."""
+        monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+        num_cur, num_kv = 14, 70
+        block_mask = create_block_mask(
+            lambda b, h, q_idx, kv_idx: kv_idx <= q_idx + (num_kv - num_cur),
+            B=2,
+            H=1,
+            Q_LEN=num_cur,
+            KV_LEN=num_kv,
+            device="cuda",
+        )
+        torch.manual_seed(0)
+        q, k, v = (torch.randn(2, 4, n, head_dim, device="cuda") for n in (num_cur, num_kv, num_kv))
+        out = transformer_encoder_utils._get_flex_attention(q)(q, k, v, block_mask=block_mask)
+        torch.testing.assert_close(out, flex_attention(q, k, v, block_mask=block_mask), atol=1e-4, rtol=1e-4)

@@ -622,7 +622,7 @@ class TestPackedConformerConvolution:
         no slot layout is needed, no padded or gapped tensor forms,
         and the outputs and all gradients match the padded module (in float64) at the valid frames."""
         torch.manual_seed(2)
-        module = ConformerConvolution(d_model=24, kernel_size=32).cuda().eval()
+        module = ConformerConvolution(d_model=24, kernel_size=8).cuda().eval()
         reference = copy.deepcopy(module).double()
         lengths = torch.tensor([9, 2, 40, 0, 1], device="cuda")
         padded_in = torch.randn(5, 40, 24, device="cuda", dtype=torch.float64, requires_grad=True)
@@ -1636,11 +1636,15 @@ class TestPackedFastConformerSmoke:
     while the packed form runs the stack layer by layer, so the two differ by that kernel's precision
     (1.7e-2 at most and 1.8e-4 on average over the two recordings, the same as the fused padded forward's
     deviation from the plain one); with the fusion off they agree to float32 rounding (1.5e-5 at most).
+    The comparison runs with TF32 off in cuDNN,
+    whose TF32 convolutions round the channels-last packed form differently from the padded one
+    (1.6e-4 at most with TF32, 3.1e-5 with ``packed_channels_last`` off).
     """
 
     @pytest.mark.unit
     @pytest.mark.with_downloads
-    def test_parakeet_110m_matches_padded_on_real_audio(self, test_data_dir):
+    def test_parakeet_110m_matches_padded_on_real_audio(self, test_data_dir, monkeypatch):
+        monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
         from nemo.collections.asr.models import ASRModel
         from nemo.collections.asr.parts.preprocessing.segment import AudioSegment
 

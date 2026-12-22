@@ -552,6 +552,11 @@ pass the learning rate as a one-element tensor on the device and set ``capturabl
     # a step to be captured in a CUDA graph: the schedule fills the tensor learning rate in place
     optimizer = Muon(model.parameters(), lr=torch.tensor(0.02, device="cuda"), capturable=True)
 
+For FSDP2, set ``distribute_orthogonalization: true`` to share the Newton-Schulz work across shard ranks.
+This option applies to the multi-tensor step when same-shaped matrices are evenly row-sharded along one mesh dimension.
+The batch must contain at least two matrices and enough matrices to use at least half of the shard ranks.
+Other batches use the standard update. The option can be changed when resuming from an optimizer checkpoint.
+
 Optimizer Params
 ~~~~~~~~~~~~~~~~
 
@@ -728,6 +733,29 @@ as shown below we can update this config prior to restoring the model.
     model = model_class.restore_from('/path/to/model.nemo', override_config_path=config)
     # OR
     model = model_class.from_pretrained('name_of_the_model', override_config_path=config)
+
+Allowed Config Targets
+~~~~~~~~~~~~~~~~~~~~~~
+
+NeMo instantiates a ``_target_`` of a model config only from its own namespaces and a short list of libraries,
+so that a ``.nemo`` file from an untrusted source cannot run arbitrary code; every other target raises ``UnsafeTargetError``.
+To use a class or function of another package, for example a custom attention block,
+name the package in the environment variable ``NEMO_ALLOWED_TARGET_PREFIXES`` (comma-separated module names)
+or call :func:`~nemo.core.classes.common.add_allowed_target_prefixes` before the model is built:
+
+.. code-block:: Python
+
+    from nemo.core.classes import ModelPT
+    from nemo.core.classes.common import add_allowed_target_prefixes
+
+    add_allowed_target_prefixes("my_blocks")
+    model = ModelPT.restore_from('/path/to/model.nemo')
+
+A config can then call every class and function defined in that package, with arguments of its choosing,
+so add only packages you trust with every config and ``.nemo`` file you load.
+The environment variable is read once, when NeMo is imported, so set it before the process starts;
+``hydra_runner`` refuses a config that changes it through ``hydra.job.env_set``.
+Modules of the Python standard library are refused.
 
 Register Artifacts
 ------------------

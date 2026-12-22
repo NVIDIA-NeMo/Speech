@@ -183,7 +183,7 @@ def export_onnx(args, asr_model):
             onnx_name = args.asr_model
         logging.info(F"Export to {onnx_name}")
         quant_nn.TensorQuantizer.use_fb_fake_quant = True
-        asr_model.export(onnx_name, onnx_opset_version=13)
+        asr_model.export(onnx_name)
         quant_nn.TensorQuantizer.use_fb_fake_quant = False
 
 

@@ -21,6 +21,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
+from torch.nn.utils import prune
 
 from nemo.collections.asr.modules import transformer_encoder_utils as transformer_encoder_utils_module
 from nemo.collections.asr.modules.transformer_encoder import (
@@ -350,6 +351,72 @@ def test_sequence_packed_qkv_runs_a_specialized_projection_through_its_forward()
 
     assert calls == [(9, encoder.d_model)] * len(encoder.layers)
     torch.testing.assert_close(specialized.data, plain.data, rtol=1e-5, atol=1e-6)
+
+
+def test_sequence_packed_pruned_qkv_trains_two_steps():
+    """Pruning masks the weight in a forward pre-hook, so the default projection must run it in every step."""
+    torch.manual_seed(0)
+    audio = torch.randn(2, 8, 12)
+    lengths = torch.tensor([12, 7])
+    losses = {}
+    for fused_qkv in (False, True):
+        torch.manual_seed(0)
+        encoder = _make_encoder(position="rope").train()
+        for layer in encoder.layers:
+            prune.l1_unstructured(layer.attn.w_qkv, name="weight", amount=0.5)
+        optimizer = torch.optim.SGD(encoder.parameters(), lr=0.1)
+        losses[fused_qkv] = []
+        for _ in range(2):
+            optimizer.zero_grad()
+            out = encoder.forward_sequence_packed(audio, lengths, fused_qkv=fused_qkv).data
+            # a random projection, since through the final norm a sum of squares barely reaches w_qkv
+            loss = (out * torch.randn(out.shape, generator=torch.Generator().manual_seed(1))).sum()
+            loss.backward()
+            optimizer.step()
+            losses[fused_qkv].append(loss.detach())
+
+    torch.testing.assert_close(torch.stack(losses[False]), torch.stack(losses[True]), rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("kind", ["forward", "full_backward", "global_forward", "replaced_forward"])
+def test_sequence_packed_qkv_runs_projection_hooks_and_replaced_forward(kind):
+    torch.manual_seed(0)
+    encoder = _make_encoder(position="rope")
+    inputs = torch.randn(2, 6, encoder.d_model)
+    lengths = torch.tensor([6, 3])
+    projections = [layer.attn.w_qkv for layer in encoder.layers]
+    calls = []
+
+    def hook(module, *arguments):
+        if module in projections:
+            calls.append(module)
+
+    def replace_forward(projection):
+        forward = projection.forward
+
+        def recording_forward(x):
+            hook(projection)
+            return forward(x)
+
+        projection.forward = recording_forward
+
+    handles = []
+    if kind == "global_forward":
+        handles.append(torch.nn.modules.module.register_module_forward_hook(hook))
+    for projection in projections:
+        if kind == "forward":
+            handles.append(projection.register_forward_hook(hook))
+        elif kind == "full_backward":
+            handles.append(projection.register_full_backward_hook(hook))
+        elif kind == "replaced_forward":
+            replace_forward(projection)
+    try:
+        encoder.forward_sequence_packed(inputs, lengths, bypass_pre_encode=True).data.sum().backward()
+    finally:
+        for handle in handles:
+            handle.remove()
+
+    assert len(calls) == len(projections) and set(calls) == set(projections)
 
 
 def test_sequence_packed_layers_receive_only_valid_tokens(monkeypatch):

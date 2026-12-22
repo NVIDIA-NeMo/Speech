@@ -138,23 +138,10 @@ def pytest_runtest_setup(item):
         if marker.args[0] != device:
             pytest.skip('skipped on this device: {}'.format(device))
 
-
-@pytest.fixture(autouse=True)
-def downloads_weights(request, device):
-    if request.node.get_closest_marker('with_downloads'):
-        if not request.config.getoption("--with_downloads"):
-            pytest.skip(
-                'To run this test, pass --with_downloads option. It will download (and cache) models from cloud.'
-            )
-
-
-@pytest.fixture(autouse=True)
-def run_nightly_test_for_qa(request, device):
-    if request.node.get_closest_marker('nightly'):
-        if not request.config.getoption("--nightly"):
-            pytest.skip(
-                'To run this test, pass --nightly option. It will run any tests marked with "nightly". Currently, These tests are mostly used for QA.'
-            )
+    if item.get_closest_marker("with_downloads") and not item.config.getoption("--with_downloads"):
+        pytest.skip("Pass --with_downloads to download and cache pretrained models.")
+    if item.get_closest_marker("nightly") and not item.config.getoption("--nightly"):
+        pytest.skip("Pass --nightly to run nightly QA tests.")
 
 
 @pytest.fixture(autouse=True)
@@ -193,14 +180,11 @@ def reset_env_vars():
 
 
 @pytest.fixture(scope="session")
-def test_data_dir():
-    """
-    Fixture returns test_data_dir.
-    Use the highest fixture scope `session` to allow other fixtures with any other scope to use it.
-    """
-    # Test dir.
-    test_data_dir_ = join(dirname(__file__), __TEST_DATA_SUBDIR)
-    return test_data_dir_
+def test_data_dir(pytestconfig):
+    """Prepare the shared archive once, when the first test or fixture needs it."""
+    test_dir = join(dirname(__file__), __TEST_DATA_SUBDIR)
+    _prepare_test_data(test_dir, pytestconfig.option.use_local_test_data)
+    return test_dir
 
 
 def extract_data_from_tar(test_dir, test_data_archive, url=None, local_data=False):
@@ -261,93 +245,52 @@ def k2_cuda_is_enabled(k2_is_appropriate) -> Tuple[bool, str]:
 
 
 def pytest_configure(config):
-    """
-    Initial configuration of conftest.
-    The function checks if test_data.tar.gz is present in tests/.data.
-    If so, compares its size with github's test_data.tar.gz.
-    If file absent or sizes not equal, function downloads the archive from github and unpacks it.
-    """
     config.addinivalue_line(
         "markers",
         "run_only_on(device): runs the test only on a given device [CPU | GPU]",
     )
     config.addinivalue_line(
         "markers",
-        "with_downloads: runs the test using data present in tests/.data",
+        "with_downloads: runs tests that download pretrained models.",
     )
     config.addinivalue_line(
         "markers",
         "nightly: runs the nightly test for QA.",
     )
-    # Test dir and archive filepath.
-    test_dir = join(dirname(__file__), __TEST_DATA_SUBDIR)
-    test_data_archive = join(dirname(__file__), __TEST_DATA_SUBDIR, __TEST_DATA_FILENAME)
-
-    # Get size of local test_data archive.
-    try:
-        test_data_local_size = getsize(test_data_archive)
-    except:
-        # File does not exist.
-        test_data_local_size = -1
-
-    if config.option.use_local_test_data:
-        if test_data_local_size == -1:
-            pytest.exit("Test data `{}` is not present in the system".format(test_data_archive))
-        else:
-            print(
-                "Using the local `{}` test archive ({}B) found in the `{}` folder.".format(
-                    __TEST_DATA_FILENAME, test_data_local_size, test_dir
-                )
-            )
-
-    # Get size of remote test_data archive.
-    url = None
-    if not config.option.use_local_test_data:
-        try:
-            url = __TEST_DATA_URL + __TEST_DATA_FILENAME
-            u = _retry_url_operation(lambda: urllib.request.urlopen(url, timeout=300))
-        except:
-            # Couldn't access remote archive.
-            if test_data_local_size == -1:
-                pytest.exit("Test data not present in the system and cannot access the '{}' URL".format(url))
-            else:
-                print(
-                    "Cannot access the '{}' URL, using the test data ({}B) found in the `{}` folder.".format(
-                        url, test_data_local_size, test_dir
-                    )
-                )
-                return
-
-        # Get metadata.
-        meta = u.info()
-        test_data_remote_size = int(meta["Content-Length"])
-
-        # Compare sizes.
-        if test_data_local_size != test_data_remote_size:
-            print(
-                "Downloading the `{}` test archive from `{}`, please wait...".format(
-                    __TEST_DATA_FILENAME, __TEST_DATA_URL
-                )
-            )
-
-            extract_data_from_tar(test_dir, test_data_archive, url=url, local_data=config.option.use_local_test_data)
-
-        else:
-            print(
-                "A valid `{}` test archive ({}B) found in the `{}` folder.".format(
-                    __TEST_DATA_FILENAME, test_data_local_size, test_dir
-                )
-            )
-
-    else:
-        # untar local test data
-        extract_data_from_tar(test_dir, test_data_archive, local_data=config.option.use_local_test_data)
 
     if config.option.relax_numba_compat is not None:
         from nemo.core.utils import numba_utils
 
         print("Setting numba compat :", config.option.relax_numba_compat)
         numba_utils.set_numba_compat_strictness(strict=config.option.relax_numba_compat)
+
+
+def _prepare_test_data(test_dir, use_local_test_data):
+    test_data_archive = join(test_dir, __TEST_DATA_FILENAME)
+    try:
+        local_size = getsize(test_data_archive)
+    except FileNotFoundError:
+        local_size = None
+
+    if use_local_test_data:
+        if local_size is None:
+            pytest.exit(f"Test data `{test_data_archive}` is not present in the system")
+        extract_data_from_tar(test_dir, test_data_archive, local_data=True)
+        return
+
+    url = __TEST_DATA_URL + __TEST_DATA_FILENAME
+    try:
+        with _retry_url_operation(lambda: urllib.request.urlopen(url, timeout=300)) as response:
+            remote_size = int(response.info()["Content-Length"])
+    except OSError:
+        if local_size is None:
+            pytest.exit(f"Test data not present in the system and cannot access the '{url}' URL")
+        print(f"Cannot access '{url}', using the local archive in '{test_dir}'.")
+        return
+
+    if local_size != remote_size:
+        print(f"Downloading `{__TEST_DATA_FILENAME}` from `{__TEST_DATA_URL}`, please wait...")
+        extract_data_from_tar(test_dir, test_data_archive, url=url)
 
 
 _UNMARKED_CUDA_TESTS = pytest.StashKey[list]()

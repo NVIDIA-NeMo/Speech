@@ -16,6 +16,7 @@
 """Private packed-attention helpers shared by Transformer encoder execution paths."""
 
 import sys
+from collections.abc import Callable
 from functools import lru_cache
 from importlib.util import find_spec
 
@@ -29,12 +30,18 @@ else:
     _EXTERNAL_FLASH_ATTN_INSTALLED = find_spec("flash_attn") is not None
 
 
-_flex_attention_compiled = torch.compile(flex_attention, dynamic=True)
-
-
 def _get_flex_attention(x):
     """Select compiled CUDA FlexAttention or its eager CPU implementation."""
-    return _flex_attention_compiled if x.is_cuda else flex_attention
+    # An outer `torch.compile` captures `flex_attention` itself.
+    if not x.is_cuda or torch.compiler.is_compiling():
+        return flex_attention
+    return _compiled_flex_attention()
+
+
+@lru_cache(maxsize=1)
+def _compiled_flex_attention() -> Callable:
+    """Compile FlexAttention on first use, so that importing this module does not load the compiler."""
+    return torch.compile(flex_attention, dynamic=True)
 
 
 def _causal_mask(b, h, q_idx, kv_idx):

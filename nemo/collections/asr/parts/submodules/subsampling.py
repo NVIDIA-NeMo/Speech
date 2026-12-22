@@ -874,7 +874,7 @@ class ConvSubsampling(torch.nn.Module):
         for layer in self.conv:
             x = x * self._packed_stage_mask(x, current_offsets, current_lengths)
             # exactly these types and no hooks: the helpers would skip a subclass's forward and the hooks
-            channels_last = self.packed_channels_last and not _has_hooks(layer)
+            channels_last = self.packed_channels_last and not has_hooks(layer)
             if channels_last and type(layer) is nn.Conv2d:
                 if layer.in_channels == 1:
                     # recomputed in the backward, as the unfolded input is the largest tensor the forward would keep
@@ -1359,7 +1359,7 @@ def _layer_padding(layer):
     return layer.padding[0], layer.padding[0]
 
 
-def _has_hooks(module: nn.Module) -> bool:
+def has_hooks(module: nn.Module) -> bool:
     """Whether a call of the module runs a forward or backward hook, of its own or a global one."""
     # the condition of ``nn.Module.__call__`` for its path without hooks
     return bool(

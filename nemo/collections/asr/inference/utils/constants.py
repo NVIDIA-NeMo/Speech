@@ -32,3 +32,6 @@ DEFAULT_SEMIOTIC_CLASS = "name"
 
 # Default output directory name
 DEFAULT_OUTPUT_DIR_NAME = "jsons"
+
+# Punctuation that opens a clause (e.g. Spanish ¿ ¡): it belongs to the text that follows it
+OPENING_PUNCTUATION = frozenset("¿¡([{«“‘„")

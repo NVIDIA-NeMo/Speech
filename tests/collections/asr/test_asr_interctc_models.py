@@ -658,8 +658,10 @@ class TestSequencePackedInterCTC:
         try:
             model.encoder.forward_sequence_packed(features, lengths)
             monkeypatch.delattr(type(model.loss), "forward_packed")
+            loss = torch.full((), 2.0, dtype=torch.float64)
             with pytest.raises(NotImplementedError, match="CTCLoss has no forward_packed"):
-                model.add_interctc_losses(torch.zeros((), dtype=torch.float64), targets, target_lengths, False)
+                model.add_interctc_losses(loss, targets, target_lengths, False)
+            assert float(loss) == 2.0
         finally:
             AccessMixin.reset_registry(model)
             AccessMixin.set_access_enabled(access_enabled=False, guid=model.model_guid)
@@ -684,6 +686,83 @@ class TestSequencePackedInterCTC:
         # without the WER the same configuration runs
         packed_loss, packed_metrics = _interctc_step(packed_model, *batch, packed=True, compute_wer=False)
         assert torch.isfinite(packed_loss) and "inter_wer_l0" not in packed_metrics
+
+    @pytest.mark.unit
+    def test_refused_wer_decoding_leaves_the_loss_of_the_caller_unchanged(self):
+        """The loss is scaled and summed in place, so the refusal comes first and a retry gives the fresh result."""
+        model = _packed_interctc_model(strategy="greedy", decoding={"greedy": {"preserve_alignments": True}})
+        model = model.double().train()
+        features, lengths, targets, target_lengths = _interctc_batch((64, 9, 40))
+        AccessMixin.set_access_enabled(access_enabled=True, guid=model.model_guid)
+        try:
+            model.encoder.forward_sequence_packed(features, lengths)
+            loss = torch.full((), 2.0, dtype=torch.float64)
+            with pytest.raises(NotImplementedError, match="decoded from per-frame labels"):
+                model.add_interctc_losses(loss, targets, target_lengths, compute_wer=True)
+            assert float(loss) == 2.0
+            retried, _ = model.add_interctc_losses(loss, targets, target_lengths, compute_wer=False)
+            fresh, _ = model.add_interctc_losses(
+                torch.full((), 2.0, dtype=torch.float64), targets, target_lengths, compute_wer=False
+            )
+            torch.testing.assert_close(retried, fresh)
+        finally:
+            AccessMixin.reset_registry(model)
+            AccessMixin.set_access_enabled(access_enabled=False, guid=model.model_guid)
+
+    @pytest.mark.unit
+    def test_losses_and_gradients_of_a_batch_without_frames_match_padded(self):
+        """With no frame in the whole batch the main and the intermediate losses are zero, and backward runs."""
+        padded_model, packed_model = _padded_and_packed_models()
+        features, _, targets, target_lengths = _interctc_batch((64, 9))
+        batch = (features, torch.zeros(2, dtype=torch.long), targets, target_lengths)
+        padded_loss, padded_metrics = _interctc_step(padded_model, *batch, packed=False)
+        packed_loss, packed_metrics = _interctc_step(packed_model, *batch, packed=True)
+        assert float(padded_loss.detach()) == 0.0
+        torch.testing.assert_close(packed_loss, padded_loss)
+        assert {"inter_ctc_loss_l0", "inter_ctc_loss_l1"} <= set(padded_metrics)
+        for name, value in padded_metrics.items():
+            torch.testing.assert_close(packed_metrics[name], value, msg=name)
+        padded_loss.backward()
+        packed_loss.backward()
+        padded_parameters = dict(padded_model.named_parameters())
+        for name, parameter in packed_model.named_parameters():
+            reference = padded_parameters[name].grad
+            if reference is None or parameter.grad is None:
+                # a parameter that no frame reaches has no gradient on one path and a zero gradient on the other
+                present = parameter.grad if reference is None else reference
+                assert present is None or not present.any(), name
+                continue
+            torch.testing.assert_close(parameter.grad, reference, msg=name)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("strategy", ["greedy", "greedy_batch"])
+    def test_wer_of_a_batch_without_frames_counts_the_references(self, strategy):
+        """With no frame in the whole batch every reference word is a deletion, as on the padded path."""
+        padded_model, packed_model = _padded_and_packed_models(strategy=strategy)
+        features, _, targets, target_lengths = _interctc_batch((64, 9))
+        lengths = torch.zeros(2, dtype=torch.long)
+        results = []
+        # the metric alone, without any loss
+        for model, packed in ((padded_model.eval(), False), (packed_model.eval(), True)):
+            AccessMixin.set_access_enabled(access_enabled=True, guid=model.model_guid)
+            try:
+                if packed:
+                    model.encoder.forward_sequence_packed(features, lengths)
+                else:
+                    model.encoder(audio_signal=features, length=lengths)
+                results.append(
+                    model.add_interctc_losses(
+                        None, targets, target_lengths, compute_wer=True, compute_loss=False, log_wer_num_denom=True
+                    )
+                )
+            finally:
+                AccessMixin.reset_registry(model)
+                AccessMixin.set_access_enabled(access_enabled=False, guid=model.model_guid)
+        (_, padded_metrics), (_, packed_metrics) = results
+        assert float(padded_metrics["inter_wer_denom_l0"]) > 0
+        for name, value in padded_metrics.items():
+            torch.testing.assert_close(packed_metrics[name], value, msg=name)
+        assert float(packed_metrics["inter_wer_l0"]) == 1.0
 
     @pytest.mark.unit
     def test_wer_decoding_with_a_fusion_model_is_refused(self):
@@ -812,6 +891,32 @@ class TestSequencePackedInterCTC:
         with pytest.raises(NotImplementedError, match="ScaledDecoder overrides forward but not forward_packed"):
             ScaledDecoder(feat_in=32, num_classes=4).forward_packed(packed)
         decoder = ScaledPackedDecoder(feat_in=32, num_classes=4)
+        valid = torch.arange(5)[None, :] < lengths[:, None]
+        torch.testing.assert_close(
+            decoder.forward_packed(packed).data, decoder(encoder_output=states.transpose(1, 2))[valid]
+        )
+
+    @pytest.mark.unit
+    def test_decoder_forward_packed_refuses_a_mixin_that_overrides_only_forward(self):
+        """A mixin in front of the decoder class overrides ``forward`` without being a subclass of it."""
+
+        class ScaleMixin:
+            def forward(self, encoder_output):
+                return super().forward(encoder_output=3 * encoder_output)
+
+        class MixedDecoder(ScaleMixin, ConvASRDecoder):
+            pass
+
+        class TrailingMixinDecoder(ConvASRDecoder, ScaleMixin):
+            pass
+
+        states = torch.randn(2, 5, 32)
+        lengths = torch.tensor([5, 2])
+        packed = pack_encoder_output(states, lengths)
+        with pytest.raises(NotImplementedError, match="ScaleMixin overrides forward but not forward_packed"):
+            MixedDecoder(feat_in=32, num_classes=4).forward_packed(packed)
+        # behind the decoder class the mixin's forward is never reached, so the packed head matches
+        decoder = TrailingMixinDecoder(feat_in=32, num_classes=4)
         valid = torch.arange(5)[None, :] < lengths[:, None]
         torch.testing.assert_close(
             decoder.forward_packed(packed).data, decoder(encoder_output=states.transpose(1, 2))[valid]

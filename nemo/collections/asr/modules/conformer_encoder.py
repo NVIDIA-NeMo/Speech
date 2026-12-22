@@ -236,12 +236,15 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
     which keeps all activations token-flat with explicit utterance boundaries; see that method for its contract.
     """
 
-    def input_example(self, max_batch=1, max_dim=256):
+    def input_example(self, max_batch=None, max_dim=256):
         """
         Generates input examples for tracing etc.
         Returns:
             A tuple of input examples.
         """
+        # A singleton example can specialize the attention reshape to batch size one during capture.
+        if max_batch is None:
+            max_batch = 2 if self.export_cache_support else 1
         dev = next(self.parameters()).device
         if self.export_cache_support:
             window_size = max_dim
@@ -302,7 +305,6 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
                 "cache_last_channel": NeuralType(('B', 'D', 'T', 'D'), ChannelType(), optional=True),
                 "cache_last_time": NeuralType(('B', 'D', 'D', 'T'), ChannelType(), optional=True),
                 "cache_last_channel_len": NeuralType(tuple('B'), LengthsType(), optional=True),
-                "bypass_pre_encode": NeuralType(tuple(), BoolType(), optional=True),
             }
         )
 
@@ -605,6 +607,15 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         # will be set in self.forward() if defined in AccessMixin config
         self.interctc_capture_at_layers = None
 
+    def dynamic_shapes_for_export(self, use_dynamo=False):
+        shapes = super().dynamic_shapes_for_export(use_dynamo)
+        if self.export_cache_support:
+            # Attention context and convolution kernel fix the cache capacities.
+            # Only the batch axis varies. The active lengths are tensor inputs.
+            for name in ("cache_last_channel", "cache_last_time"):
+                shapes[name] = {0: shapes[name][0]} if use_dynamo else [0]
+        return shapes
+
     def forward_for_export(
         self, audio_signal, length, cache_last_channel=None, cache_last_time=None, cache_last_channel_len=None
     ):
@@ -906,9 +917,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         through a Triton kernel on CUDA (over gapped slots elsewhere), and the self-attention over all tokens
         with the utterance boundaries, so no padded frame is computed.
         At the valid frames the result equals ``forward`` up to floating-point summation order,
-        with two documented differences in the normalization of the convolution modules:
-        batch normalization takes its training statistics from the valid frames only,
-        while the padded forward includes the padded frames;
+        with one documented difference in the normalization of the convolution modules:
         instance and group normalization take the statistics of every utterance from its own frames, in both modes,
         while the padded forward of a batch counts the padded frames of the shorter utterances into theirs
         (see ``ConformerConvolution.forward_packed``).

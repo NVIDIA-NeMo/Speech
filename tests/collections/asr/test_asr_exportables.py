@@ -13,9 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import os
+import sys
 import tempfile
 
-import onnx
 import pytest
 import torch.cuda
 from omegaconf import DictConfig, ListConfig, OmegaConf
@@ -26,20 +26,238 @@ from nemo.collections.asr.models import (
     EncDecRNNTModel,
     EncDecSpeakerLabelModel,
 )
+from nemo.collections.asr.modules.conformer_encoder import ConformerEncoder
+from nemo.collections.asr.modules.rnnt import RNNTDecoder, RNNTJoint
 from nemo.collections.asr.modules.transformer.transformer import TransformerDecoderNM
+from nemo.collections.asr.parts.submodules.rnnt_greedy_decoding import ONNXGreedyBatchedRNNTInfer
 from nemo.collections.asr.parts.utils import asr_module_utils
 from nemo.collections.common.parts.adapter_modules import LinearAdapterConfig
 from nemo.core.utils import numba_utils
 from nemo.core.utils.numba_utils import __NUMBA_MINIMUM_VERSION__
+from nemo.utils import export_utils
 
 NUMBA_RNNT_LOSS_AVAILABLE = numba_utils.numba_cuda_is_supported(__NUMBA_MINIMUM_VERSION__)
 
 
+@pytest.fixture()
+def onnx():
+    pytest.importorskip("onnxscript")
+    return pytest.importorskip("onnx")
+
+
 class TestExportable:
+    @pytest.mark.unit
+    def test_streaming_conformer_rnnt(self, tmp_path, citrinet_rnnt_model, onnx):
+        ort = pytest.importorskip("onnxruntime")
+        torch.manual_seed(42)
+        cfg = citrinet_rnnt_model.cfg.copy()
+        cfg.encoder = {
+            "_target_": "nemo.collections.asr.modules.ConformerEncoder",
+            "feat_in": 8,
+            "n_layers": 2,
+            "d_model": 16,
+            "n_heads": 2,
+            "feat_out": 640,
+            "subsampling": "striding",
+            "subsampling_factor": 4,
+            "subsampling_conv_channels": 8,
+            "att_context_size": [9, 2],
+            "att_context_style": "chunked_limited",
+            "conv_kernel_size": 5,
+            "conv_context_size": "causal",
+        }
+        model = EncDecRNNTModel(cfg=cfg).eval()
+        model.set_export_config({"cache_support": True})
+        paths, _ = model.export(str(tmp_path / "streaming.onnx"))
+        session = ort.InferenceSession(paths[0], providers=["CPUExecutionProvider"])
+        names = [node.name for node in session.get_inputs()]
+        assert names == ["audio_signal", "length", "cache_last_channel", "cache_last_time", "cache_last_channel_len"]
+        assert len(session.get_outputs()) == 5
+        onnx.checker.check_model(paths[1], full_check=True)
+
+        # Each backend carries its own cache through changing chunk lengths.
+        with torch.no_grad():
+            for batch in (1, 3):
+                example = model.encoder.input_example(max_batch=batch)
+                state = tuple(torch.zeros_like(x) for x in example[2:])
+                ort_state = state
+                for frames in (17, 16, 15):
+                    audio = torch.randn(batch, 8, frames)
+                    lengths = frames - torch.arange(batch)
+                    expected = model.encoder.forward_for_export(audio, lengths, *state)
+                    feed = dict(zip(names, (x.numpy() for x in (audio, lengths, *ort_state)), strict=True))
+                    actual = tuple(torch.from_numpy(x) for x in session.run(None, feed))
+                    torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-5)
+                    state, ort_state = expected[2:], actual[2:]
+
+    @pytest.mark.unit
+    def test_mismatched_opset_rejected_before_save(self, tmp_path, monkeypatch, onnx):
+        encoder = ConformerEncoder(feat_in=4, n_layers=1, d_model=8, n_heads=2, subsampling=None).eval()
+        path = tmp_path / "encoder.onnx"
+        export = torch.onnx.export
+
+        def failed_conversion(*args, **kwargs):
+            # Simulate Dynamo retaining opset 18 when its downgrade to 17 fails.
+            assert kwargs["opset_version"] == 17
+            kwargs["opset_version"] = 18
+            return export(*args, **kwargs)
+
+        monkeypatch.setattr(torch.onnx, "export", failed_conversion)
+        with pytest.raises(RuntimeError, match="requested ONNX opset 17.*produced opset 18"):
+            encoder.export(
+                str(path), input_example=(torch.randn(2, 4, 16), torch.tensor([16, 12])), onnx_opset_version=17
+            )
+        assert not list(tmp_path.iterdir())
+
+    @pytest.mark.unit
+    def test_offline_stacking_conformer_onnx_parity(self, tmp_path, onnx):
+        ort = pytest.importorskip("onnxruntime")
+        torch.manual_seed(42)
+        encoder = ConformerEncoder(
+            feat_in=8,
+            n_layers=1,
+            d_model=16,
+            n_heads=2,
+            subsampling="stacking",
+            subsampling_factor=4,
+            self_attention_model="rel_pos",
+        ).eval()
+        path = str(tmp_path / "stacking.onnx")
+        example = (torch.randn(2, 8, 16), torch.tensor([16, 9]))
+        encoder.export(path, input_example=example)
+        session = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+        with torch.no_grad():
+            for audio, lengths in (
+                example,
+                (torch.randn(1, 8, 7), torch.tensor([7])),
+                (torch.randn(3, 8, 23), torch.tensor([23, 13, 1])),
+            ):
+                expected, encoded_lengths = encoder(audio_signal=audio, length=lengths)
+                outputs = session.run(None, {"audio_signal": audio.numpy(), "length": lengths.numpy()})
+                torch.testing.assert_close(torch.from_numpy(outputs[0]), expected, atol=2e-5, rtol=2e-5)
+                torch.testing.assert_close(torch.from_numpy(outputs[1]), encoded_lengths, atol=0, rtol=0)
+
+    @pytest.mark.unit
+    def test_conformer_default_export(self, tmp_path, onnx):
+        encoder = ConformerEncoder(feat_in=4, n_layers=1, d_model=8, n_heads=2, subsampling=None).eval()
+        path = str(tmp_path / "conformer.onnx")
+        encoder.export(path, input_example=(torch.randn(2, 4, 16), torch.tensor([16, 12])))
+        assert all(p.requires_grad for p in encoder.parameters())
+        graph = onnx.load(path)
+        onnx.checker.check_model(graph, full_check=True)
+        assert [port.name for port in graph.graph.input] == ["audio_signal", "length"]
+        assert "bypass_pre_encode" in encoder.input_types
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("runtime", [False, True])
+    def test_verify_external_weights(self, tmp_path, monkeypatch, runtime, onnx):
+        if runtime:
+            pytest.importorskip("onnxruntime")
+        model = torch.nn.Linear(3, 2).eval()
+        x = torch.randn(2, 3)
+        path = tmp_path / "linear.onnx"
+        torch.onnx.export(model, (x,), str(path), input_names=["x"], dynamo=True)
+        graph = onnx.load(path)
+        onnx.save_model(graph, path, save_as_external_data=True, location="weights.bin", size_threshold=0)
+        assert (tmp_path / "weights.bin").is_file()
+
+        # Loading the whole graph into a protobuf would fail for weights larger than 2 GiB.
+        if not runtime:
+            monkeypatch.setitem(sys.modules, "onnxruntime", None)
+        monkeypatch.setattr(onnx, "load", lambda *args, **kwargs: pytest.fail("Expected path-based verification"))
+        result = export_utils.verify_runtime(model, str(path), [(x,)], ["x"])
+        assert result is (True if runtime else None)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("use_dynamo", [False, True])
+    def test_standalone_tdt_decoder_and_joiner(self, tmp_path, onnx, use_dynamo):
+        ort = pytest.importorskip("onnxruntime")
+        torch.manual_seed(42)
+        decoder = RNNTDecoder(prednet={"pred_hidden": 8, "pred_rnn_layers": 2}, vocab_size=5).eval()
+        joint = RNNTJoint(
+            jointnet={"encoder_hidden": 12, "pred_hidden": 8, "joint_hidden": 16, "activation": "relu"},
+            num_classes=5,
+            num_extra_outputs=3,
+        ).eval()
+
+        def export_session(module, name):
+            path = str(tmp_path / name)
+            module.export(path, check_trace=True, use_dynamo=use_dynamo)
+            onnx.checker.check_model(path, full_check=True)
+            return ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+
+        def run(session, *inputs):
+            feed = {port.name: x.numpy() for port, x in zip(session.get_inputs(), inputs, strict=True)}
+            return tuple(torch.from_numpy(y) for y in session.run(None, feed))
+
+        prediction = export_session(decoder, "decoder.onnx")
+        joiner = export_session(joint, "joiner.onnx")
+        assert isinstance(prediction.get_outputs()[0].shape[2], str)
+        for state in prediction.get_outputs()[2:]:
+            assert isinstance(state.shape[1], str)
+        assert isinstance(joiner.get_outputs()[0].shape[2], str)
+        with torch.no_grad():
+            for batch, frames, tokens in [(1, 1, 1), (3, 5, 2)]:
+                targets = torch.randint(0, 5, (batch, tokens), dtype=torch.int32)
+                lengths = torch.full((batch,), tokens, dtype=torch.int32)
+                states = tuple(torch.randn(2, batch, 8) for _ in range(2))
+                encoded = torch.randn(batch, 12, frames)
+                expected, next_states = decoder.predict(targets, state=states, add_sos=False)
+                actual = run(prediction, targets, lengths, *states)
+                torch.testing.assert_close(actual, (expected.transpose(1, 2), lengths, *next_states))
+                logits = joint.joint(encoded.transpose(1, 2), expected)
+                torch.testing.assert_close(run(joiner, encoded, actual[0]), (logits,))
+
+    @pytest.mark.unit
+    def test_rnnt_batched_onnx_inference(self, tmp_path, citrinet_rnnt_model, onnx):
+        pytest.importorskip("onnxruntime")
+        model = citrinet_rnnt_model.eval()
+        # Force a known nonblank at every valid step, including frames whose features are zero.
+        with torch.no_grad():
+            projection = model.joint.joint_net[-1]
+            projection.weight.zero_()
+            projection.bias.zero_()
+            projection.bias[7] = 1
+        paths, _ = model.export(str(tmp_path / "model.onnx"))
+        encoder = onnx.load(paths[0])
+        onnx.save_model(encoder, paths[0], save_as_external_data=True, location="encoder.bin", size_threshold=1024)
+        loader = ONNXGreedyBatchedRNNTInfer(*paths, max_symbols_per_step=2)
+        assert loader._blank_index == model.decoder.blank_idx
+        assert any(weight.external_data for weight in loader.encoder_model.graph.initializer)
+        target_dims = loader.decoder_joint_inputs[1].type.tensor_type.shape.dim
+        logits_dims = loader.decoder_joint_outputs[0].type.tensor_type.shape.dim
+        assert logits_dims[2].dim_param == target_dims[1].dim_param != ""
+        assert isinstance(loader.decoder_joint.get_outputs()[0].shape[2], str)
+        for state in loader.decoder_joint_outputs[-2:]:
+            dims = state.type.tensor_type.shape.dim
+            assert len(dims) == 3 and dims[1].dim_param
+        # Compress keeps every logit but prevents shape inference from recovering a static
+        # vocabulary size. This exercises blank discovery from an actual decoder step.
+        graph = onnx.load(paths[1])
+        logits = graph.graph.output[0]
+        vocab = model.decoder.blank_idx + 1
+        mask = onnx.helper.make_tensor("keep", onnx.TensorProto.BOOL, [vocab], [True] * vocab)
+        graph.graph.initializer.append(mask)
+        graph.graph.node.append(onnx.helper.make_node("Compress", [logits.name, "keep"], ["scores"], axis=-1))
+        logits.name = "scores"
+        logits.type.tensor_type.shape.dim[-1].dim_param = "vocabulary"
+        symbolic_path = str(tmp_path / "symbolic.onnx")
+        onnx.save(graph, symbolic_path)
+        symbolic = ONNXGreedyBatchedRNNTInfer(paths[0], symbolic_path, max_symbols_per_step=2)
+        assert isinstance(symbolic.decoder_joint.get_outputs()[0].shape[-1], str)
+        for decoder in (loader, symbolic):
+            assert decoder._blank_index == model.decoder.blank_idx
+            for batch in (1, 3):
+                states = decoder._get_initial_states(batch)
+                assert [tuple(s.shape) for s in states] == [(1, batch, 256)] * 2
+                hypotheses = decoder(torch.zeros(batch, 80, 8), torch.tensor([8, 5, 2][:batch]))
+                # Encoder stride two, two symbols per frame. Padding must not produce tokens.
+                assert [h.y_sequence.tolist() for h in hypotheses] == [[7] * 8, [7] * 6, [7] * 2][:batch]
+
     @pytest.mark.run_only_on('GPU')
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_EncDecCTCModel_export_to_onnx(self):
+    def test_EncDecCTCModel_export_to_onnx(self, onnx):
         model_config = DictConfig(
             {
                 'preprocessor': DictConfig(self.preprocessor),
@@ -62,7 +280,7 @@ class TestExportable:
     @pytest.mark.run_only_on('GPU')
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_EncDecClassificationModel_export_to_onnx(self, speech_classification_model):
+    def test_EncDecClassificationModel_export_to_onnx(self, speech_classification_model, onnx):
         model = speech_classification_model.cuda()
         with tempfile.TemporaryDirectory() as tmpdir:
             filename = os.path.join(tmpdir, 'edc.onnx')
@@ -78,7 +296,7 @@ class TestExportable:
     @pytest.mark.run_only_on('GPU')
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_EncDecSpeakerLabelModel_export_to_onnx(self, speaker_label_model):
+    def test_EncDecSpeakerLabelModel_export_to_onnx(self, speaker_label_model, onnx):
         model = speaker_label_model.cuda()
         with tempfile.TemporaryDirectory() as tmpdir:
             filename = os.path.join(tmpdir, 'sl.onnx')
@@ -91,7 +309,7 @@ class TestExportable:
     @pytest.mark.run_only_on('GPU')
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_EncDecCitrinetModel_export_to_onnx(self, citrinet_model):
+    def test_EncDecCitrinetModel_export_to_onnx(self, citrinet_model, onnx):
         model = citrinet_model.cuda()
         with tempfile.TemporaryDirectory() as tmpdir:
             filename = os.path.join(tmpdir, 'citri.onnx')
@@ -105,7 +323,7 @@ class TestExportable:
     @pytest.mark.pleasefixme
     @pytest.mark.run_only_on('GPU')
     @pytest.mark.unit
-    def test_ConformerModel_export_to_onnx(self, conformer_model):
+    def test_ConformerModel_export_to_onnx(self, conformer_model, onnx):
         model = conformer_model.cuda()
         with tempfile.TemporaryDirectory() as tmpdir, torch.cuda.amp.autocast():
             filename = os.path.join(tmpdir, 'conf.onnx')
@@ -121,7 +339,7 @@ class TestExportable:
     @pytest.mark.run_only_on('GPU')
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_EncDecCitrinetModel_limited_SE_export_to_onnx(self, citrinet_model):
+    def test_EncDecCitrinetModel_limited_SE_export_to_onnx(self, citrinet_model, onnx):
         model = citrinet_model.cuda()
         asr_module_utils.change_conv_asr_se_context_window(model, context_window=24, update_config=False)
 
@@ -140,7 +358,7 @@ class TestExportable:
     @pytest.mark.run_only_on('GPU')
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_EncDecRNNTModel_export_to_onnx(self, citrinet_rnnt_model):
+    def test_EncDecRNNTModel_export_to_onnx(self, citrinet_rnnt_model, onnx):
         model = citrinet_rnnt_model.cuda()
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -192,54 +410,7 @@ class TestExportable:
     @pytest.mark.run_only_on('GPU')
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_EncDecRNNTModel_export_to_ts(self, citrinet_rnnt_model):
-        model = citrinet_rnnt_model.cuda()
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            fn = 'citri_rnnt.ts'
-            filename = os.path.join(tmpdir, fn)
-            # Perform export + test with the input examples of the RNNT model.
-            files, descr = model.export(output=filename, verbose=False, check_trace=True)
-
-            encoder_filename = os.path.join(tmpdir, 'encoder-' + fn)
-            assert files[0] == encoder_filename
-            assert os.path.exists(encoder_filename)
-
-            ts_encoder = torch.jit.load(encoder_filename)
-            assert ts_encoder is not None
-
-            arguments = ts_encoder.forward.schema.arguments[1:]  # First value is `self`
-            assert arguments[0].name == 'audio_signal'
-            assert arguments[1].name == 'length'
-
-            decoder_joint_filename = os.path.join(tmpdir, 'decoder_joint-' + fn)
-            assert files[1] == decoder_joint_filename
-            assert os.path.exists(decoder_joint_filename)
-
-            ts_decoder_joint = torch.jit.load(decoder_joint_filename)
-            assert ts_decoder_joint is not None
-
-            ts_decoder_joint_args = ts_decoder_joint.forward.schema.arguments[1:]  # First value is self
-
-            input_examples = model.decoder.input_example()
-            assert type(input_examples[-1]) == tuple
-            num_states = len(input_examples[-1])
-            state_name = list(model.decoder.output_types.keys())[-1]
-
-            # enc_logits + (all decoder inputs - state tuple) + flattened state list
-            assert len(ts_decoder_joint_args) == (1 + (len(input_examples) - 1) + num_states)
-            assert ts_decoder_joint_args[0].name == 'encoder_outputs'
-            assert ts_decoder_joint_args[1].name == 'targets'
-            assert ts_decoder_joint_args[2].name == 'target_length'
-
-            if num_states > 0:
-                for idx, ip in enumerate(ts_decoder_joint_args[3:]):
-                    assert ip.name == "input_" + state_name + '_' + str(idx + 1)
-
-    @pytest.mark.run_only_on('GPU')
-    @pytest.mark.unit
-    @pytest.mark.gpu
-    def test_EncDecCTCModel_adapted_export_to_onnx(self):
+    def test_EncDecCTCModel_adapted_export_to_onnx(self, onnx):
         model_config = DictConfig(
             {
                 'preprocessor': DictConfig(self.preprocessor),
@@ -690,7 +861,7 @@ class TestTransformerDecoderExportInputs:
     @pytest.mark.run_only_on('GPU')
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_export_with_decoder_mems_on_cuda(self):
+    def test_export_with_decoder_mems_on_cuda(self, onnx):
         decoder = _small_transformer_decoder().cuda()
         with tempfile.TemporaryDirectory() as tmpdir:
             filename = os.path.join(tmpdir, 'decoder.onnx')

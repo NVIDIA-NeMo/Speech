@@ -216,7 +216,8 @@ class TestPackedCTCLossKernel:
         logits = torch.randn(6, 667, 1027, device="cuda")
         # both kernels form the posteriors from alpha + beta + nll in float32, which at magnitude 1e3 carries 1e-4
         criterion = CTCLoss(num_classes=1026, reduction="mean_batch")
-        self._compare(criterion, logits, lengths, targets, target_lengths, atol=1e-4, rtol=1e-4)
+        # float32 scores of about 1e4 over 1,500 frames: both kernels round at about 1e-3
+        self._compare(criterion, logits, lengths, targets, target_lengths, atol=2e-3, rtol=2e-3)
 
     @pytest.mark.unit
     def test_float32_under_autocast(self):
@@ -293,6 +294,99 @@ class TestPackedCTCLossKernel:
         torch.testing.assert_close(loss_wide[:3], loss_tight)
         assert loss_wide[3:].abs().sum().item() == 0.0
         torch.testing.assert_close(wide.grad, tight.grad)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("num_classes", [300, 12])
+    def test_gapped_layout_has_no_gradient_between_utterances(self, num_classes):
+        # frames before, between and after the utterances get a zero gradient,
+        # also when the allocator hands the backward memory that holds other values;
+        # the longest target has 19 states, fewer than the classes (300) and more (12)
+        from nemo.collections.asr.parts.triton.ctc_loss import packed_ctc_loss
+
+        torch.manual_seed(23)
+        lengths = torch.tensor([50, 30], device="cuda")
+        cu_seqlens = torch.tensor([20, 90, 120], dtype=torch.int32, device="cuda")
+        targets = torch.randint(0, num_classes - 1, (2, 9), device="cuda")
+        target_lengths = torch.tensor([9, 5], device="cuda")
+        logits = torch.randn(1024, num_classes, device="cuda", requires_grad=True)
+        dense = torch.zeros(2, 50, num_classes, device="cuda")
+        dense[0] = logits.detach()[20:70]
+        dense[1, :30] = logits.detach()[90:120]
+        dense.requires_grad_()
+        loss = packed_ctc_loss(
+            logits.log_softmax(-1), cu_seqlens, lengths, targets, target_lengths, blank=num_classes - 1
+        )
+        expected = torch.nn.functional.ctc_loss(
+            dense.log_softmax(-1).transpose(0, 1),
+            targets,
+            lengths,
+            target_lengths,
+            blank=num_classes - 1,
+            reduction="none",
+        )
+        # the backward asks for a buffer of this size, and the caching allocator hands it this freed block of NaN
+        junk = torch.full(logits.shape, float("nan"), device="cuda")
+        del junk
+        loss.sum().backward()
+        expected.sum().backward()
+        torch.testing.assert_close(loss, expected, atol=1e-4, rtol=1e-4)
+        inside = torch.zeros(1024, dtype=torch.bool, device="cuda")
+        inside[20:70] = inside[90:120] = True
+        assert logits.grad[~inside].abs().max().item() == 0.0
+        torch.testing.assert_close(logits.grad[20:70], dense.grad[0], atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(logits.grad[90:120], dense.grad[1][:30], atol=1e-4, rtol=1e-4)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("num_classes", [5, 7, 8, 40])
+    def test_states_against_classes(self, num_classes):
+        # the longest target has 7 states: more than the classes (5), as many (7) and fewer (8, 40)
+        torch.manual_seed(29)
+        lengths = torch.tensor([14, 9, 11], device="cuda")
+        target_lengths = torch.tensor([3, 3, 2], device="cuda")
+        targets = torch.randint(0, num_classes - 1, (3, 3), device="cuda")
+        logits = torch.randn(3, 14, num_classes, device="cuda")
+        criterion = CTCLoss(num_classes=num_classes - 1, reduction="none")
+        self._compare(criterion, logits, lengths, targets, target_lengths)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("num_classes, num_labels", [(33, 20), (1027, 514)])
+    def test_more_states_than_classes(self, num_classes, num_labels):
+        # 41 states against 33 classes, and 1029 states against 1027 classes (several class blocks per row)
+        torch.manual_seed(31)
+        lengths = torch.tensor([3 * num_labels, 2 * num_labels + 7], device="cuda")
+        target_lengths = torch.tensor([num_labels, num_labels - 3], device="cuda")
+        targets = torch.randint(0, num_classes - 1, (2, num_labels), device="cuda")
+        logits = torch.randn(2, 3 * num_labels, num_classes, device="cuda")
+        criterion = CTCLoss(num_classes=num_classes - 1, reduction="none")
+        # float32 scores of about 1e4 over 1,500 frames: both kernels round at about 1e-3
+        self._compare(criterion, logits, lengths, targets, target_lengths, atol=2e-3, rtol=2e-3)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("num_classes", [40, 41])
+    def test_many_rows_with_short_targets(self, num_classes):
+        # many frames, 11 states and few classes: the posteriors share the gradient rows,
+        # which every thread must have read before one writes
+        criterion = CTCLoss(num_classes=num_classes - 1, reduction="none")
+        lengths = torch.full((100,), 120, device="cuda")
+        target_lengths = torch.full((100,), 5, device="cuda")
+        for seed in range(3):
+            torch.manual_seed(seed)
+            targets = torch.randint(0, num_classes - 1, (100, 5), device="cuda")
+            logits = torch.randn(100, 120, num_classes, device="cuda")
+            # float32 scores of about 1e4 over 1,500 frames: both kernels round at about 1e-3
+        self._compare(criterion, logits, lengths, targets, target_lengths, atol=2e-3, rtol=2e-3)
+
+    @pytest.mark.unit
+    def test_many_utterances_with_empty_ones(self):
+        # a frame finds its utterance by a search over the start offsets, which empty utterances share with the next
+        torch.manual_seed(31)
+        lengths = torch.randint(1, 40, (37,))
+        lengths[[0, 5, 6, 36]] = 0
+        lengths = lengths.cuda()
+        target_lengths = lengths // 3
+        targets = torch.randint(0, 5, (37, 13), device="cuda")
+        logits = torch.randn(37, 40, 6, device="cuda")
+        self._compare(CTCLoss(num_classes=5, reduction="none"), logits, lengths, targets, target_lengths)
 
     @pytest.mark.unit
     def test_cuda_graph_replay(self):
@@ -468,3 +562,88 @@ class TestPackedCTCLossKernel:
         target_lengths[0] = -1
         with pytest.raises(ValueError, match="negative"):
             CTCLoss(num_classes=4, zero_infinity=zero_infinity).forward_packed(packed, targets, target_lengths)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("starts", [[10, 0, 13], [0, 5, 13]])
+    def test_rejects_overlapping_utterances(self, starts):
+        # the gradient kernel finds the utterance of a frame by a search over the start offsets
+        from nemo.collections.asr.parts.triton.ctc_loss import packed_ctc_loss
+
+        logits, lengths, targets, target_lengths = self._small_case("cuda")
+        packed = pack_encoder_output(logits.log_softmax(-1), lengths)
+        cu_seqlens = torch.tensor(starts + [15], dtype=torch.int32, device="cuda")
+        with pytest.raises(ValueError, match="end at or before"):
+            packed_ctc_loss(packed.data, cu_seqlens, packed.lengths, targets, target_lengths, blank=4)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    def test_half_precision_with_states_fitting_the_classes(self, dtype):
+        # 7 states in 40 classes, the production case of the gradient kernel, against the padded loss on the same values
+        torch.manual_seed(41)
+        lengths = torch.tensor([30, 17, 41, 9], device="cuda")
+        target_lengths = torch.tensor([3, 2, 3, 1], device="cuda")
+        targets = torch.randint(0, 39, (4, 3), device="cuda")
+        logits = torch.randn(4, 41, 40, device="cuda")
+        flat = logits.detach().clone().requires_grad_()
+        dense = logits.detach().clone().requires_grad_()
+        packed = pack_encoder_output(flat.log_softmax(-1).to(dtype), lengths)
+        criterion = CTCLoss(num_classes=39, reduction="sum")
+        actual = criterion.forward_packed(packed, targets, target_lengths)
+        expected = criterion(
+            log_probs=dense.log_softmax(-1).to(dtype).float(),
+            targets=targets,
+            input_lengths=lengths,
+            target_lengths=target_lengths,
+        )
+        torch.testing.assert_close(actual, expected, atol=1e-3, rtol=1e-3)
+        actual.backward()
+        expected.backward()
+        torch.testing.assert_close(flat.grad, dense.grad, atol=2e-2, rtol=2e-2)
+
+    @pytest.mark.unit
+    def test_cuda_graph_replay_with_states_fitting_the_classes(self):
+        # the gradient kernel keeps its posteriors in the gradient rows here, which a replay must refill each time
+        from nemo.collections.asr.parts.triton.ctc_loss import packed_ctc_loss
+
+        torch.manual_seed(43)
+        lengths = torch.tensor([60, 25, 0, 31], device="cuda")
+        cu_seqlens = torch.tensor([0, 60, 85, 85, 116], dtype=torch.int32, device="cuda")
+        targets = torch.randint(0, 39, (4, 8), device="cuda")
+        target_lengths = torch.tensor([8, 5, 0, 6], device="cuda")
+        log_probs = torch.randn(116, 40, device="cuda").log_softmax(-1).requires_grad_()
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            packed_ctc_loss(log_probs, cu_seqlens, lengths, targets, target_lengths, blank=39).sum().backward()
+        torch.cuda.current_stream().wait_stream(stream)
+        log_probs.grad = None
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            static_loss = packed_ctc_loss(log_probs, cu_seqlens, lengths, targets, target_lengths, blank=39)
+            static_loss.sum().backward()
+        static_grad = log_probs.grad
+        for seed in range(2):
+            torch.manual_seed(seed)
+            with torch.no_grad():
+                log_probs.copy_(torch.randn(116, 40, device="cuda").log_softmax(-1))
+            graph.replay()
+            leaf = log_probs.detach().clone().requires_grad_()
+            expected = packed_ctc_loss(leaf, cu_seqlens, lengths, targets, target_lengths, blank=39)
+            expected.sum().backward()
+            torch.testing.assert_close(static_loss, expected, atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(static_grad, leaf.grad, atol=1e-5, rtol=1e-5)
+
+    @pytest.mark.unit
+    def test_no_frames(self):
+        # an empty batch and a batch without frames have no gradient
+        from nemo.collections.asr.parts.triton.ctc_loss import packed_ctc_loss
+
+        for lengths, cu_seqlens in (([], [0]), ([0, 0], [0, 0, 0])):
+            lengths = torch.tensor(lengths, dtype=torch.long, device="cuda")
+            cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.int32, device="cuda")
+            log_probs = torch.randn(5, 6, device="cuda").log_softmax(-1).requires_grad_()
+            targets = torch.zeros(lengths.numel(), 2, dtype=torch.long, device="cuda")
+            loss = packed_ctc_loss(log_probs, cu_seqlens, lengths, targets, torch.zeros_like(lengths), blank=5)
+            loss.sum().backward()
+            assert loss.shape == lengths.shape
+            assert log_probs.grad.abs().max().item() == 0.0

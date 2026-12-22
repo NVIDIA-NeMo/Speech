@@ -22,7 +22,11 @@ from torch.nn import LayerNorm
 
 from nemo.collections.asr.parts.packed_sequence import PackedSlotLayout
 from nemo.collections.asr.parts.submodules.adapters.attention_adapter_mixin import AttentionAdapterModuleMixin
-from nemo.collections.asr.parts.submodules.batchnorm import FusedBatchNorm1d
+from nemo.collections.asr.parts.submodules.batchnorm import (
+    MASKED_BATCH_NORM_TYPES,
+    FusedBatchNorm1d,
+    masked_batch_norm,
+)
 from nemo.collections.asr.parts.submodules.causal_convs import CausalConv1D
 from nemo.collections.asr.parts.submodules.multi_head_attention import (
     MultiHeadAttention,
@@ -582,11 +586,19 @@ class ConformerConvolution(nn.Module):
         if cache is not None:
             x, cache = x
 
+        norm = self.batch_norm
         if self.norm_type == "layer_norm":
             x = x.transpose(1, 2)
-            x = self.batch_norm(x)
+            x = norm(x)
+        elif isinstance(norm, MASKED_BATCH_NORM_TYPES) and (norm.training or norm.running_mean is None):
+            # batch statistics: from the valid frames only, as in forward_packed
+            x = masked_batch_norm(norm, x.transpose(1, 2), valid=None if pad_mask is None else ~pad_mask)
+            if pad_mask is not None:
+                # A padded frame can be far outside the statistics of the valid frames and overflow in half precision,
+                # which would reach the valid frames' gradients through the activation.
+                x = x.masked_fill(pad_mask.unsqueeze(-1), 0.0)
         else:
-            x = self.batch_norm(x)
+            x = norm(x)
             x = x.transpose(1, 2)
 
         x = self.activation(x)
@@ -608,10 +620,8 @@ class ConformerConvolution(nn.Module):
         The depthwise convolution runs its Triton kernel over the token-flat rows, with the utterance boundaries
         from ``context`` (see ``packed_depthwise_conv_kernel_available``); where the kernel does not run,
         it runs over the gapped ``layout``, whose empty frames are the zero padding between the utterances.
-        Batch normalization takes its statistics from the valid frames only.
-        The padded forward includes the padded frames,
-        which hold the bias and the boundary tails of the depthwise convolution,
-        so the two forms differ in training mode by the share of padding in the batch and agree in evaluation mode.
+        Batch normalization takes its statistics from the valid frames only, as the padded forward does,
+        so the two forms agree in training and in evaluation mode.
         Instance and group normalization take the statistics of every utterance from its own frames,
         in both modes (see ``_utterance_norm_packed``),
         so an utterance gets the result of the padded forward on that utterance alone;
@@ -619,8 +629,8 @@ class ConformerConvolution(nn.Module):
         The normalization takes the utterance boundaries from ``context`` where the kernel runs, else from ``layout``.
         Without any frame (a rank whose share of a batch is empty) the convolution is skipped
         and its parameters keep a zero gradient edge;
-        a single valid frame, which ``BatchNorm1d`` refuses to normalize in training mode,
-        is normalized to the bias (see ``_batch_norm_one_frame``).
+        a single valid frame, which ``BatchNorm1d`` refuses when it normalizes with batch statistics,
+        is normalized to the bias (see ``masked_batch_norm``).
 
         Args:
             x: input signals, shape ``(T_total, d_model)``.
@@ -673,29 +683,42 @@ class ConformerConvolution(nn.Module):
                 "kernel does not run (without Triton, on the CPU, or in float64)."
             )
 
+        # capacity mode: the layout or the context marks the rows that hold frames
         valid = None
+        if layout is not None and layout.token_valid is not None:
+            valid = layout.token_valid
+        elif context is not None and context.bounded:
+            valid = context.valid_rows()
+        # by the module, not by norm_type: the fused replacement swaps the module of a batch_norm type
         norm = self.batch_norm
-        if isinstance(norm, nn.modules.batchnorm._BatchNorm) and (norm.training or norm.running_mean is None):
-            # capacity mode: the batch statistics exclude the slack rows, which the layout or the context marks
-            if layout is not None and layout.token_valid is not None:
-                valid = layout.token_valid
-            elif context is not None and context.bounded:
-                valid = context.valid_rows()
-            if valid is not None and type(norm) is not nn.BatchNorm1d:
-                # e.g. a converted SyncBatchNorm would count the slack rows
-                raise NotImplementedError(
-                    f"capacity mode has masked batch statistics for nn.BatchNorm1d only, got {type(norm).__name__}."
-                )
-        if valid is not None:
-            x = _masked_batch_norm(norm, x, valid)
-        elif self.norm_type == 'batch_norm' and self.batch_norm.training and x.shape[0] == 1:
-            x = self._batch_norm_one_frame(x)
-        elif self.norm_type == 'instance_norm' or self.norm_type.startswith('group_norm'):
-            if (layout is not None and layout.token_valid is not None) or (context is not None and context.bounded):
+        if isinstance(norm, MASKED_BATCH_NORM_TYPES):
+            batch_statistics = norm.training or norm.running_mean is None
+            if batch_statistics and valid is not None:
+                if type(norm) is not nn.BatchNorm1d:
+                    # exactly BatchNorm1d: masked_batch_norm would skip a subclass's forward,
+                    # and the reduction of a converted SyncBatchNorm over the processes is untested with slack rows
+                    raise NotImplementedError(
+                        "capacity mode takes masked batch statistics with nn.BatchNorm1d only, "
+                        f"got {type(norm).__name__}."
+                    )
+                # the batch statistics leave the slack rows out
+                x = masked_batch_norm(norm, x, valid=valid)
+            elif (norm.training and isinstance(norm, nn.SyncBatchNorm)) or (batch_statistics and x.shape[0] <= 1):
+                # one path in every process of a synchronized norm; torch refuses one frame and counts an empty batch
+                x = masked_batch_norm(norm, x, valid=None)
+            else:
+                x = norm(x)
+        elif isinstance(norm, (nn.InstanceNorm1d, nn.GroupNorm)):
+            if valid is not None:
                 raise NotImplementedError(f"conv_norm_type={self.norm_type} has no capacity-mode form.")
             x = self._utterance_norm_packed(x, layout, context)
-        else:
+        elif isinstance(norm, (nn.LayerNorm, FusedBatchNorm1d)):  # per frame, no statistics over frames
             x = norm(x)
+        else:
+            raise TypeError(
+                "forward_packed covers torch.nn.BatchNorm1d, SyncBatchNorm, InstanceNorm1d, GroupNorm, LayerNorm "
+                f"and FusedBatchNorm1d as the norm module (conv_norm_type), got {type(norm).__name__}."
+            )
         x = self.activation(x)
         return self._apply_pointwise(x, self.pointwise_conv2)
 
@@ -705,26 +728,6 @@ class ConformerConvolution(nn.Module):
         The encoder asks the convolution block of every layer; this module runs every norm type.
         """
         return None
-
-    def _batch_norm_one_frame(self, x: torch.Tensor) -> torch.Tensor:
-        """Training-mode batch normalization of a batch that holds one valid frame, which ``BatchNorm1d`` refuses.
-
-        The frame is its own batch mean, so its normalized value is zero and the output is the bias,
-        the limit of the training formula for a vanishing batch variance.
-        The running mean moves towards the frame as it does for any batch,
-        and the running variance keeps its value, since one frame has no unbiased variance.
-        The frame and the weight keep their (zero) gradient edges.
-        """
-        batch_norm = self.batch_norm
-        if batch_norm.track_running_stats and batch_norm.running_mean is not None:
-            with torch.no_grad():
-                batch_norm.num_batches_tracked += 1
-                momentum = batch_norm.momentum
-                if momentum is None:  # cumulative moving average
-                    momentum = 1.0 / float(batch_norm.num_batches_tracked)
-                frame = x[0].to(batch_norm.running_mean.dtype)
-                batch_norm.running_mean.mul_(1.0 - momentum).add_(frame, alpha=momentum)
-        return x * 0.0 + batch_norm.weight.to(x.dtype) * 0.0 + batch_norm.bias.to(x.dtype)
 
     def _utterance_norm_packed(
         self,
@@ -793,39 +796,6 @@ class ConformerConvolution(nn.Module):
                 nn.init.uniform_(self.pointwise_conv1.bias, -pw1_max, pw1_max)
                 nn.init.uniform_(self.pointwise_conv2.bias, -pw2_max, pw2_max)
                 nn.init.uniform_(self.depthwise_conv.bias, -dw_max, dw_max)
-
-
-def _masked_batch_norm(norm: nn.BatchNorm1d, x: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
-    """Batch-statistics normalization over the rows of ``x`` that ``valid`` marks, with ``norm``'s state.
-
-    The semantics of ``torch.nn.functional.batch_norm`` in training: the batch is normalized by the biased
-    variance of the counted rows, the running variance moves towards the unbiased one; no host read, so the
-    update runs under CUDA-graph capture (the cumulative-average momentum uses the device counter).
-    One counted row or none updates the state as ``ConformerConvolution.forward_packed`` does without slack rows.
-    """
-    values = x.float() if x.dtype in (torch.float16, torch.bfloat16) else x
-    mask = valid.unsqueeze(1)
-    count = mask.sum().to(values.dtype)
-    safe_count = count.clamp_min(1.0)
-    mean = torch.where(mask, values, 0.0).sum(dim=0) / safe_count
-    var = torch.where(mask, values - mean, 0.0).square().sum(dim=0) / safe_count
-    if norm.track_running_stats:
-        with torch.no_grad():
-            # every batch counts; the running mean needs one row, the unbiased variance two
-            norm.num_batches_tracked += 1
-            if norm.momentum is None:
-                momentum = 1.0 / norm.num_batches_tracked.to(values.dtype)
-            else:
-                momentum = norm.momentum
-            unbiased = var * (count / (count - 1).clamp_min(1.0))
-            norm.running_mean += torch.where(count > 0, (mean.detach() - norm.running_mean) * momentum, 0.0)
-            norm.running_var += torch.where(count > 1, (unbiased.detach() - norm.running_var) * momentum, 0.0)
-    out = (values - mean) * torch.rsqrt(var + norm.eps)
-    if norm.weight is not None:
-        out = out * norm.weight
-    if norm.bias is not None:
-        out = out + norm.bias
-    return out.to(x.dtype)
 
 
 class ConformerFeedForward(nn.Module):

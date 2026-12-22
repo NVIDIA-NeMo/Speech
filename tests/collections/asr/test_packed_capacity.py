@@ -179,10 +179,15 @@ def _check_bounded_equals_dynamic(case, device, momentum=0.1, batch_norm_bias=Tr
         assert parameter.grad is not None and torch.isfinite(parameter.grad).all(), name
         difference += float((parameter.grad - reference.grad).double().square().sum())
         norm += float(reference.grad.double().square().sum())
-    # summed over all parameters: some gradients (the depthwise bias before the batch norm) are rounding noise
-    assert difference <= 1e-8 * norm, (difference, norm)
+    # summed over all parameters: some gradients (the depthwise bias before the batch norm) are rounding noise.
+    # On CUDA the channels-last subsampling convolutions round differently on the bounded batch's longer slot axis:
+    # 3e-4 of one weight gradient in float32, 1e-15 in float64.
+    tolerance = 1e-7 if device == "cuda" else 1e-8
+    assert difference <= tolerance * norm, (difference, norm)
     expected = {name: buffer for name, buffer in encoder_a.named_buffers() if "batch_norm" in name}
-    assert all(int(buffer) == 1 for name, buffer in expected.items() if name.endswith("num_batches_tracked"))
+    # a batch counts when it has the two frames of a variance estimate (see masked_batch_norm)
+    counted = int(valid > 1)
+    assert all(int(buffer) == counted for name, buffer in expected.items() if name.endswith("num_batches_tracked"))
     for name, buffer in encoder_b.named_buffers():
         if name in expected:
             torch.testing.assert_close(buffer, expected[name], atol=1e-6, rtol=1e-4, msg=name)
@@ -368,7 +373,7 @@ class TestPackedCapacityMode:
 
     @torch.no_grad()
     def test_bounded_refuses_converted_batch_norm(self):
-        """A batch norm without the masked form (SyncBatchNorm) would count the slack rows: refused."""
+        """A converted SyncBatchNorm takes batch statistics over the processes, which capacity mode does not cover."""
         dyn_features, features = self._same_features()
         encoder = torch.nn.SyncBatchNorm.convert_sync_batchnorm(_encoder().double()).train()
         encoder.forward_sequence_packed(dyn_features)

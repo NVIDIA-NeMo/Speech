@@ -194,12 +194,12 @@ def _check_bounded_equals_dynamic(case, device, momentum=0.1, batch_norm_bias=Tr
 
 
 def _check_ctc_counts_the_utterances_in_use(reduction, device, dtype):
-    """The second utterance has a transcript and no frame: with the count, the means are those of the dynamic batch."""
+    """An unused slot between the utterances: the means are those of the dynamic batch of the two utterances."""
     generator = torch.Generator().manual_seed(7)
-    lengths = torch.tensor([9, 0, 14])
+    lengths = torch.tensor([9, 14])
     log_probs = torch.randn(23, 5, generator=generator, dtype=torch.float64).log_softmax(-1).to(device, dtype)
-    targets = torch.tensor([[1, 2, 3], [2, 1, 0], [3, 3, 1]])
-    target_lengths = torch.tensor([3, 2, 3])
+    targets = torch.tensor([[1, 2, 3], [3, 3, 1]])
+    target_lengths = torch.tensor([3, 3])
     dynamic = PackedEncoderActivations(
         log_probs, lengths.to(device), lengths_to_cu_seqlens(lengths).to(device), max_seqlen=14
     )
@@ -212,14 +212,14 @@ def _check_ctc_counts_the_utterances_in_use(reduction, device, dtype):
         bounded=True,
     )
     bounded_targets = torch.zeros((5, 4), dtype=torch.long)
-    bounded_targets[:3, :3] = targets
-    bounded_target_lengths = torch.tensor([3, 2, 3, 0, 0])
+    bounded_targets[[0, 2], :3] = targets
+    bounded_target_lengths = torch.tensor([3, 0, 3, 0, 0])
     loss = CTCLoss(num_classes=4, reduction=reduction, zero_infinity=True)
     expected = loss.forward_packed(dynamic, targets, target_lengths)
-    actual = loss.forward_packed(bounded, bounded_targets, bounded_target_lengths, num_utterances=3)
+    actual = loss.forward_packed(bounded, bounded_targets, bounded_target_lengths)
     if reduction == "none":
-        assert actual[3:].abs().sum() == 0
-        actual = actual[:3]
+        assert actual[[1, 3, 4]].abs().sum() == 0
+        actual = actual[[0, 2]]
     torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-6)
 
 
@@ -637,33 +637,6 @@ class TestPackedCapacityMode:
         result = loss.forward_packed(bounded, torch.zeros((3, 2), dtype=torch.long), lengths)
         assert result.abs().sum() == 0
 
-    def test_ctc_utterances_argument_is_checked(self):
-        lengths = torch.tensor([4, 2])
-        log_probs = torch.zeros(6, 5).log_softmax(-1)
-        targets, target_lengths = torch.ones((2, 1), dtype=torch.long), torch.ones(2, dtype=torch.long)
-        loss = CTCLoss(num_classes=4)
-        dynamic = PackedEncoderActivations(log_probs, lengths, lengths_to_cu_seqlens(lengths), max_seqlen=4)
-        with pytest.raises(ValueError, match="not bounded"):
-            loss.forward_packed(dynamic, targets, target_lengths, num_utterances=2)
-        bounded = PackedEncoderActivations(log_probs, lengths, lengths_to_cu_seqlens(lengths), 4, bounded=True)
-        for num_utterances, error in (
-            (True, TypeError),
-            (2.0, TypeError),
-            (torch.tensor([2, 2]), TypeError),
-            (torch.tensor(2.0), TypeError),
-            (3, ValueError),
-            (-1, ValueError),
-        ):
-            with pytest.raises(error, match="num_utterances"):
-                loss.forward_packed(bounded, targets, target_lengths, num_utterances=num_utterances)
-        # one utterance in use, another count than the slots with frames
-        default = loss.forward_packed(bounded, targets, target_lengths)
-        results = [
-            loss.forward_packed(bounded, targets, target_lengths, num_utterances=u) for u in (1, torch.tensor(1))
-        ]
-        assert results[0].ndim == 0 and torch.equal(results[0], results[1])
-        torch.testing.assert_close(results[0], 2 * default)
-
     @pytest.mark.parametrize("momentum", [0.1, None])
     @pytest.mark.parametrize("case", ["single_frame", "empty"])
     def test_small_batches_equal_dynamic(self, case, momentum):
@@ -869,8 +842,8 @@ class TestPackedCapacityModeCuda:
     def test_ctc_kernel_counts_the_utterances_in_use(self, reduction):
         _check_ctc_counts_the_utterances_in_use(reduction, "cuda", torch.float32)
 
-    def test_ctc_kernel_with_an_int_count_is_captured(self):
-        """A CUDA graph of the loss and its backward with the count as an int; the replay follows new contents."""
+    def test_ctc_kernel_is_captured(self):
+        """A CUDA graph of the loss and its backward; the replay follows new contents."""
         lengths = torch.tensor([9, 0, 14, 0, 0], device="cuda")
         logits = torch.randn(29, 5, device="cuda", requires_grad=True)
         targets = torch.tensor([[1, 2, 3], [0, 0, 0], [3, 3, 1], [0, 0, 0], [0, 0, 0]], device="cuda")
@@ -881,7 +854,7 @@ class TestPackedCapacityModeCuda:
             packed = PackedEncoderActivations(
                 logits.log_softmax(-1), lengths, lengths_to_cu_seqlens(lengths), max_seqlen=20, bounded=True
             )
-            value = loss.forward_packed(packed, targets, target_lengths, num_utterances=2)
+            value = loss.forward_packed(packed, targets, target_lengths)
             return value, torch.autograd.grad(value, logits)[0]
 
         step()  # the kernels compile outside the capture

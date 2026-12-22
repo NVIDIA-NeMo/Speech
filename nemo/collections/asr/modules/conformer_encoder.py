@@ -31,6 +31,7 @@ from nemo.collections.asr.parts.packed_sequence import (
     PackedEncoderActivations,
     pack_encoder_output,
     packed_slot_layout,
+    zero_slack_rows,
 )
 from nemo.collections.asr.parts.preprocessing.features import ZERO_LEVEL_SPEC_DB_VAL
 from nemo.collections.asr.parts.submodules.causal_convs import CausalConv1D
@@ -975,7 +976,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         if packed.bounded and (bypass_pre_encode or linear_pre_encode):
             # the row-wise layers compute on the slack rows: zeroed by selection here,
             # a non-finite value there cannot reach a parameter gradient (the subsampling zeroes its own input)
-            packed = packed.with_data(torch.where(packed.valid_rows().unsqueeze(1), packed.data, 0.0))
+            packed = packed.with_data(zero_slack_rows(packed.data, packed.cu_seqlens))
 
         if not bypass_pre_encode:
             if linear_pre_encode:

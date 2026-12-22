@@ -27,6 +27,7 @@ from nemo.collections.asr.parts.packed_sequence import (
     PackedSlotLayout,
     lengths_to_cu_seqlens,
     packed_slot_layout,
+    zero_slack_rows,
 )
 from nemo.collections.asr.parts.submodules.causal_convs import CausalConv1D, CausalConv2D
 from nemo.core.utils.optional_libs import TRITON_AVAILABLE, triton_required
@@ -123,7 +124,7 @@ class FeatureStacking(nn.Module):
             # the rows after the valid frames go into the slots after the valid ones,
             # which the projection computes on: set to zero with torch.where,
             # a non-finite value there cannot reach its weight gradient
-            data = torch.where(packed.valid_rows().unsqueeze(1), data, 0.0)
+            data = zero_slack_rows(data, packed.cu_seqlens)
         else:
             slot_count = int(output_cu_seqlens[-1].item()) * self.subsampling_factor
         slot_indices = torch.arange(slot_count, device=packed.data.device)
@@ -796,7 +797,7 @@ class ConvSubsampling(torch.nn.Module):
             out_bound = self._packed_output_frames(packed.max_seqlen)
             total_out = self._packed_output_frames(packed.total_tokens) + packed.batch_size * self._strided_stages()
             # the slack rows land in one slot: zeroed by selection, a non-finite value there reaches no gradient
-            rows = torch.where(packed.valid_rows().unsqueeze(1), packed.data, 0.0)
+            rows = zero_slack_rows(packed.data, packed.cu_seqlens)
             data, out_lengths = self._forward_packed_group(
                 rows, packed.lengths, layout.slot_offsets, layout.token_slots, layout.total_slots, total_out
             )

@@ -30,11 +30,13 @@ __all__ = [
     "lengths_to_cu_seqlens",
     "pack_encoder_output",
     "packed_encoder_position_ids",
+    "packed_row_utterances",
     "packed_sequence_ids",
     "packed_slot_layout",
     "split_packed_data",
     "split_encoder_output",
     "unpack_encoder_output",
+    "zero_slack_rows",
 ]
 
 
@@ -416,13 +418,40 @@ def packed_sequence_ids(packed: PackedEncoderActivations) -> Tensor:
     return torch.bucketize(token_indices, packed.cu_seqlens[1:], right=True)
 
 
+def packed_row_utterances(packed: PackedEncoderActivations) -> tuple[Tensor, Tensor | None]:
+    """The utterance of every row, and for a bounded batch the mask of the rows that hold tokens.
+
+    The rows after the valid tokens of a bounded batch belong to no utterance:
+    they get the last utterance's index, which keeps every lookup in range, and the mask leaves them out.
+    """
+
+    sequence_ids = packed_sequence_ids(packed)
+    if not packed.bounded:
+        return sequence_ids, None
+    return sequence_ids.clamp(max=max(packed.batch_size - 1, 0)), sequence_ids < packed.batch_size
+
+
 def packed_encoder_position_ids(packed: PackedEncoderActivations) -> Tensor:
-    """Return zero-based positions for every packed token, resetting per utterance."""
+    """Return zero-based positions for every packed token, resetting per utterance.
+
+    The rows after the valid tokens of a bounded batch get position zero, which keeps every position table in range.
+    """
 
     if packed.total_tokens == 0:
         return packed.lengths.new_empty((0,))
     token_indices = torch.arange(packed.total_tokens, device=packed.data.device, dtype=torch.int64)
-    return token_indices - packed.cu_seqlens[packed_sequence_ids(packed)]
+    positions = token_indices - packed.cu_seqlens[packed_sequence_ids(packed)]
+    return torch.where(packed.valid_rows(), positions, 0) if packed.bounded else positions
+
+
+def zero_slack_rows(data: Tensor, cu_seqlens: Tensor) -> Tensor:
+    """``data`` of a bounded batch with the rows after the valid tokens set to zero, along axis 0.
+
+    By selection, whose backward gives those rows no gradient, so a non-finite value there reaches no parameter.
+    """
+
+    valid = torch.arange(data.shape[0], device=data.device) < cu_seqlens[-1]
+    return torch.where(valid.view(-1, *([1] * (data.ndim - 1))), data, 0.0)
 
 
 def packed_slot_layout(packed: PackedEncoderActivations, *, alignment: int = 1, gap: int = 0) -> PackedSlotLayout:
@@ -447,11 +476,9 @@ def packed_slot_layout(packed: PackedEncoderActivations, *, alignment: int = 1, 
         # the slots of any batch fit the capacity rows plus the rounding of every utterance;
         # the last slot of one extra aligned block at the end takes the slack rows, which no utterance reads
         total_slots = packed.total_tokens + packed.batch_size * (gap + alignment - 1) + alignment
-        sequence_ids = packed_sequence_ids(packed)
-        token_valid = sequence_ids < packed.batch_size
-        clamped = sequence_ids.clamp(max=max(packed.batch_size - 1, 0))
+        sequence_ids, token_valid = packed_row_utterances(packed)
         token_slots = torch.where(
-            token_valid, slot_offsets[clamped] + packed_encoder_position_ids(packed), total_slots - 1
+            token_valid, slot_offsets[sequence_ids] + packed_encoder_position_ids(packed), total_slots - 1
         )
         return PackedSlotLayout(slot_offsets, slot_lengths, total_slots, token_slots, token_valid=token_valid)
     total_slots = int(slot_lengths.sum().item())

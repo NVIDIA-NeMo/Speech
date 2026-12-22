@@ -32,6 +32,7 @@ from nemo.collections.asr.parts.packed_sequence import (
     PackedEncoderActivations,
     pack_encoder_output,
     packed_encoder_position_ids,
+    zero_slack_rows,
 )
 from nemo.collections.asr.parts.submodules.multi_head_attention import (
     PositionalEncoding,
@@ -706,17 +707,14 @@ class MultiHeadAttention(nn.Module):
 
         For a bounded batch the rows after the valid tokens come back as zeros and get no gradient.
         """
-        valid_rows = None
-        if bounded:
-            valid_rows = (torch.arange(q.shape[0], device=q.device) < cu_seqlens[-1]).view(-1, 1, 1)
         flash_attention = _transformer_utils._select_flash_attention_varlen(
             q, static_eligible=self._flash_attention_varlen_static_eligible
         )
         if flash_attention is not None:
-            if valid_rows is not None:
+            if bounded:
                 # the kernel neither reads nor writes the rows after the valid tokens,
                 # so its gradients there are undefined: the backward of the selection drops them
-                q, k, v = (torch.where(valid_rows, t, 0.0) for t in (q, k, v))
+                q, k, v = (zero_slack_rows(t, cu_seqlens) for t in (q, k, v))
             out = flash_attention(
                 q,
                 k,
@@ -729,8 +727,8 @@ class MultiHeadAttention(nn.Module):
                 softmax_scale=None,
                 causal=causal,
             )
-            if valid_rows is not None:
-                out = torch.where(valid_rows, out, 0.0)
+            if bounded:
+                out = zero_slack_rows(out, cu_seqlens)
             self._last_sequence_packed_backend = "flash_attention_varlen"
             self._last_sequence_packed_provider = getattr(flash_attention, "_sequence_packed_provider", "external")
         else:
@@ -1375,7 +1373,7 @@ class TransformerEncoder(nn.Module, Exportable):
             x, length, pos_emb = self._prepare_sequence_packed_input(audio_signal, length, bypass_pre_encode)
             padded_length = x.shape[1]
             packed = pack_encoder_output(x, length)
-        position_ids = _packed_position_ids(packed) if self.self_attention_model == "rope" else None
+        position_ids = packed_encoder_position_ids(packed) if self.self_attention_model == "rope" else None
         x = packed.data
         # the attention computes in the autocast dtype where autocast is on, the normalized states stay float32
         device_type = x.device.type
@@ -1443,7 +1441,7 @@ class TransformerEncoder(nn.Module, Exportable):
             if packed.bounded:
                 # the row-wise layers compute on the rows after the valid tokens: set to zero with torch.where here,
                 # a non-finite value there cannot reach a parameter gradient (the stacking zeroes its own input)
-                packed = packed.with_data(torch.where(packed.valid_rows().unsqueeze(1), packed.data, 0.0))
+                packed = packed.with_data(zero_slack_rows(packed.data, packed.cu_seqlens))
         else:
             pre_encode_module = getattr(self.pre_encode, "_checkpoint_wrapped_module", self.pre_encode)
             if type(pre_encode_module).__name__ != "FeatureStacking":
@@ -1476,7 +1474,7 @@ class TransformerEncoder(nn.Module, Exportable):
             x = self.dropout_pre_encoder(x)
             pos_emb = None
         elif self.self_attention_model == "abs_pos":
-            position_ids = _packed_position_ids(packed)
+            position_ids = packed_encoder_position_ids(packed)
             if self.pos_enc.xscale:
                 x = x * self.pos_enc.xscale
             pos_emb = self.pos_enc.pe[:, : packed.max_seqlen]
@@ -2157,15 +2155,3 @@ class StreamingTransformerEncoder(LanguageConditioningMixin, TransformerEncoder,
         """Add the output language bias to channels-first ``(B, D, T)`` encoder states."""
         bias = self.language_bias(self.output_language_proj, language_ids)
         return encoded if bias is None else encoded + bias.unsqueeze(-1)
-
-
-def _packed_position_ids(packed: PackedEncoderActivations) -> torch.Tensor:
-    """Position of every packed token in its utterance, shape ``(T_total,)``.
-
-    The rows after the valid tokens of a bounded batch get position zero,
-    which keeps every position table in range.
-    """
-    position_ids = packed_encoder_position_ids(packed)
-    if packed.bounded:
-        position_ids = torch.where(packed.valid_rows(), position_ids, 0)
-    return position_ids

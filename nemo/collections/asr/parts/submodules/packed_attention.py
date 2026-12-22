@@ -31,6 +31,7 @@ from nemo.collections.asr.parts.packed_sequence import (
     lengths_to_cu_seqlens,
     packed_encoder_position_ids,
     packed_sequence_ids,
+    zero_slack_rows,
 )
 from nemo.core.utils.optional_libs import TRITON_AVAILABLE
 
@@ -118,9 +119,6 @@ class PackedAttentionContext:
         self.device = packed.data.device
         self.sequence_ids = packed_sequence_ids(packed)
         self.position_ids = packed_encoder_position_ids(packed)
-        if packed.bounded:
-            # the slack rows past the content are no tokens: position zero keeps every position table in range
-            self.position_ids = torch.where(self.sequence_ids < packed.batch_size, self.position_ids, 0)
         # the shapes the compiled FlexAttention kernels see, see TOKEN_PADDING and LENGTH_PADDING
         self.padded_total_tokens = _padded_size(self.total_tokens, TOKEN_PADDING)
         self.padded_max_seqlen = _padded_size(self.max_seqlen, LENGTH_PADDING)
@@ -698,10 +696,7 @@ def packed_cross_attention(
 
 def _zero_slack_rows(out: Tensor, context: PackedAttentionContext) -> Tensor:
     """Zero the rows beyond the valid tokens of a bounded batch, which the variable-length kernels leave unwritten."""
-    if not context.bounded:
-        return out
-    valid = context.valid_rows().view(-1, *([1] * (out.ndim - 1)))
-    return torch.where(valid, out, 0.0)
+    return zero_slack_rows(out, context.cu_seqlens) if context.bounded else out
 
 
 def _efficient_packed_attention(

@@ -255,6 +255,7 @@ class MuonParams(OptimizerParams):
         use_muon: force or exclude the Muon update; None selects by shape, or by role with ``select_by_role``
         foreach: the multi-tensor step (True) or the per-parameter loop (False)
         capturable: keep the AdamW step count on the device, for a step captured in a CUDA graph
+        distribute_orthogonalization: share multi-tensor Muon updates across ranks for evenly row-sharded matrices
         split_blocks: update each block of the declared parameter axes as a matrix of its own
         select_by_role: select by the declared axis roles in place of the shape
     """
@@ -271,6 +272,7 @@ class MuonParams(OptimizerParams):
     use_muon: Optional[bool] = None
     foreach: bool = True
     capturable: bool = False
+    distribute_orthogonalization: bool = False
     split_blocks: bool = False
     select_by_role: bool = False
 

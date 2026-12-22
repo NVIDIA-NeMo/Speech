@@ -350,7 +350,7 @@ The PyTorch Lightning ``trainer`` related arguments:
     because Lhotse makes the dataloader infinite, so we'd never go past epoch 0. This approach guarantees
     we will never hang the training because the dataloader in some node has less mini-batches than the others
     in some epochs. The value provided here will be the effective length of each "pseudo-epoch" after which we'll
-    trigger the validation loop.
+    trigger the validation loop. With ``use_stateful_dataloader: true``, the stream continues across pseudo-epochs.
 * ``max_steps`` is the total number of steps we expect to be training for. It is required for the same reason as ``limit_train_batches``; since we'd never go past epoch 0, the training would have never finished.
 
 Some other Lhotse related arguments we support:
@@ -407,6 +407,17 @@ is very useful when combining multiple datasets with different properties.
 The dataset class which converts these examples to tensors can partition the mini-batch and apply
 different processing to each group.
 For example, you may want to construct different prompts for the model using metadata in ``tags``.
+
+With ``force_iterable_dataset: true``, a finite blend can repeat selected
+sources. Set ``force_finite: true`` on the parent and ``force_finite: false``
+on each source or group that should repeat. This also works for a group
+with one untarred manifest. A nonempty repeating source keeps the blend
+running after finite siblings end. Use a step limit for training and keep
+all validation sources finite.
+
+For a stateful loader, adding repetition changes the saved iterator
+structure. Start with a fresh loader state if an older version treated
+the same singleton as finite.
 
 How ``tags`` is applied
 ^^^^^^^^^^^^^^^^^^^^^^^
@@ -1308,6 +1319,8 @@ resume:
   position 0);
 * ``set_epoch`` is a no-op while restored state is pending, so the resumed run
   continues the same epoch instead of starting a new one;
+* later epochs match an uninterrupted run, whether they end naturally or at
+  ``limit_train_batches``;
 * ``num_workers`` and ``world_size`` must match between save and restore (a
   hard requirement of ``StatefulDataLoader``).
 
@@ -1316,9 +1329,11 @@ Every input, including ``noise_path``, must be indexed; otherwise the dataloader
 Training resumes at exactly the next batch after the checkpoint. Lightning
 normally reads one batch ahead, so the saved state would already include that
 batch and the resumed run would skip it. To prevent this, when the train
-dataloader is stateful, ``ModelPT`` models (ASR, TTS, audio) run
-``training_step`` through a ``training_step(dataloader_iter)`` adapter, which
-turns off Lightning's prefetch. Models need no changes. Side effects:
+dataloader is stateful, models run ``training_step`` through a
+``training_step(dataloader_iter)`` adapter, which turns off Lightning's
+prefetch. Models need no changes. ``ModelPT`` models (ASR, TTS, audio) always
+get it; other ``LightningModule`` classes, such as the speechlm2 models, get it
+from ``StatefulTrainStepCallback``, which ``exp_manager`` adds. Side effects:
 
 * ``on_train_batch_start`` gets the previous batch (``None`` at the first step);
 * step timings include data loading;

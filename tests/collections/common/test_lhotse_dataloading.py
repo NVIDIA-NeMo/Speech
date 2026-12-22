@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from collections import Counter
+from copy import deepcopy
 from io import BytesIO
 from itertools import islice
 from pathlib import Path
@@ -26,6 +27,8 @@ from lhotse import CutSet, MonoCut, NumpyFilesWriter, Recording, compute_num_sam
 from lhotse.audio import AudioLoadingError
 from lhotse.cut import Cut, MixedCut, PaddingCut
 from lhotse.dataset import RoundRobinSampler, ZipSampler
+from lhotse.indexing import create_jsonl_index
+from lhotse.lazy import get_graph_origin
 from lhotse.shar import JsonlShardWriter
 from lhotse.testing.dummies import dummy_recording
 from lhotse.testing.random import deterministic_rng
@@ -36,6 +39,11 @@ from nemo.collections.common.data.lhotse import get_lhotse_dataloader_from_confi
 from nemo.collections.common.data.lhotse.text_adapters import SourceTargetTextExample, TextExample
 from nemo.collections.common.tokenizers.sentencepiece_tokenizer import SentencePieceTokenizer, create_spt_model
 from nemo.utils.dependency import is_module_available
+
+# These input-format fixtures contain only one-second cuts.
+_BUCKET_DURATION_BINS = [1.0]
+# Keep the shuffle reservoir large enough for each finite input fixture.
+_SHUFFLE_BUFFER_SIZE = 10
 
 
 @pytest.fixture(scope="session")
@@ -469,6 +477,7 @@ def test_dataloader_from_lhotse_shar_cuts(cutset_shar_path: Path):
             "use_bucketing": True,
             "concurrent_bucketing": False,
             "num_buckets": 2,
+            "num_cuts_for_bins_estimate": 10,
             "drop_last": False,
             "batch_duration": 4.0,  # seconds
             "quadratic_duration": 15.0,  # seconds
@@ -652,6 +661,7 @@ def test_dataloader_from_tarred_nemo_manifest(nemo_tarred_manifest_path: tuple[s
             "use_bucketing": True,
             "concurrent_bucketing": False,
             "num_buckets": 2,
+            "bucket_duration_bins": _BUCKET_DURATION_BINS,
             "drop_last": False,
             "batch_duration": 4.0,  # seconds
             "quadratic_duration": 15.0,  # seconds
@@ -700,6 +710,7 @@ def test_dataloader_from_tarred_nemo_manifest_weighted_combination(nemo_tarred_m
             "use_bucketing": True,
             "concurrent_bucketing": False,
             "num_buckets": 2,
+            "bucket_duration_bins": _BUCKET_DURATION_BINS,
             "drop_last": False,
             "batch_duration": 4.0,  # seconds
             "quadratic_duration": 15.0,  # seconds
@@ -733,6 +744,7 @@ def test_dataloader_from_tarred_nemo_manifest_multi(nemo_tarred_manifest_path_mu
             "use_bucketing": True,
             "concurrent_bucketing": False,
             "num_buckets": 2,
+            "bucket_duration_bins": _BUCKET_DURATION_BINS,
             "drop_last": False,
             "batch_duration": 4.0,  # seconds
             "quadratic_duration": 15.0,  # seconds
@@ -781,6 +793,7 @@ def test_dataloader_from_tarred_nemo_manifest_multi_max_open_streams(nemo_tarred
             "use_bucketing": True,
             "concurrent_bucketing": False,
             "num_buckets": 2,
+            "bucket_duration_bins": _BUCKET_DURATION_BINS,
             "max_open_streams": 1,
             "drop_last": False,
             "batch_duration": 4.0,  # seconds
@@ -873,6 +886,7 @@ def test_dataloader_from_lhotse_shar_cuts_combine_datasets_unweighted(
             "use_bucketing": True,
             "concurrent_bucketing": False,
             "num_buckets": 2,
+            "bucket_duration_bins": _BUCKET_DURATION_BINS,
             "drop_last": False,
             "batch_duration": 4.0,  # seconds
             "quadratic_duration": 15.0,  # seconds
@@ -926,6 +940,7 @@ def test_dataloader_from_lhotse_shar_cuts_combine_datasets_weighted(
             "use_bucketing": True,
             "concurrent_bucketing": False,
             "num_buckets": 2,
+            "bucket_duration_bins": _BUCKET_DURATION_BINS,
             "drop_last": False,
             "batch_duration": 4.0,  # seconds
             "quadratic_duration": 15.0,  # seconds
@@ -1276,12 +1291,15 @@ def test_extended_data_input_cfg_subgroup(cutset_shar_path, nemo_tarred_manifest
             "shuffle": True,
             "num_workers": 0,
             "batch_size": 32,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             "seed": 0,
             "shard_seed": 0,
         }
     )
 
     dl = get_lhotse_dataloader_from_config(config=config, global_rank=0, world_size=1, dataset=Identity())
+
+    assert dl.dataset.sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE
 
     # Sample 100 mini-batches and test statistical properties
     group_occurrences = Counter()
@@ -1341,6 +1359,7 @@ def test_extended_data_input_cfg_yaml_path(tmp_path, cutset_shar_path, nemo_tarr
             "input_cfg": input_cfg,
             "sample_rate": 16000,
             "shuffle": True,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             "num_workers": 0,
             "batch_size": 32,
             "seed": 0,
@@ -1349,6 +1368,8 @@ def test_extended_data_input_cfg_yaml_path(tmp_path, cutset_shar_path, nemo_tarr
     )
 
     dl = get_lhotse_dataloader_from_config(config=config, global_rank=0, world_size=1, dataset=Identity())
+
+    assert dl.dataset.sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE
 
     batch = next(iter(dl))
     assert isinstance(batch, lhotse.CutSet)
@@ -1536,6 +1557,7 @@ def test_text_file_pairs_input(txt_en_path, txt_es_path, questions_path):
                 },
             ],
             "shuffle": True,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             "num_workers": 0,
             "batch_size": 4,
             "seed": 0,
@@ -1545,6 +1567,8 @@ def test_text_file_pairs_input(txt_en_path, txt_es_path, questions_path):
 
     # Note: this test does not need to pass a tokenizer because we use static batch sizes
     dl = get_lhotse_dataloader_from_config(config=config, global_rank=0, world_size=1, dataset=Identity())
+
+    assert dl.dataset.sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE
 
     # Note: we use islice here because the dataloader will be infinite.
     batches = [batch for batch in islice(dl, 2)]
@@ -1594,6 +1618,7 @@ def test_text_file_pairs_shards_input(txt_pair_paths_shards: tuple[str, str], qu
                 },
             ],
             "shuffle": True,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             "num_workers": 0,
             "batch_size": 4,
             "seed": 0,
@@ -1603,6 +1628,8 @@ def test_text_file_pairs_shards_input(txt_pair_paths_shards: tuple[str, str], qu
 
     # Note: this test does not need to pass a tokenizer because we use static batch sizes
     dl = get_lhotse_dataloader_from_config(config=config, global_rank=0, world_size=1, dataset=Identity())
+
+    assert dl.dataset.sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE
 
     # Note: we use islice here because the dataloader will be infinite.
     batches = [batch for batch in islice(dl, 2)]
@@ -1663,6 +1690,7 @@ def test_multimodal_text_audio_dataloading(
                 },
             ],
             "shuffle": True,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             "num_workers": 0,
             "use_multimodal_sampling": True,
             "prompt_format": "plain",
@@ -1687,6 +1715,8 @@ def test_multimodal_text_audio_dataloading(
         dataset=Identity(),
         tokenizer=en_es_tokenizer,
     )
+
+    assert dl.dataset.sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE
 
     b = next(iter(dl))
     assert isinstance(b, lhotse.CutSet)
@@ -1743,6 +1773,7 @@ def test_multimodal_text_audio_dataloading_zip_strategy(
                 ],
                 "prompt_format": "plain",
                 "use_multimodal_sampling": True,
+                "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
                 "batch_tokens": BT,
                 # How to set token equivalent duration in actual training?
                 #   assuming fbank frames: 0.01 is the base due to frame shift;
@@ -1769,6 +1800,7 @@ def test_multimodal_text_audio_dataloading_zip_strategy(
                     },
                 ],
                 "use_multimodal_sampling": True,
+                "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
                 "prompt_format": "plain",
                 "batch_tokens": 64,
                 # How to set token equivalent duration in actual training?
@@ -1792,6 +1824,9 @@ def test_multimodal_text_audio_dataloading_zip_strategy(
     )
 
     assert isinstance(dl.dataset.sampler, ZipSampler)
+
+    assert len(dl.dataset.sampler.samplers) == 2
+    assert all(sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE for sampler in dl.dataset.sampler.samplers)
 
     # Note: we use islice here because the dataloader will be infinite.
     batches = [batch for batch in islice(dl, 2)]
@@ -1870,6 +1905,7 @@ def test_multimodal_text_audio_dataloading_round_robin_strategy(
                     },
                 ],
                 "use_multimodal_sampling": True,
+                "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
                 "prompt_format": "plain",
                 "batch_tokens": BT,
                 # How to set token equivalent duration in actual training?
@@ -1898,6 +1934,7 @@ def test_multimodal_text_audio_dataloading_round_robin_strategy(
                 ],
                 "prompt_format": "plain",
                 "use_multimodal_sampling": True,
+                "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
                 "batch_tokens": BT,
                 # How to set token equivalent duration in actual training?
                 #   assuming fbank frames: 0.01 is the base due to frame shift;
@@ -1920,6 +1957,9 @@ def test_multimodal_text_audio_dataloading_round_robin_strategy(
     )
 
     assert isinstance(dl.dataset.sampler, RoundRobinSampler)
+
+    assert len(dl.dataset.sampler.samplers) == 2
+    assert all(sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE for sampler in dl.dataset.sampler.samplers)
 
     # Note: we use islice here because the dataloader will be infinite.
     batches = [batch for batch in islice(dl, 2)]
@@ -1987,6 +2027,7 @@ def test_multimodal_text_audio_dataloading_randomized_round_robin_strategy(
                     },
                 ],
                 "use_multimodal_sampling": True,
+                "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
                 "prompt_format": "plain",
                 "batch_tokens": BT,
                 # How to set token equivalent duration in actual training?
@@ -2015,6 +2056,7 @@ def test_multimodal_text_audio_dataloading_randomized_round_robin_strategy(
                 ],
                 "prompt_format": "plain",
                 "use_multimodal_sampling": True,
+                "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
                 "batch_tokens": BT,
                 # How to set token equivalent duration in actual training?
                 #   assuming fbank frames: 0.01 is the base due to frame shift;
@@ -2037,6 +2079,9 @@ def test_multimodal_text_audio_dataloading_randomized_round_robin_strategy(
     )
 
     assert isinstance(dl.dataset.sampler, RoundRobinSampler)
+
+    assert len(dl.dataset.sampler.samplers) == 2
+    assert all(sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE for sampler in dl.dataset.sampler.samplers)
 
     # Note: we use islice here because the dataloader will be infinite.
     batches = [batch for batch in islice(dl, 2)]
@@ -2779,6 +2824,85 @@ def test_force_iterable_dataset(cutset_path: Path):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("split", [3, 10, 13])
+def test_finite_blend_resumes_repeating_untarred_singleton(nemo_manifest_path, tmp_path, split):
+    manifest = tmp_path / "manifest.jsonl"
+    manifest.write_bytes(nemo_manifest_path.read_bytes())
+    create_jsonl_index(manifest)
+    source = {"type": "nemo", "manifest_filepath": str(manifest)}
+    group = {"type": "group", "input_cfg": [source], "tags": {"part": "repeated"}}
+    config = {
+        "input_cfg": [
+            {"type": "group", "force_finite": False, "input_cfg": [group]},
+            {**source, "tags": {"part": "finite"}},
+        ],
+        "indexed": True,
+        "shard_seed": 42,
+        "force_iterable_dataset": True,
+        "force_finite": True,
+    }
+
+    cuts, _ = cutset_module.read_cutset_from_config(config)
+    stream = iter(cuts)
+    # Save before, exactly at, and after the last yield of the first pass.
+    prefix = []
+    for cut in islice(stream, split + 10):
+        prefix.append(cut)
+        if sum(c.part == "repeated" for c in prefix) == split:
+            break
+    state = deepcopy(cuts.data.state_dict())
+    expected = list(islice(stream, 45))
+    resumed, _ = cutset_module.read_cutset_from_config(config)
+    resumed.data.load_state_dict(state)
+    actual = list(islice(resumed, 45))
+    assert [(c.part, c.id) for c in actual] == [(c.part, c.id) for c in expected]
+    assert len(actual) == 45
+    repeated = [c.id for c in prefix + actual if c.part == "repeated"]
+    assert len(prefix + actual) - len(repeated) == 10
+    assert len(set(repeated[:10])) == 10
+    assert repeated[:10] == repeated[10:20] == repeated[20:30]
+    for cut in actual:
+        replay = resumed.data[get_graph_origin(cut)]
+        assert (replay.part, replay.id) == (cut.part, cut.id)
+
+
+@pytest.mark.unit
+def test_repeating_empty_untarred_source_does_not_stall_sibling(nemo_manifest_path, tmp_path):
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text('{"_skipme": true}\n')
+    config = {
+        "input_cfg": [
+            {"type": "nemo", "manifest_filepath": str(empty), "force_finite": False},
+            {"type": "nemo", "manifest_filepath": str(nemo_manifest_path)},
+        ],
+        "shard_seed": 42,
+        "force_iterable_dataset": True,
+        "force_finite": True,
+    }
+    cuts, _ = cutset_module.read_cutset_from_config(config)
+    assert len(list(islice(cuts, 11))) == 10
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("options", [{"force_map_dataset": True}, {"metadata_only": True}, {"force_finite": True}])
+def test_untarred_singleton_stays_finite(nemo_manifest_path, options):
+    config = {
+        "input_cfg": [
+            {
+                "type": "group",
+                "force_finite": options.get("force_finite", False),
+                "input_cfg": [{"type": "nemo", "manifest_filepath": str(nemo_manifest_path)}],
+            }
+        ],
+        "force_iterable_dataset": not options.get("force_map_dataset", False),
+        "force_finite": True,
+        **options,
+    }
+    cuts, _ = cutset_module.read_cutset_from_config(config)
+    assert len(list(islice(cuts, 11))) == 10
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "finite_options", [{"force_finite": True}, {"metadata_only": True}, {"force_finite": True, "metadata_only": True}]
 )
@@ -3132,6 +3256,7 @@ def test_dataloader_reweight_temperature_intermediate_value(
             "reweight_temperature": [0.5],
             "sample_rate": 16000,
             "shuffle": True,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             "use_lhotse": True,
             "num_workers": 0,
             "batch_size": 4,
@@ -3143,6 +3268,8 @@ def test_dataloader_reweight_temperature_intermediate_value(
     dl = get_lhotse_dataloader_from_config(
         config=config, global_rank=0, world_size=1, dataset=UnsupervisedAudioDataset()
     )
+
+    assert dl.dataset.sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE
 
     # Sample multiple batches and count occurrences
     dataset_counts = Counter()
@@ -3222,6 +3349,7 @@ def test_dataloader_reweight_temperature_nested_groups(
             "reweight_temperature": [1.0, 0.0],  # Level 1: preserve, Level 2: equalize
             "sample_rate": 16000,
             "shuffle": True,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             "use_lhotse": True,
             "num_workers": 0,
             "batch_size": 4,
@@ -3231,6 +3359,8 @@ def test_dataloader_reweight_temperature_nested_groups(
     )
 
     dl = get_lhotse_dataloader_from_config(config=config, global_rank=0, world_size=1, dataset=Identity())
+
+    assert dl.dataset.sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE
 
     # Sample multiple batches and count occurrences using tags dataset_name
     group_counts = Counter()
@@ -3286,6 +3416,7 @@ def test_dataloader_reweight_temperature_three_datasets(
             "reweight_temperature": [0.0],  # Equalize all three
             "sample_rate": 16000,
             "shuffle": True,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             "use_lhotse": True,
             "num_workers": 0,
             "batch_size": 6,
@@ -3295,6 +3426,8 @@ def test_dataloader_reweight_temperature_three_datasets(
     )
 
     dl = get_lhotse_dataloader_from_config(config=config, global_rank=0, world_size=1, dataset=Identity())
+
+    assert dl.dataset.sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE
 
     # Sample multiple batches and count occurrences using the dataset_name tag
     dataset_counts = Counter()
@@ -3381,6 +3514,7 @@ def test_dataloader_reweight_temperature_deeply_nested(
             "reweight_temperature": [1.0, 0.5, 0.0],  # Level 1: preserve, Level 2: intermediate, Level 3: equalize
             "sample_rate": 16000,
             "shuffle": True,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             "use_lhotse": True,
             "num_workers": 0,
             "batch_size": 4,
@@ -3392,6 +3526,8 @@ def test_dataloader_reweight_temperature_deeply_nested(
     dl = get_lhotse_dataloader_from_config(
         config=config, global_rank=0, world_size=1, dataset=UnsupervisedAudioDataset()
     )
+
+    assert dl.dataset.sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE
 
     # Sample multiple batches and just verify it works without errors
     # The exact distribution is complex to calculate, so we just ensure the dataloader runs
@@ -3445,6 +3581,7 @@ def test_dataloader_reweight_temperature_mixed_leaf_and_group(
             "reweight_temperature": [1.0, 0.0],  # 2 levels: level 1 preserves, level 2 equalizes
             "sample_rate": 16000,
             "shuffle": True,
+            "shuffle_buffer_size": _SHUFFLE_BUFFER_SIZE,
             "use_lhotse": True,
             "num_workers": 0,
             "batch_size": 4,
@@ -3454,6 +3591,8 @@ def test_dataloader_reweight_temperature_mixed_leaf_and_group(
     )
 
     dl = get_lhotse_dataloader_from_config(config=config, global_rank=0, world_size=1, dataset=Identity())
+
+    assert dl.dataset.sampler.shuffle_buffer_size == _SHUFFLE_BUFFER_SIZE
 
     # Sample multiple batches and count occurrences
     dataset_counts = Counter()
@@ -3491,3 +3630,37 @@ def test_prefetch_factor_reaches_dataloader(cutset_path, multi_config, num_worke
     loader = get_lhotse_dataloader_from_config(config, global_rank=0, world_size=1, dataset=Identity())
     assert loader.num_workers == num_workers
     assert loader.prefetch_factor == expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("external", [False, True])
+def test_explicit_finite_override_reaches_nested_singleton_noise(nemo_manifest_path, tmp_path, external):
+    manifest = tmp_path / "noise.jsonl"
+    manifest.write_bytes(nemo_manifest_path.read_bytes())
+    create_jsonl_index(manifest)
+    source = {"type": "nemo", "manifest_filepath": str(manifest)}
+    items = [{"type": "group", "force_finite": False, "input_cfg": [{**source, "force_finite": False}]}]
+    if external:
+        path = tmp_path / "noise.yaml"
+        OmegaConf.save(OmegaConf.create(items), path)
+        items = str(path)
+    noise = {"input_cfg": items, "force_iterable_dataset": True}
+    cuts = cutset_module.guess_parse_cutset(noise, force_finite=True, use_stateful_dataloader=True)
+    assert len(list(islice(cuts, 11))) == 10
+
+    config = OmegaConf.create(
+        {
+            "input_cfg": [source],
+            "noise_path": noise,
+            "noise_mix_prob": 1.0,
+            "noise_snr": [-5.0, 5.0],
+            "batch_size": 2,
+            "seed": 0,
+            "shard_seed": 0,
+            "force_finite": True,
+            "force_iterable_dataset": True,
+            "use_stateful_dataloader": True,
+        }
+    )
+    loader = get_lhotse_dataloader_from_config(config=config, global_rank=0, world_size=1, dataset=Identity())
+    assert len(next(iter(loader))) == 2

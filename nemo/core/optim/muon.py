@@ -100,11 +100,13 @@ class Muon(Optimizer):
     pass ``lr`` as a one-element float32 or float64 tensor on the parameters' device
     (a scheduler updates it in place) and set ``capturable=True``,
     which keeps the AdamW step counts on the device.
-    A loaded state dict keeps the ``foreach`` and ``capturable`` of this instance.
+    A loaded state dict keeps this instance's execution options.
 
     Muon supports sharded ``DTensor`` parameters (e.g. FSDP2) with ``Shard`` and ``Replicate`` placements,
     including uneven shards; their update equals the update of the unsharded parameter.
-    Every rank orthogonalizes the whole matrices, so the Muon step does not get cheaper with more ranks.
+    By default each rank orthogonalizes every matrix. With ``foreach=True`` and
+    ``distribute_orthogonalization=True``, ranks can share the work on batches of evenly row-sharded
+    matrices with the same shape. Other layouts keep the default update.
     A state saved with other placements on the same device mesh loads and continues as if never resharded.
 
     Args:
@@ -123,6 +125,7 @@ class Muon(Optimizer):
             ``None`` selects by shape, or by role with ``select_by_role``
         foreach: the multi-tensor step (``True``) or the per-parameter loop (``False``), see above
         capturable: keep the AdamW step count on the device, for a step captured in a CUDA graph, see above
+        distribute_orthogonalization: divide whole-matrix work across shard ranks in the multi-tensor path
         split_blocks: orthogonalize and scale each declared block on its own,
             so a matrix that stacks several projections gets the update of the separate matrices;
             an error when no Muon parameter declares blocks, and for a sharded ``DTensor`` parameter with blocks
@@ -148,6 +151,7 @@ class Muon(Optimizer):
         use_muon: Optional[bool] = None,
         foreach: bool = True,
         capturable: bool = False,
+        distribute_orthogonalization: bool = False,
         split_blocks: bool = False,
         select_by_role: bool = False,
     ) -> None:
@@ -182,6 +186,7 @@ class Muon(Optimizer):
             use_muon=use_muon,
             foreach=foreach,
             capturable=capturable,
+            distribute_orthogonalization=distribute_orthogonalization,
             split_blocks=split_blocks,
             select_by_role=select_by_role,
             param_axes=None,
@@ -258,22 +263,22 @@ class Muon(Optimizer):
 
     def __setstate__(self, state: Dict[str, Any]) -> None:
         super().__setstate__(state)
-        # an optimizer pickled before these options existed
-        for options in [self.defaults] + self.param_groups:
-            options.setdefault('split_blocks', False)
-            options.setdefault('select_by_role', False)
-            options.setdefault('param_axes', None)
-        for group in self.param_groups:
-            # an optimizer state saved before the options existed has neither in its parameter groups
+        # Older pickles also need defaults for parameter groups added after restoring.
+        for group in [self.defaults, *self.param_groups]:
             group.setdefault('foreach', True)
             group.setdefault('capturable', False)
+            group.setdefault('distribute_orthogonalization', False)
+            group.setdefault('split_blocks', False)
+            group.setdefault('select_by_role', False)
+            group.setdefault('param_axes', None)
         self._convert_step_counts()
 
     def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
-        """Loads the optimizer state; ``foreach``, ``capturable`` and ``param_axes`` stay as this instance has them.
+        """Load optimizer state while preserving this instance's execution options and ``param_axes``.
 
         The other group options, the learning rate included, come from the state dict, as in ``torch.optim``.
-        ``foreach`` and ``capturable`` describe how this instance executes and ``param_axes`` describes the model,
+        The execution options (``foreach``, ``capturable``, ``distribute_orthogonalization``)
+        describe how this instance executes and ``param_axes`` describes the model,
         not the saved training, so they stay,
         and so do ``split_blocks`` and ``select_by_role`` when the state was saved before they existed.
         A state whose options do not fit the axes of this instance is an error.
@@ -281,11 +286,12 @@ class Muon(Optimizer):
         Args:
             state_dict: an optimizer state as :meth:`state_dict` returns it
         """
+        execution_keys = ('foreach', 'capturable', 'distribute_orthogonalization')
         saved_groups = state_dict['param_groups']
         kept = [
             {
                 key: group[key]
-                for key in ('foreach', 'capturable', 'param_axes', 'split_blocks', 'select_by_role')
+                for key in (*execution_keys, 'param_axes', 'split_blocks', 'select_by_role')
                 if key not in ('split_blocks', 'select_by_role') or key not in saved_group
             }
             for group, saved_group in zip(self.param_groups, saved_groups)
@@ -429,6 +435,7 @@ class Muon(Optimizer):
                         muon_params,
                         [param.grad for param in muon_params],
                         [self.state[param] for param in muon_params],
+                        distribute_orthogonalization=group['distribute_orthogonalization'],
                         **muon_options,
                     )
                 if adamw_params:
@@ -526,7 +533,7 @@ def _muon_update(
     sharded = isinstance(param, DTensor)
     if sharded:
         # the whole matrix in bfloat16, the iteration's precision; every rank keeps its own shard below
-        update = _full_matrices(_local(update, param).bfloat16().unsqueeze(0), param).squeeze(0)
+        update = _stacked_dtensor(_local(update, param).bfloat16().unsqueeze(0), param).full_tensor().squeeze(0)
     local = param.to_local() if sharded else param
     if weight_decay != 0:
         local.mul_(1 - lr * weight_decay)
@@ -571,6 +578,7 @@ def _muon_update_foreach(
     ns_steps: int,
     weight_decay: float,
     scale_mode: str,
+    distribute_orthogonalization: bool,
     blocks: Sequence[Tuple[slice, ...]],
 ) -> None:
     for param, state in zip(params, states):
@@ -612,12 +620,10 @@ def _muon_update_foreach(
         if nesterov:
             update.add_(stacked(bufs), alpha=momentum)
         layout = layouts[entries[0][0]]
-        if sharding is not None:
-            # the whole matrices in bfloat16, the iteration's precision; every rank keeps its own shards below
-            update = _full_matrices(update.bfloat16(), layout)
-        orthogonal = zeropower_via_newtonschulz5(update.reshape(-1, rows, columns), steps=ns_steps)
-        if sharding is not None:
-            orthogonal = _local_part(orthogonal.reshape(-1, *layout.shape), layout).to(layout.dtype)
+        if sharding is None:
+            orthogonal = zeropower_via_newtonschulz5(update, steps=ns_steps)
+        else:
+            orthogonal = _orthogonalize_shards(update, layout, ns_steps, distribute_orthogonalization)
         scale = update_scale((rows, columns), scale_mode)
         if isinstance(lr, torch.Tensor):
             # `alpha` takes no tensor: scale the stack by the learning rate first
@@ -780,8 +786,34 @@ def _aligned(tensor: torch.Tensor, param: DTensor) -> DTensor:
     return tensor
 
 
-def _full_matrices(shards: torch.Tensor, param: DTensor) -> torch.Tensor:
-    # the whole tensors of a stack of local shards in the layout of `param`, gathered as one tensor
+def _orthogonalize_shards(update: torch.Tensor, param: DTensor, steps: int, distribute: bool) -> torch.Tensor:
+    stack = _stacked_dtensor(update.bfloat16(), param)
+    axes = [axis for axis, placement in enumerate(stack.placements) if isinstance(placement, Shard)]
+    if distribute and param.ndim == 2 and len(axes) == 1:
+        axis = axes[0]
+        ranks = stack.device_mesh.size(axis)
+        # A single matrix cannot share work. Small batches leave most ranks idle during the exchange.
+        if (
+            stack.placements[axis].dim == 1
+            and ranks > 1
+            and param.size(0) % ranks == 0
+            and stack.size(0) >= max(2, (ranks + 1) // 2)
+        ):
+            placements = list(stack.placements)
+            placements[axis] = Shard(0)
+            matrices = stack.redistribute(placements=placements)
+            result = zeropower_via_newtonschulz5(matrices.to_local(), steps=steps).contiguous()
+            result = DTensor.from_local(
+                result, stack.device_mesh, placements, shape=stack.shape, stride=stack.stride()
+            )
+            return result.redistribute(placements=stack.placements).to_local().to(param.dtype)
+
+    full = stack.full_tensor()
+    result = zeropower_via_newtonschulz5(full.flatten(2), steps=steps).reshape_as(full)
+    return _local_part(result, param).to(param.dtype)
+
+
+def _stacked_dtensor(shards: torch.Tensor, param: DTensor) -> DTensor:
     placements = []
     for placement in param.placements:
         if isinstance(placement, Replicate):
@@ -795,8 +827,7 @@ def _full_matrices(shards: torch.Tensor, param: DTensor) -> torch.Tensor:
             )
     shape = (shards.size(0), *param.shape)
     stride = tuple(math.prod(shape[dim + 1 :]) for dim in range(len(shape)))
-    stack = DTensor.from_local(shards, param.device_mesh, placements, run_check=False, shape=shape, stride=stride)
-    return stack.full_tensor()
+    return DTensor.from_local(shards, param.device_mesh, placements, run_check=False, shape=shape, stride=stride)
 
 
 def _local_part(full: torch.Tensor, param: DTensor) -> torch.Tensor:

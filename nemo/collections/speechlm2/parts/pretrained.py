@@ -14,6 +14,7 @@
 # limitations under the License.
 from contextlib import contextmanager
 from pathlib import Path
+from time import perf_counter
 from typing import Dict
 
 import torch
@@ -21,6 +22,7 @@ from omegaconf import OmegaConf, open_dict
 from peft import PeftModel
 from safetensors.torch import load_file
 from transformers import AutoConfig, AutoModelForCausalLM
+from transformers.initialization import no_init_weights
 
 from nemo.collections.asr.models import ASRModel
 from nemo.collections.asr.modules.parallel_expert_encoder import ParallelExpertEncoderPT
@@ -37,6 +39,8 @@ def load_pretrained_hf(
     pretrained_weights: bool = True,
     dtype=torch.float32,
     trust_remote_code: bool = False,
+    *,
+    skip_initialization: bool = False,
 ):
     """
     Load pretrained HuggingFace AutoModelForCausalLM.
@@ -49,13 +53,29 @@ def load_pretrained_hf(
         pretrained_weights: Whether to load pretrained weights (True) or random init (False)
         dtype: Data type for the model
         trust_remote_code: Whether to trust remote code when loading model (needed for some models like Nemotron)
+        skip_initialization: Skip random weight fills before an immediate strict full-checkpoint restore.
+            Requires pretrained_weights=False. The returned model is not usable until its weights are restored.
     """
+    if skip_initialization and pretrained_weights:
+        raise ValueError("skip_initialization requires pretrained_weights=False and a full-checkpoint restore")
     if pretrained_weights:
-        return AutoModelForCausalLM.from_pretrained(
+        started = perf_counter()
+        logging.info("Loading pretrained HF language model...")
+        model = AutoModelForCausalLM.from_pretrained(
             model_path_or_name, torch_dtype=dtype, trust_remote_code=trust_remote_code
         )
+        logging.info(f"Pretrained HF language model load took {perf_counter() - started:.2f}s")
+        return model
     else:
         config = AutoConfig.from_pretrained(model_path_or_name, trust_remote_code=trust_remote_code)
+        if skip_initialization:
+            with no_init_weights():
+                model = AutoModelForCausalLM.from_config(
+                    config, torch_dtype=dtype, trust_remote_code=trust_remote_code
+                )
+            # HF's initialization context also skips tying; restore aliases before callers split the model.
+            model.tie_weights()
+            return model
         return AutoModelForCausalLM.from_config(config, torch_dtype=dtype, trust_remote_code=trust_remote_code)
 
 
@@ -880,8 +900,18 @@ def init_from_training_checkpoint(model: torch.nn.Module, checkpoint_path: str):
         # Wrapping with the same structure lets DCP match keys correctly.
         # Optimizer states and other trainer state are ignored automatically
         # because we only provide the model's state_dict.
+        from nemo.collections.speechlm2.parts.parallel import (
+            _size_transformer_engine_extra_state_like_checkpoint,
+            _transformer_engine_extra_state_keys,
+        )
+
         state_dict = {"state_dict": model.state_dict()}
+        # A fresh model has no FP8 metadata yet, so its Transformer Engine targets are resized to the saved bytes.
+        te_keys = _transformer_engine_extra_state_keys(model)
         with python313_pathlib_pickle_compat():
+            if te_keys:
+                metadata = dcp.FileSystemReader(str(checkpoint_path)).read_metadata()
+                _size_transformer_engine_extra_state_like_checkpoint(state_dict["state_dict"], te_keys, metadata)
             dcp.load(state_dict, checkpoint_id=str(checkpoint_path))
         model.load_state_dict(state_dict["state_dict"])
         logging.info(f"Loaded distributed checkpoint from {checkpoint_path}")

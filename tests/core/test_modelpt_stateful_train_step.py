@@ -29,7 +29,8 @@ from lightning.pytorch.utilities.exceptions import MisconfigurationException
 from omegaconf import OmegaConf
 from torchdata.stateful_dataloader import StatefulDataLoader
 
-from nemo.core.classes.modelPT import ModelPT, _has_stateful_dataloader
+from nemo.core.classes.modelPT import ModelPT
+from nemo.core.utils.lightning_utils import StatefulTrainStepCallback, _has_stateful_dataloader
 
 NUM_SAMPLES = 20
 BATCH_SIZE = 2
@@ -116,6 +117,13 @@ class _TinyModel(ModelPT):
 @pytest.mark.unit
 def test_resume_continues_at_next_batch(tmp_path):
     full, resumed = _fit_and_resume(tmp_path, lambda: _TinyModel(_stateful()))
+    assert resumed == full[SPLIT:]
+
+
+@pytest.mark.unit
+def test_exp_manager_callback_on_top_of_modelpt_setup(tmp_path):
+    fit_kwargs = lambda: dict(callbacks=[StatefulTrainStepCallback()])
+    full, resumed = _fit_and_resume(tmp_path, lambda: _TinyModel(_stateful()), fit_kwargs=fit_kwargs)
     assert resumed == full[SPLIT:]
 
 
@@ -253,6 +261,28 @@ def test_log_epoch_mean_before_the_batch_is_read_requires_batch_size():
         _fit(model, None, max_steps=2)
 
 
+@pytest.mark.unit
+def test_adapter_removal_also_restores_log():
+    model = _fit(_TinyModel(_stateful()), None, max_steps=1)
+    assert 'log' in model.__dict__
+    _fit(model, None, max_steps=1, train_dataloaders=_plain())
+    assert 'log' not in model.__dict__
+
+
+class _EpochEndLogger(pl.Callback):
+    def on_train_epoch_end(self, trainer, pl_module):
+        self.log('cb_w', pl_module.w.detach().sum())
+
+
+@pytest.mark.unit
+def test_callback_log_works_with_and_after_the_adapter():
+    model = _TinyModel(_stateful(n=4))
+    _fit(model, None, max_epochs=1, callbacks=[_EpochEndLogger()])
+    assert 'cb_w' in model.trainer.callback_metrics
+    _fit(model, None, max_epochs=1, callbacks=[_EpochEndLogger()], train_dataloaders=_plain(n=4))
+    assert 'cb_w' in model.trainer.callback_metrics
+
+
 class _DataModule(pl.LightningDataModule):
     def train_dataloader(self):
         return _stateful()
@@ -275,9 +305,8 @@ def _fit(model: _TinyModel, ckpt_dir, ckpt_path=None, **kwargs) -> _TinyModel:
         enable_model_summary=False,
         limit_val_batches=0,
         num_sanity_val_steps=0,
-        callbacks=(
-            [ModelCheckpoint(dirpath=ckpt_dir, every_n_train_steps=SPLIT, save_top_k=-1)] if ckpt_dir else None
-        ),
+        callbacks=([ModelCheckpoint(dirpath=ckpt_dir, every_n_train_steps=SPLIT, save_top_k=-1)] if ckpt_dir else [])
+        + kwargs.pop('callbacks', []),
         **trainer_kwargs,
     )
     trainer.fit(model, ckpt_path=ckpt_path, **kwargs)

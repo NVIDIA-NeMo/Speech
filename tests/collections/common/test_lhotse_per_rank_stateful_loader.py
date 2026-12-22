@@ -25,6 +25,7 @@ stub that records what ``load_state_dict`` was called with).
 
 from __future__ import annotations
 
+import pickle
 import sys
 import types
 
@@ -354,3 +355,10 @@ def test_empty_state_is_a_noop():
     dl = _new_wrapper(dp_rank=0, dp_world_size=1)
     dl.load_state_dict({})
     assert dl._inner.load_calls == []
+
+
+def test_wrapper_survives_pickling():
+    # Spawn launchers pickle models that hold their dataloaders.
+    restored = pickle.loads(pickle.dumps(_new_wrapper(dp_rank=1, dp_world_size=2, num_workers=2)))
+    assert (restored._dp_rank, restored._dp_world_size) == (1, 2)
+    assert restored.kwargs["num_workers"] == 2  # forwarded to the inner loader

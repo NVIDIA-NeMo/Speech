@@ -65,6 +65,31 @@ class ConfigurableModel(torch.nn.Module):
         self.norm = torch.nn.LayerNorm(4)
 
 
+class TransformerEngineModule(torch.nn.Module):
+    """Mimics a Transformer Engine module: its serialized FP8 metadata is empty until FP8 runs in the process."""
+
+    def __init__(self, fp8_meta: bytes = b""):
+        super().__init__()
+        self.fp8_meta = torch.tensor(list(fp8_meta), dtype=torch.uint8)
+        self.restored = []
+
+    def get_extra_state(self):
+        return self.fp8_meta.clone()
+
+    def set_extra_state(self, state):
+        self.restored.append(bytes(state.tolist()))
+
+
+TransformerEngineModule.__module__ = "transformer_engine.pytorch.module.base"
+
+
+class TransformerEngineModel(torch.nn.Module):
+    def __init__(self, fp8_meta: bytes = b""):
+        super().__init__()
+        self.linear = torch.nn.Linear(4, 4, bias=False)
+        self.te = TransformerEngineModule(fp8_meta)
+
+
 def _save_ckpt(model, path):
     """Save model state_dict in Lightning checkpoint format."""
     torch.save({"state_dict": model.state_dict()}, path)
@@ -332,6 +357,18 @@ class TestInitFromTrainingCheckpointDCP:
         mock_compat.assert_called_once_with()
         mock_compat.return_value.__enter__.assert_called_once_with()
         mock_compat.return_value.__exit__.assert_called_once()
+
+    def test_dcp_restores_transformer_engine_fp8_metadata_into_fresh_model(self, tmp_path):
+        """FP8 training saves Transformer Engine metadata that a fresh model, which has not run FP8, cannot hold."""
+        source = TransformerEngineModel(fp8_meta=b"\x01\x02\x03\x04")
+        torch.nn.init.normal_(source.linear.weight)
+        dcp.save({"state_dict": source.state_dict()}, checkpoint_id=str(tmp_path))
+        target = TransformerEngineModel()
+
+        init_from_training_checkpoint(target, str(tmp_path))
+
+        assert target.te.restored == [b"\x01\x02\x03\x04"]
+        torch.testing.assert_close(target.linear.weight, source.linear.weight)
 
 
 def test_load_local_nemo_resolves_concrete_target(tmp_path):

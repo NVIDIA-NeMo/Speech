@@ -63,8 +63,8 @@ def _reference(x, weight, bias, stride, padding, dilation, pool):
 def _output_and_gradients(function, x, weight, bias, **geometry):
     out = function(x, weight, bias, **(geometry or PAIRS))
     probe = torch.linspace(0.5, 1.5, out.numel(), device=out.device).view_as(out)
-    grads = torch.autograd.grad((out.float() * probe).sum(), (weight, bias))
-    return out, *grads
+    d_weight, d_bias = torch.autograd.grad((out.float() * probe).sum(), (weight, bias))
+    return out, d_weight, d_bias
 
 
 @requires_kernel

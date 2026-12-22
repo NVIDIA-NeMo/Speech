@@ -399,9 +399,10 @@ def _forward_kernel(
             DIL_F=DIL_F,
             UNROLL=UNROLL,
         )
-        # a NaN stays a NaN in the ReLU and wins the pool, as in torch
+        # a NaN stays a NaN in the ReLU and wins the pool, as in torch;
+        # `~(r >= 0)` is the NaN test: every other value of the ReLU is zero or above
         r = tl.where(e <= 0, 0.0, e)
-        out = tl.where((r > out) | (r != r), r, out)
+        out = tl.where((r > out) | ~(r >= 0), r, out)
     mask = (offs_t < n_time_out)[:, None, None] & (offs_f < n_feat_out)[None, :, None] & c_mask[None, None, :]
     # int64: an output can hold more than 2**31 elements
     offs = (offs_t.to(tl.int64)[:, None, None] * n_feat_out + offs_f[None, :, None]) * n_chan + offs_c[None, None, :]
@@ -494,7 +495,7 @@ def _grad_kernel(
                     UNROLL=UNROLL,
                 )
                 r = tl.where(e <= 0, 0.0, e)
-                take = (r > best) | (r != r)
+                take = (r > best) | ~(r >= 0)  # a NaN wins, as in the forward
                 best = tl.where(take, r, best)
                 winner = tl.where(take, p, winner)
             mask = t_mask[:, None, None] & (offs_f < n_feat_out)[None, :, None] & c_mask[None, None, :]

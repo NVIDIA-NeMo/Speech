@@ -1,0 +1,536 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+name: CICD NeMo
+on:
+  schedule:
+    - cron: 0 0 * * *
+  push:
+    branches:
+      - main
+      - r**
+      - weekly-bump*
+      - "pull-request/[0-9]+"
+  workflow_dispatch:
+    inputs:
+      test_to_run:
+        required: false
+        default: all
+        type: string
+        description: Comma-separated list of tests to run. Use "all" to run the full test suite.
+
+concurrency:
+  # group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  ephemeral-runner-routing:
+    permissions: {}
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_ephemeral_runner_routing.yml@4fe957d4ea5816af1d67fae130bbab4b434c10b3 # v1.9.2
+    with:
+      lane: ${{ vars.NEMO_CI_EPHEMERAL_LANE }}
+      legacy_label: ${{ vars.NON_NVIDIA_RUNNER_PREFIX }}
+      run_id: ${{ github.run_id }}
+      run_attempt: ${{ github.run_attempt }}
+
+  pre-flight:
+    needs: [ephemeral-runner-routing]
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml@8f1d0be4ca56756c0e8990fe0adce8e32bb5dba8
+    with:
+      default_runner_prefix: ${{ vars.DEFAULT_RUNNER_PREFIX }}
+      non_nvidia_runner_prefix: ${{ needs.ephemeral-runner-routing.outputs.runner_label_base }}
+      default_test_data_path: ${{ vars.DEFAULT_TEST_DATA_PATH }}
+      non_nvidia_test_data_path: ${{ vars.NON_NVIDIA_TEST_DATA_PATH }}
+      default_registry: ${{ vars.DEFAULT_CONTAINER_REGISTRY }}
+      non_nvidia_registry: ${{ vars.NON_NVIDIA_CONTAINER_REGISTRY }}
+      sso_users_filename: ${{ vars.SSO_USERS_FILENAME }}
+      workflow_ref: 8f1d0be4ca56756c0e8990fe0adce8e32bb5dba8
+    secrets:
+      OIDC_EXCHANGE_URL: ${{ secrets.OIDC_EXCHANGE_URL }}
+
+  configure:
+    runs-on: ubuntu-latest
+    needs: [pre-flight]
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      test_to_run: ${{ steps.test_to_run.outputs.main }}
+      no_fail_fast: ${{ steps.no_fail_fast.outputs.main }}
+      components_to_run: ${{ steps.components_to_run.outputs.main }}
+      run_nightly: ${{ steps.pr_labels.outputs.run_nightly }}
+      skip_docs: ${{ steps.pr_labels.outputs.skip_docs }}
+      skip_linting: ${{ steps.pr_labels.outputs.skip_linting }}
+    env:
+      TESTS_TO_RUN: ${{ inputs.test_to_run }}
+      EVENT_NAME: ${{ github.event_name }}
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select components to run
+        id: components_to_run
+        run: |
+          echo "main=[\"speech\"]" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Select tests to run
+        id: test_to_run
+        run: |
+          # For manual dispatch, use the provided input
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            TESTS_TO_RUN=$TESTS_TO_RUN
+
+          # For push (PR branches via copy-pr-bot, main, release) and schedule, run all tests
+          elif [[ "$EVENT_NAME" == "push" || "$EVENT_NAME" == "schedule" ]]; then
+            TESTS_TO_RUN=all
+
+          else
+            echo "Unsupported event_name $EVENT_NAME provided".
+            exit 1
+          fi
+
+          parsed_string=$(echo "$TESTS_TO_RUN" | jq -c --raw-input 'split(",")')
+          echo "main=${parsed_string}" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Fetch PR labels
+        id: pr_labels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          REF="${GITHUB_REF#refs/heads/}"
+          if [[ "$REF" =~ ^pull-request/([0-9]+)$ ]]; then
+            PR_NUMBER="${BASH_REMATCH[1]}"
+            LABELS=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json labels -q '[.labels[].name]')
+          else
+            LABELS='[]'
+          fi
+          echo "run_nightly=$(echo "$LABELS" | jq 'any(. == "Run e2e nightly")')" | tee -a "$GITHUB_OUTPUT"
+          echo "skip_docs=$(echo "$LABELS" | jq 'any(. == "skip-docs")')" | tee -a "$GITHUB_OUTPUT"
+          echo "skip_linting=$(echo "$LABELS" | jq 'any(. == "skip-linting")')" | tee -a "$GITHUB_OUTPUT"
+          echo "no_fail_fast=$(echo "$LABELS" | jq 'any(. == "no-fail-fast")')" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Check if no-fail-fast is set
+        shell: bash
+        id: no_fail_fast
+        env:
+          HAS_FAIL_FAST_LABEL: ${{ steps.pr_labels.outputs.no_fail_fast }}
+        run: |
+          if [[ "$HAS_FAIL_FAST_LABEL" == "true" || "$EVENT_NAME" == "schedule" ]]; then
+            no_fail_fast=true
+          else
+            no_fail_fast=false
+          fi
+
+          echo "main=$no_fail_fast" | tee -a "$GITHUB_OUTPUT"
+
+  code-linting:
+    if: needs.configure.outputs.test_to_run != '[]'
+    needs: [configure]
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: $/.github/workflows/code-linting.yml
+    with:
+      skip_docs: ${{ needs.configure.outputs.skip_docs }}
+      skip_linting: ${{ needs.configure.outputs.skip_linting }}
+
+  cicd-wait-in-queue:
+    needs: [pre-flight, configure, code-linting]
+    runs-on: ubuntu-latest
+    environment: test
+    permissions: {}
+    if: |
+      needs.configure.outputs.test_to_run != '[]'
+      && needs.configure.outputs.components_to_run != '[]'
+      && needs.pre-flight.outputs.is_ci_workload == 'false'
+    steps:
+      - name: Running CI tests
+        run: |
+          echo "Running CI tests"
+
+  cicd-test-container-build:
+    uses: $/.github/workflows/_build_container.yml
+    needs: [pre-flight, configure, code-linting, cicd-wait-in-queue]
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: read
+    if: |
+      needs.configure.outputs.test_to_run != '[]'
+      && needs.configure.outputs.components_to_run != '[]'
+      && (
+        success()
+        || (
+          needs.cicd-wait-in-queue.result == 'skipped'
+          && needs.pre-flight.outputs.is_ci_workload == 'true'
+        )
+      )
+      && !cancelled()
+    with:
+      image-name: nemo_container
+      dockerfile: docker/Dockerfile
+      # Append the attempt in each rerun-eligible job because partial reruns inherit successful prerequisite outputs.
+      runner: ${{ startsWith(needs.pre-flight.outputs.runner_prefix, 'ephe-v2-') && format('{0}-a{1}', needs.pre-flight.outputs.runner_prefix, github.run_attempt) || needs.pre-flight.outputs.runner_prefix }}
+      registry: ${{ needs.pre-flight.outputs.registry }}
+
+  cicd-import-tests:
+    if: |
+      needs.configure.outputs.test_to_run != '[]'
+      && needs.configure.outputs.components_to_run != '[]'
+      && (
+        success()
+        || (
+          needs.cicd-wait-in-queue.result == 'skipped'
+          && needs.pre-flight.outputs.is_ci_workload == 'true'
+        )
+      )
+      && !cancelled()
+    needs: [cicd-test-container-build, configure, pre-flight]
+    runs-on: ${{ startsWith(needs.pre-flight.outputs.runner_prefix, 'ephe-v2-') && format('{0}-a{1}', needs.pre-flight.outputs.runner_prefix, github.run_attempt) || needs.pre-flight.outputs.runner_prefix }}
+    permissions:
+      contents: read
+    steps:
+      - name: Create UUID
+        id: uuid
+        run: |
+          echo "id=$(uuidgen)" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout NeMo
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: ${{ github.run_id }}/${{steps.uuid.outputs.id }}/NeMo
+          persist-credentials: false
+
+      - name: Check uv and Python as root and non-root
+        env:
+          WORKDIR_ID: ${{ steps.uuid.outputs.id }}
+          IMAGE: ${{ needs.cicd-test-container-build.outputs.image }}
+        run: |
+          bash "${{ github.run_id }}/${WORKDIR_ID}/NeMo/docker/check_runtime_users.sh" \
+            "$IMAGE"
+
+      - name: Run some checks
+        env:
+          WORKDIR_ID: ${{ steps.uuid.outputs.id }}
+          IMAGE: ${{ needs.cicd-test-container-build.outputs.image }}
+        run: |
+          docker run \
+              --rm \
+            --gpus all \
+            --shm-size=8g \
+            --volume "$(pwd)/${{ github.run_id }}/${WORKDIR_ID}/NeMo:/workspace" \
+            --env TRANSFORMERS_OFFLINE=0 \
+            --env HYDRA_FULL_ERROR=1 --env PYTHONUNBUFFERED=1 "$IMAGE" bash -c '\
+            # PyTorch Lightning version
+            python -c "import lightning.pytorch; print(lightning.pytorch.__version__)"
+
+            # Basic Import Checks
+            python tests/core_ptl/check_imports.py --domain asr
+            python tests/core_ptl/check_imports.py --domain tts
+          '
+
+  L0_Setup_Test_Data_And_Models:
+    needs: [configure, cicd-test-container-build, cicd-wait-in-queue, pre-flight]
+    runs-on: ${{ startsWith(needs.pre-flight.outputs.runner_prefix, 'ephe-v2-') && format('{0}-a{1}', needs.pre-flight.outputs.runner_prefix, github.run_attempt) || needs.pre-flight.outputs.runner_prefix }}
+    if: |
+      needs.configure.outputs.test_to_run != '[]'
+      && needs.configure.outputs.components_to_run != '[]'
+      && (
+        success()
+        || (
+          needs.cicd-wait-in-queue.result == 'skipped'
+          && needs.pre-flight.outputs.is_ci_workload == 'true'
+        )
+      )
+      && !cancelled()
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Checkout NeMo
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: ${{ github.run_id }}
+          persist-credentials: false
+
+      - name: main
+        uses: $/.github/actions/test-template
+        with:
+          runner: ${{ runner.name }}
+          script: L0_Setup_Test_Data_And_Models
+          tests_to_run: '["L0_Setup_Test_Data_And_Models"]'
+          image: ${{ needs.cicd-test-container-build.outputs.image }}
+          test-data-path: ${{ vars.DEFAULT_TEST_DATA_PATH || '/mnt/datadrive/TestData' }}
+
+  cicd-main-unit-tests:
+    needs: [pre-flight, configure, cicd-test-container-build]
+    permissions:
+      contents: read
+    uses: $/.github/workflows/cicd-main-unit-tests.yml
+    if: |
+      needs.configure.outputs.test_to_run != '[]'
+      && needs.configure.outputs.components_to_run != '[]'
+      && (
+        success()
+        || (
+          needs.cicd-wait-in-queue.result == 'skipped'
+          && needs.pre-flight.outputs.is_ci_workload == 'true'
+        )
+      )
+      && !cancelled()
+    with:
+      test_to_run: ${{ needs.configure.outputs.test_to_run }}
+      runner: ${{ startsWith(needs.pre-flight.outputs.runner_prefix, 'ephe-v2-') && format('{0}-a{1}', needs.pre-flight.outputs.runner_prefix, github.run_attempt) || needs.pre-flight.outputs.runner_prefix }}
+      # CPU-only unit-test jobs can move to a CPU runner pool by setting the CPU_RUNNER_PREFIX (and, if its test-data
+      # mount differs, CPU_TEST_DATA_PATH) repository variables; by default they share the GPU runners.
+      cpu-runner: ${{ vars.CPU_RUNNER_PREFIX || (startsWith(needs.pre-flight.outputs.runner_prefix, 'ephe-v2-') && format('{0}-a{1}', needs.pre-flight.outputs.runner_prefix, github.run_attempt) || needs.pre-flight.outputs.runner_prefix) }}
+      cpu-test-data-path: ${{ vars.CPU_TEST_DATA_PATH }}
+      container-image: ${{ needs.cicd-test-container-build.outputs.image }}
+
+  cicd-main-speech:
+    needs: [pre-flight, configure, cicd-test-container-build]
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: read
+    uses: $/.github/workflows/cicd-main-speech.yml
+    if: |
+      (
+        needs.configure.outputs.test_to_run != '[]'
+        && (
+          contains(fromJson(needs.configure.outputs.components_to_run), 'speech')
+        )
+      )
+      && (
+        success()
+        || (
+          needs.cicd-wait-in-queue.result == 'skipped'
+          && needs.pre-flight.outputs.is_ci_workload == 'true'
+        )
+      )
+      && !cancelled()
+    with:
+      test_to_run: ${{ needs.configure.outputs.test_to_run }}
+      runner: ${{ startsWith(needs.pre-flight.outputs.runner_prefix, 'ephe-v2-') && format('{0}-a{1}', needs.pre-flight.outputs.runner_prefix, github.run_attempt) || needs.pre-flight.outputs.runner_prefix }}
+      cpu-runner: ${{ vars.CPU_RUNNER_PREFIX || (startsWith(needs.pre-flight.outputs.runner_prefix, 'ephe-v2-') && format('{0}-a{1}', needs.pre-flight.outputs.runner_prefix, github.run_attempt) || needs.pre-flight.outputs.runner_prefix) }}
+      cpu-test-data-path: ${{ vars.CPU_TEST_DATA_PATH }}
+      run_nightly: ${{ needs.configure.outputs.run_nightly }}
+      container-image: ${{ needs.cicd-test-container-build.outputs.image }}
+
+  Nemo_CICD_Test:
+    needs:
+      - configure
+      - cicd-test-container-build
+      - cicd-import-tests
+      - L0_Setup_Test_Data_And_Models
+      - cicd-main-unit-tests
+      - cicd-main-speech
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Get workflow result
+        id: result
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          # Fetch one complete snapshot with small pages. A failed later page must
+          # discard the partial snapshot, so retry the entire retrieval at most twice.
+          for ATTEMPT in 1 2 3; do
+            if COUNTS=$(gh api --paginate \
+              "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/jobs?per_page=20&filter=latest" \
+              --jq '.jobs | [length,
+                ([.[] | select(.conclusion == "failure")] | length),
+                ([.[] | select(.conclusion == "cancelled")] | length)] | @tsv'); then
+              break
+            fi
+            if [[ "$ATTEMPT" -eq 3 ]]; then
+              echo "::error::Unable to retrieve workflow jobs after 3 attempts."
+              exit 1
+            fi
+            echo "::warning::Job retrieval failed; retrying ($ATTEMPT/3)."
+            sleep "$((ATTEMPT * 2))"
+          done
+
+          # gh applies the query to each page. Validate and sum only after every
+          # page was retrieved successfully; empty or invalid data must fail closed.
+          NUM_JOBS=0
+          NUM_FAILED=0
+          NUM_CANCELLED=0
+          while IFS= read -r PAGE_COUNTS; do
+            if ! [[ "$PAGE_COUNTS" =~ ^[0-9]+$'\t'[0-9]+$'\t'[0-9]+$ ]]; then
+              echo "::error::Invalid workflow job counts."
+              exit 1
+            fi
+            IFS=$'\t' read -r PAGE_JOBS PAGE_FAILED PAGE_CANCELLED <<< "$PAGE_COUNTS"
+            NUM_JOBS=$((NUM_JOBS + PAGE_JOBS))
+            NUM_FAILED=$((NUM_FAILED + PAGE_FAILED))
+            NUM_CANCELLED=$((NUM_CANCELLED + PAGE_CANCELLED))
+          done <<< "$COUNTS"
+          if [[ "$NUM_JOBS" -eq 0 ]]; then
+            echo "::error::No workflow jobs were returned."
+            exit 1
+          fi
+
+          if [[ $NUM_FAILED -eq 0 && $NUM_CANCELLED -eq 0 ]]; then
+            RESULT="success"
+          elif [[ $NUM_CANCELLED -gt 0 ]]; then
+            RESULT="cancelled"
+          else
+            RESULT="failure"
+          fi
+
+          # Output the final status
+          echo "code=$RESULT" | tee -a $GITHUB_OUTPUT
+
+      - name: Pipeline successful, add PR comment
+        if: |
+          steps.result.outputs.code == 'success'
+          && github.event_name == 'push'
+          && startsWith(github.ref, 'refs/heads/pull-request/')
+          && env.SLACK_WEBHOOK != ''
+        env:
+          SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PR_NUMBER="${GITHUB_REF#refs/heads/pull-request/}"
+          PR_AUTHOR=$(gh pr view "$PR_NUMBER" --repo "$REPOSITORY" --json author -q '.author.login')
+          gh pr comment "$PR_NUMBER" --repo "$REPOSITORY" --body "[🤖]: Hi @${PR_AUTHOR} 👋,
+
+          We wanted to let you know that a [CICD pipeline](https://github.com/${REPOSITORY}/actions/runs/${RUN_ID}) for this PR just finished successfully.
+
+          So it might be time to merge this PR or get some approvals."
+
+      - name: Exit
+        if: ${{ always() }}
+        env:
+          RESULT: ${{ steps.result.outputs.code }}
+        run: |
+          if [[ "${RESULT:-}" == "success" ]]; then
+            exit 0
+          else
+            exit 1
+          fi
+
+  Coverage:
+    runs-on: ubuntu-latest
+    needs: [configure, Nemo_CICD_Test]
+    if: |
+      needs.configure.outputs.test_to_run != '[]'
+      && needs.configure.outputs.components_to_run != '[]'
+      && (
+        success()
+        || needs.Nemo_CICD_Test.result == 'success'
+      )
+      && !cancelled()
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        flag: [unit-test, e2e]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Download coverage reports of current branch
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: coverage-${{ matrix.flag }}-*
+
+      - name: Get total coverage of current branch
+        shell: bash -x -e -u -o pipefail {0}
+        if: always()
+        run: |
+          pip install coverage
+
+          ls -al .
+          ls -al coverage-*/
+          coverage combine --keep $(ls coverage-*/.coverage)
+          coverage report -i
+          rm -rf coverage-*
+          ls -al
+
+      - name: Upload coverage reports to Codecov
+        uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          verbose: true
+          flags: ${{ matrix.flag }}
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: coverage-${{ matrix.flag }}-aggregated
+          path: |
+            .coverage
+          include-hidden-files: true
+
+  notify-nightly-failure:
+    name: Notify scheduled CI failure
+    runs-on: ubuntu-latest
+    environment: main
+    needs:
+      - ephemeral-runner-routing
+      - pre-flight
+      - configure
+      - code-linting
+      - cicd-wait-in-queue
+      - cicd-test-container-build
+      - cicd-import-tests
+      - L0_Setup_Test_Data_And_Models
+      - cicd-main-unit-tests
+      - cicd-main-speech
+      - Nemo_CICD_Test
+      - Coverage
+    permissions: {}
+    # Do not depend on setup outputs: failures there skip downstream jobs.
+    if: >-
+      ${{ always() && !cancelled() && failure() &&
+          github.repository == 'NVIDIA-NeMo/Speech' &&
+          github.event_name == 'schedule' &&
+          github.ref_name == github.event.repository.default_branch }}
+    steps:
+      - name: Notify CI alerts channel
+        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/notify-ci-failure@631c404d00a9e60afc591cd071d35d2e18f82fc6
+        with:
+          needs-json: ${{ toJSON(needs) }}
+          webhook: ${{ secrets.SLACK_WEBHOOK }}

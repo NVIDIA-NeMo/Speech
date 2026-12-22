@@ -1,0 +1,7 @@
+# Keep CI and dependency ownership separate from approving-review eligibility.
+.github/ @ko3n1g @chtruong814 @kajalj22 @balasaajay
+docker/ @ko3n1g @chtruong814 @kajalj22 @balasaajay
+requirements/ @ko3n1g @chtruong814 @kajalj22 @balasaajay
+pyproject.toml @ko3n1g @chtruong814 @kajalj22 @balasaajay
+setup.py @ko3n1g @chtruong814 @kajalj22 @balasaajay
+uv.lock @ko3n1g @chtruong814 @kajalj22 @balasaajay

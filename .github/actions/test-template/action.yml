@@ -1,0 +1,289 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+name: "Test Template"
+description: "Template for running NeMo tests in a containerized environment"
+
+inputs:
+  runner:
+    description: "Runner to use for test"
+    required: true
+  timeout:
+    description: "Max runtime of test in minutes"
+    required: false
+    default: "10"
+  script:
+    description: "Test script to execute"
+    required: true
+  after_script:
+    description: "Script to run after main test"
+    required: false
+    default: ":"
+  is_optional:
+    description: "Failure will cancel all other tests if set to true"
+    required: false
+    default: "false"
+  is_unit_test:
+    description: "Upload coverage as unit test"
+    required: false
+    default: "false"
+  tests_to_run:
+    description: "Tests to run"
+    required: false
+    default: '["all"]'
+  image:
+    description: "Full image URL with tag (e.g., 766267172432.dkr.ecr.us-east-1.amazonaws.com/nemo-speech:nemo_container-12345)"
+    required: true
+  test-data-path:
+    description: "Host path to mount as /home/TestData inside the container"
+    required: false
+    default: /mnt/datadrive/TestData
+  cpu-only:
+    description: "Run tests on CPU only"
+    required: false
+    default: "false"
+  test_dir:
+    description: "Directory under tests/ containing the test scripts"
+    required: false
+    default: "functional_tests"
+  download-artifact-name:
+    description: "Optional workflow artifact to place in the test checkout"
+    required: false
+    default: ""
+  download-artifact-path:
+    description: "Destination path relative to the test checkout"
+    required: false
+    default: ".ci-artifacts"
+runs:
+  using: "composite"
+  steps:
+    - name: Noop
+      shell: bash
+      run: |
+        chmod -R u+rwX ${{ github.run_id }}
+        echo "noop"
+
+    - name: Docker system cleanup
+      shell: bash
+      run: |
+        docker system prune -af --filter "until=24h" --filter "label!=nemo.pr_number=${{ github.event.pull_request.number || 0 }}" --force || true
+
+    - name: Docker pull image
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+      run: |
+        docker pull "$IMAGE"
+
+    - name: Clean repos
+      shell: bash
+      run: |
+
+    - name: Create UUID
+      id: uuid
+      shell: bash
+      run: |
+        echo "id=$(uuidgen)" >> "$GITHUB_OUTPUT"
+
+    - name: Checkout NeMo
+      uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      env:
+        DIR: ${{ github.run_id }}
+      with:
+        path: ${{ github.run_id }}/${{steps.uuid.outputs.id }}/NeMo
+        persist-credentials: false
+
+    - name: Download input artifact
+      if: ${{ inputs.download-artifact-name != '' }}
+      uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+      with:
+        name: ${{ inputs.download-artifact-name }}
+        path: >-
+          ${{ github.run_id }}/${{ steps.uuid.outputs.id }}/NeMo/${{ inputs.download-artifact-path }}
+
+    - name: Start container
+      shell: bash
+      env:
+        DIR: ${{ github.run_id }}
+        TEST_RUNNER: ${{ inputs.runner }}
+        CPU_ONLY: ${{ inputs.cpu-only }}
+        WORKDIR_ID: ${{ steps.uuid.outputs.id }}
+        TEST_DATA_PATH: ${{ inputs.test-data-path }}
+        IMAGE: ${{ inputs.image }}
+        TIMEOUT_MINUTES: ${{ inputs.timeout }}
+      run: |
+        [[ "$TIMEOUT_MINUTES" =~ ^[0-9]+$ ]] || { echo "::error::timeout must be an integer"; exit 1; }
+        mkdir -p $DIR
+
+        # Map of runner names to GPU device configurations
+        declare -A GPU_CONFIGS=(
+          ["myVm-01"]="0,1"
+          ["myVm-02"]="2,3"
+          ["myVm-03"]="4,5"
+          ["myVm-04"]="6,7"
+        )
+
+        ARG=("")
+        if [[ "$CPU_ONLY" == "false" ]]; then
+          ARG=("--runtime=nvidia --gpus all")
+        fi
+
+        TEST_RUNNER_Q=$(printf %q "$TEST_RUNNER")
+        WORKDIR_ID_Q=$(printf %q "$WORKDIR_ID")
+        TEST_DATA_PATH_Q=$(printf %q "$TEST_DATA_PATH")
+        IMAGE_Q=$(printf %q "$IMAGE")
+
+        cmd=$(cat <<RUN_TEST_EOF
+        #!/bin/bash
+        docker container rm -f nemo_container_${{ github.run_id }}_${TEST_RUNNER_Q} || true
+        docker run \
+          --rm \
+          -d \
+          --name nemo_container_${{ github.run_id }}_${TEST_RUNNER_Q} ${ARG[@]} \
+          --shm-size=64g \
+          --env HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-0}" \
+          --env HF_DATASETS_OFFLINE="${HF_DATASETS_OFFLINE:-0}" \
+          --env TRANSFORMERS_OFFLINE="${TRANSFORMERS_OFFLINE:-0}" \
+          --env NEMO_HOME="/home/TestData/nemo_home" \
+          --env HYDRA_FULL_ERROR=1 \
+          --env HF_HOME=/home/TestData/HF_HOME \
+          --env RUN_ID=${{ github.run_id }} \
+          --env CI_EVENT_NAME=${{ github.event_name }} \
+          --volume $(pwd)/${{ github.run_id }}/${WORKDIR_ID_Q}/NeMo:/workspace \
+          --volume ${TEST_DATA_PATH_Q}:/home/TestData ${IMAGE_Q} \
+          bash -c "sleep $(( ${TIMEOUT_MINUTES} * 60 + 60 ))"
+        RUN_TEST_EOF
+        )
+
+        echo "$cmd" | tee "$DIR/retry_job.sh"
+        bash $DIR/retry_job.sh
+
+    - name: Create run-script
+      id: create
+      env:
+        DIR: ${{ github.run_id }}
+        IS_UNIT_TEST: ${{ inputs.is_unit_test }}
+        TEST_RUNNER: ${{ inputs.runner }}
+        TEST_DIR: ${{ inputs.test_dir }}
+        TEST_SCRIPT: ${{ inputs.script }}
+        TIMEOUT_MINUTES: ${{ inputs.timeout }}
+      shell: bash
+      run: |
+        [[ "$TIMEOUT_MINUTES" =~ ^[0-9]+$ ]] || { echo "::error::timeout must be an integer"; exit 1; }
+        COVERAGE_PREFIX=$([[ "$IS_UNIT_TEST" == "true" ]] && echo "unit-test" || echo "e2e")
+        echo "coverage-prefix=$COVERAGE_PREFIX" | tee -a "$GITHUB_OUTPUT"
+
+        mkdir -p $DIR
+        rm $DIR/.coverage || true
+        rm $DIR/err.log || true
+
+        TEST_RUNNER_Q=$(printf %q "$TEST_RUNNER")
+        TEST_DIR_Q=$(printf %q "$TEST_DIR" | sed -e "s/'/'\\\\''/g")
+        TEST_SCRIPT_Q=$(printf %q "$TEST_SCRIPT" | sed -e "s/'/'\\\\''/g")
+
+        cmd=$(cat <<RUN_TEST_EOF
+        #!/bin/bash
+
+        (
+          set -e
+
+          docker exec -t nemo_container_${{ github.run_id }}_${TEST_RUNNER_Q} bash -c '\
+            bash tests/${TEST_DIR_Q}/${TEST_SCRIPT_Q}.sh && \
+            echo "Finished successfully." || echo "Did not finish."'
+        ) 2>&1 | tee $DIR/err.log
+
+        RUN_TEST_EOF
+        )
+
+        echo "timeout_in_seconds=$(( ${TIMEOUT_MINUTES} * 60 ))" | tee -a "$GITHUB_OUTPUT"
+        echo "$cmd" | tee "$DIR/job.sh"
+
+    - name: Run main script
+      uses: nick-fields/retry@ce71cc2ab81d554ebbe88c79ab5975992d79ba08 # v3
+      with:
+        timeout_seconds: ${{ steps.create.outputs.timeout_in_seconds }}
+        # Do not retry timeouts: a hung test would rerun in full and burn three job timeouts. pytest-timeout
+        # (see `[tool.pytest.ini_options]`) fails individual hung tests long before the job timeout.
+        max_attempts: 1
+        shell: bash
+        retry_on: timeout
+        command: /bin/bash ${{ github.run_id }}/job.sh
+        on_retry_command: /bin/bash ${{ github.run_id }}/retry_job.sh
+
+    - name: Check result
+      id: check
+      shell: bash
+      env:
+        DIR: ${{ github.run_id }}
+        TEST_RUNNER: ${{ inputs.runner }}
+        COVERAGE_PREFIX: ${{ steps.create.outputs.coverage-prefix }}
+        IS_OPTIONAL: ${{ inputs.is_optional }}
+      run: |
+        cat $DIR/err.log
+
+        log=$(tail -c 2000 $DIR/err.log |  base64 -w 0)
+        echo "log=$log" >> "$GITHUB_OUTPUT"
+
+        potential_infra_failure=$(cat $DIR/err.log | grep -Eqiw "device" && echo true || echo false)
+        echo "potential_infra_failure=$potential_infra_failure" >> "$GITHUB_OUTPUT"
+
+        docker exec "nemo_container_${{ github.run_id }}_${TEST_RUNNER}" coverage combine
+        docker exec "nemo_container_${{ github.run_id }}_${TEST_RUNNER}" coverage xml
+        docker cp "nemo_container_${{ github.run_id }}_${TEST_RUNNER}:/workspace/.coverage" $DIR/.coverage
+        docker cp "nemo_container_${{ github.run_id }}_${TEST_RUNNER}:/workspace/coverage.xml" $DIR/coverage.xml
+
+        coverage_report=coverage-"${COVERAGE_PREFIX}"-${{ github.run_id }}-$(python3 -c "import uuid; print(uuid.uuid4())")
+        echo "coverage_report=$coverage_report" >> "$GITHUB_OUTPUT"
+
+        IS_SUCCESS=$(tail -n 1 $DIR/err.log | grep -q "Finished successfully." && echo "true" || echo "false")
+
+        if [[ "$IS_SUCCESS" == "false" && "$IS_OPTIONAL" == "true" ]]; then
+          echo "::warning:: Test failed, but displayed as successful because it is marked as optional."
+          IS_SUCCESS=true
+        fi
+
+        if [[ "$IS_SUCCESS" == "false" ]]; then
+          echo Test did not finish successfully.
+          exit 1
+        fi
+
+        exit $EXIT_CODE
+
+    - name: Test coverage
+      shell: bash -x -e -u -o pipefail {0}
+      env:
+        TEST_RUNNER: ${{ inputs.runner }}
+      run: |
+        docker exec -t "nemo_container_${{ github.run_id }}_${TEST_RUNNER}" coverage report -i
+
+    - name: Upload artifacts
+      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+      if: ${{ steps.check.outputs.coverage_report != 'none' }}
+      with:
+        name: ${{ steps.check.outputs.coverage_report }}
+        path: |
+          ${{ github.run_id }}/coverage.xml
+          ${{ github.run_id }}/.coverage
+        include-hidden-files: true
+
+    - name: Container shutdown
+      if: always()
+      shell: bash
+      env:
+        TEST_RUNNER: ${{ inputs.runner }}
+        WORKDIR_ID: ${{ steps.uuid.outputs.id }}
+      run: |
+        docker exec "nemo_container_${{ github.run_id }}_${TEST_RUNNER}" bash -c "chown -R $(id -u):$(id -g) /workspace"
+        rm -rf "$(pwd)/${{ github.run_id }}/${WORKDIR_ID}" || true
+        docker container rm -f "nemo_container_${{ github.run_id }}_${TEST_RUNNER}" || true

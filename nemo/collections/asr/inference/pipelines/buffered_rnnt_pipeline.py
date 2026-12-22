@@ -1,0 +1,712 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from __future__ import annotations
+
+import math
+from typing import TYPE_CHECKING
+
+import numpy as np
+import torch
+from omegaconf import DictConfig
+from torch import Tensor
+
+from nemo.collections.asr.inference.model_wrappers.rnnt_inference_wrapper import RNNTInferenceWrapper
+from nemo.collections.asr.inference.pipelines.base_pipeline import BasePipeline
+from nemo.collections.asr.inference.streaming.decoders.greedy.greedy_rnnt_decoder import ClippedRNNTGreedyDecoder
+from nemo.collections.asr.inference.streaming.endpointing.greedy.greedy_rnnt_endpointing import RNNTGreedyEndpointing
+from nemo.collections.asr.inference.streaming.framing.multi_stream import ContinuousBatchedFrameStreamer
+from nemo.collections.asr.inference.streaming.framing.request import Frame
+from nemo.collections.asr.inference.streaming.framing.request_options import ASRRequestOptions
+from nemo.collections.asr.inference.streaming.state.rnnt_state import RNNTStreamingState
+from nemo.collections.asr.inference.utils.enums import PaddingMode
+from nemo.collections.asr.inference.utils.pipeline_utils import (
+    adjust_vad_segments,
+    check_existance_of_required_attributes,
+    drop_trailing_features,
+    get_confidence_utils,
+    normalize_features,
+    update_punctuation_and_language_tokens_timestamps,
+)
+from nemo.collections.asr.parts.utils.rnnt_utils import Hypothesis as NemoHypothesis
+from nemo.collections.asr.parts.utils.rnnt_utils import batched_hyps_to_hypotheses
+from nemo.utils import logging
+
+if TYPE_CHECKING:
+    from nemo.collections.asr.inference.itn.inverse_normalizer import AlignmentPreservingInverseNormalizer
+    from nemo.collections.asr.inference.nmt.llm_translator import LLMTranslator
+
+
+class BufferedRNNTPipeline(BasePipeline):
+    """Buffered RNN-T/TDT pipeline."""
+
+    def __init__(
+        self,
+        cfg: DictConfig,
+        asr_model: RNNTInferenceWrapper,
+        itn_model: AlignmentPreservingInverseNormalizer | None = None,
+        nmt_model: LLMTranslator | None = None,
+    ):
+        """
+        Initialize the BufferedRNNTPipeline.
+        Args:
+            cfg: (DictConfig) Configuration parameters.
+            asr_model: (RNNTInferenceWrapper) ASR model.
+            itn_model: (AlignmentPreservingInverseNormalizer | None) Inverse Text Normalization model.
+            nmt_model: (LLMTranslator | None) LLM based translation model.
+        """
+
+        self.copy_asr_model_attributes(asr_model)
+        self.init_prompt_support()
+        self.init_parameters(cfg)
+        self.init_bufferer_for_buffered_streaming()
+        self.conf_func, self.confidence_aggregator = get_confidence_utils(cfg.confidence)
+        self.init_endpointer()
+        self.init_greedy_rnnt_decoder()
+        self.init_bpe_decoder()
+        self.init_decoding_computer()
+        self.init_text_processor(cfg, itn_model)
+        self.init_nmt_model(nmt_model)
+        super().__init__()
+
+    def init_parameters(self, cfg: DictConfig) -> None:
+        """
+        Initialize the configuration parameters.
+        Args:
+            cfg: (DictConfig) Configuration parameters.
+        """
+        self.asr_output_granularity = cfg.asr_output_granularity
+        self.sample_rate = cfg.streaming.sample_rate
+        self.stateful = cfg.streaming.stateful
+        self.stateless = not self.stateful
+        self.batch_size = cfg.streaming.batch_size
+
+        self.chunk_size = cfg.streaming.chunk_size
+        self.left_padding_size = cfg.streaming.left_padding_size
+        self.right_padding_size = cfg.streaming.right_padding_size
+        self.buffer_size_in_secs = self.chunk_size + self.left_padding_size + self.right_padding_size
+        self.expected_feature_buffer_len = int(self.buffer_size_in_secs / self.window_stride)
+
+        self.mid_delay = math.ceil((self.chunk_size + self.right_padding_size) / self.model_stride_in_secs)
+        self.tokens_per_frame_float = self.chunk_size / self.model_stride_in_secs
+        self.tokens_per_left_padding_float = self.left_padding_size / self.model_stride_in_secs
+        self.tokens_per_right_padding_float = self.right_padding_size / self.model_stride_in_secs
+        self.tokens_per_frame = math.ceil(self.tokens_per_frame_float)
+        self.tokens_per_left_padding = math.ceil(self.tokens_per_left_padding_float)
+        self.tokens_per_right_padding = math.ceil(self.tokens_per_right_padding_float)
+
+        if self.stateful:
+            self.initial_delay = self.right_padding_size / self.model_stride_in_secs
+        else:
+            self.initial_delay = (self.left_padding_size + self.right_padding_size) / self.model_stride_in_secs
+
+        if self.stateful and (
+            abs(self.tokens_per_frame_float - self.tokens_per_frame) > 1e-5
+            or abs(self.tokens_per_left_padding_float - self.tokens_per_left_padding) > 1e-5
+            or abs(self.tokens_per_right_padding_float - self.tokens_per_right_padding) > 1e-5
+        ):
+            self.tokens_per_frame_float = self.tokens_per_frame
+            self.tokens_per_left_padding_float = self.tokens_per_left_padding
+            self.left_padding_size = self.tokens_per_left_padding * self.model_stride_in_secs
+            self.chunk_size = self.tokens_per_frame * self.model_stride_in_secs
+            self.right_padding_size = self.tokens_per_right_padding * self.model_stride_in_secs
+            self.buffer_size_in_secs = self.chunk_size + self.left_padding_size + self.right_padding_size
+
+        self.flush_size_in_secs = cfg.streaming.get("flush_size_in_secs", 0.0)  # 0.0 disables
+        self.padding_mode = PaddingMode.from_str(cfg.streaming.padding_mode)
+        self.right_padding = self.padding_mode is PaddingMode.RIGHT
+        self.stop_history_eou_in_milliseconds = cfg.endpointing.stop_history_eou
+        self.residue_tokens_at_end = cfg.endpointing.residue_tokens_at_end
+        self.word_boundary_tolerance = cfg.streaming.word_boundary_tolerance
+        self.return_tail_result = cfg.return_tail_result
+        # Language used to select the prompt for prompt-conditioned models; None selects "auto".
+        self.default_language_code = cfg.get('lang', None)
+        self.tokens_to_move = self.punctuation_ids.union(self.language_token_ids)
+
+        self.zero_encoded = self.init_zero_enc() if self.right_padding else None
+
+    def init_endpointer(self) -> None:
+        """Initialize the endpointer."""
+        check_existance_of_required_attributes(
+            self,
+            [
+                'stateful',
+                'chunk_size',
+                'right_padding_size',
+                'buffer_size_in_secs',
+                'vocabulary',
+                'model_stride_in_milliseconds',
+                'stop_history_eou_in_milliseconds',
+                'residue_tokens_at_end',
+            ],
+        )
+
+        if self.stateful:
+            effective_buffer_size_in_secs = self.chunk_size + self.right_padding_size
+        else:
+            effective_buffer_size_in_secs = self.buffer_size_in_secs
+
+        self.endpointer = RNNTGreedyEndpointing(
+            vocabulary=self.vocabulary,
+            ms_per_timestep=self.model_stride_in_milliseconds,
+            effective_buffer_size_in_secs=effective_buffer_size_in_secs,
+            stop_history_eou=self.stop_history_eou_in_milliseconds,
+            residue_tokens_at_end=self.residue_tokens_at_end,
+        )
+
+    def init_greedy_rnnt_decoder(self) -> None:
+        """Initialize the greedy RNNT decoder."""
+        check_existance_of_required_attributes(self, ['vocabulary', 'conf_func', 'endpointer', 'tokens_per_frame'])
+        self.greedy_rnnt_decoder = ClippedRNNTGreedyDecoder(
+            vocabulary=self.vocabulary,
+            conf_func=self.conf_func,
+            endpointer=self.endpointer,
+            tokens_per_frame=self.tokens_per_frame,
+        )
+
+    def init_decoding_computer(self) -> None:
+        """Initialize the decoding computer."""
+        check_existance_of_required_attributes(self, ['stateful', 'asr_model'])
+        self.decoding_computer = None
+        if self.stateful:
+            self.decoding_computer = self.asr_model.asr_model.decoding.decoding.decoding_computer
+
+    def init_zero_enc(self) -> Tensor:
+        """
+        Initialize the encoder output for the zero buffer.
+        Returns:
+            (Tensor) Encoder output for the zero buffer.
+        """
+        check_existance_of_required_attributes(
+            self, ['buffer_size_in_secs', 'sample_rate', 'device', 'expected_feature_buffer_len']
+        )
+        buffer_size_in_samples = int(self.buffer_size_in_secs * self.sample_rate)
+        zero_buffer = torch.zeros(1, buffer_size_in_samples, device=self.device)
+        zero_features, zero_features_len = self.preprocess(
+            buffers=zero_buffer,
+            buffer_lens=torch.tensor([zero_buffer.shape[1]], device=self.device),
+            expected_feature_buffer_len=self.expected_feature_buffer_len,
+        )
+
+        if self.prompt_enabled:
+            # This region is sliced out before decoding, so the language choice doesn't matter; any
+            # index the model defines will do.
+            default_prompt_idx = next(iter(self._prompt_config['prompt_dict'].values()))
+            prompt_indices = torch.tensor([default_prompt_idx], device=self.device, dtype=torch.long)
+
+            zero_encoded, _ = self.asr_model.encode_with_prompts(
+                processed_signal=zero_features,
+                processed_signal_length=zero_features_len,
+                language_prompt_indices=prompt_indices,
+            )
+        else:
+            zero_encoded, _ = self.asr_model.encode(
+                processed_signal=zero_features, processed_signal_length=zero_features_len
+            )
+
+        return zero_encoded[0]
+
+    def create_state(self, options: ASRRequestOptions) -> RNNTStreamingState:
+        """
+        Create new empty state.
+        Args:
+            options: (ASRRequestOptions) Request options for particular stream.
+        Returns:
+            (RNNTStreamingState) New empty state.
+        """
+        state = RNNTStreamingState()
+        state.set_global_offset(-self.initial_delay)
+        new_options = options.fill_defaults(
+            default_enable_itn=self.text_processor.itn_enabled,
+            default_enable_nmt=self.nmt_enabled,
+            default_source_language=self.nmt_model.source_language if self.nmt_enabled else None,
+            default_target_language=self.nmt_model.target_language if self.nmt_enabled else None,
+            default_stop_history_eou=self.stop_history_eou_in_milliseconds,
+            default_asr_output_granularity=self.asr_output_granularity,
+            default_language_code=self.default_language_code if self.prompt_enabled else None,
+        )
+        state.set_options(new_options)
+
+        # Create per-stream prompt index for prompt-enabled models; no language selects "auto".
+        if self.prompt_enabled:
+            prompt_idx = self._resolve_prompt_index(getattr(new_options, "language_code", None))
+            state.set_prompt_index(prompt_idx)
+
+        return state
+
+    def get_sep(self) -> str:
+        """Return the separator for the text processor."""
+        return self.sep
+
+    def preprocess(
+        self, buffers: Tensor, buffer_lens: Tensor, expected_feature_buffer_len: int
+    ) -> tuple[Tensor, Tensor]:
+        """
+        Preprocess the buffered frames and extract features.
+        Args:
+            buffers: (Tensor) Audio buffers.
+            buffer_lens: (Tensor) Lengths of the audio buffers.
+            expected_feature_buffer_len: (int) Expected length of the feature buffers.
+        Returns:
+            (tuple[Tensor, Tensor]) Processed feature buffers and their lengths.
+        """
+        feature_buffers, feature_buffer_lens = self.preprocessor(input_signal=buffers, length=buffer_lens)
+        feature_buffers = drop_trailing_features(feature_buffers, expected_feature_buffer_len)
+        feature_buffers = normalize_features(feature_buffers, feature_buffer_lens)
+        feature_buffer_lens = feature_buffer_lens.clamp(max=feature_buffers.shape[2])
+        return feature_buffers, feature_buffer_lens
+
+    def get_cut_off_range(self, T: int, is_last: bool) -> tuple[int, int]:
+        """
+        Compute the start and end indices to clip.
+        Args:
+            T: (int) Time dimension of the alignment.
+            is_last: (bool) Whether the last frame is reached.
+        Returns:
+            (tuple[int, int]) Start and end indices to clip.
+        """
+        start = max(T - 1 - self.mid_delay, 0)
+        end = T if is_last else min(start + self.tokens_per_frame, T)
+        return start, end
+
+    def encode_raw_signals(
+        self, frames: list[Frame], raw_signals: Tensor, left_paddings: Tensor
+    ) -> tuple[Tensor, Tensor]:
+        """
+        Run Encoder part on the audio buffers.
+        Args:
+            frames: (list[Frame]) Frames to transcribe.
+            raw_signals: (Tensor) Audio buffers, [batch, buffer_size].
+            left_paddings: (Tensor) Left paddings of the audio buffers, [batch].
+        Returns:
+            (tuple[Tensor, Tensor]) Encoded signals and their lengths.
+        """
+
+        raw_signals, buffer_lens = self.align_buffers_for_preprocessing(frames, raw_signals, left_paddings)
+
+        feature_buffers, feature_buffer_lens = self.preprocess(
+            buffers=raw_signals,
+            buffer_lens=buffer_lens,
+            expected_feature_buffer_len=self.expected_feature_buffer_len,
+        )
+
+        # Build prompt indices if prompts are enabled
+        if self.prompt_enabled:
+            requests_states = [self.get_state(f.stream_id) for f in frames]
+            prompt_indices = self._build_prompt_indices(requests_states)
+
+            encoded, encoded_len = self.asr_model.encode_with_prompts(
+                processed_signal=feature_buffers,
+                processed_signal_length=feature_buffer_lens,
+                language_prompt_indices=prompt_indices,
+            )
+        else:
+            encoded, encoded_len = self.asr_model.encode(
+                processed_signal=feature_buffers, processed_signal_length=feature_buffer_lens
+            )
+        encoded = encoded.clone()
+        encoded_len = encoded_len.clone()
+
+        # Roll back the encoded signals to the right
+        if self.right_padding:
+            for i in range(encoded.shape[0]):
+                lpad = left_paddings[i]
+                if lpad > 0:
+                    lpad = int(lpad / self.sample_rate / self.model_stride_in_secs)
+                    encoded[i] = encoded[i].roll(lpad, dims=1)
+                    encoded[i][:, :lpad] = self.zero_encoded[:, :lpad]
+                    encoded_len[i] = torch.clamp(encoded_len[i] + lpad, max=encoded.shape[-1])
+
+        return encoded, encoded_len
+
+    def encode_frames(self, frames: list[Frame]) -> tuple[Tensor, Tensor]:
+        """
+        Encode the frames using the Encoder part of the ASR model.
+        Args:
+            frames: (list[Frame]) Frames to transcribe.
+        Returns:
+            (tuple[Tensor, Tensor]) Encoder output and their lengths.
+        """
+        raw_signals, left_paddings = self.bufferer.update(frames)
+        encs, enc_lens = None, None
+        if len(raw_signals) > 0:
+            encs, enc_lens = self.encode_raw_signals(frames, raw_signals, left_paddings)
+        return encs, enc_lens
+
+    def run_greedy_decoder(
+        self,
+        state: RNNTStreamingState,
+        request: Frame,
+        timesteps: torch.Tensor,
+        tokens: torch.Tensor,
+        start: int,
+        end: int,
+        alignment_length: int,
+        timestamp_offset: int = 0,
+        vad_segments: torch.Tensor = None,
+        confidences: torch.Tensor | None = None,
+    ) -> bool:
+        """
+        Greedy RNN-T decoder.
+        Args:
+            state: (RNNTStreamingState) Current state for the particular stream.
+            request: (Frame) Current request for the particular stream.
+            timesteps: (Tensor) Timesteps.
+            tokens: (Tensor) Tokens.
+            start: (int) Start index.
+            end: (int) End index.
+            alignment_length: (int) Length of the alignment.
+            timestamp_offset: (int) Timestamp offset.
+            vad_segments: (Tensor) VAD segments.
+            confidences: (Tensor | None) Per-token (non-blank) confidence scores aligned with `tokens`.
+        Returns:
+            (bool) Whether EOU is detected.
+        """
+        if self.stateful and vad_segments is not None:
+            vad_segments = adjust_vad_segments(vad_segments, self.left_padding_size)
+
+        clipped_output, tail_output, eou_detected, start_idx, end_idx = self.greedy_rnnt_decoder(
+            global_timesteps=timesteps,
+            tokens=tokens,
+            alignment_length=alignment_length,
+            clip_start=start,
+            clip_end=end,
+            is_last=request.is_last,
+            is_start=request.is_first,
+            return_tail_result=self.return_tail_result,
+            state_start_idx=state.decoder_start_idx,
+            state_end_idx=state.decoder_end_idx,
+            timestamp_offset=timestamp_offset,
+            vad_segments=vad_segments,
+            stop_history_eou=state.options.stop_history_eou,
+            confidences=confidences,
+        )
+        state.update_state(clipped_output, eou_detected)
+        state.update_from_decoder_results(start_idx, end_idx)
+        if self.stateless:
+            # For stateless mode, we need to set the last token, it will be used for filtering duplicate token
+            state.set_last_token(clipped_output["last_token"], clipped_output["last_token_idx"])
+            # For stateless mode, we need to increment the global offset
+            state.increment_global_offset(self.tokens_per_frame_float)
+        state.set_incomplete_segment_tokens(tail_output["tokens"])
+        return eou_detected
+
+    def stateless_transcribe_step(
+        self, requests: list[Frame], encs: Tensor, enc_lens: Tensor, ready_state_ids: set
+    ) -> None:
+        """
+        Stateless transcribe step.
+        Stateless assumes that we don't keep track of partial hypotheses (partial_hypotheses=None).
+        Args:
+            requests: (list[Frame]) List of requests to transcribe.
+            encs: (Tensor) Encoder output.
+            enc_lens: (Tensor) Encoder output lengths.
+            ready_state_ids: (set) Set of ready state IDs.
+        """
+        states = [self.get_state(request.stream_id) for request in requests]
+        best_hyp = self.asr_model.decode(encs, enc_lens, partial_hypotheses=None)
+        # For stateless mode, use zero timestamp offsets since we don't track timestamps
+        ready_states = self.decode_step(best_hyp, requests, states)
+        ready_state_ids.update(ready_states)
+
+    def stateful_transcribe_step(
+        self, requests: list[Frame], encs: Tensor, enc_lens_chunk: Tensor, enc_lens: Tensor, ready_state_ids: set
+    ) -> None:
+        """
+        Stateful transcribe step.
+        Stateful assumes that we keep track of partial hypotheses.
+        Args:
+            requests: (list[Frame]) List of requests to transcribe.
+            encs: (Tensor) Encoder output.
+            enc_lens_chunk: (Tensor) Encoder output lengths for the chunk.
+            enc_lens: (Tensor) Encoder output lengths.
+            ready_state_ids: (set) Set of ready state IDs.
+        """
+        states = [self.get_state(request.stream_id) for request in requests]
+        partial_hypotheses, rnnt_states = [], []
+        all_rnnt_states_are_none = True
+        all_multi_biasing_models_empty = True
+        multi_biasing_ids = np.full([len(states)], fill_value=-1)
+        for i, state in enumerate(states):
+            hyp_state = state.hyp_decoding_state
+            rnnt_states.append(hyp_state)
+            if hyp_state is not None:
+                all_rnnt_states_are_none = False
+            if state.has_biasing_request():
+                if state.options.biasing_cfg.multi_model_id is not None:
+                    all_multi_biasing_models_empty = False
+                    multi_biasing_ids[i] = state.options.biasing_cfg.multi_model_id
+                elif state.options.biasing_cfg.auto_manage_multi_model:
+                    state.options.biasing_cfg.add_to_multi_model(
+                        tokenizer=self.asr_model.tokenizer,
+                        biasing_multi_model=self.decoding_computer.biasing_multi_model,
+                    )
+                    multi_biasing_ids[i] = state.options.biasing_cfg.multi_model_id
+                    all_multi_biasing_models_empty = False
+                else:
+                    logging.warning("Biasing request is not empty, not auto managed and not compiled. Skipping")
+            if hyp_state is not None or state.has_biasing_request():
+                partial_hypotheses.append(
+                    NemoHypothesis(
+                        score=0.0,
+                        y_sequence=torch.zeros([0], dtype=torch.long),
+                        dec_state=hyp_state,
+                        biasing_cfg=state.options.biasing_cfg,
+                    )
+                )
+            else:
+                partial_hypotheses.append(None)
+
+        batched_rnnt_states = None
+        if not all_rnnt_states_are_none:
+            batched_rnnt_states = self.decoding_computer.merge_to_batched_state(rnnt_states)
+
+        if all_multi_biasing_models_empty:
+            multi_biasing_ids = None
+        else:
+            multi_biasing_ids = torch.from_numpy(multi_biasing_ids).to(device=enc_lens_chunk.device)
+
+        encs_dim_last = encs.transpose(1, 2)
+        # decode chunk
+        with torch.inference_mode(), torch.no_grad():
+            best_batched_hyps_chunk, batched_state = self.decoding_computer(
+                encs_dim_last,
+                enc_lens_chunk,
+                batched_rnnt_states,
+                multi_biasing_ids=multi_biasing_ids,
+            )
+        best_hyps = batched_hyps_to_hypotheses(best_batched_hyps_chunk, batch_size=enc_lens.shape[0])
+
+        # save state (after chunk)
+        for state, rnnt_state in zip(states, self.decoding_computer.split_batched_state(batched_state)):
+            state.hyp_decoding_state = rnnt_state
+
+        if self.tokens_per_right_padding > 0:
+            # decode right context
+            _, max_time, feat_dim = encs_dim_last.shape
+            device = encs.device
+            # we are indexing `encs_dim_last` with `shift_indices` to get a tensor where right context is at the start
+            # everything after right context is padded with `0` index (first encoder vector)
+            # padding will be ignored by decoder_computer since we pass the lengths
+            shift_indices = torch.arange(max_time, device=device, dtype=torch.long)[None, :] + enc_lens_chunk[:, None]
+            # pad with zeros everything beyond needed context
+            shift_indices = torch.where(shift_indices < max_time, shift_indices, torch.zeros_like(shift_indices))
+            with torch.inference_mode(), torch.no_grad():
+                best_batched_hyps_rc, _ = self.decoding_computer(
+                    torch.gather(encs_dim_last, dim=1, index=shift_indices[:, :, None].expand(-1, -1, feat_dim)),
+                    enc_lens - enc_lens_chunk,
+                    batched_state,
+                    multi_biasing_ids=multi_biasing_ids,
+                )
+                best_hyps_rc = batched_hyps_to_hypotheses(best_batched_hyps_rc, batch_size=enc_lens.shape[0])
+            # merge right context to chunk hypothesis
+            for hyp, hyp_rc in zip(best_hyps, best_hyps_rc):
+                hyp.merge_(hyp_rc)
+
+        ready_states = self.decode_step(best_hyps, requests, states)
+        for curr_state in states:
+            curr_state.timestamp_offset += self.tokens_per_frame_float
+        ready_state_ids.update(ready_states)
+
+        for request, state in zip(requests, states):
+            # only the first request contains biasing options; biasing options for the stream are stored in state
+            if request.is_last and state.has_biasing_request():
+                if state.options.biasing_cfg.auto_manage_multi_model:
+                    state.options.biasing_cfg.remove_from_multi_model(
+                        biasing_multi_model=self.decoding_computer.biasing_multi_model
+                    )
+
+    def decode_step(self, best_hyp: list, requests: list[Frame], states: list[RNNTStreamingState]) -> set:
+        """
+        Perform greedy RNNT decoding to get the best hypothesis and update the state.
+        If EOU is detected, push the words to the state and cleanup the state.
+        Args:
+            best_hyp: (list) Best hypothesis.
+            requests: (list[Frame]) List of requests to transcribe.
+            states: (list[RNNTStreamingState]) List of states.
+        Returns:
+            (set) Set of ready state IDs.
+        """
+        ready_state_ids = set()
+        for idx, hyp in enumerate(best_hyp):
+            state = states[idx]
+            request = requests[idx]
+            # Perform timestamp based decoding for the hypothesis
+            if self.stateful:
+                alignment_length = self.tokens_per_right_padding + self.tokens_per_frame
+            else:
+                alignment_length = math.ceil(self.expected_feature_buffer_len / self.subsampling_factor)
+
+            if self.stateful:
+                start, end = 0, self.tokens_per_frame
+            else:
+                # For stateless mode
+                if request.is_first and request.is_last:
+                    start, end = 0, alignment_length
+                else:
+                    start, end = self.get_cut_off_range(alignment_length, request.is_last)
+
+            timestamp = hyp.timestamp
+            tokens = hyp.y_sequence
+            timestamp = torch.tensor(timestamp) if isinstance(timestamp, list) else timestamp
+            tokens = torch.tensor(tokens) if isinstance(tokens, list) else tokens
+            timestamp = update_punctuation_and_language_tokens_timestamps(
+                tokens, timestamp, self.tokens_to_move, self.underscore_id
+            )
+            # Per-token non-blank confidence precomputed during RNN-T decoding (aligned with `tokens`).
+            # Populated when greedy or batched-beam preserve_frame_confidence is enabled; otherwise None.
+            confidences = hyp.non_blank_step_confidence_precomputed
+            if confidences is not None:
+                confidences = torch.tensor(confidences, dtype=torch.float32, device=tokens.device)
+            vad_segments = request.vad_segments
+            eou_detected = self.run_greedy_decoder(
+                state=state,
+                request=request,
+                timesteps=timestamp,
+                tokens=tokens,
+                start=start,
+                end=end,
+                alignment_length=alignment_length,
+                timestamp_offset=state.timestamp_offset,
+                vad_segments=vad_segments,
+                confidences=confidences,
+            )
+
+            if eou_detected:
+                self.bpe_decoder.decode_bpe_tokens(state)
+                state.cleanup_after_eou()
+                ready_state_ids.add(request.stream_id)
+        return ready_state_ids
+
+    def shared_transcribe_step_stateful(self, requests: list[Frame], encs: Tensor, enc_lens: Tensor) -> None:
+        """
+        Stateful transcribe step.
+        After detecting EOU, it updates the state and run text processor.
+        If there are multiple streams, it waits until all states are ready to run text processor.
+        Args:
+            requests: (list[Frame]) List of requests to transcribe.
+            encs: (Tensor) Encoder output.
+            enc_lens: (Tensor) Encoder output lengths.
+        """
+        tokens_per_left_padding_tensor = torch.tensor(self.tokens_per_left_padding, device=self.device)
+        tokens_per_frame_tensor = torch.tensor(self.tokens_per_frame, device=self.device)
+        postponed_requests = [(ridx, request.stream_id) for ridx, request in enumerate(requests)]
+        next_postponed_requests = []
+        ready_state_ids = set()
+        while len(postponed_requests) > 0:
+            request_ids_to_process = []
+            for ridx, stream_id in postponed_requests:
+                if stream_id in ready_state_ids:
+                    next_postponed_requests.append((ridx, stream_id))
+                    continue
+                request_ids_to_process.append(ridx)
+            if len(request_ids_to_process) > 0:
+                requests_to_process = [requests[jdx] for jdx in request_ids_to_process]
+                request_is_last = torch.tensor(
+                    [request.is_last for request in requests_to_process], dtype=torch.bool, device=self.device
+                )
+                enc_lens_dec = enc_lens - tokens_per_left_padding_tensor
+                enc_lens_dec_trimmed = torch.where(
+                    request_is_last,
+                    enc_lens_dec,
+                    torch.minimum(enc_lens_dec, tokens_per_frame_tensor.expand_as(enc_lens_dec)),
+                )
+                self.stateful_transcribe_step(
+                    requests_to_process,
+                    encs[request_ids_to_process][:, :, self.tokens_per_left_padding :],
+                    enc_lens_dec_trimmed,
+                    enc_lens_dec,
+                    ready_state_ids,
+                )
+            if len(ready_state_ids) > 0:
+                self.text_processor.process([self.get_state(stream_id) for stream_id in ready_state_ids])
+                ready_state_ids.clear()
+            postponed_requests = next_postponed_requests.copy()
+            next_postponed_requests.clear()
+
+        self.update_partial_transcript(requests, self.tokenizer, self.leading_regex_pattern)
+
+    def shared_transcribe_step(self, requests: list[Frame], encs: Tensor, enc_lens: Tensor) -> None:
+        """
+        Stateless transcribe step.
+        After detecting EOU, it updates the state and run text processor.
+        If there are multiple streams, it waits until all stated are ready to run text processor.
+        Args:
+            requests: (list[Frame]) List of requests to transcribe.
+            encs: (Tensor) Encoder output.
+            enc_lens: (Tensor) Encoder output lengths.
+        """
+        postponed_requests = [(ridx, request.stream_id) for ridx, request in enumerate(requests)]
+        next_postponed_requests = []
+        ready_state_ids = set()
+
+        while len(postponed_requests) > 0:
+
+            request_ids_to_process = []
+            for ridx, stream_id in postponed_requests:
+
+                if stream_id in ready_state_ids:
+                    # Skip if the state is already ready
+                    next_postponed_requests.append((ridx, stream_id))
+                    continue
+
+                request_ids_to_process.append(ridx)
+
+            if len(request_ids_to_process) > 0:
+                requests_to_process = [requests[jdx] for jdx in request_ids_to_process]
+                self.stateless_transcribe_step(
+                    requests_to_process,
+                    encs=encs[request_ids_to_process],
+                    enc_lens=enc_lens[request_ids_to_process],
+                    ready_state_ids=ready_state_ids,
+                )
+
+            if len(ready_state_ids) > 0:
+                self.text_processor.process([self.get_state(stream_id) for stream_id in ready_state_ids])
+                ready_state_ids.clear()
+
+            postponed_requests = next_postponed_requests.copy()
+            next_postponed_requests.clear()
+
+        self.update_partial_transcript(requests, self.tokenizer, self.leading_regex_pattern)
+
+    def transcribe_step_for_frames(self, frames: list[Frame]) -> None:
+        """
+        Transcribe a step for frames.
+        Args:
+            frames: (list[Frame]) List of frames to transcribe.
+        """
+        encs, enc_lens = self.encode_frames(frames)
+        if encs is not None:
+            if self.stateful:
+                self.shared_transcribe_step_stateful(requests=frames, encs=encs, enc_lens=enc_lens)
+            else:
+                self.shared_transcribe_step(requests=frames, encs=encs, enc_lens=enc_lens)
+
+    def get_request_generator(self) -> ContinuousBatchedFrameStreamer:
+        """
+        Initialize the request generator.
+        Returns:
+            (ContinuousBatchedFrameStreamer) Request generator.
+        """
+        request_generator = ContinuousBatchedFrameStreamer(
+            n_frames_per_stream=1,
+            frame_size_in_secs=self.chunk_size,
+            sample_rate=self.sample_rate,
+            batch_size=self.batch_size,
+            pad_last_frame=True,
+            flush_size_in_secs=self.flush_size_in_secs,
+        )
+        return request_generator

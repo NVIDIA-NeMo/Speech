@@ -366,9 +366,28 @@ class TestPackedAttentionKeyWindow:
             packed, key_window=(token_positions - 3, token_positions), key_window_per_token=True
         )
         assert by_token.rel_pos_table_len == 4
-        if torch.cuda.is_available():
-            on_device = (positions.cuda() - 1, positions.cuda() + 2)
-            assert PackedAttentionContext(packed, key_window=on_device).rel_pos_table_len == 3
+        # bounds that cross the token keep only the token itself, as in key_spans(): one row, relative position 0
+        crossed = PackedAttentionContext(packed, key_window=(positions + 1, positions - 1))
+        assert [t.tolist() for t in crossed.key_spans()] == [list(range(8)), list(range(1, 9))]
+        assert crossed.rel_pos_table_len == 1
+        crossed_by_token = PackedAttentionContext(
+            packed, key_window=(token_positions + 1, token_positions - 1), key_window_per_token=True
+        )
+        assert crossed_by_token.rel_pos_table_len == 1
+
+    @pytest.mark.unit
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+    def test_rel_pos_table_len_reads_bounds_on_the_device(self):
+        packed = pack_encoder_output(torch.zeros(3, 5, 1), torch.tensor([5, 0, 3]))
+        positions = torch.arange(5, device="cuda")
+        assert PackedAttentionContext(packed, key_window=(positions - 1, positions + 2)).rel_pos_table_len == 3
+        assert PackedAttentionContext(packed, key_window=(positions + 1, positions - 1)).rel_pos_table_len == 1
+        token_positions = torch.tensor([0, 1, 2, 3, 4, 0, 1, 2], device="cuda")
+        by_token = PackedAttentionContext(
+            packed, key_window=(token_positions - 3, token_positions), key_window_per_token=True
+        )
+        assert by_token.rel_pos_table_len == 4
 
     @pytest.mark.unit
     def test_causal_context_ends_the_keys_at_the_token(self):

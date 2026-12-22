@@ -219,7 +219,7 @@ class PackedAttentionContext:
                 else:
                     positions = torch.arange(self.max_seqlen, device=first_key.device)
                 reach = torch.maximum((positions - first_key).max(), (last_key.to(first_key.device) - positions).max())
-                table_len = min(table_len, int(reach) + 1)
+                table_len = min(table_len, int(reach.clamp(min=0)) + 1)
             self._rel_pos_table_len = table_len
         return self._rel_pos_table_len
 

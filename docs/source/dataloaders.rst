@@ -350,7 +350,7 @@ The PyTorch Lightning ``trainer`` related arguments:
     because Lhotse makes the dataloader infinite, so we'd never go past epoch 0. This approach guarantees
     we will never hang the training because the dataloader in some node has less mini-batches than the others
     in some epochs. The value provided here will be the effective length of each "pseudo-epoch" after which we'll
-    trigger the validation loop.
+    trigger the validation loop. With ``use_stateful_dataloader: true``, the stream continues across pseudo-epochs.
 * ``max_steps`` is the total number of steps we expect to be training for. It is required for the same reason as ``limit_train_batches``; since we'd never go past epoch 0, the training would have never finished.
 
 Some other Lhotse related arguments we support:
@@ -376,15 +376,18 @@ Some other Lhotse related arguments we support:
     When ``batch_duration`` is not set, it acts as a static batch size.
 * ``seed`` sets a random seed for the shuffle buffer.
 
-* ``indexed`` (default ``False``) opts the dataloader into Lhotse's indexed-manifest
+* ``indexed`` (default unset) opts the dataloader into Lhotse's indexed-manifest
   path, giving every adapter O(1) random access and graph-token-based exact restore.
-  Requires ``.idx`` sidecars next to every JSONL/tar file. See
+  Requires ``.idx`` sidecars next to every JSONL/tar file (or under
+  ``indexes_root``), built before training. When unset, it's ``true`` with
+  ``use_stateful_dataloader: true`` and auto-detected per source otherwise. See
   :ref:`indexed-resumable-dataloading` below.
 
 * ``use_stateful_dataloader`` (default ``False``) swaps PyTorch's
   ``DataLoader`` for ``torchdata.stateful_dataloader.StatefulDataLoader`` so
   that per-worker iterator state is captured in checkpoints and restored
-  exactly on resume. Pair with ``indexed: true`` for full O(1) restore.
+  exactly on resume. Every input must be indexed; an unset ``indexed`` means
+  ``true``.
 
 The full and always up-to-date list of supported options can be found in ``LhotseDataLoadingConfig`` class.
 
@@ -404,6 +407,17 @@ is very useful when combining multiple datasets with different properties.
 The dataset class which converts these examples to tensors can partition the mini-batch and apply
 different processing to each group.
 For example, you may want to construct different prompts for the model using metadata in ``tags``.
+
+With ``force_iterable_dataset: true``, a finite blend can repeat selected
+sources. Set ``force_finite: true`` on the parent and ``force_finite: false``
+on each source or group that should repeat. This also works for a group
+with one untarred manifest. A nonempty repeating source keeps the blend
+running after finite siblings end. Use a step limit for training and keep
+all validation sources finite.
+
+For a stateful loader, adding repetition changes the saved iterator
+structure. Start with a fresh loader state if an older version treated
+the same singleton as finite.
 
 How ``tags`` is applied
 ^^^^^^^^^^^^^^^^^^^^^^^
@@ -743,6 +757,29 @@ To enable bucketing, set ``batch_size: null`` and use the following options:
   It needs tokenized examples, so pass a tokenizer with ``pretokenize: true`` (with or without ``prompt_format``);
   an untokenized example raises, and so does a single example above the cap, which ``max_tokens`` filters beforehand.
 
+* ``packing_buffer_size`` (packed sequence sampling only) is the number of candidates in the best-fit pool, 1024 by default.
+  It should be larger than the number of examples in a batch;
+  without bucketing, a warning is logged when the pool limits a batch.
+  Without bucketing, ``packing_buffer_size: 0`` (or less) disables the pool:
+  each batch is filled in reading order and closed before the first example that would exceed
+  ``batch_tokens``, ``batch_output_tokens`` or ``batch_size``.
+  This leaves more of ``batch_tokens`` empty than the best fit
+  unless the budget is much larger than the longest example.
+  Unlike the sampler without ``use_packed_sequence_sampling``, which also batches in order,
+  it counts the sum of lengths and never exceeds a cap.
+  With bucketing, a size of 0 or less raises.
+  A checkpoint resumes with the ``packing_buffer_size`` it was saved with;
+  without bucketing, a warning is logged when the configured one differs.
+
+  .. code-block:: yaml
+
+      use_multimodal_sampling: true
+      use_packed_sequence_sampling: true
+      packing_buffer_size: 0
+      batch_tokens: 60000
+      batch_output_tokens: 30000
+      batch_size: 1000
+
 * (non-oomptimizer-only) ``quadratic_factor`` is a quadratic penalty to equalize the GPU memory usage between buckets of short and long sequence lengths for models with quadratic memory usage. It is only a heuristic and may not be as efficient as using OOMptimizer.
 
 **Joint dataloading of text/audio/multimodal data.** The key strength of this approach is that we can easily combine audio datasets and text datasets,
@@ -968,11 +1005,22 @@ When set at the top level, ``indexed: true`` is propagated by
 top-level flag covers every nested ``input_cfg`` group. You can still override
 it per-source if needed.
 
+With ``use_stateful_dataloader: true``, an unset (or ``null``) ``indexed`` means
+``true`` for every source, including nested ``input_cfg`` groups,
+``multi_config`` sub-configs and ``noise_path``. Without it, an unset ``indexed`` is auto-detected
+per source: a ``lhotse`` ``cuts_path`` uses its ``.idx`` file if one exists, and
+other source types stream.
+
+Build indexes before training with ``python scripts/dataloading/build_indexes.py
+<input_cfg>`` (add ``--indexes-root`` if you train with ``indexes_root``). NeMo
+never builds them at startup: a missing index raises ``MissingIndexError``, which
+lists the missing files.
+
 Per-adapter support
 ^^^^^^^^^^^^^^^^^^^
 
-The following ``input_cfg`` types accept ``indexed: true`` today and require an
-``.idx`` sidecar next to each data file:
+The following ``input_cfg`` types accept ``indexed: true`` today and require a
+pre-built ``.idx`` sidecar next to each data file (or under ``indexes_root``):
 
 * ``nemo`` / ``nemo_tarred`` — JSONL manifest gets ``manifest.json.idx``;
   every audio tar in ``tarred_audio_filepaths`` gets ``shard.tar.idx``.
@@ -1294,13 +1342,43 @@ resume:
   position 0);
 * ``set_epoch`` is a no-op while restored state is pending, so the resumed run
   continues the same epoch instead of starting a new one;
+* later epochs match an uninterrupted run, whether they end naturally or at
+  ``limit_train_batches``;
 * ``num_workers`` and ``world_size`` must match between save and restore (a
   hard requirement of ``StatefulDataLoader``).
 
 Every input, including ``noise_path``, must be indexed; otherwise the dataloader raises an error.
 
+Training resumes at exactly the next batch after the checkpoint. Lightning
+normally reads one batch ahead, so the saved state would already include that
+batch and the resumed run would skip it. To prevent this, when the train
+dataloader is stateful, models run ``training_step`` through a
+``training_step(dataloader_iter)`` adapter, which turns off Lightning's
+prefetch. Models need no changes. ``ModelPT`` models (ASR, TTS, audio) always
+get it; other ``LightningModule`` classes, such as the speechlm2 models, get it
+from ``StatefulTrainStepCallback``, which ``exp_manager`` adds. Side effects:
+
+* ``on_train_batch_start`` gets the previous batch (``None`` at the first step);
+* step timings include data loading;
+* ``self.log`` of an epoch mean before the batch is read (e.g. in
+  ``on_train_batch_start``) needs an explicit ``batch_size``.
+
+Models whose ``training_step`` already takes ``dataloader_iter`` (e.g.
+``SALMAutomodel``) are unchanged.
+
 For the iterator graph contract itself, see Lhotse's
 `indexed manifests guide <https://lhotse.readthedocs.io/en/latest/indexed-manifests.html>`_.
+
+Blends
+^^^^^^
+
+An iterable blend of indexed sources (``input_cfg`` with ``weight`` entries,
+or a weighted ``manifest_filepath`` / ``shar_path`` list) can't use
+``shard_seed: randomized`` when it's read by more than one shard
+(``num_workers > 1`` or more than one rank): each shard would pick sources with
+its own RNG and skew the blend weights. The dataloader raises a ``ValueError``.
+Set an integer ``shard_seed``. It doesn't duplicate data, because each shard
+reads its own slice of every index.
 
 Pre-computing bucket duration bins
 ------------------------------------
@@ -1779,6 +1857,13 @@ optional ``lang``):
     })
     pq.write_table(table, "shard_000.parquet")  # row-group stats kept by default
 
+The ``audio`` column must hold encoded audio bytes (or a struct with a
+``bytes`` field). ``text`` is optional: a missing column or a null value gives
+no transcript. Malformed rows always raise: a missing ``audio`` column, null or
+non-bytes audio, or text that is not a string. Audio that fails to decode
+follows ``fault_tolerant_audio_loading``: ``true`` (default) skips the row with
+a warning, ``false`` raises. Random access by row index always raises.
+
 Once your manifests are written, build the indexed sidecars in one shot::
 
     python scripts/dataloading/build_indexes.py path/to/input_cfg.yaml
@@ -1906,6 +1991,8 @@ The two failure policies are independent and loader-wide:
 * ``fault_tolerant_audio_loading`` defaults to ``true`` and drops examples whose
   audio cannot be read, fetched, or decoded so training can continue past a
   small number of corrupt files. Set it to ``false`` for fail-fast diagnostics.
+  It also covers Parquet audio that fails to decode; malformed Parquet rows
+  always raise.
 
 For example, strict manifest/tar alignment with fault-tolerant audio loading is
 the default. To tolerate filtered JSONL manifests while still failing on a bad

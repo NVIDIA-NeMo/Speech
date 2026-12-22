@@ -98,6 +98,8 @@ Numba, DALI, or another library must be marked by hand. For a test parametrized 
 
 A bug fix comes with a test that fails without the fix, and a behavior change with tests for the new behavior and its edge cases.
 
+Changes confined to `.github/workflows/` do not require committed regression tests. Validate workflow syntax, run targeted command checks where practical, and record the results in the PR description. Missing committed tests alone is not a blocking finding for these changes.
+
 - Prioritize reusing existing tests to cover a bug fix. If only necessary, create new tests.
 - Put the test in the directory that mirrors the source (``tests/collections/<collection>/``), and do not repeat tests that another
   file of the same module already has. Use ``pytest.mark.parametrize`` for variants of one test.
@@ -106,7 +108,10 @@ A bug fix comes with a test that fails without the fix, and a behavior change wi
 - Build the object under test through its constructor (with a small stub for heavy dependencies) rather than with ``object.__new__`` and
   hand-set attributes, and make fakes behave like the real class, so that the test fails for the reason you test.
 - Name a test after the behavior it checks, not after the bug that was fixed, and keep PR numbers out of names and docstrings.
-- Use the shared fixtures (for example ``test_data_dir``) instead of building paths by hand.
+- Request the session fixture ``test_data_dir`` in any test or fixture that reads the shared test archive.
+  Pytest prepares the archive on first use. Collection and tests with synthetic inputs can run without it.
+  To use an existing ``tests/.data/test_data.tar.gz`` offline, pass ``--use_local_test_data``.
+  Mark tests that download pretrained models with ``@pytest.mark.with_downloads`` so pytest can skip them before setup.
 
 ## Running the Github CI
 
@@ -237,9 +242,7 @@ review service. Use `/review mode=strict` for an exhaustive, maximally strict
 review, or add `model=claude` to select a
 Claude reviewer instead of the default Codex reviewer. `/review help` lists
 all options. The retired `/claude review` and `/claude strict-review` commands
-only reply with migration instructions when posted as an exact command by an
-owner, member, or collaborator. Quoted mentions, other commenters, and bots
-do not trigger a notice. These commands never run or automatically request a review.
+do nothing.
 
 The repository policy lives in `.claude/skills/nemo-speech-pr-review/SKILL.md`. The review service
 must load this rubric from protected `main`, not the pull-request branch.

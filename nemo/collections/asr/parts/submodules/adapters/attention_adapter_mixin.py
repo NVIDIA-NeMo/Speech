@@ -79,7 +79,9 @@ class AttentionAdapterModuleMixin(adapter_mixins.AdapterModuleMixin):
                 `att_mask`: Optional, Attention mask
                 `pos_emb`: Optional, Positional Embedding for Relative Positional Encoding.
                 `attention_context`: Optional, the `PackedAttentionContext` of token-flat `x` `(T_total, D)`,
-                which a Conformer attention adapter then attends within the utterance boundaries.
+                which a Conformer or Transformer attention adapter then attends within the utterance boundaries.
+                `causal`: Optional, whether a Transformer attention adapter over token-flat `x` attends causally,
+                as the causal mask of the padded forward makes it.
                 The output tensor of the calling module is the input to the first adapter, whose output
                 is then chained to the next adapter until all adapters are consumed.
             adapter_module: The adapter module that is currently required to perform the forward pass.
@@ -127,7 +129,9 @@ class AttentionAdapterModuleMixin(adapter_mixins.AdapterModuleMixin):
                 raise ValueError(f"Unsupported value of self_attention_model , provided {self.self_attention_model}!")
 
         elif isinstance(adapter_module, transformer_mha.MultiHeadAttention) and loc == 'mha':
-            x = dict(queries=x, keys=x, values=x, attention_mask=att_mask)
+            if input.get('causal', False):
+                packed['causal'] = True
+            x = dict(queries=x, keys=x, values=x, attention_mask=att_mask, **packed)
             output = adapter_strategy(x, adapter_module, module=self)
 
         else:

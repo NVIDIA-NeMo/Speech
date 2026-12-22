@@ -422,6 +422,9 @@ class _PEETestLLM(torch.nn.Module):
         with torch.no_grad():
             self.model.embed_tokens.weight.zero_()
 
+    def get_input_embeddings(self):
+        return self.model.embed_tokens
+
     def generate(self, **kwargs):
         device = kwargs["inputs_embeds"].device
         return torch.tensor([[11, 12]], dtype=torch.long, device=device)

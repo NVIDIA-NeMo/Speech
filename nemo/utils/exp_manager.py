@@ -45,6 +45,7 @@ from omegaconf import DictConfig, OmegaConf, open_dict
 from nemo.collections.common.callbacks import EMA
 from nemo.collections.common.callbacks.ipl_epoch_stopper import IPLEpochStopper
 from nemo.constants import NEMO_ENV_VARNAME_TESTING, NEMO_ENV_VARNAME_VERSION
+from nemo.core.utils.lightning_utils import StatefulTrainStepCallback
 from nemo.utils import logging, timers
 from nemo.utils.app_state import AppState
 from nemo.utils.callbacks import NeMoModelCheckpoint, PreemptionCallback
@@ -701,6 +702,9 @@ def exp_manager(trainer: 'lightning.pytorch.Trainer', cfg: Optional[Union[DictCo
     elif cfg.log_step_timing:
         timing_callback = TimingCallback(timer_kwargs=cfg.step_timing_kwargs or {})
         trainer.callbacks.insert(0, timing_callback)
+
+    # Resume stateful train dataloaders at the next batch.
+    trainer.callbacks.append(StatefulTrainStepCallback())
 
     if cfg.ema.enable:
         ema_callback = EMA(

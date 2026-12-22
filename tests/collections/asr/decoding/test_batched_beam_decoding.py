@@ -646,7 +646,7 @@ class TestTransducerCudaGraphBeamDecoding:
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA decoder can run only on CUDA")
     @pytest.mark.parametrize("force_mode", ["no_graphs", "no_while_loops", "full_graph"])
     @pytest.mark.parametrize("model_type", ["rnnt", "tdt"])
-    def test_stated_stateless(self, test_audio_filenames, rnnt_model, tdt_model, model_type, force_mode: str):
+    def test_stated_stateless(self, request, test_audio_filenames, model_type, force_mode: str):
         """
         Compares pure Pytorch and with three modes of statefull implementations for double floating point precision.
             1. Pure pytorch, but statefull implementation: no_graphs
@@ -657,7 +657,7 @@ class TestTransducerCudaGraphBeamDecoding:
 
         batch_size = 16
         device = torch.device("cuda")
-        model = rnnt_model.to(device) if model_type == "rnnt" else tdt_model.to(device)
+        model = request.getfixturevalue("rnnt_model" if model_type == "rnnt" else "tdt_model").to(device)
         decoding_config = copy.deepcopy(model.cfg.decoding)
 
         with open_dict(decoding_config):
@@ -709,14 +709,14 @@ class TestTransducerCudaGraphBeamDecoding:
         not (torch.cuda.is_available() and torch.cuda.is_bf16_supported()), reason="CUDA decoder can run only on CUDA"
     )
     @pytest.mark.parametrize("model_type", ["rnnt", "tdt"])
-    def test_stated_stateless_bf16(self, test_audio_filenames, rnnt_model, tdt_model, model_type):
+    def test_stated_stateless_bf16(self, request, test_audio_filenames, model_type):
         """
         Checks that we are able to run without errors all decodings in bfloat16.
         Computational errors accumulate, so just checking if algorithms run without errors
         """
         batch_size = 16
         device = torch.device("cuda")
-        model = rnnt_model.to(device) if model_type == "rnnt" else tdt_model.to(device)
+        model = request.getfixturevalue("rnnt_model" if model_type == "rnnt" else "tdt_model").to(device)
         decoding_config = copy.deepcopy(model.cfg.decoding)
 
         # checking pytorch implementation
@@ -837,30 +837,11 @@ class TestCTCDecoding:
     @pytest.mark.with_downloads
     @pytest.mark.unit
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="Test is only GPU-based decoding")
-    @pytest.mark.parametrize(
-        "beam_config",
-        [
-            {"allow_cuda_graphs": False, "ngram_lm_alpha": 0.3, "beam_beta": 1.0},
-            {"allow_cuda_graphs": False, "ngram_lm_alpha": 0.3, "beam_beta": 1.0},
-        ],
-    )
-    @pytest.mark.parametrize("batch_size", [4])
-    @pytest.mark.parametrize("beam_size", [4])
     @pytest.mark.gpu
-    def test_ctc_beam_decoding_kenlm(
-        self,
-        kenlm_model_path,
-        test_audio_filenames,
-        ctc_model,
-        get_ctc_output,
-        beam_config,
-        device,
-        batch_size,
-        beam_size,
-    ):
+    def test_ctc_beam_decoding_kenlm(self, kenlm_model_path, test_audio_filenames, ctc_model, get_ctc_output):
         device = torch.device("cuda")
-        beam_config["ngram_lm_model"] = kenlm_model_path
-
+        batch_size = 4
+        beam_size = 4
         num_samples = min(batch_size, len(test_audio_filenames))
         model = ctc_model.to(device)
         decoder_output, decoder_lengths = get_ctc_output
@@ -873,14 +854,17 @@ class TestCTCDecoding:
             blank_index=vocab_size,
             beam_size=beam_size,
             return_best_hypothesis=True,
-            **beam_config,
+            allow_cuda_graphs=False,
+            ngram_lm_model=kenlm_model_path,
+            ngram_lm_alpha=0.3,
+            beam_beta=1.0,
         )
 
         print_unit_test_info(
             strategy="beam_batch",
             batch_size=batch_size,
             beam_size=beam_size,
-            allow_cuda_graphs=beam_config.get('allow_cuda_graphs', True),
+            allow_cuda_graphs=False,
             device=device,
         )
 

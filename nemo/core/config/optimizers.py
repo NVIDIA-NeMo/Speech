@@ -247,7 +247,7 @@ class MuonParams(OptimizerParams):
         nesterov: apply the momentum buffer in Nesterov form
         ns_steps: number of Newton-Schulz iterations
         weight_decay: decoupled weight decay
-        scale_mode: shape factor of the orthogonalized update, ``'fan_in'``, ``'fan_out'`` or ``'none'``
+        scale_mode: shape factor of the orthogonalized update, ``'fan_in'``, ``'fan_out'``, ``'rms'`` or ``'none'``
         adam_betas: coefficients of the AdamW moving averages
         adam_eps: term added to the AdamW denominator
         adam_lr_ratio: the AdamW learning rate is ``lr * adam_lr_ratio``
@@ -255,6 +255,7 @@ class MuonParams(OptimizerParams):
         use_muon: force or exclude the Muon update; None selects by shape
         foreach: the multi-tensor step (True) or the per-parameter loop (False)
         capturable: keep the AdamW step count on the device, for a step captured in a CUDA graph
+        distribute_orthogonalization: share multi-tensor Muon updates across ranks for evenly row-sharded matrices
     """
 
     momentum: float = 0.95
@@ -269,6 +270,7 @@ class MuonParams(OptimizerParams):
     use_muon: Optional[bool] = None
     foreach: bool = True
     capturable: bool = False
+    distribute_orthogonalization: bool = False
 
 
 def register_optimizer_params(name: str, optimizer_params: OptimizerParams):

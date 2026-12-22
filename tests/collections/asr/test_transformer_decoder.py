@@ -23,6 +23,7 @@ import torch
 from omegaconf import DictConfig
 
 from nemo.collections.asr.modules.transformer.transformer import TransformerDecoderNM
+from nemo.collections.asr.modules.transformer.transformer_encoders import TransformerEncoder
 from nemo.collections.asr.modules.transformer.transformer_modules import (
     FixedPositionalEncoding,
     GatedPositionWiseFF,
@@ -33,7 +34,16 @@ from nemo.collections.asr.modules.transformer.transformer_modules import (
 )
 from nemo.collections.asr.modules.transformer.transformer_utils import get_nemo_transformer
 from nemo.collections.asr.parts.packed_sequence import pack_encoder_output
+from nemo.collections.asr.parts.submodules.broadcast_dropout import BroadcastDropout
 from nemo.collections.asr.parts.submodules.packed_attention import PackedAttentionContext
+from nemo.collections.common.parts.transformer_utils import transformer_weights_init
+from nemo.core.classes import ModelPT
+from nemo.core.optim.muon import Muon
+
+_FUSED_BLOCKS = dict(
+    self_attn=functools.partial(MultiHeadAttention, use_bias=False, rotary_base=10000.0, fused_qkv=True),
+    cross_attn=functools.partial(MultiHeadAttention, fused_kv=True),
+)
 
 
 def _composed_decoder(**overrides):
@@ -98,6 +108,246 @@ class TestTransformerDecoderBlockComposition:
         torch.testing.assert_close(mems[-1], full, atol=1e-5, rtol=1e-5)
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("pre_ln", [True, False])
+    @pytest.mark.parametrize("autocast_dtype", [None, torch.bfloat16])
+    @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+    def test_fused_projections_match_separate_ones_with_the_same_weights(self, pre_ln, autocast_dtype, device):
+        if device == "cuda" and not torch.cuda.is_available():
+            pytest.skip("needs CUDA")
+        torch.manual_seed(0)
+        separate = _composed_decoder(pre_ln=pre_ln).to(device)
+        for parameter in separate.parameters():
+            parameter.data.normal_(0, 0.3)
+        fused = _composed_decoder(pre_ln=pre_ln, **_FUSED_BLOCKS).to(device)
+        fused.load_state_dict(separate.state_dict())
+        input_ids = torch.tensor([[10, 1, 5, 7, 2], [10, 3, 4, 0, 0]], device=device)
+        decoder_mask = torch.tensor([[1, 1, 1, 1, 1], [1, 1, 1, 0, 0]], device=device)
+        encoder_states = torch.randn(2, 9, 16, device=device)
+        encoder_mask = (torch.arange(9, device=device) < torch.tensor([[9], [6]], device=device)).long()
+
+        def run(decoder):
+            # train mode without dropout, as a training step runs it
+            decoder.train()
+            with torch.autocast(device, dtype=autocast_dtype, enabled=autocast_dtype is not None):
+                states = decoder(
+                    input_ids=input_ids,
+                    decoder_mask=decoder_mask,
+                    encoder_embeddings=encoder_states,
+                    encoder_mask=encoder_mask,
+                )
+            states.float().square().sum().backward()
+            return states, {name: parameter.grad for name, parameter in decoder.named_parameters()}
+
+        states, grads = run(fused)
+        expected_states, separate_grads = run(separate)
+        torch.testing.assert_close(states, expected_states)
+        # the gradient of a fused matrix is the gradients of its parts, stacked in the order query, key, value
+        assert len(grads) < len(separate_grads)
+        for name, grad in grads.items():
+            if ".qkv_net." in name:
+                parts = [name.replace("qkv_net", part) for part in ("query_net", "key_net", "value_net")]
+            elif ".kv_net." in name:
+                parts = [name.replace("kv_net", part) for part in ("key_net", "value_net")]
+            else:
+                parts = [name]
+            expected = torch.cat([separate_grads[part] for part in parts])
+            torch.testing.assert_close(grad, expected, msg=lambda text: f"{name}: {text}")
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("source", [dict(), dict(fused_qkv=True), dict(fused_kv=True)])
+    @pytest.mark.parametrize("target", [dict(), dict(fused_qkv=True), dict(fused_kv=True)])
+    @pytest.mark.parametrize("use_bias", [True, False])
+    def test_projection_layouts_load_each_other_and_agree(self, source, target, use_bias):
+        torch.manual_seed(0)
+        reference = MultiHeadAttention(16, 2, use_bias=use_bias, **source)
+        attention = MultiHeadAttention(16, 2, use_bias=use_bias, **target)
+        result = attention.load_state_dict(reference.state_dict(), strict=False)
+        assert not result.missing_keys and not result.unexpected_keys
+        # three different tensors: each takes its own rows of a fused matrix
+        queries, keys, values = torch.randn(3, 5, 16), torch.randn(3, 7, 16), torch.randn(3, 7, 16)
+        mask = torch.zeros(3, 1, 5, 7)
+        mask[1, :, :, 4:] = -10000.0
+        output, _ = attention(queries, keys, values, mask)
+        expected, _ = reference(queries, keys, values, mask)
+        torch.testing.assert_close(output, expected)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("strict", [True, False])
+    @pytest.mark.parametrize(
+        "target, source, extra",
+        [
+            (dict(), dict(), "qkv_net"),
+            (dict(), dict(), "kv_net"),
+            (dict(fused_qkv=True), dict(), "kv_net"),
+            (dict(fused_kv=True), dict(), "qkv_net"),
+            (dict(fused_qkv=True), dict(), "qkv_net"),
+            (dict(fused_kv=True), dict(), "kv_net"),
+            (dict(), dict(fused_kv=True), "qkv_net"),
+            (dict(fused_qkv=True), dict(fused_kv=True), "qkv_net"),
+            (dict(fused_kv=True), dict(fused_kv=True), "qkv_net"),
+        ],
+    )
+    def test_projection_layouts_in_one_state_dict_are_refused(self, target, source, extra, strict):
+        # the entries of one layout plus a fused entry for the same rows: no layout takes precedence over the other
+        state = MultiHeadAttention(16, 2, **source).state_dict()
+        fused = MultiHeadAttention(16, 2, fused_qkv=extra == "qkv_net", fused_kv=extra == "kv_net").state_dict()
+        state.update({name: torch.full_like(value, 7.0) for name, value in fused.items() if name.startswith(extra)})
+        attention = MultiHeadAttention(16, 2, **target)
+        with pytest.raises(RuntimeError, match="hold the same projections"):
+            attention.load_state_dict(state, strict=strict)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("strict", [True, False])
+    @pytest.mark.parametrize("leaf", ["weight", "bias"])
+    @pytest.mark.parametrize(
+        "source, target, rows",
+        [
+            # the wrong row counts of the parts add up to the row count of the fused projection
+            (dict(), dict(fused_qkv=True), dict(query_net=12, key_net=20)),
+            (dict(), dict(fused_kv=True), dict(key_net=12, value_net=20)),
+            (dict(fused_kv=True), dict(fused_qkv=True), dict(kv_net=40, query_net=8)),
+            (dict(fused_qkv=True), dict(), dict(qkv_net=45)),
+            (dict(fused_qkv=True), dict(fused_kv=True), dict(qkv_net=51)),
+        ],
+    )
+    def test_projection_layouts_check_the_shapes_they_convert(self, source, target, rows, leaf, strict):
+        state = MultiHeadAttention(16, 2, **source).state_dict()
+        for name, count in rows.items():
+            state[f"{name}.{leaf}"] = torch.zeros(count, 16) if leaf == "weight" else torch.zeros(count)
+        attention = MultiHeadAttention(16, 2, **target)
+        with pytest.raises(RuntimeError, match=f"{next(iter(rows))} has shape"):
+            attention.load_state_dict(state, strict=strict)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "target, exclude, restored, untouched",
+        [
+            (dict(), "key_net", ["query_net", "value_net"], ["key_net"]),
+            (dict(fused_qkv=True), "key_net", None, None),
+            (dict(fused_kv=True), "value_net", None, None),
+            # the query is not part of the fused key-value projection
+            (dict(fused_kv=True), "query_net", ["kv_net"], ["query_net"]),
+            (dict(fused_qkv=True), "_net", [], ["qkv_net"]),
+        ],
+    )
+    def test_fused_projections_are_not_restored_in_part(self, target, exclude, restored, untouched):
+        """The include and exclude filters of ``init_from_ptl_ckpt``, which load non-strictly."""
+        torch.manual_seed(0)
+        model = torch.nn.Module()
+        model.attention = MultiHeadAttention(16, 2, **target)
+        reference = MultiHeadAttention(16, 2, **target)
+        checkpoint = {f"attention.{name}": value for name, value in MultiHeadAttention(16, 2).state_dict().items()}
+        reference.load_state_dict({name.removeprefix("attention."): value for name, value in checkpoint.items()})
+        before = {name: value.clone() for name, value in model.attention.state_dict().items()}
+
+        def restore():
+            # the filter is a method of ModelPT that needs nothing of a model but its state dict
+            ModelPT.load_part_of_state_dict(model, checkpoint, include=["attention"], exclude=[exclude])
+
+        if restored is None:
+            with pytest.raises(RuntimeError, match="cannot be restored in part"):
+                restore()
+            return
+        restore()
+        after, expected = model.attention.state_dict(), reference.state_dict()
+        for name in [*restored, "out_projection"]:
+            torch.testing.assert_close(after[f"{name}.weight"], expected[f"{name}.weight"], msg=name)
+        for name in untouched:
+            torch.testing.assert_close(after[f"{name}.weight"], before[f"{name}.weight"], msg=name)
+
+    @pytest.mark.unit
+    def test_fused_projections_are_single_matrices_for_muon(self):
+        block = _composed_decoder(**_FUSED_BLOCKS).decoder.layers[0]
+        assert {name: tuple(p.shape) for name, p in block.first_sub_layer.named_parameters()} == {
+            "qkv_net.weight": (48, 16),
+            "out_projection.weight": (16, 16),
+        }
+        assert {name: tuple(p.shape) for name, p in block.second_sub_layer.named_parameters()} == {
+            "query_net.weight": (16, 16),
+            "query_net.bias": (16,),
+            "kv_net.weight": (32, 16),
+            "kv_net.bias": (32,),
+            "out_projection.weight": (16, 16),
+            "out_projection.bias": (16,),
+        }
+        for fused in (block.first_sub_layer.qkv_net, block.second_sub_layer.kv_net):
+            assert Muon.selects_muon(fused.weight, use_muon=None, adam_dim_threshold=8192)
+        # an initializer that depends on the shape sees the fused one
+        block.apply(transformer_weights_init)
+        assert block.first_sub_layer.qkv_net.weight.abs().max() <= math.sqrt(6 / (48 + 16))
+        assert block.first_sub_layer.qkv_net.weight.abs().max() > 0.8 * math.sqrt(6 / (48 + 16))
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("pre_ln", [True, False])
+    def test_fused_projections_incremental_decoding_matches_full_pass(self, pre_ln):
+        torch.manual_seed(0)
+        decoder = _composed_decoder(pre_ln=pre_ln, **_FUSED_BLOCKS)
+        for parameter in decoder.parameters():
+            parameter.data.normal_(0, 0.3)
+        input_ids = torch.tensor([[10, 1, 5, 7, 2], [10, 3, 4, 0, 0]])
+        encoder_states = torch.randn(2, 9, 16)
+        encoder_mask = torch.ones(2, 9)
+        with torch.no_grad():
+            full, _ = decoder.decoder(
+                decoder.embedding(input_ids), torch.ones_like(input_ids), encoder_states, encoder_mask
+            )
+            mems = None
+            for step in range(input_ids.shape[1]):
+                embedded = decoder.embedding(input_ids[:, step : step + 1], start_pos=step)
+                mems, _ = decoder.decoder(
+                    embedded, torch.ones(2, 1), encoder_states, encoder_mask, mems, return_mems=True
+                )
+        torch.testing.assert_close(mems[-1], full, atol=1e-5, rtol=1e-5)
+
+    @pytest.mark.unit
+    def test_fused_projections_checkpoints(self, tmp_path):
+        torch.manual_seed(0)
+        separate = _composed_decoder()
+        # the default layout keeps its names and their order
+        assert [name for name in separate.state_dict() if "layers.0.first_sub_layer" in name] == [
+            f"_decoder.layers.0.first_sub_layer.{name}.weight"
+            for name in ("query_net", "key_net", "value_net", "out_projection")
+        ]
+        inputs = dict(
+            input_ids=torch.tensor([[10, 1, 5, 7, 2], [10, 3, 4, 0, 0]]),
+            decoder_mask=torch.tensor([[1, 1, 1, 1, 1], [1, 1, 1, 0, 0]]),
+            encoder_embeddings=torch.randn(2, 9, 16),
+            encoder_mask=torch.ones(2, 9, dtype=torch.long),
+        )
+        with torch.no_grad():
+            expected = separate(**inputs)
+
+        # a checkpoint with separate projections restores a fused decoder, strictly
+        torch.save(separate.state_dict(), tmp_path / "separate.pt")
+        fused = _composed_decoder(**_FUSED_BLOCKS)
+        fused.load_state_dict(torch.load(tmp_path / "separate.pt"))
+        with torch.no_grad():
+            torch.testing.assert_close(fused(**inputs), expected)
+
+        # and the fused checkpoint restores both layouts
+        torch.save(fused.state_dict(), tmp_path / "fused.pt")
+        assert "_decoder.layers.0.first_sub_layer.qkv_net.weight" in torch.load(tmp_path / "fused.pt")
+        for options in (dict(), _FUSED_BLOCKS):
+            restored = _composed_decoder(**options)
+            restored.load_state_dict(torch.load(tmp_path / "fused.pt"))
+            with torch.no_grad():
+                torch.testing.assert_close(restored(**inputs), expected)
+
+    @pytest.mark.unit
+    def test_fused_projections_exclude_each_other(self):
+        with pytest.raises(ValueError, match="fused_kv=True cannot be set"):
+            MultiHeadAttention(16, 2, fused_qkv=True, fused_kv=True)
+
+    @pytest.mark.unit
+    def test_fused_projections_are_keyword_only(self):
+        # the eighth positional argument is dropout_broadcast
+        attention = MultiHeadAttention(16, 2, 0.0, 0.5, False, True, None, True)
+        assert isinstance(attention.layer_dropout, BroadcastDropout)
+        assert attention.qkv_net is None and attention.kv_net is None and attention.query_net is not None
+        with pytest.raises(TypeError, match="positional"):
+            MultiHeadAttention(16, 2, 0.0, 0.5, False, True, None, True, True)
+
+    @pytest.mark.unit
     def test_blocks_from_hydra_sections(self):
         config = DictConfig(
             {
@@ -135,6 +385,26 @@ class TestTransformerDecoderBlockComposition:
         assert block.third_sub_layer.dense_in.weight.shape == (48, 16) and block.third_sub_layer.dense_in.bias is None
         assert isinstance(block.third_sub_layer.act_fn, torch.nn.SiLU)
         assert isinstance(decoder.embedding.layer_norm, torch.nn.LayerNorm)
+
+    @pytest.mark.unit
+    def test_fused_projections_from_hydra_sections(self):
+        attention = "nemo.collections.asr.modules.transformer.transformer_modules.MultiHeadAttention"
+        config = DictConfig(
+            {
+                "vocab_size": 11,
+                "hidden_size": 16,
+                "num_layers": 1,
+                "inner_size": 24,
+                "num_attention_heads": 2,
+                "self_attn": {"_target_": attention, "_partial_": True, "fused_qkv": True},
+                "cross_attn": {"_target_": attention, "_partial_": True, "fused_kv": True},
+            }
+        )
+        block = get_nemo_transformer(config_dict=config, encoder=False).decoder.layers[0]
+        assert block.first_sub_layer.qkv_net.weight.shape == (48, 16) and block.first_sub_layer.query_net is None
+        assert block.second_sub_layer.kv_net.weight.shape == (32, 16) and block.second_sub_layer.key_net is None
+        assert block.second_sub_layer.query_net.weight.shape == (16, 16)
+        assert block.second_sub_layer.return_xatt_scores
 
     @pytest.mark.unit
     def test_rms_norm(self):
@@ -188,9 +458,12 @@ class TestTransformerDecoderBlockComposition:
             decoder_mems = torch.randn(1, decoder.num_states, length - 1, 16)
             return input_ids, decoder_mask, encoder_states, encoder_mask, decoder_mems
 
-        path = str(tmp_path / "decoder.ts")
+        pytest.importorskip("onnxscript")
+        ReferenceEvaluator = pytest.importorskip("onnx.reference").ReferenceEvaluator
+
+        path = str(tmp_path / "decoder.onnx")
         decoder.export(path, input_example=example(4), check_trace=False)
-        exported = torch.jit.load(path)
+        exported = ReferenceEvaluator(path)
         for length in (4, 5, 8):
             input_ids, decoder_mask, encoder_states, encoder_mask, decoder_mems = example(length)
             with torch.no_grad():
@@ -202,9 +475,12 @@ class TestTransformerDecoderBlockComposition:
                     encoder_mask=encoder_mask,
                     decoder_mems=decoder_mems,
                 )
-            torch.testing.assert_close(
-                exported(input_ids, decoder_mask, encoder_states, encoder_mask, decoder_mems), expected
+            inputs = dict(
+                zip(decoder.input_names, (input_ids, decoder_mask, encoder_states, encoder_mask, decoder_mems))
             )
+            actual = exported.run(None, {name: inputs[name].numpy() for name in exported.input_names})
+            assert len(actual) == 1
+            torch.testing.assert_close(torch.from_numpy(actual[0]), expected, atol=2e-5, rtol=2e-5)
 
     @pytest.mark.unit
     def test_gated_feed_forward(self):
@@ -222,6 +498,20 @@ class TestTransformerDecoderBlockComposition:
         assert isinstance(PositionWiseFF(16, 24, hidden_act="gelu").act_fn, torch.nn.GELU)
         with pytest.raises(ValueError, match="activation"):
             PositionWiseFF(16, 24, hidden_act="tanh")
+
+    @pytest.mark.unit
+    def test_gated_feed_forward_hidden_dropout(self):
+        assert GatedPositionWiseFF(16, 24).hidden_dropout.p == 0.0
+        # Dropping every gated activation leaves only the output projection's bias, so the dropout precedes it.
+        ff = GatedPositionWiseFF(16, 24, use_bias=True, hidden_dropout=1.0).train()
+        out = ff(torch.randn(3, 16))
+        torch.testing.assert_close(out, ff.dense_out.bias.expand_as(out))
+        assert [name for name, _ in ff.named_parameters()] == [
+            "dense_in.weight",
+            "dense_in.bias",
+            "dense_out.weight",
+            "dense_out.bias",
+        ]
 
     @pytest.mark.unit
     def test_tensor2tensor_positional_table(self):
@@ -312,17 +602,31 @@ class TestPackedTransformerDecoder:
                 torch.testing.assert_close(parameter.grad, reference_grads[name], msg=name)
 
     @pytest.mark.unit
-    def test_half_precision_attention_matches_padded_on_cpu(self):
-        """Rows of 40 through identity projections: the padded attention pre-scales, the packed one must stay finite too."""
-        attention = MultiHeadAttention(64, 1, use_bias=False).half().eval()
-        for net in (attention.query_net, attention.key_net, attention.value_net, attention.out_projection):
-            net.weight.data.copy_(torch.eye(64, dtype=torch.float16))
-        x = torch.full((1, 2, 64), 40.0, dtype=torch.float16)
-        padded, _ = attention(x, x, x, None)
-        context = PackedAttentionContext.from_lengths(torch.tensor([2]))
-        packed, _ = attention.forward_packed(x[0], x[0], x[0], context, context)
-        assert torch.isfinite(packed).all()
-        torch.testing.assert_close(packed, padded[0])
+    def test_fused_projections_match_separate_ones(self):
+        torch.manual_seed(0)
+        separate = _composed_decoder().double()
+        for parameter in separate.parameters():
+            parameter.data.normal_(0, 0.3)
+        fused = _composed_decoder(**_FUSED_BLOCKS).double()
+        fused.load_state_dict(separate.state_dict())
+        input_ids = torch.tensor([[10, 1, 5, 7, 2], [10, 3, 4, 0, 0], [10, 6, 0, 0, 0]])
+        encoder_states = torch.randn(3, 9, 16, dtype=torch.float64)
+        inputs = _packed_inputs(input_ids, torch.tensor([5, 3, 2]), encoder_states, torch.tensor([9, 4, 7]))
+
+        packed = fused.forward_packed(*inputs)
+        expected = separate.forward_packed(*inputs)
+        torch.testing.assert_close(packed, expected)
+        packed.square().sum().backward()
+        expected.square().sum().backward()
+        grads = dict(separate.named_parameters())
+        for name, parameter in fused.named_parameters():
+            if ".qkv_net." in name:
+                parts = [name.replace("qkv_net", part) for part in ("query_net", "key_net", "value_net")]
+            elif ".kv_net." in name:
+                parts = [name.replace("kv_net", part) for part in ("key_net", "value_net")]
+            else:
+                parts = [name]
+            torch.testing.assert_close(parameter.grad, torch.cat([grads[part].grad for part in parts]), msg=name)
 
     @pytest.mark.unit
     def test_rejects_sequences_beyond_the_learned_positions(self):
@@ -409,3 +713,162 @@ class TestPackedTransformerDecoder:
                 reference.norm(),
                 largest,
             )
+
+
+def _padded_encoder_reference(encoder, states, lengths):
+    """The padded forward of ``encoder``: outputs at the valid positions of every sequence."""
+    mask = (torch.arange(states.shape[1], device=states.device)[None, :] < lengths[:, None]).to(torch.int64)
+    return _valid_rows(encoder(encoder_states=states, encoder_mask=mask), lengths)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("form", ["bidirectional", "causal", "cross"])
+@pytest.mark.parametrize("surplus", ["queries", "keys", "values"])
+def test_packed_attention_rejects_rows_that_differ_from_the_context(form, surplus):
+    """Every form of ``MultiHeadAttention.forward_packed`` refuses inputs whose rows the contexts do not describe."""
+    attention = MultiHeadAttention(16, 2).eval()
+    query_context = PackedAttentionContext.from_lengths(torch.tensor([2, 3]))
+    key_context = query_context if form != "cross" else PackedAttentionContext.from_lengths(torch.tensor([4, 1]))
+    inputs = {name: torch.randn(5, 16) for name in ("queries", "keys", "values")}
+    inputs[surplus] = torch.randn(6, 16)
+    with pytest.raises(ValueError, match="rows"):
+        attention.forward_packed(
+            **inputs, query_context=query_context, key_context=key_context, causal=form == "causal"
+        )
+
+
+@pytest.mark.unit
+def test_packed_cross_attention_takes_unequal_query_and_key_lengths():
+    attention = MultiHeadAttention(16, 2).eval()
+    query_context = PackedAttentionContext.from_lengths(torch.tensor([2, 3]))
+    key_context = PackedAttentionContext.from_lengths(torch.tensor([4, 1]))
+    output, _ = attention.forward_packed(
+        torch.randn(5, 16), torch.randn(5, 16), torch.randn(5, 16), query_context, key_context
+    )
+    assert output.shape == (5, 16)
+
+
+class TestPackedTransformerEncoder:
+    """Sequence-packed forward of the encoder of ``modules.transformer`` against its padded forward."""
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("pre_ln", [True, False])
+    @pytest.mark.parametrize("mask_future", [False, True])
+    @pytest.mark.parametrize("dtype, tolerance", [(torch.float64, 1e-12), (torch.float32, 1e-6)])
+    def test_matches_padded_forward_and_gradients(self, pre_ln, mask_future, dtype, tolerance):
+        torch.manual_seed(0)
+        encoder = TransformerEncoder(
+            num_layers=2,
+            hidden_size=16,
+            inner_size=24,
+            num_attention_heads=4,
+            mask_future=mask_future,
+            pre_ln=pre_ln,
+        ).to(dtype)
+        for parameter in encoder.parameters():
+            parameter.data.normal_(0, 0.3)
+        # unequal lengths, a sequence of one token and an empty one, in the middle of the batch
+        lengths = torch.tensor([9, 1, 0, 4, 9])
+        states = torch.randn(len(lengths), 9, 16, dtype=dtype, requires_grad=True)
+        upstream = torch.randn(int(lengths.sum()), 16, dtype=dtype)
+
+        padded = _padded_encoder_reference(encoder, states, lengths)
+        (padded * upstream).sum().backward()
+        reference_grads = {name: p.grad.clone() for name, p in encoder.named_parameters()}
+        reference_input_grad = _valid_rows(states.grad, lengths).clone()
+        encoder.zero_grad()
+
+        packed_states = pack_encoder_output(states.detach(), lengths)
+        inputs = packed_states.data.clone().requires_grad_()
+        packed = encoder.forward_packed(inputs, PackedAttentionContext(packed_states))
+        (packed * upstream).sum().backward()
+
+        close = dict(atol=tolerance, rtol=tolerance)
+        torch.testing.assert_close(packed, padded, **close)
+        torch.testing.assert_close(inputs.grad, reference_input_grad, **close)
+        for name, parameter in encoder.named_parameters():
+            torch.testing.assert_close(parameter.grad, reference_grads[name], msg=name, **close)
+
+    @pytest.mark.unit
+    def test_half_precision_self_attention_matches_padded_on_cpu(self):
+        """Rows of 40 through identity projections: the packed self-attention pre-scales like the padded one."""
+        attention = MultiHeadAttention(64, 1, use_bias=False).half().eval()
+        for net in (attention.query_net, attention.key_net, attention.value_net, attention.out_projection):
+            net.weight.data.copy_(torch.eye(64, dtype=torch.float16))
+        x = torch.full((1, 2, 64), 40.0, dtype=torch.float16)
+        padded, _ = attention(x, x, x, None)
+        context = PackedAttentionContext.from_lengths(torch.tensor([2]))
+        packed, _ = attention.forward_packed(x[0], x[0], x[0], context, context)
+        assert torch.isfinite(packed).all()
+        torch.testing.assert_close(packed, padded[0])
+
+    @pytest.mark.unit
+    def test_cross_attention_with_unequal_query_and_key_lengths_matches_padded(self):
+        torch.manual_seed(0)
+        attention = MultiHeadAttention(16, 2).double().eval()
+        query_lengths, key_lengths = torch.tensor([2, 1]), torch.tensor([4, 3])
+        queries = torch.randn(2, 2, 16, dtype=torch.float64)
+        keys = torch.randn(2, 4, 16, dtype=torch.float64)
+        key_mask = (torch.arange(4)[None, :] < key_lengths[:, None]).to(torch.float64)
+        padded, _ = attention(queries, keys, keys, ((1 - key_mask) * -10000.0)[:, None, None, :])
+        packed_keys = pack_encoder_output(keys, key_lengths)
+        packed, _ = attention.forward_packed(
+            pack_encoder_output(queries, query_lengths).data,
+            packed_keys.data,
+            packed_keys.data,
+            PackedAttentionContext.from_lengths(query_lengths),
+            PackedAttentionContext(packed_keys),
+        )
+        torch.testing.assert_close(packed, _valid_rows(padded, query_lengths))
+
+    @pytest.mark.unit
+    def test_rejects_other_diagonals(self):
+        encoder = TransformerEncoder(num_layers=1, hidden_size=16, inner_size=24, num_attention_heads=2)
+        context = PackedAttentionContext.from_lengths(torch.tensor([3]))
+        encoder.diag = 7
+        with pytest.raises(ValueError, match="diagonal 7"):
+            encoder.forward_packed(torch.randn(3, 16), context)
+
+    @pytest.mark.unit
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+    @pytest.mark.parametrize("autocast", [True, False])
+    @pytest.mark.parametrize("mask_future", [False, True])
+    def test_matches_padded_forward_on_cuda(self, autocast, mask_future):
+        """Variable-length FlashAttention under bfloat16 autocast; in float32 FlexAttention,
+        and memory-efficient attention for causal attention."""
+        torch.manual_seed(0)
+        encoder = TransformerEncoder(
+            num_layers=2, hidden_size=64, inner_size=96, num_attention_heads=4, mask_future=mask_future
+        ).cuda()
+        lengths = torch.tensor([150, 1, 37, 0, 90], device="cuda")
+        states = torch.randn(len(lengths), 150, 64, device="cuda")
+        packed_states = pack_encoder_output(states, lengths)
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
+            padded = _padded_encoder_reference(encoder, states, lengths)
+            packed = encoder.forward_packed(packed_states.data, PackedAttentionContext(packed_states))
+        tolerance = 3e-2 if autocast else 1e-4
+        torch.testing.assert_close(packed.float(), padded.float(), atol=tolerance, rtol=tolerance)
+
+    @pytest.mark.unit
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+    @pytest.mark.parametrize("autocast", [False, True], ids=["fp32", "bf16"])
+    def test_trains_with_attention_dropout_on_cuda(self, autocast):
+        """Attention dropout in training mode, also where FlashAttention does not run (float32, head width 4)."""
+        torch.manual_seed(0)
+        encoder = TransformerEncoder(
+            num_layers=2, hidden_size=16, inner_size=24, num_attention_heads=4, attn_score_dropout=0.5
+        )
+        encoder = encoder.cuda().train()
+        lengths = torch.tensor([40, 1, 0, 17], device="cuda")
+        packed_states = pack_encoder_output(torch.randn(len(lengths), 40, 16, device="cuda"), lengths)
+        inputs = packed_states.data.clone().requires_grad_()
+        context = PackedAttentionContext(packed_states)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
+            first = encoder.forward_packed(inputs, context)
+            second = encoder.forward_packed(inputs, context)
+        first.float().sum().backward()
+        assert (first - second).abs().max() > 0
+        assert torch.isfinite(inputs.grad).all() and inputs.grad.abs().max() > 0
+        assert torch.isfinite(first).all()

@@ -51,7 +51,6 @@ from nemo.collections.asr.parts.packed_sequence import (
     PackedEncoderActivations,
     forward_padded_fallback,
     pack_encoder_output,
-    unpack_encoder_output,
 )
 from nemo.collections.asr.parts.preprocessing.features import normalize_batch, normalize_packed_batch
 from nemo.core.classes import ModelPT
@@ -755,7 +754,7 @@ class ParallelExpertEncoder(nn.Module):
             allow_padded_fallback (bool): Whether ``forward_sequence_packed`` may run a branch encoder
                 without a sequence-packed form for its configuration on the padded batch, with one warning.
                 By default such a branch is an error with the encoder's reason, not the slower path.
-                The Sortformer modules after the diarization encoder always run padded.
+                The Sortformer head after the diarization encoder always runs sequence-packed.
         """
         super().__init__()
         if not isinstance(allow_padded_fallback, bool):
@@ -1534,10 +1533,8 @@ class ParallelExpertEncoder(nn.Module):
 
     def _run_diarization_packed(self, features: PackedEncoderActivations) -> PackedEncoderActivations:
         """
-        Normalize each utterance, then run the frozen streaming-trained Sortformer.
-        Without post-encoder layers or high-resolution output, the speaker head runs
-        token-flat. Otherwise the embeddings are unpacked for ``forward_infer`` and the
-        predictions are re-packed.
+        Normalize each utterance, then run the frozen streaming-trained Sortformer encoder token-flat
+        and its speaker head (see ``_diarization_head_packed``).
 
         Args:
             features (PackedEncoderActivations): Packed mel features shaped ``(T_total, D)``.
@@ -1554,24 +1551,36 @@ class ParallelExpertEncoder(nn.Module):
                 features,
                 self.chunk_size_seconds,
             )
-            modules = self.diarization_model.sortformer_modules
-            projected = embeddings.data
-            if modules.encoder_proj is not None:
-                projected = modules.encoder_proj(projected)
+            return self._diarization_head_packed(embeddings)
 
-            post_encoder = self.diarization_model.transformer_encoder
-            has_post_layers = post_encoder is not None and len(post_encoder.layers) > 0
-            if has_post_layers or self.diarization_model.high_resolution:
-                padded = unpack_encoder_output(embeddings)
-                if modules.encoder_proj is not None:
-                    padded = modules.encoder_proj(padded)
-                predictions = self.diarization_model.forward_infer(padded, embeddings.lengths)
-                predictions = self._align_diarization_output_resolution(predictions, embeddings.lengths)
-                return pack_encoder_output(predictions, embeddings.lengths)
-            if post_encoder is not None and post_encoder.final_layer_norm is not None:
-                projected = post_encoder.final_layer_norm(projected)
-            predictions = modules.forward_speaker_sigmoids(projected)
-            return embeddings.with_data(predictions)
+    def _diarization_head_packed(self, embeddings: PackedEncoderActivations) -> PackedEncoderActivations:
+        """
+        Run the Sortformer speaker head on packed encoder states, on the ASR frame grid.
+        Each utterance is processed as if it were alone in its batch, which ``forward_infer`` with
+        ``mask_padding=True`` reproduces on a padded batch.
+
+        Args:
+            embeddings (PackedEncoderActivations): Packed Sortformer encoder states shaped ``(T_total, D)``.
+
+        Returns:
+            PackedEncoderActivations: Packed speaker probabilities shaped ``(T_total, S)`` with the metadata of
+                ``embeddings``.
+        """
+        model = self.diarization_model
+        modules = model.sortformer_modules
+        projected = embeddings.data
+        if modules.encoder_proj is not None:
+            projected = modules.encoder_proj(projected)
+        predictions = model.forward_infer_packed(embeddings.with_data(projected))
+        native_factor = 1 if model.high_resolution else int(model.encoder.subsampling_factor)
+        downsample_factor = int(model.output_subsampling_factor) // native_factor
+        predictions = modules.downsample_preds_packed(predictions, downsample_factor)
+        if not torch.equal(predictions.lengths, embeddings.lengths):
+            raise RuntimeError(
+                "Packed Sortformer predictions did not align with the encoder frames: "
+                f"diar={predictions.lengths.tolist()} encoder={embeddings.lengths.tolist()}."
+            )
+        return embeddings.with_data(predictions.data)
 
     def _run_asr_packed(self, features: PackedEncoderActivations) -> PackedEncoderActivations:
         """
@@ -1621,16 +1630,20 @@ class ParallelExpertEncoder(nn.Module):
             targets = self._align_diar_frames(spk_targets, asr_encoded.max_seqlen).to(
                 device=asr_encoded.data.device, dtype=asr_encoded.data.dtype
             )
+            packed_targets = pack_encoder_output(targets, asr_encoded.lengths)
             if bool(use_diarization.any().item()):
                 if diarization_preds is None:
                     raise ValueError("diarization_preds are required for missing speaker-target rows.")
-                padded_preds = unpack_encoder_output(diarization_preds)
-                targets = torch.where(
-                    use_diarization.to(device=targets.device, dtype=torch.bool).view(-1, 1, 1),
-                    padded_preds.to(device=targets.device, dtype=targets.dtype),
-                    targets,
+                token_rows = use_diarization.to(device=targets.device, dtype=torch.bool).repeat_interleave(
+                    asr_encoded.lengths.to(targets.device), output_size=asr_encoded.total_tokens
                 )
-            packed_targets = pack_encoder_output(targets, asr_encoded.lengths)
+                packed_targets = packed_targets.with_data(
+                    torch.where(
+                        token_rows.unsqueeze(-1),
+                        diarization_preds.data.to(device=targets.device, dtype=targets.dtype),
+                        packed_targets.data,
+                    )
+                )
 
         if not torch.equal(packed_targets.lengths, asr_encoded.lengths):
             raise RuntimeError("Packed speaker attributions must match ASR output lengths.")

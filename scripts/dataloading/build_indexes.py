@@ -241,6 +241,11 @@ _TRANSFORM_TYPES = frozenset(
     }
 )
 
+# Keys handled by ``_discover_keys``.
+_SOURCE_KEYS = frozenset(
+    {"cuts_path", "shar_path", "manifest_filepath", "tarred_audio_filepaths", "paths", "input_cfg"}
+)
+
 # Types that index nothing on their own.
 _NO_INDEX_TYPES = frozenset({"txt", "txt_pair", "parquet", "multi_speaker_simulator"})
 
@@ -387,9 +392,18 @@ def discover(
 
     typ = entry.get("type")
     if typ is None:
-        # Top-level wrapper (``input_cfg: [...]``) — recurse into every value.
-        for v in entry.values():
-            discover(v, jobs, indexes_root, data_blend_dir=data_blend_dir)
+        # Untyped source (``cuts_path``, ``shar_path``, ``manifest_filepath``, ``input_cfg``) or a wrapper
+        # such as a full dataloader config: index its sources, then walk its other values.
+        _discover_keys(entry, jobs, indexes_root, data_blend_dir)
+        # The loader reads noise_path without the parent's indexes_root; a dict may set its own.
+        noise = entry.get("noise_path")
+        if isinstance(noise, (str, Path)):
+            _discover_keys(_noise_path_source(noise), jobs, None, data_blend_dir)
+        elif noise is not None:
+            discover(noise, jobs, None, data_blend_dir=data_blend_dir)
+        for key, v in entry.items():
+            if key not in _SOURCE_KEYS and key != "noise_path":
+                discover(v, jobs, indexes_root, data_blend_dir=data_blend_dir)
         return
 
     if typ in _NO_INDEX_TYPES:
@@ -462,12 +476,22 @@ def discover(
         _discover_shar(entry.get("shar_path"), jobs, indexes_root)
         return
 
-    if typ in ("txt_jsonl", "nemotron_text_converation", "materialized_sft_messages"):
+    if typ in ("txt_jsonl", "nemo_sft_jsonl", "nemotron_text_converation", "materialized_sft_messages"):
         _discover_paths(entry.get("paths"), jobs, indexes_root)
         return
 
     # Unknown type — nothing to do.
     return
+
+
+def _noise_path_source(noise_path) -> dict:
+    """Map a string ``noise_path`` to its source key, like ``guess_parse_cutset()`` does."""
+    noise_path = str(noise_path)
+    if noise_path.endswith(".yaml"):
+        return {"input_cfg": noise_path}
+    if noise_path.endswith((".jsonl", ".jsonl.gz")):
+        return {"cuts_path": noise_path}
+    return {"manifest_filepath": noise_path}
 
 
 def _discover_shar(shar_path, jobs: list[IndexJob], indexes_root: Optional[str]) -> None:

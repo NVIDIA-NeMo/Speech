@@ -992,6 +992,21 @@ class TestASRModulesBasicTests:
         assert jointnet.num_classes_with_blank == vocab_size + 1
 
 
+@pytest.mark.unit
+def test_split_encoder_output_views_allow_in_place_updates():
+    # Callers may update the returned views in place; each view aliases the packed storage.
+    x = torch.arange(12.0, requires_grad=True)
+    packed = pack_encoder_output((x * 2).reshape(2, 3, 2), torch.tensor([3, 2]))
+
+    pieces = split_encoder_output(packed)
+    pieces[0].add_(1)
+    sum(piece.sum() for piece in pieces).backward()
+
+    assert all(piece.untyped_storage().data_ptr() == packed.data.untyped_storage().data_ptr() for piece in pieces)
+    assert torch.equal(packed.data[:3], torch.tensor([[1.0, 3.0], [5.0, 7.0], [9.0, 11.0]]))
+    assert x.grad.tolist() == [2.0] * 10 + [0.0, 0.0]
+
+
 DEVICES = [
     "cpu",
     pytest.param(

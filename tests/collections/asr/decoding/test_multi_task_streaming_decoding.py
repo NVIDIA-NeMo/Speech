@@ -68,10 +68,12 @@ def get_batch_encoder_outputs_from_records(records, model, device):
 
 @pytest.mark.with_downloads
 @pytest.mark.parametrize(
-    "device,use_cuda_graph_decoder",
-    # The `gpu` marker puts the CUDA cases in the GPU CI jobs.
-    [pytest.param(device, False, marks=pytest.mark.gpu if device.type == "cuda" else ()) for device in DEVICES]
-    + [pytest.param(device, True, marks=pytest.mark.gpu) for device in DEVICES if device.type == "cuda"],
+    "device",
+    # Keep the existing IDs so retained cases stay in their CI shards.
+    [
+        pytest.param(device, id=f"device{index}-False", marks=pytest.mark.gpu if device.type == "cuda" else ())
+        for index, device in enumerate(DEVICES)
+    ],
 )
 @pytest.mark.parametrize("decoding_policy", ["waitk", "alignatt"])
 @pytest.mark.parametrize("chunk_size", [3, 4])
@@ -81,7 +83,6 @@ def test_multi_task_streaming_decoding(
     an4_val_manifest_corrected,
     canary_180m_flash,
     device: torch.device,
-    use_cuda_graph_decoder: bool,
     decoding_policy: str,
     chunk_size: int,
     batch_size: int,

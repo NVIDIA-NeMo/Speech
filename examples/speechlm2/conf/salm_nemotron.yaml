@@ -70,6 +70,7 @@ model:
 
   perception:
     target: nemo.collections.speechlm2.modules.perception.AudioPerceptionModule
+    normalize_output: false  # true: unit L2 norm per output embedding (LLMs with unit-norm embeddings)
     output_dim: 4096  # replaced by the LLM hidden size when the model loads
     spec_augment:
       _target_: nemo.collections.asr.modules.SpectrogramAugmentation
@@ -134,6 +135,7 @@ trainer:
     activation_checkpointing_llm: true
     activation_checkpointing_perception: true
     perception_fsdp_wrap_asr_layers: true
+    param_storage_dtype: null  # e.g. float32: fp32 parameters, bf16 compute (see the speechlm2 config docs)
 
 data:
   # Speaker supervision for multi-speaker sources; must agree with the diarization encoder.

@@ -21,7 +21,9 @@ from collections.abc import Callable
 
 import torch
 import torch._dynamo
+import torch.nn.functional as F
 from torch import Tensor
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.flex_attention import BlockMask, flex_attention
 
 from nemo.collections.asr.parts.packed_sequence import (
@@ -67,6 +69,9 @@ FLEX_MIN_HEAD_DIM = 16
 TOKEN_PADDING = 4096
 LENGTH_PADDING = 128
 RECOMPILE_LIMIT = 64
+# The memory-efficient attention kernel takes head widths that are multiples of 4 in float32 and of 8 in half precision;
+# the head axis is zero-padded to a multiple of this, which changes neither the scores nor the context vectors.
+EFFICIENT_HEAD_DIM_MULTIPLE = 8
 
 
 class PackedAttentionContext:
@@ -324,7 +329,7 @@ def packed_attention(
     """Attend within utterances over token-flat queries, keys and values.
 
     On CUDA, attention without a position term over the whole utterance runs variable-length FlashAttention
-    in half precision when available,
+    in half precision when available, and otherwise, with dropout, variable-length memory-efficient attention,
     and attention over the whole utterance with the Transformer-XL position term given by its factors
     runs the Triton kernel of :mod:`nemo.collections.asr.parts.triton.rel_pos_attention`
     (float32, bfloat16 and float16, with dropout) where the context selects it (``context.rel_pos_kernel``);
@@ -479,6 +484,11 @@ def packed_attention(
                     softmax_scale=scale,
                     causal=False,
                 )
+            if dropout_p > 0.0:
+                # FlexAttention, the path without dropout, keeps the numerics of earlier versions
+                return _efficient_packed_attention(
+                    q, k, v, context, context, causal=False, dropout_p=dropout_p, scale=scale
+                )
         elif pos_query is not None and context.rel_pos_kernel and q.dtype in PACKED_REL_POS_ATTENTION_DTYPES:
             # the context's lengths and max_seqlen agree by construction: no device read for the check
             return packed_rel_pos_attention(
@@ -499,7 +509,7 @@ def packed_attention(
                 "FlexAttention has no dropout on the attention weights. "
                 "rel_pos attention keeps its dropout through its Triton kernel "
                 "(Triton installed, float32, bfloat16 or float16), "
-                "abs_pos and rope attention through variable-length FlashAttention in float16 or bfloat16 (autocast), "
+                "abs_pos and rope attention through variable-length FlashAttention or memory-efficient attention, "
                 "both with the full attention context only; "
                 "otherwise, and for a limited attention context, set dropout_att: 0 on the encoder for packed sequences."
             )
@@ -529,8 +539,8 @@ def packed_attention_supports_dropout(
     """Whether ``packed_attention`` applies dropout on this device, dtype and head width: the dispatch rule.
 
     Off CUDA, and on CUDA in float64, it always does (the dense reference path).
-    On CUDA without a position term, only where variable-length FlashAttention runs:
-    float16 or bfloat16, a head width that is a multiple of 8 up to 256, compute capability 8 or newer.
+    On CUDA without a position term over the whole utterance it always does:
+    variable-length FlashAttention where it runs, variable-length memory-efficient attention otherwise.
     With the Transformer-XL position term (``rel_pos``), only where its Triton kernel runs:
     selected (``rel_pos_kernel``, the switch of the ``PackedAttentionContext``), Triton installed,
     in float32, bfloat16 or float16.
@@ -543,12 +553,7 @@ def packed_attention_supports_dropout(
         return False
     if rel_pos:
         return rel_pos_kernel and TRITON_AVAILABLE and dtype in PACKED_REL_POS_ATTENTION_DTYPES
-    if dtype not in (torch.float16, torch.bfloat16) or head_dim > 256 or head_dim % 8 != 0:
-        return False
-    # a function-level import: the modules package initializes the encoders, which import this module
-    from nemo.collections.asr.modules.transformer_encoder_utils import _get_flash_attention_varlen_for_device
-
-    return _get_flash_attention_varlen_for_device(device) is not None
+    return True
 
 
 def packed_cross_attention(
@@ -564,10 +569,9 @@ def packed_cross_attention(
 ) -> Tensor:
     """Attend from token-flat queries to the token-flat keys of the same sequence, without a position bias.
 
-    On CUDA this runs variable-length FlashAttention and raises when that does not apply
-    (float32, a head width above 256 or not divisible by 8, a GPU before Ampere):
-    the dense attention below would be several times slower than the padded attention.
-    On the CPU the sequences are attended one at a time with dense attention,
+    On CUDA this runs variable-length FlashAttention, and variable-length memory-efficient attention
+    where FlashAttention does not apply (float32, a head width above 256 or not divisible by 8, a GPU before Ampere).
+    On the CPU, and for float64, the sequences are attended one at a time with dense attention,
     which is also the reference of the unit tests.
 
     Args:
@@ -577,7 +581,8 @@ def packed_cross_attention(
         query_context: packing metadata of the queries.
         key_context: packing metadata of the keys; the same object as ``query_context`` in self-attention.
         causal: let every query see only the keys at its position or before; needs equal query and key lengths.
-        dropout_p: dropout on the attention weights, in ``[0, 1)``.
+        dropout_p: dropout on the attention weights, in ``[0, 1]``; at 1 every weight is dropped
+            and the context is zero.
         scale: positive score scale, ``1 / sqrt(d_k)`` by default.
 
     Returns:
@@ -586,12 +591,11 @@ def packed_cross_attention(
     Raises:
         ValueError: for inputs that do not match their contexts and for scalars outside their ranges,
             checked before the dispatch so that every backend rejects the same calls.
-        NotImplementedError: on CUDA when variable-length FlashAttention does not apply.
     """
     if scale is None:
         scale = 1.0 / math.sqrt(q.shape[-1])
-    if not 0.0 <= dropout_p < 1.0:
-        raise ValueError(f"dropout_p must be in [0, 1), got {dropout_p}.")
+    if not 0.0 <= dropout_p <= 1.0:
+        raise ValueError(f"dropout_p must be in [0, 1], got {dropout_p}.")
     if not (math.isfinite(scale) and scale > 0.0):
         raise ValueError(f"scale must be positive, got {scale}.")
     if query_context.lengths.numel() != key_context.lengths.numel():
@@ -604,19 +608,18 @@ def packed_cross_attention(
         )
     if causal and query_context is not key_context and not torch.equal(query_context.lengths, key_context.lengths):
         raise ValueError("causal packed attention needs equal query and key lengths per sequence.")
-    if query_context.total_tokens == 0 or key_context.total_tokens == 0:
+    if query_context.total_tokens == 0 or key_context.total_tokens == 0 or dropout_p == 1.0:
+        # a zero context without keys, or with every weight dropped as nn.Dropout(1.0) on the attention weights
+        # would, the same on every backend (FlashAttention raises for dropout 1.0);
         # empty-slice sums keep the gradient edges to q, k and v without summing the inputs,
         # which overflows in float16 and turns the zero anchor into NaN
         anchor = q[:0].sum() + k[:0].sum() + v[:0].sum()
         return q.new_zeros(q.shape) + anchor.to(q.dtype)
-    if q.is_cuda:
+    if q.is_cuda and q.dtype != torch.float64:
         flash = _flash_attention_varlen(q)
         if flash is None:
-            raise NotImplementedError(
-                "packed cross attention on CUDA runs variable-length FlashAttention only, which needs float16 or "
-                "bfloat16 (train under autocast), a head width of at most 256 and divisible by 8, and a GPU of "
-                f"compute capability 8.0 or newer; got {q.dtype} with head width {q.shape[-1]} on "
-                f"{torch.cuda.get_device_name(q.device)}."
+            return _efficient_packed_attention(
+                q, k, v, query_context, key_context, causal=causal, dropout_p=dropout_p, scale=scale
             )
         return flash(
             q.contiguous(),
@@ -633,6 +636,74 @@ def packed_cross_attention(
     return _reference_packed_cross_attention(
         q, k, v, query_context, key_context, causal=causal, dropout_p=dropout_p, scale=scale
     )
+
+
+def _efficient_packed_attention(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    query_context: PackedAttentionContext,
+    key_context: PackedAttentionContext,
+    *,
+    causal: bool,
+    dropout_p: float,
+    scale: float,
+) -> Tensor:
+    """Variable-length memory-efficient attention over nested jagged tensors, for any dtype and head width on CUDA.
+
+    The kernel takes neither empty sequences nor every head width: the sequences with queries and keys are attended,
+    the queries of a sequence without keys get a zero context, and the head axis is zero-padded and sliced back.
+    """
+    query_lengths = [end - start for start, end in query_context.sequence_slices]
+    key_lengths = [end - start for start, end in key_context.sequence_slices]
+    kept = [index for index, lengths in enumerate(zip(query_lengths, key_lengths)) if min(lengths) > 0]
+    # empty-slice sums keep the gradient edges to q, k and v, like the empty-batch anchor of packed_cross_attention
+    anchor = (q[:0].sum() + k[:0].sum() + v[:0].sum()).to(q.dtype)
+    if not kept:
+        return q.new_zeros(q.shape) + anchor
+    query_rows = query_context.total_tokens == sum(query_lengths[index] for index in kept)
+    key_rows = key_context.total_tokens == sum(key_lengths[index] for index in kept)
+    query_index = None
+    if not query_rows:
+        query_index = _sequence_rows(query_context, kept, q.device)
+        q = q.index_select(0, query_index)
+    if not key_rows:
+        key_index = _sequence_rows(key_context, kept, k.device)
+        k, v = k.index_select(0, key_index), v.index_select(0, key_index)
+    head_dim = q.shape[-1]
+    width_pad = -head_dim % EFFICIENT_HEAD_DIM_MULTIPLE
+    if width_pad:
+        q, k, v = (F.pad(tensor, (0, width_pad)) for tensor in (q, k, v))
+
+    def jagged(values: Tensor, lengths: list[int]) -> Tensor:
+        offsets = torch.tensor([0] + lengths, device=values.device, dtype=torch.int64).cumsum(0)
+        nested = torch.nested.nested_tensor_from_jagged(
+            values.contiguous(), offsets, min_seqlen=min(lengths), max_seqlen=max(lengths)
+        )
+        return nested.transpose(1, 2)
+
+    kept_query_lengths = [query_lengths[index] for index in kept]
+    kept_key_lengths = [key_lengths[index] for index in kept]
+    with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
+        out = F.scaled_dot_product_attention(
+            jagged(q, kept_query_lengths),
+            jagged(k, kept_key_lengths),
+            jagged(v, kept_key_lengths),
+            dropout_p=dropout_p,
+            is_causal=causal,
+            scale=scale,
+        )
+    out = out.transpose(1, 2).values()[..., :head_dim]
+    if query_index is None:
+        return out + anchor
+    full = out.new_zeros((query_context.total_tokens,) + tuple(out.shape[1:]))
+    return full.index_copy(0, query_index, out) + anchor
+
+
+def _sequence_rows(context: PackedAttentionContext, sequences: list[int], device: torch.device) -> Tensor:
+    """Token rows of the given sequences of ``context``, in packing order."""
+    rows = [torch.arange(*context.sequence_slices[index]) for index in sequences]
+    return torch.cat(rows).to(device)
 
 
 def _padded_size(value: int, floor: int) -> int:

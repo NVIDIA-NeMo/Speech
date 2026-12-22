@@ -510,7 +510,8 @@ and optionally the sizes of the blocks the axis is made of:
 
 .. code-block:: python
 
-    from nemo.core.optim.param_axes import set_param_axes
+    from nemo.core.optim import Muon
+    from nemo.core.optim.param_axes import apply_param_axes, set_param_axes
 
     class FusedProjection(torch.nn.Module):
         """Query, key and value projections stored as one (3 * d, d) weight."""
@@ -520,20 +521,21 @@ and optionally the sizes of the blocks the axis is made of:
             self.weight = torch.nn.Parameter(torch.randn(3 * d, d))
             set_param_axes(self, "weight", [("output", (d, d, d)), ("input", None)])
 
-``optim_param_axes: true`` in the model config passes the declarations to the optimizer,
-in Python ``Muon(apply_param_axes(model, model.parameters()), split_blocks=True)``.
+    optimizer = Muon(apply_param_axes(model, model.parameters()), split_blocks=True)
+
+``apply_param_axes`` passes the declarations to the optimizer; ``optim_param_axes: true`` in the model config does the same.
 
 * ``split_blocks`` updates each declared block as a matrix of its own,
-  so the stacked projections above get the update of three separate parameters, at about their cost.
-  The size threshold still reads the stacked matrix,
+  so the stacked projections above get the update of three separate parameters.
+  It costs about the step of three separate parameters, more than the one stacked matrix.
+  ``adam_dim_threshold`` still applies to the whole stacked matrix, not to its blocks,
   and a sharded ``DTensor`` parameter with blocks is refused.
 * ``select_by_role`` gives the Muon update to every parameter with an output and an input axis, whatever its size,
   in place of ``adam_dim_threshold``; ``use_muon`` on a parameter group still wins.
 
-Without a declaration, only the weights of ``Linear``, ``Embedding`` and ungrouped ``Conv1d``, ``Conv2d`` and ``Conv3d`` layers have roles,
-so an output projection counts as a hidden matrix until it is declared.
-With ``select_by_role``, any other parameter with two or more dimensions is an error
-until it is declared or its group sets ``use_muon``.
+Without a declaration, only the weights of ``Linear``, ``Embedding`` and ungrouped ``Conv1d``, ``Conv2d`` and ``Conv3d`` layers have roles.
+With ``select_by_role``, an output projection therefore counts as a hidden matrix until it is declared,
+and any other parameter with two or more dimensions is an error until it is declared or its group sets ``use_muon``.
 For a Conformer CTC model with ``striding`` subsampling, two rules are enough:
 
 .. code-block:: yaml

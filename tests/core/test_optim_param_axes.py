@@ -16,6 +16,7 @@
 import copy
 import pickle
 from typing import Dict, List, Union
+from unittest import mock
 
 import pytest
 import torch
@@ -23,7 +24,7 @@ from omegaconf import DictConfig, OmegaConf
 
 from nemo.core import config
 from nemo.core.classes import ModelPT
-from nemo.core.optim.muon import Muon
+from nemo.core.optim.muon import Muon, zeropower_via_newtonschulz5
 from nemo.core.optim.param_axes import apply_param_axes, check_param_axes, set_param_axes
 
 DIM = 12
@@ -134,7 +135,15 @@ def _sharded_worker(rank: int, world_size: int, port: int) -> None:
                     param.grad = distribute_tensor(grad.clone(), mesh, [Shard(0)])
                 for param in plains + [fused]:
                     param.grad = grad.clone()
-                split.step()
+                with mock.patch(
+                    'nemo.core.optim.muon.zeropower_via_newtonschulz5', wraps=zeropower_via_newtonschulz5
+                ) as newton_schulz:
+                    split.step()
+                if foreach:
+                    # shared across the two ranks, each rank orthogonalizes one of the two matrices
+                    calls = [call.args[0] for call in newton_schulz.call_args_list]
+                    batches = [update.size(0) for update in calls if update.shape[-2:] == (3 * DIM, DIM)]
+                    assert batches == [1 if distribute else 2]
                 whole.step()
                 for shard, plain in zip(shards, plains):
                     assert torch.allclose(shard.detach().full_tensor(), plain.detach(), atol=1e-6)

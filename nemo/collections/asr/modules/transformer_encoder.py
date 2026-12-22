@@ -411,7 +411,7 @@ class MultiHeadAttention(nn.Module):
 
         if rel_pos_kernel_lengths is not None:
             q, k, v = self._project_sequence_packed_qkv(
-                x.reshape(B * T, self.d_model), position_ids=None, fused_qkv=False
+                x.reshape(B * T, self.d_model), position_ids=None, fused_qkv=True
             )
             out = _transformer_utils._rel_pos_kernel_attention(
                 self,

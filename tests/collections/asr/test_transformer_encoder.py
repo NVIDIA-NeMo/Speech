@@ -20,6 +20,7 @@ import numpy as np
 import pytest
 import torch
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
+from torch.nn.utils import prune
 
 from nemo.collections.asr.models.configs import CacheAwareStreamingConfig
 from nemo.collections.asr.modules import transformer_encoder_utils as transformer_encoder_utils_module
@@ -1466,6 +1467,24 @@ class TestRelPosTritonKernel:
         flex = self._outputs_and_gradients(model, x, lengths, False, bypass_pre_encode=True)
         for kernel_tensor, flex_tensor in zip(kernel, flex):
             torch.testing.assert_close(kernel_tensor, flex_tensor, rtol=1e-4, atol=1e-4)
+
+    @pytest.mark.run_only_on('GPU')
+    @pytest.mark.gpu
+    def test_pruned_projection_trains_two_steps(self, monkeypatch):
+        """The kernel path calls the Q/K/V projection module, so its pruning hook masks the weight in every step."""
+        torch.manual_seed(0)
+        model = TransformerEncoder(feat_in=16, d_model=64, n_heads=4, n_layers=1, drop_rate=0.0).cuda()
+        prune.l1_unstructured(model.layers[0].attn.w_qkv, name="weight", amount=0.5)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+        x = torch.randn(2, 16, 40, device="cuda")
+        lengths = torch.tensor([40, 30], device="cuda")
+        calls = self._spy(monkeypatch)
+        for _ in range(2):
+            optimizer.zero_grad()
+            out, _ = model(audio_signal=x, length=lengths)
+            out.square().sum().backward()
+            optimizer.step()
+        assert calls == [10, 10]
 
     @pytest.mark.run_only_on('GPU')
     @pytest.mark.gpu

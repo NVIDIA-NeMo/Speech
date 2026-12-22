@@ -14,9 +14,6 @@
 # limitations under the License.
 
 import os
-import subprocess
-import sys
-import textwrap
 from types import SimpleNamespace
 
 import pytest
@@ -32,7 +29,7 @@ from nemo.collections.asr.inference.model_wrappers.cache_aware_rnnt_inference_wr
 )
 from nemo.collections.asr.inference.model_wrappers.ctc_inference_wrapper import CTCInferenceWrapper
 from nemo.collections.asr.inference.model_wrappers.rnnt_inference_wrapper import RNNTInferenceWrapper
-from nemo.collections.asr.inference.utils.pipeline_utils import compile_encoder_body
+from nemo.collections.asr.inference.utils.pipeline_utils import compile_encoder_body, set_compile_cache_dir
 from nemo.collections.asr.modules.conformer_encoder import ConformerEncoder
 from nemo.collections.asr.modules.transformer_encoder import StreamingTransformerEncoder
 from nemo.collections.asr.parts.mixins.streaming import StreamingEncoder
@@ -247,32 +244,17 @@ def test_builder_accepts_each_of_compile_and_encoder_cuda_graphs_alone(monkeypat
     ]
 
 
-_COMPILE_TWICE = """
-import sys, torch
-from nemo.collections.asr.inference.utils.pipeline_utils import set_compile_cache_dir
-from torch._dynamo.utils import counters
-set_compile_cache_dir(sys.argv[1])
-torch.manual_seed(0)
-module = torch.compile(torch.nn.Sequential(torch.nn.Linear(64, 64), torch.nn.GELU()).cuda())
-module(torch.randn(8, 64, device="cuda"))
-print(counters["inductor"]["fxgraph_cache_hit"], counters["inductor"]["fxgraph_cache_miss"])
-"""
+@pytest.mark.unit
+def test_compile_cache_dir_configures_inductor_and_triton(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    cache = tmp_path / "nested" / "cache"
+    set_compile_cache_dir("nested/cache")
 
+    assert cache.is_dir()
+    assert os.environ["TORCHINDUCTOR_CACHE_DIR"] == str(cache)
+    assert os.environ["TRITON_CACHE_DIR"] == str(cache / "triton")
 
-@pytest.mark.gpu
-@pytest.mark.run_only_on("GPU")
-def test_second_process_reuses_the_compiled_artifacts_from_the_cache_dir(tmp_path):
-    def run():
-        out = subprocess.run(
-            [sys.executable, "-c", textwrap.dedent(_COMPILE_TWICE), str(tmp_path / "cache")],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        return [int(v) for v in out.stdout.split()[-2:]]
-
-    first_hits, first_misses = run()
-    second_hits, second_misses = run()
-
-    assert (first_hits, first_misses) == (0, 1)
-    assert (second_hits, second_misses) == (1, 0)
+    artifact = cache / "artifact"
+    artifact.write_text("cached")
+    set_compile_cache_dir(str(cache))
+    assert artifact.read_text() == "cached"

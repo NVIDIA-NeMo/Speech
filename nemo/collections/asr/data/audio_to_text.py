@@ -111,6 +111,26 @@ def _speech_collate_fn(batch, pad_id):
         return audio_signal, audio_lengths, tokens, tokens_lengths, sample_ids
 
 
+class _TokenizerWrapper:
+    # module-level, so that the dataset pickles for spawned DataLoader workers
+    def __init__(self, tokenizer):
+        if isinstance(tokenizer, tokenizers.aggregate_tokenizer.AggregateTokenizer):
+            self.is_aggregate = True
+        else:
+            self.is_aggregate = False
+        self._tokenizer = tokenizer
+
+    def __call__(self, *args):
+        if isinstance(args[0], List) and self.is_aggregate:
+            t = []
+            for span in args[0]:
+                t.extend(self._tokenizer.text_to_ids(span['str'], span['lang']))
+            return t
+
+        t = self._tokenizer.text_to_ids(*args)
+        return t
+
+
 class ASRManifestProcessor:
     """
     Class that processes a manifest json file containing paths to audio files, transcripts, and durations (in seconds).
@@ -634,27 +654,9 @@ class AudioToBPEDataset(_AudioTextDataset):
         else:
             pad_id = 0
 
-        class TokenizerWrapper:
-            def __init__(self, tokenizer):
-                if isinstance(tokenizer, tokenizers.aggregate_tokenizer.AggregateTokenizer):
-                    self.is_aggregate = True
-                else:
-                    self.is_aggregate = False
-                self._tokenizer = tokenizer
-
-            def __call__(self, *args):
-                if isinstance(args[0], List) and self.is_aggregate:
-                    t = []
-                    for span in args[0]:
-                        t.extend(self._tokenizer.text_to_ids(span['str'], span['lang']))
-                    return t
-
-                t = self._tokenizer.text_to_ids(*args)
-                return t
-
         super().__init__(
             manifest_filepath=manifest_filepath,
-            parser=TokenizerWrapper(tokenizer),
+            parser=_TokenizerWrapper(tokenizer),
             sample_rate=sample_rate,
             int_values=int_values,
             augmentor=augmentor,
@@ -1231,28 +1233,10 @@ class TarredAudioToBPEDataset(_TarredAudioToTextDataset):
         else:
             pad_id = 0
 
-        class TokenizerWrapper:
-            def __init__(self, tokenizer):
-                if isinstance(tokenizer, tokenizers.aggregate_tokenizer.AggregateTokenizer):
-                    self.is_aggregate = True
-                else:
-                    self.is_aggregate = False
-                self._tokenizer = tokenizer
-
-            def __call__(self, *args):
-                if isinstance(args[0], List) and self.is_aggregate:
-                    t = []
-                    for span in args[0]:
-                        t.extend(self._tokenizer.text_to_ids(span['str'], span['lang']))
-                    return t
-
-                t = self._tokenizer.text_to_ids(*args)
-                return t
-
         super().__init__(
             audio_tar_filepaths=audio_tar_filepaths,
             manifest_filepath=manifest_filepath,
-            parser=TokenizerWrapper(tokenizer),
+            parser=_TokenizerWrapper(tokenizer),
             sample_rate=sample_rate,
             int_values=int_values,
             augmentor=augmentor,

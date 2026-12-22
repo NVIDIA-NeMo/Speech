@@ -15,6 +15,9 @@
 
 import copy
 import random
+import subprocess
+import sys
+import types
 
 import lightning.pytorch as pl
 import numpy as np
@@ -38,7 +41,7 @@ from nemo.collections.asr.parts.preprocessing.features import (
 )
 from nemo.collections.asr.parts.submodules.subsampling import FeatureStacking
 from nemo.collections.asr.parts.utils.rnnt_utils import Hypothesis
-from nemo.core.utils import numba_utils
+from nemo.core.utils import numba_utils, optional_libs
 from nemo.core.utils.numba_utils import __NUMBA_MINIMUM_VERSION__
 from nemo.utils import config_utils, logging
 
@@ -487,13 +490,13 @@ class TestASRModulesBasicTests:
     def test_short_recording_cap_logs_numba_fallback_and_preserves_pytorch_behavior(
         self, monkeypatch, caplog, numba_available, use_vectorized_code
     ):
-        from nemo.collections.asr.modules import audio_preprocessing
-
-        monkeypatch.setattr(audio_preprocessing, "NUMBA_CUDA_AVAILABLE", numba_available)
-        # CPU-only imports omit this optional symbol; install the mock explicitly.
-        monkeypatch.delattr(audio_preprocessing, "SpecAugmentNumba", raising=False)
-        monkeypatch.setattr(
-            audio_preprocessing, "SpecAugmentNumba", lambda **kwargs: torch.nn.Identity(), raising=False
+        # `setattr` would leave the resolved value in the module on undo (pytest < 9.2).
+        monkeypatch.setitem(vars(optional_libs), "NUMBA_CUDA_AVAILABLE", numba_available)
+        # The Numba SpecAugment module needs Numba CUDA; install a stand-in for it.
+        monkeypatch.setitem(
+            sys.modules,
+            "nemo.collections.asr.parts.numba.spec_augment",
+            types.SimpleNamespace(SpecAugmentNumba=lambda **kwargs: torch.nn.Identity()),
         )
         monkeypatch.setattr(logging._logger, "propagate", True)
         kwargs = {
@@ -745,6 +748,26 @@ class TestASRModulesBasicTests:
 
         logging._logger.propagate = False
         logging.set_verbosity(original_verbosity)
+
+    @pytest.mark.run_only_on('GPU')
+    @pytest.mark.gpu
+    @pytest.mark.parametrize(("batch", "device", "numba_calls"), [(8, "cuda", 1), (4, "cuda", 0), (8, "cpu", 0)])
+    def test_numba_spec_augment_runs_through_the_module(self, monkeypatch, batch, device, numba_calls):
+        numba_utils.skip_numba_cuda_test_if_unsupported(__NUMBA_MINIMUM_VERSION__)
+        augment = modules.SpectrogramAugmentation(
+            freq_masks=2, time_masks=2, use_numba_spec_augment=True, use_vectorized_spec_augment=False
+        ).to(device)
+        calls = []
+        numba_forward = augment.spec_augment_numba.forward
+        monkeypatch.setattr(
+            augment.spec_augment_numba, "forward", lambda **kwargs: calls.append(1) or numba_forward(**kwargs)
+        )
+        lengths = torch.full((batch,), 100, device=device)
+
+        output = augment(input_spec=torch.randn(batch, 16, 100, device=device), length=lengths)
+
+        assert output.shape == (batch, 16, 100)
+        assert len(calls) == numba_calls
 
     @pytest.mark.unit
     def test_SpectrogramAugmentationr_config(self):
@@ -1481,3 +1504,21 @@ class TestSpecAugmentLengthFollowing:
 
         assert masked_features == [0, 0, 2, 2, 2]
         assert masked_frames[:4] == [0, 0, 0, 0] and 2 <= masked_frames[4] <= 8
+
+
+class TestNumbaCudaCheckAtImport:
+    """Importing the ASR collection does not run the Numba CUDA check, which initializes the CUDA driver."""
+
+    @pytest.mark.unit
+    def test_asr_import_does_not_check_numba_cuda(self):
+        pytest.importorskip("numba.cuda")
+        code = (
+            "from numba import cuda\n"
+            "calls = []\n"
+            "cuda.is_available = lambda: calls.append(1) or False\n"
+            "import nemo.collections.asr\n"
+            "print(len(calls))\n"
+        )
+        result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.split()[-1] == "0"

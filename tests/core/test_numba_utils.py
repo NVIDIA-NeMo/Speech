@@ -12,11 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 import operator
 
 import pytest
 
-from nemo.core.utils.numba_utils import numba_cpu_is_supported, numba_cuda_is_supported
+from nemo.core.utils import optional_libs
+from nemo.core.utils.numba_utils import __NUMBA_MINIMUM_VERSION__, numba_cpu_is_supported, numba_cuda_is_supported
 
 
 def _stub_check_lib_version(result):
@@ -72,3 +74,51 @@ def test_cuda_unsupported_when_numba_missing(monkeypatch):
     monkeypatch.setattr("nemo.core.utils.numba_utils.model_utils.check_lib_version", stub)
 
     assert numba_cuda_is_supported("0.57.0") is False
+
+
+@pytest.mark.unit
+def test_numba_cuda_available_is_checked_on_first_access(monkeypatch):
+    calls = []
+
+    def stub(min_version):
+        calls.append(min_version)
+        return True
+
+    monkeypatch.setattr("nemo.core.utils.numba_utils.numba_cuda_is_supported", stub)
+    module = importlib.reload(optional_libs)
+    try:
+        assert calls == []
+        assert module.NUMBA_CUDA_AVAILABLE is True
+        assert module.NUMBA_CUDA_AVAILABLE is True
+        assert calls == [__NUMBA_MINIMUM_VERSION__]
+    finally:
+        monkeypatch.undo()
+        importlib.reload(optional_libs)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("available", [False, True])
+def test_numba_cuda_required_checks_at_decoration(monkeypatch, available):
+    calls = []
+
+    def stub(min_version):
+        calls.append(min_version)
+        return available
+
+    def double(x):
+        return 2 * x
+
+    monkeypatch.setattr("nemo.core.utils.numba_utils.numba_cuda_is_supported", stub)
+    module = importlib.reload(optional_libs)
+    try:
+        assert calls == []
+        decorated = module.numba_cuda_required(double)
+        assert calls == [__NUMBA_MINIMUM_VERSION__]
+        if available:
+            assert decorated is double
+        else:
+            with pytest.raises(ModuleNotFoundError, match="numba-cuda"):
+                decorated(3)
+    finally:
+        monkeypatch.undo()
+        importlib.reload(optional_libs)

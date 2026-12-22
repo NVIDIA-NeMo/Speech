@@ -19,7 +19,6 @@ import torch.nn as nn
 __all__ = ['Swish', 'Snake']
 
 
-@torch.jit.script
 def snake(x: torch.Tensor, alpha: torch.Tensor, eps: float = 1e-9) -> torch.Tensor:
     """
     equation for snake activation function: x + (alpha + eps)^-1 * sin(alpha * x)^2

@@ -17,12 +17,12 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Un
 
 import torch
 
+from nemo.collections.asr.data.audio_to_text import _TokenizerWrapper
 from nemo.collections.asr.data.feature_to_label import _audio_feature_collate_fn
 from nemo.collections.asr.parts.preprocessing.feature_loader import ExternalFeatureLoader
 from nemo.collections.asr.parts.preprocessing.features import normalize_batch
 from nemo.collections.asr.parts.preprocessing.segment import ChannelSelectorType
 from nemo.collections.asr.parts.utils.vad_utils import load_speech_segments_from_rttm
-from nemo.collections.common import tokenizers
 from nemo.collections.common.parts.preprocessing import collections, parsers
 from nemo.core.classes import Dataset
 from nemo.core.neural_types import AcousticEncodedRepresentation, LabelsType, LengthsType, NeuralType
@@ -449,27 +449,9 @@ class FeatureToBPEDataset(_FeatureTextDataset):
         else:
             pad_id = 0
 
-        class TokenizerWrapper:
-            def __init__(self, tokenizer):
-                if isinstance(tokenizer, tokenizers.aggregate_tokenizer.AggregateTokenizer):
-                    self.is_aggregate = True
-                else:
-                    self.is_aggregate = False
-                self._tokenizer = tokenizer
-
-            def __call__(self, *args):
-                if isinstance(args[0], List) and self.is_aggregate:
-                    t = []
-                    for span in args[0]:
-                        t.extend(self._tokenizer.text_to_ids(span['str'], span['lang']))
-                    return t
-
-                t = self._tokenizer.text_to_ids(*args)
-                return t
-
         super().__init__(
             manifest_filepath=manifest_filepath,
-            parser=TokenizerWrapper(tokenizer),
+            parser=_TokenizerWrapper(tokenizer),
             normalize=normalize,
             normalize_type=normalize_type,
             use_rttm=use_rttm,

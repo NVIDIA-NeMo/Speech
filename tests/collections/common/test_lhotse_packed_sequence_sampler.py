@@ -1021,7 +1021,7 @@ def test_packed_sequence_validation_accepts_raw_config_without_optional_bucket_k
     assert config.use_bucketing is False
 
 
-def test_packed_sequence_config_accepts_batch_size_cap(tmp_path):
+def test_packed_sequence_config_rejects_batch_size(tmp_path):
     cuts_path = tmp_path / "cuts.jsonl"
     _make_cuts().to_file(cuts_path)
     config = make_structured_with_schema_warnings(
@@ -1048,14 +1048,13 @@ def test_packed_sequence_config_accepts_batch_size_cap(tmp_path):
         )
     )
 
-    sampler, _ = get_lhotse_sampler_from_config(
-        config,
-        global_rank=0,
-        world_size=1,
-        tokenizer=object(),
-    )
-
-    assert all(len(batch) <= 2 for batch in sampler)
+    with pytest.raises(ValueError, match="batch_size=2 cannot be combined with use_packed_sequence_sampling"):
+        get_lhotse_sampler_from_config(
+            config,
+            global_rank=0,
+            world_size=1,
+            tokenizer=object(),
+        )
 
 
 def test_packed_sequence_sampler_resume_preserves_packing_buffer(tmp_path):
@@ -1224,8 +1223,8 @@ def test_packed_sequence_sampler_rejects_single_example_over_budget():
 
 
 def test_packed_sequence_sampler_rejects_invalid_buffer_size():
-    with pytest.raises(ValueError, match="positive packing-buffer size"):
-        _make_sampler(_make_cuts(), packing_buffer_size=0)
+    with pytest.raises(ValueError, match="packing_buffer_size must be an integer"):
+        _make_sampler(_make_cuts(), packing_buffer_size=None)
 
 
 @pytest.mark.parametrize("use_bucketing", [False, True])

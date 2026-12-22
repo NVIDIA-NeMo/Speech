@@ -105,17 +105,15 @@ def rnn(
         )
 
     if norm == "layer":
-        return torch.jit.script(
-            ln_lstm(
-                input_size=input_size,
-                hidden_size=hidden_size,
-                num_layers=num_layers,
-                dropout=dropout,
-                forget_gate_bias=forget_gate_bias,
-                t_max=t_max,
-                weights_init_scale=weights_init_scale,
-                hidden_hidden_bias_scale=hidden_hidden_bias_scale,
-            )
+        return ln_lstm(
+            input_size=input_size,
+            hidden_size=hidden_size,
+            num_layers=num_layers,
+            dropout=dropout,
+            forget_gate_bias=forget_gate_bias,
+            t_max=t_max,
+            weights_init_scale=weights_init_scale,
+            hidden_hidden_bias_scale=hidden_hidden_bias_scale,
         )
 
 
@@ -419,7 +417,7 @@ def ln_lstm(
     weights_init_scale: Optional[float] = None,  # ignored
     hidden_hidden_bias_scale: Optional[float] = None,  # ignored
 ) -> torch.nn.Module:
-    """Returns a ScriptModule that mimics a PyTorch native LSTM."""
+    """Build a layer-normalized LSTM."""
     # The following are not implemented.
     if dropout is not None and dropout != 0.0:
         raise ValueError('`dropout` not supported with LayerNormLSTM')

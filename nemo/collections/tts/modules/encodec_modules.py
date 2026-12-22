@@ -578,7 +578,6 @@ class EuclideanCodebook(NeuralModule):
         self.register_buffer("codes", codes)
         self.register_buffer("codes_avg", codes.clone())
 
-    @torch.jit.ignore
     def _init_codes(self, data):
         if self.initialized:
             return

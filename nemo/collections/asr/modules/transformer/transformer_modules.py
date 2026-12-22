@@ -19,6 +19,7 @@ import math
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from nemo.collections.asr.modules.transformer_encoder_utils import _apply_packed_rope
@@ -33,6 +34,9 @@ from nemo.collections.common.parts import form_attention_mask
 from nemo.collections.common.parts.utils import build_activation
 
 __all__ = ["TransformerEmbedding", "AttentionBridge", "RMSNorm", "PositionWiseFF", "GatedPositionWiseFF"]
+
+# fused projection of MultiHeadAttention -> the separate projections whose output rows it holds, in this order
+_FUSED_PROJECTIONS = {"qkv_net": ("query_net", "key_net", "value_net"), "kv_net": ("key_net", "value_net")}
 
 
 class RMSNorm(nn.Module):
@@ -243,6 +247,15 @@ class MultiHeadAttention(nn.Module):
             None (default) for no rotation
         dropout_broadcast: one mask per sequence, shared over time, for ``attn_layer_dropout``,
             see ``BroadcastDropout``; the dropout on the attention scores keeps its mask per element
+        fused_qkv: hold the query, key and value projections as one weight matrix ``qkv_net``
+            of shape ``(3 * hidden_size, hidden_size)``, rows in the order query, key, value,
+            in place of ``query_net``, ``key_net`` and ``value_net``; for self-attention.
+            Model weights load across layouts.
+            To resume training with optimizer state, keep the original layout.
+        fused_kv: hold the key and value projections as one weight matrix ``kv_net``
+            of shape ``(2 * hidden_size, hidden_size)``, rows in the order key, value,
+            in place of ``key_net`` and ``value_net``, and keep ``query_net``; for cross-attention.
+            Excludes ``fused_qkv``; loading and resuming as for it.
     """
 
     def __init__(
@@ -255,6 +268,9 @@ class MultiHeadAttention(nn.Module):
         use_bias: bool = True,
         rotary_base: float | None = None,
         dropout_broadcast: bool = False,
+        *,
+        fused_qkv: bool = False,
+        fused_kv: bool = False,
     ):
         super().__init__()
         if hidden_size % num_attention_heads != 0:
@@ -262,14 +278,21 @@ class MultiHeadAttention(nn.Module):
                 "The hidden size (%d) is not a multiple of the number "
                 "of attention heads (%d)" % (hidden_size, num_attention_heads)
             )
+        if fused_qkv and fused_kv:
+            raise ValueError(
+                "MultiHeadAttention: fused_qkv=True already holds the key and value projections in qkv_net, "
+                "so fused_kv=True cannot be set with it."
+            )
         self.hidden_size = hidden_size
         self.num_attention_heads = num_attention_heads
         self.attn_head_size = int(hidden_size / num_attention_heads)
         self.attn_scale = math.sqrt(math.sqrt(self.attn_head_size))
 
-        self.query_net = nn.Linear(hidden_size, hidden_size, bias=use_bias)
-        self.key_net = nn.Linear(hidden_size, hidden_size, bias=use_bias)
-        self.value_net = nn.Linear(hidden_size, hidden_size, bias=use_bias)
+        self.query_net = None if fused_qkv else nn.Linear(hidden_size, hidden_size, bias=use_bias)
+        self.key_net = None if fused_qkv or fused_kv else nn.Linear(hidden_size, hidden_size, bias=use_bias)
+        self.value_net = None if fused_qkv or fused_kv else nn.Linear(hidden_size, hidden_size, bias=use_bias)
+        self.qkv_net = nn.Linear(hidden_size, 3 * hidden_size, bias=use_bias) if fused_qkv else None
+        self.kv_net = nn.Linear(hidden_size, 2 * hidden_size, bias=use_bias) if fused_kv else None
         self.out_projection = nn.Linear(hidden_size, hidden_size, bias=use_bias)
         self.rotary_pos_enc = (
             RotaryPositionalEncoding(d_k=self.attn_head_size, rope_base=rotary_base)
@@ -286,14 +309,60 @@ class MultiHeadAttention(nn.Module):
         x = x.view(*new_x_shape)
         return x.permute(0, 2, 1, 3)
 
+    def _project(
+        self, queries: torch.Tensor, keys: torch.Tensor, values: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        size = self.hidden_size
+        if self.qkv_net is not None:
+            return (
+                _linear_rows(self.qkv_net, queries, 0, size),
+                _linear_rows(self.qkv_net, keys, size, 2 * size),
+                _linear_rows(self.qkv_net, values, 2 * size, 3 * size),
+            )
+        if self.kv_net is not None:
+            return (
+                self.query_net(queries),
+                _linear_rows(self.kv_net, keys, 0, size),
+                _linear_rows(self.kv_net, values, size, 2 * size),
+            )
+        return self.query_net(queries), self.key_net(keys), self.value_net(values)
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, torch.Tensor],
+        prefix: str,
+        local_metadata: dict,
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        # a checkpoint of another projection layout holds the same weights under other names:
+        # split the fused entries this module does not hold, then join the ones it holds.
+        # What cannot be converted is an error also for a non-strict load, which would otherwise skip it silently.
+        held = next((fused for fused in _FUSED_PROJECTIONS if getattr(self, fused) is not None), None)
+        names = (*_FUSED_PROJECTIONS, *_FUSED_PROJECTIONS["qkv_net"])
+        for leaf, columns in (("weight", (self.hidden_size,)), ("bias", ())):
+            entries = {
+                name: state_dict[f"{prefix}{name}.{leaf}"] for name in names if f"{prefix}{name}.{leaf}" in state_dict
+            }
+            converted, error = _convert_projection_entries(entries, held, self.hidden_size, columns)
+            if error is not None:
+                error_msgs.append(f"{type(self).__name__} {prefix}*.{leaf}: {error}")
+                continue
+            for name in entries:
+                del state_dict[f"{prefix}{name}.{leaf}"]
+            state_dict.update({f"{prefix}{name}.{leaf}": tensor for name, tensor in converted.items()})
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+
     def forward(self, queries, keys, values, attention_mask):
 
         # attention_mask is needed to hide the tokens which correspond to [PAD]
         # in the case of BERT, or to hide the future tokens in the case of
         # vanilla language modeling and translation
-        query = self.query_net(queries)
-        key = self.key_net(keys)
-        value = self.value_net(values)
+        query, key, value = self._project(queries, keys, values)
         query = self.transpose_for_scores(query) / self.attn_scale
         key = self.transpose_for_scores(key) / self.attn_scale
         value = self.transpose_for_scores(value)
@@ -366,9 +435,7 @@ class MultiHeadAttention(nn.Module):
                 f"key_context describes {key_context.total_tokens} tokens."
             )
         heads, head_size = self.num_attention_heads, self.attn_head_size
-        query = self.query_net(queries).view(-1, heads, head_size)
-        key = self.key_net(keys).view(-1, heads, head_size)
-        value = self.value_net(values).view(-1, heads, head_size)
+        query, key, value = (x.view(-1, heads, head_size) for x in self._project(queries, keys, values))
         if self.rotary_pos_enc is not None:
             if query_context is not key_context:
                 raise NotImplementedError("The rotary position embedding applies to self-attention only.")
@@ -549,6 +616,74 @@ class AttentionBridge(torch.nn.Module):
             return M, ortho_loss
         else:
             return M
+
+
+def _convert_projection_entries(
+    entries: dict[str, torch.Tensor], held: str | None, hidden_size: int, columns: tuple[int, ...]
+) -> tuple[dict[str, torch.Tensor], str | None]:
+    """
+    Convert the projection weights (or biases) of a state dict to the layout of the module that loads them.
+
+    Args:
+        entries: projection name (``query_net``, ``key_net``, ``value_net``, ``qkv_net``, ``kv_net``) -> tensor,
+            as far as the state dict has them.
+        held: the fused projection of the loading module, ``None`` for separate projections.
+        hidden_size: rows of one separate projection.
+        columns: shape after the row axis, ``(hidden_size,)`` for weights and ``()`` for biases.
+
+    Returns:
+        The entries under the names of the loading module and ``None``, or the unchanged entries and
+        the reason why they cannot be converted.
+        Entries that need no conversion pass through unchecked; the regular load reports them.
+    """
+
+    def wrong_shape(name: str) -> str | None:
+        expected = (hidden_size * len(_FUSED_PROJECTIONS.get(name, (name,))), *columns)
+        if not torch.is_tensor(entries[name]):
+            return f"{name} is a {type(entries[name]).__name__}, a conversion to another layout needs a tensor"
+        if tuple(entries[name].shape) == expected:
+            return None
+        return f"{name} has shape {tuple(entries[name].shape)}, a conversion to another layout needs {expected}"
+
+    for fused, parts in _FUSED_PROJECTIONS.items():
+        doubled = [
+            name for name in entries if name != fused and set(_FUSED_PROJECTIONS.get(name, (name,))) & set(parts)
+        ]
+        if fused in entries and doubled:
+            return (
+                entries,
+                f"the state dict has {fused} together with {', '.join(doubled)}, which hold the same projections",
+            )
+    converted = dict(entries)
+    for fused, parts in _FUSED_PROJECTIONS.items():
+        if fused in converted and fused != held:
+            error = wrong_shape(fused)
+            if error is not None:
+                return entries, error
+            converted.update(zip(parts, converted.pop(fused).chunk(len(parts))))
+    if held is not None and held not in converted:
+        parts = _FUSED_PROJECTIONS[held]
+        missing = [part for part in parts if part not in converted]
+        if len(missing) == len(parts):
+            return converted, None
+        if missing:
+            return entries, (
+                f"{held} needs all of {', '.join(parts)}, but the state dict has no {', '.join(missing)}; "
+                f"a fused projection cannot be restored in part"
+            )
+        for part in parts:
+            # the rows of a part are entries of the original state dict or chunks of a checked fused one
+            error = wrong_shape(part) if part in entries else None
+            if error is not None:
+                return entries, error
+        converted[held] = torch.cat([converted.pop(part) for part in parts])
+    return converted, None
+
+
+def _linear_rows(linear: nn.Linear, inputs: torch.Tensor, start: int, stop: int) -> torch.Tensor:
+    # queries, keys and values can be three different tensors, so each takes its rows of the fused layer
+    bias = None if linear.bias is None else linear.bias[start:stop]
+    return F.linear(inputs, linear.weight[start:stop], bias)
 
 
 def _dropout(p: float, broadcast: bool) -> nn.Module:

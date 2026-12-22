@@ -365,6 +365,11 @@ def update_scale(shape: Sequence[int], scale_mode: str) -> float:
         the factor
     """
     rows, columns = shape
+    if scale_mode not in SCALE_MODES:
+        raise ValueError(f"Unknown scale_mode {scale_mode!r}, expected one of {SCALE_MODES}")
+    if rows == 0 or columns == 0:
+        # the update of an empty matrix is empty
+        return 1.0
     if scale_mode == 'fan_in':
         return max(1.0, rows / columns) ** 0.5
     if scale_mode == 'fan_out':
@@ -373,7 +378,7 @@ def update_scale(shape: Sequence[int], scale_mode: str) -> float:
         return RMS_MATCH * max(rows, columns) ** 0.5
     if scale_mode == 'none':
         return 1.0
-    raise ValueError(f"Unknown scale_mode {scale_mode!r}, expected one of {SCALE_MODES}")
+    raise NotImplementedError(f"scale_mode {scale_mode!r} has no factor")
 
 
 def _muon_update(
@@ -398,7 +403,7 @@ def _muon_update(
     if sharded:
         # the whole matrix in bfloat16, the iteration's precision; every rank keeps its own shard below
         update = _stacked_dtensor(_local(update, param).bfloat16().unsqueeze(0), param).full_tensor().squeeze(0)
-    matrix = update if update.ndim == 2 else update.reshape(update.size(0), -1)
+    matrix = update if update.ndim == 2 else update.flatten(1)
     orthogonal = zeropower_via_newtonschulz5(matrix, steps=ns_steps).reshape_as(update)
     target = param
     if sharded:
@@ -664,6 +669,8 @@ def _sharing_ranks(param: torch.Tensor, distribute: bool) -> int:
 
 def _batch_sizes(count: int, elements: int, ranks: int) -> List[int]:
     # batches of `count` matrices of `elements` elements each, at most BATCH_ELEMENTS per rank (a larger matrix alone)
+    if elements == 0:
+        return [count]
     per_rank = max(1, BATCH_ELEMENTS // elements)
     size = per_rank * ranks
     if ranks > 1:

@@ -22,7 +22,7 @@ import pytest
 import torch
 
 from nemo.core import config, optim
-from nemo.core.optim.muon import Muon, update_scale, zeropower_via_newtonschulz5
+from nemo.core.optim.muon import SCALE_MODES, Muon, update_scale, zeropower_via_newtonschulz5
 from nemo.core.optim.optimizers import AVAILABLE_OPTIMIZERS
 
 LR = 0.02
@@ -638,6 +638,19 @@ class TestMuonIteration:
         # too few to share: as for one rank
         assert optim.muon._batch_sizes(3, 4096 * 16384, 8) == [1] * 3
         assert optim.muon._batch_sizes(3, 4096 * 16384, 2) == [2, 1]
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize('foreach', [False, True])
+    @pytest.mark.parametrize('scale_mode', SCALE_MODES)
+    def test_step_on_empty_matrices(self, foreach, scale_mode):
+        # matrices with zero rows or columns, two (0, 7) matrices in one batch, and a filter with zero rows
+        params = [torch.nn.Parameter(torch.empty(*shape)) for shape in ((0, 7), (0, 7), (7, 0), (0, 5, 3))]
+        sum(param.sum() for param in params).backward()
+        optimizer = Muon(
+            [{'params': params[:3]}, {'params': params[3:], 'use_muon': True}], scale_mode=scale_mode, foreach=foreach
+        )
+        optimizer.step()
+        assert all('momentum_buffer' in optimizer.state[param] for param in params)
 
     @pytest.mark.unit
     @pytest.mark.parametrize('distribute_work', [False, True])

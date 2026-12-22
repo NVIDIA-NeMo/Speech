@@ -408,6 +408,17 @@ The dataset class which converts these examples to tensors can partition the min
 different processing to each group.
 For example, you may want to construct different prompts for the model using metadata in ``tags``.
 
+With ``force_iterable_dataset: true``, a finite blend can repeat selected
+sources. Set ``force_finite: true`` on the parent and ``force_finite: false``
+on each source or group that should repeat. This also works for a group
+with one untarred manifest. A nonempty repeating source keeps the blend
+running after finite siblings end. Use a step limit for training and keep
+all validation sources finite.
+
+For a stateful loader, adding repetition changes the saved iterator
+structure. Start with a fresh loader state if an older version treated
+the same singleton as finite.
+
 How ``tags`` is applied
 ^^^^^^^^^^^^^^^^^^^^^^^
 

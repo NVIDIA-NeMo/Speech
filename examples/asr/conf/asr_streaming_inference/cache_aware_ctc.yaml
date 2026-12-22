@@ -66,8 +66,8 @@ confidence:
 # Endpointing settings
 # ========================
 endpointing:
-  stop_history_eou: 800                       # Time window (ms) for evaluating EoU
-  residue_tokens_at_end: 2                    # Number of residual tokens used for EoU
+  stop_history_eou: 400                       # Silence in ms that ends an utterance when a word follows it; -1 disables EoU
+  stop_history_eou_end: 1000                  # Trailing silence in ms that ends an utterance before the next word arrives, must be >= stop_history_eou; -1 disables it
 
 
 # ========================

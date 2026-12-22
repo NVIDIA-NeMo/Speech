@@ -36,7 +36,7 @@ jobs:
           python-version: "3.10"
 
       - name: black
-        uses: psf/black@87928e6d6761a4a6d22250e1fee5601b3998086e # stable
+        uses: psf/black@87928e6d6761a4a6d22250e1fee5601b3998086e # 26.5.1
         if: ${{ steps.changed-files.outputs.any_changed == 'true' }}
         with:
           options: "--check --verbose"

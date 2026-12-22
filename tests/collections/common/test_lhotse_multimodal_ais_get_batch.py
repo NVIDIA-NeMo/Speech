@@ -329,10 +329,7 @@ def test_jsonl_streaming_missing_tar_member_obeys_only_audio_policy(
 
 @pytest.mark.unit
 @pytest.mark.parametrize("skip_missing_manifest_entries", [False, True])
-@pytest.mark.parametrize("fault_tolerant_audio_loading", [False, True])
-def test_sequential_pairing_skips_only_tar_members_absent_from_jsonl(
-    skip_missing_manifest_entries, fault_tolerant_audio_loading
-):
+def test_sequential_pairing_skips_only_tar_members_absent_from_jsonl(skip_missing_manifest_entries):
     expected_recording = object()
     tar = iter([(object(), Path("extra.wav")), (expected_recording, Path("expected.wav"))])
 

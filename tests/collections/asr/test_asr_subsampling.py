@@ -15,7 +15,6 @@
 import os
 import tempfile
 
-import onnx
 import pytest
 import torch
 from omegaconf import ListConfig
@@ -300,6 +299,8 @@ class TestConvSubsamplingStrides:
 
     @pytest.mark.unit
     def test_export_to_onnx(self):
+        onnx = pytest.importorskip("onnx")
+        pytest.importorskip("onnxscript")
         torch.manual_seed(0)
         module = _build_strided_conv_subsampling()
         features = torch.randn(2, 50, 8)
@@ -319,7 +320,7 @@ class TestConvSubsamplingStrides:
                     'out_lengths': {0: 'batch'},
                 },
                 opset_version=17,
-                dynamo=False,
+                dynamo=True,
             )
             onnx_model = onnx.load(filename)
             onnx.checker.check_model(onnx_model, full_check=True)  # throws when failed

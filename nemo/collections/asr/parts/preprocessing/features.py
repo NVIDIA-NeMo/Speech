@@ -511,10 +511,10 @@ class FilterbankFeatures(nn.Module):
         """Rows of the packed feature buffer and the frame bound per utterance for a waveform capacity.
 
         The framing ``f`` is subadditive up to one frame per utterance (``f(a) + f(b) <= f(a + b) + f(0) + 1``),
-        so the frames of any batch within the capacity fit ``f(samples) + utterances * (f(0) + 1)`` rows.
+        so the frames of any batch within the capacity fit ``f(samples) + num_utterances * (f(0) + 1)`` rows.
         """
         frames = self.get_seq_len(torch.tensor([capacity.samples, capacity.max_samples, 0], dtype=torch.int64))
-        total = int(frames[0]) + capacity.utterances * (int(frames[2]) + 1)
+        total = int(frames[0]) + capacity.num_utterances * (int(frames[2]) + 1)
         return total, int(frames[1])
 
     def forward_packed(
@@ -570,9 +570,9 @@ class FilterbankFeatures(nn.Module):
                 )
             if self.training and self.nb_augmentation_prob > 0.0:
                 raise NotImplementedError("capacity mode has no narrowband augmentation (it draws on the host).")
-            if x.ndim != 1 or x.numel() != capacity.samples or seq_len.numel() != capacity.utterances:
+            if x.ndim != 1 or x.numel() != capacity.samples or seq_len.numel() != capacity.num_utterances:
                 raise ValueError(
-                    f"capacity mode needs {capacity.samples} samples and {capacity.utterances} lengths, "
+                    f"capacity mode needs {capacity.samples} samples and {capacity.num_utterances} lengths, "
                     f"got {tuple(x.shape)} and {tuple(seq_len.shape)}."
                 )
             seq_len = seq_len.to(torch.int64)
@@ -582,7 +582,9 @@ class FilterbankFeatures(nn.Module):
             padded_length = max_seqlen + int(not self.snip_edges)
             pad_left, pad_right = self._signal_padding()
             # the blocks of any batch, plus one dump sample for the slack rows of the buffer
-            guarded_size = capacity.samples + capacity.utterances * (pad_left + pad_right + self.hop_length - 1) + 1
+            guarded_size = (
+                capacity.samples + capacity.num_utterances * (pad_left + pad_right + self.hop_length - 1) + 1
+            )
             dump_sample = guarded_size - 1
         guarded = x.new_zeros(guarded_size)
         block_lengths = _round_up(seq_len + pad_left + pad_right, self.hop_length)

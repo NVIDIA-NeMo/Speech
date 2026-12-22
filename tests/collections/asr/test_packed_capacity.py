@@ -98,7 +98,7 @@ def _bounded_features(features: PackedEncoderActivations, capacity: PackedCapaci
     """The content of dynamic packed features in a capacity buffer, as the bounded featurizer lays it out."""
     data = torch.zeros((rows, features.data.shape[1]), dtype=features.data.dtype)
     data[: features.data.shape[0]] = features.data
-    lengths = torch.zeros(capacity.utterances, dtype=torch.int64)
+    lengths = torch.zeros(capacity.num_utterances, dtype=torch.int64)
     lengths[: features.lengths.numel()] = features.lengths
     cu_seqlens = torch.nn.functional.pad(lengths.cumsum(0), (1, 0)).to(torch.int32)
     return PackedEncoderActivations(data, lengths, cu_seqlens, max_seqlen=bound, bounded=True)
@@ -108,7 +108,7 @@ def _bounded_batch(audio, lengths, capacity: PackedCapacity):
     """The same batch in capacity buffers: zero samples after the content, zero-length utterance slots."""
     buffer = torch.zeros(capacity.samples, dtype=audio.dtype)
     buffer[: audio.numel()] = audio
-    padded_lengths = torch.zeros(capacity.utterances, dtype=torch.int64)
+    padded_lengths = torch.zeros(capacity.num_utterances, dtype=torch.int64)
     padded_lengths[: len(lengths)] = torch.tensor(lengths)
     cu_seqlens = torch.nn.functional.pad(padded_lengths.cumsum(0), (1, 0)).to(torch.int32)
     return buffer, padded_lengths, cu_seqlens
@@ -216,7 +216,7 @@ def _check_ctc_counts_the_utterances_in_use(reduction, device, dtype):
     bounded_target_lengths = torch.tensor([3, 2, 3, 0, 0])
     loss = CTCLoss(num_classes=4, reduction=reduction, zero_infinity=True)
     expected = loss.forward_packed(dynamic, targets, target_lengths)
-    actual = loss.forward_packed(bounded, bounded_targets, bounded_target_lengths, utterances=3)
+    actual = loss.forward_packed(bounded, bounded_targets, bounded_target_lengths, num_utterances=3)
     if reduction == "none":
         assert actual[3:].abs().sum() == 0
         actual = actual[:3]
@@ -227,7 +227,7 @@ class TestPackedCapacityMode:
     """Bounded buffers reproduce the dynamic packed path at the content rows, through features, encoder and loss."""
 
     lengths = [9_000, 4_100, 12_480]
-    capacity = PackedCapacity(utterances=5, samples=32_000, max_samples=16_000)
+    capacity = PackedCapacity(num_utterances=5, samples=32_000, max_samples=16_000)
 
     def _run(self, preprocessor, encoder, loss, audio, lengths, cu_seqlens, capacity, targets, target_lengths):
         features = preprocessor.forward_packed(audio, lengths, cu_seqlens, capacity=capacity)
@@ -261,9 +261,9 @@ class TestPackedCapacityMode:
                     buffer.fill_(1.0)
                 elif name.endswith("num_batches_tracked"):
                     buffer.zero_()
-        bounded_targets = torch.zeros((self.capacity.utterances, 6), dtype=torch.long)
+        bounded_targets = torch.zeros((self.capacity.num_utterances, 6), dtype=torch.long)
         bounded_targets[:3, :4] = targets
-        bounded_target_lengths = torch.zeros(self.capacity.utterances, dtype=torch.long)
+        bounded_target_lengths = torch.zeros(self.capacity.num_utterances, dtype=torch.long)
         bounded_target_lengths[:3] = target_lengths
         bounded = self._run(
             preprocessor,
@@ -313,7 +313,7 @@ class TestPackedCapacityMode:
 
         # the padded view of a bounded batch drops the slack rows
         padded = unpack_encoder_output(encoded)
-        assert padded.shape == (self.capacity.utterances, encoded.max_seqlen, 16)
+        assert padded.shape == (self.capacity.num_utterances, encoded.max_seqlen, 16)
         first = int(encoded.lengths[0])
         torch.testing.assert_close(padded[0, :first], encoded.data[:first])
         assert padded[3:].abs().sum() == 0
@@ -341,9 +341,9 @@ class TestPackedCapacityMode:
         )
         dyn_loss.backward()
 
-        bounded_targets = torch.zeros((self.capacity.utterances, 6), dtype=torch.long)
+        bounded_targets = torch.zeros((self.capacity.num_utterances, 6), dtype=torch.long)
         bounded_targets[:3, :4] = targets
-        bounded_target_lengths = torch.zeros(self.capacity.utterances, dtype=torch.long)
+        bounded_target_lengths = torch.zeros(self.capacity.num_utterances, dtype=torch.long)
         bounded_target_lengths[:3] = target_lengths
         encoded = encoder_b.forward_sequence_packed(features)
         bounded_loss = loss.forward_packed(
@@ -510,7 +510,7 @@ class TestPackedCapacityMode:
     def test_non_finite_slack_reaches_no_gradient(self):
         """NaN in the slack samples and in the slack feature rows: results and gradients as with zeros there."""
         # with this buffer size a frame of the slack rows covers a slack sample
-        capacity = PackedCapacity(utterances=5, samples=40_036, max_samples=16_000)
+        capacity = PackedCapacity(num_utterances=5, samples=40_036, max_samples=16_000)
         audio = _waveforms(self.lengths).float()
         torch.manual_seed(2)
         preprocessor, encoder = _preprocessor().train(), _encoder().train()
@@ -607,7 +607,7 @@ class TestPackedCapacityMode:
         assert encoder.eval().forward_sequence_packed(bounded).bounded
 
     def test_capacity_check(self):
-        capacity = PackedCapacity(utterances=3, samples=100, max_samples=60)
+        capacity = PackedCapacity(num_utterances=3, samples=100, max_samples=60)
         capacity.check(torch.tensor([60, 40]))
         capacity.check(torch.tensor([], dtype=torch.long))
         capacity.check(torch.tensor([60, 0, 40]), min_samples=40)
@@ -644,9 +644,9 @@ class TestPackedCapacityMode:
         loss = CTCLoss(num_classes=4)
         dynamic = PackedEncoderActivations(log_probs, lengths, lengths_to_cu_seqlens(lengths), max_seqlen=4)
         with pytest.raises(ValueError, match="not bounded"):
-            loss.forward_packed(dynamic, targets, target_lengths, utterances=2)
+            loss.forward_packed(dynamic, targets, target_lengths, num_utterances=2)
         bounded = PackedEncoderActivations(log_probs, lengths, lengths_to_cu_seqlens(lengths), 4, bounded=True)
-        for utterances, error in (
+        for num_utterances, error in (
             (True, TypeError),
             (2.0, TypeError),
             (torch.tensor([2, 2]), TypeError),
@@ -654,11 +654,13 @@ class TestPackedCapacityMode:
             (3, ValueError),
             (-1, ValueError),
         ):
-            with pytest.raises(error, match="utterances"):
-                loss.forward_packed(bounded, targets, target_lengths, utterances=utterances)
+            with pytest.raises(error, match="num_utterances"):
+                loss.forward_packed(bounded, targets, target_lengths, num_utterances=num_utterances)
         # one utterance in use, another count than the slots with frames
         default = loss.forward_packed(bounded, targets, target_lengths)
-        results = [loss.forward_packed(bounded, targets, target_lengths, utterances=u) for u in (1, torch.tensor(1))]
+        results = [
+            loss.forward_packed(bounded, targets, target_lengths, num_utterances=u) for u in (1, torch.tensor(1))
+        ]
         assert results[0].ndim == 0 and torch.equal(results[0], results[1])
         torch.testing.assert_close(results[0], 2 * default)
 
@@ -879,7 +881,7 @@ class TestPackedCapacityModeCuda:
             packed = PackedEncoderActivations(
                 logits.log_softmax(-1), lengths, lengths_to_cu_seqlens(lengths), max_seqlen=20, bounded=True
             )
-            value = loss.forward_packed(packed, targets, target_lengths, utterances=2)
+            value = loss.forward_packed(packed, targets, target_lengths, num_utterances=2)
             return value, torch.autograd.grad(value, logits)[0]
 
         step()  # the kernels compile outside the capture

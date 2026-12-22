@@ -43,17 +43,17 @@ class PackedCapacity:
     """Fixed sizes of a packed waveform batch, for buffers whose shapes never change (CUDA-graph capture).
 
     Args:
-        utterances: slots for utterances, at least the utterances of any batch (unused slots have length zero).
+        num_utterances: slots for utterances, at least the utterances of any batch (unused slots have length zero).
         samples: rows of the waveform buffer, at least the samples of any batch.
         max_samples: samples of the longest utterance any batch may hold.
     """
 
-    utterances: int
+    num_utterances: int
     samples: int
     max_samples: int
 
     def __post_init__(self) -> None:
-        if self.utterances < 1 or self.samples < 1 or not 1 <= self.max_samples <= self.samples:
+        if self.num_utterances < 1 or self.samples < 1 or not 1 <= self.max_samples <= self.samples:
             raise ValueError(f"capacities must be positive with max_samples <= samples, got {self}.")
 
     def check(self, lengths: Tensor, *, min_samples: int = 1) -> None:
@@ -76,8 +76,8 @@ class PackedCapacity:
         if lengths.ndim != 1 or lengths.dtype == torch.bool or lengths.is_floating_point() or lengths.is_complex():
             raise ValueError(f"lengths must be integers of shape (B,), got {lengths.dtype} {tuple(lengths.shape)}.")
         host_lengths = lengths.tolist()
-        if len(host_lengths) > self.utterances:
-            raise ValueError(f"{len(host_lengths)} utterances exceed the capacity of {self.utterances}.")
+        if len(host_lengths) > self.num_utterances:
+            raise ValueError(f"{len(host_lengths)} utterances exceed the capacity of {self.num_utterances}.")
         if host_lengths and (min(host_lengths) < 0 or max(host_lengths) > self.max_samples):
             raise ValueError(
                 f"the utterances have {min(host_lengths)} to {max(host_lengths)} samples, "

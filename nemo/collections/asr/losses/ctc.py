@@ -76,7 +76,7 @@ class CTCLoss(nn.CTCLoss, Serialization, Typing):
         targets: Tensor,
         target_lengths: Tensor,
         *,
-        utterances: Tensor | int | None = None,
+        num_utterances: Tensor | int | None = None,
     ) -> Tensor:
         """Compute the CTC loss from token-flat log probabilities with explicit sequence boundaries.
 
@@ -96,7 +96,7 @@ class CTCLoss(nn.CTCLoss, Serialization, Typing):
             log_probs: concatenated per-utterance log probabilities, shape ``(sum(T_i), D)`` including the blank.
             targets: padded target ids, shape ``(B, U)``.
             target_lengths: number of target ids per utterance, shape ``(B,)``.
-            utterances: for a bounded batch, the number of utterances in use,
+            num_utterances: for a bounded batch, the number of utterances in use,
                 the denominator of the batch means ``mean`` and ``mean_batch``:
                 an int in ``[0, B]``, or a scalar integer tensor, whose value is not checked.
                 By default the slots with frames are counted, which leaves out an utterance too short for a frame.
@@ -110,26 +110,30 @@ class CTCLoss(nn.CTCLoss, Serialization, Typing):
                 "padded log probabilities go to forward."
             )
         bounded = log_probs.bounded
-        if utterances is not None:
+        if num_utterances is not None:
             if not bounded:
-                raise ValueError("utterances counts the slots in use of a bounded batch; this batch is not bounded.")
-            if isinstance(utterances, Tensor):
+                raise ValueError(
+                    "num_utterances counts the slots in use of a bounded batch; this batch is not bounded."
+                )
+            if isinstance(num_utterances, Tensor):
                 if (
-                    utterances.ndim != 0
-                    or utterances.dtype == torch.bool
-                    or utterances.is_floating_point()
-                    or utterances.is_complex()
+                    num_utterances.ndim != 0
+                    or num_utterances.dtype == torch.bool
+                    or num_utterances.is_floating_point()
+                    or num_utterances.is_complex()
                 ):
                     raise TypeError(
-                        "utterances as a tensor must be a scalar of an integer dtype, "
-                        f"got {utterances.dtype} of shape {tuple(utterances.shape)}."
+                        "num_utterances as a tensor must be a scalar of an integer dtype, "
+                        f"got {num_utterances.dtype} of shape {tuple(num_utterances.shape)}."
                     )
-            elif isinstance(utterances, bool) or not isinstance(utterances, int):
-                raise TypeError(f"utterances must be an int or a scalar tensor, got {type(utterances).__name__}.")
-            elif not 0 <= utterances <= log_probs.batch_size:
+            elif isinstance(num_utterances, bool) or not isinstance(num_utterances, int):
+                raise TypeError(
+                    f"num_utterances must be an int or a scalar tensor, got {type(num_utterances).__name__}."
+                )
+            elif not 0 <= num_utterances <= log_probs.batch_size:
                 raise ValueError(
-                    f"utterances must be at most the {log_probs.batch_size} utterance slots and not negative, "
-                    f"got {utterances}."
+                    f"num_utterances must be at most the {log_probs.batch_size} utterance slots and not negative, "
+                    f"got {num_utterances}."
                 )
         kernel = log_probs.data.is_cuda and TRITON_AVAILABLE and log_probs.data.dtype in PACKED_CTC_LOSS_DTYPES
         if not kernel and not bounded:
@@ -169,13 +173,13 @@ class CTCLoss(nn.CTCLoss, Serialization, Typing):
         # a bounded batch has unused utterance slots of length zero: the batch means count the utterances in use
         if not bounded:
             batch_size = None
-        elif utterances is None:
+        elif num_utterances is None:
             batch_size = (log_probs.lengths > 0).sum().clamp(min=1)
-        elif isinstance(utterances, Tensor):
-            batch_size = utterances.to(losses.device).clamp(min=1)
+        elif isinstance(num_utterances, Tensor):
+            batch_size = num_utterances.to(losses.device).clamp(min=1)
         else:
             # a Python number: no device copy, which a CUDA-graph capture refuses
-            batch_size = max(utterances, 1)
+            batch_size = max(num_utterances, 1)
         if self.reduction == 'sum':
             loss = losses.sum()
         elif self.reduction == 'mean':

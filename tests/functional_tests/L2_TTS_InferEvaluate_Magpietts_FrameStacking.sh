@@ -14,7 +14,6 @@
 # limitations under the License.
 
 # Tests a 4x-stacked model with local transformer inference.
-# TODO: Revisit the temporary 8% CER limit with Roy Fejgin after investigating the CI baseline.
 
 CUBLAS_WORKSPACE_CONFIG=:4096:8 HF_HUB_OFFLINE=1 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 coverage run -a --data-file=/workspace/.coverage --source=/workspace/nemo examples/tts/magpietts_inference.py \
     --deterministic \

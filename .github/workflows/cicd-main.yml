@@ -152,7 +152,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: ./.github/workflows/code-linting.yml
+    uses: $/.github/workflows/code-linting.yml
     with:
       skip_docs: ${{ needs.configure.outputs.skip_docs }}
       skip_linting: ${{ needs.configure.outputs.skip_linting }}
@@ -172,7 +172,7 @@ jobs:
           echo "Running CI tests"
 
   cicd-test-container-build:
-    uses: ./.github/workflows/_build_container.yml
+    uses: $/.github/workflows/_build_container.yml
     needs: [pre-flight, configure, code-linting, cicd-wait-in-queue]
     permissions:
       contents: read
@@ -280,7 +280,7 @@ jobs:
           persist-credentials: false
 
       - name: main
-        uses: ./.github/actions/test-template
+        uses: $/.github/actions/test-template
         with:
           runner: ${{ runner.name }}
           script: L0_Setup_Test_Data_And_Models
@@ -292,7 +292,7 @@ jobs:
     needs: [pre-flight, configure, cicd-test-container-build]
     permissions:
       contents: read
-    uses: ./.github/workflows/cicd-main-unit-tests.yml
+    uses: $/.github/workflows/cicd-main-unit-tests.yml
     if: |
       needs.configure.outputs.test_to_run != '[]'
       && needs.configure.outputs.components_to_run != '[]'
@@ -319,7 +319,7 @@ jobs:
       contents: read
       id-token: write
       pull-requests: read
-    uses: ./.github/workflows/cicd-main-speech.yml
+    uses: $/.github/workflows/cicd-main-speech.yml
     if: |
       (
         needs.configure.outputs.test_to_run != '[]'

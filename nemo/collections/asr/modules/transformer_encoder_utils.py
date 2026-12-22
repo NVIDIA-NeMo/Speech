@@ -53,8 +53,13 @@ def _packed_flex_attention_reference(
     causal,
     sequence_offsets,
     use_math_reference=False,
+    bounded=False,
 ):
-    """Evaluate packed attention one sequence at a time without padded activations."""
+    """Evaluate packed attention one sequence at a time without padded activations.
+
+    The utterance boundaries are copied from the GPU to the CPU, also for a bounded batch (capacity mode),
+    whose rows after the valid tokens come back as zeros.
+    """
     if sequence_offsets is None:
         sequence_offsets = tuple(torch.cat([lengths.new_zeros(1), lengths.cumsum(0)]).tolist())
     outputs = []
@@ -85,11 +90,15 @@ def _packed_flex_attention_reference(
         # no valid tokens. FSDP/DDP otherwise observes missing gradients for q/k
         # (and relative-position parameters), which can break collectives when
         # another rank in the same step has non-empty input.
-        anchor = q.sum() + k.sum()
+        # Empty slices: a bounded batch without utterances has all its rows here, which are not tokens.
+        anchor = q[:0].sum() + k[:0].sum() + v[:0].sum()
         if attn._uses_rel_pos:
             anchor = anchor + 0.0 * (attn.pos_bias_u.sum() + attn.pos_bias_v.sum())
             anchor = anchor + sum(0.0 * parameter.sum() for parameter in attn.linear_pos.parameters())
-        return v + anchor.to(v.dtype)
+        return torch.zeros_like(v) + anchor.to(v.dtype)
+    if bounded:
+        valid_tokens = sequence_offsets[-1]
+        outputs.append(v.new_zeros((v.shape[0] - valid_tokens,) + tuple(v.shape[1:])))
     return torch.cat(outputs, dim=0)
 
 
@@ -104,9 +113,13 @@ def _packed_math_attention_reference(q, k, v, *, causal, score_mod):
     return torch.matmul(torch.softmax(scores, dim=-1).to(v.dtype), v)
 
 
-def _select_flash_attention_varlen(x, *, static_eligible):
-    """Return the varlen provider after cheap per-input checks and cached device probing."""
-    if not static_eligible or not x.is_cuda or x.dtype not in (torch.float16, torch.bfloat16) or x.shape[0] == 0:
+def _select_flash_attention_varlen(x, *, static_eligible, dtype=None):
+    """Return the varlen provider after cheap per-input checks and cached device probing.
+
+    ``dtype`` is the dtype the attention will compute in when that is not the dtype of ``x``.
+    """
+    dtype = x.dtype if dtype is None else dtype
+    if not static_eligible or not x.is_cuda or dtype not in (torch.float16, torch.bfloat16) or x.shape[0] == 0:
         return None
     return _get_flash_attention_varlen_for_device(x.device)
 
@@ -117,10 +130,13 @@ def _can_use_flash_attention_varlen(q):
     return _select_flash_attention_varlen(q, static_eligible=static_eligible) is not None
 
 
-def _can_use_flash_attention_varlen_layout(x, head_dim):
-    """Return whether a packed layout can use variable-length FlashAttention."""
+def _can_use_flash_attention_varlen_layout(x, head_dim, dtype=None):
+    """Return whether a packed layout can use variable-length FlashAttention.
+
+    ``dtype`` is as for ``_select_flash_attention_varlen``.
+    """
     static_eligible = head_dim <= 256 and head_dim % 8 == 0
-    return _select_flash_attention_varlen(x, static_eligible=static_eligible) is not None
+    return _select_flash_attention_varlen(x, static_eligible=static_eligible, dtype=dtype) is not None
 
 
 @lru_cache(maxsize=None)

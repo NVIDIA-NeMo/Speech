@@ -98,7 +98,12 @@ class FeatureStacking(nn.Module):
         return stacked.with_data(self.proj(stacked.data))
 
     def stack_packed(self, packed: PackedEncoderActivations) -> PackedEncoderActivations:
-        """Stack token-flat frames, retaining packed metadata for grouped projection."""
+        """Stack token-flat frames, retaining packed metadata for grouped projection.
+
+        A bounded batch (capacity mode) gives a bounded batch
+        with ``ceil((rows + B * (subsampling_factor - 1)) / subsampling_factor)`` rows,
+        which holds for any content of the input rows, so nothing is copied from the GPU to the CPU.
+        """
         if packed.data.shape[1] * self.subsampling_factor != self.proj.in_features:
             raise ValueError(
                 f"Expected packed feature width {self.proj.in_features // self.subsampling_factor}, "
@@ -108,12 +113,26 @@ class FeatureStacking(nn.Module):
         output_cu_seqlens = torch.cat(
             [output_lengths.new_zeros(1, dtype=torch.int32), output_lengths.cumsum(0, dtype=torch.int32)]
         )
-        slot_count = int(output_cu_seqlens[-1].item()) * self.subsampling_factor
+        data = packed.data
+        if packed.bounded:
+            # every utterance fills at most subsampling_factor - 1 slots more than it has frames
+            slack_slots = packed.batch_size * (self.subsampling_factor - 1)
+            slot_count = self.compute_num_out_frames(packed.total_tokens + slack_slots) * self.subsampling_factor
+            # the rows after the valid frames go into the slots after the valid ones,
+            # which the projection computes on: set to zero with torch.where,
+            # a non-finite value there cannot reach its weight gradient
+            data = torch.where(packed.valid_rows().unsqueeze(1), data, 0.0)
+        else:
+            slot_count = int(output_cu_seqlens[-1].item()) * self.subsampling_factor
         slot_indices = torch.arange(slot_count, device=packed.data.device)
         slot_boundaries = output_cu_seqlens[1:].to(torch.int64) * self.subsampling_factor
         slot_sequence_ids = torch.bucketize(slot_indices, slot_boundaries, right=True)
         if isinstance(packed.padding_value, torch.Tensor):
-            slots = packed.padding_value.to(packed.data)[slot_sequence_ids].clone()
+            padding_value = packed.padding_value.to(packed.data)
+            if packed.bounded:
+                # the slots after the valid ones belong to no utterance: a row of zeros for them
+                padding_value = torch.cat([padding_value, padding_value.new_zeros((1, padding_value.shape[1]))])
+            slots = padding_value[slot_sequence_ids].clone()
         else:
             slots = packed.data.new_full((slot_count, packed.data.shape[1]), packed.padding_value)
         if packed.padded_length is not None and slot_count:
@@ -125,10 +144,12 @@ class FeatureStacking(nn.Module):
             sequence_ids = torch.bucketize(token_indices, packed.cu_seqlens[1:], right=True)
             local_positions = token_indices - packed.cu_seqlens[sequence_ids]
             slot_positions = output_cu_seqlens[sequence_ids].to(torch.int64) * self.subsampling_factor
-            slots[slot_positions + local_positions] = packed.data
+            slots[slot_positions + local_positions] = data
         stacked = slots.reshape(-1, self.proj.in_features)
         max_seqlen = self.compute_num_out_frames(packed.max_seqlen)
-        return PackedEncoderActivations.from_validated(stacked, output_lengths, output_cu_seqlens, max_seqlen)
+        return PackedEncoderActivations.from_validated(
+            stacked, output_lengths, output_cu_seqlens, max_seqlen, bounded=packed.bounded
+        )
 
 
 class WindowConvSubsampling(nn.Module):

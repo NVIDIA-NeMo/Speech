@@ -114,7 +114,8 @@ class PackedEncoderActivations:
             per-utterance kernels read the lengths and never touch the slack rows,
             row-wise kernels compute on them and their consumers mask them.
             The paths without a kernel do copy lengths or row counts to the CPU, as their docstrings say
-            (``packed_attention``, ``CTCLoss.forward_packed``, ``unpack_encoder_output``).
+            (``packed_attention``, the reference attention of ``TransformerEncoder.forward_sequence_packed``,
+            ``CTCLoss.forward_packed``, ``unpack_encoder_output``).
 
     The representation deliberately has an ASR-specific name rather than reusing
     :class:`torch.nn.utils.rnn.PackedSequence`: the latter stores sort/unsort metadata

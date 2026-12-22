@@ -61,7 +61,7 @@ class Spectrogram(torch.nn.Module):
 
     .. devices:: CPU CUDA
 
-    .. properties:: Autograd TorchScript
+    .. properties:: Autograd
 
     Args:
         n_fft (int, optional): Size of FFT, creates ``n_fft // 2 + 1`` bins. (Default: ``400``)
@@ -162,7 +162,7 @@ class MelSpectrogram(torch.nn.Module):
 
     .. devices:: CPU CUDA
 
-    .. properties:: Autograd TorchScript
+    .. properties:: Autograd
 
     This is a composition of :py:func:`torchaudio.transforms.Spectrogram`
     and :py:func:`torchaudio.transforms.MelScale`.
@@ -281,7 +281,7 @@ class MFCC(torch.nn.Module):
 
     .. devices:: CPU CUDA
 
-    .. properties:: Autograd TorchScript
+    .. properties:: Autograd
 
     By default, this calculates the MFCC on the DB-scaled Mel spectrogram.
     This is not the textbook implementation, but is implemented here to
@@ -369,7 +369,7 @@ class Resample(torch.nn.Module):
 
     .. devices:: CPU CUDA
 
-    .. properties:: Autograd TorchScript
+    .. properties:: Autograd
 
     Note:
         If resampling on waveforms of higher precision than float32, there may be a small loss of precision
@@ -453,7 +453,7 @@ class MelScale(torch.nn.Module):
 
     .. devices:: CPU CUDA
 
-    .. properties:: Autograd TorchScript
+    .. properties:: Autograd
 
     Args:
         n_mels (int, optional): Number of mel filterbanks. (Default: ``128``)
@@ -523,7 +523,7 @@ class AmplitudeToDB(torch.nn.Module):
 
     .. devices:: CPU CUDA
 
-    .. properties:: Autograd TorchScript
+    .. properties:: Autograd
 
     This output depends on the maximum value in the input tensor, and so
     may return different values for an audio clip split into snippets vs. a
@@ -581,7 +581,7 @@ def resample(
 
     .. devices:: CPU CUDA
 
-    .. properties:: Autograd TorchScript
+    .. properties:: Autograd
 
     Note:
         ``transforms.Resample`` precomputes and reuses the resampling kernel, so using it will result in
@@ -764,7 +764,7 @@ def spectrogram(
 
     .. devices:: CPU CUDA
 
-    .. properties:: Autograd TorchScript
+    .. properties:: Autograd
 
     Args:
         waveform (Tensor): Tensor of audio of dimension `(..., time)`
@@ -804,7 +804,6 @@ def spectrogram(
         )
 
     if pad > 0:
-        # TODO add "with torch.no_grad():" back when JIT supports it
         waveform = torch.nn.functional.pad(waveform, (pad, pad), "constant")
 
     frame_length_norm, window_norm = _get_spec_norms(normalized)
@@ -841,14 +840,14 @@ def spectrogram(
 
 def _get_spec_norms(normalized: Union[str, bool]):
     frame_length_norm, window_norm = False, False
-    if torch.jit.isinstance(normalized, str):
+    if isinstance(normalized, str):
         if normalized not in ["frame_length", "window"]:
             raise ValueError("Invalid normalized parameter: {}".format(normalized))
         if normalized == "frame_length":
             frame_length_norm = True
         elif normalized == "window":
             window_norm = True
-    elif torch.jit.isinstance(normalized, bool):
+    elif isinstance(normalized, bool):
         if normalized:
             window_norm = True
     else:
@@ -863,7 +862,7 @@ def amplitude_to_DB(
 
     .. devices:: CPU CUDA
 
-    .. properties:: Autograd TorchScript
+    .. properties:: Autograd
 
     The output of each tensor in a batch depends on the maximum value of that tensor,
     and so may return different values for an audio clip split into snippets vs. a full clip.
@@ -913,7 +912,6 @@ def create_dct(n_mfcc: int, n_mels: int, norm: Optional[str]) -> Tensor:
 
     .. devices:: CPU
 
-    .. properties:: TorchScript
 
     Args:
         n_mfcc (int): Number of mfc coefficients to retain
@@ -954,7 +952,6 @@ def melscale_fbanks(
 
     .. devices:: CPU
 
-    .. properties:: TorchScript
 
     Note:
         For the sake of the numerical compatibility with librosa, not all the coefficients

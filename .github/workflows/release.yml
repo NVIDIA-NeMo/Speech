@@ -61,9 +61,7 @@ defaults:
   run:
     shell: bash -x -e -u -o pipefail {0}
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
@@ -72,6 +70,9 @@ concurrency:
 jobs:
   pre-flight:
     if: github.event_name != 'workflow_dispatch'
+    permissions:
+      contents: read
+      pull-requests: read
     uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml@cf5acebace78c7c339bc1f804357a991336f1c4d # v1.8.10
 
   release-workflow-tests:
@@ -81,7 +82,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout workflow and regression tests
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
       - name: Set up Python
@@ -119,8 +120,7 @@ jobs:
       !cancelled() && !failure() && needs.validate-inputs.result == 'success'
       && needs.release-workflow-tests.result == 'success'
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
       id-token: write
     uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_release_bump.yml@ef5bdc50a769fa69c86be05782f8c03233268d38
     with:
@@ -177,7 +177,7 @@ jobs:
       && needs.build-wheel.result == 'success'
       && (github.event_name != 'workflow_dispatch' || inputs.dry-run || needs.publish-wheel.result == 'success')
     permissions:
-      contents: write
+      contents: read
       pull-requests: read
       id-token: write
     uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_release_finalize.yml@ef5bdc50a769fa69c86be05782f8c03233268d38
@@ -199,7 +199,17 @@ jobs:
       gh-release-from-tag: ${{ inputs.gh-release-from-tag || '' }}
       release-version: ${{ needs.bump.outputs.release-version || needs.build-wheel.outputs.version }}
       pypi-name: ${{ needs.build-wheel.outputs.pypi-name }}
-    secrets: inherit  # pragma: allowlist secret
+    secrets:
+      OIDC_EXCHANGE_URL: ${{ secrets.OIDC_EXCHANGE_URL }}
+      SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK }}
+      AWS_ASSUME_ROLE_ARN: ${{ secrets.AWS_ASSUME_ROLE_ARN }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AKAMAI_HOST: ${{ secrets.AKAMAI_HOST }}
+      AKAMAI_CLIENT_TOKEN: ${{ secrets.AKAMAI_CLIENT_TOKEN }}
+      AKAMAI_CLIENT_SECRET: ${{ secrets.AKAMAI_CLIENT_SECRET }}
+      AKAMAI_ACCESS_TOKEN: ${{ secrets.AKAMAI_ACCESS_TOKEN }}
+      S3_BUCKET_NAME: ${{ secrets.S3_BUCKET_NAME }}
 
   release-summary:
     needs: [release-workflow-tests, pre-flight, validate-inputs, bump, build-wheel, publish-wheel, finalize]

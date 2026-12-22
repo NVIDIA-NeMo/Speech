@@ -15,6 +15,7 @@
 
 import random
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional, Type
 
 import numpy as np
@@ -348,6 +349,13 @@ class RnntLossSampleData:
             input_lengths=input_lengths,
             target_lengths=target_lengths,
         )
+
+
+@pytest.fixture
+def an4_tokenizer(test_data_dir):
+    from nemo.collections.common.tokenizers.sentencepiece_tokenizer import SentencePieceTokenizer
+
+    return SentencePieceTokenizer(str(Path(test_data_dir) / "asr/tokenizers/an4_spe_128/tokenizer.model"))
 
 
 @pytest.fixture(scope="session")

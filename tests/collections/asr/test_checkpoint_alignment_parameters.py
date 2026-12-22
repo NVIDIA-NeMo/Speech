@@ -3,12 +3,10 @@
 
 import copy
 import json
-from pathlib import Path
 
 import pytest
 import torch
 
-from nemo.collections.common.tokenizers.sentencepiece_tokenizer import SentencePieceTokenizer
 from nemo.collections.speechlm2.parts import ctc_timestamp_utils as ts
 
 pytestmark = pytest.mark.unit
@@ -216,12 +214,10 @@ def test_encoder_capture_uses_checkpoint_vad_threshold(save_checkpoint, options,
 
 
 @pytest.fixture
-def checkpoint_parts(monkeypatch):
+def checkpoint_parts(monkeypatch, an4_tokenizer):
     """Build a tiny calibrated head without any external parameter file."""
     monkeypatch.setattr(ts, '_read_word_alignment_parameters', lambda _: pytest.fail('unexpected YAML read'))
-    tokenizer = SentencePieceTokenizer(
-        str(Path(__file__).resolve().parents[2] / '.data/asr/tokenizers/an4_spe_128/tokenizer.model')
-    )
+    tokenizer = an4_tokenizer
     config = dict(feat_in=8, num_classes=tokenizer.vocab_size, use_transformer=False, upsampling_factor=2)
     parameters = ts.load_word_alignment_parameters()
     parameters.update(

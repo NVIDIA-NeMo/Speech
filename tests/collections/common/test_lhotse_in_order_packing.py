@@ -427,26 +427,32 @@ def test_in_order_fill_rejects_invalid_length_of_a_later_example(tmp_path, lengt
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    "constraint",
+    "constraint, message",
     [
-        MultimodalSamplingConstraint(token_equivalent_duration=1.0, batch_tokens=10),
-        MultimodalSamplingConstraint(
-            audio_token_estimator=AudioTokenEstimator.from_config(SECONDS_ESTIMATOR, sample_rate=SAMPLE_RATE),
-            batch_tokens=10,
-            use_packed_sequence_sampling=True,
-            bucket_duration_bins=[5, 10],
-            bucket_batch_size=[3, 2],
+        (
+            MultimodalSamplingConstraint(token_equivalent_duration=1.0, batch_tokens=10),
+            "requires use_packed_sequence_sampling=True",
+        ),
+        (
+            MultimodalSamplingConstraint(
+                audio_token_estimator=AudioTokenEstimator.from_config(SECONDS_ESTIMATOR, sample_rate=SAMPLE_RATE),
+                batch_tokens=10,
+                use_packed_sequence_sampling=True,
+                bucket_duration_bins=[5, 10],
+                bucket_batch_size=[3, 2],
+            ),
+            "packing_buffer_size=0 disables the pool.*requires no per-bucket caps",
         ),
     ],
 )
-def test_in_order_fill_rejects_unsupported_constraints(constraint):
-    with pytest.raises(ValueError, match="packing_buffer_size=0 disables the pool.*requires use_packed_sequence"):
+def test_in_order_fill_rejects_unsupported_constraints(constraint, message):
+    with pytest.raises(ValueError, match=message):
         PackedSequenceDynamicCutSampler(_make_cuts((1.0,)), constraint=constraint, packing_buffer_size=0)
 
 
 @pytest.mark.unit
 def test_in_order_fill_rejects_other_constraint_types():
-    with pytest.raises(TypeError, match="requires a MultimodalSamplingConstraint .got TimeConstraint."):
+    with pytest.raises(TypeError, match="requires a MultimodalSamplingConstraint .*, got TimeConstraint"):
         PackedSequenceDynamicCutSampler(
             _make_cuts((1.0,)), constraint=TimeConstraint(max_duration=10.0), packing_buffer_size=0
         )

@@ -746,7 +746,7 @@ To enable bucketing, set ``batch_size: null`` and use the following options:
   batching. Use this option only when the dataset and model preserve a
   padding-free representation through the expensive model path.
 
-* ``batch_output_tokens`` (packed sequence sampling only; setting it in any other configuration raises an error) is a second cap of a packed batch
+* ``batch_output_tokens`` (packed sequence sampling only) is a second cap of a packed batch
   on the total number of output tokens, for encoder-decoder models whose decoder activations and loss grow with the targets:
   the ``answer_ids`` of cuts tokenized with a ``prompt_format``,
   the supervision ``tokens`` of cuts tokenized without one,
@@ -756,6 +756,7 @@ To enable bucketing, set ``batch_size: null`` and use the following options:
   and the remaining candidates are backfilled under both limits.
   It needs tokenized examples, so pass a tokenizer with ``pretokenize: true`` (with or without ``prompt_format``);
   an untokenized example raises, and so does a single example above the cap, which ``max_tokens`` filters beforehand.
+  A configuration that selects a sampler without packed sequence sampling raises when it sets ``batch_output_tokens``.
 
 * ``packing_buffer_size`` (packed sequence sampling only) is the number of candidates in the best-fit pool, 1024 by default.
   It should be larger than the number of examples in a batch;

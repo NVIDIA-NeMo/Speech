@@ -13,16 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for perception-module helpers.
+"""Activation checkpointing and speaker targets in the perception modules."""
 
-These tests exercise:
-  * ``_set_encoder_activation_checkpointing`` (the module-level helper that
-    wraps ``encoder.pre_encode`` and each ``encoder.layers[i]``).
-  * ``AudioPerceptionModule.set_activation_checkpointing`` and
-    ``AudioTranscriptionPerceptionModule.set_activation_checkpointing`` —
-    both are thin delegators, so we assert that each class exposes the method
-    and that it routes through the helper.
-"""
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -177,51 +170,21 @@ class TestSetEncoderActivationCheckpointing:
 # ---------------------------------------------------------------------------
 
 
-class TestPerceptionSetActivationCheckpointingMethod:
-    """Verify the method exists and routes through the helper on both
-    perception classes. We don't instantiate the full module (that requires
-    loading an ASR checkpoint) — we inspect the class attribute and call it
-    on a lightweight fake ``self`` that exposes only the bits the method
-    touches (``self.encoder``)."""
+@pytest.mark.parametrize("module", [AudioPerceptionModule, AudioTranscriptionPerceptionModule])
+def test_perception_activation_checkpointing(module):
+    perception = SimpleNamespace(encoder=_FakeConformerEncoder(num_layers=2))
+    encoder = perception.encoder
+    pre_encode = encoder.pre_encode
+    layers = list(encoder.layers)
 
-    def test_audio_perception_module_has_method(self):
-        assert callable(getattr(AudioPerceptionModule, "set_activation_checkpointing", None))
+    module.set_activation_checkpointing(perception, enabled=False)
+    assert encoder.pre_encode is pre_encode
+    assert list(encoder.layers) == layers
 
-    def test_audio_transcription_perception_module_has_method(self):
-        assert callable(getattr(AudioTranscriptionPerceptionModule, "set_activation_checkpointing", None))
-
-    def test_method_wraps_encoder_layers(self):
-        """Invoke the unbound method against a fake ``self`` that only has
-        ``self.encoder``. This is enough to verify that the method delegates
-        to ``_set_encoder_activation_checkpointing`` against the encoder
-        exposed via ``self.encoder``."""
-
-        class FakeSelf:
-            pass
-
-        fake = FakeSelf()
-        fake.encoder = _FakeConformerEncoder(num_layers=2)
-
-        AudioPerceptionModule.set_activation_checkpointing(fake, enabled=True)
-
-        assert isinstance(fake.encoder.pre_encode, CheckpointWrapper)
-        for layer in fake.encoder.layers:
-            assert isinstance(layer, CheckpointWrapper)
-
-    def test_method_disabled_is_noop(self):
-        class FakeSelf:
-            pass
-
-        fake = FakeSelf()
-        fake.encoder = _FakeConformerEncoder(num_layers=2)
-        original_pre_encode = fake.encoder.pre_encode
-        original_layers = list(fake.encoder.layers)
-
-        AudioPerceptionModule.set_activation_checkpointing(fake, enabled=False)
-
-        assert fake.encoder.pre_encode is original_pre_encode
-        for i, layer in enumerate(original_layers):
-            assert fake.encoder.layers[i] is layer
+    module.set_activation_checkpointing(perception, enabled=True)
+    assert isinstance(encoder.pre_encode, CheckpointWrapper)
+    assert len(encoder.layers) == len(layers)
+    assert all(isinstance(layer, CheckpointWrapper) for layer in encoder.layers)
 
 
 class TestAudioPerceptionSpeakerTargets:

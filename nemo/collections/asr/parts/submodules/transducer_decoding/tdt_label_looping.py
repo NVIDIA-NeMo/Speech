@@ -405,7 +405,6 @@ class GreedyBatchedTDTLabelLoopingComputer(GreedyBatchedLabelLoopingComputerBase
         advance_mask = torch.empty_like(active_mask)
 
         if prev_batched_state is None:
-            # initial state, needed for torch.jit to compile (cannot handle None)
             state = self.decoder.initialize_state(encoder_output_projected)
             # last found labels - initially <SOS> (<blank>) symbol
             labels = torch.full_like(batch_indices, fill_value=self._SOS)

@@ -19,6 +19,10 @@ import random
 
 import pytest
 import torch
+from functorch.compile import aot_function
+
+from torch._inductor.compile_fx import compile_fx_inner
+from torch._inductor.decomposition import select_decomp_table
 
 from nemo.collections.asr.losses.ctc import CTCLoss
 from nemo.collections.asr.modules import ConformerEncoder, TransformerEncoder
@@ -28,6 +32,7 @@ from nemo.collections.asr.parts.packed_sequence import (
     PackedCapacity,
     PackedEncoderActivations,
     lengths_to_cu_seqlens,
+    packed_encoder_position_ids,
     packed_slot_layout,
     unpack_encoder_output,
 )
@@ -454,6 +459,8 @@ class TestPackedCapacityMode:
         # the empty slot still owns its gap, the third utterance starts after it: slots 8 + 4 = 12, 13, 14
         assert layout.slot_offsets.tolist() == [0, 8, 12, 18]
         assert layout.token_slots[5:8].tolist() == [12, 13, 14]
+        # the rows after the valid tokens get position zero
+        assert packed_encoder_position_ids(packed).tolist() == [0, 1, 2, 3, 4, 0, 1, 2] + [0] * 4
         scattered = layout.scatter(torch.arange(12, dtype=torch.float32).unsqueeze(1).expand(12, 2))
         assert torch.equal(
             layout.gather(scattered)[:8], torch.arange(8, dtype=torch.float32).unsqueeze(1).expand(8, 2)
@@ -1012,38 +1019,65 @@ class TestPackedCapacityTransformerCuda:
         assert backend == "flex_attention_reference"
 
 
+class _CapacityStep(torch.nn.Module):
+    """Features, encoder and a loss on capacity buffers, without augmentation and dropout."""
+
+    def __init__(self, kind: str, capacity: PackedCapacity, ctc: bool):
+        super().__init__()
+        self.kind, self.capacity = kind, capacity
+        self.preprocessor = _preprocessor()
+        self.encoder = _encoder() if kind == "conformer" else _transformer_encoder()
+        self.head = torch.nn.Linear(16 if kind == "conformer" else 32, 7)
+        # every utterance of the test is long enough for its two labels: an infinite loss would show
+        self.loss = CTCLoss(num_classes=6, reduction="mean_batch", zero_infinity=False) if ctc else None
+
+    def forward(self, audio, lengths, targets, target_lengths):
+        features = self.preprocessor.forward_packed(
+            audio, lengths, lengths_to_cu_seqlens(lengths), capacity=self.capacity
+        )
+        if self.kind == "conformer":
+            encoded = self.encoder.forward_sequence_packed(features)
+        else:
+            # FlashAttention takes half precision; the float32 reference attention copies lengths to the CPU
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                encoded = self.encoder.forward_sequence_packed(features, None)
+        log_probs = self.head(encoded.data.float()).log_softmax(-1)
+        if self.loss is not None:
+            return self.loss.forward_packed(encoded.with_data(log_probs), targets, target_lengths)
+        # weights that do not sum to zero: the normalization of the log probabilities stays in the gradient
+        weights = torch.linspace(0.5, 1.5, log_probs.shape[1], device=log_probs.device)
+        return torch.where(encoded.valid_rows().unsqueeze(1), log_probs * weights, 0.0).sum()
+
+
 @pytest.mark.gpu
 @pytest.mark.skipif(not (torch.cuda.is_available() and TRITON_AVAILABLE), reason="requires CUDA and Triton")
 class TestPackedCapacityStepCuda:
-    """The chain from the waveform buffers to the gradients, without augmentation and dropout."""
+    """The step from the waveform buffers to the gradients in a CUDA graph."""
 
     capacity = PackedCapacity(num_utterances=5, samples=32_000, max_samples=16_000)
 
-    @pytest.mark.parametrize("compiled", [False, True])
+    @pytest.mark.parametrize("traced", [False, True])
     @pytest.mark.parametrize("kind", ["conformer", "transformer"])
-    def test_step_is_captured(self, kind, compiled):
-        """A CUDA graph of features, encoder, CTC loss and backward, also under torch.compile.
+    def test_step_is_captured(self, kind, traced):
+        """A CUDA graph of the step, eager and traced ahead of time into one graph that Inductor compiles.
 
         The replay follows new contents of the buffers, with other lengths and another number of utterances.
+        The eager step ends in the CTC loss; the traced one in a plain scalar of the valid rows,
+        since a trace needs every kernel as a custom operator, which the packed CTC kernel is not.
         """
-        torch.manual_seed(0)
-        if kind == "conformer":
-            encoder, width = _encoder(), 16
-        else:
+        if kind == "transformer":
             probe = torch.zeros(1, 2, 16, device="cuda", dtype=torch.bfloat16)
             if transformer_encoder_utils_module._select_flash_attention_varlen(probe, static_eligible=True) is None:
                 pytest.skip("no variable-length FlashAttention provider")
-            encoder, width = _transformer_encoder(), 32
-        preprocessor = _preprocessor().to("cuda").train()
-        encoder = encoder.to("cuda").train()
-        head = torch.nn.Linear(width, 7).to("cuda")
-        # every utterance is long enough for its two labels: an infinite loss would show
-        loss = CTCLoss(num_classes=6, reduction="mean_batch", zero_infinity=False)
-        parameters = [*encoder.parameters(), *head.parameters()]
+        torch.manual_seed(0)
+        module = _CapacityStep(kind, self.capacity, ctc=not traced).to("cuda").train()
+        named_parameters, named_buffers = dict(module.named_parameters()), dict(module.named_buffers())
+        names = [*named_parameters, *named_buffers]
         audio = torch.zeros(self.capacity.samples, device="cuda")
         lengths = torch.zeros(self.capacity.num_utterances, dtype=torch.int64, device="cuda")
         targets = torch.zeros((self.capacity.num_utterances, 2), dtype=torch.long, device="cuda")
         target_lengths = torch.zeros_like(lengths)
+        tensors = [*named_parameters.values(), *named_buffers.values(), audio, lengths, targets, target_lengths]
 
         def fill(sample_lengths, seed):
             content = _waveforms(sample_lengths, seed).float()
@@ -1056,42 +1090,34 @@ class TestPackedCapacityStepCuda:
             target_lengths.zero_()
             target_lengths[: len(sample_lengths)] = 2
 
-        def step(audio, lengths, targets, target_lengths):
-            features = preprocessor.forward_packed(
-                audio, lengths, lengths_to_cu_seqlens(lengths), capacity=self.capacity
-            )
-            if kind == "conformer":
-                encoded = encoder.forward_sequence_packed(features)
-            else:
-                # FlashAttention takes half precision; the float32 reference attention copies lengths to the CPU
-                with torch.autocast("cuda", dtype=torch.bfloat16):
-                    encoded = encoder.forward_sequence_packed(features, None)
-            log_probs = head(encoded.data.float()).log_softmax(-1)
-            value = loss.forward_packed(encoded.with_data(log_probs), targets, target_lengths)
-            return value, *torch.autograd.grad(value, parameters)
+        def step(tensors):
+            """The loss and its gradients as a function of the parameters, the buffers and the batch."""
+            state = dict(zip(names, tensors))
+            value = torch.func.functional_call(module, state, tuple(tensors[len(names) :]))
+            gradients = torch.autograd.grad(value, tensors[: len(named_parameters)])
+            return tuple(tensor.detach() for tensor in (value, *gradients))
 
         compiled_graphs = []
 
-        def inductor(module, example_inputs):
-            compiled_graphs.append(module)
-            return torch._dynamo.lookup_backend("inductor")(module, example_inputs)
+        def inductor(graph_module, example_inputs):
+            compiled_graphs.append(graph_module)
+            return compile_fx_inner(graph_module, example_inputs)
 
-        run = torch.compile(step, backend=inductor) if compiled else step
-        buffers = (audio, lengths, targets, target_lengths)
         fill([9_000, 4_100, 12_480], seed=1)
-        # the kernels and the compiled code are built before the capture,
-        # which refuses a tensor that still holds the autograd graph of this call
-        first_loss = float(run(*buffers)[0])
-        assert bool(compiled_graphs) == compiled
-        compiled_before = len(compiled_graphs)
+        first_loss = float(step(tensors)[0])  # state that the modules create in their first call, and the kernels
+        run = step
+        if traced:
+            run = aot_function(step, fw_compiler=inductor, decompositions=select_decomp_table())
+            torch.testing.assert_close(run(tensors)[0], step(tensors)[0], rtol=1e-2, atol=0.0)
+        assert len(compiled_graphs) == int(traced)  # the whole step is one graph
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            captured = run(*buffers)
+            captured = run(tensors)
         fill([15_000, 1_500, 3_000, 8_000], seed=2)
         graph.replay()
-        assert len(compiled_graphs) == compiled_before  # nothing was compiled in the capture or for the replay
+        assert len(compiled_graphs) == int(traced)  # nothing was compiled in the capture or for the replay
         replayed = [tensor.clone() for tensor in captured]
-        expected = step(*buffers)
+        expected = step(tensors)
 
         assert torch.isfinite(replayed[0]) and abs(float(replayed[0]) - first_loss) > 1e-3
         tolerance = 1e-4 if kind == "conformer" else 1e-2  # bfloat16 in the Transformer

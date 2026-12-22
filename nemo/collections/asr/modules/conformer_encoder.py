@@ -974,8 +974,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
                     f"got {self.att_context_size_all}: the context of a step is drawn on the host."
                 )
         if packed.bounded and (bypass_pre_encode or linear_pre_encode):
-            # the row-wise layers compute on the slack rows: zeroed by selection here,
-            # a non-finite value there cannot reach a parameter gradient (the subsampling zeroes its own input)
+            # the row-wise layers compute on the rows after the valid tokens (the subsampling zeroes its own input)
             packed = packed.with_data(zero_slack_rows(packed.data, packed.cu_seqlens))
 
         if not bypass_pre_encode:

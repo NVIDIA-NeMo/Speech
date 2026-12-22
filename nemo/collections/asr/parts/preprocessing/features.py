@@ -482,15 +482,18 @@ class FilterbankFeatures(nn.Module):
             return self.log_zero_guard_value
 
     def get_seq_len(self, seq_len):
+        return torch.as_tensor(self._num_frames(seq_len)).to(dtype=torch.long)
+
+    def _num_frames(self, samples: torch.Tensor | int) -> torch.Tensor | int:
+        """Frames of ``samples`` samples, for a tensor or an int."""
         if self.snip_edges:
             # Frames that lie entirely inside the signal, all of them valid;
             # the padded framings below report one frame fewer than their STFT produces.
-            seq_len = torch.floor_divide(seq_len - self.win_length, self.hop_length) + 1
-            return torch.clamp(seq_len, min=0).to(dtype=torch.long)
+            frames = (samples - self.win_length) // self.hop_length + 1
+            return torch.clamp(frames, min=0) if isinstance(frames, torch.Tensor) else max(frames, 0)
         # Assuming that center is True is stft_pad_amount = 0
         pad_amount = self.stft_pad_amount * 2 if self.stft_pad_amount is not None else self.n_fft // 2 * 2
-        seq_len = torch.floor_divide((seq_len + pad_amount - self.n_fft), self.hop_length)
-        return seq_len.to(dtype=torch.long)
+        return (samples + pad_amount - self.n_fft) // self.hop_length
 
     def _signal_padding(self) -> tuple[int, int]:
         """Zeros before and after the signal that give ``torch.stft(center=False)`` the configured framing."""
@@ -513,9 +516,9 @@ class FilterbankFeatures(nn.Module):
         The framing ``f`` is subadditive up to one frame per utterance (``f(a) + f(b) <= f(a + b) + f(0) + 1``),
         so the frames of any batch within the capacity fit ``f(samples) + num_utterances * (f(0) + 1)`` rows.
         """
-        frames = self.get_seq_len(torch.tensor([capacity.samples, capacity.max_samples, 0], dtype=torch.int64))
-        total = int(frames[0]) + capacity.num_utterances * (int(frames[2]) + 1)
-        return total, int(frames[1])
+        # host arithmetic: a trace of the step cannot read a number out of a tensor
+        total = self._num_frames(capacity.samples) + capacity.num_utterances * (self._num_frames(0) + 1)
+        return total, self._num_frames(capacity.max_samples)
 
     def forward_packed(
         self, x, seq_len, cu_seqlens, linear_spec=False, *, capacity: PackedCapacity | None = None

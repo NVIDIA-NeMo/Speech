@@ -121,9 +121,7 @@ class FeatureStacking(nn.Module):
             # every utterance fills at most subsampling_factor - 1 slots more than it has frames
             slack_slots = packed.batch_size * (self.subsampling_factor - 1)
             slot_count = self.compute_num_out_frames(packed.total_tokens + slack_slots) * self.subsampling_factor
-            # the rows after the valid frames go into the slots after the valid ones,
-            # which the projection computes on: set to zero with torch.where,
-            # a non-finite value there cannot reach its weight gradient
+            # the rows after the valid frames go into the slots after the valid ones, which the projection computes on
             data = zero_slack_rows(data, packed.cu_seqlens)
         else:
             slot_count = int(output_cu_seqlens[-1].item()) * self.subsampling_factor
@@ -796,7 +794,7 @@ class ConvSubsampling(torch.nn.Module):
             # trainings keep (the split above is for the dense formula of the padded forward)
             out_bound = self._packed_output_frames(packed.max_seqlen)
             total_out = self._packed_output_frames(packed.total_tokens) + packed.batch_size * self._strided_stages()
-            # the slack rows land in one slot: zeroed by selection, a non-finite value there reaches no gradient
+            # the rows after the valid frames land in one slot, which the convolutions compute on
             rows = zero_slack_rows(packed.data, packed.cu_seqlens)
             data, out_lengths = self._forward_packed_group(
                 rows, packed.lengths, layout.slot_offsets, layout.token_slots, layout.total_slots, total_out

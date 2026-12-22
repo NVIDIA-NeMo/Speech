@@ -1439,8 +1439,7 @@ class TransformerEncoder(nn.Module, Exportable):
         if bypass_pre_encode:
             packed = audio_signal
             if packed.bounded:
-                # the row-wise layers compute on the rows after the valid tokens: set to zero with torch.where here,
-                # a non-finite value there cannot reach a parameter gradient (the stacking zeroes its own input)
+                # the row-wise layers compute on the rows after the valid tokens (the stacking zeroes its own input)
                 packed = packed.with_data(zero_slack_rows(packed.data, packed.cu_seqlens))
         else:
             pre_encode_module = getattr(self.pre_encode, "_checkpoint_wrapped_module", self.pre_encode)

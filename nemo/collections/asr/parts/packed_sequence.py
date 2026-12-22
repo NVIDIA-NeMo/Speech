@@ -445,7 +445,7 @@ def packed_encoder_position_ids(packed: PackedEncoderActivations) -> Tensor:
 
 
 def zero_slack_rows(data: Tensor, cu_seqlens: Tensor) -> Tensor:
-    """``data`` of a bounded batch with the rows after the valid tokens set to zero, along axis 0.
+    """Floating-point ``data`` of shape ``(T_total, ...)`` with the rows after the valid tokens set to zero.
 
     By selection, whose backward gives those rows no gradient, so a non-finite value there reaches no parameter.
     """
@@ -472,18 +472,15 @@ def packed_slot_layout(packed: PackedEncoderActivations, *, alignment: int = 1, 
         raise ValueError(f"gap must be non-negative, got {gap}.")
     slot_lengths = torch.div(packed.lengths + (gap + alignment - 1), alignment, rounding_mode="floor") * alignment
     slot_offsets = torch.cumsum(slot_lengths, dim=0) - slot_lengths
+    sequence_ids, token_valid = packed_row_utterances(packed)
+    token_slots = slot_offsets[sequence_ids] + packed_encoder_position_ids(packed)
     if packed.bounded:
         # the slots of any batch fit the capacity rows plus the rounding of every utterance;
         # the last slot of one extra aligned block at the end takes the slack rows, which no utterance reads
         total_slots = packed.total_tokens + packed.batch_size * (gap + alignment - 1) + alignment
-        sequence_ids, token_valid = packed_row_utterances(packed)
-        token_slots = torch.where(
-            token_valid, slot_offsets[sequence_ids] + packed_encoder_position_ids(packed), total_slots - 1
-        )
+        token_slots = torch.where(token_valid, token_slots, total_slots - 1)
         return PackedSlotLayout(slot_offsets, slot_lengths, total_slots, token_slots, token_valid=token_valid)
     total_slots = int(slot_lengths.sum().item())
-    sequence_ids = packed_sequence_ids(packed)
-    token_slots = slot_offsets[sequence_ids] + packed_encoder_position_ids(packed)
     return PackedSlotLayout(slot_offsets, slot_lengths, total_slots, token_slots, packed.lengths, sequence_ids)
 
 

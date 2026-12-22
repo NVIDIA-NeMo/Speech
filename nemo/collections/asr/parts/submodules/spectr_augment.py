@@ -588,8 +588,7 @@ def _apply_packed_axis_masks(data, packed, *, num_masks, width, axis, mask_value
     sequence_ids, token_rows = packed_row_utterances(packed)
     if axis == SpecAugment.TIME_AXIS:
         mask_start = (mask_start * (packed.lengths.unsqueeze(1) - mask_width)).long()
-        token_indices = torch.arange(packed.total_tokens, device=data.device)
-        positions = (token_indices - packed.cu_seqlens[sequence_ids]).unsqueeze(1)
+        positions = packed_encoder_position_ids(packed).unsqueeze(1)
         mask = ((positions >= mask_start[sequence_ids]) & (positions < (mask_start + mask_width)[sequence_ids])).any(1)
         mask = mask.unsqueeze(1)
     else:

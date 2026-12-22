@@ -1015,7 +1015,7 @@ class TestPackedCapacityTransformerCuda:
 @pytest.mark.gpu
 @pytest.mark.skipif(not (torch.cuda.is_available() and TRITON_AVAILABLE), reason="requires CUDA and Triton")
 class TestPackedCapacityStepCuda:
-    """The whole chain from the waveform buffers to the gradients, as a training step runs it."""
+    """The chain from the waveform buffers to the gradients, without augmentation and dropout."""
 
     capacity = PackedCapacity(num_utterances=5, samples=32_000, max_samples=16_000)
 
@@ -1037,7 +1037,8 @@ class TestPackedCapacityStepCuda:
         preprocessor = _preprocessor().to("cuda").train()
         encoder = encoder.to("cuda").train()
         head = torch.nn.Linear(width, 7).to("cuda")
-        loss = CTCLoss(num_classes=6, reduction="mean_batch", zero_infinity=True)
+        # every utterance is long enough for its two labels: an infinite loss would show
+        loss = CTCLoss(num_classes=6, reduction="mean_batch", zero_infinity=False)
         parameters = [*encoder.parameters(), *head.parameters()]
         audio = torch.zeros(self.capacity.samples, device="cuda")
         lengths = torch.zeros(self.capacity.num_utterances, dtype=torch.int64, device="cuda")
@@ -1069,21 +1070,30 @@ class TestPackedCapacityStepCuda:
             value = loss.forward_packed(encoded.with_data(log_probs), targets, target_lengths)
             return value, *torch.autograd.grad(value, parameters)
 
-        run = torch.compile(step) if compiled else step
+        compiled_graphs = []
+
+        def inductor(module, example_inputs):
+            compiled_graphs.append(module)
+            return torch._dynamo.lookup_backend("inductor")(module, example_inputs)
+
+        run = torch.compile(step, backend=inductor) if compiled else step
         buffers = (audio, lengths, targets, target_lengths)
         fill([9_000, 4_100, 12_480], seed=1)
-        for _ in range(2):
-            # the kernels and the compiled code are built outside the capture, which wants no tensor of this graph kept
-            first_loss = float(run(*buffers)[0])
+        # the kernels and the compiled code are built before the capture,
+        # which refuses a tensor that still holds the autograd graph of this call
+        first_loss = float(run(*buffers)[0])
+        assert bool(compiled_graphs) == compiled
+        compiled_before = len(compiled_graphs)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             captured = run(*buffers)
-        fill([15_000, 700, 3_000, 8_000], seed=2)
+        fill([15_000, 1_500, 3_000, 8_000], seed=2)
         graph.replay()
+        assert len(compiled_graphs) == compiled_before  # nothing was compiled in the capture or for the replay
         replayed = [tensor.clone() for tensor in captured]
         expected = step(*buffers)
 
-        assert abs(float(replayed[0]) - first_loss) > 1e-3
+        assert torch.isfinite(replayed[0]) and abs(float(replayed[0]) - first_loss) > 1e-3
         tolerance = 1e-4 if kind == "conformer" else 1e-2  # bfloat16 in the Transformer
         torch.testing.assert_close(replayed[0], expected[0], rtol=tolerance, atol=0.0)
         # against the largest gradient: some gradients are rounding noise

@@ -1779,10 +1779,9 @@ class TestPackedConformerReduction:
 
     @pytest.mark.unit
     @pytest.mark.parametrize("reduction,reduction_position", [("pooling", 1), ("striding", 1), ("striding", -1)])
-    def test_matches_padded_in_training_mode(self, reduction, reduction_position):
-        """Layer normalization in the convolution modules, since batch normalization differs by the padded frames.
-
-        Stochastic depth draws once per layer in both forms, so the same seed drops the same layers;
+    @pytest.mark.parametrize("norm_type", ["batch_norm", "layer_norm"])
+    def test_matches_padded_in_training_mode(self, reduction, reduction_position, norm_type):
+        """Stochastic depth draws once per layer in both forms, so the same seed drops the same layers;
         the seed drops the second layer and keeps the third with the rescaled residual,
         which runs on the reduced utterances when the reduction is at position 1.
         """
@@ -1792,7 +1791,7 @@ class TestPackedConformerReduction:
             reduction_factor=2,
             stochastic_depth_drop_prob=0.5,
             stochastic_depth_mode="uniform",
-            conv=functools.partial(ConformerConvolution, kernel_size=4, norm_type="layer_norm"),
+            conv=functools.partial(ConformerConvolution, kernel_size=4, norm_type=norm_type),
         )
         padded_encoder.train()
         packed_encoder.train()
@@ -1923,7 +1922,6 @@ class TestPackedConformerReductionCuda:
             reduction=reduction,
             reduction_position=reduction_position,
             reduction_factor=2,
-            # batch normalization differs by the padded frames in training mode
             conv=functools.partial(ConformerConvolution, kernel_size=4, norm_type="layer_norm"),
             # in training mode the seed drops the second layer and keeps the third, the one after the reduction
             stochastic_depth_drop_prob=0.5 if train else 0.0,

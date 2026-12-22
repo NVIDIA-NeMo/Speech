@@ -85,7 +85,7 @@ class FeatureStacking(nn.Module):
         t_new = self.compute_num_out_frames(t)
         pad_size = t_new * self.subsampling_factor - t
         # Keep padding in the exported graph even when the example length is divisible.
-        if torch.jit.is_tracing() or torch.compiler.is_compiling() or pad_size > 0:
+        if torch.onnx.is_in_onnx_export() or torch.compiler.is_compiling() or pad_size > 0:
             x = nn.functional.pad(x, (0, 0, 0, pad_size))
         x = x.reshape(b, t_new, c * self.subsampling_factor)
         x = self.proj(x)
@@ -215,12 +215,12 @@ class WindowConvSubsampling(nn.Module):
         b, c, t = x.size()
         t_new = self.compute_num_out_frames(t)
         pad_size = t_new * self.subsampling_factor - t
-        if torch.jit.is_tracing() or torch.compiler.is_compiling() or pad_size > 0:
+        if torch.onnx.is_in_onnx_export() or torch.compiler.is_compiling() or pad_size > 0:
             x = nn.functional.pad(x, (0, pad_size))
         # (B, C, T) -> (B * T', subsampling_factor, C): one (time, freq) image per window, every frame valid.
         windows = x.transpose(1, 2).reshape(b * t_new, self.subsampling_factor, c)
         # Export records a fixed split size, which would not match other input shapes.
-        if torch.jit.is_tracing() or torch.compiler.is_exporting():
+        if torch.onnx.is_in_onnx_export() or torch.compiler.is_exporting():
             chunks = [windows]
         else:
             chunks = torch.split(windows, self._max_windows_per_conv)
@@ -1254,7 +1254,7 @@ class MaskedConvSequential(nn.Sequential):
             and x.is_cuda
             and not x.requires_grad
             and not torch.are_deterministic_algorithms_enabled()
-            and not (torch.jit.is_tracing() or torch.compiler.is_exporting() or torch.compiler.is_compiling())
+            and not (torch.onnx.is_in_onnx_export() or torch.compiler.is_exporting() or torch.compiler.is_compiling())
         ):
             x, current_lengths, mask = self._forward_fused(x, current_lengths)
         elif self.all_frames_valid:

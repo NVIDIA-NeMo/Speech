@@ -25,7 +25,9 @@ import torch
 from omegaconf import DictConfig, OmegaConf
 
 from nemo.collections.common.parts.preprocessing.manifest import get_full_path, is_tarred_dataset
+from nemo.collections.common.parts.rnn import rnn
 from nemo.collections.common.parts.utils import (
+    Snake,
     SquaredReLU,
     activation_registry,
     block_binds,
@@ -458,3 +460,30 @@ class TestBuildModule:
         assert build_activation(module) is module
         with pytest.raises(ValueError, match="unknown activation 'tanh'"):
             build_activation("tanh")
+
+
+@pytest.mark.unit
+def test_layer_norm_lstm_streaming_matches_full_sequence():
+    model = rnn(input_size=3, hidden_size=5, num_layers=2, norm="layer")
+    x = torch.randn(7, 2, 3, requires_grad=True)
+    full, final = model(x, None)
+    first, state = model(x[:3], None)
+    second, resumed = model(x[3:], state)
+    streamed = torch.cat((first, second))
+    torch.testing.assert_close(streamed, full)
+    torch.testing.assert_close(resumed, final)
+    inputs = (x, *model.parameters())
+    torch.testing.assert_close(torch.autograd.grad(streamed.sum(), inputs), torch.autograd.grad(full.sum(), inputs))
+
+
+@pytest.mark.unit
+def test_snake_gradients():
+    activation = Snake(channels=3).double()
+    x = torch.randn(2, 3, 4, dtype=torch.float64, requires_grad=True)
+    y = activation(x)
+    alpha = activation.alpha
+    expected = x + torch.sin(alpha * x).square() / (alpha + 1e-9)
+    torch.testing.assert_close(y, expected)
+    torch.testing.assert_close(
+        torch.autograd.grad(y.sum(), (x, alpha)), torch.autograd.grad(expected.sum(), (x, alpha))
+    )

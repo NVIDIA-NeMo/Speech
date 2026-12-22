@@ -1375,6 +1375,11 @@ def _auto_detect_bucketing_and_validate_batch_size(config) -> None:
             "  3. bucket_duration_bins and bucket_batch_size (enables bucketing)\n"
             "  4. batch_tokens (when use_multimodal_sampling=True)"
         )
+    if config.get("use_packed_sequence_sampling", False) and has_batch_size:
+        raise ValueError(
+            f"batch_size={batch_size} cannot be combined with use_packed_sequence_sampling=True: "
+            "a packed batch is limited by batch_tokens. Set batch_size=null."
+        )
 
 
 def determine_bucket_duration_bins(config):

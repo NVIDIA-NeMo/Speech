@@ -82,10 +82,9 @@ def test_the_training_forward_gets_the_loop_count_of_the_step():
     llm = _LoopedLLM()
     model, logged = _model(llm, trainer=SimpleNamespace(global_step=2))
     model.perception = SimpleNamespace(preprocessor=torch.nn.Identity(), encoder=torch.nn.Identity())
-    model._log_training_batch_debug = lambda batch, batch_idx: None
-    model._record_training_stats = lambda batch, inputs: None
     model.prepare_inputs = lambda batch: {
         "input_embeds": None,
+        "num_tokens": 1,
         "attention_mask": None,
         "llm_kwargs": {"cu_seqlens": "packed"},
     }
@@ -97,7 +96,7 @@ def test_the_training_forward_gets_the_loop_count_of_the_step():
 
     model.forward = forward
     with pytest.raises(_StopAtForward):
-        model._training_step_batch({"input_ids": None}, batch_idx=0)
+        model._training_step_batch({"input_ids": torch.ones(1, 1)}, batch_idx=0)
 
     assert llm.calls == [(2, 1, 4)]  # the step and this rank of the data-parallel group
     assert forward_kwargs == {"cu_seqlens": "packed", "num_loops": 3}

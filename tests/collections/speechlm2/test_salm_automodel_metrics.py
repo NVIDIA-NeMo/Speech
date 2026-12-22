@@ -61,7 +61,9 @@ def test_accumulated_metrics_include_partial_final_update(tmp_path):
     assert [float(row["optimizer_step"]) for row in metrics] == [1, 2]
     assert monitor.losses == [float(row["loss"]) for row in metrics]
     assert [int(row["step"]) for row in metrics] == [0, 1]
-    assert [float(row["num_frames_global"]) for row in metrics] == [3, 0]
+    assert not {"loss_local", "loss_global", "num_frames", "num_frames_global", "num_frames_destination"}.intersection(
+        metrics[0]
+    )
     expected = F.cross_entropy(torch.tensor([[2.0, 0.0]]).expand(3, -1), torch.tensor([0, 0, 1]))
     assert float(metrics[0]["loss"]) == pytest.approx(expected.item())
     assert float(metrics[1]["loss"]) == 0
@@ -175,7 +177,7 @@ def _check_distributed_metrics(rank, rendezvous):
             batch = {"input_ids": targets[rank : rank + 1]}
             outputs = model._training_step_batch(batch, step)
             outputs["loss"].backward()
-            model._log_optimizer_step_metrics()
+            model._training_metrics.log_update(model)
             model.trainer.global_step += 1
             reference = model.scores.detach().clone().requires_grad_()
             losses = F.cross_entropy(reference.expand(4, -1), targets.flatten(), reduction="none").view_as(targets)
@@ -185,10 +187,8 @@ def _check_distributed_metrics(rank, rendezvous):
             torch.testing.assert_close(model.scores.grad / 2, reference.grad)
             model.scores.grad = None
             torch.testing.assert_close(logged["loss"], expected)
-            torch.testing.assert_close(logged["loss_global"], expected)
-            local = losses[rank].sum() / (targets[rank] != -100).sum().clamp_min(1)
-            torch.testing.assert_close(logged["loss_local"], local)
-            assert logged["num_frames_global"] == (targets != -100).sum()
+            assert "loss_local" not in logged and "loss_global" not in logged
+            assert not any(key.startswith("num_frames") for key in logged)
             assert not logged["loss"].requires_grad
     finally:
         dist.destroy_process_group()
@@ -205,9 +205,12 @@ def test_incomplete_iterable_window_does_not_cross_epochs(tmp_path):
     model = _TinySALM()
     reference = model.scores.detach().clone().requires_grad_()
     optimizer = torch.optim.SGD([reference], lr=0.1)
+    expected_losses = []
     for _ in range(2):
         optimizer.zero_grad()
-        F.cross_entropy(reference.expand(2, -1), torch.tensor([0, 1])).backward()
+        loss = F.cross_entropy(reference.expand(2, -1), torch.tensor([0, 1]))
+        expected_losses.append(loss.item())
+        loss.backward()
         optimizer.step()
 
     logger = CSVLogger(tmp_path)
@@ -225,4 +228,4 @@ def test_incomplete_iterable_window_does_not_cross_epochs(tmp_path):
     assert trainer.global_step == 2
     torch.testing.assert_close(model.scores, reference)
     with (Path(logger.log_dir) / "metrics.csv").open() as stream:
-        assert [float(row["num_frames_global"]) for row in csv.DictReader(stream)] == [2, 2]
+        assert [float(row["loss"]) for row in csv.DictReader(stream)] == pytest.approx(expected_losses)

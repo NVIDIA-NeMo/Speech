@@ -310,6 +310,7 @@ class BasePipeline(PipelineInterface):
         self.sep = asr_model.word_separator
         self.underscore_id = asr_model.underscore_id
         self.punctuation_ids = asr_model.punctuation_ids
+        self.opening_punctuation_ids = asr_model.opening_punctuation_ids
         self.language_token_ids = asr_model.language_token_ids
         self.preprocessor, self.preprocessor_config = asr_model.create_preprocessor()
         self.subsampling_factor = asr_model.get_subsampling_factor()

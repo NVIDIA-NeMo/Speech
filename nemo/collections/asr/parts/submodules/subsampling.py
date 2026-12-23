@@ -741,7 +741,7 @@ class ConvSubsampling(torch.nn.Module):
         The utterances are laid out on one gapped time axis (``PackedSlotLayout``):
         every slot starts at a multiple of the subsampling factor
         and keeps at least one empty frame after the utterance at every stage,
-        and the frames outside the utterances are zeroed before every layer as the padded forward masks them.
+        and the frames outside the utterances are zeroed before every layer.
         The strided convolutions therefore keep their stride phase per utterance and read zeros beyond it,
         and the result equals ``forward`` on the padded batch at the valid frames.
         Only the non-causal ``striding`` and ``dw_striding`` stacks are supported;
@@ -1252,7 +1252,9 @@ class MaskedConvSequential(nn.Sequential):
             if is_max_pool:
                 # Mask invalid positions with -inf so max pooling never picks padded zeros over negative activations.
                 x = apply_channel_mask(x, mask, fill_value=float('-inf'))
-            else:
+            elif isinstance(layer, nn.Conv2d):
+                # Activations run unmasked, so exported graphs keep each Conv next to its activation.
+                # See https://github.com/NVIDIA/TensorRT/issues/5024.
                 x = apply_channel_mask(x, mask)
 
             # Apply layer

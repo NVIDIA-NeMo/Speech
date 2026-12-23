@@ -54,6 +54,7 @@ import torch
 import triton
 import triton.language as tl
 from torch import Tensor
+from torch.autograd.function import FunctionCtx
 
 __all__ = ["PACKED_CTC_LOSS_DTYPES", "packed_ctc_loss"]
 
@@ -70,6 +71,7 @@ def packed_ctc_loss(
     *,
     blank: int,
     zero_infinity: bool = False,
+    check_lengths: bool = True,
 ) -> Tensor:
     """CTC loss per utterance over token-flat log probabilities.
 
@@ -87,10 +89,13 @@ def packed_ctc_loss(
         cu_seqlens: cumulative frame counts, shape ``(B + 1,)``, integer.
         lengths: frames per utterance, shape ``(B,)``, integer.
         targets: padded target ids, shape ``(B, U)``, integer.
-        target_lengths: target ids per utterance, shape ``(B,)``, integer, between 0 and ``U``
-            (checked outside a CUDA graph capture, where no host read is possible).
+        target_lengths: target ids per utterance, shape ``(B,)``, integer, between 0 and ``U``.
         blank: index of the blank class.
         zero_infinity: replace an infinite loss and its gradient by zero.
+        check_lengths: read ``target_lengths`` from the device once, to reject a length outside ``[0, U]``
+            and to size the recursion by the longest target; a CUDA-graph capture skips the read.
+            Pass False in traced code, where no read is possible: ``U`` then sizes the recursion,
+            and the caller must guarantee the range, since a length beyond ``U`` writes out of bounds.
 
     Returns:
         The loss per utterance, shape ``(B,)``, float32.
@@ -112,84 +117,151 @@ def packed_ctc_loss(
         raise ValueError(f"blank must be a class index below {log_probs.shape[1]}, got {blank}.")
     # The host checks of the padded kernel (no negative length, none beyond the targets width),
     # and the longest target sizes the states, so that an over-allocated targets buffer costs nothing.
-    # A graph capture cannot sync: there the width stands in, and the sampler guarantees the bounds.
+    # Without the read (``check_lengths`` off, or a graph capture) the width stands in.
     longest = targets.shape[1]
-    if batch_size and not torch.cuda.is_current_stream_capturing():
+    if check_lengths and batch_size and not torch.cuda.is_current_stream_capturing():
         shortest, longest = (int(bound) for bound in torch.aminmax(target_lengths))
         if shortest < 0:
             raise ValueError(f"target_lengths must not be negative, got {shortest}.")
         if longest > targets.shape[1]:
             raise ValueError(f"target_lengths must not exceed the targets width {targets.shape[1]}, got {longest}.")
-    return _PackedCTCLoss.apply(
-        log_probs.contiguous(),
-        cu_seqlens.contiguous(),
-        lengths.contiguous(),
-        targets.contiguous(),
-        target_lengths.contiguous(),
-        blank,
-        zero_infinity,
-        2 * longest + 1,
+    loss, _ = torch.ops.nemo_asr.packed_ctc_loss_fwd(
+        log_probs, cu_seqlens, lengths, targets, target_lengths, blank, 2 * longest + 1
+    )
+    if zero_infinity:
+        # the mask passes no gradient to such an utterance, which zeroes the gradient of its frames
+        return torch.where(torch.isposinf(loss), 0.0, loss)
+    return loss
+
+
+# custom operators with fake implementations: a trace on fake tensors records them and launches no kernel
+@torch.library.custom_op("nemo_asr::packed_ctc_loss_fwd", mutates_args=(), device_types="cuda")
+def _ctc_loss_fwd(
+    log_probs: Tensor,
+    cu_seqlens: Tensor,
+    lengths: Tensor,
+    targets: Tensor,
+    target_lengths: Tensor,
+    blank: int,
+    num_states_max: int,
+) -> tuple[Tensor, Tensor]:
+    # a compiled graph may feed the op any layout
+    log_probs, targets = log_probs.contiguous(), targets.contiguous()
+    batch_size, target_width = targets.shape
+    alpha = torch.empty((log_probs.shape[0], num_states_max), device=log_probs.device, dtype=torch.float32)
+    loss = torch.empty((batch_size,), device=log_probs.device, dtype=torch.float32)
+    if batch_size:
+        _alpha_kernel[(batch_size,)](
+            log_probs,
+            cu_seqlens.contiguous(),
+            lengths.contiguous(),
+            targets,
+            target_lengths.contiguous(),
+            alpha,
+            loss,
+            log_probs.shape[1],
+            target_width,
+            num_states_max,
+            blank,
+            BLOCK_S=_state_block(num_states_max),
+            num_warps=_num_warps(num_states_max),
+        )
+    return loss, alpha
+
+
+@_ctc_loss_fwd.register_fake
+def _ctc_loss_fwd_fake(
+    log_probs: Tensor,
+    cu_seqlens: Tensor,
+    lengths: Tensor,
+    targets: Tensor,
+    target_lengths: Tensor,
+    blank: int,
+    num_states_max: int,
+) -> tuple[Tensor, Tensor]:
+    del cu_seqlens, lengths, target_lengths, blank
+    return (
+        log_probs.new_empty((targets.shape[0],), dtype=torch.float32),
+        log_probs.new_empty((log_probs.shape[0], num_states_max), dtype=torch.float32),
     )
 
 
-class _PackedCTCLoss(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, log_probs, cu_seqlens, lengths, targets, target_lengths, blank, zero_infinity, num_states_max):
-        batch_size, target_width = targets.shape
-        alpha = torch.empty((log_probs.shape[0], num_states_max), device=log_probs.device, dtype=torch.float32)
-        loss = torch.empty((batch_size,), device=log_probs.device, dtype=torch.float32)
-        if batch_size:
-            _alpha_kernel[(batch_size,)](
-                log_probs,
-                cu_seqlens,
-                lengths,
-                targets,
-                target_lengths,
-                alpha,
-                loss,
-                log_probs.shape[1],
-                target_width,
-                num_states_max,
-                blank,
-                BLOCK_S=_state_block(num_states_max),
-                num_warps=_num_warps(num_states_max),
-            )
-        ctx.save_for_backward(log_probs, cu_seqlens, lengths, targets, target_lengths, alpha, loss)
-        ctx.blank = blank
-        ctx.zero_infinity = zero_infinity
-        ctx.num_states_max = num_states_max
-        if zero_infinity:
-            return torch.where(torch.isposinf(loss), 0.0, loss)
-        return loss
+@torch.library.custom_op("nemo_asr::packed_ctc_loss_bwd", mutates_args=(), device_types="cuda")
+def _ctc_loss_bwd(
+    log_probs: Tensor,
+    cu_seqlens: Tensor,
+    lengths: Tensor,
+    targets: Tensor,
+    target_lengths: Tensor,
+    alpha: Tensor,
+    loss: Tensor,
+    grad_output: Tensor,
+    blank: int,
+) -> Tensor:
+    log_probs, targets = log_probs.contiguous(), targets.contiguous()
+    batch_size, target_width = targets.shape
+    num_states_max = alpha.shape[1]
+    # zeros, not empty: a frame outside every utterance (a gapped layout) has no gradient
+    grad = torch.zeros(log_probs.shape, device=log_probs.device, dtype=torch.float32)
+    if batch_size:
+        _beta_grad_kernel[(batch_size,)](
+            log_probs,
+            cu_seqlens.contiguous(),
+            lengths.contiguous(),
+            targets,
+            target_lengths.contiguous(),
+            alpha,
+            loss,
+            grad_output.contiguous().to(torch.float32),
+            grad,
+            log_probs.shape[1],
+            target_width,
+            num_states_max,
+            blank,
+            BLOCK_S=_state_block(num_states_max),
+            BLOCK_D=1024,
+            num_warps=_num_warps(num_states_max),
+        )
+    return grad.to(log_probs.dtype)
 
-    @staticmethod
-    def backward(ctx, grad_output):
-        log_probs, cu_seqlens, lengths, targets, target_lengths, alpha, loss = ctx.saved_tensors
-        batch_size, target_width = targets.shape
-        num_states_max = ctx.num_states_max
-        # zeros, not empty: a frame outside every utterance (a gapped layout) has no gradient
-        grad = torch.zeros(log_probs.shape, device=log_probs.device, dtype=torch.float32)
-        if batch_size:
-            _beta_grad_kernel[(batch_size,)](
-                log_probs,
-                cu_seqlens,
-                lengths,
-                targets,
-                target_lengths,
-                alpha,
-                loss,
-                grad_output.contiguous().to(torch.float32),
-                grad,
-                log_probs.shape[1],
-                target_width,
-                num_states_max,
-                ctx.blank,
-                ZERO_INFINITY=ctx.zero_infinity,
-                BLOCK_S=_state_block(num_states_max),
-                BLOCK_D=1024,
-                num_warps=_num_warps(num_states_max),
-            )
-        return grad.to(log_probs.dtype), None, None, None, None, None, None, None
+
+@_ctc_loss_bwd.register_fake
+def _ctc_loss_bwd_fake(
+    log_probs: Tensor,
+    cu_seqlens: Tensor,
+    lengths: Tensor,
+    targets: Tensor,
+    target_lengths: Tensor,
+    alpha: Tensor,
+    loss: Tensor,
+    grad_output: Tensor,
+    blank: int,
+) -> Tensor:
+    del cu_seqlens, lengths, targets, target_lengths, alpha, loss, grad_output, blank
+    return log_probs.new_empty(tuple(log_probs.shape))
+
+
+def _setup_context(ctx: FunctionCtx, inputs: tuple, output: tuple[Tensor, Tensor]) -> None:
+    log_probs, cu_seqlens, lengths, targets, target_lengths, blank, _ = inputs
+    loss, alpha = output
+    ctx.save_for_backward(log_probs, cu_seqlens, lengths, targets, target_lengths, alpha, loss)
+    ctx.blank = blank
+    # no zeros for the unused gradient of the alphas
+    ctx.set_materialize_grads(False)
+
+
+def _autograd_backward(ctx: FunctionCtx, d_loss: Tensor | None, d_alpha: Tensor | None) -> tuple[Tensor | None, ...]:
+    del d_alpha  # the alphas are an internal output of the forward
+    if d_loss is None:
+        return (None,) * 7
+    log_probs, cu_seqlens, lengths, targets, target_lengths, alpha, loss = ctx.saved_tensors
+    grad = torch.ops.nemo_asr.packed_ctc_loss_bwd(
+        log_probs, cu_seqlens, lengths, targets, target_lengths, alpha, loss, d_loss, ctx.blank
+    )
+    return grad, None, None, None, None, None, None
+
+
+torch.library.register_autograd("nemo_asr::packed_ctc_loss_fwd", _autograd_backward, setup_context=_setup_context)
 
 
 def _state_block(num_states_max: int) -> int:
@@ -285,7 +357,6 @@ def _beta_grad_kernel(
     target_width,
     num_states_max,
     blank,
-    ZERO_INFINITY: tl.constexpr,
     BLOCK_S: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
@@ -304,8 +375,6 @@ def _beta_grad_kernel(
 
     nll = tl.load(loss_ptr + b)
     scale = tl.load(grad_output_ptr + b)
-    if ZERO_INFINITY:
-        scale = tl.where(nll == float("inf"), 0.0, scale)
     classes = tl.arange(0, BLOCK_D)
 
     beta = tl.full([BLOCK_S], float("-inf"), tl.float32)

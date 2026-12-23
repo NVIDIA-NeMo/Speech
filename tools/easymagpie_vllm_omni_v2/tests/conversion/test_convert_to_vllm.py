@@ -171,6 +171,9 @@ def test_build_config_exports_multiturn_text_metadata(monkeypatch):
             }
         ),
         acoustic_codes_predictor=types.SimpleNamespace(prediction_schedule=(1,) * 4),
+        # V2 models carry the CFG context token that conversion exports.
+        cfg_unk_token_id=7,
+        disable_cas_for_context_text=False,
         eos_id=101,
         interruption_token_id=103,
         num_audio_codebooks=2,
@@ -261,6 +264,9 @@ def test_build_config_exports_pronunciation_control_metadata(monkeypatch):
             }
         ),
         acoustic_codes_predictor=types.SimpleNamespace(prediction_schedule=(1,) * 2),
+        # V2 models carry the CFG context token that conversion exports.
+        cfg_unk_token_id=7,
+        disable_cas_for_context_text=False,
         eos_id=101,
         num_audio_codebooks=2,
         codebook_size=32,

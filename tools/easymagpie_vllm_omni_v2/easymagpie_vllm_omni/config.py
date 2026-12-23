@@ -19,6 +19,8 @@ from dataclasses import dataclass, field
 from math import prod
 from typing import Any
 
+from easymagpie_vllm_omni.cfg import validate_cfg_capability
+
 # Each audio codebook appends BOS, EOS, context, mask, and reserved tokens.
 NUM_SPECIAL_AUDIO_TOKENS: int = 8
 
@@ -50,6 +52,8 @@ class EasyMagpieOmniArch:
     frame_stacking_factor: int = 1
 
     acoustic_predictor_type: str = "acoustic_codes_predictor"
+    cfg_unk_token_id: int | None = None
+    cfg_capability: dict | None = None
 
     use_codec_latent_audio_embedding: bool = True
     codec_num_levels_per_group: list[int] = field(default_factory=lambda: [4] * 6)
@@ -112,6 +116,13 @@ class EasyMagpieOmniArch:
 
     def validate(self, *, text_vocab_size: int | None = None) -> None:
         """Reject architecture variants the current vLLM implementation cannot serve."""
+
+        validate_cfg_capability(
+            self.cfg_capability,
+            predictor_type=self.acoustic_predictor_type,
+            token_id=self.cfg_unk_token_id,
+            text_vocab_size=text_vocab_size,
+        )
 
         positive_fields = (
             "hidden_dim",
@@ -415,6 +426,8 @@ class EasyMagpieOmniArch:
             "num_audio_codebooks",
             "codebook_size",
             "frame_stacking_factor",
+            "cfg_unk_token_id",
+            "cfg_capability",
             "use_codec_latent_audio_embedding",
             "codec_num_levels_per_group",
             "phoneme_stacking_factor",

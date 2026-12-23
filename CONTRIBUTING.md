@@ -86,13 +86,19 @@ graph or kernel test, or a test that runs a model on the GPU. `@pytest.mark.run_
 Tests that run the same CPU code in both modes must not be marked.
 
 ```
-pytest -m "gpu and not pleasefixme" path/to/relevant_tests   # what the GPU jobs run on a pull request
+pytest -m "gpu and not slow and not pleasefixme" path/to/relevant_tests   # what the GPU jobs run on a pull request
 ```
 
 The scheduled nightly run executes the whole suite on GPU with `--check-gpu-markers`, which fails if a test without
 the marker allocates CUDA memory. The audit sees only PyTorch's CUDA allocator, so a test that runs CUDA only through
 Numba, DALI, or another library must be marked by hand. For a test parametrized over devices, mark only the CUDA case:
 `pytest.param("cuda", marks=pytest.mark.gpu)`.
+
+A GPU test that is slow by necessity, for example one that compiles a large kernel, can also be marked
+`@pytest.mark.slow` when a faster unmarked test covers the same code.
+The pull request jobs skip it to stay inside their time limit, and only the scheduled run executes it.
+Run the slow tests yourself when you change their code: `pytest -m "gpu and slow" path/to/relevant_tests`.
+Tests marked `nightly` are different: no CI job runs them, they need `--nightly`.
 
 ### Writing tests
 

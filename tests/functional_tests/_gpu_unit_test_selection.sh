@@ -17,8 +17,9 @@
 # Pull requests run only the tests marked `@pytest.mark.gpu`; every other test runs in the L0_Unit_Tests_CPU_* jobs.
 # The scheduled (nightly) run executes the whole unit-test suite on GPU and fails if a test allocates CUDA memory
 # without the marker (`--check-gpu-markers`), so missing markers are caught within a day.
+# It is also the only run of the tests marked `@pytest.mark.slow`.
 if [[ "${CI_EVENT_NAME:-}" == "schedule" ]]; then
     GPU_TEST_SELECTION=(-m "not pleasefixme" --check-gpu-markers)
 else
-    GPU_TEST_SELECTION=(-m "gpu and not pleasefixme")
+    GPU_TEST_SELECTION=(-m "gpu and not slow and not pleasefixme")
 fi

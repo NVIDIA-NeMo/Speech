@@ -29,8 +29,16 @@ requires_kernel = pytest.mark.skipif(
 )
 
 # (kernel size, left padding, channels): an odd kernel, a causal kernel, a few channels, more than one channel block;
-# short kernels only: 32 taps compile for about 40 s, so the production batch test alone runs them
+# short kernels only: 32 taps compile for about 40 s, so the production batch test and the slow cases alone run them
 SHAPES = [(5, 2, 44), (4, 3, 16), (8, 3, 6), (5, 2, 300)]
+# (kernel size, left padding, bias, dtype) at 31 and 32 taps:
+# the odd kernel, no bias, float32 and float16, which the bfloat16 production batch with a bias leaves out
+WIDE_CASES = [
+    (31, 15, True, torch.float32),
+    (31, 15, False, torch.bfloat16),
+    (32, 15, False, torch.float32),
+    (32, 15, True, torch.float16),
+]
 LENGTHS = [37, 0, 1, 64, 5, 100, 33]
 
 
@@ -82,9 +90,10 @@ def _compare(kernel, reference, *, dtype):
         for grad, ref_grad in zip(grads, ref_grads, strict=True):
             torch.testing.assert_close(grad, ref_grad.to(dtype), rtol=1e-5, atol=1e-5)
     else:
-        assert _relative_norm_error(out, ref_out) < 2e-2
+        bound = 2e-3 if dtype == torch.float16 else 2e-2
+        assert _relative_norm_error(out, ref_out) < bound
         for grad, ref_grad in zip(grads, ref_grads, strict=True):
-            assert _relative_norm_error(grad, ref_grad) < 2e-2
+            assert _relative_norm_error(grad, ref_grad) < bound
 
 
 @pytest.mark.gpu
@@ -114,6 +123,12 @@ class TestPackedDepthwiseConvKernel:
             d_out,
         )
         _compare(kernel, reference, dtype=dtype)
+
+    @pytest.mark.unit
+    @pytest.mark.slow
+    @pytest.mark.parametrize("width,pad_left,has_bias,dtype", WIDE_CASES)
+    def test_wide_kernel_matches_float64_reference(self, width, pad_left, has_bias, dtype):
+        self.test_matches_float64_reference(width, pad_left, 44, has_bias, dtype)
 
     @pytest.mark.unit
     def test_matches_padded_conv1d_at_a_production_batch(self):

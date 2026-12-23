@@ -40,25 +40,12 @@ MARGINV = 20
 
 
 def seconds_to_ass_format(seconds_float):
-    seconds_float = float(seconds_float)
-    mm, ss_decimals = divmod(seconds_float, 60)
-    hh, mm = divmod(mm, 60)
-
-    hh = str(round(hh))
-    if len(hh) == 1:
-        hh = '0' + hh
-
-    mm = str(round(mm))
-    if len(mm) == 1:
-        mm = '0' + mm
-
-    ss_decimals = f"{ss_decimals:.2f}"
-    if len(ss_decimals.split(".")[0]) == 1:
-        ss_decimals = "0" + ss_decimals
-
-    srt_format_time = f"{hh}:{mm}:{ss_decimals}"
-
-    return srt_format_time
+    # Round before splitting so a centisecond carry advances the minute or hour.
+    total_centiseconds = round(float(seconds_float) * 100)
+    hours, remainder = divmod(total_centiseconds, 360000)
+    minutes, remainder = divmod(remainder, 6000)
+    seconds, centiseconds = divmod(remainder, 100)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}.{centiseconds:02d}"
 
 
 def rgb_list_to_hex_bgr(rgb_list):

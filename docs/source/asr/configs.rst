@@ -511,6 +511,31 @@ Conformer-Transducer
 Please refer to the model page of :ref:`Conformer-Transducer <Conformer-Transducer_model>` for more information on this model.
 
 
+Transformer Encoder Options
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Two opt-in options apply to ``TransformerEncoder`` and ``StreamingTransformerEncoder``:
+
+* ``ff_activation: swiglu`` replaces the default ``Linear -> GELU -> Linear`` feed-forward with
+  ``GatedPositionWiseFF``, the gated, bias-free ``W_down(SiLU(W_gate x) * W_up x)``. It has three
+  matrices instead of two, so ``ff_expansion: 2.7`` keeps the parameter count of the default at
+  ``ff_expansion: 4``.
+* ``subsampling: window_conv`` replaces the linear ``feature_stacking`` projection with the
+  ``dw_striding`` convolutional stem, applied separately to each aligned window of
+  ``subsampling_factor`` frames. ``subsampling_conv_channels`` (default 256) sets its width.
+  Windows never see their neighbours, so streaming chunks aligned to ``subsampling_factor`` are
+  encoded exactly as in a full pass, with no frontend cache. Sequence-packed input is not supported.
+
+.. code-block:: yaml
+
+    encoder:
+      subsampling: window_conv
+      subsampling_factor: 8
+      subsampling_conv_channels: 256
+      ff_activation: swiglu
+      ff_expansion: 2.7
+
+
 Streaming Transformer
 ~~~~~~~~~~~~~~~~~~~~~
 
@@ -562,8 +587,45 @@ training batch, and evaluation and streaming use the first entry (or whatever
       # recomputes the spectrogram per chunk does.
       pre_encode_cache_size: ${model.encoder.subsampling_factor}
 
+Under ``chunked_limited`` the contexts can also be given as left contexts and chunk sizes, in
+encoder frames. ``left`` is one value or a list; every left context is combined with every chunk
+size into ``[left, chunk - 1]``. For example, ``left: [70, 35]`` with ``chunk_sizes: [14, 2]`` gives
+``[[70, 13], [70, 1], [35, 13], [35, 1]]``. The first combination is the inference default.
+
+.. code-block:: yaml
+
+      att_context_size:
+        left: 70                     # or a list, e.g. [70, 35]
+        chunk_sizes: [14, 7, 2, 1]   # same as [[70, 13], [70, 6], [70, 1], [70, 0]]
+
+Inference tools such as ``set_default_att_context_size`` and the ``att_context_size`` script option
+still take a ``[left, right]`` pair, for example ``[70, 6]`` for a chunk of 7 frames.
+
+Hydra overrides cannot change one form into the other. Override within a form, for example
+``model.encoder.att_context_size.left=[70,35]``, or delete the key and add it back:
+``~model.encoder.att_context_size '+model.encoder.att_context_size=[[70,13],[70,6]]'``.
+
 A ready-to-train RNN-T recipe ships at
 ``examples/asr/conf/transformer/transformer_stacking_rnnt_bpe_streaming.yaml``.
+
+The encoder can optionally be conditioned on the utterance language. With ``num_languages > 0`` it
+learns a per-language bias added to its output; a newly added table leaves the outputs unchanged at
+first. ``language_ids`` passed to ``forward`` select one row per utterance; otherwise the row set
+with ``set_inference_language`` is used, or ``auto_language_id``. Cache-aware streaming and export
+use the inference language. Sequence-packed forward supports neither language conditioning nor
+limited attention contexts.
+
+.. code-block:: yaml
+
+  model:
+    encoder:
+      num_languages: 128          # rows of the language table; 0 (default) disables conditioning
+      auto_language_id: 101       # row of the language-agnostic prompt
+      language_embed_dim: 128     # null -> d_model
+      language_embed_init_std: 0.02
+
+Models map language names to these rows; see
+:ref:`Unified RNN-T Configuration <Unified-RNNT_model__Config>`.
 
 
 Transducer Configurations
@@ -999,6 +1061,33 @@ weights 0.1 and 0.3, specify:
 Note that the final-layer CTC loss weight is automatically computed to normalize
 all weight to 1 (0.6 in the example above).
 
+InterCTC also works when the Conformer encoder runs without padding, through ``forward_sequence_packed``.
+The models' own ``training_step`` runs the padded encoder; a step that runs the packed encoder looks like this,
+with ``features`` and ``feature_lengths`` from the preprocessor:
+
+.. code-block:: python
+
+    from nemo.core.classes.mixins import AccessMixin
+
+    # the encoder captures intermediate layers only while the access is enabled, as training_step enables it
+    AccessMixin.set_access_enabled(access_enabled=True, guid=model.model_guid)
+    encoded = model.encoder.forward_sequence_packed(features, feature_lengths)
+    log_probs = model.decoder.forward_packed(encoded)
+    loss = model.loss.forward_packed(log_probs=log_probs, targets=transcript, target_lengths=transcript_len)
+    loss, metrics = model.add_interctc_losses(loss, transcript, transcript_len, compute_wer=False)
+    AccessMixin.reset_registry(model)
+
+Requirements and limits of the packed form:
+
+* The CTC decoder and the loss need a ``forward_packed`` method. ``ConvASRDecoder`` and ``CTCLoss`` have one;
+  ``TransformerCTCDecoder`` has one for the Conv-only head without upsampling and raises otherwise.
+* ``compute_wer=True`` needs the ``greedy`` or ``greedy_batch`` decoding strategy
+  without preserved alignments, confidences or a fusion model (n-gram LM, boosting tree);
+  those options and the beam search strategies raise ``NotImplementedError``.
+* An enabled adapter on the CTC decoder whose strategy has ``l2_lambda`` above zero
+  raises ``NotImplementedError`` in training mode;
+  a frozen adapter, or the ``compute_adapter_loss`` access setting turned off, computes no such loss and runs.
+
 
 Stochastic Depth Config
 -----------------------
@@ -1073,6 +1162,68 @@ A factor of 6 reads:
 The output lengths follow the stages one by one,
 batch chunking (``subsampling_conv_chunking_factor``) applies as for the stride-2 form,
 and the module exports to ONNX.
+
+Channels-Last Packed Subsampling
+--------------------------------
+
+``ConvSubsampling.forward_packed``, the subsampling of the sequence-packed Conformer, runs its convolutions channels-last,
+which is faster on a GPU under ``torch.compile``.
+Without ``torch.compile`` it can be slower, on a CPU and on a GPU for some stacks.
+A layer with a forward or backward hook, its own or a global module hook, is called as it is, so that the hooks run,
+and ``packed_channels_last: false`` calls all layers as they are.
+It is set in the encoder's ``pre_encode`` section, which holds the whole subsampling block:
+
+.. code-block:: yaml
+
+   model:
+      # ...
+      encoder:
+        # ...
+        pre_encode:
+          _target_: nemo.collections.asr.parts.submodules.subsampling.ConvSubsampling
+          _partial_: true
+          # ...
+          packed_channels_last: false
+
+The padded ``forward`` is not affected.
+In float32 with TF32 allowed in cuDNN, the PyTorch default,
+the channels-last convolutions round differently from the padded ``forward``;
+with ``torch.backends.cudnn.allow_tf32`` off the two agree to float32 rounding.
+
+
+Fused Attention Projections in the Transformer Decoder
+------------------------------------------------------
+
+``MultiHeadAttention`` of the Transformer decoder can hold its projections as one weight matrix:
+``fused_qkv`` holds query, key and value as ``qkv_net``, for self-attention,
+and ``fused_kv`` holds key and value as ``kv_net`` next to ``query_net``, for cross-attention.
+Only the parameter layout changes, not the function.
+An optimizer that treats a weight matrix as a whole, such as Muon, then updates the fused matrix as one,
+and an initializer that depends on the shape, such as Xavier, sees the fused shape.
+Both options are off by default:
+
+.. code-block:: yaml
+
+   model:
+      # ...
+      transf_decoder:
+        # ...
+        config_dict:
+          # ...
+          self_attn:
+            _target_: nemo.collections.asr.modules.transformer.transformer_modules.MultiHeadAttention
+            _partial_: true
+            fused_qkv: true
+          cross_attn:
+            _target_: nemo.collections.asr.modules.transformer.transformer_modules.MultiHeadAttention
+            _partial_: true
+            fused_kv: true
+
+Model weights load across layouts.
+A state dict that holds only some parts of a fused projection, for example after an ``exclude`` filter
+of ``init_from_ptl_ckpt``, or two layouts at once, is refused, also by a non-strict load.
+To resume training with optimizer state, keep the original layout:
+the optimizer state follows the shapes of the parameters and is not converted.
 
 
 Sequence-Packed Causal Subsampling
@@ -1308,3 +1459,151 @@ The standard cache-aware streaming inference script accepts ``target_lang`` (and
       dataset_manifest=<path_to_manifest> \
       target_lang=<en-US|auto|...> \
       strip_lang_tags=true
+
+
+.. _Unified-RNNT_model__Config:
+
+Unified RNN-T Configuration
+---------------------------
+
+The :ref:`unified streaming and offline transducer <Unified-RNNT_model>`
+(``EncDecUnifiedRNNTBPEModel``) trains one set of weights for both decoding modes. It requires a
+:ref:`StreamingTransformerEncoder <streaming-transformer-encoder-api>`; when the streaming view is
+trained the encoder must use ``att_context_style: chunked_limited``, and its ``att_context_size``
+contexts (pairs, or left contexts and chunk sizes) are the streaming contexts sampled per batch. Each
+pair needs a right context of at least 0. The offline view runs the same encoder with full attention.
+
+Set ``preprocessor.normalize: "NA"``: the streaming view sees raw features, as a live stream does,
+and ``unified.offline_feature_normalize`` sets the offline view's normalization. Set
+``joint.fuse_loss_wer: false``, since the loss and WER are reported per view.
+
+**Unified training:**
+
+.. code-block:: yaml
+
+  model:
+    unified:
+      mode: hybrid                      # streaming | offline | dual | hybrid
+      offline_loss_weight: 0.5          # alpha: dual optimizes (1 - alpha) * streaming + alpha * offline
+      offline_mode_prob: null           # hybrid only: P(offline view) per step; null -> offline_loss_weight
+      consistency_loss_weight: 0.0      # beta (dual only): + beta * KL between the views' joint outputs
+      consistency_teacher: symmetric    # symmetric | offline | streaming
+      consistency_reduction: mean_volume
+      consistency_backend: null         # null: Triton on CUDA when available, else torch
+      consistency_after_step: -1        # first optimizer step with the consistency loss is this + 1
+      offline_feature_normalize: per_feature
+      share_spec_augment: true          # mask both views of a dual step identically
+      val_chunk_sizes: [1]              # extra streaming chunk sizes (encoder frames) to validate at
+
+* ``dual`` runs both views in every step, so a step costs about two plain RNN-T steps.
+* ``hybrid`` draws one view per step, with the offline view drawn with probability
+  ``offline_mode_prob``. It costs what a plain RNN-T step costs and has the same expected gradient
+  as ``dual``.
+* ``streaming`` and ``offline`` train a single view.
+
+When training from scratch, start with ``hybrid``, the example config's default. Switch to ``dual``
+to fine-tune with the consistency loss, which needs both views in one step.
+
+The consistency loss is optional, and ``dual`` trains well without it. A weight of 0.1–0.3 can help
+when fine-tuning, mostly at the smallest streaming chunks.
+
+Training logs ``train_loss_<view>`` and ``training_batch_wer_<view>``. Validation runs every
+trained view and logs ``val_wer_<view>``; each ``val_chunk_sizes`` entry adds
+``val_wer_streaming_c<chunk>``. An entry is a chunk size, validated with the largest configured left
+context for that chunk, or a configured ``[left, right]`` pair. ``val_wer``, used for checkpoint
+monitoring, follows the offline view when it is trained. In ``hybrid`` mode ``val_loss`` weights the
+views by how often each is drawn.
+
+**Language conditioning:**
+
+With ``encoder.num_languages > 0`` the encoder is conditioned on the utterance language (see
+:ref:`Streaming Transformer <streaming-transformer-encoder-api>`).
+``model_defaults.language_dictionary`` maps language names to rows of the encoder's language
+table; several names may share a row, and its ``auto`` entry must equal
+``encoder.auto_language_id``. Every split with data needs ``use_lhotse: true`` and a manifest field
+with the language (``lang_field``):
+
+.. code-block:: yaml
+
+  model:
+    model_defaults:
+      language_dictionary: {'en-US': 0, 'en': 0, 'de-DE': 9, 'de': 9, 'auto': 101}
+    train_ds:
+      use_lhotse: true
+      lang_field: target_lang
+      language_prompt_mode: mixed     # language | auto | mixed
+      auto_language_prompt_prob: 0.15 # mixed only: probability of the auto prompt (language dropout)
+    validation_ds:
+      use_lhotse: true
+      lang_field: target_lang
+      language_prompt_mode: language
+    encoder:
+      num_languages: 128
+      auto_language_id: 101
+
+``language_prompt_mode`` selects the language prompt of each utterance:
+
+- ``language`` (default): the utterance language;
+- ``auto``: always the language-agnostic ``auto`` prompt, for example for code-switching data;
+- ``mixed``: ``auto`` with probability ``auto_language_prompt_prob`` (0.5 by default), otherwise the
+  utterance language, so one model learns both prompted and language-agnostic decoding.
+
+A data source can override the mode with a Lhotse ``input_cfg`` tag, named by
+``language_prompt_mode_field`` (default ``prompt_mode``), for example ``tags: {prompt_mode: auto}``.
+The tag also accepts ``langID``, ``auto`` and ``unified``, so data blends written for the prompt
+models above work unchanged. Transcription always uses ``language``.
+
+Quote the language keys in YAML: YAML 1.1 reads a bare ``no`` (Norwegian) as the boolean ``false``,
+which the model rejects.
+
+**Example configuration and training:**
+
+.. code-block:: bash
+
+  python <NeMo_git_root>/examples/asr/asr_transducer/speech_to_text_unified_rnnt_bpe.py \
+      --config-path=<NeMo_git_root>/examples/asr/conf/transformer/ \
+      --config-name=unified_transformer_rnnt_bpe \
+      model.train_ds.manifest_filepath=<path_to_train_manifest> \
+      model.validation_ds.manifest_filepath=<path_to_val_manifest> \
+      model.tokenizer.dir=<path_to_tokenizer>
+
+**Inference:**
+
+``forward`` and ``transcribe()`` use the offline view by default. ``set_inference_mode("streaming")``
+switches them to the streaming view at the context set with ``encoder.set_default_att_context_size``;
+``transcribe_speech.py`` does this when ``att_context_size`` is given. ``set_inference_language_prompt`` sets the language used
+where a batch names none; ``None`` restores ``auto``:
+
+.. code-block:: python
+
+  import nemo.collections.asr as nemo_asr
+
+  model = nemo_asr.models.EncDecUnifiedRNNTBPEModel.restore_from("path/to/model.nemo")
+  model.set_inference_language_prompt("de-DE")
+
+  offline = model.transcribe(["audio.wav"])
+  model.encoder.set_default_att_context_size([56, 3])
+  model.set_inference_mode("streaming")
+  streaming = model.transcribe(["audio.wav"])
+
+``transcribe()`` conditions each utterance on, in order: ``target_lang``, the manifest field named
+by ``lang_field`` (default ``lang``), the language set with ``set_inference_language_prompt``, and
+``auto``. Both are ``transcribe()`` arguments; ``transcribe_speech.py`` takes them as ``target_lang``
+and ``gt_lang_attr_name``. The example config trains on a ``target_lang`` manifest field, so pass
+``gt_lang_attr_name=target_lang`` to evaluate on the same manifests. For cache-aware streaming, the
+simulation script takes one language for all utterances with ``target_lang``:
+
+.. code-block:: bash
+
+  python <NeMo_git_root>/examples/asr/asr_cache_aware_streaming/speech_to_text_cache_aware_streaming_infer.py \
+      model_path=<path_to_nemo_checkpoint> \
+      dataset_manifest=<path_to_manifest> \
+      att_context_size=[56,3] \
+      target_lang=de-DE
+
+With ``compare_vs_offline=true`` the script also reports the offline view: full attention over the
+whole utterance on normalized features. For offline inference, use ``transcribe()`` or
+``transcribe_speech.py`` instead.
+
+Export produces the streaming view at the context set with ``encoder.set_default_att_context_size``,
+with the inference language baked in; exporting the offline view is not supported.

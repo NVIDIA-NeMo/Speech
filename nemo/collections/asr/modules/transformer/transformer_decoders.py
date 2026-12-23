@@ -22,6 +22,7 @@ from omegaconf import DictConfig
 
 from nemo.collections.asr.modules.transformer.transformer_modules import MultiHeadAttention, PositionWiseFF
 from nemo.collections.asr.parts.submodules.adapters.attention_adapter_mixin import AttentionAdapterModuleMixin
+from nemo.collections.asr.parts.submodules.broadcast_dropout import BroadcastDropout
 from nemo.collections.asr.parts.submodules.packed_attention import PackedAttentionContext
 from nemo.collections.asr.parts.utils import adapter_utils
 from nemo.collections.common.parts import form_attention_mask
@@ -51,7 +52,12 @@ class TransformerDecoderBlock(nn.Module, AttentionAdapterModuleMixin):
             built from the arguments the parent supplies, so a block section only names what deviates
         self_attn: block of the self-attention, default `MultiHeadAttention`
         cross_attn: block of the attention over the encoder states, default `MultiHeadAttention`
-        feed_forward: block of the feed-forward sub-layer, default `PositionWiseFF`
+        feed_forward: block of the feed-forward sub-layer, default `PositionWiseFF`;
+            one that holds a ``BroadcastDropout`` gets the packing as ``context`` in ``forward_packed``
+        ffn_hidden_dropout: probability of dropout applied inside the feed-forward, before its second projection;
+            the feed-forward block gets it as ``hidden_dropout``
+        dropout_broadcast: one mask per sequence, shared over time, for the dropouts on the three sub-layer outputs
+            and inside the feed-forward, see ``BroadcastDropout``
     """
 
     def __init__(
@@ -68,15 +74,20 @@ class TransformerDecoderBlock(nn.Module, AttentionAdapterModuleMixin):
         self_attn: ModuleBlock | None = None,
         cross_attn: ModuleBlock | None = None,
         feed_forward: ModuleBlock | None = None,
+        ffn_hidden_dropout: float = 0.0,
+        dropout_broadcast: bool = False,
     ):
         super().__init__()
         self.pre_ln = pre_ln
         norm = norm or nn.LayerNorm
+        # the two options are only named when set, so that blocks without them keep working with the defaults
+        broadcast_defaults = dict(dropout_broadcast=True) if dropout_broadcast else {}
         attention_defaults = dict(
             hidden_size=hidden_size,
             num_attention_heads=num_attention_heads,
             attn_score_dropout=attn_score_dropout,
             attn_layer_dropout=attn_layer_dropout,
+            **broadcast_defaults,
         )
         self.layer_norm_1 = build_module(norm, normalized_shape=hidden_size)
         self.first_sub_layer = build_module(self_attn or MultiHeadAttention, **attention_defaults)
@@ -91,7 +102,10 @@ class TransformerDecoderBlock(nn.Module, AttentionAdapterModuleMixin):
             inner_size=inner_size,
             ffn_dropout=ffn_dropout,
             hidden_act=hidden_act,
+            **(dict(hidden_dropout=ffn_hidden_dropout) if ffn_hidden_dropout != 0.0 else {}),
+            **broadcast_defaults,
         )
+        self._feed_forward_needs_packing = any(isinstance(m, BroadcastDropout) for m in self.third_sub_layer.modules())
 
         # Information for the adapter module mixin
         self.self_attention_model = "transf_abs"
@@ -210,6 +224,7 @@ class TransformerDecoderBlock(nn.Module, AttentionAdapterModuleMixin):
         """
         if self.get_enabled_adapters():
             raise NotImplementedError("Enabled adapters are not supported in the sequence-packed decoder block.")
+        packing = dict(context=decoder_context) if self._feed_forward_needs_packing else {}
         # the residual adds are in place like in the padded blocks, which keeps the residual stream in the
         # autocast dtype from the first block on
         if self.pre_ln:
@@ -225,7 +240,7 @@ class TransformerDecoderBlock(nn.Module, AttentionAdapterModuleMixin):
                 normed, encoder_states, encoder_states, decoder_context, encoder_context
             )
             attended += residual
-            output_states = self.third_sub_layer(self.layer_norm_3(attended))
+            output_states = self.third_sub_layer(self.layer_norm_3(attended), **packing)
             output_states += attended
             return output_states
 
@@ -239,7 +254,7 @@ class TransformerDecoderBlock(nn.Module, AttentionAdapterModuleMixin):
         )
         attended += decoder_states
         decoder_states = self.layer_norm_2(attended)
-        output_states = self.third_sub_layer(decoder_states)
+        output_states = self.third_sub_layer(decoder_states, **packing)
         output_states += decoder_states
         return self.layer_norm_3(output_states)
 
@@ -277,6 +292,9 @@ class TransformerDecoder(nn.Module):
         self_attn: block of the self-attention of every block, see `TransformerDecoderBlock`
         cross_attn: block of the attention over the encoder states of every block, see `TransformerDecoderBlock`
         feed_forward: block of the feed-forward sub-layer of every block, see `TransformerDecoderBlock`
+        ffn_hidden_dropout: probability of dropout applied inside the feed-forward, before its second projection
+        dropout_broadcast: one mask per sequence, shared over time, for the dropouts on the sub-layer outputs
+            and inside the feed-forward, see `TransformerDecoderBlock`
     """
 
     def __init__(
@@ -295,6 +313,8 @@ class TransformerDecoder(nn.Module):
         self_attn: ModuleBlock | None = None,
         cross_attn: ModuleBlock | None = None,
         feed_forward: ModuleBlock | None = None,
+        ffn_hidden_dropout: float = 0.0,
+        dropout_broadcast: bool = False,
     ):
         super().__init__()
 
@@ -318,6 +338,8 @@ class TransformerDecoder(nn.Module):
             self_attn=self_attn,
             cross_attn=cross_attn,
             feed_forward=feed_forward,
+            ffn_hidden_dropout=ffn_hidden_dropout,
+            dropout_broadcast=dropout_broadcast,
         )
         self.layers = nn.ModuleList([copy.deepcopy(layer) for _ in range(num_layers)])
         self.diagonal = 0

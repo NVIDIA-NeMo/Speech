@@ -34,7 +34,11 @@ from nemo.collections.asr.parts.packed_sequence import (
 )
 from nemo.collections.asr.parts.preprocessing.features import ZERO_LEVEL_SPEC_DB_VAL
 from nemo.collections.asr.parts.submodules.causal_convs import CausalConv1D
-from nemo.collections.asr.parts.submodules.conformer_modules import ConformerLayer, build_self_attention
+from nemo.collections.asr.parts.submodules.conformer_modules import (
+    ConformerLayer,
+    build_self_attention,
+    packed_depthwise_conv_kernel_available,
+)
 from nemo.collections.asr.parts.submodules.multi_head_attention import (
     LocalAttRelPositionalEncoding,
     MultiHeadAttention,
@@ -240,12 +244,15 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
     which keeps all activations token-flat with explicit utterance boundaries; see that method for its contract.
     """
 
-    def input_example(self, max_batch=1, max_dim=256):
+    def input_example(self, max_batch=None, max_dim=256):
         """
         Generates input examples for tracing etc.
         Returns:
             A tuple of input examples.
         """
+        # A singleton example can specialize the attention reshape to batch size one during capture.
+        if max_batch is None:
+            max_batch = 2 if self.export_cache_support else 1
         dev = next(self.parameters()).device
         if self.export_cache_support:
             window_size = max_dim
@@ -306,7 +313,6 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
                 "cache_last_channel": NeuralType(('B', 'D', 'T', 'D'), ChannelType(), optional=True),
                 "cache_last_time": NeuralType(('B', 'D', 'D', 'T'), ChannelType(), optional=True),
                 "cache_last_channel_len": NeuralType(tuple('B'), LengthsType(), optional=True),
-                "bypass_pre_encode": NeuralType(tuple(), BoolType(), optional=True),
             }
         )
 
@@ -613,6 +619,15 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         # will be set in self.forward() if defined in AccessMixin config
         self.interctc_capture_at_layers = None
 
+    def dynamic_shapes_for_export(self, use_dynamo=False):
+        shapes = super().dynamic_shapes_for_export(use_dynamo)
+        if self.export_cache_support:
+            # Attention context and convolution kernel fix the cache capacities.
+            # Only the batch axis varies. The active lengths are tensor inputs.
+            for name in ("cache_last_channel", "cache_last_time"):
+                shapes[name] = {0: shapes[name][0]} if use_dynamo else [0]
+        return shapes
+
     def forward_for_export(
         self, audio_signal, length, cache_last_channel=None, cache_last_time=None, cache_last_channel_len=None
     ):
@@ -910,12 +925,11 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
     ) -> PackedEncoderActivations:
         """Encode a batch with every activation token-flat, keeping the utterance boundaries explicit.
 
-        The subsampling and the depthwise convolutions run over gapped per-utterance slots
-        and the self-attention over all tokens with a block mask of the utterances, so no padded frame is computed.
+        The subsampling runs over gapped per-utterance slots, the depthwise convolutions over the token-flat rows
+        through a Triton kernel on CUDA (over gapped slots elsewhere), and the self-attention over all tokens
+        with the utterance boundaries, so no padded frame is computed.
         At the valid frames the result equals ``forward`` up to floating-point summation order,
-        with two documented differences in the normalization of the convolution modules:
-        batch normalization takes its training statistics from the valid frames only,
-        while the padded forward includes the padded frames;
+        with one documented difference in the normalization of the convolution modules:
         instance and group normalization take the statistics of every utterance from its own frames, in both modes,
         while the padded forward of a batch counts the padded frames of the shorter utterances into theirs
         (see ``ConformerConvolution.forward_packed``).
@@ -934,13 +948,18 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         Configurations without a sequence-packed form (streaming caches, ``rel_pos_local_attn`` with global tokens
         or different context sizes on the two sides, context sizes that ``att_context_style`` does not define,
         reduction layers, VGGNet subsampling, causal subsampling without ``causal_downsampling_packed``,
-        intermediate layer captures, and in training mode attention dropout where FlexAttention would have to apply it)
+        the ``save_encoder_tensors`` capture,
+        and in training mode attention dropout where FlexAttention would have to apply it)
         are named by ``sequence_packed_unsupported_reason`` and refused here with ``NotImplementedError``;
         the parallel expert encoder and the independent dual encoder consult ``supports_sequence_packed_output``
         at dispatch time and refuse them with the same reason unless their ``allow_padded_fallback`` is set,
         which runs the padded path with a warning; the plain perception module reports the reason.
         Of the adapters, only those are refused that ``ConformerLayer.sequence_packed_adapters_unsupported_reason``
         names: enabled linear and Conformer attention adapters run on the token-flat states.
+
+        InterCTC captures are registered token-flat:
+        ``interctc/layer_output_X`` is a ``PackedEncoderActivations`` with data ``(sum(T'_i), feat_out)``
+        where the padded forward registers ``(B, feat_out, T')``.
 
         Args:
             audio_signal: packed features (``PackedEncoderActivations`` with data ``(sum(T_i), feat_in)``),
@@ -1008,9 +1027,14 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
             if self.pos_enc.dropout_emb:
                 pos_emb = self.pos_enc.dropout_emb(pos_emb)
 
-        # one gapped layout for all depthwise convolutions, wide enough for the largest kernel
-        conv_gap = max(layer.conv.kernel_size for layer in self.layers) - 1
-        conv_layout = packed_slot_layout(packed, gap=conv_gap)
+        # the depthwise convolutions take the boundaries from the context where their Triton kernel runs;
+        # elsewhere, or for a block without the context argument, they run over one gapped layout
+        conv_layout = None
+        if not (
+            packed_depthwise_conv_kernel_available(x) and all(layer.conv_takes_packed_context for layer in self.layers)
+        ):
+            conv_gap = max(layer.conv.kernel_size for layer in self.layers) - 1
+            conv_layout = packed_slot_layout(packed, gap=conv_gap)
 
         for lth, (drop_prob, layer) in enumerate(zip(self.layer_drop_probs, self.layers)):
             original_signal = x
@@ -1024,6 +1048,19 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
                     x = x * 0.0 + original_signal
                 else:
                     x = (x - original_signal) / (1.0 - drop_prob) + original_signal
+            if self.is_access_enabled(getattr(self, "model_guid", None)):
+                if self.interctc_capture_at_layers is None:
+                    self.interctc_capture_at_layers = self.access_cfg.get('interctc', {}).get('capture_layers', [])
+                if lth in self.interctc_capture_at_layers:
+                    # the capture stays token-flat, see InterCTCMixin for its consumer
+                    lth_x = x if self.out_proj is None else self.out_proj(x)
+                    self.register_accessible_tensor(
+                        name=f'interctc/layer_output_{lth}',
+                        tensor=PackedEncoderActivations.from_validated(
+                            lth_x, packed.lengths, packed.cu_seqlens, packed.max_seqlen
+                        ),
+                    )
+                    self.register_accessible_tensor(name=f'interctc/layer_length_{lth}', tensor=packed.lengths)
 
         if self.out_proj is not None:
             x = self.out_proj(x)
@@ -1049,7 +1086,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         (see ``_att_context_unsupported_reason``), reduction layers,
         what ``ConformerLayer.sequence_packed_adapters_unsupported_reason`` names of the enabled adapters
         (linear and Conformer attention adapters run on the token-flat states, disabled adapters do not run),
-        intermediate layer captures (InterCTC and ``save_encoder_tensors``, whose consumers expect padded tensors),
+        the ``save_encoder_tensors`` capture (its consumers expect padded tensors),
         frontends other than a linear layer or a ``ConvSubsampling`` that names no reason of its own,
         and whatever the convolution module of a layer names (both by ``sequence_packed_unsupported_reason``).
         Causal subsampling unless ``causal_downsampling_packed`` is set: the option is off by default,
@@ -1088,14 +1125,13 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
             limited_context = not all(self._att_context_is_full(size) for size in att_context_sizes)
         if self.reduction_position is not None:
             return "Reduction layers have no sequence-packed form."
-        if self.is_access_enabled(getattr(self, "model_guid", None)):
-            if self.interctc_capture_at_layers is None:
-                self.interctc_capture_at_layers = self.access_cfg.get('interctc', {}).get('capture_layers', [])
-            if self.interctc_capture_at_layers or self.access_cfg.get('save_encoder_tensors', False):
-                return (
-                    "Intermediate layer captures (InterCTC, save_encoder_tensors) have no sequence-packed form: "
-                    "their consumers expect padded (B, D, T) tensors."
-                )
+        if self.is_access_enabled(getattr(self, "model_guid", None)) and self.access_cfg.get(
+            'save_encoder_tensors', False
+        ):
+            return (
+                "The save_encoder_tensors capture has no sequence-packed form: "
+                "its consumers, the self-supervised decoders and losses, expect padded (B, T, D) layer outputs."
+            )
         pre_encode = _unwrap_checkpoint(self.pre_encode)
         if isinstance(pre_encode, ConvSubsampling):
             reason = pre_encode.sequence_packed_unsupported_reason()

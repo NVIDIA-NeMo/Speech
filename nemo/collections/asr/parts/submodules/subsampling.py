@@ -18,6 +18,8 @@ from collections.abc import Sequence
 
 import torch
 import torch.nn as nn
+import torch.nn.modules.module as torch_module
+import torch.utils.checkpoint
 from torch.nn import LayerNorm
 
 from nemo.collections.asr.parts.packed_sequence import (
@@ -85,7 +87,7 @@ class FeatureStacking(nn.Module):
         t_new = self.compute_num_out_frames(t)
         pad_size = t_new * self.subsampling_factor - t
         # Keep padding in the exported graph even when the example length is divisible.
-        if torch.jit.is_tracing() or torch.compiler.is_compiling() or pad_size > 0:
+        if torch.onnx.is_in_onnx_export() or torch.compiler.is_compiling() or pad_size > 0:
             x = nn.functional.pad(x, (0, 0, 0, pad_size))
         x = x.reshape(b, t_new, c * self.subsampling_factor)
         x = self.proj(x)
@@ -131,6 +133,108 @@ class FeatureStacking(nn.Module):
         return PackedEncoderActivations.from_validated(stacked, output_lengths, output_cu_seqlens, max_seqlen)
 
 
+class WindowConvSubsampling(nn.Module):
+    """The ``dw_striding`` conv stem of :class:`ConvSubsampling`, applied separately to each window.
+
+    Each output frame encodes one non-overlapping, aligned window of ``subsampling_factor`` input
+    frames, the same windows that :class:`FeatureStacking` stacks. No output frame depends on a
+    neighbouring window, so streaming chunks aligned to ``subsampling_factor`` subsample exactly as
+    in a full utterance, with no streaming cache. Sequence-packed input is not supported.
+
+    Args:
+        subsampling_factor: Input frames per window and output frame; a power of 2, at least 2.
+        feat_in: Input feature dimension.
+        feat_out: Output feature dimension.
+        conv_channels: Channels of every conv stage.
+        use_triton: Fused Triton kernels; ``None`` uses them when Triton is available. They need
+            ``subsampling_factor >= 4``.
+    """
+
+    def __init__(
+        self,
+        subsampling_factor: int,
+        feat_in: int,
+        feat_out: int,
+        conv_channels: int = 256,
+        use_triton: bool | None = None,
+    ):
+        super().__init__()
+        if subsampling_factor < 2 or subsampling_factor & (subsampling_factor - 1):
+            raise ValueError(f"subsampling_factor must be a power of 2 and at least 2, got {subsampling_factor}.")
+        self.subsampling_factor = subsampling_factor
+        self.feat_in = feat_in
+        self.conv_channels = conv_channels
+        num_stages = int(math.log2(subsampling_factor))
+
+        activation = nn.ReLU()
+        layers = [nn.Conv2d(1, conv_channels, kernel_size=3, stride=2, padding=1), activation]
+        for _ in range(num_stages - 1):
+            layers += [
+                nn.Conv2d(conv_channels, conv_channels, kernel_size=3, stride=2, padding=1, groups=conv_channels),
+                nn.Conv2d(conv_channels, conv_channels, kernel_size=1),
+                activation,
+            ]
+        self.conv = MaskedConvSequential(*layers)
+        self.conv.all_frames_valid = True
+        supported = num_stages >= 2
+        if use_triton and not supported:
+            raise ValueError("use_triton=True needs subsampling_factor >= 4; a factor of 2 has no depthwise to fuse.")
+        self.conv.fuse_triton = supported and (TRITON_AVAILABLE if use_triton is None else use_triton)
+
+        freq_out = feat_in
+        for _ in range(num_stages):
+            freq_out = (freq_out + 1) // 2
+        self.out = nn.Linear(conv_channels * freq_out, feat_out)
+        # The first stage's output is the largest tensor in the stem, and the fused kernels launch
+        # one CUDA grid block per window on an axis capped at 65535.
+        self._max_windows_per_conv = min(
+            _MAX_CUDA_GRID_YZ,
+            max(1, _MAX_CONV_NUMEL_32BIT // (conv_channels * (subsampling_factor // 2) * ((feat_in + 1) // 2))),
+        )
+
+    def compute_num_out_frames(self, in_frames):
+        return (in_frames + self.subsampling_factor - 1) // self.subsampling_factor
+
+    def get_sampling_frames(self):
+        return self.subsampling_factor
+
+    def get_streaming_cache_size(self):
+        return 0
+
+    def forward(self, x, lengths=None):
+        """
+        Args:
+            x: (B, C, T) input features.
+            lengths: (B,) valid lengths per sample.
+        Returns:
+            x: (B, T', feat_out) subsampled features.
+            lengths: (B,) updated lengths after subsampling.
+        """
+        if isinstance(x, PackedEncoderActivations):
+            raise NotImplementedError("WindowConvSubsampling does not support PackedEncoderActivations input.")
+        if lengths is None:
+            raise ValueError("lengths are required for WindowConvSubsampling input.")
+        b, c, t = x.size()
+        t_new = self.compute_num_out_frames(t)
+        pad_size = t_new * self.subsampling_factor - t
+        if torch.onnx.is_in_onnx_export() or torch.compiler.is_compiling() or pad_size > 0:
+            x = nn.functional.pad(x, (0, pad_size))
+        # (B, C, T) -> (B * T', subsampling_factor, C): one (time, freq) image per window, every frame valid.
+        windows = x.transpose(1, 2).reshape(b * t_new, self.subsampling_factor, c)
+        # Export records a fixed split size, which would not match other input shapes.
+        if torch.onnx.is_in_onnx_export() or torch.compiler.is_exporting():
+            chunks = [windows]
+        else:
+            chunks = torch.split(windows, self._max_windows_per_conv)
+        encoded = [
+            self.conv(w, w.new_full((w.size(0),), self.subsampling_factor, dtype=torch.int64))[0] for w in chunks
+        ]
+        encoded = encoded[0] if len(encoded) == 1 else torch.cat(encoded)
+        # (B * T', conv_channels, 1, F') -> (B, T', conv_channels * F')
+        x = self.out(encoded.reshape(b, t_new, -1))
+        return x, self.compute_num_out_frames(lengths)
+
+
 class StackingSubsampling(torch.nn.Module):
     """Stacking subsampling which simply stacks consecutive frames to reduce the sampling rate
     Args:
@@ -171,6 +275,7 @@ class StackingSubsampling(torch.nn.Module):
 # Conv kernels index elements with 32-bit ints, so a tensor entering or leaving a conv must
 # hold fewer than this many elements. See https://github.com/pytorch/pytorch/issues/80020
 _MAX_CONV_NUMEL_32BIT = 2**31 - 1
+_MAX_CUDA_GRID_YZ = 65535
 
 
 class ConvSubsampling(torch.nn.Module):
@@ -193,6 +298,9 @@ class ConvSubsampling(torch.nn.Module):
             and the product of the strides must equal `subsampling_factor`
         freq_pools: with `conv_strides`, a max-pool over the frequency axis after each stage, 1 for none
         out_bias: bias of the output projection
+        packed_channels_last: `forward_packed` runs its convolutions channels-last,
+            which is faster on a GPU under `torch.compile` and can be slower without it;
+            a layer with a hook is called as it is, and `False` calls all of them. `forward` is unchanged
 
     Note:
         1D convolution stacks ('striding_conv1d', 'dw_striding_conv1d') run without masking
@@ -213,9 +321,11 @@ class ConvSubsampling(torch.nn.Module):
         conv_strides: Sequence[int] | None = None,
         freq_pools: Sequence[int] | None = None,
         out_bias: bool = True,
+        packed_channels_last: bool = True,
     ):
         super(ConvSubsampling, self).__init__()
         self._subsampling = subsampling
+        self.packed_channels_last = packed_channels_last
         # per-stage channel lists arrive as plain lists or as OmegaConf sequences from Hydra instantiation
         channels_per_stage = isinstance(conv_channels, Sequence) and not isinstance(conv_channels, str)
         if channels_per_stage and conv_strides is None:
@@ -773,7 +883,18 @@ class ConvSubsampling(torch.nn.Module):
         current_offsets = slot_offsets
         for layer in self.conv:
             x = x * self._packed_stage_mask(x, current_offsets, current_lengths)
-            x = layer(x)
+            # exactly these types and no hooks: the helpers would skip a subclass's forward and the hooks
+            channels_last = self.packed_channels_last and not _has_hooks(layer)
+            if channels_last and type(layer) is nn.Conv2d:
+                if layer.in_channels == 1:
+                    # recomputed in the backward, as the unfolded input is the largest tensor the forward would keep
+                    x = torch.utils.checkpoint.checkpoint(_conv2d_one_channel, layer, x, use_reentrant=False)
+                else:
+                    x = _conv2d_channels_last(layer, x)
+            elif channels_last and type(layer) is nn.MaxPool2d:
+                x = _max_pool2d_tiled(layer, x)
+            else:
+                x = layer(x)
             if hasattr(layer, 'stride') and layer.stride != (1, 1):
                 current_lengths = calculate_conv_output_size(
                     current_lengths, layer.kernel_size[0], layer.stride[0], _layer_padding(layer)
@@ -1104,23 +1225,27 @@ def calculate_conv_output_size(
 class MaskedConvSequential(nn.Sequential):
     # Set by ConvSubsampling; off by default, so every other subsampling type stays on PyTorch.
     fuse_triton = False
+    # Set by callers whose every input frame is valid; the PyTorch path then skips its no-op masks.
+    all_frames_valid = False
 
     def forward(self, x, lengths):
         # Convert input (batch, time, features) to conv format
         x = x.unsqueeze(1)  # (batch, 1, time, features)
         current_lengths = lengths
 
-        # Tracing and export cannot capture a Triton launch, the fused kernel returns no input
-        # gradient, and its weight gradients accumulate through atomics, so their summation order
-        # varies between runs.
+        # Tracing, export and torch.compile cannot capture a Triton launch, the fused kernel returns
+        # no input gradient, and its weight gradients accumulate through atomics, so their summation
+        # order varies between runs.
         if (
             self.fuse_triton
             and x.is_cuda
             and not x.requires_grad
             and not torch.are_deterministic_algorithms_enabled()
-            and not (torch.jit.is_tracing() or torch.compiler.is_exporting())
+            and not (torch.onnx.is_in_onnx_export() or torch.compiler.is_exporting() or torch.compiler.is_compiling())
         ):
             x, current_lengths, mask = self._forward_fused(x, current_lengths)
+        elif self.all_frames_valid:
+            return self._forward_unmasked(x, current_lengths)
         else:
             x, current_lengths, mask = self._forward_torch(x, current_lengths)
 
@@ -1159,6 +1284,19 @@ class MaskedConvSequential(nn.Sequential):
                 x = apply_channel_mask(x, mask, fill_value=0.0)
 
         return x, current_lengths, mask
+
+    def _forward_unmasked(self, x, current_lengths):
+        for layer in self:
+            x = layer(x)
+            if hasattr(layer, 'stride') and layer.stride not in (1, (1, 1)):
+                current_lengths = calculate_conv_output_size(
+                    current_lengths,
+                    _time_axis(layer.kernel_size),
+                    _time_axis(layer.stride),
+                    _layer_padding(layer),
+                    ceil_mode=getattr(layer, 'ceil_mode', False),
+                )
+        return x, current_lengths.long()
 
     @triton_required
     def _forward_fused(self, x, current_lengths):
@@ -1229,6 +1367,83 @@ def _layer_padding(layer):
     if isinstance(layer.padding, int):  # pooling layers keep one value for both axes
         return layer.padding, layer.padding
     return layer.padding[0], layer.padding[0]
+
+
+def _has_hooks(module: nn.Module) -> bool:
+    """Whether a call of the module runs a forward or backward hook, of its own or a global one."""
+    # the condition of ``nn.Module.__call__`` for its path without hooks
+    return bool(
+        module._forward_hooks
+        or module._forward_pre_hooks
+        or module._backward_hooks
+        or module._backward_pre_hooks
+        or torch_module._global_forward_hooks
+        or torch_module._global_forward_pre_hooks
+        or torch_module._global_backward_hooks
+        or torch_module._global_backward_pre_hooks
+    )
+
+
+def _conv2d_one_channel(conv: nn.Conv2d, x: torch.Tensor) -> torch.Tensor:
+    """``conv(x)`` for a convolution from one input channel, as a matrix product over the unfolded input."""
+    if torch.is_autocast_enabled(x.device.type) and x.dtype != torch.float64:  # autocast leaves float64 alone
+        x = x.to(torch.get_autocast_dtype(x.device.type))  # the unfolded input then has half the bytes
+    patches = nn.functional.unfold(x, conv.kernel_size, conv.dilation, conv.padding, conv.stride)
+    out = nn.functional.linear(patches.transpose(1, 2), conv.weight.flatten(1), conv.bias)
+    height, width = (
+        (size + 2 * padding - dilation * (kernel - 1) - 1) // stride + 1
+        for size, padding, dilation, kernel, stride in zip(
+            x.shape[2:], conv.padding, conv.dilation, conv.kernel_size, conv.stride
+        )
+    )
+    return out.view(x.shape[0], height, width, conv.out_channels).permute(0, 3, 1, 2)
+
+
+def _conv2d_channels_last(conv: nn.Conv2d, x: torch.Tensor) -> torch.Tensor:
+    """``conv(x)`` with a channels-last weight."""
+    weight = conv.weight.contiguous(memory_format=torch.channels_last)
+    return nn.functional.conv2d(x, weight, conv.bias, conv.stride, conv.padding, conv.dilation, conv.groups)
+
+
+def _max_pool2d_tiled(pool: nn.MaxPool2d, x: torch.Tensor) -> torch.Tensor:
+    """``pool(x)`` for windows that tile the input; the first of equal maxima gets the gradient, as in ``pool``."""
+    # TODO(albertz): call ``pool`` again when Inductor's max-pool backward is fast on channels-last views
+    if pool.kernel_size != pool.stride or pool.padding != 0 or pool.dilation != 1 or pool.ceil_mode:
+        raise NotImplementedError(f"packed_channels_last needs max-pool windows that tile the input, got {pool}")
+    kernel_height, kernel_width = pool.kernel_size
+    height, width = x.shape[2] // kernel_height, x.shape[3] // kernel_width
+    if height == 0 or width == 0:
+        raise ValueError(f"The input {tuple(x.shape[2:])} is smaller than the window of {pool}")
+    x = x[:, :, : height * kernel_height, : width * kernel_width]
+    return _TiledWindowMaximum.apply(x.unflatten(3, (width, kernel_width)).unflatten(2, (height, kernel_height)))
+
+
+class _TiledWindowMaximum(torch.autograd.Function):
+    """The maximum over the window axes 3 and 5 of ``(batch, channel, height, window, width, window)``.
+
+    The first of equal maxima of a window, in the order of ``nn.MaxPool2d``, gets the gradient,
+    where the gradient of ``amax`` would share it.
+    """
+
+    @staticmethod
+    def forward(windows: torch.Tensor) -> torch.Tensor:
+        return windows.amax((3, 5))
+
+    @staticmethod
+    def setup_context(ctx, inputs: tuple[torch.Tensor], output: torch.Tensor) -> None:
+        ctx.save_for_backward(inputs[0], output)
+
+    @staticmethod
+    def backward(ctx, d_out: torch.Tensor) -> torch.Tensor:
+        windows, out = ctx.saved_tensors
+        out, d_out = out[:, :, :, None, :, None], d_out[:, :, :, None, :, None]
+        # a NaN is the maximum of its window and equals nothing
+        is_max = (windows == out) | (torch.isnan(out) & torch.isnan(windows))
+        flat = is_max.permute(0, 1, 2, 4, 3, 5).flatten(4)  # the values of a window on one axis
+        # in the smallest integer: the count has the size of the unpooled input
+        count = flat.cumsum(-1, dtype=torch.uint8 if flat.shape[-1] < 256 else torch.int32)
+        first = (flat & (count == 1)).unflatten(4, is_max.shape[3::2]).permute(0, 1, 2, 4, 3, 5)
+        return first * d_out
 
 
 def _time_axis(value):

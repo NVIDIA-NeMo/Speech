@@ -766,7 +766,7 @@ def parse_and_combine_datasets(
                 if item[name] != propagate_attrs[name]:
                     raise ValueError(f"finite_epochs cannot override {name} in an input_cfg entry")
             factor = repetitions(item.get("repetitions", 1))
-            identity = source_identity(item)
+            identity = source_identity(item, for_shuffle=True)
         elif item.get("sampling_mode", "weighted") != "weighted":
             raise ValueError("Set sampling_mode on the dataloader, not on input_cfg entries")
         elif "repetitions" in item:

@@ -151,6 +151,20 @@ def test_nested_blend_fractional_continuation(tmp_path):
         assert sorted(map(int, runs[j] + runs[j + 1])) == list(range(5))
 
 
+def test_fractional_visits_match_fast_groundtruth_and_full_validation(tmp_path):
+    cfg = _config(tmp_path, n=10)
+    cfg["input_cfg"][0]["repetitions"] = 1  # The leaf requests half a pass.
+    fast = _loader(dict(cfg, metadata_only=True))
+    full = _loader(dict(cfg, metadata_only=False))
+    visits = []
+    for _ in range(2):
+        expected = list(chain.from_iterable(fast))
+        assert len(expected) == 5
+        assert list(chain.from_iterable(full)) == expected
+        visits.extend(expected)
+    assert sorted(map(int, visits)) == list(range(10))
+
+
 def test_skip_zero_quota_and_filtered(tmp_path):
     cfg = _config(tmp_path, n=1)
     cfg["input_cfg"][0]["repetitions"] = "1/500000"
@@ -788,7 +802,7 @@ class _RaiseOnRankZero:
 
     def __getitem__(self, cuts):
         if self.rank == 0:
-            raise OSError("deliberate audio failure")
+            raise IndexError("deliberate worker lookup failure")
         return [c.id for c in cuts]
 
 

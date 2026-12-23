@@ -122,9 +122,12 @@ def repetitions(value) -> Fraction:
     return result
 
 
-def source_identity(item) -> str:
+def source_identity(item, *, for_shuffle: bool = False) -> str:
     """Fingerprint a resolved source independently of YAML nesting and sidecar locations."""
     settings = OmegaConf.to_container(item, resolve=True)
+    if for_shuffle:
+        # Match full-mode row order without changing existing training seeds.
+        settings["metadata_only"] = False
     for key in (
         "input_cfg",
         "repetitions",

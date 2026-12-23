@@ -376,6 +376,32 @@ class TestPackedAttentionKeyWindow:
         assert crossed_by_token.rel_pos_table_len == 1
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("key_window_per_token", [False, True], ids=["by_position", "by_token"])
+    @pytest.mark.parametrize("side", ["first", "last"])
+    def test_key_window_bounds_at_the_int64_limits_match_the_bounds_of_the_utterance(self, key_window_per_token, side):
+        """Bounds at the int64 limits give the same key spans and table length as bounds inside the utterance."""
+        torch.manual_seed(1)
+        packed = pack_encoder_output(torch.zeros(1, 3, 1), torch.tensor([3]))
+        if side == "first":
+            # the last query reaches back to key 0, two positions;
+            # an unclamped subtraction overflows and shortens the table to two rows of reach
+            bounds = (torch.tensor([0, 0, 0]), torch.tensor([0, 1, 2]))
+            limits = (torch.tensor([0, 0, torch.iinfo(torch.int64).min]), bounds[1])
+        else:
+            # the first query ends at key 2; an unclamped addition overflows and leaves it no key
+            bounds = (torch.tensor([0, 0, 0]), torch.tensor([2, 1, 2]))
+            limits = (bounds[0], torch.tensor([torch.iinfo(torch.int64).max, 1, 2]))
+        at_limits = PackedAttentionContext(packed, key_window=limits, key_window_per_token=key_window_per_token)
+        inside = PackedAttentionContext(packed, key_window=bounds, key_window_per_token=key_window_per_token)
+        assert [t.tolist() for t in at_limits.key_spans()] == [t.tolist() for t in inside.key_spans()]
+        assert at_limits.rel_pos_table_len == inside.rel_pos_table_len == 3
+        q, k, v = (torch.randn(3, 2, 4, dtype=torch.float64) for _ in range(3))
+        bias = torch.randn(3, 2, 2 * 3 - 1, dtype=torch.float64)
+        out = packed_attention(q, k, v, at_limits, rel_pos_bias=bias)
+        assert torch.isfinite(out).all()
+        torch.testing.assert_close(out, packed_attention(q, k, v, inside, rel_pos_bias=bias))
+
+    @pytest.mark.unit
     @pytest.mark.gpu
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
     def test_rel_pos_table_len_reads_bounds_on_the_device(self):

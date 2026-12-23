@@ -147,6 +147,14 @@ class PackedAttentionContext:
                     raise TypeError(f"key_window bounds must be integer tensors, got {bound.dtype}.")
             if first_key is None and last_key is None:
                 key_window = None
+            else:
+                # bounds outside the positions of the longest utterance keep the same keys when clamped to them,
+                # and the clamped bounds leave no room for an int64 overflow in the spans or the table length
+                last_position = max(self.max_seqlen - 1, 0)
+                key_window = tuple(
+                    None if bound is None else bound.to(torch.int64).clamp(0, last_position)
+                    for bound in (first_key, last_key)
+                )
         self.key_window = key_window
         self.key_window_per_token = key_window_per_token
         self.causal = causal
@@ -239,7 +247,7 @@ class PackedAttentionContext:
                 # the bounds of every token: as given, or looked up by the token's position
                 rows = slice(None) if self.key_window_per_token else positions
                 if first_key is not None:
-                    start = first + torch.minimum(first_key.to(self.device)[rows], positions).clamp(min=0)
+                    start = first + torch.minimum(first_key.to(self.device)[rows], positions)
                 if last_key is not None:
                     end = torch.minimum(first + torch.maximum(last_key.to(self.device)[rows], positions) + 1, end)
             if self.causal:

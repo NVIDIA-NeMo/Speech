@@ -23,6 +23,7 @@ from nemo.utils.dependency import is_module_available
 
 def move_data_to_device(inputs: Any, device: Union[str, torch.device], non_blocking: bool = True) -> Any:
     """Recursively moves inputs to the specified device"""
+    device = torch.device(device)
     if inputs is None:
         return None
     if isinstance(inputs, torch.Tensor):

@@ -867,33 +867,28 @@ class ModelPT(LightningModule, Model):
             self._optimizer_param_groups = None
             return
 
-        known_groups = []
+        grouped_param_ids = set()
         param_groups = []
-        if "optim_param_groups" in self.cfg:
-            param_groups_cfg = self.cfg.optim_param_groups
+        param_groups_cfg = self.cfg.get("optim_param_groups") if self.cfg is not None else None
+        if param_groups_cfg:
             for group, group_cfg in param_groups_cfg.items():
                 module = getattr(self, group, None)
                 if module is None:
                     raise ValueError(f"{group} not found in model.")
                 elif hasattr(module, "parameters"):
-                    known_groups.append(group)
-                    new_group = {"params": list(module.parameters())}
+                    # Deduplicate by parameter identity so shared weights stay in one group.
+                    module_params = [p for p in module.parameters() if id(p) not in grouped_param_ids]
+                    grouped_param_ids.update(id(p) for p in module_params)
+                    new_group = {"params": module_params}
                     for k, v in group_cfg.items():
                         new_group[k] = v
                     param_groups.append(new_group)
                 else:
                     raise ValueError(f"{group} does not have parameters.")
 
-            other_params = []
-            for n, p in self.named_parameters():
-                is_unknown = True
-                for group in known_groups:
-                    if n.startswith(group):
-                        is_unknown = False
-                if is_unknown:
-                    other_params.append(p)
+            other_params = [p for p in self.parameters() if id(p) not in grouped_param_ids]
 
-            if len(other_params):
+            if other_params:
                 param_groups = [{"params": other_params}] + param_groups
         else:
             param_groups = [{"params": list(self.parameters())}]

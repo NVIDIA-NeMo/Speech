@@ -331,6 +331,122 @@ class TestModelPTParamGroupRules:
         assert shifted._optimizer.state[hidden.bias]['exp_avg'].shape == hidden.weight.shape
 
 
+class _MinimalModelPT(ModelPT):
+    def setup_training_data(self, train_data_config: Union[DictConfig, Dict]):
+        self._train_dl = None
+
+    def setup_validation_data(self, val_data_config: Union[DictConfig, Dict]):
+        self._validation_dl = None
+
+    def setup_test_data(self, test_data_config: Union[DictConfig, Dict]):
+        self._test_dl = None
+
+    @classmethod
+    def list_available_models(cls):
+        return []
+
+
+class PrefixModel(_MinimalModelPT):
+    def __init__(self, cfg: DictConfig, trainer=None):
+        super().__init__(cfg=cfg, trainer=trainer)
+        self.encoder = torch.nn.Linear(4, 4)
+        self.encoder_decoder_proj = torch.nn.Linear(4, 4)
+        self.decoder = torch.nn.Linear(4, 4)
+
+
+class TiedModel(_MinimalModelPT):
+    def __init__(self, cfg: DictConfig, trainer=None):
+        super().__init__(cfg=cfg, trainer=trainer)
+        self.embedding = torch.nn.Embedding(6, 4)
+        self.output = torch.nn.Linear(4, 6)
+        self.output.weight = self.embedding.weight
+
+
+class TestModelPTSetupOptimizerParamGroups:
+    @pytest.mark.unit
+    def test_prefix_matching_attribute_not_dropped(self):
+        cfg = OmegaConf.create(
+            {
+                'optim': {'name': 'sgd', 'lr': 0.1},
+                'optim_param_groups': {'encoder': {'lr': 0.01}},
+            }
+        )
+        model = PrefixModel(cfg)
+        model.setup_optimization()
+        groups = model._optimizer.param_groups
+
+        assert [(group['lr'], _names(model, group)) for group in groups] == [
+            (0.1, ['encoder_decoder_proj.weight', 'encoder_decoder_proj.bias', 'decoder.weight', 'decoder.bias']),
+            (0.01, ['encoder.weight', 'encoder.bias']),
+        ]
+        in_opt = [id(p) for group in groups for p in group['params']]
+        assert len(in_opt) == len(set(in_opt)) == len(list(model.parameters()))
+
+    @pytest.mark.unit
+    def test_prefix_matching_attribute_with_rules(self):
+        cfg = OmegaConf.create(
+            {
+                'optim': {'name': 'sgd', 'lr': 0.1, 'weight_decay': 0.01},
+                'optim_param_groups': {'encoder': {'lr': 0.01}},
+                'optim_param_group_rules': {'biases': {'param_names': ['*.bias'], 'weight_decay': 0.0}},
+            }
+        )
+        model = PrefixModel(cfg)
+        model.setup_optimization()
+        groups = model._optimizer.param_groups
+
+        assert [(group['lr'], group['weight_decay'], _names(model, group)) for group in groups] == [
+            (0.1, 0.01, ['encoder_decoder_proj.weight', 'decoder.weight']),
+            (0.1, 0.0, ['encoder_decoder_proj.bias', 'decoder.bias']),
+            (0.01, 0.01, ['encoder.weight']),
+            (0.01, 0.0, ['encoder.bias']),
+        ]
+
+    @pytest.mark.unit
+    def test_tied_parameter_in_later_group_not_duplicated(self):
+        cfg = OmegaConf.create(
+            {
+                'optim': {'name': 'sgd', 'lr': 0.1},
+                'optim_param_groups': {'output': {'lr': 0.02}},
+            }
+        )
+        model = TiedModel(cfg)
+        model.setup_optimization()
+        groups = model._optimizer.param_groups
+
+        assert len(groups) == 1
+        assert groups[0]['lr'] == 0.02
+        assert _names(model, groups[0]) == ['embedding.weight', 'output.bias']
+
+    @pytest.mark.unit
+    def test_tied_parameter_across_configured_groups_not_duplicated(self):
+        cfg = OmegaConf.create(
+            {
+                'optim': {'name': 'sgd', 'lr': 0.1},
+                'optim_param_groups': {'embedding': {'lr': 0.01}, 'output': {'lr': 0.02}},
+            }
+        )
+        model = TiedModel(cfg)
+        model.setup_optimization()
+        groups = model._optimizer.param_groups
+
+        assert [(group['lr'], _names(model, group)) for group in groups] == [
+            (0.01, ['embedding.weight']),
+            (0.02, ['output.bias']),
+        ]
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize('groups_cfg', [None, {}])
+    def test_empty_or_none_optim_param_groups(self, groups_cfg):
+        cfg = OmegaConf.create({'optim': {'name': 'sgd', 'lr': 0.1}, 'optim_param_groups': groups_cfg})
+        model = PrefixModel(cfg)
+        model.setup_optimization()
+        groups = model._optimizer.param_groups
+
+        assert len(groups) == 1
+        assert len(groups[0]['params']) == len(list(model.parameters()))
+
+
 class TestConformerParamGroupRules:
     """The rules on a Conformer encoder, the module structure the rules are written for."""
 

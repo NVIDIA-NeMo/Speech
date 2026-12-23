@@ -756,6 +756,7 @@ To enable bucketing, set ``batch_size: null`` and use the following options:
   and the remaining candidates are backfilled under both limits.
   It needs tokenized examples, so pass a tokenizer with ``pretokenize: true`` (with or without ``prompt_format``);
   an untokenized example raises, and so does a single example above the cap, which ``max_tokens`` filters beforehand.
+  A configuration that selects a sampler without packed sequence sampling raises when it sets ``batch_output_tokens``.
 
 * ``packing_buffer_size`` (packed sequence sampling only) is the number of candidates in the best-fit pool, 1024 by default.
   It should be larger than the number of examples in a batch;

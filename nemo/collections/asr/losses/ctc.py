@@ -122,8 +122,13 @@ class CTCLoss(nn.CTCLoss, Serialization, Typing):
             if self._apply_reduction:
                 loss = self.reduce(loss, target_lengths)
             return loss
+        # at least one frame column: the padded kernel refuses log probabilities without frames
+        padded = unpack_encoder_output(log_probs, total_length=max(1, log_probs.max_seqlen))
+        if not log_probs.total_tokens:
+            # no frame carries the graph into the padded tensor; the empty sum does, so that backward runs
+            padded = padded + log_probs.data.sum()
         return self.forward(
-            log_probs=unpack_encoder_output(log_probs),
+            log_probs=padded,
             targets=targets,
             input_lengths=log_probs.lengths,
             target_lengths=target_lengths,

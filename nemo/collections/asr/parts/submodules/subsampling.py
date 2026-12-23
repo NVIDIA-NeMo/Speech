@@ -27,6 +27,8 @@ from nemo.collections.asr.parts.packed_sequence import (
     PackedSlotLayout,
     lengths_to_cu_seqlens,
     packed_slot_layout,
+    utterance_of_rows,
+    zero_slack_rows,
 )
 from nemo.collections.asr.parts.submodules.causal_convs import CausalConv1D, CausalConv2D
 from nemo.core.utils.optional_libs import TRITON_AVAILABLE, triton_required
@@ -100,7 +102,12 @@ class FeatureStacking(nn.Module):
         return stacked.with_data(self.proj(stacked.data))
 
     def stack_packed(self, packed: PackedEncoderActivations) -> PackedEncoderActivations:
-        """Stack token-flat frames, retaining packed metadata for grouped projection."""
+        """Stack token-flat frames, retaining packed metadata for grouped projection.
+
+        A bounded batch (capacity mode) gives a bounded batch
+        with ``ceil((rows + B * (subsampling_factor - 1)) / subsampling_factor)`` rows,
+        which holds for any content of the input rows, so nothing is copied from the GPU to the CPU.
+        """
         if packed.data.shape[1] * self.subsampling_factor != self.proj.in_features:
             raise ValueError(
                 f"Expected packed feature width {self.proj.in_features // self.subsampling_factor}, "
@@ -110,12 +117,24 @@ class FeatureStacking(nn.Module):
         output_cu_seqlens = torch.cat(
             [output_lengths.new_zeros(1, dtype=torch.int32), output_lengths.cumsum(0, dtype=torch.int32)]
         )
-        slot_count = int(output_cu_seqlens[-1].item()) * self.subsampling_factor
+        data = packed.data
+        if packed.bounded:
+            # every utterance fills at most subsampling_factor - 1 slots more than it has frames
+            slack_slots = packed.batch_size * (self.subsampling_factor - 1)
+            slot_count = self.compute_num_out_frames(packed.total_tokens + slack_slots) * self.subsampling_factor
+            # the rows after the valid frames go into the slots after the valid ones, which the projection computes on
+            data = zero_slack_rows(data, packed.cu_seqlens)
+        else:
+            slot_count = int(output_cu_seqlens[-1].item()) * self.subsampling_factor
         slot_indices = torch.arange(slot_count, device=packed.data.device)
         slot_boundaries = output_cu_seqlens[1:].to(torch.int64) * self.subsampling_factor
         slot_sequence_ids = torch.bucketize(slot_indices, slot_boundaries, right=True)
         if isinstance(packed.padding_value, torch.Tensor):
-            slots = packed.padding_value.to(packed.data)[slot_sequence_ids].clone()
+            padding_value = packed.padding_value.to(packed.data)
+            if packed.bounded:
+                # the slots after the valid ones belong to no utterance: a row of zeros for them
+                padding_value = torch.cat([padding_value, padding_value.new_zeros((1, padding_value.shape[1]))])
+            slots = padding_value[slot_sequence_ids].clone()
         else:
             slots = packed.data.new_full((slot_count, packed.data.shape[1]), packed.padding_value)
         if packed.padded_length is not None and slot_count:
@@ -124,13 +143,15 @@ class FeatureStacking(nn.Module):
             slots.masked_fill_(local_slots.unsqueeze(1) >= packed.padded_length, 0.0)
         if packed.total_tokens:
             token_indices = torch.arange(packed.total_tokens, device=packed.data.device)
-            sequence_ids = torch.bucketize(token_indices, packed.cu_seqlens[1:], right=True)
+            sequence_ids = utterance_of_rows(token_indices, packed.cu_seqlens)
             local_positions = token_indices - packed.cu_seqlens[sequence_ids]
             slot_positions = output_cu_seqlens[sequence_ids].to(torch.int64) * self.subsampling_factor
-            slots[slot_positions + local_positions] = packed.data
+            slots[slot_positions + local_positions] = data
         stacked = slots.reshape(-1, self.proj.in_features)
         max_seqlen = self.compute_num_out_frames(packed.max_seqlen)
-        return PackedEncoderActivations.from_validated(stacked, output_lengths, output_cu_seqlens, max_seqlen)
+        return PackedEncoderActivations.from_validated(
+            stacked, output_lengths, output_cu_seqlens, max_seqlen, bounded=packed.bounded
+        )
 
 
 class WindowConvSubsampling(nn.Module):
@@ -767,6 +788,22 @@ class ConvSubsampling(torch.nn.Module):
             empty = self.out(packed.data.new_zeros((0, self.out.in_features))) + anchor
             return PackedEncoderActivations.from_validated(empty, packed.lengths, packed.cu_seqlens, 0)
         layout = packed_slot_layout(packed, alignment=self.subsampling_factor, gap=self.subsampling_factor)
+        if packed.bounded:
+            # capacity mode: one group over the slot capacity, the output buffer sized by the frame capacity,
+            # nothing read on the host; the slot buffer stays below the indexing limit when
+            # channels x slots x features of the widest stage does, which the batch sizes of the packed
+            # trainings keep (the split above is for the dense formula of the padded forward)
+            out_bound = self._packed_output_frames(packed.max_seqlen)
+            total_out = self._packed_output_frames(packed.total_tokens) + packed.batch_size * self._strided_stages()
+            # the rows after the valid frames land in one slot, which the convolutions compute on
+            rows = zero_slack_rows(packed.data, packed.cu_seqlens)
+            data, out_lengths = self._forward_packed_group(
+                rows, packed.lengths, layout.slot_offsets, layout.token_slots, layout.total_slots, total_out
+            )
+            out_lengths = out_lengths.to(torch.int64)
+            return PackedEncoderActivations.from_validated(
+                data, out_lengths, lengths_to_cu_seqlens(out_lengths), out_bound, bounded=True
+            )
         outputs = []
         lengths = []
         for first, last in self._packed_sequence_groups(layout):
@@ -788,6 +825,18 @@ class ConvSubsampling(torch.nn.Module):
         return PackedEncoderActivations.from_validated(
             torch.cat(outputs), out_lengths, lengths_to_cu_seqlens(out_lengths), max_seqlen
         )
+
+    def _packed_output_frames(self, frames: int) -> int:
+        """Output frames of one utterance of ``frames`` input frames through the strided stages (host arithmetic)."""
+        for layer in self.conv:
+            if hasattr(layer, 'stride') and layer.stride != (1, 1):
+                frames = calculate_conv_output_size(
+                    frames, layer.kernel_size[0], layer.stride[0], _layer_padding(layer)
+                )
+        return int(frames)
+
+    def _strided_stages(self) -> int:
+        return sum(1 for layer in self.conv if hasattr(layer, 'stride') and layer.stride != (1, 1))
 
     def sequence_packed_unsupported_reason(self) -> str | None:
         """Why ``forward_packed`` cannot run this stack, or None when it can.
@@ -865,8 +914,12 @@ class ConvSubsampling(torch.nn.Module):
         slot_offsets: torch.Tensor,
         token_slots: torch.Tensor,
         total_slots: int,
+        total_out: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """The convolution stack over one gapped time axis; returns the valid output frames and their lengths."""
+        """The convolution stack over one gapped time axis; returns the valid output frames and their lengths.
+
+        ``total_out`` (capacity mode) sizes the output buffer; its rows beyond the valid frames read the last slot.
+        """
         x = data.new_zeros((total_slots, data.shape[1])).index_copy(0, token_slots, data)
         x = x.view(1, 1, total_slots, -1)
         current_lengths = lengths.to(torch.int64)
@@ -892,13 +945,22 @@ class ConvSubsampling(torch.nn.Module):
                 current_offsets = torch.div(current_offsets, layer.stride[0], rounding_mode='floor')
         x = x * self._packed_stage_mask(x, current_offsets, current_lengths)
 
-        total_out = int(current_lengths.sum().item())
-        out_sequence_ids = torch.repeat_interleave(
-            torch.arange(current_lengths.numel(), device=x.device), current_lengths, output_size=total_out
-        )
-        out_starts = torch.cumsum(current_lengths, dim=0) - current_lengths
-        out_positions = torch.arange(total_out, device=x.device) - out_starts[out_sequence_ids]
-        out_slots = current_offsets[out_sequence_ids] + out_positions
+        if total_out is None:
+            total_out = int(current_lengths.sum().item())
+            out_sequence_ids = torch.repeat_interleave(
+                torch.arange(current_lengths.numel(), device=x.device), current_lengths, output_size=total_out
+            )
+            out_starts = torch.cumsum(current_lengths, dim=0) - current_lengths
+            out_positions = torch.arange(total_out, device=x.device) - out_starts[out_sequence_ids]
+            out_slots = current_offsets[out_sequence_ids] + out_positions
+        else:
+            out_cu_seqlens = torch.cumsum(current_lengths, dim=0)
+            out_rows = torch.arange(total_out, device=x.device)
+            out_sequence_ids = torch.bucketize(out_rows, out_cu_seqlens, right=True)
+            valid = out_sequence_ids < current_lengths.numel()
+            clamped = out_sequence_ids.clamp(max=max(current_lengths.numel() - 1, 0))
+            out_positions = out_rows - (out_cu_seqlens[clamped] - current_lengths[clamped])
+            out_slots = torch.where(valid, current_offsets[clamped] + out_positions, x.shape[2] - 1)
         # the padded forward flattens channels before frequency bins
         x = x.squeeze(0).permute(1, 0, 2).reshape(x.shape[2], -1).index_select(0, out_slots)
         return self.out(x), current_lengths
@@ -907,7 +969,7 @@ class ConvSubsampling(torch.nn.Module):
     def _packed_stage_mask(x: torch.Tensor, slot_offsets: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
         """One for the slots inside an utterance's valid frames at this stage, zero elsewhere; shape (1, 1, S, 1)."""
         positions = torch.arange(x.shape[2], device=x.device)
-        sequence_ids = torch.bucketize(positions, slot_offsets[1:], right=True)
+        sequence_ids = utterance_of_rows(positions, slot_offsets)
         valid = positions - slot_offsets[sequence_ids] < lengths[sequence_ids]
         return valid.to(x.dtype).view(1, 1, -1, 1)
 

@@ -40,6 +40,16 @@ class TestFilterbankFeatures:
         assert librosa_spec.shape[1] == fb_spec.shape[2], f"{librosa_spec.shape} != {fb_spec.shape}"
 
     @pytest.mark.unit
+    def test_seq_len_keeps_its_device_under_a_default_device(self):
+        """A default device (``with torch.device(...)``) does not move the frame counts off the lengths' device."""
+        fb_module = FilterbankFeatures()
+        lengths = torch.tensor([800, 0])
+        with torch.device("meta"):
+            frames = fb_module.get_seq_len(lengths)
+        assert frames.device == lengths.device
+        assert frames.tolist() == fb_module.get_seq_len(lengths).tolist() == [5, 0]
+
+    @pytest.mark.unit
     def test_random_stft_sizes(self):
         for _ in range(5):
             nfft = 2 ** np.random.randint(7, 12)

@@ -32,6 +32,7 @@ from nemo.collections.asr.parts.packed_sequence import (
     PackedEncoderActivations,
     pack_encoder_output,
     packed_encoder_position_ids,
+    zero_slack_rows,
 )
 from nemo.collections.asr.parts.submodules.multi_head_attention import (
     PositionalEncoding,
@@ -581,6 +582,7 @@ class MultiHeadAttention(nn.Module):
         causal: bool = False,
         sequence_offsets: Optional[Sequence[int]] = None,
         fused_qkv: bool = False,
+        bounded: bool = False,
     ) -> torch.Tensor:
         """Run self-attention on token-flat encoder states.
 
@@ -600,6 +602,11 @@ class MultiHeadAttention(nn.Module):
             causal: Whether to prevent queries from attending to future keys.
             sequence_offsets: Optional host-side sequence boundaries for the reference backend.
             fused_qkv: Whether to project Q/K/V with one fused linear operation.
+            bounded: Capacity mode (``PackedEncoderActivations.bounded``):
+                ``x`` holds more rows than the ``cu_seqlens[-1]`` valid tokens,
+                and ``max_seqlen`` is a bound of the lengths.
+                The rows after the valid tokens come back as zeros and get no gradient;
+                the caller keeps their values in ``x`` finite, since the projections compute on them.
 
         Returns:
             Token-flat attention output with shape ``(total_tokens, d_model)``.
@@ -615,6 +622,7 @@ class MultiHeadAttention(nn.Module):
             causal=causal,
             sequence_offsets=sequence_offsets,
             fused_qkv=fused_qkv,
+            bounded=bounded,
         )
 
     def _forward_sequence_packed(
@@ -630,6 +638,7 @@ class MultiHeadAttention(nn.Module):
         causal,
         sequence_offsets,
         fused_qkv,
+        bounded=False,
     ):
         """Project and attend to one token-flat packed batch."""
         q, k, v = self._project_sequence_packed_qkv(x, position_ids=position_ids, fused_qkv=fused_qkv)
@@ -644,6 +653,7 @@ class MultiHeadAttention(nn.Module):
             padded_length=padded_length,
             causal=causal,
             sequence_offsets=sequence_offsets,
+            bounded=bounded,
         )
         return self.out_proj(out.reshape(x.shape[0], self.d_model))
 
@@ -691,12 +701,20 @@ class MultiHeadAttention(nn.Module):
         padded_length,
         causal,
         sequence_offsets,
+        bounded=False,
     ):
-        """Dispatch packed Q/K/V to the fastest compatible attention backend."""
+        """Dispatch packed Q/K/V to the fastest compatible attention backend.
+
+        For a bounded batch the rows after the valid tokens come back as zeros and get no gradient.
+        """
         flash_attention = _transformer_utils._select_flash_attention_varlen(
             q, static_eligible=self._flash_attention_varlen_static_eligible
         )
         if flash_attention is not None:
+            if bounded:
+                # the kernel neither reads nor writes the rows after the valid tokens,
+                # so its gradients there are undefined: the backward of the selection drops them
+                q, k, v = (zero_slack_rows(t, cu_seqlens) for t in (q, k, v))
             out = flash_attention(
                 q,
                 k,
@@ -709,6 +727,8 @@ class MultiHeadAttention(nn.Module):
                 softmax_scale=None,
                 causal=causal,
             )
+            if bounded:
+                out = zero_slack_rows(out, cu_seqlens)
             self._last_sequence_packed_backend = "flash_attention_varlen"
             self._last_sequence_packed_provider = getattr(flash_attention, "_sequence_packed_provider", "external")
         else:
@@ -728,6 +748,7 @@ class MultiHeadAttention(nn.Module):
                 causal=causal,
                 sequence_offsets=sequence_offsets,
                 use_math_reference=use_math_reference,
+                bounded=bounded,
             )
             self._last_sequence_packed_backend = (
                 "math_attention_reference" if use_math_reference else "flex_attention_reference"
@@ -796,6 +817,7 @@ class TransformerBlock(nn.Module):
         causal,
         sequence_offsets,
         fused_qkv,
+        bounded=False,
     ):
         """Run one Transformer block without materializing batch padding."""
         attn_out = self.attn.forward_sequence_packed(
@@ -809,6 +831,7 @@ class TransformerBlock(nn.Module):
             causal=causal,
             sequence_offsets=sequence_offsets,
             fused_qkv=fused_qkv,
+            bounded=bounded,
         )
         x = x + self.drop(attn_out)
         x = x + self.drop(self.ffn(self.norm2(x)))
@@ -1289,6 +1312,13 @@ class TransformerEncoder(nn.Module, Exportable):
         not a promise of fewer launches. The default remains the lower-peak
         independent projection path.
 
+        A bounded packed batch (capacity mode, ``PackedEncoderActivations.bounded``) keeps its rows:
+        the output is bounded with the same number of rows as the states that enter the layers,
+        the valid tokens first, and the rows after them hold values that no consumer may read.
+        With FlashAttention nothing of the batch is copied from the GPU to the CPU;
+        the per-utterance reference attention copies the utterance boundaries, as for any batch,
+        so it cannot run inside a CUDA graph capture.
+
         Args:
             audio_signal: A packed feature batch, a padded mel batch with shape ``(B, C, T)``,
                 or padded pre-encoded states with shape ``(B, T, D)``.
@@ -1318,7 +1348,12 @@ class TransformerEncoder(nn.Module, Exportable):
                     f"Packed audio_signal must have feature width {expected_width}, "
                     f"got {audio_signal.data.shape[-1]}."
                 )
-            self.update_max_seq_length(seq_length=audio_signal.max_seqlen, device=audio_signal.data.device)
+            if audio_signal.bounded:
+                # capacity mode: the bound is a Python int, so no all_reduce across ranks and no copy to the CPU
+                if audio_signal.max_seqlen > self.max_audio_length:
+                    self.set_max_audio_length(audio_signal.max_seqlen)
+            else:
+                self.update_max_seq_length(seq_length=audio_signal.max_seqlen, device=audio_signal.data.device)
             packed, pos_emb, padded_length = self._prepare_packed_input(audio_signal, bypass_pre_encode)
         else:
             if not bypass_pre_encode and audio_signal.shape[-2] != self._feat_in:
@@ -1340,11 +1375,15 @@ class TransformerEncoder(nn.Module, Exportable):
             packed = pack_encoder_output(x, length)
         position_ids = packed_encoder_position_ids(packed) if self.self_attention_model == "rope" else None
         x = packed.data
+        # the attention computes in the autocast dtype where autocast is on, the normalized states stay float32
+        device_type = x.device.type
+        attention_dtype = torch.get_autocast_dtype(device_type) if torch.is_autocast_enabled(device_type) else x.dtype
         fast_path = (
             self.self_attention_model != "rel_pos"
             and _transformer_utils._can_use_flash_attention_varlen_layout(
                 x,
                 self.d_model // self.n_heads,
+                dtype=attention_dtype,
             )
         )
         sequence_offsets = None if fast_path else tuple(packed.cu_seqlens.tolist())
@@ -1361,6 +1400,7 @@ class TransformerEncoder(nn.Module, Exportable):
                 causal=self.attn_mode == "causal",
                 sequence_offsets=sequence_offsets,
                 fused_qkv=fused_qkv,
+                bounded=packed.bounded,
             )
         x = self.final_norm(x)
         if self.out_proj is not None:
@@ -1398,6 +1438,9 @@ class TransformerEncoder(nn.Module, Exportable):
         """Apply supported pre-encoding and position handling to packed input."""
         if bypass_pre_encode:
             packed = audio_signal
+            if packed.bounded:
+                # the row-wise layers compute on the rows after the valid tokens (the stacking zeroes its own input)
+                packed = packed.with_data(zero_slack_rows(packed.data, packed.cu_seqlens))
         else:
             pre_encode_module = getattr(self.pre_encode, "_checkpoint_wrapped_module", self.pre_encode)
             if type(pre_encode_module).__name__ != "FeatureStacking":

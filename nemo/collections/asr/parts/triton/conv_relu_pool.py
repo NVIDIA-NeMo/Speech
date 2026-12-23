@@ -20,6 +20,8 @@ Its convolution output is the largest tensor of the stack, ``channels`` times th
 The forward kernel reads the input and writes the pooled output ``(time, feature, channels)``,
 and the backward kernel computes the convolution values again to route the output gradient,
 so the full-size tensor is never stored. The input gets no gradient.
+A derivative of the filter and bias gradients, as a gradient penalty takes it, runs as PyTorch layers,
+which store the full-size tensor.
 
 The kernel size, the stride, the zero padding and the dilation of both axes and the pool width are free,
 and each combination compiles to its own kernels.
@@ -32,9 +34,11 @@ The filter and bias gradients are deterministic.
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Sequence
 
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 from torch import Tensor
@@ -81,7 +85,7 @@ def conv_relu_pool(
         pool: the width of the max-pool windows over the feature axis, which tile it; 1 for no pool, at most 8.
 
     Returns:
-        ``(time out, feature out, channels)`` in the dtype of ``x``, with first-order gradients for ``weight``
+        ``(time out, feature out, channels)`` in the dtype of ``x``, with gradients of any order for ``weight``
         and ``bias`` and none for ``x``.
     """
     if not conv_relu_pool_supported(x, weight, bias, stride, padding, dilation, pool):
@@ -231,6 +235,45 @@ def _autograd_backward(ctx, d_out: Tensor):
 torch.library.register_autograd("nemo_asr::conv_relu_pool_fwd", _autograd_backward, setup_context=_setup_context)
 
 
+def _setup_context_of_backward(ctx, inputs, output):
+    del output
+    x, weight, bias, _, *geometry = inputs
+    ctx.save_for_backward(x, weight, bias)
+    ctx.geometry = geometry
+
+
+def _autograd_backward_of_backward(ctx, d_summed: Tensor):
+    """The gradient for the output gradient, from the gradient ``d_summed`` for the filter and bias gradients.
+
+    The filter and bias gradients are linear in the output gradient,
+    so this is the change of the stage's output when the filter and the bias change by ``d_summed``:
+    the convolution of the input with ``d_summed`` as filter and bias,
+    at the columns that won the pools and where the ReLU passes.
+    The filter and the bias themselves get no gradient here, as from the PyTorch layers:
+    a small change of them moves no winner and no ReLU.
+    The full-size convolution output is computed and stored.
+    """
+    x, weight, bias = ctx.saved_tensors
+    stride, padding, dilation, pool = ctx.geometry
+    image = x.float()[None, None]
+    with torch.autocast("cuda", enabled=False):
+        with torch.no_grad():
+            # summed in float32 and rounded once, as in the kernels
+            conv = F.conv2d(image, weight.float()[:, None], bias.float(), stride, padding, dilation).to(x.dtype)
+            values, winners = F.max_pool2d(F.relu(conv), (1, pool), return_indices=True)
+        d_filter = d_summed[:-1].t().reshape(weight.shape)
+        change = F.conv2d(image, d_filter[:, None], d_summed[-1], stride, padding, dilation)
+        change = change.flatten(2).gather(2, winners.flatten(2)).view_as(values)
+        # a NaN passes, as in the gradient kernel
+        change = torch.where(values <= 0, 0.0, change)
+    return None, None, None, change[0].permute(1, 2, 0).to(x.dtype), None, None, None, None
+
+
+torch.library.register_autograd(
+    "nemo_asr::conv_relu_pool_bwd", _autograd_backward_of_backward, setup_context=_setup_context_of_backward
+)
+
+
 def _forward(
     x: Tensor,
     weight: Tensor,
@@ -291,30 +334,51 @@ def _backward(
     # at most 2048 (tap, position) values per product: larger operands exceeded a program's shared memory on a GB300
     block_t = min(block_t, 16) * MIN_DOT_DIM // block_k
     taps = weight.reshape(n_chan, n_taps).t().contiguous()
-    rows_per_program = block_t * triton.cdiv(triton.cdiv(n_time_out, block_t), GRAD_SPLITS)
-    n_programs = triton.cdiv(n_time_out, rows_per_program)
-    partial = torch.empty((n_programs, block_k, n_chan), dtype=torch.float32, device=x.device)
+    limit = _shared_memory_limit(x.device.index)
+    constants = dict(
+        BLOCK_F=block_f,
+        BLOCK_C=block_c,
+        BLOCK_K=block_k,
+        **_geometry(kernel_t, kernel_f, stride, padding, dilation, pool),
+        num_warps=NUM_WARPS_GRAD,
+    )
     with torch.cuda.device(x.device):
-        _grad_kernel[(n_programs, triton.cdiv(n_chan, block_c))](
-            x,
-            taps,
-            bias,
-            d_out,
-            partial,
-            n_time,
-            n_feat,
-            n_time_out,
-            n_feat_out,
-            n_chan,
-            rows_per_program,
-            BLOCK_T=block_t,
-            BLOCK_F=block_f,
-            BLOCK_C=block_c,
-            BLOCK_K=block_k,
-            **_geometry(kernel_t, kernel_f, stride, padding, dilation, pool),
-            num_warps=NUM_WARPS_GRAD,
-        )
+        while True:
+            rows_per_program = block_t * triton.cdiv(triton.cdiv(n_time_out, block_t), GRAD_SPLITS)
+            n_programs = triton.cdiv(n_time_out, rows_per_program)
+            partial = torch.empty((n_programs, block_k, n_chan), dtype=torch.float32, device=x.device)
+            launch = functools.partial(
+                _grad_kernel.run,
+                x,
+                taps,
+                bias,
+                d_out,
+                partial,
+                n_time,
+                n_feat,
+                n_time_out,
+                n_feat_out,
+                n_chan,
+                rows_per_program,
+                BLOCK_T=block_t,
+                **constants,
+                grid=(n_programs, triton.cdiv(n_chan, block_c)),
+            )
+            # The shared memory of a program grows with the time block, and its limit differs between devices.
+            # The kernel is compiled for the arguments of this launch: Triton specializes on some of their values.
+            fits = launch(warmup=True).metadata.shared <= limit
+            # the product needs MIN_DOT_DIM positions; a program that is still too large raises Triton's error
+            if fits or block_t * block_f <= MIN_DOT_DIM:
+                break
+            block_t //= 2
+        launch(warmup=False)
     return partial.sum(dim=0)[: n_taps + 1]
+
+
+@functools.lru_cache(maxsize=None)
+def _shared_memory_limit(device_index: int) -> int:
+    """The bytes of shared memory that a program can have on the device, as Triton checks them at a launch."""
+    return triton.runtime.driver.active.utils.get_device_properties(device_index)["max_shared_mem"]
 
 
 def _blocks(n_chan: int) -> tuple[int, int, int]:

@@ -928,6 +928,31 @@ class TestPackedFirstStageKernelConvSubsampling:
     @pytest.mark.unit
     @pytest.mark.run_only_on('GPU')
     @pytest.mark.skipif(not TRITON_AVAILABLE, reason="requires Triton")
+    def test_second_derivative_matches_the_layers(self):
+        """The gradients of a squared loss and of a penalty on these gradients, with and without the kernel."""
+        lengths = torch.tensor([37, 1, 12, 36, 6])
+        packed = pack_encoder_output(_packed_test_features(lengths).float().cuda(), lengths.cuda())
+
+        def run(use_triton):
+            torch.manual_seed(1)
+            module = _strided_subsampling(use_triton=use_triton).cuda()
+            parameters = list(module.parameters())
+            with mock.patch.object(
+                subsampling_module, "conv_relu_pool", wraps=subsampling_module.conv_relu_pool
+            ) as kernel:
+                out = module.forward_packed(packed).data
+            assert kernel.called is use_triton
+            first = torch.autograd.grad(out.square().sum(), parameters, create_graph=True)
+            penalty = sum(gradient.square().sum() for gradient in first)
+            return [*first, *torch.autograd.grad(penalty, parameters)]
+
+        for got, want in zip(run(True), run(False)):
+            assert want.norm() > 0
+            assert (got - want).norm() <= 1e-3 * want.norm()
+
+    @pytest.mark.unit
+    @pytest.mark.run_only_on('GPU')
+    @pytest.mark.skipif(not TRITON_AVAILABLE, reason="requires Triton")
     def test_kernel_output_is_channels_last(self):
         """The next convolution and its compiled backward take the layout from the strides."""
         conv = torch.nn.Conv2d(1, 4, 3, padding=1).cuda()

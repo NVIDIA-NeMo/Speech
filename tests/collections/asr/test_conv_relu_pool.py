@@ -16,6 +16,8 @@
 
 """The fused Triton first stage (convolution from one channel, ReLU, max-pool over features) against PyTorch."""
 
+from unittest import mock
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -23,6 +25,7 @@ import torch.nn.functional as F
 from nemo.core.utils.optional_libs import TRITON_AVAILABLE
 
 if TRITON_AVAILABLE:
+    from nemo.collections.asr.parts.triton import conv_relu_pool as conv_relu_pool_module
     from nemo.collections.asr.parts.triton.conv_relu_pool import conv_relu_pool, conv_relu_pool_supported
 
 requires_kernel = pytest.mark.skipif(
@@ -106,6 +109,33 @@ class TestConvReluPool:
             _output_and_gradients(_reference, *doubles, **geometry),
         ):
             torch.testing.assert_close(got.double(), want, rtol=1e-4, atol=1e-4)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("limit", [101376, 20000], ids=["rtx_a6000", "three_halvings"])
+    @pytest.mark.parametrize("geometry", [PAIRS, dict(PAIRS, stride=(2, 1), pool=3)], ids=["pairs", "pool_3"])
+    def test_gradient_tile_fits_the_shared_memory_of_the_device(self, limit, geometry):
+        """With the limit of a smaller device, the launched gradient kernel is the largest that fits this limit."""
+        grad_kernel = conv_relu_pool_module._grad_kernel
+        run, calls = grad_kernel.run, []
+
+        def record(*arguments, warmup, **options):
+            kernel = run(*arguments, warmup=warmup, **options)
+            calls.append((warmup, options["BLOCK_T"], kernel.metadata.shared))
+            return kernel
+
+        inputs = _inputs(100, 80, 32)
+        doubles = [tensor.detach().double().requires_grad_(tensor.requires_grad) for tensor in inputs]
+        with (
+            mock.patch.object(conv_relu_pool_module, "_shared_memory_limit", return_value=limit),
+            mock.patch.object(grad_kernel, "run", record),
+        ):
+            got = _output_and_gradients(conv_relu_pool, *inputs, **geometry)
+        *compiled, (only_compiled, block_t, shared) = calls
+        assert not only_compiled and all(warmup for warmup, _, _ in compiled)
+        assert shared <= limit and compiled[-1][1:] == (block_t, shared)
+        assert len(compiled) > 1 and compiled[-2][1] == 2 * block_t and compiled[-2][2] > limit
+        for value, want in zip(got, _output_and_gradients(_reference, *doubles, **geometry)):
+            torch.testing.assert_close(value.double(), want, rtol=1e-4, atol=1e-4)
 
     @pytest.mark.unit
     @pytest.mark.parametrize(
@@ -268,8 +298,47 @@ class TestConvReluPool:
                 conv_relu_pool(x, weight, bias, **geometry)
 
     @pytest.mark.unit
-    def test_second_derivative_is_refused(self):
-        x, weight, bias = _inputs(10, 8, 4)
-        (d_weight,) = torch.autograd.grad(conv_relu_pool(x, weight, bias, **PAIRS).sum(), weight, create_graph=True)
-        with pytest.raises(RuntimeError, match="conv_relu_pool_bwd"):
-            torch.autograd.grad(d_weight.sum(), weight)
+    @pytest.mark.parametrize(
+        "kernel,geometry",
+        [((3, 3), PAIRS), ((3, 5), dict(stride=(2, 3), padding=(0, 4), dilation=(2, 2), pool=1))],
+        ids=["pairs", "strides_without_pool"],
+    )
+    def test_higher_derivatives_match_float64_reference(self, kernel, geometry):
+        """The gradient of a squared loss, the gradient of a penalty on it, and the gradient of that in turn."""
+
+        def derivatives(function, x, weight, bias):
+            out = function(x, weight, bias, **geometry)
+            first = torch.autograd.grad(out.square().sum(), (weight, bias), create_graph=True)
+            penalty = sum(gradient.square().sum() for gradient in first)
+            second = torch.autograd.grad(penalty, (weight, bias), create_graph=True)
+            third = torch.autograd.grad(sum(gradient.square().sum() for gradient in second), (weight, bias))
+            return *first, *second, *third
+
+        inputs = _inputs(33, 17, 5, kernel=kernel)
+        doubles = [tensor.detach().double().requires_grad_(tensor.requires_grad) for tensor in inputs]
+        for got, want in zip(derivatives(conv_relu_pool, *inputs), derivatives(_reference, *doubles)):
+            assert want.abs().max() > 0
+            torch.testing.assert_close(got.double(), want, rtol=1e-3, atol=1e-3 * float(want.abs().max()))
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("autocast", [False, True])
+    def test_second_derivative_error_in_bfloat16_equals_pytorch(self, autocast):
+        """Against a float32 reference, the kernel is as close as the PyTorch layers in bfloat16.
+
+        Also with the gradients taken under autocast, where the rule of the second derivative keeps its dtypes.
+        """
+
+        def second(function, x, weight, bias):
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast and x.dtype == torch.bfloat16):
+                out = function(x, weight, bias, **PAIRS)
+                first = torch.autograd.grad(out.float().square().sum(), (weight, bias), create_graph=True)
+                penalty = sum(gradient.float().square().sum() for gradient in first)
+                return torch.autograd.grad(penalty, (weight, bias))
+
+        x, weight, bias = _inputs(65, 17, 5)
+        low = (x.bfloat16(), weight.detach().bfloat16().requires_grad_(), bias.detach().bfloat16().requires_grad_())
+        wants = second(_reference, x, weight, bias)
+        for got, same_dtype, want in zip(second(conv_relu_pool, *low), second(_reference, *low), wants):
+            assert got.dtype == torch.bfloat16
+            error = (got.float() - want).norm()
+            assert error <= 1.5 * (same_dtype.float() - want).norm() + 1e-2 * want.norm()

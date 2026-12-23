@@ -26,12 +26,19 @@ from omegaconf import DictConfig
 from nemo.collections.asr.models import ASRModel
 from nemo.collections.asr.modules import RNNTDecoder, RNNTJoint
 from nemo.collections.asr.parts.context_biasing import BoostingTreeModelConfig, GPUBoostingTreeModel
+from nemo.collections.asr.parts.context_biasing.context_graph_universal import ContextGraph
 from nemo.collections.asr.parts.mixins import mixins
 from nemo.collections.asr.parts.submodules import rnnt_beam_decoding
 from nemo.collections.asr.parts.submodules import rnnt_greedy_decoding as greedy_decode
 from nemo.collections.asr.parts.submodules import tdt_beam_decoding
 from nemo.collections.asr.parts.submodules.ngram_lm import NGramGPULanguageModel
 from nemo.collections.asr.parts.submodules.rnnt_decoding import RNNTBPEDecoding, RNNTDecoding, RNNTDecodingConfig
+from nemo.collections.asr.parts.submodules.transducer_decoding.rnnt_label_looping import (
+    GreedyBatchedRNNTLabelLoopingComputer,
+)
+from nemo.collections.asr.parts.submodules.transducer_decoding.tdt_label_looping import (
+    GreedyBatchedTDTLabelLoopingComputer,
+)
 from nemo.collections.asr.parts.utils import rnnt_utils
 from nemo.core.utils import numba_utils
 from nemo.core.utils.numba_utils import __NUMBA_MINIMUM_VERSION__
@@ -710,3 +717,53 @@ def test_transcribe_timestamps_no_decoder_reinstantiation(stt_en_fastconformer_t
         "Decoder was reinstantiated on second transcribe call with timestamps=True. "
         "This indicates change_decoding_strategy() was called unnecessarily."
     )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("is_tdt", [False, True])
+def test_label_looping_split_state_is_not_changed_by_further_decoding(is_tdt: bool):
+    """
+    Items from split_batched_state must not change when decoding continues from the same batched state.
+    The buffered streaming pipeline saves the items after a chunk, then decodes the right context from that state.
+    """
+    vocab_size, encoder_dim, durations = 8, 4, [0, 1, 2, 3, 4]
+    decoder = get_rnnt_decoder(vocab_size=vocab_size)
+    joint = get_rnnt_joint(vocab_size=vocab_size, num_extra_outputs=len(durations) if is_tdt else 0)
+    # every two-token phrase, so that any emitted label moves the boosting tree state
+    context_graph = ContextGraph(context_score=3.0, depth_scaling=1.0)
+    context_graph.build(token_ids=[[i, j] for i in range(vocab_size) for j in range(vocab_size)])
+    boosting_tree = GPUBoostingTreeModel.from_context_graph(context_graph, vocab_size=vocab_size, use_triton=False)
+    computer_kwargs = dict(
+        decoder=decoder,
+        joint=joint,
+        blank_index=vocab_size,
+        max_symbols_per_step=5,
+        allow_cuda_graphs=False,
+        fusion_models=[boosting_tree],
+        fusion_models_alpha=[1.0],
+    )
+    if is_tdt:
+        computer = GreedyBatchedTDTLabelLoopingComputer(durations=durations, **computer_kwargs)
+    else:
+        computer = GreedyBatchedRNNTLabelLoopingComputer(**computer_kwargs)
+
+    generator = torch.Generator().manual_seed(0)
+    encoder_output = torch.randn(3, 12, encoder_dim, generator=generator) * 3
+    chunk_lengths = torch.full([3], 6)
+    with torch.inference_mode():
+        _, batched_state = computer(encoder_output[:, :6], chunk_lengths, None)
+        state_items = computer.split_batched_state(batched_state)
+        expected_items = copy.deepcopy(state_items)
+        fusion_states_before = batched_state.fusion_states_list[0].clone()
+        computer(encoder_output[:, 6:], chunk_lengths, batched_state)
+
+    # the second decode updates the batched state in place; the split items must keep the state after the chunk
+    assert not torch.equal(batched_state.fusion_states_list[0], fusion_states_before)
+    for item, expected in zip(state_items, expected_items):
+        assert torch.equal(item.label, expected.label)
+        assert torch.equal(item.predictor_output, expected.predictor_output)
+        assert torch.equal(item.decoded_length, expected.decoded_length)
+        for state, expected_state in zip(item.predictor_state, expected.predictor_state):
+            assert torch.equal(state, expected_state)
+        for fusion_state, expected_fusion_state in zip(item.fusion_state_list, expected.fusion_state_list):
+            assert torch.equal(fusion_state, expected_fusion_state)

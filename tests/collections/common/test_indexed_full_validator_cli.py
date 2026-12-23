@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import json
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -75,7 +76,7 @@ def test_validator_rejects_mismatched_process_group(monkeypatch):
         validate_dataloader._ensure_validation_process_group(rank=1, world_size=2)
 
 
-def _invoke(tmp_path, monkeypatch, *, num_batches, requested_batches):
+def _invoke(tmp_path, monkeypatch, *, num_batches, requested_batches, padding=None):
     config_path = tmp_path / "recipe.yaml"
     config_path.write_text(
         yaml.safe_dump(
@@ -83,12 +84,13 @@ def _invoke(tmp_path, monkeypatch, *, num_batches, requested_batches):
                 "model": {"audio_locator_tag": "<audio>"},
                 "data": {
                     "train_ds": {
+                        "sampling_mode": "weighted" if padding is None else "finite_epochs",
                         "input_cfg": [
                             {
                                 "type": "share_gpt",
                                 "tar_lookup_mode": "collection",
                             }
-                        ]
+                        ],
                     }
                 },
             }
@@ -103,11 +105,11 @@ def _invoke(tmp_path, monkeypatch, *, num_batches, requested_batches):
 
     from nemo.collections.common.data.lhotse import dataloader as dataloader_module
 
-    monkeypatch.setattr(
-        dataloader_module,
-        "get_lhotse_dataloader_from_config",
-        lambda **kwargs: _DataLoader([_batch() for _ in range(num_batches)]),
-    )
+    loader = _DataLoader([_batch() for _ in range(num_batches)])
+    if padding is not None:
+        loader.batches.append(None)
+        loader.epoch_state = SimpleNamespace(is_padding=padding)
+    monkeypatch.setattr(dataloader_module, "get_lhotse_dataloader_from_config", lambda **kwargs: loader)
     output_dir = tmp_path / "out"
     result = CliRunner().invoke(
         validate_dataloader.cli,
@@ -143,6 +145,15 @@ def test_full_cli_writes_passed_summary_after_exact_completion(tmp_path, monkeyp
         "status": "configured",
         "values": ["tar_collection_route"],
     }
+
+
+@pytest.mark.parametrize("padding", [True, False])
+def test_full_cli_accepts_only_confirmed_tail_padding(tmp_path, monkeypatch, padding):
+    result, summary = _invoke(tmp_path, monkeypatch, num_batches=1, requested_batches=2, padding=padding)
+    assert (result.exit_code == 0) == padding
+    assert summary["completed_batches"] == 1 + int(padding)
+    assert summary["padding_batches"] == int(padding)
+    assert summary["counters"]["examples"] == 3
 
 
 def test_full_cli_writes_failed_summary_when_loader_exhausts_early(tmp_path, monkeypatch):

@@ -1,12 +1,12 @@
 ---
 name: migrate-to-resumable-dataloader
-description: This skill should be used when the user asks to "migrate to the resumable dataloader", "switch to indexed Lhotse", "adopt the indexed + resumable pipeline", "make my training resumable", "set up StatefulDataLoader for NeMo/Lhotse", "use index packs", "use AIStore GetBatch", or "convert this YAML to the resumable path". Walks a NeMo training YAML and optional launcher, data blend, and runtime context through the indexed + resumable Lhotse migration; lints interacting fields; auto-patches safe YAML changes; emits a migration report, pre-flight checklist, and index-build command. Static analysis only; never launches training.
+description: This skill should be used when the user asks to "migrate to the resumable dataloader", "switch to indexed Lhotse", "adopt the indexed + resumable pipeline", "make my training resumable", "set up StatefulDataLoader for NeMo/Lhotse", "use index packs", "configure finite global epochs", "set dataset repetitions", "use AIStore GetBatch", or "convert this YAML to the resumable path". Walks a NeMo training YAML and optional launcher, data blend, and runtime context through the indexed + resumable Lhotse migration; lints interacting fields; auto-patches safe YAML changes; emits a migration report, pre-flight checklist, and index-build command. Static analysis only; never launches training.
 ---
 
 # Migrate a NeMo training YAML to indexed + resumable Lhotse
 
 Use this skill to port a NeMo training config from streaming/replay-style Lhotse
-loading to indexed access plus `torchdata.StatefulDataLoader` checkpoint/restore.
+loading to indexed access with resumable weighted or finite sampling.
 The migration is fragile because YAML flags, launcher seed policy, index paths,
 storage backend, and resume topology all interact.
 
@@ -30,6 +30,35 @@ storage backend, and resume topology all interact.
 - Remote audio on AIStore/S3 generally needs `USE_AIS_GET_BATCH=true` so audio
   fetches are deferred to sample time instead of constructing eager tar readers
   for every shard.
+
+## Finite global epochs for packed training
+
+Use this path when the user wants a complete pass over a blend or explicit
+dataset repetitions. Keep the default `weighted` mode for sampling by weight.
+
+1. Start with the [finite example](../../../examples/speechlm2/conf/salm_finite_epochs.yaml).
+   Set `data.train_ds.sampling_mode: finite_epochs` on one indexed, iterable
+   blend. Keep integer seeds, `force_finite: true`, `shuffle: true` and
+   `use_stateful_dataloader: true`. The finite loader tracks a native cursor
+   per rank. Use `get_lhotse_dataloader_from_config` for worker coordination.
+2. Inspect every nested `input_cfg`. Remove dataset weights and temperature
+   reweighting. Use the requested `repetitions` on groups and leaves. They
+   multiply and default to 1. Zero disables a branch. Do not infer pass counts
+   from sampling probabilities. Keep unrelated preference weights.
+3. Check the prompt, tokenizer and audio length estimator. Enable multimodal
+   sampling, pretokenization and packed sequences in the loader and model.
+   Set `batch_size: null` and positive `batch_tokens` and `packing_buffer_size`.
+   Check the conflict matrix for incompatible settings. Confirm the training
+   consumer accepts `None` for a rank without a pack on the final step.
+4. Use `trainer.limit_train_batches: 1.0` for natural epoch boundaries.
+   Decouple step-based validation from that value. Keep seeds, source settings,
+   worker count and rank topology fixed across resume.
+5. Report expected visits before filtering. For N indexed rows and effective
+   repetitions r, the cumulative count after E epochs is `floor(E * N * r)`.
+   Fractional passes continue in the next epoch. Recommend comparing counts
+   against single-rank ground truth and checking equal step counts and exact
+   resume across ranks. See the [dataloader guide](../../../docs/source/dataloaders.rst)
+   for blending windows, drift bounds and checkpoint semantics.
 
 ## Inputs
 

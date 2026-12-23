@@ -23,7 +23,11 @@ Severities:
 | `use_stateful_dataloader: true` | `world_size` / rank topology changes | Saved iterator and sampler state are topology-sensitive. | error | Keep topology invariant or restart without dataloader state. |
 | `force_map_dataset: false` | any non-indexed source in the chain | Non-indexed sources do not partition and are duplicated across ranks/workers. | fatal | Convert all sources to indexed access or split/remove the non-indexed source. Do not switch to map-style training to bypass this unless the user explicitly approves a temporary exception. |
 | `force_map_dataset: false` | multiplexer seed is `"randomized"` | Shards may choose different sources at the same step. | error | Use a fixed integer seed. |
-| `force_finite: true` | training dataset | Can cap infinite training mixtures unexpectedly. | error | Use finite mode for validation/test only unless intentionally bounded. |
+| `force_finite: true` | weighted training | May exhaust the mixture with unequal rank lengths. | error | Use `sampling_mode: finite_epochs` for coordinated packed epochs. |
+| `finite_epochs` | `weight`, `sampler_weights`, `reweight_temperature` or `max_open_streams` | Sampling probabilities conflict with visit quotas. | error | Set `repetitions` on groups and leaves. |
+| `finite_epochs` | map loading, non-indexed inputs, `force_finite: false` or `multi_config` | The coordinator needs a single finite graph with indexed access. | error | Use one iterable blend and remove conflicting nested overrides. |
+| `finite_epochs` | fixed batch size, bucketing, `drop_last`, nonpositive packing buffer | The coordinator uses whole, token-budgeted packs. | error | Set `batch_size: null` and positive token and packing budgets. |
+| `finite_epochs` | random augmentation, concatenation, slicing or expansion | Indexed reads must reproduce the same row. | error | Preprocess these transforms or use weighted mode. |
 | Checkpoint cadence absent | external preemption / walltime kill | Chunk progress can be lost without mid-chunk saves. | warning | Add frequent step- or time-based checkpoints. |
 | Node-local `indexes_root` | no prefetch/staging before startup | `.idx` files are missing at runtime. | error | Point to a persistent mirror or stage indexes before every chunk. |
 | AIStore batch mode | objects unavailable through batch endpoint | Batch loader may return empty content or fail collation. | warning | Verify object availability, replicate data, or set `USE_AIS_INDIVIDUAL_GETS=true`. |

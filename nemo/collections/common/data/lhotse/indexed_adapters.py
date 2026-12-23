@@ -95,6 +95,10 @@ def wds_sample_key(member_name: str) -> str:
 BUILD_INDEXES_COMMAND = "python scripts/dataloading/build_indexes.py <input_cfg>"
 
 
+class SkippedIndexedRow(IndexError):
+    """An indexed row that the corresponding streaming reader would skip."""
+
+
 class MissingIndexError(FileNotFoundError):
     """An indexed data source has no pre-built ``.idx`` file.
 

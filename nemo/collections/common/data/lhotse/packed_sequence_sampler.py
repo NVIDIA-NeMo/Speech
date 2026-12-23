@@ -30,161 +30,36 @@ from nemo.collections.common.data.lhotse.sampling import MultimodalSamplingConst
 from nemo.utils import logging
 
 
-def _select_best_fit_indices(lengths: Sequence[int], capacity: int, max_items: int | None = None) -> list[int]:
-    """Select an exact best-fit subset, preferring earlier items on ties."""
-    if capacity < 0:
-        raise ValueError(f"capacity must be non-negative (got {capacity})")
-    if any(length < 0 for length in lengths):
-        raise ValueError("lengths must be non-negative")
-    if not lengths or capacity == 0 or max_items == 0:
-        return []
-
-    if max_items is None or max_items >= len(lengths):
-        # Empty and oversized items are never selected, and a common divisor only scales the search.
-        candidates = [index for index, length in enumerate(lengths) if 0 < length <= capacity]
-        if not candidates:
-            return []
-        divisor = math.gcd(*(lengths[index] for index in candidates))
-        lengths = [int(lengths[index]) // divisor for index in candidates]
-        capacity = int(capacity) // divisor
-
-        # A window of a few example lengths decides most pools at a fraction of the cost of the full search below.
-        selected = None
-        window = max(lengths)
-        while selected is None and window < capacity:
-            selected = _select_within_window(lengths, capacity, window)
-            window *= 4
-
-        if selected is None:
-            # Prefix reachability makes reconstruction deterministic: when the
-            # target was already reachable without the current (later) item, skip
-            # it. Consequently equal-quality solutions favor earlier candidates.
-            mask = (1 << (capacity + 1)) - 1
-            prefixes = [1]
-            for length in lengths:
-                reachable = prefixes[-1]
-                prefixes.append(reachable | ((reachable << length) & mask))
-
-            target = prefixes[-1].bit_length() - 1
-            selected = []
-            for index in range(len(lengths) - 1, -1, -1):
-                if (prefixes[index] >> target) & 1:
-                    continue
-                selected.append(index)
-                target -= lengths[index]
-            selected.reverse()
-        return [candidates[position] for position in selected]
-
-    max_items = min(max_items, len(lengths))
-    if max_items < 0:
-        raise ValueError(f"max_items must be non-negative (got {max_items})")
-
-    # Count-aware reachability is only needed when batch_size is configured.
-    mask = (1 << (capacity + 1)) - 1
-    layers = [1] + [0] * max_items
-    prefixes = [tuple(layers)]
-    for item_index, length in enumerate(lengths):
-        for count in range(min(max_items, item_index + 1), 0, -1):
-            layers[count] |= (layers[count - 1] << length) & mask
-        prefixes.append(tuple(layers))
-
-    reachable = 0
-    for layer in layers:
-        reachable |= layer
-    target = reachable.bit_length() - 1
-    # Prefer fewer examples when token utilization ties, then earlier examples.
-    count = next(count for count, layer in enumerate(layers) if (layer >> target) & 1)
-    selected = []
-    for index in range(len(lengths) - 1, -1, -1):
-        if (prefixes[index][count] >> target) & 1:
-            continue
-        selected.append(index)
-        target -= lengths[index]
-        count -= 1
-    selected.reverse()
-    return selected
+def measure_packed_example(constraint: MultimodalSamplingConstraint, example) -> tuple[int, int, int]:
+    """Measure the token count, effective packing cost and optional output cost once per candidate."""
+    length = _measure_integer_length(constraint, example)
+    output = constraint.measure_output_length(example) if constraint.batch_output_tokens is not None else 0
+    return length, constraint.measure_packing_length(example), output
 
 
-def _select_within_window(lengths: Sequence[int], capacity: int, window: int) -> list[int] | None:
-    """Best-fit selection as in the full search, or ``None`` when ``window`` is too small to decide.
-
-    Tracks the totals that a prefix leaves out, up to ``window``, instead of the totals it reaches.
-    ``lengths`` are positive and at most ``capacity``.
-    """
-    mask = (1 << (window + 1)) - 1
-    prefixes = [1]
-    excess = -capacity
-    for length in lengths:
-        prefixes.append(prefixes[-1] | ((prefixes[-1] << length) & mask))
-        excess += length
-        if excess > window:
-            return None
-        if excess >= 0 and (prefixes[-1] >> excess) & 1:
-            break
-    else:
-        excess = max(excess, 0)
-        left_out = prefixes[-1] >> excess
-        if not left_out:
-            return None
-        excess += (left_out & -left_out).bit_length() - 1
-    selected = []
-    for index in range(len(prefixes) - 2, -1, -1):
-        # As in the full search, a later item is left out whenever the earlier ones allow it.
-        if excess >= lengths[index] and (prefixes[index] >> (excess - lengths[index])) & 1:
-            excess -= lengths[index]
-        else:
-            selected.append(index)
-    selected.reverse()
-    return selected
-
-
-def _fit_output_cap(
-    tail: Sequence[int],
-    budget_lengths: Sequence[int],
-    output_lengths: Sequence[int],
-    *,
-    batch_tokens: int,
-    output_cap: int,
-    max_items: int | None,
+def select_packed_indices(
+    constraint: MultimodalSamplingConstraint, measurements: Sequence[tuple[int, int, int]], *, bucketed: bool = False
 ) -> list[int]:
-    """Keep the best-fit tail selection of a pool within the output-token cap.
-
-    ``budget_lengths`` and ``output_lengths`` cover the whole pool with the anchor at index 0;
-    ``tail`` indexes the pool without the anchor, as ``_select_best_fit_indices`` returns it.
-    The best fit stays exact for ``batch_tokens``:
-    the selected items with the largest output lengths are dropped until the cap holds,
-    then the remaining candidates are backfilled first-fit under both limits.
-    The anchor is never dropped; an anchor above the cap raises.
-    """
-    if output_lengths[0] > output_cap:
-        raise ValueError(
-            f"An individual example's output tokens ({output_lengths[0]}) exceed batch_output_tokens={output_cap}; "
-            "filter it with max_tokens or raise the cap."
+    """Keep the oldest candidate and fill the remaining token and example budgets by best fit."""
+    batch_tokens, max_examples = _packing_limits(constraint, measurements[0], bucketed=bucketed)
+    budget_lengths = [m[1] for m in measurements]
+    remaining_items = None if max_examples is None else max_examples - 1
+    tail_indices = _select_best_fit_indices(
+        budget_lengths[1:],
+        batch_tokens - budget_lengths[0],
+        max_items=remaining_items,
+    )
+    if constraint.batch_output_tokens is not None:
+        output_lengths = [m[2] for m in measurements]
+        tail_indices = _fit_output_cap(
+            tail_indices,
+            budget_lengths,
+            output_lengths,
+            batch_tokens=batch_tokens,
+            output_cap=constraint.batch_output_tokens,
+            max_items=remaining_items,
         )
-    budget_capacity = batch_tokens - budget_lengths[0]
-    output_capacity = output_cap - output_lengths[0]
-    budget_lengths = budget_lengths[1:]
-    output_lengths = output_lengths[1:]
-    kept = list(tail)
-    total_output = sum(output_lengths[index] for index in kept)
-    while kept and total_output > output_capacity:
-        # on ties the later candidate goes, so the selection keeps favoring earlier examples
-        largest = max(reversed(kept), key=lambda index: output_lengths[index])
-        kept.remove(largest)
-        total_output -= output_lengths[largest]
-    chosen = set(kept)
-    total_budget = sum(budget_lengths[index] for index in kept)
-    for index, (budget, output) in enumerate(zip(budget_lengths, output_lengths)):
-        if index in chosen:
-            continue
-        if max_items is not None and len(kept) >= max_items:
-            break
-        if total_budget + budget <= budget_capacity and total_output + output <= output_capacity:
-            kept.append(index)
-            chosen.add(index)
-            total_budget += budget
-            total_output += output
-    return sorted(kept)
+    return [0, *(index + 1 for index in tail_indices)]
 
 
 class ExactTokenBatcher(DurationBatcher):
@@ -201,49 +76,12 @@ class ExactTokenBatcher(DurationBatcher):
         self._source_exhausted = False
         self._warned_small_pool = False
 
-    @staticmethod
-    def _detuplify(examples):
-        if isinstance(examples[0], tuple):
-            if len(examples[0]) == 1:
-                return CutSet.from_cuts(example[0] for example in examples)
-            tuple_of_example_lists = list(zip(*examples))
-            return tuple(CutSet.from_cuts(items) for items in tuple_of_example_lists)
-        return CutSet.from_cuts(examples)
-
-    @staticmethod
-    def _measured_example(example_or_tuple):
-        return example_or_tuple[0] if isinstance(example_or_tuple, tuple) else example_or_tuple
-
     def _fill_packing_buffer(self, size: int) -> None:
         while len(self.reuse_cuts_buffer) < size and not self._source_exhausted:
             try:
                 self.reuse_cuts_buffer.append(next(self.cuts_iter))
             except StopIteration:
                 self._source_exhausted = True
-
-    def _measure_integer_length(self, example_or_tuple) -> int:
-        length = self.constraint.measure_length(self._measured_example(example_or_tuple))
-        integer_length = int(length)
-        if integer_length != length:
-            raise ValueError("Packed sequence sampling requires integer token lengths, " f"but measured {length!r}.")
-        if integer_length <= 0:
-            raise ValueError("Packed sequence sampling requires positive token lengths, " f"but measured {length!r}.")
-        return integer_length
-
-    def _measure_budget_length(self, example_or_tuple) -> int:
-        return self.constraint.measure_packing_length(self._measured_example(example_or_tuple))
-
-    def _limits(self) -> tuple[int, int | None]:
-        batch_tokens = self.constraint.batch_tokens
-        max_examples = self.constraint.batch_size
-        batch_tokens = int(batch_tokens)
-        if batch_tokens <= 0:
-            raise ValueError(f"batch_tokens must be positive (got {batch_tokens})")
-        if max_examples is not None:
-            max_examples = int(max_examples)
-            if max_examples <= 0:
-                raise ValueError(f"batch_size must be positive or null (got {max_examples})")
-        return batch_tokens, max_examples
 
     def _discard(self, examples) -> None:
         try:
@@ -259,52 +97,19 @@ class ExactTokenBatcher(DurationBatcher):
             raise StopIteration()
 
         pool = list(self.reuse_cuts_buffer)
-        raw_lengths = [self._measure_integer_length(example) for example in pool]
-        budget_lengths = [self._measure_budget_length(example) for example in pool]
-        batch_tokens, max_examples = self._limits()
-
-        anchor_length = raw_lengths[0]
-        anchor_budget = budget_lengths[0]
-        if anchor_length > batch_tokens:
-            raise ValueError(
-                f"An individual example ({anchor_length} tokens) exceeds "
-                f"batch_tokens={batch_tokens}. Set max_tokens less than or equal "
-                "to batch_tokens so it is filtered before batching."
-            )
-        if anchor_budget > batch_tokens:
-            raise ValueError(
-                f"An individual example's effective packed budget ({anchor_budget} tokens) exceeds "
-                f"batch_tokens={batch_tokens}; increase batch_tokens or quadratic_factor."
-            )
-
+        measurements = [measure_packed_example(self.constraint, _measured_example(ex)) for ex in pool]
         if fill_in_order:
+            _packing_limits(self.constraint, measurements[0], bucketed=False)
             examples = self._take_examples_in_order()
         else:
-            remaining_items = None if max_examples is None else max_examples - 1
-            tail_indices = _select_best_fit_indices(
-                budget_lengths[1:],
-                batch_tokens - anchor_budget,
-                max_items=remaining_items,
-            )
-            if self.constraint.batch_output_tokens is not None:
-                output_lengths = [self.constraint.measure_output_length(self._measured_example(ex)) for ex in pool]
-                tail_indices = _fit_output_cap(
-                    tail_indices,
-                    budget_lengths,
-                    output_lengths,
-                    batch_tokens=batch_tokens,
-                    output_cap=self.constraint.batch_output_tokens,
-                    max_items=remaining_items,
-                )
-            selected_indices = {0, *(index + 1 for index in tail_indices)}
+            selected_indices = set(select_packed_indices(self.constraint, measurements))
             examples = [example for index, example in enumerate(pool) if index in selected_indices]
-            deferred = [example for index, example in enumerate(pool) if index not in selected_indices]
             self.reuse_cuts_buffer.clear()
-            self.reuse_cuts_buffer.extend(deferred)
+            self.reuse_cuts_buffer.extend(example for i, example in enumerate(pool) if i not in selected_indices)
 
         self.constraint.reset()
         for example in examples:
-            self.constraint.add(self._measured_example(example))
+            self.constraint.add(_measured_example(example))
         if self.constraint.exceeded():
             raise AssertionError("Packed batch exceeded its configured constraint.")
 
@@ -325,11 +130,12 @@ class ExactTokenBatcher(DurationBatcher):
                 self._warned_small_pool = True
                 logging.warning(
                     f"A packed batch took all packing_buffer_size={self.packing_buffer_size} pooled examples "
-                    f"and fills {sum(budget_lengths)} of batch_tokens={batch_tokens}: the pool limits the batch. "
+                    f"and fills {sum(m[1] for m in measurements)} of batch_tokens={self.constraint.batch_tokens}. "
+                    "The pool limits the batch. "
                     "Increase packing_buffer_size, or set it to 0 to fill batches in reading order."
                 )
 
-        return self._detuplify(examples)
+        return _detuplify(examples)
 
     def _take_examples_in_order(self) -> list:
         self.constraint.reset()
@@ -338,8 +144,8 @@ class ExactTokenBatcher(DurationBatcher):
             self._fill_packing_buffer(1)
             if not self.reuse_cuts_buffer:
                 break
-            self._measure_integer_length(self.reuse_cuts_buffer[0])
-            measured = self._measured_example(self.reuse_cuts_buffer[0])
+            measured = _measured_example(self.reuse_cuts_buffer[0])
+            _measure_integer_length(self.constraint, measured)
             if self.constraint.would_exceed(measured):
                 if examples:
                     break
@@ -375,47 +181,6 @@ class PackedSequenceDynamicBucketer(DynamicBucketer):
             raise ValueError(f"packing_buffer_size must be positive (got {packing_buffer_size})")
         self.packing_buffer_size = packing_buffer_size
 
-    @staticmethod
-    def _measured_example(example_or_tuple):
-        return example_or_tuple[0] if isinstance(example_or_tuple, tuple) else example_or_tuple
-
-    @staticmethod
-    def _detuplify(examples):
-        if isinstance(examples[0], tuple):
-            if len(examples[0]) == 1:
-                return CutSet.from_cuts(example[0] for example in examples)
-            tuple_of_example_lists = list(zip(*examples))
-            return tuple(CutSet.from_cuts(items) for items in tuple_of_example_lists)
-        return CutSet.from_cuts(examples)
-
-    def _measure_integer_length(self, example_or_tuple) -> int:
-        length = self.constraint.measure_length(self._measured_example(example_or_tuple))
-        integer_length = int(length)
-        if integer_length != length:
-            raise ValueError("Packed sequence sampling requires integer token lengths, " f"but measured {length!r}.")
-        if integer_length <= 0:
-            raise ValueError("Packed sequence sampling requires positive token lengths, " f"but measured {length!r}.")
-        return integer_length
-
-    def _measure_budget_length(self, example_or_tuple) -> int:
-        return self.constraint.measure_packing_length(self._measured_example(example_or_tuple))
-
-    def _limits(self, anchor_length: int | None = None) -> tuple[int, int | None]:
-        batch_tokens = self.constraint.batch_tokens
-        max_examples = self.constraint.batch_size
-        if anchor_length is not None:
-            bucket_max_examples = self.constraint.max_examples_for_length(anchor_length)
-            if bucket_max_examples is not None:
-                max_examples = bucket_max_examples if max_examples is None else min(max_examples, bucket_max_examples)
-        batch_tokens = int(batch_tokens)
-        if batch_tokens <= 0:
-            raise ValueError(f"batch_tokens must be positive (got {batch_tokens})")
-        if max_examples is not None:
-            max_examples = int(max_examples)
-            if max_examples <= 0:
-                raise ValueError(f"batch_size must be positive or null (got {max_examples})")
-        return batch_tokens, max_examples
-
     def _plan_batch(self, bucket, *, randomize_tail: bool) -> tuple[list[int], list[Any]]:
         with bucket.mutex:
             bucket_size = len(bucket.queue)
@@ -437,38 +202,8 @@ class PackedSequenceDynamicBucketer(DynamicBucketer):
         # Preserve a FIFO anchor for starvation resistance. In shuffle mode,
         # draw the remaining lookahead candidates from the whole bucket; the
         # deterministic prefix is retained as a fullness fallback below.
-        raw_lengths = [self._measure_integer_length(example) for example in candidates]
-        budget_lengths = [self._measure_budget_length(example) for example in candidates]
-        batch_tokens, max_examples = self._limits(raw_lengths[0])
-        if raw_lengths[0] > batch_tokens:
-            raise ValueError(
-                f"An individual example ({raw_lengths[0]} tokens) exceeds "
-                f"batch_tokens={batch_tokens}. Set max_tokens less than or equal "
-                "to batch_tokens so it is filtered before batching."
-            )
-        if budget_lengths[0] > batch_tokens:
-            raise ValueError(
-                f"An individual example's effective packed budget ({budget_lengths[0]} tokens) exceeds "
-                f"batch_tokens={batch_tokens}; increase batch_tokens or quadratic_factor."
-            )
-
-        remaining_items = None if max_examples is None else max_examples - 1
-        tail_selection = _select_best_fit_indices(
-            budget_lengths[1:],
-            batch_tokens - budget_lengths[0],
-            max_items=remaining_items,
-        )
-        if self.constraint.batch_output_tokens is not None:
-            output_lengths = [self.constraint.measure_output_length(self._measured_example(ex)) for ex in candidates]
-            tail_selection = _fit_output_cap(
-                tail_selection,
-                budget_lengths,
-                output_lengths,
-                batch_tokens=batch_tokens,
-                output_cap=self.constraint.batch_output_tokens,
-                max_items=remaining_items,
-            )
-        selected_positions = [0, *(index + 1 for index in tail_selection)]
+        measurements = [measure_packed_example(self.constraint, _measured_example(ex)) for ex in candidates]
+        selected_positions = select_packed_indices(self.constraint, measurements, bucketed=True)
         selected_indices = [candidate_indices[position] for position in selected_positions]
         examples = [candidates[position] for position in selected_positions]
         return selected_indices, examples
@@ -477,7 +212,7 @@ class PackedSequenceDynamicBucketer(DynamicBucketer):
         constraint = self.constraint.copy()
         constraint.reset()
         for example in examples:
-            constraint.add(self._measured_example(example))
+            constraint.add(_measured_example(example))
         if constraint.exceeded():
             raise AssertionError("Best-fit packed batch exceeded its configured constraint.")
         return constraint.close_to_exceeding()
@@ -497,7 +232,7 @@ class PackedSequenceDynamicBucketer(DynamicBucketer):
             fallback_indices, fallback_examples = self._plan_batch(bucket, randomize_tail=False)
             if self._batch_is_full(fallback_examples):
                 selected_indices, examples = fallback_indices, fallback_examples
-        return selected_indices, self._detuplify(examples)
+        return selected_indices, _detuplify(examples)
 
     def __iter__(self):
         self.cuts_iter = iter(self.cuts)
@@ -765,6 +500,201 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
         self.cuts_iter = iter(self._batcher)
 
 
+def _packing_limits(constraint, anchor, *, bucketed: bool) -> tuple[int, int | None]:
+    anchor_length, anchor_budget, _ = anchor
+    max_examples = constraint.batch_size
+    if bucketed:
+        bucket_max_examples = constraint.max_examples_for_length(anchor_length)
+        if bucket_max_examples is not None:
+            max_examples = bucket_max_examples if max_examples is None else min(max_examples, bucket_max_examples)
+    batch_tokens = int(constraint.batch_tokens)
+    if batch_tokens <= 0:
+        raise ValueError(f"batch_tokens must be positive (got {batch_tokens})")
+    if max_examples is not None:
+        max_examples = int(max_examples)
+        if max_examples <= 0:
+            raise ValueError(f"batch_size must be positive or null (got {max_examples})")
+
+    if anchor_length > batch_tokens:
+        raise ValueError(
+            f"An individual example ({anchor_length} tokens) exceeds "
+            f"batch_tokens={batch_tokens}. Set max_tokens less than or equal "
+            "to batch_tokens so it is filtered before batching."
+        )
+    if anchor_budget > batch_tokens:
+        raise ValueError(
+            f"An individual example's effective packed budget ({anchor_budget} tokens) exceeds "
+            f"batch_tokens={batch_tokens}; increase batch_tokens or quadratic_factor."
+        )
+    return batch_tokens, max_examples
+
+
+def _measure_integer_length(constraint: MultimodalSamplingConstraint, example) -> int:
+    length = constraint.measure_length(example)
+    if int(length) != length:
+        raise ValueError(f"Packed sequence sampling requires integer token lengths, but measured {length!r}.")
+    if length <= 0:
+        raise ValueError(f"Packed sequence sampling requires positive token lengths, but measured {length!r}.")
+    return int(length)
+
+
+def _select_best_fit_indices(lengths: Sequence[int], capacity: int, max_items: int | None = None) -> list[int]:
+    """Select an exact best-fit subset, preferring earlier items on ties."""
+    if capacity < 0:
+        raise ValueError(f"capacity must be non-negative (got {capacity})")
+    if any(length < 0 for length in lengths):
+        raise ValueError("lengths must be non-negative")
+    if not lengths or capacity == 0 or max_items == 0:
+        return []
+
+    if max_items is None or max_items >= len(lengths):
+        # Empty and oversized items are never selected, and a common divisor only scales the search.
+        candidates = [index for index, length in enumerate(lengths) if 0 < length <= capacity]
+        if not candidates:
+            return []
+        divisor = math.gcd(*(lengths[index] for index in candidates))
+        lengths = [int(lengths[index]) // divisor for index in candidates]
+        capacity = int(capacity) // divisor
+
+        # A window of a few example lengths decides most pools at a fraction of the cost of the full search below.
+        selected = None
+        window = max(lengths)
+        while selected is None and window < capacity:
+            selected = _select_within_window(lengths, capacity, window)
+            window *= 4
+
+        if selected is None:
+            # Prefix reachability makes reconstruction deterministic: when the
+            # target was already reachable without the current (later) item, skip
+            # it. Consequently equal-quality solutions favor earlier candidates.
+            mask = (1 << (capacity + 1)) - 1
+            prefixes = [1]
+            for length in lengths:
+                reachable = prefixes[-1]
+                prefixes.append(reachable | ((reachable << length) & mask))
+
+            target = prefixes[-1].bit_length() - 1
+            selected = []
+            for index in range(len(lengths) - 1, -1, -1):
+                if (prefixes[index] >> target) & 1:
+                    continue
+                selected.append(index)
+                target -= lengths[index]
+            selected.reverse()
+        return [candidates[position] for position in selected]
+
+    max_items = min(max_items, len(lengths))
+    if max_items < 0:
+        raise ValueError(f"max_items must be non-negative (got {max_items})")
+
+    # Count-aware reachability is only needed when batch_size is configured.
+    mask = (1 << (capacity + 1)) - 1
+    layers = [1] + [0] * max_items
+    prefixes = [tuple(layers)]
+    for item_index, length in enumerate(lengths):
+        for count in range(min(max_items, item_index + 1), 0, -1):
+            layers[count] |= (layers[count - 1] << length) & mask
+        prefixes.append(tuple(layers))
+
+    reachable = 0
+    for layer in layers:
+        reachable |= layer
+    target = reachable.bit_length() - 1
+    # Prefer fewer examples when token utilization ties, then earlier examples.
+    count = next(count for count, layer in enumerate(layers) if (layer >> target) & 1)
+    selected = []
+    for index in range(len(lengths) - 1, -1, -1):
+        if (prefixes[index][count] >> target) & 1:
+            continue
+        selected.append(index)
+        target -= lengths[index]
+        count -= 1
+    selected.reverse()
+    return selected
+
+
+def _select_within_window(lengths: Sequence[int], capacity: int, window: int) -> list[int] | None:
+    """Best-fit selection as in the full search, or ``None`` when ``window`` is too small to decide.
+
+    Tracks the totals that a prefix leaves out, up to ``window``, instead of the totals it reaches.
+    ``lengths`` are positive and at most ``capacity``.
+    """
+    mask = (1 << (window + 1)) - 1
+    prefixes = [1]
+    excess = -capacity
+    for length in lengths:
+        prefixes.append(prefixes[-1] | ((prefixes[-1] << length) & mask))
+        excess += length
+        if excess > window:
+            return None
+        if excess >= 0 and (prefixes[-1] >> excess) & 1:
+            break
+    else:
+        excess = max(excess, 0)
+        left_out = prefixes[-1] >> excess
+        if not left_out:
+            return None
+        excess += (left_out & -left_out).bit_length() - 1
+    selected = []
+    for index in range(len(prefixes) - 2, -1, -1):
+        # As in the full search, a later item is left out whenever the earlier ones allow it.
+        if excess >= lengths[index] and (prefixes[index] >> (excess - lengths[index])) & 1:
+            excess -= lengths[index]
+        else:
+            selected.append(index)
+    selected.reverse()
+    return selected
+
+
+def _fit_output_cap(
+    tail: Sequence[int],
+    budget_lengths: Sequence[int],
+    output_lengths: Sequence[int],
+    *,
+    batch_tokens: int,
+    output_cap: int,
+    max_items: int | None,
+) -> list[int]:
+    """Keep the best-fit tail selection of a pool within the output-token cap.
+
+    ``budget_lengths`` and ``output_lengths`` cover the whole pool with the anchor at index 0;
+    ``tail`` indexes the pool without the anchor, as ``_select_best_fit_indices`` returns it.
+    The best fit stays exact for ``batch_tokens``:
+    the selected items with the largest output lengths are dropped until the cap holds,
+    then the remaining candidates are backfilled first-fit under both limits.
+    The anchor is never dropped; an anchor above the cap raises.
+    """
+    if output_lengths[0] > output_cap:
+        raise ValueError(
+            f"An individual example's output tokens ({output_lengths[0]}) exceed batch_output_tokens={output_cap}; "
+            "filter it with max_tokens or raise the cap."
+        )
+    budget_capacity = batch_tokens - budget_lengths[0]
+    output_capacity = output_cap - output_lengths[0]
+    budget_lengths = budget_lengths[1:]
+    output_lengths = output_lengths[1:]
+    kept = list(tail)
+    total_output = sum(output_lengths[index] for index in kept)
+    while kept and total_output > output_capacity:
+        # on ties the later candidate goes, so the selection keeps favoring earlier examples
+        largest = max(reversed(kept), key=lambda index: output_lengths[index])
+        kept.remove(largest)
+        total_output -= output_lengths[largest]
+    chosen = set(kept)
+    total_budget = sum(budget_lengths[index] for index in kept)
+    for index, (budget, output) in enumerate(zip(budget_lengths, output_lengths)):
+        if index in chosen:
+            continue
+        if max_items is not None and len(kept) >= max_items:
+            break
+        if total_budget + budget <= budget_capacity and total_output + output <= output_capacity:
+            kept.append(index)
+            chosen.add(index)
+            total_budget += budget
+            total_output += output
+    return sorted(kept)
+
+
 def _check_constraint(constraint: Any) -> None:
     if not isinstance(constraint, MultimodalSamplingConstraint):
         raise TypeError(
@@ -785,3 +715,16 @@ def _check_packing_buffer_size(packing_buffer_size: int, constraint: MultimodalS
             f"packing_buffer_size={packing_buffer_size} disables the pool and fills batches in reading order; "
             f"that requires no per-bucket caps (got bucket_duration_bins={constraint.bucket_duration_bins})"
         )
+
+
+def _detuplify(examples):
+    if isinstance(examples[0], tuple):
+        if len(examples[0]) == 1:
+            return CutSet.from_cuts(example[0] for example in examples)
+        tuple_of_example_lists = list(zip(*examples))
+        return tuple(CutSet.from_cuts(items) for items in tuple_of_example_lists)
+    return CutSet.from_cuts(examples)
+
+
+def _measured_example(example_or_tuple):
+    return example_or_tuple[0] if isinstance(example_or_tuple, tuple) else example_or_tuple

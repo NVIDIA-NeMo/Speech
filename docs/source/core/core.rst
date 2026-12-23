@@ -701,10 +701,10 @@ as shown below we can update this config prior to restoring the model.
 Allowed Config Targets
 ~~~~~~~~~~~~~~~~~~~~~~
 
-NeMo instantiates a ``_target_`` of a model config only from its own namespaces and a short list of libraries,
-so that a ``.nemo`` file from an untrusted source cannot run arbitrary code; every other target raises ``UnsafeTargetError``.
-To use a class or function of another package, for example a custom attention block,
-name the package in the environment variable ``NEMO_ALLOWED_TARGET_PREFIXES`` (comma-separated module names)
+NeMo model configs can instantiate approved classes and functions. The ASR callable allowlist includes the
+transformer factory used by model recipes. Other ASR functions require explicit trust.
+A target that is disallowed raises ``UnsafeTargetError``. To trust another module, for example one containing
+a custom attention block, name it in ``NEMO_ALLOWED_TARGET_PREFIXES`` (comma-separated module names)
 or call :func:`~nemo.core.classes.common.add_allowed_target_prefixes` before the model is built:
 
 .. code-block:: Python

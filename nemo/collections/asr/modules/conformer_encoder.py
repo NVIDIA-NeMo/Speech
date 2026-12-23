@@ -118,8 +118,8 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
             as having no sequence-packed form, so that a wrapper with ``allow_padded_fallback`` keeps running
             this encoder on the padded batch.
             On the valid frames of a batch with unequal lengths, the packed and the padded forward agree
-            with ``conv_norm_type`` ``layer_norm`` and ``fused_batch_norm``,
-            with ``batch_norm`` in evaluation mode only,
+            with ``conv_norm_type`` ``batch_norm``, ``layer_norm`` and ``fused_batch_norm``,
+            in training and in evaluation mode,
             and never with ``instance_norm`` and ``group_norm<N>``.
         reduction (str, Optional): the method of reduction, choices=['pooling', 'striding']. If no value
             is passed, then no reduction is performed and the models runs with the original 4x subsampling.

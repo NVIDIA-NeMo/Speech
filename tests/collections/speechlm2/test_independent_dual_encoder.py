@@ -160,11 +160,10 @@ def _batch_norm_statistics(encoder: ConformerEncoder) -> dict[str, torch.Tensor]
 def test_independent_dual_encoder_runs_a_causal_branch_packed_only_with_the_encoder_option(causal_downsampling_packed):
     """A training branch with causal subsampling and batch norm under ``allow_padded_fallback=True``.
 
-    Without ``causal_downsampling_packed`` the branch runs on the padded batch, as before the packed form existed,
-    and its running statistics are those of the padded forward.
-    With the option it runs sequence-packed, and they are those of a direct ``forward_sequence_packed`` call
-    from the same initial state.
-    The lengths are unequal, so the statistics of the two forms differ and tell which one ran.
+    Without ``causal_downsampling_packed`` the branch runs on the padded batch, as before the packed form existed;
+    with the option it runs sequence-packed.
+    The recorded calls tell which form ran: with batch norm both take the batch statistics from the valid frames,
+    so the outputs and the running statistics of the two forms agree, also for the unequal lengths here.
     """
     torch.manual_seed(7)
     asr = make_conformer_encoder(
@@ -179,12 +178,26 @@ def test_independent_dual_encoder_runs_a_causal_branch_packed_only_with_the_enco
     assert asr.training and asr.supports_sequence_packed_output is causal_downsampling_packed
     initial = _batch_norm_statistics(asr)
     assert initial
+    calls = []
+    packed_forward, padded_forward = asr.forward_sequence_packed, asr.forward
+
+    def record_packed_call(*args, **kwargs):
+        calls.append("packed")
+        return packed_forward(*args, **kwargs)
+
+    def record_padded_call(*args, **kwargs):
+        calls.append("padded")
+        return padded_forward(*args, **kwargs)
+
+    asr.forward_sequence_packed = record_packed_call
+    asr.forward = record_padded_call
 
     features = torch.randn(2, 17, 4, dtype=torch.float64)
     # odd lengths: the causal stack and the feature stacking of the other branch then give the same frame count
     lengths = torch.tensor([17, 11], dtype=torch.int64)
     packed_features = pack_encoder_output(features, lengths)
     output = dual.forward_sequence_packed(packed_features, lengths)
+    assert calls == ["packed" if causal_downsampling_packed else "padded"]
     with torch.no_grad():
         padded_states, padded_lengths = padded_reference(audio_signal=features.transpose(1, 2), length=lengths)
         padded_output = pack_encoder_output(padded_states.transpose(1, 2), padded_lengths)
@@ -192,20 +205,13 @@ def test_independent_dual_encoder_runs_a_causal_branch_packed_only_with_the_enco
 
     padded_statistics = _batch_norm_statistics(padded_reference)
     packed_statistics = _batch_norm_statistics(packed_reference)
-    expected, other = (
-        (packed_statistics, padded_statistics)
-        if causal_downsampling_packed
-        else (padded_statistics, packed_statistics)
-    )
-    statistics = _batch_norm_statistics(asr)
-    for name, value in statistics.items():
-        assert not torch.allclose(padded_statistics[name], packed_statistics[name]), name
+    for name, value in _batch_norm_statistics(asr).items():
         assert not torch.allclose(value, initial[name]), name
-        torch.testing.assert_close(value, expected[name], msg=name)
-        assert not torch.allclose(value, other[name]), name
-    expected_output = packed_output if causal_downsampling_packed else padded_output
-    assert torch.equal(output.lengths, expected_output.lengths)
-    torch.testing.assert_close(output.data[:, : asr.d_model], expected_output.data)
+        torch.testing.assert_close(value, padded_statistics[name], msg=name)
+        torch.testing.assert_close(value, packed_statistics[name], msg=name)
+    assert torch.equal(output.lengths, padded_output.lengths) and torch.equal(output.lengths, packed_output.lengths)
+    torch.testing.assert_close(output.data[:, : asr.d_model], padded_output.data)
+    torch.testing.assert_close(output.data[:, : asr.d_model], packed_output.data)
 
 
 _UNSUPPORTED_REASON = "This toy configuration has no sequence-packed form."

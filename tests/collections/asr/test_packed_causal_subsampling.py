@@ -166,6 +166,36 @@ class TestPackedCausalConvSubsampling:
 
     @pytest.mark.unit
     @pytest.mark.parametrize("subsampling", ["striding", "dw_striding"])
+    def test_encoder_with_batch_norm_matches_padded_in_training(self, subsampling):
+        """Both forms take the batch statistics from the valid frames, not from the padding:
+        the outputs, the gradients and the running statistics agree for unequal lengths,
+        also with an utterance without frames and one of a single frame."""
+        torch.manual_seed(8)
+        packed_encoder = _encoder(subsampling, conv_norm_type="batch_norm").double().train()
+        padded_encoder = copy.deepcopy(packed_encoder)
+        initial = {name: buffer.clone() for name, buffer in packed_encoder.named_buffers()}
+        lengths = torch.tensor([40, 4, 0, 1])
+        features = torch.randn(4, FEAT_IN, 40, dtype=torch.float64, requires_grad=True)
+        packed = packed_encoder.forward_sequence_packed(features, lengths)
+        padded = _encoder_padded(padded_encoder, features, lengths)
+        assert packed.lengths.tolist() == [11, 2, 1, 1]
+        torch.testing.assert_close(packed.data, padded)
+        packed_grads = _gradients(packed_encoder, features, _weighted_sum(packed.data))
+        padded_grads = _gradients(padded_encoder, features, _weighted_sum(padded))
+        for name, gradient in packed_grads.items():
+            torch.testing.assert_close(gradient, padded_grads[name], msg=name)
+        padded_buffers = dict(padded_encoder.named_buffers())
+        statistics = [
+            name for name in initial if name.endswith(("running_mean", "running_var", "num_batches_tracked"))
+        ]
+        assert statistics
+        for name in statistics:
+            buffer = packed_encoder.get_buffer(name)
+            assert not torch.equal(buffer, initial[name]), name
+            torch.testing.assert_close(buffer, padded_buffers[name], msg=name)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("subsampling", ["striding", "dw_striding"])
     @pytest.mark.parametrize("training", [False, True])
     def test_encoder_runs_packed_only_with_the_option(self, subsampling, training):
         """Without ``causal_downsampling_packed`` the encoder reports the causal subsampling as before

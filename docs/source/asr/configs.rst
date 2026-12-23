@@ -1241,7 +1241,7 @@ An encoder with ``causal_downsampling: true`` takes that path only with ``causal
         causal_downsampling: true
         causal_downsampling_packed: true  # false, the default, keeps this encoder on the padded batch
 
-The option is off by default because it can change the outputs.
+The option is off by default because it changes the outputs with ``instance_norm`` and ``group_norm<N>`` (see below).
 Without it the encoder reports that it has no sequence-packed form (``sequence_packed_unsupported_reason``),
 so a wrapper with ``allow_padded_fallback: true`` (``ParallelExpertEncoder``, the SpeechLM2 ``speaker_encoder``)
 keeps running it on the padded batch, and one without raises.
@@ -1249,11 +1249,9 @@ With it the encoder runs sequence-packed.
 For a batch with unequal lengths, whether the two forms give the same outputs on the valid frames
 depends on ``conv_norm_type``:
 
-* ``batch_norm`` (the default): the same in evaluation mode.
-  In training mode the padded forward counts the padded frames into the batch statistics
-  and the packed one only the valid frames,
-  so the outputs, the gradients and the running statistics differ.
-* ``layer_norm`` and ``fused_batch_norm``: the same in both modes.
+* ``batch_norm`` (the default), ``layer_norm`` and ``fused_batch_norm``: the same in both modes.
+  In training mode both forms take the batch statistics of ``batch_norm`` from the valid frames only,
+  so the outputs, the gradients and the running statistics agree.
 * ``instance_norm`` and ``group_norm<N>``: different in both modes, so the option also changes inference.
   The packed forward takes the statistics of an utterance from its valid frames,
   the padded one also counts its padding.

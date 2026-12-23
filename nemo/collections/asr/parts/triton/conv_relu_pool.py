@@ -237,40 +237,38 @@ torch.library.register_autograd("nemo_asr::conv_relu_pool_fwd", _autograd_backwa
 
 def _setup_context_of_backward(ctx, inputs, output):
     del output
-    x, weight, bias, _, *geometry = inputs
-    ctx.save_for_backward(x, weight, bias)
+    x, weight, bias, d_out, *geometry = inputs
+    ctx.save_for_backward(x, weight, bias, d_out)
     ctx.geometry = geometry
 
 
 def _autograd_backward_of_backward(ctx, d_summed: Tensor):
-    """The gradient for the output gradient, from the gradient ``d_summed`` for the filter and bias gradients.
+    """The gradients for the output gradient, the filter and the bias, from the gradient ``d_summed`` for the result.
 
-    The filter and bias gradients are linear in the output gradient,
-    so this is the change of the stage's output when the filter and the bias change by ``d_summed``:
-    the convolution of the input with ``d_summed`` as filter and bias,
-    at the columns that won the pools and where the ReLU passes.
-    The filter and the bias themselves get a zero gradient here, as from the PyTorch layers:
-    a small change of them moves no winner and no ReLU.
+    This is PyTorch's derivative of the filter and bias gradients of the PyTorch layers,
+    so the derivatives of every order are those of the layers:
+    the output gradient gets the convolution of the input with ``d_summed`` as filter and bias,
+    at the columns that won the pools and where the ReLU passes,
+    and the filter and the bias get zeros that stay in the graph.
     The full-size convolution output is computed and stored.
     """
-    x, weight, bias = ctx.saved_tensors
+    x, weight, bias, d_out = ctx.saved_tensors
     stride, padding, dilation, pool = ctx.geometry
-    image = x.float()[None, None]
-    with torch.autocast("cuda", enabled=False):
-        with torch.no_grad():
-            # summed in float32 and rounded once, as in the kernels
-            conv = F.conv2d(image, weight.float()[:, None], bias.float(), stride, padding, dilation).to(x.dtype)
-            values, winners = F.max_pool2d(F.relu(conv), (1, pool), return_indices=True)
-        d_filter = d_summed[:-1].t().reshape(weight.shape)
-        change = F.conv2d(image, d_filter[:, None], d_summed[-1], stride, padding, dilation)
-        change = change.flatten(2).gather(2, winners.flatten(2)).view_as(values)
-        # a NaN passes, as in the gradient kernel
-        change = torch.where(values <= 0, 0.0, change)
-    d_d_out = change[0].permute(1, 2, 0).to(x.dtype)
-    # Zeros, not None: a gradient that reaches the filter and the bias on this way alone is zero, not undefined.
-    # They stay in the graph of the two, so a further derivative is zero as well.
-    never = torch.zeros((), dtype=torch.bool, device=x.device)
-    return None, torch.where(never, weight, 0.0), torch.where(never, bias, 0.0), d_d_out, None, None, None, None
+    keep_graph = torch.is_grad_enabled()  # this rule runs for a further derivative
+    with torch.enable_grad(), torch.autocast("cuda", enabled=False):
+        # Float32 copies in the graph of the filter and the bias, or leaves where one of them takes no gradient.
+        # Copies: a gradient for the filter itself would also go through the graph that `d_summed` comes with.
+        w, b = (p.float().clone() if p.requires_grad else p.detach().float().requires_grad_() for p in (weight, bias))
+        d = d_out.detach().requires_grad_()  # the result is linear in the output gradient
+        # summed in float32 and rounded once, as in the kernels
+        conv = F.conv2d(x.float()[None, None], w[:, None], b, stride, padding, dilation).to(x.dtype)
+        out = F.max_pool2d(F.relu(conv), (1, pool))[0].permute(1, 2, 0)
+        d_w, d_b = torch.autograd.grad(out, (w, b), d, create_graph=True)
+        paired = (d_w * d_summed[:-1].t().reshape(weight.shape)).sum() + (d_b * d_summed[-1]).sum()
+        d_w, d_b, d_d_out = torch.autograd.grad(paired, (w, b, d), create_graph=keep_graph)
+    d_w = d_w.to(weight.dtype) if weight.requires_grad else None
+    d_b = d_b.to(bias.dtype) if bias.requires_grad else None
+    return None, d_w, d_b, d_d_out, None, None, None, None
 
 
 torch.library.register_autograd(

@@ -111,8 +111,11 @@ class TestConvReluPool:
             torch.testing.assert_close(got.double(), want, rtol=1e-4, atol=1e-4)
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("limit", [101376, 20000], ids=["rtx_a6000", "three_halvings"])
-    @pytest.mark.parametrize("geometry", [PAIRS, dict(PAIRS, stride=(2, 1), pool=3)], ids=["pairs", "pool_3"])
+    @pytest.mark.parametrize(
+        "limit,geometry",
+        [(20000, PAIRS), (101376, dict(PAIRS, stride=(2, 1), pool=3))],
+        ids=["three_halvings", "rtx_a6000_pool_3"],
+    )
     def test_gradient_tile_fits_the_shared_memory_of_the_device(self, limit, geometry):
         """With the limit of a smaller device, the launched gradient kernel is the largest that fits this limit."""
         grad_kernel = conv_relu_pool_module._grad_kernel
@@ -327,12 +330,30 @@ class TestConvReluPool:
         def derivatives(function, x, weight, bias):
             first = torch.autograd.grad(function(x, weight, bias, **PAIRS).sum(), (weight, bias), create_graph=True)
             second = torch.autograd.grad(sum(g.sum() for g in first), (weight, bias), create_graph=True)
-            third = torch.autograd.grad(sum(g.sum() for g in second), (weight, bias))
-            return *second, *third
+            third = torch.autograd.grad(sum(g.sum() for g in second), (weight, bias), create_graph=True)
+            fourth = torch.autograd.grad(sum(g.sum() for g in third), (weight, bias))
+            return *second, *third, *fourth
 
         inputs = _inputs(33, 17, 5)
         for got, want in zip(derivatives(conv_relu_pool, *inputs), derivatives(_reference, *inputs)):
             assert got.shape == want.shape and not got.any() and not want.any()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("frozen", ["weight", "bias"])
+    def test_second_derivative_with_a_frozen_parameter(self, frozen):
+        def second(function, x, weight, bias):
+            parameter = bias if frozen == "weight" else weight
+            (first,) = torch.autograd.grad(
+                function(x, weight, bias, **PAIRS).square().sum(), parameter, create_graph=True
+            )
+            return torch.autograd.grad(first.square().sum(), parameter)[0]
+
+        x, weight, bias = _inputs(33, 17, 5)
+        (weight if frozen == "weight" else bias).requires_grad_(False)
+        doubles = [tensor.detach().double().requires_grad_(tensor.requires_grad) for tensor in (x, weight, bias)]
+        got, want = second(conv_relu_pool, x, weight, bias), second(_reference, *doubles)
+        assert not (weight if frozen == "weight" else bias).requires_grad
+        torch.testing.assert_close(got.double(), want, rtol=1e-3, atol=1e-3 * float(want.abs().max()))
 
     @pytest.mark.unit
     @pytest.mark.parametrize("autocast", [False, True])

@@ -38,7 +38,6 @@ def async_scheduler(
     Returns:
         The async CFG scheduler with `async_scheduling` enabled.
     """
-    import test_cfg_concurrency
     from easymagpie_vllm_omni.cfg_async_scheduler import EasyMagpieCFGAsyncScheduler
 
     class Configured(EasyMagpieCFGAsyncScheduler):
@@ -54,7 +53,7 @@ def async_scheduler(
             super().__init__(**params)
 
     with monkeypatch.context() as patch:
-        patch.setattr(test_cfg_concurrency, "EasyMagpieCFGScheduler", Configured)
+        patch.setattr("test_cfg_concurrency.EasyMagpieCFGScheduler", Configured)
         scheduler = _mixed_scheduler(**kwargs)
     destination = os.environ.get("P2_TRACE_DIR")
     if destination:
@@ -796,7 +795,7 @@ def test_allocator_pressure_cannot_preempt_half_of_submitted_pair(monkeypatch: p
     """
     scheduler = async_scheduler(monkeypatch)
     scheduler.add_request(_request("a"))
-    a = scheduler.schedule()
+    scheduler.schedule()
     manager = scheduler.kv_cache_manager
     monkeypatch.setattr(manager, "allocate_slots", lambda *a, **k: None)
     with pytest.raises(Exception, match="pre-pass"):

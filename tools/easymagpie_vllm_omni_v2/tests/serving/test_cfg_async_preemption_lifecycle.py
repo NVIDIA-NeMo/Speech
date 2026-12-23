@@ -28,7 +28,7 @@ from typing import Any
 
 import pytest
 import torch
-from easymagpie_vllm_omni.cfg_pairing import CFGPairingTransferFilter, is_cfg_hidden_id
+from easymagpie_vllm_omni.cfg_pairing import is_cfg_hidden_id
 from test_cfg_async_scheduler import async_scheduler
 from test_cfg_preemption_lifecycle import _AMPLE_BLOCKS, _FRAMES, _MAX_TOKENS, _PRESSURE_BLOCKS, _Engine, _Span
 from test_cfg_scheduler import _request
@@ -276,12 +276,21 @@ class _AsyncEngine(_Engine):
     """The synchronous lifecycle engine, driven like the native two-deep async batch queue."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch, num_blocks: int) -> None:
+        self._monkeypatch = monkeypatch
         super().__init__(num_blocks)
-        self.scheduler = async_scheduler(monkeypatch, max_num_seqs=8, num_blocks=num_blocks)
-        self.scheduler.chunk_transfer_adapter = CFGPairingTransferFilter(self.adapter)
-        self.idle_free_blocks = self.free_blocks
         self.pending: deque = deque()
         self.in_flight_at_preemption: set[str] = set()
+
+    def _build_scheduler(self, num_blocks: int) -> Any:
+        """Build the scheduler under test.
+
+        Args:
+            num_blocks: Size of the cache block pool.
+
+        Returns:
+            The async mixed CFG scheduler.
+        """
+        return async_scheduler(self._monkeypatch, max_num_seqs=8, num_blocks=num_blocks)
 
     def run(self, after_schedule: Any = None, limit: int = 200) -> None:
         """Step until every request has finished and every retirement is applied.

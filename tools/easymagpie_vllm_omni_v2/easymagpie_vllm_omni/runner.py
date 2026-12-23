@@ -141,7 +141,7 @@ class EasyMagpieGPUARModelRunner(GPUARModelRunner):
                 or required feedback is missing or invalid.
         """
         if not getattr(self.model, "strict_worker_feedback", False):
-            return super()._process_additional_information_updates(
+            super()._process_additional_information_updates(
                 hidden_states,
                 multimodal_outputs,
                 num_scheduled_tokens_np,
@@ -152,6 +152,7 @@ class EasyMagpieGPUARModelRunner(GPUARModelRunner):
                 req_ids,
                 query_start_loc_cpu,
             )
+            return
         self._check_feedback_health()
         ids = list(self.input_batch.req_ids if req_ids is None else req_ids)
         starts = self.query_start_loc.cpu if query_start_loc_cpu is None else query_start_loc_cpu

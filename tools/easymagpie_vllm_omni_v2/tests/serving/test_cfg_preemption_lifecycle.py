@@ -184,7 +184,7 @@ class _Engine:
     """Real CFG scheduler, model rows and sender driven like the synchronous engine."""
 
     def __init__(self, num_blocks: int) -> None:
-        self.scheduler = _mixed_scheduler(max_num_seqs=8, num_blocks=num_blocks)
+        self.scheduler = self._build_scheduler(num_blocks)
         self.adapter = _adapter()
         # vLLM-Omni 0.32 reads it on a session update; Stage 0 receives no chunks.
         self.adapter.receives_chunks = False
@@ -203,6 +203,17 @@ class _Engine:
         self.resumed: set[str] = set()
         self.finished_ids_sent_to_worker: set[str] = set()
         self.idle_free_blocks = self.free_blocks
+
+    def _build_scheduler(self, num_blocks: int) -> Any:
+        """Build the scheduler under test.
+
+        Args:
+            num_blocks: Size of the cache block pool.
+
+        Returns:
+            The synchronous mixed CFG scheduler.
+        """
+        return _mixed_scheduler(max_num_seqs=8, num_blocks=num_blocks)
 
     @property
     def free_blocks(self) -> int:

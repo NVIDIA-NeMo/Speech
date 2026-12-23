@@ -28,7 +28,7 @@ from typing import Any
 import pytest
 import torch
 from easymagpie_vllm_omni.cfg_pairing import CFGPair, CFGPairingLayout
-from test_recompute_replay import PROMPT, ROWS, _embedding, _feedback, _fields, _live, _merge, _model, _request, _run
+from test_recompute_replay import PROMPT, ROWS, _embedding, _feedback, _fields, _live, _merge, _model, _request
 
 _COND_ROW, _UNCOND_ROW = 0, 20
 _DECODED = 6

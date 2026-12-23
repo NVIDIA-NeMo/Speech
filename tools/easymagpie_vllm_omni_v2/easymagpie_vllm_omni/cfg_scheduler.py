@@ -386,7 +386,8 @@ class EasyMagpieCFGScheduler(_CFGHistoryScheduler):
             # synthesis request and crash the engine after timeout cleanup.
             if _is_empty_final_sentinel(request):
                 return
-            return super().add_request(request)
+            super().add_request(request)
+            return
         info = deserialize_additional_information(request.additional_information)
         bound = info.get("max_stream_tokens")
         if type(bound) is not int or not 0 < bound <= self.max_model_len - request.num_prompt_tokens:

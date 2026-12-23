@@ -106,9 +106,10 @@ class EasyMagpieCFGAsyncScheduler(EasyMagpieCFGScheduler, AsyncScheduler):
             raise ValueError("Request identity is retiring; wait for worker cleanup confirmation")
         if streaming:
             # The synchronous session layer validates and queues stream updates.
-            return EasyMagpieCFGScheduler.add_request(self, request)
+            EasyMagpieCFGScheduler.add_request(self, request)
+            return
         # Bypass the synchronous resumable/session layer, retaining paired admission.
-        return _CFGHistoryScheduler.add_request(self, request)
+        _CFGHistoryScheduler.add_request(self, request)
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         """Resolve cache pressure by whole units, admit units by need, schedule one native batch, and record it.

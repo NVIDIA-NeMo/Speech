@@ -262,7 +262,7 @@ def test_fifo_head_blocking_includes_popped_future(monkeypatch: pytest.MonkeyPat
         result, executed = pending.result(timeout=5)
     assert executed and [o.request_id for o in result[0].outputs] == ["a"]
     assert [row for row in executor.trace if row[0] == "update"] == [("update", 0)]
-    result, executed = core.step_fn()  # C may be submitted after A, before B is consumed.
+    core.step_fn()  # C may be submitted after A, before B is consumed.
     assert len(executor.steps) == 3
     assert [row for row in executor.trace if row[0] == "update"] == [("update", 0), ("update", 1)]
     assert core.scheduler.requests["a"].num_output_tokens == 2

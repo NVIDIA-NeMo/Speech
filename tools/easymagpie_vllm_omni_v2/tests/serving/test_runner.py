@@ -186,13 +186,12 @@ def test_shared_sampling_settings_choose_fallback(
 
 def test_sampling_fallback_disables_graphs_and_restores_context(monkeypatch: pytest.MonkeyPatch) -> None:
     """Never replay a default-settings graph for a non-default batch."""
-    import easymagpie_vllm_omni.runner as runner_module
     from vllm.config import CUDAGraphMode
 
     runner = object.__new__(EasyMagpieGPUARModelRunner)
     runner.model = SimpleNamespace(use_fixed_acoustic_sampling=False)
     context = SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.FULL)
-    monkeypatch.setattr(runner_module, "get_forward_context", lambda: context)
+    monkeypatch.setattr("easymagpie_vllm_omni.runner.get_forward_context", lambda: context)
     modes = []
 
     def forward(

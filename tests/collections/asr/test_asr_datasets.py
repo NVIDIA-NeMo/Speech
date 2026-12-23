@@ -14,9 +14,11 @@
 # limitations under the License.
 import copy
 import filecmp
+import itertools
 import json
 import math
 import os
+import pickle
 import shutil
 import tempfile
 from unittest import mock
@@ -30,6 +32,8 @@ from torch.utils.data import DataLoader
 
 from nemo.collections.asr.data import audio_to_text_dataset
 from nemo.collections.asr.data.audio_to_text import (
+    AudioToBPEDataset,
+    AudioToCharDataset,
     DataStoreObject,
     TarredAudioToBPEDataset,
     TarredAudioToCharDataset,
@@ -922,6 +926,48 @@ class TestASRDatasets:
                     assert torch.equal(feat, masked_sample)
 
             assert cnt == num_samples
+
+
+class TestASRDatasetPickle:
+    @pytest.mark.unit
+    @pytest.mark.parametrize("dataset_type", ["char", "bpe", "feature_bpe", "tarred_bpe"])
+    def test_dataset_and_collate_fn_pickle(self, tmp_path, test_data_dir, dataset_type):
+        # DataLoader workers started with spawn or forkserver receive the dataset and the collate_fn by pickle.
+        tokenizer_model = os.path.join(test_data_dir, "asr", "tokenizers", "an4_spe_128", "tokenizer.model")
+        tokenizer = tokenizers.SentencePieceTokenizer(tokenizer_model)
+        if dataset_type == "tarred_bpe":
+            dataset = TarredAudioToBPEDataset(
+                audio_tar_filepaths=os.path.join(test_data_dir, "asr", "tarred_an4", "audio_{0..1}.tar"),
+                manifest_filepath=os.path.join(test_data_dir, "asr", "tarred_an4", "tarred_audio_manifest.json"),
+                tokenizer=tokenizer,
+                sample_rate=16000,
+                shuffle_n=0,
+            )
+        elif dataset_type == "feature_bpe":
+            manifest_path = str(tmp_path / "manifest.json")
+            with open(manifest_path, "w", encoding="utf-8") as manifest:
+                for i in range(2):
+                    feature_file = str(tmp_path / f"feat_{i}.pt")
+                    torch.save(torch.randn(80, 5), feature_file)
+                    entry = {"audio_filepath": "", "feature_file": feature_file, "duration": 1.0, "text": "a b"}
+                    manifest.write(json.dumps(entry) + "\n")
+            dataset = FeatureToBPEDataset(manifest_path, tokenizer=tokenizer)
+        else:
+            manifest_path, _ = write_random_wav_manifest(str(tmp_path), [1600, 3200], 16000)
+            if dataset_type == "char":
+                dataset = AudioToCharDataset(
+                    manifest_filepath=manifest_path, labels=TestASRDatasets.labels, sample_rate=16000
+                )
+            elif dataset_type == "bpe":
+                dataset = AudioToBPEDataset(manifest_filepath=manifest_path, tokenizer=tokenizer, sample_rate=16000)
+            else:
+                raise ValueError(f"unknown dataset_type {dataset_type!r}")
+
+        dataset_copy, collate_fn = pickle.loads(pickle.dumps((dataset, dataset.collate_fn)))
+
+        expected = dataset.collate_fn(list(itertools.islice(dataset, 2)))
+        outputs = collate_fn(list(itertools.islice(dataset_copy, 2)))
+        assert all(torch.equal(output, ref) for output, ref in zip(outputs, expected, strict=True))
 
 
 class TestUtilityFunctions:

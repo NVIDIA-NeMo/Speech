@@ -80,7 +80,7 @@ class DataModule(LightningDataModule):
         configure_policy = getattr(dataset, "with_fault_tolerant_audio_loading", None)
         if callable(configure_policy):
             dataset = configure_policy(fault_tolerant_audio_loading)
-        if training and fault_tolerant_audio_loading:
+        if training and fault_tolerant_audio_loading and cfg.get("sampling_mode") != "finite_epochs":
             dataset = FallbackDataset(dataset)
         return dataset
 

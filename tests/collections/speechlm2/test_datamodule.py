@@ -145,6 +145,14 @@ def test_datamodule_audio_loading_policy_is_independent_of_missing_manifest_poli
     assert calls == [fault_tolerant_audio_loading, fault_tolerant_audio_loading]
 
 
+def test_finite_training_never_replays_fallback_batches():
+    cfg = DictConfig({"train_ds": {"sampling_mode": "finite_epochs"}})
+    data = DataModule(cfg, tokenizer=None, dataset=PolicyAwareDataset([]))
+    dataset = data._dataset_for_config(cfg.train_ds, training=True)
+    assert isinstance(dataset, PolicyAwareDataset)
+    assert dataset.fault_tolerant_audio_loading is True
+
+
 def test_datamodule_fault_tolerant_audio_loading_defaults_true():
     dataset = PolicyAwareDataset([])
     cfg = DictConfig({"train_ds": {}})

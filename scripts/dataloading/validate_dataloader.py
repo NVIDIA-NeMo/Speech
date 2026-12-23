@@ -230,7 +230,9 @@ def cli(
         metadata_only = False
         LOG.info("full mode: forced metadata_only=False to materialize production payloads")
 
-    inject_validator_flags(section_cfg, force_finite=force_finite, metadata_only=metadata_only)
+    finite = section_cfg.get("sampling_mode") == "finite_epochs"
+    # Finite mode enforces its own flags. Leave conflicting overrides visible to validation.
+    inject_validator_flags(section_cfg, force_finite=force_finite and not finite, metadata_only=metadata_only)
     if skip_missing_manifest_entries is not None:
         inject_missing_manifest_policy(
             section_cfg,
@@ -246,10 +248,6 @@ def cli(
     # Groundtruth needs num_workers=0 so the single-process iteration enumerates everything.
     if phase == PHASE_GROUNDTRUTH:
         inject_groundtruth_flags(section_cfg)
-        LOG.info(
-            "groundtruth: forced num_workers=0, use_stateful_dataloader=False, "
-            "force_iterable_dataset=False, force_map_dataset=True"
-        )
 
     # Defer import until env vars and config injections are in place.
     from nemo.collections.common.data.lhotse.dataloader import get_lhotse_dataloader_from_config
@@ -321,7 +319,8 @@ def cli(
         open(out_path, "w") as fout,
     ):
         for step, batch in enumerate(dataloader):
-            if mode == "full":
+            padding = batch is None and finite and dataloader.epoch_state.is_padding
+            if mode == "full" and not padding:
                 _validate_full_batch(batch, step=step)
             t_step_end = time.monotonic_ns()
             if step == 0:
@@ -350,6 +349,8 @@ def cli(
                 "t_total_ms": round(t_total_ms, 3),
                 "t_first_batch_ms": round(t_first_batch_ms, 3) if step == 0 else None,
             }
+            if finite:
+                row["finite_epoch"] = True
             if semantic_cut_ids:
                 row["semantic_cut_ids"] = semantic_cut_ids
             if any(source_groups):

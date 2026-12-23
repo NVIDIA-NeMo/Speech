@@ -10,7 +10,7 @@ you when producing a report.
 | field | required value | purpose | see also |
 |---|---|---|---|
 | `indexed` | `true` | Routes supported sources through indexed adapters such as `IndexedJsonlReader` and indexed NeMo-tar readers. Required by `use_stateful_dataloader: true` for every input, `noise_path` included; there, an unset `indexed` means `true`. Set it explicitly anyway so the intent is visible. Pre-build the indexes with `build_indexes.py`: a missing `.idx` raises `MissingIndexError` at startup. | `nemo.collections.common.data.lhotse.dataloader`, `lhotse.indexing` |
-| `use_stateful_dataloader` | `true` | Uses `torchdata.StatefulDataLoader` so dataloader iterator state can be saved in Lightning checkpoints. | NeMo Lhotse dataloader config |
+| `use_stateful_dataloader` | `true` | Weighted sampling uses `torchdata.StatefulDataLoader`. Finite epochs always expose a native per-rank cursor to Lightning. | NeMo Lhotse dataloader config |
 | `force_map_dataset` | `false` for training | Enforces iterable partitioning across data-parallel ranks and workers. Map-style training has too much sampler/manifest overhead; if a source cannot yet be indexed, report the migration as not launch-ready unless the user explicitly approves a temporary exception. | failure-modes §§18-22, conflict-matrix |
 | `indexes_root` | stable filesystem mirror, or node-local path populated before startup | Tells indexed readers where to find `.idx` sidecars. Prefer a persistent shared mirror. Use `/tmp/idx` only when the launcher stages indexes there before training. | failure-modes §16 |
 | `index_pack_root` | directory containing dataset-level `.idxpack` files | Resolves relative `index_pack` declarations. Keep the pack local and seekable at runtime. | NeMo Lhotse dataloader config |
@@ -21,7 +21,11 @@ you when producing a report.
 | `num_workers` | invariant between save and restore | `StatefulDataLoader` and iterable partition state depend on worker topology. | failure-modes §14, §21 |
 | `concurrent_bucketing` | `false` for resumable training | Background bucketing producers can advance source iterators outside the checkpointed main-thread state. | failure-modes §17 |
 | `force_iterable_dataset` | unset or compatible with `force_map_dataset: false` | Do not enable mutually exclusive dataset modes. The training target is iterable partitioning through `force_map_dataset: false`. | conflict-matrix |
-| `force_finite` | unset/false for training | Training usually needs infinite or epoch-controlled iteration; finite mode is normally for validation. | validation section |
+| `sampling_mode` | `weighted` (default) or `finite_epochs` | Finite mode schedules visits to indexed rows and coordinates packed batches across ranks. | [example](../../../../examples/speechlm2/conf/salm_finite_epochs.yaml) |
+| `force_finite` | true for finite epochs | Leave unset for ordinary weighted training. | conflict-matrix |
+| `repetitions` | nonnegative number or quoted fraction on each group or leaf | Factors multiply. The default is one. Partial passes continue across epochs. | finite epochs |
+| `blend_windows_per_epoch` | positive integer, default 100 | Distribute source quotas across this many windows before packing. | finite epochs |
+| `packed_batch_balance_window` | positive integer, default 4 | Sort this many packs per worker by attention cost. Use 1 to disable sorting. | finite epochs |
 | `extra_fields` on indexed NeMo entries | unset | Indexed NeMo adapters cannot preserve arbitrary runtime field rewrites. Preprocess manifests instead. | failure-modes §2 |
 | `slice_length` on indexed entries | unset | Slicing rewrites cut/audio access and has no stable index unless preprocessed. | failure-modes §2 |
 | compressed `.jsonl.gz` / `.tar.gz` paths | reject for indexed sidecars | Indexing requires seekable uncompressed JSONL/tar inputs. Re-export or unpack first. | failure-modes §1 |

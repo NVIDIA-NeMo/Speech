@@ -42,14 +42,11 @@ def inject_validator_flags(cfg: DictConfig, *, force_finite: bool, metadata_only
 
 
 def inject_groundtruth_flags(cfg: DictConfig) -> DictConfig:
-    """Select the finite single-process map-style groundtruth loader.
-
-    Training recipes may explicitly pin ``force_iterable_dataset=True``.
-    Groundtruth enumeration must override that pin when it enables
-    ``force_map_dataset``; leaving both true is an invalid loader contract.
-    """
+    """Enumerate in one process, preserving finite visit quotas and iterable loading."""
+    _inject_key(cfg, "num_workers", 0, ctx="train_ds groundtruth override")
+    if cfg.get("sampling_mode") == "finite_epochs":
+        return cfg
     for key, value in (
-        ("num_workers", 0),
         ("use_stateful_dataloader", False),
         ("force_iterable_dataset", False),
         ("force_map_dataset", True),

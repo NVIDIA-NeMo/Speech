@@ -193,6 +193,15 @@ def test_config_inject_validator_modes_override_explicit_nested_false():
 
 
 @pytest.mark.unit
+def test_groundtruth_preserves_finite_sampling():
+    cfg = OmegaConf.create(dict(num_workers=2, sampling_mode="finite_epochs", use_stateful_dataloader=True))
+    config_inject.inject_groundtruth_flags(cfg)
+    assert cfg.num_workers == 0
+    assert cfg.use_stateful_dataloader
+    assert not cfg.get("force_map_dataset")
+
+
+@pytest.mark.unit
 def test_groundtruth_overrides_iterable_recipe_with_map_loader():
     cfg = OmegaConf.create(
         {
@@ -520,6 +529,26 @@ def _row(rank, step, cut_ids, *, worker_id=0):
         "t_total_ms": 1.0,
         "t_first_batch_ms": None,
     }
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("other", "statuses"),
+    [
+        (["a"], [cons.PASS, cons.PASS, cons.PASS]),
+        (["a", "a"], [cons.FAIL, cons.PASS, cons.PASS]),
+        ([], [cons.PASS, cons.FAIL, cons.PASS]),
+        (None, [cons.PASS, cons.FAIL, cons.FAIL]),
+    ],
+)
+def test_consolidate_finite_visits_and_rank_steps(tmp_path, other, statuses):
+    base = tmp_path / "baseline" / "run0"
+    _write_jsonl(base / "rank_000.jsonl", [dict(_row(0, 0, ["a"]), finite_epoch=True)])
+    if other is not None:
+        _write_jsonl(base / "rank_001.jsonl", [dict(_row(1, 0, other), finite_epoch=True)])
+    _write_jsonl(tmp_path / "groundtruth" / "cuts.jsonl", [{"cut_ids": ["a", "a"]}])
+    report = cons.consolidate(tmp_path, checkpoint_at=0, num_determinism_runs=1)
+    assert [q.status for q in report.questions[:3]] == statuses
 
 
 @pytest.mark.unit

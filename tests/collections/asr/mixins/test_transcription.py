@@ -16,7 +16,9 @@
 import copy
 import json
 import os
+import threading
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any, Dict, List
 
 import pytest
@@ -26,10 +28,11 @@ from torch.utils.data import DataLoader, Dataset
 
 from nemo.collections.asr.data.audio_to_text import _speech_collate_fn
 from nemo.collections.asr.models.aed_multitask_models import MultiTaskTranscriptionConfig
-from nemo.collections.asr.parts.mixins import TranscribeConfig, TranscriptionMixin
+from nemo.collections.asr.parts.mixins import ASRTranscriptionMixin, TranscribeConfig, TranscriptionMixin
 from nemo.collections.asr.parts.mixins.transcription import GenericTranscriptionType
 from nemo.collections.asr.parts.submodules.multitask_decoding import MultiTaskDecodingConfig
 from nemo.collections.asr.parts.utils import Hypothesis
+from nemo.core.classes import NeuralModule
 
 
 class DummyModel(torch.nn.Module):
@@ -654,3 +657,78 @@ def _stateful_lhotse_dataloader(tmp_path):
         "use_stateful_dataloader": True,
     }
     return get_lhotse_dataloader_from_config(config, global_rank=0, world_size=1, dataset=CutDurations())
+
+
+class FreezableEncoder(NeuralModule):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(1, 1)
+
+    def forward(self, x):
+        return self.linear(x)
+
+
+class ASRTranscribableDummy(ASRTranscriptionMixin, TranscribableDummy):
+    def __init__(self, forward_barrier=None):
+        super().__init__()
+        self.encoder = FreezableEncoder()
+        self.preprocessor = SimpleNamespace(featurizer=SimpleNamespace(dither=1e-5, pad_to=16))
+        self.forward_barrier = forward_barrier
+
+    def forward(self, x):
+        if self.forward_barrier is not None:
+            self.forward_barrier.wait(timeout=10)
+        return self.encoder(x)
+
+
+def _model_state(model):
+    featurizer = model.preprocessor.featurizer
+    return (
+        model.training,
+        featurizer.dither,
+        featurizer.pad_to,
+        [p.requires_grad for p in model.parameters()],
+    )
+
+
+class TestTranscriptionOverlappingCalls:
+    @pytest.mark.unit
+    def test_overlapping_transcribe_generators_restore_model_state(self):
+        model = ASRTranscribableDummy().train()
+        state_before = _model_state(model)
+
+        first = model.transcribe_generator(['1.0', '2.0'], override_config=TranscribeConfig(batch_size=1))
+        second = model.transcribe_generator(['3.0', '4.0'], override_config=TranscribeConfig(batch_size=1))
+        next(first)
+        next(second)
+        assert model.preprocessor.featurizer.dither == 0.0
+        assert not model.training
+
+        list(first)
+        assert model.preprocessor.featurizer.dither == 0.0
+        assert not model.training
+        list(second)
+
+        assert _model_state(model) == state_before
+
+    @pytest.mark.unit
+    def test_concurrent_transcribe_threads(self):
+        num_threads = 8
+        model = ASRTranscribableDummy(forward_barrier=threading.Barrier(num_threads)).train()
+        state_before = _model_state(model)
+        errors = []
+
+        def run():
+            try:
+                model.transcribe(['1.0'], batch_size=1, verbose=False)
+            except Exception as e:
+                errors.append(e)
+
+        threads = [threading.Thread(target=run) for _ in range(num_threads)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        assert errors == []
+        assert _model_state(model) == state_before

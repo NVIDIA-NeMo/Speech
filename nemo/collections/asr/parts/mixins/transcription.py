@@ -17,6 +17,7 @@ import copy
 import json
 import os
 import tempfile
+import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from functools import partial
@@ -47,6 +48,12 @@ TranscriptionReturnType = Union[List[str], List[Hypothesis], Tuple[List[str]], T
 GenericTranscriptionType = Union[List[Any], List[List[Any]], Tuple[Any], Tuple[List[Any]], Dict[str, List[Any]]]
 
 
+# Guards the model-wide state that transcribe() changes (eval mode, dither, pad_to, frozen
+# modules, logging level) so overlapping calls on one model from several threads don't undo
+# each other's changes.
+_TRANSCRIBE_STATE_LOCK = threading.RLock()
+
+
 @dataclass
 class InternalTranscribeConfig:
     # Internal values
@@ -63,6 +70,10 @@ class InternalTranscribeConfig:
     temp_dir: Optional[str] = None
     manifest_filepath: Optional[str] = None
     chunk_decoding: Optional[Any] = None
+
+    # True when this call is the first of the overlapping transcribe calls on the model (in
+    # _transcribe_on_begin) or the last one (in _transcribe_on_end), so it owns freeze and unfreeze.
+    owns_model_state: bool = True
 
 
 @dataclass
@@ -394,7 +405,7 @@ class TranscriptionMixin(ABC):
 
         try:
             # Initialize and assert the transcription environment
-            self._transcribe_on_begin(audio, transcribe_cfg)
+            self._transcribe_begin_call(audio, transcribe_cfg)
 
             # Work in tmp directory - will store manifest file there
             with tempfile.TemporaryDirectory() as tmpdir:
@@ -428,7 +439,7 @@ class TranscriptionMixin(ABC):
 
         finally:
             # set mode back to its original value
-            self._transcribe_on_end(transcribe_cfg)
+            self._transcribe_end_call(transcribe_cfg)
 
     def _transcribe_chunk_validate(self, trcfg):
         """Validate model support before loading audio or changing model state."""
@@ -477,7 +488,7 @@ class TranscriptionMixin(ABC):
         if not audio:
             raise ValueError('Input audio is empty.')
         try:
-            self._transcribe_on_begin(audio, trcfg)
+            self._transcribe_begin_call(audio, trcfg)
             with tempfile.TemporaryDirectory() as tmpdir:
                 trcfg._internal.temp_dir = tmpdir
                 tensors = None
@@ -543,11 +554,26 @@ class TranscriptionMixin(ABC):
                 if not saw_chunk:
                     raise ValueError('Input manifest contains no audio entries.')
         finally:
-            self._transcribe_on_end(trcfg)
+            self._transcribe_end_call(trcfg)
 
     """
     Transcribe Execution Flow
     """
+
+    def _transcribe_begin_call(self, audio, trcfg: TranscribeConfig):
+        """Runs _transcribe_on_begin for one call, counting overlapping calls on this model."""
+        with _TRANSCRIBE_STATE_LOCK:
+            active_calls = getattr(self, '_transcribe_active_calls', 0)
+            self._transcribe_active_calls = active_calls + 1
+            trcfg._internal.owns_model_state = active_calls == 0
+            self._transcribe_on_begin(audio, trcfg)
+
+    def _transcribe_end_call(self, trcfg: TranscribeConfig):
+        """Runs _transcribe_on_end for one call. The last overlapping call restores the model."""
+        with _TRANSCRIBE_STATE_LOCK:
+            self._transcribe_active_calls = getattr(self, '_transcribe_active_calls', 1) - 1
+            trcfg._internal.owns_model_state = self._transcribe_active_calls == 0
+            self._transcribe_on_end(trcfg)
 
     def _transcribe_on_begin(self, audio, trcfg: TranscribeConfig):
         """
@@ -584,25 +610,30 @@ class TranscriptionMixin(ABC):
         if hasattr(trcfg, 'num_workers'):
             trcfg.num_workers = num_workers
 
-        # Model's mode and device
-        trcfg._internal.training_mode = self.training
+        # Save the model's mode, preprocessor values and logging level once, in the first of any
+        # overlapping calls, and restore them when the last one ends.
+        saved_state = getattr(self, '_transcribe_saved_state', None)
+        if saved_state is None:
+            saved_state = {'training_mode': self.training, 'logging_level': logging.get_verbosity()}
+            featurizer = getattr(getattr(self, 'preprocessor', None), 'featurizer', None)
+            if featurizer is not None and hasattr(featurizer, 'dither'):
+                saved_state['dither_value'] = featurizer.dither
+                featurizer.dither = 0.0
+            if featurizer is not None and hasattr(featurizer, 'pad_to'):
+                saved_state['pad_to_value'] = featurizer.pad_to
+                featurizer.pad_to = 0
+            self._transcribe_saved_state = saved_state
 
-        # Switch model to evaluation mode
-        if hasattr(self, 'preprocessor'):
-            if hasattr(self.preprocessor, 'featurizer') and hasattr(self.preprocessor.featurizer, 'dither'):
-                trcfg._internal.dither_value = self.preprocessor.featurizer.dither
-                self.preprocessor.featurizer.dither = 0.0
+            # Switch model to evaluation mode
+            self.eval()
 
-            if hasattr(self.preprocessor, 'featurizer') and hasattr(self.preprocessor.featurizer, 'pad_to'):
-                trcfg._internal.pad_to_value = self.preprocessor.featurizer.pad_to
-                self.preprocessor.featurizer.pad_to = 0
+            # Disable logging
+            logging.set_verbosity(logging.WARNING)
 
-        # Switch model to evaluation mode
-        self.eval()
-
-        # Disable logging
-        trcfg._internal.logging_level = logging.get_verbosity()
-        logging.set_verbosity(logging.WARNING)
+        trcfg._internal.training_mode = saved_state['training_mode']
+        trcfg._internal.logging_level = saved_state['logging_level']
+        trcfg._internal.dither_value = saved_state.get('dither_value', 0.0)
+        trcfg._internal.pad_to_value = saved_state.get('pad_to_value', 0)
 
     def _transcribe_input_processing(self, audio, trcfg: TranscribeConfig):
         """
@@ -779,18 +810,22 @@ class TranscriptionMixin(ABC):
         Args:
             trcfg: The transcription config dataclass. Subclasses can change this to a different dataclass if needed.
         """
+        saved_state = getattr(self, '_transcribe_saved_state', None)
+        if not trcfg._internal.owns_model_state or saved_state is None:
+            return
+        self._transcribe_saved_state = None
+
         # set mode back to its original value
-        self.train(mode=trcfg._internal.training_mode)
+        self.train(mode=saved_state['training_mode'])
 
-        if hasattr(self, 'preprocessor'):
-            if hasattr(self.preprocessor, 'featurizer') and hasattr(self.preprocessor.featurizer, 'dither'):
-                self.preprocessor.featurizer.dither = trcfg._internal.dither_value
+        featurizer = getattr(getattr(self, 'preprocessor', None), 'featurizer', None)
+        if 'dither_value' in saved_state:
+            featurizer.dither = saved_state['dither_value']
+        if 'pad_to_value' in saved_state:
+            featurizer.pad_to = saved_state['pad_to_value']
 
-            if hasattr(self.preprocessor, 'featurizer') and hasattr(self.preprocessor.featurizer, 'pad_to'):
-                self.preprocessor.featurizer.pad_to = trcfg._internal.pad_to_value
-
-        if trcfg._internal.logging_level is not None:
-            logging.set_verbosity(trcfg._internal.logging_level)
+        if saved_state['logging_level'] is not None:
+            logging.set_verbosity(saved_state['logging_level'])
 
     def _setup_transcribe_tensor_dataloader(self, config: Dict, trcfg: TranscribeConfig) -> DataLoader:
         """
@@ -908,6 +943,9 @@ class ASRTranscriptionMixin(TranscriptionMixin):
         """
         super()._transcribe_on_begin(audio, trcfg)
 
+        if not trcfg._internal.owns_model_state:
+            return
+
         # Freeze the encoder and decoder modules
         if hasattr(self, 'encoder'):
             self.encoder.freeze()
@@ -926,6 +964,9 @@ class ASRTranscriptionMixin(TranscriptionMixin):
             trcfg: The transcription config dataclass. Subclasses can change this to a different dataclass if needed.
         """
         super()._transcribe_on_end(trcfg)
+
+        if not trcfg._internal.owns_model_state:
+            return
 
         # Unfreeze the encoder and decoder modules
         if hasattr(self, 'encoder'):

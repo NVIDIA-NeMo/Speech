@@ -637,6 +637,29 @@ class RNNTDecoder(rnnt_abstract.AbstractRNNTDecoder, Exportable, AdapterModuleMi
             "states": [NeuralType((('D', 'B', 'D')), ElementType(), optional=True)],  # must always be last
         }
 
+    @property
+    def input_types_for_export(self):
+        # ONNX has a separate port for each tensor in the LSTM state tuple.
+        ports = self.input_types
+        state = ports.pop("states")[0]
+        return {**ports, "input_states_1": state, "input_states_2": state}
+
+    @property
+    def output_types_for_export(self):
+        ports = self.output_types
+        state = ports.pop("states")[0]
+        return {**ports, "output_states_1": state, "output_states_2": state}
+
+    def dynamic_shapes_for_export(self, use_dynamo=False):
+        if use_dynamo:
+            # Match the nested state argument. Named dimensions specialize the one-step example.
+            dynamic = torch.export.Dim.DYNAMIC
+            return ({0: dynamic, 1: dynamic}, {0: dynamic}, ({1: dynamic}, {1: dynamic}))
+        return super().dynamic_shapes_for_export()
+
+    def _prepare_onnx_graph(self, graph):
+        _restore_rnnt_output_shapes(graph, token_input=0)
+
     def input_example(self, max_batch=1, max_dim=1):
         """
         Generates input examples for tracing etc.
@@ -1434,12 +1457,13 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
         self.log_softmax = False
         super()._prepare_for_export(**kwargs)
 
-    def input_example(self, max_batch=1, max_dim=8192):
+    def input_example(self, max_batch=2, max_dim=3):
         """
         Generates input examples for tracing etc.
         Returns:
             A tuple of input examples.
         """
+        # Trace distinct, non-singleton frame and token counts for standalone joiner export.
         B, T, U = max_batch, max_dim, max_batch
         encoder_outputs = torch.randn(B, self.encoder_hidden, T).to(next(self.parameters()).device)
         decoder_outputs = torch.randn(B, self.pred_hidden, U).to(next(self.parameters()).device)
@@ -1448,7 +1472,7 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
     @property
     def disabled_deployment_input_names(self):
         """Implement this method to return a set of input names disabled for export"""
-        return set(["encoder_lengths", "transcripts", "transcript_lengths", "compute_wer"])
+        return {"encoder_lengths", "transcripts", "transcript_lengths", "compute_wer", "keep_hypotheses"}
 
     def __init__(
         self,
@@ -2169,6 +2193,19 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
         self._fused_batch_size = fused_batch_size
 
 
+def _restore_rnnt_output_shapes(graph, token_input):
+    # Dynamo can specialize singleton batch and token axes despite dynamic LSTM inputs.
+    # Drop stale intermediate hints so the runtime can infer them from the actual inputs.
+    for node in graph:
+        for value in node.outputs:
+            if not value.is_graph_output():
+                value.shape = None
+    # Standalone [batch, hidden, tokens] and combined [batch, frames, tokens, vocab].
+    graph.outputs[0].shape[2] = graph.inputs[token_input].shape[1]
+    for state_in, state_out in zip(graph.inputs[-2:], graph.outputs[-2:]):
+        state_out.shape = state_in.shape
+
+
 class RNNTDecoderJoint(torch.nn.Module, Exportable):
     """
     Utility class to export Decoder+Joint as a single module
@@ -2193,9 +2230,12 @@ class RNNTDecoderJoint(torch.nn.Module, Exportable):
         return mytypes
 
     def input_example(self, max_batch=1, max_dim=1):
-        decoder_example = self.decoder.input_example(max_batch=max_batch, max_dim=max_dim)
-        state1, state2 = decoder_example[-1]
-        return tuple([self.joint.input_example()[0]]) + decoder_example[:2] + (state1, state2)
+        targets, lengths, (h, c) = self.decoder.input_example(max_batch=max_batch, max_dim=max_dim)
+        encoder_outputs, _ = self.joint.input_example(max_batch=max_batch, max_dim=2)
+        return encoder_outputs, targets, lengths, h, c
+
+    def _prepare_onnx_graph(self, graph):
+        _restore_rnnt_output_shapes(graph, token_input=1)
 
     @property
     def output_types(self):

@@ -1405,7 +1405,9 @@ def _max_pool2d_tiled(pool: nn.MaxPool2d, x: torch.Tensor) -> torch.Tensor:
     if height == 0 or width == 0:
         raise ValueError(f"The input {tuple(x.shape[2:])} is smaller than the window of {pool}")
     x = x[:, :, : height * kernel_height, : width * kernel_width]
-    return _TiledWindowMaximum.apply(x.unflatten(3, (width, kernel_width)).unflatten(2, (height, kernel_height)))
+    windows = x.unflatten(3, (width, kernel_width)).unflatten(2, (height, kernel_height))
+    # the backward with a cumsum is the fastest and smallest under Inductor, and takes seconds as an eager CUDA kernel
+    return _TiledWindowMaximum.apply(windows, torch.compiler.is_compiling())
 
 
 class _TiledWindowMaximum(torch.autograd.Function):
@@ -1413,27 +1415,38 @@ class _TiledWindowMaximum(torch.autograd.Function):
 
     The first of equal maxima of a window, in the order of ``nn.MaxPool2d``, gets the gradient,
     where the gradient of ``amax`` would share it.
+    ``counted`` selects how the backward finds it: with a count over the window, or without one.
     """
 
     @staticmethod
-    def forward(windows: torch.Tensor) -> torch.Tensor:
+    def forward(windows: torch.Tensor, counted: bool) -> torch.Tensor:
         return windows.amax((3, 5))
 
     @staticmethod
-    def setup_context(ctx, inputs: tuple[torch.Tensor], output: torch.Tensor) -> None:
+    def setup_context(ctx, inputs: tuple[torch.Tensor, bool], output: torch.Tensor) -> None:
         ctx.save_for_backward(inputs[0], output)
+        ctx.counted = inputs[1]
 
     @staticmethod
-    def backward(ctx, d_out: torch.Tensor) -> torch.Tensor:
+    def backward(ctx, d_out: torch.Tensor) -> tuple[torch.Tensor, None]:
         windows, out = ctx.saved_tensors
         out, d_out = out[:, :, :, None, :, None], d_out[:, :, :, None, :, None]
         # a NaN is the maximum of its window and equals nothing
         is_max = (windows == out) | (torch.isnan(out) & torch.isnan(windows))
         flat = is_max.permute(0, 1, 2, 4, 3, 5).flatten(4)  # the values of a window on one axis
-        # in the smallest integer: the count has the size of the unpooled input
-        count = flat.cumsum(-1, dtype=torch.uint8 if flat.shape[-1] < 256 else torch.int32)
-        first = (flat & (count == 1)).unflatten(4, is_max.shape[3::2]).permute(0, 1, 2, 4, 3, 5)
-        return first * d_out
+        if ctx.counted:
+            # in the smallest integer: the count has the size of the unpooled input
+            count = flat.cumsum(-1, dtype=torch.uint8 if flat.shape[-1] < 256 else torch.int32)
+            first = flat & (count == 1)
+        else:
+            # the first maximum has no earlier one
+            seen = torch.zeros_like(flat[..., 0])
+            firsts = []
+            for value in flat.unbind(-1):
+                firsts.append(value & ~seen)
+                seen = seen | value
+            first = torch.stack(firsts, -1)
+        return first.unflatten(4, is_max.shape[3::2]).permute(0, 1, 2, 4, 3, 5) * d_out, None
 
 
 def _time_axis(value):

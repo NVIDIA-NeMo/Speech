@@ -28,6 +28,7 @@ One optimizer instance handles both kinds,
 so one learning-rate schedule drives both with a fixed ratio.
 """
 
+import itertools
 import math
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
@@ -42,6 +43,9 @@ SCALE_MODES = ('fan_in', 'fan_out', 'rms', 'none')
 # Moonlight (Liu et al., 2025, https://arxiv.org/abs/2502.16982): 0.2 * sqrt(max(rows, columns)) gives the
 # orthogonalized update the root mean square 0.2 of a typical AdamW update.
 RMS_MATCH = 0.2
+# at most this many matrix elements per rank and batch of the multi-tensor Newton-Schulz iteration
+# (a larger matrix alone)
+BATCH_ELEMENTS = 48 * 2**20
 
 
 class Muon(Optimizer):
@@ -84,9 +88,9 @@ class Muon(Optimizer):
     so the relative decay per step is the same fraction of the respective learning rate;
     set ``weight_decay: 0.0`` on a parameter group to exclude it.
 
-    ``foreach=True`` (the default) runs one batched Newton-Schulz iteration per matrix shape
+    ``foreach=True`` (the default) runs batched Newton-Schulz iterations over the matrices of one shape
     and the remaining arithmetic as ``torch._foreach`` operations:
-    faster, with transient memory for the stacked matrices of the largest shape group.
+    faster, with bounded transient memory for the batched matrices.
     ``foreach=False`` updates one parameter after the other.
     Both keep the same state and compute the same update up to bfloat16 rounding.
 
@@ -332,8 +336,7 @@ def zeropower_via_newtonschulz5(grad: torch.Tensor, steps: int = 5) -> torch.Ten
     the iteration pushes the singular values towards one, not exactly onto it,
     with the modded-nanogpt coefficients,
     which are tuned for a fast start of the iteration rather than for convergence to exactly orthogonal factors.
-    The iteration runs in bfloat16 on the wide orientation of the matrix (rows <= columns),
-    so transposing the input transposes the result;
+    The iteration runs in bfloat16, and transposing the input transposes the result up to bfloat16 rounding;
     the result has the dtype of the input.
     A batch of matrices is iterated as one, with batched matrix products.
 
@@ -346,19 +349,9 @@ def zeropower_via_newtonschulz5(grad: torch.Tensor, steps: int = 5) -> torch.Ten
     """
     if grad.ndim not in (2, 3):
         raise ValueError(f"Expected a matrix or a batch of matrices, got a tensor of shape {tuple(grad.shape)}")
-    a, b, c = 3.4445, -4.7750, 2.0315
     x = grad.bfloat16()
-    transpose = grad.size(-2) > grad.size(-1)
-    if transpose:
-        x = x.mT
-    x = x / (x.norm(dim=(-2, -1), keepdim=True) + 1e-7)
-    for _ in range(steps):
-        aa = x @ x.mT
-        bb = b * aa + c * (aa @ aa)
-        x = a * x + bb @ x
-    if transpose:
-        x = x.mT
-    return x.to(grad.dtype)
+    x = _newton_schulz(x if x.ndim == 3 else x.unsqueeze(0), steps)
+    return x.view(grad.shape).to(grad.dtype)
 
 
 def update_scale(shape: Sequence[int], scale_mode: str) -> float:
@@ -372,6 +365,11 @@ def update_scale(shape: Sequence[int], scale_mode: str) -> float:
         the factor
     """
     rows, columns = shape
+    if scale_mode not in SCALE_MODES:
+        raise ValueError(f"Unknown scale_mode {scale_mode!r}, expected one of {SCALE_MODES}")
+    if rows == 0 or columns == 0:
+        # the update of an empty matrix is empty
+        return 1.0
     if scale_mode == 'fan_in':
         return max(1.0, rows / columns) ** 0.5
     if scale_mode == 'fan_out':
@@ -380,7 +378,7 @@ def update_scale(shape: Sequence[int], scale_mode: str) -> float:
         return RMS_MATCH * max(rows, columns) ** 0.5
     if scale_mode == 'none':
         return 1.0
-    raise ValueError(f"Unknown scale_mode {scale_mode!r}, expected one of {SCALE_MODES}")
+    raise NotImplementedError(f"scale_mode {scale_mode!r} has no factor")
 
 
 def _muon_update(
@@ -405,7 +403,7 @@ def _muon_update(
     if sharded:
         # the whole matrix in bfloat16, the iteration's precision; every rank keeps its own shard below
         update = _stacked_dtensor(_local(update, param).bfloat16().unsqueeze(0), param).full_tensor().squeeze(0)
-    matrix = update if update.ndim == 2 else update.reshape(update.size(0), -1)
+    matrix = update if update.ndim == 2 else update.flatten(1)
     orthogonal = zeropower_via_newtonschulz5(matrix, steps=ns_steps).reshape_as(update)
     target = param
     if sharded:
@@ -442,46 +440,56 @@ def _muon_update_foreach(
     bufs = [_local(state['momentum_buffer'], param) for param, state in zip(params, states)]
     grads = [_local(grad, param) for grad, param in zip(grads, params)]
     params = [_local(param, param) for param in params]
-    torch._foreach_mul_(bufs, momentum)
-    torch._foreach_add_(bufs, grads)
-    if weight_decay != 0:
-        torch._foreach_mul_(params, 1 - lr * weight_decay)
-    # one batched Newton-Schulz iteration per matrix shape; torch.stack needs one device and dtype per batch,
+    # batched Newton-Schulz iterations per matrix shape; torch.stack needs one device and dtype per batch,
     # and the shards of one batch of sharded parameters are gathered together, so they share one layout
-    batches: Dict[Tuple[Any, ...], List[int]] = {}
+    groups: Dict[Tuple[Any, ...], List[int]] = {}
     for index, layout in enumerate(layouts):
         rows, columns = layout.size(0), math.prod(layout.shape[1:])
         # shards are gathered in their parameter's own shape, so one batch of them needs one whole shape
         sharding = (layout.device_mesh, layout.placements, layout.shape) if isinstance(layout, DTensor) else None
-        batches.setdefault((layout.device, layout.dtype, rows, columns, sharding), []).append(index)
-    for (_, _, rows, columns, sharding), indices in batches.items():
+        groups.setdefault((layout.device, layout.dtype, rows, columns, sharding), []).append(index)
+    for (_, _, rows, columns, sharding), group in groups.items():
 
         def stacked(tensors: List[torch.Tensor]) -> torch.Tensor:
             # whole tensors of different shapes (e.g. (d, d) and (d, d, 1)) share a batch as (rows, columns)
             if sharding is not None:
-                return torch.stack([tensors[index] for index in indices])
-            return torch.stack([tensors[index].reshape(rows, columns) for index in indices])
+                return torch.stack(tensors)
+            return torch.stack([tensor.reshape(rows, columns) for tensor in tensors])
 
-        update = stacked(grads if nesterov else bufs)
-        if nesterov:
-            update.add_(stacked(bufs), alpha=momentum)
-        layout = layouts[indices[0]]
-        if sharding is None:
-            orthogonal = zeropower_via_newtonschulz5(update, steps=ns_steps)
-        else:
-            orthogonal = _orthogonalize_shards(update, layout, ns_steps, distribute_orthogonalization)
+        layout = layouts[group[0]]
         scale = update_scale((rows, columns), scale_mode)
-        if isinstance(lr, torch.Tensor):
-            # `alpha` takes no tensor: scale the stack by the learning rate first
-            orthogonal.mul_(lr * -scale)
-            alpha = 1.0
-        else:
-            alpha = -lr * scale
-        torch._foreach_add_(
-            [params[index] for index in indices],
-            [matrix.reshape_as(params[index]) for index, matrix in zip(indices, orthogonal.unbind(0))],
-            alpha=alpha,
-        )
+        ranks = _sharing_ranks(layout, distribute_orthogonalization)
+        starts = [0, *itertools.accumulate(_batch_sizes(len(group), rows * columns, ranks))]
+        for indices in [group[start:end] for start, end in zip(starts, starts[1:])]:
+            batch_params = [params[index] for index in indices]
+            batch_bufs = [bufs[index] for index in indices]
+            batch_grads = [grads[index] for index in indices]
+            # the momentum and the decay next to their use, so that a compiled step holds one batch at a time
+            torch._foreach_mul_(batch_bufs, momentum)
+            torch._foreach_add_(batch_bufs, batch_grads)
+            if weight_decay != 0:
+                torch._foreach_mul_(batch_params, 1 - lr * weight_decay)
+            update = stacked(batch_grads if nesterov else batch_bufs)
+            if nesterov:
+                update.add_(stacked(batch_bufs), alpha=momentum)
+            if sharding is None:
+                orthogonal = _newton_schulz(update.bfloat16(), ns_steps).to(layout.dtype)
+            else:
+                orthogonal = _orthogonalize_shards(update, layout, ns_steps, distribute_orthogonalization)
+            del update
+            if isinstance(lr, torch.Tensor):
+                # `alpha` takes no tensor: scale the stack by the learning rate first
+                orthogonal.mul_(lr * -scale)
+                alpha = 1.0
+            else:
+                alpha = -lr * scale
+            torch._foreach_add_(
+                batch_params,
+                [matrix.reshape_as(param) for param, matrix in zip(batch_params, orthogonal.unbind(0))],
+                alpha=alpha,
+            )
+            # in eager mode, the next batch's iteration would otherwise run with this result still alive
+            del orthogonal
 
 
 def _adamw_update(
@@ -603,6 +611,22 @@ def _adamw_update_foreach(
                 torch._foreach_addcdiv_(step_params, exp_avgs, denoms, value=-step_size)
 
 
+def _newton_schulz(x: torch.Tensor, steps: int) -> torch.Tensor:
+    # the iteration of `zeropower_via_newtonschulz5` on a bfloat16 batch (n, rows, columns)
+    a, b, c = 3.4445, -4.7750, 2.0315
+    tall = x.size(-2) > x.size(-1)
+    x = x / (x.norm(dim=(-2, -1), keepdim=True) + 1e-7)
+    for _ in range(steps):
+        # a tall matrix takes the Gram matrix from the right, so it needs no transposed copy
+        aa = x.mT @ x if tall else x @ x.mT
+        bb = torch.baddbmm(aa, aa, aa, beta=b, alpha=c)
+        # a * x + bb @ x as (a * I + bb) @ x, `a` added in float32: on the CPU a bfloat16 tensor rounds it first
+        diagonal = bb.diagonal(dim1=-2, dim2=-1)
+        diagonal.copy_(diagonal.float() + a)
+        x = x @ bb if tall else bb @ x
+    return x
+
+
 def _local(tensor: torch.Tensor, param: torch.Tensor) -> torch.Tensor:
     # the local shard of `tensor` in the layout of the sharded `param`; tensors of other parameters as they are
     if not isinstance(param, DTensor):
@@ -631,27 +655,55 @@ def _aligned(tensor: torch.Tensor, param: DTensor) -> DTensor:
     return tensor
 
 
+def _sharing_ranks(param: torch.Tensor, distribute: bool) -> int:
+    # the number of shard ranks that can share the iterations of a batch of matrices of `param`, 1 if none can:
+    # evenly row-sharded matrices along one mesh dimension
+    if not distribute or not isinstance(param, DTensor) or param.ndim != 2:
+        return 1
+    axes = [axis for axis, placement in enumerate(param.placements) if isinstance(placement, Shard)]
+    if len(axes) != 1 or param.placements[axes[0]].dim != 0:
+        return 1
+    ranks = param.device_mesh.size(axes[0])
+    return ranks if param.size(0) % ranks == 0 else 1
+
+
+def _batch_sizes(count: int, elements: int, ranks: int) -> List[int]:
+    # batches of `count` matrices of `elements` elements each, at most BATCH_ELEMENTS per rank (a larger matrix alone)
+    if elements == 0:
+        return [count]
+    per_rank = max(1, BATCH_ELEMENTS // elements)
+    size = per_rank * ranks
+    if ranks > 1:
+        # `ranks` ranks share batches of even sizes, so that no small rest is left to iterate on every rank
+        batches = -(-count // size)
+        sizes = [count // batches + (batch < count % batches) for batch in range(batches)]
+        if all(_shares_work(part, ranks) for part in sizes):
+            return sizes
+    sizes = [size] * (count // size)
+    rest = count % size
+    if rest and ranks > 1 and not _shares_work(rest, ranks):
+        # a rest too small to share is split as for one rank
+        sizes += [per_rank] * (rest // per_rank)
+        rest %= per_rank
+    return sizes + [rest] if rest else sizes
+
+
+def _shares_work(count: int, ranks: int) -> bool:
+    # A single matrix cannot share work. Small batches leave most ranks idle during the exchange.
+    return ranks > 1 and count >= max(2, (ranks + 1) // 2)
+
+
 def _orthogonalize_shards(update: torch.Tensor, param: DTensor, steps: int, distribute: bool) -> torch.Tensor:
     stack = _stacked_dtensor(update.bfloat16(), param)
-    axes = [axis for axis, placement in enumerate(stack.placements) if isinstance(placement, Shard)]
-    if distribute and param.ndim == 2 and len(axes) == 1:
-        axis = axes[0]
-        ranks = stack.device_mesh.size(axis)
-        # A single matrix cannot share work. Small batches leave most ranks idle during the exchange.
-        if (
-            stack.placements[axis].dim == 1
-            and ranks > 1
-            and param.size(0) % ranks == 0
-            and stack.size(0) >= max(2, (ranks + 1) // 2)
-        ):
-            placements = list(stack.placements)
-            placements[axis] = Shard(0)
-            matrices = stack.redistribute(placements=placements)
-            result = zeropower_via_newtonschulz5(matrices.to_local(), steps=steps).contiguous()
-            result = DTensor.from_local(
-                result, stack.device_mesh, placements, shape=stack.shape, stride=stack.stride()
-            )
-            return result.redistribute(placements=stack.placements).to_local().to(param.dtype)
+    ranks = _sharing_ranks(param, distribute)
+    if _shares_work(stack.size(0), ranks):
+        axis = next(axis for axis, placement in enumerate(stack.placements) if isinstance(placement, Shard))
+        placements = list(stack.placements)
+        placements[axis] = Shard(0)
+        matrices = stack.redistribute(placements=placements)
+        result = zeropower_via_newtonschulz5(matrices.to_local(), steps=steps).contiguous()
+        result = DTensor.from_local(result, stack.device_mesh, placements, shape=stack.shape, stride=stack.stride())
+        return result.redistribute(placements=stack.placements).to_local().to(param.dtype)
 
     full = stack.full_tensor()
     result = zeropower_via_newtonschulz5(full.flatten(2), steps=steps).reshape_as(full)

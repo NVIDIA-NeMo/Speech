@@ -393,6 +393,13 @@ class TestPackedAttentionKeyWindow:
             limits = (bounds[0], torch.tensor([torch.iinfo(torch.int64).max, 1, 2]))
         at_limits = PackedAttentionContext(packed, key_window=limits, key_window_per_token=key_window_per_token)
         inside = PackedAttentionContext(packed, key_window=bounds, key_window_per_token=key_window_per_token)
+        if side == "last":
+            # uint64 holds bounds beyond int64, which a conversion would wrap; it is refused
+            beyond = torch.tensor([2**63, 1, 2], dtype=torch.uint64)
+            with pytest.raises(TypeError, match="integer tensors that fit int64"):
+                PackedAttentionContext(
+                    packed, key_window=(bounds[0], beyond), key_window_per_token=key_window_per_token
+                )
         assert [t.tolist() for t in at_limits.key_spans()] == [t.tolist() for t in inside.key_spans()]
         assert at_limits.rel_pos_table_len == inside.rel_pos_table_len == 3
         q, k, v = (torch.randn(3, 2, 4, dtype=torch.float64) for _ in range(3))

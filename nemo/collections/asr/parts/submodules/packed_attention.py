@@ -94,7 +94,7 @@ class PackedAttentionContext:
         packed: the packed activations entering the encoder layers; only their sequence metadata is used.
         key_window: a limited attention context, or None for the whole utterance:
             the first and the last key position that a query at each position of an utterance attends to,
-            two integer tensors of shape ``(max_seqlen,)`` indexed by the query position, on any device,
+            two integer tensors (not uint64) of shape ``(max_seqlen,)`` indexed by the query position, on any device,
             either of them None for a side without a limit (both None is the whole utterance).
             Positions beyond the utterance are cut off, and a token always attends to itself.
         key_window_per_token: whether the ``key_window`` bounds are given per token, shape ``(T_total,)``,
@@ -143,8 +143,9 @@ class PackedAttentionContext:
                         f"key_window bounds must have shape ({entries},), one entry per {entry}, "
                         f"got {tuple(bound.shape)}."
                     )
-                if bound.dtype == torch.bool or bound.is_floating_point() or bound.is_complex():
-                    raise TypeError(f"key_window bounds must be integer tensors, got {bound.dtype}.")
+                # uint64 is the one integer dtype whose values do not all fit the int64 positions
+                if bound.dtype in (torch.bool, torch.uint64) or bound.is_floating_point() or bound.is_complex():
+                    raise TypeError(f"key_window bounds must be integer tensors that fit int64, got {bound.dtype}.")
             if first_key is None and last_key is None:
                 key_window = None
             else:

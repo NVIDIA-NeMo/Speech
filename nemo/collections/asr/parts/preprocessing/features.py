@@ -482,7 +482,11 @@ class FilterbankFeatures(nn.Module):
             return self.log_zero_guard_value
 
     def get_seq_len(self, seq_len):
-        return torch.as_tensor(self._num_frames(seq_len)).to(dtype=torch.long)
+        frames = self._num_frames(seq_len)
+        if not isinstance(frames, torch.Tensor):
+            # only a plain number: torch.as_tensor would move a tensor to the default device of a device context
+            frames = torch.tensor(frames)
+        return frames.to(dtype=torch.long)
 
     def _num_frames(self, samples: torch.Tensor | int) -> torch.Tensor | int:
         """Frames of ``samples`` samples, for a tensor or an int."""

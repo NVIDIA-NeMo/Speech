@@ -76,6 +76,64 @@ def ids_to_text_without_stripping(tokens: list[int], tokenizer: TokenizerSpec, s
     return text
 
 
+def roll_right_and_fill(x: Tensor, shifts: Tensor, fill: Tensor, dim: int) -> Tensor:
+    """
+    Roll every row of a batch to the right along `dim` by its own shift
+    and take the positions the roll vacates from `fill`.
+    Args:
+        x: (Tensor) Batch of rows, modified in place. Shape is torch.Size([B, ...]).
+        shifts: (Tensor) Non-negative shift of every row. Shape is torch.Size([B]).
+        fill: (Tensor) Values for the vacated positions. Shape is the shape of one row of x.
+        dim: (int) Dimension of x to roll along, not the batch dimension.
+    Returns:
+        (Tensor) x with the shifted rows rolled.
+    """
+    rows = shifts.nonzero().squeeze(1)
+    if rows.numel() == 0:
+        return x
+    size = x.shape[dim]
+    along_dim = [1] * x.dim()
+    along_dim[dim] = size
+    positions = torch.arange(size, device=x.device).view(along_dim)
+    row_shifts = shifts[rows].view(-1, *[1] * (x.dim() - 1))
+    shifted_rows = x[rows]
+    rolled = shifted_rows.gather(dim, ((positions - row_shifts) % size).expand_as(shifted_rows))
+    x[rows] = torch.where(positions < row_shifts, fill.unsqueeze(0).to(x.dtype), rolled)
+    return x
+
+
+class TokenTextTable:
+    """
+    Converts token IDs to text without stripping, like `ids_to_text_without_stripping`,
+    but asks the tokenizer for each token ID only once.
+    Args:
+        tokenizer: (TokenizerSpec) Tokenizer.
+        sep: (str) Separator between words. Default is ' '.
+    """
+
+    def __init__(self, tokenizer: TokenizerSpec, sep: str = ' '):
+        self.tokenizer = tokenizer
+        self.sep = sep
+        self._texts: dict[int, str] = {}
+
+    def ids_to_text(self, tokens: list[int]) -> str:
+        """
+        Convert a list of token IDs to text without stripping.
+        Args:
+            tokens: (list[int]) List of token IDs.
+        Returns:
+            (str) Text.
+        """
+        texts = self._texts
+        try:
+            return "".join([texts[token] for token in tokens])
+        except KeyError:
+            for token in tokens:
+                if token not in texts:
+                    texts[token] = ids_to_text_without_stripping([token], self.tokenizer, self.sep)
+            return "".join([texts[token] for token in tokens])
+
+
 def memoize_normalization_mode():
     """
     Decorator to memoize the normalization mode.
@@ -232,38 +290,35 @@ def update_punctuation_and_language_tokens_timestamps(
         raise ValueError("Tokens and timestamps must have the same length")
 
     tokens_to_move_with_underscore = tokens_to_move.union({underscore_id})
+    token_ids = tokens.tolist()
     # If all tokens need moving, don't change timestamps (no content words to attach to)
-    only_special_tokens = all(token.item() in tokens_to_move_with_underscore for token in tokens)
-    if only_special_tokens:
+    if all(token in tokens_to_move_with_underscore for token in token_ids):
         return timestamp
 
     groups = []
     i = 0
     while i < n_tokens:
-        if tokens[i].item() in tokens_to_move_with_underscore:
+        if token_ids[i] in tokens_to_move_with_underscore:
             start_idx = i
             end_idx = i
             j = i + 1
-            while j < n_tokens and (tokens[j].item() in tokens_to_move_with_underscore):
-                if tokens[j].item() != underscore_id:
+            while j < n_tokens and token_ids[j] in tokens_to_move_with_underscore:
+                if token_ids[j] != underscore_id:
                     end_idx = j
                 j += 1
-            if j > start_idx and end_idx >= start_idx:
-                left_timestamp = int(timestamp[start_idx - 1]) if start_idx > 0 else 0
-                if start_idx == end_idx:
-                    if tokens[start_idx].item() in tokens_to_move:
-                        groups.append((start_idx, end_idx + 1, left_timestamp))
-                else:
-                    groups.append((start_idx, end_idx + 1, left_timestamp))
+            if start_idx != end_idx or token_ids[start_idx] in tokens_to_move:
+                groups.append((start_idx, end_idx + 1))
             i = j
         else:
             i += 1
 
+    if not groups:
+        return timestamp
+
     updated_timestamps = timestamp.clone()
-    for start_idx, end_idx, left_timestamp in groups:
-        for k in range(start_idx, end_idx):
-            # Give all tokens_to_move the same timestamp as the preceding word
-            updated_timestamps[k] = left_timestamp
+    for start_idx, end_idx in groups:
+        # Give all tokens_to_move the same timestamp as the preceding word
+        updated_timestamps[start_idx:end_idx] = timestamp[start_idx - 1] if start_idx > 0 else 0
 
     return updated_timestamps
 

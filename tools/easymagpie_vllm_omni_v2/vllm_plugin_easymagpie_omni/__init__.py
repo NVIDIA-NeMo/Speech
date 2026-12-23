@@ -59,31 +59,32 @@ def register() -> None:
 
 
 def _register_streaming_compatibility() -> None:
-    """Keep resumable turn boundaries distinct from request completion."""
+    """Keep resumable turn boundaries distinct from request completion, and send a finished stream's queued tail."""
+    from easymagpie_vllm_omni.connector_lifecycle import patch_sender_terminal_drain
     from easymagpie_vllm_omni.omni_compat import patch_streaming_lifecycle
 
     patch_streaming_lifecycle()
+    patch_sender_terminal_drain()
 
 
 def _register_serving_adapter() -> None:
-    """Install optional ``/v1/audio/speech`` support."""
-    import logging
+    """Install ``/v1/audio/speech`` support in an API-server process; an install failure stops plugin loading."""
+    from easymagpie_vllm_omni.serving_adapter import apply_serving_patches
 
-    try:
-        from easymagpie_vllm_omni.serving_adapter import apply_serving_patches
-
-        apply_serving_patches()
-    except Exception:  # pragma: no cover - serving support is best-effort
-        logging.getLogger(__name__).exception(
-            "EasyMagpie: /v1/audio/speech serving support could not be installed "
-            "(model + pipeline registration still succeeded)."
-        )
+    apply_serving_patches()
 
 
 def _register_pipeline() -> None:
     """Register the EasyMagpieTTS and standalone EasyMagpie LM pipelines."""
-    from easymagpie_vllm_omni.pipeline import EASYMAGPIE_LM_PIPELINE, EASYMAGPIE_PIPELINE
+    from easymagpie_vllm_omni.pipeline import (
+        EASYMAGPIE_CFG_ASYNC_PIPELINE,
+        EASYMAGPIE_CFG_PIPELINE,
+        EASYMAGPIE_LM_PIPELINE,
+        EASYMAGPIE_PIPELINE,
+    )
     from vllm_omni.config.pipeline_registry import register_pipeline
 
     register_pipeline(EASYMAGPIE_PIPELINE)
     register_pipeline(EASYMAGPIE_LM_PIPELINE)
+    register_pipeline(EASYMAGPIE_CFG_PIPELINE)
+    register_pipeline(EASYMAGPIE_CFG_ASYNC_PIPELINE)

@@ -25,7 +25,7 @@ from nemo.collections.asr.parts.context_biasing import BoostingTreeModelConfig, 
 from nemo.collections.asr.parts.submodules.ngram_lm import NGramGPULanguageModel
 from nemo.collections.asr.parts.utils import rnnt_utils
 from nemo.collections.asr.parts.utils.asr_confidence_utils import ConfidenceMethodConfig, ConfidenceMethodMixin
-from nemo.collections.common.parts.optional_cuda_graphs import WithOptionalCudaGraphs
+from nemo.collections.common.parts.optional_cuda_graphs import WithOptionalCudaGraphs, cuda_graph_setup_device
 from nemo.collections.common.tokenizers.tokenizer_spec import TokenizerSpec
 from nemo.core.classes import Typing, typecheck
 from nemo.core.neural_types import HypothesisType, LengthsType, LogprobsType, NeuralType
@@ -938,7 +938,8 @@ class GreedyBatchedCTCInfer(Typing, ConfidenceMethodMixin, WithOptionalCudaGraph
 
         # init or reinit graph
         if self.state is None or self.state.need_reinit(logits):
-            self._graph_reinitialize(logits=logits, logits_len=out_len)
+            with cuda_graph_setup_device(logits.device):
+                self._graph_reinitialize(logits=logits, logits_len=out_len)
 
         # copy decoder outputs and lenghts
         self.state.decoder_outputs[:current_batch_size, :current_max_time, ...].copy_(logits)

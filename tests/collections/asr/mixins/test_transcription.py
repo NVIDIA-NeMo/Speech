@@ -343,6 +343,44 @@ class TestTranscriptionMixin:
         assert outputs[0][1] == 2.0
         assert outputs[0][2] == 3.0
 
+    @pytest.mark.unit
+    @pytest.mark.parametrize('suffix', ['.json', '.jsonl'])
+    def test_transcribe_manifest_resolves_relative_audio_paths(self, dummy_model, tmp_path, monkeypatch, suffix):
+        data_dir = tmp_path / 'data'
+        (data_dir / 'audio').mkdir(parents=True)
+        relative_audio = data_dir / 'audio' / 'a.wav'
+        relative_audio.touch()
+        absolute_audio = tmp_path / 'b.wav'
+        absolute_audio.touch()
+        entries = [
+            {'audio_filepath': 'audio/a.wav', 'duration': 1.0, 'text': ''},
+            {'audio_filepath': str(absolute_audio), 'duration': 1.0, 'text': ''},
+            {'audio_filename': str(absolute_audio), 'duration': 1.0, 'text': ''},
+        ]
+        manifest_path = data_dir / f'manifest{suffix}'
+        manifest_path.write_text(''.join(json.dumps(entry) + '\n' for entry in entries))
+        # The current directory is not the manifest directory
+        monkeypatch.chdir(tmp_path)
+        recorded = _record_manifest_inputs(dummy_model.eval(), monkeypatch)
+
+        dummy_model.transcribe(str(manifest_path), batch_size=1)
+
+        assert [entry.get('audio_filepath') for entry in recorded] == [str(relative_audio), str(absolute_audio), None]
+        assert recorded[2]['audio_filename'] == str(absolute_audio)
+
+    @pytest.mark.unit
+    def test_transcribe_list_starting_with_manifest_name_is_not_read_as_manifest(
+        self, dummy_model, tmp_path, monkeypatch
+    ):
+        manifest_path = tmp_path / 'first.jsonl'
+        manifest_path.write_text(json.dumps({'audio_filepath': 'x.wav', 'duration': 1.0, 'text': ''}) + '\n')
+        recorded = _record_manifest_inputs(dummy_model.eval(), monkeypatch)
+
+        dummy_model.transcribe([str(manifest_path), '2.0'], batch_size=1)
+
+        # Only a single path is treated as a manifest; a longer list is a list of audio inputs
+        assert recorded == [str(manifest_path), '2.0']
+
     pytest.mark.with_downloads()
 
     @pytest.mark.with_downloads()
@@ -654,3 +692,17 @@ def _stateful_lhotse_dataloader(tmp_path):
         "use_stateful_dataloader": True,
     }
     return get_lhotse_dataloader_from_config(config, global_rank=0, world_size=1, dataset=CutDurations())
+
+
+def _record_manifest_inputs(model, monkeypatch):
+    """Record what transcribe() hands to _transcribe_input_manifest_processing."""
+    recorded = []
+    process_manifest = model._transcribe_input_manifest_processing
+
+    def record(audio_files, temp_dir, trcfg):
+        recorded.extend(audio_files)
+        # The dummy dataset reads numbers, not audio, so give it one placeholder per input
+        return process_manifest(['1.0'] * len(audio_files), temp_dir, trcfg)
+
+    monkeypatch.setattr(model, '_transcribe_input_manifest_processing', record)
+    return recorded

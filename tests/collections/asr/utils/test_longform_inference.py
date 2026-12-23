@@ -30,6 +30,7 @@ from nemo.collections.asr.parts.utils.longform_inference import (
     ChunkedAudioDataset,
     ChunkingConfig,
     collate_audio_chunks,
+    join_chunk_words,
     make_chunk_plan,
     select_chunk_frames,
     select_chunk_words,
@@ -92,6 +93,31 @@ def test_word_selection_keeps_real_repetitions_and_exact_start_times():
     assert words[1]['start'] == 29.5 and words[1]['end'] == 29.7
     assert words[2]['start'] == pytest.approx(30.2)
     assert first[1]['start'] == 29.5  # Inputs must not be changed.
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    'second',
+    [
+        # Timed late: 'sat' would be selected by both windows.
+        [('man', 1.4, 1.7), ('sat', 2.1, 2.3), ('on', 2.4, 2.5), ('a', 2.6, 2.7)],
+        # Timed early: 'on' would be selected by neither window.
+        [('man', 0.8, 1.2), ('sat', 1.3, 1.6), ('on', 1.7, 1.9), ('a', 2.0, 2.1)],
+    ],
+)
+def test_joined_words_keep_each_word_once_when_windows_time_it_differently(second):
+    plan = make_chunk_plan(600, 10, ChunkingConfig(chunk_size=30, context_size=2))
+    first = [{'word': 'man', 'start': 29.0, 'end': 29.4}, {'word': 'sat', 'start': 29.6, 'end': 29.8}]
+    first.append({'word': 'on', 'start': 30.0, 'end': 30.2})
+    second = [{'word': w, 'start': start, 'end': end} for w, start, end in second]
+    owned = select_chunk_words(first, plan[0], 10) + select_chunk_words(second, plan[1], 10)
+    assert [w['word'] for w in owned] != ['man', 'sat', 'on', 'a']
+    words = join_chunk_words([first, second], plan, 10)
+    assert [w['word'] for w in words] == ['man', 'sat', 'on', 'a']
+    assert [w['start'] for w in words] == pytest.approx([29.0, 29.6, 28 + second[2]['start'], 28 + second[3]['start']])
+    # Without words in common, each window selects its words by their own midpoints.
+    alone = join_chunk_words([first[:2], second[2:]], plan, 10)
+    assert alone == select_chunk_words(first[:2], plan[0], 10) + select_chunk_words(second[2:], plan[1], 10)
 
 
 @pytest.mark.unit

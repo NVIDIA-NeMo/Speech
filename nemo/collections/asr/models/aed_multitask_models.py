@@ -45,7 +45,7 @@ from nemo.collections.asr.parts.submodules.token_classifier import TokenClassifi
 from nemo.collections.asr.parts.utils.chunking_utils import merge_all_hypotheses, merge_parallel_chunks
 from nemo.collections.asr.parts.utils.longform_inference import (
     ChunkingConfig,
-    select_chunk_words,
+    join_chunk_words,
     stitch_chunk_words,
     transfer_word_times,
     words_to_hypothesis,
@@ -976,7 +976,7 @@ class EncDecMultiTaskModel(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRModu
             words = hyp.text.split()
             if timed is not None:
                 duration = (chunk.read_end - chunk.read_start) / sample_rate
-                words = select_chunk_words(transfer_word_times(words, timed[i], duration), chunk, sample_rate)
+                words = transfer_word_times(words, timed[i], duration)
             parts.append((words, target_lang))
         return parts
 
@@ -996,7 +996,7 @@ class EncDecMultiTaskModel(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRModu
             stitched = stitch_chunk_words([selected for selected, _ in parts], chunks, int(self.cfg.sample_rate))
             words = [{'word': word} for word in stitched]
         else:
-            words = [word for selected, _ in parts for word in selected]
+            words = join_chunk_words([timed for timed, _ in parts], chunks, int(self.cfg.sample_rate))
         text_to_ids = self.tokenizer.text_to_ids
         if isinstance(self.tokenizer, tokenizers.AggregateTokenizer):
             language = parts[0][1]

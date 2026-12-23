@@ -15,6 +15,7 @@
 import inspect
 import os
 from contextlib import contextmanager
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -403,6 +404,42 @@ def test_salm_automodel_notifies_garbage_collection_after_optimizer_step(monkeyp
     )
     model.optimizer_step(0, 0, object())
     assert calls == ["optimizer", "gc"]
+
+
+@pytest.fixture
+def fsdp_clipping_setup(monkeypatch):
+    monkeypatch.setattr("nemo.collections.speechlm2.models.salm_automodel.AutoTokenizer", Mock())
+    model = SALMAutomodel({"pretrained_llm": "unused", "audio_locator_tag": "<|audio|>"})
+    model._use_fsdp = True
+    model.llm = torch.nn.Linear(1, 1, device="cpu")
+    optimizer = torch.optim.SGD([{"params": [model.llm.weight]}, {"params": [model.llm.bias]}], lr=0.1)
+    return model, optimizer
+
+
+@pytest.mark.parametrize("bad_grad", [float("nan"), float("inf")])
+def test_fsdp_gradient_clipping_rejects_nonfinite_norm_before_modifying_gradients(fsdp_clipping_setup, bad_grad):
+    model, optimizer = fsdp_clipping_setup
+    weight, bias = model.llm.weight, model.llm.bias
+    weight.grad = torch.full_like(weight, 3.0)
+    bias.grad = torch.full_like(bias, bad_grad)
+
+    with pytest.raises(RuntimeError, match="non-finite"):
+        model.configure_gradient_clipping(optimizer, gradient_clip_val=1.0)
+
+    torch.testing.assert_close(weight.grad, torch.full_like(weight, 3.0))
+    torch.testing.assert_close(bias.grad, torch.full_like(bias, bad_grad), equal_nan=True)
+
+
+def test_fsdp_gradient_clipping_uses_global_norm_across_parameter_groups(fsdp_clipping_setup):
+    model, optimizer = fsdp_clipping_setup
+    weight, bias = model.llm.weight, model.llm.bias
+    weight.grad = torch.full_like(weight, 3.0)
+    bias.grad = torch.full_like(bias, 4.0)
+
+    model.configure_gradient_clipping(optimizer, gradient_clip_val=1.0)
+
+    torch.testing.assert_close(weight.grad, torch.full_like(weight, 0.6))
+    torch.testing.assert_close(bias.grad, torch.full_like(bias, 0.8))
 
 
 @pytest.mark.gpu

@@ -344,6 +344,8 @@ class BatchedBeamCTCComputer(WithOptionalCudaGraphs, ConfidenceMethodMixin):
                     )
                     fusion_states_candidates_list[fusion_idx] = fusion_states_candidates
 
+            log_probs = _keep_finished_hyps(log_probs, active_mask, batched_beam_hyps.scores, self._blank_index)
+
             # step 2.3: getting `beam_size` best candidates
             next_scores, next_candidates_indices = torch.topk(
                 log_probs.view(curr_batch_size, -1), k=self.beam_size, largest=True, sorted=True
@@ -677,6 +679,10 @@ class BatchedBeamCTCComputer(WithOptionalCudaGraphs, ConfidenceMethodMixin):
                     fusion_states_candidates.view(self.state.batch_size, self.beam_size, -1)
                 )
 
+        log_probs = _keep_finished_hyps(
+            log_probs, self.state.active_mask, self.state.batched_hyps.scores, self._blank_index
+        )
+
         # step 2.3: getting `beam_size` best candidates
         next_scores, next_candidates_indices = torch.topk(
             log_probs.view(self.state.batch_size, -1), k=self.beam_size, largest=True, sorted=True
@@ -757,3 +763,23 @@ class BatchedBeamCTCComputer(WithOptionalCudaGraphs, ConfidenceMethodMixin):
             return self.batched_beam_search_cuda_graphs(decoder_outputs=x, decoder_output_lengths=out_len)
 
         return self.batched_beam_search_torch(decoder_outputs=x, decoder_output_lengths=out_len)
+
+
+def _keep_finished_hyps(
+    log_probs: torch.Tensor, active_mask: torch.Tensor, scores: torch.Tensor, blank_index: int
+) -> torch.Tensor:
+    """
+    Keeps the hypotheses of finished utterances unchanged by frames past their length.
+
+    Each finished hypothesis keeps exactly one candidate with its current score, so padding frames neither change
+    scores nor duplicate or drop hypotheses.
+
+    Args:
+        log_probs: candidate scores of shape [B, beam, V].
+        active_mask: mask of utterances that are still decoded, broadcastable to [B, beam].
+        scores: current hypotheses scores of shape [B, beam].
+        blank_index: index of the candidate that keeps the hypothesis.
+    """
+    log_probs = torch.where(active_mask.unsqueeze(-1), log_probs, INACTIVE_SCORE)
+    log_probs[..., blank_index] = torch.where(active_mask, log_probs[..., blank_index], scores)
+    return log_probs

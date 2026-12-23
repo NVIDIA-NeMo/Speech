@@ -47,6 +47,7 @@ from nemo.collections.asr.parts.packed_sequence import (
     PackedCapacity,
     PackedEncoderActivations,
     _new_packed_encoder_activations,
+    utterance_of_rows,
 )
 from nemo.collections.asr.parts.preprocessing.perturb import AudioAugmentor
 from nemo.collections.asr.parts.preprocessing.segment import AudioSegment
@@ -598,7 +599,7 @@ class FilterbankFeatures(nn.Module):
         block_offsets = torch.cat([seq_len.new_zeros(1), block_lengths.cumsum(0)])
 
         sample_indices = torch.arange(x.numel(), device=x.device)
-        sample_sequence_ids = torch.bucketize(sample_indices, cu_seqlens[1:], right=True)
+        sample_sequence_ids = utterance_of_rows(sample_indices, cu_seqlens)
         guarded_positions = sample_indices - cu_seqlens[sample_sequence_ids]
         guarded_positions += block_offsets[sample_sequence_ids] + pad_left
         if dump_sample is not None:
@@ -629,7 +630,7 @@ class FilterbankFeatures(nn.Module):
 
         frame_cu_seqlens = torch.cat([feature_lengths.new_zeros(1), feature_lengths.cumsum(0)])
         frame_indices = torch.arange(total_frames, device=x.device)
-        frame_sequence_ids = torch.bucketize(frame_indices, frame_cu_seqlens[1:], right=True)
+        frame_sequence_ids = utterance_of_rows(frame_indices, frame_cu_seqlens)
         local_frames = frame_indices - frame_cu_seqlens[frame_sequence_ids]
         global_frames = torch.div(block_offsets[frame_sequence_ids], self.hop_length, rounding_mode="floor")
         global_frames = global_frames + local_frames

@@ -27,6 +27,7 @@ from nemo.collections.asr.parts.packed_sequence import (
     PackedSlotLayout,
     lengths_to_cu_seqlens,
     packed_slot_layout,
+    utterance_of_rows,
     zero_slack_rows,
 )
 from nemo.collections.asr.parts.submodules.causal_convs import CausalConv1D, CausalConv2D
@@ -142,7 +143,7 @@ class FeatureStacking(nn.Module):
             slots.masked_fill_(local_slots.unsqueeze(1) >= packed.padded_length, 0.0)
         if packed.total_tokens:
             token_indices = torch.arange(packed.total_tokens, device=packed.data.device)
-            sequence_ids = torch.bucketize(token_indices, packed.cu_seqlens[1:], right=True)
+            sequence_ids = utterance_of_rows(token_indices, packed.cu_seqlens)
             local_positions = token_indices - packed.cu_seqlens[sequence_ids]
             slot_positions = output_cu_seqlens[sequence_ids].to(torch.int64) * self.subsampling_factor
             slots[slot_positions + local_positions] = data
@@ -968,7 +969,7 @@ class ConvSubsampling(torch.nn.Module):
     def _packed_stage_mask(x: torch.Tensor, slot_offsets: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
         """One for the slots inside an utterance's valid frames at this stage, zero elsewhere; shape (1, 1, S, 1)."""
         positions = torch.arange(x.shape[2], device=x.device)
-        sequence_ids = torch.bucketize(positions, slot_offsets[1:], right=True)
+        sequence_ids = utterance_of_rows(positions, slot_offsets)
         valid = positions - slot_offsets[sequence_ids] < lengths[sequence_ids]
         return valid.to(x.dtype).view(1, 1, -1, 1)
 

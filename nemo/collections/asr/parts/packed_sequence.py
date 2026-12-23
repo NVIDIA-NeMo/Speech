@@ -36,6 +36,7 @@ __all__ = [
     "split_packed_data",
     "split_encoder_output",
     "unpack_encoder_output",
+    "utterance_of_rows",
     "zero_slack_rows",
 ]
 
@@ -409,13 +410,24 @@ def split_encoder_output(packed: PackedEncoderActivations) -> tuple[Tensor, ...]
     return tuple(packed.data[offsets[i] : offsets[i + 1]] for i in range(packed.batch_size))
 
 
+def utterance_of_rows(rows: Tensor, cu_seqlens: Tensor) -> Tensor:
+    """The utterance of every row index in ``rows``, for boundaries ``cu_seqlens`` that start at zero.
+
+    A row at or after the last boundary gets the number of utterances.
+    """
+
+    # the whole boundaries minus one for the leading zero, not cu_seqlens[1:]:
+    # Inductor of PyTorch 2.12 cannot lower bucketize on a slice of a computed tensor
+    return torch.bucketize(rows, cu_seqlens, right=True) - 1
+
+
 def packed_sequence_ids(packed: PackedEncoderActivations) -> Tensor:
     """Return the utterance index of every packed token."""
 
     if packed.total_tokens == 0:
         return packed.lengths.new_empty((0,))
     token_indices = torch.arange(packed.total_tokens, device=packed.data.device, dtype=torch.int64)
-    return torch.bucketize(token_indices, packed.cu_seqlens[1:], right=True)
+    return utterance_of_rows(token_indices, packed.cu_seqlens)
 
 
 def packed_row_utterances(packed: PackedEncoderActivations) -> tuple[Tensor, Tensor | None]:

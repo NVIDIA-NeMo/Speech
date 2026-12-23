@@ -249,7 +249,7 @@ def _autograd_backward_of_backward(ctx, d_summed: Tensor):
     so this is the change of the stage's output when the filter and the bias change by ``d_summed``:
     the convolution of the input with ``d_summed`` as filter and bias,
     at the columns that won the pools and where the ReLU passes.
-    The filter and the bias themselves get no gradient here, as from the PyTorch layers:
+    The filter and the bias themselves get a zero gradient here, as from the PyTorch layers:
     a small change of them moves no winner and no ReLU.
     The full-size convolution output is computed and stored.
     """
@@ -266,7 +266,9 @@ def _autograd_backward_of_backward(ctx, d_summed: Tensor):
         change = change.flatten(2).gather(2, winners.flatten(2)).view_as(values)
         # a NaN passes, as in the gradient kernel
         change = torch.where(values <= 0, 0.0, change)
-    return None, None, None, change[0].permute(1, 2, 0).to(x.dtype), None, None, None, None
+    d_d_out = change[0].permute(1, 2, 0).to(x.dtype)
+    # zeros, not None: a gradient that reaches the filter and the bias on this way alone is zero, not undefined
+    return None, torch.zeros_like(weight), torch.zeros_like(bias), d_d_out, None, None, None, None
 
 
 torch.library.register_autograd(

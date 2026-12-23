@@ -107,18 +107,19 @@ class CTCLoss(nn.CTCLoss, Serialization, Typing):
             )
         bounded = log_probs.bounded
         kernel = log_probs.data.is_cuda and TRITON_AVAILABLE and log_probs.data.dtype in PACKED_CTC_LOSS_DTYPES
-        if not kernel and not bounded:
+        if not kernel:
             # at least one frame column: the padded kernel refuses log probabilities without frames
             padded = unpack_encoder_output(log_probs, total_length=max(1, log_probs.max_seqlen))
             if not log_probs.total_tokens:
                 # no frame carries the graph into the padded tensor; the empty sum does, so that backward runs
                 padded = padded + log_probs.data.sum()
-            return self.forward(
-                log_probs=padded,
-                targets=targets,
-                input_lengths=log_probs.lengths,
-                target_lengths=target_lengths,
-            )
+            if not bounded:
+                return self.forward(
+                    log_probs=padded,
+                    targets=targets,
+                    input_lengths=log_probs.lengths,
+                    target_lengths=target_lengths,
+                )
         # the kernel reads the targets and their lengths on the device of the log probabilities,
         # and the reductions below divide by the lengths, so both move there
         targets = targets.to(device=log_probs.data.device, dtype=torch.long)
@@ -138,7 +139,7 @@ class CTCLoss(nn.CTCLoss, Serialization, Typing):
             # a bounded batch without the packed kernel: one loss per utterance from the padded kernel,
             # which copies the lengths to the CPU
             losses = nn.functional.ctc_loss(
-                unpack_encoder_output(log_probs).transpose(0, 1),
+                padded.transpose(0, 1),
                 targets,
                 log_probs.lengths,
                 target_lengths,

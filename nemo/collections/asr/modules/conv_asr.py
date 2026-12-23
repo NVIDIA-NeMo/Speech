@@ -22,7 +22,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from omegaconf import MISSING, DictConfig, ListConfig, OmegaConf
 
-from nemo.collections.asr.parts.packed_sequence import PackedEncoderActivations
+from nemo.collections.asr.parts.packed_sequence import PackedEncoderActivations, zero_slack_rows
 from nemo.collections.asr.parts.submodules.jasper import (
     JasperBlock,
     MaskedConv1d,
@@ -498,6 +498,9 @@ class ConvASRDecoder(NeuralModule, Exportable, adapter_mixins.AdapterModuleMixin
                 f"Packed encoder_output must have feature width {self._feat_in}, got {encoder_output.data.shape[-1]}."
             )
         data = encoder_output.data
+        if encoder_output.bounded:
+            # the rows after the valid tokens may hold anything: as zeros they reach no parameter gradient
+            data = zero_slack_rows(data, encoder_output.cu_seqlens)
         if self.is_adapter_available():
             for name in self.get_enabled_adapters():
                 adapter = self.adapter_layer[name]

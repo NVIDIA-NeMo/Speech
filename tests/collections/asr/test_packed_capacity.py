@@ -634,15 +634,21 @@ class TestPackedCapacityMode:
     def test_ctc_counts_the_utterances_in_use(self, reduction):
         _check_ctc_counts_the_utterances_in_use(reduction, "cpu", torch.float64)
 
+    @pytest.mark.parametrize("rows, bound", [(6, 8), (6, 0), (0, 0)])
     @pytest.mark.parametrize("reduction", ["none", "sum", "mean", "mean_batch"])
-    def test_ctc_without_utterances(self, reduction):
-        """Zero on the padded kernel (mean_volume divides by no labels, as without bounds)."""
+    def test_ctc_without_utterances(self, reduction, rows, bound):
+        """Zero on the padded kernel, also for a capacity without a frame, and backward runs.
+
+        (mean_volume divides by no labels, as without bounds.)
+        """
         lengths = torch.zeros(3, dtype=torch.int64)
-        log_probs = torch.zeros(6, 5, dtype=torch.float64, requires_grad=True)
-        bounded = PackedEncoderActivations(log_probs, lengths, lengths_to_cu_seqlens(lengths), 8, bounded=True)
+        log_probs = torch.zeros(rows, 5, dtype=torch.float64, requires_grad=True)
+        bounded = PackedEncoderActivations(log_probs, lengths, lengths_to_cu_seqlens(lengths), bound, bounded=True)
         loss = CTCLoss(num_classes=4, reduction=reduction, zero_infinity=True)
         result = loss.forward_packed(bounded, torch.zeros((3, 2), dtype=torch.long), lengths)
         assert result.abs().sum() == 0
+        result.sum().backward()
+        assert log_probs.grad.abs().sum() == 0
 
     @pytest.mark.parametrize("momentum", [0.1, None])
     @pytest.mark.parametrize("case", ["single_frame", "empty"])
@@ -734,6 +740,37 @@ class TestPackedCapacityConsumers:
         torch.testing.assert_close(capture.data[:valid], dyn_capture.data, atol=1e-5, rtol=1e-4)
         torch.testing.assert_close(log_probs.data[:valid], dyn_log_probs.data, atol=1e-5, rtol=1e-4)
         torch.testing.assert_close(value, dyn_value, atol=1e-5, rtol=1e-4)
+
+    @pytest.mark.parametrize("fill", [float("nan"), float("inf")])
+    def test_ctc_head_with_non_finite_slack(self, fill):
+        """Slack rows of NaN or Inf reach neither the loss nor the gradients of the CTC head."""
+        generator = torch.Generator().manual_seed(9)
+        states = torch.randn(8, 16, generator=generator, dtype=torch.float64)
+        lengths = torch.tensor([5, 3])
+        dynamic = PackedEncoderActivations(states, lengths, lengths_to_cu_seqlens(lengths), max_seqlen=5)
+        slot_lengths = torch.tensor([5, 3, 0])
+        bounded = PackedEncoderActivations(
+            torch.cat([states, torch.full((4, 16), fill, dtype=torch.float64)]),
+            slot_lengths,
+            lengths_to_cu_seqlens(slot_lengths),
+            max_seqlen=6,
+            bounded=True,
+        )
+        targets = torch.tensor([[1, 2], [3, 0], [0, 0]])
+        target_lengths = torch.tensor([2, 1, 0])
+        head = ConvASRDecoder(feat_in=16, num_classes=4).double()
+        loss = CTCLoss(num_classes=4, reduction="mean_batch", zero_infinity=True)
+        results = []
+        for features, slots in ((dynamic, 2), (bounded, 3)):
+            head.zero_grad()
+            value = loss.forward_packed(head.forward_packed(features), targets[:slots], target_lengths[:slots])
+            value.backward()
+            results.append((value.detach(), [parameter.grad.clone() for parameter in head.parameters()]))
+        (dyn_value, dyn_grads), (value, grads) = results
+        torch.testing.assert_close(value, dyn_value)
+        assert any(grad.abs().sum() > 0 for grad in dyn_grads)
+        for grad, dyn_grad in zip(grads, dyn_grads):
+            torch.testing.assert_close(grad, dyn_grad)
 
     def test_broadcast_dropout_refuses_a_bounded_context(self):
         context = PackedAttentionContext.from_lengths(torch.tensor([3, 2]), total_capacity=8, max_seqlen=4)

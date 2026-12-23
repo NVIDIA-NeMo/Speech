@@ -39,7 +39,7 @@ from nemo.core.utils.optional_libs import TRITON_AVAILABLE
 from tests.collections.asr.turbo_transducer.utils import (
     assert_close_to_reference,
     assert_pruned_outputs_close_to_reference,
-    gather_pruning_ranges,
+    backward_for_dense_reference,
     make_joint_inputs,
     random_grads_like,
     random_pruning_range_starts,
@@ -123,13 +123,13 @@ def test_triton_autotuning(
     monkeypatch.setenv("TRITON_CACHE_DIR", str(triton_cache_dir))
     forward_kernel, backward_kernel = _get_triton_kernels(production_kernel_configs, with_consistency, backward_mode)
     assert len(forward_kernel.configs) > 1 and len(backward_kernel.configs) > 1
-    num_tuned_backward_keys = len(backward_kernel.cache)
+    monkeypatch.setattr(backward_kernel, "cache", {})
     for step in range(2):
         _run_and_compare_with_reference(
             with_consistency, backward_mode, pruning_range_size, pruned_lattice=pruned_lattice, seed=step
         )
-        # backward kernel was autotuned by the first call for the new key (dims, precision, pruning range)
-        assert len(backward_kernel.cache) == num_tuned_backward_keys + 1
+        # The second batch reuses the first batch's packed-row configuration.
+        assert len(backward_kernel.cache) == 1
 
 
 @requires_triton
@@ -215,22 +215,21 @@ def _run_and_compare_with_reference(
     )
     leaves, reference_leaves = inputs.leaves(), inputs.leaves(torch.float64)
     joint_function = rnnt_joint_fused_vocab_with_consistency if with_consistency else rnnt_joint_fused_vocab
-    tensor_kwargs = inputs.kernel_kwargs(leaves)
     reference_kwargs = dict(
         weight_matmul_dtype=torch.bfloat16, consistency_symmetrical=True if with_consistency else None
     )
     if pruned_lattice:
         range_starts = random_pruning_range_starts(inputs, pruning_range_size, paired=with_consistency)
-        tensor_kwargs["joint_hidden"] = gather_pruning_ranges(leaves[0], range_starts, pruning_range_size)
-        kernel_kwargs["pruning_range_starts"] = range_starts
+        layout = inputs.packed_layout(range_starts, width=pruning_range_size)
         expected_outputs, _ = reference_pruned_lattice_outputs(
             inputs, reference_leaves, range_starts, pruning_range_size, **reference_kwargs
         )
         assert_outputs_close = assert_pruned_outputs_close_to_reference
     else:
-        kernel_kwargs["backward_pruning_range_size"] = pruning_range_size
+        layout = inputs.packed_layout(backward_width=pruning_range_size)
         expected_outputs = reference_outputs(inputs, reference_leaves, **reference_kwargs)
         assert_outputs_close = assert_close_to_reference
+    tensor_kwargs = inputs.kernel_kwargs(leaves, layout)
     with torch.autocast("cuda", dtype=torch.bfloat16):
         outputs = list(joint_function(**tensor_kwargs, backward_mode=backward_mode, **kernel_kwargs))
     assert_outputs_close(outputs, expected_outputs, TOLERANCES[0], OUTPUT_NAMES[: len(outputs)])
@@ -248,7 +247,7 @@ def _run_and_compare_with_reference(
         )
         masks = [mask, mask, mask[: mask.shape[0] // 2]]
         reference_grads = [grad * grad_mask for grad, grad_mask in zip(reference_grads, masks)]
-    torch.autograd.backward(outputs, grads)
+    backward_for_dense_reference(outputs, grads, tensor_kwargs["joint_hidden"], *leaves[1:])
     torch.autograd.backward(expected_outputs, reference_grads)
     assert_close_to_reference(
         [leaf.grad for leaf in leaves], [leaf.grad for leaf in reference_leaves], TOLERANCES[1:], GRAD_NAMES

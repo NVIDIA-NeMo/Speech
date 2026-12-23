@@ -69,7 +69,7 @@ class _FitModule(LightningModule):
 
     def __init__(self, keys):
         super().__init__()
-        self.linear = torch.nn.Linear(3, 3)
+        self.linear = nn.Linear(3, 3)
         self.keys = keys
         self.calls = 0
 
@@ -198,10 +198,7 @@ class TestCUDAGraphCallbackPatches:
             (LightningModule, "_LightningModule__to_tensor"),
         ):
             monkeypatch.setattr(owner, name, getattr(owner, name))
-        with monkeypatch.context() as patch:
-            # an earlier test of the session may have left a process group, which the constructor refuses
-            patch.setattr(torch.distributed, "is_initialized", lambda: False)
-            callback = CUDAGraphCallback(capture_iteration=12)
+        callback = CUDAGraphCallback(capture_iteration=12)
         for keys in (("loss",), ("loss", "twice")):
             module = _FitModule(keys)
             trainer = Trainer(

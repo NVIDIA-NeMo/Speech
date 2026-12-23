@@ -1726,7 +1726,17 @@ class TestConformerLayerAutocastResidual:
 
     @staticmethod
     def _encoders(**overrides):
-        """The same small encoder twice, with the float32 stream and with the option, in training mode."""
+        """The same small encoder twice, with the float32 stream and with the option, in training mode.
+
+        The subsampling stays on PyTorch, since the option does not reach it:
+        its fused kernels compile for every dtype on first use.
+        """
+        overrides.setdefault(
+            "pre_encode",
+            functools.partial(
+                ConvSubsampling, subsampling="dw_striding", subsampling_factor=4, conv_channels=4, use_triton=False
+            ),
+        )
         torch.manual_seed(0)
         reference = _composed_encoder(dropout=0.0, **overrides).train()
         encoder = _composed_encoder(dropout=0.0, autocast_residual=True, **overrides).train()
@@ -1829,7 +1839,7 @@ class TestConformerLayerAutocastResidual:
     @pytest.mark.unit
     @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.run_only_on('GPU'))])
     def test_packed_matches_padded_in_eval(self, device):
-        # in evaluation the batch norms use their stored statistics, so the packed forward is the padded one;
+        # evaluation mode, so the batch norms of both forwards use the same stored statistics;
         # CUDA autocast is where the option changes the computation, CPU autocast keeps the stream's dtype anyway
         torch.manual_seed(9)
         padded_encoder = _packed_encoder(d_model=32, n_heads=2, autocast_residual=True).to(device).eval()
@@ -1927,8 +1937,8 @@ class TestConformerLayerAutocastResidual:
         self._readout_loss(expected * valid).backward()
         self._readout_loss(out.float() * valid).backward()
         self._assert_gradients_close(encoder, reference, tolerance=0.1)
-        # in training mode the packed form's batch norms see the valid frames only, so its values are checked
-        # for finiteness here and against the padded form in evaluation by test_packed_matches_padded_in_eval
+        # the packed form is checked for finiteness here;
+        # test_packed_matches_padded_in_eval compares its values with the padded form
         assert torch.isfinite(packed).all()
         self._readout_loss(packed).backward()
         assert all(torch.isfinite(p.grad).all() for p in encoder.parameters())
@@ -1955,6 +1965,8 @@ class TestConformerLayerAutocastResidual:
             dropout=0.0,
             dropout_pre_encoder=0.0,
             dropout_emb=0.0,
+            # the packed depthwise kernels compile for every kernel size and dtype; this is _composed_encoder's size
+            conv=functools.partial(ConformerConvolution, kernel_size=4),
         )
         encoders = []
         for autocast_residual in (False, True):

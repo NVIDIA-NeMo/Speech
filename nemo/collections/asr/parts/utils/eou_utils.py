@@ -133,6 +133,9 @@ def evaluate_eou(
 
         while r_idx < len(reference) and reference[r_idx]["end_time"] < p_start:
             # Current reference ends before the current predicted utterance starts, find the next reference
+            if r_idx not in earlycut_ids:
+                false_negatives += 1
+                missing += 1
             r_idx += 1
 
         if r_idx >= len(reference):
@@ -256,9 +259,7 @@ def get_percentiles(values: List[float], percentiles: List[float], tag: str = ""
     Returns:
         metrics: Dict of percentiles
     """
-    if len(values) == 0:
-        return [0.0] * len(percentiles)
-    results = np.percentile(values, percentiles).tolist()
+    results = [0.0] * len(percentiles) if len(values) == 0 else np.percentile(values, percentiles).tolist()
     metrics = {}
     if tag:
         tag += "_"

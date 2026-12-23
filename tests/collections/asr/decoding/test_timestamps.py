@@ -322,3 +322,41 @@ class BaseTimestampsTest:
         )
 
         assert segment_offsets == self.segment_offsets_expected_output_gap
+
+
+def _timed_words(*words):
+    return [{'word': word, 'start_offset': start, 'end_offset': end} for word, start, end in words]
+
+
+def test_segment_offsets_gap_keeps_delimiter_splits():
+    word_offsets = _timed_words(('i', 0, 2), ('agree.', 3, 5), ('thanks', 6, 8), ('a', 30, 32), ('lot', 33, 35))
+
+    segment_offsets = get_segment_offsets(
+        word_offsets=word_offsets,
+        segment_delimiter_tokens=['.', '!', '?'],
+        supported_punctuation={'.', '!', '?'},
+        segment_gap_threshold=10,
+    )
+
+    assert segment_offsets == [
+        {'segment': 'i agree.', 'start_offset': 0, 'end_offset': 5},
+        {'segment': 'thanks', 'start_offset': 6, 'end_offset': 8},
+        {'segment': 'a lot', 'start_offset': 30, 'end_offset': 35},
+    ]
+
+
+def test_segment_offsets_gap_before_delimiter_word():
+    word_offsets = _timed_words(('hello', 0, 2), ('there.', 20, 22), ('bye', 23, 25))
+
+    segment_offsets = get_segment_offsets(
+        word_offsets=word_offsets,
+        segment_delimiter_tokens=['.', '!', '?'],
+        supported_punctuation={'.', '!', '?'},
+        segment_gap_threshold=10,
+    )
+
+    assert segment_offsets == [
+        {'segment': 'hello', 'start_offset': 0, 'end_offset': 2},
+        {'segment': 'there.', 'start_offset': 20, 'end_offset': 22},
+        {'segment': 'bye', 'start_offset': 23, 'end_offset': 25},
+    ]

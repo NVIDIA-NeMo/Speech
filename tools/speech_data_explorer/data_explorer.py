@@ -2672,69 +2672,27 @@ if comparison_mode:
 
 
 @app.callback(
-    Output('_diff', 'srcDoc'),
-    [
-        Input('datatable', 'selected_rows'),
-        Input('datatable', 'data'),
-    ],
-)
-def show_diff(
-    idx,
-    data,
-):
-    if len(idx) == 0:
-        raise PreventUpdate
-    orig_words = data[idx[0]]['text']
-    orig_words = '\n'.join(orig_words.split()) + '\n'
-
-    pred_words = data[idx[0]][fld_nm]
-    pred_words = '\n'.join(pred_words.split()) + '\n'
-
-    diff = diff_match_patch.diff_match_patch()
-    diff.Diff_Timeout = 0
-    orig_enc, pred_enc, enc = diff.diff_linesToChars(orig_words, pred_words)
-    diffs = diff.diff_main(orig_enc, pred_enc, False)
-    diff.diff_charsToLines(diffs, enc)
-    diffs_post = []
-    for d in diffs:
-        diffs_post.append((d[0], d[1].replace('\n', ' ')))
-
-    diff_html = diff.diff_prettyHtml(diffs_post)
-
-    return diff_html
-
-
-@app.callback(
     Output('__diff', 'srcDoc'),
-    [
-        Input('datatable-advanced-filtering-2', 'selected_rows'),
-        Input('datatable-advanced-filtering-2', 'data'),
-    ],
+    [Input('datatable-advanced-filtering-2', 'selected_rows'), Input('datatable-advanced-filtering-2', 'data')],
 )
-def show_diff(
-    idx,
-    data,
-):
-    if len(idx) == 0:
+@app.callback(Output('_diff', 'srcDoc'), [Input('datatable', 'selected_rows'), Input('datatable', 'data')])
+def show_diff(idx, data):
+    if not idx:
         raise PreventUpdate
-    orig_words = data[idx[0]]['text']
-    orig_words = '\n'.join(orig_words.split()) + '\n'
+    row = data[idx[0]]
+    reference, prediction = row['text'], row[fld_nm]
+    max_transcript_chars = 20_000
+    if max(len(reference), len(prediction)) > max_transcript_chars:
+        return '<p>Transcript is too long to display a diff.</p>'
 
-    pred_words = data[idx[0]][fld_nm]
-    pred_words = '\n'.join(pred_words.split()) + '\n'
-
+    reference_words = '\n'.join(reference.split()) + '\n'
+    prediction_words = '\n'.join(prediction.split()) + '\n'
     diff = diff_match_patch.diff_match_patch()
-    diff.Diff_Timeout = 0
-    orig_enc, pred_enc, enc = diff.diff_linesToChars(orig_words, pred_words)
-    diffs = diff.diff_main(orig_enc, pred_enc, False)
-    diff.diff_charsToLines(diffs, enc)
-    diffs_post = []
-    for d in diffs:
-        diffs_post.append((d[0], d[1].replace('\n', ' ')))
-
-    diff_html = diff.diff_prettyHtml(diffs_post)
-
-    return diff_html
+    diff.Diff_Timeout = 1.0
+    reference_encoded, prediction_encoded, words = diff.diff_linesToChars(reference_words, prediction_words)
+    edits = diff.diff_main(reference_encoded, prediction_encoded, False)
+    diff.diff_charsToLines(edits, words)
+    return diff.diff_prettyHtml([(operation, text.replace('\n', ' ')) for operation, text in edits])
 
 
 @app.callback(Output('signal-graph', 'figure'), [Input('datatable', 'selected_rows'), Input('datatable', 'data')])

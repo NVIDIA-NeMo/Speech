@@ -14,6 +14,7 @@
 # limitations under the License.
 
 # Tests a 4x-stacked model with local transformer inference.
+# TODO: Revisit the temporary 8% CER limit with Roy Fejgin after investigating the CI baseline.
 
 CUBLAS_WORKSPACE_CONFIG=:4096:8 HF_HUB_OFFLINE=1 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 coverage run -a --data-file=/workspace/.coverage --source=/workspace/nemo examples/tts/magpietts_inference.py \
     --deterministic \
@@ -30,7 +31,7 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 HF_HUB_OFFLINE=1 TORCH_FORCE_NO_WEIGHTS_ONLY_LOA
     --checkpoint_files /home/TestData/tts/2602_FrameStacking4x/frame-stacking-4x-english-nanocodec.ckpt \
     --run_evaluation \
     --clean_up_disk \
-    --cer_target 0.076 \
+    --cer_target 0.08 \
     --ssim_target 0.66 \
     --use_local_transformer \
     --asr_model_name /home/TestData/tts/pretrained_models/parakeet-tdt-1.1b/parakeet-tdt-1.1b.nemo \

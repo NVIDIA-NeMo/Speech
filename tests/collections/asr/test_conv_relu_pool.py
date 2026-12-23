@@ -321,15 +321,17 @@ class TestConvReluPool:
             torch.testing.assert_close(got.double(), want, rtol=1e-3, atol=1e-3 * float(want.abs().max()))
 
     @pytest.mark.unit
-    def test_second_derivative_of_a_linear_loss_is_zero(self):
+    def test_higher_derivatives_of_a_linear_loss_are_zero(self):
         """The output gradient does not depend on the filter and the bias: zeros, as from the PyTorch layers."""
 
-        def second(function, x, weight, bias):
+        def derivatives(function, x, weight, bias):
             first = torch.autograd.grad(function(x, weight, bias, **PAIRS).sum(), (weight, bias), create_graph=True)
-            return torch.autograd.grad(sum(gradient.sum() for gradient in first), (weight, bias))
+            second = torch.autograd.grad(sum(g.sum() for g in first), (weight, bias), create_graph=True)
+            third = torch.autograd.grad(sum(g.sum() for g in second), (weight, bias))
+            return *second, *third
 
         inputs = _inputs(33, 17, 5)
-        for got, want in zip(second(conv_relu_pool, *inputs), second(_reference, *inputs)):
+        for got, want in zip(derivatives(conv_relu_pool, *inputs), derivatives(_reference, *inputs)):
             assert got.shape == want.shape and not got.any() and not want.any()
 
     @pytest.mark.unit

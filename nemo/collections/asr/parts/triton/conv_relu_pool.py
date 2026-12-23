@@ -267,8 +267,10 @@ def _autograd_backward_of_backward(ctx, d_summed: Tensor):
         # a NaN passes, as in the gradient kernel
         change = torch.where(values <= 0, 0.0, change)
     d_d_out = change[0].permute(1, 2, 0).to(x.dtype)
-    # zeros, not None: a gradient that reaches the filter and the bias on this way alone is zero, not undefined
-    return None, torch.zeros_like(weight), torch.zeros_like(bias), d_d_out, None, None, None, None
+    # Zeros, not None: a gradient that reaches the filter and the bias on this way alone is zero, not undefined.
+    # They stay in the graph of the two, so a further derivative is zero as well.
+    never = torch.zeros((), dtype=torch.bool, device=x.device)
+    return None, torch.where(never, weight, 0.0), torch.where(never, bias, 0.0), d_d_out, None, None, None, None
 
 
 torch.library.register_autograd(

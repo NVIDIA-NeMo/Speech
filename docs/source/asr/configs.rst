@@ -1174,6 +1174,41 @@ the encoder's ``use_triton`` does not reach a ``pre_encode`` block.
 In the kernel's pool the first of two equal values gets the gradient, as in ``nn.MaxPool2d``.
 
 
+Fused Attention Projections in the Transformer Decoder
+------------------------------------------------------
+
+``MultiHeadAttention`` of the Transformer decoder can hold its projections as one weight matrix:
+``fused_qkv`` holds query, key and value as ``qkv_net``, for self-attention,
+and ``fused_kv`` holds key and value as ``kv_net`` next to ``query_net``, for cross-attention.
+Only the parameter layout changes, not the function.
+An optimizer that treats a weight matrix as a whole, such as Muon, then updates the fused matrix as one,
+and an initializer that depends on the shape, such as Xavier, sees the fused shape.
+Both options are off by default:
+
+.. code-block:: yaml
+
+   model:
+      # ...
+      transf_decoder:
+        # ...
+        config_dict:
+          # ...
+          self_attn:
+            _target_: nemo.collections.asr.modules.transformer.transformer_modules.MultiHeadAttention
+            _partial_: true
+            fused_qkv: true
+          cross_attn:
+            _target_: nemo.collections.asr.modules.transformer.transformer_modules.MultiHeadAttention
+            _partial_: true
+            fused_kv: true
+
+Model weights load across layouts.
+A state dict that holds only some parts of a fused projection, for example after an ``exclude`` filter
+of ``init_from_ptl_ckpt``, or two layouts at once, is refused, also by a non-strict load.
+To resume training with optimizer state, keep the original layout:
+the optimizer state follows the shapes of the parameters and is not converted.
+
+
 .. _Hybrid-Transducer-CTC-Prompt_model__Config:
 
 Hybrid-Transducer-CTC with Prompt Conditioning Configuration

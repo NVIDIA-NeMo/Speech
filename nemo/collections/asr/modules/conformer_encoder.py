@@ -1072,7 +1072,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
                     self.register_accessible_tensor(
                         name=f'interctc/layer_output_{lth}',
                         tensor=PackedEncoderActivations.from_validated(
-                            lth_x, packed.lengths, packed.cu_seqlens, packed.max_seqlen
+                            lth_x, packed.lengths, packed.cu_seqlens, packed.max_seqlen, bounded=packed.bounded
                         ),
                     )
                     self.register_accessible_tensor(name=f'interctc/layer_length_{lth}', tensor=packed.lengths)

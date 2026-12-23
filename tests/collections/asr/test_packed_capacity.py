@@ -25,7 +25,7 @@ from torch._inductor.compile_fx import compile_fx_inner
 from torch._inductor.decomposition import select_decomp_table
 
 from nemo.collections.asr.losses.ctc import CTCLoss
-from nemo.collections.asr.modules import ConformerEncoder, TransformerEncoder
+from nemo.collections.asr.modules import ConformerEncoder, ConvASRDecoder, TransformerEncoder
 from nemo.collections.asr.modules import transformer_encoder_utils as transformer_encoder_utils_module
 from nemo.collections.asr.modules.audio_preprocessing import AudioToMelSpectrogramPreprocessor
 from nemo.collections.asr.parts.packed_sequence import (
@@ -693,6 +693,47 @@ class TestPackedCapacityConsumers:
         assert actual.bounded and not torch.equal(expected.data, self._features(0).data)
         assert torch.equal(actual.data[:rows], expected.data)
         assert torch.equal(actual.data[rows:], torch.full((6, 16), 7.0))
+
+    @torch.no_grad()
+    def test_interctc_capture_and_ctc_head_equal_dynamic(self):
+        """The InterCTC capture of a bounded batch and the CTC head on it stay bounded, with the dynamic content."""
+        lengths, encoder_lengths = CASES["several"]
+        dynamic, bounded = _same_features_on(lengths, slots=5, rows=256, device="cpu")
+        torch.manual_seed(8)
+        encoder = _encoder().eval()
+        head = ConvASRDecoder(feat_in=16, num_classes=4).eval()
+        loss = CTCLoss(num_classes=4, reduction="mean_batch", zero_infinity=True)
+        targets = torch.zeros((5, 2), dtype=torch.long)
+        targets[:3] = torch.tensor([[1, 2], [3, 0], [2, 2]])
+        target_lengths = torch.tensor([2, 1, 2, 0, 0])
+        guid = getattr(encoder, "model_guid", None)
+        encoder.update_access_cfg({"interctc": {"capture_layers": [0]}}, guid=guid)
+        try:
+            results = []
+            for features in (dynamic, bounded):
+                # reset_registry switches the access off
+                encoder.set_access_enabled(access_enabled=True, guid=guid)
+                encoder.forward_sequence_packed(features)
+                (registry,) = encoder.get_module_registry(encoder).values()
+                (capture,) = registry["interctc/layer_output_0"]
+                encoder.reset_registry()
+                log_probs = head.forward_packed(capture)
+                assert capture.bounded == log_probs.bounded == features.bounded
+                slots = capture.lengths.numel()
+                value = loss.forward_packed(log_probs, targets[:slots], target_lengths[:slots])
+                results.append((capture, log_probs, value))
+        finally:
+            encoder.reset_registry()
+            encoder.set_access_enabled(access_enabled=False, guid=guid)
+            # the access configuration is global: later tests must not see this capture
+            encoder.access_cfg.pop("interctc")
+            encoder.interctc_capture_at_layers = None
+        (dyn_capture, dyn_log_probs, dyn_value), (capture, log_probs, value) = results
+        valid = sum(encoder_lengths)
+        assert capture.lengths.tolist() == encoder_lengths + [0, 0] and capture.data.shape[0] > valid
+        torch.testing.assert_close(capture.data[:valid], dyn_capture.data, atol=1e-5, rtol=1e-4)
+        torch.testing.assert_close(log_probs.data[:valid], dyn_log_probs.data, atol=1e-5, rtol=1e-4)
+        torch.testing.assert_close(value, dyn_value, atol=1e-5, rtol=1e-4)
 
     def test_broadcast_dropout_refuses_a_bounded_context(self):
         context = PackedAttentionContext.from_lengths(torch.tensor([3, 2]), total_capacity=8, max_seqlen=4)

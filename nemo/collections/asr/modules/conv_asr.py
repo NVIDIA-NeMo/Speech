@@ -515,7 +515,11 @@ class ConvASRDecoder(NeuralModule, Exportable, adapter_mixins.AdapterModuleMixin
         conv = self.decoder_layers[0]
         logits = F.linear(data, conv.weight.squeeze(-1), conv.bias)
         return PackedEncoderActivations.from_validated(
-            self._log_softmax(logits), encoder_output.lengths, encoder_output.cu_seqlens, encoder_output.max_seqlen
+            self._log_softmax(logits),
+            encoder_output.lengths,
+            encoder_output.cu_seqlens,
+            encoder_output.max_seqlen,
+            bounded=encoder_output.bounded,
         )
 
     def _log_softmax(self, logits: torch.Tensor) -> torch.Tensor:

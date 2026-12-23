@@ -325,6 +325,20 @@ class TestFlushInFlightBatchProgress:
         assert batch_progress.total.ready == 500
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("automatic", [True, False])
+    def test_logger_counts_optimizer_steps_only_in_automatic_mode(self, automatic):
+        batch_progress = _BatchProgress()
+        batch_progress.current.ready = batch_progress.current.processed = 8
+        batch_progress.current.completed = 7
+        trainer = _make_trainer_with_batch_progress(batch_progress)
+        trainer.global_step = 4
+        trainer.lightning_module.automatic_optimization = automatic
+        loop = trainer.fit_loop.epoch_loop
+        loop._batches_that_stepped = 3
+        _flush_in_flight_batch_progress(trainer)
+        assert loop._batches_that_stepped == (4 if automatic else 3)
+
+    @pytest.mark.unit
     def test_noop_when_state_already_consistent(self):
         batch_progress = _BatchProgress()
         batch_progress.total.ready = 500

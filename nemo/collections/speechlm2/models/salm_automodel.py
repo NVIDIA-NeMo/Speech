@@ -15,8 +15,8 @@
 import math
 import re
 import warnings
-from collections import defaultdict
 from contextlib import contextmanager, nullcontext
+from functools import cached_property
 from typing import Any
 
 import torch
@@ -34,6 +34,7 @@ from nemo.collections.common.tokenizers import AutoTokenizer
 from nemo.collections.speechlm2.data.salm_dataset import left_collate_vectors
 from nemo.collections.speechlm2.models.salm import _resolve_audios_in_prompt, replace_placeholders_and_build_targets
 from nemo.collections.speechlm2.one_logger import SALMThroughputPolicy
+from nemo.collections.speechlm2.parts import salm_automodel_metrics as metrics
 from nemo.collections.speechlm2.parts.automodel_lora import ensure_lora_trainable, make_peft_config, maybe_install_lora
 from nemo.collections.speechlm2.parts.encoder_chunking import encode_audio_with_optional_chunking
 from nemo.collections.speechlm2.parts.gc import GarbageCollectionManager
@@ -41,10 +42,7 @@ from nemo.collections.speechlm2.parts.hf_hub import HFHubMixin
 from nemo.collections.speechlm2.parts.mtp import (
     build_mtp_loss_fn,
     calculate_mtp_loss_with_per_depth,
-    calculate_mtp_teacher_forced_agreement,
-    compute_mtp_agreement_lengths,
     mtp_validation_forward,
-    vocab_parallel_argmax,
 )
 from nemo.collections.speechlm2.parts.multispeaker import build_speaker_tokens, maybe_init_lss_loss
 from nemo.collections.speechlm2.parts.optim_setup import configure_optimizers, is_frozen
@@ -551,15 +549,44 @@ class SALMAutomodel(LightningModule, HFHubMixin):
             ans["dummy_audio_loss"] = dummy_audio_loss
         return ans
 
+    @cached_property
+    def _gradient_window(self) -> "_GradientWindow":
+        return _GradientWindow()
+
+    @cached_property
+    def _training_metrics(self) -> metrics.TrainingMetrics:
+        return metrics.TrainingMetrics()
+
     def on_fit_start(self) -> None:
         """Configure the DP-independent MoE auxiliary-loss backward scale."""
         self._validate_parallelism_compatibility()
         self._configure_moe_aux_loss_scaler()
+        self._gradient_window = _GradientWindow()
+        self._training_metrics = metrics.TrainingMetrics()
         self._garbage_collection.on_fit_start()
 
+    def on_train_epoch_end(self) -> None:
+        # An unsized iterator can end mid-window without an optimizer step.
+        self._training_metrics.discard_window()
+        super().on_train_epoch_end()
+
+    def optimizer_zero_grad(self, epoch: int, batch_idx: int, optimizer: torch.optim.Optimizer) -> None:
+        """Clear gradients only once per accumulation window."""
+        if self.trainer.accumulate_grad_batches == 1 or self._gradient_window.begin(
+            self.current_epoch, self.global_step
+        ):
+            super().optimizer_zero_grad(epoch, batch_idx, optimizer)
+
+    def on_before_backward(self, loss: Tensor) -> None:
+        """Clear stale gradients when Lightning missed the first microbatch."""
+        # Lightning 2.6 schedules zero_grad using the previous iterator batch index.
+        if self.trainer.accumulate_grad_batches > 1:
+            self.optimizer_zero_grad(self.current_epoch, self._gradient_window.batch_idx, self.trainer.optimizers[0])
+
     def optimizer_step(self, epoch, batch_idx, optimizer, optimizer_closure=None) -> None:
-        """Run the configured manual GC after each optimizer step."""
+        """Publish the update before batch-end callbacks read their checkpoint monitors."""
         super().optimizer_step(epoch, batch_idx, optimizer, optimizer_closure)
+        self._training_metrics.log_update(self)
         self._garbage_collection.on_optimizer_step()
 
     def on_validation_start(self) -> None:
@@ -641,7 +668,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         dp_group = self._get_moe_dp_group(include_cp=False)
         dp_rank, dp_size = (dp_group.rank(), dp_group.size()) if dp_group is not None else (0, 1)
         self._llm_num_loops = int(llm.loop_schedule(step, dp_rank, dp_size))
-        self.log("num_loops", float(self._llm_num_loops), on_step=True, on_epoch=False, batch_size=1)
+        metrics.log_loop_count(self, self._llm_num_loops)
 
     def _compute_training_cross_entropy_sum(
         self,
@@ -687,37 +714,37 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         return loss_sum, logits
 
     def _training_step_batch(self, batch: dict | None, batch_idx: int):
-        self._current_batch_idx = batch_idx
+        self._gradient_window.batch_idx = batch_idx
         for m in (self.perception.preprocessor, self.perception.encoder, self.llm):
             if is_frozen(m):
                 m.eval()
 
-        self._log_training_batch_debug(batch, batch_idx)
+        self._training_metrics.log_batch_debug(self, batch, batch_idx)
         self._llm_train_step_start()
         if batch is None:
             batch = self._build_empty_training_batch()
         inputs = self.prepare_inputs(batch)
-        self._record_training_stats(batch, inputs)
+        metrics.record_training_stats(self, batch, inputs)
         llm_kwargs = dict(inputs.get("llm_kwargs", {}))
         if self._llm_num_loops is not None:
             llm_kwargs["num_loops"] = self._llm_num_loops
         forward_outputs = self(inputs["input_embeds"], attention_mask=inputs["attention_mask"], **llm_kwargs)
-        num_frames = (inputs["target_ids"] != -100).long().sum()
+        num_targets = (inputs["target_ids"] != -100).long().sum()
 
         # Match Automodel's training recipe: normalize CE by the *global* token count across
         # the DP group rather than each rank's local count. With variable-length speech batches
         # a local normalizer makes every rank contribute a differently-scaled gradient, and
         # FSDP's gradient averaging doesn't recover the true global mean. All-reduce the
         # labeled-token count and scale the per-rank loss by ``dp_size`` so that FSDP's
-        # gradient averaging yields ``sum(rank_CE_sum) / num_frames_global``.
+        # gradient averaging yields ``sum(rank_CE_sum) / num_targets_global``.
         dp_group = self._get_moe_dp_group()
         dp_size = dp_group.size() if dp_group is not None else 1
         if dp_group is not None and dist.is_available() and dist.is_initialized():
-            num_frames_global = num_frames.clone()
-            dist.all_reduce(num_frames_global, op=dist.ReduceOp.SUM, group=dp_group)
+            num_targets_global = num_targets.clone()
+            dist.all_reduce(num_targets_global, op=dist.ReduceOp.SUM, group=dp_group)
         else:
-            num_frames_global = num_frames
-        num_frames_global = num_frames_global.clamp(min=1)
+            num_targets_global = num_targets
+        normalizer = num_targets_global.clamp(min=1)
 
         # The main and MTP fused losses both consume the full LM-head weight
         # outside the owning FSDP module. Gather it once and share the regular
@@ -732,27 +759,18 @@ class SALMAutomodel(LightningModule, HFHubMixin):
                 dp_group,
                 lm_weight=shared_lm_weight,
             )
-            loss = loss_sum * dp_size / num_frames_global
+            loss = loss_sum * dp_size / normalizer
         if (dummy_audio_loss := inputs.get("dummy_audio_loss")) is not None:
             loss = loss + dummy_audio_loss
 
         # Latent speaker supervision loss (auxiliary, optional).
-        if self.lss_loss is not None and num_frames > 0:
+        if self.lss_loss is not None and num_targets > 0:
             if isinstance(logits, DTensor):
                 logits = logits.full_tensor()
             log_probs = torch.nn.functional.log_softmax(logits.float(), dim=-1)
             loss = loss + self.lss_loss(log_probs=log_probs, labels=inputs["target_ids"])
 
-        # Display the local per-token CE so logged values stay on the same scale as before
-        # this fix. The gradient-carrying ``loss`` above is the globally-normalized quantity.
-        with torch.no_grad():
-            loss_display = loss_sum.detach() / num_frames.clamp(min=1)
-
-        # Multi-Token Prediction auxiliary loss. Compute the aggregate and per-head losses
-        # in one pass so WandB can show each MTP depth without repeating the expensive
-        # lm_head + CE work. ``mtp_loss`` keeps the same meaning as before: the weighted
-        # auxiliary loss added to the training objective after the DP-size correction.
-        mtp_metrics = {}
+        mtp_loss_output = None
         if mtp_h is not None:
             # Under packed THD multiple utterances share one token stream, so the
             # per-depth label roll must not predict the next sequence's first token
@@ -771,50 +789,24 @@ class SALMAutomodel(LightningModule, HFHubMixin):
                     labels=inputs["target_ids"],
                     model=self.llm,
                     scaling_factor=self._mtp_loss_scaling_factor,
-                    num_label_tokens=num_frames_global,
+                    num_label_tokens=normalizer,
                     grad_reduce_group=dp_group,
                     lm_weight=mtp_lm_weight,
                     cu_seqlens=mtp_cu_seqlens,
                     return_per_depth=True,
                 )
-                mtp_loss = mtp_loss_output.loss
-                mtp_raw_loss_by_head = mtp_loss_output.per_depth_losses
-            mtp_loss = dp_size * mtp_loss
-            mtp_raw_loss_by_head = [dp_size * head_loss for head_loss in mtp_raw_loss_by_head]
-            loss = loss + mtp_loss
-            mtp_metrics["mtp_loss"] = mtp_loss.detach()
-            for head_idx, head_loss in enumerate(mtp_raw_loss_by_head, start=1):
-                mtp_metrics[f"mtp_loss_unscaled/head_{head_idx}"] = head_loss.detach()
+            loss = loss + dp_size * mtp_loss_output.loss
 
-        # Input embeds shape is (B, T, H) for BSHD or (T, H) for THD packed.
-        input_embeds = inputs["input_embeds"]
-        if input_embeds.dim() == 2:
-            B, T = 1, input_embeds.shape[0]
-        else:
-            B, T = input_embeds.shape[:2]
-        ans = {
-            "loss": loss,
-            "learning_rate": (
-                torch.as_tensor(self.trainer.optimizers[0].param_groups[0]['lr'] if self._trainer is not None else 0)
-            ),
-            "batch_size": B,
-            "sequence_length": T,
-            "num_frames": num_frames.to(torch.float32),  # avoid warning
-            "num_frames_global": num_frames_global.to(torch.float32),
-            "target_to_input_ratio": num_frames / (B * T),
-            "padding_ratio": (batch["input_ids"] != self.text_pad_id).long().sum() / batch["input_ids"].numel(),
-        }
-        # batch_size kwarg is required by Lightning when training_step uses
-        # the ``dataloader_iter`` signature (it can't auto-infer otherwise).
-        self.log("loss", loss_display, on_step=True, prog_bar=True, batch_size=B)
-        if mtp_metrics:
-            self.log("mtp_loss", mtp_metrics.pop("mtp_loss"), on_step=True, prog_bar=True, batch_size=B)
-            self.log_dict(mtp_metrics, on_step=True, batch_size=B)
-        self.log_dict({k: v for k, v in ans.items() if k != "loss"}, on_step=True, batch_size=B)
-        if (packing_efficiency := batch.get("packing_efficiency")) is not None:
-            self.log("packing_efficiency", packing_efficiency, on_step=True, batch_size=B)
-        self.maybe_log_moe_metrics()
-        return ans
+        batch_metrics = self._training_metrics.record_batch(
+            self,
+            batch,
+            inputs,
+            loss_sum,
+            num_targets,
+            mtp_output=mtp_loss_output,
+            dp_size=dp_size,
+        )
+        return {"loss": loss, **batch_metrics}
 
     def _build_empty_training_batch(self) -> dict:
         """Return a tiny no-label batch for ranks whose local data was entirely skipped."""
@@ -845,159 +837,12 @@ class SALMAutomodel(LightningModule, HFHubMixin):
             "conversations": [],
         }
 
-    def _log_training_batch_debug(self, batch: dict | None, batch_idx: int) -> None:
-        cfg = getattr(self, "cfg", None)
-        if cfg is None:
-            return
-        max_logged = int(cfg.get("debug_log_training_batches", 2) or 0)
-        logged = getattr(self, "_debug_logged_training_batches", 0)
-        if logged >= max_logged:
-            return
-        self._debug_logged_training_batches = logged + 1
-
-        rank = dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
-        if batch is None:
-            logging.warning(
-                "training_batch_debug "
-                f"rank={rank} batch_idx={batch_idx} batch=None; using empty no-label fallback batch"
-            )
-            return
-
-        def shape_of(key: str):
-            value = batch.get(key)
-            return tuple(value.shape) if torch.is_tensor(value) else None
-
-        audio_lens = batch.get("audio_lens")
-        if torch.is_tensor(audio_lens) and audio_lens.numel() > 0:
-            lens = audio_lens.detach()
-            audio_lens_min = int(lens.min().item())
-            audio_lens_max = int(lens.max().item())
-            audio_sec_max = audio_lens_max / float(self.sampling_rate)
-        else:
-            audio_lens_min = audio_lens_max = 0
-            audio_sec_max = 0.0
-
-        input_ids = batch.get("input_ids")
-        nonpad_tokens = None
-        if torch.is_tensor(input_ids):
-            nonpad_tokens = int((input_ids != self.text_pad_id).long().sum().detach().cpu().item())
-
-        loss_mask = batch.get("loss_mask")
-        loss_tokens = None
-        if torch.is_tensor(loss_mask):
-            loss_tokens = int(loss_mask.long().sum().detach().cpu().item())
-
-        logging.info(
-            "training_batch_debug "
-            f"rank={rank} batch_idx={batch_idx} "
-            f"input_ids_shape={shape_of('input_ids')} audios_shape={shape_of('audios')} "
-            f"packed_audio_samples_shape={shape_of('packed_audio_samples')} "
-            f"audio_lens_min={audio_lens_min} audio_lens_max={audio_lens_max} "
-            f"audio_sec_max={audio_sec_max:.2f} nonpad_tokens={nonpad_tokens} loss_tokens={loss_tokens} "
-            f"spk_targets_shape={shape_of('spk_targets')} "
-            f"encoder_chunk_size_seconds={self.cfg.get('encoder_chunk_size_seconds', None)} "
-            f"encoder_chunk_batch_size={self.cfg.get('encoder_chunk_batch_size', None)}"
-        )
-
-    def _record_training_stats(self, batch: dict, inputs: dict) -> None:
-        # Exact work counters consumed by training telemetry callbacks. In BSHD, the attention mask
-        # counts every real LLM input position. In THD, packed input metadata must
-        # come from pre-CP sequence lengths so CP/TP-local tensor shapes do not
-        # over- or under-count the global batch.
-        if inputs["attention_mask"] is not None:
-            num_tokens = inputs["attention_mask"].long().sum()
-        else:
-            num_tokens = inputs["num_tokens"]
-        text_cu_seqlens = batch.get("text_cu_seqlens")
-        num_examples = batch["input_ids"].shape[0] if text_cu_seqlens is None else text_cu_seqlens.numel() - 1
-        self._last_batch_num_tokens = num_tokens.detach() if torch.is_tensor(num_tokens) else int(num_tokens)
-        self._last_batch_num_examples = int(num_examples)
-
     def on_validation_epoch_start(self) -> None:
-        self._partial_val_loss_sums = defaultdict(list)
-        self._partial_val_corrects = defaultdict(list)
-        self._partial_val_num_frames = defaultdict(list)
-        self._partial_val_lss = defaultdict(list)
-        self._partial_val_mtp_correct = defaultdict(list)
-        self._partial_val_mtp_valid = defaultdict(list)
+        self._validation_metrics = metrics.ValidationMetrics()
 
     def on_validation_epoch_end(self) -> None:
-        val_losses = []
-        accuracies = []
-        reduction_group = self._get_moe_dp_group()
-        for name, vals in self._partial_val_loss_sums.items():
-            loss_sum = torch.stack(vals).sum()
-            correct = torch.stack(self._partial_val_corrects[name]).sum().to(loss_sum.dtype)
-            num_frames = torch.stack(self._partial_val_num_frames[name]).sum().to(loss_sum.dtype)
-            metric_sums = self._reduce_validation_metric_sums(
-                torch.stack([loss_sum, correct, num_frames]), reduction_group
-            )
-            num_frames = metric_sums[2].clamp(min=1)
-            val_loss = metric_sums[0] / num_frames
-            val_acc = metric_sums[1] / num_frames
-
-            self.log(f"val_loss_{name}", val_loss, on_epoch=True, sync_dist=True)
-            val_losses.append(val_loss)
-
-            self.log(f"val_acc_{name}", val_acc, on_epoch=True, sync_dist=True)
-            accuracies.append(val_acc)
-
-        self.log("val_loss", torch.stack(val_losses).mean(), on_epoch=True, sync_dist=True)
-        self.log("val_acc", torch.stack(accuracies).mean(), on_epoch=True, sync_dist=True)
-
-        if getattr(self, "lss_loss", None) is not None:
-            lss_vals = []
-            for name, vals in self._partial_val_lss.items():
-                val_lss = torch.stack(vals).mean()
-                self.log(f"val_lss_{name}", val_lss, on_epoch=True, sync_dist=True)
-                lss_vals.append(val_lss)
-            if lss_vals:
-                self.log("val_lss", torch.stack(lss_vals).mean(), on_epoch=True, sync_dist=True)
-
-        # Multi-Token Prediction teacher-forced agreement metrics. Each accumulated per-head
-        # count is already a prefix count: depth k contributes only when every draft through
-        # depth k agrees with verifier logits from the ground-truth-conditioned validation
-        # forward. This is a cheap quality proxy, not speculative-decoding acceptance: exact
-        # acceptance requires verifier forwards conditioned on each proposed draft prefix.
-        if self._partial_val_mtp_correct:
-            agreement_lengths = []
-            for name in self._partial_val_mtp_correct:
-                per_head, agreement_length = compute_mtp_agreement_lengths(
-                    self._partial_val_mtp_correct[name],
-                    self._partial_val_mtp_valid[name],
-                    reduce_sums=lambda values: self._reduce_validation_metric_sums(values, reduction_group),
-                )
-                for head_idx, p in enumerate(per_head, start=1):
-                    self.log(
-                        f"val_mtp_teacher_forced_agreement_{name}/head_{head_idx}",
-                        p,
-                        on_epoch=True,
-                        sync_dist=True,
-                    )
-                self.log(
-                    f"val_mtp_teacher_forced_prefix_length_{name}", agreement_length, on_epoch=True, sync_dist=True
-                )
-                agreement_lengths.append(agreement_length)
-            if agreement_lengths:
-                self.log(
-                    "val_mtp_teacher_forced_prefix_length",
-                    torch.stack(agreement_lengths).mean(),
-                    on_epoch=True,
-                    sync_dist=True,
-                )
-
-        self._partial_val_loss_sums.clear()
-        self._partial_val_corrects.clear()
-        self._partial_val_num_frames.clear()
-        self._partial_val_lss.clear()
-        self._partial_val_mtp_correct.clear()
-        self._partial_val_mtp_valid.clear()
-
-    def _reduce_validation_metric_sums(self, metric_sums: Tensor, group) -> Tensor:
-        if group is not None and dist.is_available() and dist.is_initialized():
-            metric_sums = metric_sums.clone()
-            dist.all_reduce(metric_sums, op=dist.ReduceOp.SUM, group=group)
-        return metric_sums
+        self._validation_metrics.log_epoch(self)
+        self._validation_metrics = None
 
     def validation_step(self, batch: dict, batch_idx: int):
         for name, dataset_batch in batch.items():
@@ -1021,46 +866,9 @@ class SALMAutomodel(LightningModule, HFHubMixin):
                     attention_mask=inputs["attention_mask"],
                     **inputs.get("llm_kwargs", {}),
                 )
-            num_frames = (inputs["target_ids"] != -100).long().sum()
-            with loss_parallel():
-                logits = forward_outputs["logits"]
-                loss_sum = torch.nn.functional.cross_entropy(
-                    logits.reshape(-1, logits.size(-1)),
-                    inputs["target_ids"].reshape(-1),
-                    reduction="sum",
-                    ignore_index=-100,
-                )
-
-            if self.lss_loss is not None and num_frames > 0:
-                lss_logits = logits.full_tensor() if isinstance(logits, DTensor) else logits
-                log_probs = torch.nn.functional.log_softmax(lss_logits.float(), dim=-1)
-                lss_val = self.lss_loss(log_probs=log_probs, labels=inputs["target_ids"])
-                self._partial_val_lss[name].append(lss_val.detach())
-
-            verifier_predictions = vocab_parallel_argmax(logits)
-            preds = verifier_predictions.view(-1)
-            refs = inputs["target_ids"].reshape(-1)
-            preds = preds[refs != -100]
-            refs = refs[refs != -100]
-            correct = preds.eq(refs).sum()
-
-            self._partial_val_loss_sums[name].append(loss_sum.detach())
-            self._partial_val_corrects[name].append(correct.detach().to(loss_sum.dtype))
-            self._partial_val_num_frames[name].append(num_frames.detach().to(loss_sum.dtype))
-
-            # Multi-Token Prediction teacher-forced prefix agreement for each depth.
-            mtp_h = forward_outputs.get("mtp_per_depth_h", None)
-            if mtp_h is not None and not mtp_metrics_disabled_for_cp:
-                mtp_cu_seqlens = inputs.get("llm_kwargs", {}).get("cu_seqlens")
-                correct_by_head, valid_by_head = calculate_mtp_teacher_forced_agreement(
-                    mtp_per_depth_h=mtp_h,
-                    labels=inputs["target_ids"],
-                    model=self.llm,
-                    verifier_predictions=verifier_predictions,
-                    cu_seqlens=mtp_cu_seqlens,
-                )
-                self._partial_val_mtp_correct[name].append(torch.stack(correct_by_head).detach().to(torch.int64))
-                self._partial_val_mtp_valid[name].append(torch.stack(valid_by_head).detach().to(torch.int64))
+            self._validation_metrics.record_batch(
+                self, name, inputs, forward_outputs, include_mtp=not mtp_metrics_disabled_for_cp
+            )
 
     def on_test_epoch_start(self) -> None:
         return self.on_validation_epoch_start()
@@ -1095,7 +903,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         acc = self.trainer.accumulate_grad_batches if self._trainer else 1
         if acc <= 1:
             return
-        batch_idx = getattr(self, '_current_batch_idx', 0)
+        batch_idx = self._gradient_window.batch_idx
         is_final = (batch_idx + 1) % acc == 0 or (batch_idx + 1) == self.trainer.num_training_batches
         if is_final:
             self.llm.prepare_for_final_backward()
@@ -1118,7 +926,8 @@ class SALMAutomodel(LightningModule, HFHubMixin):
 
         params = [p for group in optimizer.param_groups for p in group["params"] if p.grad is not None]
         if params:
-            _clip_grad_norm_impl(params, max_norm=gradient_clip_val)
+            norm = _clip_grad_norm_impl(params, max_norm=gradient_clip_val)
+            self._training_metrics.log_clipping(self, norm, gradient_clip_val)
 
     @torch.no_grad()
     def generate_ctc_timestamps(
@@ -1371,83 +1180,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
                         if module.bias is not None:
                             module.bias.requires_grad_(True)
 
-        moe_metrics_cfg = self.cfg.get("moe_metrics", None)
-        if moe_metrics_cfg is not None and moe_metrics_cfg.get("enabled", False):
-            from nemo_automodel.components.moe.load_balance_metrics import enable_load_balance_tracking
-
-            enable_load_balance_tracking(self.llm)
-
-    def maybe_log_moe_metrics(self):
-        """Collect and log MoE load balance metrics.
-
-        All ranks must call this method (the all-reduce inside
-        ``collect_expert_loads`` is collective).  Metrics are logged via
-        Lightning's ``self.log_dict`` which respects ``log_every_n_steps``.
-        """
-        moe_metrics_cfg = self.cfg.get("moe_metrics", None)
-        if moe_metrics_cfg is None or not moe_metrics_cfg.get("enabled", False):
-            return
-
-        interval = int(moe_metrics_cfg.get("every_steps", 100))
-        if interval < 1:
-            raise ValueError("moe_metrics.every_steps must be positive")
-        step = int(self.global_step)
-        if step % interval:
-            return
-
-        from nemo_automodel.components.moe.load_balance_metrics import (
-            collect_expert_loads,
-            compute_brief_metrics,
-            compute_detailed_metrics,
-        )
-
-        dp_group = self._get_moe_dp_group()
-        layer_loads = collect_expert_loads(self.llm, dp_group=dp_group)
-        if not layer_loads:
-            return
-
-        # Routing counts are tiny, but the metric helpers perform reductions
-        # and dtype conversions on the tensors' current device. At the end of
-        # a packed training step the CUDA allocator can have effectively no
-        # headroom, so even ``load.mean()`` may fail. The distributed
-        # all-reduce above must happen on CUDA; after it completes, move the
-        # detached metric payload to CPU before doing any reporting math.
-        # Copy to CPU before converting dtype so ``.float()`` in the helper
-        # cannot allocate a temporary CUDA tensor.
-        layer_loads = {
-            name: {
-                **data,
-                "expert_load": data["expert_load"].detach().to(device="cpu"),
-                "aux_loss": (data["aux_loss"].detach().to(device="cpu") if data.get("aux_loss") is not None else None),
-            }
-            for name, data in layer_loads.items()
-        }
-
-        mode = moe_metrics_cfg.get("mode", "brief")
-        top_k = moe_metrics_cfg.get("top_k_experts", 5)
-
-        if mode == "detailed":
-            detailed_every = moe_metrics_cfg.get("detailed_every_steps", None)
-            if detailed_every is not None and step % detailed_every != 0:
-                metrics = compute_brief_metrics(layer_loads, top_k=top_k)
-            else:
-                metrics = compute_detailed_metrics(layer_loads, top_k=top_k)
-        else:
-            metrics = compute_brief_metrics(layer_loads, top_k=top_k)
-
-        # Lightning converts Python numbers to tensors on ``self.device``.
-        # Keep the reporting path CPU-only after the all-reduce by supplying
-        # explicit CPU scalar tensors to ``log_dict``.
-        metrics = {name: torch.as_tensor(value, device="cpu", dtype=torch.float32) for name, value in metrics.items()}
-
-        # ``batch_size=1`` is required when training_step uses the
-        # ``dataloader_iter`` flavor: Lightning cannot infer the batch size
-        # from the closure, and these MoE metrics are model-internal
-        # aggregates (load fractions, top-k expert utilization), so the
-        # per-call batch_size is just a logging-aggregation hint, not a true
-        # sample count. Without it Lightning raises
-        # ``MisconfigurationException`` on the very first training step.
-        self.log_dict(metrics, on_step=True, batch_size=1)
+        metrics.setup_moe_metrics(self)
 
     def _get_moe_dp_group(self, include_cp: bool = True):
         """Return the DP process group for MoE metrics all-reduce.
@@ -1879,6 +1612,21 @@ class SALMAutomodel(LightningModule, HFHubMixin):
                 {"name": "loss_mask", "type": NeuralType(("B", "T"), MaskType()), "seq_length": "output"},
             ],
         }
+
+
+class _GradientWindow:
+    """Track the current iterator batch and clear gradients once per optimizer update."""
+
+    def __init__(self):
+        self.batch_idx = 0
+        self._last_zeroed: tuple[int, int] | None = None
+
+    def begin(self, epoch: int, step: int) -> bool:
+        # A partial epoch can end without advancing global_step.
+        if self._last_zeroed == (epoch, step):
+            return False
+        self._last_zeroed = (epoch, step)
+        return True
 
 
 def _decode_timestamp_transcript(

@@ -29,6 +29,7 @@ from nemo.collections.common.data.utils import move_data_to_device
 from nemo.collections.common.prompts import PromptFormatter
 from nemo.collections.speechlm2.data import SALMDataset
 from nemo.collections.speechlm2.models import SALMAutomodel
+from nemo.collections.speechlm2.parts import salm_automodel_metrics as metrics
 from tests.collections.speechlm2._chunking_helpers import (
     ChunkingTestPerception,
     ChunkingTestTokenizer,
@@ -419,7 +420,7 @@ def test_salm_automodel_record_training_stats_uses_thd_metadata():
         "num_examples": torch.tensor(99),
     }
 
-    model._record_training_stats(batch, inputs)
+    metrics.record_training_stats(model, batch, inputs)
 
     assert torch.equal(model._last_batch_num_tokens, torch.tensor(11))
     assert model._last_batch_num_tokens.data_ptr() == inputs["num_tokens"].data_ptr()
@@ -444,9 +445,9 @@ def test_salm_automodel_validation_epoch_end_uses_token_weighted_metrics():
     model.on_validation_epoch_start()
     model._get_moe_dp_group = lambda: None
 
-    model._partial_val_loss_sums["dummy"].extend([torch.tensor(2.0), torch.tensor(18.0)])
-    model._partial_val_corrects["dummy"].extend([torch.tensor(1.0), torch.tensor(3.0)])
-    model._partial_val_num_frames["dummy"].extend([torch.tensor(1.0), torch.tensor(9.0)])
+    model._validation_metrics.loss_sums["dummy"].extend([torch.tensor(2.0), torch.tensor(18.0)])
+    model._validation_metrics.corrects["dummy"].extend([torch.tensor(1.0), torch.tensor(3.0)])
+    model._validation_metrics.num_targets["dummy"].extend([torch.tensor(1.0), torch.tensor(9.0)])
 
     logged = {}
 
@@ -460,9 +461,7 @@ def test_salm_automodel_validation_epoch_end_uses_token_weighted_metrics():
     assert logged["val_acc_dummy"].item() == pytest.approx(0.4)
     assert logged["val_loss"].item() == pytest.approx(2.0)
     assert logged["val_acc"].item() == pytest.approx(0.4)
-    assert not model._partial_val_loss_sums
-    assert not model._partial_val_corrects
-    assert not model._partial_val_num_frames
+    assert model._validation_metrics is None
 
 
 @requires_cuda

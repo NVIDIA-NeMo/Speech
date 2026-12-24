@@ -55,6 +55,7 @@ def register() -> None:
     if omni_available:
         _register_pipeline()
         _register_streaming_compatibility()
+        _register_timestamp_deltas()
         _register_serving_adapter()
 
 
@@ -78,6 +79,14 @@ def _register_serving_adapter() -> None:
             "EasyMagpie: /v1/audio/speech serving support could not be installed "
             "(model + pipeline registration still succeeded)."
         )
+
+
+def _register_timestamp_deltas() -> None:
+    """Make EasyMagpie's frame emissions drainable in Omni DELTA outputs."""
+    from easymagpie_vllm_omni.timestamp_weights import TIMESTAMP_OUTPUT_KEY
+    from vllm_omni.outputs.output_modality import DRAINABLE_MODALITIES
+
+    DRAINABLE_MODALITIES.add(TIMESTAMP_OUTPUT_KEY)
 
 
 def _register_pipeline() -> None:

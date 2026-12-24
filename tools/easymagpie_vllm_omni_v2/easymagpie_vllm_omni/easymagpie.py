@@ -44,6 +44,8 @@ from easymagpie_vllm_omni.multimodal import (
     EasyMagpieMultiModalProcessor,
     EasyMagpieProcessingInfo,
 )
+from easymagpie_vllm_omni.timestamp_weights import TIMESTAMP_OUTPUT_KEY
+from easymagpie_vllm_omni.timestamps import TimestampRecorder
 from easymagpie_vllm_omni.tokenizer import EasyMagpieTextTokenizer
 from torch import nn
 from vllm.compilation.backends import set_model_tag
@@ -303,6 +305,26 @@ class EasyMagpieTTSForConditionalGeneration(
         # slice of ``token_stop`` based on ``logit_idx`` that can be used in
         # ``compute_logits``
         self._sample_stop = torch.zeros(max_num_tokens, dtype=torch.bool)
+
+        self.timestamps = None
+        if getattr(hf_config, "enable_word_timestamps", False):
+            parallel = vllm_config.parallel_config
+            if parallel.tensor_parallel_size != 1 or parallel.pipeline_parallel_size != 1:
+                raise ValueError("EasyMagpie word timestamps currently require TP=1 and PP=1.")
+            if vllm_config.cache_config.enable_prefix_caching:
+                raise ValueError("Disable prefix caching when enabling EasyMagpie word timestamps.")
+            self._timestamp_phoneme_pad_id = int(hf_config.timestamp_phoneme_pad_id)
+            self.timestamps = TimestampRecorder(
+                self.backbone,
+                self.model_path,
+                float(hf_config.timestamp_blank_prior),
+                max_num_tokens,
+                vllm_config.model_config.max_model_len,
+                arch,
+                config=hf_config.to_dict(),
+            )
+            # Request the stage-0 client payload, independent of codec transport.
+            self.omni_client_multimodal_output_keys = (TIMESTAMP_OUTPUT_KEY, "model_outputs")
 
         # ── Assembled prefill context embeddings (the only context cache) ──
         # ``preprocess`` runs on the host, once per request, serially on the
@@ -588,6 +610,9 @@ class EasyMagpieTTSForConditionalGeneration(
         sequence-cached acoustic predictor.
         """
         num_tokens = input_ids.shape[0]
+        timestamps = getattr(self, "timestamps", None)
+        if timestamps is not None:
+            timestamps.lexical[:num_tokens].zero_()
         combined = self._combined_embeddings[:num_tokens]
         if inputs_embeds is not None:
             combined.copy_(inputs_embeds)
@@ -695,6 +720,15 @@ class EasyMagpieTTSForConditionalGeneration(
             state = self._dec_phoneme_state[idx]
             tokens, ended = state[:, :-1], state[:, -1]
             valid = self._dec_phoneme_valid[idx]
+            timestamps = getattr(self, "timestamps", None)
+            if timestamps is not None:
+                timestamps.lexical[idx] = (
+                    ((tokens >= 0) & (tokens < self.phoneme_bos_id) & (tokens != self._timestamp_phoneme_pad_id)).any(
+                        dim=-1
+                    )
+                    & (valid > 0)
+                    & (ended == 0)
+                )
             phon_emb = self._embed_phoneme(tokens)
             combined[idx] += phon_emb * ((valid > 0) & (ended == 0)).unsqueeze(-1).to(phon_emb.dtype)
             # The EOS prediction is fed once, then the bit stays set across future steps.
@@ -771,6 +805,12 @@ class EasyMagpieTTSForConditionalGeneration(
         # states are omitted. Exclude CUDA graph padding from the code tensor.
         num_tokens = request_token_spans[-1][1] if request_token_spans else hidden.shape[0]
         audio_codes = self._out_codes[:num_tokens].clone()
+        payload = {}
+        timestamps = getattr(self, "timestamps", None)
+        if timestamps is not None:
+            emissions = timestamps.outputs(audio_codes, speech_delay=self.speech_delay)
+            if emissions is not None:
+                payload[TIMESTAMP_OUTPUT_KEY] = emissions
         if self._single_stage_audio:
             # Drainable client key (see ``self._single_stage_audio`` in __init__):
             # ``model_outputs`` is remapped to the ``audio`` modality and drained
@@ -778,16 +818,21 @@ class EasyMagpieTTSForConditionalGeneration(
             # cumulative payload. ``postprocess`` also reads this key.
             return OmniOutput(
                 text_hidden_states=hidden,
-                multimodal_outputs={"model_outputs": audio_codes},
+                multimodal_outputs={**payload, "model_outputs": audio_codes},
             )
         return OmniOutput(
             text_hidden_states=hidden,
-            multimodal_outputs={"codes": {"audio": audio_codes}},
+            multimodal_outputs={**payload, "codes": {"audio": audio_codes}},
         )
 
     # ------------------------------------------------------------------
     # preprocess / postprocess
     # ------------------------------------------------------------------
+
+    def preprocess_batch(self, *, req_ids, model_intermediate_buffer, device):
+        timestamps = getattr(self, "timestamps", None)
+        if timestamps is not None:
+            timestamps.begin_step(model_intermediate_buffer)
 
     def preprocess(
         self,
@@ -834,6 +879,9 @@ class EasyMagpieTTSForConditionalGeneration(
             self._dec_text_mask[start:stop].zero_()
             self._dec_audio_valid[start:stop].fill_(_PREFILL_AUDIO_ROW)
             result = self._preprocess_prefill(input_ids, input_embeds, span_len, device, info_dict)
+            timestamps = getattr(self, "timestamps", None)
+            if timestamps is not None and not result[2].get("user_audio_prefilled"):
+                timestamps.plan(start, span_len, info_dict, result[2]["decode_offset"], prefill=True, audio=False)
             if self.has_phoneme:
                 self._dec_phoneme_valid[start:stop].zero_()
                 ended = self._dec_phoneme_state[start:stop, -1]
@@ -1548,6 +1596,9 @@ class EasyMagpieTTSForConditionalGeneration(
                 self._dec_audio_codes[start].fill_(self.arch.audio_bos_id)
 
         audio_valid = decode_offset >= self.speech_delay
+        timestamps = getattr(self, "timestamps", None)
+        if timestamps is not None:
+            timestamps.plan(start, 1, info_dict, decode_offset, prefill=False, audio=audio_valid)
         return (text_id, int(text_valid), int(audio_valid), phoneme_valid), info_update
 
     def postprocess(self, hidden_states: torch.Tensor, multimodal_outputs: Optional[dict[str, Any]] = None, **_: Any):
@@ -1671,6 +1722,10 @@ class EasyMagpieTTSForConditionalGeneration(
         if predictor_weights:
             predictor_loaded = self.code_predictor.load_weights(predictor_weights)
             loaded |= {f"code_predictor.{n}" for n in predictor_loaded}
+
+        timestamps = getattr(self, "timestamps", None)
+        if timestamps is not None:
+            loaded.update(f"timestamps.{name}" for name, _ in timestamps.named_parameters())
 
         logger.info("Loaded %d weights for EasyMagpieTTSForConditionalGeneration", len(loaded))
         return loaded

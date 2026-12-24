@@ -389,7 +389,9 @@ def select_easy_magpie_model_class(model_cfg: DictConfig) -> type:
     raise ValueError(f"Unsupported model_type: {model_type!r}")
 
 
-def load_easy_magpie_model(config: ModelLoadConfig, device: str = "cuda") -> Tuple[EasyMagpieTTSInferenceModel, str]:
+def load_easy_magpie_model(
+    config: ModelLoadConfig, device: str = "cuda", *, save_restore_connector=None
+) -> Tuple[EasyMagpieTTSInferenceModel, str]:
     """Load an EasyMagpieTTSInferenceModel (decoder-only) from checkpoint or NeMo archive.
 
     Uses the inference-only base class rather than the full training model,
@@ -402,6 +404,7 @@ def load_easy_magpie_model(config: ModelLoadConfig, device: str = "cuda") -> Tup
     Args:
         config: Model loading configuration.
         device: Device to load the model onto ("cuda" or "cpu").
+        save_restore_connector: Optional connector for the local NeMo archive.
 
     Returns:
         Tuple of (loaded model, checkpoint name for output labeling).
@@ -463,7 +466,10 @@ def load_easy_magpie_model(config: ModelLoadConfig, device: str = "cuda") -> Tup
                 model_cls = select_easy_magpie_model_class(model_cfg)
                 model_cfg.target = f'{model_cls.__module__}.{model_cls.__name__}'
 
-            model = model_cls.restore_from(config.nemo_file, override_config_path=model_cfg)
+            restore_kwargs = (
+                {} if save_restore_connector is None else {"save_restore_connector": save_restore_connector}
+            )
+            model = model_cls.restore_from(config.nemo_file, override_config_path=model_cfg, **restore_kwargs)
             checkpoint_name = os.path.basename(config.nemo_file).replace(".nemo", "")
 
     model.to(device)
@@ -1269,6 +1275,11 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         type=str,
         default=None,
         help='Comma-separated list of dataset names to process',
+    )
+    data_group.add_argument(
+        '--ignore_manifest_language',
+        action='store_true',
+        help='Ignore per-record manifest language and use the dataset or CLI language instead.',
     )
     data_group.add_argument(
         '--tokenizer_name',

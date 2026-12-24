@@ -65,6 +65,7 @@ from math import prod
 import torch
 import tqdm
 from easymagpie_vllm_omni.config import EasyMagpieOmniArch
+from easymagpie_vllm_omni.timestamp_weights import export_timestamp_adapter
 from omegaconf import OmegaConf
 from safetensors.torch import load_file, save_file
 
@@ -678,6 +679,21 @@ def convert(args) -> None:
     os.makedirs(args.outdir, exist_ok=True)
     dtype = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}[args.dtype]
 
+    from nemo.core.connectors.save_restore_connector import SaveRestoreConnector
+
+    class TimestampConnector(SaveRestoreConnector):
+        def __init__(self):
+            super().__init__()
+            self.readout = {}
+
+        def modify_state_dict(self, conf, state_dict):
+            state_dict = super().modify_state_dict(conf, state_dict)
+            for name in tuple(state_dict):
+                if name.startswith("readout."):
+                    self.readout[name.removeprefix("readout.")] = state_dict.pop(name)
+            return state_dict
+
+    connector = TimestampConnector() if args.nemo_file and not args.nemo_file.startswith("nvidia/") else None
     model, ckpt_name = load_easy_magpie_model(
         ModelLoadConfig(
             nemo_file=args.nemo_file,
@@ -689,6 +705,7 @@ def convert(args) -> None:
             disable_cas_for_context_text=args.disable_cas_for_context_text,
         ),
         device=args.device,
+        save_restore_connector=connector,
     )
     logging.info(f"Loaded EasyMagpieTTS checkpoint: {ckpt_name}")
 
@@ -718,6 +735,11 @@ def convert(args) -> None:
     )
     if encoder_path is not None:
         configure_codec_reference_speaker_encoder(args.outdir, config)
+    if connector is not None and connector.readout:
+        alignment_heads = model.cfg.get("composed_timestamps", {}).get("alignment_heads")
+        heads = OmegaConf.to_container(alignment_heads, resolve=True) if alignment_heads is not None else None
+        export_timestamp_adapter(connector.readout, heads, args.outdir, config)
+        config["timestamp_phoneme_pad_id"] = int(model.phoneme_tokenizer.pad)
     with open(os.path.join(args.outdir, "config.json"), "w") as f:
         json.dump(config, f, indent=2)
     logging.info("Saved config.json")

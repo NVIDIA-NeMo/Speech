@@ -202,7 +202,43 @@ First, instantiate the model and trainer, then call ``.fit``:
     trainer.test(model=model)
 
 All `Trainer arguments <https://lightning.ai/docs/pytorch/stable/common/trainer.html>`_ can be set in the NeMo configuration.
-    
+
+Compiled training step
+~~~~~~~~~~~~~~~~~~~~~~
+
+``CUDAGraphCallback`` captures a whole training iteration (forward, backward and optimizer step) as one CUDA graph.
+With ``compile_step="torch_compile"`` it also runs the forward and backward through ``torch.compile`` as one graph.
+Every batch must have the same shapes, and the model provides the tensor part of its step as ``training_loss``:
+
+.. code-block:: python
+
+    from nemo.utils.callbacks import CUDAGraphCallback
+
+    class MyModel(ModelPT):
+        def training_loss(self, batch):
+            loss = ...  # tensors only: no logging, no .item()
+            return loss, {"train_loss": loss}
+
+        def training_step(self, batch, batch_idx):
+            loss, logs = self.training_loss(batch)
+            return {"loss": loss, "log": logs}
+
+    callback = CUDAGraphCallback(capture_iteration=12, compile_step="torch_compile")
+    # replaces the callbacks of cfg.trainer
+    trainer = pl.Trainer(**{**cfg.trainer, "callbacks": [callback]})
+
+Limitations:
+
+- The option needs PyTorch 2.9 or newer and a model with automatic optimization.
+- Anything in ``training_loss`` that ``torch.compile`` cannot put into one graph raises,
+  for example ``torch.nn.functional.ctc_loss``.
+- A call of a NeMo module with ``@typecheck`` has to pass every argument of its ``forward``,
+  also the optional ones: ``torch.compile`` fails when ``forward`` reads a default that the call left out.
+- Calls of ``training_loss`` from outside ``training_step``, such as from ``validation_step``, run uncompiled.
+
+``Trainer.fit(torch.compile(model))`` is the alternative for a step with changing shapes:
+it compiles ``training_step`` as it is and runs eagerly what cannot be compiled.
+
 
 Configuration
 -------------
@@ -420,6 +456,32 @@ Optimizers can be configured from the CLI as well:
         # modify betas 
         model.optim.betas=[.8, .5]
 
+Parameter groups
+~~~~~~~~~~~~~~~~
+
+``optim_param_groups`` sets optimizer options per model attribute,
+and ``optim_param_group_rules`` selects parameters by the type of the module that owns them or by name patterns,
+for example to exclude embeddings, normalization layers and biases from weight decay:
+
+.. code-block:: yaml
+
+    optim_param_group_rules:
+        no_weight_decay:
+            module_types: [torch.nn.Embedding, torch.nn.LayerNorm]
+            param_names: ["*.bias"]
+            weight_decay: 0.0
+
+:meth:`nemo.core.classes.ModelPT.setup_optimization` applies the rules to the groups
+:meth:`nemo.core.classes.ModelPT.setup_optimizer_param_groups` sets, before it creates the optimizer,
+so a model that overrides the grouping, for example to keep frozen modules out of the optimizer,
+keeps its groups and gets the rules.
+The rules decide the optimizer's parameter groups:
+a changed rule set changes their membership and order,
+so an optimizer state saved under other rules (a training checkpoint) fails to load,
+or loads onto other parameters when the group counts and sizes still match;
+keep the rules unchanged when resuming.
+See :func:`nemo.core.optim.param_groups.apply_param_group_rules`.
+
 .. _optimizers-label:
 
 Optimizers
@@ -490,6 +552,11 @@ pass the learning rate as a one-element tensor on the device and set ``capturabl
     # a step to be captured in a CUDA graph: the schedule fills the tensor learning rate in place
     optimizer = Muon(model.parameters(), lr=torch.tensor(0.02, device="cuda"), capturable=True)
 
+For FSDP2, set ``distribute_orthogonalization: true`` to share the Newton-Schulz work across shard ranks.
+This option applies to the multi-tensor step when same-shaped matrices are evenly row-sharded along one mesh dimension.
+The batch must contain at least two matrices and enough matrices to use at least half of the shard ranks.
+Other batches use the standard update. The option can be changed when resuming from an optimizer checkpoint.
+
 Optimizer Params
 ~~~~~~~~~~~~~~~~
 
@@ -543,10 +610,28 @@ Learning rate schedulers can be optionally configured under the ``optim.sched`` 
     name: SquareRootAnnealing, schedule: <class 'nemo.core.optim.lr_scheduler.SquareRootAnnealing'>
     name: PolynomialDecayAnnealing, schedule: <class 'nemo.core.optim.lr_scheduler.PolynomialDecayAnnealing'>
     name: PolynomialHoldDecayAnnealing, schedule: <class 'nemo.core.optim.lr_scheduler.PolynomialHoldDecayAnnealing'>
+    name: PiecewiseLinear, schedule: <class 'nemo.core.optim.lr_scheduler.PiecewiseLinear'>
     name: StepLR, schedule: <class 'torch.optim.lr_scheduler.StepLR'>
     name: ExponentialLR, schedule: <class 'torch.optim.lr_scheduler.ExponentialLR'>
     name: ReduceLROnPlateau, schedule: <class 'torch.optim.lr_scheduler.ReduceLROnPlateau'>
     name: CyclicLR, schedule: <class 'torch.optim.lr_scheduler.CyclicLR'>
+
+A scheduler whose shape comes from the configuration, such as ``PiecewiseLinear``, takes its points under ``optim.sched`` as well.
+Here a warmup over the first 45% of the training, a decay to 90% and a final decay, with relative boundaries that follow ``max_steps``:
+
+.. code-block:: yaml
+
+    optim:
+        lr: 1.0
+        sched:
+            name: PiecewiseLinear
+            relative: true
+            boundaries: [0.0, 0.45, 0.9, 1.0]
+            values: [1e-5, 4e-3, 1e-5, 1e-6]
+
+``max_steps`` is the number of optimizer steps of the training, a positive integer:
+``ModelPT`` passes it from the trainer, or ``sched.max_steps`` sets it explicitly.
+Relative boundaries require it, step boundaries ignore it.
 
 Scheduler Params
 ~~~~~~~~~~~~~~~~
@@ -606,6 +691,23 @@ checkpoint to be restored. For these models, the user will have to override ``lo
 
 It's highly recommended to use ``restore_from`` to load NeMo models.
 
+Bundled artifact references, including legacy file names, resolve within the extracted model directory.
+For intentional local artifact overrides supplied by the application, use a runtime connector option:
+
+.. code-block:: Python
+
+    from nemo.core.connectors.save_restore_connector import SaveRestoreConnector
+
+    connector = SaveRestoreConnector(allow_external_artifacts=True)
+    model = model_class.restore_from(
+        '/path/to/model.nemo',
+        override_config_path=trusted_config,
+        save_restore_connector=connector,
+    )
+
+Enable this option only when the local artifact paths are trusted. It is disabled by default and cannot be enabled by
+values stored in a model configuration. Locally constructed models can continue to register local files.
+
 Restore with Modified Config
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -631,6 +733,29 @@ as shown below we can update this config prior to restoring the model.
     model = model_class.restore_from('/path/to/model.nemo', override_config_path=config)
     # OR
     model = model_class.from_pretrained('name_of_the_model', override_config_path=config)
+
+Allowed Config Targets
+~~~~~~~~~~~~~~~~~~~~~~
+
+NeMo instantiates a ``_target_`` of a model config only from its own namespaces and a short list of libraries,
+so that a ``.nemo`` file from an untrusted source cannot run arbitrary code; every other target raises ``UnsafeTargetError``.
+To use a class or function of another package, for example a custom attention block,
+name the package in the environment variable ``NEMO_ALLOWED_TARGET_PREFIXES`` (comma-separated module names)
+or call :func:`~nemo.core.classes.common.add_allowed_target_prefixes` before the model is built:
+
+.. code-block:: Python
+
+    from nemo.core.classes import ModelPT
+    from nemo.core.classes.common import add_allowed_target_prefixes
+
+    add_allowed_target_prefixes("my_blocks")
+    model = ModelPT.restore_from('/path/to/model.nemo')
+
+A config can then call every class and function defined in that package, with arguments of its choosing,
+so add only packages you trust with every config and ``.nemo`` file you load.
+The environment variable is read once, when NeMo is imported, so set it before the process starts;
+``hydra_runner`` refuses a config that changes it through ``hydra.job.env_set``.
+Modules of the Python standard library are refused.
 
 Register Artifacts
 ------------------
@@ -788,13 +913,16 @@ Profiling
 NeMo offers users two options for profiling: Nsys and CUDA memory profiling. These two options allow users
 to debug performance issues as well as memory issues such as memory leaks.
 
+``start_step`` and ``end_step`` are training batch numbers, counted from the start of training across epochs and
+resumes. Each gradient accumulation micro-batch counts as one batch. Both ends are inclusive.
+
 To enable Nsys profiling, add the following options to the model config:
 
 .. code-block:: yaml
 
     nsys_profile: False
-        start_step: 10  # Global batch to start profiling
-        end_step: 10 # Global batch to end profiling
+        start_step: 10  # First training batch to profile
+        end_step: 10 # Last training batch to profile
         ranks: [0] # Global rank IDs to profile
         gen_shape: False # Generate model and kernel details including input shapes
 
@@ -814,8 +942,8 @@ To enable CUDA memory profiling, add the following options to the model config:
 
     memory_profile:
         enabled: True
-        start_step: 10  # Global batch to start profiling
-        end_step: 10 # Global batch to end profiling
+        start_step: 10  # First training batch to profile
+        end_step: 10 # Last training batch to profile
         rank: 0 # Global rank ID to profile
         output_path: None # Path to store the profile output file
 

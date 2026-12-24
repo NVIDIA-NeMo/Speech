@@ -12,8 +12,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import os
-
 import pytest
 import torch
 from lhotse import CutSet, SupervisionSegment
@@ -27,104 +25,54 @@ from nemo.collections.common.prompts import PromptFormatter
 from nemo.collections.speechlm2.data import SALMDataset
 from nemo.collections.speechlm2.models.salm_asr_decoder import SALMWithAsrDecoder
 
-if torch.cuda.is_available():
-    torch.set_default_device('cuda')
-
-
-def resolve_pretrained_models():
-    if os.path.exists("/home/TestData/speechlm/pretrained_models"):
-        # CI pre-cached paths:
-        return {
-            "pretrained_llm": "/home/TestData/speechlm/pretrained_models/TinyLlama--TinyLlama_v1.1",
-            "pretrained_asr": "/home/TestData/speechlm/pretrained_models/parakeet-tdt-0.6b-v2.nemo",
-        }
-    else:
-        # HF URLs:
-        return {
-            "pretrained_asr": "nvidia/parakeet-tdt-0.6b-v2",
-            "pretrained_llm": "TinyLlama/TinyLlama_v1.1",
-        }
-
+# Run on CUDA when available, without leaking the default device to other test modules (see conftest.py).
+pytestmark = pytest.mark.usefixtures("cuda_default_device")
 
 AUDIO_LOCATOR_TAG = "<|audioplaceholder|>"
 PROMPT = "llama2"
 
 
-@pytest.fixture(scope="session")
-def model():
-    cfg = {
-        **resolve_pretrained_models(),
-        "pretrained_weights": True,
-        "prompt_format": PROMPT,
-        "audio_locator_tag": AUDIO_LOCATOR_TAG,
-        "perception": {
-            "target": "nemo.collections.speechlm2.modules.perception.AudioTranscriptionPerceptionModule",
-            "output_dim": 2048,
-            "asr": {
-                "encoder": {
-                    "_target_": "nemo.collections.asr.modules.ConformerEncoder",
-                    "att_context_size": [-1, -1],
-                    "causal_downsampling": False,
-                    "conv_context_size": None,
-                    "conv_kernel_size": 9,
-                    "conv_norm_type": "batch_norm",
-                    "d_model": 1024,
-                    "dropout": 0.1,
-                    "dropout_att": 0.1,
-                    "dropout_emb": 0.0,
-                    "dropout_pre_encoder": 0.1,
-                    "feat_in": 128,
-                    "feat_out": -1,
-                    "ff_expansion_factor": 4,
-                    "n_heads": 8,
-                    "n_layers": 2,
-                    "pos_emb_max_len": 5000,
-                    "self_attention_model": "rel_pos",
-                    "subsampling": "dw_striding",
-                    "subsampling_conv_channels": 256,
-                    "subsampling_factor": 8,
+@pytest.fixture(scope="module")
+def model(cuda_default_device, salm_asr_decoder_checkpoints):
+    llm_path, asr_path = salm_asr_decoder_checkpoints
+    with torch.random.fork_rng(devices=[]), torch.device("cpu"):
+        torch.random.default_generator.manual_seed(0)
+        model = SALMWithAsrDecoder(
+            {
+                "pretrained_llm": str(llm_path),
+                "pretrained_asr": str(asr_path),
+                "pretrained_weights": True,
+                "prompt_format": PROMPT,
+                "audio_locator_tag": AUDIO_LOCATOR_TAG,
+                "perception": {
+                    "target": "nemo.collections.speechlm2.modules.perception.AudioTranscriptionPerceptionModule",
+                    "output_dim": 32,
+                    "modality_adapter": {
+                        "_target_": "nemo.collections.speechlm2.modules.perception.IdentityConnector",
+                        "d_model": 8,
+                    },
                 },
-                "preprocessor": {
-                    "_target_": "nemo.collections.asr.modules.AudioToMelSpectrogramPreprocessor",
-                    "dither": 1e-05,
-                    "features": 128,
-                    "frame_splicing": 1,
-                    "log": True,
-                    "n_fft": 512,
-                    "normalize": "per_feature",
-                    "pad_to": 0,
-                    "pad_value": 0.0,
-                    "sample_rate": 16000,
-                    "window": "hann",
-                    "window_size": 0.025,
-                    "window_stride": 0.01,
-                },
-            },
-            "modality_adapter": {
-                "_target_": "nemo.collections.speechlm2.modules.perception.IdentityConnector",
-                "d_model": 1024,
-            },
-        },
-        "optimizer": {"_target_": "torch.optim.AdamW"},
-    }
-    model = SALMWithAsrDecoder(cfg)
+                "optimizer": {"_target_": "torch.optim.AdamW"},
+            }
+        )
+    assert sum(p.numel() for p in model.parameters()) < 3_000_000
     if torch.cuda.is_available():
         model.to("cuda")
     return model
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture(scope="module")
 def dataset(model):
     return SALMDataset(model.tokenizer)
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture(scope="module")
 def prompt_formatter(model):
     return PromptFormatter.resolve(PROMPT)(model.tokenizer)
 
 
-@pytest.fixture(scope="session")
-def training_cutset_batch():
+@pytest.fixture(scope="module")
+def training_cutset_batch(cuda_default_device):
     cut = dummy_cut(0, recording=dummy_recording(0, with_data=True))
     cut.supervisions = [
         SupervisionSegment(
@@ -146,6 +94,7 @@ def training_cutset_batch():
     )
 
 
+@pytest.mark.gpu
 def test_salm_dataset(dataset, prompt_formatter, training_cutset_batch):
     # This first step pre-tokenizes the examples, usually handled within `get_lhotse_dataloder_from_config`.
     training_cutset_batch = training_cutset_batch.map(lambda c: c.apply_prompt_format(prompt_formatter), apply_fn=None)
@@ -162,6 +111,7 @@ def test_salm_dataset(dataset, prompt_formatter, training_cutset_batch):
         assert torch.is_tensor(batch[key])
 
 
+@pytest.mark.gpu
 def test_salm_training_step(model, dataset, prompt_formatter, training_cutset_batch):
     training_cutset_batch = training_cutset_batch.map(lambda c: c.apply_prompt_format(prompt_formatter), apply_fn=None)
     batch = dataset[training_cutset_batch]
@@ -170,8 +120,13 @@ def test_salm_training_step(model, dataset, prompt_formatter, training_cutset_ba
     assert torch.is_tensor(results["loss"])
     assert not torch.isnan(results["loss"])
     assert results["loss"] > 0
+    assert torch.is_tensor(model._last_batch_num_tokens)
+    assert model._last_batch_num_tokens.ndim == 0
+    assert model._last_batch_num_tokens > 0
+    assert model._last_batch_num_examples == batch["input_ids"].shape[0]
 
 
+@pytest.mark.gpu
 def test_salm_validation_step(model, dataset, prompt_formatter, training_cutset_batch):
     model.on_validation_epoch_start()
     training_cutset_batch = training_cutset_batch.map(lambda c: c.apply_prompt_format(prompt_formatter), apply_fn=None)
@@ -181,6 +136,7 @@ def test_salm_validation_step(model, dataset, prompt_formatter, training_cutset_
     assert results is None
 
 
+@pytest.mark.gpu
 def test_salm_generation(model):
     answer = model.generate(
         prompts=[
@@ -205,6 +161,7 @@ def test_salm_generation(model):
         (None, {}),
     ],
 )
+@pytest.mark.gpu
 def test_salm_generation_passes_enable_thinking(model, monkeypatch, enable_thinking, expected_formatter_kwargs):
     seen = {}
 
@@ -239,6 +196,7 @@ def test_salm_generation_passes_enable_thinking(model, monkeypatch, enable_think
     assert answer.shape == (1, 3)
 
 
+@pytest.mark.gpu
 def test_salm_generation_audios_via_prompt(model, tmp_path):
     audio_path = tmp_path / "audio.wav"
     dummy_cut(0, with_data=True).save_audio(audio_path)
@@ -262,6 +220,7 @@ def test_salm_generation_audios_via_prompt(model, tmp_path):
     assert (answer < model.text_vocab_size).all()
 
 
+@pytest.mark.gpu
 def test_salm_generation_prompts_as_tensor(model):
     answer = model.generate(
         prompts=torch.tensor([[1, 2, 3, 4, 5, 6, 7, model.audio_locator_tag_id]]),

@@ -15,21 +15,30 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import os
 import warnings
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Union
 
 import torch
 import torch.distributed as dist
 from lightning.fabric.plugins.collectives.torch_collective import default_pg_timeout
 from lightning.pytorch.strategies.model_parallel import ModelParallelStrategy
+from packaging.version import Version
 from typing_extensions import override
 
-# Blackwell sm_120, where TE 2.14's cuDNN fused-attention backward kernel
-# silently amplifies THD/padding_causal gradients 8x-960x per layer.
+# Transformer Engine before 2.21 passes causal masks to flash-attn-4 as window_size=(-1, 0), which flash-attn-4
+# reads as a window that admits no keys (attention output and gradients are zero).
+_MIN_TE_VERSION_FOR_FLASH_ATTN_4 = Version("2.21")
+
+# Blackwell sm_120, where TE's cuDNN fused-attention backward kernel (observed
+# with TE 2.14 and 2.15) silently amplifies THD/padding_causal gradients 8x-960x per layer.
 _SM120 = (12, 0)
+
+# Module-name parts that wrappers insert but canonical state-dict keys omit.
+_WRAPPER_NAME_PARTS = frozenset({"_checkpoint_wrapped_module", "_orig_mod"})
 
 
 def _validate_missing_optimizer_state(
@@ -107,6 +116,45 @@ def _optimizer_load_planner(optimizer_state: dict, metadata, optimizer_key: str)
     return DefaultLoadPlanner(allow_partial_load=True), missing_parameters
 
 
+def _transformer_engine_extra_state_keys(model: torch.nn.Module) -> set[str]:
+    """Return the state-dict keys of the ``_extra_state`` owned by Transformer Engine modules in ``model``.
+
+    Only modules whose ``get_extra_state`` is Transformer Engine's own qualify; other extra state is not matched.
+    Keys use the canonical names of ``get_model_state_dict`` (no activation-checkpoint or compile wrappers).
+    """
+    keys = set()
+    for name, module in model.named_modules():
+        owner = next((cls for cls in type(module).__mro__ if "get_extra_state" in vars(cls)), None)
+        if owner is None or not owner.__module__.startswith("transformer_engine."):
+            continue
+        parts = [part for part in name.split(".") if part not in _WRAPPER_NAME_PARTS] if name else []
+        keys.add(".".join(parts + [torch.nn.modules.module._EXTRA_STATE_KEY_SUFFIX]))
+    return keys
+
+
+def _size_transformer_engine_extra_state_like_checkpoint(model_state: dict, te_keys: set[str], metadata) -> None:
+    """Replace Transformer Engine extra-state load targets with buffers of the size saved in the checkpoint.
+
+    Transformer Engine serializes FP8 metadata into a byte tensor whose length depends on whether FP8 has run in the
+    process, so a fresh model's target cannot hold the saved bytes. Only 1-D byte tensors in the checkpoint qualify;
+    any other mismatch is left for the strict load to report. ``model_state`` is updated in place.
+    """
+    from torch.distributed.checkpoint.metadata import TensorStorageMetadata
+
+    for key in te_keys & model_state.keys():
+        saved = metadata.state_dict_metadata.get(f"state_dict.{key}")
+        current = model_state[key]
+        if (
+            isinstance(saved, TensorStorageMetadata)
+            and saved.properties.dtype == torch.uint8
+            and len(saved.size) == 1
+            and isinstance(current, torch.Tensor)
+            and current.dtype == torch.uint8
+            and current.shape != saved.size
+        ):
+            model_state[key] = torch.empty(saved.size, dtype=torch.uint8, device=current.device)
+
+
 def validate_parallelism_compatibility(
     *,
     packed_sequences: bool,
@@ -115,10 +163,12 @@ def validate_parallelism_compatibility(
     nvte_fused_attn: Optional[str],
     device_capability: Optional[tuple[int, int]],
     check_backward: bool = True,
+    te_version: Optional[str] = None,
+    flash_attn_4_version: Optional[str] = None,
 ) -> None:
     """Raise on known-incompatible SALMAutomodel configurations.
 
-    Catches three combinations that produce incorrect forward execution,
+    Catches four combinations that produce incorrect forward execution,
     silent NaN gradients, or hangs at training time:
 
     1. ``packed_sequences=False`` (BSHD) under ``cp_size > 1``: TE's
@@ -133,15 +183,26 @@ def validate_parallelism_compatibility(
        FlashAttention. SDPA's 3D-THD path is broken in the Automodel
        branch we depend on (transpose assumes 4D BSHD).
     3. ``packed_sequences=True`` + ``attn="te"`` +
-       ``NVTE_FUSED_ATTN != "0"``: TE 2.14's cuDNN fused-attention
-       backward kernel produces forward outputs that match FA bit-for-bit
+       ``NVTE_FUSED_ATTN != "0"``: TE's cuDNN fused-attention backward
+       kernel (observed with TE 2.14 and 2.15) produces forward outputs that match FA bit-for-bit
        but a backward that amplifies gradients 8x-960x per layer on
        Blackwell sm_120. Compounded across the LLM's attention stack
        this drives gradients to ``inf`` and the optimizer to NaN. Set
        ``NVTE_FUSED_ATTN=0`` in the launcher environment to force
-       FlashAttention dispatch.
+       FlashAttention dispatch. On sm_120 that dispatches to
+       flash-attn-4, which needs TE >= 2.21 for causal masks.
 
-    Hard error on (1) and (2). When ``check_backward`` is true, hard error
+    4. ``packed_sequences=True`` + ``attn="te"`` + ``NVTE_FUSED_ATTN="0"``
+       with flash-attn-4 installed and TE < 2.21: TE dispatches the THD
+       causal attention to flash-attn-4 and passes the causal mask as
+       ``window_size=(-1, 0)``, which flash-attn-4 reads as a window that
+       admits no keys. Attention outputs and q/k/v gradients are zero and
+       nothing fails.
+
+    ``te_version`` and ``flash_attn_4_version`` are the installed package
+    versions (``None`` when not installed), see :func:`installed_version`.
+
+    Hard error on (1), (2) and (4). When ``check_backward`` is true, hard error
     on (3)-on-sm_120 and ``warnings.warn`` on (3) for other architectures
     (the bug may not apply but we have no way to be certain).
 
@@ -173,22 +234,58 @@ def validate_parallelism_compatibility(
                 "for the 2D [T_total, H] THD layout."
             )
 
+        # Case 4: THD causal attention routed to flash-attn-4 by TE < 2.21 attends to no keys.
+        if (
+            nvte_fused_attn == "0"
+            and flash_attn_4_version is not None
+            and te_version is not None
+            and Version(te_version) < _MIN_TE_VERSION_FOR_FLASH_ATTN_4
+        ):
+            raise ValueError(
+                "SALMAutomodel: ``packed_sequences=true`` with ``attn=te`` and ``NVTE_FUSED_ATTN=0`` makes "
+                f"Transformer Engine {te_version} use flash-attn-4 ({flash_attn_4_version}) for causal THD "
+                "attention. Transformer Engine before 2.21 passes the causal mask to flash-attn-4 as a window "
+                "that admits no keys, so every attention output and q/k/v gradient is zero. Install "
+                f"transformer-engine>={_MIN_TE_VERSION_FOR_FLASH_ATTN_4} (or uninstall flash-attn-4)."
+            )
+
         # Case 3: THD + TE attention without NVTE_FUSED_ATTN=0.
         if check_backward and nvte_fused_attn != "0":
             msg = (
                 "SALMAutomodel: ``packed_sequences=true`` with ``attn=te`` and "
                 '``NVTE_FUSED_ATTN`` not set to ``"0"`` (got '
-                f"{nvte_fused_attn!r}). TE 2.14's cuDNN fused-attention "
-                "backward kernel amplifies THD/padding_causal gradients "
+                f"{nvte_fused_attn!r}). TE's cuDNN fused-attention "
+                "backward kernel (observed with TE 2.14 and 2.15) amplifies THD/padding_causal gradients "
                 "8x-960x per layer on Blackwell sm_120; the resulting ``inf`` "
                 "gradients drive the optimizer to NaN. Set "
                 "``NVTE_FUSED_ATTN=0`` in the launcher environment to force "
                 "FlashAttention dispatch (requires ``flash-attn`` installed "
                 "for your GPU arch)."
             )
-            if device_capability == _SM120:
+            if packed_attention_requires_flash_attention(
+                packed_sequences=packed_sequences, attn_backend=attn_backend, device_capability=device_capability
+            ):
                 raise ValueError(msg)
             warnings.warn(msg, stacklevel=2)
+
+
+def packed_attention_requires_flash_attention(
+    *, packed_sequences: bool, attn_backend: str, device_capability: Optional[tuple[int, int]]
+) -> bool:
+    """Whether training must run with ``NVTE_FUSED_ATTN=0`` (case 3 of :func:`validate_parallelism_compatibility`).
+
+    True for packed (THD) sequences with TE attention on Blackwell sm_120, where TE's cuDNN fused-attention backward
+    is wrong for THD/``padding_causal``. Launchers use this to set ``NVTE_FUSED_ATTN=0`` for the training process.
+    """
+    return bool(packed_sequences) and attn_backend == "te" and tuple(device_capability or ()) == _SM120
+
+
+def installed_version(distribution: str) -> Optional[str]:
+    """Installed version of ``distribution`` (e.g. ``"transformer-engine"``), or ``None`` if it is not installed."""
+    try:
+        return importlib.metadata.version(distribution)
+    except importlib.metadata.PackageNotFoundError:
+        return None
 
 
 def setup_distributed(
@@ -271,6 +368,17 @@ class AutomodelParallelStrategy(ModelParallelStrategy):
             layer as its own FSDP2 unit before wrapping the perception root.
             This reduces the perception root's peak all-gather footprint while
             preserving the same data-parallel mesh. Disabled by default.
+        param_storage_dtype: Dtype in which the model's parameters (and their
+            gradients) are stored, e.g. ``"float32"``, while forward and
+            backward run in the compute dtype of the FSDP2 mixed-precision
+            policy (``distributed_config.mp_policy.param_dtype``, bfloat16 by
+            default). Optimizers then update parameters of this dtype, which
+            matters for optimizers without a separate higher-precision master
+            copy. Requires ``trainer.precision: bf16-automodel``, an FSDP2
+            ``distributed_config`` whose ``mp_policy.param_dtype`` is bfloat16 and
+            more than one data-parallel rank; other settings raise an error.
+            Unknown dtype names raise as well. ``None`` (default) stores the
+            parameters in the compute dtype.
         save_distributed_checkpoint: If True, each rank saves its shard of weights
             and optimizer states. If False, full state is assembled on rank 0.
         process_group_backend: Distributed backend (e.g. ``"nccl"``).
@@ -278,11 +386,12 @@ class AutomodelParallelStrategy(ModelParallelStrategy):
     """
 
     @override
-    def load_checkpoint(self, checkpoint_path):
+    def load_checkpoint(self, checkpoint_path, weights_only: Optional[bool] = None):
         """Load DCP optimizer state while preserving lazy-state semantics.
 
-        Model tensors remain strict. Optimizer loading alone permits a complete
-        per-parameter state to be absent when the parameter never received a
+        Model tensors remain strict; Transformer Engine FP8 metadata is restored
+        even when this process has not run FP8 yet. Optimizer loading alone
+        permits a complete per-parameter state to be absent when the parameter never received a
         gradient before the save; partial states and missing optimizer metadata
         remain hard errors.
         """
@@ -290,34 +399,38 @@ class AutomodelParallelStrategy(ModelParallelStrategy):
 
         path = Path(self.broadcast(checkpoint_path))
         if not _is_sharded_checkpoint(path):
-            return super().load_checkpoint(path)
+            return super().load_checkpoint(path, weights_only=weights_only)
 
         from torch.distributed.checkpoint import FileSystemReader, load
         from torch.distributed.checkpoint.state_dict import (
-            StateDictOptions,
             get_model_state_dict,
             get_optimizer_state_dict,
             set_optimizer_state_dict,
         )
 
+        from nemo.collections.speechlm2.parts.fused_adam_checkpoint import get_fused_adam_restore_optimizer
+
         assert self.model is not None
         assert self.lightning_module is not None
-        module_state = {"state_dict": get_model_state_dict(self.model)}
+        metadata = FileSystemReader(path).read_metadata()
+        model_state = get_model_state_dict(self.model)
+        _size_transformer_engine_extra_state_like_checkpoint(
+            model_state, _transformer_engine_extra_state_keys(self.model), metadata
+        )
+        module_state = {"state_dict": model_state}
         load(module_state, checkpoint_id=path)
         self.model.load_state_dict(module_state["state_dict"], strict=self.lightning_module.strict_loading)
 
-        state_dict_options = StateDictOptions(cpu_offload=True)
-        metadata = FileSystemReader(path).read_metadata()
         for idx, optimizer in enumerate(self.optimizers):
             optimizer_key = f"optimizer_{idx}"
-            optimizer_state = {optimizer_key: get_optimizer_state_dict(self.model, optimizer)}
+            restore_optimizer = get_fused_adam_restore_optimizer(optimizer) or optimizer
+            optimizer_state = {optimizer_key: get_optimizer_state_dict(self.model, restore_optimizer)}
             planner, missing_parameters = _optimizer_load_planner(optimizer_state, metadata, optimizer_key)
             load(optimizer_state, checkpoint_id=path, planner=planner)
             set_optimizer_state_dict(
                 self.model,
-                optimizer,
+                restore_optimizer,
                 optim_state_dict=optimizer_state[optimizer_key],
-                options=state_dict_options,
             )
             if missing_parameters and self.global_rank == 0:
                 warnings.warn(
@@ -331,7 +444,7 @@ class AutomodelParallelStrategy(ModelParallelStrategy):
         # of resume. Keep this metadata-only payload alive for consumers whose
         # restored state can outlive that connector reference; model and
         # optimizer tensors were loaded separately through DCP above.
-        checkpoint = torch.load(path / _METADATA_FILENAME)
+        checkpoint = torch.load(path / _METADATA_FILENAME, weights_only=weights_only)
         self._checkpoint_keepalive = checkpoint
         return checkpoint
 
@@ -352,6 +465,7 @@ class AutomodelParallelStrategy(ModelParallelStrategy):
         process_group_backend: Optional[str] = None,
         timeout: Optional[timedelta] = default_pg_timeout,
         timeout_minutes: Optional[float] = None,
+        param_storage_dtype: Optional[Union[str, torch.dtype]] = None,
     ) -> None:
         # YAML-friendly override that avoids NeMo's _target_ allowlist blocking
         # datetime.timedelta. Pass `timeout_minutes: <N>` in the strategy config
@@ -385,6 +499,13 @@ class AutomodelParallelStrategy(ModelParallelStrategy):
                 f"got {type(perception_fsdp_wrap_asr_layers).__name__}."
             )
         self._perception_fsdp_wrap_asr_layers = perception_fsdp_wrap_asr_layers
+        if param_storage_dtype is not None:
+            from nemo.utils.dtype import str_to_dtype
+
+            param_storage_dtype = str_to_dtype(param_storage_dtype)  # unknown names raise
+        if param_storage_dtype not in (None, torch.float32, torch.bfloat16):
+            raise ValueError(f"param_storage_dtype must be float32, bfloat16 or None, got {param_storage_dtype!r}.")
+        self._param_storage_dtype = param_storage_dtype
         self._moe_mesh = None
         self._distributed_setup = None
         self._checkpoint_keepalive = None
@@ -421,6 +542,38 @@ class AutomodelParallelStrategy(ModelParallelStrategy):
     def perception_fsdp_wrap_asr_layers(self) -> bool:
         """Whether perception ASR layers are separate FSDP2 units."""
         return self._perception_fsdp_wrap_asr_layers
+
+    @property
+    def param_storage_dtype(self) -> Optional[torch.dtype]:
+        """Dtype in which parameters are stored, or None to store them in the compute dtype."""
+        return self._param_storage_dtype
+
+    def _validate_param_storage_dtype(self) -> None:
+        """Reject settings under which ``param_storage_dtype`` would not take effect or would be cast away."""
+        if self._param_storage_dtype is None:
+            return
+        from nemo_automodel.components.distributed.config import FSDP2Config
+
+        from nemo.utils.trainer_utils import AutomodelBF16Precision
+
+        if not isinstance(self.precision_plugin, AutomodelBF16Precision):
+            # Other precision plugins either cast the whole model to one dtype (bf16-true, bf16-flash) or add an
+            # autocast on top of FSDP2's casts (bf16-mixed); the storage dtype would be lost or not honored.
+            raise ValueError(
+                "trainer.strategy.param_storage_dtype requires trainer.precision: bf16-automodel, "
+                f"got {type(self.precision_plugin).__name__}."
+            )
+        if not isinstance(self._distributed_config, FSDP2Config):
+            raise ValueError(
+                "trainer.strategy.param_storage_dtype requires an FSDP2 distributed_config: the compute-dtype cast is "
+                f"FSDP2's mixed-precision policy. Got {type(self._distributed_config).__name__}."
+            )
+        compute_dtype = getattr(self._distributed_config.mp_policy, "param_dtype", None)
+        if compute_dtype != torch.bfloat16:
+            raise ValueError(
+                "trainer.strategy.param_storage_dtype requires distributed_config.mp_policy.param_dtype=bfloat16 "
+                f"(the bf16-automodel compute dtype), got {compute_dtype}."
+            )
 
     @property
     def distributed_setup(self):
@@ -469,6 +622,7 @@ class AutomodelParallelStrategy(ModelParallelStrategy):
         self._setup_distributed()
 
         self.create_device_mesh()
+        self._validate_param_storage_dtype()
 
         # Make device mesh accessible to the LightningModule via self.device_mesh
         assert self.lightning_module is not None

@@ -15,6 +15,7 @@ model:
 
   perception:
      target:  nemo.collections.speechlm2.modules.perception.AudioPerceptionModule
+     normalize_output: false  # true: unit L2 norm per output embedding (LLMs with unit-norm embeddings)
      modality_adapter:
        _target_: nemo.collections.speechlm2.modules.perception.IdentityConnector
        d_model: 512

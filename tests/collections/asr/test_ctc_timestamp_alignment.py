@@ -393,6 +393,7 @@ def test_deferred_columns_stay_float32_while_another_thread_changes_the_default_
 
 @pytest.mark.unit
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.gpu
 def test_deferred_head_never_decodes_a_batch_of_one_on_the_gpu():
     # torch.compile specializes the decoder's attention for a batch of one; a lone record is decoded twice instead, so
     # the CTC head never adds that variant to the compiled function it shares with the speech encoder.
@@ -429,6 +430,7 @@ def test_deferred_head_never_decodes_a_batch_of_one_on_the_gpu():
 
 @pytest.mark.unit
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.gpu
 def test_deferred_columns_reach_the_host_under_a_cuda_default_device():
     from nemo.collections.speechlm2.parts.ctc_timestamp_utils import _read_deferred_ctc_columns
 
@@ -917,21 +919,16 @@ def test_diarization_timestamps_are_contiguous_10ms_activity_segments():
 
 
 def test_public_word_timestamps_only_expose_word_speaker_start_and_end():
+    # A row as alignment builds it: the parsed, tokenized word with its start and end.
     rows = [
         {
             "word": "hello",
             "speaker_tag": 2,
             "word_index": 7,
             "turn_index": 3,
+            "token_ids": [5, 9],
             "start": 0.16,
             "end": 0.32,
-            "start_frame": 2,
-            "end_frame": 3,
-            "ctc_confidence": 0.9,
-            "sortformer_column": 1,
-            "speaker_confidence": 0.8,
-            "speaker_activity_start": 0.16,
-            "speaker_activity_end": 0.32,
         }
     ]
 

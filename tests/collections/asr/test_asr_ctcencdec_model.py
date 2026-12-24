@@ -15,6 +15,7 @@
 import copy
 from types import SimpleNamespace
 
+import lightning.pytorch as pl
 import pytest
 import torch
 from lhotse import CutSet, MonoCut
@@ -277,6 +278,23 @@ class TestEncDecCTCModel:
         assert asr_model.decoding.compute_timestamps is True
 
     @pytest.mark.unit
+    def test_wer_text_normalize(self, asr_model):
+        assert asr_model.wer.wer_text_normalize is False
+
+        cfg = copy.deepcopy(asr_model.cfg)
+        with open_dict(cfg):
+            cfg.wer_text_normalize = True
+        model = EncDecCTCModel(cfg=cfg)
+        assert model.wer.wer_text_normalize is True
+
+        # flag is preserved when WER is re-created
+        model.change_decoding_strategy(decoding_cfg=CTCDecodingConfig(strategy='greedy'))
+        assert model.wer.wer_text_normalize is True
+
+        model.change_vocabulary(new_vocabulary=copy.deepcopy(model.decoder.vocabulary) + ['!'])
+        assert model.wer.wer_text_normalize is True
+
+    @pytest.mark.unit
     def test_change_conv_asr_se_context_window(self, asr_model):
         old_cfg = copy.deepcopy(asr_model.cfg)
         asr_model.change_conv_asr_se_context_window(context_window=32)  # 32 * 0.01s context
@@ -461,3 +479,49 @@ class TestEncDecCTCModel:
         assert signatures_match
         assert cls_subset is None
         assert dataclass_subset is None
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("limit_train_batches", [1.0, 0.5])
+    def test_setup_training_data_lhotse_iterable_with_float_limit_train_batches(
+        self, asr_model, tmp_path, limit_train_batches
+    ):
+        # Lhotse's iterable dataset wrapper has no length, so setup must not call len() on it.
+        cuts_path = tmp_path / "cuts.jsonl.gz"
+        cuts = DummyManifest(CutSet, begin_id=0, end_id=4, with_data=True)
+        for cut in cuts:
+            cut.features = None
+            cut.custom = None
+            cut.supervisions[0].custom = None
+        cuts.save_audios(tmp_path / "audio").to_file(cuts_path)
+        trainer = pl.Trainer(
+            accelerator="cpu",
+            devices=1,
+            limit_train_batches=limit_train_batches,
+            logger=False,
+            enable_checkpointing=False,
+        )
+        asr_model.set_trainer(trainer)
+        config = DictConfig(
+            {
+                'use_lhotse': True,
+                'cuts_path': str(cuts_path),
+                'force_iterable_dataset': True,
+                'batch_size': 2,
+                'num_workers': 0,
+                'shuffle': True,
+                'labels': list(asr_model.decoder.vocabulary),
+            }
+        )
+        if limit_train_batches != 1.0:  # Lightning can't take a fraction of an unknown epoch length.
+            with pytest.raises(ValueError, match="limit_train_batches=0.5 is a fraction"):
+                asr_model.setup_training_data(config)
+            return
+
+        asr_model.setup_training_data(config)
+
+        assert isinstance(asr_model._train_dl.dataset, torch.utils.data.IterableDataset)
+        assert trainer.limit_train_batches == limit_train_batches
+        assert type(trainer.limit_train_batches) is float
+        audio, audio_lens, tokens, token_lens = next(iter(asr_model._train_dl))
+        assert audio.shape[0] == audio_lens.shape[0] == 2
+        assert tokens.shape[0] == token_lens.shape[0] == 2

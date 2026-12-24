@@ -45,7 +45,10 @@ pytest tests/collections/tts -m unit -v                  # TTS unit tests
 pytest -k "test_name" tests/                             # Single test by name
 ```
 
-Markers: `unit`, `integration`, `system`, `pleasefixme` (broken — skip), `skipduringci`.
+Markers: `unit`, `integration`, `system`, `gpu`, `pleasefixme` (broken — skip), `skipduringci`.
+
+Mark tests that exercise CUDA with `@pytest.mark.gpu`: on pull requests the GPU CI jobs run only those tests, and every
+test runs in the CPU jobs. See "GPU tests" in [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## CI & PRs
 
@@ -70,12 +73,12 @@ identity.
 Before committing or requesting review:
 
 1. Review the full diff against the target branch and run `git diff --check`.
-2. Run pre-commit and the smallest relevant test set. Bug fixes require a regression test that fails before the fix; behavior changes require unit tests covering the new behavior and important edge cases.
+2. Run pre-commit and the smallest relevant test set. Bug fixes require a regression test that fails before the fix; behavior changes require unit tests covering the new behavior and important edge cases. Changes confined to `.github/workflows/` do not require committed tests; validate syntax, run targeted command checks where practical, and record the results in the PR description.
 3. Check whether public APIs, configuration, CLI behavior, examples, or user workflows changed. Update the relevant documentation in the same PR, or state why no documentation change is needed.
 4. Record the exact checks run and any intentionally skipped checks in the PR description.
 5. Compose the PR description according to `.github/PULL_REQUEST_TEMPLATE.md`.
 
-When reviewing a PR, explicitly assess whether unit test coverage is appropriate for the changed behavior and whether affected documentation is accurate and complete. Treat unjustified gaps in either area as actionable review findings.
+When reviewing a PR, explicitly assess whether unit test coverage is appropriate for the changed behavior and whether affected documentation is accurate and complete. Treat unjustified gaps in either area as actionable review findings. Apply the workflow-only exception above; missing committed tests alone is not a blocking finding for those changes.
 
 For external contributions, also verify that every commit has a `Signed-off-by` identity that exactly matches its
 author. If any sign-off is missing or mismatched, leave a blocking review that clearly states the PR cannot be
@@ -89,7 +92,41 @@ git push --force-with-lease
 Before running these commands, the contributor must configure `user.name` and `user.email` to the real name and
 email used to author their commits. Reviewers must not rewrite an external contributor's commits on their behalf.
 
+### Maintainer design rules
+
+Follow these when writing code; reviews enforce them. The full rubric is
+[`.claude/skills/nemo-speech-pr-review/SKILL.md`](.claude/skills/nemo-speech-pr-review/SKILL.md).
+
+- **Never lose data silently.** Raise on unsupported inputs instead of warning and continuing. Strict is the
+  default; fault tolerance is opt-in.
+- **Keep metadata in sync.** Anything that changes audio updates sampling rate, durations, and supervisions.
+- **Protect released checkpoints, not new code.** Add new behavior as a new class or opt-in option instead of
+  editing what released models use. Brand-new code gets no compatibility shims.
+- **Reuse before adding.** Extend existing code instead of writing a parallel path. If new behavior is better,
+  adopt it without a flag. Never hardcode model names in shared code.
+- **Keep layers separate.** Core model methods take and return tensors; audio loading belongs in the dataloader
+  or in high-level APIs such as `transcribe()`.
+- **Data loading.** Keep manifests lazy and cuts immutable. Create and seed the RNG in `__iter__`, never the
+  global RNG.
+- **Optional dependencies never break `import nemo`.** Import them locally behind `is_module_available`.
+
 ## Documentation
+
+### Writing rules
+
+These rules apply to documentation, inline docstrings, and code comments; violations must be fixed before approval.
+
+- **Refine after drafting.** After the initial writing pass, analyze and refine the text to distill its absolute
+  essence; remove anything the reader does not need.
+- **Assume very limited context retention.** Make every line readable without remembering distant text or knowing
+  the author's setup; use explicit subjects and short, direct sentences.
+- **Lead with the key insight.** Start every paragraph with its essential information, ideally in a single sentence;
+  keep each following sentence only when it adds information necessary to understand or use that insight.
+- **Never include implementation details.** Describe user-visible contracts or intent, not implementation mechanics.
+- **Keep comments short.** Use detailed multi-line comments only to explain intent and add information that cannot
+  be learned by reading the code; never narrate what the code does.
+- **Reject experiment-specific context.** Accept only generally relevant information, not details tied to someone's
+  experiment, local environment, or one-off setup.
 
 Sphinx-based docs live in `docs/source/`. Build with:
 
@@ -135,9 +172,9 @@ Four frequently used data/training helpers:
 
 When fixing a bug, always:
 1. First reproduce the issue with a minimal test case
-2. Add the reproduction as a unit test
+2. Add the reproduction as a unit test, or use the workflow-only validation exception above
 3. Then fix the issue
-4. Verify the test passes
+4. Verify the test or workflow validation passes
 
 ## Forbidden Operations
 

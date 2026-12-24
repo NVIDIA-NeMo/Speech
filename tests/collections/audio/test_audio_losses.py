@@ -1080,6 +1080,7 @@ class TestAudioLosses:
             MAELoss(ndim=5)
 
     @pytest.mark.unit
+    @pytest.mark.gpu
     def test_maxine_combined_loss(self, test_data_dir):
         INPUT_LOCATION = os.path.join(test_data_dir, 'audio', 'maxine', 'input.bin')
         ATOL = 1e-2
@@ -1095,30 +1096,30 @@ class TestAudioLosses:
         ]
         batch_size = 16
 
-        for value in GOLDEN_VALUES:
-            config, golden = value
+        device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        # All cases use the same frozen ASR model and input; only the loss weights differ.
+        loss_instance = CombinedLoss(
+            sample_rate=16000,
+            fft_length=1920,
+            hop_length=480,
+            num_mels=320,
+            sisnr_loss_weight=1,
+            asr_loss_weight=1,
+            spectral_loss_weight=1,
+            use_asr_loss=True,
+            use_mel_spec=True,
+        ).to(device)
+        input_data = torch.tensor(np.fromfile(INPUT_LOCATION, np.float32))
+        input_data = input_data.repeat(batch_size).reshape((batch_size, 1, -1)).to(device)
+        estimate = torch.zeros_like(input_data)
+
+        for config, golden in GOLDEN_VALUES:
             sisnr_wt, asr_wt, spec_wt, use_asr, use_spec = config
-
-            device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-
-            loss_instance = CombinedLoss(
-                sample_rate=16000,
-                fft_length=1920,
-                hop_length=480,
-                num_mels=320,
-                sisnr_loss_weight=sisnr_wt,
-                asr_loss_weight=asr_wt,
-                spectral_loss_weight=spec_wt,
-                use_asr_loss=use_asr,
-                use_mel_spec=use_spec,
-            ).to(device)
-
-            input_data = torch.tensor(np.fromfile(INPUT_LOCATION, np.float32))
-            input_data = input_data.repeat(batch_size).reshape((batch_size, 1, -1))
-            input_data = input_data.to(device)
-
-            estimate = torch.tensor(np.zeros(input_data.shape, np.float32)).reshape((batch_size, 1, -1)).to(device)
-
+            loss_instance.sisnr_loss_weight = sisnr_wt
+            loss_instance.asr_loss_weight = asr_wt
+            loss_instance.spectral_loss_weight = spec_wt
+            loss_instance.use_asr_loss = use_asr
+            loss_instance.use_mel_spec = use_spec
             loss = loss_instance.forward(estimate=estimate, target=input_data).cpu()
 
             assert np.allclose(loss, golden, atol=ATOL)

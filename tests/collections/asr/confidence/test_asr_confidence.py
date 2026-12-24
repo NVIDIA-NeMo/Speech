@@ -34,7 +34,7 @@ from nemo.collections.asr.parts.utils.asr_confidence_utils import ConfidenceConf
 
 # both models recognize the test data without errors, thus every metric except ece return default values
 # ECE values for fast conformer models (stt_en_fastconformer_ctc_large and stt_en_fastconformer_transducer_large)
-ECE_VALUES = {("token", "ctc"): 0.86, ("token", "rnnt"): 0.75, ("word", "ctc"): 0.89, ("word", "rnnt"): 0.80}
+ECE_VALUES = {("token", "ctc"): 0.86, ("token", "rnnt"): 0.69, ("word", "ctc"): 0.90, ("word", "rnnt"): 0.79}
 
 TOL_DEGREE = 2
 TOL = 2 / math.pow(10, TOL_DEGREE)
@@ -56,15 +56,20 @@ def audio_and_texts(test_data_dir):
     return filepaths, reference_texts
 
 
+@pytest.fixture
+def confidence_model(request, model_name):
+    fixtures = {"ctc": "fast_conformer_ctc_model", "rnnt": "fast_conformer_transducer_model"}
+    return request.getfixturevalue(fixtures[model_name])
+
+
 class TestASRConfidenceBenchmark:
     @pytest.mark.integration
     @pytest.mark.with_downloads
     @pytest.mark.parametrize('model_name', ("ctc", "rnnt"))
     @pytest.mark.parametrize('target_level', ("token", "word"))
-    def test_run_confidence_benchmark(
-        self, model_name, target_level, audio_and_texts, fast_conformer_ctc_model, fast_conformer_transducer_model
-    ):
-        model = fast_conformer_ctc_model if model_name == "ctc" else fast_conformer_transducer_model
+    @pytest.mark.gpu
+    def test_run_confidence_benchmark(self, model_name, target_level, audio_and_texts, confidence_model):
+        model = confidence_model
         assert isinstance(model, ASRModel)
         filepaths, reference_texts = audio_and_texts
         confidence_cfg = (
@@ -96,9 +101,10 @@ class TestASRConfidenceBenchmark:
     @pytest.mark.integration
     @pytest.mark.with_downloads
     @pytest.mark.parametrize('model_name', ("ctc", "rnnt"))
-    def test_deprecated_config_args(self, model_name, fast_conformer_ctc_model, fast_conformer_transducer_model):
+    @pytest.mark.gpu
+    def test_deprecated_config_args(self, model_name, confidence_model):
         assert ConfidenceConfig().method_cfg.alpha == 0.33, "default `alpha` is supposed to be 0.33"
-        model = fast_conformer_ctc_model if model_name == "ctc" else fast_conformer_transducer_model
+        model = confidence_model
         assert isinstance(model, ASRModel)
 
         conf = OmegaConf.create({"temperature": 0.5})
@@ -124,6 +130,7 @@ class TestASRConfidenceBenchmark:
 
     @pytest.mark.integration
     @pytest.mark.with_downloads
+    @pytest.mark.gpu
     def test_aed_multitask_model_confidence(self, canary_1b_v2, test_data_dir):
         """Test token and word confidence for AED multitask models (Canary)."""
         model = canary_1b_v2

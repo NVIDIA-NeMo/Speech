@@ -137,6 +137,8 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
         load_normalized_text_percent: Probability in `[0.0, 1.0]` of loading the normalized transcript when
             available. Defaults to `1.0`. A cut-level `load_normalized_text_percent` tag overrides this
             default for both input and output turns.
+        return_timestamp_supervision: Return each output turn's selected lexical reference,
+            language, and exact start/end seconds before text-channel truncation or phonemization.
     """
 
     def __init__(
@@ -177,6 +179,7 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
         phoneme_turn_dropout_turn_prob: float = 0.0,
         phoneme_turn_max_words_to_drop: int = 2,
         load_normalized_text_percent: float = 1.0,
+        return_timestamp_supervision: bool = False,
     ):
         super().__init__()
         self.sample_rate = sample_rate
@@ -220,6 +223,7 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
         self.phoneme_turn_max_words_to_drop = phoneme_turn_max_words_to_drop
         _validate_probability("load_normalized_text_percent", load_normalized_text_percent)
         self.load_normalized_text_percent = load_normalized_text_percent
+        self.return_timestamp_supervision = return_timestamp_supervision
 
         self.frame_length = (
             self.codec_model_samples_per_frame / codec_model_input_sample_rate
@@ -339,6 +343,7 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
         }
 
     def _collate_text_channels(self, cuts: CutSet, batch_tokenizer_names: list[str]) -> Dict[str, torch.Tensor]:
+        timestamp_turns = [] if getattr(self, 'return_timestamp_supervision', False) else None
         target_text_tokens, target_token_lens = collate_token_channel(
             cuts,
             self.text_tokenizer,
@@ -361,6 +366,7 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
             ignore_phoneme_languages=self.ignore_phoneme_languages,
             apply_partial_phoneme_text=self.dataset_type == 'train',
             load_normalized_text_percent=self.load_normalized_text_percent,
+            timestamp_turns=timestamp_turns,
         )
         source_tokens, source_token_lens = collate_token_channel(
             cuts,
@@ -376,12 +382,15 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
             load_normalized_text_percent=self.load_normalized_text_percent,
         )
 
-        return {
+        result = {
             "target_text_tokens": target_text_tokens,
             "target_token_lens": target_token_lens,
             "source_tokens": source_tokens,
             "source_token_lens": source_token_lens,
         }
+        if timestamp_turns is not None:
+            result['timestamp_turns'] = timestamp_turns
+        return result
 
     def _collate_phoneme_tokens(self, cuts: CutSet) -> Dict[str, Union[torch.Tensor, None]]:
         if self.phoneme_tokenizer is not None:
@@ -776,6 +785,8 @@ class MagpieTTSLhotseMultiturnDataset(torch.utils.data.Dataset):
         }
 
         self._add_optional_batch_fields(batch_dict, phoneme_data, features)
+        if 'timestamp_turns' in text_data:
+            batch_dict['timestamp_turns'] = text_data['timestamp_turns']
 
         agent_mask, agent_mask_lens = collate_speaker_mask_channel(
             cuts,
@@ -830,12 +841,14 @@ def collate_token_channel(
     ignore_phoneme_languages: list[str] = None,
     apply_partial_phoneme_text: bool = False,
     load_normalized_text_percent: float = 1.0,
+    timestamp_turns: list[list[dict]] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Build and collate token channels aligned to the audio frame grid."""
     tokens = []
 
     for i, c in enumerate(cuts):
         tok_name = tokenizer_names[i] if tokenizer_names else "english_phoneme"
+        turn_metadata = [] if timestamp_turns is not None else None
         tokens.append(
             build_token_channel(
                 c,
@@ -859,8 +872,11 @@ def collate_token_channel(
                 ignore_phoneme_languages,
                 apply_partial_phoneme_text,
                 load_normalized_text_percent=load_normalized_text_percent,
+                timestamp_turns=turn_metadata,
             )
         )
+        if timestamp_turns is not None:
+            timestamp_turns.append(turn_metadata)
     token_lens = torch.tensor([len(tt) for tt in tokens])
     return collate_vectors(tokens, padding_value=pad_id), token_lens
 
@@ -915,6 +931,7 @@ def build_token_channel(
     ignore_phoneme_languages: list[str] = None,
     apply_partial_phoneme_text: bool = False,
     load_normalized_text_percent: float = 1.0,
+    timestamp_turns: list[dict] | None = None,
 ) -> torch.Tensor:
 
     load_normalized_text_percent = (cut.custom or {}).get("load_normalized_text_percent", load_normalized_text_percent)
@@ -924,6 +941,7 @@ def build_token_channel(
 
     total = compute_num_frames(cut.duration, frame_length, cut.sampling_rate)
     tokens = torch.ones(total, dtype=torch.long) * pad_id
+    token_owners = torch.full((total,), -1, dtype=torch.long) if timestamp_turns is not None else None
 
     for supervision in cut.supervisions:
         if supervision.speaker in roles:
@@ -970,13 +988,30 @@ def build_token_channel(
                 bop_marker=phoneme_text_bop_marker,
                 eop_marker=phoneme_text_eop_marker,
             )
+            pos = compute_num_frames(supervision.start, frame_length, cut.sampling_rate)
+            if timestamp_turns is not None:
+                turn_index = len(timestamp_turns)
+                interruption_pos = compute_num_frames(supervision.end, frame_length, cut.sampling_rate)
+                text_start = min(max(pos + int(add_text_bos), 0), total)
+                text_end = min(max(pos + int(add_text_bos) + len(raw_ids), text_start), total)
+                timestamp_turns.append(
+                    dict(
+                        text=text,
+                        start=supervision.start,
+                        end=supervision.end,
+                        language=language,
+                        start_frame=pos,
+                        end_frame=interruption_pos,
+                        text_token_start=text_start,
+                        text_token_end=text_end,
+                    )
+                )
 
             if add_text_bos:
                 text_ids = torch.as_tensor([bos_id] + raw_ids + [eos_id])
             else:
                 text_ids = torch.as_tensor(raw_ids + [eos_id])
 
-            pos = compute_num_frames(supervision.start, frame_length, cut.sampling_rate)
             if pos >= len(tokens):
                 continue
 
@@ -984,12 +1019,25 @@ def build_token_channel(
             if endpos > len(tokens):
                 text_ids = text_ids[: len(tokens) - pos]
             tokens[pos : pos + len(text_ids)] = text_ids
+            if token_owners is not None:
+                token_owners[pos : pos + len(text_ids)] = turn_index
 
             # add interruption token, used for add speech eos and interrupt the model
-            interruption_pos = compute_num_frames(supervision.end, frame_length, cut.sampling_rate)
+            if timestamp_turns is None:
+                interruption_pos = compute_num_frames(supervision.end, frame_length, cut.sampling_rate)
             if interruption_pos < len(tokens):
                 tokens[interruption_pos] = interruption_token_id
+                if token_owners is not None:
+                    token_owners[interruption_pos] = -1
 
+    if timestamp_turns is not None:
+        for turn_index, turn in enumerate(timestamp_turns):
+            left, right = turn['text_token_start'], turn['text_token_end']
+            visible = token_owners[left:right].eq(turn_index)
+            values = tokens[left:right]
+            for special in (pad_id, bos_id, eos_id, interruption_token_id):
+                visible &= values.ne(special)
+            turn['input_token_ids'] = values[visible].tolist()
     return tokens
 
 

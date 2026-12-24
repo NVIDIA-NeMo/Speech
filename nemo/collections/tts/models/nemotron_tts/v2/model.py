@@ -100,6 +100,20 @@ class ProcessBatchOutput:
     selected_training_mode: Optional[str]
 
 
+@dataclass
+class CompositionInputs:
+    embeddings: torch.Tensor
+    lengths: torch.Tensor
+    text_delay: torch.Tensor
+    phoneme_delay: torch.Tensor
+    phonemes: Optional[torch.Tensor]
+    phoneme_lengths: Optional[torch.Tensor]
+    audio_delay: torch.Tensor
+    audio_codes: torch.Tensor
+    audio_lengths: torch.Tensor
+    agent_mask: Optional[torch.Tensor]
+
+
 class NemotronTTSModel(NemotronTTSBase):
     """
     Magpie-TTS Model Decoder Only Model with training support.
@@ -108,6 +122,8 @@ class NemotronTTSModel(NemotronTTSBase):
     process_batch, data loading, and training-specific configuration (loss weights,
     phoneme corruption, eval models for validation metrics).
     """
+
+    _return_timestamp_supervision = False
 
     def __init__(self, cfg: DictConfig, trainer: 'Trainer' = None):
         super().__init__(cfg=cfg, trainer=trainer)
@@ -947,7 +963,8 @@ class NemotronTTSModel(NemotronTTSBase):
         task: Optional[List[str]] = None,
         agent_mask: Optional[torch.Tensor] = None,
         user_audio_embedded: Optional[torch.Tensor] = None,
-    ) -> ProcessBatchOutput:
+        composition_inputs: bool = False,
+    ) -> ProcessBatchOutput | CompositionInputs:
         """
         Simplified batch processing using channel-based embedding architecture.
 
@@ -1092,7 +1109,9 @@ class NemotronTTSModel(NemotronTTSBase):
             )
 
         # 5. Prepare audio channel embeddings
-        dropout_audio_conditioning = (self.feature_masking is not None) and (not dropout_conditional_input)
+        dropout_audio_conditioning = (
+            self.feature_masking is not None and not dropout_conditional_input and not composition_inputs
+        )
         (
             audio_channel_embedding,
             audio_channel_lens,
@@ -1248,6 +1267,20 @@ class NemotronTTSModel(NemotronTTSBase):
 
         full_embedding = context_embedding_padded + combined_channel_embedding
 
+        if composition_inputs:
+            return CompositionInputs(
+                full_embedding,
+                combined_channel_lens,
+                text_delay,
+                phoneme_delay,
+                phoneme_tokens_stacked,
+                phoneme_tokens_lens_stacked,
+                audio_delay,
+                audio_codes_target,
+                audio_codes_lens_target,
+                agent_mask,
+            )
+
         # 8. Forward pass through transformer
         transformer_out = self.forward(
             inputs_embeds=full_embedding,
@@ -1345,7 +1378,8 @@ class NemotronTTSModel(NemotronTTSBase):
             selected_training_mode=selected_training_mode.name if selected_training_mode is not None else None,
         )
 
-    def training_step(self, batch, batch_idx):
+    def _prepare_training_inputs(self, batch, *, composition_inputs=False):
+        get_field = batch.get if composition_inputs else batch.__getitem__
         if 'context_audio_codes' in batch:
             context_audio_codes = batch['context_audio_codes']
             context_audio_codes_lens = batch['context_audio_codes_lens']
@@ -1366,7 +1400,7 @@ class NemotronTTSModel(NemotronTTSBase):
 
         if (
             self.cfg.get("use_multiturn_dataset", False)
-            and batch["user_audio_turn_splitted"] is not None
+            and get_field("user_audio_turn_splitted") is not None
             and self.cfg.get("condition_on_user_speech", False)
         ):
             input_samples_per_frame = self.codec_model_samples_per_frame * self.frame_stacking_factor
@@ -1551,7 +1585,7 @@ class NemotronTTSModel(NemotronTTSBase):
         else:
             user_audio_embedded = None
 
-        batch_output = self.process_batch(
+        return dict(
             text=batch['text'],
             text_lens=batch['text_lens'],
             context_text_tokens=batch['context_text_tokens'],
@@ -1564,10 +1598,13 @@ class NemotronTTSModel(NemotronTTSBase):
             phoneme_tokens_lens=batch.get('phoneme_tokens_lens'),
             phoneme_turn_dropout=batch.get('phoneme_turn_dropout'),
             mode="train",
-            task=batch["task"] if self.cfg.get("use_multiturn_dataset", False) else None,
-            agent_mask=batch["agent_mask"] if self.cfg.get("use_multiturn_dataset", False) else None,
+            task=get_field("task") if self.cfg.get("use_multiturn_dataset", False) else None,
+            agent_mask=get_field("agent_mask") if self.cfg.get("use_multiturn_dataset", False) else None,
             user_audio_embedded=user_audio_embedded,
         )
+
+    def training_step(self, batch, batch_idx):
+        batch_output = self.process_batch(**self._prepare_training_inputs(batch))
         loss = batch_output.loss
         codebook_loss = batch_output.codebook_loss
         if codebook_loss is not None:
@@ -2059,6 +2096,7 @@ class NemotronTTSModel(NemotronTTSBase):
                 input_roles=["user", "User"],
                 output_roles=["assistant", "Assistant", "agent", "Agent"],
                 add_text_bos=self.cfg.get("add_text_bos", False),
+                return_timestamp_supervision=self._return_timestamp_supervision,
                 phoneme_turn_dropout_batch_prob=self.cfg.get("phoneme_turn_dropout_batch_prob", 0.0),
                 phoneme_turn_dropout_turn_prob=self.cfg.get("phoneme_turn_dropout_turn_prob", 0.0),
                 phoneme_turn_max_words_to_drop=self.cfg.get("phoneme_turn_max_words_to_drop", 2),

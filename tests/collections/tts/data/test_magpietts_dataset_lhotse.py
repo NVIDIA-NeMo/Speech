@@ -649,6 +649,17 @@ class TestMagpieTTSLhotseDatasets:
         assert dataset.text_tokenizer.encoded_texts == expected
         assert batch["acoustic_loss_mask"].tolist() == [True, False]
 
+    def test_multiturn_timestamp_metadata_preserves_regular_text_tokens(self):
+        from nemo.collections.tts.data.text_to_speech_dataset_lhotse_multiturn import build_token_channel
+
+        cut = next(iter(_multiturn_cutset()))
+        args = dict(roles={"assistant"}, pad_id=0, bos_id=100, eos_id=101, interruption_token_id=102)
+        regular = build_token_channel(cut, _FakeTextTokenizer(), 0.1, **args)
+        turns = []
+        timestamped = build_token_channel(cut, _FakeTextTokenizer(), 0.1, timestamp_turns=turns, **args)
+        torch.testing.assert_close(regular, timestamped)
+        assert [turn["text"] for turn in turns] == ["hello", "okay"]
+
     @pytest.mark.parametrize("override", [-0.1, 1.1, float("nan"), float("inf"), "0.0", None, True])
     def test_multiturn_invalid_text_selection_override(self, override):
         from nemo.collections.tts.data.text_to_speech_dataset_lhotse_multiturn import build_token_channel

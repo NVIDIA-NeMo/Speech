@@ -822,14 +822,16 @@ is required for its gradient. The RNN-T loss, however, needs only the log-probab
 two tensors of size ``[B, T, U+1]``. The Joint turbo kernel (``joint.turbo_kernel``) computes these log-probabilities directly
 from the Joint hidden representation ``[B, T, U+1, H]``: the vocabulary projection and log-softmax are fused in a single GPU
 kernel, and the logits are recomputed in the backward pass instead of being stored. The Joint output and its gradient
-are never materialized, so the memory used by the Joint and the loss does not depend on the vocabulary size, and the batch
-does not need to be split, in contrast to the fused batch step described above.
+are never materialized, so the batch does not need to be split.
 
-For example, for ``B=64``, ``T=150``, ``U=72``, ``H=640`` in ``bfloat16`` precision, the Joint and the ``turbo_rnnt`` loss
-(forward and backward) use about 3.1 GB of GPU memory with the turbo kernel for any vocabulary size, compared with 4.8 GB
-for the standard Joint with the vocabulary of 1025 tokens, and 23.5 GB with the vocabulary of 8193 tokens. The speed is
-similar to the standard Joint or better (measured on RTX A6000 with
-``tests/collections/asr/turbo_transducer/benchmark_rnnt_joint_multi.py``).
+With ``fused_vocab``, the Joint still stores a hidden vector for every position of the padded lattice.
+For example, one ``bfloat16`` tensor of shape ``[64, 150, 73, 640]`` occupies about 0.84 GiB.
+With ``two_stage`` (Flash RNN-T), the first stage combines the projected encoder and predictor states
+only at valid positions, in tiles that can cross utterance boundaries. The second stage scores each tile
+in vocabulary blocks. Backward recomputes the hidden states of one tile at a time. At the default limit
+of 200,000 rows, a tile of 640-dimensional ``bfloat16`` hidden states occupies at most 0.24 GiB.
+These sizes describe the hidden tensor alone. The score planes and the RNN-T recurrence still scale with
+the lattice, and the projection weights and their gradients scale with the vocabulary.
 
 The kernel is used only to compute the loss (in training and validation). Decoding, export and the model checkpoints are
 not affected: the parameters of the Joint are the same, so the kernel can be enabled or disabled for an existing model.
@@ -842,7 +844,8 @@ not affected: the parameters of the Joint are the same, so the kernel can be ena
     fuse_loss_wer: false  # incompatible with the turbo kernel
 
     turbo_kernel:
-      type: fused_vocab  # options: null (disabled), fused_vocab
+      type: fused_vocab  # options: null (disabled), fused_vocab, two_stage
+      max_joint_rows: null  # two_stage only, defaults to 200000
       backend: triton  # the only implemented backend
       use_high_precision_mm: false
       mm_full_precision: false
@@ -864,7 +867,15 @@ not affected: the parameters of the Joint are the same, so the kernel can be ena
 
 The ``turbo_kernel`` section has the following parameters (unknown parameters are rejected):
 
-* ``type``: The kernel type. ``null`` (or a missing ``turbo_kernel`` section) disables the kernel, the other parameters are ignored. ``fused_vocab`` fuses the vocabulary projection with log-softmax; the Joint hidden representation is still materialized.
+* ``type``: The kernel type. ``null`` (or a missing ``turbo_kernel`` section) disables the kernel.
+  Both ``fused_vocab`` and ``two_stage`` fuse the vocabulary projection with log-softmax.
+  Use ``two_stage`` to trade additional computation for a smaller hidden tensor.
+
+* ``max_joint_rows``: Maximum number of lattice positions per tile for ``two_stage``. The default is 200,000.
+  Tiles divide the valid positions evenly. For example, 14 positions with a limit of 10 form two tiles of 7.
+  With consistency loss, each teacher position and its matching student position must fit together and count
+  as two rows. Changing the tile size can change dropout masks because each tile draws its own seed.
+  Backward reuses the forward mask.
 
 * ``backend``: ``triton`` (default, requires Triton) is the only implemented backend; ``null`` selects it automatically. ``cutile`` is reserved for the planned cuTile backend: requesting it raises ``NotImplementedError``.
 
@@ -874,15 +885,15 @@ The ``turbo_kernel`` section has the following parameters (unknown parameters ar
 
 * ``input_grad_full_precision``, ``weight_grad_full_precision``: Accumulate the gradient for the Joint hidden representation / the weight of the vocabulary projection in ``float32`` instead of the dtype of the activations.
 
-* ``backward_mode``: The algorithm of the backward pass. ``chunked`` (default, also selected by ``null``) processes the lattice by chunks: a GPU kernel computes the gradient for the logits of a chunk into a buffer of a fixed size (128 MiB), and the gradients are computed from it by matrix multiplications. ``atomic`` recomputes the logits and accumulates all gradients in a single GPU kernel with atomic operations, without the buffer. ``atomic`` is experimental: its behavior can change in future releases. It requires Triton 3.4 or higher for ``bfloat16`` gradients, and it was slower than ``chunked`` on the GPUs where both algorithms were compared (RTX A6000, GB300); native ``bfloat16`` atomic operations are available only on the GPUs with compute capability 9.0 or higher (e.g., H100 or newer). Both algorithms compute the same gradients (``input_grad_full_precision`` and ``weight_grad_full_precision`` affect only ``atomic``; ``chunked`` rounds each gradient once).
+* ``backward_mode``: The algorithm of the backward pass. ``chunked`` (default, also selected by ``null``) processes the lattice by chunks: a GPU kernel computes the gradient for the logits of a chunk into a buffer of a fixed size (128 MiB), and the gradients are computed from it by matrix multiplications. ``atomic`` recomputes the logits and accumulates all gradients in a single GPU kernel with atomic operations, without the buffer. ``atomic`` is experimental: its behavior can change in future releases. It requires Triton 3.4 or higher for ``bfloat16`` gradients. Native ``bfloat16`` atomic operations are available only on the GPUs with compute capability 9.0 or higher (e.g., H100 or newer). Both algorithms compute the same gradients (``input_grad_full_precision`` and ``weight_grad_full_precision`` affect only ``atomic``; ``chunked`` rounds each gradient once).
 
 * ``pruning``: Optional section, a missing section or ``null`` disables pruning. Pruning is experimental: its behavior and parameters can change in future releases, and a warning is logged when it is enabled. With pruning, the Joint is evaluated only for ``range_size`` contiguous target positions (a pruning range) for each frame, since the alignments with non-negligible probability pass only through a narrow band of the lattice. Pruning is applied only in training mode. The section has the following parameters:
 
   * ``type``: ``null`` (default) disables pruning, the other parameters are ignored.
 
-    ``backward`` computes the forward pass for the full lattice and selects the ranges with the largest gradient of the loss for the target and blank log-probabilities; only the backward pass of the Joint is pruned. The loss value is not changed, but its gradient is approximated. The backward pass is several times faster for large vocabularies.
+    ``backward`` (only for ``fused_vocab``) computes the forward pass for the full lattice and selects the ranges with the largest gradient of the loss for the target and blank log-probabilities; only the backward pass of the Joint is pruned. The loss value is not changed, but its gradient is approximated.
 
-    ``two_pass`` first evaluates the Joint for the full lattice without gradient (and without dropout) and selects the ranges with the largest probability that an alignment passes through them. The ranges are adjusted to form a connected lattice (as in the pruned RNN-T loss of k2). Then the Joint is evaluated only for the ranges, with gradient. The loss is the loss of the pruned lattice: it is not less than the loss of the full lattice, and its gradient is exact. The activations required for the backward pass are stored only for the ranges, so the memory used by the Joint is several times lower, and the backward pass is faster than with ``backward`` pruning. The RNN-T loss of the full lattice computed by the first pass is logged as ``train_loss_full_lattice``. It is a baseline computed without dropout (and without masking of the prediction network output) and FastEmit scaling, while ``train_loss`` (``train_rnnt_loss`` for Hybrid RNNT-CTC models) is computed for the pruned lattice with the training settings, and ``train_loss`` can include auxiliary losses. The difference between them is therefore only a rough indicator: it does not isolate the probability of the alignments removed by pruning, and it also changes with dropout and the configuration of the loss. ``train_loss_full_lattice`` is not logged for the batches without pruning (before ``start_step``, or if the range covers all target positions). With the consistency loss, it is computed (and normalized) only for the positions inside the ranges. A frame can emit at most ``range_size - 1`` tokens inside its range: the loss is infinite for an utterance with more than ``(range_size - 1) * num_frames`` tokens.
+    ``two_pass`` first evaluates the Joint for the full lattice without gradient (and without dropout) and selects the ranges with the largest probability that an alignment passes through them. The ranges are adjusted to form a connected lattice (as in the pruned RNN-T loss of k2). Then the Joint is evaluated only for the ranges, with gradient. The loss is the loss of the pruned lattice: it is not less than the loss of the full lattice, and its gradient is exact. The backward pass processes only positions inside the ranges. The RNN-T loss of the full lattice computed by the first pass is logged as ``train_loss_full_lattice``. It is a baseline computed without dropout (and without masking of the prediction network output) and FastEmit scaling, while ``train_loss`` (``train_rnnt_loss`` for Hybrid RNNT-CTC models) is computed for the pruned lattice with the training settings, and ``train_loss`` can include auxiliary losses. The difference between them is therefore only a rough indicator: it does not isolate the probability of the alignments removed by pruning, and it also changes with dropout and the configuration of the loss. ``train_loss_full_lattice`` is not logged for the batches without pruning (before ``start_step``, or if the range covers all target positions). With the consistency loss, it is computed (and normalized) only for the positions inside the ranges. A frame can emit at most ``range_size - 1`` tokens inside its range: the loss is infinite for an utterance with more than ``(range_size - 1) * num_frames`` tokens.
 
   * ``range_size``: The number of target positions per frame, required if ``type`` is set: at least 1 for ``backward`` and at least 2 for ``two_pass``. If the range covers all target positions of a batch, the full lattice is used.
 
@@ -890,7 +901,13 @@ The ``turbo_kernel`` section has the following parameters (unknown parameters ar
 
 Requirements and limitations:
 
-* A CUDA GPU and the ``turbo_rnnt`` loss (see :ref:`Turbo-RNNT Loss <turbo-rnnt-loss>`) without gradient clamping (``clamp``): clamping is applied to the gradient for the Joint output, which is not materialized. An incompatible loss is rejected when the model is constructed.
+* A CUDA GPU and the ``turbo_rnnt`` loss (see :ref:`Turbo-RNNT Loss <turbo-rnnt-loss>`) are required.
+  ``two_stage`` supports gradient clamping (``clamp``) when consistency loss is disabled. ``fused_vocab``
+  requires clamping to be disabled.
+
+* ``two_stage`` supports ReLU, Sigmoid or Tanh, optional dropout and a linear vocabulary projection with bias.
+  Disable Joint adapters for this kernel. It reads packed row counts from the GPU once per call to schedule the
+  tiles, including both passes when ``two_pass`` pruning is enabled.
 
 * The loss does not depend on the temperature set by the decoding config (``decoding.temperature``): the temperature is applied only in decoding. Note that the Joint output of the standard Joint with ``log_softmax: true`` is scaled by the temperature, so the loss computed from it differs if the temperature is not 1.
 
@@ -1000,8 +1017,8 @@ the :ref:`Joint Turbo Kernel <joint-turbo-kernel>`.
 
 Gradient clamping is supported with the ``clamp`` argument (as for ``warprnnt_numba``): when set to a positive value,
 the gradient of each per-utterance loss for the Joint output is clamped to ``[-clamp, clamp]`` before the reduction of the loss
-is applied, so the result does not depend on the batch size. Clamping is computed in the same kernel as the gradient
-and does not affect the speed or memory usage of the loss.
+is applied, so the result does not depend on the batch size. With ``two_stage``, the Joint applies this bound
+when it recomputes the gradients for each vocabulary block.
 
 .. code-block:: yaml
 

@@ -259,6 +259,8 @@ class TritonRnntLossFunction(torch.autograd.Function):
         src_lengths: torch.Tensor,
         tgt_lengths: torch.Tensor,
         fastemit_lambda: float = 0.0,
+        logit_grad_bound: torch.Tensor | None = None,
+        clamp: float = 0.0,
     ):
         """
         RNN-T loss calculation from target/blank log-probs. Forward pass.
@@ -270,6 +272,8 @@ class TritonRnntLossFunction(torch.autograd.Function):
             src_lengths: source lengths of size [B]
             tgt_lengths: target lengths of size [B]
             fastemit_lambda: Float scaling factor for FastEmit regularization.
+            logit_grad_bound: optional FP32 buffer [B] for the joint to read during backward.
+            clamp: logit gradient bound before the loss reduction.
 
         Returns:
             loss of size [B]. The loss is NaN for utterances with lengths exceeding the size of the lattice,
@@ -296,6 +300,8 @@ class TritonRnntLossFunction(torch.autograd.Function):
         )
 
         ctx.save_for_backward(target_logprobs, blank_logprobs, alpha, src_lengths, tgt_lengths)
+        ctx.logit_grad_bound = logit_grad_bound
+        ctx.clamp = clamp
         ctx.fastemit_lambda = fastemit_lambda
         return loss_batch
 
@@ -304,6 +310,10 @@ class TritonRnntLossFunction(torch.autograd.Function):
         """
         Backward pass for RNN-T loss
         """
+        if ctx.logit_grad_bound is not None:
+            # The joint receives scaled gradients. Scale the symmetric clamp by the same magnitude.
+            torch.abs(grad_rnnt_loss.detach(), out=ctx.logit_grad_bound)
+            ctx.logit_grad_bound.mul_(ctx.clamp)
         (target_logprobs, blank_logprobs, alpha, src_lengths, tgt_lengths) = ctx.saved_tensors
         target_logprobs_grad, blank_logprobs_grad = _rnnt_loss_bwd(
             target_logprobs=target_logprobs,
@@ -314,7 +324,7 @@ class TritonRnntLossFunction(torch.autograd.Function):
             grad_rnnt_loss=grad_rnnt_loss.to(alpha.dtype).contiguous(),
             fastemit_lambda=ctx.fastemit_lambda,
         )
-        return target_logprobs_grad, blank_logprobs_grad, None, None, None
+        return target_logprobs_grad, blank_logprobs_grad, None, None, None, None, None
 
 
 class TritonRnntLossWithClampFunction(torch.autograd.Function):
@@ -418,6 +428,8 @@ def rnnt_loss_from_logprobs_triton(
     src_lengths: torch.Tensor,
     tgt_lengths: torch.Tensor,
     fastemit_lambda: float = 0.0,
+    logit_grad_bound: torch.Tensor | None = None,
+    clamp: float = 0.0,
 ) -> torch.Tensor:
     """
     RNN-T loss in Triton
@@ -428,11 +440,13 @@ def rnnt_loss_from_logprobs_triton(
         src_lengths: source lengths of size [B]
         tgt_lengths: target lengths of size [B]
         fastemit_lambda: Float scaling factor for FastEmit regularization. Default 0.0 (disabled).
+        logit_grad_bound: optional FP32 buffer [B] for the joint to read during backward.
+        clamp: logit gradient bound before the loss reduction.
     Returns:
         tensor of size [B] with RNN-T loss
     """
     loss_batch = TritonRnntLossFunction.apply(
-        target_logprobs, blank_logprobs, src_lengths, tgt_lengths, fastemit_lambda
+        target_logprobs, blank_logprobs, src_lengths, tgt_lengths, fastemit_lambda, logit_grad_bound, clamp
     )
     return loss_batch
 

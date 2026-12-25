@@ -212,6 +212,9 @@ def _rnnt_joint_fused_vocab_fwd_triton_kernel(
             strides=[hidden_dim, 1],
             block_shape=[VOCAB_BLOCK, HIDDEN_BLOCK],
         )
+    else:
+        joint_hidden_descriptor = joint_hidden_ptr
+        weight_descriptor = weight_ptr
 
     log_sum_exp_score = tl.full([FLATTENED_BATCH_BLOCK], value=float("-inf"), dtype=compute_dtype)
     blank_logits = tl.zeros([FLATTENED_BATCH_BLOCK], dtype=compute_dtype)
@@ -227,28 +230,22 @@ def _rnnt_joint_fused_vocab_fwd_triton_kernel(
         bias_chunk = tl.load(bias_ptr + vocab_offsets, mask=vocab_mask, other=0.0).to(compute_dtype)
 
         block_logits = tl.zeros([FLATTENED_BATCH_BLOCK, VOCAB_BLOCK], dtype=compute_dtype) + bias_chunk[None, :]
-        for hidden_start in tl.range(0, hidden_dim, HIDDEN_BLOCK):
-            if USE_TENSOR_DESCRIPTORS:
-                hidden_chunk = joint_hidden_descriptor.load([flattened_batch_start, hidden_start]).to(matmul_dtype)
-                weight_chunk_t = weight_descriptor.load([vocab_start, hidden_start]).T.to(matmul_dtype)
-            else:
-                # hidden chunk: do not cache
-                hidden_chunk = load_rows_block(
-                    joint_hidden_ptr,
-                    hidden_rows,
-                    flattened_batch_valid_mask,
-                    hidden_start,
-                    hidden_dim,
-                    HIDDEN_BLOCK,
-                    CACHE_VOLATILE=True,
-                ).to(matmul_dtype)
-                weight_chunk_t = load_rows_block(
-                    weight_ptr, weight_rows, vocab_mask, hidden_start, hidden_dim, HIDDEN_BLOCK
-                ).T.to(matmul_dtype)
-
-            block_logits += matmul(hidden_chunk, weight_chunk_t, USE_HIGH_PRECISION=USE_HIGH_PRECISION_MM).to(
-                compute_dtype
-            )
+        block_logits = _project_vocab_block(
+            block_logits,
+            joint_hidden_descriptor,
+            weight_descriptor,
+            hidden_rows,
+            weight_rows,
+            flattened_batch_start,
+            vocab_start,
+            flattened_batch_valid_mask,
+            vocab_mask,
+            hidden_dim,
+            HIDDEN_BLOCK,
+            matmul_dtype,
+            USE_HIGH_PRECISION_MM,
+            USE_TENSOR_DESCRIPTORS,
+        )
 
         # Mask invalid vocab positions
         block_logits = tl.where(vocab_mask[None, :], block_logits, -float("inf"))
@@ -278,6 +275,46 @@ def _rnnt_joint_fused_vocab_fwd_triton_kernel(
         log_sum_exp_score,
         mask=output_blank_mask,
     )
+
+
+@triton.jit
+def _project_vocab_block(
+    block_logits,
+    joint_hidden_ptr,
+    weight_ptr,
+    hidden_rows,
+    weight_rows,
+    flattened_batch_start,
+    vocab_start,
+    flattened_batch_valid_mask,
+    vocab_mask,
+    hidden_dim: tl.constexpr,
+    HIDDEN_BLOCK: tl.constexpr,
+    matmul_dtype: tl.constexpr,
+    USE_HIGH_PRECISION_MM: tl.constexpr,
+    USE_TENSOR_DESCRIPTORS: tl.constexpr,
+):
+    for hidden_start in tl.range(0, hidden_dim, HIDDEN_BLOCK):
+        if USE_TENSOR_DESCRIPTORS:
+            hidden_chunk = joint_hidden_ptr.load([flattened_batch_start, hidden_start]).to(matmul_dtype)
+            weight_chunk_t = weight_ptr.load([vocab_start, hidden_start]).T.to(matmul_dtype)
+        else:
+            # hidden chunk: do not cache
+            hidden_chunk = load_rows_block(
+                joint_hidden_ptr,
+                hidden_rows,
+                flattened_batch_valid_mask,
+                hidden_start,
+                hidden_dim,
+                HIDDEN_BLOCK,
+                CACHE_VOLATILE=True,
+            ).to(matmul_dtype)
+            weight_chunk_t = load_rows_block(
+                weight_ptr, weight_rows, vocab_mask, hidden_start, hidden_dim, HIDDEN_BLOCK
+            ).T.to(matmul_dtype)
+
+        block_logits += matmul(hidden_chunk, weight_chunk_t, USE_HIGH_PRECISION=USE_HIGH_PRECISION_MM).to(tl.float32)
+    return block_logits
 
 
 @autotune(
@@ -350,9 +387,6 @@ def _rnnt_joint_fused_vocab_bwd_triton_kernel(
     vocab_mask = vocab_offsets < vocab_size
     weight_rows = block_offsets_int64(vocab_block_start, VOCAB_BLOCK)
 
-    # start of the last hidden block: the loops for the gradients iterate over hidden blocks in reverse order
-    LAST_HIDDEN_START: tl.constexpr = (tl.cdiv(hidden_dim, HIDDEN_BLOCK) - 1) * HIDDEN_BLOCK
-
     bias_chunk = tl.load(bias_ptr + vocab_offsets, mask=vocab_mask, other=0.0).to(compute_dtype)
 
     flattened_batch_offsets = flattened_batch_start + tl.arange(0, FLATTENED_BATCH_BLOCK)
@@ -408,6 +442,46 @@ def _rnnt_joint_fused_vocab_bwd_triton_kernel(
         probabilities_block, grad_target, grad_blank, targets, vocab_offsets, blank_id
     )
     grad_logits_block = tl.where(output_blank_mask[:, None] & vocab_mask[None, :], grad_logits_block, 0.0)
+    _accumulate_vocab_gradients(
+        joint_hidden_ptr,
+        weight_ptr,
+        grad_joint_hidden_out_ptr,
+        grad_weight_out_ptr,
+        grad_bias_out_ptr,
+        flattened_batch_flat_indices,
+        output_blank_mask,
+        weight_rows,
+        vocab_offsets,
+        vocab_mask,
+        grad_logits_block,
+        hidden_dim,
+        HIDDEN_BLOCK,
+        matmul_dtype,
+        USE_HIGH_PRECISION_MM,
+    )
+
+
+@triton.jit
+def _accumulate_vocab_gradients(
+    joint_hidden_ptr,
+    weight_ptr,
+    grad_joint_hidden_out_ptr,
+    grad_weight_out_ptr,
+    grad_bias_out_ptr,
+    flattened_batch_flat_indices,
+    output_blank_mask,
+    weight_rows,
+    vocab_offsets,
+    vocab_mask,
+    grad_logits_block,
+    hidden_dim: tl.constexpr,
+    HIDDEN_BLOCK: tl.constexpr,
+    matmul_dtype: tl.constexpr,
+    USE_HIGH_PRECISION_MM: tl.constexpr,
+):
+    # start of the last hidden block: the loops for the gradients iterate over hidden blocks in reverse order
+    LAST_HIDDEN_START: tl.constexpr = (tl.cdiv(hidden_dim, HIDDEN_BLOCK) - 1) * HIDDEN_BLOCK
+
     grad_bias_acc = tl.sum(grad_logits_block, axis=0)
 
     # Inner loop 2: compute grad_hidden and grad_weight in reverse iteration for cache reuse
@@ -548,7 +622,6 @@ def _rnnt_joint_fused_vocab_bwd_grad_logits_triton_kernel(
     vocab_start = vocab_block_index * VOCAB_BLOCK
     vocab_offsets = vocab_start + tl.arange(0, VOCAB_BLOCK)
     vocab_mask = vocab_offsets < vocab_size
-    weight_rows = block_offsets_int64(vocab_start, VOCAB_BLOCK)
 
     # with pruning the joint hidden contains only the rows of the chunk, otherwise - all rows of the flattened batch
     hidden_row_start = flattened_batch_block_index * FLATTENED_BATCH_BLOCK
@@ -556,47 +629,30 @@ def _rnnt_joint_fused_vocab_bwd_grad_logits_triton_kernel(
     if not PRUNING_RANGE:
         hidden_row_start += chunk_start
         num_hidden_rows += chunk_start
-    hidden_rows = block_offsets_int64(hidden_row_start, FLATTENED_BATCH_BLOCK)
+    logits_block = _recompute_vocab_block(
+        joint_hidden_ptr,
+        weight_ptr,
+        bias_ptr,
+        hidden_row_start,
+        num_hidden_rows,
+        chunk_mask,
+        vocab_start,
+        hidden_dim,
+        vocab_size,
+        FLATTENED_BATCH_BLOCK,
+        HIDDEN_BLOCK,
+        VOCAB_BLOCK,
+        matmul_dtype,
+        USE_HIGH_PRECISION_MM,
+        USE_TENSOR_DESCRIPTORS,
+    )
     if USE_TENSOR_DESCRIPTORS:
-        # the loads and the store are bounded by the shapes of the descriptors, as with the explicit masks:
-        # the rows of the joint hidden end with the chunk, the vocabulary of the grad logits is padded
-        joint_hidden_descriptor = make_tensor_descriptor(
-            joint_hidden_ptr,
-            shape=[num_hidden_rows, hidden_dim],
-            strides=[hidden_dim, 1],
-            block_shape=[FLATTENED_BATCH_BLOCK, HIDDEN_BLOCK],
-        )
-        weight_descriptor = make_tensor_descriptor(
-            weight_ptr,
-            shape=[vocab_size, hidden_dim],
-            strides=[hidden_dim, 1],
-            block_shape=[VOCAB_BLOCK, HIDDEN_BLOCK],
-        )
         grad_logits_descriptor = make_tensor_descriptor(
             grad_logits_out_ptr,
             shape=[chunk_size, padded_vocab_size],
             strides=[padded_vocab_size, 1],
             block_shape=[FLATTENED_BATCH_BLOCK, VOCAB_BLOCK],
         )
-
-    logits_block = tl.zeros([FLATTENED_BATCH_BLOCK, VOCAB_BLOCK], dtype=compute_dtype)
-    for hidden_start in tl.range(0, hidden_dim, HIDDEN_BLOCK):
-        if USE_TENSOR_DESCRIPTORS:
-            hidden_chunk = joint_hidden_descriptor.load([hidden_row_start, hidden_start]).to(matmul_dtype)
-            weight_chunk_t = weight_descriptor.load([vocab_start, hidden_start]).T.to(matmul_dtype)
-        else:
-            hidden_chunk = load_rows_block(
-                joint_hidden_ptr, hidden_rows, chunk_mask, hidden_start, hidden_dim, HIDDEN_BLOCK
-            ).to(matmul_dtype)
-            weight_chunk_t = load_rows_block(
-                weight_ptr, weight_rows, vocab_mask, hidden_start, hidden_dim, HIDDEN_BLOCK, TRANSPOSED=True
-            ).to(matmul_dtype)
-        logits_block += matmul(hidden_chunk, weight_chunk_t, USE_HIGH_PRECISION=USE_HIGH_PRECISION_MM).to(
-            compute_dtype
-        )
-
-    bias_chunk = tl.load(bias_ptr + vocab_offsets, mask=vocab_mask, other=0.0).to(compute_dtype)
-    logits_block += bias_chunk[None, :]
 
     output_blank_mask, output_target_mask, targets = _load_lattice_rows(
         lattice_offsets, chunk_mask, targets_ptr, src_lengths_ptr, tgt_lengths_ptr, max_src_len, max_tgt_len_plus_1
@@ -634,6 +690,65 @@ def _rnnt_joint_fused_vocab_bwd_grad_logits_triton_kernel(
             grad_logits_block.to(grad_logits_out_ptr.dtype.element_ty),
             mask=chunk_mask[:, None] & (vocab_offsets < padded_vocab_size)[None, :],
         )
+
+
+@triton.jit
+def _recompute_vocab_block(
+    joint_hidden_ptr,
+    weight_ptr,
+    bias_ptr,
+    hidden_row_start,
+    num_hidden_rows,
+    chunk_mask,
+    vocab_start,
+    hidden_dim: tl.constexpr,
+    vocab_size: tl.constexpr,
+    FLATTENED_BATCH_BLOCK: tl.constexpr,
+    HIDDEN_BLOCK: tl.constexpr,
+    VOCAB_BLOCK: tl.constexpr,
+    matmul_dtype: tl.constexpr,
+    USE_HIGH_PRECISION_MM: tl.constexpr,
+    USE_TENSOR_DESCRIPTORS: tl.constexpr,
+):
+    compute_dtype = tl.float32
+    vocab_offsets = vocab_start + tl.arange(0, VOCAB_BLOCK)
+    vocab_mask = vocab_offsets < vocab_size
+    weight_rows = block_offsets_int64(vocab_start, VOCAB_BLOCK)
+    hidden_rows = block_offsets_int64(hidden_row_start, FLATTENED_BATCH_BLOCK)
+    if USE_TENSOR_DESCRIPTORS:
+        # the loads and the store are bounded by the shapes of the descriptors, as with the explicit masks:
+        # the rows of the joint hidden end with the chunk, the vocabulary of the grad logits is padded
+        joint_hidden_descriptor = make_tensor_descriptor(
+            joint_hidden_ptr,
+            shape=[num_hidden_rows, hidden_dim],
+            strides=[hidden_dim, 1],
+            block_shape=[FLATTENED_BATCH_BLOCK, HIDDEN_BLOCK],
+        )
+        weight_descriptor = make_tensor_descriptor(
+            weight_ptr,
+            shape=[vocab_size, hidden_dim],
+            strides=[hidden_dim, 1],
+            block_shape=[VOCAB_BLOCK, HIDDEN_BLOCK],
+        )
+    logits_block = tl.zeros([FLATTENED_BATCH_BLOCK, VOCAB_BLOCK], dtype=compute_dtype)
+    for hidden_start in tl.range(0, hidden_dim, HIDDEN_BLOCK):
+        if USE_TENSOR_DESCRIPTORS:
+            hidden_chunk = joint_hidden_descriptor.load([hidden_row_start, hidden_start]).to(matmul_dtype)
+            weight_chunk_t = weight_descriptor.load([vocab_start, hidden_start]).T.to(matmul_dtype)
+        else:
+            hidden_chunk = load_rows_block(
+                joint_hidden_ptr, hidden_rows, chunk_mask, hidden_start, hidden_dim, HIDDEN_BLOCK
+            ).to(matmul_dtype)
+            weight_chunk_t = load_rows_block(
+                weight_ptr, weight_rows, vocab_mask, hidden_start, hidden_dim, HIDDEN_BLOCK, TRANSPOSED=True
+            ).to(matmul_dtype)
+        logits_block += matmul(hidden_chunk, weight_chunk_t, USE_HIGH_PRECISION=USE_HIGH_PRECISION_MM).to(
+            compute_dtype
+        )
+
+    bias_chunk = tl.load(bias_ptr + vocab_offsets, mask=vocab_mask, other=0.0).to(compute_dtype)
+    logits_block += bias_chunk[None, :]
+    return logits_block
 
 
 class _RnntJointFusedVocabTritonFunction(torch.autograd.Function):

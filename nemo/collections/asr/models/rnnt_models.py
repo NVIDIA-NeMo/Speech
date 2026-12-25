@@ -41,6 +41,7 @@ from nemo.collections.asr.parts.mixins import (
 from nemo.collections.asr.parts.preprocessing.segment import ChannelSelectorType
 from nemo.collections.asr.parts.submodules.rnnt_decoding import RNNTDecoding, RNNTDecodingConfig
 from nemo.collections.asr.parts.turbo_transducer.rnnt_consistency import ConsistencyRNNTLoss
+from nemo.collections.asr.parts.turbo_transducer.types import TurboJointKernelType
 from nemo.collections.asr.parts.utils.asr_batching import get_semi_sorted_batch_sampler
 from nemo.collections.asr.parts.utils.longform_inference import (
     ChunkingConfig,
@@ -729,6 +730,8 @@ class EncDecRNNTModel(ASRModel, ASRModuleMixin, RNNTRestartMixin, ExportableEncD
     def _validate_joint_turbo_kernel(self):
         """The Joint turbo kernel does not produce logits: the loss must accept target/blank log-probabilities"""
         if self.joint.uses_turbo_kernel and not self.loss.supports_logprobs_input:
+            if self.joint.turbo_kernel_type is TurboJointKernelType.TWO_STAGE and self.loss.requires_joint_clamping:
+                return
             raise ValueError(
                 "Joint `turbo_kernel` requires an RNN-T loss that can be computed from target/blank log-probabilities: "
                 "use `loss.loss_name=turbo_rnnt` without gradient clamping"
@@ -795,6 +798,10 @@ class EncDecRNNTModel(ASRModel, ASRModuleMixin, RNNTRestartMixin, ExportableEncD
         if self.joint.uses_turbo_kernel or (
             compute_consistency and self.loss.supports_logprobs_input and self.joint.supports_loss_logprobs
         ):
+            # The loss writes the scaled clamp bounds before the matching joint runs backward.
+            clamp_kwargs = {}
+            if not self.loss.supports_logprobs_input and self.loss.requires_joint_clamping:
+                clamp_kwargs["logit_grad_bound"] = encoded.new_empty(encoded.shape[0], dtype=torch.float32)
             loss_inputs = self.joint.forward_for_loss(
                 encoder_outputs=encoded,
                 decoder_outputs=decoder,
@@ -804,12 +811,14 @@ class EncDecRNNTModel(ASRModel, ASRModuleMixin, RNNTRestartMixin, ExportableEncD
                 compute_consistency=compute_consistency,
                 consistency_symmetrical=self.consistency_loss.symmetrical if compute_consistency else True,
                 current_step=current_step,
+                **clamp_kwargs,
             )
             loss_value = self.loss.forward_from_logprobs(
                 target_logprobs=loss_inputs.target_logprobs,
                 blank_logprobs=loss_inputs.blank_logprobs,
                 input_lengths=encoded_len,
                 target_lengths=target_length,
+                **clamp_kwargs,
             )
             if loss_inputs.full_lattice_loss is not None:
                 self._log_full_lattice_loss(loss_inputs.full_lattice_loss, target_length)

@@ -20,6 +20,9 @@ student pass of the same utterances (identical lengths and targets). The KL dive
 both full distributions over the vocabulary, so each program processes *pairs* of rows: a teacher row and the
 corresponding student row, offset by the half of the flattened batch. Both rows share each loaded weight tile.
 
+The two-stage Joint supplies a packed tile of these pairs. Each row already has a target ID or -1 for a
+blank-only row, so the kernels need no sequence lengths or pruning ranges for that layout.
+
 Forward computes target/blank log-probabilities for both rows and the per-position KL without materializing logits.
 Backward recomputes logits for both rows and adds the consistency gradient to the RNN-T gradient wrt logits before
 the single contraction with the vocabulary projection weight (atomic or chunked algorithm, see
@@ -235,7 +238,7 @@ def _rnnt_joint_fused_vocab_consistency_fwd_triton_kernel(
     )
     student_lattice_offsets = teacher_lattice_offsets + student_lattice_offset
     # teacher and student rows have identical lengths and targets => load lattice rows once (also saves registers)
-    blank_mask, target_mask, targets = _load_lattice_rows(
+    blank_mask, target_mask, targets, _ = _load_pair_rows(
         teacher_lattice_offsets,
         pair_mask,
         targets_ptr,
@@ -243,6 +246,8 @@ def _rnnt_joint_fused_vocab_consistency_fwd_triton_kernel(
         tgt_lengths_ptr,
         max_src_len,
         max_tgt_len_plus_1,
+        student_lattice_offset,
+        BACKWARD=False,
     )
 
     vocab_offsets_in_block = tl.arange(0, VOCAB_BLOCK)
@@ -512,7 +517,7 @@ def _rnnt_joint_fused_vocab_consistency_bwd_triton_kernel(
         pair_offsets, pair_mask, pruning_starts_ptr, max_tgt_len_plus_1, PRUNING_RANGE
     )
     student_lattice_offsets = teacher_lattice_offsets + student_lattice_offset
-    blank_mask, target_mask, _ = _load_lattice_rows(
+    blank_mask, target_mask, targets, mask_invalid_rows = _load_pair_rows(
         teacher_lattice_offsets,
         pair_mask,
         targets_ptr,
@@ -520,10 +525,8 @@ def _rnnt_joint_fused_vocab_consistency_bwd_triton_kernel(
         tgt_lengths_ptr,
         max_src_len,
         max_tgt_len_plus_1,
-    )
-    # labels without a mask: the labels from the masked load fail to compile in Triton 3.7
-    targets = _load_targets_unmasked(
-        teacher_lattice_offsets, targets_ptr, student_lattice_offset, max_src_len, max_tgt_len_plus_1
+        student_lattice_offset,
+        BACKWARD=True,
     )
     teacher_lse, teacher_grad_target, teacher_grad_blank = _load_lattice_row_grads(
         teacher_lattice_offsets,
@@ -584,8 +587,7 @@ def _rnnt_joint_fused_vocab_consistency_bwd_triton_kernel(
         grad_consistency_kl,
         targets,
         blank_mask,
-        (vocab_block_start + VOCAB_BLOCK > vocab_size)
-        | _has_excluded_rows(teacher_lattice_offsets, pair_mask, src_lengths_ptr, max_src_len, max_tgt_len_plus_1),
+        (vocab_block_start + VOCAB_BLOCK > vocab_size) | mask_invalid_rows,
         vocab_offsets,
         vocab_size,
         blank_id,
@@ -825,7 +827,7 @@ def _rnnt_joint_fused_vocab_consistency_bwd_grad_logits_triton_kernel(
     teacher_logits += bias_chunk[None, :]
     student_logits += bias_chunk[None, :]
 
-    blank_mask, target_mask, _ = _load_lattice_rows(
+    blank_mask, target_mask, targets, mask_invalid_rows = _load_pair_rows(
         teacher_lattice_offsets,
         chunk_mask,
         targets_ptr,
@@ -833,10 +835,8 @@ def _rnnt_joint_fused_vocab_consistency_bwd_grad_logits_triton_kernel(
         tgt_lengths_ptr,
         max_src_len,
         max_tgt_len_plus_1,
-    )
-    # labels without a mask: the labels from the masked load fail to compile in Triton 3.7
-    targets = _load_targets_unmasked(
-        teacher_lattice_offsets, targets_ptr, student_lattice_offset, max_src_len, max_tgt_len_plus_1
+        student_lattice_offset,
+        BACKWARD=True,
     )
     teacher_lse, teacher_grad_target, teacher_grad_blank = _load_lattice_row_grads(
         teacher_lattice_offsets,
@@ -872,8 +872,7 @@ def _rnnt_joint_fused_vocab_consistency_bwd_grad_logits_triton_kernel(
         grad_consistency_kl,
         targets,
         blank_mask,
-        (vocab_start + VOCAB_BLOCK > vocab_size)
-        | _has_excluded_rows(teacher_lattice_offsets, chunk_mask, src_lengths_ptr, max_src_len, max_tgt_len_plus_1),
+        (vocab_start + VOCAB_BLOCK > vocab_size) | mask_invalid_rows,
         vocab_offsets,
         vocab_size,
         blank_id,
@@ -1583,6 +1582,45 @@ def _paired_grad_logits(
     student_grad_logits += tl.where(is_target_col, student_grad_target[:, None], 0.0)
     student_grad_logits += tl.where(is_blank_col, student_grad_blank[:, None], 0.0)
     return teacher_grad_logits, student_grad_logits
+
+
+@triton.jit
+def _load_pair_rows(
+    lattice_offsets,
+    row_mask,
+    targets_ptr,
+    src_lengths_ptr,
+    tgt_lengths_ptr,
+    max_src_len,
+    max_tgt_len_plus_1,
+    lattice_size,
+    BACKWARD: tl.constexpr,
+):
+    """Load the labels and validity masks shared by the teacher and student."""
+    if src_lengths_ptr is None:
+        target_mask, targets = _load_row_labels(lattice_offsets, row_mask, targets_ptr)
+        blank_mask = row_mask
+        mask_invalid_rows = True
+    else:
+        blank_mask, target_mask, targets = _load_lattice_rows(
+            lattice_offsets, row_mask, targets_ptr, src_lengths_ptr, tgt_lengths_ptr, max_src_len, max_tgt_len_plus_1
+        )
+        mask_invalid_rows = False
+        if BACKWARD:
+            # labels without a mask: the labels from the masked load fail to compile in Triton 3.7
+            targets = _load_targets_unmasked(
+                lattice_offsets, targets_ptr, lattice_size, max_src_len, max_tgt_len_plus_1
+            )
+            mask_invalid_rows = _has_excluded_rows(
+                lattice_offsets, row_mask, src_lengths_ptr, max_src_len, max_tgt_len_plus_1
+            )
+    return blank_mask, target_mask, targets, mask_invalid_rows
+
+
+@triton.jit
+def _load_row_labels(row_offsets, row_mask, targets_ptr):
+    targets = tl.load(targets_ptr + row_offsets, mask=row_mask, other=-1)
+    return targets != -1, targets
 
 
 @triton.jit

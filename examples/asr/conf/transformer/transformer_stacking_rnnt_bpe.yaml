@@ -106,7 +106,8 @@ model:
     fused_batch_size: -1
 
     turbo_kernel:
-      type: fused_vocab  # options: null, fused_vocab
+      type: fused_vocab  # options: null, fused_vocab, two_stage
+      max_joint_rows: null  # two_stage only (default: 200000)
       pruning:
         type: null  # options: null (disabled), backward, two_pass; experimental
         range_size: 16  # target positions per frame; use values 8 or 16

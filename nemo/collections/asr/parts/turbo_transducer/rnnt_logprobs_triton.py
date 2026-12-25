@@ -160,7 +160,12 @@ def _rnnt_logprobs_bwd_kernel(
     grad = tl.where(col_offsets == target_id, target_grad + grad_not_in_targets, grad)
     if USE_GRAD_CLAMP:
         grad_clamp = tl.load(grad_clamp_ptr + batch_i).to(compute_dtype)
-        grad = tl.clamp(grad, -grad_clamp, grad_clamp, propagate_nan=tl.PropagateNan.ALL)
+        if USE_FP64:
+            # Triton 3.8 lowers a symmetric clamp to min.xorsign.abs, which has no FP64 form.
+            grad = tl.maximum(grad, -grad_clamp, propagate_nan=tl.PropagateNan.ALL)
+            grad = tl.minimum(grad, grad_clamp, propagate_nan=tl.PropagateNan.ALL)
+        else:
+            grad = tl.clamp(grad, -grad_clamp, grad_clamp, propagate_nan=tl.PropagateNan.ALL)
     tl.store(grad_logits_out_ptr + col_offsets, grad, mask=mask)
 
 

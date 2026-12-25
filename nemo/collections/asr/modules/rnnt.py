@@ -2116,8 +2116,8 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
             raise ValueError("The two-stage joint requires ReLU, Sigmoid or Tanh, optional Dropout, and Linear")
         dropout = layers[1] if len(layers) == 3 else None
         output = layers[-1]
-        if output.bias is None or output.out_features != self.num_classes_with_blank:
-            raise ValueError("The two-stage joint requires a biased projection over the vocabulary and blank")
+        if output.out_features != self.num_classes_with_blank:
+            raise ValueError("The two-stage joint requires one output per vocabulary token plus the blank")
 
         shape = (encoder.shape[0], encoder.shape[1], predictor.shape[1])
         predictor_mask = torch.ones(predictor.shape[:2], device=predictor.device, dtype=torch.bool)

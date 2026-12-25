@@ -40,6 +40,7 @@ def _rnnt_fwd_kernel(
     loss_batch_out_ptr,
     max_src_len,
     max_tgt_len_plus_1,
+    FASTEMIT_SCALE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     PARALLELIZE_OVER_SRC: tl.constexpr,
     USE_FP64: tl.constexpr,
@@ -119,7 +120,7 @@ def _rnnt_fwd_kernel(
     final_blank_lp = tl.load(blank_logprobs_ptr + final_idx).to(compute_dtype)
     # NB: loss is infinite if there is no alignment with non-zero probability (the final state is unreachable)
     loss = -(final_alpha + final_blank_lp)
-    tl.store(loss_batch_out_ptr + batch_i, loss)
+    tl.store(loss_batch_out_ptr + batch_i, loss * FASTEMIT_SCALE)
 
 
 @triton.jit(do_not_specialize=["max_src_len", "max_tgt_len_plus_1"])
@@ -132,8 +133,11 @@ def _rnnt_bwd_kernel(
     grad_rnnt_loss_ptr,
     target_logprobs_grad_out_ptr,
     blank_logprobs_grad_out_ptr,
+    logit_grad_bound_ptr,
+    clamp: tl.float64,
     max_src_len,
     max_tgt_len_plus_1,
+    FASTEMIT_SCALE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     PARALLELIZE_OVER_SRC: tl.constexpr,
     USE_FP64: tl.constexpr,
@@ -156,6 +160,9 @@ def _rnnt_bwd_kernel(
     src_len = tl.load(src_lengths_ptr + batch_i).to(tl.int64)
     tgt_len = tl.load(tgt_lengths_ptr + batch_i).to(tl.int64)
     grad_rnnt_loss = tl.load(grad_rnnt_loss_ptr + batch_i).to(compute_dtype)
+    if logit_grad_bound_ptr is not None:
+        # The joint receives scaled gradients. Scale the symmetric clamp by the same magnitude.
+        tl.store(logit_grad_bound_ptr + batch_i, tl.abs(grad_rnnt_loss) * clamp.to(compute_dtype))
     if grad_rnnt_loss == 0.0 or src_len <= 0:
         # gradients are zero-initialized
         return
@@ -245,6 +252,8 @@ def _rnnt_bwd_kernel(
             -tl.exp(alpha_val + emit_beta + emit_lp - log_like) * grad_rnnt_loss,
             0.0,
         )
+        # FastEmit scales only the target gradients, leaving blank gradients unchanged.
+        target_grad *= FASTEMIT_SCALE
         tl.store(target_logprobs_grad_out_ptr + cur_idx, target_grad, mask=mask)
         # Barrier needed: cross-warp gather dependency between consecutive diagonals
         tl.debug_barrier()
@@ -310,10 +319,6 @@ class TritonRnntLossFunction(torch.autograd.Function):
         """
         Backward pass for RNN-T loss
         """
-        if ctx.logit_grad_bound is not None:
-            # The joint receives scaled gradients. Scale the symmetric clamp by the same magnitude.
-            torch.abs(grad_rnnt_loss.detach(), out=ctx.logit_grad_bound)
-            ctx.logit_grad_bound.mul_(ctx.clamp)
         (target_logprobs, blank_logprobs, alpha, src_lengths, tgt_lengths) = ctx.saved_tensors
         target_logprobs_grad, blank_logprobs_grad = _rnnt_loss_bwd(
             target_logprobs=target_logprobs,
@@ -323,6 +328,8 @@ class TritonRnntLossFunction(torch.autograd.Function):
             tgt_lengths=tgt_lengths,
             grad_rnnt_loss=grad_rnnt_loss.to(alpha.dtype).contiguous(),
             fastemit_lambda=ctx.fastemit_lambda,
+            logit_grad_bound=ctx.logit_grad_bound,
+            clamp=ctx.clamp,
         )
         return target_logprobs_grad, blank_logprobs_grad, None, None, None, None, None
 
@@ -333,8 +340,7 @@ class TritonRnntLossWithClampFunction(torch.autograd.Function):
 
     The gradient of each per-utterance loss is clamped before it is multiplied by the upstream gradient
     (as in `warprnnt_numba`), so the clamping does not depend on the reduction of the loss and the batch size.
-    The threshold for the gradient is known only if both steps (logits -> log-probs -> loss) are in the same
-    autograd function. The function uses the same kernels as `RnntLogProbs` followed by `TritonRnntLossFunction`.
+    The function uses the same kernels as `RnntLogProbs` followed by `TritonRnntLossFunction`.
     """
 
     @staticmethod
@@ -397,6 +403,7 @@ class TritonRnntLossWithClampFunction(torch.autograd.Function):
             ctx.saved_tensors
         )
         grad_rnnt_loss = grad_rnnt_loss.to(alpha.dtype).contiguous()
+        logit_grad_bound = torch.empty_like(grad_rnnt_loss)
         target_logprobs_grad, blank_logprobs_grad = _rnnt_loss_bwd(
             target_logprobs=target_logprobs,
             blank_logprobs=blank_logprobs,
@@ -405,6 +412,8 @@ class TritonRnntLossWithClampFunction(torch.autograd.Function):
             tgt_lengths=tgt_lengths,
             grad_rnnt_loss=grad_rnnt_loss,
             fastemit_lambda=ctx.fastemit_lambda,
+            logit_grad_bound=logit_grad_bound,
+            clamp=ctx.clamp,
         )
         # The gradients above are already multiplied by the upstream gradient: clamping `grad / upstream`
         # to [-clamp, clamp] is equivalent to clamping `grad` to [-clamp * |upstream|, clamp * |upstream|]
@@ -417,7 +426,7 @@ class TritonRnntLossWithClampFunction(torch.autograd.Function):
             shifted_log_sum_exp=shifted_log_sum_exp,
             grad_target_scores=target_logprobs_grad,
             grad_blank_scores=blank_logprobs_grad,
-            grad_clamp=ctx.clamp * grad_rnnt_loss.abs(),
+            grad_clamp=logit_grad_bound,
         )
         return grad_logits, None, None, None, None, None, None
 
@@ -527,14 +536,12 @@ def _rnnt_loss_fwd(
             loss_batch_out_ptr=loss_batch,
             max_src_len=src_max_length,
             max_tgt_len_plus_1=tgt_max_length_plus_1,
+            FASTEMIT_SCALE=1.0 + fastemit_lambda,
             BLOCK_SIZE=_get_diagonal_block_size(src_max_length, tgt_max_length_plus_1),
             PARALLELIZE_OVER_SRC=src_max_length <= tgt_max_length_plus_1,
             USE_FP64=use_fp64,
         )
 
-    # FastEmit regularization: loss = (1 + fastemit_lambda) * base_loss
-    if fastemit_lambda != 0.0:
-        loss_batch = loss_batch * (1.0 + fastemit_lambda)
     return loss_batch, alpha
 
 
@@ -546,6 +553,8 @@ def _rnnt_loss_bwd(
     tgt_lengths: torch.Tensor,
     grad_rnnt_loss: torch.Tensor,
     fastemit_lambda: float,
+    logit_grad_bound: torch.Tensor | None = None,
+    clamp: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Launch the backward kernel; returns the gradients for target and blank log-probs, both of size [B, T, U+1].
@@ -569,16 +578,16 @@ def _rnnt_loss_bwd(
             grad_rnnt_loss_ptr=grad_rnnt_loss,
             target_logprobs_grad_out_ptr=target_logprobs_grad,
             blank_logprobs_grad_out_ptr=blank_logprobs_grad,
+            logit_grad_bound_ptr=logit_grad_bound,
+            clamp=clamp,
             max_src_len=src_max_length,
             max_tgt_len_plus_1=tgt_max_length_plus_1,
+            FASTEMIT_SCALE=1.0 + fastemit_lambda,
             BLOCK_SIZE=_get_diagonal_block_size(src_max_length, tgt_max_length_plus_1),
             PARALLELIZE_OVER_SRC=src_max_length <= tgt_max_length_plus_1,
             USE_FP64=alpha.dtype == torch.float64,
         )
 
-    # FastEmit: scale emit (target) gradients by (1 + fastemit_lambda), blank unchanged
-    if fastemit_lambda != 0.0:
-        target_logprobs_grad = target_logprobs_grad * (1.0 + fastemit_lambda)
     return target_logprobs_grad, blank_logprobs_grad
 
 

@@ -56,7 +56,7 @@ class PackedVocab(torch.autograd.Function):
             if hidden.dtype == torch.bfloat16 and not config.mm_full_precision and not config.use_high_precision_mm
             else weight.contiguous()
         )
-        target = hidden.new_zeros(rows, dtype=torch.float32)
+        target = hidden.new_empty(rows, dtype=torch.float32)
         blank = torch.empty_like(target)
         log_sum = torch.empty_like(target)
         if consistency:

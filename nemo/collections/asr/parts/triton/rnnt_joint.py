@@ -534,7 +534,7 @@ class _PackedJoint(torch.autograd.Function):
         grad_encoder = torch.zeros_like(encoder, dtype=torch.float32)
         grad_predictor = torch.zeros_like(predictor, dtype=torch.float32)
         max_states, max_frames = predictor.shape[1], encoder.shape[1]
-        # TODO: For pruned backward, process only each frame's retained window and accumulate by absolute predictor state.
+        # TODO: Process only each frame's pruning window and accumulate by absolute predictor state.
         grid = lambda meta: (  # noqa: E731
             triton.cdiv(hidden_size, meta["block_hidden"]),
             triton.cdiv(max_frames, meta["block_frames"]),

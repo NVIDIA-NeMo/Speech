@@ -729,9 +729,9 @@ class EncDecRNNTModel(ASRModel, ASRModuleMixin, RNNTRestartMixin, ExportableEncD
 
     def _validate_joint_turbo_kernel(self):
         """The Joint turbo kernel does not produce logits: the loss must accept target/blank log-probabilities"""
-        if self.joint.turbo_kernel_type is TurboJointKernelType.TWO_STAGE and self.loss.requires_joint_clamping:
-            return
         if self.joint.uses_turbo_kernel and not self.loss.supports_logprobs_input:
+            if self.joint.turbo_kernel_type is TurboJointKernelType.TWO_STAGE and self.loss.requires_joint_clamping:
+                return
             raise ValueError(
                 "Joint `turbo_kernel` requires an RNN-T loss that can be computed from target/blank log-probabilities: "
                 "use `loss.loss_name=turbo_rnnt` without gradient clamping"

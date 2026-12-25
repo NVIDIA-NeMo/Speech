@@ -17,12 +17,8 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-from nemo.collections.asr.parts.turbo_transducer import (
-    rnnt_joint_fused_vocab_consistency_triton as paired,
-)
-from nemo.collections.asr.parts.turbo_transducer import (
-    rnnt_joint_fused_vocab_triton as vocab,
-)
+from nemo.collections.asr.parts.turbo_transducer import rnnt_joint_fused_vocab_consistency_triton as paired
+from nemo.collections.asr.parts.turbo_transducer import rnnt_joint_fused_vocab_triton as vocab
 from nemo.collections.asr.parts.turbo_transducer.rnnt_joint_fused_vocab_consistency_triton import (
     _accumulate_pair_gradients,
     _online_exp_sums_update,

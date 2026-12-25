@@ -23,6 +23,7 @@ if TRITON_AVAILABLE:
     from nemo.collections.asr.parts.turbo_transducer import (
         rnnt_joint_fused_vocab_consistency_triton,
         rnnt_joint_fused_vocab_triton,
+        rnnt_joint_two_stage_triton,
     )
     from nemo.collections.asr.parts.turbo_transducer.utils_triton import TENSOR_DESCRIPTORS_AVAILABLE
 
@@ -66,6 +67,9 @@ def _set_kernel_configs(monkeypatch: pytest.MonkeyPatch, production: bool):
     for name, kernel in _get_autotuned_kernels().items():
         production_configs = _PRODUCTION_CONFIGS.setdefault(name, kernel.configs)
         configs = production_configs if production else [_make_small_triton_config(production_configs[0])]
+        # Triton 3.7's masked label load regression occurs with 32+ rows and two or more warps.
+        if not production and name.startswith("_packed_pairs_bwd"):
+            configs[0].kwargs["PAIR_BLOCK"] = 32
         monkeypatch.setattr(kernel, "configs", configs)
 
 
@@ -75,7 +79,11 @@ def _get_autotuned_kernels() -> dict:
         return {}
     return {
         name: kernel
-        for module in (rnnt_joint_fused_vocab_triton, rnnt_joint_fused_vocab_consistency_triton)
+        for module in (
+            rnnt_joint_fused_vocab_triton,
+            rnnt_joint_fused_vocab_consistency_triton,
+            rnnt_joint_two_stage_triton,
+        )
         for name, kernel in vars(module).items()
         if isinstance(kernel, Autotuner)
     }

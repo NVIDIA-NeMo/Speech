@@ -20,10 +20,8 @@ from torch.autograd.function import once_differentiable
 from nemo.collections.asr.parts.turbo_transducer import rnnt_joint_fused_vocab_consistency_triton as paired
 from nemo.collections.asr.parts.turbo_transducer import rnnt_joint_fused_vocab_triton as vocab
 from nemo.collections.asr.parts.turbo_transducer.rnnt_joint_fused_vocab_consistency_triton import (
-    _accumulate_pair_gradients,
+    _load_row_labels,
     _online_exp_sums_update,
-    _pair_grad_logits_chunk,
-    _score_pairs,
 )
 from nemo.collections.asr.parts.turbo_transducer.rnnt_joint_fused_vocab_triton import (
     _accumulate_vocab_gradients,
@@ -60,11 +58,16 @@ class PackedVocab(torch.autograd.Function):
         blank = torch.empty_like(target)
         log_sum = torch.empty_like(target)
         if consistency:
-            kernel = _packed_pairs_fwd_triton_kernel
+            kernel = paired._rnnt_joint_fused_vocab_consistency_fwd_triton_kernel
             grid = lambda meta: (triton.cdiv(rows // 2, meta["PAIR_BLOCK"]),)
             kl = target.new_empty(rows // 2)
             peak = None
-            outputs = dict(consistency_kl_out_ptr=kl, pair_flattened_size=rows // 2, SYMMETRICAL=symmetrical)
+            outputs = dict(
+                consistency_kl_out_ptr=kl,
+                pair_flattened_size=rows // 2,
+                SYMMETRICAL=symmetrical,
+                **_packed_pair_layout(rows),
+            )
         else:
             kernel = _packed_vocab_fwd_triton_kernel
             grid = lambda meta: (triton.cdiv(rows, meta["FLATTENED_BATCH_BLOCK"]),)
@@ -120,7 +123,9 @@ class PackedVocab(torch.autograd.Function):
         )
         consistency = grad_kl is not None
         if consistency:
-            score_grads.update(grad_consistency_kl_ptr=grad_kl.contiguous(), SYMMETRICAL=ctx.symmetrical)
+            score_grads.update(
+                grad_consistency_kl_ptr=grad_kl.contiguous(), SYMMETRICAL=ctx.symmetrical, **_packed_pair_layout(rows)
+            )
         else:
             score_grads.update(peak_ptr=peak, grad_bound_ptr=ctx.grad_bound)
 
@@ -136,8 +141,8 @@ class PackedVocab(torch.autograd.Function):
             )
             vocab._check_atomic_accumulators(grad_hidden, grad_weight, grad_bias)
             if consistency:
-                kernel = _packed_pairs_bwd_triton_kernel
-                score_grads['pair_flattened_size'] = rows // 2
+                kernel = paired._rnnt_joint_fused_vocab_consistency_bwd_triton_kernel
+                score_grads.update(pair_flattened_size=rows // 2, PACKED_HIDDEN=True)
                 grid = lambda meta: (
                     triton.cdiv(rows // 2, meta["PAIR_BLOCK"]),
                     triton.cdiv(vocab_size, meta["VOCAB_BLOCK"]),
@@ -167,6 +172,19 @@ class PackedVocab(torch.autograd.Function):
         ) * 5
 
 
+def _packed_pair_layout(rows):
+    """Each half of the tile contains only the rows selected by the joint."""
+    return dict(
+        student_lattice_offset=rows // 2,
+        src_lengths_ptr=None,
+        tgt_lengths_ptr=None,
+        pruning_starts_ptr=None,
+        max_src_len=0,
+        max_tgt_len_plus_1=0,
+        PRUNING_RANGE=0,
+    )
+
+
 def _chunked_backward(hidden, weight, consistency, score_grads):
     """Reuse a bounded buffer for the logits gradients of each chunk and its matching student rows."""
     vocab_size, hidden_dim = weight.shape
@@ -192,8 +210,8 @@ def _chunked_backward(hidden, weight, consistency, score_grads):
     grad_weight = torch.zeros_like(padded_weight, dtype=torch.float32)
     grad_bias = hidden.new_zeros(vocab_size, dtype=torch.float32)
     if consistency:
-        kernel = _packed_pairs_bwd_grad_logits_triton_kernel
-        score_grads.update(hidden_ptr=hidden, student_lattice_offset=rows)
+        kernel = paired._rnnt_joint_fused_vocab_consistency_bwd_grad_logits_triton_kernel
+        score_grads['hidden_ptr'] = hidden
         block = "PAIR_BLOCK"
     else:
         kernel = _packed_vocab_bwd_grad_logits_triton_kernel
@@ -229,12 +247,6 @@ def _chunked_backward(hidden, weight, consistency, score_grads):
                     dest.copy_(torch.mm(chunk, padded_weight))
                 vocab._addmm_full_precision_(grad_weight, chunk.T, hidden[first : first + size].to(dtype))
     return grad_hidden, grad_weight[:vocab_size], grad_bias
-
-
-@triton.jit
-def _load_row_labels(row_offsets, row_mask, targets_ptr):
-    targets = tl.load(targets_ptr + row_offsets, mask=row_mask, other=-1)
-    return targets != -1, targets
 
 
 @autotune(
@@ -646,279 +658,3 @@ def _packed_vocab_bwd_grad_logits_triton_kernel(
             grad_logits_block.to(grad_logits_out_ptr.dtype.element_ty),
             mask=chunk_mask[:, None] & (vocab_offsets < padded_vocab_size)[None, :],
         )
-
-
-@autotune(
-    configs=paired._fwd_autotune_configs(),
-    key=[
-        "hidden_dim",
-        "vocab_size",
-        "USE_HIGH_PRECISION_MM",
-        "MM_FULL_PRECISION",
-        "SYMMETRICAL",
-        "TENSOR_DESCRIPTORS_ALLOWED",
-        "autotune_size_class",
-    ],
-)
-# In all kernels, shape-dependent integer arguments are not specialized to avoid recompilation
-# for each new batch shape (Triton specializes integers equal to 1 and divisible by 16 by default).
-# `autotune_size_class` is not used by the kernels: it is only a part of the autotune key.
-@triton.jit(
-    do_not_specialize=[
-        "pair_flattened_size",
-        "autotune_size_class",
-    ]
-)
-def _packed_pairs_fwd_triton_kernel(
-    joint_hidden_ptr,
-    targets_ptr,
-    weight_ptr,
-    bias_ptr,
-    target_logprobs_out_ptr,
-    blank_logprobs_out_ptr,
-    log_sum_exp_out_ptr,
-    consistency_kl_out_ptr,
-    pair_flattened_size: int,
-    autotune_size_class: int,
-    hidden_dim: tl.constexpr,
-    vocab_size: tl.constexpr,
-    blank_id: tl.constexpr,
-    PAIR_BLOCK: tl.constexpr,
-    HIDDEN_BLOCK: tl.constexpr,
-    VOCAB_BLOCK: tl.constexpr,
-    SYMMETRICAL: tl.constexpr,
-    USE_HIGH_PRECISION_MM: tl.constexpr,
-    MM_FULL_PRECISION: tl.constexpr = False,
-    TENSOR_DESCRIPTORS: tl.constexpr = False,
-    TENSOR_DESCRIPTORS_ALLOWED: tl.constexpr = False,
-):
-    pair_start = tl.program_id(axis=0) * PAIR_BLOCK
-    teacher_offsets = pair_start + tl.arange(0, PAIR_BLOCK)
-    pair_mask = teacher_offsets < pair_flattened_size
-    teacher_lattice_offsets = teacher_offsets
-    student_lattice_offsets = teacher_offsets + pair_flattened_size
-    target_mask, targets = _load_row_labels(teacher_offsets, pair_mask, targets_ptr)
-    _score_pairs(
-        joint_hidden_ptr,
-        weight_ptr,
-        bias_ptr,
-        target_logprobs_out_ptr,
-        blank_logprobs_out_ptr,
-        log_sum_exp_out_ptr,
-        consistency_kl_out_ptr,
-        pair_start,
-        pair_flattened_size,
-        teacher_lattice_offsets,
-        student_lattice_offsets,
-        pair_mask,
-        target_mask,
-        targets,
-        hidden_dim,
-        vocab_size,
-        blank_id,
-        PAIR_BLOCK,
-        HIDDEN_BLOCK,
-        VOCAB_BLOCK,
-        SYMMETRICAL,
-        USE_HIGH_PRECISION_MM,
-        MM_FULL_PRECISION,
-        TENSOR_DESCRIPTORS,
-        TENSOR_DESCRIPTORS_ALLOWED,
-    )
-
-
-@autotune(
-    configs=paired._bwd_autotune_configs(),
-    key=[
-        "hidden_dim",
-        "vocab_size",
-        "USE_HIGH_PRECISION_MM",
-        "MM_FULL_PRECISION",
-        "SYMMETRICAL",
-        "autotune_size_class",
-    ],
-    reset_to_zero=["grad_joint_hidden_out_ptr", "grad_weight_out_ptr", "grad_bias_out_ptr"],
-)
-@triton.jit(
-    do_not_specialize=[
-        "pair_flattened_size",
-        "autotune_size_class",
-    ]
-)
-def _packed_pairs_bwd_triton_kernel(
-    joint_hidden_ptr,
-    targets_ptr,
-    weight_ptr,
-    bias_ptr,
-    log_sum_exp_ptr,
-    grad_target_scores_ptr,
-    grad_blank_scores_ptr,
-    grad_consistency_kl_ptr,
-    grad_joint_hidden_out_ptr,
-    grad_weight_out_ptr,
-    grad_bias_out_ptr,
-    pair_flattened_size: int,
-    autotune_size_class: int,
-    hidden_dim: tl.constexpr,
-    vocab_size: tl.constexpr,
-    blank_id: tl.constexpr,
-    PAIR_BLOCK: tl.constexpr,
-    HIDDEN_BLOCK: tl.constexpr,
-    VOCAB_BLOCK: tl.constexpr,
-    SYMMETRICAL: tl.constexpr,
-    USE_HIGH_PRECISION_MM: tl.constexpr = False,
-    MM_FULL_PRECISION: tl.constexpr = False,
-):
-    # all vocab blocks for a pair block execute consecutively (see the single-row kernel)
-    num_pair_blocks = tl.num_programs(axis=0)
-    num_vocab_blocks = tl.num_programs(axis=1)
-    linear_program_index = tl.program_id(axis=1) * num_pair_blocks + tl.program_id(axis=0)
-    pair_block_index = linear_program_index // num_vocab_blocks
-    vocab_block_index = linear_program_index % num_vocab_blocks
-    vocab_block_start = vocab_block_index * VOCAB_BLOCK
-    pair_start = pair_block_index * PAIR_BLOCK
-
-    pair_offsets = pair_start + tl.arange(0, PAIR_BLOCK)
-    pair_mask = pair_offsets < pair_flattened_size
-    teacher_lattice_offsets = pair_offsets
-    student_lattice_offsets = pair_offsets + pair_flattened_size
-    target_mask, targets = _load_row_labels(pair_offsets, pair_mask, targets_ptr)
-    teacher_rows = block_offsets_int64(pair_start, PAIR_BLOCK)
-    student_rows = block_offsets_int64(pair_start + pair_flattened_size, PAIR_BLOCK)
-    _accumulate_pair_gradients(
-        joint_hidden_ptr,
-        weight_ptr,
-        bias_ptr,
-        log_sum_exp_ptr,
-        grad_target_scores_ptr,
-        grad_blank_scores_ptr,
-        grad_consistency_kl_ptr,
-        grad_joint_hidden_out_ptr,
-        grad_weight_out_ptr,
-        grad_bias_out_ptr,
-        teacher_rows,
-        student_rows,
-        vocab_block_start,
-        teacher_lattice_offsets,
-        student_lattice_offsets,
-        pair_mask,
-        target_mask,
-        targets,
-        True,
-        hidden_dim,
-        vocab_size,
-        blank_id,
-        PAIR_BLOCK,
-        HIDDEN_BLOCK,
-        VOCAB_BLOCK,
-        SYMMETRICAL,
-        USE_HIGH_PRECISION_MM,
-        MM_FULL_PRECISION,
-    )
-
-
-@autotune(
-    configs=paired._bwd_chunked_grad_logits_autotune_configs(),
-    key=[
-        "hidden_dim",
-        "vocab_size",
-        "USE_HIGH_PRECISION_MM",
-        "MM_FULL_PRECISION",
-        "SYMMETRICAL",
-        "TENSOR_DESCRIPTORS_ALLOWED",
-        "autotune_size_class",
-    ],
-    reset_to_zero=["grad_bias_out_ptr"],
-)
-@triton.jit(
-    do_not_specialize=[
-        "student_lattice_offset",
-        "teacher_hidden_row_start",
-        "student_hidden_row_start",
-        "chunk_start",
-        "chunk_size",
-        "autotune_size_class",
-    ]
-)
-def _packed_pairs_bwd_grad_logits_triton_kernel(
-    hidden_ptr,
-    targets_ptr,
-    weight_ptr,
-    bias_ptr,
-    log_sum_exp_ptr,
-    grad_target_scores_ptr,
-    grad_blank_scores_ptr,
-    grad_consistency_kl_ptr,
-    grad_logits_out_ptr,
-    grad_bias_out_ptr,
-    student_lattice_offset: int,
-    teacher_hidden_row_start: int,
-    student_hidden_row_start: int,
-    chunk_start: int,
-    chunk_size: int,
-    autotune_size_class: int,
-    hidden_dim: tl.constexpr,
-    vocab_size: tl.constexpr,
-    padded_vocab_size: tl.constexpr,
-    blank_id: tl.constexpr,
-    PAIR_BLOCK: tl.constexpr,
-    HIDDEN_BLOCK: tl.constexpr,
-    VOCAB_BLOCK: tl.constexpr,
-    GROUP_SIZE: tl.constexpr,
-    SYMMETRICAL: tl.constexpr,
-    USE_HIGH_PRECISION_MM: tl.constexpr = False,
-    MM_FULL_PRECISION: tl.constexpr = False,
-    TENSOR_DESCRIPTORS: tl.constexpr = False,
-    TENSOR_DESCRIPTORS_ALLOWED: tl.constexpr = False,
-):
-    # Grouped ordering: GROUP_SIZE consecutive pair blocks share vocab blocks for L2 reuse
-    program_index = tl.program_id(axis=0)
-    num_pair_blocks = tl.cdiv(chunk_size, PAIR_BLOCK)
-    NUM_VOCAB_BLOCKS: tl.constexpr = (padded_vocab_size + VOCAB_BLOCK - 1) // VOCAB_BLOCK
-    num_programs_in_group = GROUP_SIZE * NUM_VOCAB_BLOCKS
-    first_pair_block_index = (program_index // num_programs_in_group) * GROUP_SIZE
-    current_group_size = min(num_pair_blocks - first_pair_block_index, GROUP_SIZE)
-    program_index_in_group = program_index % num_programs_in_group
-    pair_block_index = first_pair_block_index + program_index_in_group % current_group_size
-    vocab_block_index = program_index_in_group // current_group_size
-
-    chunk_block_start = pair_block_index * PAIR_BLOCK
-    chunk_offsets = chunk_block_start + tl.arange(0, PAIR_BLOCK)
-    chunk_mask = chunk_offsets < chunk_size
-    teacher_lattice_offsets = chunk_start + chunk_offsets
-    student_lattice_offsets = teacher_lattice_offsets + student_lattice_offset
-    target_mask, targets = _load_row_labels(teacher_lattice_offsets, chunk_mask, targets_ptr)
-    _pair_grad_logits_chunk(
-        hidden_ptr,
-        weight_ptr,
-        bias_ptr,
-        log_sum_exp_ptr,
-        grad_target_scores_ptr,
-        grad_blank_scores_ptr,
-        grad_consistency_kl_ptr,
-        grad_logits_out_ptr,
-        grad_bias_out_ptr,
-        teacher_hidden_row_start,
-        student_hidden_row_start,
-        chunk_block_start,
-        chunk_size,
-        vocab_block_index,
-        teacher_lattice_offsets,
-        student_lattice_offsets,
-        chunk_mask,
-        target_mask,
-        targets,
-        True,
-        hidden_dim,
-        vocab_size,
-        blank_id,
-        PAIR_BLOCK,
-        HIDDEN_BLOCK,
-        VOCAB_BLOCK,
-        SYMMETRICAL,
-        USE_HIGH_PRECISION_MM,
-        MM_FULL_PRECISION,
-        padded_vocab_size,
-        TENSOR_DESCRIPTORS,
-        TENSOR_DESCRIPTORS_ALLOWED,
-    )

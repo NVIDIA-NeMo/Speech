@@ -176,6 +176,7 @@ def test_two_stage_two_pass_pruning_matches_fused_vocab(monkeypatch):
 
 @requires_cuda_triton
 @pytest.mark.gpu
+@pytest.mark.usefixtures("multi_warp_pair_blocks")
 @pytest.mark.parametrize("symmetrical,backward_mode", [(False, "atomic"), (True, "chunked")])
 @pytest.mark.parametrize("pruning", [None, {"type": "two_pass", "range_size": 3}])
 def test_two_stage_consistency_matches_fused_vocab(symmetrical, backward_mode, pruning):

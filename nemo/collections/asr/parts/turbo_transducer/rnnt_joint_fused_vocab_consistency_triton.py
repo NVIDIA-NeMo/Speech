@@ -20,6 +20,9 @@ student pass of the same utterances (identical lengths and targets). The KL dive
 both full distributions over the vocabulary, so each program processes *pairs* of rows: a teacher row and the
 corresponding student row, offset by the half of the flattened batch. Both rows share each loaded weight tile.
 
+The two-stage Joint supplies a packed tile of these pairs. Each row already has a target ID or -1 for a
+blank-only row, so the kernels need no sequence lengths or pruning ranges for that layout.
+
 Forward computes target/blank log-probabilities for both rows and the per-position KL without materializing logits.
 Backward recomputes logits for both rows and adds the consistency gradient to the RNN-T gradient wrt logits before
 the single contraction with the vocabulary projection weight (atomic or chunked algorithm, see
@@ -209,82 +212,6 @@ def _rnnt_joint_fused_vocab_consistency_fwd_triton_kernel(
     the tiles of the joint hidden and of the weight are loaded with tensor descriptors, otherwise - with pointers
     and explicit masks.
     """
-    pair_start = tl.program_id(axis=0) * PAIR_BLOCK
-    teacher_offsets = pair_start + tl.arange(0, PAIR_BLOCK)
-    pair_mask = teacher_offsets < pair_flattened_size
-
-    teacher_lattice_offsets = _get_lattice_offsets(
-        teacher_offsets, pair_mask, pruning_starts_ptr, max_tgt_len_plus_1, PRUNING_RANGE
-    )
-    student_lattice_offsets = teacher_lattice_offsets + student_lattice_offset
-    # teacher and student rows have identical lengths and targets => load lattice rows once (also saves registers)
-    blank_mask, target_mask, targets = _load_lattice_rows(
-        teacher_lattice_offsets,
-        pair_mask,
-        targets_ptr,
-        src_lengths_ptr,
-        tgt_lengths_ptr,
-        max_src_len,
-        max_tgt_len_plus_1,
-    )
-
-    _score_pairs(
-        joint_hidden_ptr,
-        weight_ptr,
-        bias_ptr,
-        target_logprobs_out_ptr,
-        blank_logprobs_out_ptr,
-        log_sum_exp_out_ptr,
-        consistency_kl_out_ptr,
-        pair_start,
-        pair_flattened_size,
-        teacher_lattice_offsets,
-        student_lattice_offsets,
-        blank_mask,
-        target_mask,
-        targets,
-        hidden_dim,
-        vocab_size,
-        blank_id,
-        PAIR_BLOCK,
-        HIDDEN_BLOCK,
-        VOCAB_BLOCK,
-        SYMMETRICAL,
-        USE_HIGH_PRECISION_MM,
-        MM_FULL_PRECISION,
-        TENSOR_DESCRIPTORS,
-        TENSOR_DESCRIPTORS_ALLOWED,
-    )
-
-
-@triton.jit
-def _score_pairs(
-    joint_hidden_ptr,
-    weight_ptr,
-    bias_ptr,
-    target_logprobs_out_ptr,
-    blank_logprobs_out_ptr,
-    log_sum_exp_out_ptr,
-    consistency_kl_out_ptr,
-    pair_start,
-    pair_flattened_size,
-    teacher_lattice_offsets,
-    student_lattice_offsets,
-    blank_mask,
-    target_mask,
-    targets,
-    hidden_dim: tl.constexpr,
-    vocab_size: tl.constexpr,
-    blank_id: tl.constexpr,
-    PAIR_BLOCK: tl.constexpr,
-    HIDDEN_BLOCK: tl.constexpr,
-    VOCAB_BLOCK: tl.constexpr,
-    SYMMETRICAL: tl.constexpr,
-    USE_HIGH_PRECISION_MM: tl.constexpr,
-    MM_FULL_PRECISION: tl.constexpr,
-    TENSOR_DESCRIPTORS: tl.constexpr,
-    TENSOR_DESCRIPTORS_ALLOWED: tl.constexpr,
-):
     USE_TENSOR_DESCRIPTORS: tl.constexpr = TENSOR_DESCRIPTORS and TENSOR_DESCRIPTORS_ALLOWED
     compute_dtype = tl.float32
     # NB: the flags go first, Triton 3.3 does not support `and` with a comparison of dtypes on the left
@@ -301,9 +228,27 @@ def _score_pairs(
     # NB: the flag goes first, see above
     MATMUL_ROUNDS_OPERANDS_TO_TF32: tl.constexpr = not USE_HIGH_PRECISION_MM and matmul_dtype != tl.bfloat16
 
+    pair_start = tl.program_id(axis=0) * PAIR_BLOCK
     teacher_offsets = pair_start + tl.arange(0, PAIR_BLOCK)
     pair_mask = teacher_offsets < pair_flattened_size
     student_offsets = teacher_offsets + pair_flattened_size
+
+    teacher_lattice_offsets = _get_lattice_offsets(
+        teacher_offsets, pair_mask, pruning_starts_ptr, max_tgt_len_plus_1, PRUNING_RANGE
+    )
+    student_lattice_offsets = teacher_lattice_offsets + student_lattice_offset
+    # teacher and student rows have identical lengths and targets => load lattice rows once (also saves registers)
+    blank_mask, target_mask, targets, _ = _load_pair_rows(
+        teacher_lattice_offsets,
+        pair_mask,
+        targets_ptr,
+        src_lengths_ptr,
+        tgt_lengths_ptr,
+        max_src_len,
+        max_tgt_len_plus_1,
+        student_lattice_offset,
+        BACKWARD=False,
+    )
 
     vocab_offsets_in_block = tl.arange(0, VOCAB_BLOCK)
     teacher_rows = block_offsets_int64(pair_start, PAIR_BLOCK)
@@ -541,6 +486,13 @@ def _rnnt_joint_fused_vocab_consistency_bwd_triton_kernel(
     are gathered/scattered), or, with `PACKED_HIDDEN`, contain only the rows of the ranges
     [2B, T, PRUNING_RANGE, hidden_dim].
     """
+    compute_dtype = tl.float32
+    # NB: the flags go first, Triton 3.3 does not support `and` with a comparison of dtypes on the left
+    matmul_dtype = (
+        tl.bfloat16
+        if not (USE_HIGH_PRECISION_MM or MM_FULL_PRECISION) and joint_hidden_ptr.dtype.element_ty == tl.bfloat16
+        else compute_dtype
+    )
     # all vocab blocks for a pair block execute consecutively (see the single-row kernel)
     num_pair_blocks = tl.num_programs(axis=0)
     num_vocab_blocks = tl.num_programs(axis=1)
@@ -550,106 +502,6 @@ def _rnnt_joint_fused_vocab_consistency_bwd_triton_kernel(
     vocab_block_start = vocab_block_index * VOCAB_BLOCK
     pair_start = pair_block_index * PAIR_BLOCK
 
-    pair_offsets = pair_start + tl.arange(0, PAIR_BLOCK)
-    pair_mask = pair_offsets < pair_flattened_size
-    teacher_lattice_offsets = _get_lattice_offsets(
-        pair_offsets, pair_mask, pruning_starts_ptr, max_tgt_len_plus_1, PRUNING_RANGE
-    )
-    student_lattice_offsets = teacher_lattice_offsets + student_lattice_offset
-    blank_mask, target_mask, _ = _load_lattice_rows(
-        teacher_lattice_offsets,
-        pair_mask,
-        targets_ptr,
-        src_lengths_ptr,
-        tgt_lengths_ptr,
-        max_src_len,
-        max_tgt_len_plus_1,
-    )
-    # labels without a mask: the labels from the masked load fail to compile in Triton 3.7
-    targets = _load_targets_unmasked(
-        teacher_lattice_offsets, targets_ptr, student_lattice_offset, max_src_len, max_tgt_len_plus_1
-    )
-    # rows of the joint hidden and of its gradient
-    if PRUNING_RANGE != 0 and not PACKED_HIDDEN:
-        # rows of the pruning ranges are gathered from / scattered to the dense joint hidden
-        teacher_rows = teacher_lattice_offsets.to(tl.int64)
-        student_rows = student_lattice_offsets.to(tl.int64)
-    else:
-        teacher_rows = block_offsets_int64(pair_start, PAIR_BLOCK)
-        student_rows = block_offsets_int64(pair_start + pair_flattened_size, PAIR_BLOCK)
-    has_excluded_rows = _has_excluded_rows(
-        teacher_lattice_offsets, pair_mask, src_lengths_ptr, max_src_len, max_tgt_len_plus_1
-    )
-    _accumulate_pair_gradients(
-        joint_hidden_ptr,
-        weight_ptr,
-        bias_ptr,
-        log_sum_exp_ptr,
-        grad_target_scores_ptr,
-        grad_blank_scores_ptr,
-        grad_consistency_kl_ptr,
-        grad_joint_hidden_out_ptr,
-        grad_weight_out_ptr,
-        grad_bias_out_ptr,
-        teacher_rows,
-        student_rows,
-        vocab_block_start,
-        teacher_lattice_offsets,
-        student_lattice_offsets,
-        blank_mask,
-        target_mask,
-        targets,
-        has_excluded_rows,
-        hidden_dim,
-        vocab_size,
-        blank_id,
-        PAIR_BLOCK,
-        HIDDEN_BLOCK,
-        VOCAB_BLOCK,
-        SYMMETRICAL,
-        USE_HIGH_PRECISION_MM,
-        MM_FULL_PRECISION,
-    )
-
-
-@triton.jit
-def _accumulate_pair_gradients(
-    joint_hidden_ptr,
-    weight_ptr,
-    bias_ptr,
-    log_sum_exp_ptr,
-    grad_target_scores_ptr,
-    grad_blank_scores_ptr,
-    grad_consistency_kl_ptr,
-    grad_joint_hidden_out_ptr,
-    grad_weight_out_ptr,
-    grad_bias_out_ptr,
-    teacher_rows,
-    student_rows,
-    vocab_block_start,
-    teacher_lattice_offsets,
-    student_lattice_offsets,
-    blank_mask,
-    target_mask,
-    targets,
-    has_excluded_rows,
-    hidden_dim: tl.constexpr,
-    vocab_size: tl.constexpr,
-    blank_id: tl.constexpr,
-    PAIR_BLOCK: tl.constexpr,
-    HIDDEN_BLOCK: tl.constexpr,
-    VOCAB_BLOCK: tl.constexpr,
-    SYMMETRICAL: tl.constexpr,
-    USE_HIGH_PRECISION_MM: tl.constexpr,
-    MM_FULL_PRECISION: tl.constexpr,
-):
-    compute_dtype = tl.float32
-    # NB: the flags go first, Triton 3.3 does not support `and` with a comparison of dtypes on the left
-    matmul_dtype = (
-        tl.bfloat16
-        if not (USE_HIGH_PRECISION_MM or MM_FULL_PRECISION) and joint_hidden_ptr.dtype.element_ty == tl.bfloat16
-        else compute_dtype
-    )
     vocab_offsets = vocab_block_start + tl.arange(0, VOCAB_BLOCK)
     vocab_mask = vocab_offsets < vocab_size
     weight_rows = block_offsets_int64(vocab_block_start, VOCAB_BLOCK)
@@ -659,6 +511,23 @@ def _accumulate_pair_gradients(
 
     bias_chunk = tl.load(bias_ptr + vocab_offsets, mask=vocab_mask, other=0.0).to(compute_dtype)
 
+    pair_offsets = pair_start + tl.arange(0, PAIR_BLOCK)
+    pair_mask = pair_offsets < pair_flattened_size
+    teacher_lattice_offsets = _get_lattice_offsets(
+        pair_offsets, pair_mask, pruning_starts_ptr, max_tgt_len_plus_1, PRUNING_RANGE
+    )
+    student_lattice_offsets = teacher_lattice_offsets + student_lattice_offset
+    blank_mask, target_mask, targets, mask_invalid_rows = _load_pair_rows(
+        teacher_lattice_offsets,
+        pair_mask,
+        targets_ptr,
+        src_lengths_ptr,
+        tgt_lengths_ptr,
+        max_src_len,
+        max_tgt_len_plus_1,
+        student_lattice_offset,
+        BACKWARD=True,
+    )
     teacher_lse, teacher_grad_target, teacher_grad_blank = _load_lattice_row_grads(
         teacher_lattice_offsets,
         blank_mask,
@@ -681,6 +550,14 @@ def _accumulate_pair_gradients(
         compute_dtype
     )
 
+    # rows of the joint hidden and of its gradient
+    if PRUNING_RANGE != 0 and not PACKED_HIDDEN:
+        # rows of the pruning ranges are gathered from / scattered to the dense joint hidden
+        teacher_rows = teacher_lattice_offsets.to(tl.int64)
+        student_rows = student_lattice_offsets.to(tl.int64)
+    else:
+        teacher_rows = block_offsets_int64(pair_start, PAIR_BLOCK)
+        student_rows = block_offsets_int64(pair_start + pair_flattened_size, PAIR_BLOCK)
     teacher_logits = tl.zeros([PAIR_BLOCK, VOCAB_BLOCK], dtype=compute_dtype) + bias_chunk[None, :]
     student_logits = tl.zeros([PAIR_BLOCK, VOCAB_BLOCK], dtype=compute_dtype) + bias_chunk[None, :]
 
@@ -710,7 +587,7 @@ def _accumulate_pair_gradients(
         grad_consistency_kl,
         targets,
         blank_mask,
-        (vocab_block_start + VOCAB_BLOCK > vocab_size) | has_excluded_rows,
+        (vocab_block_start + VOCAB_BLOCK > vocab_size) | mask_invalid_rows,
         vocab_offsets,
         vocab_size,
         blank_id,
@@ -852,6 +729,15 @@ def _rnnt_joint_fused_vocab_consistency_bwd_grad_logits_triton_kernel(
     the tiles of the hidden, of the weight and of the grad logits are loaded / stored with tensor descriptors,
     otherwise - with pointers and explicit masks.
     """
+    USE_TENSOR_DESCRIPTORS: tl.constexpr = TENSOR_DESCRIPTORS and TENSOR_DESCRIPTORS_ALLOWED
+    compute_dtype = tl.float32
+    # NB: the flags go first, Triton 3.3 does not support `and` with a comparison of dtypes on the left
+    matmul_dtype = (
+        tl.bfloat16
+        if not (USE_HIGH_PRECISION_MM or MM_FULL_PRECISION) and hidden_ptr.dtype.element_ty == tl.bfloat16
+        else compute_dtype
+    )
+
     # Grouped ordering: GROUP_SIZE consecutive pair blocks share vocab blocks for L2 reuse
     program_index = tl.program_id(axis=0)
     num_pair_blocks = tl.cdiv(chunk_size, PAIR_BLOCK)
@@ -870,104 +756,6 @@ def _rnnt_joint_fused_vocab_consistency_bwd_grad_logits_triton_kernel(
         chunk_start + chunk_offsets, chunk_mask, pruning_starts_ptr, max_tgt_len_plus_1, PRUNING_RANGE
     )
     student_lattice_offsets = teacher_lattice_offsets + student_lattice_offset
-    blank_mask, target_mask, _ = _load_lattice_rows(
-        teacher_lattice_offsets,
-        chunk_mask,
-        targets_ptr,
-        src_lengths_ptr,
-        tgt_lengths_ptr,
-        max_src_len,
-        max_tgt_len_plus_1,
-    )
-    # labels without a mask: the labels from the masked load fail to compile in Triton 3.7
-    targets = _load_targets_unmasked(
-        teacher_lattice_offsets, targets_ptr, student_lattice_offset, max_src_len, max_tgt_len_plus_1
-    )
-    has_excluded_rows = _has_excluded_rows(
-        teacher_lattice_offsets, chunk_mask, src_lengths_ptr, max_src_len, max_tgt_len_plus_1
-    )
-    _pair_grad_logits_chunk(
-        hidden_ptr,
-        weight_ptr,
-        bias_ptr,
-        log_sum_exp_ptr,
-        grad_target_scores_ptr,
-        grad_blank_scores_ptr,
-        grad_consistency_kl_ptr,
-        grad_logits_out_ptr,
-        grad_bias_out_ptr,
-        teacher_hidden_row_start,
-        student_hidden_row_start,
-        chunk_block_start,
-        chunk_size,
-        vocab_block_index,
-        teacher_lattice_offsets,
-        student_lattice_offsets,
-        blank_mask,
-        target_mask,
-        targets,
-        has_excluded_rows,
-        hidden_dim,
-        vocab_size,
-        blank_id,
-        PAIR_BLOCK,
-        HIDDEN_BLOCK,
-        VOCAB_BLOCK,
-        SYMMETRICAL,
-        USE_HIGH_PRECISION_MM,
-        MM_FULL_PRECISION,
-        padded_vocab_size,
-        TENSOR_DESCRIPTORS,
-        TENSOR_DESCRIPTORS_ALLOWED,
-    )
-
-
-@triton.jit
-def _pair_grad_logits_chunk(
-    hidden_ptr,
-    weight_ptr,
-    bias_ptr,
-    log_sum_exp_ptr,
-    grad_target_scores_ptr,
-    grad_blank_scores_ptr,
-    grad_consistency_kl_ptr,
-    grad_logits_out_ptr,
-    grad_bias_out_ptr,
-    teacher_hidden_row_start,
-    student_hidden_row_start,
-    chunk_block_start,
-    chunk_size,
-    vocab_block_index,
-    teacher_lattice_offsets,
-    student_lattice_offsets,
-    blank_mask,
-    target_mask,
-    targets,
-    has_excluded_rows,
-    hidden_dim: tl.constexpr,
-    vocab_size: tl.constexpr,
-    blank_id: tl.constexpr,
-    PAIR_BLOCK: tl.constexpr,
-    HIDDEN_BLOCK: tl.constexpr,
-    VOCAB_BLOCK: tl.constexpr,
-    SYMMETRICAL: tl.constexpr,
-    USE_HIGH_PRECISION_MM: tl.constexpr,
-    MM_FULL_PRECISION: tl.constexpr,
-    padded_vocab_size: tl.constexpr,
-    TENSOR_DESCRIPTORS: tl.constexpr,
-    TENSOR_DESCRIPTORS_ALLOWED: tl.constexpr,
-):
-    USE_TENSOR_DESCRIPTORS: tl.constexpr = TENSOR_DESCRIPTORS and TENSOR_DESCRIPTORS_ALLOWED
-    compute_dtype = tl.float32
-    # NB: the flags go first, Triton 3.3 does not support `and` with a comparison of dtypes on the left
-    matmul_dtype = (
-        tl.bfloat16
-        if not (USE_HIGH_PRECISION_MM or MM_FULL_PRECISION) and hidden_ptr.dtype.element_ty == tl.bfloat16
-        else compute_dtype
-    )
-
-    chunk_offsets = chunk_block_start + tl.arange(0, PAIR_BLOCK)
-    chunk_mask = chunk_offsets < chunk_size
     vocab_start = vocab_block_index * VOCAB_BLOCK
     vocab_offsets = vocab_start + tl.arange(0, VOCAB_BLOCK)
     vocab_mask = vocab_offsets < vocab_size
@@ -1039,6 +827,17 @@ def _pair_grad_logits_chunk(
     teacher_logits += bias_chunk[None, :]
     student_logits += bias_chunk[None, :]
 
+    blank_mask, target_mask, targets, mask_invalid_rows = _load_pair_rows(
+        teacher_lattice_offsets,
+        chunk_mask,
+        targets_ptr,
+        src_lengths_ptr,
+        tgt_lengths_ptr,
+        max_src_len,
+        max_tgt_len_plus_1,
+        student_lattice_offset,
+        BACKWARD=True,
+    )
     teacher_lse, teacher_grad_target, teacher_grad_blank = _load_lattice_row_grads(
         teacher_lattice_offsets,
         blank_mask,
@@ -1073,7 +872,7 @@ def _pair_grad_logits_chunk(
         grad_consistency_kl,
         targets,
         blank_mask,
-        (vocab_start + VOCAB_BLOCK > vocab_size) | has_excluded_rows,
+        (vocab_start + VOCAB_BLOCK > vocab_size) | mask_invalid_rows,
         vocab_offsets,
         vocab_size,
         blank_id,
@@ -1783,6 +1582,45 @@ def _paired_grad_logits(
     student_grad_logits += tl.where(is_target_col, student_grad_target[:, None], 0.0)
     student_grad_logits += tl.where(is_blank_col, student_grad_blank[:, None], 0.0)
     return teacher_grad_logits, student_grad_logits
+
+
+@triton.jit
+def _load_pair_rows(
+    lattice_offsets,
+    row_mask,
+    targets_ptr,
+    src_lengths_ptr,
+    tgt_lengths_ptr,
+    max_src_len,
+    max_tgt_len_plus_1,
+    lattice_size,
+    BACKWARD: tl.constexpr,
+):
+    """Load the labels and validity masks shared by the teacher and student."""
+    if src_lengths_ptr is None:
+        target_mask, targets = _load_row_labels(lattice_offsets, row_mask, targets_ptr)
+        blank_mask = row_mask
+        mask_invalid_rows = True
+    else:
+        blank_mask, target_mask, targets = _load_lattice_rows(
+            lattice_offsets, row_mask, targets_ptr, src_lengths_ptr, tgt_lengths_ptr, max_src_len, max_tgt_len_plus_1
+        )
+        mask_invalid_rows = False
+        if BACKWARD:
+            # labels without a mask: the labels from the masked load fail to compile in Triton 3.7
+            targets = _load_targets_unmasked(
+                lattice_offsets, targets_ptr, lattice_size, max_src_len, max_tgt_len_plus_1
+            )
+            mask_invalid_rows = _has_excluded_rows(
+                lattice_offsets, row_mask, src_lengths_ptr, max_src_len, max_tgt_len_plus_1
+            )
+    return blank_mask, target_mask, targets, mask_invalid_rows
+
+
+@triton.jit
+def _load_row_labels(row_offsets, row_mask, targets_ptr):
+    targets = tl.load(targets_ptr + row_offsets, mask=row_mask, other=-1)
+    return targets != -1, targets
 
 
 @triton.jit

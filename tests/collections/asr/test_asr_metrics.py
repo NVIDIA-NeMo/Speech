@@ -444,6 +444,36 @@ class TestWordErrorRate:
         assert res == 1.0
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("log_prediction", [True, False])
+    def test_wer_unwraps_nbest_hypotheses(self, log_prediction: bool):
+        nbest = [
+            [
+                Hypothesis(score=1.0, y_sequence=[], text="hello world"),
+                Hypothesis(score=0.5, y_sequence=[], text="wrong text"),
+            ],
+            [],
+        ]
+        references = ["hello world", "cat"]
+        decoding = Mock(
+            rnnt_decoder_predictions_tensor=Mock(return_value=nbest),
+            decode_ids_to_str=lambda ids: references[ids[0]],
+            spec=RNNTDecoding,
+        )
+        wer = WER(decoding, log_prediction=log_prediction)
+
+        wer.update(
+            predictions=torch.zeros([2, 1, 1]),
+            predictions_lengths=torch.ones([2], dtype=torch.long),
+            targets=torch.arange(2).unsqueeze(-1),
+            targets_lengths=torch.ones([2], dtype=torch.long),
+        )
+        res, scores, words = wer.compute()
+
+        assert scores.item() == 1.0, "only the empty N-best sample should count as 1 deletion"
+        assert words.item() == 3.0, "reference word count across both samples should be 3"
+        assert res.item() == pytest.approx(1.0 / 3.0), "WER should use top-1 hypothesis and empty fallback"
+
+    @pytest.mark.unit
     @pytest.mark.parametrize("wer_text_normalize", [False, True])
     def test_cer_normalize(self, wer_text_normalize):
         res, scores, words, _ = self.get_wer_with_raw_texts(
@@ -1260,6 +1290,35 @@ class TestBLEUEdgeCases:
             targets=targets,
             targets_lengths=targets_lengths,
         )
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("log_prediction", [True, False])
+    def test_bleu_unwraps_nbest_hypotheses(self, log_prediction: bool):
+        decoding = self.create_mock_decoding()
+        reference = "the quick brown fox jumps"
+        decoding.decode_ids_to_str = lambda _tokens: reference
+        decoding.ctc_decoder_predictions_tensor.return_value = [
+            [
+                Hypothesis(score=1.0, y_sequence=[], text=reference),
+                Hypothesis(score=0.5, y_sequence=[], text="completely different words"),
+            ],
+            [],
+        ]
+        bleu = BLEU(decoding=decoding, bleu_tokenizer="13a", log_prediction=log_prediction)
+
+        bleu.update(
+            predictions=torch.randn(2, 20, len(self.vocabulary)),
+            predictions_lengths=torch.tensor([20, 20]),
+            targets=torch.zeros((2, 5), dtype=torch.long),
+            targets_lengths=torch.tensor([5, 5]),
+        )
+        result = bleu.compute(return_all_metrics=True)
+
+        assert result["bleu_pred_len"].item() == pytest.approx(
+            5.0
+        ), "top-1 match gives 5 predicted tokens; empty N-best gives 0"
+        assert result["bleu_target_len"].item() == pytest.approx(10.0), "two 5-token references total 10 tokens"
+        assert 0.0 < result["bleu"].item() < 1.0, "exact top-1 plus empty fallback should yield partial BLEU"
 
 
 class TestMultiTaskMetricConstraintFunctions:

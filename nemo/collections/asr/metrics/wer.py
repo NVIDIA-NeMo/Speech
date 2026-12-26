@@ -326,12 +326,10 @@ class WER(Metric):
         if hypotheses and self.log_prediction:
             logging.info("\n")
             logging.info(f"WER reference:{references[0]}")
-            logging.info(f"WER predicted:{hypotheses[0].text}")
+            logging.info(f"WER predicted:{_first_hypothesis_text(hypotheses[0])}")
 
         for h, r in zip(hypotheses, references):
-            if isinstance(h, list):
-                h = h[0]
-            h_text = h.text
+            h_text = _first_hypothesis_text(h)
             if self.wer_text_normalize:
                 h_text = _normalize_text(h_text)
                 r = _normalize_text(r)
@@ -365,6 +363,16 @@ class WER(Metric):
         if self.hypotheses is None:
             raise ValueError("No hypotheses available. Please call update() first.")
         return deepcopy(self.hypotheses)
+
+
+def _first_hypothesis_text(hypothesis) -> str:
+    """Return text from a single Hypothesis or the top entry of an N-best list.
+
+    Returns an empty string for an empty N-best list.
+    """
+    if isinstance(hypothesis, list):
+        return hypothesis[0].text if hypothesis else ""
+    return hypothesis.text
 
 
 def _normalize_text(text: str) -> str:

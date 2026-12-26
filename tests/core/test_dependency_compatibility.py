@@ -219,6 +219,19 @@ import nemo.utils.exp_manager
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.unit
+def test_cuda_python_utils_import_on_platforms_without_fork():
+    # Windows has no os.register_at_fork.
+    script = """
+import os
+if hasattr(os, 'register_at_fork'):
+    del os.register_at_fork
+import nemo.core.utils.cuda_python_utils
+"""
+    result = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stderr
+
+
 @dataclass
 class _UnregisteredSchema:
     name: str = 'model'

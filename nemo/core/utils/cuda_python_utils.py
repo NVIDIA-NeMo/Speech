@@ -149,7 +149,8 @@ def _keep_conditional_node_mempools_alive_in_forked_child() -> None:
     _CONDITIONAL_NODE_MEMPOOLS_INHERITED_BY_FORK.extend(_CONDITIONAL_NODE_MEMPOOLS)
 
 
-os.register_at_fork(after_in_child=_keep_conditional_node_mempools_alive_in_forked_child)
+if hasattr(os, "register_at_fork"):  # not available on Windows, which cannot fork
+    os.register_at_fork(after_in_child=_keep_conditional_node_mempools_alive_in_forked_child)
 
 
 def _torch_mempool_rejects_expandable_segments(torch_version: str) -> bool:

@@ -21,6 +21,7 @@ from lhotse.cut import MixedCut
 from torchmetrics.functional.text.bleu import _bleu_score_compute, _bleu_score_update
 from torchmetrics.text import SacreBLEUScore
 
+from nemo.collections.asr.metrics.wer import _first_hypothesis_text
 from nemo.collections.asr.parts.submodules.ctc_decoding import AbstractCTCDecoding
 from nemo.collections.asr.parts.submodules.multitask_decoding import AbstractMultiTaskDecoding
 from nemo.collections.asr.parts.submodules.rnnt_decoding import AbstractRNNTDecoding
@@ -197,13 +198,14 @@ class BLEU(SacreBLEUScore):
                     grouped_preds[tok] = []
                     grouped_refs[tok] = []
 
-                grouped_preds[tok].append(hypotheses[idx].text)
+                pred_text = _first_hypothesis_text(hypotheses[idx])
+                grouped_preds[tok].append(pred_text)
                 grouped_refs[tok].append([reference])
 
                 if hypotheses and self.log_prediction and idx == 0:
                     logging.info("\n")
                     logging.info(f"BLEU reference:{reference}")
-                    logging.info(f"BLEU predicted:{hypotheses[idx].text}")
+                    logging.info(f"BLEU predicted:{pred_text}")
 
             # Execute metric update once per tokenizer group
             for tok, preds in grouped_preds.items():

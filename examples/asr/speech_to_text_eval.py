@@ -36,8 +36,8 @@ for full list of arguments >>
     tolerance: Float, minimum WER/CER required to pass some arbitrary tolerance.
 
     only_score_manifest: Bool, when set will skip audio transcription and just calculate WER of provided manifest.
-    scores_per_sample: Bool, compute metrics for each sample separately (if only_score_manifest=True, scores per sample
-    will be added to the manifest at the dataset_manifest path)
+    scores_per_sample: Bool, score each sample with the same text processing as the dataset. Original text and
+    predictions are preserved. With only_score_manifest=True, scores are added to dataset_manifest in place.
 
 # Usage
 
@@ -188,7 +188,8 @@ def main(cfg: EvaluationConfig):
             metrics_to_compute.append("punct_er")
 
         samples_with_metrics = compute_metrics_per_sample(
-            manifest_path=cfg.dataset_manifest,
+            manifest_path=transcription_cfg.output_filename,
+            scoring_texts=zip(ground_truth_text, predicted_text, strict=True),
             reference_field=cfg.gt_text_attr_name,
             hypothesis_field="pred_text",
             metrics=metrics_to_compute,

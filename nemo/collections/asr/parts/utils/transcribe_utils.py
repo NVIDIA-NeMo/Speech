@@ -16,6 +16,7 @@ import glob
 import json
 import os
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -586,6 +587,7 @@ def compute_metrics_per_sample(
     metrics: List[str] = ["wer"],
     punctuation_marks: List[str] = [".", ",", "?"],
     output_manifest_path: Optional[str] = None,
+    scoring_texts: Iterable[tuple[str, str]] | None = None,
 ) -> dict:
     '''
     Computes metrics per sample for given manifest
@@ -601,6 +603,8 @@ def compute_metrics_per_sample(
         punctuation_marks: list[str], Optional - list of punctuation marks for computing
             punctuation error rate ([".", ",", "?"] by default).
         output_manifest_path: str, Optional - path where .json manifest with calculated metrics will be saved.
+        scoring_texts: One processed (reference, hypothesis) pair per sample in manifest order.
+            Defaults to the original manifest fields. Scoring never replaces the stored text.
 
     Returns:
         samples: dict - Dict of samples with calculated metrics
@@ -638,10 +642,10 @@ def compute_metrics_per_sample(
 
         logging.info(f"Computing {', '.join(metrics)} per sample")
 
-        for sample in tqdm(samples):
-            reference = sample[reference_field]
-            hypothesis = sample[hypothesis_field]
+        if scoring_texts is None:
+            scoring_texts = ((sample[reference_field], sample[hypothesis_field]) for sample in samples)
 
+        for sample, (reference, hypothesis) in zip(tqdm(samples), scoring_texts, strict=True):
             if use_wer:
                 sample_wer = word_error_rate(hypotheses=[hypothesis], references=[reference], use_cer=False)
                 sample["wer"] = round(100 * sample_wer, 2)

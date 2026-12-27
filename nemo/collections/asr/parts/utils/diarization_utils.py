@@ -21,7 +21,7 @@ import os
 import string
 from collections import OrderedDict as od
 from collections import defaultdict
-from datetime import datetime
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -600,7 +600,7 @@ def get_session_trans_dict(uniq_id: str, word_dict_seq_list: List[Dict[str, floa
 
 def print_sentences(sentences: List[Dict[str, float]], color_palette: Dict[str, str], params: Dict[str, bool]) -> None:
     """
-    Print a transcript with speaker labels and timestamps.
+    Print a transcript with speaker labels and elapsed recording times.
 
     Args:
         sentences (list):
@@ -632,15 +632,10 @@ def print_sentences(sentences: List[Dict[str, float]], color_palette: Dict[str, 
         else:
             color = ''
 
-        # cast timestamp to the correct format
-        datetime_offset = 16 * 3600
-        if float(start_point) > 3600:
-            time_str = '%H:%M:%S.%f'
-        else:
-            time_str = '%M:%S.%f'
         start_point, end_point = max(float(start_point), 0), max(float(end_point), 0)
-        start_point_str = datetime.fromtimestamp(start_point - datetime_offset).strftime(time_str)[:-4]
-        end_point_str = datetime.fromtimestamp(end_point - datetime_offset).strftime(time_str)[:-4]
+        show_hours = start_point > 3600
+        start_point_str = _format_transcript_time(start_point, show_hours)
+        end_point_str = _format_transcript_time(end_point, show_hours)
 
         if params.get('print_time', False):
             time_str = f'[{start_point_str}-{end_point_str}] '
@@ -1719,3 +1714,11 @@ class OfflineDiarWithASR:
             )
         else:
             logging.info(DER_info)
+
+
+def _format_transcript_time(seconds: float, show_hours: bool) -> str:
+    elapsed = timedelta(seconds=seconds)
+    hours, remainder = divmod(elapsed.seconds, 3600)
+    minutes, whole_seconds = divmod(remainder, 60)
+    prefix = f"{elapsed.days * 24 + hours:02d}:" if show_hours or elapsed.days else ""
+    return f"{prefix}{minutes:02d}:{whole_seconds:02d}.{elapsed.microseconds // 10000:02d}"

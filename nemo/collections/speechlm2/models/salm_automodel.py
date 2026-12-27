@@ -1105,6 +1105,9 @@ class SALMAutomodel(LightningModule, HFHubMixin):
     def configure_gradient_clipping(self, optimizer, gradient_clip_val, gradient_clip_algorithm=None):
         """Override Lightning's gradient clipping to handle mixed FSDP device meshes.
 
+        With FSDP clipping enabled, a non-finite global norm raises a ``RuntimeError``
+        before any gradients are rescaled.
+
         When automodel parallelizes the LLM, some parameters end up as DTensors
         on the ``(dp_replicate, dp_shard_cp)`` mesh while others may be on the
         flattened ``dp`` mesh.  PyTorch's ``clip_grad_norm_`` requires all norms
@@ -1118,7 +1121,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
 
         params = [p for group in optimizer.param_groups for p in group["params"] if p.grad is not None]
         if params:
-            _clip_grad_norm_impl(params, max_norm=gradient_clip_val)
+            _clip_grad_norm_impl(params, max_norm=gradient_clip_val, error_if_nonfinite=True)
 
     @torch.no_grad()
     def generate_ctc_timestamps(

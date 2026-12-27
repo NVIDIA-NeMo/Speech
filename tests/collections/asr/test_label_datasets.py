@@ -14,14 +14,20 @@
 # limitations under the License.
 import json
 import os
+import tarfile
 import tempfile
+from pathlib import Path
 
 import numpy as np
 import pytest
 import soundfile as sf
 import torch
 
-from nemo.collections.asr.data.audio_to_label import AudioToMultiLabelDataset, TarredAudioToClassificationLabelDataset
+from nemo.collections.asr.data.audio_to_label import (
+    AudioToMultiLabelDataset,
+    TarredAudioToClassificationLabelDataset,
+    TarredAudioToMultiLabelDataset,
+)
 from nemo.collections.asr.data.feature_to_label import FeatureToLabelDataset, FeatureToSeqSpeakerLabelDataset
 from nemo.collections.asr.parts.preprocessing.feature_loader import ExternalFeatureLoader
 from nemo.collections.asr.parts.preprocessing.features import WaveformFeaturizer
@@ -171,3 +177,35 @@ class TestASRDatasets:
             for _ in dataset:
                 count += 1
             assert count == 2
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("multi_label", [False, True])
+@pytest.mark.parametrize("minimum, expected", [(0.0, [0, 1, 2]), (0.5, [0, 2]), (0.75, [2])])
+def test_tarred_label_segment_order(tmp_path: Path, multi_label: bool, minimum: float, expected: list[int]) -> None:
+    """Duration filtering keeps the original segment order even for an unordered manifest."""
+    audio = tmp_path / "call.wav"
+    sf.write(audio, np.repeat([0.125, 0.25, 0.375], 16000), 16000)
+    archive = tmp_path / "audio.tar"
+    with tarfile.open(archive, "w") as tar:
+        tar.add(audio, arcname=audio.name)
+
+    manifest = tmp_path / "manifest.json"
+    with manifest.open("w") as out:
+        for i, name, duration in [(2, "call-sub2.wav", 1.0), (0, "call.wav", 0.5), (1, "call-sub1.wav", 0.25)]:
+            print(json.dumps(dict(audio_filepath=name, offset=i, duration=duration, label=str(i))), file=out)
+
+    kwargs = dict(
+        audio_tar_filepaths=[str(archive)],
+        manifest_filepath=str(manifest),
+        labels=["0", "1", "2"],
+        min_duration=minimum,
+        world_size=1,
+    )
+    if multi_label:
+        dataset = TarredAudioToMultiLabelDataset(sample_rate=16000, **kwargs)
+    else:
+        dataset = TarredAudioToClassificationLabelDataset(featurizer=WaveformFeaturizer(sample_rate=16000), **kwargs)
+
+    segments = [(8000, 0.125, 0), (4000, 0.25, 1), (16000, 0.375, 2)]
+    assert [(len(x), x[0].item(), y.item()) for x, _, y, _ in dataset] == [segments[i] for i in expected]

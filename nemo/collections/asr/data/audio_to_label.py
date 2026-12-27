@@ -80,6 +80,20 @@ def count_occurence(manifest_file_id):
     return count
 
 
+def _group_segment_ids(mapping: dict[str, int]) -> dict[str, list[str]]:
+    """Keep the original numeric segment order even when duration filtering leaves gaps."""
+    groups = {}
+    for file_id in mapping:
+        base, sep, suffix = file_id.rpartition("-sub")
+        recording = base if sep and suffix.isdecimal() else file_id
+        groups.setdefault(recording, []).append(file_id)
+    for recording, segments in groups.items():
+        if len(segments) == 1:
+            continue
+        segments.sort(key=lambda key: 0 if key == recording else int(key.rsplit("-sub", 1)[1]))
+    return groups
+
+
 def _speech_collate_fn(batch, pad_id):
     """collate batch of audio sig, audio len, tokens, tokens len
     Args:
@@ -569,7 +583,7 @@ class _TarredAudioLabelDataset(IterableDataset):
             index_by_file_id=True,  # Must set this so the manifest lines can be indexed by file ID
         )
 
-        self.file_occurence = count_occurence(self.collection.mapping)
+        self._segment_ids = _group_segment_ids(self.collection.mapping)
 
         self.featurizer = featurizer
         self.trim = trim
@@ -613,10 +627,9 @@ class _TarredAudioLabelDataset(IterableDataset):
         """
 
         class TarredAudioFilter:
-            def __init__(self, collection, file_occurence):
+            def __init__(self, segment_ids):
                 self.iterator = iterator
-                self.collection = collection
-                self.file_occurence = file_occurence
+                self.segment_ids = segment_ids
                 self._iterable = self._internal_generator()
 
             def __iter__(self):
@@ -641,19 +654,11 @@ class _TarredAudioLabelDataset(IterableDataset):
                 Therefore wrap the iterator with a generator function that will yield 1-or-more
                 values per sample in the iterator.
                 """
-                for _, tup in enumerate(self.iterator):
-                    audio_bytes, audio_filename = tup
+                for audio_bytes, audio_filename in self.iterator:
+                    for file_id in self.segment_ids.get(audio_filename, ()):
+                        yield audio_bytes, file_id
 
-                    file_id, _ = os.path.splitext(os.path.basename(audio_filename))
-                    if audio_filename in self.file_occurence:
-                        for j in range(0, self.file_occurence[file_id]):
-                            if j == 0:
-                                audio_filename = file_id
-                            else:
-                                audio_filename = file_id + "-sub" + str(j)
-                            yield audio_bytes, audio_filename
-
-        return TarredAudioFilter(self.collection, self.file_occurence)
+        return TarredAudioFilter(self._segment_ids)
 
     def _build_sample(self, tup):
         """Builds the training sample by combining the data from the WebDataset with the manifest info."""
@@ -1175,7 +1180,7 @@ class TarredAudioToMultiLabelDataset(IterableDataset):
             is_regression_task=is_regression_task,
             index_by_file_id=True,
         )
-        self.file_occurence = count_occurence(self.collection.mapping)
+        self._segment_ids = _group_segment_ids(self.collection.mapping)
 
         self.featurizer = WaveformFeaturizer(sample_rate=sample_rate, int_values=int_values, augmentor=augmentor)
 
@@ -1240,10 +1245,9 @@ class TarredAudioToMultiLabelDataset(IterableDataset):
         """
 
         class TarredAudioFilter:
-            def __init__(self, collection, file_occurence):
+            def __init__(self, segment_ids):
                 self.iterator = iterator
-                self.collection = collection
-                self.file_occurence = file_occurence
+                self.segment_ids = segment_ids
                 self._iterable = self._internal_generator()
 
             def __iter__(self):
@@ -1268,19 +1272,11 @@ class TarredAudioToMultiLabelDataset(IterableDataset):
                 Therefore wrap the iterator with a generator function that will yield 1-or-more
                 values per sample in the iterator.
                 """
-                for _, tup in enumerate(self.iterator):
-                    audio_bytes, audio_filename = tup
+                for audio_bytes, audio_filename in self.iterator:
+                    for file_id in self.segment_ids.get(audio_filename, ()):
+                        yield audio_bytes, file_id
 
-                    file_id, _ = os.path.splitext(os.path.basename(audio_filename))
-                    if audio_filename in self.file_occurence:
-                        for j in range(0, self.file_occurence[file_id]):
-                            if j == 0:
-                                audio_filename = file_id
-                            else:
-                                audio_filename = file_id + "-sub" + str(j)
-                            yield audio_bytes, audio_filename
-
-        return TarredAudioFilter(self.collection, self.file_occurence)
+        return TarredAudioFilter(self._segment_ids)
 
     def _build_sample(self, tup):
         """Builds the training sample by combining the data from the WebDataset with the manifest info."""

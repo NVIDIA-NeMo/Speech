@@ -411,23 +411,24 @@ def read_and_maybe_sort_manifest(path: str, try_sort: bool = False) -> List[dict
     return items
 
 
-def restore_transcription_order(manifest_path: str, transcriptions: List) -> Union[List, Tuple]:
+def restore_transcription_order(manifest_path: str, transcriptions: Union[List, Tuple]) -> Union[List, Tuple]:
+    """Restore manifest order, keeping all hypotheses for each utterance together."""
     with open(manifest_path, encoding='utf-8') as f:
-        items = [(idx, json.loads(l)) for idx, l in enumerate(f) if l.strip() != ""]
+        items = [(idx, json.loads(line)) for idx, line in enumerate(filter(str.strip, f))]
     if not all("duration" in item[1] and item[1]["duration"] is not None for item in items):
         return transcriptions
     new2old = [item[0] for item in sorted(items, reverse=True, key=lambda it: it[1]["duration"])]
     del items  # free up some memory
-    is_list = isinstance(transcriptions[0], list)
-    if is_list:
-        transcriptions = list(zip(*transcriptions))
-    reordered = [None] * len(transcriptions)
-    for new, old in enumerate(new2old):
-        reordered[old] = transcriptions[new]
 
-    if is_list:
-        reordered = tuple(map(list, zip(*reordered)))
-    return reordered
+    def restore(items: list) -> list:
+        reordered = [None] * len(items)
+        for old, item in zip(new2old, items, strict=True):
+            reordered[old] = item
+        return reordered
+
+    if isinstance(transcriptions, tuple):
+        return tuple(restore(group) for group in transcriptions)
+    return restore(transcriptions)
 
 
 def compute_output_filename(cfg: DictConfig, model_name: str) -> DictConfig:
@@ -540,10 +541,7 @@ def write_transcription(
                 f.write(json.dumps(item, ensure_ascii=False) + "\n")
         else:
             with open(cfg.dataset_manifest, 'r', encoding='utf-8') as fr:
-                for idx, line in enumerate(fr):
-                    line = line.strip()
-                    if not line:
-                        continue
+                for idx, line in enumerate(filter(str.strip, fr)):
                     item = json.loads(line)
                     if not return_hypotheses:  # transcription is str
                         item[pred_text_attr_name] = best_hyps[idx]

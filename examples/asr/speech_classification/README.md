@@ -39,6 +39,11 @@ The manifest json file should have the following format (each line is a Python d
 {"audio_filepath": "/path/to/audio_file2.wav", "offset": 0, "duration": 10000}  
 ```
 
+With `prepare_manifest.auto_split=True`, set `prepare_manifest.split_duration` to at least one frame shift.
+Frame-VAD rounds the chunk length down to a whole number of frame shifts and writes each boundary frame once.
+Predictions near a boundary can differ from whole-file inference because the model has less audio context.
+Use a new output directory to regenerate cached predictions.
+
 #### Evaluation
 If you want to evaluate tne model's AUROC and DER performance, you need to set `evaluate: True` in config yaml (e.g., `../conf/vad/frame_vad_infer_postprocess.yaml`), and also provide groundtruth in label strings:
 ```

@@ -86,6 +86,7 @@ def main(cfg):
             'input': manifest_vad_input,
             'window_length_in_sec': cfg.vad.parameters.window_length_in_sec,
             'split_duration': cfg.prepare_manifest.split_duration,
+            'shift_length_in_sec': cfg.vad.parameters.shift_length_in_sec,
             'num_workers': cfg.num_workers,
             'prepared_manifest_vad_input': cfg.prepared_manifest_vad_input,
             'out_dir': output_dir,

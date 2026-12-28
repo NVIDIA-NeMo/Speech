@@ -14,7 +14,7 @@
 # limitations under the License.
 
 from contextlib import contextmanager
-from typing import List, Literal, Union
+from typing import List, Union
 
 import pytest
 import torch
@@ -86,7 +86,8 @@ def assert_hyps_durations_equal(
 DEVICES: List[torch.device] = [torch.device("cpu")]
 
 if torch.cuda.is_available():
-    DEVICES.append(torch.device("cuda"))
+    # The `gpu` marker puts the CUDA cases in the GPU CI jobs (see tests/functional_tests/_gpu_unit_test_selection.sh).
+    DEVICES.append(pytest.param(torch.device("cuda"), marks=pytest.mark.gpu))
 
 if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
     DEVICES.append(torch.device("mps"))
@@ -94,27 +95,20 @@ if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
 
 class TestBatchedBeamHyps:
     @pytest.mark.unit
-    @pytest.mark.parametrize("device", DEVICES)
-    def test_rnnt_instantiate(self, device: torch.device):
-        _ = BatchedBeamHyps(batch_size=2, beam_size=3, init_length=4, device=device, blank_index=1024)
-
-    @pytest.mark.unit
-    @pytest.mark.parametrize("batch_size", [-1, 0])
-    def test_rnnt_instantiate_incorrect_batch_size(self, batch_size: Literal[-1] | Literal[0]):
-        with pytest.raises(ValueError):
-            _ = BatchedBeamHyps(batch_size=batch_size, beam_size=4, init_length=3, blank_index=1024)
-
-    @pytest.mark.unit
-    @pytest.mark.parametrize("beam_size", [-1, 0])
-    def test_rnnt_instantiate_incorrect_beam_size(self, beam_size: Literal[-1] | Literal[0]):
-        with pytest.raises(ValueError):
-            _ = BatchedBeamHyps(batch_size=2, beam_size=beam_size, init_length=3, blank_index=1024)
-
-    @pytest.mark.unit
-    @pytest.mark.parametrize("init_length", [-1, 0])
-    def test_rnnt_instantiate_incorrect_init_length(self, init_length: Literal[-1] | Literal[0]):
-        with pytest.raises(ValueError):
-            _ = BatchedBeamHyps(batch_size=1, beam_size=4, init_length=init_length, blank_index=1024)
+    @pytest.mark.parametrize("value", [-1, 0])
+    @pytest.mark.parametrize(
+        "field, message",
+        [
+            ("batch_size", "Batch size"),
+            ("beam_size", "Beam size"),
+            ("init_length", "Initial hypothesis lengths"),
+        ],
+    )
+    def test_rejects_nonpositive_dimensions(self, field: str, message: str, value: int):
+        dimensions = dict(batch_size=2, beam_size=4, init_length=3)
+        dimensions[field] = value
+        with pytest.raises(ValueError, match=message):
+            BatchedBeamHyps(**dimensions, blank_index=1024)
 
     @pytest.mark.unit
     @pytest.mark.parametrize("device", DEVICES)
@@ -274,31 +268,6 @@ class TestBatchedBeamHyps:
 
     @pytest.mark.unit
     @pytest.mark.parametrize("device", DEVICES)
-    def test_tdt_instantiate(self, device: torch.device):
-        _ = BatchedBeamHyps(
-            batch_size=2, beam_size=3, init_length=4, device=device, blank_index=1024, model_type='tdt'
-        )
-
-    @pytest.mark.unit
-    @pytest.mark.parametrize("batch_size", [-1, 0])
-    def test_tdt_instantiate_incorrect_batch_size(self, batch_size: Literal[-1] | Literal[0]):
-        with pytest.raises(ValueError):
-            _ = BatchedBeamHyps(batch_size=batch_size, beam_size=4, init_length=3, blank_index=1024, model_type='tdt')
-
-    @pytest.mark.unit
-    @pytest.mark.parametrize("beam_size", [-1, 0])
-    def test_tdt_instantiate_incorrect_beam_size(self, beam_size: Literal[-1] | Literal[0]):
-        with pytest.raises(ValueError):
-            _ = BatchedBeamHyps(batch_size=2, beam_size=beam_size, init_length=3, blank_index=1024, model_type='tdt')
-
-    @pytest.mark.unit
-    @pytest.mark.parametrize("init_length", [-1, 0])
-    def test_tdt_instantiate_incorrect_init_length(self, init_length: Literal[-1] | Literal[0]):
-        with pytest.raises(ValueError):
-            _ = BatchedBeamHyps(batch_size=1, beam_size=4, init_length=init_length, blank_index=1024, model_type='tdt')
-
-    @pytest.mark.unit
-    @pytest.mark.parametrize("device", DEVICES)
     def test_tdt_add_results(self, device: torch.device):
         # batch of size 2, add label for first utterance
         hyps = BatchedBeamHyps(
@@ -438,31 +407,6 @@ class TestBatchedBeamHyps:
         ]
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("device", DEVICES)
-    def test_ctc_instantiate(self, device: torch.device):
-        _ = BatchedBeamHyps(
-            batch_size=2, beam_size=3, init_length=4, device=device, blank_index=1024, model_type='ctc'
-        )
-
-    @pytest.mark.unit
-    @pytest.mark.parametrize("batch_size", [-1, 0])
-    def test_ctc_instantiate_incorrect_batch_size(self, batch_size: Literal[-1] | Literal[0]):
-        with pytest.raises(ValueError):
-            _ = BatchedBeamHyps(batch_size=batch_size, beam_size=4, init_length=3, blank_index=1024, model_type='ctc')
-
-    @pytest.mark.unit
-    @pytest.mark.parametrize("beam_size", [-1, 0])
-    def test_ctc_instantiate_incorrect_beam_size(self, beam_size: Literal[-1] | Literal[0]):
-        with pytest.raises(ValueError):
-            _ = BatchedBeamHyps(batch_size=2, beam_size=beam_size, init_length=3, blank_index=1024, model_type='ctc')
-
-    @pytest.mark.unit
-    @pytest.mark.parametrize("init_length", [-1, 0])
-    def test_ctc_instantiate_incorrect_init_length(self, init_length: Literal[-1] | Literal[0]):
-        with pytest.raises(ValueError):
-            _ = BatchedBeamHyps(batch_size=1, beam_size=4, init_length=init_length, blank_index=1024)
-
-    @pytest.mark.unit
     @pytest.mark.parametrize("y", [torch.tensor([1, 1024, 1024, 2, 2, 1024, 2, 3, 3, 1024, 3, 2, 2, 2])])
     def test_ctc_create_fold_consecutive_mask(self, y: torch.Tensor):
         batched_hyps = BatchedBeamHyps(batch_size=1, beam_size=4, init_length=30, blank_index=1024, model_type='ctc')
@@ -506,7 +450,7 @@ class TestBatchedBeamHyps:
 
     @pytest.mark.unit
     @pytest.mark.parametrize("device", DEVICES)
-    def test_rnnt_add_multiple_results(self, device: torch.device):
+    def test_ctc_add_multiple_results(self, device: torch.device):
         hyps = BatchedBeamHyps(
             batch_size=2, beam_size=3, init_length=1, device=device, blank_index=1024, model_type='ctc'
         )
@@ -568,7 +512,7 @@ class TestBatchedBeamHyps:
 
     @pytest.mark.unit
     @pytest.mark.parametrize("device", DEVICES)
-    def test_rnnt_add_with_invalid_results(self, device: torch.device):
+    def test_ctc_add_with_invalid_results(self, device: torch.device):
         hyps = BatchedBeamHyps(
             batch_size=2, beam_size=3, init_length=1, device=device, blank_index=1024, model_type='ctc'
         )

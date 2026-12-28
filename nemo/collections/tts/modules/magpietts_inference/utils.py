@@ -328,14 +328,19 @@ def load_magpie_model(config: ModelLoadConfig, device: str = "cuda") -> Tuple[Ma
                 config.legacy_text_conditioning,
             )
 
+        started = time.perf_counter()
+        logging.info("Constructing Magpie model and restoring its codec...")
         model = MagpieTTSModel(cfg=model_cfg)
+        logging.info(f"Magpie construction and codec restore took {time.perf_counter() - started:.2f}s")
         model.use_kv_cache_for_inference = True
 
         # Load weights
         logging.info(f"Loading weights from checkpoint: {config.checkpoint_file}")
+        started = time.perf_counter()
         ckpt = torch.load(config.checkpoint_file)
         state_dict = update_checkpoint_state_dict(ckpt['state_dict'])
         model.load_state_dict(state_dict)
+        logging.info(f"Magpie checkpoint restore took {time.perf_counter() - started:.2f}s")
 
         checkpoint_name = os.path.basename(config.checkpoint_file).replace(".ckpt", "")
 
@@ -1252,6 +1257,11 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         type=str,
         default=None,
         help='Comma-separated list of dataset names to process',
+    )
+    data_group.add_argument(
+        '--ignore_manifest_language',
+        action='store_true',
+        help='Ignore per-record manifest language and use the dataset or CLI language instead.',
     )
     data_group.add_argument(
         '--tokenizer_name',

@@ -13,27 +13,36 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from pathlib import Path
+
 import pytest
 import torch
 
 from nemo.collections.tts.metrics.frechet_codec_distance import FrechetCodecDistance
-from nemo.collections.tts.models import AudioCodecModel
 
 
+@pytest.mark.gpu
+@pytest.mark.with_downloads
 class TestFrechetCodecDistance:
     codec_name = "nvidia/low-frame-rate-speech-codec-22khz"
 
-    @pytest.fixture
+    @pytest.fixture(scope="class")
     def device(self):
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     @pytest.fixture
-    def codec(self, device, scope="session"):
-        return AudioCodecModel.from_pretrained(self.codec_name).to(device)
+    def codec(self, metric):
+        return metric.codec
+
+    @pytest.fixture(scope="class")
+    def shared_metric(self, device):
+        return FrechetCodecDistance(codec_name=self.codec_name).to(device)
 
     @pytest.fixture
-    def metric(self, codec, device):
-        return FrechetCodecDistance(codec_name=self.codec_name).to(device)
+    def metric(self, shared_metric):
+        # Load the pretrained codec once, but never reuse accumulated feature statistics.
+        yield shared_metric
+        shared_metric.reset()
 
     @pytest.mark.unit
     def test_same_distribution(self, metric, device, codec):
@@ -48,8 +57,10 @@ class TestFrechetCodecDistance:
 
         eps = 0.01
         fcd = metric.compute()
+        assert metric.device.type == device.type
+        assert isinstance(fcd, torch.Tensor)
+        assert fcd.device == metric.device
         assert fcd < eps and fcd >= 0, f"FCD value is {fcd} but should be close to 0"
-        metric.reset()
 
     @pytest.mark.unit
     def test_different_distribution(self, metric, device, codec):
@@ -66,7 +77,6 @@ class TestFrechetCodecDistance:
 
         fcd = metric.compute()
         assert fcd > 0, f"FCD value is {fcd} but should be positive for different distributions"
-        metric.reset()
 
     @pytest.mark.filterwarnings("ignore:The.*compute.*method of metric.*was called before the.*update.*method")
     @pytest.mark.unit
@@ -75,53 +85,22 @@ class TestFrechetCodecDistance:
         fcd = metric.compute()
         assert fcd == 0.0
 
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     @pytest.mark.unit
-    def test_gpu_compatibility(self, metric, device, codec):
-        """Test that the metric works correctly on GPU."""
-        assert metric.device.type == "cuda"
-        B, C, T = 3, codec.num_codebooks, 20
-        codes = torch.randint(low=0, high=codec.codebook_size, size=(B, C, T), device=device)
-        codes_len = torch.randint(low=1, high=T, size=(B,), device=device)
-
-        metric.update(codes, codes_len, is_real=True)
-        metric.update(codes, codes_len, is_real=False)
-
-        fcd = metric.compute()
-
-        eps = 0.01
-        assert isinstance(fcd, torch.Tensor)
-        assert fcd.device.type == "cuda"
-        assert fcd < eps and fcd >= 0, f"FCD value is {fcd} but should be close to 0"
-
-    @pytest.mark.unit
-    def test_update_from_audio_file(self, metric):
+    def test_update_from_audio_file(self, metric, test_data_dir):
         """Test the update_from_audio_file method."""
 
-        # Test with both "real" and "fake" audio files (different files)
-        metric.update_from_audio_file("tests/.data/tts/mini_ljspeech/wavs/LJ019-0373.wav", is_real=True)
-        metric.update_from_audio_file("tests/.data/tts/mini_ljspeech/wavs/LJ050-0234.wav", is_real=False)
+        wavs = Path(test_data_dir) / "tts/mini_ljspeech/wavs"
+        metric.update_from_audio_file(str(wavs / "LJ019-0373.wav"), is_real=True)
+        metric.update_from_audio_file(str(wavs / "LJ050-0234.wav"), is_real=False)
 
         fcd = metric.compute()
         assert isinstance(fcd, torch.Tensor)
         assert fcd > 0, f"FCD value is {fcd} but should be positive given that we tested different audio files"
 
     @pytest.mark.unit
-    def test_empty_codes_update(self, metric, device):
-        """Test that the FCD metric doesn't crash when provided with empty codes."""
-        B, C, T = 1, 0, 100
-        codes = torch.ones(B, C, T, device=device)
-        codes_len = T * torch.ones(B, device=device)
-        # if it crashes PyTest will report it
-        metric.update(codes, codes_len, is_real=True)
-
-    @pytest.mark.unit
-    def test_codebooks_mismatch_update(self, metric, device, codec):
-        """Test that the FCD metric doesn't crash when provided with incorrect number ofcodebooks."""
-        B = 2
-        C = codec.num_codebooks - 1  # intentionally missing one codebook
-        T = 10
-        codes = torch.ones(B, C, T, device=device)
-        codes_len = T * torch.ones(B, device=device, dtype=torch.long)
-        # if it crashes PyTest will report it
-        metric.update(codes, codes_len, is_real=True)
+    @pytest.mark.parametrize("empty", [True, False], ids=["empty", "missing_codebook"])
+    def test_invalid_codes_are_ignored(self, metric, device, codec, empty):
+        codebooks = 0 if empty else codec.num_codebooks - 1
+        codes = torch.ones(1, codebooks, 10, device=device, dtype=torch.long)
+        metric.update(codes, torch.tensor([10], device=device), is_real=True)
+        assert not metric.updated_since_last_reset

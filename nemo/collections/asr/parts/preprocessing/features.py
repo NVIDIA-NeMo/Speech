@@ -50,6 +50,7 @@ from nemo.collections.common.parts.utils import build_module
 from nemo.utils import logging
 
 CONSTANT = 1e-5
+ZERO_LEVEL_SPEC_DB_VAL = -16.635  # Log-mel spectrogram value for zero signal.
 
 
 def normalize_batch(x, seq_len, normalize_type):
@@ -168,7 +169,6 @@ def splice_frames(x, frame_splicing):
     return torch.cat(seq, dim=1)
 
 
-@torch.jit.script_if_tracing
 def make_seq_mask_like(
     lengths: torch.Tensor, like: torch.Tensor, time_dim: int = -1, valid_ones: bool = True
 ) -> torch.Tensor:

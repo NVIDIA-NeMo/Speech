@@ -177,6 +177,7 @@ class ConvFeatureMaksingWrapper(NeuralModule):
         self.masking = masking_module
         self.curr_mask = None
         self.curr_feat = None
+        self.curr_feat_lengths = None
         self.apply_mask = False
 
     def forward(self, x, lengths):
@@ -185,6 +186,7 @@ class ConvFeatureMaksingWrapper(NeuralModule):
         """
         feats, lengths = self.pre_encode(x=x, lengths=lengths)
         self.curr_feat = feats.detach()
+        self.curr_feat_lengths = lengths
         if self.apply_mask:
             feats = feats.transpose(1, 2)
             masked_feats, self.curr_mask = self.masking(input_feats=feats, input_lengths=lengths)
@@ -202,3 +204,6 @@ class ConvFeatureMaksingWrapper(NeuralModule):
 
     def get_current_feat(self):
         return self.curr_feat
+
+    def get_current_feat_lengths(self):
+        return self.curr_feat_lengths

@@ -294,6 +294,9 @@ class CacheAwareCTCPipeline(BasePipeline):
                     tail_log_probs[idx], compute_confidence=False, previous=last_token
                 )
                 state.set_incomplete_segment_tokens(tail_output["tokens"])
+            else:
+                # No right context on this step (e.g. the last frame): a stale tail must not outlive it.
+                state.set_incomplete_segment_tokens([])
 
     def cache_aware_transcribe_step(
         self,

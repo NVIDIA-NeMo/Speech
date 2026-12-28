@@ -117,7 +117,7 @@ def test_control_groups_use_a_bounded_timeout_and_close_after_router(monkeypatch
 
     routing = DocumentRouting.create("shard", "dp", packed_positions=98304, timeout=timeout)
     routing.close()
-    assert groups.mock_calls == [
+    expected_calls = [
         call.new_group(ranks=[0, 1], backend="gloo", timeout=expected),
         call.new_group(ranks=[0, 1], backend="gloo", timeout=expected, use_local_synchronization=True),
         call.router(
@@ -131,6 +131,7 @@ def test_control_groups_use_a_bounded_timeout_and_close_after_router(monkeypatch
         call.destroy("node"),
         call.destroy("admission"),
     ]
+    assert groups.mock_calls == expected_calls
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")

@@ -24,7 +24,8 @@ import lhotse
 import numpy as np
 import torch
 from lhotse import CutSet, RecordingSet
-from lhotse.cut import Cut
+from lhotse.augmentation import AudioTransform
+from lhotse.cut import Cut, MixedCut, MonoCut, PaddingCut
 from lhotse.dataset import (
     ClippingTransform,
     Compress,
@@ -46,7 +47,7 @@ from lhotse.lazy import (
     LazyIteratorMultiplexer,
     supports_graph_restore,
 )
-from lhotse.utils import fix_random_seed
+from lhotse.utils import fastcopy, fix_random_seed
 from omegaconf import DictConfig, OmegaConf
 
 from nemo.collections.common.data.lhotse.audio_loading import configure_dataset_audio_loading
@@ -224,6 +225,9 @@ class LhotseDataLoadingConfig:
     # Number of batches each worker prefetches; None leaves PyTorch's default.
     prefetch_factor: int | None = None
     pin_memory: bool = False
+    # Channel index, name of a custom cut field that holds the index, or 'average' to average all channels.
+    # A custom field named 'average' takes precedence over averaging.
+    # 'average' raises an error for cuts that mix multi-channel audio at a given SNR.
     channel_selector: int | str | None = None
 
     # 4. Optional Lhotse data augmentation.
@@ -1582,12 +1586,14 @@ def resample(example, sampling_rate):
         return example
 
 
-def _select_channel(cut, channel_selector: int | str) -> list:
+def _select_channel(cut, channel_selector: int | str) -> Cut:
     if isinstance(channel_selector, int):
         channel_idx = channel_selector
     elif isinstance(channel_selector, str):
-        if channel_selector in cut.custom:
+        if channel_selector in (cut.custom or {}):
             channel_idx = cut.custom[channel_selector]
+        elif channel_selector == "average":
+            return _average_channels(cut)
         else:
             raise ValueError(f"Channel selector {channel_selector} not found in cut.custom")
 
@@ -1602,6 +1608,77 @@ def _select_channel(cut, channel_selector: int | str) -> list:
     else:
         # with_channels only defined on MultiCut
         return cut.with_channels(channel_idx)
+
+
+def _average_channels(cut: Cut) -> Cut:
+    """Return a mono cut whose audio is the average of the channels of ``cut``, computed when the audio is loaded."""
+    if isinstance(cut, MixedCut):
+        if any(t.snr is not None for t in cut.tracks):
+            # Averaging a track changes its energy, and with it the gains that give the requested SNR.
+            if cut.num_channels > 1:
+                raise ValueError(
+                    f"Channel selector 'average' does not support multi-channel cuts mixed at a given SNR: {cut.id}"
+                )
+            return cut
+        return fastcopy(cut, tracks=[fastcopy(t, cut=_average_channels(t.cut)) for t in cut.tracks])
+    if isinstance(cut, PaddingCut):
+        return cut
+    recording = cut.recording
+    # A recording declared as mono is averaged too: a NeMo manifest without ``num_channels`` declares any file as mono.
+    if cut.num_channels == 1 and (recording is None or recording.num_channels > 1):
+        return cut
+
+    selected = {cut.channel} if isinstance(cut.channel, int) else set(cut.channel)
+    # Without the other channels, ``recording`` on its own gives the same average as the cut.
+    sources = [s for s in recording.sources if selected.intersection(s.channels)]
+    is_selected = [c in selected for s in sources for c in s.channels]
+    transforms = [*(recording.transforms or []), AverageChannels()]
+    if not all(is_selected):
+        transforms.insert(0, SelectChannels([idx for idx, keep in enumerate(is_selected) if keep]))
+    return MonoCut(
+        id=cut.id,
+        start=cut.start,
+        duration=cut.duration,
+        channel=0,
+        supervisions=[fastcopy(s, channel=0) for s in cut.supervisions],
+        features=cut.features if cut.num_channels == 1 else None,
+        recording=fastcopy(
+            recording,
+            # All channels share ID 0, so that loading channel 0 loads every channel to average.
+            sources=[fastcopy(s, channels=[0] * len(s.channels)) for s in sources],
+            channel_ids=[0],
+            transforms=transforms,
+        ),
+        custom=cut.custom,
+    )
+
+
+@dataclass
+class SelectChannels(AudioTransform):
+    """Lhotse audio transform that keeps the channels at the given positions."""
+
+    positions: list[int]
+
+    def __call__(self, samples: np.ndarray, sampling_rate: int) -> np.ndarray:
+        return samples[self.positions]
+
+    def reverse_timestamps(
+        self, offset: float, duration: float | None, sampling_rate: int
+    ) -> tuple[float, float | None]:
+        return offset, duration
+
+
+@dataclass
+class AverageChannels(AudioTransform):
+    """Lhotse audio transform that averages all channels into one."""
+
+    def __call__(self, samples: np.ndarray, sampling_rate: int) -> np.ndarray:
+        return samples.mean(axis=0, keepdims=True)
+
+    def reverse_timestamps(
+        self, offset: float, duration: float | None, sampling_rate: int
+    ) -> tuple[float, float | None]:
+        return offset, duration
 
 
 def _cut_text_into_windows(cut, num_tokens: int, tokenizer) -> list:

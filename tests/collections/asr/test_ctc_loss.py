@@ -388,7 +388,8 @@ class TestPackedCTCLossKernel:
         targets = torch.randint(0, num_classes - 1, (2, num_labels), device="cuda")
         logits = torch.randn(2, 3 * num_labels, num_classes, device="cuda")
         criterion = CTCLoss(num_classes=num_classes - 1, reduction="none")
-        # float32 scores of about 1e4 over 1,500 frames: both kernels round at about 1e-3
+        # float32 scores of about 1e4 over 1,500 frames in the larger case:
+        # the two kernels differ by about 5e-4 there, each by about 1e-2 from a float64 reference
         self._compare(criterion, logits, lengths, targets, target_lengths, atol=2e-3, rtol=2e-3)
 
     @pytest.mark.unit

@@ -68,6 +68,37 @@ class TestPackedCTCLoss:
             assert torch.isposinf(actual)
 
     @pytest.mark.unit
+    @pytest.mark.parametrize("zero_infinity", [False, True])
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+    @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+    def test_batch_without_frames(self, zero_infinity, dtype, device):
+        """No utterance has a frame: the loss of ``forward`` on one padding frame, and backward runs.
+
+        Float32 on CUDA runs the kernel, every other case the padded kernel.
+        """
+        if device == "cuda" and not torch.cuda.is_available():
+            pytest.skip("requires CUDA")
+        lengths = torch.zeros(2, dtype=torch.long, device=device)
+        targets = torch.tensor([[1, 0], [0, 0]], device=device)
+        target_lengths = torch.tensor([1, 0], device=device)
+        dense_logits = torch.zeros(2, 1, 3, dtype=dtype, device=device, requires_grad=True)
+        packed_logits = torch.zeros(2, 0, 3, dtype=dtype, device=device, requires_grad=True)
+        criterion = CTCLoss(num_classes=2, reduction="none", zero_infinity=zero_infinity)
+        expected = criterion(
+            log_probs=dense_logits.log_softmax(-1),
+            targets=targets,
+            input_lengths=lengths,
+            target_lengths=target_lengths,
+        )
+        packed = pack_encoder_output(packed_logits.log_softmax(-1), lengths)
+        actual = criterion.forward_packed(packed, targets, target_lengths)
+        torch.testing.assert_close(actual, expected)
+        assert actual.tolist() == [0.0 if zero_infinity else float("inf"), 0.0]
+        if zero_infinity:
+            actual.sum().backward()
+            assert packed_logits.grad.shape == packed_logits.shape
+
+    @pytest.mark.unit
     def test_rejects_padded_log_probs(self):
         criterion = CTCLoss(num_classes=2)
         with pytest.raises(TypeError, match="PackedEncoderActivations"):

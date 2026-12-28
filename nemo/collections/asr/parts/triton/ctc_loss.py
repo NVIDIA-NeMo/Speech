@@ -94,7 +94,8 @@ def packed_ctc_loss(
         zero_infinity: replace an infinite loss and its gradient by zero.
         check_lengths: read ``target_lengths`` from the device once, to reject a length outside ``[0, U]``
             and to size the recursion by the longest target; a CUDA-graph capture skips the read.
-            Pass False in traced code, where no read is possible: ``U`` then sizes the recursion,
+            Pass False where the read is impossible or unwanted (traced code, a bounded batch):
+            ``U`` then sizes the recursion,
             and the caller must guarantee the range, since a length beyond ``U`` writes out of bounds.
 
     Returns:

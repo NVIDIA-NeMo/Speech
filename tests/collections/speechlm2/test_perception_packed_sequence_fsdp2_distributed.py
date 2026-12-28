@@ -12,18 +12,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from datetime import timedelta
+from types import SimpleNamespace
+from unittest.mock import patch
+
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch.distributed.device_mesh import init_device_mesh
 
+from nemo.collections.asr.modules.audio_preprocessing import AudioToMelSpectrogramPreprocessor
 from nemo.collections.asr.modules.transformer_encoder import TransformerEncoder
+from nemo.collections.asr.parts.packed_chunk_balance import _ChunkExchange
 from nemo.collections.asr.parts.packed_sequence import pack_encoder_output
-from nemo.collections.speechlm2.models.salm_automodel import _fully_shard_perception
+from nemo.collections.speechlm2.models.salm_automodel import SALMAutomodel, _fully_shard_perception
 from nemo.collections.speechlm2.modules.perception import AudioPerceptionModule, IdentityConnector
 from nemo.collections.speechlm2.parts.cp_helpers import encode_audio_with_cp_distribution
-from tests.collections.asr.test_parallel_expert_encoder import build_toy_packed_pe_encoder
+from tests.collections.asr.test_parallel_expert_encoder import _MEL_FEATURES, build_toy_packed_pe_encoder
 
 
 class _FeaturePassthrough(torch.nn.Module):
@@ -231,3 +237,77 @@ def test_canonical_pee_packed_perception_fsdp2_empty_rank_all_empty_and_cp(tmp_p
 @pytest.mark.gpu
 def test_packed_perception_fsdp2_custom_forward_empty_rank_and_cp_gather(tmp_path):
     mp.spawn(_run_fsdp2_packed_perception_test, args=(2, str(tmp_path / "fsdp2_init")), nprocs=2, join=True)
+
+
+@pytest.mark.skipif(not dist.is_nccl_available() or torch.cuda.device_count() < 2, reason="Test requires 2 GPUs")
+@pytest.mark.gpu
+def test_balanced_transformer_pee_matches_sharded_perception(tmp_path):
+    mp.spawn(_run_balanced_pee_test, args=(str(tmp_path / "balanced_pee_init"),), nprocs=2, join=True)
+
+
+def _run_balanced_pee_test(rank, init_file):
+    torch.cuda.set_device(rank)
+    timeout = timedelta(seconds=45)
+    dist.init_process_group("nccl", init_method=f"file://{init_file}", rank=rank, world_size=2, timeout=timeout)
+    model = None
+    try:
+        torch.manual_seed(0)
+        device = torch.device("cuda", rank)
+        mesh = init_device_mesh("cuda", (2,), mesh_dim_names=("dp_shard",))
+        perception = _make_balance_perception(device)
+        reference = _make_balance_perception(device)
+        reference.load_state_dict(perception.state_dict())
+        reference = _fully_shard_perception(reference, mesh, wrap_asr_layers=True)
+        perception = _fully_shard_perception(perception, mesh, wrap_asr_layers=True)
+        model = SimpleNamespace(
+            _device_mesh=mesh,
+            _use_fsdp=True,
+            _use_tp=False,
+            cfg={"packed_encoder_sequences": True},
+            perception=perception,
+            _asr_chunk_balance=None,
+            _asr_chunk_control_group=None,
+        )
+        SALMAutomodel._setup_asr_chunk_balance(model)
+        planner = model._asr_chunk_balance
+        raw_samples = 25600 if rank == 0 else 2400
+        apply_exchange = _ChunkExchange.apply
+        for rank_without_audio in (False, True, False):
+            has_audio = rank == 0 or not rank_without_audio
+            lengths = torch.tensor([raw_samples], device=device)
+            audio = torch.randn(1, raw_samples, device=device)
+            reference_out = reference.forward_sequence_packed(input_signal=audio, input_signal_length=lengths)
+            planner.start(lengths.cpu() if has_audio else None)
+            with (
+                perception.encoder.balance_asr_chunks(planner),
+                patch.object(_ChunkExchange, "apply", autospec=True, side_effect=apply_exchange) as exchange,
+            ):
+                # An audio-free rank enters the sharded encoder with dummy audio and zero loss.
+                actual = perception.forward_sequence_packed(input_signal=audio, input_signal_length=lengths)
+            planner.clear()
+            assert exchange.call_count == int(not rank_without_audio)
+            torch.testing.assert_close(actual.data, reference_out.data, atol=2e-5, rtol=2e-5)
+            torch.testing.assert_close(actual.lengths, reference_out.lengths)
+            cotangent = torch.randn_like(actual.data) if has_audio else torch.zeros_like(actual.data)
+            actual.data.backward(cotangent)
+            reference_out.data.backward(cotangent)
+            for param, expected in zip(perception.parameters(), reference.parameters(), strict=True):
+                assert (param.grad is None) == (expected.grad is None)
+                if param.grad is not None:
+                    torch.testing.assert_close(param.grad.to_local(), expected.grad.to_local(), atol=5e-5, rtol=5e-5)
+            perception.zero_grad(set_to_none=True)
+            reference.zero_grad(set_to_none=True)
+    finally:
+        if model is not None:
+            SALMAutomodel._close_asr_chunk_balance(model)
+        dist.destroy_process_group()
+
+
+def _make_balance_perception(device):
+    perception = _make_pee_perception(device).float()
+    perception.encoder = build_toy_packed_pe_encoder(chunk_size_seconds=0.32).to(device)
+    perception.preprocessor = AudioToMelSpectrogramPreprocessor(
+        sample_rate=16000, features=_MEL_FEATURES, dither=0.0
+    ).to(device)
+    perception.set_activation_checkpointing(True)
+    return perception

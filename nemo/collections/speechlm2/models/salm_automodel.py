@@ -14,14 +14,16 @@
 # limitations under the License.
 import math
 import re
+import socket
 import warnings
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext
+from datetime import timedelta
 from typing import Any
 
 import torch
 import torch.distributed as dist
-from lightning import LightningModule
+from lightning import Callback, LightningModule
 from omegaconf import DictConfig, OmegaConf
 from torch import Tensor
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard, register_fsdp_forward_method
@@ -100,6 +102,8 @@ class SALMAutomodel(LightningModule, HFHubMixin):
 
             self.ctc_timestamp = CTCTimestampCheckpoint(self.cfg.ctc_timestamp_artifact)
 
+        self._asr_chunk_balance = None
+        self._asr_chunk_control_group = None
         self._use_fsdp = False
         self._use_tp = False
         self._weight_compute_dtype = None
@@ -556,6 +560,81 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         self._validate_parallelism_compatibility()
         self._configure_moe_aux_loss_scaler()
         self._garbage_collection.on_fit_start()
+        if self.cfg.get("balance_asr_encoder_chunks", False):
+            self._setup_asr_chunk_balance()
+
+    def configure_callbacks(self):
+        callbacks = super().configure_callbacks()
+        if self.cfg.get("balance_asr_encoder_chunks", False):
+            callbacks.append(_ASRChunkBalanceCleanup())
+        return callbacks
+
+    def _setup_asr_chunk_balance(self) -> None:
+        from nemo.collections.asr.modules.audio_preprocessing import AudioToMelSpectrogramPreprocessor
+        from nemo.collections.asr.modules.parallel_expert_encoder import ParallelExpertEncoder
+        from nemo.collections.asr.modules.transformer_encoder import TransformerEncoder
+        from nemo.collections.asr.parts.packed_chunk_balance import PackedChunkBalance
+        from nemo.collections.asr.parts.submodules.subsampling import FeatureStacking
+        from nemo.collections.speechlm2.parts.cp_helpers import get_cp_mesh
+
+        mesh = getattr(self, "_device_mesh", None)
+        if mesh is None or "dp_shard" not in (mesh.mesh_dim_names or ()) or not self._use_fsdp:
+            raise ValueError("ASR chunk balancing requires a node-local FSDP shard group.")
+        if self._use_tp or get_cp_mesh(mesh)[1] != 1:
+            raise ValueError("ASR chunk balancing requires tensor and context parallel sizes of one.")
+        encoder = self.perception.encoder
+        preprocessor = self.perception.preprocessor
+        if (
+            not self.cfg.get("packed_encoder_sequences", False)
+            or not isinstance(encoder, ParallelExpertEncoder)
+            or not isinstance(preprocessor, AudioToMelSpectrogramPreprocessor)
+        ):
+            raise ValueError("ASR chunk balancing requires a packed ParallelExpertEncoder with a log-mel frontend.")
+        stack = getattr(encoder.asr_encoder, "pre_encode", None)
+        stack = getattr(stack, "_checkpoint_wrapped_module", stack)
+        chunk_frames = encoder._chunk_size_tokens(encoder.chunk_size_seconds)
+        if (
+            type(encoder.asr_encoder) is not getattr(TransformerEncoder, "__wrapped__", TransformerEncoder)
+            or not isinstance(stack, FeatureStacking)
+            or chunk_frames is None
+            or not encoder.asr_encoder.supports_sequence_packed_output
+            or encoder.asr_encoder.sync_max_audio_length
+        ):
+            raise ValueError(
+                "ASR chunk balancing requires a packed TransformerEncoder with post-stacking chunking "
+                "and sync_max_audio_length=False."
+            )
+
+        group = mesh["dp_shard"].get_group()
+        ranks = dist.get_process_group_ranks(group)
+        placements = [None] * dist.get_world_size()
+        dist.all_gather_object(placements, (socket.gethostname(), ranks))
+        for rank, (host, peers) in enumerate(placements):
+            if len(peers) < 2 or rank not in peers or any(placements[peer] != (host, peers) for peer in peers):
+                raise ValueError("ASR chunk balancing requires disjoint FSDP shard groups confined to one host each.")
+        control_group = dist.new_group(
+            ranks=ranks, backend="gloo", timeout=timedelta(minutes=5), use_local_synchronization=True
+        )
+
+        def frames_from_samples(lengths: Tensor) -> Tensor:
+            return stack.compute_num_out_frames(preprocessor.featurizer.get_seq_len(lengths))
+
+        try:
+            self._asr_chunk_balance = PackedChunkBalance(group, control_group, frames_from_samples, chunk_frames)
+        except BaseException:
+            dist.destroy_process_group(control_group)
+            raise
+        self._asr_chunk_control_group = control_group
+
+    def _close_asr_chunk_balance(self) -> None:
+        planner, self._asr_chunk_balance = self._asr_chunk_balance, None
+        control_group, self._asr_chunk_control_group = self._asr_chunk_control_group, None
+        if planner is not None:
+            try:
+                planner.close()
+            finally:
+                if dist.is_initialized():
+                    dist.destroy_process_group(control_group)
 
     def optimizer_step(self, epoch, batch_idx, optimizer, optimizer_closure=None) -> None:
         """Run the configured manual GC after each optimizer step."""
@@ -617,8 +696,22 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         # ``dataloader_iter`` signature → Lightning selects
         # ``_DataLoaderIterDataFetcher`` (no prefetch) which is required for
         # bit-identical checkpoint resumption. See ``read_batch`` docstring.
-        batch, batch_idx = read_batch(dataloader_iter, self)
-        return self._training_step_batch(batch, batch_idx)
+        planner = self._asr_chunk_balance
+        if planner is None:
+            batch, batch_idx = read_batch(dataloader_iter, self)
+            return self._training_step_batch(batch, batch_idx)
+
+        def stage_chunk_plan(item):
+            batch = item[0]
+            planner.start(batch.get("audio_lens") if batch is not None else None)
+            return item
+
+        with self.perception.encoder.balance_asr_chunks(planner):
+            try:
+                batch, batch_idx = read_batch(map(stage_chunk_plan, dataloader_iter), self)
+                return self._training_step_batch(batch, batch_idx)
+            finally:
+                planner.clear()
 
     def _llm_train_step_start(self) -> None:
         """Draw this step's recurrent loop count when the LLM has a loop schedule, and log it as ``num_loops``.
@@ -1913,6 +2006,19 @@ def _decode_timestamp_transcript(
     if not text:
         raise ValueError("The generated ASR answer is empty after removing non-speaker special tokens.")
     return text
+
+
+class _ASRChunkBalanceCleanup(Callback):
+    """Release the planner before the strategy tears down distributed state."""
+
+    def on_train_end(self, trainer, pl_module):
+        pl_module._close_asr_chunk_balance()
+
+    def on_fit_end(self, trainer, pl_module):
+        pl_module._close_asr_chunk_balance()
+
+    def on_exception(self, trainer, pl_module, exception):
+        pl_module._close_asr_chunk_balance()
 
 
 def _fully_shard_perception(

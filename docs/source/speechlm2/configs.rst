@@ -402,6 +402,14 @@ backend per branch, device and precision:
   ``sequence_packed_unsupported_reason`` names, the chunking front end) hold in
   both modes.
 
+Set ``model.balance_asr_encoder_chunks: true`` to distribute independent ASR
+chunks more evenly within each FSDP shard group during training. This requires
+a packed ``TransformerEncoder`` ASR branch with post-stacking chunking, a log-mel
+frontend, and node-local FSDP shard groups. Set ``sync_max_audio_length: false``
+and use tensor and context parallel sizes of one. The outputs remain in the
+original utterance order. With dropout enabled, moving chunks changes which
+rank's random stream samples their dropout masks.
+
 DuplexS2SModel Configuration
 -----------------------------
 

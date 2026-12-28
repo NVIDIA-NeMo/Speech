@@ -584,6 +584,24 @@ class MagpieTTSLhotseMultiturnDataset(StatefulRandomMixin, torch.utils.data.Data
     def _load_fallback_context(
         self, cut: Cut, context_text: Union[str, None]
     ) -> tuple[Union[torch.Tensor, None], Union[torch.Tensor, None]]:
+        """Use an eligible target turn as context when the cut has no explicit audio context.
+
+        Use cached target codes when enabled and present. Otherwise, load the
+        target waveform. Text-conditioned cuts receive an audio placeholder.
+
+        Args:
+            cut: Cut containing the candidate target turns.
+            context_text: Text prompt, or None when audio context is required.
+
+        Returns:
+            A pair of (waveform, codec codes). One entry is None. Text-conditioned
+            cuts return a zero waveform or an empty code tensor in the other entry.
+
+        Raises:
+            ValueError: If there is no eligible target turn, the selected turn has no
+                cached frames, or the required target waveform is missing, unreadable,
+                or empty. The error includes the cut ID.
+        """
         use_target_codes = self.load_cached_codes_if_available and cut.has_custom("target_codes")
         if context_text is not None:
             if use_target_codes:

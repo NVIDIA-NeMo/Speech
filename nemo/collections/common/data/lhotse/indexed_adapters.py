@@ -1205,14 +1205,19 @@ def create_tar_index(tar_path, idx_path):
             # Preserve trailing record padding in the sentinel without reading it.
             f.seek(0, os.SEEK_END)
             file_size = f.tell()
-    tmp_path = f"{idx_path}.tmp.{os.getpid()}"
-    with open(tmp_path, "wb") as f_out:
-        buf = bytearray()
-        for off in offsets:
-            buf.extend(struct.pack("<Q", off))
-        buf.extend(struct.pack("<Q", file_size))
-        f_out.write(buf)
-    os.replace(tmp_path, idx_path)
+    tmp_path = f"{idx_path}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
+    try:
+        with open(tmp_path, "wb") as f_out:
+            buf = bytearray()
+            for off in offsets:
+                buf.extend(struct.pack("<Q", off))
+            buf.extend(struct.pack("<Q", file_size))
+            f_out.write(buf)
+        os.replace(tmp_path, idx_path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
 
 
 def validate_tar_member_index_layout(tar_path, idx_path) -> None:

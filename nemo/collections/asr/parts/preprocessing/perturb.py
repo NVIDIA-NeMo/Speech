@@ -41,6 +41,7 @@ import os
 import random
 import subprocess
 import tempfile
+import uuid
 from tempfile import NamedTemporaryFile
 from types import ModuleType
 from typing import List, Optional, Union
@@ -1664,10 +1665,15 @@ def _cached_local_tar_index(tar_path: str) -> str:
     os.makedirs(cache_dir, exist_ok=True)
     idx_path = os.path.join(cache_dir, f"{key}.idx")
     if not os.path.exists(idx_path):
-        # Write to a unique file first so that concurrent dataloader workers never read a partial index.
-        tmp_path = f"{idx_path}.{os.getpid()}.tmp"
-        create_tar_index(tar_path, tmp_path)
-        os.replace(tmp_path, idx_path)
+        # Write to a unique file first so concurrent threads/workers never collide or read a partial index.
+        tmp_path = f"{idx_path}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        try:
+            create_tar_index(tar_path, tmp_path)
+            os.replace(tmp_path, idx_path)
+        except BaseException:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            raise
     return idx_path
 
 

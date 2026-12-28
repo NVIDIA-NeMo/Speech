@@ -542,6 +542,8 @@ def test_sequence_packed_fa3_is_opt_in_and_hopper_only(monkeypatch, capability, 
         assert utils._select_flash_attention_varlen(tensor, static_eligible=True, prefer_fa3=prefer_fa3) is None
         tensor.shape = (2, 1, 128)
         assert utils._select_flash_attention_varlen(tensor, static_eligible=False, prefer_fa3=prefer_fa3) is None
+        tensor.dtype = torch.float16
+        assert utils._select_flash_attention_varlen(tensor, static_eligible=True, prefer_fa3=True) == "default"
     finally:
         utils._get_flash_attention_varlen_for_device.cache_clear()
 
@@ -590,8 +592,7 @@ def test_sequence_packed_fa3_supports_a_binary_namespace_with_a_flat_interface(m
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_sequence_packed_fa3_matches_reference_on_hopper(dtype):
+def test_sequence_packed_fa3_matches_reference_on_hopper():
     utils = transformer_encoder_utils_module
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("requires an SM90 Hopper GPU")
@@ -599,7 +600,7 @@ def test_sequence_packed_fa3_matches_reference_on_hopper(dtype):
         pytest.skip("requires FlashAttention 3 with variable-length backward")
 
     generator = torch.Generator(device="cuda").manual_seed(213)
-    packed = torch.randn(53, 2, 128, device="cuda", dtype=dtype, generator=generator)
+    packed = torch.randn(53, 2, 128, device="cuda", dtype=torch.bfloat16, generator=generator)
     q, k, v = (
         torch.randn(packed.shape, device="cuda", dtype=packed.dtype, generator=generator).requires_grad_()
         for _ in range(3)

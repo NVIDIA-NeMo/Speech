@@ -907,7 +907,7 @@ class TransformerEncoder(nn.Module, Exportable):
             largely a no-op for activation magnitudes. Only meaningful when ``pre_block_norm=False``
             or when matching pretrained checkpoints that expect this scaling.
         attn_mode: Attention pattern — ``"full"`` (bidirectional) or ``"causal"``.
-        packed_flash_attention_3: Prefer FlashAttention 3 for bidirectional packed attention
+        packed_flash_attention_3: Prefer FlashAttention 3 for bidirectional BF16 packed attention
             with 128-dimensional heads on Hopper. Requires a compatible FlashAttention 3 build.
         sync_max_audio_length: When true, sync positional encoding allocation length across distributed ranks.
         causal_tail_len: Length of the transient causal tail in encoder frames after subsampling.

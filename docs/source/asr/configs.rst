@@ -536,7 +536,7 @@ Two opt-in options apply to ``TransformerEncoder`` and ``StreamingTransformerEnc
       ff_expansion: 2.7
 
 Set ``packed_flash_attention_3: true`` to use FlashAttention 3 for bidirectional
-packed attention with 128-dimensional heads and BF16 or FP16 inputs on Hopper.
+BF16 packed attention with 128-dimensional heads on Hopper.
 Install a `FlashAttention 3 build <https://github.com/Dao-AILab/flash-attention#flashattention-3-beta>`_
 with variable-length backward support for the running PyTorch and CUDA versions.
 Eligible packed inputs require this package when the option is enabled.

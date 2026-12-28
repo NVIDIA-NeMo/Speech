@@ -181,7 +181,7 @@ def _select_flash_attention_varlen(x, *, static_eligible, prefer_fa3: bool = Fal
     """Return the varlen provider after cheap per-input checks and cached device probing."""
     if not static_eligible or not x.is_cuda or x.dtype not in (torch.float16, torch.bfloat16) or x.shape[0] == 0:
         return None
-    if prefer_fa3 and not torch.are_deterministic_algorithms_enabled():
+    if prefer_fa3 and x.dtype == torch.bfloat16 and not torch.are_deterministic_algorithms_enabled():
         return _get_flash_attention_varlen_for_device(x.device, prefer_fa3=True)
     return _get_flash_attention_varlen_for_device(x.device)
 

@@ -460,7 +460,7 @@ def test_sequence_packed_varlen_dispatch_contract(monkeypatch):
     monkeypatch.setattr(
         transformer_encoder_utils_module,
         "_select_flash_attention_varlen",
-        lambda q, *, static_eligible: fake_flash,
+        lambda q, *, static_eligible, prefer_fa3=False: fake_flash,
     )
     lengths = torch.tensor([3, 2])
     cu_seqlens = torch.tensor([0, 3, 5], dtype=torch.int32)
@@ -515,6 +515,154 @@ def test_sequence_packed_flash_device_probe_is_cached(monkeypatch):
         assert provider_probes == [None]
     finally:
         transformer_encoder_utils_module._get_flash_attention_varlen_for_device.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("capability", "prefer_fa3", "deterministic", "provider"),
+    [
+        ((9, 0), True, False, "fa3"),
+        ((9, 0), False, False, "default"),
+        ((9, 0), True, True, "default"),
+        ((10, 0), True, False, "default"),
+        ((12, 0), True, False, "default"),
+    ],
+)
+def test_sequence_packed_fa3_is_opt_in_and_hopper_only(monkeypatch, capability, prefer_fa3, deterministic, provider):
+    utils = transformer_encoder_utils_module
+    monkeypatch.setattr(torch.version, "cuda", "12.8")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
+    monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: deterministic)
+    monkeypatch.setattr(utils, "_get_flash_attention_3_varlen", lambda: "fa3")
+    monkeypatch.setattr(utils, "_get_flash_attention_varlen", lambda: "default")
+    tensor = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16, shape=(2, 1, 128), device=torch.device("cuda:0"))
+    utils._get_flash_attention_varlen_for_device.cache_clear()
+    try:
+        assert utils._select_flash_attention_varlen(tensor, static_eligible=True, prefer_fa3=prefer_fa3) == provider
+        tensor.shape = (0, 1, 128)
+        assert utils._select_flash_attention_varlen(tensor, static_eligible=True, prefer_fa3=prefer_fa3) is None
+        tensor.shape = (2, 1, 128)
+        assert utils._select_flash_attention_varlen(tensor, static_eligible=False, prefer_fa3=prefer_fa3) is None
+        tensor.dtype = torch.float16
+        assert utils._select_flash_attention_varlen(tensor, static_eligible=True, prefer_fa3=True) == "default"
+    finally:
+        utils._get_flash_attention_varlen_for_device.cache_clear()
+
+
+@pytest.mark.parametrize("package_name", ["flash_attn_3", "flash_attn_interface"])
+def test_sequence_packed_fa3_adapts_the_varlen_api(monkeypatch, package_name):
+    utils = transformer_encoder_utils_module
+    calls = []
+
+    def varlen(*args, **kwargs):
+        calls.append((args, kwargs))
+        return args[2]
+
+    interface = SimpleNamespace(flash_attn_varlen_func=varlen)
+    monkeypatch.setattr(utils, "_FLASH_ATTN_3_PACKAGE", package_name)
+    package = SimpleNamespace(flash_attn_interface=interface) if package_name == "flash_attn_3" else interface
+    monkeypatch.setitem(sys.modules, package_name, package)
+    utils._get_flash_attention_3_varlen.cache_clear()
+    try:
+        attention = utils._get_flash_attention_3_varlen()
+        q = torch.zeros(3, 1, 128)
+        offsets = torch.tensor([0, 1, 3], dtype=torch.int32)
+        output = attention(q, q, q, offsets, offsets, 2, 2, dropout_p=0.0, softmax_scale=None, causal=False)
+        assert output is q
+        assert calls == [((q, q, q, offsets, offsets, 2, 2), {"softmax_scale": None, "causal": False})]
+    finally:
+        utils._get_flash_attention_3_varlen.cache_clear()
+
+
+def test_sequence_packed_fa3_missing_hopper_package_is_actionable(monkeypatch):
+    utils = transformer_encoder_utils_module
+    monkeypatch.setattr(utils, "_FLASH_ATTN_3_PACKAGE", None)
+    utils._get_flash_attention_3_varlen.cache_clear()
+    with pytest.raises(ImportError, match="compatible Hopper build"):
+        utils._get_flash_attention_3_varlen()
+
+
+def test_sequence_packed_fa3_supports_a_binary_namespace_with_a_flat_interface(monkeypatch):
+    utils = transformer_encoder_utils_module
+    monkeypatch.setitem(sys.modules, "flash_attn_3", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "flash_attn_interface", SimpleNamespace())
+    spec = importlib.util.spec_from_file_location("transformer_encoder_utils_fresh", utils.__file__)
+    fresh = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fresh)
+    assert fresh._FLASH_ATTN_3_PACKAGE == "flash_attn_interface"
+
+
+@pytest.mark.gpu
+def test_sequence_packed_fa3_matches_reference_on_hopper():
+    utils = transformer_encoder_utils_module
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("requires an SM90 Hopper GPU")
+    if utils._FLASH_ATTN_3_PACKAGE is None:
+        pytest.skip("requires FlashAttention 3 with variable-length backward")
+
+    generator = torch.Generator(device="cuda").manual_seed(213)
+    packed = torch.randn(53, 2, 128, device="cuda", dtype=torch.bfloat16, generator=generator)
+    q, k, v = (
+        torch.randn(packed.shape, device="cuda", dtype=packed.dtype, generator=generator).requires_grad_()
+        for _ in range(3)
+    )
+    offsets = torch.tensor([0, 0, 17, 17, 53], device="cuda", dtype=torch.int32)
+    attention = utils._select_flash_attention_varlen(q, static_eligible=True, prefer_fa3=True)
+    assert attention._sequence_packed_provider == "fa3"
+
+    rng = torch.cuda.get_rng_state()
+    actual = attention(q, k, v, offsets, offsets, 36, 36, dropout_p=0.0, softmax_scale=None, causal=False)
+    actual_grads = torch.autograd.grad(actual, (q, k, v), packed)
+    assert torch.equal(torch.cuda.get_rng_state(), rng)
+
+    reference_inputs = tuple(tensor.detach().double().requires_grad_() for tensor in (q, k, v))
+    expected = torch.cat(
+        [
+            torch.nn.functional.scaled_dot_product_attention(
+                *(tensor[start:end].transpose(0, 1) for tensor in reference_inputs)
+            ).transpose(0, 1)
+            for start, end in ((0, 17), (17, 53))
+        ]
+    )
+    expected_grads = torch.autograd.grad(expected, reference_inputs, packed.double())
+    for value, reference in zip((actual, *actual_grads), (expected, *expected_grads), strict=True):
+        error = torch.linalg.vector_norm(value.double() - reference) / torch.linalg.vector_norm(reference)
+        assert error.item() < 0.015
+
+
+@pytest.mark.gpu
+def test_sequence_packed_encoder_uses_fa3_with_checkpoint_replay_on_hopper():
+    utils = transformer_encoder_utils_module
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("requires an SM90 Hopper GPU")
+    if utils._FLASH_ATTN_3_PACKAGE is None:
+        pytest.skip("requires FlashAttention 3 with variable-length backward")
+
+    encoder = (
+        TransformerEncoder(
+            feat_in=128,
+            d_model=128,
+            n_heads=1,
+            n_layers=1,
+            subsampling_factor=1,
+            drop_rate=0.0,
+            self_attention_model="no_pos",
+            packed_flash_attention_3=True,
+        )
+        .cuda()
+        .bfloat16()
+        .train()
+    )
+    attention = encoder.layers[0].attn
+    encoder.layers[0] = checkpoint_wrapper(encoder.layers[0])
+    generator = torch.Generator(device="cuda").manual_seed(342)
+    x = torch.randn(3, 36, 128, device="cuda", dtype=torch.bfloat16, generator=generator).requires_grad_()
+    lengths = torch.tensor([17, 0, 36], device="cuda")
+    packed = encoder.forward_sequence_packed(x, lengths, bypass_pre_encode=True)
+    assert packed.data.shape == (53, 128)
+    assert attention._last_sequence_packed_provider == "fa3"
+    packed.data.float().square().mean().backward()
+    assert torch.isfinite(x.grad).all()
+    assert torch.count_nonzero(x.grad[1]) == 0
 
 
 def test_flash_attention_varlen_aten_provider_is_reported(monkeypatch):

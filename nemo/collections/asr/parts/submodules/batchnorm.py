@@ -144,19 +144,21 @@ class MaskedBatchNorm1d(nn.Module):
             raise ValueError(f"{self} needs (B, D, T) features with lengths, got shape {tuple(x.shape)}.")
         return self._normalize(x, torch.arange(x.shape[2], device=x.device)[None, :] < lengths[:, None])
 
-    def forward_packed(self, data: torch.Tensor) -> torch.Tensor:
+    def forward_packed(self, data: torch.Tensor, valid: torch.Tensor | None = None) -> torch.Tensor:
         """Normalize token-flat features, one row per valid frame of the batch.
 
         Args:
             data: Features with shape (N, D).
+            valid: Boolean mask of the rows that hold valid frames, shape (N,); None takes every row
+                (a bounded batch passes the mask of its content rows).
 
         Returns:
             Normalized features with the shape and dtype of ``data``.
         """
-        return self._normalize(data, None)
+        return self._normalize(data, valid)
 
     def _normalize(self, x: torch.Tensor, valid: torch.Tensor | None) -> torch.Tensor:
-        """``x`` has the features at axis 1; ``valid`` is (B, T) for (B, D, T) input, or None."""
+        """``x`` has the features at axis 1; ``valid`` has the shape of ``x`` without axis 1, or is None."""
         if self.training or not self.track_running_stats:
             # features last; the identity for (N, D)
             return masked_batch_norm(self, x.transpose(1, -1), valid=valid).transpose(1, -1)

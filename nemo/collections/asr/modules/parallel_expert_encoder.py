@@ -47,6 +47,7 @@ from tqdm import tqdm
 from nemo.collections.asr.modules.conformer_encoder import ConformerEncoder
 from nemo.collections.asr.modules.online_encoder_graphs import OnlineGraphs
 from nemo.collections.asr.modules.transformer_encoder import TransformerEncoder
+from nemo.collections.asr.parts.packed_chunk_balance import PackedChunkBalance
 from nemo.collections.asr.parts.packed_sequence import (
     PackedEncoderActivations,
     forward_padded_fallback,
@@ -106,6 +107,7 @@ _BUNDLE_CONFIG_OVERRIDE_KEYS = frozenset(
     {
         "allow_padded_fallback",
         "asr_normalize_type",
+        "asr_packed_flash_attention_3",
         "chunk_size_seconds",
         "diar_normalize_type",
         "diar_packed_rel_pos_attention",
@@ -401,6 +403,7 @@ class ParallelExpertEncoderPT(ModelPT):
             diarization_model_cfg=self._cfg.get("diarization_model_cfg", None),
             asr_encoder_type=self._cfg.get("asr_encoder_type", "fastconformer"),
             asr_normalize_type=self._cfg.get("asr_normalize_type", None),
+            asr_packed_flash_attention_3=self._cfg.get("asr_packed_flash_attention_3", None),
             diar_normalize_type=self._cfg.get("diar_normalize_type", None),
             freeze_diar=self._cfg.get("freeze_diar", True),
             freeze_asr=self._cfg.get("freeze_asr", False),
@@ -714,6 +717,7 @@ class ParallelExpertEncoder(nn.Module):
         ctc_timestamp_alignment: Optional[Dict[str, Any]] = None,
         diar_packed_rel_pos_attention: Optional[str] = None,
         allow_padded_fallback: bool = False,
+        asr_packed_flash_attention_3: Optional[bool] = None,
     ):
         """
         Initialize the ASR and diarization experts and their fusion layers.
@@ -755,6 +759,8 @@ class ParallelExpertEncoder(nn.Module):
                 without a sequence-packed form for its configuration on the padded batch, with one warning.
                 By default such a branch is an error with the encoder's reason, not the slower path.
                 The Sortformer head after the diarization encoder always runs sequence-packed.
+            asr_packed_flash_attention_3: Override the Transformer ASR branch's packed FA3 preference.
+                ``None`` keeps the bundle's setting.
         """
         super().__init__()
         if not isinstance(allow_padded_fallback, bool):
@@ -771,7 +777,12 @@ class ParallelExpertEncoder(nn.Module):
             )
 
         self.asr_encoder_type = _normalize_asr_encoder_type(asr_encoder_type)
-        self.asr_encoder = Serialization.from_config_dict(_clone_config(asr_encoder_cfg))
+        asr_encoder_cfg = _clone_config(asr_encoder_cfg)
+        if asr_packed_flash_attention_3 is not None:
+            if self.asr_encoder_type != "transformer":
+                raise ValueError("asr_packed_flash_attention_3 requires a Transformer ASR encoder.")
+            asr_encoder_cfg.packed_flash_attention_3 = asr_packed_flash_attention_3
+        self.asr_encoder = Serialization.from_config_dict(asr_encoder_cfg)
         expected_encoder_class = _ASR_ENCODER_TYPES[self.asr_encoder_type]
         if not isinstance(self.asr_encoder, expected_encoder_class):
             raise TypeError(
@@ -831,6 +842,7 @@ class ParallelExpertEncoder(nn.Module):
         if self.frame_shift_seconds <= 0:
             raise ValueError(f"frame_shift_seconds must be positive, got {frame_shift_seconds}.")
         self.chunk_size_seconds = self._validate_chunk_size("chunk_size_seconds", chunk_size_seconds)
+        self._asr_chunk_balance: PackedChunkBalance | None = None
         self.online_inference_length = int(online_inference_length)
         self.online_inference_enabled: Optional[bool] = None
         self.chunk_left_context = max(0, int(chunk_left_context))
@@ -1046,6 +1058,17 @@ class ParallelExpertEncoder(nn.Module):
             return packed
         return packed.with_data(packed.data.to(dtype=parameter.dtype))
 
+    @contextlib.contextmanager
+    def balance_asr_chunks(self, planner: PackedChunkBalance):
+        """Use a node-local chunk plan for the ASR branch in this training step."""
+        if self._asr_chunk_balance is not None:
+            raise RuntimeError("ASR chunk balancing is already active.")
+        self._asr_chunk_balance = planner
+        try:
+            yield
+        finally:
+            self._asr_chunk_balance = None
+
     def _forward_packed_branch(
         self,
         encoder: nn.Module,
@@ -1082,7 +1105,8 @@ class ParallelExpertEncoder(nn.Module):
                     + (f" in this configuration: {reason}" if reason else ".")
                 )
             return forward_padded_fallback(encoder, features, allowed=self.allow_padded_fallback)
-        if max_tokens is None or features.max_seqlen <= max_tokens:
+        planner = self._asr_chunk_balance if encoder is self.asr_encoder else None
+        if max_tokens is None or (planner is None and features.max_seqlen <= max_tokens):
             return packed_forward(features, features.lengths)
 
         pre_encode = getattr(encoder, "pre_encode", None)
@@ -1094,12 +1118,16 @@ class ParallelExpertEncoder(nn.Module):
             )
         pre_encoded = pre_encode(features)
         chunked = self._chunk_metadata(pre_encoded, max_tokens)
-        encoded_chunks = packed_forward(
-            chunked,
-            chunked.lengths,
-            bypass_pre_encode=True,
-        )
-        return pre_encoded.with_data(encoded_chunks.data)
+        plan = planner.finish() if planner is not None else None
+        if plan is None:
+            encoded = packed_forward(chunked, chunked.lengths, bypass_pre_encode=True).data
+        else:
+
+            def encode(chunks: PackedEncoderActivations) -> PackedEncoderActivations:
+                return packed_forward(chunks, chunks.lengths, bypass_pre_encode=True)
+
+            encoded = plan.apply(chunked, encode)
+        return pre_encoded.with_data(encoded)
 
     def _asr_output_frame_boundary(self, input_frame_boundary: Union[int, torch.Tensor]) -> Union[int, torch.Tensor]:
         """

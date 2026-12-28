@@ -677,6 +677,8 @@ class ParallelExpertEncoderPT(ModelPT):
         template_cfg.sync_max_audio_length = encoder.sync_max_audio_length
         template_cfg.max_speaker_count = encoder.max_speaker_count
         template_cfg.allow_padded_fallback = encoder.allow_padded_fallback
+        if template_asr_encoder_type == "transformer":
+            template_cfg.asr_retain_packed_output_dropout_mask = encoder.asr_encoder.retain_packed_output_dropout_mask
         template_cfg.ctc_timestamp_model_path = None
         shell._cfg = template_cfg
         shell.save_to(output_nemo_path)

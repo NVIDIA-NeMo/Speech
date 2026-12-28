@@ -24,7 +24,7 @@ from omegaconf import DictConfig, OmegaConf
 
 from nemo.core import config
 from nemo.core.classes import ModelPT
-from nemo.core.optim.muon import Muon, zeropower_via_newtonschulz5
+from nemo.core.optim.muon import Muon, _newton_schulz, zeropower_via_newtonschulz5
 from nemo.core.optim.param_axes import apply_param_axes, check_param_axes, set_param_axes
 
 DIM = 12
@@ -320,6 +320,17 @@ class TestMuonParamAxes:
     @pytest.mark.parametrize('dtype', [torch.float32, torch.float64])
     def test_split_blocks_over_both_axes(self, dtype, foreach):
         fused, expected = self._fused_and_separate([DIM, 2 * DIM], [5, DIM], dtype=dtype, foreach=foreach)
+        assert torch.equal(fused, expected)
+
+    @pytest.mark.unit
+    def test_split_blocks_in_bounded_batches(self):
+        """Batches of two blocks cut through the three blocks of the parameter."""
+        with (
+            mock.patch('nemo.core.optim.muon.BATCH_ELEMENTS', 2 * DIM * DIM),
+            mock.patch('nemo.core.optim.muon._newton_schulz', wraps=_newton_schulz) as newton_schulz,
+        ):
+            fused, expected = self._fused_and_separate([DIM, DIM, DIM], [DIM])
+        assert {call.args[0].size(0) for call in newton_schulz.call_args_list} == {1, 2}
         assert torch.equal(fused, expected)
 
     @pytest.mark.unit

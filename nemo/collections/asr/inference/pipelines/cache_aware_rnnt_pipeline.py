@@ -188,7 +188,8 @@ class CacheAwareRNNTPipeline(BasePipeline):
             read_cache_aware_eou_thresholds(cfg.endpointing)
         )
         self.word_boundary_tolerance = cfg.streaming.word_boundary_tolerance
-        self.return_tail_result = cfg.return_tail_result
+        if cfg.return_tail_result:
+            logging.warning("return_tail_result has no effect in the cache-aware RNNT pipeline.")
         self.length_norm_power = self.asr_model.asr_model_cfg.decoding.beam.length_norm_power
 
         self.flush_size_in_secs = cfg.streaming.get("flush_size_in_secs", 0.0)  # 0.0 disables

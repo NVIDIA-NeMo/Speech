@@ -330,7 +330,8 @@ class TestMuonParamAxes:
             mock.patch('nemo.core.optim.muon._newton_schulz', wraps=_newton_schulz) as newton_schulz,
         ):
             fused, expected = self._fused_and_separate([DIM, DIM, DIM], [DIM])
-        assert {call.args[0].size(0) for call in newton_schulz.call_args_list} == {1, 2}
+        # three steps, each of the fused and then of the separate parameters
+        assert [call.args[0].size(0) for call in newton_schulz.call_args_list] == [2, 1] * 6
         assert torch.equal(fused, expected)
 
     @pytest.mark.unit

@@ -3188,6 +3188,23 @@ def test_legacy_canonical_bundle_requires_explicit_speaker_contract(tmp_path):
 
 
 @pytest.mark.unit
+def test_bundle_override_selects_packed_fa3_for_the_transformer_asr_branch(tmp_path):
+    encoder_config = toy_transformer_asr_encoder_cfg()
+    source = build_toy_pe_encoder(asr_encoder_type="transformer", asr_encoder_cfg=encoder_config).eval()
+    state = {f"encoder.{key}": value for key, value in source.state_dict().items()}
+    archive = tmp_path / "transformer-bundle.nemo"
+    write_bundle(archive, bundle_config(asr_encoder_type="transformer", asr_encoder_cfg=encoder_config), state)
+
+    restored = ParallelExpertEncoderPT.load_from_nemo(
+        str(archive), strict=True, config_overrides={"asr_packed_flash_attention_3": True}
+    )
+    assert restored.asr_encoder.packed_flash_attention_3
+    assert restored._bundle_config.asr_packed_flash_attention_3
+    assert not ParallelExpertEncoderPT.load_from_nemo(str(archive), strict=True).asr_encoder.packed_flash_attention_3
+    torch.testing.assert_close(restored.state_dict(), source.state_dict(), rtol=0, atol=0)
+
+
+@pytest.mark.unit
 def test_bundle_override_selects_the_diarization_attention_backend(tmp_path):
     """``diar_packed_rel_pos_attention`` is a runtime override of a bundle: it selects the packed attention backend
     of the diarization ConformerEncoder, leaves the architecture and the strictly loaded weights as they are, and

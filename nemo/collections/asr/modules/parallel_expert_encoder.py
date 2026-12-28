@@ -107,6 +107,7 @@ _BUNDLE_CONFIG_OVERRIDE_KEYS = frozenset(
     {
         "allow_padded_fallback",
         "asr_normalize_type",
+        "asr_packed_flash_attention_3",
         "asr_retain_packed_output_dropout_mask",
         "chunk_size_seconds",
         "diar_normalize_type",
@@ -414,6 +415,7 @@ class ParallelExpertEncoderPT(ModelPT):
             diarization_model_cfg=self._cfg.get("diarization_model_cfg", None),
             asr_encoder_type=asr_encoder_type,
             asr_normalize_type=self._cfg.get("asr_normalize_type", None),
+            asr_packed_flash_attention_3=self._cfg.get("asr_packed_flash_attention_3", None),
             diar_normalize_type=self._cfg.get("diar_normalize_type", None),
             freeze_diar=self._cfg.get("freeze_diar", True),
             freeze_asr=self._cfg.get("freeze_asr", False),
@@ -729,6 +731,7 @@ class ParallelExpertEncoder(nn.Module):
         ctc_timestamp_alignment: Optional[Dict[str, Any]] = None,
         diar_packed_rel_pos_attention: Optional[str] = None,
         allow_padded_fallback: bool = False,
+        asr_packed_flash_attention_3: Optional[bool] = None,
     ):
         """
         Initialize the ASR and diarization experts and their fusion layers.
@@ -770,6 +773,8 @@ class ParallelExpertEncoder(nn.Module):
                 without a sequence-packed form for its configuration on the padded batch, with one warning.
                 By default such a branch is an error with the encoder's reason, not the slower path.
                 The Sortformer head after the diarization encoder always runs sequence-packed.
+            asr_packed_flash_attention_3: Override the Transformer ASR branch's packed FA3 preference.
+                ``None`` keeps the bundle's setting.
         """
         super().__init__()
         if not isinstance(allow_padded_fallback, bool):
@@ -786,7 +791,12 @@ class ParallelExpertEncoder(nn.Module):
             )
 
         self.asr_encoder_type = _normalize_asr_encoder_type(asr_encoder_type)
-        self.asr_encoder = Serialization.from_config_dict(_clone_config(asr_encoder_cfg))
+        asr_encoder_cfg = _clone_config(asr_encoder_cfg)
+        if asr_packed_flash_attention_3 is not None:
+            if self.asr_encoder_type != "transformer":
+                raise ValueError("asr_packed_flash_attention_3 requires a Transformer ASR encoder.")
+            asr_encoder_cfg.packed_flash_attention_3 = asr_packed_flash_attention_3
+        self.asr_encoder = Serialization.from_config_dict(asr_encoder_cfg)
         expected_encoder_class = _ASR_ENCODER_TYPES[self.asr_encoder_type]
         if not isinstance(self.asr_encoder, expected_encoder_class):
             raise TypeError(

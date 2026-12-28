@@ -576,6 +576,11 @@ class AutomodelParallelStrategy(ModelParallelStrategy):
             )
 
     @property
+    def process_group_timeout(self) -> Optional[timedelta]:
+        """Timeout for process groups created by the strategy."""
+        return self._timeout
+
+    @property
     def distributed_setup(self):
         """The resolved Automodel distributed setup, after mesh creation."""
         return self._distributed_setup

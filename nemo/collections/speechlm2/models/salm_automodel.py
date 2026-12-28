@@ -24,7 +24,7 @@ import torch.distributed as dist
 from lightning import LightningModule
 from omegaconf import DictConfig, OmegaConf
 from torch import Tensor
-from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard, register_fsdp_forward_method
+from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard, register_fsdp_forward_method
 from torch.distributed.tensor import DTensor, Partial, Replicate
 from torch.distributed.tensor.parallel import loss_parallel
 from transformers import GenerationConfig
@@ -105,6 +105,12 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         self._weight_compute_dtype = None
         self._garbage_collection = GarbageCollectionManager(self.cfg.get("gc_every_steps", None))
         self._llm_num_loops: int | None = None  # this training step's loop count (see _llm_train_step_start)
+        self._document_routing = None
+        self._document_routing_packed_positions = self.cfg.get("document_routing_packed_positions")
+        if self._document_routing_packed_positions is not None and (
+            type(self._document_routing_packed_positions) is not int or self._document_routing_packed_positions <= 0
+        ):
+            raise ValueError("model.document_routing_packed_positions must be a positive integer or null.")
         self._fused_linear_cross_entropy = None
         cross_entropy_backend = str(self.cfg.get("cross_entropy_backend", "eager"))
         if cross_entropy_backend not in ("eager", "fused_linear"):
@@ -366,6 +372,8 @@ class SALMAutomodel(LightningModule, HFHubMixin):
             mtp_h = getattr(out, "mtp_per_depth_h", None)
             if mtp_h is not None:
                 ans["mtp_per_depth_h"] = mtp_h
+            if "document_routing_step" in llm_kwargs:
+                ans["document_routing_plan"] = out.get("document_routing_plan")
         return ans
 
     def _uses_parallel_expert_encoder(self) -> bool:
@@ -556,6 +564,61 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         self._validate_parallelism_compatibility()
         self._configure_moe_aux_loss_scaler()
         self._garbage_collection.on_fit_start()
+        if getattr(self, "_document_routing_packed_positions", None) is not None:
+            self._configure_document_routing()
+
+    def configure_callbacks(self):
+        if getattr(self, "_document_routing_packed_positions", None) is None:
+            return super().configure_callbacks()
+        from nemo.collections.speechlm2.parts.document_routing import DocumentRoutingCleanup
+
+        return [DocumentRoutingCleanup()]
+
+    def on_fit_end(self) -> None:
+        self._close_document_routing()
+
+    def _configure_document_routing(self) -> None:
+        from nemo.collections.speechlm2.parts.document_routing import DocumentRouting
+
+        llm = _unwrap_compiled(self.llm)
+        configure = getattr(llm, "configure_document_routing", None)
+        if not callable(configure):
+            raise ValueError("Document routing requires a compatible Automodel language model and version.")
+        if (
+            not self.cfg.get("packed_sequences", False)
+            or self._fused_linear_cross_entropy is None
+            or self._mtp_enabled
+            or getattr(llm, "loop_schedule", None) is None
+        ):
+            raise ValueError(
+                "Document routing requires packed sequences, fused linear CE and a loop schedule, without MTP."
+            )
+        if self.trainer.accumulate_grad_batches != 1:
+            raise ValueError("Document routing requires trainer.accumulate_grad_batches=1.")
+        mesh = getattr(self, "_device_mesh", None)
+        if mesh is None or not isinstance(llm, FSDPModule) or "dp_shard" not in (mesh.mesh_dim_names or ()):
+            raise ValueError("Document routing requires an FSDP2-wrapped decoder on a node-local shard mesh.")
+        routing = DocumentRouting.create(
+            mesh["dp_shard"].get_group(),
+            self._get_moe_dp_group(include_cp=False),
+            packed_positions=self._document_routing_packed_positions,
+            timeout=getattr(self.trainer.strategy, "process_group_timeout", None),
+        )
+        try:
+            configure(routing.router)
+        except BaseException:
+            routing.close()
+            raise
+        self._document_routing = routing
+
+    def _close_document_routing(self) -> None:
+        routing = getattr(self, "_document_routing", None)
+        if routing is not None:
+            self._document_routing = None
+            try:
+                _unwrap_compiled(self.llm).configure_document_routing(None)
+            finally:
+                routing.close()
 
     def optimizer_step(self, epoch, batch_idx, optimizer, optimizer_closure=None) -> None:
         """Run the configured manual GC after each optimizer step."""
@@ -638,7 +701,8 @@ class SALMAutomodel(LightningModule, HFHubMixin):
             step = getattr(self, "_llm_schedule_step", 0)
             self._llm_schedule_step = step + 1
         # Ranks that share a sequence through context parallelism must run the same number of loops.
-        dp_group = self._get_moe_dp_group(include_cp=False)
+        routing = getattr(self, "_document_routing", None)
+        dp_group = routing.node_group if routing is not None else self._get_moe_dp_group(include_cp=False)
         dp_rank, dp_size = (dp_group.rank(), dp_group.size()) if dp_group is not None else (0, 1)
         self._llm_num_loops = int(llm.loop_schedule(step, dp_rank, dp_size))
         self.log("num_loops", float(self._llm_num_loops), on_step=True, on_epoch=False, batch_size=1)
@@ -686,6 +750,13 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         )
         return loss_sum, logits
 
+    @staticmethod
+    def _reduce_supervised_tokens(num_frames: Tensor, dp_group) -> Tensor:
+        if dp_group is not None and dist.is_available() and dist.is_initialized():
+            num_frames = num_frames.clone()
+            dist.all_reduce(num_frames, op=dist.ReduceOp.SUM, group=dp_group)
+        return num_frames.clamp(min=1)
+
     def _training_step_batch(self, batch: dict | None, batch_idx: int):
         self._current_batch_idx = batch_idx
         for m in (self.perception.preprocessor, self.perception.encoder, self.llm):
@@ -701,8 +772,21 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         llm_kwargs = dict(inputs.get("llm_kwargs", {}))
         if self._llm_num_loops is not None:
             llm_kwargs["num_loops"] = self._llm_num_loops
+        routing = getattr(self, "_document_routing", None)
+        if routing is not None:
+            step = int(self.global_step)
+            routing.stage(inputs, step=step, num_loops=self._llm_num_loops)
+            llm_kwargs["document_routing_step"] = step
+            dp_group = self._get_moe_dp_group()
+            num_frames = inputs["target_ids"].ne(-100).long().sum()
+            # Complete the DP sum before the decoder enters shard-group collectives.
+            num_frames_global = self._reduce_supervised_tokens(num_frames, dp_group)
         forward_outputs = self(inputs["input_embeds"], attention_mask=inputs["attention_mask"], **llm_kwargs)
-        num_frames = (inputs["target_ids"] != -100).long().sum()
+        targets = inputs["target_ids"]
+        if routing is None:
+            dp_group = self._get_moe_dp_group()
+            num_frames = targets.ne(-100).long().sum()
+            num_frames_global = self._reduce_supervised_tokens(num_frames, dp_group)
 
         # Match Automodel's training recipe: normalize CE by the *global* token count across
         # the DP group rather than each rank's local count. With variable-length speech batches
@@ -710,14 +794,12 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         # FSDP's gradient averaging doesn't recover the true global mean. All-reduce the
         # labeled-token count and scale the per-rank loss by ``dp_size`` so that FSDP's
         # gradient averaging yields ``sum(rank_CE_sum) / num_frames_global``.
-        dp_group = self._get_moe_dp_group()
         dp_size = dp_group.size() if dp_group is not None else 1
-        if dp_group is not None and dist.is_available() and dist.is_initialized():
-            num_frames_global = num_frames.clone()
-            dist.all_reduce(num_frames_global, op=dist.ReduceOp.SUM, group=dp_group)
-        else:
-            num_frames_global = num_frames
-        num_frames_global = num_frames_global.clamp(min=1)
+        loss_plan = forward_outputs.get("document_routing_plan")
+        loss_num_frames = num_frames
+        if loss_plan is not None:
+            targets = loss_plan.move_labels(targets)
+            loss_num_frames = num_frames.new_tensor(loss_plan.destination_supervised)
 
         # The main and MTP fused losses both consume the full LM-head weight
         # outside the owning FSDP module. Gather it once and share the regular
@@ -728,10 +810,16 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         with loss_parallel():
             loss_sum, logits = self._compute_training_cross_entropy_sum(
                 forward_outputs,
-                inputs["target_ids"],
+                targets,
                 dp_group,
                 lm_weight=shared_lm_weight,
             )
+            if loss_plan is not None:
+                from nemo.collections.speechlm2.parts.document_routing import RoutedLossGradient
+
+                loss_sum = RoutedLossGradient.apply(
+                    loss_sum, forward_outputs["hidden_states"], loss_plan.destination_supervised
+                )
             loss = loss_sum * dp_size / num_frames_global
         if (dummy_audio_loss := inputs.get("dummy_audio_loss")) is not None:
             loss = loss + dummy_audio_loss
@@ -746,7 +834,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         # Display the local per-token CE so logged values stay on the same scale as before
         # this fix. The gradient-carrying ``loss`` above is the globally-normalized quantity.
         with torch.no_grad():
-            loss_display = loss_sum.detach() / num_frames.clamp(min=1)
+            loss_display = loss_sum.detach() / loss_num_frames.clamp(min=1)
 
         # Multi-Token Prediction auxiliary loss. Compute the aggregate and per-head losses
         # in one pass so WandB can show each MTP depth without repeating the expensive

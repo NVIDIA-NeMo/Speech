@@ -264,6 +264,24 @@ stragglers.
 * LLMs whose weights must keep unit norm (``UnitHypersphereWeights``, e.g. nGPT models): those weights keep unit
   norm throughout training.
 
+**Packed document routing during training:**
+
+.. code-block:: yaml
+
+    model:
+      packed_sequences: true
+      cross_entropy_backend: fused_linear
+      document_routing_packed_positions: 98304
+
+Document routing is disabled when ``document_routing_packed_positions`` is null (the default).
+It requires a compatible Automodel decoder and loop schedule, and an FSDP2 data-parallel mesh with
+node-local shard groups. The supported layout uses eight ranks per shard group, 98,304 real
+expanded positions per rank and one microbatch per optimizer step. Tensor, context and pipeline
+parallelism and MTP are unsupported. A shard group with a short or alignment-padded batch keeps its
+source document order for that step. Training loss remains normalized by supervised source tokens
+across all data-parallel ranks. Routing agreement uses the strategy's process-group timeout, capped
+at five minutes.
+
 **MoE training:**
 
 .. code-block:: yaml

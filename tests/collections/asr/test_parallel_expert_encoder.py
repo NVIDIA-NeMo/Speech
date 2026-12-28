@@ -3242,6 +3242,36 @@ def test_bundle_override_selects_the_diarization_attention_backend(tmp_path):
 
 
 @pytest.mark.unit
+def test_bundle_override_retains_only_the_transformer_asr_dropout_mask(tmp_path):
+    source = build_toy_packed_pe_encoder()
+    archive = tmp_path / "packed-transformer.nemo"
+    cfg = bundle_config(
+        asr_encoder_type="transformer",
+        asr_encoder_cfg=toy_transformer_asr_encoder_cfg(),
+        diarization_model_cfg=toy_packed_diarization_model_cfg(),
+    )
+    write_bundle(archive, cfg, {f"encoder.{key}": value for key, value in source.state_dict().items()})
+    restored = ParallelExpertEncoderPT.load_from_nemo(
+        str(archive), strict=True, config_overrides={"asr_retain_packed_output_dropout_mask": True}
+    )
+    assert restored.asr_encoder.retain_packed_output_dropout_mask
+    assert not restored.diarization_model.encoder.retain_packed_output_dropout_mask
+    assert restored._bundle_config.asr_retain_packed_output_dropout_mask
+    assert set(restored.state_dict()) == set(source.state_dict())
+    for key, value in source.state_dict().items():
+        torch.testing.assert_close(restored.state_dict()[key], value)
+    plain = ParallelExpertEncoderPT.load_from_nemo(str(archive), strict=True)
+    assert not plain.asr_encoder.retain_packed_output_dropout_mask
+
+    with pytest.raises(TypeError, match="must be a bool"):
+        ParallelExpertEncoderPT.load_from_nemo(
+            str(archive), strict=True, config_overrides={"asr_retain_packed_output_dropout_mask": "true"}
+        )
+    with pytest.raises(ValueError, match="requires a Transformer ASR branch"):
+        ParallelExpertEncoderPT.from_inline_config(bundle_config(asr_retain_packed_output_dropout_mask=True))
+
+
+@pytest.mark.unit
 def test_sync_max_audio_length_is_disabled_by_portable_config():
     config = bundle_config(sync_max_audio_length=False)
     config.asr_encoder_cfg.sync_max_audio_length = True

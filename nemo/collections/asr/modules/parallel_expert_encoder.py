@@ -107,6 +107,7 @@ _BUNDLE_CONFIG_OVERRIDE_KEYS = frozenset(
     {
         "allow_padded_fallback",
         "asr_normalize_type",
+        "asr_retain_packed_output_dropout_mask",
         "chunk_size_seconds",
         "diar_normalize_type",
         "diar_packed_rel_pos_attention",
@@ -397,10 +398,21 @@ class ParallelExpertEncoderPT(ModelPT):
         self._validate_bundle_schema(cfg)
         super().__init__(cfg=cfg, trainer=trainer)
         speaker_feature_mode, speaker_activity_threshold = _resolve_speaker_feature_contract(self._cfg)
+        asr_encoder_cfg = self._cfg.asr_encoder_cfg
+        asr_encoder_type = self._cfg.get("asr_encoder_type", "fastconformer")
+        retain_dropout_mask = self._cfg.get("asr_retain_packed_output_dropout_mask")
+        if retain_dropout_mask is not None:
+            if not isinstance(retain_dropout_mask, bool):
+                raise TypeError("asr_retain_packed_output_dropout_mask must be a bool.")
+            if _normalize_asr_encoder_type(asr_encoder_type) != "transformer":
+                raise ValueError("asr_retain_packed_output_dropout_mask requires a Transformer ASR branch.")
+            asr_encoder_cfg = _clone_config(asr_encoder_cfg)
+            with open_dict(asr_encoder_cfg):
+                asr_encoder_cfg.retain_packed_output_dropout_mask = retain_dropout_mask
         self.encoder = ParallelExpertEncoder(
-            asr_encoder_cfg=self._cfg.get("asr_encoder_cfg", None),
+            asr_encoder_cfg=asr_encoder_cfg,
             diarization_model_cfg=self._cfg.get("diarization_model_cfg", None),
-            asr_encoder_type=self._cfg.get("asr_encoder_type", "fastconformer"),
+            asr_encoder_type=asr_encoder_type,
             asr_normalize_type=self._cfg.get("asr_normalize_type", None),
             diar_normalize_type=self._cfg.get("diar_normalize_type", None),
             freeze_diar=self._cfg.get("freeze_diar", True),

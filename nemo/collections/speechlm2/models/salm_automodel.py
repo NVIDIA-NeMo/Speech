@@ -1960,6 +1960,14 @@ def _fully_shard_perception(
                 "perception_fsdp_wrap_asr_layers=true requires perception.encoder.layers "
                 "or perception.encoder.asr_encoder.layers to be a non-empty torch.nn.ModuleList."
             )
+        if (
+            mixed_precision is not None
+            and mixed_precision.output_dtype is not None
+            and getattr(asr_encoder, "retain_packed_output_dropout_mask", False)
+        ):
+            raise ValueError(
+                "retain_packed_output_dropout_mask requires no FSDP output dtype cast on individual encoder layers."
+            )
         logging.info(
             "FSDP2-sharding %d perception ASR encoder layers before the perception root.",
             len(layers),

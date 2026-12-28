@@ -242,7 +242,7 @@ def _get_flash_attention_varlen():
     return torch_flash_attention_varlen
 
 
-def _forward_sequence_packed_layer(layer, x, **kwargs):
+def _forward_sequence_packed_layer(layer, x, *, retain_output_dropout_mask=False, **kwargs):
     """Preserve packed execution through PyTorch's activation-checkpoint wrapper."""
     wrapped = getattr(layer, '_checkpoint_wrapped_module', None)
     if wrapped is None:
@@ -253,4 +253,37 @@ def _forward_sequence_packed_layer(layer, x, **kwargs):
         raise TypeError(
             f"Activation-checkpoint wrapper around {type(wrapped).__name__} cannot execute sequence-packed layers."
         )
+    if retain_output_dropout_mask and _can_retain_output_dropout_mask(layer, wrapped, x):
+        from nemo.collections.asr.parts.triton.packed_dropout import dropout_with_compact_mask
+
+        # Ending the region at the linear lets non-reentrant replay stop after saving the linear's inputs.
+        residual, projected = checkpoint_fn(packed_forward, x, return_ffn_projection=True, **kwargs)
+        return residual + dropout_with_compact_mask(projected, wrapped.drop.p)
     return checkpoint_fn(packed_forward, x, **kwargs)
+
+
+def _can_retain_output_dropout_mask(layer, wrapped, x):
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointImpl
+
+    dropout = getattr(wrapped, "drop", None)
+    return (
+        _HAVE_TRITON
+        and x.is_cuda
+        and torch.version.cuda is not None
+        and torch.cuda.get_device_capability(x.device)[0] >= 8
+        and x.dtype in (torch.float32, torch.float16, torch.bfloat16)
+        and x.numel() > 0
+        and getattr(layer, "checkpoint_impl", None) == CheckpointImpl.NO_REENTRANT
+        and not torch._C._are_functorch_transforms_active()
+        and torch.is_grad_enabled()
+        and type(dropout) is torch.nn.Dropout
+        and dropout.training
+        and 0 < dropout.p < 1
+        and not dropout.inplace
+        and not (
+            dropout._forward_hooks
+            or dropout._forward_pre_hooks
+            or dropout._backward_hooks
+            or dropout._backward_pre_hooks
+        )
+    )

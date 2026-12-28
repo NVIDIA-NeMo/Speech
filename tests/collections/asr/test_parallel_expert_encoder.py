@@ -3205,6 +3205,33 @@ def test_bundle_override_selects_packed_fa3_for_the_transformer_asr_branch(tmp_p
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("prefer_fa3", [False, True])
+def test_save_to_nemo_preserves_packed_fa3_override(tmp_path, prefer_fa3):
+    encoder_config = toy_transformer_asr_encoder_cfg()
+    source = build_toy_pe_encoder(asr_encoder_type="transformer", asr_encoder_cfg=encoder_config)
+    template = tmp_path / "template.nemo"
+    config = bundle_config(
+        asr_encoder_type="transformer",
+        asr_encoder_cfg=encoder_config,
+        asr_packed_flash_attention_3=not prefer_fa3,
+    )
+    write_bundle(template, config, {f"encoder.{key}": value for key, value in source.state_dict().items()})
+
+    encoder = ParallelExpertEncoderPT.load_from_nemo(
+        str(template), strict=True, config_overrides={"asr_packed_flash_attention_3": prefer_fa3}
+    )
+    assert encoder.asr_encoder.packed_flash_attention_3 is prefer_fa3
+
+    output = tmp_path / "exported.nemo"
+    ParallelExpertEncoderPT.save_to_nemo(encoder, str(output), template_bundle_path=str(template))
+    restored = ParallelExpertEncoderPT.load_from_nemo(str(output), strict=True)
+
+    assert restored.asr_encoder.packed_flash_attention_3 is prefer_fa3
+    assert restored._bundle_config.asr_packed_flash_attention_3 is prefer_fa3
+    torch.testing.assert_close(restored.state_dict(), encoder.state_dict(), rtol=0, atol=0)
+
+
+@pytest.mark.unit
 def test_bundle_override_selects_the_diarization_attention_backend(tmp_path):
     """``diar_packed_rel_pos_attention`` is a runtime override of a bundle: it selects the packed attention backend
     of the diarization ConformerEncoder, leaves the architecture and the strictly loaded weights as they are, and

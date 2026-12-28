@@ -658,6 +658,8 @@ class ParallelExpertEncoderPT(ModelPT):
 
         shell = cls(cfg=template_cfg, trainer=None)
         shell.encoder = encoder
+        if isinstance(encoder.asr_encoder, TransformerEncoder):
+            template_cfg.asr_packed_flash_attention_3 = encoder.asr_encoder.packed_flash_attention_3
         template_cfg.diar_normalize_type = encoder.diar_normalize_type
         template_cfg.speaker_feature_config_version = _SPEAKER_FEATURE_CONFIG_VERSION
         template_cfg.speaker_feature_mode = encoder.speaker_feature_mode

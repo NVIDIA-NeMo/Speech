@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Planned chunking through small saved and restored transducer, hybrid and AED checkpoints."""
+"""Plain and planned chunk transcription through small transducer, hybrid, CTC and AED models."""
 
 import json
 import os
@@ -16,10 +16,12 @@ from nemo.collections.asr.models import (
     EncDecHybridRNNTCTCBPEModel,
     EncDecMultiTaskModel,
     EncDecRNNTBPEModel,
+    EncDecTransfModelBPE,
 )
 from nemo.collections.asr.parts.mixins.transcription import TranscribeConfig
 from nemo.collections.asr.parts.submodules.ctc_decoding import CTCBPEDecodingConfig
 from nemo.collections.asr.parts.utils.longform_inference import ChunkingConfig
+from nemo.collections.asr.parts.utils.rnnt_utils import Hypothesis
 
 CHUNKING = ChunkingConfig(chunk_size=0.8, context_size=0.16)
 WORD = 'yes'  # A whole-word token of the CI tokenizer; deterministic heads emit it.
@@ -380,3 +382,81 @@ def test_restored_aed_chunks_a_selected_channel_of_a_stereo_file(test_data_dir, 
     selected = model.transcribe(stereo, channel_selector=1, chunking=CHUNKING, verbose=False)
     reference = model.transcribe(mono, chunking=CHUNKING, verbose=False)
     assert selected[0].text and [h.text for h in selected] == [h.text for h in reference]
+
+
+def _transf_model(test_data_dir):
+    transformer = {'hidden_size': 16, 'inner_size': 32, 'num_attention_heads': 2, 'ffn_dropout': 0.0}
+    transformer |= {'attn_score_dropout': 0.0, 'attn_layer_dropout': 0.0}
+    config = DictConfig(
+        {
+            'sample_rate': 16000,
+            'preprocessor': _preprocessor(),
+            'encoder': _conformer(),
+            'transf_encoder': transformer | {'num_layers': 0},
+            'transf_decoder': transformer | {'num_layers': 1, 'max_sequence_length': 64, 'num_token_types': 0},
+            'head': {
+                'num_layers': 1,
+                'activation': 'relu',
+                'log_softmax': True,
+                'dropout': 0.0,
+                'use_transformer_init': True,
+            },
+            'beam_search': {'beam_size': 1, 'len_pen': 0.0, 'max_generation_delta': 5},
+            'label_smoothing': 0.0,
+            'tokenizer': {'dir': os.path.join(test_data_dir, 'asr', 'tokenizers', 'an4_wpe_128'), 'type': 'wpe'},
+        }
+    )
+    torch.manual_seed(0)
+    return EncDecTransfModelBPE(cfg=config)
+
+
+MODEL_BUILDERS = {
+    'ctc': _ctc_timestamp_model,
+    'rnnt': lambda data_dir: EncDecRNNTBPEModel(cfg=_transducer_config(data_dir, 'rnnt')),
+    'hybrid': lambda data_dir: EncDecHybridRNNTCTCBPEModel(cfg=_transducer_config(data_dir, 'rnnt', hybrid=True)),
+    'aed': _aed_model,
+    'transf': _transf_model,
+}
+
+
+def _module_state(model):
+    modes = {name: module.training for name, module in model.named_modules()}
+    return modes, {name: param.requires_grad for name, param in model.named_parameters()}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('state', ['eval', 'train', 'partly_frozen'])
+@pytest.mark.parametrize(
+    'kind, chunking',
+    [(kind, None) for kind in MODEL_BUILDERS]
+    + [pytest.param(kind, CHUNKING, id=f'{kind}-chunked') for kind in MODEL_BUILDERS if kind != 'transf'],
+)
+def test_transcribe_restores_the_mode_of_every_module(test_data_dir, tmp_path, kind, chunking, state):
+    model = MODEL_BUILDERS[kind](test_data_dir).train(state != 'eval')
+    if state == 'partly_frozen':
+        model.encoder.freeze()
+        model.encoder.pre_encode.train()
+    expected = _module_state(model)
+    tensors, _ = _sources(tmp_path)
+
+    options = {} if chunking is None else {'chunking': chunking}
+    for _ in range(2):
+        assert len(model.transcribe(tensors, verbose=False, **options)) == 2
+        assert _module_state(model) == expected
+
+
+@pytest.mark.unit
+def test_failed_transcribe_setup_restores_the_hybrid_model(test_data_dir, tmp_path, monkeypatch):
+    model = MODEL_BUILDERS['hybrid'](test_data_dir).train()
+    model.preprocessor.featurizer.dither = 0.5
+    expected = _module_state(model)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError('setup failed')
+
+    monkeypatch.setattr(Hypothesis, 'has_biasing_request', fail)
+    override = TranscribeConfig(partial_hypothesis=[Hypothesis(score=0.0, y_sequence=[])], verbose=False)
+    with pytest.raises((RuntimeError, ValueError)):
+        model.transcribe(_sources(tmp_path)[0], override_config=override)
+    assert _module_state(model) == expected
+    assert model.preprocessor.featurizer.dither == 0.5

@@ -213,10 +213,12 @@ class EncDecHybridRNNTCTCModel(EncDecRNNTModel, ASRBPEMixin, InterCTCMixin, ASRT
             self.ctc_decoder.freeze()
 
     def _transcribe_on_end(self, trcfg: TranscribeConfig):
-        super()._transcribe_on_end(trcfg)
-
-        if hasattr(self, 'ctc_decoder'):
-            self.ctc_decoder.unfreeze(partial=True)
+        try:
+            if hasattr(self, 'ctc_decoder'):
+                self.ctc_decoder.unfreeze(partial=True)
+        finally:
+            # If the setup failed before freezing ctc_decoder, unfreeze() raises
+            super()._transcribe_on_end(trcfg)
 
     def _transcribe_forward(self, batch: Any, trcfg: TranscribeConfig):
         if self.cur_decoder == "rnnt":

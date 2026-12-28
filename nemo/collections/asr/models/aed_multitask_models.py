@@ -1276,9 +1276,9 @@ class EncDecMultiTaskModel(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRModu
         Args:
             trcfg: The transcription config dataclass. Subclasses can change this to a different dataclass if needed.
         """
-        super()._transcribe_on_end(trcfg)
-
         self.transf_decoder.unfreeze(partial=True)
+
+        super()._transcribe_on_end(trcfg)
 
     def _may_be_make_dict_and_fix_paths(self, json_items, manifest_path, trcfg: MultiTaskTranscriptionConfig):
         """

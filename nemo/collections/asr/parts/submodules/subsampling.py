@@ -1200,10 +1200,7 @@ def calc_length(lengths, all_paddings, kernel_size, stride, ceil_mode, repeat_nu
 class SubsamplingReductionModule(nn.Module):
     """Downsamples the audio signal in time dimension."""
 
-    CAPACITY_MODE_REFUSAL = (
-        "Reduction layers have no capacity-mode form: "
-        "the reduction takes a batch whose rows are all tokens and returns one of fewer rows."
-    )
+    CAPACITY_MODE_REFUSAL = "capacity mode runs without reduction layers (reduction_position: null)."
 
     def __init__(self, reduction: str, d_model: int, reduction_factor: int = 2):
         super().__init__()

@@ -1057,7 +1057,9 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
                     x = (x - original_signal) / (1.0 - drop_prob) + original_signal
             if self.reduction_position == lth:
                 packed = self.reduction_subsampling.forward_packed(
-                    PackedEncoderActivations.from_validated(x, packed.lengths, packed.cu_seqlens, packed.max_seqlen)
+                    PackedEncoderActivations.from_validated(
+                        x, packed.lengths, packed.cu_seqlens, packed.max_seqlen, bounded=packed.bounded
+                    )
                 )
                 x = packed.data
                 # the following layers see the reduced utterances, the context size counts reduced frames

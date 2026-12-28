@@ -619,9 +619,9 @@ class TestPackedCapacityMode:
     def test_bounded_refuses_reduction_layers(self, reduction, reduction_position):
         dyn_features, bounded = _same_features_on([128, 3, 50], slots=5, rows=256, device="cpu")
         encoder = _encoder(reduction=reduction, reduction_position=reduction_position, reduction_factor=2).eval()
-        with pytest.raises(NotImplementedError, match="no capacity-mode form"):
+        with pytest.raises(NotImplementedError, match="without reduction layers"):
             encoder.forward_sequence_packed(bounded)
-        with pytest.raises(NotImplementedError, match="no capacity-mode form"):
+        with pytest.raises(NotImplementedError, match="without reduction layers"):
             encoder.reduction_subsampling.forward_packed(bounded)
         assert not encoder.forward_sequence_packed(dyn_features).bounded
 

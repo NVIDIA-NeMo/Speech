@@ -767,6 +767,8 @@ class ConvSubsampling(torch.nn.Module):
         on the left as well, where the padding of a causal stack is the gap after the utterance before,
         and the result equals ``forward`` on the padded batch at the valid frames.
         The ``striding`` and ``dw_striding`` stacks are supported, causal or not.
+        A capacity batch (``packed.bounded``) is refused with a causal stack:
+        the stack gives an utterance without frames one output frame, so the unused slots would become utterances.
 
         Args:
             packed: features of all utterances, data of shape ``(sum(T_i), feat_in)``.
@@ -780,6 +782,12 @@ class ConvSubsampling(torch.nn.Module):
         if packed.data.shape[1] != self._feat_in:
             raise ValueError(f"Packed features must have width {self._feat_in}, got {packed.data.shape[1]}.")
         gap = self._check_packed_stack_gaps()
+        if packed.bounded and self.is_causal:
+            raise NotImplementedError(
+                "Causal subsampling (is_causal=True) has no capacity mode: "
+                "the stack gives an utterance without frames one output frame, "
+                "so the unused slots of a capacity batch would become utterances."
+            )
         if packed.batch_size == 0:
             # a rank without utterances keeps every parameter in the graph, as the packed attention does
             anchor = packed.data.sum() * 0.0

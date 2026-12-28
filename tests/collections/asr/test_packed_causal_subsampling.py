@@ -19,7 +19,11 @@ import pytest
 import torch
 
 from nemo.collections.asr.modules.conformer_encoder import ConformerEncoder
-from nemo.collections.asr.parts.packed_sequence import pack_encoder_output
+from nemo.collections.asr.parts.packed_sequence import (
+    PackedEncoderActivations,
+    lengths_to_cu_seqlens,
+    pack_encoder_output,
+)
 from nemo.collections.asr.parts.submodules.subsampling import ConvSubsampling
 
 FEAT_IN = 8
@@ -144,6 +148,22 @@ class TestPackedCausalConvSubsampling:
         packed = pack_encoder_output(torch.randn(2, 20, FEAT_IN), torch.tensor([20, 7]))
         with pytest.raises(NotImplementedError, match="subsampling_factor=6 is not a power of two"):
             module.forward_packed(packed)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("subsampling", ["striding", "dw_striding"])
+    def test_capacity_batch_is_refused(self, subsampling):
+        """An unused slot of a capacity batch has no frames, and a causal stack would give it one output frame."""
+        module = _causal(subsampling, 4)
+        lengths = torch.tensor([20, 7, 0])  # the third slot is unused
+        packed = PackedEncoderActivations(
+            torch.randn(40, FEAT_IN), lengths, lengths_to_cu_seqlens(lengths), max_seqlen=32, bounded=True
+        )
+        with pytest.raises(NotImplementedError, match="has no capacity mode"):
+            module.forward_packed(packed)
+        # the encoder is where a capacity batch arrives
+        encoder = _encoder(subsampling).eval()
+        with pytest.raises(NotImplementedError, match="has no capacity mode"):
+            encoder.forward_sequence_packed(packed)
 
     @pytest.mark.unit
     @pytest.mark.parametrize("subsampling", ["striding", "dw_striding"])

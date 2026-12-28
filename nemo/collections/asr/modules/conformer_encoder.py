@@ -122,6 +122,8 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
             with ``conv_norm_type`` ``batch_norm``, ``layer_norm`` and ``fused_batch_norm``,
             in training and in evaluation mode,
             and never with ``instance_norm`` and ``group_norm<N>``.
+            A capacity batch (``bounded``) is refused: the causal stack gives an utterance without frames
+            one output frame, so the unused slots would become utterances.
         reduction (str, Optional): the method of reduction, choices=['pooling', 'striding']. If no value
             is passed, then no reduction is performed and the models runs with the original 4x subsampling.
         reduction_position (int, Optional): the index of the layer to apply reduction. If -1, apply reduction

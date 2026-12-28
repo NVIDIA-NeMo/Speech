@@ -43,6 +43,7 @@ from nemo.collections.asr.parts.submodules.subsampling import (
     FeatureStacking,
     StackingSubsampling,
     WindowConvSubsampling,
+    has_hooks,
 )
 from nemo.core.classes.exportable import Exportable
 from nemo.core.classes.module import freeze, unfreeze
@@ -650,9 +651,9 @@ class MultiHeadAttention(nn.Module):
     def _project_sequence_packed_qkv(self, x, *, position_ids, fused_qkv):
         """Project packed states to Q/K/V and apply any Q/K preparation."""
         total_tokens = x.shape[0]
-        # Slicing .weight for F.linear is valid only for a plain nn.Linear; any other projection
-        # (quantized, adapted) applies its own forward.
-        if fused_qkv or type(self.w_qkv) is not nn.Linear:
+        # Only a plain nn.Linear without hooks or a replaced forward may be sliced; anything else runs its forward.
+        plain = type(self.w_qkv) is nn.Linear and "forward" not in vars(self.w_qkv) and not has_hooks(self.w_qkv)
+        if fused_qkv or not plain:
             qkv = self.w_qkv(x).view(total_tokens, 3, self.n_heads, self.head_dim)
             q, k, v = (projection.contiguous() for projection in qkv.unbind(dim=1))
         else:

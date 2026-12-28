@@ -683,16 +683,34 @@ class ConformerConvolution(nn.Module):
                 "kernel does not run (without Triton, on the CPU, or in float64)."
             )
 
+        # capacity mode: the layout or the context marks the rows that hold frames
+        valid = None
+        if layout is not None and layout.token_valid is not None:
+            valid = layout.token_valid
+        elif context is not None and context.bounded:
+            valid = context.valid_rows()
         # by the module, not by norm_type: the fused replacement swaps the module of a batch_norm type
         norm = self.batch_norm
         if isinstance(norm, MASKED_BATCH_NORM_TYPES):
             batch_statistics = norm.training or norm.running_mean is None
-            if (norm.training and isinstance(norm, nn.SyncBatchNorm)) or (batch_statistics and x.shape[0] <= 1):
+            if batch_statistics and valid is not None:
+                if type(norm) is not nn.BatchNorm1d:
+                    # exactly BatchNorm1d: masked_batch_norm would skip a subclass's forward,
+                    # and the reduction of a converted SyncBatchNorm over the processes is untested with slack rows
+                    raise NotImplementedError(
+                        "capacity mode takes masked batch statistics with nn.BatchNorm1d only, "
+                        f"got {type(norm).__name__}."
+                    )
+                # the batch statistics leave the slack rows out
+                x = masked_batch_norm(norm, x, valid=valid)
+            elif (norm.training and isinstance(norm, nn.SyncBatchNorm)) or (batch_statistics and x.shape[0] <= 1):
                 # one path in every process of a synchronized norm; torch refuses one frame and counts an empty batch
                 x = masked_batch_norm(norm, x, valid=None)
             else:
                 x = norm(x)
         elif isinstance(norm, (nn.InstanceNorm1d, nn.GroupNorm)):
+            if valid is not None:
+                raise NotImplementedError(f"conv_norm_type={self.norm_type} has no capacity-mode form.")
             x = self._utterance_norm_packed(x, layout, context)
         elif isinstance(norm, (nn.LayerNorm, FusedBatchNorm1d)):  # per frame, no statistics over frames
             x = norm(x)

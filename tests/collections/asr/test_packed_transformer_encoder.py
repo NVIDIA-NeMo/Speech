@@ -826,19 +826,21 @@ def test_sequence_packed_supports_activation_checkpoint_wrapped_layers():
 
 
 @pytest.mark.parametrize("ff_activation", ["gelu", "swiglu"])
-def test_retained_output_dropout_mask_matches_checkpointed_block_cpu(ff_activation):
-    _check_retained_output_dropout_mask("cpu", torch.float32, ff_activation)
+@pytest.mark.parametrize("bounded", [False, True])
+def test_retained_output_dropout_mask_matches_checkpointed_block_cpu(ff_activation, bounded):
+    _check_retained_output_dropout_mask("cpu", torch.float32, ff_activation, bounded)
 
 
 @requires_cuda_varlen_flash_attention
 @pytest.mark.gpu
 @pytest.mark.parametrize("ff_activation", ["gelu", "swiglu"])
-def test_retained_output_dropout_mask_matches_checkpointed_block_cuda(ff_activation):
+@pytest.mark.parametrize("bounded", [False, True])
+def test_retained_output_dropout_mask_matches_checkpointed_block_cuda(ff_activation, bounded):
     pytest.importorskip("triton")
-    _check_retained_output_dropout_mask("cuda", torch.bfloat16, ff_activation)
+    _check_retained_output_dropout_mask("cuda", torch.bfloat16, ff_activation, bounded)
 
 
-def _check_retained_output_dropout_mask(device, dtype, ff_activation):
+def _check_retained_output_dropout_mask(device, dtype, ff_activation, bounded):
     config = dict(
         feat_in=8,
         d_model=32,
@@ -857,22 +859,33 @@ def _check_retained_output_dropout_mask(device, dtype, ff_activation):
     for encoder in (reference, candidate):
         encoder.layers = torch.nn.ModuleList([checkpoint_wrapper(layer) for layer in encoder.layers])
 
-    signal = torch.randn(2, 12, 32, device=device, dtype=dtype)
-    lengths = torch.tensor([12, 5], device=device)
-    cotangent = torch.randn(17, 32, device=device, dtype=dtype)
+    valid_rows = 17
+    packed_rows = 20 if bounded else valid_rows
+    shape = (packed_rows, 32) if bounded else (2, 12, 32)
+    signal = torch.randn(shape, device=device, dtype=dtype)
+    lengths = torch.tensor([12, 5, 0] if bounded else [12, 5], device=device)
+    cotangent = torch.randn(valid_rows, 32, device=device, dtype=dtype)
     steps = []
     for encoder in (reference, candidate):
         source = signal.detach().clone().requires_grad_()
+        encoder_input = source
+        if bounded:
+            offsets = torch.tensor([0, 12, 17, 17], device=device, dtype=torch.int32)
+            encoder_input = PackedEncoderActivations(source, lengths, offsets, max_seqlen=12, bounded=True)
         torch.manual_seed(7)
-        output = encoder.forward_sequence_packed(source, lengths, bypass_pre_encode=True)
+        output = encoder.forward_sequence_packed(encoder_input, lengths, bypass_pre_encode=True)
+        assert output.bounded is bounded and output.data.shape == (packed_rows, 32)
+        valid_output = output.data[:valid_rows]
         if ff_activation == "gelu":
-            with _CountOutputProjections() as replay:
-                output.data.backward(cotangent)
+            with _CountOutputProjections(packed_rows) as replay:
+                valid_output.backward(cotangent)
             expected_projections = 0 if device == "cuda" and encoder is candidate else reference.n_layers
             assert replay.count == expected_projections
         else:
-            output.data.backward(cotangent)
-        steps.append((output.data, source.grad, torch.rand(4, device=device)))
+            valid_output.backward(cotangent)
+        if bounded:
+            assert torch.count_nonzero(source.grad[valid_rows:]) == 0
+        steps.append((valid_output, source.grad, torch.rand(4, device=device)))
 
     for actual, expected in zip(steps[1], steps[0], strict=True):
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
@@ -885,12 +898,17 @@ def _check_retained_output_dropout_mask(device, dtype, ff_activation):
 
 
 class _CountOutputProjections(TorchDispatchMode):
-    def __init__(self):
+    def __init__(self, packed_rows):
         super().__init__()
+        self.packed_rows = packed_rows
         self.count = 0
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-        if func is torch.ops.aten.addmm.default and args[1].shape == (17, 128) and args[2].shape == (128, 32):
+        if (
+            func is torch.ops.aten.addmm.default
+            and args[1].shape == (self.packed_rows, 128)
+            and args[2].shape == (128, 32)
+        ):
             self.count += 1
         return func(*args, **(kwargs or {}))
 

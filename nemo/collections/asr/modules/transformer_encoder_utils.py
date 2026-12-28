@@ -15,11 +15,32 @@
 
 """Private packed-attention helpers shared by Transformer encoder execution paths."""
 
+import sys
 from collections.abc import Callable
 from functools import lru_cache
+from importlib.util import find_spec
 
 import torch
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+
+from nemo.utils.dependency import is_module_available
+
+_HAVE_TRITON = is_module_available("triton")
+
+
+def _flash_package_available(name: str) -> bool:
+    # Probe outside the compiled forward. Import the extension only at dispatch.
+    if name in sys.modules:
+        return sys.modules[name] is not None
+    return find_spec(name) is not None
+
+
+_EXTERNAL_FLASH_ATTN_INSTALLED = _flash_package_available("flash_attn")
+# The Hopper extension can expose a namespace containing only its compiled
+# module. Its Python interface is also available as a top-level module.
+_FLASH_ATTN_3_PACKAGE = next(
+    (name for name in ("flash_attn_interface", "flash_attn_3") if _flash_package_available(name)), None
+)
 
 
 def _get_flex_attention(x):
@@ -42,10 +63,58 @@ def _causal_mask(b, h, q_idx, kv_idx):
 
 
 def _apply_packed_rope(rope, q, k, position_ids):
-    """Apply rotary embeddings to token-flat query and key tensors."""
+    """Apply rotary embeddings to query and key tensors ending in (time, heads, head_dim)."""
+    # the tables are plain tensors read here without the module's forward: bring them to the queries' device
+    # (a wrapper that moved the parameters and buffers alone leaves them behind), at their provisioned length
+    rope.extend_pe(rope.cos.size(0), q.device)
+    if _can_fuse_packed_rope(rope, q, k, position_ids):
+        from nemo.collections.asr.parts.triton.packed_rotary import apply_packed_rotary
+
+        return apply_packed_rotary(q, k, rope.cos, rope.sin, position_ids)
     cos = rope.cos.index_select(0, position_ids).unsqueeze(1).to(q.dtype)
     sin = rope.sin.index_select(0, position_ids).unsqueeze(1).to(q.dtype)
     return rope._apply_rotary(q, cos, sin), rope._apply_rotary(k, cos.to(k.dtype), sin.to(k.dtype))
+
+
+def _can_fuse_packed_rope(rope, q, k, position_ids) -> bool:
+    if not (
+        _HAVE_TRITON
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and not torch._C._are_functorch_transforms_active()
+        and torch.version.cuda is not None
+        and q.is_cuda
+        and q.dtype == k.dtype == torch.bfloat16
+        and q.ndim == 3
+        and q.shape == k.shape
+        and rope.d_k_rot == q.shape[-1]
+        and 0 < q.shape[1] * q.shape[2] <= 1024
+        and q.shape[0] > 0
+        and q.is_contiguous()
+        and k.is_contiguous()
+        and position_ids.shape == q.shape[:1]
+        and position_ids.dtype in (torch.int32, torch.int64)
+        and position_ids.is_contiguous()
+    ):
+        return False
+
+    from nemo.collections.asr.parts.submodules.multi_head_attention import RotaryPositionalEncoding
+
+    tensors = (q, k, rope.cos, rope.sin, position_ids)
+    return (
+        type(rope) is RotaryPositionalEncoding
+        and all(type(t) is torch.Tensor for t in tensors)
+        and rope.cos.shape == rope.sin.shape
+        and rope.cos.ndim == 2
+        and rope.cos.shape[1] == rope.d_k_rot
+        and rope.cos.dtype in (torch.bfloat16, torch.float32)
+        and rope.sin.dtype in (torch.bfloat16, torch.float32)
+        and rope.cos.is_contiguous()
+        and rope.sin.is_contiguous()
+        and q.device == k.device == position_ids.device == rope.cos.device == rope.sin.device
+        and torch.cuda.get_device_capability(q.device)[0] >= 8
+        and all(torch.autograd.forward_ad.unpack_dual(t).tangent is None for t in tensors)
+    )
 
 
 def _packed_flex_attention_reference(
@@ -60,8 +129,13 @@ def _packed_flex_attention_reference(
     causal,
     sequence_offsets,
     use_math_reference=False,
+    bounded=False,
 ):
-    """Evaluate packed attention one sequence at a time without padded activations."""
+    """Evaluate packed attention one sequence at a time without padded activations.
+
+    The utterance boundaries are copied from the GPU to the CPU, also for a bounded batch (capacity mode),
+    whose rows after the valid tokens come back as zeros.
+    """
     if sequence_offsets is None:
         sequence_offsets = tuple(torch.cat([lengths.new_zeros(1), lengths.cumsum(0)]).tolist())
     outputs = []
@@ -92,11 +166,15 @@ def _packed_flex_attention_reference(
         # no valid tokens. FSDP/DDP otherwise observes missing gradients for q/k
         # (and relative-position parameters), which can break collectives when
         # another rank in the same step has non-empty input.
-        anchor = q.sum() + k.sum()
+        # Empty slices: a bounded batch without utterances has all its rows here, which are not tokens.
+        anchor = q[:0].sum() + k[:0].sum() + v[:0].sum()
         if attn._uses_rel_pos:
             anchor = anchor + 0.0 * (attn.pos_bias_u.sum() + attn.pos_bias_v.sum())
             anchor = anchor + sum(0.0 * parameter.sum() for parameter in attn.linear_pos.parameters())
-        return v + anchor.to(v.dtype)
+        return torch.zeros_like(v) + anchor.to(v.dtype)
+    if bounded:
+        valid_tokens = sequence_offsets[-1]
+        outputs.append(v.new_zeros((v.shape[0] - valid_tokens,) + tuple(v.shape[1:])))
     return torch.cat(outputs, dim=0)
 
 
@@ -111,10 +189,16 @@ def _packed_math_attention_reference(q, k, v, *, causal, score_mod):
     return torch.matmul(torch.softmax(scores, dim=-1).to(v.dtype), v)
 
 
-def _select_flash_attention_varlen(x, *, static_eligible):
-    """Return the varlen provider after cheap per-input checks and cached device probing."""
-    if not static_eligible or not x.is_cuda or x.dtype not in (torch.float16, torch.bfloat16) or x.shape[0] == 0:
+def _select_flash_attention_varlen(x, *, static_eligible, dtype=None, prefer_fa3: bool = False):
+    """Return the varlen provider after cheap per-input checks and cached device probing.
+
+    ``dtype`` is the dtype the attention will compute in when that is not the dtype of ``x``.
+    """
+    dtype = x.dtype if dtype is None else dtype
+    if not static_eligible or not x.is_cuda or dtype not in (torch.float16, torch.bfloat16) or x.shape[0] == 0:
         return None
+    if prefer_fa3 and dtype == torch.bfloat16 and not torch.are_deterministic_algorithms_enabled():
+        return _get_flash_attention_varlen_for_device(x.device, prefer_fa3=True)
     return _get_flash_attention_varlen_for_device(x.device)
 
 
@@ -124,31 +208,59 @@ def _can_use_flash_attention_varlen(q):
     return _select_flash_attention_varlen(q, static_eligible=static_eligible) is not None
 
 
-def _can_use_flash_attention_varlen_layout(x, head_dim):
-    """Return whether a packed layout can use variable-length FlashAttention."""
+def _can_use_flash_attention_varlen_layout(x, head_dim, dtype=None, *, prefer_fa3: bool = False):
+    """Return whether a packed layout can use variable-length FlashAttention.
+
+    ``dtype`` is as for ``_select_flash_attention_varlen``.
+    """
     static_eligible = head_dim <= 256 and head_dim % 8 == 0
-    return _select_flash_attention_varlen(x, static_eligible=static_eligible) is not None
+    provider = _select_flash_attention_varlen(x, static_eligible=static_eligible, dtype=dtype, prefer_fa3=prefer_fa3)
+    return provider is not None
 
 
 @lru_cache(maxsize=None)
-def _get_flash_attention_varlen_for_device(device):
+def _get_flash_attention_varlen_for_device(device, *, prefer_fa3: bool = False):
     """Resolve and cache a variable-length FlashAttention provider for one CUDA device."""
-    if torch.version.cuda is None or torch.cuda.get_device_capability(device)[0] < 8:
+    if torch.version.cuda is None:
         return None
+    major, minor = torch.cuda.get_device_capability(device)
+    if major < 8:
+        return None
+    if prefer_fa3 and (major, minor) == (9, 0):
+        return _get_flash_attention_3_varlen()
     return _get_flash_attention_varlen()
 
 
 @lru_cache(maxsize=1)
 def _get_flash_attention_varlen():
     """Resolve the external or ATen variable-length FlashAttention implementation."""
-    try:
-        from flash_attn import flash_attn_varlen_func
-    except (ImportError, ModuleNotFoundError):
-        flash_forward = getattr(torch.ops.aten, "_flash_attention_forward", None)
-        if flash_forward is None:
-            return None
+    if _EXTERNAL_FLASH_ATTN_INSTALLED:
+        try:
+            from flash_attn import flash_attn_varlen_func
+        except ImportError:
+            # an install that does not import, or one without this function: the ATen operator serves
+            pass
+        else:
+            return flash_attn_varlen_func
+    flash_forward = getattr(torch.ops.aten, "_flash_attention_forward", None)
+    if flash_forward is None:
+        return None
 
-        def torch_flash_attention_varlen(
+    def torch_flash_attention_varlen(
+        q,
+        k,
+        v,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        *,
+        dropout_p,
+        softmax_scale,
+        causal,
+    ):
+        """Adapt the ATen FlashAttention operator to the external provider signature."""
+        return flash_forward(
             q,
             k,
             v,
@@ -156,29 +268,52 @@ def _get_flash_attention_varlen():
             cu_seqlens_k,
             max_seqlen_q,
             max_seqlen_k,
-            *,
             dropout_p,
-            softmax_scale,
             causal,
-        ):
-            """Adapt the ATen FlashAttention operator to the external provider signature."""
-            return flash_forward(
-                q,
-                k,
-                v,
-                cu_seqlens_q,
-                cu_seqlens_k,
-                max_seqlen_q,
-                max_seqlen_k,
-                dropout_p,
-                causal,
-                False,
-                scale=softmax_scale,
-            )[0]
+            False,
+            scale=softmax_scale,
+        )[0]
 
-        torch_flash_attention_varlen._sequence_packed_provider = "aten"
-        return torch_flash_attention_varlen
-    return flash_attn_varlen_func
+    torch_flash_attention_varlen._sequence_packed_provider = "aten"
+    return torch_flash_attention_varlen
+
+
+@lru_cache(maxsize=1)
+def _get_flash_attention_3_varlen() -> Callable:
+    """Adapt the optional Hopper provider to the shared varlen interface."""
+    try:
+        if _FLASH_ATTN_3_PACKAGE == "flash_attn_3":
+            from flash_attn_3 import flash_attn_interface
+        elif _FLASH_ATTN_3_PACKAGE == "flash_attn_interface":
+            import flash_attn_interface
+        else:
+            raise ImportError("FlashAttention 3 package not found")
+        varlen = flash_attn_interface.flash_attn_varlen_func
+    except (AttributeError, ImportError, OSError) as error:
+        raise ImportError(
+            "packed_flash_attention_3 requires a compatible Hopper build of FlashAttention 3 "
+            "with variable-length forward and backward support."
+        ) from error
+
+    def flash_attention_3_varlen(
+        q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, *, dropout_p, softmax_scale, causal
+    ):
+        if dropout_p != 0.0:
+            raise ValueError("FlashAttention 3 does not support attention dropout.")
+        return varlen(
+            q,
+            k,
+            v,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            max_seqlen_q,
+            max_seqlen_k,
+            softmax_scale=softmax_scale,
+            causal=causal,
+        )
+
+    flash_attention_3_varlen._sequence_packed_provider = "fa3"
+    return flash_attention_3_varlen
 
 
 def _forward_sequence_packed_layer(layer, x, **kwargs):

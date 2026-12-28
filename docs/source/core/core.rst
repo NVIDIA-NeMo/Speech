@@ -564,7 +564,9 @@ and optionally the sizes of the blocks the axis is made of:
 
 * ``split_blocks`` updates each declared block as a matrix of its own,
   so the stacked projections above get the update of three separate parameters.
-  It costs about the step of three separate parameters, more than the one stacked matrix.
+  It costs about the step of three separate parameters, more than the one stacked matrix;
+  compiled with ``torch.compile``, the step takes 10 to 25 percent more time than separate parameters
+  and up to several times their transient memory.
   ``adam_dim_threshold`` still applies to the whole stacked matrix, not to its blocks,
   and a sharded ``DTensor`` parameter with blocks is refused.
 * ``select_by_role`` gives the Muon update to every parameter with an output and an input axis, whatever its size,

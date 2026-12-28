@@ -575,6 +575,13 @@ def _muon_update_foreach(
     bufs = [_local(state['momentum_buffer'], param) for param, state in zip(params, states)]
     grads = [_local(grad, param) for grad, param in zip(grads, params)]
     params = [_local(param, param) for param in params]
+    split = len(blocks) > 1
+    if split:
+        # on the whole tensors: under torch.compile an in-place operation on a block copies its whole parameter
+        torch._foreach_mul_(bufs, momentum)
+        torch._foreach_add_(bufs, grads)
+        if weight_decay != 0:
+            torch._foreach_mul_(params, 1 - lr * weight_decay)
     # With `split_blocks` the matrices are the declared blocks of the parameters, as views.
     layouts, bufs, grads, params = (
         [_block(tensor, index) for tensor in tensors for index in blocks] for tensors in (layouts, bufs, grads, params)
@@ -603,11 +610,12 @@ def _muon_update_foreach(
             batch_params = [params[index] for index in indices]
             batch_bufs = [bufs[index] for index in indices]
             batch_grads = [grads[index] for index in indices]
-            # the momentum and the decay next to their use, so that a compiled step holds one batch at a time
-            torch._foreach_mul_(batch_bufs, momentum)
-            torch._foreach_add_(batch_bufs, batch_grads)
-            if weight_decay != 0:
-                torch._foreach_mul_(batch_params, 1 - lr * weight_decay)
+            if not split:
+                # the momentum and the decay next to their use, so that a compiled step holds one batch at a time
+                torch._foreach_mul_(batch_bufs, momentum)
+                torch._foreach_add_(batch_bufs, batch_grads)
+                if weight_decay != 0:
+                    torch._foreach_mul_(batch_params, 1 - lr * weight_decay)
             update = stacked(batch_grads if nesterov else batch_bufs)
             if nesterov:
                 update.add_(stacked(batch_bufs), alpha=momentum)

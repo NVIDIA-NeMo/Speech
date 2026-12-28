@@ -40,6 +40,7 @@ from nemo.collections.asr.parts.submodules import packed_attention as packed_att
 from nemo.collections.asr.parts.submodules.batchnorm import replace_bn_with_fused_bn_all
 from nemo.collections.asr.parts.submodules.broadcast_dropout import BroadcastDropout
 from nemo.collections.asr.parts.submodules.conformer_modules import packed_depthwise_conv_kernel_available
+from nemo.collections.asr.parts.submodules.multi_head_attention import RotaryPositionalEncoding
 from nemo.collections.asr.parts.submodules.packed_attention import (
     PackedAttentionContext,
     packed_attention,
@@ -1151,11 +1152,21 @@ class TestPackedCapacityStepCuda:
         module = _CapacityStep(kind, self.capacity, ctc=not traced).to("cuda").train()
         named_parameters, named_buffers = dict(module.named_parameters()), dict(module.named_buffers())
         names = [*named_parameters, *named_buffers]
+        # the rotary tables are plain tensors of their modules, neither parameters nor buffers:
+        # a trace takes every tensor of the step as an input, so they are set for the call like the state
+        tables = [
+            (submodule, name)
+            for submodule in module.modules()
+            if isinstance(submodule, RotaryPositionalEncoding)
+            for name in ("cos", "sin")
+        ]
         audio = torch.zeros(self.capacity.samples, device="cuda")
         lengths = torch.zeros(self.capacity.num_utterances, dtype=torch.int64, device="cuda")
         targets = torch.zeros((self.capacity.num_utterances, 2), dtype=torch.long, device="cuda")
         target_lengths = torch.zeros_like(lengths)
-        tensors = [*named_parameters.values(), *named_buffers.values(), audio, lengths, targets, target_lengths]
+        table_tensors = [getattr(owner, name) for owner, name in tables]
+        batch = [audio, lengths, targets, target_lengths]
+        tensors = [*named_parameters.values(), *named_buffers.values(), *table_tensors, *batch]
 
         def fill(sample_lengths, seed):
             content = _waveforms(sample_lengths, seed).float()
@@ -1169,9 +1180,15 @@ class TestPackedCapacityStepCuda:
             target_lengths[: len(sample_lengths)] = 2
 
         def step(tensors):
-            """The loss and its gradients as a function of the parameters, the buffers and the batch."""
+            """The loss and its gradients as a function of the parameters, the buffers, the tables and the batch."""
             state = dict(zip(names, tensors))
-            value = torch.func.functional_call(module, state, tuple(tensors[len(names) :]))
+            try:
+                for (owner, name), tensor in zip(tables, tensors[len(names) :]):
+                    setattr(owner, name, tensor)
+                value = torch.func.functional_call(module, state, tuple(tensors[-len(batch) :]))
+            finally:
+                for (owner, name), tensor in zip(tables, table_tensors):
+                    setattr(owner, name, tensor)
             gradients = torch.autograd.grad(value, tensors[: len(named_parameters)])
             return tuple(tensor.detach() for tensor in (value, *gradients))
 

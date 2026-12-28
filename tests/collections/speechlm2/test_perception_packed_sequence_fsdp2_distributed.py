@@ -13,7 +13,6 @@
 # limitations under the License.
 
 from datetime import timedelta
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -26,9 +25,16 @@ from nemo.collections.asr.modules.audio_preprocessing import AudioToMelSpectrogr
 from nemo.collections.asr.modules.transformer_encoder import TransformerEncoder
 from nemo.collections.asr.parts.packed_chunk_balance import _ChunkExchange
 from nemo.collections.asr.parts.packed_sequence import pack_encoder_output
-from nemo.collections.speechlm2.models.salm_automodel import SALMAutomodel, _fully_shard_perception
+from nemo.collections.speechlm2.models.salm_automodel import _fully_shard_perception
 from nemo.collections.speechlm2.modules.perception import AudioPerceptionModule, IdentityConnector
-from nemo.collections.speechlm2.parts.cp_helpers import encode_audio_with_cp_distribution
+from nemo.collections.speechlm2.parts.asr_chunk_balancing import ASRChunkBalancing
+from nemo.collections.speechlm2.parts.cp_helpers import (
+    encode_audio_with_cp_distribution,
+    get_cp_mesh,
+    get_perception_fsdp_group,
+    get_perception_fsdp_mesh,
+)
+from nemo.collections.speechlm2.parts.parallel import AutomodelParallelStrategy
 from tests.collections.asr.test_parallel_expert_encoder import _MEL_FEATURES, build_toy_packed_pe_encoder
 
 
@@ -241,56 +247,122 @@ def test_packed_perception_fsdp2_custom_forward_empty_rank_and_cp_gather(tmp_pat
 
 @pytest.mark.skipif(not dist.is_nccl_available() or torch.cuda.device_count() < 2, reason="Test requires 2 GPUs")
 @pytest.mark.gpu
-def test_balanced_transformer_pee_matches_sharded_perception(tmp_path):
-    mp.spawn(_run_balanced_pee_test, args=(str(tmp_path / "balanced_pee_init"),), nprocs=2, join=True)
+@pytest.mark.parametrize("cp_size", [1, 2])
+def test_balanced_transformer_pee_matches_sharded_perception(tmp_path, cp_size):
+    mp.spawn(
+        _run_balanced_pee_test,
+        args=(str(tmp_path / "balanced_pee_init"), "cuda", 2 // cp_size, cp_size, 1, 1),
+        nprocs=2,
+        join=True,
+    )
 
 
-def _run_balanced_pee_test(rank, init_file):
-    torch.cuda.set_device(rank)
+@pytest.mark.unit
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
+@pytest.mark.parametrize(
+    ("dp_size", "cp_size", "tp_size", "dp_replicas"),
+    [(2, 1, 2, 1), (1, 2, 2, 1), (2, 2, 1, 1), (2, 2, 1, 2)],
+)
+def test_balanced_transformer_pee_with_parallel_subgroups(tmp_path, dp_size, cp_size, tp_size, dp_replicas):
+    mp.spawn(
+        _run_balanced_pee_test,
+        args=(str(tmp_path / "balanced_pee_subgroups"), "cpu", dp_size, cp_size, tp_size, dp_replicas),
+        nprocs=4,
+        join=True,
+    )
+
+
+def _run_balanced_pee_test(rank, init_file, device_type, dp_size, cp_size, tp_size, dp_replicas):
+    world_size = dp_size * cp_size * tp_size
+    device = torch.device(device_type, rank) if device_type == "cuda" else torch.device("cpu")
+    if device.type == "cuda":
+        torch.cuda.set_device(device)
     timeout = timedelta(seconds=45)
-    dist.init_process_group("nccl", init_method=f"file://{init_file}", rank=rank, world_size=2, timeout=timeout)
-    model = None
+    backend = "gloo" if device.type == "cpu" else "nccl"
+    dist.init_process_group(
+        backend, init_method=f"file://{init_file}", rank=rank, world_size=world_size, timeout=timeout
+    )
+    balancer = ASRChunkBalancing()
     try:
         torch.manual_seed(0)
-        device = torch.device("cuda", rank)
-        mesh = init_device_mesh("cuda", (2,), mesh_dim_names=("dp_shard",))
-        perception = _make_balance_perception(device)
+        if device.type == "cuda":
+            strategy = AutomodelParallelStrategy(dp_size=dp_size, cp_size=cp_size)
+            mesh, _ = strategy.create_device_mesh()
+        else:
+            mesh = init_device_mesh(
+                "cpu",
+                (dp_replicas, dp_size // dp_replicas, cp_size, tp_size),
+                mesh_dim_names=("dp_replicate", "dp_shard", "cp", "tp"),
+            )
+            mesh["dp_replicate", "dp_shard"]._flatten("dp")
+            mesh["dp_replicate", "dp_shard", "cp"]._flatten("dp_cp")
+            mesh["dp_shard", "cp"]._flatten("dp_shard_cp")
+        fsdp_mesh = get_perception_fsdp_mesh(mesh, use_native_layout=True)
+        legacy_mesh = get_perception_fsdp_mesh(mesh)
+        assert legacy_mesh.size() == dp_size
         reference = _make_balance_perception(device)
+        perception = _make_balance_perception(device)
         reference.load_state_dict(perception.state_dict())
-        reference = _fully_shard_perception(reference, mesh, wrap_asr_layers=True)
-        perception = _fully_shard_perception(perception, mesh, wrap_asr_layers=True)
-        model = SimpleNamespace(
-            _device_mesh=mesh,
-            _use_fsdp=True,
-            _use_tp=False,
-            cfg={"packed_encoder_sequences": True},
-            perception=perception,
-            _asr_chunk_balance=None,
-            _asr_chunk_control_group=None,
-        )
-        SALMAutomodel._setup_asr_chunk_balance(model)
-        planner = model._asr_chunk_balance
-        raw_samples = 25600 if rank == 0 else 2400
-        apply_exchange = _ChunkExchange.apply
-        for rank_without_audio in (False, True, False):
-            has_audio = rank == 0 or not rank_without_audio
-            lengths = torch.tensor([raw_samples], device=device)
-            audio = torch.randn(1, raw_samples, device=device)
-            reference_out = reference.forward_sequence_packed(input_signal=audio, input_signal_length=lengths)
-            planner.start(lengths.cpu() if has_audio else None)
+        reference = _fully_shard_perception(reference, fsdp_mesh, wrap_asr_layers=True)
+        perception = _fully_shard_perception(perception, fsdp_mesh, wrap_asr_layers=True)
+        balancer.setup_perception(perception, mesh, fsdp_mesh, sequence_packed=True)
+        cp_mesh, _, _ = get_cp_mesh(mesh)
+        sync_group = get_perception_fsdp_group(mesh, fsdp_mesh=fsdp_mesh)
+        assert dist.get_process_group_ranks(sync_group) == list(range(rank % tp_size, world_size, tp_size))
+        first_dp_rank = rank < cp_size * tp_size
+        original_exchange = _ChunkExchange._exchange
+        for uneven in (True, False, True):
+            if uneven:
+                # With CP there are three real rows, one padded row, and long chunks on CP rank zero.
+                long_audio = [25600, 14400, 2400] if cp_size > 1 else [25600]
+                samples = long_audio if first_dp_rank else [2400]
+            else:
+                samples = [2400] if first_dp_rank else []
+            host_lengths = torch.tensor(samples, dtype=torch.long)
+            lengths = host_lengths.to(device)
+            cu_seqlens = torch.cat((lengths.new_zeros(1), lengths.cumsum(0)))
+            signal = torch.randn(sum(samples), generator=torch.Generator().manual_seed(1)).to(device)
+
+            def encode(model):
+                return encode_audio_with_cp_distribution(
+                    model,
+                    signal,
+                    lengths,
+                    audio_cu_seqlens=cu_seqlens,
+                    chunk_size_seconds=None,
+                    sampling_rate=16000,
+                    cp_mesh=cp_mesh,
+                    fsdp_sync_group=sync_group,
+                    return_dummy_loss=True,
+                    sequence_packed=True,
+                    packed_cp_gather=True,
+                )
+
+            reference_out, ref_dummy = encode(reference)
+            training_batches = iter([({"audio_lens": host_lengths}, 0, 0)])
             with (
-                perception.encoder.balance_asr_chunks(planner),
-                patch.object(_ChunkExchange, "apply", autospec=True, side_effect=apply_exchange) as exchange,
+                balancer.stage_batches(training_batches) as staged,
+                patch.object(_ChunkExchange, "_exchange", autospec=True, side_effect=original_exchange) as exchange,
             ):
-                # An audio-free rank enters the sharded encoder with dummy audio and zero loss.
-                actual = perception.forward_sequence_packed(input_signal=audio, input_signal_length=lengths)
-            planner.clear()
-            assert exchange.call_count == int(not rank_without_audio)
-            torch.testing.assert_close(actual.data, reference_out.data, atol=2e-5, rtol=2e-5)
-            torch.testing.assert_close(actual.lengths, reference_out.lengths)
-            cotangent = torch.randn_like(actual.data) if has_audio else torch.zeros_like(actual.data)
-            actual.data.backward(cotangent)
-            reference_out.data.backward(cotangent)
+                next(staged)
+                actual, dummy = encode(perception)
+            balances = uneven and (dp_replicas == 1 or first_dp_rank)
+            assert exchange.call_count == (2 if balances else 0)
+            for got, want in zip(actual, reference_out, strict=True):
+                torch.testing.assert_close(got, want, atol=2e-5, rtol=2e-5)
+                if tp_size > 1:
+                    peers = [torch.empty_like(got) for _ in range(tp_size)]
+                    dist.all_gather(peers, got.detach(), group=mesh["tp"].get_group())
+                    torch.testing.assert_close(peers[0], peers[1], atol=0, rtol=0)
+            if dummy is not None:
+                assert ref_dummy is not None
+                loss, expected_loss = dummy, ref_dummy
+            else:
+                assert ref_dummy is None
+                loss = sum(row.square().sum() for row in actual)
+                expected_loss = sum(row.square().sum() for row in reference_out)
+            loss.backward()
+            expected_loss.backward()
             for param, expected in zip(perception.parameters(), reference.parameters(), strict=True):
                 assert (param.grad is None) == (expected.grad is None)
                 if param.grad is not None:
@@ -298,8 +370,7 @@ def _run_balanced_pee_test(rank, init_file):
             perception.zero_grad(set_to_none=True)
             reference.zero_grad(set_to_none=True)
     finally:
-        if model is not None:
-            SALMAutomodel._close_asr_chunk_balance(model)
+        balancer.close()
         dist.destroy_process_group()
 
 

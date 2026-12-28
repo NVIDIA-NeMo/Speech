@@ -64,7 +64,7 @@ jobs:
           path: ${{ github.run_id }}
           persist-credentials: false
       - name: main
-        uses: ./.github/actions/test-template
+        uses: $/.github/actions/test-template
         with:
           runner: ${{ runner.name }}
           script: ${{ matrix.script }}
@@ -96,7 +96,7 @@ jobs:
           path: ${{ github.run_id }}
           persist-credentials: false
       - name: main
-        uses: ./.github/actions/test-template
+        uses: $/.github/actions/test-template
         with:
           runner: ${{ runner.name }}
           script: ${{ matrix.script }}
@@ -133,7 +133,7 @@ jobs:
           path: ${{ github.run_id }}
           persist-credentials: false
       - name: main
-        uses: ./.github/actions/test-template
+        uses: $/.github/actions/test-template
         with:
           runner: ${{ runner.name }}
           script: ${{ matrix.script }}

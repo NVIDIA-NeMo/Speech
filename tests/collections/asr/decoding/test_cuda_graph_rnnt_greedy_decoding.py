@@ -363,7 +363,9 @@ def test_full_graph_memory_survives_empty_cache(
 )
 @pytest.mark.parametrize("loop_labels", [False, True])
 @pytest.mark.gpu
-def test_cuda_graph_rnnt_greedy_decoder(model_name, batch_size, enable_bfloat16, loop_labels: bool, request):
+def test_cuda_graph_rnnt_greedy_decoder(
+    model_name, batch_size, enable_bfloat16, loop_labels: bool, request, audio_filepaths
+):
     if not loop_labels:
         skip_cuda_python_test_if_cuda_graphs_conditional_nodes_not_supported()
     if enable_bfloat16 and not torch.cuda.is_bf16_supported():
@@ -379,7 +381,6 @@ def test_cuda_graph_rnnt_greedy_decoder(model_name, batch_size, enable_bfloat16,
         decoding_config["greedy"]["use_cuda_graph_decoder"] = False
 
     nemo_model.change_decoding_strategy(decoding_config)
-    audio_filepaths = glob.glob("tests/.data/asr/test/an4/wav/*.wav")
 
     with torch.cuda.amp.autocast(dtype=torch.bfloat16, enabled=enable_bfloat16):
         actual_hypotheses = nemo_model.transcribe(
@@ -424,7 +425,7 @@ def test_cuda_graph_rnnt_greedy_decoder(model_name, batch_size, enable_bfloat16,
 @pytest.mark.parametrize("enable_bfloat16", [False, True])
 @pytest.mark.gpu
 def test_loop_labels_cuda_graph_rnnt_greedy_decoder_forced_mode(
-    stt_en_fastconformer_transducer_large, force_mode: str, enable_bfloat16: bool
+    stt_en_fastconformer_transducer_large, force_mode: str, enable_bfloat16: bool, audio_filepaths
 ):
     """
     Testing Label-Looping algorithm with CUDA graphs in forced mode.
@@ -452,7 +453,6 @@ def test_loop_labels_cuda_graph_rnnt_greedy_decoder_forced_mode(
         decoding_config["greedy"]["preserve_frame_confidence"] = True
 
     nemo_model.change_decoding_strategy(decoding_config)
-    audio_filepaths = glob.glob("tests/.data/asr/test/an4/wav/*.wav")
 
     with torch.cuda.amp.autocast(dtype=torch.bfloat16, enabled=enable_bfloat16):
         actual_hypotheses = nemo_model.transcribe(
@@ -548,7 +548,7 @@ def test_loop_labels_cuda_graph_ddp_mixed_precision(
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 2, reason="Test requires 2 GPUs")
 @pytest.mark.parametrize("loop_labels", [False, True])
 @pytest.mark.gpu
-def test_change_devices(loop_labels: bool, stt_en_fastconformer_transducer_large):
+def test_change_devices(loop_labels: bool, stt_en_fastconformer_transducer_large, audio_filepaths):
     if not loop_labels:
         skip_cuda_python_test_if_cuda_graphs_conditional_nodes_not_supported()
 
@@ -571,7 +571,6 @@ def test_change_devices(loop_labels: bool, stt_en_fastconformer_transducer_large
     # initialized on second_device and then transferred to
     # true_device
     nemo_model.to(first_device)
-    audio_filepaths = glob.glob("tests/.data/asr/test/an4/wav/*.wav")
     with torch.cuda.amp.autocast(dtype=torch.bfloat16, enabled=True):
         second_device_hypotheses = nemo_model.transcribe(
             audio_filepaths, batch_size=batch_size, num_workers=CUDA_GRAPH_TRANSCRIBE_NUM_WORKERS
@@ -593,6 +592,14 @@ def test_change_devices(loop_labels: bool, stt_en_fastconformer_transducer_large
     # Sanity check: The device we run on should not change execution
     # output.
     assert first_device_transcripts == second_device_transcripts
+
+
+@pytest.fixture(scope="module")
+def audio_filepaths(test_data_dir):
+    # glob excludes the archive's hidden ._*.wav metadata files.
+    paths = glob.glob(os.path.join(test_data_dir, "asr/test/an4/wav/*.wav"))
+    assert paths, "No AN4 test audio found"
+    return paths
 
 
 def _full_graph_decode_fn(decoder_kind: str, test_data_dir: str) -> Callable[[], list[torch.Tensor]]:

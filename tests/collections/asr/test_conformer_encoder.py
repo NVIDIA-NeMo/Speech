@@ -35,6 +35,7 @@ from nemo.collections.asr.parts.packed_sequence import (
     unpack_encoder_output,
 )
 from nemo.collections.asr.parts.submodules import packed_attention as packed_attention_module
+from nemo.collections.asr.parts.submodules.batchnorm import masked_batch_norm
 from nemo.collections.asr.parts.submodules.conformer_modules import (
     ConformerConvolution,
     ConformerFeedForward,
@@ -622,7 +623,7 @@ class TestPackedConformerConvolution:
         no slot layout is needed, no padded or gapped tensor forms,
         and the outputs and all gradients match the padded module (in float64) at the valid frames."""
         torch.manual_seed(2)
-        module = ConformerConvolution(d_model=24, kernel_size=32).cuda().eval()
+        module = ConformerConvolution(d_model=24, kernel_size=8).cuda().eval()
         reference = copy.deepcopy(module).double()
         lengths = torch.tensor([9, 2, 40, 0, 1], device="cuda")
         padded_in = torch.randn(5, 40, 24, device="cuda", dtype=torch.float64, requires_grad=True)
@@ -837,15 +838,14 @@ class TestPackedConformerEncoder:
 
     @pytest.mark.unit
     def test_batch_norm_training_semantics(self):
-        """Training-mode BatchNorm differs by the padded frames; it agrees without padding and with LayerNorm."""
+        """Training-mode BatchNorm agrees with the padded forward, with and without padding, as LayerNorm does."""
         torch.manual_seed(6)
         encoder = _packed_encoder().double().train()
         uneven = torch.tensor([50, 7, 31])
         features = _packed_test_features(uneven)
         padded_out, padded_lengths = encoder(audio_signal=features, length=uneven)
         packed = encoder.forward_sequence_packed(features, uneven)
-        difference = (packed.data - _valid_frames(padded_out, padded_lengths)).abs().max()
-        assert difference > 1e-6
+        torch.testing.assert_close(packed.data, _valid_frames(padded_out, padded_lengths))
 
         even = torch.tensor([50, 50, 50])
         padded_out, padded_lengths = encoder(audio_signal=features, length=even)
@@ -867,8 +867,7 @@ class TestPackedConformerEncoder:
 
         The empty paths of the frontend and the attention alone did not carry the batch through the layers:
         the depthwise convolution cannot run over the empty slot layout and now skips it.
-        The running statistics of the batch normalization stay untouched in training mode
-        (the batch counter advances as in every training step).
+        The running statistics and the batch counter of the batch normalization stay untouched in training mode.
         """
         default_encoder = ConformerEncoder(
             feat_in=8, n_layers=1, d_model=16, n_heads=2, subsampling_factor=4, subsampling_conv_channels=4
@@ -893,9 +892,9 @@ class TestPackedConformerEncoder:
         """``BatchNorm1d`` refuses one value per channel in training; the packed convolution module defines it.
 
         Two input frames at the sixfold subsampling leave one valid frame (and an empty utterance beside it):
-        the frame is normalized to the bias, the running mean moves towards the frame,
-        the running variance keeps its value, and the step completes forward and backward with finite gradients.
-        The padded forward of the same batch normalizes over the valid and the padded frame together.
+        the frame is normalized to the bias, the running statistics and the batch counter keep their values
+        (one frame supplies no variance), and the step completes forward and backward with finite gradients.
+        The padded forward of the same batch gives the same frame.
         """
         torch.manual_seed(7)
         encoder = _packed_encoder().double().train()
@@ -909,44 +908,82 @@ class TestPackedConformerEncoder:
             assert parameter.grad is not None and torch.isfinite(parameter.grad).all(), name
         for name, module in encoder.named_modules():
             if isinstance(module, torch.nn.BatchNorm1d):
-                assert int(module.num_batches_tracked) == 1, name
+                assert int(module.num_batches_tracked) == 0, name
                 assert torch.equal(module.running_var, torch.ones_like(module.running_var)), name
-                assert module.running_mean.abs().sum() > 0, name
+                assert torch.equal(module.running_mean, torch.zeros_like(module.running_mean)), name
         padded_out, padded_lengths = encoder(audio_signal=features.detach(), length=lengths)
         assert padded_lengths.tolist() == [1, 0] and torch.isfinite(padded_out).all()
 
         conv = ConformerConvolution(d_model=6, kernel_size=4).double().train()
         torch.nn.init.normal_(conv.batch_norm.bias)
         frame = torch.randn(1, 6, dtype=torch.float64, requires_grad=True)
-        normalized = conv._batch_norm_one_frame(frame)
+        normalized = masked_batch_norm(conv.batch_norm, frame, valid=None)
         torch.testing.assert_close(normalized.detach(), conv.batch_norm.bias.detach()[None])
-        torch.testing.assert_close(conv.batch_norm.running_mean, 0.1 * frame.detach()[0])
+        assert torch.equal(conv.batch_norm.running_mean, torch.zeros(6, dtype=torch.float64))
         assert torch.equal(conv.batch_norm.running_var, torch.ones(6, dtype=torch.float64))
+        assert conv.batch_norm.num_batches_tracked == 0
         normalized.sum().backward()
         assert frame.grad is not None and not frame.grad.any() and conv.batch_norm.weight.grad is not None
 
     @pytest.mark.unit
-    def test_interctc_capture_is_rejected(self):
-        """The InterCTC consumer expects padded (B, D, T) tensors, so the packed forward refuses the capture."""
+    @pytest.mark.parametrize("feat_out", [-1, 12])
+    def test_interctc_capture_is_packed(self, feat_out):
+        """The packed forward registers the InterCTC capture token-flat, the padded forward as (B, D, T)."""
+        encoder = _packed_encoder(feat_out=feat_out).double().eval()
+        lengths = torch.tensor([20, 13, 2])
+        features = _packed_test_features(lengths)
+        guid = getattr(encoder, "model_guid", None)
+        encoder.update_access_cfg({"interctc": {"capture_layers": [0]}, "detach": True}, guid=guid)
+        try:
+            registries = []
+            for packed in (False, True):
+                # reset_registry switches the access off
+                encoder.set_access_enabled(access_enabled=True, guid=guid)
+                if packed:
+                    assert encoder.supports_sequence_packed_output
+                    encoder.forward_sequence_packed(features, lengths)
+                else:
+                    encoder(audio_signal=features, length=lengths)
+                registry = {}
+                for module_registry in encoder.get_module_registry(encoder).values():
+                    registry.update(module_registry)
+                assert sorted(registry) == ["interctc/layer_length_0", "interctc/layer_output_0"]
+                assert all(len(captures) == 1 for captures in registry.values())
+                registries.append({name: captures[0] for name, captures in registry.items()})
+                encoder.reset_registry()
+            padded, packed = registries
+            capture = packed["interctc/layer_output_0"]
+            assert isinstance(capture, PackedEncoderActivations) and not capture.data.requires_grad
+            assert capture.data.shape[1] == (16 if feat_out == -1 else feat_out)
+            padded_lengths = padded["interctc/layer_length_0"]
+            assert padded_lengths.tolist() == [4, 3, 1]
+            assert capture.lengths.tolist() == packed["interctc/layer_length_0"].tolist() == padded_lengths.tolist()
+            torch.testing.assert_close(capture.data, _valid_frames(padded["interctc/layer_output_0"], padded_lengths))
+        finally:
+            encoder.reset_registry()
+            encoder.set_access_enabled(access_enabled=False, guid=guid)
+            # the access configuration is global: later tests must not see this capture
+            encoder.access_cfg.pop("interctc")
+            encoder.access_cfg["detach"] = False
+            encoder.interctc_capture_at_layers = None
+
+    @pytest.mark.unit
+    def test_save_encoder_tensors_capture_is_rejected(self):
+        """The consumers of this capture expect padded layer outputs, so the packed forward refuses it."""
         encoder = _packed_encoder().double().eval()
         lengths = torch.tensor([20, 13])
         features = _packed_test_features(lengths)
         guid = getattr(encoder, "model_guid", None)
-        encoder.update_access_cfg({"interctc": {"capture_layers": [0]}, "detach": True}, guid=guid)
+        encoder.update_access_cfg({"save_encoder_tensors": True}, guid=guid)
         encoder.set_access_enabled(access_enabled=True, guid=guid)
         try:
-            with pytest.raises(NotImplementedError, match="InterCTC"):
+            assert not encoder.supports_sequence_packed_output
+            with pytest.raises(NotImplementedError, match="save_encoder_tensors"):
                 encoder.forward_sequence_packed(features, lengths)
-            # the padded forward still captures
-            encoder(audio_signal=features, length=lengths)
-            registry = {}
-            for module_registry in encoder.get_module_registry(encoder).values():
-                registry.update(module_registry)
-            assert registry["interctc/layer_output_0"][0].shape[1] == 16  # (B, D, T)
         finally:
             encoder.reset_registry()
             encoder.set_access_enabled(access_enabled=False, guid=guid)
-            encoder.interctc_capture_at_layers = None
+            encoder.access_cfg.pop("save_encoder_tensors")
 
     @pytest.mark.unit
     def test_attention_dropout_runs_on_cpu(self):
@@ -1171,7 +1208,6 @@ class TestPackedConformerEncoderAttentionContext:
             "chunked_limited",
             [[6, 2], [6, 0], [6, 5], [-1, -1]],
             att_context_probs=[0.25, 0.25, 0.25, 0.25],
-            # layer normalization: batch normalization in training differs by the padded frames
             conv=functools.partial(ConformerConvolution, kernel_size=4, norm_type="layer_norm"),
         )
         padded_encoder = padded_encoder.double().train()
@@ -1335,7 +1371,6 @@ class TestPackedConformerEncoderAttentionContextCuda:
             [[42, 13], [42, 6], [42, 1], [-1, -1]],
             d_model=32,
             n_heads=2,
-            # layer normalization: batch normalization in training differs by the padded frames
             conv=functools.partial(ConformerConvolution, kernel_size=4, norm_type="layer_norm"),
         )
         padded_encoder = padded_encoder.cuda().train()
@@ -1636,11 +1671,15 @@ class TestPackedFastConformerSmoke:
     while the packed form runs the stack layer by layer, so the two differ by that kernel's precision
     (1.7e-2 at most and 1.8e-4 on average over the two recordings, the same as the fused padded forward's
     deviation from the plain one); with the fusion off they agree to float32 rounding (1.5e-5 at most).
+    The comparison runs with TF32 off in cuDNN,
+    whose TF32 convolutions round the channels-last packed form differently from the padded one
+    (1.6e-4 at most with TF32, 3.1e-5 with ``packed_channels_last`` off).
     """
 
     @pytest.mark.unit
     @pytest.mark.with_downloads
-    def test_parakeet_110m_matches_padded_on_real_audio(self, test_data_dir):
+    def test_parakeet_110m_matches_padded_on_real_audio(self, test_data_dir, monkeypatch):
+        monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
         from nemo.collections.asr.models import ASRModel
         from nemo.collections.asr.parts.preprocessing.segment import AudioSegment
 

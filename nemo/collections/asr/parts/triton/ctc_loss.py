@@ -98,7 +98,8 @@ def packed_ctc_loss(
         check_lengths: read ``target_lengths`` and ``cu_seqlens`` from the device,
             to reject a length outside ``[0, U]`` or overlapping utterances
             and to size the recursion by the longest target; a CUDA-graph capture skips the read.
-            Pass False in traced code, where no read is possible: ``U`` then sizes the recursion,
+            Pass False where the read is impossible or unwanted (traced code, a bounded batch):
+            ``U`` then sizes the recursion,
             and the caller must guarantee the layout and the lengths,
             since a length beyond ``U`` writes out of bounds.
 

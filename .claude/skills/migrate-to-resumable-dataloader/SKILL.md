@@ -90,6 +90,14 @@ Severities:
 
 ### 3. Emit patched YAML and blend
 
+For a **fresh** training run using indexed, non-bucketed packed sequence
+sampling, recommend and emit `packed_batch_balance_window: 12` when the
+checked-out NeMo version supports the field and the config leaves it unset.
+Keep explicit values. For a resumed run, retain the saved configuration
+including an implicit window of 1. Never change the window when restoring
+dataloader state. With `multi_config`, set the window in each applicable
+training sub-config. Leave other samplers and validation/test configs alone.
+
 Apply safe `error`-severity patches. Preserve comments when possible with
 `ruamel.yaml`; otherwise serialize with OmegaConf/YAML and rely on the report for
 rationale. For blend edits, never silently drop data: leave an explicit report

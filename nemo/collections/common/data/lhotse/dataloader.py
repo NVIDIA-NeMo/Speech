@@ -131,7 +131,9 @@ class LhotseDataLoadingConfig:
     # total occupancy across all buckets.
     # Explicit legacy shuffle_buffer_size values are copied here during schema
     # merge; otherwise packed sampling uses DEFAULT_PACKING_BUFFER_SIZE candidates.
+    # Without bucketing, 0 or less disables the pool: each batch is then filled in reading order.
     packing_buffer_size: int | None = None
+    packed_batch_balance_window: int = 1
     concurrent_bucketing: bool = True  # fetches data in a background thread
     bucketing_2d_strict_mode: bool = True  # reduces padding by discarding significant outliers
     #   d. Other Lhotse sampling options.
@@ -809,6 +811,17 @@ def get_lhotse_dataloader_from_multi_config(
             "filter_duration_bins is not shared by the sub-configs of a multi_config setup; "
             "set it in each sub-config it should apply to."
         )
+    if top_level_config.get("packed_batch_balance_window", 1) != 1:
+        raise ValueError("Set packed_batch_balance_window in each sub-config it should apply to.")
+    # read through the schema, which converts the value as it does for a sub-config
+    parent_schema = OmegaConf.structured(LhotseDataLoadingConfig)
+    parent_schema.packing_buffer_size = top_level_config.get("packing_buffer_size")
+    parent_packing_buffer_size = parent_schema.packing_buffer_size
+    if parent_packing_buffer_size is not None and parent_packing_buffer_size <= 0:
+        raise ValueError(
+            f"packing_buffer_size={parent_packing_buffer_size} is not shared by the sub-configs of a multi_config "
+            "setup; set it in each sub-config that should fill its batches in reading order."
+        )
 
     shared_opts = gather_shared_opts()
     dataset = configure_dataset_audio_loading(dataset, shared_opts.fault_tolerant_audio_loading)
@@ -1108,6 +1121,21 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
     )
 
     # 3. The sampler.
+    balance_window = config.get("packed_batch_balance_window", 1)
+    if type(balance_window) is not int or balance_window < 1:
+        raise ValueError("packed_batch_balance_window must be a positive integer.")
+    if balance_window > 1 and (config.use_bucketing or not config.use_packed_sequence_sampling):
+        raise ValueError("packed_batch_balance_window requires packed non-bucketed sampling.")
+    if (
+        config.use_bucketing
+        and config.use_packed_sequence_sampling
+        and config.packing_buffer_size is not None
+        and config.packing_buffer_size <= 0
+    ):
+        raise ValueError(
+            f"packing_buffer_size={config.packing_buffer_size} fills packed batches in reading order, "
+            "which is not available with bucketing; set a positive size or disable bucketing."
+        )
     if config.use_bucketing:
         # Bucketing. Some differences from NeMo's native bucketing:
         #    - we can tweak the number of buckets and bucket duration bins using the configuration
@@ -1160,6 +1188,7 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
             if packing_buffer_size is None:
                 packing_buffer_size = DEFAULT_PACKING_BUFFER_SIZE
             sampler_kwargs["packing_buffer_size"] = packing_buffer_size
+            sampler_kwargs["balance_window"] = balance_window
         else:
             sampler_kwargs["shuffle_buffer_size"] = config.shuffle_buffer_size
         sampler = sampler_cls(
@@ -1337,6 +1366,12 @@ def determine_sampling_constraint(
                 max_duration=config.batch_duration,
                 quadratic_duration=config.quadratic_duration,
             )
+    if config.batch_output_tokens is not None and not isinstance(constraint, MultimodalSamplingConstraint):
+        raise ValueError(
+            f"batch_output_tokens={config.batch_output_tokens} requires packed sequence sampling "
+            "(use_multimodal_sampling=True and use_packed_sequence_sampling=True, no two-dimensional buckets), "
+            f"but this configuration selects {type(constraint).__name__}."
+        )
     return cuts, constraint
 
 
@@ -1374,6 +1409,11 @@ def _auto_detect_bucketing_and_validate_batch_size(config) -> None:
             "  2. batch_duration (when use_multimodal_sampling=False)\n"
             "  3. bucket_duration_bins and bucket_batch_size (enables bucketing)\n"
             "  4. batch_tokens (when use_multimodal_sampling=True)"
+        )
+    if config.get("use_packed_sequence_sampling", False) and has_batch_size:
+        raise ValueError(
+            f"batch_size={batch_size} cannot be combined with use_packed_sequence_sampling=True: "
+            "a packed batch is limited by batch_tokens. Set batch_size=null."
         )
 
 
@@ -1438,11 +1478,16 @@ def make_structured_with_schema_warnings(config: Union[DictConfig, dict]) -> Dic
 
     config = OmegaConf.merge(default, config)
     if legacy_packing_buffer_size is not None:
+        # the assignment converts the value by the schema
         config.packing_buffer_size = legacy_packing_buffer_size
-        logging.info(
-            "Treating explicitly configured shuffle_buffer_size=%s as packing_buffer_size for compatibility.",
-            legacy_packing_buffer_size,
-        )
+        if config.packing_buffer_size > 0:
+            logging.info(
+                "Treating explicitly configured shuffle_buffer_size=%s as packing_buffer_size for compatibility.",
+                legacy_packing_buffer_size,
+            )
+        else:
+            # A non-positive packing_buffer_size selects another batching rule, which the legacy option never meant.
+            config.packing_buffer_size = None
 
     if config.get("tarred_random_access", False):
         logging.warning(

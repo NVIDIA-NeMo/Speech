@@ -318,14 +318,27 @@ def with_conditional_node(while_loop_kernel, while_loop_args, while_loop_conditi
 
 @cuda_python_required
 def run_nvrtc(kernel_string: str, kernel_name: bytes, program_name: bytes):
-    """Run CUDA kernel using CUDA-Python"""
+    """Compile a kernel and load it into the current CUDA context."""
     err, prog = nvrtc.nvrtcCreateProgram(str.encode(kernel_string), program_name, 0, [], [])
     assert_drv(err)
-    # Compile program
-    # Not specifying --gpu-architecture will default us to a fairly low compute capability, which is a safe bet.
-    # Otherwise, there are ways to query the current device's compute capability.
-    # https://stackoverflow.com/questions/48283009/nvcc-get-device-compute-capability-in-runtime
-    opts = []
+    try:
+        err, module = _compile_and_load_module(prog)
+        if err == cuda.CUresult.CUDA_ERROR_UNSUPPORTED_PTX_VERSION:
+            # A newer NVRTC can emit PTX that the driver's JIT cannot read.
+            major, minor = torch.cuda.get_device_capability()
+            err, module = _compile_and_load_module(prog, arch=f"sm_{major}{minor}")
+        assert_drv(err)
+    finally:
+        (cleanup_err,) = nvrtc.nvrtcDestroyProgram(prog)
+    assert_drv(cleanup_err)
+
+    err, kernel = cuda.cuModuleGetFunction(module, kernel_name)
+    assert_drv(err)
+    return kernel
+
+
+def _compile_and_load_module(prog, arch: str | None = None):
+    opts = [] if arch is None else [f"--gpu-architecture={arch}".encode()]
     (err,) = nvrtc.nvrtcCompileProgram(prog, len(opts), opts)
     assert_drv(err)
     err, size = nvrtc.nvrtcGetProgramLogSize(prog)
@@ -334,17 +347,13 @@ def run_nvrtc(kernel_string: str, kernel_name: bytes, program_name: bytes):
     (err,) = nvrtc.nvrtcGetProgramLog(prog, buf)
     assert_drv(err)
 
-    # Get PTX from compilation
-    err, ptxSize = nvrtc.nvrtcGetPTXSize(prog)
+    if arch is None:
+        get_size, get_image = nvrtc.nvrtcGetPTXSize, nvrtc.nvrtcGetPTX
+    else:
+        get_size, get_image = nvrtc.nvrtcGetCUBINSize, nvrtc.nvrtcGetCUBIN
+    err, size = get_size(prog)
     assert_drv(err)
-    ptx = bytearray(ptxSize)
-    (err,) = nvrtc.nvrtcGetPTX(prog, ptx)
+    image = bytearray(size)
+    (err,) = get_image(prog, image)
     assert_drv(err)
-
-    ptx = np.char.array(bytes(ptx))
-    err, module = cuda.cuModuleLoadData(ptx.ctypes.data)
-    assert_drv(err)
-    err, kernel = cuda.cuModuleGetFunction(module, kernel_name)
-    assert_drv(err)
-
-    return kernel
+    return cuda.cuModuleLoadData(np.frombuffer(image, dtype=np.uint8).ctypes.data)

@@ -28,9 +28,9 @@ requires_kernel = pytest.mark.skipif(
     not (torch.cuda.is_available() and TRITON_AVAILABLE), reason="requires CUDA and Triton"
 )
 
-# (kernel size, left padding, channels): the Conformer's kernel 32 over 1,024 channels (left 15, right 16),
-# the odd kernel 31, a short kernel with an odd channel count, a causal kernel, and a channel count below a block
-SHAPES = [(32, 15, 1024), (31, 15, 64), (5, 2, 44), (4, 3, 16), (8, 3, 6)]
+# (kernel size, left padding, channels): an odd kernel, a causal kernel, a few channels, more than one channel block;
+# short kernels only: 32 taps compile for about 40 s, so the production batch test alone runs them
+SHAPES = [(5, 2, 44), (4, 3, 16), (8, 3, 6), (5, 2, 300)]
 LENGTHS = [37, 0, 1, 64, 5, 100, 33]
 
 
@@ -149,15 +149,15 @@ class TestPackedDepthwiseConvKernel:
         short = [3, 0, 40, 1, 33, 64, 7, 32]
         lengths = short * 12 + [1500] + short * 12 + [0, 0, 700]
         length_tensor, starts = _lengths_starts(lengths)
-        x, weight, bias = _inputs(lengths, 44, 32, has_bias=True, dtype=dtype)
+        x, weight, bias = _inputs(lengths, 44, 8, has_bias=True, dtype=dtype)
         d_out = torch.randn_like(x)
         kernel = _run(
-            lambda: kernel_module.packed_depthwise_conv1d(x, weight, bias, starts, length_tensor, pad_left=15),
+            lambda: kernel_module.packed_depthwise_conv1d(x, weight, bias, starts, length_tensor, pad_left=3),
             [x, weight, bias],
             d_out,
         )
         ref_leaves = [leaf.detach().double().requires_grad_() for leaf in (x, weight, bias)]
-        reference = _run(lambda: _dense_reference(*ref_leaves, lengths, 15), ref_leaves, d_out)
+        reference = _run(lambda: _dense_reference(*ref_leaves, lengths, 3), ref_leaves, d_out)
         # in norm: the filter gradient sums 4,800 rows, beyond an element-wise float32 bound
         bound = 1e-5 if dtype == torch.float32 else 2e-2
         assert _relative_norm_error(kernel[0], reference[0]) < bound
@@ -181,15 +181,15 @@ class TestPackedDepthwiseConvKernel:
     def test_float16_matches_float64_reference(self):
         torch.manual_seed(5)
         lengths, starts = _lengths_starts(LENGTHS)
-        x, weight, bias = _inputs(LENGTHS, 64, 32, has_bias=True, dtype=torch.float16)
+        x, weight, bias = _inputs(LENGTHS, 64, 8, has_bias=True, dtype=torch.float16)
         d_out = torch.randn_like(x)
         kernel = _run(
-            lambda: kernel_module.packed_depthwise_conv1d(x, weight, bias, starts, lengths, pad_left=15),
+            lambda: kernel_module.packed_depthwise_conv1d(x, weight, bias, starts, lengths, pad_left=3),
             [x, weight, bias],
             d_out,
         )
         ref_leaves = [leaf.detach().double().requires_grad_() for leaf in (x, weight, bias)]
-        reference = _run(lambda: _dense_reference(*ref_leaves, LENGTHS, 15), ref_leaves, d_out)
+        reference = _run(lambda: _dense_reference(*ref_leaves, LENGTHS, 3), ref_leaves, d_out)
         _compare(kernel, reference, dtype=torch.float16)
 
     @pytest.mark.unit

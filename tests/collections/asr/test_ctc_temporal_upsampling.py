@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -10,7 +9,6 @@ import torch
 
 from nemo.collections.asr.models import EncDecCTCModel, EncDecCTCModelBPE
 from nemo.collections.asr.parts.utils.rnnt_utils import Hypothesis
-from nemo.collections.common.tokenizers.sentencepiece_tokenizer import SentencePieceTokenizer
 from nemo.collections.speechlm2.parts.ctc_timestamp_utils import (
     TransformerCTCDecoder,
     load_ctc_timestamp_artifact,
@@ -22,10 +20,8 @@ pytestmark = pytest.mark.unit
 
 @pytest.mark.parametrize('mode', ['conv_transpose', 'repeat', 'repeat_phase'])
 @pytest.mark.parametrize('factor', [1, 2])
-def test_temporal_upsampling_shapes_padding_and_artifact_roundtrip(tmp_path, mode, factor):
-    tokenizer = SentencePieceTokenizer(
-        str(Path(__file__).resolve().parents[2] / '.data/asr/tokenizers/an4_spe_128/tokenizer.model')
-    )
+def test_temporal_upsampling_shapes_padding_and_artifact_roundtrip(tmp_path, mode, factor, an4_tokenizer):
+    tokenizer = an4_tokenizer
     config = dict(
         feat_in=32,
         num_classes=tokenizer.vocab_size,

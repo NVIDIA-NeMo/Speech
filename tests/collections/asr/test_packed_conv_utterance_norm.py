@@ -152,6 +152,16 @@ class TestPackedConvUtteranceNorm:
         assert difference.abs().max() > 1e-3
 
     @pytest.mark.unit
+    def test_norm_with_a_weight_and_no_bias(self):
+        torch.manual_seed(4)
+        module = _module("group_norm2").double()
+        module.batch_norm.register_parameter("bias", None)
+        lengths = torch.tensor([9, 2, 0, 40])
+        padded = _varied(torch.randn(4, 40, D_MODEL, dtype=torch.float64))
+        packed_out = _packed_forward(module, padded, lengths)
+        torch.testing.assert_close(packed_out, _alone_forward(module, padded, lengths))
+
+    @pytest.mark.unit
     @pytest.mark.parametrize("norm_type", ["instance_norm", f"group_norm{D_MODEL}"])
     def test_single_value_group_normalizes_to_the_bias(self, norm_type):
         """One frame of a one-channel group has no variance; the other utterances of the batch are unaffected."""

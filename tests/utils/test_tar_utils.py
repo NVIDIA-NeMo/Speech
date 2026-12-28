@@ -17,6 +17,7 @@ import ast
 import io
 import subprocess
 import tarfile
+import unicodedata
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -138,6 +139,11 @@ def test_no_raw_tar_extraction_outside_safe_helper():
 
 
 def _find_raw_tar_extractions(source, filename):
+    # Only files with both identifiers can match. Use the same normalization as Python's parser.
+    normalized = unicodedata.normalize("NFKC", source)
+    if "tarfile" not in normalized or "extract" not in normalized:
+        return []
+
     tar_vars = set()
     candidates = []
     for node in ast.walk(ast.parse(source, filename=filename)):

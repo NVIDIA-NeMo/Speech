@@ -22,7 +22,6 @@ from typing import List, Union
 from unittest.mock import patch
 
 import numpy as np
-import onnx
 import pytest
 import torch
 from examples.speaker_tasks.diarization.neural_diarizer.e2e_diarize_speech import (
@@ -31,7 +30,6 @@ from examples.speaker_tasks.diarization.neural_diarizer.e2e_diarize_speech impor
     load_diarization_model,
 )
 from omegaconf import DictConfig, OmegaConf
-from onnx.reference import ReferenceEvaluator
 
 from nemo.collections.asr.losses.aux_diarization_loss import ActivityLoss, PhantomLoss
 from nemo.collections.asr.losses.bce_loss import BCELoss
@@ -2477,6 +2475,9 @@ class TestSortformerEncLabelModelHighResolution:
                 for spkcache_lengths, fifo_lengths in runtime_state_lengths
             ]
 
+        onnx = pytest.importorskip("onnx")
+        pytest.importorskip("onnxscript")
+        ReferenceEvaluator = pytest.importorskip("onnx.reference").ReferenceEvaluator
         output_path = tmp_path / "streaming_sortformer.onnx"
         model.export(str(output_path), input_example=export_inputs, dynamic_axes={})
         evaluator = ReferenceEvaluator(onnx.load(output_path))

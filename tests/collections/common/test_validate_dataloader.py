@@ -261,7 +261,7 @@ def test_missing_manifest_policy_overrides_external_input_cfg_yaml(tmp_path, mon
     config_inject.inject_missing_manifest_policy(cfg, skip_missing_manifest_entries=False)
     observed = []
 
-    def capture_group(item, propagate_attrs):
+    def capture_group(item, propagate_attrs, *, repeat_singleton=False, enforce_finite=False):
         observed.append((item, propagate_attrs.copy()))
         return object(), False
 
@@ -298,7 +298,7 @@ def test_audio_loading_policy_overrides_external_input_cfg_yaml(tmp_path, monkey
     )
     observed = []
 
-    def capture_group(item, propagate_attrs):
+    def capture_group(item, propagate_attrs, *, repeat_singleton=False, enforce_finite=False):
         observed.append((item, propagate_attrs.copy()))
         return object(), False
 

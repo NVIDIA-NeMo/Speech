@@ -57,6 +57,29 @@ class TestRetryUrlOperation:
         assert sleep.call_args_list == [call(2), call(4), call(8), call(16)]
 
 
+@pytest.mark.unit
+def test_pytest_can_start_without_a_test_data_archive(tmp_path, monkeypatch):
+    monkeypatch.setattr(root_conftest, "__file__", str(tmp_path / "conftest.py"))
+    monkeypatch.setattr(pytest, "exit", pytest.fail)
+    config = Mock()
+    config.option.use_local_test_data = True
+    config.option.relax_numba_compat = None
+    root_conftest.pytest_configure(config)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("marker", ["with_downloads", "nightly"])
+def test_opt_in_tests_skip_before_model_fixtures(marker):
+    item = _fake_item({marker: getattr(pytest.mark, marker).mark})
+    option = f"--{marker}"
+    item.config.getoption.side_effect = {option: False}.__getitem__
+    with pytest.raises(pytest.skip.Exception, match=option):
+        root_conftest.pytest_runtest_setup(item)
+
+    item.config.getoption.side_effect = {option: True}.__getitem__
+    root_conftest.pytest_runtest_setup(item)
+
+
 NIGHTLY_CONFTEST_PATH = Path(__file__).parent / "e2e_nightly" / "conftest.py"
 NIGHTLY_CONFTEST_SPEC = importlib.util.spec_from_file_location("nightly_conftest", NIGHTLY_CONFTEST_PATH)
 nightly_conftest = importlib.util.module_from_spec(NIGHTLY_CONFTEST_SPEC)

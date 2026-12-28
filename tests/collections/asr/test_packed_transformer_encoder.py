@@ -38,6 +38,7 @@ from nemo.collections.asr.parts.packed_sequence import (
     split_packed_data,
     unpack_encoder_output,
 )
+from nemo.collections.asr.parts.submodules.multi_head_attention import RotaryPositionalEncoding
 
 
 def _supports_cuda_varlen_flash_attention():
@@ -49,6 +50,81 @@ def _supports_cuda_varlen_flash_attention():
 requires_cuda_varlen_flash_attention = pytest.mark.skipif(
     not _supports_cuda_varlen_flash_attention(), reason="requires an SM80+ CUDA varlen FlashAttention provider"
 )
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    ("heads", "head_dim", "table_dtype", "position_dtype"),
+    [(8, 64, torch.float32, torch.int64), (3, 64, torch.bfloat16, torch.int32), (4, 48, torch.float32, torch.int32)],
+)
+def test_packed_bf16_rotary_matches_eager(monkeypatch, heads, head_dim, table_dtype, position_dtype):
+    pytest.importorskip("triton")
+    if torch.version.cuda is None or torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("requires NVIDIA CUDA with BF16 support")
+    generator = torch.Generator(device="cuda").manual_seed(17)
+    rope = RotaryPositionalEncoding(head_dim)
+    rope.create_pe(torch.arange(513, device="cuda"), dtype=table_dtype)
+    positions = torch.randint(513, (613,), device="cuda", dtype=position_dtype, generator=generator)
+    positions[:3] = torch.tensor([512, 0, 511], device=positions.device, dtype=position_dtype)
+    q = torch.randn((613, heads, head_dim), dtype=torch.bfloat16, device="cuda", generator=generator)
+    k = torch.randn(q.shape, dtype=q.dtype, device=q.device, generator=generator)
+
+    utils = transformer_encoder_utils_module
+    with torch.no_grad():
+        assert utils._can_fuse_packed_rope(rope, q, k, positions)
+        actual = utils._apply_packed_rope(rope, q, k, positions)
+        monkeypatch.setattr(utils, "_HAVE_TRITON", False)
+        expected = utils._apply_packed_rope(rope, q, k, positions)
+
+    for actual_output, expected_output in zip(actual, expected, strict=True):
+        assert torch.equal(actual_output.view(torch.int16), expected_output.view(torch.int16))
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_packed_bf16_rotary_keeps_gradients_on_the_reference_path(monkeypatch):
+    pytest.importorskip("triton")
+    from nemo.collections.asr.parts.triton import packed_rotary
+
+    def unexpected_fusion(*args):
+        pytest.fail("Training with autograd must use the differentiable rotary path.")
+
+    monkeypatch.setattr(packed_rotary, "apply_packed_rotary", unexpected_fusion)
+    rope = RotaryPositionalEncoding(64)
+    rope.create_pe(torch.arange(7, device="cuda"), dtype=torch.float32)
+    q = torch.randn(7, 2, 64, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    k = q.detach().clone().requires_grad_()
+    positions = torch.tensor([0, 1, 0, 1, 2, 3, 4], device="cuda")
+    q_rot, k_rot = transformer_encoder_utils_module._apply_packed_rope(rope, q, k, positions)
+    (q_rot.float().square().sum() + k_rot.float().square().sum()).backward()
+    assert q.grad is not None and k.grad is not None
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_packed_bf16_rotary_preserves_forward_ad_and_rotary_overrides():
+    pytest.importorskip("triton")
+
+    class CustomRotary(RotaryPositionalEncoding):
+        def _apply_rotary(self, t, cos, sin):
+            return super()._apply_rotary(t, cos, sin) + 1
+
+    utils = transformer_encoder_utils_module
+    q = torch.ones(4, 2, 64, dtype=torch.bfloat16, device="cuda")
+    positions = torch.zeros(4, dtype=torch.int64, device="cuda")
+    custom = CustomRotary(64)
+    custom.create_pe(positions[:1], dtype=torch.float32)
+    rope = RotaryPositionalEncoding(64)
+    rope.create_pe(positions[:1], dtype=torch.float32)
+    with torch.no_grad():
+        q_rot, k_rot = utils._apply_packed_rope(custom, q, q, positions)
+        assert torch.equal(q_rot, q + 1) and torch.equal(k_rot, q + 1)
+        with torch.autograd.forward_ad.dual_level():
+            dual = torch.autograd.forward_ad.make_dual(q, q.clone())
+            q_rot, _ = utils._apply_packed_rope(rope, dual, q, positions)
+            primal, tangent = torch.autograd.forward_ad.unpack_dual(q_rot)
+            assert torch.equal(primal, q) and torch.equal(tangent, q)
 
 
 def test_packed_encoder_output_round_trip_and_positions():

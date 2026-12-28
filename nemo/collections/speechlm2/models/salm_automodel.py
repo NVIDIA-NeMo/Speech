@@ -24,6 +24,7 @@ import torch.distributed as dist
 from lightning import LightningModule
 from omegaconf import DictConfig, OmegaConf
 from torch import Tensor
+from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard, register_fsdp_forward_method
 from torch.distributed.tensor import DTensor, Partial, Replicate
 from torch.distributed.tensor.parallel import loss_parallel
@@ -34,6 +35,7 @@ from nemo.collections.common.tokenizers import AutoTokenizer
 from nemo.collections.speechlm2.data.salm_dataset import left_collate_vectors
 from nemo.collections.speechlm2.models.salm import _resolve_audios_in_prompt, replace_placeholders_and_build_targets
 from nemo.collections.speechlm2.one_logger import SALMThroughputPolicy
+from nemo.collections.speechlm2.parts.asr_chunk_balancing import ASRChunkBalancing
 from nemo.collections.speechlm2.parts.automodel_lora import ensure_lora_trainable, make_peft_config, maybe_install_lora
 from nemo.collections.speechlm2.parts.encoder_chunking import encode_audio_with_optional_chunking
 from nemo.collections.speechlm2.parts.gc import GarbageCollectionManager
@@ -67,6 +69,8 @@ from nemo.utils import logging, logging_mode
 class SALMAutomodel(LightningModule, HFHubMixin):
     # Compute dtype of weights stored in another dtype (``trainer.strategy.param_storage_dtype``); None otherwise.
     _weight_compute_dtype: torch.dtype | None = None
+    _asr_chunk_balance: ASRChunkBalancing | None = None
+    _perception_fsdp_mesh: DeviceMesh | None = None
 
     def __init__(self, cfg) -> None:
         assert isinstance(cfg, dict), (
@@ -100,6 +104,8 @@ class SALMAutomodel(LightningModule, HFHubMixin):
 
             self.ctc_timestamp = CTCTimestampCheckpoint(self.cfg.ctc_timestamp_artifact)
 
+        if self.cfg.get("balance_asr_encoder_chunks", False):
+            self._asr_chunk_balance = ASRChunkBalancing()
         self._use_fsdp = False
         self._use_tp = False
         self._weight_compute_dtype = None
@@ -434,7 +440,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         spk_target_lengths = batch.get("spk_target_length", None)
         spk_target_cu_seqlens = batch.get("spk_target_cu_seqlens", None)
         cp_mesh, _, _ = get_cp_mesh(device_mesh)
-        fsdp_sync_group = get_perception_fsdp_group(device_mesh)
+        fsdp_sync_group = get_perception_fsdp_group(device_mesh, fsdp_mesh=self._perception_fsdp_mesh)
         packed_encoder_sequences = bool(self.cfg.get("packed_encoder_sequences", False))
         packed_encoder_cp = bool(self.cfg.get("packed_encoder_cp", False))
         audio_lens = batch["audio_lens"]
@@ -556,6 +562,19 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         self._validate_parallelism_compatibility()
         self._configure_moe_aux_loss_scaler()
         self._garbage_collection.on_fit_start()
+        if self._asr_chunk_balance is not None:
+            self._asr_chunk_balance.setup_perception(
+                self.perception,
+                getattr(self, "_device_mesh", None),
+                self._perception_fsdp_mesh,
+                sequence_packed=self.cfg.get("packed_encoder_sequences", False),
+            )
+
+    def configure_callbacks(self):
+        callbacks = super().configure_callbacks()
+        if self._asr_chunk_balance is not None:
+            callbacks.append(self._asr_chunk_balance)
+        return callbacks
 
     def optimizer_step(self, epoch, batch_idx, optimizer, optimizer_closure=None) -> None:
         """Run the configured manual GC after each optimizer step."""
@@ -617,8 +636,11 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         # ``dataloader_iter`` signature → Lightning selects
         # ``_DataLoaderIterDataFetcher`` (no prefetch) which is required for
         # bit-identical checkpoint resumption. See ``read_batch`` docstring.
-        batch, batch_idx = read_batch(dataloader_iter, self)
-        return self._training_step_batch(batch, batch_idx)
+        balancer = self._asr_chunk_balance
+        batches = balancer.stage_batches(dataloader_iter) if balancer is not None else nullcontext(dataloader_iter)
+        with batches as staged:
+            batch, batch_idx = read_batch(staged, self)
+            return self._training_step_batch(batch, batch_idx)
 
     def _llm_train_step_start(self) -> None:
         """Draw this step's recurrent loop count when the LLM has a loop schedule, and log it as ``num_loops``.
@@ -1105,6 +1127,9 @@ class SALMAutomodel(LightningModule, HFHubMixin):
     def configure_gradient_clipping(self, optimizer, gradient_clip_val, gradient_clip_algorithm=None):
         """Override Lightning's gradient clipping to handle mixed FSDP device meshes.
 
+        With FSDP clipping enabled, a non-finite global norm raises a ``RuntimeError``
+        before any gradients are rescaled.
+
         When automodel parallelizes the LLM, some parameters end up as DTensors
         on the ``(dp_replicate, dp_shard_cp)`` mesh while others may be on the
         flattened ``dp`` mesh.  PyTorch's ``clip_grad_norm_`` requires all norms
@@ -1118,7 +1143,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
 
         params = [p for group in optimizer.param_groups for p in group["params"] if p.grad is not None]
         if params:
-            _clip_grad_norm_impl(params, max_norm=gradient_clip_val)
+            _clip_grad_norm_impl(params, max_norm=gradient_clip_val, error_if_nonfinite=True)
 
     @torch.no_grad()
     def generate_ctc_timestamps(
@@ -1817,20 +1842,16 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         if device_mesh["tp"].size() > 1:
             self._use_tp = True
 
-        # Use the same FSDP mesh as automodel uses for the LLM so that
-        # gradient clipping can torch.stack norms from all parameters.
-        dim_names = device_mesh.mesh_dim_names
-        if "dp_replicate" in dim_names and "dp_shard_cp" in dim_names:
-            fsdp_mesh = device_mesh["dp_replicate", "dp_shard_cp"]
-        elif "dp_shard_cp" in dim_names:
-            fsdp_mesh = device_mesh["dp_shard_cp"]
-        else:
-            fsdp_mesh = device_mesh["dp"]
+        from nemo.collections.speechlm2.parts.cp_helpers import get_perception_fsdp_mesh
+
+        balance_chunks = self._asr_chunk_balance is not None
+        fsdp_mesh = get_perception_fsdp_mesh(device_mesh, use_native_layout=balance_chunks)
 
         # With a separate storage dtype the perception is FSDP2-wrapped even on one rank: its mixed-precision policy
         # casts the stored parameters to the compute dtype.
         if fsdp_mesh.size() > 1 or separate_storage:
             self._use_fsdp = True
+            self._perception_fsdp_mesh = fsdp_mesh if balance_chunks else None
             self.perception = _fully_shard_perception(
                 self.perception,
                 fsdp_mesh,

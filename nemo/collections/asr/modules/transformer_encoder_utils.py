@@ -15,11 +15,23 @@
 
 """Private packed-attention helpers shared by Transformer encoder execution paths."""
 
+import sys
 from collections.abc import Callable
 from functools import lru_cache
+from importlib.util import find_spec
 
 import torch
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+
+from nemo.utils.dependency import is_module_available
+
+_HAVE_TRITON = is_module_available("triton")
+
+# known at load, so that the cached lookup below, which Dynamo traces, imports the package only where it exists
+if "flash_attn" in sys.modules:
+    _EXTERNAL_FLASH_ATTN_INSTALLED = sys.modules["flash_attn"] is not None
+else:
+    _EXTERNAL_FLASH_ATTN_INSTALLED = find_spec("flash_attn") is not None
 
 
 def _get_flex_attention(x):
@@ -42,10 +54,58 @@ def _causal_mask(b, h, q_idx, kv_idx):
 
 
 def _apply_packed_rope(rope, q, k, position_ids):
-    """Apply rotary embeddings to token-flat query and key tensors."""
+    """Apply rotary embeddings to query and key tensors ending in (time, heads, head_dim)."""
+    # the tables are plain tensors read here without the module's forward: bring them to the queries' device
+    # (a wrapper that moved the parameters and buffers alone leaves them behind), at their provisioned length
+    rope.extend_pe(rope.cos.size(0), q.device)
+    if _can_fuse_packed_rope(rope, q, k, position_ids):
+        from nemo.collections.asr.parts.triton.packed_rotary import apply_packed_rotary
+
+        return apply_packed_rotary(q, k, rope.cos, rope.sin, position_ids)
     cos = rope.cos.index_select(0, position_ids).unsqueeze(1).to(q.dtype)
     sin = rope.sin.index_select(0, position_ids).unsqueeze(1).to(q.dtype)
     return rope._apply_rotary(q, cos, sin), rope._apply_rotary(k, cos.to(k.dtype), sin.to(k.dtype))
+
+
+def _can_fuse_packed_rope(rope, q, k, position_ids) -> bool:
+    if not (
+        _HAVE_TRITON
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and not torch._C._are_functorch_transforms_active()
+        and torch.version.cuda is not None
+        and q.is_cuda
+        and q.dtype == k.dtype == torch.bfloat16
+        and q.ndim == 3
+        and q.shape == k.shape
+        and rope.d_k_rot == q.shape[-1]
+        and 0 < q.shape[1] * q.shape[2] <= 1024
+        and q.shape[0] > 0
+        and q.is_contiguous()
+        and k.is_contiguous()
+        and position_ids.shape == q.shape[:1]
+        and position_ids.dtype in (torch.int32, torch.int64)
+        and position_ids.is_contiguous()
+    ):
+        return False
+
+    from nemo.collections.asr.parts.submodules.multi_head_attention import RotaryPositionalEncoding
+
+    tensors = (q, k, rope.cos, rope.sin, position_ids)
+    return (
+        type(rope) is RotaryPositionalEncoding
+        and all(type(t) is torch.Tensor for t in tensors)
+        and rope.cos.shape == rope.sin.shape
+        and rope.cos.ndim == 2
+        and rope.cos.shape[1] == rope.d_k_rot
+        and rope.cos.dtype in (torch.bfloat16, torch.float32)
+        and rope.sin.dtype in (torch.bfloat16, torch.float32)
+        and rope.cos.is_contiguous()
+        and rope.sin.is_contiguous()
+        and q.device == k.device == position_ids.device == rope.cos.device == rope.sin.device
+        and torch.cuda.get_device_capability(q.device)[0] >= 8
+        and all(torch.autograd.forward_ad.unpack_dual(t).tangent is None for t in tensors)
+    )
 
 
 def _packed_flex_attention_reference(
@@ -141,14 +201,33 @@ def _get_flash_attention_varlen_for_device(device):
 @lru_cache(maxsize=1)
 def _get_flash_attention_varlen():
     """Resolve the external or ATen variable-length FlashAttention implementation."""
-    try:
-        from flash_attn import flash_attn_varlen_func
-    except (ImportError, ModuleNotFoundError):
-        flash_forward = getattr(torch.ops.aten, "_flash_attention_forward", None)
-        if flash_forward is None:
-            return None
+    if _EXTERNAL_FLASH_ATTN_INSTALLED:
+        try:
+            from flash_attn import flash_attn_varlen_func
+        except ImportError:
+            # an install that does not import, or one without this function: the ATen operator serves
+            pass
+        else:
+            return flash_attn_varlen_func
+    flash_forward = getattr(torch.ops.aten, "_flash_attention_forward", None)
+    if flash_forward is None:
+        return None
 
-        def torch_flash_attention_varlen(
+    def torch_flash_attention_varlen(
+        q,
+        k,
+        v,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        *,
+        dropout_p,
+        softmax_scale,
+        causal,
+    ):
+        """Adapt the ATen FlashAttention operator to the external provider signature."""
+        return flash_forward(
             q,
             k,
             v,
@@ -156,29 +235,14 @@ def _get_flash_attention_varlen():
             cu_seqlens_k,
             max_seqlen_q,
             max_seqlen_k,
-            *,
             dropout_p,
-            softmax_scale,
             causal,
-        ):
-            """Adapt the ATen FlashAttention operator to the external provider signature."""
-            return flash_forward(
-                q,
-                k,
-                v,
-                cu_seqlens_q,
-                cu_seqlens_k,
-                max_seqlen_q,
-                max_seqlen_k,
-                dropout_p,
-                causal,
-                False,
-                scale=softmax_scale,
-            )[0]
+            False,
+            scale=softmax_scale,
+        )[0]
 
-        torch_flash_attention_varlen._sequence_packed_provider = "aten"
-        return torch_flash_attention_varlen
-    return flash_attn_varlen_func
+    torch_flash_attention_varlen._sequence_packed_provider = "aten"
+    return torch_flash_attention_varlen
 
 
 def _forward_sequence_packed_layer(layer, x, **kwargs):

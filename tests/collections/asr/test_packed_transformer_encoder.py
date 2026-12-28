@@ -12,14 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import builtins
 import copy
 import gc
 import importlib
+import importlib.util
+import sys
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch._dynamo
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 
 from nemo.collections.asr.modules import transformer_encoder_utils as transformer_encoder_utils_module
@@ -38,6 +40,7 @@ from nemo.collections.asr.parts.packed_sequence import (
     split_packed_data,
     unpack_encoder_output,
 )
+from nemo.collections.asr.parts.submodules.multi_head_attention import RotaryPositionalEncoding
 
 
 def _supports_cuda_varlen_flash_attention():
@@ -49,6 +52,81 @@ def _supports_cuda_varlen_flash_attention():
 requires_cuda_varlen_flash_attention = pytest.mark.skipif(
     not _supports_cuda_varlen_flash_attention(), reason="requires an SM80+ CUDA varlen FlashAttention provider"
 )
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    ("heads", "head_dim", "table_dtype", "position_dtype"),
+    [(8, 64, torch.float32, torch.int64), (3, 64, torch.bfloat16, torch.int32), (4, 48, torch.float32, torch.int32)],
+)
+def test_packed_bf16_rotary_matches_eager(monkeypatch, heads, head_dim, table_dtype, position_dtype):
+    pytest.importorskip("triton")
+    if torch.version.cuda is None or torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("requires NVIDIA CUDA with BF16 support")
+    generator = torch.Generator(device="cuda").manual_seed(17)
+    rope = RotaryPositionalEncoding(head_dim)
+    rope.create_pe(torch.arange(513, device="cuda"), dtype=table_dtype)
+    positions = torch.randint(513, (613,), device="cuda", dtype=position_dtype, generator=generator)
+    positions[:3] = torch.tensor([512, 0, 511], device=positions.device, dtype=position_dtype)
+    q = torch.randn((613, heads, head_dim), dtype=torch.bfloat16, device="cuda", generator=generator)
+    k = torch.randn(q.shape, dtype=q.dtype, device=q.device, generator=generator)
+
+    utils = transformer_encoder_utils_module
+    with torch.no_grad():
+        assert utils._can_fuse_packed_rope(rope, q, k, positions)
+        actual = utils._apply_packed_rope(rope, q, k, positions)
+        monkeypatch.setattr(utils, "_HAVE_TRITON", False)
+        expected = utils._apply_packed_rope(rope, q, k, positions)
+
+    for actual_output, expected_output in zip(actual, expected, strict=True):
+        assert torch.equal(actual_output.view(torch.int16), expected_output.view(torch.int16))
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_packed_bf16_rotary_keeps_gradients_on_the_reference_path(monkeypatch):
+    pytest.importorskip("triton")
+    from nemo.collections.asr.parts.triton import packed_rotary
+
+    def unexpected_fusion(*args):
+        pytest.fail("Training with autograd must use the differentiable rotary path.")
+
+    monkeypatch.setattr(packed_rotary, "apply_packed_rotary", unexpected_fusion)
+    rope = RotaryPositionalEncoding(64)
+    rope.create_pe(torch.arange(7, device="cuda"), dtype=torch.float32)
+    q = torch.randn(7, 2, 64, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    k = q.detach().clone().requires_grad_()
+    positions = torch.tensor([0, 1, 0, 1, 2, 3, 4], device="cuda")
+    q_rot, k_rot = transformer_encoder_utils_module._apply_packed_rope(rope, q, k, positions)
+    (q_rot.float().square().sum() + k_rot.float().square().sum()).backward()
+    assert q.grad is not None and k.grad is not None
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_packed_bf16_rotary_preserves_forward_ad_and_rotary_overrides():
+    pytest.importorskip("triton")
+
+    class CustomRotary(RotaryPositionalEncoding):
+        def _apply_rotary(self, t, cos, sin):
+            return super()._apply_rotary(t, cos, sin) + 1
+
+    utils = transformer_encoder_utils_module
+    q = torch.ones(4, 2, 64, dtype=torch.bfloat16, device="cuda")
+    positions = torch.zeros(4, dtype=torch.int64, device="cuda")
+    custom = CustomRotary(64)
+    custom.create_pe(positions[:1], dtype=torch.float32)
+    rope = RotaryPositionalEncoding(64)
+    rope.create_pe(positions[:1], dtype=torch.float32)
+    with torch.no_grad():
+        q_rot, k_rot = utils._apply_packed_rope(custom, q, q, positions)
+        assert torch.equal(q_rot, q + 1) and torch.equal(k_rot, q + 1)
+        with torch.autograd.forward_ad.dual_level():
+            dual = torch.autograd.forward_ad.make_dual(q, q.clone())
+            q_rot, _ = utils._apply_packed_rope(rope, dual, q, positions)
+            primal, tangent = torch.autograd.forward_ad.unpack_dual(q_rot)
+            assert torch.equal(primal, q) and torch.equal(tangent, q)
 
 
 def test_packed_encoder_output_round_trip_and_positions():
@@ -442,21 +520,85 @@ def test_sequence_packed_flash_device_probe_is_cached(monkeypatch):
 def test_flash_attention_varlen_aten_provider_is_reported(monkeypatch):
     if getattr(torch.ops.aten, "_flash_attention_forward", None) is None:
         pytest.skip("PyTorch build does not expose the ATen FlashAttention operator")
-    original_import = builtins.__import__
-
-    def import_without_external_flash(name, *args, **kwargs):
-        if name == "flash_attn":
-            raise ImportError("simulate flash-attn not installed")
-        return original_import(name, *args, **kwargs)
-
+    monkeypatch.setattr(transformer_encoder_utils_module, "_EXTERNAL_FLASH_ATTN_INSTALLED", False)
     transformer_encoder_utils_module._get_flash_attention_varlen.cache_clear()
-    monkeypatch.setattr(builtins, "__import__", import_without_external_flash)
     try:
         provider = transformer_encoder_utils_module._get_flash_attention_varlen()
         assert provider is not None
         assert provider._sequence_packed_provider == "aten"
     finally:
         transformer_encoder_utils_module._get_flash_attention_varlen.cache_clear()
+
+
+@pytest.mark.parametrize("broken", [None, SimpleNamespace()], ids=["import_fails", "no_varlen_function"])
+def test_flash_attention_varlen_falls_back_when_the_installed_package_does_not_import(monkeypatch, broken):
+    if getattr(torch.ops.aten, "_flash_attention_forward", None) is None:
+        pytest.skip("PyTorch build does not expose the ATen FlashAttention operator")
+    monkeypatch.setitem(sys.modules, "flash_attn", broken)
+    monkeypatch.setattr(transformer_encoder_utils_module, "_EXTERNAL_FLASH_ATTN_INSTALLED", True)
+    transformer_encoder_utils_module._get_flash_attention_varlen.cache_clear()
+    try:
+        assert transformer_encoder_utils_module._get_flash_attention_varlen()._sequence_packed_provider == "aten"
+    finally:
+        transformer_encoder_utils_module._get_flash_attention_varlen.cache_clear()
+
+
+@pytest.mark.parametrize("entry, installed", [(None, False), (SimpleNamespace(), True)], ids=["blocked", "stub"])
+def test_flash_attention_install_is_detected_when_the_module_loads(monkeypatch, entry, installed):
+    """An entry of sys.modules decides, also one that find_spec refuses (a stub without a spec)."""
+    monkeypatch.setitem(sys.modules, "flash_attn", entry)
+    spec = importlib.util.spec_from_file_location(
+        "transformer_encoder_utils_fresh", transformer_encoder_utils_module.__file__
+    )
+    fresh = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fresh)
+    assert fresh._EXTERNAL_FLASH_ATTN_INSTALLED is installed
+
+
+def test_flash_attention_varlen_external_provider_is_preferred(monkeypatch):
+    external = object()
+    monkeypatch.setitem(sys.modules, "flash_attn", SimpleNamespace(flash_attn_varlen_func=external))
+    monkeypatch.setattr(transformer_encoder_utils_module, "_EXTERNAL_FLASH_ATTN_INSTALLED", True)
+    transformer_encoder_utils_module._get_flash_attention_varlen.cache_clear()
+    try:
+        assert transformer_encoder_utils_module._get_flash_attention_varlen() is external
+    finally:
+        transformer_encoder_utils_module._get_flash_attention_varlen.cache_clear()
+
+
+@requires_cuda_varlen_flash_attention
+@pytest.mark.gpu
+def test_sequence_packed_attention_compiles_without_a_graph_break_without_the_external_package(monkeypatch):
+    """Dynamo inlines the cached provider lookup into the compiled caller instead of reading its cache."""
+    if getattr(torch.ops.aten, "_flash_attention_forward", None) is None:
+        pytest.skip("PyTorch build does not expose the ATen FlashAttention operator")
+    # The external package is unimportable from here on, so the lookup must not import it.
+    monkeypatch.setitem(sys.modules, "flash_attn", None)
+    monkeypatch.setattr(transformer_encoder_utils_module, "_EXTERNAL_FLASH_ATTN_INSTALLED", False)
+    transformer_encoder_utils_module._get_flash_attention_varlen_for_device.cache_clear()
+    transformer_encoder_utils_module._get_flash_attention_varlen.cache_clear()
+    cfg = TransformerEncoderConfig(d_model=32, n_heads=2, self_attention_model="no_pos", qkv_bias=False)
+    attention = MultiHeadAttention(cfg).to(device="cuda", dtype=torch.bfloat16).eval()
+    x = torch.randn(5, 32, device="cuda", dtype=torch.bfloat16)
+    lengths = torch.tensor([3, 2], device="cuda")
+    cu_seqlens = torch.tensor([0, 3, 5], dtype=torch.int32, device="cuda")
+    arguments = dict(lengths=lengths, cu_seqlens=cu_seqlens, max_seqlen=3, causal=True, sequence_offsets=(0, 3, 5))
+    torch._dynamo.reset()
+    try:
+        with torch.no_grad():
+            expected = attention.forward_sequence_packed(x, **arguments)
+            assert attention._last_sequence_packed_provider == "aten"
+            attention._last_sequence_packed_provider = None
+            explanation = torch._dynamo.explain(attention.forward_sequence_packed)(x, **arguments)
+            assert explanation.graph_break_count == 0, [reason.reason for reason in explanation.break_reasons]
+            torch._dynamo.reset()
+            output = torch.compile(attention.forward_sequence_packed, fullgraph=True)(x, **arguments)
+        torch.testing.assert_close(output, expected)
+        assert attention._last_sequence_packed_provider == "aten"
+    finally:
+        transformer_encoder_utils_module._get_flash_attention_varlen_for_device.cache_clear()
+        transformer_encoder_utils_module._get_flash_attention_varlen.cache_clear()
+        torch._dynamo.reset()
 
 
 def test_flex_attention_is_compiled_once_on_first_cuda_use(monkeypatch):
@@ -702,3 +844,27 @@ def test_packed_encoder_output_detach_and_cpu_keep_metadata():
     packed = pack_encoder_output(data.unsqueeze(0), torch.tensor([3]))
     detached = packed.detach().cpu()
     assert not detached.data.requires_grad and detached.lengths.tolist() == [3] and detached.max_seqlen == 3
+
+
+@pytest.mark.run_only_on('GPU')
+def test_sequence_packed_rope_follows_a_move_of_parameters_and_buffers_alone():
+    """The packed path reads the rotary tables without the module's forward; a wrapper that moved the
+    parameters and buffers alone (what FSDP does) must still find them on the device."""
+    torch.manual_seed(0)
+    encoder = _make_encoder(position="rope")
+    reference = copy.deepcopy(encoder).cuda()
+    for parameter in encoder.parameters():
+        parameter.data = parameter.data.cuda()
+    for name, buffer in encoder.named_buffers():
+        module_name, _, buffer_name = name.rpartition('.')
+        setattr(encoder.get_submodule(module_name), buffer_name, buffer.cuda())
+    rope = encoder.layers[0].attn.rope
+    assert rope.cos.device.type == 'cpu'
+    audio, lengths = torch.randn(2, 8, 12, device='cuda'), torch.tensor([12, 7], device='cuda')
+    with torch.no_grad():
+        packed = encoder.forward_sequence_packed(audio, lengths)
+        expected = reference.forward_sequence_packed(audio, lengths)
+    assert rope.cos.device.type == 'cuda' and rope.cos.dtype == torch.float32
+    assert rope.cos.shape == reference.layers[0].attn.rope.cos.shape
+    assert not any(name.endswith(('.cos', '.sin')) for name, _ in encoder.named_buffers())
+    torch.testing.assert_close(packed.data, expected.data)

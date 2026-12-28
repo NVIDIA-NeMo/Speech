@@ -55,6 +55,9 @@ def _causal_mask(b, h, q_idx, kv_idx):
 
 def _apply_packed_rope(rope, q, k, position_ids):
     """Apply rotary embeddings to query and key tensors ending in (time, heads, head_dim)."""
+    # the tables are plain tensors read here without the module's forward: bring them to the queries' device
+    # (a wrapper that moved the parameters and buffers alone leaves them behind), at their provisioned length
+    rope.extend_pe(rope.cos.size(0), q.device)
     if _can_fuse_packed_rope(rope, q, k, position_ids):
         from nemo.collections.asr.parts.triton.packed_rotary import apply_packed_rotary
 

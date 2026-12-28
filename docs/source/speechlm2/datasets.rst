@@ -127,6 +127,10 @@ SALMDataset Structure
 ^^^^^^^^^^^^^^^^^^^^^
 
 Data used for SALM can be either regular speech-to-text data (in any NeMo or Lhotse format), or a dataset of multi-turn conversions.
+
+With ``prompt_format: nemotron-nano-v3`` or ``prompt_format: nemotron3p5``,
+training loss is computed over responses from all assistant turns.
+
 For the most part, please refer to :doc:`the ASR datasets documentation <../asr/datasets>` for details on data formats and multimodal dataloading.
 
 When using speech-to-text data, you'll need read it with a special ``lhotse_as_conversation`` data reader
@@ -896,8 +900,8 @@ per-source iterator cursors, and per-worker prefetch queues are all restored
 exactly without replay.
 
 With a regular ``DataLoader`` (``use_stateful_dataloader`` unset or
-``False``) ``state_dict``/``load_state_dict`` become no-ops and resume falls
-back to Lhotse's ``_fast_forward()`` replay path.
+``False``) ``state_dict``/``load_state_dict`` become no-ops, so the data does
+not resume where it stopped.
 
 Two constraints to keep in mind across save/restore:
 

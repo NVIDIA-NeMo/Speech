@@ -300,7 +300,6 @@ def select_k_expansions(
 def batched_hyps_to_hypotheses(batched_hyps: BatchedHyps, batch_size=None) -> list[Hypothesis]:
     """
     Convert batched hypotheses to a list of Hypothesis objects.
-    Keep this function separate to allow for jit compilation for BatchedHyps class (see tests)
 
     Args:
         batched_hyps: BatchedHyps object

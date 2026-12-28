@@ -26,6 +26,7 @@ if numba_utils.is_numba_cuda_fp16_supported():
     DTYPES.append(np.float16)
 
 
+@pytest.mark.gpu
 class TestRNNTHelper:
     @pytest.mark.skipif(not cuda.is_available(), reason="CUDA Helpers can only be run when CUDA is available")
     @pytest.mark.unit
@@ -40,59 +41,15 @@ class TestRNNTHelper:
             if x_pos < x.shape[0] and x_pos < y.shape[0]:
                 x[x_pos] = rnnt_helper.log_sum_exp(x[x_pos], y[x_pos])
 
-        x = np.zeros([8]).astype(dtype)  # np.random.rand(8192)
-        y = np.ones([8]).astype(dtype)  # np.random.rand(8192)
+        x = np.array([0, 1, -np.inf, 1, -np.inf], dtype=dtype)
+        y = np.array([1, 0, 1, -np.inf, -np.inf], dtype=dtype)
+        expected = np.logaddexp(x, y)
+        x_c = cuda.to_device(x)
+        y_c = cuda.to_device(y)
+        _kernel[1, global_constants.threads_per_block()](x_c, y_c)
+
         threshold = 1e-5 if dtype == np.float32 else 2e-3
-
-        stream = cuda.stream()
-        x_c = cuda.to_device(x, stream=stream)
-        y_c = cuda.to_device(y, stream=stream)
-
-        # call kernel
-        threads_per_block = global_constants.threads_per_block()
-        blocks_per_grid = (x.shape[0] + threads_per_block - 1) // threads_per_block
-        _kernel[blocks_per_grid, threads_per_block, stream](x_c, y_c)
-
-        # sync kernel
-        stream.synchronize()
-
-        x_new = x_c.copy_to_host(stream=stream)
-        del x_c, y_c
-
-        assert (x_new.sum() - 10.506093500145782) <= threshold
-
-    @pytest.mark.skipif(not cuda.is_available(), reason="CUDA Helpers can only be run when CUDA is available")
-    @pytest.mark.unit
-    @pytest.mark.parametrize('dtype', DTYPES)
-    def test_log_sum_exp_neg_inf(self, dtype):
-        numba_utils.skip_numba_cuda_test_if_unsupported(__NUMBA_MINIMUM_VERSION__)
-
-        # wrapper kernel for device function that is tested
-        @cuda.jit
-        def _kernel(x, y):
-            x_pos = cuda.grid(1)
-            if x_pos < x.shape[0] and x_pos < y.shape[0]:
-                x[x_pos] = rnnt_helper.log_sum_exp(x[x_pos], y[x_pos])
-
-        x = np.asarray([global_constants.FP32_NEG_INF] * 8).astype(dtype)
-        y = np.ones([len(x)]).astype(dtype)
-
-        stream = cuda.stream()
-        x_c = cuda.to_device(x, stream=stream)
-        y_c = cuda.to_device(y, stream=stream)
-
-        # call kernel
-        threads_per_block = global_constants.threads_per_block()
-        blocks_per_grid = (x.shape[0] + threads_per_block - 1) // threads_per_block
-        _kernel[blocks_per_grid, threads_per_block, stream](x_c, y_c)
-
-        # sync kernel
-        stream.synchronize()
-
-        x_new = x_c.copy_to_host(stream=stream)
-        del x_c, y_c
-
-        assert np.allclose(x_new, np.ones_like(x_new), atol=1e-5)
+        np.testing.assert_allclose(x_c.copy_to_host(), expected, atol=threshold, rtol=0)
 
     @pytest.mark.skipif(not cuda.is_available(), reason="CUDA Helpers can only be run when CUDA is available")
     @pytest.mark.unit

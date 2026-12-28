@@ -15,6 +15,8 @@ from nemo.collections.tts.data.text_to_speech_dataset import MagpieTTSDataset
 from nemo.collections.tts.modules.magpietts_inference.inference import (
     EasyMagpieInferenceConfig,
     EasyMagpieInferenceRunner,
+    MagpieInferenceConfig,
+    MagpieInferenceRunner,
 )
 from tests.collections.tts.data.test_magpietts_dataset_lhotse import (
     CODEC_MODEL_SAMPLES_PER_FRAME,
@@ -154,6 +156,26 @@ def test_deterministic_context_batch_across_seeds(tmp_path, source):
         torch.testing.assert_close(batch[field], expected, rtol=0, atol=0)
 
 
+def test_magpie_inference_retains_five_second_context(tmp_path):
+    meta, _, _ = _context_manifest(tmp_path, cached=False, units_per_second=SAMPLE_RATE)
+    model = SimpleNamespace(
+        cfg={"context_duration_min": 3.0, "context_duration_max": 10.0},
+        output_sample_rate=SAMPLE_RATE,
+        codec_model_samples_per_frame=CODEC_MODEL_SAMPLES_PER_FRAME,
+        eos_id=1,
+        num_audio_codebooks=NUM_AUDIO_CODEBOOKS,
+        use_text_conditioning_encoder=False,
+        text_conditioning_tokenizer_name="english_phoneme",
+        pad_context_text_to_max_duration=False,
+        model_type="multi_encoder",
+        tokenizer=_g2p_tokenizer(),
+    )
+    dataset = MagpieInferenceRunner(model, MagpieInferenceConfig()).create_dataset(meta)
+
+    assert dataset[0]["context_audio_len"] == 5 * SAMPLE_RATE
+    assert dataset[1]["context_audio_len"] == 5 * SAMPLE_RATE
+
+
 def _context_manifest(tmp_path, cached, units_per_second):
     entries, contexts = [], []
     for seconds in (12, 2):
@@ -174,4 +196,5 @@ def _context_manifest(tmp_path, cached, units_per_second):
         contexts.append(context)
     manifest = tmp_path / "manifest.jsonl"
     manifest.write_text("".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8")
-    return {"test": {"manifest_path": str(manifest), "audio_dir": str(tmp_path)}}, *contexts
+    long_context, short_context = contexts
+    return {"test": {"manifest_path": str(manifest), "audio_dir": str(tmp_path)}}, long_context, short_context

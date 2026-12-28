@@ -247,8 +247,7 @@ class TestPackedCTCLossKernel:
         logits = torch.randn(6, 667, 1027, device="cuda")
         # both kernels form the posteriors from alpha + beta + nll in float32, which at magnitude 1e3 carries 1e-4
         criterion = CTCLoss(num_classes=1026, reduction="mean_batch")
-        # float32 scores of about 1e4 over 1,500 frames: both kernels round at about 1e-3
-        self._compare(criterion, logits, lengths, targets, target_lengths, atol=2e-3, rtol=2e-3)
+        self._compare(criterion, logits, lengths, targets, target_lengths, atol=1e-4, rtol=1e-4)
 
     @pytest.mark.unit
     def test_float32_under_autocast(self):
@@ -404,8 +403,7 @@ class TestPackedCTCLossKernel:
             torch.manual_seed(seed)
             targets = torch.randint(0, num_classes - 1, (100, 5), device="cuda")
             logits = torch.randn(100, 120, num_classes, device="cuda")
-            # float32 scores of about 1e4 over 1,500 frames: both kernels round at about 1e-3
-        self._compare(criterion, logits, lengths, targets, target_lengths, atol=2e-3, rtol=2e-3)
+            self._compare(criterion, logits, lengths, targets, target_lengths, atol=1e-4, rtol=1e-4)
 
     @pytest.mark.unit
     def test_many_utterances_with_empty_ones(self):

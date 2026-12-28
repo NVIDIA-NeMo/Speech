@@ -54,7 +54,7 @@ def _causal_mask(b, h, q_idx, kv_idx):
 
 
 def _apply_packed_rope(rope, q, k, position_ids):
-    """Apply rotary embeddings to token-flat query and key tensors."""
+    """Apply rotary embeddings to query and key tensors ending in (time, heads, head_dim)."""
     if _can_fuse_packed_rope(rope, q, k, position_ids):
         from nemo.collections.asr.parts.triton.packed_rotary import apply_packed_rotary
 

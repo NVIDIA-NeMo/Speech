@@ -13,80 +13,104 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""
-Regression test for FastPitchModel_SSL / SSLDisentangler's `on_validation_epoch_end` hook.
-
-Lightning's evaluation loop calls `on_validation_epoch_end` with no positional arguments
-(`lightning.pytorch.loops.evaluation_loop._EvaluationLoop._on_evaluation_epoch_end` does
-`call._call_lightning_module_hook(trainer, "on_validation_epoch_end")`), and has done so since the
-PL 2.0 migration (#6433), which removed the `outputs` parameter from every other model in this repo
-(e.g. `FastPitchModel.on_validation_epoch_end`, which reads from `self.validation_step_outputs`
-instead). These two SSL models kept the pre-2.0 `(self, outputs)` signature, so any real validation
-epoch on either model raises a `TypeError` before user code ever runs, aborting training at the very
-first sanity-check validation pass.
-"""
+"""SSL TTS models log mean validation metrics and clear their batch outputs after each epoch."""
 
 import pytest
 import torch
+from omegaconf import OmegaConf
 
 from nemo.collections.tts.models.fastpitch_ssl import FastPitchModel_SSL
 from nemo.collections.tts.models.ssl_tts import SSLDisentangler
 
 
-def _call_on_validation_epoch_end_like_lightning(model):
-    """Invoke the hook exactly the way `_call_lightning_module_hook` does: `fn()`, no arguments."""
-    return model.on_validation_epoch_end()
+@pytest.mark.unit
+def test_fastpitch_ssl_validation_epochs(monkeypatch):
+    decoder = torch.nn.Identity()
+    decoder.d_model = 4
+    monkeypatch.setattr("nemo.collections.tts.models.fastpitch_ssl.safe_instantiate", lambda cfg: decoder)
+    cfg = OmegaConf.create(
+        {
+            "output_fft": {},
+            "content_emb_indim": 2,
+            "content_emb_outdim": 2,
+            "speaker_emb_indim": 2,
+            "speaker_emb_outdim": 2,
+            "symbols_embedding_dim": 4,
+            "pitch_embedding_kernel_size": 3,
+            "n_mel_channels": 2,
+            "pitch_conditioning": False,
+        }
+    )
+    model = FastPitchModel_SSL(cfg)
+    monkeypatch.setattr(model, "forward", lambda **kwargs: (torch.zeros(1, 2, 2), None, None, None, None, None))
+    batch = {
+        "content_embedding": torch.zeros(1, 2, 2),
+        "speaker_embedding": torch.zeros(1, 2),
+        "encoded_len": torch.tensor([2]),
+        "mel_len": torch.tensor([2]),
+        "pitch_contour": None,
+        "dataset_id": None,
+        "duration": torch.ones(1, 2),
+    }
+
+    for targets in ((1.0, 3.0), (2.0, 4.0)):
+        batches = [dict(batch, mel_spectrogram=torch.full((1, 2, 2), value)) for value in targets]
+        mean_squared_error = sum(value**2 for value in targets) / len(targets)
+        _check_epoch(model, batches, {"v_loss": mean_squared_error, "v_mel_loss": mean_squared_error})
 
 
 @pytest.mark.unit
-def test_fastpitch_model_ssl_on_validation_epoch_end_accepts_no_arguments():
-    # `@experimental` wraps the class in a wrapt proxy; unwrap it and bypass __init__ (which needs a
-    # full model config) since the hook's argument-binding bug doesn't depend on any of that.
-    model = object.__new__(FastPitchModel_SSL.__wrapped__)
-    model._trainer = None
-    model._fabric = None
-    model.pitch_conditioning = False
-    model._validation_step_outputs = [
+def test_ssl_disentangler_validation_epochs(monkeypatch):
+    cfg = OmegaConf.create(
         {
-            "val_loss": torch.tensor(1.0),
-            "mel_loss": torch.tensor(0.5),
-            "mel_target": None,
-            "mel_pred": None,
-            "spec_len": None,
-            "pitch_target": None,
-            "pitch_pred": None,
+            "preprocessor": {"_target_": "torch.nn.Identity", "sample_rate": 16000, "n_fft": 256, "features": 8},
+            "encoder": {"_target_": "torch.nn.Identity", "d_model": 4},
+            "downstream_heads": {
+                "task_names": ["speaker_verification", "content"],
+                "speaker_embed_size": 2,
+                "num_speakers": 2,
+                "content_embed_size": 2,
+            },
         }
-    ]
-    logged = {}
-    model.log = lambda key, value, *args, **kwargs: logged.__setitem__(key, value)
+    )
+    model = SSLDisentangler(cfg)
+    signal = {"audio": torch.zeros(1, 16), "audio_lens": torch.tensor([16])}
+    logits = torch.tensor([[0.5, 0.0]])
+    # A single CTC frame makes the target loss exactly its negative log probability.
+    log_probs = torch.full((1, 1, model.content_linear.out_features), -torch.inf)
+    log_probs[0, 0, :2] = torch.tensor([0.75, 0.25]).log()
+    monkeypatch.setattr(model, "forward", lambda **kwargs: (logits, None, None, log_probs, torch.tensor([1])))
 
-    _call_on_validation_epoch_end_like_lightning(model)
-
-    assert logged["v_loss"] == torch.tensor(1.0)
-    assert logged["v_mel_loss"] == torch.tensor(0.5)
-    assert model.validation_step_outputs == []
-
-
-@pytest.mark.unit
-def test_ssl_disentangler_on_validation_epoch_end_accepts_no_arguments():
-    model = object.__new__(SSLDisentangler.__wrapped__)
-    model._trainer = None
-    model._fabric = None
-    model._validation_step_outputs = [
-        {
-            "val_loss": torch.tensor(1.0),
-            "sv_loss": torch.tensor(0.2),
-            "ctc_loss": torch.tensor(0.3),
-            "content_loss": torch.tensor(0.1),
-            "accuracy_sv": torch.tensor(80.0),
-            "cer": torch.tensor(0.05),
+    for labels in ((0, 1), (1, 1)):
+        batches = [
+            {
+                "sv": dict(signal, speaker_id=torch.tensor([label])),
+                "content": dict(signal, text=torch.tensor([[label]]), text_lens=torch.tensor([1])),
+            }
+            for label in labels
+        ]
+        sv_loss = sum(model.sv_loss(logits=logits, labels=batch["sv"]["speaker_id"]) for batch in batches) / 2
+        ctc_loss = -log_probs[0, 0, list(labels)].mean()
+        expected = {
+            "val_loss": sv_loss + ctc_loss,
+            "sv_loss": sv_loss,
+            "val_ctc_loss": ctc_loss,
+            "val_content_loss": ctc_loss,
+            "accuracy_sv": 100.0 * labels.count(0) / 2,
+            "cer": labels.count(1) / 2,
         }
-    ]
+        _check_epoch(model, batches, expected)
+
+
+def _check_epoch(model, batches, expected):
     logged = {}
-    model.log = lambda key, value, *args, **kwargs: logged.__setitem__(key, value)
+    model.log = logged.__setitem__
+    for batch_idx, batch in enumerate(batches):
+        model.validation_step(batch, batch_idx)
+        assert len(model.validation_step_outputs) == batch_idx + 1
 
-    _call_on_validation_epoch_end_like_lightning(model)
+    model.on_validation_epoch_end()
 
-    assert logged["val_loss"] == torch.tensor(1.0)
-    assert logged["cer"] == torch.tensor(0.05)
     assert model.validation_step_outputs == []
+    for name, value in expected.items():
+        torch.testing.assert_close(logged[name], torch.as_tensor(value))

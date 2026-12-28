@@ -58,6 +58,8 @@ class BroadcastDropout(nn.Module):
         if not self.training or self.p == 0.0:
             return x
         if context is not None:
+            if context.bounded:
+                raise NotImplementedError("BroadcastDropout has no capacity mode: it takes no bounded context.")
             if x.dim() != 2 or x.shape[0] != context.total_tokens:
                 raise ValueError(
                     f"BroadcastDropout with a packing context of {context.total_tokens} tokens needs states"

@@ -559,7 +559,8 @@ and optionally the sizes of the blocks the axis is made of:
 
     optimizer = Muon(apply_param_axes(model, model.parameters()), split_blocks=True)
 
-``apply_param_axes`` passes the declarations to the optimizer; ``optim_param_axes: true`` in the model config does the same.
+``apply_param_axes`` passes the declarations to the optimizer;
+``optim_param_axes: true`` in the model config does the same.
 
 * ``split_blocks`` updates each declared block as a matrix of its own,
   so the stacked projections above get the update of three separate parameters.

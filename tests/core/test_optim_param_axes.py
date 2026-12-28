@@ -140,7 +140,7 @@ def _sharded_worker(rank: int, world_size: int, port: int) -> None:
                 ) as newton_schulz:
                     split.step()
                 if foreach:
-                    # shared across the two ranks, each rank orthogonalizes one of the two matrices
+                    # with the orthogonalization shared, each rank takes one of the two matrices, else both
                     calls = [call.args[0] for call in newton_schulz.call_args_list]
                     batches = [update.size(0) for update in calls if update.shape[-2:] == (3 * DIM, DIM)]
                     assert batches == [1 if distribute else 2]

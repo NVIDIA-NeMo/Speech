@@ -382,6 +382,9 @@ class MagpieInferenceRunner(BaseInferenceRunner):
         - Short text (below threshold): processed as single chunk
         - Long text (above threshold): split into sentence chunks
 
+        Audio context duration is sampled within the configured bounds, capped by the available audio.
+        Clips shorter than the minimum are repeated to reach it. Equal bounds fix the duration.
+
         Args:
             dataset_meta: Dataset metadata dictionary with 'manifest_path' and 'audio_dir'.
             context_duration_min: Minimum context duration (uses model default if None).
@@ -393,9 +396,6 @@ class MagpieInferenceRunner(BaseInferenceRunner):
         context_duration_min, context_duration_max = self._get_context_durations(
             context_duration_min, context_duration_max
         )
-        # Preserve five-second contexts for existing encoder-decoder evaluations.
-        if context_duration_min < 5.0 < context_duration_max:
-            context_duration_min = context_duration_max = 5.0
         self._read_and_cache_manifest(dataset_meta)
 
         # Always use unified dataset (handles both short and long texts automatically)

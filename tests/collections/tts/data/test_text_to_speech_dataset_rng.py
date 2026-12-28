@@ -156,10 +156,11 @@ def test_deterministic_context_batch_across_seeds(tmp_path, source):
         torch.testing.assert_close(batch[field], expected, rtol=0, atol=0)
 
 
-def test_magpie_inference_retains_five_second_context(tmp_path):
+@pytest.mark.parametrize("minimum,maximum", [(3.0, 10.0), (5.0, 5.0)])
+def test_magpie_inference_honors_context_duration_range(tmp_path, minimum, maximum):
     meta, _, _ = _context_manifest(tmp_path, cached=False, units_per_second=SAMPLE_RATE)
     model = SimpleNamespace(
-        cfg={"context_duration_min": 3.0, "context_duration_max": 10.0},
+        cfg={"context_duration_min": minimum, "context_duration_max": maximum},
         output_sample_rate=SAMPLE_RATE,
         codec_model_samples_per_frame=CODEC_MODEL_SAMPLES_PER_FRAME,
         eos_id=1,
@@ -167,13 +168,22 @@ def test_magpie_inference_retains_five_second_context(tmp_path):
         use_text_conditioning_encoder=False,
         text_conditioning_tokenizer_name="english_phoneme",
         pad_context_text_to_max_duration=False,
-        model_type="multi_encoder",
+        model_type="multi_encoder_context_tts",
         tokenizer=_g2p_tokenizer(),
     )
     dataset = MagpieInferenceRunner(model, MagpieInferenceConfig()).create_dataset(meta)
 
-    assert dataset[0]["context_audio_len"] == 5 * SAMPLE_RATE
-    assert dataset[1]["context_audio_len"] == 5 * SAMPLE_RATE
+    dataset.enable_checkpointed_rng()
+    long_context_lengths = set()
+    for seed in (0, 1234):
+        dataset.rng.seed(seed)
+        length = dataset[0]["context_audio_len"]
+        assert minimum * SAMPLE_RATE <= length <= maximum * SAMPLE_RATE
+        long_context_lengths.add(length)
+        assert dataset[1]["context_audio_len"] == minimum * SAMPLE_RATE
+
+    if minimum < maximum:
+        assert len(long_context_lengths) > 1
 
 
 def _context_manifest(tmp_path, cached, units_per_second):

@@ -44,9 +44,11 @@ from nemo.collections.tts.modules.magpietts_inference.evaluation import (
 )
 from nemo.collections.tts.modules.magpietts_inference.utils import (
     EXPERIMENT_METRICS_CSV_HEADER,
+    ModelLoadConfig,
     _group_multiturn_filewise_metrics_by_sample,
     _write_grouped_multiturn_filewise_metrics_csv,
     append_metrics_to_csv,
+    load_magpie_model,
     write_csv_header_if_needed,
 )
 from nemo.collections.tts.parts.utils.tts_dataset_utils import DefaultTextProcessor
@@ -71,6 +73,18 @@ EMPHASIS_REFERENCE = (
 class TestMagpieTTSInferenceCLI:
     """Tests for MagpieTTS inference command-line interface options."""
 
+    @pytest.fixture(scope="class")
+    def loaded_magpie_model(self):
+        """Initialize the real checkpoint once for both metric-flag CLI invocations."""
+        config = ModelLoadConfig(
+            codecmodel_path="/home/TestData/tts/AudioCodec_21Hz_no_eliz_without_wavlm_disc.nemo",
+            hparams_file="/home/TestData/tts/2506_ZeroShot/lrhm_short_yt_prioralways_alignement_0.002_priorscale_0.1.yaml",
+            checkpoint_file="/home/TestData/tts/2506_ZeroShot/dpo-T5TTS--val_loss=0.4513-epoch=3.ckpt",
+            legacy_codebooks=True,
+            legacy_text_conditioning=True,
+        )
+        return config, load_magpie_model(config)
+
     @pytest.mark.run_only_on('GPU')
     @pytest.mark.parametrize(
         "disable_flag,metric_key",
@@ -82,32 +96,37 @@ class TestMagpieTTSInferenceCLI:
         # Test names
         ids=["disable_fcd", "disable_utmosv2"],
     )
-    def test_disable_metric_produces_nan(self, tmp_path, disable_flag, metric_key):
+    def test_disable_metric_produces_nan(self, tmp_path, monkeypatch, loaded_magpie_model, disable_flag, metric_key):
         """
         Test that disabling a metric via CLI flag:
         1. Does not cause the script to crash
         2. Produces NaN for the corresponding metric
         """
 
-        # Test data paths in CI environment
-        codec_model_path = "/home/TestData/tts/AudioCodec_21Hz_no_eliz_without_wavlm_disc.nemo"
-        hparams_file = (
-            "/home/TestData/tts/2506_ZeroShot/lrhm_short_yt_prioralways_alignement_0.002_priorscale_0.1.yaml"
-        )
-        checkpoint_file = "/home/TestData/tts/2506_ZeroShot/dpo-T5TTS--val_loss=0.4513-epoch=3.ckpt"
+        model_config, loaded_model = loaded_magpie_model
+        load_requests = []
+
+        def reuse_loaded_model(config):
+            # Only identical initialization is shared; CLI parsing and evaluation run for each flag.
+            assert config == model_config
+            load_requests.append(config)
+            return loaded_model
+
+        # The real runner resets decoder KV caches and inference parameters for every batch.
+        monkeypatch.setattr(f"{EXAMPLE_MODULE}.load_magpie_model", reuse_loaded_model)
         datasets_json_path = "examples/tts/evalset_config.json"
 
         # Build command-line arguments
         args = [
-            "--codecmodel_path", codec_model_path,
+            "--codecmodel_path", model_config.codecmodel_path,
             "--datasets_json_path", datasets_json_path,
             "--datasets", "an4_val_tiny_ci",
             "--out_dir", str(tmp_path),
             "--batch_size", "4",
             "--num_repeats", "1",
             "--temperature", "0.6",
-            "--hparams_files", hparams_file,
-            "--checkpoint_files", checkpoint_file,
+            "--hparams_files", model_config.hparams_file,
+            "--checkpoint_files", model_config.checkpoint_file,
             "--legacy_codebooks",
             "--legacy_text_conditioning",
             "--apply_attention_prior",
@@ -117,6 +136,7 @@ class TestMagpieTTSInferenceCLI:
 
         # Run the main function directly with arguments
         magpietts_inference_main(args)
+        assert load_requests == [model_config]
 
         # Look for the metrics file
         metrics_file = os.path.join(tmp_path, "all_experiment_metrics_with_ci.csv")

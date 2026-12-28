@@ -284,7 +284,6 @@ class ClampActivation(nn.Module):
         return torch.clamp(input, min=self.min_value, max=self.max_value)
 
 
-@torch.jit.script
 def snake(x: torch.Tensor, alpha: torch.Tensor, eps: float = 1e-9) -> torch.Tensor:
     """
     equation for snake activation function: x + (alpha + eps)^-1 * sin(alpha * x)^2

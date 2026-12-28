@@ -24,7 +24,8 @@ def test_transformer_onnx_subsampling(tmp_path, subsampling):
 
 
 def _check_export(tmp_path, position="rope", mask="full", subsampling="feature_stacking"):
-    pytest.importorskip("onnx")
+    onnx = pytest.importorskip("onnx")
+    pytest.importorskip("onnxscript")
     ort = pytest.importorskip("onnxruntime")
     torch.manual_seed(42)
     model = TransformerEncoder(
@@ -57,7 +58,9 @@ def _check_export(tmp_path, position="rope", mask="full", subsampling="feature_s
     path = tmp_path / "encoder.onnx"
     with torch.no_grad():
         expected = model(*example)
-        model.export(str(path), input_example=example, onnx_opset_version=17)
+        model.export(str(path), input_example=example, onnx_opset_version=18)
+        imports = onnx.load(path, load_external_data=False).opset_import
+        assert {op.domain: op.version for op in imports}[""] == 18
         # Export must not leave the regular forward using the export implementation.
         actual = model(*example)
         torch.testing.assert_close(actual[0], expected[0], rtol=0, atol=0)

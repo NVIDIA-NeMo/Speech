@@ -535,6 +535,15 @@ Two opt-in options apply to ``TransformerEncoder`` and ``StreamingTransformerEnc
       ff_activation: swiglu
       ff_expansion: 2.7
 
+Set ``packed_flash_attention_3: true`` to use FlashAttention 3 for bidirectional
+BF16 packed attention with 128-dimensional heads on Hopper.
+Install a `FlashAttention 3 build <https://github.com/Dao-AILab/flash-attention#flashattention-3-beta>`_
+with variable-length backward support for the running PyTorch and CUDA versions.
+Eligible packed inputs require this package when the option is enabled.
+Other inputs and deterministic execution use the standard attention selection.
+For a Transformer ASR encoder loaded through a ParallelExpertEncoder bundle,
+set ``model.pe_encoder_overrides.asr_packed_flash_attention_3: true`` in the SALM recipe.
+
 
 Streaming Transformer
 ~~~~~~~~~~~~~~~~~~~~~
@@ -1061,6 +1070,33 @@ weights 0.1 and 0.3, specify:
 Note that the final-layer CTC loss weight is automatically computed to normalize
 all weight to 1 (0.6 in the example above).
 
+InterCTC also works when the Conformer encoder runs without padding, through ``forward_sequence_packed``.
+The models' own ``training_step`` runs the padded encoder; a step that runs the packed encoder looks like this,
+with ``features`` and ``feature_lengths`` from the preprocessor:
+
+.. code-block:: python
+
+    from nemo.core.classes.mixins import AccessMixin
+
+    # the encoder captures intermediate layers only while the access is enabled, as training_step enables it
+    AccessMixin.set_access_enabled(access_enabled=True, guid=model.model_guid)
+    encoded = model.encoder.forward_sequence_packed(features, feature_lengths)
+    log_probs = model.decoder.forward_packed(encoded)
+    loss = model.loss.forward_packed(log_probs=log_probs, targets=transcript, target_lengths=transcript_len)
+    loss, metrics = model.add_interctc_losses(loss, transcript, transcript_len, compute_wer=False)
+    AccessMixin.reset_registry(model)
+
+Requirements and limits of the packed form:
+
+* The CTC decoder and the loss need a ``forward_packed`` method. ``ConvASRDecoder`` and ``CTCLoss`` have one;
+  ``TransformerCTCDecoder`` has one for the Conv-only head without upsampling and raises otherwise.
+* ``compute_wer=True`` needs the ``greedy`` or ``greedy_batch`` decoding strategy
+  without preserved alignments, confidences or a fusion model (n-gram LM, boosting tree);
+  those options and the beam search strategies raise ``NotImplementedError``.
+* An enabled adapter on the CTC decoder whose strategy has ``l2_lambda`` above zero
+  raises ``NotImplementedError`` in training mode;
+  a frozen adapter, or the ``compute_adapter_loss`` access setting turned off, computes no such loss and runs.
+
 
 Stochastic Depth Config
 -----------------------
@@ -1135,6 +1171,68 @@ A factor of 6 reads:
 The output lengths follow the stages one by one,
 batch chunking (``subsampling_conv_chunking_factor``) applies as for the stride-2 form,
 and the module exports to ONNX.
+
+Channels-Last Packed Subsampling
+--------------------------------
+
+``ConvSubsampling.forward_packed``, the subsampling of the sequence-packed Conformer, runs its convolutions channels-last,
+which is faster on a GPU under ``torch.compile``.
+Without ``torch.compile`` it can be slower, on a CPU and on a GPU for some stacks.
+A layer with a forward or backward hook, its own or a global module hook, is called as it is, so that the hooks run,
+and ``packed_channels_last: false`` calls all layers as they are.
+It is set in the encoder's ``pre_encode`` section, which holds the whole subsampling block:
+
+.. code-block:: yaml
+
+   model:
+      # ...
+      encoder:
+        # ...
+        pre_encode:
+          _target_: nemo.collections.asr.parts.submodules.subsampling.ConvSubsampling
+          _partial_: true
+          # ...
+          packed_channels_last: false
+
+The padded ``forward`` is not affected.
+In float32 with TF32 allowed in cuDNN, the PyTorch default,
+the channels-last convolutions round differently from the padded ``forward``;
+with ``torch.backends.cudnn.allow_tf32`` off the two agree to float32 rounding.
+
+
+Fused Attention Projections in the Transformer Decoder
+------------------------------------------------------
+
+``MultiHeadAttention`` of the Transformer decoder can hold its projections as one weight matrix:
+``fused_qkv`` holds query, key and value as ``qkv_net``, for self-attention,
+and ``fused_kv`` holds key and value as ``kv_net`` next to ``query_net``, for cross-attention.
+Only the parameter layout changes, not the function.
+An optimizer that treats a weight matrix as a whole, such as Muon, then updates the fused matrix as one,
+and an initializer that depends on the shape, such as Xavier, sees the fused shape.
+Both options are off by default:
+
+.. code-block:: yaml
+
+   model:
+      # ...
+      transf_decoder:
+        # ...
+        config_dict:
+          # ...
+          self_attn:
+            _target_: nemo.collections.asr.modules.transformer.transformer_modules.MultiHeadAttention
+            _partial_: true
+            fused_qkv: true
+          cross_attn:
+            _target_: nemo.collections.asr.modules.transformer.transformer_modules.MultiHeadAttention
+            _partial_: true
+            fused_kv: true
+
+Model weights load across layouts.
+A state dict that holds only some parts of a fused projection, for example after an ``exclude`` filter
+of ``init_from_ptl_ckpt``, or two layouts at once, is refused, also by a non-strict load.
+To resume training with optimizer state, keep the original layout:
+the optimizer state follows the shapes of the parameters and is not converted.
 
 
 .. _Hybrid-Transducer-CTC-Prompt_model__Config:

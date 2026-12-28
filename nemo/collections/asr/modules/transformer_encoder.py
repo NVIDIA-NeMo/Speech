@@ -105,6 +105,7 @@ class TransformerEncoderConfig:
             is :class:`GatedPositionWiseFF` with its gated, bias-free SwiGLU defaults (Shazeer 2020). It
             has three matrices instead of two, so ``ff_expansion=2.7`` keeps the parameter count of
             ``"gelu"`` at ``ff_expansion=4.0``.
+        packed_flash_attention_3: Prefer FlashAttention 3 for supported packed attention on Hopper.
     """
 
     feat_in: int = 128
@@ -124,6 +125,7 @@ class TransformerEncoderConfig:
     rope_base: float = 10000.0
     rotary_fraction: float = 1.0
     ff_activation: str = "gelu"
+    packed_flash_attention_3: bool = False
 
 
 def _make_padding_mod(lengths):
@@ -291,6 +293,7 @@ class MultiHeadAttention(nn.Module):
         self._flash_attention_varlen_static_eligible = (
             not self._uses_rel_pos and self.head_dim <= 256 and self.head_dim % 8 == 0
         )
+        self._prefer_packed_flash_attention_3 = cfg.packed_flash_attention_3 and self.head_dim == 128
         if self.self_attention_model not in _SUPPORTED_SELF_ATTENTION_MODELS:
             raise ValueError(
                 f"self_attention_model='{self.self_attention_model}' is not supported. "
@@ -410,8 +413,9 @@ class MultiHeadAttention(nn.Module):
         B, T, _ = x.shape
         H, D = self.n_heads, self.head_dim
 
-        qkv = self.w_qkv(x).view(B, T, 3, H, D).permute(2, 0, 3, 1, 4)
-        q, k, v = qkv.unbind(0)
+        # Transform Q/K as (B, T, H, D): torch < 2.15 compiles a transformed (B, H, T, D) query
+        # wrongly below 128 frames (https://github.com/pytorch/pytorch/pull/198543).
+        q, k, v = self.w_qkv(x).view(B, T, 3, H, D).unbind(2)
 
         if self.qk_norm:
             q = self.q_norm(q).to(v.dtype)
@@ -419,8 +423,10 @@ class MultiHeadAttention(nn.Module):
 
         if self._uses_rope:
             # RoPE rotates Q/K in place; it is orthogonal to FlexAttention's score_mod.
-            q, k = self.rope(q, k)
+            positions = torch.arange(T, device=x.device)
+            q, k = _transformer_utils._apply_packed_rope(self.rope, q, k, positions)
 
+        q, k, v = (t.transpose(1, 2) for t in (q, k, v))
         score_mod = None
         if self._uses_rel_pos:
             score_mod, q = self._build_rel_pos_score_mod(q, pos_emb, for_export=attn_mask is not None)
@@ -694,7 +700,9 @@ class MultiHeadAttention(nn.Module):
     ):
         """Dispatch packed Q/K/V to the fastest compatible attention backend."""
         flash_attention = _transformer_utils._select_flash_attention_varlen(
-            q, static_eligible=self._flash_attention_varlen_static_eligible
+            q,
+            static_eligible=self._flash_attention_varlen_static_eligible,
+            prefer_fa3=self._prefer_packed_flash_attention_3 and not causal,
         )
         if flash_attention is not None:
             out = flash_attention(
@@ -899,6 +907,8 @@ class TransformerEncoder(nn.Module, Exportable):
             largely a no-op for activation magnitudes. Only meaningful when ``pre_block_norm=False``
             or when matching pretrained checkpoints that expect this scaling.
         attn_mode: Attention pattern — ``"full"`` (bidirectional) or ``"causal"``.
+        packed_flash_attention_3: Prefer FlashAttention 3 for bidirectional BF16 packed attention
+            with 128-dimensional heads on Hopper. Requires a compatible FlashAttention 3 build.
         sync_max_audio_length: When true, sync positional encoding allocation length across distributed ranks.
         causal_tail_len: Length of the transient causal tail in encoder frames after subsampling.
             With ``attn_mode="full"``, zero preserves full bidirectional attention. A positive value
@@ -943,10 +953,13 @@ class TransformerEncoder(nn.Module, Exportable):
         final_norm: bool = True,
         ff_activation: str = "gelu",
         subsampling_conv_channels: int = 256,
+        packed_flash_attention_3: bool = False,
     ):
         super().__init__()
         if d_model % n_heads != 0:
             raise ValueError(f"d_model ({d_model}) must be divisible by n_heads ({n_heads}).")
+        if not isinstance(packed_flash_attention_3, bool):
+            raise TypeError("packed_flash_attention_3 must be a bool.")
         if attn_mode not in _SUPPORTED_ATTENTION_MODES:
             raise ValueError(
                 f"attn_mode='{attn_mode}' is not yet supported. Supported modes: {_SUPPORTED_ATTENTION_MODES}."
@@ -992,6 +1005,7 @@ class TransformerEncoder(nn.Module, Exportable):
             self_attention_model=self_attention_model,
             rope_base=rope_base,
             rotary_fraction=rotary_fraction,
+            packed_flash_attention_3=packed_flash_attention_3,
         )
         self.d_model = d_model
         self.n_heads = n_heads
@@ -1002,6 +1016,7 @@ class TransformerEncoder(nn.Module, Exportable):
         self.sync_max_audio_length = sync_max_audio_length
         self.self_attention_model = self_attention_model
         self.attn_mode = attn_mode
+        self.packed_flash_attention_3 = packed_flash_attention_3
         self.causal_tail_len = causal_tail_len
         self.causal_tail_block_size = causal_tail_block_size
 
@@ -1113,7 +1128,7 @@ class TransformerEncoder(nn.Module, Exportable):
         # Grow the positional cache locally for the example call.
         # update_max_seq_length would all_reduce,
         # and export often runs on rank 0 only, so the collective would wait for ranks that never join.
-        if not torch.jit.is_tracing() and not torch.onnx.is_in_onnx_export():
+        if not torch.onnx.is_in_onnx_export():
             if audio_signal.size(2) > self.max_audio_length:
                 self.set_max_audio_length(audio_signal.size(2))
         return self.forward_internal(audio_signal, length, for_export=True)
@@ -1345,6 +1360,9 @@ class TransformerEncoder(nn.Module, Exportable):
             and _transformer_utils._can_use_flash_attention_varlen_layout(
                 x,
                 self.d_model // self.n_heads,
+                prefer_fa3=(
+                    self.packed_flash_attention_3 and self.d_model // self.n_heads == 128 and self.attn_mode == "full"
+                ),
             )
         )
         sequence_offsets = None if fast_path else tuple(packed.cu_seqlens.tolist())

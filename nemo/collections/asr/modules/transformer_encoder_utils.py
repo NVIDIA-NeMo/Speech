@@ -27,11 +27,20 @@ from nemo.utils.dependency import is_module_available
 
 _HAVE_TRITON = is_module_available("triton")
 
-# known at load, so that the cached lookup below, which Dynamo traces, imports the package only where it exists
-if "flash_attn" in sys.modules:
-    _EXTERNAL_FLASH_ATTN_INSTALLED = sys.modules["flash_attn"] is not None
-else:
-    _EXTERNAL_FLASH_ATTN_INSTALLED = find_spec("flash_attn") is not None
+
+def _flash_package_available(name: str) -> bool:
+    # Probe outside the compiled forward. Import the extension only at dispatch.
+    if name in sys.modules:
+        return sys.modules[name] is not None
+    return find_spec(name) is not None
+
+
+_EXTERNAL_FLASH_ATTN_INSTALLED = _flash_package_available("flash_attn")
+# The Hopper extension can expose a namespace containing only its compiled
+# module. Its Python interface is also available as a top-level module.
+_FLASH_ATTN_3_PACKAGE = next(
+    (name for name in ("flash_attn_interface", "flash_attn_3") if _flash_package_available(name)), None
+)
 
 
 def _get_flex_attention(x):
@@ -168,10 +177,12 @@ def _packed_math_attention_reference(q, k, v, *, causal, score_mod):
     return torch.matmul(torch.softmax(scores, dim=-1).to(v.dtype), v)
 
 
-def _select_flash_attention_varlen(x, *, static_eligible):
+def _select_flash_attention_varlen(x, *, static_eligible, prefer_fa3: bool = False):
     """Return the varlen provider after cheap per-input checks and cached device probing."""
     if not static_eligible or not x.is_cuda or x.dtype not in (torch.float16, torch.bfloat16) or x.shape[0] == 0:
         return None
+    if prefer_fa3 and not torch.are_deterministic_algorithms_enabled():
+        return _get_flash_attention_varlen_for_device(x.device, prefer_fa3=True)
     return _get_flash_attention_varlen_for_device(x.device)
 
 
@@ -181,17 +192,22 @@ def _can_use_flash_attention_varlen(q):
     return _select_flash_attention_varlen(q, static_eligible=static_eligible) is not None
 
 
-def _can_use_flash_attention_varlen_layout(x, head_dim):
+def _can_use_flash_attention_varlen_layout(x, head_dim, *, prefer_fa3: bool = False):
     """Return whether a packed layout can use variable-length FlashAttention."""
     static_eligible = head_dim <= 256 and head_dim % 8 == 0
-    return _select_flash_attention_varlen(x, static_eligible=static_eligible) is not None
+    return _select_flash_attention_varlen(x, static_eligible=static_eligible, prefer_fa3=prefer_fa3) is not None
 
 
 @lru_cache(maxsize=None)
-def _get_flash_attention_varlen_for_device(device):
+def _get_flash_attention_varlen_for_device(device, *, prefer_fa3: bool = False):
     """Resolve and cache a variable-length FlashAttention provider for one CUDA device."""
-    if torch.version.cuda is None or torch.cuda.get_device_capability(device)[0] < 8:
+    if torch.version.cuda is None:
         return None
+    major, minor = torch.cuda.get_device_capability(device)
+    if major < 8:
+        return None
+    if prefer_fa3 and (major, minor) == (9, 0):
+        return _get_flash_attention_3_varlen()
     return _get_flash_attention_varlen()
 
 
@@ -240,6 +256,44 @@ def _get_flash_attention_varlen():
 
     torch_flash_attention_varlen._sequence_packed_provider = "aten"
     return torch_flash_attention_varlen
+
+
+@lru_cache(maxsize=1)
+def _get_flash_attention_3_varlen() -> Callable:
+    """Adapt the optional Hopper provider to the shared varlen interface."""
+    try:
+        if _FLASH_ATTN_3_PACKAGE == "flash_attn_3":
+            from flash_attn_3 import flash_attn_interface
+        elif _FLASH_ATTN_3_PACKAGE == "flash_attn_interface":
+            import flash_attn_interface
+        else:
+            raise ImportError("FlashAttention 3 package not found")
+        varlen = flash_attn_interface.flash_attn_varlen_func
+    except (AttributeError, ImportError, OSError) as error:
+        raise ImportError(
+            "packed_flash_attention_3 requires a compatible Hopper build of FlashAttention 3 "
+            "with variable-length forward and backward support."
+        ) from error
+
+    def flash_attention_3_varlen(
+        q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, *, dropout_p, softmax_scale, causal
+    ):
+        if dropout_p != 0.0:
+            raise ValueError("FlashAttention 3 does not support attention dropout.")
+        return varlen(
+            q,
+            k,
+            v,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            max_seqlen_q,
+            max_seqlen_k,
+            softmax_scale=softmax_scale,
+            causal=causal,
+        )
+
+    flash_attention_3_varlen._sequence_packed_provider = "fa3"
+    return flash_attention_3_varlen
 
 
 def _forward_sequence_packed_layer(layer, x, **kwargs):

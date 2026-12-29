@@ -524,8 +524,8 @@ def write_manifest(output_path: Union[Path, str], target_manifest: List[dict], e
     """
     with open(output_path, "w", encoding="utf-8") as outfile:
         for tgt in target_manifest:
-            json.dump(tgt, outfile, ensure_ascii=ensure_ascii)
-            outfile.write('\n')
+            # json.dumps uses the C encoder; json.dump does not.
+            outfile.write(json.dumps(tgt, ensure_ascii=ensure_ascii) + '\n')
 
 
 def write_ctm(output_path: str, target_ctm: Dict[str, dict]):

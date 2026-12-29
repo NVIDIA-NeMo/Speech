@@ -23,6 +23,7 @@ import pytest
 import torch
 import torch._dynamo
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from nemo.collections.asr.modules import transformer_encoder_utils as transformer_encoder_utils_module
 from nemo.collections.asr.modules.transformer_encoder import (
@@ -822,6 +823,94 @@ def test_sequence_packed_supports_activation_checkpoint_wrapped_layers():
     assert inputs.grad is not None
     assert encoder.layers[0]._checkpoint_wrapped_module.attn.w_qkv.weight.grad is not None
     assert set(encoder.state_dict()) == state_keys
+
+
+@pytest.mark.parametrize("ff_activation", ["gelu", "swiglu"])
+@pytest.mark.parametrize("bounded", [False, True])
+def test_retained_output_dropout_mask_matches_checkpointed_block_cpu(ff_activation, bounded):
+    _check_retained_output_dropout_mask("cpu", torch.float32, ff_activation, bounded)
+
+
+@requires_cuda_varlen_flash_attention
+@pytest.mark.gpu
+@pytest.mark.parametrize("ff_activation", ["gelu", "swiglu"])
+@pytest.mark.parametrize("bounded", [False, True])
+def test_retained_output_dropout_mask_matches_checkpointed_block_cuda(ff_activation, bounded):
+    pytest.importorskip("triton")
+    _check_retained_output_dropout_mask("cuda", torch.bfloat16, ff_activation, bounded)
+
+
+def _check_retained_output_dropout_mask(device, dtype, ff_activation, bounded):
+    config = dict(
+        feat_in=8,
+        d_model=32,
+        n_heads=2,
+        n_layers=2,
+        subsampling_factor=1,
+        drop_rate=0.2,
+        self_attention_model="no_pos",
+        sync_max_audio_length=False,
+        ff_activation=ff_activation,
+    )
+    reference = TransformerEncoder(**config).to(device=device, dtype=dtype).train()
+    candidate = TransformerEncoder(**config, retain_packed_output_dropout_mask=True).to(device=device, dtype=dtype)
+    candidate.load_state_dict(reference.state_dict(), strict=True)
+    candidate.train()
+    for encoder in (reference, candidate):
+        encoder.layers = torch.nn.ModuleList([checkpoint_wrapper(layer) for layer in encoder.layers])
+
+    valid_rows = 17
+    packed_rows = 20 if bounded else valid_rows
+    shape = (packed_rows, 32) if bounded else (2, 12, 32)
+    signal = torch.randn(shape, device=device, dtype=dtype)
+    lengths = torch.tensor([12, 5, 0] if bounded else [12, 5], device=device)
+    cotangent = torch.randn(valid_rows, 32, device=device, dtype=dtype)
+    steps = []
+    for encoder in (reference, candidate):
+        source = signal.detach().clone().requires_grad_()
+        encoder_input = source
+        if bounded:
+            offsets = torch.tensor([0, 12, 17, 17], device=device, dtype=torch.int32)
+            encoder_input = PackedEncoderActivations(source, lengths, offsets, max_seqlen=12, bounded=True)
+        torch.manual_seed(7)
+        output = encoder.forward_sequence_packed(encoder_input, lengths, bypass_pre_encode=True)
+        assert output.bounded is bounded and output.data.shape == (packed_rows, 32)
+        valid_output = output.data[:valid_rows]
+        if ff_activation == "gelu":
+            with _CountOutputProjections(packed_rows) as replay:
+                valid_output.backward(cotangent)
+            expected_projections = 0 if device == "cuda" and encoder is candidate else reference.n_layers
+            assert replay.count == expected_projections
+        else:
+            valid_output.backward(cotangent)
+        if bounded:
+            assert torch.count_nonzero(source.grad[valid_rows:]) == 0
+        steps.append((valid_output, source.grad, torch.rand(4, device=device)))
+
+    for actual, expected in zip(steps[1], steps[0], strict=True):
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    for (actual_name, actual), (expected_name, expected) in zip(
+        candidate.named_parameters(), reference.named_parameters(), strict=True
+    ):
+        assert actual_name == expected_name
+        torch.testing.assert_close(actual.grad, expected.grad, atol=0, rtol=0)
+    assert candidate.state_dict().keys() == reference.state_dict().keys()
+
+
+class _CountOutputProjections(TorchDispatchMode):
+    def __init__(self, packed_rows):
+        super().__init__()
+        self.packed_rows = packed_rows
+        self.count = 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if (
+            func is torch.ops.aten.addmm.default
+            and args[1].shape == (self.packed_rows, 128)
+            and args[2].shape == (128, 32)
+        ):
+            self.count += 1
+        return func(*args, **(kwargs or {}))
 
 
 @requires_cuda_varlen_flash_attention

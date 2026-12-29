@@ -439,6 +439,25 @@ class TestPackedDepthwiseConvKernel:
             call(x, weight, bias, starts[:1], lengths, pad_left=1)
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("width,pad_left", [(5, 2), (4, 3), (8, 3), (32, 15)])
+@pytest.mark.parametrize("has_bias", [True, False])
+def test_batched_dense_reference_matches_utterance_outputs_and_gradients(width: int, pad_left: int, has_bias: bool):
+    """Batching the reference keeps padding boundaries and all convolution gradients unchanged."""
+    torch.manual_seed(2)
+    lengths = [7, 0, 1, 13, 3]
+    leaves = list(_inputs(lengths, 6, width, has_bias=has_bias, dtype=torch.float64, device="cpu"))
+    reference_leaves = [leaf.detach().clone().requires_grad_() if leaf is not None else None for leaf in leaves]
+    d_out = torch.randn_like(leaves[0])
+    actual, gradients = _run(lambda: _batched_dense_reference(*leaves, lengths, pad_left), leaves, d_out)
+    expected, expected_gradients = _run(
+        lambda: _dense_reference(*reference_leaves, lengths, pad_left), reference_leaves, d_out
+    )
+    torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
+    for gradient, expected_gradient in zip(gradients, expected_gradients, strict=True):
+        torch.testing.assert_close(gradient, expected_gradient, rtol=1e-12, atol=1e-12)
+
+
 def _batched_dense_reference(
     x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None, lengths: list[int], pad_left: int
 ) -> torch.Tensor:

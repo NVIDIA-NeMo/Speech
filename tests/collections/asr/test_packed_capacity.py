@@ -916,13 +916,10 @@ def _check_transformer_bounded_equals_dynamic(consumers, position, attention, pr
 
 
 @pytest.mark.gpu
+@pytest.mark.usefixtures("fast_triton_tiles")
 @pytest.mark.skipif(not (torch.cuda.is_available() and TRITON_AVAILABLE), reason="requires CUDA and Triton")
 class TestPackedCapacityModeCuda:
     """Bounded against dynamic on CUDA, where the Triton kernels run."""
-
-    @pytest.fixture(autouse=True)
-    def _single_stage_rel_pos_tiles(self, monkeypatch):
-        _use_single_stage_rel_pos_tiles(monkeypatch)
 
     @pytest.mark.parametrize("case", list(CASES))
     def test_bounded_equals_dynamic(self, case):
@@ -1134,15 +1131,12 @@ class _CapacityStep(torch.nn.Module):
 
 
 @pytest.mark.gpu
+@pytest.mark.usefixtures("fast_triton_tiles")
 @pytest.mark.skipif(not (torch.cuda.is_available() and TRITON_AVAILABLE), reason="requires CUDA and Triton")
 class TestPackedCapacityStepCuda:
     """The step from the waveform buffers to the gradients in a CUDA graph."""
 
     capacity = PackedCapacity(num_utterances=5, samples=32_000, max_samples=16_000)
-
-    @pytest.fixture(autouse=True)
-    def _single_stage_rel_pos_tiles(self, monkeypatch):
-        _use_single_stage_rel_pos_tiles(monkeypatch)
 
     @pytest.mark.parametrize("traced", [False, True])
     @pytest.mark.parametrize("kind", ["conformer", "transformer"])
@@ -1232,17 +1226,6 @@ class TestPackedCapacityStepCuda:
         for actual, wanted in zip(replayed[1:], expected[1:]):
             assert torch.isfinite(actual).all()
             assert float((actual - wanted).abs().max()) <= tolerance * scale
-
-
-def _use_single_stage_rel_pos_tiles(monkeypatch):
-    """Pin single-stage Triton tiles for packed rel_pos attention to cut cold JIT compile time."""
-    if not TRITON_AVAILABLE:
-        return
-    from nemo.collections.asr.parts.triton import rel_pos_attention
-
-    monkeypatch.setattr(rel_pos_attention, "FORWARD_TILES", (rel_pos_attention.FORWARD_TILES[-1],))
-    monkeypatch.setattr(rel_pos_attention, "BACKWARD_TILES", (rel_pos_attention.BACKWARD_TILES[-1],))
-    monkeypatch.setattr(rel_pos_attention, "_tiles_in_use", {})
 
 
 def _fast_inductor_options():

@@ -468,15 +468,8 @@ def _forward(
                 2 * max_seqlen - 1,
                 max_seqlen - 1,
                 max_seqlen,
-                heads,
-                head_dim,
             ),
-            dict(
-                D_PAD=head_dim_block,
-                MASK_D=head_dim < head_dim_block,
-                DROPOUT=dropout_p > 0.0,
-                FP32=q.dtype == torch.float32,
-            ),
+            dict(H=heads, D=head_dim, D_PAD=head_dim_block, DROPOUT=dropout_p > 0.0, FP32=q.dtype == torch.float32),
         )
     return out, lse
 
@@ -506,14 +499,11 @@ def _backward(
         head_dim_block = _head_dim_block(head_dim)
         ladder = BACKWARD_TILES if head_dim_block <= 64 else BACKWARD_TILES_WIDE
         common = dict(
-            D_PAD=head_dim_block,
-            MASK_D=head_dim < head_dim_block,
-            DROPOUT=dropout_p > 0.0,
-            FP32=q.dtype == torch.float32,
+            H=heads, D=head_dim, D_PAD=head_dim_block, DROPOUT=dropout_p > 0.0, FP32=q.dtype == torch.float32
         )
         strides = (q.stride(0), q.stride(1), position_term.stride(0), position_term.stride(1))
         inputs = (q, k, v, position_term, d_out, lse)
-        widths = (2 * max_seqlen - 1, max_seqlen - 1, max_seqlen, heads, head_dim)
+        widths = (2 * max_seqlen - 1, max_seqlen - 1, max_seqlen)
 
         def key(name):
             return (name, q.device.index, q.dtype, head_dim_block)
@@ -589,23 +579,23 @@ def _launch(
 
 
 @triton.jit
-def _load_rows(ptr, rows, h, stride_t, stride_h, offs_d, row_mask, D, MASK_D: tl.constexpr):
+def _load_rows(ptr, rows, h, stride_t, stride_h, offs_d, row_mask, D: tl.constexpr, D_PAD: tl.constexpr):
     """A ``(rows, D_PAD)`` tile of a ``(T_total, H, D)`` tensor at head ``h``, zero outside the rows and past ``D``."""
     ptrs = ptr + rows[:, None] * stride_t + h * stride_h + offs_d[None, :]
-    if MASK_D:
-        mask = row_mask[:, None] & (offs_d < D)[None, :]
-    else:
+    if D_PAD == D:
         mask = row_mask[:, None]
+    else:
+        mask = row_mask[:, None] & (offs_d < D)[None, :]
     return tl.load(ptrs, mask=mask, other=0.0)
 
 
 @triton.jit
-def _store_rows(ptr, rows, h, stride_t, stride_h, offs_d, row_mask, tile, D, MASK_D: tl.constexpr):
+def _store_rows(ptr, rows, h, stride_t, stride_h, offs_d, row_mask, tile, D: tl.constexpr, D_PAD: tl.constexpr):
     ptrs = ptr + rows[:, None] * stride_t + h * stride_h + offs_d[None, :]
-    if MASK_D:
-        mask = row_mask[:, None] & (offs_d < D)[None, :]
-    else:
+    if D_PAD == D:
         mask = row_mask[:, None]
+    else:
+        mask = row_mask[:, None] & (offs_d < D)[None, :]
     tl.store(ptrs, tile, mask=mask)
 
 
@@ -633,7 +623,7 @@ def _keep(dropout_seed, h, q_rows, offs_n, drop_stride, dropout_p):
     return tl.rand(tl.load(dropout_seed) + h * DROPOUT_HEAD_SEED_STRIDE, offsets) >= dropout_p
 
 
-@triton.jit(do_not_specialize=("stride_bt", "stride_bh", "R", "center", "drop_stride", "H", "D"))
+@triton.jit
 def _forward_kernel(
     Q,
     K,
@@ -653,10 +643,9 @@ def _forward_kernel(
     R,
     center,
     drop_stride,
-    H,
-    D,
+    H: tl.constexpr,
+    D: tl.constexpr,
     D_PAD: tl.constexpr,
-    MASK_D: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     DROPOUT: tl.constexpr,
@@ -674,7 +663,7 @@ def _forward_kernel(
     offs_d = tl.arange(0, D_PAD)
     q_rows = seq_start + offs_m
     q_mask = offs_m < seq_len
-    q = _load_rows(Q, q_rows, h, stride_qt, stride_qh, offs_d, q_mask, D, MASK_D)
+    q = _load_rows(Q, q_rows, h, stride_qt, stride_qh, offs_d, q_mask, D, D_PAD)
     m_i = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
     l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
     acc = tl.zeros([BLOCK_M, D_PAD], dtype=tl.float32)
@@ -682,7 +671,7 @@ def _forward_kernel(
         offs_n = start_n + tl.arange(0, BLOCK_N)
         n_mask = offs_n < seq_len
         k_rows = seq_start + offs_n
-        k = _load_rows(K, k_rows, h, stride_qt, stride_qh, offs_d, n_mask, D, MASK_D)
+        k = _load_rows(K, k_rows, h, stride_qt, stride_qh, offs_d, n_mask, D, D_PAD)
         s = _dot(q, tl.trans(k), FP32) * scale
         rel = center + offs_n[None, :] - offs_m[:, None]
         valid = q_mask[:, None] & n_mask[None, :] & (rel >= 0) & (rel < R)
@@ -700,15 +689,15 @@ def _forward_kernel(
             p_use = tl.where(keep, p / (1.0 - dropout_p), 0.0)
         else:
             p_use = p
-        v_tile = _load_rows(V, k_rows, h, stride_qt, stride_qh, offs_d, n_mask, D, MASK_D)
+        v_tile = _load_rows(V, k_rows, h, stride_qt, stride_qh, offs_d, n_mask, D, D_PAD)
         acc += _dot(p_use.to(v_tile.dtype), v_tile, FP32)
         m_i = m_new
     out = acc / l_i[:, None]
-    _store_rows(Out, q_rows, h, stride_qt, stride_qh, offs_d, q_mask, out, D, MASK_D)
+    _store_rows(Out, q_rows, h, stride_qt, stride_qh, offs_d, q_mask, out, D, D_PAD)
     tl.store(Lse + q_rows * H + h, m_i + tl.log(l_i), mask=q_mask)
 
 
-@triton.jit(do_not_specialize=("stride_bt", "stride_bh", "R", "center", "drop_stride", "H", "D"))
+@triton.jit
 def _delta_kernel(
     Q,
     K,
@@ -729,10 +718,9 @@ def _delta_kernel(
     R,
     center,
     drop_stride,
-    H,
-    D,
+    H: tl.constexpr,
+    D: tl.constexpr,
     D_PAD: tl.constexpr,
-    MASK_D: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     DROPOUT: tl.constexpr,
@@ -751,16 +739,16 @@ def _delta_kernel(
     offs_d = tl.arange(0, D_PAD)
     m_mask = offs_m < seq_len
     q_rows = seq_start + offs_m
-    q = _load_rows(Q, q_rows, h, stride_qt, stride_qh, offs_d, m_mask, D, MASK_D)
-    do = _load_rows(DO, q_rows, h, stride_qt, stride_qh, offs_d, m_mask, D, MASK_D)
+    q = _load_rows(Q, q_rows, h, stride_qt, stride_qh, offs_d, m_mask, D, D_PAD)
+    do = _load_rows(DO, q_rows, h, stride_qt, stride_qh, offs_d, m_mask, D, D_PAD)
     lse = tl.load(Lse + q_rows * H + h, mask=m_mask, other=0.0)
     delta = tl.zeros([BLOCK_M], dtype=tl.float32)
     for start_n in range(0, seq_len, BLOCK_N):
         offs_n = start_n + tl.arange(0, BLOCK_N)
         n_mask = offs_n < seq_len
         k_rows = seq_start + offs_n
-        k = _load_rows(K, k_rows, h, stride_qt, stride_qh, offs_d, n_mask, D, MASK_D)
-        v = _load_rows(V, k_rows, h, stride_qt, stride_qh, offs_d, n_mask, D, MASK_D)
+        k = _load_rows(K, k_rows, h, stride_qt, stride_qh, offs_d, n_mask, D, D_PAD)
+        v = _load_rows(V, k_rows, h, stride_qt, stride_qh, offs_d, n_mask, D, D_PAD)
         s = _dot(q, tl.trans(k), FP32) * scale
         dp = _dot(do, tl.trans(v), FP32)
         rel = center + offs_n[None, :] - offs_m[:, None]
@@ -775,7 +763,7 @@ def _delta_kernel(
     tl.store(Delta + q_rows * H + h, delta, mask=m_mask)
 
 
-@triton.jit(do_not_specialize=("stride_bt", "stride_bh", "R", "center", "drop_stride", "H", "D"))
+@triton.jit
 def _dkv_kernel(
     Q,
     K,
@@ -798,10 +786,9 @@ def _dkv_kernel(
     R,
     center,
     drop_stride,
-    H,
-    D,
+    H: tl.constexpr,
+    D: tl.constexpr,
     D_PAD: tl.constexpr,
-    MASK_D: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     DROPOUT: tl.constexpr,
@@ -819,16 +806,16 @@ def _dkv_kernel(
     offs_d = tl.arange(0, D_PAD)
     n_mask = offs_n < seq_len
     k_rows = seq_start + offs_n
-    k = _load_rows(K, k_rows, h, stride_qt, stride_qh, offs_d, n_mask, D, MASK_D)
-    v = _load_rows(V, k_rows, h, stride_qt, stride_qh, offs_d, n_mask, D, MASK_D)
+    k = _load_rows(K, k_rows, h, stride_qt, stride_qh, offs_d, n_mask, D, D_PAD)
+    v = _load_rows(V, k_rows, h, stride_qt, stride_qh, offs_d, n_mask, D, D_PAD)
     dk = tl.zeros([BLOCK_N, D_PAD], dtype=tl.float32)
     dv = tl.zeros([BLOCK_N, D_PAD], dtype=tl.float32)
     for start_m in range(0, seq_len, BLOCK_M):
         offs_m = start_m + tl.arange(0, BLOCK_M)
         m_mask = offs_m < seq_len
         q_rows = seq_start + offs_m
-        q = _load_rows(Q, q_rows, h, stride_qt, stride_qh, offs_d, m_mask, D, MASK_D)
-        do = _load_rows(DO, q_rows, h, stride_qt, stride_qh, offs_d, m_mask, D, MASK_D)
+        q = _load_rows(Q, q_rows, h, stride_qt, stride_qh, offs_d, m_mask, D, D_PAD)
+        do = _load_rows(DO, q_rows, h, stride_qt, stride_qh, offs_d, m_mask, D, D_PAD)
         lse = tl.load(Lse + q_rows * H + h, mask=m_mask, other=0.0)
         delta = tl.load(Delta + q_rows * H + h, mask=m_mask, other=0.0)
         s = _dot(q, tl.trans(k), FP32) * scale
@@ -850,23 +837,11 @@ def _dkv_kernel(
         # the scaled dot (dot(trans(ds), q) * scale) miscompiles on Blackwell in bf16 and fp16 (triton-lang/triton#12757)
         ds = tl.where(valid, p * (dp - delta[:, None]) * scale, 0.0)
         dk += _dot(tl.trans(ds.to(q.dtype)), q, FP32)
-    _store_rows(DK, k_rows, h, stride_qt, stride_qh, offs_d, n_mask, dk, D, MASK_D)
-    _store_rows(DV, k_rows, h, stride_qt, stride_qh, offs_d, n_mask, dv, D, MASK_D)
+    _store_rows(DK, k_rows, h, stride_qt, stride_qh, offs_d, n_mask, dk, D, D_PAD)
+    _store_rows(DV, k_rows, h, stride_qt, stride_qh, offs_d, n_mask, dv, D, D_PAD)
 
 
-@triton.jit(
-    do_not_specialize=(
-        "stride_bt",
-        "stride_bh",
-        "stride_dbt",
-        "stride_dbh",
-        "R",
-        "center",
-        "drop_stride",
-        "H",
-        "D",
-    )
-)
+@triton.jit
 def _dq_kernel(
     Q,
     K,
@@ -891,10 +866,9 @@ def _dq_kernel(
     R,
     center,
     drop_stride,
-    H,
-    D,
+    H: tl.constexpr,
+    D: tl.constexpr,
     D_PAD: tl.constexpr,
-    MASK_D: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     DROPOUT: tl.constexpr,
@@ -912,8 +886,8 @@ def _dq_kernel(
     offs_d = tl.arange(0, D_PAD)
     m_mask = offs_m < seq_len
     q_rows = seq_start + offs_m
-    q = _load_rows(Q, q_rows, h, stride_qt, stride_qh, offs_d, m_mask, D, MASK_D)
-    do = _load_rows(DO, q_rows, h, stride_qt, stride_qh, offs_d, m_mask, D, MASK_D)
+    q = _load_rows(Q, q_rows, h, stride_qt, stride_qh, offs_d, m_mask, D, D_PAD)
+    do = _load_rows(DO, q_rows, h, stride_qt, stride_qh, offs_d, m_mask, D, D_PAD)
     lse = tl.load(Lse + q_rows * H + h, mask=m_mask, other=0.0)
     delta = tl.load(Delta + q_rows * H + h, mask=m_mask, other=0.0)
     dq = tl.zeros([BLOCK_M, D_PAD], dtype=tl.float32)
@@ -921,8 +895,8 @@ def _dq_kernel(
         offs_n = start_n + tl.arange(0, BLOCK_N)
         n_mask = offs_n < seq_len
         k_rows = seq_start + offs_n
-        k = _load_rows(K, k_rows, h, stride_qt, stride_qh, offs_d, n_mask, D, MASK_D)
-        v = _load_rows(V, k_rows, h, stride_qt, stride_qh, offs_d, n_mask, D, MASK_D)
+        k = _load_rows(K, k_rows, h, stride_qt, stride_qh, offs_d, n_mask, D, D_PAD)
+        v = _load_rows(V, k_rows, h, stride_qt, stride_qh, offs_d, n_mask, D, D_PAD)
         s = _dot(q, tl.trans(k), FP32) * scale
         rel = center + offs_n[None, :] - offs_m[:, None]
         valid = m_mask[:, None] & n_mask[None, :] & (rel >= 0) & (rel < R)
@@ -937,4 +911,4 @@ def _dq_kernel(
         dq += _dot((ds * scale).to(k.dtype), k, FP32)
         # the position-term gradient is ds itself, row-owned: every (i, j) of a row has its own entry
         tl.store(DBD + _term_offsets(q_rows, h, rel, stride_dbt, stride_dbh), ds, mask=valid)
-    _store_rows(DQ, q_rows, h, stride_qt, stride_qh, offs_d, m_mask, dq, D, MASK_D)
+    _store_rows(DQ, q_rows, h, stride_qt, stride_qh, offs_d, m_mask, dq, D, D_PAD)

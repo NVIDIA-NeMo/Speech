@@ -29,7 +29,7 @@ requires_kernel = pytest.mark.skipif(
 )
 
 # (kernel size, left padding, channels): an odd kernel, a causal kernel, a few channels, more than one channel block;
-# the production batch test covers 32 taps separately at realistic batch size
+# short kernels only: 32 taps compile for about 40 s, so the production batch test alone runs them
 SHAPES = [(5, 2, 44), (4, 3, 16), (8, 3, 6), (5, 2, 300)]
 LENGTHS = [37, 0, 1, 64, 5, 100, 33]
 
@@ -116,6 +116,7 @@ class TestPackedDepthwiseConvKernel:
         _compare(kernel, reference, dtype=dtype)
 
     @pytest.mark.unit
+    @pytest.mark.production_kernel
     def test_matches_padded_conv1d_at_a_production_batch(self):
         """Many utterances of unequal length over 1,024 channels with 32 taps in bfloat16, about 20,000 frames."""
         torch.manual_seed(1)

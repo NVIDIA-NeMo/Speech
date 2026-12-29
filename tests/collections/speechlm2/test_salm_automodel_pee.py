@@ -290,6 +290,7 @@ def test_salm_automodel_pee_training_step(model, dataset, prompt_formatter, trai
 
 @requires_cuda
 @pytest.mark.gpu
+@pytest.mark.usefixtures("fast_triton_tiles")
 @pytest.mark.skipif(not TRITON_AVAILABLE, reason="the native packed rel_pos path with attention dropout needs Triton")
 @pytest.mark.parametrize("dropout_att", [0.1, 1.0], ids=["partial_dropout", "full_dropout"])
 def test_salm_automodel_pee_packed_training_step_with_attention_dropout(
@@ -298,7 +299,6 @@ def test_salm_automodel_pee_packed_training_step_with_attention_dropout(
     """Packed encoder sequences train through the native packed FastConformer branch with attention dropout,
     at the boundary of the kernel's range as well: ``dropout_att: 1.0``, a valid ``nn.Dropout`` setting,
     drops every attention weight and still completes the loss, the backward and finite ASR gradients."""
-    _use_single_stage_rel_pos_tiles(monkeypatch)
     monkeypatch.setitem(model.cfg, "packed_encoder_sequences", True)
     asr_encoder = model.perception.encoder.asr_encoder
     for layer in asr_encoder.layers:
@@ -635,12 +635,3 @@ def test_pee_timestamp_decode_uses_configured_special_token_policy(dummy_pe_enco
     model.generate_ctc_timestamps(torch.tensor([[11, 12]]), torch.ones(1, 3), torch.tensor([3]), object())
     assert captured['sot_transcripts'] == [expected]
     assert captured['audio_durations'] == [3 / 16000]
-
-
-def _use_single_stage_rel_pos_tiles(monkeypatch):
-    """Pin single-stage Triton tiles for packed rel_pos attention to cut cold JIT compile time."""
-    from nemo.collections.asr.parts.triton import rel_pos_attention
-
-    monkeypatch.setattr(rel_pos_attention, "FORWARD_TILES", (rel_pos_attention.FORWARD_TILES[-1],))
-    monkeypatch.setattr(rel_pos_attention, "BACKWARD_TILES", (rel_pos_attention.BACKWARD_TILES[-1],))
-    monkeypatch.setattr(rel_pos_attention, "_tiles_in_use", {})

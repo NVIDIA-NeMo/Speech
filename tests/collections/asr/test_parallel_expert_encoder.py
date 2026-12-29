@@ -2205,6 +2205,7 @@ def test_packed_diarization_branch_never_pads(monkeypatch, variant):
 
 
 @pytest.mark.gpu
+@pytest.mark.usefixtures("fast_triton_tiles")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("autocast", [False, True], ids=["fp32", "bf16"])
 @pytest.mark.parametrize("variant", ["dropout", "causal"])
@@ -2212,7 +2213,6 @@ def test_packed_diarization_branch_never_pads_on_cuda(monkeypatch, autocast, var
     """Training with attention dropout in float32 and under bfloat16 autocast, and causal attention,
     with an odd head width (no FlashAttention): memory-efficient attention keeps them token-flat."""
     torch.manual_seed(0)
-    _use_single_stage_rel_pos_tiles(monkeypatch)
     options = dict(_HEAD_VARIANTS[variant], heads=8)  # head width 2
     encoder = _dense_head_pe_encoder(**options).cuda()
     encoder.diarization_model.train()
@@ -2393,6 +2393,7 @@ def test_fastconformer_asr_branch_runs_packed_in_training_mode(monkeypatch):
 
 @pytest.mark.unit
 @pytest.mark.run_only_on("GPU")
+@pytest.mark.usefixtures("fast_triton_tiles")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="PEE GPU test requires CUDA")
 def test_fastconformer_asr_branch_with_attention_dropout_in_packed_training(monkeypatch):
     """rel_pos attention over packed sequences keeps its dropout through its Triton kernel;
@@ -2451,11 +2452,11 @@ def test_fastconformer_asr_branch_with_attention_dropout_in_packed_training(monk
 
 @pytest.mark.unit
 @pytest.mark.run_only_on("GPU")
+@pytest.mark.usefixtures("fast_triton_tiles")
 @pytest.mark.skipif(not (torch.cuda.is_available() and TRITON_AVAILABLE), reason="requires CUDA and Triton")
 def test_fastconformer_asr_branch_with_full_attention_dropout_trains_packed(monkeypatch):
     """``dropout_att: 1.0`` is a valid ``nn.Dropout`` setting: the native packed path drops every attention weight
     and the step completes forward and backward, as the padded fallback did before the kernel."""
-    _use_single_stage_rel_pos_tiles(monkeypatch)
     asr_encoder_cfg = toy_asr_encoder_cfg()
     asr_encoder_cfg.n_heads = 2
     asr_encoder_cfg.dropout_att = 1.0
@@ -4162,14 +4163,3 @@ def test_is_pe_nemo_rejects_deeply_nested_config(tmp_path):
         member.size = len(payload)
         archive.addfile(member, io.BytesIO(payload))
     assert ParallelExpertEncoderPT.is_pe_nemo(str(path)) is False
-
-
-def _use_single_stage_rel_pos_tiles(monkeypatch):
-    """Pin single-stage Triton tiles for packed rel_pos attention to cut cold JIT compile time."""
-    if not TRITON_AVAILABLE:
-        return
-    from nemo.collections.asr.parts.triton import rel_pos_attention
-
-    monkeypatch.setattr(rel_pos_attention, "FORWARD_TILES", (rel_pos_attention.FORWARD_TILES[-1],))
-    monkeypatch.setattr(rel_pos_attention, "BACKWARD_TILES", (rel_pos_attention.BACKWARD_TILES[-1],))
-    monkeypatch.setattr(rel_pos_attention, "_tiles_in_use", {})

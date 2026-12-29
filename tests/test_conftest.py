@@ -346,8 +346,14 @@ class TestFastTritonTilesAndGpuSelection:
         assert rel_pos_attention._tiles_in_use is orig_cache
 
     @pytest.mark.unit
-    def test_gpu_selection_schedule_and_override(self, tmp_path):
+    def test_gpu_selection_schedule_override_and_fail_closed(self, tmp_path):
         assert _eval_gpu_selection(tmp_path, {"CI_EVENT_NAME": "schedule"}) == [
+            "-m",
+            "not pleasefixme",
+            "--check-gpu-markers",
+        ]
+        # Scheduled nightly runs always execute the full suite even if RUN_PRODUCTION_KERNEL_TESTS=0.
+        assert _eval_gpu_selection(tmp_path, {"CI_EVENT_NAME": "schedule", "RUN_PRODUCTION_KERNEL_TESTS": "0"}) == [
             "-m",
             "not pleasefixme",
             "--check-gpu-markers",
@@ -355,10 +361,17 @@ class TestFastTritonTilesAndGpuSelection:
         assert _eval_gpu_selection(
             tmp_path, {"CI_EVENT_NAME": "pull_request", "RUN_PRODUCTION_KERNEL_TESTS": "1"}
         ) == ["-m", "gpu and not pleasefixme"]
-        # Non-git directory falls back safely to excluding production_kernel on PRs.
-        assert _eval_gpu_selection(tmp_path, {"CI_EVENT_NAME": "pull_request"}) == [
+        assert _eval_gpu_selection(tmp_path, {"CI_EVENT_NAME": "push", "RUN_PRODUCTION_KERNEL_TESTS": "0"}) == [
             "-m",
             "gpu and not pleasefixme and not production_kernel",
+        ]
+        # Unrecognized override values and non-git directories fail closed and keep production_kernel enabled.
+        assert _eval_gpu_selection(
+            tmp_path, {"CI_EVENT_NAME": "pull_request", "RUN_PRODUCTION_KERNEL_TESTS": "unexpected"}
+        ) == ["-m", "gpu and not pleasefixme"]
+        assert _eval_gpu_selection(tmp_path, {"CI_EVENT_NAME": "pull_request"}) == [
+            "-m",
+            "gpu and not pleasefixme",
         ]
 
     @pytest.mark.unit
@@ -367,11 +380,16 @@ class TestFastTritonTilesAndGpuSelection:
         repo.mkdir()
         _init_git_repo(repo)
 
-        def git(*args):
-            subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True)
+        def git(*args) -> str:
+            return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
 
-        # Regular PR commit touching non-Triton files
-        git("checkout", "-b", "feature")
+        base_sha = git("rev-parse", "HEAD")
+
+        # HEAD == origin/main without an explicit base fails closed (cannot determine push range).
+        assert _eval_gpu_selection(repo, {"CI_EVENT_NAME": "push"}) == ["-m", "gpu and not pleasefixme"]
+
+        # Regular PR / copy-pr-bot mirror branch touching only non-Triton files excludes production_kernel.
+        git("checkout", "-b", "pull-request/123")
         (repo / "README.md").write_text("regular change\n")
         git("commit", "-am", "regular change")
         assert _eval_gpu_selection(repo, {"CI_EVENT_NAME": "pull_request", "GITHUB_BASE_REF": "main"}) == [
@@ -382,13 +400,21 @@ class TestFastTritonTilesAndGpuSelection:
             "-m",
             "gpu and not pleasefixme and not production_kernel",
         ]
-        # Missing remote ref for GITHUB_BASE_REF falls back cleanly
-        assert _eval_gpu_selection(repo, {"CI_EVENT_NAME": "pull_request", "GITHUB_BASE_REF": "missing-base"}) == [
+        assert _eval_gpu_selection(repo, {"CI_EVENT_NAME": "push", "CI_BASE_SHA": base_sha}) == [
             "-m",
             "gpu and not pleasefixme and not production_kernel",
         ]
+        # Missing remote ref for GITHUB_BASE_REF or unreachable CI_BASE_SHA fails closed.
+        assert _eval_gpu_selection(repo, {"CI_EVENT_NAME": "pull_request", "GITHUB_BASE_REF": "missing-base"}) == [
+            "-m",
+            "gpu and not pleasefixme",
+        ]
+        assert _eval_gpu_selection(repo, {"CI_EVENT_NAME": "push", "CI_BASE_SHA": "deadbeef" * 5}) == [
+            "-m",
+            "gpu and not pleasefixme",
+        ]
 
-        # Commit touching a Triton kernel file
+        # Commit touching a Triton kernel file enables production_kernel.
         triton_file = repo / "nemo" / "collections" / "asr" / "parts" / "triton" / "packed_depthwise_conv.py"
         triton_file.parent.mkdir(parents=True)
         triton_file.write_text("# kernel edit\n")
@@ -398,43 +424,89 @@ class TestFastTritonTilesAndGpuSelection:
             "-m",
             "gpu and not pleasefixme",
         ]
-        assert _eval_gpu_selection(repo, {"CI_EVENT_NAME": "pull_request"}) == [
-            "-m",
-            "gpu and not pleasefixme",
-        ]
         assert _eval_gpu_selection(repo, {"CI_EVENT_NAME": "push"}) == [
             "-m",
             "gpu and not pleasefixme",
         ]
+        assert _eval_gpu_selection(repo, {"CI_EVENT_NAME": "push", "CI_BASE_SHA": base_sha}) == [
+            "-m",
+            "gpu and not pleasefixme",
+        ]
 
-        # Subsequent non-Triton commit on the same PR branch: PR diff still sees Triton change, single-commit push does not
-        (repo / "README.md").write_text("followup\n")
-        git("commit", "-am", "followup")
+        # Depth-1 clone of the kernel commit has no reachable base ref -> fails closed and keeps production_kernel.
+        shallow_kernel = tmp_path / "shallow_kernel"
+        subprocess.run(
+            ["git", "clone", "--depth=1", "--branch", "pull-request/123", f"file://{repo}", str(shallow_kernel)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert _eval_gpu_selection(shallow_kernel, {"CI_EVENT_NAME": "push"}) == [
+            "-m",
+            "gpu and not pleasefixme",
+        ]
+        assert _eval_gpu_selection(shallow_kernel, {"CI_EVENT_NAME": "pull_request", "GITHUB_BASE_REF": "main"}) == [
+            "-m",
+            "gpu and not pleasefixme",
+        ]
+
+        # Multi-commit mirror push: kernel commit followed by a docs commit still compares complete PR vs base.
+        (repo / "README.md").write_text("docs followup\n")
+        git("commit", "-am", "docs followup")
         assert _eval_gpu_selection(repo, {"CI_EVENT_NAME": "pull_request", "GITHUB_BASE_REF": "main"}) == [
             "-m",
             "gpu and not pleasefixme",
         ]
         assert _eval_gpu_selection(repo, {"CI_EVENT_NAME": "push"}) == [
             "-m",
-            "gpu and not pleasefixme and not production_kernel",
+            "gpu and not pleasefixme",
+        ]
+        assert _eval_gpu_selection(repo, {"CI_EVENT_NAME": "push", "CI_BASE_SHA": base_sha}) == [
+            "-m",
+            "gpu and not pleasefixme",
         ]
 
-        # Shallow depth-1 clone with no parent commit and no origin/main falls back safely
-        shallow = tmp_path / "shallow"
+        # Depth-1 clone of the trailing docs commit also fails closed (no base comparison available).
+        shallow_docs = tmp_path / "shallow_docs"
         subprocess.run(
-            ["git", "clone", "--depth=1", f"file://{repo}", str(shallow)],
+            ["git", "clone", "--depth=1", "--branch", "pull-request/123", f"file://{repo}", str(shallow_docs)],
             check=True,
             capture_output=True,
             text=True,
         )
-        subprocess.run(["git", "remote", "remove", "origin"], cwd=shallow, check=True, capture_output=True, text=True)
-        assert _eval_gpu_selection(shallow, {"CI_EVENT_NAME": "pull_request"}) == [
+        assert _eval_gpu_selection(shallow_docs, {"CI_EVENT_NAME": "push"}) == [
             "-m",
-            "gpu and not pleasefixme and not production_kernel",
+            "gpu and not pleasefixme",
         ]
-        assert _eval_gpu_selection(shallow, {"CI_EVENT_NAME": "push"}) == [
+        # Even with a disjoint depth-1 origin/main (no merge-base), selector fails closed.
+        subprocess.run(
+            ["git", "fetch", "--depth=1", "origin", "main:refs/remotes/origin/main"],
+            cwd=shallow_docs,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert _eval_gpu_selection(shallow_docs, {"CI_EVENT_NAME": "push"}) == [
             "-m",
-            "gpu and not pleasefixme and not production_kernel",
+            "gpu and not pleasefixme",
+        ]
+        assert _eval_gpu_selection(shallow_docs, {"CI_EVENT_NAME": "pull_request", "GITHUB_BASE_REF": "main"}) == [
+            "-m",
+            "gpu and not pleasefixme",
+        ]
+
+        # Also detects *_triton.py modules outside a /triton/ directory.
+        git("checkout", "-b", "pull-request/124", "main")
+        turbo_triton = repo / "nemo" / "collections" / "asr" / "parts" / "turbo_transducer" / "rnnt_loss_triton.py"
+        turbo_triton.parent.mkdir(parents=True)
+        turbo_triton.write_text("# turbo kernel edit\n")
+        git("add", str(turbo_triton))
+        git("commit", "-m", "edit turbo triton kernel")
+        (repo / "README.md").write_text("docs after turbo edit\n")
+        git("commit", "-am", "docs after turbo edit")
+        assert _eval_gpu_selection(repo, {"CI_EVENT_NAME": "push"}) == [
+            "-m",
+            "gpu and not pleasefixme",
         ]
 
 
@@ -443,7 +515,7 @@ def _eval_gpu_selection(cwd: Path, env: dict[str, str]) -> list[str]:
     run_env = {
         k: v
         for k, v in os.environ.items()
-        if k not in {"CI_EVENT_NAME", "GITHUB_BASE_REF", "RUN_PRODUCTION_KERNEL_TESTS"}
+        if k not in {"CI_EVENT_NAME", "CI_BASE_SHA", "GITHUB_BASE_REF", "RUN_PRODUCTION_KERNEL_TESTS"}
     }
     run_env.update(env)
     script = f'set -euo pipefail; source "{GPU_SELECTION_SCRIPT}"; printf "%s\\0" "${{GPU_TEST_SELECTION[@]}}"'

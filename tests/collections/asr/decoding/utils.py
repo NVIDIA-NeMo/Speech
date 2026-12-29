@@ -13,14 +13,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
 import copy
+import math
 from contextlib import contextmanager
 from pathlib import Path
+from typing import TYPE_CHECKING
 
+import numpy as np
 import soundfile as sf
 import torch
 
-from nemo.collections.asr.models import ASRModel
+if TYPE_CHECKING:
+    from nemo.collections.asr.models import ASRModel
 
 
 @contextmanager
@@ -49,7 +55,12 @@ def load_audio(file_path: str | Path, target_sr: int | None = 16000) -> tuple[to
         try:
             import soxr
 
+            expected_len = int(math.ceil(len(audio) * (float(target_sr) / sr)))
             audio = soxr.resample(audio, sr, target_sr, quality="HQ")
+            if len(audio) < expected_len:
+                audio = np.pad(audio, (0, expected_len - len(audio)))
+            elif len(audio) > expected_len:
+                audio = audio[:expected_len]
         except ImportError:
             import librosa
 

@@ -21,12 +21,15 @@ import csv
 import json
 import os
 
+import numpy as np
 import pytest
+import soundfile as sf
 import torch
 from examples.tts.magpietts_inference import main as magpietts_inference_main
 from examples.tts.magpietts_inference import run_inference_and_evaluation
 
 from nemo.collections.asr.metrics.wer import word_error_rate_detail
+from nemo.collections.tts.metrics.eou_classifier import AlignmentFeatures, EoUClassification, EoUType
 from nemo.collections.tts.modules.magpietts_inference.evaluate_generated_audio import (
     FILEWISE_METRICS_TO_SAVE,
     _get_record_texts,
@@ -34,6 +37,7 @@ from nemo.collections.tts.modules.magpietts_inference.evaluate_generated_audio i
     build_metric_reference_texts,
     compute_global_metrics,
     evaluate_dir,
+    find_generated_audio_files,
     load_evalset_config,
     strip_text_annotations_from_text,
 )
@@ -48,7 +52,6 @@ from nemo.collections.tts.modules.magpietts_inference.utils import (
     _group_multiturn_filewise_metrics_by_sample,
     _write_grouped_multiturn_filewise_metrics_csv,
     append_metrics_to_csv,
-    load_magpie_model,
     write_csv_header_if_needed,
 )
 from nemo.collections.tts.parts.utils.tts_dataset_utils import DefaultTextProcessor
@@ -69,64 +72,48 @@ EMPHASIS_REFERENCE = (
 )
 
 
+@pytest.mark.unit
 @pytest.mark.gpu
 class TestMagpieTTSInferenceCLI:
     """Tests for MagpieTTS inference command-line interface options."""
 
-    @pytest.fixture(scope="class")
-    def loaded_magpie_model(self):
-        """Initialize the real checkpoint once for both metric-flag CLI invocations."""
-        config = ModelLoadConfig(
-            codecmodel_path="/home/TestData/tts/AudioCodec_21Hz_no_eliz_without_wavlm_disc.nemo",
-            hparams_file="/home/TestData/tts/2506_ZeroShot/lrhm_short_yt_prioralways_alignement_0.002_priorscale_0.1.yaml",
-            checkpoint_file="/home/TestData/tts/2506_ZeroShot/dpo-T5TTS--val_loss=0.4513-epoch=3.ckpt",
-            legacy_codebooks=True,
-            legacy_text_conditioning=True,
-        )
-        return config, load_magpie_model(config)
-
-    @pytest.mark.run_only_on('GPU')
     @pytest.mark.parametrize(
-        "disable_flag,metric_key",
+        "disable_flag,metric_key,enabled_metric_key",
         [
-            # Test both the --disable_fcd and --disable_utmosv2 flags
-            ("--disable_fcd", "frechet_codec_distance"),
-            ("--disable_utmosv2", "utmosv2_avg"),
+            ("--disable_fcd", "frechet_codec_distance", "utmosv2_avg"),
+            ("--disable_utmosv2", "utmosv2_avg", "frechet_codec_distance"),
         ],
-        # Test names
         ids=["disable_fcd", "disable_utmosv2"],
     )
-    def test_disable_metric_produces_nan(self, tmp_path, monkeypatch, loaded_magpie_model, disable_flag, metric_key):
+    def test_disable_metric_produces_nan(self, tmp_path, monkeypatch, disable_flag, metric_key, enabled_metric_key):
         """
         Test that disabling a metric via CLI flag:
         1. Does not cause the script to crash
-        2. Produces NaN for the corresponding metric
+        2. Produces NaN for the corresponding metric while keeping other metrics finite
         """
+        datasets_json_path, records = _write_synthetic_cli_evalset(tmp_path)
+        out_dir = tmp_path / "out"
+        expected_model_config = ModelLoadConfig(
+            codecmodel_path=str(tmp_path / "codec.nemo"),
+            hparams_file=str(tmp_path / "hparams.yaml"),
+            checkpoint_file=str(tmp_path / "model.ckpt"),
+            legacy_codebooks=True,
+            legacy_text_conditioning=True,
+        )
+        load_requests, runner_calls, utmosv2_calls, fcd_calls = _patch_cli_heavy_backends(
+            monkeypatch, records, expected_model_config
+        )
 
-        model_config, loaded_model = loaded_magpie_model
-        load_requests = []
-
-        def reuse_loaded_model(config):
-            # Only identical initialization is shared; CLI parsing and evaluation run for each flag.
-            assert config == model_config
-            load_requests.append(config)
-            return loaded_model
-
-        # The real runner resets decoder KV caches and inference parameters for every batch.
-        monkeypatch.setattr(f"{EXAMPLE_MODULE}.load_magpie_model", reuse_loaded_model)
-        datasets_json_path = "examples/tts/evalset_config.json"
-
-        # Build command-line arguments
         args = [
-            "--codecmodel_path", model_config.codecmodel_path,
-            "--datasets_json_path", datasets_json_path,
+            "--codecmodel_path", expected_model_config.codecmodel_path,
+            "--datasets_json_path", str(datasets_json_path),
             "--datasets", "an4_val_tiny_ci",
-            "--out_dir", str(tmp_path),
+            "--out_dir", str(out_dir),
             "--batch_size", "4",
             "--num_repeats", "1",
             "--temperature", "0.6",
-            "--hparams_files", model_config.hparams_file,
-            "--checkpoint_files", model_config.checkpoint_file,
+            "--hparams_files", expected_model_config.hparams_file,
+            "--checkpoint_files", expected_model_config.checkpoint_file,
             "--legacy_codebooks",
             "--legacy_text_conditioning",
             "--apply_attention_prior",
@@ -134,25 +121,34 @@ class TestMagpieTTSInferenceCLI:
             disable_flag,
         ]  # fmt: skip
 
-        # Run the main function directly with arguments
         magpietts_inference_main(args)
-        assert load_requests == [model_config]
+        assert load_requests == [expected_model_config]
 
         # Look for the metrics file
-        metrics_file = os.path.join(tmp_path, "all_experiment_metrics_with_ci.csv")
-        assert os.path.exists(metrics_file), f"Metrics file not found at {metrics_file}"
+        metrics_file = out_dir / "all_experiment_metrics_with_ci.csv"
+        assert metrics_file.exists(), f"Metrics file not found at {metrics_file}"
 
-        # Load and verify the metrics
-        with open(metrics_file) as f:
-            reader = csv.DictReader(f)
-            rows = list(reader)
+        with metrics_file.open() as f:
+            rows = list(csv.DictReader(f))
 
         assert len(rows) > 0, "No data rows found in metrics CSV"
-        metrics = rows[0]  # Get the first data row
+        metrics = rows[0]
 
         metric_value = metrics.get(metric_key)
         assert metric_value is not None, f"{metric_key} key not found in metrics"
         assert "nan" in metric_value.lower(), f"{metric_key} should be NaN but got: {metric_value}"
+
+        enabled_value = metrics.get(enabled_metric_key)
+        assert enabled_value is not None and "nan" not in enabled_value.lower()
+
+        if disable_flag == "--disable_fcd":
+            assert runner_calls == [False]
+            assert fcd_calls == []
+            assert len(utmosv2_calls) == 1
+        else:
+            assert runner_calls == [True]
+            assert utmosv2_calls == []
+            assert len(fcd_calls) == 1
 
 
 @pytest.mark.unit
@@ -627,3 +623,134 @@ def test_run_inference_and_evaluation_applies_evalset_override(tmp_path, monkeyp
     assert tags.strip_text_annotations_for_metrics is True
     assert tags.language == "en" and tags.with_utmosv2 is False  # CLI-level settings without an override are inherited
     assert (cer, ssim) == (0.0, 1.0)
+
+
+def _write_synthetic_cli_evalset(tmp_path):
+    """Write a two-sample synthetic evalset so CLI tests exercise full evaluation and plotting without TestData."""
+    audio_dir = tmp_path / "audio"
+    audio_dir.mkdir()
+    sample_rate = 16000
+    waveform = np.zeros(800, dtype=np.float32)
+    records = [
+        {"audio_filepath": "gt_0.wav", "context_audio_filepath": "ctx_0.wav", "text": "hello world"},
+        {"audio_filepath": "gt_1.wav", "context_audio_filepath": "ctx_1.wav", "text": "good morning"},
+    ]
+    for record in records:
+        sf.write(audio_dir / record["audio_filepath"], waveform, sample_rate)
+        sf.write(audio_dir / record["context_audio_filepath"], waveform, sample_rate)
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+    evalset_path = tmp_path / "evalset_config.json"
+    evalset_path.write_text(
+        json.dumps({"an4_val_tiny_ci": {"manifest_path": str(manifest_path), "audio_dir": str(audio_dir)}}),
+        encoding="utf-8",
+    )
+    return evalset_path, records
+
+
+def _patch_cli_heavy_backends(monkeypatch, records, expected_model_config):
+    """Stub heavy checkpoint/metric backends while keeping CLI parsing, evaluation wiring, plotting, and CSV intact."""
+    load_requests = []
+    runner_calls = []
+    utmosv2_calls = []
+    fcd_calls = []
+    embed_device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    def fake_load_magpie_model(config):
+        assert config == expected_model_config
+        load_requests.append(config)
+        return object(), "test_ckpt"
+
+    class _StubCLIInferenceRunner:
+        def __init__(self, model, config):
+            self.model = model
+            self.config = config
+
+        def create_dataset(self, dataset_meta):
+            return list(range(len(records)))
+
+        def run_inference_on_dataset(self, output_dir, save_predicted_codes=True, **kwargs):
+            runner_calls.append(save_predicted_codes)
+            waveform = np.zeros(800, dtype=np.float32)
+            audio_paths = []
+            codec_paths = []
+            for idx in range(len(records)):
+                audio_path = os.path.join(output_dir, f"predicted_audio_{idx}.wav")
+                sf.write(audio_path, waveform, 16000)
+                audio_paths.append(audio_path)
+                if save_predicted_codes:
+                    code_path = os.path.join(output_dir, f"predicted_codes_{idx}.pt")
+                    torch.save(torch.zeros((4, 5), dtype=torch.long), code_path)
+                    codec_paths.append(code_path)
+            return [{"rtf": 0.1}], audio_paths, codec_paths
+
+        def compute_mean_rtf_metrics(self, rtf_metrics_list):
+            return {"rtf": 0.1}
+
+    class _FakeASR:
+        def transcribe(self, audio_paths, language, batch_size):
+            # Vary the second predicted transcript slightly so violin-plot KDE sees non-zero CER variance.
+            return [
+                "good evening" if os.path.basename(p) == "predicted_audio_1.wav" else records[i % len(records)]["text"]
+                for i, p in enumerate(audio_paths)
+            ]
+
+    class _FakeEoUClassifier:
+        def __init__(self, **kwargs):
+            pass
+
+        def classify_batch(self, items):
+            alignment = AlignmentFeatures(
+                speech_end=0.05,
+                last_token_duration=0.02,
+                last_token_confidence=0.9,
+                last_token="d",
+                last_token_gap=0.0,
+                last_two_token_avg_confidence=0.9,
+            )
+            return [
+                EoUClassification(
+                    eou_type=EoUType.GOOD,
+                    alignment=alignment,
+                    audio_duration=0.05,
+                    trailing_duration=0.0,
+                    trail_rms_ratio=0.0,
+                )
+                for _ in items
+            ]
+
+    def fake_extract_embedding(audio_path, **kwargs):
+        if os.path.basename(audio_path) == "predicted_audio_1.wav":
+            return torch.tensor([0.8, 0.6, 0.0, 0.0], device=embed_device)
+        return torch.tensor([1.0, 0.0, 0.0, 0.0], device=embed_device)
+
+    def fake_compute_utmosv2_scores(audio_dir, device):
+        utmosv2_calls.append(audio_dir)
+        return {
+            os.path.normpath(path): 3.5 + 0.5 * idx for idx, path in enumerate(find_generated_audio_files(audio_dir))
+        }
+
+    def fake_compute_fcd(gt_audio_paths, predicted_codes_paths, codec_model_path, device="cuda"):
+        fcd_calls.append((gt_audio_paths, predicted_codes_paths, codec_model_path))
+        return 1.234
+
+    monkeypatch.setattr(f"{EXAMPLE_MODULE}.load_magpie_model", fake_load_magpie_model)
+    monkeypatch.setattr(f"{EXAMPLE_MODULE}.log_model_architecture_summary", lambda model: ("", {}))
+    monkeypatch.setattr(f"{EXAMPLE_MODULE}._select_runner_cls", lambda args: _StubCLIInferenceRunner)
+    monkeypatch.setattr(
+        f"{EVALUATE_MODULE}.load_evaluation_models",
+        lambda **kwargs: {
+            "asr_model": _FakeASR(),
+            "feature_extractor": None,
+            "sv_model": None,
+            "sv_model_alternate": None,
+            "emotion_model": None,
+        },
+    )
+    monkeypatch.setattr(f"{EVALUATE_MODULE}.EoUClassifier", _FakeEoUClassifier)
+    monkeypatch.setattr(f"{EVALUATE_MODULE}.extract_embedding", fake_extract_embedding)
+    monkeypatch.setattr(f"{EVALUATE_MODULE}.UTMOSV2_AVAILABLE", True)
+    monkeypatch.setattr(f"{EVALUATE_MODULE}.compute_utmosv2_scores", fake_compute_utmosv2_scores)
+    monkeypatch.setattr(f"{EVALUATE_MODULE}.compute_fcd", fake_compute_fcd)
+    return load_requests, runner_calls, utmosv2_calls, fcd_calls

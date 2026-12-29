@@ -16,7 +16,6 @@
 import math
 from typing import Optional
 
-import librosa
 import numpy as np
 import numpy.typing as npt
 import scipy
@@ -211,8 +210,20 @@ def transform_to_match_coherence(
             f'Input channels are correlated above the threshold {corrcoef_threshold}. Max abs off-diagonal element of the coefficient matrix: {np.abs(corrcoef_matrix).max()}.'
         )
 
-    # analysis transform
-    S = librosa.stft(signal.transpose(), n_fft=fft_length)
+    # analysis transform (periodic Hann window and constant center padding match librosa.stft)
+    hop_length = max(1, fft_length // 4)
+    signal_t = torch.from_numpy(np.ascontiguousarray(signal.T, dtype=np.result_type(signal.dtype, np.float32)))
+    window = torch.hann_window(fft_length, periodic=True, dtype=signal_t.dtype, device=signal_t.device)
+    S = torch.stft(
+        signal_t,
+        n_fft=fft_length,
+        hop_length=hop_length,
+        win_length=fft_length,
+        window=window,
+        center=True,
+        pad_mode='constant',
+        return_complex=True,
+    ).numpy()
     # (channel, subband, frame) -> (subband, frame, channel)
     S = S.transpose(1, 2, 0)
 
@@ -239,7 +250,16 @@ def transform_to_match_coherence(
 
     # synthesis transform
     # transpose X from (subband, frame, channel) to (channel, subband, frame)
-    x = librosa.istft(X.transpose(2, 0, 1), length=len(signal))
+    X_t = torch.from_numpy(np.ascontiguousarray(X.transpose(2, 0, 1)))
+    x = torch.istft(
+        X_t,
+        n_fft=fft_length,
+        hop_length=hop_length,
+        win_length=fft_length,
+        window=window,
+        center=True,
+        length=len(signal),
+    ).numpy()
     # (channel, sample) -> (sample, channel)
     x = x.transpose()
 

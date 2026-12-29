@@ -124,7 +124,7 @@ def test_salm_automodel_qwen3_packed_gpu_matches_independent_sequences(with_batc
         use_cache=False,
     )
     config._attn_implementation = "sdpa"
-    backend = BackendConfig(attn="te", linear="torch", rms_norm="torch_fp32", rope_fusion=False)
+    backend = BackendConfig(attn="te", linear="torch", rms_norm="torch", rope_fusion=False)
     model = SALMAutomodel.__new__(SALMAutomodel)
     LightningModule.__init__(model)
     model.llm = qwen3.Qwen3ForCausalLM(config, backend=backend).to(device="cuda", dtype=torch.bfloat16).train()
@@ -185,7 +185,9 @@ def test_salm_automodel_qwen3_packed_gpu_matches_independent_sequences(with_batc
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("precomputed_mtp_embeddings", [False, True])
 @pytest.mark.parametrize("with_batch_dimension", [False, True])
-def test_salm_automodel_nemotron_h_mtp_packed_gpu_without_input_ids(with_batch_dimension, precomputed_mtp_embeddings):
+def test_salm_automodel_nemotron_h_mtp_packed_gpu_without_input_ids(
+    with_batch_dimension, precomputed_mtp_embeddings, monkeypatch
+):
     """Nemotron-H THD packing, including MTP heads, runs from embeddings alone."""
     pytest.importorskip("transformer_engine.pytorch")
     pytest.importorskip("mamba_ssm")
@@ -195,6 +197,7 @@ def test_salm_automodel_nemotron_h_mtp_packed_gpu_without_input_ids(with_batch_d
 
     from nemo.collections.speechlm2.parts.packed_sequences import prepare_packed_llm_inputs
 
+    _disable_triton_autotune_benchmarking(monkeypatch)
     torch.manual_seed(16366)
     config = NemotronHConfig(
         vocab_size=32,
@@ -215,7 +218,7 @@ def test_salm_automodel_nemotron_h_mtp_packed_gpu_without_input_ids(with_batch_d
         num_nextn_predict_layers=1,
         mtp_hybrid_override_pattern="*",
     )
-    backend = BackendConfig(attn="te", linear="torch", rms_norm="torch_fp32", rope_fusion=False)
+    backend = BackendConfig(attn="te", linear="torch", rms_norm="torch", rope_fusion=False)
     model = SALMAutomodel.__new__(SALMAutomodel)
     LightningModule.__init__(model)
     model.llm = nemotron.NemotronHForCausalLM(config, backend=backend).to(device="cuda", dtype=torch.bfloat16).train()
@@ -259,3 +262,64 @@ def test_salm_automodel_nemotron_h_mtp_packed_gpu_without_input_ids(with_batch_d
         )
     # BF16 THD kernels (TE attention, Mamba varlen scan) vs per-document BSHD reductions.
     torch.testing.assert_close(out["logits"].detach(), reference_logits, atol=2e-2, rtol=2e-2)
+
+
+def _disable_triton_autotune_benchmarking(monkeypatch):
+    """Select the smallest valid Triton autotune config without benchmarking all candidates."""
+    import copy
+
+    from triton.compiler.errors import CompileTimeAssertionFailure
+    from triton.runtime.autotuner import Autotuner
+    from triton.runtime.errors import OutOfResources, PTXASError
+
+    def _run_first_valid_config(self, *args, **kwargs):
+        self.nargs = dict(zip(self.arg_names, args))
+        if len(self.configs) > 1:
+            all_args = {**self.nargs, **kwargs}
+            _args = {k: v for k, v in all_args.items() if k in self.arg_names}
+            key = [_args[k] for k in self.keys if k in _args]
+            for _, arg in _args.items():
+                if hasattr(arg, "dtype"):
+                    key.append(str(arg.dtype))
+            key = tuple(key)
+            if key not in self.cache:
+                pruned = list(self.prune_configs(kwargs))
+                smallest = min(
+                    pruned,
+                    key=lambda cfg: (
+                        cfg.num_stages,
+                        cfg.num_warps,
+                        sum(v for v in cfg.kwargs.values() if isinstance(v, int)),
+                    ),
+                )
+                fast_cfg = copy.copy(smallest)
+                fast_cfg.num_stages = 1
+                last_err = None
+                for cfg in (fast_cfg, *pruned):
+                    full_nargs = {**self.nargs, **kwargs, **cfg.all_kwargs()}
+                    if cfg.pre_hook is not None:
+                        cfg.pre_hook(full_nargs)
+                    if self.pre_hook is not None:
+                        self.pre_hook(full_nargs, reset_only=True)
+                    try:
+                        ret = self.fn.run(*args, **kwargs, **cfg.all_kwargs())
+                    except (OutOfResources, CompileTimeAssertionFailure, PTXASError) as err:
+                        last_err = err
+                        continue
+                    self.cache[key] = cfg
+                    self.best_config = cfg
+                    self.nargs = None
+                    return ret
+                raise last_err
+            config = self.cache[key]
+        else:
+            config = self.configs[0]
+        self.best_config = config
+        if config.pre_hook is not None:
+            full_nargs = {**self.nargs, **kwargs, **config.all_kwargs()}
+            config.pre_hook(full_nargs)
+        ret = self.fn.run(*args, **kwargs, **config.all_kwargs())
+        self.nargs = None
+        return ret
+
+    monkeypatch.setattr(Autotuner, "run", _run_first_valid_config)

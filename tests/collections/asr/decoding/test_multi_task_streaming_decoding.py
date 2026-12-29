@@ -13,7 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from pathlib import Path
+
 import pytest
+import soundfile as sf
 import torch
 from kaldialign import edit_distance
 from omegaconf import OmegaConf
@@ -30,7 +33,7 @@ from nemo.collections.asr.parts.submodules.multitask_decoding import (
 )
 from nemo.collections.asr.parts.utils.manifest_utils import read_manifest
 from nemo.collections.asr.parts.utils.streaming_utils import ContextSize
-from tests.collections.asr.decoding.utils import load_audio, make_preprocessor_deterministic
+from tests.collections.asr.decoding.utils import make_preprocessor_deterministic
 
 DEVICES = [torch.device("cpu")]
 if torch.cuda.is_available():
@@ -52,7 +55,7 @@ def get_batch_encoder_outputs_from_records(records, model, device):
 
         all_inputs, all_lengths = [], []
         for audio_file in tqdm(audio_filepaths, desc="Loading audio files"):
-            audio_tensor, _ = load_audio(audio_file)
+            audio_tensor, _ = _load_audio_wav(audio_file)
             all_inputs.append(audio_tensor)
             all_lengths.append(torch.tensor(audio_tensor.shape[0], dtype=torch.int64))
 
@@ -64,6 +67,11 @@ def get_batch_encoder_outputs_from_records(records, model, device):
         _, encoded_length, encoded_output, _ = model(input_signal=input_batch, input_signal_length=length_batch)
 
     return encoded_output, encoded_length
+
+
+@pytest.fixture(scope="module")
+def _multi_task_encoder_outputs_cache():
+    return {}
 
 
 @pytest.mark.with_downloads
@@ -82,6 +90,7 @@ def test_multi_task_streaming_decoding(
     tmp_path_factory,
     an4_val_manifest_corrected,
     canary_180m_flash,
+    _multi_task_encoder_outputs_cache,
     device: torch.device,
     decoding_policy: str,
     chunk_size: int,
@@ -123,11 +132,20 @@ def test_multi_task_streaming_decoding(
         decoding_cfg=streaming_decoding_cfg,
     )
 
+    cache_key = (str(an4_val_manifest_corrected), device.type, batch_size)
     with torch.no_grad(), torch.inference_mode():
-        for i in range(0, len(manifest), batch_size):
-            encoder_output, encoder_output_len = get_batch_encoder_outputs_from_records(
-                manifest[i : i + batch_size], model=model, device=device
-            )
+        if cache_key not in _multi_task_encoder_outputs_cache:
+            cached_batches = []
+            for i in range(0, len(manifest), batch_size):
+                enc_out, enc_len = get_batch_encoder_outputs_from_records(
+                    manifest[i : i + batch_size], model=model, device=device
+                )
+                cached_batches.append((enc_out.cpu(), enc_len.cpu()))
+            _multi_task_encoder_outputs_cache[cache_key] = cached_batches
+
+        for cached_enc_out, cached_enc_len in _multi_task_encoder_outputs_cache[cache_key]:
+            encoder_output = cached_enc_out.to(device=device)
+            encoder_output_len = cached_enc_len.to(device=device)
             local_batch_size = encoder_output_len.shape[0]
             decoder_input_ids = return_decoder_input_ids(streaming_decoding_cfg, model)
             model_state = GreedyBatchedStreamingAEDComputer.initialize_aed_model_state(
@@ -194,3 +212,16 @@ def test_multi_task_streaming_decoding(
         raise ValueError(f"Decoding policy {decoding_policy} is not supported")
     laal = sum(laal_list) / len(laal_list)
     assert 300 <= laal <= 900  # Expected LAAL is between 300ms and 900ms depending on the decoding policy
+
+
+def _load_audio_wav(file_path: str | Path, target_sr: int = 16000) -> tuple[torch.Tensor, int]:
+    """Read audio with soundfile to avoid cold librosa/Numba JIT overhead when no resampling is needed."""
+    audio, sr = sf.read(file_path, dtype="float32", always_2d=False)
+    if audio.ndim > 1:
+        audio = audio.mean(axis=-1)
+    if sr != target_sr:
+        import librosa
+
+        audio = librosa.resample(audio, orig_sr=sr, target_sr=target_sr)
+        sr = target_sr
+    return torch.tensor(audio, dtype=torch.float32), sr

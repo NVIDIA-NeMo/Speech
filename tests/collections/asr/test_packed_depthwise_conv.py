@@ -29,7 +29,7 @@ requires_kernel = pytest.mark.skipif(
 )
 
 # (kernel size, left padding, channels): an odd kernel, a causal kernel, a few channels, more than one channel block;
-# short kernels only: 32 taps compile for about 40 s, so the production batch test alone runs them
+# the production batch test covers 32 taps separately at realistic batch size
 SHAPES = [(5, 2, 44), (4, 3, 16), (8, 3, 6), (5, 2, 300)]
 LENGTHS = [37, 0, 1, 64, 5, 100, 33]
 

@@ -15,7 +15,6 @@
 
 import os
 
-import librosa
 import numpy as np
 import pytest
 import scipy
@@ -132,7 +131,18 @@ class TestGenerateApproximateNoiseField:
         )
 
         # estimated
-        N = librosa.stft(noise_field.transpose(), n_fft=fft_length)
+        noise_field_t = torch.from_numpy(np.ascontiguousarray(noise_field.transpose()))
+        window = torch.hann_window(fft_length, periodic=True, dtype=noise_field_t.dtype, device=noise_field_t.device)
+        N = torch.stft(
+            noise_field_t,
+            n_fft=fft_length,
+            hop_length=fft_length // 4,
+            win_length=fft_length,
+            window=window,
+            center=True,
+            pad_mode='constant',
+            return_complex=True,
+        ).numpy()
         # (channel, subband, frame) -> (subband, frame, channel)
         N = N.transpose(1, 2, 0)
         uut_coherence = estimated_coherence(N)
@@ -151,7 +161,7 @@ class TestGenerateApproximateNoiseField:
             if not os.path.exists(figure_dir):
                 os.mkdir(figure_dir)
 
-            freq = librosa.fft_frequencies(sr=sample_rate, n_fft=fft_length)
+            freq = np.fft.rfftfreq(fft_length, d=1.0 / sample_rate)
             freq = freq / 1e3  # kHz
 
             plt.figure(figsize=(7, 10))

@@ -994,6 +994,10 @@ class TestSequencePackedInterCTCCuda:
     }
     LENGTHS = (600, 9, 300, 7, 0)
 
+    @pytest.fixture(autouse=True)
+    def _single_stage_rel_pos_tiles(self, monkeypatch):
+        _use_single_stage_rel_pos_tiles(monkeypatch)
+
     @pytest.mark.unit
     def test_losses_and_gradients_match_padded(self):
         padded_model, packed_model = _padded_and_packed_models("cuda", torch.float32, **self.OPTIONS)
@@ -1053,3 +1057,14 @@ class TestSequencePackedInterCTCCuda:
         loss, metrics = _interctc_step(model, *batch, packed=True, compute_wer=False)
         assert torch.isfinite(loss) and set(metrics) == {"final_loss", "inter_ctc_loss_l0", "inter_ctc_loss_l1"}
         loss.backward()
+
+
+def _use_single_stage_rel_pos_tiles(monkeypatch):
+    """Pin single-stage Triton tiles for packed rel_pos attention to cut cold JIT compile time."""
+    if not TRITON_AVAILABLE:
+        return
+    from nemo.collections.asr.parts.triton import rel_pos_attention
+
+    monkeypatch.setattr(rel_pos_attention, "FORWARD_TILES", (rel_pos_attention.FORWARD_TILES[-1],))
+    monkeypatch.setattr(rel_pos_attention, "BACKWARD_TILES", (rel_pos_attention.BACKWARD_TILES[-1],))
+    monkeypatch.setattr(rel_pos_attention, "_tiles_in_use", {})

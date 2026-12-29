@@ -879,7 +879,7 @@ def test_salm_automodel_prepare_inputs_right_pads_padded_batches(device):
     "blocks",
     [["mamba", "attention", "mlp", "mamba", "attention", "mlp"], ["mamba", "attention", "moe", "attention"]],
 )
-def test_salm_automodel_padded_batch_matches_single_sequences_on_nemotron_h(blocks):
+def test_salm_automodel_padded_batch_matches_single_sequences_on_nemotron_h(blocks, monkeypatch):
     """Each sequence in a padded batch gets the same logits as when run alone (TE attention + Mamba)."""
     pytest.importorskip("transformer_engine.pytorch")
     pytest.importorskip("mamba_ssm")
@@ -887,21 +887,22 @@ def test_salm_automodel_padded_batch_matches_single_sequences_on_nemotron_h(bloc
     from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
     from transformers import NemotronHConfig
 
+    _disable_triton_autotune_benchmarking(monkeypatch)
     torch.manual_seed(0)
-    hidden = 256
+    hidden = 128
     config = NemotronHConfig(
         layers_block_type=blocks,
         vocab_size=128,
         hidden_size=hidden,
-        intermediate_size=512,
-        num_attention_heads=4,
-        num_key_value_heads=2,
+        intermediate_size=256,
+        num_attention_heads=2,
+        num_key_value_heads=1,
         head_dim=64,
-        mamba_num_heads=8,
+        mamba_num_heads=4,
         mamba_head_dim=32,
         ssm_state_size=16,
         n_groups=1,
-        mamba_chunk_size=64,
+        mamba_chunk_size=16,
         n_routed_experts=4,
         num_experts_per_tok=2,
         moe_intermediate_size=128,
@@ -991,3 +992,64 @@ class _AutomodelChunkingTestLLM(torch.nn.Module):
         batch_size = kwargs["inputs_embeds"].shape[0]
         max_new_tokens = kwargs["max_new_tokens"]
         return torch.zeros((batch_size, max_new_tokens), dtype=torch.long, device=kwargs["inputs_embeds"].device)
+
+
+def _disable_triton_autotune_benchmarking(monkeypatch):
+    """Select the smallest valid Triton autotune config without benchmarking all candidates."""
+    import copy
+
+    from triton.compiler.errors import CompileTimeAssertionFailure
+    from triton.runtime.autotuner import Autotuner
+    from triton.runtime.errors import OutOfResources, PTXASError
+
+    def _run_first_valid_config(self, *args, **kwargs):
+        self.nargs = dict(zip(self.arg_names, args))
+        if len(self.configs) > 1:
+            all_args = {**self.nargs, **kwargs}
+            _args = {k: v for k, v in all_args.items() if k in self.arg_names}
+            key = [_args[k] for k in self.keys if k in _args]
+            for _, arg in _args.items():
+                if hasattr(arg, "dtype"):
+                    key.append(str(arg.dtype))
+            key = tuple(key)
+            if key not in self.cache:
+                pruned = list(self.prune_configs(kwargs))
+                smallest = min(
+                    pruned,
+                    key=lambda cfg: (
+                        cfg.num_stages,
+                        cfg.num_warps,
+                        sum(v for v in cfg.kwargs.values() if isinstance(v, int)),
+                    ),
+                )
+                fast_cfg = copy.copy(smallest)
+                fast_cfg.num_stages = 1
+                last_err = None
+                for cfg in (fast_cfg, *pruned):
+                    full_nargs = {**self.nargs, **kwargs, **cfg.all_kwargs()}
+                    if cfg.pre_hook is not None:
+                        cfg.pre_hook(full_nargs)
+                    if self.pre_hook is not None:
+                        self.pre_hook(full_nargs, reset_only=True)
+                    try:
+                        ret = self.fn.run(*args, **kwargs, **cfg.all_kwargs())
+                    except (OutOfResources, CompileTimeAssertionFailure, PTXASError) as err:
+                        last_err = err
+                        continue
+                    self.cache[key] = cfg
+                    self.best_config = cfg
+                    self.nargs = None
+                    return ret
+                raise last_err
+            config = self.cache[key]
+        else:
+            config = self.configs[0]
+        self.best_config = config
+        if config.pre_hook is not None:
+            full_nargs = {**self.nargs, **kwargs, **config.all_kwargs()}
+            config.pre_hook(full_nargs)
+        ret = self.fn.run(*args, **kwargs, **config.all_kwargs())
+        self.nargs = None
+        return ret
+
+    monkeypatch.setattr(Autotuner, "run", _run_first_valid_config)

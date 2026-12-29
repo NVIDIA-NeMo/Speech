@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Optional
 
 import pytest
+import soundfile as sf
 import torch
 from omegaconf import DictConfig
 
@@ -37,6 +38,7 @@ from nemo.core.utils import numba_utils
 from nemo.core.utils.numba_utils import __NUMBA_MINIMUM_VERSION__
 from tests.collections.asr.decoding.test_timestamps import BaseTimestampsTest
 
+CHECKPOINTS_PATH = Path("/home/TestData/asr")
 NUMBA_RNNT_LOSS_AVAILABLE = numba_utils.numba_cpu_is_supported(
     __NUMBA_MINIMUM_VERSION__
 ) or numba_utils.numba_cuda_is_supported(__NUMBA_MINIMUM_VERSION__)
@@ -90,26 +92,22 @@ def get_rnnt_joint(
     return joint
 
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=4)
 def get_model_encoder_output(data_dir, model_name):
-    # Import inside function to avoid issues with dependencies
-    import librosa
-
-    audio_filepath = os.path.join(data_dir, 'asr', 'test', 'an4', 'wav', 'cen3-fjlp-b.wav')
-
-    with torch.no_grad():
+    checkpoint_path = CHECKPOINTS_PATH / f"{model_name.split('/')[-1]}.nemo"
+    if checkpoint_path.is_file():
+        model = ASRModel.restore_from(str(checkpoint_path), map_location='cpu')  # type: ASRModel
+    else:
         model = ASRModel.from_pretrained(model_name, map_location='cpu')  # type: ASRModel
-        model.preprocessor.featurizer.dither = 0.0
-        model.preprocessor.featurizer.pad_to = 0
-        model.eval()
+    _disable_encoder_triton_subsampling(model)
+    encoded, encoded_len = _encode_an4_sample(model, data_dir)
+    return model, encoded, encoded_len
 
-        audio, sr = librosa.load(path=audio_filepath, sr=16000, mono=True)
 
-        input_signal = torch.tensor(audio, dtype=torch.float32).unsqueeze(0)
-        input_signal_length = torch.tensor([len(audio)], dtype=torch.int32)
-
-        encoded, encoded_len = model(input_signal=input_signal, input_signal_length=input_signal_length)
-
+@pytest.fixture(scope="module")
+def _rnnt_small_encoder_output(_stt_en_conformer_transducer_small_raw, test_data_dir):
+    model = _stt_en_conformer_transducer_small_raw
+    encoded, encoded_len = _encode_an4_sample(model, test_data_dir)
     return model, encoded, encoded_len
 
 
@@ -243,8 +241,8 @@ class TestRNNTDecoding:
     )
     @pytest.mark.with_downloads
     @pytest.mark.unit
-    def test_greedy_decoding_preserve_alignments(self, test_data_dir):
-        model, encoded, encoded_len = get_model_encoder_output(test_data_dir, 'stt_en_conformer_transducer_small')
+    def test_greedy_decoding_preserve_alignments(self, _rnnt_small_encoder_output):
+        model, encoded, encoded_len = _rnnt_small_encoder_output
 
         beam = greedy_decode.GreedyRNNTInfer(
             model.decoder,
@@ -286,9 +284,9 @@ class TestRNNTDecoding:
     @pytest.mark.with_downloads
     @pytest.mark.unit
     @pytest.mark.parametrize("loop_labels", [True, False])
-    def test_batched_greedy_decoding_preserve_alignments(self, test_data_dir, loop_labels: bool):
+    def test_batched_greedy_decoding_preserve_alignments(self, _rnnt_small_encoder_output, loop_labels: bool):
         """Test batched greedy decoding using non-batched decoding as a reference"""
-        model, encoded, encoded_len = get_model_encoder_output(test_data_dir, 'stt_en_conformer_transducer_small')
+        model, encoded, encoded_len = _rnnt_small_encoder_output
 
         search_algo = greedy_decode.GreedyBatchedRNNTInfer(
             model.decoder,
@@ -364,9 +362,9 @@ class TestRNNTDecoding:
             {"search_type": "maes", "maes_num_steps": 3, "maes_expansion_beta": 1, "beam_size": 2},
         ],
     )
-    def test_rnnt_beam_decoding_preserve_alignments(self, test_data_dir, beam_config):
+    def test_rnnt_beam_decoding_preserve_alignments(self, _rnnt_small_encoder_output, beam_config):
         beam_size = beam_config.pop("beam_size", 1)
-        model, encoded, encoded_len = get_model_encoder_output(test_data_dir, 'stt_en_conformer_transducer_small')
+        model, encoded, encoded_len = _rnnt_small_encoder_output
         beam = rnnt_beam_decoding.BeamRNNTInfer(
             model.decoder,
             model.joint,
@@ -443,9 +441,12 @@ class TestRNNTDecoding:
             ("nvidia/parakeet-tdt_ctc-110m", "greedy_batch"),
         ],
     )
-    def test_subword_decoding_compute_timestamps(self, test_data_dir, decoding_strategy, model_name):
+    def test_subword_decoding_compute_timestamps(self, request, test_data_dir, decoding_strategy, model_name):
 
-        model, encoded, encoded_len = get_model_encoder_output(test_data_dir, model_name)
+        if model_name == "stt_en_conformer_transducer_small":
+            model, encoded, encoded_len = request.getfixturevalue("_rnnt_small_encoder_output")
+        else:
+            model, encoded, encoded_len = get_model_encoder_output(test_data_dir, model_name)
 
         cfg = DictConfig(model.cfg.decoding)
         cfg['strategy'] = decoding_strategy
@@ -480,9 +481,12 @@ class TestRNNTDecoding:
             ("nvidia/parakeet-tdt_ctc-110m", "greedy_batch"),
         ],
     )
-    def test_char_decoding_compute_timestamps(self, test_data_dir, decoding_strategy, model_name):
+    def test_char_decoding_compute_timestamps(self, request, test_data_dir, decoding_strategy, model_name):
 
-        model, encoded, encoded_len = get_model_encoder_output(test_data_dir, model_name)
+        if model_name == "stt_en_conformer_transducer_small":
+            model, encoded, encoded_len = request.getfixturevalue("_rnnt_small_encoder_output")
+        else:
+            model, encoded, encoded_len = get_model_encoder_output(test_data_dir, model_name)
 
         cfg = DictConfig(model.cfg.decoding)
         cfg['strategy'] = decoding_strategy
@@ -710,3 +714,36 @@ def test_transcribe_timestamps_no_decoder_reinstantiation(stt_en_fastconformer_t
         "Decoder was reinstantiated on second transcribe call with timestamps=True. "
         "This indicates change_decoding_strategy() was called unnecessarily."
     )
+
+
+def _disable_encoder_triton_subsampling(model: ASRModel) -> None:
+    conv = getattr(getattr(getattr(model, "encoder", None), "pre_encode", None), "conv", None)
+    if hasattr(conv, "fuse_triton"):
+        conv.fuse_triton = False
+
+
+def _load_audio_wav(file_path: str | Path, target_sr: int = 16000) -> tuple[torch.Tensor, int]:
+    """Read audio with soundfile to avoid cold librosa/Numba JIT overhead when no resampling is needed."""
+    audio, sr = sf.read(file_path, dtype="float32", always_2d=False)
+    if audio.ndim > 1:
+        audio = audio.mean(axis=-1)
+    if sr != target_sr:
+        import librosa
+
+        audio = librosa.resample(audio, orig_sr=sr, target_sr=target_sr)
+        sr = target_sr
+    return torch.tensor(audio, dtype=torch.float32), sr
+
+
+def _encode_an4_sample(model: ASRModel, data_dir: str) -> tuple[torch.Tensor, torch.Tensor]:
+    audio_filepath = os.path.join(data_dir, 'asr', 'test', 'an4', 'wav', 'cen3-fjlp-b.wav')
+    audio, _ = _load_audio_wav(audio_filepath, target_sr=16000)
+    with torch.no_grad():
+        model.to(device='cpu')
+        model.preprocessor.featurizer.dither = 0.0
+        model.preprocessor.featurizer.pad_to = 0
+        model.eval()
+        input_signal = audio.unsqueeze(0)
+        input_signal_length = torch.tensor([len(audio)], dtype=torch.int32)
+        encoded, encoded_len = model(input_signal=input_signal, input_signal_length=input_signal_length)
+    return encoded, encoded_len

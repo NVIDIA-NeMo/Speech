@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 
 import pytest
+import soundfile as sf
 import torch
 from kaldialign import edit_distance
 from omegaconf import open_dict
@@ -34,8 +35,10 @@ from nemo.collections.asr.parts.utils import rnnt_utils
 from nemo.core.utils import numba_utils
 from nemo.core.utils.cuda_python_utils import skip_cuda_python_test_if_cuda_graphs_conditional_nodes_not_supported
 from nemo.core.utils.numba_utils import __NUMBA_MINIMUM_VERSION__
-from tests.collections.asr.decoding.utils import load_audio
+from tests.collections.asr.decoding.utils import preserve_decoding_cfg_and_cpu_device
 
+CHECKPOINTS_PATH = Path("/home/TestData/asr")
+CUDA_GRAPH_TRANSCRIBE_NUM_WORKERS = 0
 RNNT_MODEL = "stt_en_conformer_transducer_small"
 CTC_MODEL = "nvidia/stt_en_conformer_ctc_small"
 TDT_MODEL = "nvidia/stt_en_fastconformer_tdt_large"
@@ -60,24 +63,36 @@ def test_audio_filenames(test_data_dir):
 
 # model fixtures
 @pytest.fixture(scope="module")
-def rnnt_model():
-    model = ASRModel.from_pretrained(model_name=RNNT_MODEL, map_location="cpu")
-    model.eval()
-    return model
+def rnnt_model(_stt_en_conformer_transducer_small_raw):
+    model = _stt_en_conformer_transducer_small_raw
+    with preserve_decoding_cfg_and_cpu_device(model):
+        model.eval()
+        yield model
 
 
 @pytest.fixture(scope="module")
-def tdt_model():
-    model = ASRModel.from_pretrained(model_name=TDT_MODEL, map_location="cpu")
-    model.eval()
-    return model
+def tdt_model(_stt_en_fastconformer_tdt_large_raw):
+    model = _stt_en_fastconformer_tdt_large_raw
+    with preserve_decoding_cfg_and_cpu_device(model):
+        model.eval()
+        yield model
 
 
 @pytest.fixture(scope="module")
 def ctc_model():
-    model = ASRModel.from_pretrained(model_name=CTC_MODEL, map_location="cpu")
+    ckpt_path = CHECKPOINTS_PATH / "stt_en_conformer_ctc_small.nemo"
+    if ckpt_path.is_file():
+        model = ASRModel.restore_from(str(ckpt_path), map_location="cpu")
+    else:
+        model = ASRModel.from_pretrained(model_name=CTC_MODEL, map_location="cpu")
+    _disable_encoder_triton_subsampling(model)
     model.eval()
     return model
+
+
+@pytest.fixture(scope="module")
+def _transducer_stateless_beam_reference():
+    return {}
 
 
 # encoder output fixtures
@@ -120,13 +135,14 @@ def get_transducer_model_encoder_output(
     audio_filepaths = test_audio_filenames[:num_samples]
 
     with torch.no_grad():
+        model.to(device=device)
         model.preprocessor.featurizer.dither = 0.0
         model.preprocessor.featurizer.pad_to = 0
         model.eval()
 
         all_inputs, all_lengths = [], []
         for audio_file in tqdm(audio_filepaths, desc="Loading audio files"):
-            audio_tensor, _ = load_audio(audio_file)
+            audio_tensor, _ = _load_audio_wav(audio_file)
             all_inputs.append(audio_tensor)
             all_lengths.append(torch.tensor(audio_tensor.shape[0], dtype=torch.int64))
 
@@ -148,13 +164,14 @@ def get_ctc_model_output(
     audio_filepaths = test_audio_filenames[:num_samples]
 
     with torch.no_grad():
+        model.to(device=device)
         model.preprocessor.featurizer.dither = 0.0
         model.preprocessor.featurizer.pad_to = 0
         model.eval()
 
         all_inputs, all_lengths = [], []
         for audio_file in tqdm(audio_filepaths, desc="Loading audio files"):
-            audio_tensor, _ = load_audio(audio_file)
+            audio_tensor, _ = _load_audio_wav(audio_file)
             all_inputs.append(audio_tensor)
             all_lengths.append(torch.tensor(audio_tensor.shape[0], dtype=torch.int64))
 
@@ -646,7 +663,14 @@ class TestTransducerCudaGraphBeamDecoding:
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA decoder can run only on CUDA")
     @pytest.mark.parametrize("force_mode", ["no_graphs", "no_while_loops", "full_graph"])
     @pytest.mark.parametrize("model_type", ["rnnt", "tdt"])
-    def test_stated_stateless(self, request, test_audio_filenames, model_type, force_mode: str):
+    def test_stated_stateless(
+        self,
+        request,
+        test_audio_filenames,
+        model_type,
+        force_mode: str,
+        _transducer_stateless_beam_reference,
+    ):
         """
         Compares pure Pytorch and with three modes of statefull implementations for double floating point precision.
             1. Pure pytorch, but statefull implementation: no_graphs
@@ -657,7 +681,10 @@ class TestTransducerCudaGraphBeamDecoding:
 
         batch_size = 16
         device = torch.device("cuda")
-        model = request.getfixturevalue("rnnt_model" if model_type == "rnnt" else "tdt_model").to(device)
+        fixture_name = (
+            "stt_en_conformer_transducer_small" if model_type == "rnnt" else "stt_en_fastconformer_tdt_large"
+        )
+        model = request.getfixturevalue(fixture_name).to(device)
         decoding_config = copy.deepcopy(model.cfg.decoding)
 
         with open_dict(decoding_config):
@@ -666,19 +693,26 @@ class TestTransducerCudaGraphBeamDecoding:
             decoding_config["beam"]["return_best_hypothesis"] = False
             decoding_config["beam"]["allow_cuda_graphs"] = False
 
-        model.change_decoding_strategy(decoding_config)
-
-        actual_hypotheses = model.transcribe(test_audio_filenames, batch_size=batch_size, num_workers=None)
-        actual_transcripts = [[hyp.text for hyp in actual_beam] for actual_beam in actual_hypotheses]
-        actual_scores = [[hyp.score for hyp in actual_beam] for actual_beam in actual_hypotheses]
-        actual_timestamps = [[hyp.timestamp for hyp in actual_beam] for actual_beam in actual_hypotheses]
+        if model_type not in _transducer_stateless_beam_reference:
+            model.change_decoding_strategy(decoding_config)
+            actual_hypotheses = model.transcribe(
+                test_audio_filenames, batch_size=batch_size, num_workers=CUDA_GRAPH_TRANSCRIBE_NUM_WORKERS
+            )
+            _transducer_stateless_beam_reference[model_type] = (
+                [[hyp.text for hyp in actual_beam] for actual_beam in actual_hypotheses],
+                [[hyp.score for hyp in actual_beam] for actual_beam in actual_hypotheses],
+                [[hyp.timestamp for hyp in actual_beam] for actual_beam in actual_hypotheses],
+            )
+        actual_transcripts, actual_scores, actual_timestamps = _transducer_stateless_beam_reference[model_type]
 
         # transcribe with use implementation with cuda graphs
         decoding_config["beam"]["allow_cuda_graphs"] = True
         model.change_decoding_strategy(decoding_config)
         model.decoding.decoding.decoding_computer.force_cuda_graphs_mode(mode=force_mode)
 
-        cudagraph_hypotheses = model.transcribe(test_audio_filenames, batch_size=batch_size, num_workers=None)
+        cudagraph_hypotheses = model.transcribe(
+            test_audio_filenames, batch_size=batch_size, num_workers=CUDA_GRAPH_TRANSCRIBE_NUM_WORKERS
+        )
         cudagraph_transcripts = [[hyp.text for hyp in cudagraphs_beam] for cudagraphs_beam in cudagraph_hypotheses]
         cudagraph_scores = [[hyp.score for hyp in cudagraph_beam] for cudagraph_beam in cudagraph_hypotheses]
         cudagraph_timestamps = [[hyp.timestamp for hyp in cudagraph_beam] for cudagraph_beam in cudagraph_hypotheses]
@@ -716,7 +750,10 @@ class TestTransducerCudaGraphBeamDecoding:
         """
         batch_size = 16
         device = torch.device("cuda")
-        model = request.getfixturevalue("rnnt_model" if model_type == "rnnt" else "tdt_model").to(device)
+        fixture_name = (
+            "stt_en_conformer_transducer_small" if model_type == "rnnt" else "stt_en_fastconformer_tdt_large"
+        )
+        model = request.getfixturevalue(fixture_name).to(device)
         decoding_config = copy.deepcopy(model.cfg.decoding)
 
         # checking pytorch implementation
@@ -728,8 +765,10 @@ class TestTransducerCudaGraphBeamDecoding:
 
         model.change_decoding_strategy(decoding_config)
 
-        with torch.cuda.amp.autocast(dtype=torch.bfloat16, enabled=True):
-            model.transcribe(test_audio_filenames, batch_size=batch_size, num_workers=None)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=True):
+            model.transcribe(
+                test_audio_filenames, batch_size=batch_size, num_workers=CUDA_GRAPH_TRANSCRIBE_NUM_WORKERS
+            )
 
         modes = ["no_graphs", "no_while_loops", "full_graph"]
         for force_mode in modes:
@@ -741,8 +780,10 @@ class TestTransducerCudaGraphBeamDecoding:
             model.change_decoding_strategy(decoding_config)
             model.decoding.decoding.decoding_computer.force_cuda_graphs_mode(mode=force_mode)
 
-            with torch.cuda.amp.autocast(dtype=torch.bfloat16, enabled=True):
-                model.transcribe(test_audio_filenames, batch_size=batch_size, num_workers=None)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=True):
+                model.transcribe(
+                    test_audio_filenames, batch_size=batch_size, num_workers=CUDA_GRAPH_TRANSCRIBE_NUM_WORKERS
+                )
 
 
 class TestCTCDecoding:
@@ -874,3 +915,22 @@ class TestCTCDecoding:
             check_res_best_hyps(num_samples, hyps)
             hyps = decode_text_from_hypotheses(hyps, model)
             print_res_best_hyps(hyps)
+
+
+def _disable_encoder_triton_subsampling(model: ASRModel) -> None:
+    conv = getattr(getattr(getattr(model, "encoder", None), "pre_encode", None), "conv", None)
+    if hasattr(conv, "fuse_triton"):
+        conv.fuse_triton = False
+
+
+def _load_audio_wav(file_path: str | Path, target_sr: int = 16000) -> tuple[torch.Tensor, int]:
+    """Read audio with soundfile to avoid cold librosa/Numba JIT overhead when no resampling is needed."""
+    audio, sr = sf.read(file_path, dtype="float32", always_2d=False)
+    if audio.ndim > 1:
+        audio = audio.mean(axis=-1)
+    if sr != target_sr:
+        import librosa
+
+        audio = librosa.resample(audio, orig_sr=sr, target_sr=target_sr)
+        sr = target_sr
+    return torch.tensor(audio, dtype=torch.float32), sr

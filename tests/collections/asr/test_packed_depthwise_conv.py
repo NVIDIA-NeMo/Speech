@@ -129,7 +129,7 @@ class TestPackedDepthwiseConvKernel:
             d_out,
         )
         ref_leaves = [leaf.detach().double().requires_grad_() for leaf in (x, weight, bias)]
-        reference = _run(lambda: _dense_reference(*ref_leaves, lengths, 15), ref_leaves, d_out)
+        reference = _run(lambda: _batched_dense_reference(*ref_leaves, lengths, 15), ref_leaves, d_out)
         _compare(kernel, reference, dtype=torch.bfloat16)
         # the filter gradient reduces over fixed row splits without atomics: a second run is bitwise the same
         again = _run(
@@ -437,3 +437,33 @@ class TestPackedDepthwiseConvKernel:
             call(x, weight, bias, starts.float(), lengths, pad_left=1)
         with pytest.raises(ValueError, match="same shape"):
             call(x, weight, bias, starts[:1], lengths, pad_left=1)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("width,pad_left", [(5, 2), (4, 3), (8, 3), (32, 15)])
+@pytest.mark.parametrize("has_bias", [True, False])
+def test_batched_dense_reference_matches_utterance_outputs_and_gradients(width: int, pad_left: int, has_bias: bool):
+    """Batching the reference keeps padding boundaries and all convolution gradients unchanged."""
+    torch.manual_seed(2)
+    lengths = [7, 0, 1, 13, 3]
+    leaves = list(_inputs(lengths, 6, width, has_bias=has_bias, dtype=torch.float64, device="cpu"))
+    reference_leaves = [leaf.detach().clone().requires_grad_() if leaf is not None else None for leaf in leaves]
+    d_out = torch.randn_like(leaves[0])
+    actual, gradients = _run(lambda: _batched_dense_reference(*leaves, lengths, pad_left), leaves, d_out)
+    expected, expected_gradients = _run(
+        lambda: _dense_reference(*reference_leaves, lengths, pad_left), reference_leaves, d_out
+    )
+    torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
+    for gradient, expected_gradient in zip(gradients, expected_gradients, strict=True):
+        torch.testing.assert_close(gradient, expected_gradient, rtol=1e-12, atol=1e-12)
+
+
+def _batched_dense_reference(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None, lengths: list[int], pad_left: int
+) -> torch.Tensor:
+    """Run one dense convolution of the padded batch and retain only each utterance's real rows."""
+    padded = torch.nn.utils.rnn.pad_sequence(x.split(lengths), batch_first=True).transpose(1, 2)
+    padded = F.pad(padded, (pad_left, weight.shape[1] - 1 - pad_left))
+    output = F.conv1d(padded, weight.unsqueeze(1), bias, groups=weight.shape[0]).transpose(1, 2)
+    mask = torch.arange(output.shape[1], device=x.device)[None, :] < torch.tensor(lengths, device=x.device)[:, None]
+    return output[mask]

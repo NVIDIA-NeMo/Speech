@@ -179,12 +179,17 @@ def _check_bounded_equals_dynamic(case, device, momentum=0.1, batch_norm_bias=Tr
     weights = torch.randn(valid, 16, device=device)
     (dyn_encoded.data * weights).sum().backward()
     (encoded.data[:valid] * weights).sum().backward()
-    difference, norm = 0.0, 0.0
+    gradient_checks, differences, norms = [], [], []
     for (name, parameter), (_, reference) in zip(encoder_b.named_parameters(), encoder_a.named_parameters()):
-        # without utterances the gradients are zero, and present
-        assert parameter.grad is not None and torch.isfinite(parameter.grad).all(), name
-        difference += float((parameter.grad - reference.grad).double().square().sum())
-        norm += float(reference.grad.double().square().sum())
+        # Empty batches still produce gradients for every parameter.
+        assert parameter.grad is not None, name
+        gradient_checks.append(torch.isfinite(parameter.grad).all())
+        differences.append((parameter.grad - reference.grad).double().square().sum())
+        norms.append(reference.grad.double().square().sum())
+    # Transfer the reductions together instead of synchronizing CUDA for every parameter.
+    finite = torch.stack(gradient_checks).all().item()
+    assert finite, "non-finite parameter gradient"
+    difference, norm = torch.stack((torch.stack(differences).sum(), torch.stack(norms).sum())).tolist()
     # summed over all parameters: some gradients (the depthwise bias before the batch norm) are rounding noise.
     # On CUDA the channels-last subsampling convolutions round differently on the bounded batch's longer slot axis:
     # 3e-4 of one weight gradient in float32, 1e-15 in float64.

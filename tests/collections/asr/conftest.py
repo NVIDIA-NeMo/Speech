@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import random
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Type
@@ -24,6 +25,7 @@ import torch
 from omegaconf import DictConfig
 
 from nemo.collections.asr.models import ASRModel
+from tests.collections.asr.decoding.utils import make_preprocessor_deterministic, preserve_decoding_cfg_and_cpu_device
 
 
 class RNNTTestHelper:
@@ -446,3 +448,17 @@ def restore_global_rng_state():
     random.setstate(python_state)
     np.random.set_state(numpy_state)
     torch.set_rng_state(torch_state)
+
+
+@pytest.fixture(scope="package")
+def _canary_180m_flash_raw() -> ASRModel:
+    model = ASRModel.from_pretrained("nvidia/canary-180m-flash", map_location="cpu")
+    make_preprocessor_deterministic(model)
+    return model
+
+
+@pytest.fixture
+def canary_180m_flash(_canary_180m_flash_raw: ASRModel) -> Iterator[ASRModel]:
+    """Share the small Canary checkpoint while isolating decoding settings and device changes."""
+    with preserve_decoding_cfg_and_cpu_device(_canary_180m_flash_raw):
+        yield _canary_180m_flash_raw

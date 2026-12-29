@@ -16,6 +16,7 @@
 import copy
 import glob
 import os
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -34,11 +35,9 @@ from nemo.collections.asr.parts.utils import rnnt_utils
 from nemo.core.utils import numba_utils
 from nemo.core.utils.cuda_python_utils import skip_cuda_python_test_if_cuda_graphs_conditional_nodes_not_supported
 from nemo.core.utils.numba_utils import __NUMBA_MINIMUM_VERSION__
-from tests.collections.asr.decoding.utils import load_audio
+from tests.collections.asr.decoding.utils import load_audio, preserve_decoding_cfg_and_cpu_device
 
-RNNT_MODEL = "stt_en_conformer_transducer_small"
 CTC_MODEL = "nvidia/stt_en_conformer_ctc_small"
-TDT_MODEL = "nvidia/stt_en_fastconformer_tdt_large"
 MAX_SAMPLES = 10
 
 DEVICES = [torch.device("cpu")]
@@ -60,17 +59,19 @@ def test_audio_filenames(test_data_dir):
 
 # model fixtures
 @pytest.fixture(scope="module")
-def rnnt_model():
-    model = ASRModel.from_pretrained(model_name=RNNT_MODEL, map_location="cpu")
-    model.eval()
-    return model
+def rnnt_model(_stt_en_conformer_transducer_small_raw: ASRModel) -> Iterator[ASRModel]:
+    model = _stt_en_conformer_transducer_small_raw
+    with preserve_decoding_cfg_and_cpu_device(model):
+        model.eval()
+        yield model
 
 
 @pytest.fixture(scope="module")
-def tdt_model():
-    model = ASRModel.from_pretrained(model_name=TDT_MODEL, map_location="cpu")
-    model.eval()
-    return model
+def tdt_model(_stt_en_fastconformer_tdt_large_raw: ASRModel) -> Iterator[ASRModel]:
+    model = _stt_en_fastconformer_tdt_large_raw
+    with preserve_decoding_cfg_and_cpu_device(model):
+        model.eval()
+        yield model
 
 
 @pytest.fixture(scope="module")
@@ -668,7 +669,8 @@ class TestTransducerCudaGraphBeamDecoding:
 
         model.change_decoding_strategy(decoding_config)
 
-        actual_hypotheses = model.transcribe(test_audio_filenames, batch_size=batch_size, num_workers=None)
+        # The small audio batch does not need data-loader worker processes.
+        actual_hypotheses = model.transcribe(test_audio_filenames, batch_size=batch_size, num_workers=0)
         actual_transcripts = [[hyp.text for hyp in actual_beam] for actual_beam in actual_hypotheses]
         actual_scores = [[hyp.score for hyp in actual_beam] for actual_beam in actual_hypotheses]
         actual_timestamps = [[hyp.timestamp for hyp in actual_beam] for actual_beam in actual_hypotheses]
@@ -678,7 +680,7 @@ class TestTransducerCudaGraphBeamDecoding:
         model.change_decoding_strategy(decoding_config)
         model.decoding.decoding.decoding_computer.force_cuda_graphs_mode(mode=force_mode)
 
-        cudagraph_hypotheses = model.transcribe(test_audio_filenames, batch_size=batch_size, num_workers=None)
+        cudagraph_hypotheses = model.transcribe(test_audio_filenames, batch_size=batch_size, num_workers=0)
         cudagraph_transcripts = [[hyp.text for hyp in cudagraphs_beam] for cudagraphs_beam in cudagraph_hypotheses]
         cudagraph_scores = [[hyp.score for hyp in cudagraph_beam] for cudagraph_beam in cudagraph_hypotheses]
         cudagraph_timestamps = [[hyp.timestamp for hyp in cudagraph_beam] for cudagraph_beam in cudagraph_hypotheses]
@@ -729,7 +731,7 @@ class TestTransducerCudaGraphBeamDecoding:
         model.change_decoding_strategy(decoding_config)
 
         with torch.cuda.amp.autocast(dtype=torch.bfloat16, enabled=True):
-            model.transcribe(test_audio_filenames, batch_size=batch_size, num_workers=None)
+            model.transcribe(test_audio_filenames, batch_size=batch_size, num_workers=0)
 
         modes = ["no_graphs", "no_while_loops", "full_graph"]
         for force_mode in modes:
@@ -742,7 +744,7 @@ class TestTransducerCudaGraphBeamDecoding:
             model.decoding.decoding.decoding_computer.force_cuda_graphs_mode(mode=force_mode)
 
             with torch.cuda.amp.autocast(dtype=torch.bfloat16, enabled=True):
-                model.transcribe(test_audio_filenames, batch_size=batch_size, num_workers=None)
+                model.transcribe(test_audio_filenames, batch_size=batch_size, num_workers=0)
 
 
 class TestCTCDecoding:

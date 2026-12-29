@@ -131,9 +131,9 @@ class TestASRConfidenceBenchmark:
     @pytest.mark.integration
     @pytest.mark.with_downloads
     @pytest.mark.gpu
-    def test_aed_multitask_model_confidence(self, canary_1b_v2, test_data_dir):
+    def test_aed_multitask_model_confidence(self, canary_180m_flash, test_data_dir):
         """Test token and word confidence for AED multitask models (Canary)."""
-        model = canary_1b_v2
+        model = canary_180m_flash
         assert isinstance(model, EncDecMultiTaskModel)
 
         audio_file = Path(test_data_dir) / "asr" / "train" / "an4" / "wav" / "an46-mmap-b.wav"

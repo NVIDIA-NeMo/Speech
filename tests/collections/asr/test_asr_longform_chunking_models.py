@@ -20,10 +20,10 @@ from nemo.collections.asr.models import (
 )
 from nemo.collections.asr.parts.mixins.transcription import TranscribeConfig
 from nemo.collections.asr.parts.submodules.ctc_decoding import CTCBPEDecodingConfig
-from nemo.collections.asr.parts.utils.longform_inference import ChunkingConfig
+from nemo.collections.asr.parts.utils.longform_inference import ChunkingConfig, make_chunk_plan
 from nemo.collections.asr.parts.utils.rnnt_utils import Hypothesis
 
-CHUNKING = ChunkingConfig(chunk_size=0.8, context_size=0.16)
+CHUNKING = ChunkingConfig(chunk_size=0.2, context_size=0.04)
 WORD = 'yes'  # A whole-word token of the CI tokenizer; deterministic heads emit it.
 
 
@@ -125,7 +125,7 @@ def _restore(model, tmp_path):
 
 def _sources(tmp_path):
     generator = torch.Generator().manual_seed(0)
-    tensors = [torch.randn(n, generator=generator) * 0.1 for n in (32000, 52800)]  # 2.0 s and 3.3 s
+    tensors = [torch.randn(n, generator=generator) * 0.1 for n in (8000, 14400)]  # 0.5 s and 0.9 s
     files = []
     for i, tensor in enumerate(tensors):
         files.append(str(tmp_path / f'source{i}.wav'))
@@ -136,6 +136,19 @@ def _sources(tmp_path):
 def _encoder_frames(model, source):
     with torch.inference_mode():
         return int(model.forward(input_signal=source[None], input_signal_length=torch.tensor([len(source)]))[1][0])
+
+
+@pytest.mark.unit
+def test_longform_sources_keep_multi_window_coverage(tmp_path):
+    tensors, _ = _sources(tmp_path)
+    frame_samples = int(16000 * _preprocessor()['window_stride'] * _conformer()['subsampling_factor'])
+    plans = [make_chunk_plan(len(source), 16000, CHUNKING, frame_samples) for source in tensors]
+    # Three and five windows exercise mixed-source and partial batches.
+    assert [len(plan) for plan in plans] == [3, 5]
+    for plan, source in zip(plans, tensors):
+        assert plan[0].keep_start == 0 and plan[-1].keep_end == len(source)
+        assert plan[-1].keep_end - plan[-1].keep_start < plan[0].keep_end
+        assert all(left.read_end > right.read_start for left, right in zip(plan, plan[1:]))
 
 
 @pytest.mark.unit
@@ -218,7 +231,7 @@ def test_override_config_takes_precedence_over_the_chunking_argument(test_data_d
     tensors, _ = _sources(tmp_path)
 
     def transcribe(**kwargs):
-        override = TranscribeConfig(timestamps=True, return_hypotheses=True, verbose=False)
+        override = TranscribeConfig(timestamps=True, return_hypotheses=True, num_workers=0, verbose=False)
         return model.transcribe(tensors, timestamps=timestamps, override_config=override, **kwargs)
 
     results = transcribe(chunking=CHUNKING)

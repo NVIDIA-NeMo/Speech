@@ -67,14 +67,15 @@ class _ScalePerception(torch.nn.Module):
         return pack_encoder_output(input_signal.unsqueeze(-1) * self.scale, input_signal_length)
 
 
-def _make_perception(device) -> AudioPerceptionModule:
+def _make_perception(device, *, retain_packed_output_dropout_mask=False) -> AudioPerceptionModule:
     encoder = TransformerEncoder(
         feat_in=8,
         d_model=32,
         n_heads=2,
         n_layers=2,
         subsampling_factor=1,
-        drop_rate=0.0,
+        drop_rate=0.2 if retain_packed_output_dropout_mask else 0.0,
+        retain_packed_output_dropout_mask=retain_packed_output_dropout_mask,
         dropout_pre_encoder=0.0,
         dropout_emb=0.0,
         self_attention_model="rope",
@@ -105,7 +106,7 @@ def _make_pee_perception(device) -> AudioPerceptionModule:
     return perception.train()
 
 
-def _run_fsdp2_packed_perception_test(rank: int, world_size: int, init_file: str):
+def _run_fsdp2_packed_perception_test(rank: int, world_size: int, init_file: str, retain_packed_output_dropout_mask):
     torch.cuda.set_device(rank)
     dist.init_process_group("nccl", init_method=f"file://{init_file}", rank=rank, world_size=world_size)
     try:
@@ -115,7 +116,9 @@ def _run_fsdp2_packed_perception_test(rank: int, world_size: int, init_file: str
         # Exercise the production custom perception entry point. Rank 1 owns no
         # valid tokens, while rank 0 has audio; both ranks must reach identical
         # FSDP2 collectives and materialize gradients for every sharded parameter.
-        perception = _fully_shard_perception(_make_perception(device), mesh)
+        perception = _make_perception(device, retain_packed_output_dropout_mask=retain_packed_output_dropout_mask)
+        perception.set_activation_checkpointing(retain_packed_output_dropout_mask)
+        perception = _fully_shard_perception(perception, mesh, wrap_asr_layers=retain_packed_output_dropout_mask)
         optimizer = torch.optim.AdamW(perception.parameters(), lr=1e-2)
         optimizer_parameters = tuple(parameter for group in optimizer.param_groups for parameter in group["params"])
         projection_parameter = perception.proj.weight
@@ -241,8 +244,14 @@ def test_canonical_pee_packed_perception_fsdp2_empty_rank_all_empty_and_cp(tmp_p
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 2, reason="Test requires 2 GPUs")
 @pytest.mark.gpu
-def test_packed_perception_fsdp2_custom_forward_empty_rank_and_cp_gather(tmp_path):
-    mp.spawn(_run_fsdp2_packed_perception_test, args=(2, str(tmp_path / "fsdp2_init")), nprocs=2, join=True)
+@pytest.mark.parametrize("retain_packed_output_dropout_mask", [False, True])
+def test_packed_perception_fsdp2_custom_forward_empty_rank_and_cp_gather(tmp_path, retain_packed_output_dropout_mask):
+    mp.spawn(
+        _run_fsdp2_packed_perception_test,
+        args=(2, str(tmp_path / "fsdp2_init"), retain_packed_output_dropout_mask),
+        nprocs=2,
+        join=True,
+    )
 
 
 @pytest.mark.skipif(not dist.is_nccl_available() or torch.cuda.device_count() < 2, reason="Test requires 2 GPUs")

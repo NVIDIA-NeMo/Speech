@@ -826,8 +826,9 @@ class TransformerBlock(nn.Module):
         sequence_offsets,
         fused_qkv,
         bounded=False,
+        return_ffn_projection=False,
     ):
-        """Run one Transformer block without materializing batch padding."""
+        """Run one packed block, optionally deferring the output dropout and residual add."""
         attn_out = self.attn.forward_sequence_packed(
             self.norm1(x),
             lengths=lengths,
@@ -841,9 +842,11 @@ class TransformerBlock(nn.Module):
             fused_qkv=fused_qkv,
             bounded=bounded,
         )
-        x = x + self.drop(attn_out)
-        x = x + self.drop(self.ffn(self.norm2(x)))
-        return x
+        residual = x + self.drop(attn_out)
+        projected = self.ffn(self.norm2(residual))
+        if return_ffn_projection:
+            return residual, projected
+        return residual + self.drop(projected)
 
 
 @experimental
@@ -889,6 +892,8 @@ class TransformerEncoder(nn.Module, Exportable):
             projection; FFN input/output stays at ``d_model``. Typical value ``4.0``; ``float``
             allows sub-1x experts for MoE. Equivalent to ``intermediate_size / hidden_size`` in
             HuggingFace and ``dim_feedforward / d_model`` in PyTorch's ``nn.TransformerEncoderLayer``.
+        retain_packed_output_dropout_mask: Retain a compact final dropout mask to skip the feed-forward
+            output projection during eager replay of checkpointed packed blocks.
         ff_activation: FFN type, ``"gelu"`` (default) or the gated ``"swiglu"``. SwiGLU has three
             bias-free matrices instead of two, so ``ff_expansion=2.7`` matches the parameter count of
             ``"gelu"`` at ``ff_expansion=4.0``.
@@ -977,8 +982,11 @@ class TransformerEncoder(nn.Module, Exportable):
         ff_activation: str = "gelu",
         subsampling_conv_channels: int = 256,
         packed_flash_attention_3: bool = False,
+        retain_packed_output_dropout_mask: bool = False,
     ):
         super().__init__()
+        if not isinstance(retain_packed_output_dropout_mask, bool):
+            raise TypeError("retain_packed_output_dropout_mask must be a bool.")
         if d_model % n_heads != 0:
             raise ValueError(f"d_model ({d_model}) must be divisible by n_heads ({n_heads}).")
         if not isinstance(packed_flash_attention_3, bool):
@@ -1042,6 +1050,7 @@ class TransformerEncoder(nn.Module, Exportable):
         self.packed_flash_attention_3 = packed_flash_attention_3
         self.causal_tail_len = causal_tail_len
         self.causal_tail_block_size = causal_tail_block_size
+        self.retain_packed_output_dropout_mask = retain_packed_output_dropout_mask
 
         if subsampling == 'feature_stacking':
             self.pre_encode = FeatureStacking(subsampling_factor, feat_in, d_model)
@@ -1419,6 +1428,7 @@ class TransformerEncoder(nn.Module, Exportable):
                 sequence_offsets=sequence_offsets,
                 fused_qkv=fused_qkv,
                 bounded=packed.bounded,
+                retain_output_dropout_mask=self.retain_packed_output_dropout_mask,
             )
         x = self.final_norm(x)
         if self.out_proj is not None:

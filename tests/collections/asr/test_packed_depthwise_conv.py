@@ -129,7 +129,7 @@ class TestPackedDepthwiseConvKernel:
             d_out,
         )
         ref_leaves = [leaf.detach().double().requires_grad_() for leaf in (x, weight, bias)]
-        reference = _run(lambda: _dense_reference(*ref_leaves, lengths, 15), ref_leaves, d_out)
+        reference = _run(lambda: _batched_dense_reference(*ref_leaves, lengths, 15), ref_leaves, d_out)
         _compare(kernel, reference, dtype=torch.bfloat16)
         # the filter gradient reduces over fixed row splits without atomics: a second run is bitwise the same
         again = _run(
@@ -437,3 +437,14 @@ class TestPackedDepthwiseConvKernel:
             call(x, weight, bias, starts.float(), lengths, pad_left=1)
         with pytest.raises(ValueError, match="same shape"):
             call(x, weight, bias, starts[:1], lengths, pad_left=1)
+
+
+def _batched_dense_reference(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None, lengths: list[int], pad_left: int
+) -> torch.Tensor:
+    """Run one dense convolution of the padded batch and retain only each utterance's real rows."""
+    padded = torch.nn.utils.rnn.pad_sequence(x.split(lengths), batch_first=True).transpose(1, 2)
+    padded = F.pad(padded, (pad_left, weight.shape[1] - 1 - pad_left))
+    output = F.conv1d(padded, weight.unsqueeze(1), bias, groups=weight.shape[0]).transpose(1, 2)
+    mask = torch.arange(output.shape[1], device=x.device)[None, :] < torch.tensor(lengths, device=x.device)[:, None]
+    return output[mask]

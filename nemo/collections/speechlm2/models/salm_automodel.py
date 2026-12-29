@@ -338,6 +338,9 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         if use_fused_linear_ce:
             llm_kwargs["output_hidden_states"] = True
             llm_kwargs["compute_logits"] = False
+            if llm_kwargs.get("striped_cp"):
+                # Only the final state needs to return to the loss-owning ranks.
+                llm_kwargs["final_hidden_only"] = True
 
         backend = getattr(self.llm, "backend", None)
         te_fp8 = getattr(backend, "te_fp8", None)
@@ -511,6 +514,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
                 embed_tokens=embed_tokens,
                 text_cu_seqlens=batch.get("text_cu_seqlens"),
                 token_alignment=self._packed_token_alignment(),
+                striped_cp=getattr(_unwrap_compiled(self.llm), "striped_cp", False) is True,
             )
             ans["input_embeds"] = _keep_text_embedding_grad(ans["input_embeds"], text_embs)
             if dummy_audio_loss is not None:

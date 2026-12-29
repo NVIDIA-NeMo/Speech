@@ -338,8 +338,10 @@ def _shard_packed_for_cp(
     packed: dict[str, Tensor],
     cp_mesh,
     mtp_inputs: _PackedMTPInputs | None = None,
+    *,
+    striped_cp: bool = False,
 ) -> tuple[dict[str, Tensor], _PackedMTPInputs | None]:
-    """Partition a packed THD batch across CP ranks (TE's interleaved scheme).
+    """Partition a packed THD batch across CP ranks.
 
     Mirrors ``nemo_automodel.components.distributed.cp_utils._shard_thd_chunk_for_te``
     but preserves the float dtype of ``inputs_embeds`` (the upstream helper
@@ -352,14 +354,14 @@ def _shard_packed_for_cp(
         mtp_inputs: Optional globally shifted and boundary-masked MTP tensors.
             Embeddings have shape [tokens, hidden]; position IDs and targets
             have shape [tokens].
+        striped_cp: Give rank r every CP-th row starting at r. The default
+            uses Transformer Engine's two chunks per document.
 
     Returns:
         The rank-local packed mapping and optional rank-local MTP tensors. All
-        token tensors use TE's identical interleaved CP partition and have
+        token tensors use the same partition and have
         local shape [tokens / cp_size, ...].
     """
-    import transformer_engine_torch as tex  # local import — only needed when CP > 1
-
     cp_size = cp_mesh.size()
     cp_rank = torch.distributed.get_rank(group=cp_mesh.get_group())
 
@@ -368,7 +370,14 @@ def _shard_packed_for_cp(
     labels = packed["labels"]  # [T]
     position_ids = packed["position_ids"]  # [T]
 
-    index = tex.thd_get_partitioned_indices(cu_seqlens, inputs_embeds.shape[0], cp_size, cp_rank)
+    if striped_cp:
+        if inputs_embeds.shape[0] % cp_size:
+            raise ValueError("Striped CP requires the packed token count to be divisible by the CP size")
+        index = torch.arange(cp_rank, inputs_embeds.shape[0], cp_size, device=inputs_embeds.device)
+    else:
+        import transformer_engine_torch as tex
+
+        index = tex.thd_get_partitioned_indices(cu_seqlens, inputs_embeds.shape[0], cp_size, cp_rank)
     inputs_embeds = inputs_embeds.index_select(0, index)
     labels = labels.index_select(0, index)
     position_ids = position_ids.index_select(0, index)
@@ -409,6 +418,7 @@ def prepare_packed_llm_inputs(
     embed_tokens: Callable[[Tensor], Tensor] | None = None,
     text_cu_seqlens: Tensor | None = None,
     token_alignment: int = 1,
+    striped_cp: bool = False,
 ) -> dict[str, Any]:
     """Pack a SALM minibatch and (optionally) shard it across CP ranks.
 
@@ -432,7 +442,9 @@ def prepare_packed_llm_inputs(
         text_cu_seqlens: Cumulative text row offsets [batch + 1], required
             when ``input_ids`` is flat and omitted for padded inputs.
         token_alignment: Required multiple for the packed-token count seen by
-            each CP rank; default 1 preserves the existing behavior.
+            each CP rank. The default is 1.
+        striped_cp: Use round-robin rows for decoders that accept striped
+            inputs. Only applies when context parallelism is active.
 
     Returns:
         Mapping containing rank-local THD model inputs. ``input_embeds`` has
@@ -441,7 +453,7 @@ def prepare_packed_llm_inputs(
         stream. Under CP with MTP, ``llm_kwargs`` also contains future
         embeddings [local_tokens, hidden] and position IDs [local_tokens], and
         ``mtp_per_depth_targets`` contains one [local_tokens] target tensor per
-        depth. All are shifted in global order before TE partitioning.
+        depth. All are shifted in global order before partitioning.
     """
     from nemo.collections.speechlm2.parts.cp_helpers import get_cp_mesh
 
@@ -494,7 +506,7 @@ def prepare_packed_llm_inputs(
     if cp_mesh is not None and mtp_num_depths > 0:
         mtp_inputs = _build_packed_mtp_inputs(packed, mtp_num_depths)
     if cp_mesh is not None:
-        packed, mtp_inputs = _shard_packed_for_cp(packed, cp_mesh, mtp_inputs)
+        packed, mtp_inputs = _shard_packed_for_cp(packed, cp_mesh, mtp_inputs, striped_cp=striped_cp)
 
     result = {
         "input_embeds": packed["inputs_embeds"],
@@ -516,6 +528,8 @@ def prepare_packed_llm_inputs(
             "max_seqlen": packed["max_seqlen"],
         },
     }
+    if cp_mesh is not None and striped_cp:
+        result["llm_kwargs"]["striped_cp"] = True
     if mtp_inputs is not None:
         result["llm_kwargs"]["mtp_embed_inputs"] = mtp_inputs.embed_inputs
         result["llm_kwargs"]["mtp_per_depth_position_ids"] = mtp_inputs.position_ids

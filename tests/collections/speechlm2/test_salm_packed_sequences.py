@@ -250,7 +250,8 @@ def test_token_alignment_must_be_positive():
         )
 
 
-def test_mtp_inputs_are_shifted_before_te_context_parallel_partition(monkeypatch):
+@pytest.mark.parametrize("striped_cp", [False, True])
+def test_mtp_inputs_are_shifted_before_context_parallel_partition(monkeypatch, striped_cp):
     """Each CP rank receives globally shifted MTP inputs and targets."""
     labels = torch.tensor([10, 11, 12, 13, 20, 21, 22, 23])
     cu_seqlens = torch.tensor([0, 4, 8], dtype=torch.int32)
@@ -295,8 +296,15 @@ def test_mtp_inputs_are_shifted_before_te_context_parallel_partition(monkeypatch
     local_results = []
     for cp_rank in range(2):
         rank["value"] = cp_rank
-        local_packed, local_mtp = _shard_packed_for_cp(packed, _CPMesh(), global_mtp)
-        indices = _partition_indices(cu_seqlens, labels.numel(), 2, cp_rank)
+        local_packed, local_mtp = _shard_packed_for_cp(packed, _CPMesh(), global_mtp, striped_cp=striped_cp)
+        indices = (
+            torch.arange(cp_rank, labels.numel(), 2)
+            if striped_cp
+            else _partition_indices(cu_seqlens, labels.numel(), 2, cp_rank)
+        )
+        for key in ("inputs_embeds", "position_ids"):
+            torch.testing.assert_close(local_packed[key], packed[key].index_select(0, indices))
+        torch.testing.assert_close(local_packed["cu_seqlens"], cu_seqlens)
 
         assert local_mtp is not None
         torch.testing.assert_close(local_packed["labels"], labels.index_select(0, indices))
@@ -357,7 +365,9 @@ def test_mtp_inputs_are_shifted_before_te_context_parallel_partition(monkeypatch
         placeholder_id=AUDIO,
         device_mesh=SimpleNamespace(mesh_dim_names=()),
         mtp_num_depths=2,
+        striped_cp=striped_cp,
     )
+    assert ("striped_cp" in prepared["llm_kwargs"]) == striped_cp
     assert len(prepared["llm_kwargs"]["mtp_embed_inputs"]) == 2
     assert len(prepared["llm_kwargs"]["mtp_per_depth_position_ids"]) == 2
     assert len(prepared["mtp_per_depth_targets"]) == 2
@@ -371,6 +381,45 @@ def test_mtp_inputs_are_shifted_before_te_context_parallel_partition(monkeypatch
     rank_zero_labels = local_results[0][1]["labels"]
     rank_zero_wrong_local_targets = list(iter_mtp_depth_targets(rank_zero_labels, 2))
     assert not torch.equal(local_results[0][2].targets[0], rank_zero_wrong_local_targets[0])
+
+
+def test_striped_cp_preserves_packed_audio_labels_and_alignment(monkeypatch):
+    """Reassemble all four stripes and check the same audio/text rows and loss mask."""
+    from nemo.collections.speechlm2.parts import cp_helpers
+
+    ids, text, targets, audio = _basic_batch()
+    args = dict(
+        input_ids=ids,
+        text_embs=text,
+        audio_embs=audio,
+        target_ids=targets,
+        padding_id=PAD,
+        placeholder_id=AUDIO,
+        token_alignment=16,
+        striped_cp=True,
+    )
+    assert "striped_cp" not in prepare_packed_llm_inputs(**args)["llm_kwargs"]
+    packed = pack_audio_into_text_embeds(
+        input_ids=ids,
+        embeds=text,
+        replacements=audio,
+        target_ids=targets,
+        padding_id=PAD,
+        placeholder_id=AUDIO,
+        cp_size=4,
+        token_alignment=16,
+    )
+    mesh = SimpleNamespace(size=lambda: 4, get_group=lambda: None)
+    monkeypatch.setattr(cp_helpers, "get_cp_mesh", lambda _: (mesh, 4, rank))
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group: rank)
+    for rank in range(4):
+        result = prepare_packed_llm_inputs(**args)
+        assert result["llm_kwargs"]["striped_cp"] is True
+        assert result["input_embeds"].shape[0] % 16 == 0
+        torch.testing.assert_close(result["input_embeds"], packed["inputs_embeds"][rank::4])
+        torch.testing.assert_close(result["target_ids"], packed["labels"][rank::4])
+        torch.testing.assert_close(result["llm_kwargs"]["position_ids"], packed["position_ids"][rank::4])
+        torch.testing.assert_close(result["llm_kwargs"]["cu_seqlens"], packed["cu_seqlens"])
 
 
 def test_build_packed_mtp_inputs_reuses_resolved_seq_idx(monkeypatch):

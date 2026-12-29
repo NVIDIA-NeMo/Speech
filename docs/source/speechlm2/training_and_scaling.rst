@@ -355,6 +355,13 @@ Enable via the strategy:
 CP.** Each utterance is its own attention segment and the per-utterance
 sequence rounding aligns naturally with CP's ``2*cp_size`` requirement.
 
+For packed Dory models with striped context parallelism support in Automodel,
+set ``model.automodel_kwargs.striped_cp: true`` and ``model.automodel_backend.attn: te``.
+The CP size must divide the query and key/value head counts. Each rank receives
+every ``cp_size``-th token, which spreads a long supervised suffix across ranks.
+Position IDs, shifted targets, and future-token inputs follow the same rows.
+The default partition still assigns two chunks of each document to each rank.
+
 .. warning::
    **BSHD + CP is not supported.** TE's fused-attention CP path supports
    ``causal`` but not ``padding_causal``, so the right-pad mask must be

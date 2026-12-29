@@ -1,0 +1,94 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: Publish CUDA wheels
+on:
+  push:
+    branches: [main]
+    paths:
+      - docker/Dockerfile
+      - docker/cuda_wheels.py
+      - docker/resolve_cuda_wheel.sh
+      - pyproject.toml
+      - uv.lock
+      - .github/workflows/cuda-wheels.yml
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+concurrency: publish-cuda-wheels
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    if: github.repository == 'NVIDIA-NeMo/Speech' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      wheels: ${{ steps.resolve.outputs.plan }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 docker/cuda_wheels.py >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [flash-attn, transformer-engine]
+    runs-on: ${{ vars.DEFAULT_RUNNER_PREFIX }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      REGISTRY: ${{ vars.DEFAULT_CONTAINER_REGISTRY }}
+      KEY: ${{ fromJSON(needs.plan.outputs.wheels)[matrix.package].key }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Check for an existing wheel
+        id: cache
+        if: github.event_name != 'workflow_dispatch'
+        env:
+          DIGEST: ${{ fromJSON(needs.plan.outputs.wheels)[matrix.package].digest }}
+        run: |
+          image=$(bash docker/resolve_cuda_wheel.sh "$REGISTRY" "$DIGEST")
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+      - name: Build and push wheel
+        if: steps.cache.outputs.image == ''
+        id: build
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: cuda-wheel
+          platforms: linux/amd64
+          no-cache: ${{ github.event_name == 'workflow_dispatch' }}
+          push: true
+          provenance: false
+          sbom: false
+          build-args: |
+            BASE_IMAGE=${{ fromJSON(needs.plan.outputs.wheels).base }}
+            WHEEL_PACKAGE=${{ matrix.package }}
+          tags: ${{ env.REGISTRY }}/nemo-speech:${{ env.KEY }}
+      - name: Record the pushed digest
+        if: steps.build.outcome == 'success'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: echo "$DIGEST" > "$RUNNER_TEMP/digest"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: steps.build.outcome == 'success'
+        with:
+          name: ${{ env.KEY }}
+          path: ${{ runner.temp }}/digest
+          if-no-files-found: error

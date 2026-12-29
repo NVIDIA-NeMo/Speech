@@ -41,6 +41,11 @@
 # smaller and avoids compiling kernels for architectures a target image cannot
 # use.
 ARG BASE_IMAGE=nvcr.io/nvidia/cuda-dl-base:26.04-cuda13.2-devel-ubuntu24.04
+ARG FLASH_ATTN_IMAGE=scratch
+ARG TRANSFORMER_ENGINE_IMAGE=scratch
+FROM ${FLASH_ATTN_IMAGE} AS flash-attn-wheel
+FROM ${TRANSFORMER_ENGINE_IMAGE} AS transformer-engine-wheel
+
 FROM ${BASE_IMAGE} AS base-image
 ARG BASE_IMAGE
 ARG UV_VERSION=0.13.7
@@ -156,7 +161,7 @@ esac
 uv pip install --index-url "${torchcodec_index}" torchcodec
 EOF
 
-FROM base-image AS automodel-deps
+FROM base-image AS automodel-tools
 ARG GPU_TARGET=h100plus
 ARG DEEPEP_REPO=https://github.com/deepseek-ai/DeepEP.git
 ARG DEEPEP_REF=7febc6e25660af0f54d95dd781ecdcd62265ecca
@@ -220,8 +225,28 @@ SCRIPT
 mkdir -p /opt/automodel-src
 EOF
 
+# The publisher uses the same locked headers and architecture flags as the CI image.
+FROM automodel-tools AS wheel-builder
+ARG WHEEL_PACKAGE
+RUN --mount=type=bind,source=docker/cuda_wheels.py,target=/tmp/cuda_wheels.py <<'EOF' bash -euxo pipefail
+source /usr/local/bin/automodel-build-env
+# Pin build tools that the project lock does not cover.
+uv pip install cmake==4.5.1 nvidia-mathdx==25.6.0 pip==26.3.1 pybind11==3.1.0 wheel==0.48.0
+uv sync --locked --inexact --extra all --extra cu13 --extra compiled --group test \
+    --no-install-package flash-attn --no-install-package transformer-engine \
+    --no-install-package causal-conv1d --no-install-package nv-grouped-gemm \
+    --no-install-package mamba-ssm --no-install-package deep-ep
+python /tmp/cuda_wheels.py build "${WHEEL_PACKAGE}"
+uv --no-config pip install --no-index --no-deps /wheels/*.whl
+EOF
+
+FROM scratch AS cuda-wheel
+COPY --from=wheel-builder /wheels/ /
+
+FROM automodel-tools AS automodel-deps
 COPY external/patches/flash_attn_4_varlen_gqa_dkv_accum_offset.patch /tmp/patches/
-RUN <<"EOF" bash -euxo pipefail
+RUN --mount=type=bind,from=flash-attn-wheel,target=/wheels/flash-attn \
+    --mount=type=bind,from=transformer-engine-wheel,target=/wheels/transformer-engine <<'EOF' bash -euxo pipefail
 source /usr/local/bin/automodel-build-env
 uv pip install --upgrade \
     cmake \
@@ -251,10 +276,21 @@ sync_args=(
     --extra "${automodel_extra}"
     --group test
 )
-# TransformerEngine builds without isolation and its setup.py needs the nvidia-cudnn-frontend headers, so install
-# the locked dependencies first and build TransformerEngine in a second pass.
-uv sync "${sync_args[@]}" --no-install-package transformer-engine
+wheels=()
+for package in flash-attn transformer-engine; do
+    if [[ -f "/wheels/$package/requirements.txt" ]]; then
+        sync_args+=(--no-install-package "$package")
+        wheels+=(-r "/wheels/$package/requirements.txt")
+    fi
+done
+# A source build of Transformer Engine needs the locked cuDNN frontend headers first.
+if [[ ! -f /wheels/transformer-engine/requirements.txt ]]; then
+    uv sync "${sync_args[@]}" --no-install-package transformer-engine
+fi
 uv sync "${sync_args[@]}"
+if (( ${#wheels[@]} )); then
+    uv --no-config pip install --no-index --no-deps --require-hashes "${wheels[@]}"
+fi
 nemo-install-cuda-python
 
 automodel_site_packages="$(

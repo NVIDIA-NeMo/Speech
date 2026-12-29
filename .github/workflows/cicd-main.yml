@@ -73,7 +73,9 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+      actions: read
     outputs:
+      cuda_wheels: ${{ steps.wheels.outputs.plan }}
       test_to_run: ${{ steps.test_to_run.outputs.main }}
       no_fail_fast: ${{ steps.no_fail_fast.outputs.main }}
       components_to_run: ${{ steps.components_to_run.outputs.main }}
@@ -89,6 +91,13 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Find compatible CUDA wheels
+        id: wheels
+        if: needs.pre-flight.outputs.registry == vars.DEFAULT_CONTAINER_REGISTRY
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 docker/cuda_wheels.py >> "$GITHUB_OUTPUT"
 
       - name: Select components to run
         id: components_to_run
@@ -192,6 +201,7 @@ jobs:
     with:
       image-name: nemo_container
       dockerfile: docker/Dockerfile
+      cuda-wheels: ${{ needs.configure.outputs.cuda_wheels }}
       # Append the attempt in each rerun-eligible job because partial reruns inherit successful prerequisite outputs.
       runner: ${{ startsWith(needs.pre-flight.outputs.runner_prefix, 'ephe-v2-') && format('{0}-a{1}', needs.pre-flight.outputs.runner_prefix, github.run_attempt) || needs.pre-flight.outputs.runner_prefix }}
       registry: ${{ needs.pre-flight.outputs.registry }}

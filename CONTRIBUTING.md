@@ -137,6 +137,17 @@ to ignore the lint errors by adding the "skip-linting" label to the PR.
 
 To run the nightly e2e test suite on a PR, add the "Run e2e nightly" label. Labels are read once by the `pre-flight` job at the start of each run, so the label must be present before CI starts. If CI is already running when you add the label, cancel the active workflow run and re-trigger by pushing a new commit.
 
+### CUDA wheels in CI
+
+The default Linux x86-64 CUDA 13 build reuses FlashAttention 2 and Transformer Engine wheels independently.
+Update the dependencies and `uv.lock` as usual. A PR builds missing wheels from source. After merge,
+[Publish CUDA wheels](https://github.com/NVIDIA-NeMo/Speech/actions/workflows/cuda-wheels.yml) publishes
+missing wheels on `main`. Changes to the CUDA base, PyTorch or build recipe invalidate both wheels.
+Local builds and CUDA 12 builds keep compiling from source.
+
+The weekly run replaces expired wheels. To force a rebuild, run **Publish CUDA wheels** manually on `main`.
+A mismatched checksum fails the build.
+
 ## Whom should you ask for review:
 Please tag @nithinraok for NeMo core and ASR related PRs and @blisc for TTS related PRs.
 

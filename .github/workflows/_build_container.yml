@@ -9,6 +9,10 @@ on:
       dockerfile:
         required: true
         type: string
+      cuda-wheels:
+        required: false
+        type: string
+        description: "CUDA base image and wheel digests for the Speech CI container"
       runner:
         required: false
         default: nemo-ci-aws-gpu-x2
@@ -117,6 +121,25 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
+      - name: Select published CUDA wheels
+        id: wheels
+        if: inputs.cuda-wheels != '' && runner.arch == 'X64'
+        env:
+          REGISTRY: ${{ inputs.registry }}
+          BASE_IMAGE: ${{ fromJSON(inputs.cuda-wheels || '{}').base }}
+          FLASH_DIGEST: ${{ fromJSON(inputs.cuda-wheels || '{}').flash-attn.digest }}
+          TE_DIGEST: ${{ fromJSON(inputs.cuda-wheels || '{}').transformer-engine.digest }}
+        run: |
+          flash=$(bash docker/resolve_cuda_wheel.sh "$REGISTRY" "$FLASH_DIGEST")
+          te=$(bash docker/resolve_cuda_wheel.sh "$REGISTRY" "$TE_DIGEST")
+          {
+            echo "args<<EOF"
+            echo "BASE_IMAGE=$BASE_IMAGE"
+            echo "FLASH_ATTN_IMAGE=${flash:-scratch}"
+            echo "TRANSFORMER_ENGINE_IMAGE=${te:-scratch}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Build and push
         uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
         with:
@@ -126,6 +149,7 @@ jobs:
           push: true
           context: .
           build-args: |
+            ${{ steps.wheels.outputs.args }}
             IMAGE_LABEL=nemo-core
             NEMO_TAG=${{ github.sha }}
             NEMO_REPO=https://github.com/NVIDIA-NeMo/Speech

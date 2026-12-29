@@ -27,6 +27,7 @@ import soundfile as sf
 import torch
 from examples.tts.magpietts_inference import main as magpietts_inference_main
 from examples.tts.magpietts_inference import run_inference_and_evaluation
+from omegaconf import OmegaConf
 
 from nemo.collections.asr.metrics.wer import word_error_rate_detail
 from nemo.collections.tts.metrics.eou_classifier import AlignmentFeatures, EoUClassification, EoUType
@@ -52,6 +53,9 @@ from nemo.collections.tts.modules.magpietts_inference.utils import (
     _group_multiturn_filewise_metrics_by_sample,
     _write_grouped_multiturn_filewise_metrics_csv,
     append_metrics_to_csv,
+    load_magpie_model,
+    update_checkpoint_state_dict,
+    update_config_for_inference,
     write_csv_header_if_needed,
 )
 from nemo.collections.tts.parts.utils.tts_dataset_utils import DefaultTextProcessor
@@ -59,6 +63,7 @@ from nemo.utils import logging as nemo_logging
 
 EVALUATE_MODULE = "nemo.collections.tts.modules.magpietts_inference.evaluate_generated_audio"
 EXAMPLE_MODULE = "examples.tts.magpietts_inference"
+UTILS_MODULE = "nemo.collections.tts.modules.magpietts_inference.utils"
 
 
 # Evaluation manifests of emphasis benchmarks mark emphasized *spoken* words with square brackets.
@@ -625,6 +630,142 @@ def test_run_inference_and_evaluation_applies_evalset_override(tmp_path, monkeyp
     assert (cer, ssim) == (0.0, 1.0)
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "model_type, expected_ctx_eos, expected_ctx_bos, expect_mask_id",
+    [
+        ("decoder_context_tts", 2045, 2044, True),
+        ("multi_encoder_context_tts", 2047, 2046, False),
+    ],
+)
+def test_update_config_for_inference_legacy_codebooks_and_migrations(
+    model_type, expected_ctx_eos, expected_ctx_bos, expect_mask_id
+):
+    cfg = OmegaConf.create(
+        {
+            "model_type": model_type,
+            "num_audio_tokens_per_codebook": 2048,
+            "sample_rate": 22050,
+            "downsample_factor": 2,
+            "use_local_transformer": True,
+            "train_ds": {"manifest": "train.json"},
+            "validation_ds": {"manifest": "val.json"},
+            "t5_encoder": {"d_model": 16},
+            "t5_decoder": {"d_model": 16, "prior_eps": 0.01},
+        }
+    )
+
+    updated, sample_rate = update_config_for_inference(
+        cfg,
+        codecmodel_path="/tmp/codec.nemo",
+        legacy_codebooks=True,
+        legacy_text_conditioning=True,
+    )
+
+    assert sample_rate == 22050
+    assert "sample_rate" not in updated
+    assert updated.codecmodel_path == "/tmp/codec.nemo"
+    assert updated.train_ds is None and updated.validation_ds is None
+    assert updated.legacy_text_conditioning is True
+    assert "t5_encoder" not in updated and updated.encoder.d_model == 16
+    assert "t5_decoder" not in updated and updated.decoder.d_model == 16
+    assert "prior_eps" not in updated.decoder
+    assert updated.local_transformer_type == "autoregressive" and "use_local_transformer" not in updated
+    assert updated.frame_stacking_factor == 2 and "downsample_factor" not in updated
+    assert updated.forced_num_all_tokens_per_codebook == 2048
+    assert updated.forced_audio_eos_id == 2047
+    assert updated.forced_audio_bos_id == 2046
+    assert updated.forced_context_audio_eos_id == expected_ctx_eos
+    assert updated.forced_context_audio_bos_id == expected_ctx_bos
+    if expect_mask_id:
+        assert updated.forced_mask_token_id == 2043
+    else:
+        assert "forced_mask_token_id" not in updated
+
+
+@pytest.mark.unit
+def test_load_magpie_model_legacy_checkpoint_restoration(tmp_path, monkeypatch):
+    """Checkpoint mode migrates legacy configs/state dicts, validates sample rate, and restores weights."""
+    hparams_path = tmp_path / "hparams.yaml"
+    ckpt_path = tmp_path / "legacy_magpie.ckpt"
+    codec_path = tmp_path / "codec.nemo"
+    OmegaConf.save(
+        OmegaConf.create(
+            {
+                "cfg": {
+                    "model_type": "decoder_context_tts",
+                    "num_audio_tokens_per_codebook": 2048,
+                    "sample_rate": 22050,
+                    "downsample_factor": 2,
+                    "train_ds": {"manifest": "train.json"},
+                    "validation_ds": {"manifest": "val.json"},
+                    "t5_encoder": {"d_model": 4},
+                    "t5_decoder": {"d_model": 4, "prior_eps": 0.01},
+                }
+            }
+        ),
+        hparams_path,
+    )
+    expected_enc = torch.tensor([1.0, 2.0, 3.0, 4.0])
+    expected_dec = torch.tensor([5.0, 6.0, 7.0, 8.0])
+    expected_head = torch.tensor([9.0, 10.0])
+    raw_state_dict = {
+        "t5_encoder.weight": expected_enc,
+        "t5_decoder.weight": expected_dec,
+        "head.weight": expected_head,
+    }
+    assert sorted(update_checkpoint_state_dict(raw_state_dict)) == [
+        "decoder.weight",
+        "encoder.weight",
+        "head.weight",
+    ]
+    torch.save({"state_dict": raw_state_dict}, ckpt_path)
+
+    class _StubLegacyMagpieModel(torch.nn.Module):
+        model_sample_rate = 22050
+
+        def __init__(self, cfg):
+            super().__init__()
+            self.cfg = cfg
+            self.sample_rate = self.model_sample_rate
+            self.encoder = torch.nn.Module()
+            self.encoder.weight = torch.nn.Parameter(torch.zeros(4))
+            self.decoder = torch.nn.Module()
+            self.decoder.weight = torch.nn.Parameter(torch.zeros(4))
+            self.head = torch.nn.Module()
+            self.head.weight = torch.nn.Parameter(torch.zeros(2))
+
+    monkeypatch.setattr(f"{UTILS_MODULE}.MagpieTTSModel", _StubLegacyMagpieModel)
+    load_cfg = ModelLoadConfig(
+        hparams_file=str(hparams_path),
+        checkpoint_file=str(ckpt_path),
+        codecmodel_path=str(codec_path),
+        legacy_codebooks=True,
+        legacy_text_conditioning=True,
+    )
+
+    model, checkpoint_name = load_magpie_model(load_cfg, device="cpu")
+
+    assert checkpoint_name == "legacy_magpie"
+    assert model.use_kv_cache_for_inference is True
+    assert not model.training
+    assert model.cfg.forced_num_all_tokens_per_codebook == 2048
+    assert model.cfg.forced_audio_eos_id == 2047
+    assert model.cfg.forced_audio_bos_id == 2046
+    assert model.cfg.forced_context_audio_eos_id == 2045
+    assert model.cfg.forced_context_audio_bos_id == 2044
+    assert model.cfg.forced_mask_token_id == 2043
+    assert model.cfg.legacy_text_conditioning is True
+    assert model.cfg.frame_stacking_factor == 2
+    torch.testing.assert_close(model.encoder.weight, expected_enc)
+    torch.testing.assert_close(model.decoder.weight, expected_dec)
+    torch.testing.assert_close(model.head.weight, expected_head)
+
+    _StubLegacyMagpieModel.model_sample_rate = 16000
+    with pytest.raises(ValueError, match="Sample rate mismatch"):
+        load_magpie_model(load_cfg, device="cpu")
+
+
 def _write_synthetic_cli_evalset(tmp_path):
     """Write a two-sample synthetic evalset so CLI tests exercise full evaluation and plotting without TestData."""
     audio_dir = tmp_path / "audio"
@@ -749,6 +890,7 @@ def _patch_cli_heavy_backends(monkeypatch, records, expected_model_config):
         },
     )
     monkeypatch.setattr(f"{EVALUATE_MODULE}.EoUClassifier", _FakeEoUClassifier)
+    monkeypatch.setattr(f"{EVALUATE_MODULE}.get_text_processor", lambda language: DefaultTextProcessor())
     monkeypatch.setattr(f"{EVALUATE_MODULE}.extract_embedding", fake_extract_embedding)
     monkeypatch.setattr(f"{EVALUATE_MODULE}.UTMOSV2_AVAILABLE", True)
     monkeypatch.setattr(f"{EVALUATE_MODULE}.compute_utmosv2_scores", fake_compute_utmosv2_scores)

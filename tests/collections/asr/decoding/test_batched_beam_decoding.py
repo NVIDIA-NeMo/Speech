@@ -19,7 +19,6 @@ import os
 from pathlib import Path
 
 import pytest
-import soundfile as sf
 import torch
 from kaldialign import edit_distance
 from omegaconf import open_dict
@@ -35,7 +34,7 @@ from nemo.collections.asr.parts.utils import rnnt_utils
 from nemo.core.utils import numba_utils
 from nemo.core.utils.cuda_python_utils import skip_cuda_python_test_if_cuda_graphs_conditional_nodes_not_supported
 from nemo.core.utils.numba_utils import __NUMBA_MINIMUM_VERSION__
-from tests.collections.asr.decoding.utils import preserve_decoding_cfg_and_cpu_device
+from tests.collections.asr.decoding.utils import load_audio, preserve_decoding_cfg_and_cpu_device
 
 CHECKPOINTS_PATH = Path("/home/TestData/asr")
 CUDA_GRAPH_TRANSCRIBE_NUM_WORKERS = 0
@@ -142,7 +141,7 @@ def get_transducer_model_encoder_output(
 
         all_inputs, all_lengths = [], []
         for audio_file in tqdm(audio_filepaths, desc="Loading audio files"):
-            audio_tensor, _ = _load_audio_wav(audio_file)
+            audio_tensor, _ = load_audio(audio_file)
             all_inputs.append(audio_tensor)
             all_lengths.append(torch.tensor(audio_tensor.shape[0], dtype=torch.int64))
 
@@ -171,7 +170,7 @@ def get_ctc_model_output(
 
         all_inputs, all_lengths = [], []
         for audio_file in tqdm(audio_filepaths, desc="Loading audio files"):
-            audio_tensor, _ = _load_audio_wav(audio_file)
+            audio_tensor, _ = load_audio(audio_file)
             all_inputs.append(audio_tensor)
             all_lengths.append(torch.tensor(audio_tensor.shape[0], dtype=torch.int64))
 
@@ -921,16 +920,3 @@ def _disable_encoder_triton_subsampling(model: ASRModel) -> None:
     conv = getattr(getattr(getattr(model, "encoder", None), "pre_encode", None), "conv", None)
     if hasattr(conv, "fuse_triton"):
         conv.fuse_triton = False
-
-
-def _load_audio_wav(file_path: str | Path, target_sr: int = 16000) -> tuple[torch.Tensor, int]:
-    """Read audio with soundfile to avoid cold librosa/Numba JIT overhead when no resampling is needed."""
-    audio, sr = sf.read(file_path, dtype="float32", always_2d=False)
-    if audio.ndim > 1:
-        audio = audio.mean(axis=-1)
-    if sr != target_sr:
-        import librosa
-
-        audio = librosa.resample(audio, orig_sr=sr, target_sr=target_sr)
-        sr = target_sr
-    return torch.tensor(audio, dtype=torch.float32), sr

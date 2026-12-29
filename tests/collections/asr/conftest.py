@@ -24,6 +24,7 @@ import torch
 from omegaconf import DictConfig
 
 from nemo.collections.asr.models import ASRModel
+from nemo.utils.tar_utils import safe_extract
 
 
 class RNNTTestHelper:
@@ -866,9 +867,9 @@ def _build_tiny_canary2_timestamps_nemo(work_dir: Path, tokenizer_dir: str) -> P
     aed_extract = work_dir / "aed_extracted"
     ts_extract = work_dir / "ts_extracted"
     with tarfile.open(aed_nemo, "r") as tf:
-        tf.extractall(aed_extract, filter="data")
+        safe_extract(tf, str(aed_extract))
     with tarfile.open(ts_nemo, "r") as tf:
-        tf.extractall(ts_extract, filter="data")
+        safe_extract(tf, str(ts_extract))
 
     with tarfile.open(bundled_nemo, "w") as out_tf:
         for item in sorted(aed_extract.iterdir()):

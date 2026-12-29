@@ -183,11 +183,10 @@ def test_salm_automodel_qwen3_packed_gpu_matches_independent_sequences(with_batc
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.usefixtures("disable_triton_autotune_benchmarking")
 @pytest.mark.parametrize("precomputed_mtp_embeddings", [False, True])
 @pytest.mark.parametrize("with_batch_dimension", [False, True])
-def test_salm_automodel_nemotron_h_mtp_packed_gpu_without_input_ids(
-    with_batch_dimension, precomputed_mtp_embeddings, monkeypatch
-):
+def test_salm_automodel_nemotron_h_mtp_packed_gpu_without_input_ids(with_batch_dimension, precomputed_mtp_embeddings):
     """Nemotron-H THD packing, including MTP heads, runs from embeddings alone."""
     pytest.importorskip("transformer_engine.pytorch")
     pytest.importorskip("mamba_ssm")
@@ -197,7 +196,6 @@ def test_salm_automodel_nemotron_h_mtp_packed_gpu_without_input_ids(
 
     from nemo.collections.speechlm2.parts.packed_sequences import prepare_packed_llm_inputs
 
-    _disable_triton_autotune_benchmarking(monkeypatch)
     torch.manual_seed(16366)
     config = NemotronHConfig(
         vocab_size=32,
@@ -264,62 +262,84 @@ def test_salm_automodel_nemotron_h_mtp_packed_gpu_without_input_ids(
     torch.testing.assert_close(out["logits"].detach(), reference_logits, atol=2e-2, rtol=2e-2)
 
 
-def _disable_triton_autotune_benchmarking(monkeypatch):
-    """Select the smallest valid Triton autotune config without benchmarking all candidates."""
-    import copy
-
-    from triton.compiler.errors import CompileTimeAssertionFailure
+@pytest.mark.unit
+@pytest.mark.usefixtures("disable_triton_autotune_benchmarking")
+def test_disable_triton_autotune_benchmarking_first_call_fallback_and_cache_hit():
+    """Shared Autotuner.run patch selects/caches the first valid config, falls back on OutOfResources, and reuses cache."""
+    triton = pytest.importorskip("triton")
     from triton.runtime.autotuner import Autotuner
-    from triton.runtime.errors import OutOfResources, PTXASError
+    from triton.runtime.errors import OutOfResources
 
-    def _run_first_valid_config(self, *args, **kwargs):
-        self.nargs = dict(zip(self.arg_names, args))
-        if len(self.configs) > 1:
-            all_args = {**self.nargs, **kwargs}
-            _args = {k: v for k, v in all_args.items() if k in self.arg_names}
-            key = [_args[k] for k in self.keys if k in _args]
-            for _, arg in _args.items():
-                if hasattr(arg, "dtype"):
-                    key.append(str(arg.dtype))
-            key = tuple(key)
-            if key not in self.cache:
-                pruned = list(self.prune_configs(kwargs))
-                smallest = min(
-                    pruned,
-                    key=lambda cfg: (
-                        cfg.num_stages,
-                        cfg.num_warps,
-                        sum(v for v in cfg.kwargs.values() if isinstance(v, int)),
-                    ),
-                )
-                fast_cfg = copy.copy(smallest)
-                fast_cfg.num_stages = 1
-                last_err = None
-                for cfg in (fast_cfg, *pruned):
-                    full_nargs = {**self.nargs, **kwargs, **cfg.all_kwargs()}
-                    if cfg.pre_hook is not None:
-                        cfg.pre_hook(full_nargs)
-                    if self.pre_hook is not None:
-                        self.pre_hook(full_nargs, reset_only=True)
-                    try:
-                        ret = self.fn.run(*args, **kwargs, **cfg.all_kwargs())
-                    except (OutOfResources, CompileTimeAssertionFailure, PTXASError) as err:
-                        last_err = err
-                        continue
-                    self.cache[key] = cfg
-                    self.best_config = cfg
-                    self.nargs = None
-                    return ret
-                raise last_err
-            config = self.cache[key]
-        else:
-            config = self.configs[0]
-        self.best_config = config
-        if config.pre_hook is not None:
-            full_nargs = {**self.nargs, **kwargs, **config.all_kwargs()}
-            config.pre_hook(full_nargs)
-        ret = self.fn.run(*args, **kwargs, **config.all_kwargs())
-        self.nargs = None
-        return ret
+    events = []
+    pre_hook_calls = []
 
-    monkeypatch.setattr(Autotuner, "run", _run_first_valid_config)
+    class _FakeKernel:
+        def __init__(self, fail_single_stage: bool):
+            self.fail_single_stage = fail_single_stage
+
+        def run(self, *args, **kwargs):
+            entry = (kwargs["BLOCK"], kwargs["num_warps"], kwargs["num_stages"])
+            events.append(entry)
+            if self.fail_single_stage and kwargs["num_stages"] == 1:
+                raise OutOfResources(2, 1, "shared memory")
+            return entry
+
+    def _make_autotuner(fail_single_stage: bool):
+        big_cfg = triton.Config(
+            {"BLOCK": 64},
+            num_warps=4,
+            num_stages=3,
+            pre_hook=lambda nargs: pre_hook_calls.append(("cfg", nargs["BLOCK"])),
+        )
+        small_cfg = triton.Config(
+            {"BLOCK": 16},
+            num_warps=2,
+            num_stages=2,
+            pre_hook=lambda nargs: pre_hook_calls.append(("cfg", nargs["BLOCK"])),
+        )
+        tuner = Autotuner.__new__(Autotuner)
+        tuner.fn = _FakeKernel(fail_single_stage=fail_single_stage)
+        tuner.arg_names = ["x", "n"]
+        tuner.keys = ["n"]
+        tuner.configs = [big_cfg, small_cfg]
+        tuner.cache = {}
+        tuner.best_config = None
+        tuner.nargs = None
+        tuner.prune_calls = 0
+        tuner.pre_hook = lambda nargs, reset_only=False: pre_hook_calls.append(("tuner", reset_only))
+
+        def _prune_configs(kwargs):
+            tuner.prune_calls += 1
+            return [big_cfg, small_cfg]
+
+        tuner.prune_configs = _prune_configs
+        return tuner
+
+    x = torch.zeros(4, dtype=torch.float32)
+
+    # First-call happy path: chooses smallest config cloned with num_stages=1, then cache hit skips pruning.
+    fast_tuner = _make_autotuner(fail_single_stage=False)
+    assert fast_tuner.run(x, 8) == (16, 2, 1)
+    assert fast_tuner.prune_calls == 1
+    assert fast_tuner.nargs is None
+    assert fast_tuner.best_config.num_stages == 1
+    assert fast_tuner.run(x, 8) == (16, 2, 1)
+    assert fast_tuner.prune_calls == 1
+    assert events == [(16, 2, 1), (16, 2, 1)]
+
+    # First-call OutOfResources fallback: fast num_stages=1 attempt fails, falls back to first pruned config, caches it.
+    events.clear()
+    pre_hook_calls.clear()
+    fallback_tuner = _make_autotuner(fail_single_stage=True)
+    assert fallback_tuner.run(x, 8) == (64, 4, 3)
+    assert fallback_tuner.prune_calls == 1
+    assert fallback_tuner.nargs is None
+    assert fallback_tuner.best_config.kwargs["BLOCK"] == 64
+    assert events == [(16, 2, 1), (64, 4, 3)]
+
+    # Cache hit: goes directly to cached fallback config without re-pruning or retrying num_stages=1.
+    assert fallback_tuner.run(x, 8) == (64, 4, 3)
+    assert fallback_tuner.prune_calls == 1
+    assert fallback_tuner.nargs is None
+    assert events == [(16, 2, 1), (64, 4, 3), (64, 4, 3)]
+    assert pre_hook_calls[-1] == ("cfg", 64)

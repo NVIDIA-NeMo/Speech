@@ -210,6 +210,13 @@ def transform_to_match_coherence(
             f'Input channels are correlated above the threshold {corrcoef_threshold}. Max abs off-diagonal element of the coefficient matrix: {np.abs(corrcoef_matrix).max()}.'
         )
 
+    if not np.isfinite(signal).all():
+        try:
+            from librosa.util.exceptions import ParameterError
+        except ImportError as err:
+            raise ValueError('Audio buffer is not finite everywhere') from err
+        raise ParameterError('Audio buffer is not finite everywhere')
+
     # analysis transform (periodic Hann window and constant center padding match librosa.stft)
     hop_length = max(1, fft_length // 4)
     signal_t = torch.from_numpy(np.ascontiguousarray(signal.T, dtype=np.result_type(signal.dtype, np.float32)))

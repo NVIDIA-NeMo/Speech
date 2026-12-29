@@ -413,9 +413,6 @@ def _make_balance_perception(device):
     return perception.train()
 
 
-_FORKSERVER_PRELOADED = False
-
-
 def _noop_worker():
     return None
 
@@ -423,9 +420,6 @@ def _noop_worker():
 @pytest.fixture(scope="module")
 def _cpu_forkserver_ready():
     """Start a clean single-threaded forkserver with this module preloaded once per shard."""
-    global _FORKSERVER_PRELOADED
-    if _FORKSERVER_PRELOADED:
-        return True
     if "forkserver" not in mp.get_all_start_methods():
         return False
     if _mp_forkserver._forkserver._forkserver_pid is not None:
@@ -452,7 +446,4 @@ def _cpu_forkserver_ready():
     proc = ctx.Process(target=_noop_worker)
     proc.start()
     proc.join()
-    if proc.exitcode != 0:
-        return False
-    _FORKSERVER_PRELOADED = True
-    return True
+    return proc.exitcode == 0

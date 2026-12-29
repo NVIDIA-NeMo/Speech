@@ -15,8 +15,9 @@
 
 import copy
 from contextlib import contextmanager
+from pathlib import Path
 
-import librosa
+import soundfile as sf
 import torch
 
 from nemo.collections.asr.models import ASRModel
@@ -39,8 +40,21 @@ def preserve_decoding_cfg_and_cpu_device(model: ASRModel):
             model.change_decoding_strategy(backup_decoding_cfg)
 
 
-def load_audio(file_path, target_sr=16000) -> tuple[torch.Tensor, int]:
-    audio, sr = librosa.load(file_path, sr=target_sr)
+def load_audio(file_path: str | Path, target_sr: int | None = 16000) -> tuple[torch.Tensor, int]:
+    """Read mono float32 audio via soundfile, resampling with soxr (librosa's default) when needed."""
+    audio, sr = sf.read(file_path, dtype="float32", always_2d=False)
+    if audio.ndim > 1:
+        audio = audio.mean(axis=-1)
+    if target_sr is not None and sr != target_sr:
+        try:
+            import soxr
+
+            audio = soxr.resample(audio, sr, target_sr, quality="HQ")
+        except ImportError:
+            import librosa
+
+            audio = librosa.resample(audio, orig_sr=sr, target_sr=target_sr)
+        sr = target_sr
     return torch.tensor(audio, dtype=torch.float32), sr
 
 

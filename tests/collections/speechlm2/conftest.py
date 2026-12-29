@@ -13,8 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import os
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import Callable
 
@@ -46,16 +47,31 @@ def _cap_cpu_torch_threads(request):
         return
     torch.set_num_threads(_MAX_CPU_TEST_THREADS)
     with ExitStack() as stack:
-        try:
+        with suppress(ImportError):
             import threadpoolctl
 
             stack.enter_context(threadpoolctl.threadpool_limits(limits=_MAX_CPU_TEST_THREADS))
-        except ImportError:
-            pass
         try:
             yield
         finally:
             torch.set_num_threads(previous)
+
+
+@pytest.fixture
+def disable_triton_autotune_benchmarking(monkeypatch):
+    """Select the smallest valid Triton autotune config without benchmarking all candidates."""
+    try:
+        from triton.compiler.errors import CompileTimeAssertionFailure
+        from triton.runtime.autotuner import Autotuner
+        from triton.runtime.errors import OutOfResources, PTXASError
+    except ImportError:
+        return
+
+    monkeypatch.setattr(
+        Autotuner,
+        "run",
+        _build_fast_autotuner_run((OutOfResources, CompileTimeAssertionFailure, PTXASError)),
+    )
 
 
 @pytest.fixture(scope="module")
@@ -461,3 +477,58 @@ def _build_tiny_speaker_encoder() -> EncDecSpeakerLabelModel:
         }
     )
     return EncDecSpeakerLabelModel(cfg=se_cfg).eval()
+
+
+def _build_fast_autotuner_run(retry_errors: tuple[type[BaseException], ...]) -> Callable:
+    def _run_first_valid_config(self, *args, **kwargs):
+        self.nargs = dict(zip(self.arg_names, args))
+        if len(self.configs) > 1:
+            all_args = {**self.nargs, **kwargs}
+            _args = {k: v for k, v in all_args.items() if k in self.arg_names}
+            key = [_args[k] for k in self.keys if k in _args]
+            for _, arg in _args.items():
+                if hasattr(arg, "dtype"):
+                    key.append(str(arg.dtype))
+            key = tuple(key)
+            if key not in self.cache:
+                pruned = list(self.prune_configs(kwargs))
+                smallest = min(
+                    pruned,
+                    key=lambda cfg: (
+                        cfg.num_stages,
+                        cfg.num_warps,
+                        sum(v for v in cfg.kwargs.values() if isinstance(v, int)),
+                    ),
+                )
+                fast_cfg = copy.copy(smallest)
+                fast_cfg.num_stages = 1
+                last_err = None
+                for cfg in (fast_cfg, *pruned):
+                    full_nargs = {**self.nargs, **kwargs, **cfg.all_kwargs()}
+                    if cfg.pre_hook is not None:
+                        cfg.pre_hook(full_nargs)
+                    if self.pre_hook is not None:
+                        self.pre_hook(full_nargs, reset_only=True)
+                    try:
+                        ret = self.fn.run(*args, **kwargs, **cfg.all_kwargs())
+                    except retry_errors as err:
+                        last_err = err
+                        continue
+                    self.cache[key] = cfg
+                    self.best_config = cfg
+                    self.nargs = None
+                    return ret
+                self.nargs = None
+                raise last_err
+            config = self.cache[key]
+        else:
+            config = self.configs[0]
+        self.best_config = config
+        if config.pre_hook is not None:
+            full_nargs = {**self.nargs, **kwargs, **config.all_kwargs()}
+            config.pre_hook(full_nargs)
+        ret = self.fn.run(*args, **kwargs, **config.all_kwargs())
+        self.nargs = None
+        return ret
+
+    return _run_first_valid_config

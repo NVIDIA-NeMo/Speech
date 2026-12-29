@@ -13,10 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from pathlib import Path
-
 import pytest
-import soundfile as sf
 import torch
 from kaldialign import edit_distance
 from omegaconf import OmegaConf
@@ -33,7 +30,7 @@ from nemo.collections.asr.parts.submodules.multitask_decoding import (
 )
 from nemo.collections.asr.parts.utils.manifest_utils import read_manifest
 from nemo.collections.asr.parts.utils.streaming_utils import ContextSize
-from tests.collections.asr.decoding.utils import make_preprocessor_deterministic
+from tests.collections.asr.decoding.utils import load_audio, make_preprocessor_deterministic
 
 DEVICES = [torch.device("cpu")]
 if torch.cuda.is_available():
@@ -55,7 +52,7 @@ def get_batch_encoder_outputs_from_records(records, model, device):
 
         all_inputs, all_lengths = [], []
         for audio_file in tqdm(audio_filepaths, desc="Loading audio files"):
-            audio_tensor, _ = _load_audio_wav(audio_file)
+            audio_tensor, _ = load_audio(audio_file)
             all_inputs.append(audio_tensor)
             all_lengths.append(torch.tensor(audio_tensor.shape[0], dtype=torch.int64))
 
@@ -212,16 +209,3 @@ def test_multi_task_streaming_decoding(
         raise ValueError(f"Decoding policy {decoding_policy} is not supported")
     laal = sum(laal_list) / len(laal_list)
     assert 300 <= laal <= 900  # Expected LAAL is between 300ms and 900ms depending on the decoding policy
-
-
-def _load_audio_wav(file_path: str | Path, target_sr: int = 16000) -> tuple[torch.Tensor, int]:
-    """Read audio with soundfile to avoid cold librosa/Numba JIT overhead when no resampling is needed."""
-    audio, sr = sf.read(file_path, dtype="float32", always_2d=False)
-    if audio.ndim > 1:
-        audio = audio.mean(axis=-1)
-    if sr != target_sr:
-        import librosa
-
-        audio = librosa.resample(audio, orig_sr=sr, target_sr=target_sr)
-        sr = target_sr
-    return torch.tensor(audio, dtype=torch.float32), sr

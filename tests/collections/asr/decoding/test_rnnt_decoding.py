@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import Optional
 
 import pytest
-import soundfile as sf
 import torch
 from omegaconf import DictConfig
 
@@ -37,6 +36,7 @@ from nemo.collections.asr.parts.utils import rnnt_utils
 from nemo.core.utils import numba_utils
 from nemo.core.utils.numba_utils import __NUMBA_MINIMUM_VERSION__
 from tests.collections.asr.decoding.test_timestamps import BaseTimestampsTest
+from tests.collections.asr.decoding.utils import load_audio
 
 CHECKPOINTS_PATH = Path("/home/TestData/asr")
 NUMBA_RNNT_LOSS_AVAILABLE = numba_utils.numba_cpu_is_supported(
@@ -722,22 +722,9 @@ def _disable_encoder_triton_subsampling(model: ASRModel) -> None:
         conv.fuse_triton = False
 
 
-def _load_audio_wav(file_path: str | Path, target_sr: int = 16000) -> tuple[torch.Tensor, int]:
-    """Read audio with soundfile to avoid cold librosa/Numba JIT overhead when no resampling is needed."""
-    audio, sr = sf.read(file_path, dtype="float32", always_2d=False)
-    if audio.ndim > 1:
-        audio = audio.mean(axis=-1)
-    if sr != target_sr:
-        import librosa
-
-        audio = librosa.resample(audio, orig_sr=sr, target_sr=target_sr)
-        sr = target_sr
-    return torch.tensor(audio, dtype=torch.float32), sr
-
-
 def _encode_an4_sample(model: ASRModel, data_dir: str) -> tuple[torch.Tensor, torch.Tensor]:
     audio_filepath = os.path.join(data_dir, 'asr', 'test', 'an4', 'wav', 'cen3-fjlp-b.wav')
-    audio, _ = _load_audio_wav(audio_filepath, target_sr=16000)
+    audio, _ = load_audio(audio_filepath, target_sr=16000)
     with torch.no_grad():
         model.to(device='cpu')
         model.preprocessor.featurizer.dither = 0.0

@@ -34,6 +34,7 @@ from nemo.collections.audio.parts.utils.audio import (
     rms,
     theoretical_coherence,
     toeplitz,
+    transform_to_match_coherence,
 )
 
 
@@ -189,6 +190,38 @@ class TestGenerateApproximateNoiseField:
                 )
             )
             plt.close()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        'case',
+        ['silent_non_ref', 'silent_ref', 'all_silent', 'constant_channel', 'nan', 'pos_inf', 'neg_inf'],
+    )
+    def test_transform_to_match_coherence_rejects_silent_and_nonfinite_inputs(self, case: str):
+        """Silent, constant, NaN, and infinite channels raise instead of silently returning NaNs."""
+        from librosa.util.exceptions import ParameterError
+
+        rng = np.random.default_rng(0)
+        signal = rng.standard_normal((1024, 2))
+        if case == 'silent_non_ref':
+            signal[:, 1] = 0.0
+        elif case == 'silent_ref':
+            signal[:, 0] = 0.0
+        elif case == 'all_silent':
+            signal[:] = 0.0
+        elif case == 'constant_channel':
+            signal[:, 1] = 3.5
+        elif case == 'nan':
+            signal[10, 0] = np.nan
+        elif case == 'pos_inf':
+            signal[10, 0] = np.inf
+        elif case == 'neg_inf':
+            signal[10, 1] = -np.inf
+
+        mic_positions = np.array([[0.0, 0.0, 0.0], [0.1, 0.0, 0.0]])
+        desired_coherence = theoretical_coherence(mic_positions, sample_rate=8000, fft_length=256)
+
+        with pytest.raises(ParameterError, match='Audio buffer is not finite everywhere'):
+            transform_to_match_coherence(signal=signal, desired_coherence=desired_coherence)
 
 
 class TestAudioUtilsElements:

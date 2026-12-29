@@ -41,6 +41,23 @@
 # smaller and avoids compiling kernels for architectures a target image cannot
 # use.
 ARG BASE_IMAGE=nvcr.io/nvidia/cuda-dl-base:26.04-cuda13.2-devel-ubuntu24.04
+
+# Test and formatting settings must not invalidate compiled CUDA dependencies.
+FROM python:3.13-alpine@sha256:2dafa4c95926379dcc636436837cce19e084c7c42cf65f141e011529febca06e AS build-metadata
+RUN pip install --no-cache-dir --no-deps tomli-w==1.2.0
+COPY pyproject.toml /src/pyproject.toml
+RUN <<'EOF' python
+import tomllib
+from pathlib import Path
+
+import tomli_w
+
+project = tomllib.loads(Path("/src/pyproject.toml").read_text())
+for tool in ("pytest", "black", "isort"):
+    project["tool"].pop(tool, None)
+Path("/pyproject.toml").write_text(tomli_w.dumps(project))
+EOF
+
 FROM ${BASE_IMAGE} AS base-image
 ARG BASE_IMAGE
 ARG UV_VERSION=0.13.7
@@ -134,7 +151,8 @@ echo "Derived CUDA Python major.minor: ${cuda_major_minor}"
 EOF
 
 WORKDIR /workspace
-COPY pyproject.toml uv.lock /workspace/
+COPY --from=build-metadata /pyproject.toml /workspace/
+COPY uv.lock /workspace/
 COPY nemo/__init__.py nemo/package_info.py /workspace/nemo/
 RUN <<"EOF" bash -ex
 cuda_flavor="$(nemo-cuda-flavor)"
@@ -329,8 +347,10 @@ if [ "${INSTALL_FFMPEG}" = "true" ]; then
 fi
 EOF
 
-COPY nemo /workspace/nemo
-
 # NOTICES.txt file points to where the OSS source code is archived
 RUN echo "This distribution includes open source which is archived at the following URL: https://opensource.nvidia.com/oss/teams/nvidia/nemo/${RC_DATE}:linux-${TARGETARCH}/index.html" > NOTICES.txt && \
     echo "For further inquiries or assistance, contact us at oss-requests@nvidia.com" >> NOTICES.txt
+
+# Keep the complete project configuration and source independent of the large CUDA layers.
+COPY --link pyproject.toml /workspace/
+COPY --link nemo /workspace/nemo

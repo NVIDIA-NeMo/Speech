@@ -245,6 +245,14 @@ Both default to ``false``. Toggle them independently to trade compute for
 memory at either end of the model. They are SALMAutomodel-specific knobs (the
 HF Transformers SALM path uses HuggingFace's own gradient-checkpointing API).
 
+For a packed Transformer ASR encoder, set
+``model.perception.encoder.retain_packed_output_dropout_mask: true`` to skip replaying each layer's
+feed-forward output projection by retaining its final dropout mask in compact form.
+For a local ParallelExpertEncoder bundle, set
+``model.pe_encoder_overrides.asr_retain_packed_output_dropout_mask: true`` instead.
+With an inline bundle config, use the same override key under ``model.pe_encoder_config``.
+This CUDA and Triton optimization requires packed encoder training and perception activation checkpointing.
+
 .. note::
    Expert Parallelism (EP) reuses the FSDP2 data-parallel axis (``dp_size``).
    Dense layers are sharded via FSDP2, while MoE expert layers use EP for

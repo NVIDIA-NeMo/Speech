@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
+from torch.distributed.fsdp import MixedPrecisionPolicy
 
 from nemo.collections.speechlm2.models import salm_automodel
 from nemo.collections.speechlm2.parts.parallel import AutomodelParallelStrategy
@@ -84,6 +85,24 @@ def test_perception_finer_fsdp_registers_checkpointed_packed_entrypoint(monkeypa
         (layers[1], "_forward_sequence_packed"),
         (perception, "forward_sequence_packed"),
     ]
+
+
+def test_perception_finer_fsdp_rejects_output_cast_with_retained_dropout_mask(monkeypatch):
+    perception = _Perception(parallel_expert=True)
+    perception.encoder.asr_encoder.retain_packed_output_dropout_mask = True
+    monkeypatch.setattr(
+        salm_automodel,
+        "fully_shard",
+        lambda *_args, **_kwargs: pytest.fail("must fail before sharding"),
+    )
+
+    with pytest.raises(ValueError, match="no FSDP output dtype cast"):
+        salm_automodel._fully_shard_perception(
+            perception,
+            object(),
+            wrap_asr_layers=True,
+            mixed_precision=MixedPrecisionPolicy(output_dtype=torch.bfloat16),
+        )
 
 
 def test_perception_default_keeps_single_root_fsdp_unit(monkeypatch):

@@ -24,7 +24,7 @@ def get_batch_starts_ends(manifest_filepath, batch_size):
     Get the start and end ids of the lines we will use for each 'batch'.
     """
 
-    with open(manifest_filepath, 'r') as f:
+    with open(manifest_filepath, "r", encoding="utf-8-sig") as f:
         num_lines_in_manifest = sum(1 for _ in f)
 
     starts = [x for x in range(0, num_lines_in_manifest, batch_size)]
@@ -42,7 +42,7 @@ def is_entry_in_any_lines(manifest_filepath, entry):
 
     entry_in_manifest = False
 
-    with open(manifest_filepath, 'r') as f:
+    with open(manifest_filepath, "r", encoding="utf-8-sig") as f:
         for line in f:
             data = json.loads(line)
 
@@ -56,7 +56,7 @@ def is_entry_in_all_lines(manifest_filepath, entry):
     """
     Returns True is entry is a key in all of the JSON lines in manifest_filepath.
     """
-    with open(manifest_filepath, 'r') as f:
+    with open(manifest_filepath, "r", encoding="utf-8-sig") as f:
         for line in f:
             data = json.loads(line)
 

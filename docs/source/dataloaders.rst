@@ -781,6 +781,17 @@ To enable bucketing, set ``batch_size: null`` and use the following options:
       batch_output_tokens: 30000
       batch_size: 1000
 
+* ``packed_batch_balance_window`` (non-bucketed packed sequence sampling only)
+  orders consecutive batches by the sum of squared sequence lengths. The
+  weighted default of 1 leaves batch order unchanged. Finite epochs use 4
+  by default. Each iterable rank and worker
+  orders its own batches so devices tend to process similarly costly batches
+  at the same time. A larger window delays the first batch and keeps more
+  batch metadata in memory. Batch membership and token limits are preserved.
+  A finite final window can contain fewer batches. Resume with the same
+  window size and indexed data to preserve the remaining batch order.
+  In a multi-config dataloader, set the option in each applicable sub-config.
+
 * (non-oomptimizer-only) ``quadratic_factor`` is a quadratic penalty to equalize the GPU memory usage between buckets of short and long sequence lengths for models with quadratic memory usage. It is only a heuristic and may not be as efficient as using OOMptimizer.
 
 **Joint dataloading of text/audio/multimodal data.** The key strength of this approach is that we can easily combine audio datasets and text datasets,
@@ -2119,7 +2130,7 @@ audio payload, configure:
 
 **Sampling — multimodal.** ``use_multimodal_sampling``, ``prompt_format``,
 ``pretokenize``, ``audio_locator_tag``, ``token_equivalent_duration``,
-``audio_token_estimator``, ``batch_tokens``, ``use_packed_sequence_sampling``, ``quadratic_factor``,
+``audio_token_estimator``, ``batch_tokens``, ``use_packed_sequence_sampling``, ``packed_batch_balance_window``, ``quadratic_factor``,
 ``min_tokens``, ``max_tokens``,
 ``min_tpt``, ``max_tpt``, ``measure_total_length``.
 

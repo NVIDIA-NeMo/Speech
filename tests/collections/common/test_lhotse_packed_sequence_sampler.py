@@ -21,10 +21,10 @@ from types import SimpleNamespace
 import pytest
 from lhotse import CutSet, SupervisionSegment
 from lhotse.dataset import DynamicBucketingSampler, DynamicCutSampler
-from lhotse.dataset.iterable_dataset import IdentityDataset, IterableDatasetWrapper
+from lhotse.dataset.iterable_dataset import IdentityDataset
 from lhotse.dataset.sampling.base import TimeConstraint
 from lhotse.indexing import create_jsonl_index
-from lhotse.lazy import LazyIndexedManifestIterator
+from lhotse.lazy import LazyIndexedManifestIterator, LazyIteratorChain
 from lhotse.testing.dummies import dummy_cut
 from lhotse.utils import fastcopy
 from omegaconf import OmegaConf
@@ -76,6 +76,9 @@ def _make_sampler(
     quadratic_factor=None,
     packing_buffer_size=4,
     batch_output_tokens=None,
+    balance_window=1,
+    drop_last=False,
+    world_size=1,
 ):
     return PackedSequenceDynamicCutSampler(
         *cuts,
@@ -103,6 +106,9 @@ def _make_sampler(
         # passes shuffle=False to its DynamicCutSampler parent.
         shuffle=True,
         packing_buffer_size=packing_buffer_size,
+        balance_window=balance_window,
+        drop_last=drop_last,
+        world_size=world_size,
         seed=0,
     )
 
@@ -170,10 +176,15 @@ def _batch_ids(batches):
 
 
 @pytest.mark.parametrize(
-    ("packed", "sampler_type"),
-    [(False, DynamicCutSampler), (True, PackedSequenceDynamicCutSampler)],
+    ("packed", "balance_window", "sampler_type"),
+    [
+        (False, 1, DynamicCutSampler),
+        (True, 1, PackedSequenceDynamicCutSampler),
+        (True, 3, PackedSequenceDynamicCutSampler),
+        (False, 3, None),
+    ],
 )
-def test_packed_sequence_config_flag_selects_exact_sampler(tmp_path, packed, sampler_type):
+def test_packed_sequence_config_flag_selects_exact_sampler(tmp_path, packed, balance_window, sampler_type):
     cuts_path = tmp_path / "cuts.jsonl"
     _make_cuts().to_file(cuts_path)
     config = make_structured_with_schema_warnings(
@@ -184,6 +195,7 @@ def test_packed_sequence_config_flag_selects_exact_sampler(tmp_path, packed, sam
                 "shuffle": True,
                 "shuffle_buffer_size": 4,
                 "packing_buffer_size": 7,
+                "packed_batch_balance_window": balance_window,
                 "num_workers": 0,
                 "use_multimodal_sampling": True,
                 "pretokenize": False,
@@ -205,16 +217,16 @@ def test_packed_sequence_config_flag_selects_exact_sampler(tmp_path, packed, sam
         )
     )
 
-    sampler, _ = get_lhotse_sampler_from_config(
-        config,
-        global_rank=0,
-        world_size=1,
-        tokenizer=object(),
-    )
+    if sampler_type is None:
+        with pytest.raises(ValueError, match="packed non-bucketed sampling"):
+            get_lhotse_sampler_from_config(config, global_rank=0, world_size=1, tokenizer=object())
+        return
 
+    sampler, _ = get_lhotse_sampler_from_config(config, global_rank=0, world_size=1, tokenizer=object())
     assert type(sampler) is sampler_type
     if packed:
         assert sampler.packing_buffer_size == 7
+        assert sampler.balance_window == balance_window
     else:
         assert sampler.shuffle_buffer_size == 4
     assert sampler.shuffle is not packed
@@ -1225,7 +1237,8 @@ def test_packed_sequence_sampler_indexed_state_contains_only_origin_tokens(tmp_p
     assert state["packing_buffer_tokens"] == [(1,), (2,)]
 
 
-def test_packed_sequence_sampler_indexed_tuple_source_resume(tmp_path):
+@pytest.mark.parametrize("balance_window", [1, 3])
+def test_packed_sequence_sampler_indexed_tuple_source_resume(tmp_path, balance_window):
     first_path = tmp_path / "first.jsonl"
     second_path = tmp_path / "second.jsonl"
     _make_cuts().to_file(first_path)
@@ -1239,25 +1252,113 @@ def test_packed_sequence_sampler_indexed_tuple_source_resume(tmp_path):
             CutSet(LazyIndexedManifestIterator(second_path)),
         )
 
-    sampler = _make_sampler(*make_sources())
+    sampler = _make_sampler(*make_sources(), balance_window=balance_window)
     iterator = iter(sampler)
     first_batch = next(iterator)
     assert isinstance(first_batch, tuple)
-    assert _batch_ids([first_batch[0]]) == [["dummy-mono-cut-0000", "dummy-mono-cut-0003"]]
     state = sampler.state_dict()
-    assert state["packing_buffer_tokens"] == [(1, 1), (2, 2)]
+    if balance_window == 1:
+        assert _batch_ids([first_batch[0]]) == [["dummy-mono-cut-0000", "dummy-mono-cut-0003"]]
+        assert state["packing_buffer_tokens"] == [(1, 1), (2, 2)]
+    else:
+        assert _batch_ids([first_batch[0]]) == [["dummy-mono-cut-0001", "dummy-mono-cut-0002"]]
+        assert state["balanced_batch_tokens"] == [[(0, 0), (3, 3)]]
     expected = [(_batch_ids([left]), _batch_ids([right])) for left, right in _drain(iterator)]
 
-    resumed = _make_sampler(*make_sources())
+    resumed = _make_sampler(*make_sources(), balance_window=balance_window)
     resumed.load_state_dict(deepcopy(state))
     actual = [(_batch_ids([left]), _batch_ids([right])) for left, right in _drain(iter(resumed))]
 
     assert actual == expected
 
 
-def test_packed_sequence_sampler_multiworker_stateful_resume(tmp_path):
-    stateful_dataloader = pytest.importorskip("torchdata.stateful_dataloader")
-    StatefulDataLoader = stateful_dataloader.StatefulDataLoader
+def test_packed_batch_order_is_stable_and_preserves_each_window(tmp_path):
+    path = tmp_path / "cuts.jsonl"
+    _make_cuts((7.0, 4.0, 4.0, 8.0, 2.0, 6.0, 1.0, 4.0)).to_file(path)
+    create_jsonl_index(path)
+
+    def batches(window):
+        source = CutSet(LazyIndexedManifestIterator(path))
+        return _drain(iter(_make_sampler(source, batch_size=1, balance_window=window)))
+
+    default_order = batches(1)
+    expected = [
+        batch
+        for start in range(0, len(default_order), 3)
+        for batch in sorted(default_order[start : start + 3], key=lambda batch: sum(c.duration**2 for c in batch))
+    ]
+    ordered = batches(3)
+    assert _batch_ids(ordered) == _batch_ids(expected)
+    assert _batch_ids(default_order) != _batch_ids(expected)
+
+
+@pytest.mark.parametrize("drop_last", [False, True])
+def test_packed_batch_order_resume_at_each_position_and_next_epoch(tmp_path, drop_last):
+    paths = [tmp_path / "a.jsonl", tmp_path / "b.jsonl"]
+    for index, path in enumerate(paths):
+        lengths = (7.0, 4.0, 6.0, 3.0, 2.0, 8.0, 1.0)
+        CutSet.from_cuts(
+            dummy_cut(index * len(lengths) + offset, duration=length) for offset, length in enumerate(lengths)
+        ).to_file(path)
+        create_jsonl_index(path)
+
+    def make():
+        source = CutSet(
+            LazyIteratorChain(*(LazyIndexedManifestIterator(p) for p in paths), shuffle_iters=True, seed=3)
+        )
+        return _make_sampler(source, balance_window=4, drop_last=drop_last)
+
+    original = make()
+    iterator = iter(original)
+    states, batches = [], []
+    while (batch := next(iterator, None)) is not None:
+        batches.append(batch)
+        states.append(deepcopy(original.state_dict()))
+    assert any(state["balanced_batch_tokens"] and state["packing_buffer_tokens"] for state in states)
+    assert any(state["balanced_batch_tokens"] and state["balanced_source_exhausted"] for state in states)
+    original.set_epoch(1)
+    next_epoch = _batch_ids(_drain(iter(original)))
+
+    expected_batches = _batch_ids(batches)
+    for position, state in enumerate(states, 1):
+        pending = make()
+        pending.load_state_dict(deepcopy(state))
+        resumed = make()
+        resumed.load_state_dict(pending.state_dict())
+        resumed_batches = _drain(iter(resumed))
+        assert _batch_ids(resumed_batches) == expected_batches[position:]
+        resumed.set_epoch(1)
+        resumed_next_epoch = _drain(iter(resumed))
+        assert _batch_ids(resumed_next_epoch) == next_epoch
+
+    legacy = deepcopy(states[0])
+    source_exhausted = legacy.pop("balanced_source_exhausted")
+    assert not source_exhausted
+    resumed = make()
+    resumed.load_state_dict(legacy)
+    resumed_batches = _drain(iter(resumed))
+    assert _batch_ids(resumed_batches) == expected_batches[1:]
+
+
+def test_packed_batch_order_rejects_changed_window_and_shared_rank_stream(tmp_path):
+    path = tmp_path / "cuts.jsonl"
+    _make_cuts().to_file(path)
+    create_jsonl_index(path)
+
+    def make(window, world_size=1):
+        return _make_sampler(CutSet(LazyIndexedManifestIterator(path)), balance_window=window, world_size=world_size)
+
+    original = make(3)
+    next(iter(original))
+    with pytest.raises(ValueError, match="original balance_window"):
+        make(1).load_state_dict(original.state_dict())
+    with pytest.raises(ValueError, match="independent per-rank"):
+        make(3, world_size=2)
+
+
+@pytest.mark.parametrize("balance_window", [1, 5])
+def test_packed_sequence_sampler_multiworker_stateful_resume(tmp_path, balance_window):
+    pytest.importorskip("torchdata.stateful_dataloader")
     cuts_path = tmp_path / "cuts.jsonl"
     CutSet.from_cuts(dummy_cut(index, duration=[7.0, 4.0, 6.0, 3.0][index % 4]) for index in range(160)).to_file(
         cuts_path
@@ -1265,18 +1366,30 @@ def test_packed_sequence_sampler_multiworker_stateful_resume(tmp_path):
     create_jsonl_index(cuts_path)
 
     def make_loader():
-        source = CutSet(LazyIndexedManifestIterator(cuts_path))
-        wrapper = IterableDatasetWrapper(
-            IdentityDataset(),
-            _make_sampler(source, packing_buffer_size=16),
-        )
-        return StatefulDataLoader(
-            wrapper,
-            batch_size=None,
-            num_workers=2,
-            persistent_workers=True,
-            snapshot_every_n_steps=1,
-            timeout=10,
+        config = {
+            "cuts_path": str(cuts_path),
+            "force_finite": True,
+            "force_iterable_dataset": True,
+            "indexed": True,
+            "use_stateful_dataloader": True,
+            "use_multimodal_sampling": True,
+            "use_packed_sequence_sampling": True,
+            "packing_buffer_size": 16,
+            "packed_batch_balance_window": balance_window,
+            "batch_tokens": 10,
+            "token_equivalent_duration": 1.0,
+            "audio_token_estimator": {
+                "preprocessor": {"n_fft": 16000, "hop_length": 16000, "stft_pad_amount": 8000},
+                "subsampling": [],
+            },
+            "measure_total_length": False,
+            "pretokenize": False,
+            "seed": 0,
+            "shard_seed": 0,
+            "num_workers": 2,
+        }
+        return get_lhotse_dataloader_from_config(
+            config, global_rank=0, world_size=1, dataset=IdentityDataset(), tokenizer=object()
         )
 
     def consume(loader):

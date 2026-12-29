@@ -14,6 +14,7 @@
 
 import math
 import random
+from collections import deque
 from collections.abc import Sequence
 from itertools import islice
 from typing import Any
@@ -68,13 +69,31 @@ class ExactTokenBatcher(DurationBatcher):
     ``packing_buffer_size <= 0`` disables the pool, see :class:`PackedSequenceDynamicCutSampler`.
     """
 
-    def __init__(self, *args, packing_buffer_size: int, **kwargs):
+    def __init__(self, *args, packing_buffer_size: int, balance_window: int = 1, **kwargs):
         super().__init__(*args, **kwargs)
         _check_constraint(self.constraint)
         _check_packing_buffer_size(packing_buffer_size, self.constraint)
         self.packing_buffer_size = packing_buffer_size
+        self.balance_window = balance_window
+        self.pending_batches = deque()
         self._source_exhausted = False
         self._warned_small_pool = False
+
+    def __iter__(self):
+        batches = super().__iter__()
+        if self.balance_window == 1:
+            yield from batches
+            return
+        while True:
+            if not self.pending_batches:
+                self.pending_batches.extend(sorted(islice(batches, self.balance_window), key=self._attention_cost))
+                if not self.pending_batches:
+                    return
+            yield self.pending_batches.popleft()
+
+    def _attention_cost(self, batch) -> int:
+        examples = batch[0] if isinstance(batch, tuple) else batch
+        return sum(_measure_integer_length(self.constraint, example) ** 2 for example in examples)
 
     def _fill_packing_buffer(self, size: int) -> None:
         while len(self.reuse_cuts_buffer) < size and not self._source_exhausted:
@@ -377,6 +396,9 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
 
     ``packing_buffer_size <= 0`` disables the pool: each batch is then filled
     in reading order and closed before the first example that would exceed a cap.
+
+    ``balance_window`` sorts consecutive, already-packed batches by estimated
+    attention work. Each rank or worker orders its own stream independently.
     """
 
     def __init__(
@@ -385,6 +407,7 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
         shuffle: bool = False,
         packing_buffer_size: int = 128,
         shuffle_buffer_size: int = 20000,
+        balance_window: int = 1,
         **kwargs,
     ):
         if packing_buffer_size is None:
@@ -400,22 +423,29 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
         )
         _check_constraint(self.constraint)
         _check_packing_buffer_size(packing_buffer_size, self.constraint)
+        if type(balance_window) is not int or balance_window < 1:
+            raise ValueError("balance_window must be a positive integer.")
+        if balance_window > 1 and self.world_size != 1:
+            raise ValueError("Packed batch ordering requires independent per-rank sampler streams.")
         self.packing_buffer_size = packing_buffer_size
+        self.balance_window = balance_window
         self._batcher = None
         self._restored_packing_buffer_tokens = []
         self._restored_legacy_examples = []
+        self._restored_batch_tokens = []
+        self._restored_source_exhausted = False
         self._inject_restored_packing_buffer = False
 
     @staticmethod
-    def _capture_packing_buffer_tokens(buffer) -> list[tuple[Any, ...]]:
+    def _capture_cut_tokens(buffer) -> list[tuple[Any, ...]]:
         saved = []
         for example_or_tuple in buffer:
             examples = example_or_tuple if isinstance(example_or_tuple, tuple) else (example_or_tuple,)
             tokens = tuple(get_graph_origin(example) for example in examples)
             if any(token is None for token in tokens):
                 raise RuntimeError(
-                    "PackedSequenceDynamicCutSampler could not checkpoint its packing buffer: "
-                    "an indexed candidate is missing graph-origin metadata."
+                    "PackedSequenceDynamicCutSampler could not checkpoint buffered examples: "
+                    "an example is missing graph-origin metadata."
                 )
             saved.append(tokens)
         return saved
@@ -424,12 +454,32 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
         state = super().state_dict()
         state["packing_buffer_size"] = self.packing_buffer_size
         if self._batcher is not None:
-            state["packing_buffer_tokens"] = self._capture_packing_buffer_tokens(self._batcher.reuse_cuts_buffer)
+            state["packing_buffer_tokens"] = self._capture_cut_tokens(self._batcher.reuse_cuts_buffer)
         else:
             state["packing_buffer_tokens"] = list(self._restored_packing_buffer_tokens)
+        if self.balance_window > 1:
+            state["balance_window"] = self.balance_window
+            if self._batcher is None:
+                state["balanced_batch_tokens"] = list(self._restored_batch_tokens)
+                state["balanced_source_exhausted"] = self._restored_source_exhausted
+            else:
+                ready_batches = []
+                for batch in self._batcher.pending_batches:
+                    cut_sets = batch if isinstance(batch, tuple) else (batch,)
+                    ready_batches.append(self._capture_cut_tokens(zip(*cut_sets, strict=True)))
+                state["balanced_batch_tokens"] = ready_batches
+                state["balanced_source_exhausted"] = self._batcher._source_exhausted
         return state
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        if state_dict.pop("balance_window", 1) != self.balance_window:
+            raise ValueError("A packed sampler must resume with its original balance_window.")
+        if self.balance_window > 1:
+            ready_batches = state_dict.pop("balanced_batch_tokens", None)
+            if ready_batches is None:
+                raise ValueError("The packed sampler checkpoint is missing the pending ordered batches.")
+            self._restored_batch_tokens = list(ready_batches)
+            self._restored_source_exhausted = state_dict.pop("balanced_source_exhausted", False)
         packing_buffer_size = state_dict.pop("packing_buffer_size", self.packing_buffer_size)
         if packing_buffer_size is None:
             raise ValueError("Restored packing_buffer_size must be an integer (got None)")
@@ -449,8 +499,13 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
 
     def allow_iter_to_reset_state(self):
         super().allow_iter_to_reset_state()
+        self._clear_restored_buffers()
+
+    def _clear_restored_buffers(self):
         self._restored_packing_buffer_tokens = []
         self._restored_legacy_examples = []
+        self._restored_batch_tokens = []
+        self._restored_source_exhausted = False
 
     def _restore_iteration_state(self, pending: dict[str, Any]) -> None:
         # Restored sources resume after every buffered candidate; rebuild the
@@ -460,22 +515,18 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
             super()._restore_iteration_state(pending)
         finally:
             self._inject_restored_packing_buffer = False
-        self._restored_packing_buffer_tokens = []
-        self._restored_legacy_examples = []
+        self._clear_restored_buffers()
 
-    def _restore_packing_buffer(self) -> list[tuple[Any, ...]]:
-        active_sources = self._active_cuts or []
+    def _restore_cut_tokens(self, saved_tokens) -> list[tuple[Any, ...]]:
+        active_sources = [resolve_iterator_source(source) for source in self._active_cuts or ()]
         restored = []
-        for tokens in self._restored_packing_buffer_tokens:
+        for tokens in saved_tokens:
             if len(tokens) != len(active_sources):
                 raise RuntimeError(
                     "Packed sampler checkpoint source count does not match the active source graph: "
                     f"{len(tokens)} != {len(active_sources)}."
                 )
-            restored.append(
-                tuple(resolve_iterator_source(source)[token] for source, token in zip(active_sources, tokens))
-            )
-        restored.extend(self._restored_legacy_examples)
+            restored.append(tuple(source[token] for source, token in zip(active_sources, tokens, strict=True)))
         return restored
 
     def _initialize_epoch_iterator(self) -> None:
@@ -494,9 +545,16 @@ class PackedSequenceDynamicCutSampler(DynamicCutSampler):
             quadratic_duration=self.quadratic_duration,
             diagnostics=self.diagnostics,
             packing_buffer_size=self.packing_buffer_size,
+            balance_window=self.balance_window,
         )
         if self._inject_restored_packing_buffer:
-            self._batcher.reuse_cuts_buffer.extend(self._restore_packing_buffer())
+            self._batcher.reuse_cuts_buffer.extend(self._restore_cut_tokens(self._restored_packing_buffer_tokens))
+            self._batcher.reuse_cuts_buffer.extend(self._restored_legacy_examples)
+            self._batcher.pending_batches.extend(
+                _detuplify(self._restore_cut_tokens(tokens)) for tokens in self._restored_batch_tokens
+            )
+            # Do not advance an exhausted iterator twice across an epoch boundary.
+            self._batcher._source_exhausted = self._restored_source_exhausted
         self.cuts_iter = iter(self._batcher)
 
 

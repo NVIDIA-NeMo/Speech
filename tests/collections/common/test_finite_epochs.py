@@ -524,9 +524,7 @@ def test_reject_finite_subconfig(tmp_path):
         _loader(cfg)
 
 
-@pytest.mark.parametrize(
-    "option", ["sampling_mode", "repetitions", "blend_windows_per_epoch", "packed_batch_balance_window"]
-)
+@pytest.mark.parametrize("option", ["sampling_mode", "repetitions", "blend_windows_per_epoch"])
 def test_multi_config_rejects_finite_options(tmp_path, option):
     cfg = dict(multi_config=True, seed=9, shard_seed=42, shuffle=False, a=_config(tmp_path))
     cfg[option] = "finite_epochs" if option == "sampling_mode" else 1
@@ -647,11 +645,20 @@ def test_example_configuration(tmp_path):
     assert len(list(chain.from_iterable(loader))) == 5 + 3 + 8
 
 
-@pytest.mark.parametrize("name", ["blend_windows_per_epoch", "packed_batch_balance_window"])
-def test_weighted_loader_rejects_finite_options(tmp_path, name):
+@pytest.mark.parametrize("mode,default", [("weighted", 1), ("finite_epochs", 4)])
+def test_balance_window_defaults(tmp_path, mode, default):
     cfg = _config(tmp_path)
-    cfg.update(sampling_mode="weighted", **{name: 10})
-    with pytest.raises(ValueError, match=name):
+    cfg.pop("packed_batch_balance_window")
+    cfg["sampling_mode"] = mode
+    assert make_structured_with_schema_warnings(cfg).packed_batch_balance_window == default
+    cfg["packed_batch_balance_window"] = 2
+    assert make_structured_with_schema_warnings(cfg).packed_batch_balance_window == 2
+
+
+def test_weighted_loader_rejects_finite_options(tmp_path):
+    cfg = _config(tmp_path)
+    cfg.update(sampling_mode="weighted", blend_windows_per_epoch=10)
+    with pytest.raises(ValueError, match="blend_windows_per_epoch"):
         _loader(cfg)
 
 

@@ -134,6 +134,7 @@ class LhotseDataLoadingConfig:
     # merge; otherwise packed sampling uses DEFAULT_PACKING_BUFFER_SIZE candidates.
     # Without bucketing, 0 or less disables the pool: each batch is then filled in reading order.
     packing_buffer_size: int | None = None
+    packed_batch_balance_window: int = 1
     concurrent_bucketing: bool = True  # fetches data in a background thread
     bucketing_2d_strict_mode: bool = True  # reduces padding by discarding significant outliers
     #   d. Other Lhotse sampling options.
@@ -300,8 +301,6 @@ class LhotseDataLoadingConfig:
     # are specified with repetitions on individual input_cfg entries.
     sampling_mode: str = "weighted"
     blend_windows_per_epoch: int = 100
-    # Sort groups of this many finite packs per worker by attention cost.
-    packed_batch_balance_window: int = 4
     # The following two options may be used to override auto-detection of appropriate PyTorch dataset flavor
     #   for your data types. PyTorch DataLoader uses two objects to yield data: dataset and sampler.
     # *Map-dataset flavor.* There is one sampler per GPU that lives in the training loop process;
@@ -781,7 +780,7 @@ def get_lhotse_dataloader_from_multi_config(
 
     if top_level_config.get("sampling_mode", "weighted") != "weighted":
         raise ValueError("multi_config only supports weighted sampling")
-    for name in ("repetitions", "blend_windows_per_epoch", "packed_batch_balance_window"):
+    for name in ("repetitions", "blend_windows_per_epoch"):
         if name in top_level_config:
             raise ValueError(f"multi_config does not support {name}")
 
@@ -832,6 +831,8 @@ def get_lhotse_dataloader_from_multi_config(
             "filter_duration_bins is not shared by the sub-configs of a multi_config setup; "
             "set it in each sub-config it should apply to."
         )
+    if top_level_config.get("packed_batch_balance_window", 1) != 1:
+        raise ValueError("Set packed_batch_balance_window in each sub-config it should apply to.")
     # read through the schema, which converts the value as it does for a sub-config
     parent_schema = OmegaConf.structured(LhotseDataLoadingConfig)
     parent_schema.packing_buffer_size = top_level_config.get("packing_buffer_size")
@@ -1151,6 +1152,11 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
     cuts, constraint, use_iterable_dataset, source_cuts = prepare_lhotse_sampling(config, tokenizer)
 
     # 3. The sampler.
+    balance_window = config.get("packed_batch_balance_window", 1)
+    if type(balance_window) is not int or balance_window < 1:
+        raise ValueError("packed_batch_balance_window must be a positive integer.")
+    if balance_window > 1 and (config.use_bucketing or not config.use_packed_sequence_sampling):
+        raise ValueError("packed_batch_balance_window requires packed non-bucketed sampling.")
     if (
         config.use_bucketing
         and config.use_packed_sequence_sampling
@@ -1213,6 +1219,7 @@ def get_lhotse_sampler_from_config(config, global_rank, world_size, tokenizer=No
             if packing_buffer_size is None:
                 packing_buffer_size = DEFAULT_PACKING_BUFFER_SIZE
             sampler_kwargs["packing_buffer_size"] = packing_buffer_size
+            sampler_kwargs["balance_window"] = balance_window
         else:
             sampler_kwargs["shuffle_buffer_size"] = config.shuffle_buffer_size
         sampler = sampler_cls(
@@ -1507,6 +1514,8 @@ def make_structured_with_schema_warnings(config: Union[DictConfig, dict]) -> Dic
         for key in ("force_iterable_dataset", "force_finite", "shuffle"):
             if key not in received_keys:
                 config[key] = True
+        if "packed_batch_balance_window" not in received_keys:
+            config.packed_batch_balance_window = 4
         if "shard_seed" not in received_keys:
             config.shard_seed = config.seed
         if config.indexed is None and config.use_stateful_dataloader:
@@ -1515,10 +1524,8 @@ def make_structured_with_schema_warnings(config: Union[DictConfig, dict]) -> Dic
             raise ValueError("finite_epochs does not accept weight")
     elif config.sampling_mode != "weighted":
         raise ValueError(f"Unknown sampling_mode={config.sampling_mode!r}")
-    else:
-        for name in ("blend_windows_per_epoch", "packed_batch_balance_window"):
-            if config[name] != default[name]:
-                raise ValueError(f"{name} requires sampling_mode=finite_epochs")
+    elif config.blend_windows_per_epoch != default.blend_windows_per_epoch:
+        raise ValueError("blend_windows_per_epoch requires sampling_mode=finite_epochs")
     if legacy_packing_buffer_size is not None:
         # the assignment converts the value by the schema
         config.packing_buffer_size = legacy_packing_buffer_size

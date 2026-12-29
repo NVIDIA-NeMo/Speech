@@ -30,6 +30,7 @@ asynchronous cache update reads a device scalar on the host; such steps run eage
 audio are not here: the vLLM plugin captures them (``speechlm2/vllm/salm/encoder_graphs.py``) and drives this
 object through :class:`OnlineGraphs`.
 """
+
 from __future__ import annotations
 
 import contextlib
@@ -237,7 +238,7 @@ class _ASRWindowGraphs(_GraphCache):
             encoded, _ = encoder(audio_signal=static_rows, length=static_lengths)
             return self.buffers.store("asr_encoded", encoded)
 
-        graph, encoded = capture_cuda_graph(run, pool=self.pool)
+        graph, encoded = capture_cuda_graph(run, pool=self.pool, device=piece.device)
         return graph, static_rows, static_lengths, encoded
 
 
@@ -349,7 +350,7 @@ class _StreamingStepGraphs(_GraphCache):
                     setattr(out_state, name, self.buffers.store(f"diar_state.{name}", value))
             return out_state, self.buffers.store("diar_preds", preds)
 
-        graph, (out_state, out_preds) = capture_cuda_graph(run, pool=self.pool)
+        graph, (out_state, out_preds) = capture_cuda_graph(run, pool=self.pool, device=chunk.device)
         return graph, static_tensors, static_chunk, static_length, out_state, out_preds
 
 

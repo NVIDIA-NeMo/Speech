@@ -10,7 +10,16 @@ RUN --mount=type=bind,target=/seed --mount=type=cache,target=/tmp/uv-compiled \
 FROM ${BASE_IMAGE} AS collect
 # Keep built wheels and their metadata. Git checkouts can exceed the Actions cache quota.
 RUN --mount=type=cache,target=/tmp/uv-compiled \
-    mkdir /export && cp -a /tmp/uv-compiled/sdists-* /export/
+    mkdir /export && \
+    cd /tmp/uv-compiled && \
+    found=0 && \
+    for entry in */sdists-*; do \
+        [ -e "$entry" ] || continue; \
+        found=1; \
+        mkdir -p "/export/$(dirname "$entry")"; \
+        cp -a "$entry" "/export/$entry"; \
+    done && \
+    [ "$found" -eq 1 ]
 
 FROM scratch AS export
 COPY --from=collect /export/ /

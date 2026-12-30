@@ -221,6 +221,7 @@ mkdir -p /opt/automodel-src
 EOF
 
 COPY external/patches/flash_attn_4_varlen_gqa_dkv_accum_offset.patch /tmp/patches/
+COPY docker/uv_compiled_cache_key.py /tmp/uv_compiled_cache_key.py
 ARG UV_COMPILED_CACHE=0
 RUN --mount=type=cache,target=/tmp/uv-compiled <<"EOF" bash -euxo pipefail
 source /usr/local/bin/automodel-build-env
@@ -255,7 +256,9 @@ sync_args=(
 (
     if [[ "$UV_COMPILED_CACHE" == 1 ]]; then
         unset UV_NO_CACHE
-        export UV_CACHE_DIR=/tmp/uv-compiled
+        cache_key="$(CUDA_FLAVOR="${cuda_flavor}" python /tmp/uv_compiled_cache_key.py)"
+        export UV_CACHE_DIR="/tmp/uv-compiled/${cache_key}"
+        mkdir -p "$UV_CACHE_DIR"
     fi
     # Transformer Engine needs the locked cuDNN frontend headers before compilation.
     uv sync "${sync_args[@]}" --no-install-package transformer-engine

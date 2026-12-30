@@ -90,7 +90,8 @@ jobs:
           ]
           settings = tomllib.loads(Path("pyproject.toml").read_text())["tool"]["uv"]
           variables = {k: v for k, v in settings.items() if "build" in k}
-          inputs = json.dumps([recipe, dependencies, variables], sort_keys=True)
+          cache_helper = Path("docker/uv_compiled_cache_key.py").read_text()
+          inputs = json.dumps([recipe, cache_helper, dependencies, variables], sort_keys=True)
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               print(f"hash={hashlib.sha256(inputs.encode()).hexdigest()}", file=output)
 

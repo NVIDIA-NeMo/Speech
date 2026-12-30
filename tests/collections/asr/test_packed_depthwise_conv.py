@@ -116,6 +116,7 @@ class TestPackedDepthwiseConvKernel:
         _compare(kernel, reference, dtype=dtype)
 
     @pytest.mark.unit
+    @pytest.mark.production_kernel
     def test_matches_padded_conv1d_at_a_production_batch(self):
         """Many utterances of unequal length over 1,024 channels with 32 taps in bfloat16, about 20,000 frames."""
         torch.manual_seed(1)

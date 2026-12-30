@@ -150,6 +150,7 @@ class PackedAttentionContext:
         self._sequence_slices = None
         self._seq_lens = None
         self._key_spans = None
+        self._efficient_self_meta = None
 
     @classmethod
     def from_lengths(
@@ -715,50 +716,98 @@ def _efficient_packed_attention(
     The kernel takes neither empty sequences nor every head width: the sequences with queries and keys are attended,
     the queries of a sequence without keys get a zero context, and the head axis is zero-padded and sliced back.
     """
-    query_lengths = [end - start for start, end in query_context.sequence_slices]
-    key_lengths = [end - start for start, end in key_context.sequence_slices]
-    kept = [index for index, lengths in enumerate(zip(query_lengths, key_lengths)) if min(lengths) > 0]
     # empty-slice sums keep the gradient edges to q, k and v, like the empty-batch anchor of packed_cross_attention
-    anchor = (q[:0].sum() + k[:0].sum() + v[:0].sum()).to(q.dtype)
-    if not kept:
-        return q.new_zeros(q.shape) + anchor
-    query_rows = query_context.total_tokens == sum(query_lengths[index] for index in kept)
-    key_rows = key_context.total_tokens == sum(key_lengths[index] for index in kept)
-    query_index = None
-    if not query_rows:
-        query_index = _sequence_rows(query_context, kept, q.device)
-        q = q.index_select(0, query_index)
-    if not key_rows:
-        key_index = _sequence_rows(key_context, kept, k.device)
-        k, v = k.index_select(0, key_index), v.index_select(0, key_index)
+    anchor = (q[:0].sum() + k[:0].sum() + v[:0].sum()).to(q.dtype) if torch.is_grad_enabled() else None
+    if query_context is key_context:
+        meta = query_context._efficient_self_meta
+        if (
+            meta is None
+            or (meta[1] is not None and meta[1].device != q.device)
+            or (meta[2] is not None and meta[2].device != q.device)
+        ):
+            query_lengths = [end - start for start, end in query_context.sequence_slices]
+            kept = [index for index, length in enumerate(query_lengths) if length > 0]
+            if not kept:
+                meta = (False, None, None, 0, 0)
+            else:
+                kept_lengths = [query_lengths[index] for index in kept]
+                query_index = (
+                    None
+                    if query_context.total_tokens == sum(kept_lengths)
+                    else _sequence_rows(query_context, kept, q.device)
+                )
+                totals = [0]
+                running = 0
+                for length in kept_lengths:
+                    running += length
+                    totals.append(running)
+                offsets = torch.tensor(totals, device=q.device, dtype=torch.int64)
+                meta = (True, query_index, offsets, min(kept_lengths), max(kept_lengths))
+            query_context._efficient_self_meta = meta
+        has_kept, query_index, query_offsets, query_min, query_max = meta
+        if not has_kept:
+            zeros = q.new_zeros(q.shape)
+            return zeros + anchor if anchor is not None else zeros
+        if query_index is not None:
+            q, k, v = (tensor.index_select(0, query_index) for tensor in (q, k, v))
+        key_offsets, key_min, key_max = query_offsets, query_min, query_max
+    else:
+        query_lengths = [end - start for start, end in query_context.sequence_slices]
+        key_lengths = [end - start for start, end in key_context.sequence_slices]
+        kept = [index for index, lengths in enumerate(zip(query_lengths, key_lengths)) if min(lengths) > 0]
+        if not kept:
+            zeros = q.new_zeros(q.shape)
+            return zeros + anchor if anchor is not None else zeros
+        query_rows = query_context.total_tokens == sum(query_lengths[index] for index in kept)
+        key_rows = key_context.total_tokens == sum(key_lengths[index] for index in kept)
+        query_index = None
+        if not query_rows:
+            query_index = _sequence_rows(query_context, kept, q.device)
+            q = q.index_select(0, query_index)
+        if not key_rows:
+            key_index = _sequence_rows(key_context, kept, k.device)
+            k, v = k.index_select(0, key_index), v.index_select(0, key_index)
+
+        def jagged_offsets(lengths: list[int]) -> Tensor:
+            totals = [0]
+            running = 0
+            for length in lengths:
+                running += length
+                totals.append(running)
+            return torch.tensor(totals, device=q.device, dtype=torch.int64)
+
+        kept_query_lengths = [query_lengths[index] for index in kept]
+        query_offsets = jagged_offsets(kept_query_lengths)
+        query_min, query_max = min(kept_query_lengths), max(kept_query_lengths)
+        kept_key_lengths = [key_lengths[index] for index in kept]
+        key_offsets = jagged_offsets(kept_key_lengths)
+        key_min, key_max = min(kept_key_lengths), max(kept_key_lengths)
     head_dim = q.shape[-1]
     width_pad = -head_dim % EFFICIENT_HEAD_DIM_MULTIPLE
     if width_pad:
         q, k, v = (F.pad(tensor, (0, width_pad)) for tensor in (q, k, v))
 
-    def jagged(values: Tensor, lengths: list[int]) -> Tensor:
-        offsets = torch.tensor([0] + lengths, device=values.device, dtype=torch.int64).cumsum(0)
+    def jagged(values: Tensor, offsets: Tensor, min_len: int, max_len: int) -> Tensor:
         nested = torch.nested.nested_tensor_from_jagged(
-            values.contiguous(), offsets, min_seqlen=min(lengths), max_seqlen=max(lengths)
+            values.contiguous(), offsets, min_seqlen=min_len, max_seqlen=max_len
         )
         return nested.transpose(1, 2)
 
-    kept_query_lengths = [query_lengths[index] for index in kept]
-    kept_key_lengths = [key_lengths[index] for index in kept]
     with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
         out = F.scaled_dot_product_attention(
-            jagged(q, kept_query_lengths),
-            jagged(k, kept_key_lengths),
-            jagged(v, kept_key_lengths),
+            jagged(q, query_offsets, query_min, query_max),
+            jagged(k, key_offsets, key_min, key_max),
+            jagged(v, key_offsets, key_min, key_max),
             dropout_p=dropout_p,
             is_causal=causal,
             scale=scale,
         )
     out = out.transpose(1, 2).values()[..., :head_dim]
     if query_index is None:
-        return out + anchor
+        return out + anchor if anchor is not None else out
     full = out.new_zeros((query_context.total_tokens,) + tuple(out.shape[1:]))
-    return full.index_copy(0, query_index, out) + anchor
+    result = full.index_copy(0, query_index, out)
+    return result + anchor if anchor is not None else result
 
 
 def _sequence_rows(context: PackedAttentionContext, sequences: list[int], device: torch.device) -> Tensor:
@@ -801,12 +850,14 @@ def _recompile_limit_patch():
 
 def _flash_attention_varlen(q: Tensor) -> Callable | None:
     """The variable-length FlashAttention provider for bias-free attention, or None when it does not apply."""
+    head_dim = q.shape[-1]
+    if q.dtype not in (torch.float16, torch.bfloat16) or head_dim > 256 or head_dim % 8 != 0:
+        return None
     # a function-level import: the modules package initializes the encoders, which import this module
     from nemo.collections.asr.modules.transformer_encoder_utils import _select_flash_attention_varlen
 
-    head_dim = q.shape[-1]
     # the same width rule as packed_attention_supports_dropout
-    return _select_flash_attention_varlen(q, static_eligible=head_dim <= 256 and head_dim % 8 == 0)
+    return _select_flash_attention_varlen(q, static_eligible=True)
 
 
 def _materialized(pos_query: Tensor | None, pos_emb: Tensor | None, rel_pos_bias: Tensor | None) -> Tensor | None:

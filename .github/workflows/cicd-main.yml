@@ -78,6 +78,7 @@ jobs:
       no_fail_fast: ${{ steps.no_fail_fast.outputs.main }}
       components_to_run: ${{ steps.components_to_run.outputs.main }}
       run_nightly: ${{ steps.pr_labels.outputs.run_nightly }}
+      run_production_kernel_tests: ${{ steps.production_kernel_tests.outputs.main }}
       skip_docs: ${{ steps.pr_labels.outputs.skip_docs }}
       skip_linting: ${{ steps.pr_labels.outputs.skip_linting }}
     env:
@@ -121,16 +122,54 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           REF="${GITHUB_REF#refs/heads/}"
+          BASE_REF=""
           if [[ "$REF" =~ ^pull-request/([0-9]+)$ ]]; then
             PR_NUMBER="${BASH_REMATCH[1]}"
-            LABELS=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json labels -q '[.labels[].name]')
+            PR_INFO=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json labels,baseRefName)
+            LABELS=$(echo "$PR_INFO" | jq '[.labels[].name]')
+            BASE_REF=$(echo "$PR_INFO" | jq -r '.baseRefName // ""')
           else
             LABELS='[]'
           fi
+          echo "base_ref=$BASE_REF" | tee -a "$GITHUB_OUTPUT"
           echo "run_nightly=$(echo "$LABELS" | jq 'any(. == "Run e2e nightly")')" | tee -a "$GITHUB_OUTPUT"
           echo "skip_docs=$(echo "$LABELS" | jq 'any(. == "skip-docs")')" | tee -a "$GITHUB_OUTPUT"
           echo "skip_linting=$(echo "$LABELS" | jq 'any(. == "skip-linting")')" | tee -a "$GITHUB_OUTPUT"
           echo "no_fail_fast=$(echo "$LABELS" | jq 'any(. == "no-fail-fast")')" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Select production kernel tests
+        id: production_kernel_tests
+        env:
+          CI_EVENT_NAME: ${{ github.event_name }}
+          RUN_NIGHTLY: ${{ steps.pr_labels.outputs.run_nightly }}
+          PR_BASE_REF: ${{ steps.pr_labels.outputs.base_ref }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [[ "$CI_EVENT_NAME" == "schedule" || "$RUN_NIGHTLY" == "true" ]]; then
+            run_production_kernel_tests=true
+          elif [[ -n "$PR_BASE_REF" ]]; then
+            unset RUN_PRODUCTION_KERNEL_TESTS CI_BASE_SHA
+            export GITHUB_BASE_REF="$PR_BASE_REF"
+            source tests/functional_tests/_gpu_unit_test_selection.sh
+            if [[ "${GPU_TEST_SELECTION[*]}" == *"not production_kernel"* ]]; then
+              run_production_kernel_tests=false
+            else
+              run_production_kernel_tests=true
+            fi
+          elif [[ "$CI_EVENT_NAME" == "push" && -n "$PUSH_BEFORE_SHA" && ! "$PUSH_BEFORE_SHA" =~ ^0+$ ]]; then
+            unset RUN_PRODUCTION_KERNEL_TESTS GITHUB_BASE_REF
+            export CI_BASE_SHA="$PUSH_BEFORE_SHA"
+            source tests/functional_tests/_gpu_unit_test_selection.sh
+            if [[ "${GPU_TEST_SELECTION[*]}" == *"not production_kernel"* ]]; then
+              run_production_kernel_tests=false
+            else
+              run_production_kernel_tests=true
+            fi
+          else
+            run_production_kernel_tests=true
+          fi
+
+          echo "main=$run_production_kernel_tests" | tee -a "$GITHUB_OUTPUT"
 
       - name: Check if no-fail-fast is set
         shell: bash
@@ -311,6 +350,7 @@ jobs:
       # mount differs, CPU_TEST_DATA_PATH) repository variables; by default they share the GPU runners.
       cpu-runner: ${{ vars.CPU_RUNNER_PREFIX || (startsWith(needs.pre-flight.outputs.runner_prefix, 'ephe-v2-') && format('{0}-a{1}', needs.pre-flight.outputs.runner_prefix, github.run_attempt) || needs.pre-flight.outputs.runner_prefix) }}
       cpu-test-data-path: ${{ vars.CPU_TEST_DATA_PATH }}
+      run_production_kernel_tests: ${{ needs.configure.outputs.run_production_kernel_tests }}
       container-image: ${{ needs.cicd-test-container-build.outputs.image }}
 
   cicd-main-speech:
@@ -341,6 +381,7 @@ jobs:
       cpu-runner: ${{ vars.CPU_RUNNER_PREFIX || (startsWith(needs.pre-flight.outputs.runner_prefix, 'ephe-v2-') && format('{0}-a{1}', needs.pre-flight.outputs.runner_prefix, github.run_attempt) || needs.pre-flight.outputs.runner_prefix) }}
       cpu-test-data-path: ${{ vars.CPU_TEST_DATA_PATH }}
       run_nightly: ${{ needs.configure.outputs.run_nightly }}
+      run_production_kernel_tests: ${{ needs.configure.outputs.run_production_kernel_tests }}
       container-image: ${{ needs.cicd-test-container-build.outputs.image }}
 
   Nemo_CICD_Test:

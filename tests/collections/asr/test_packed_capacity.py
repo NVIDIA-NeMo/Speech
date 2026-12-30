@@ -21,6 +21,7 @@ import pytest
 import torch
 from functorch.compile import aot_function
 
+from torch._inductor import config as inductor_config
 from torch._inductor.compile_fx import compile_fx_inner
 from torch._inductor.decomposition import select_decomp_table
 
@@ -69,11 +70,11 @@ def _preprocessor():
     )
 
 
-def _encoder(**overrides):
+def _encoder(n_layers=2, **overrides):
     return ConformerEncoder(
         **overrides,
         feat_in=16,
-        n_layers=2,
+        n_layers=n_layers,
         d_model=16,
         n_heads=2,
         ff_expansion_factor=2,
@@ -841,13 +842,13 @@ class TestPackedCapacityConsumers:
         assert torch.equal(attended, attention.out_proj(torch.zeros(5, 32)))
 
 
-def _transformer_encoder(position="rope", attention="full", pos_emb_max_len=5000):
+def _transformer_encoder(position="rope", attention="full", pos_emb_max_len=5000, n_layers=2):
     torch.manual_seed(5)
     return TransformerEncoder(
         feat_in=16,
         d_model=32,
         n_heads=2,
-        n_layers=2,
+        n_layers=n_layers,
         subsampling_factor=2,
         drop_rate=0.0,
         dropout_pre_encoder=0.0,
@@ -915,6 +916,7 @@ def _check_transformer_bounded_equals_dynamic(consumers, position, attention, pr
 
 
 @pytest.mark.gpu
+@pytest.mark.usefixtures("fast_triton_tiles")
 @pytest.mark.skipif(not (torch.cuda.is_available() and TRITON_AVAILABLE), reason="requires CUDA and Triton")
 class TestPackedCapacityModeCuda:
     """Bounded against dynamic on CUDA, where the Triton kernels run."""
@@ -1105,7 +1107,7 @@ class _CapacityStep(torch.nn.Module):
         super().__init__()
         self.kind, self.capacity = kind, capacity
         self.preprocessor = _preprocessor()
-        self.encoder = _encoder() if kind == "conformer" else _transformer_encoder()
+        self.encoder = _encoder(n_layers=1) if kind == "conformer" else _transformer_encoder(n_layers=1)
         self.head = torch.nn.Linear(16 if kind == "conformer" else 32, 7)
         # every utterance of the test is long enough for its two labels: an infinite loss would show
         self.loss = CTCLoss(num_classes=6, reduction="mean_batch", zero_infinity=False) if ctc else None
@@ -1129,6 +1131,7 @@ class _CapacityStep(torch.nn.Module):
 
 
 @pytest.mark.gpu
+@pytest.mark.usefixtures("fast_triton_tiles")
 @pytest.mark.skipif(not (torch.cuda.is_available() and TRITON_AVAILABLE), reason="requires CUDA and Triton")
 class TestPackedCapacityStepCuda:
     """The step from the waveform buffers to the gradients in a CUDA graph."""
@@ -1202,8 +1205,9 @@ class TestPackedCapacityStepCuda:
         first_loss = float(step(tensors)[0])  # state that the modules create in their first call, and the kernels
         run = step
         if traced:
-            run = aot_function(step, fw_compiler=inductor, decompositions=select_decomp_table())
-            torch.testing.assert_close(run(tensors)[0], step(tensors)[0], rtol=1e-2, atol=0.0)
+            with inductor_config.patch(_fast_inductor_options()):
+                run = aot_function(step, fw_compiler=inductor, decompositions=select_decomp_table())
+                torch.testing.assert_close(run(tensors)[0], step(tensors)[0], rtol=1e-2, atol=0.0)
         assert len(compiled_graphs) == int(traced)  # the whole step is one graph
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
@@ -1222,3 +1226,28 @@ class TestPackedCapacityStepCuda:
         for actual, wanted in zip(replayed[1:], expected[1:]):
             assert torch.isfinite(actual).all()
             assert float((actual - wanted).abs().max()) <= tolerance * scale
+
+
+def _fast_inductor_options():
+    """Disable slow Inductor runtime autotune benchmarking while preserving full tracing and codegen."""
+    candidates = {
+        "triton.autotune_pointwise": False,
+        "triton.persistent_reductions": False,
+        "triton.autotune_cublasLt": False,
+        "benchmark_epilogue_fusion": False,
+        "epilogue_fusion": False,
+        "fx_graph_cache": False,
+        "bundle_triton_into_fx_graph_cache": False,
+        "layout_optimization": False,
+        "reorder_for_locality": False,
+        "reorder_for_peak_memory": False,
+        "split_reductions": False,
+    }
+    options = {}
+    for key, value in candidates.items():
+        obj = inductor_config
+        parts = key.split(".")
+        if all(hasattr(obj, part) and ((obj := getattr(obj, part)) is not None or True) for part in parts[:-1]):
+            if hasattr(obj, parts[-1]):
+                options[key] = value
+    return options

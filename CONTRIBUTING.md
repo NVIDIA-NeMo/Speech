@@ -86,13 +86,22 @@ graph or kernel test, or a test that runs a model on the GPU. `@pytest.mark.run_
 Tests that run the same CPU code in both modes must not be marked.
 
 ```
-pytest -m "gpu and not pleasefixme" path/to/relevant_tests   # what the GPU jobs run on a pull request
+pytest -m "gpu and not pleasefixme and not production_kernel" path/to/relevant_tests   # regular PR GPU job
+pytest -m "gpu and not pleasefixme" path/to/relevant_tests                             # Triton PR or nightly PR GPU job
 ```
 
 The scheduled nightly run executes the whole suite on GPU with `--check-gpu-markers`, which fails if a test without
 the marker allocates CUDA memory. The audit sees only PyTorch's CUDA allocator, so a test that runs CUDA only through
 Numba, DALI, or another library must be marked by hand. For a test parametrized over devices, mark only the CUDA case:
 `pytest.param("cuda", marks=pytest.mark.gpu)`.
+
+Mark slow GPU tests that compile production shapes and default Triton tiles with `@pytest.mark.production_kernel`
+alongside `@pytest.mark.gpu`. Keep small-shape kernel correctness tests unmarked so every pull request validates kernel
+logic in L0 GPU unit runs. Regular pull requests skip `@pytest.mark.production_kernel` tests; Triton-changing pull
+requests, scheduled nightly runs, and pull requests labeled `"Run e2e nightly"` execute them.
+
+Request the `fast_triton_tiles` fixture (`tests/conftest.py`) in integration tests that invoke Triton kernels without
+needing production tile ladders.
 
 ### Writing tests
 
@@ -108,7 +117,10 @@ Changes confined to `.github/workflows/` do not require committed regression tes
 - Build the object under test through its constructor (with a small stub for heavy dependencies) rather than with ``object.__new__`` and
   hand-set attributes, and make fakes behave like the real class, so that the test fails for the reason you test.
 - Name a test after the behavior it checks, not after the bug that was fixed, and keep PR numbers out of names and docstrings.
-- Use the shared fixtures (for example ``test_data_dir``) instead of building paths by hand.
+- Request the session fixture ``test_data_dir`` in any test or fixture that reads the shared test archive.
+  Pytest prepares the archive on first use. Collection and tests with synthetic inputs can run without it.
+  To use an existing ``tests/.data/test_data.tar.gz`` offline, pass ``--use_local_test_data``.
+  Mark tests that download pretrained models with ``@pytest.mark.with_downloads`` so pytest can skip them before setup.
 
 ## Running the Github CI
 
@@ -239,9 +251,7 @@ review service. Use `/review mode=strict` for an exhaustive, maximally strict
 review, or add `model=claude` to select a
 Claude reviewer instead of the default Codex reviewer. `/review help` lists
 all options. The retired `/claude review` and `/claude strict-review` commands
-only reply with migration instructions when posted as an exact command by an
-owner, member, or collaborator. Quoted mentions, other commenters, and bots
-do not trigger a notice. These commands never run or automatically request a review.
+do nothing.
 
 The repository policy lives in `.claude/skills/nemo-speech-pr-review/SKILL.md`. The review service
 must load this rubric from protected `main`, not the pull-request branch.

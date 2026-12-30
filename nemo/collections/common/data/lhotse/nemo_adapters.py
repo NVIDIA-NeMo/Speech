@@ -52,6 +52,7 @@ from nemo.collections.common.data.lhotse._compat import (
     attach_graph_origin,
     normalize_graph_token,
 )
+from nemo.collections.common.data.lhotse.indexed_adapters import SkippedIndexedRow
 from nemo.collections.common.data.lhotse.nemo_tar_routing import (
     NEMO_TAR_SKIP_ORDINAL,
     check_nemo_tar_route_binding,
@@ -271,7 +272,7 @@ class LazyNeMoIterator(IteratorNode):
             )
         data = self.source[token]
         if manifest_entry_is_explicitly_skipped(data):
-            raise IndexError(f"Manifest row at physical index {token} is explicitly filtered by _skipme.")
+            raise SkippedIndexedRow(f"Manifest row at physical index {token} is explicitly filtered by _skipme.")
         cut = self._build_cut_from_dict(data)
         return attach_graph_origin(cut, token) if self.indexed else cut
 
@@ -1255,7 +1256,9 @@ class LazyNeMoTarredIterator(IteratorNode):
         idx = int(normalize_graph_token(token))
         cut = self._decode_cut_at(idx)
         if cut is None:
-            raise IndexError(f"Cut at global index {idx} is not decodable; cannot satisfy random-access __getitem__.")
+            raise SkippedIndexedRow(
+                f"Cut at global index {idx} is not decodable; cannot satisfy random-access __getitem__."
+            )
         return attach_graph_origin(cut, idx)
 
     def __len__(self) -> int:

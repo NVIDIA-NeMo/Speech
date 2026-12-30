@@ -350,7 +350,7 @@ The PyTorch Lightning ``trainer`` related arguments:
     because Lhotse makes the dataloader infinite, so we'd never go past epoch 0. This approach guarantees
     we will never hang the training because the dataloader in some node has less mini-batches than the others
     in some epochs. The value provided here will be the effective length of each "pseudo-epoch" after which we'll
-    trigger the validation loop.
+    trigger the validation loop. With ``use_stateful_dataloader: true``, the stream continues across pseudo-epochs.
 * ``max_steps`` is the total number of steps we expect to be training for. It is required for the same reason as ``limit_train_batches``; since we'd never go past epoch 0, the training would have never finished.
 
 Some other Lhotse related arguments we support:
@@ -407,6 +407,17 @@ is very useful when combining multiple datasets with different properties.
 The dataset class which converts these examples to tensors can partition the mini-batch and apply
 different processing to each group.
 For example, you may want to construct different prompts for the model using metadata in ``tags``.
+
+With ``force_iterable_dataset: true``, a finite blend can repeat selected
+sources. Set ``force_finite: true`` on the parent and ``force_finite: false``
+on each source or group that should repeat. This also works for a group
+with one untarred manifest. A nonempty repeating source keeps the blend
+running after finite siblings end. Use a step limit for training and keep
+all validation sources finite.
+
+For a stateful loader, adding repetition changes the saved iterator
+structure. Start with a fresh loader state if an older version treated
+the same singleton as finite.
 
 How ``tags`` is applied
 ^^^^^^^^^^^^^^^^^^^^^^^
@@ -745,6 +756,41 @@ To enable bucketing, set ``batch_size: null`` and use the following options:
   and the remaining candidates are backfilled under both limits.
   It needs tokenized examples, so pass a tokenizer with ``pretokenize: true`` (with or without ``prompt_format``);
   an untokenized example raises, and so does a single example above the cap, which ``max_tokens`` filters beforehand.
+  A configuration that selects a sampler without packed sequence sampling raises when it sets ``batch_output_tokens``.
+
+* ``packing_buffer_size`` (packed sequence sampling only) is the number of candidates in the best-fit pool, 1024 by default.
+  It should be larger than the number of examples in a batch;
+  without bucketing, a warning is logged when the pool limits a batch.
+  Without bucketing, ``packing_buffer_size: 0`` (or less) disables the pool:
+  each batch is filled in reading order and closed before the first example that would exceed
+  ``batch_tokens``, ``batch_output_tokens`` or ``batch_size``.
+  This leaves more of ``batch_tokens`` empty than the best fit
+  unless the budget is much larger than the longest example.
+  Unlike the sampler without ``use_packed_sequence_sampling``, which also batches in order,
+  it counts the sum of lengths and never exceeds a cap.
+  With bucketing, a size of 0 or less raises.
+  A checkpoint resumes with the ``packing_buffer_size`` it was saved with;
+  without bucketing, a warning is logged when the configured one differs.
+
+  .. code-block:: yaml
+
+      use_multimodal_sampling: true
+      use_packed_sequence_sampling: true
+      packing_buffer_size: 0
+      batch_tokens: 60000
+      batch_output_tokens: 30000
+      batch_size: 1000
+
+* ``packed_batch_balance_window`` (non-bucketed packed sequence sampling only)
+  orders consecutive batches by the sum of squared sequence lengths. The
+  weighted default of 1 leaves batch order unchanged. Finite epochs use 4
+  by default. Each iterable rank and worker
+  orders its own batches so devices tend to process similarly costly batches
+  at the same time. A larger window delays the first batch and keeps more
+  batch metadata in memory. Batch membership and token limits are preserved.
+  A finite final window can contain fewer batches. Resume with the same
+  window size and indexed data to preserve the remaining batch order.
+  In a multi-config dataloader, set the option in each applicable sub-config.
 
 * (non-oomptimizer-only) ``quadratic_factor`` is a quadratic penalty to equalize the GPU memory usage between buckets of short and long sequence lengths for models with quadratic memory usage. It is only a heuristic and may not be as efficient as using OOMptimizer.
 
@@ -1308,6 +1354,8 @@ resume:
   position 0);
 * ``set_epoch`` is a no-op while restored state is pending, so the resumed run
   continues the same epoch instead of starting a new one;
+* later epochs match an uninterrupted run, whether they end naturally or at
+  ``limit_train_batches``;
 * ``num_workers`` and ``world_size`` must match between save and restore (a
   hard requirement of ``StatefulDataLoader``).
 
@@ -1316,9 +1364,11 @@ Every input, including ``noise_path``, must be indexed; otherwise the dataloader
 Training resumes at exactly the next batch after the checkpoint. Lightning
 normally reads one batch ahead, so the saved state would already include that
 batch and the resumed run would skip it. To prevent this, when the train
-dataloader is stateful, ``ModelPT`` models (ASR, TTS, audio) run
-``training_step`` through a ``training_step(dataloader_iter)`` adapter, which
-turns off Lightning's prefetch. Models need no changes. Side effects:
+dataloader is stateful, models run ``training_step`` through a
+``training_step(dataloader_iter)`` adapter, which turns off Lightning's
+prefetch. Models need no changes. ``ModelPT`` models (ASR, TTS, audio) always
+get it; other ``LightningModule`` classes, such as the speechlm2 models, get it
+from ``StatefulTrainStepCallback``, which ``exp_manager`` adds. Side effects:
 
 * ``on_train_batch_start`` gets the previous batch (``None`` at the first step);
 * step timings include data loading;
@@ -1341,6 +1391,110 @@ or a weighted ``manifest_filepath`` / ``shar_path`` list) can't use
 its own RNG and skew the blend weights. The dataloader raises a ``ValueError``.
 Set an integer ``shard_seed``. It doesn't duplicate data, because each shard
 reads its own slice of every index.
+
+.. _finite-epochs:
+
+Finite global epochs for packed batches
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Choose ``sampling_mode: finite_epochs`` to control how much of each indexed
+source participates in an epoch. The default ``weighted`` mode is unchanged.
+Start with a packed multimodal recipe that supplies a tokenizer, prompt format
+and audio length estimator. Replace the training blend and remove any
+``weight`` or ``reweight_temperature`` settings, including those in nested
+files. Task-specific choices such as ``preference_sampling.weights`` still apply.
+
+.. code-block:: yaml
+
+    data:
+      train_ds:
+        sampling_mode: finite_epochs
+        indexed: true
+        use_stateful_dataloader: true
+        force_finite: true
+        force_iterable_dataset: true
+        force_map_dataset: false
+        seed: 42
+        shard_seed: 42
+        shuffle: true
+        num_workers: 2
+        use_multimodal_sampling: true
+        use_packed_sequence_sampling: true
+        measure_total_length: true
+        batch_size: null
+        batch_tokens: 8192
+        max_tokens: 8192
+        packing_buffer_size: 256
+        blend_windows_per_epoch: 100
+        packed_batch_balance_window: 4
+        fault_tolerant_audio_loading: false
+        input_cfg:
+          - type: multimodal_conversation
+            manifest_filepath: /data/conversations.jsonl
+            repetitions: 1
+          - type: group
+            repetitions: "1/2"
+            input_cfg:
+              - type: multimodal_conversation
+                manifest_filepath: /data/questions.jsonl
+                repetitions: 1
+              - type: multimodal_conversation
+                manifest_filepath: /data/dialogues.jsonl
+                repetitions: 3
+
+See ``examples/speechlm2/conf/salm_finite_epochs.yaml`` for a complete
+configuration. Replace the paths, build the indexes and enable
+``model.packed_sequences``. For Lightning, use ``trainer.limit_train_batches: 1.0``
+to let the iterator end each epoch. For validation every 1,000 steps across
+epochs, set ``val_check_interval: 1000`` and ``check_val_every_n_epoch: null``.
+Packed step counts become known during iteration.
+
+**How much data is scheduled?** Each entry defaults to one pass. Group and
+leaf factors multiply, so the example schedules half a pass of questions and
+one and a half passes of dialogues. Zero disables a source. Decimal and quoted
+rational factors are supported. After E epochs, a source with N rows and
+effective factor r has scheduled ``floor(E * N * r)`` visits. Five rows at
+``"1/2"`` yield two visits and then the remaining three. A new pass gets a
+new permutation. Filters consume visits without replacement. An epoch with no
+scheduled visits advances to the next nonempty interval. Rejecting every
+scheduled row yields an empty iterator.
+
+**How is the blend distributed?** Planning uses index sizes and lazy shuffled
+ranges. The loader distributes each quota across ``blend_windows_per_epoch``
+windows with a random offset per source. For any consecutive whole windows,
+each source's count differs from its proportional share by less than one
+visit. With ``shuffle: true`` the loader also shuffles within each window.
+This bound applies before filtering and packing. Token and audio proportions
+depend on the data. Window boundaries never flush a packing buffer.
+
+**How do ranks stay together?** Iterable workers read disjoint ranges,
+tokenize and pack rows. Workers can sort small groups of packs by attention
+cost. Set ``packed_batch_balance_window: 1`` to disable this sorting. The
+data-parallel ranks exchange row references and counts before decoding audio.
+After each full round of one pack per worker on each rank, cumulative example
+counts across workers differ by at most the largest pack so far. This can
+reach twice that size during a round. The loader redistributes whole packs
+as needed and repacks leftovers once at the end. All ranks get the same
+number of steps. Only the last step can leave a rank without a pack. Such
+ranks receive ``None``, which ``SALMAutomodel`` handles with a no-label batch.
+Other consumers must also support this case.
+
+**Validation.** For ``scripts/dataloading/validate_dataloader.py``, provide a
+resolved training configuration and run the single-rank ``groundtruth`` phase
+as well as a full epoch on all ranks. Consolidation compares visit counts
+including repetitions. Without ground truth it skips the two coverage checks.
+It also checks that each rank produced the same steps.
+
+**Resume and compatibility.** Inspect ``loader.epoch_state.progress`` on the
+source loader for the zero-based epoch, steps, assigned examples and total
+scheduled visits. The native cursor records delivered packs and pending row
+references. Keep the blend, seeds, worker count and data-parallel topology
+fixed. A restore after the last yield finishes that iterator. A restore after
+exhaustion begins the next epoch. Use a single indexed blend with deterministic
+transforms and positive token and packing budgets. Fixed batch sizes, bucketing,
+map-style loading, ``drop_last``, stream limits, random augmentation and
+row-expanding transforms are incompatible. For strict coverage, keep
+``fault_tolerant_audio_loading: false`` so decode errors stop the run.
 
 Pre-computing bucket duration bins
 ------------------------------------
@@ -1923,8 +2077,9 @@ The most common foot-guns when standing up a NeMo Lhotse recipe:
 
 6. ``shard_seed: "trng"`` **deadlocks under TP/PP.** Tensor- and pipeline-
    parallel ranks must see the same shard order, but ``"trng"`` draws an
-   independent seed per worker. Use ``shard_seed: "randomized"`` whenever
-   you have model parallelism on top of DDP.
+   independent seed per worker. Use an integer ``shard_seed`` for indexed
+   iterable loading and finite epochs. Other weighted loaders can use
+   ``shard_seed: "randomized"`` to share a seed across model-parallel ranks.
 
 7. **Missing** ``force_finite: true`` **on validation.** Validation configs
    that reuse training infrastructure inherit the infinite-mux behavior;
@@ -1975,7 +2130,7 @@ audio payload, configure:
 
 **Sampling — multimodal.** ``use_multimodal_sampling``, ``prompt_format``,
 ``pretokenize``, ``audio_locator_tag``, ``token_equivalent_duration``,
-``audio_token_estimator``, ``batch_tokens``, ``use_packed_sequence_sampling``, ``quadratic_factor``,
+``audio_token_estimator``, ``batch_tokens``, ``use_packed_sequence_sampling``, ``packed_batch_balance_window``, ``quadratic_factor``,
 ``min_tokens``, ``max_tokens``,
 ``min_tpt``, ``max_tpt``, ``measure_total_length``.
 
@@ -1987,7 +2142,10 @@ audio payload, configure:
 ``index_pack_max_open_files``. See :ref:`indexed-resumable-dataloading` and
 :ref:`lhotse-indexes-root`.
 
-**Mixing & weighting.** ``reweight_temperature``, ``max_open_streams``.
+**Mixing & weighting.** ``sampling_mode``, ``reweight_temperature``,
+``max_open_streams``. For ``finite_epochs``, see :ref:`finite-epochs` for
+``blend_windows_per_epoch``, ``packed_batch_balance_window`` and per-entry
+``repetitions``.
 
 **I/O & distributed.** ``num_workers``, ``pin_memory``, ``shard_seed``,
 ``seed``, ``shuffle``, ``shuffle_buffer_size``, ``drop_last``,

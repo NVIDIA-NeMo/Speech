@@ -13,13 +13,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 import os
+import sys
 
 import pytest
 import soundfile as sf
 import torch
 
 from nemo.collections.asr.parts.utils.manifest_utils import read_manifest
+
+_TTS_TEST_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def pytest_collection_finish(session):
+    """Pre-compile librosa's import-time Numba ufuncs once at -O0 before test timing begins."""
+    if session.config.option.collectonly:
+        return
+    if "librosa" not in sys.modules or "librosa.util.utils" in sys.modules:
+        return
+    tts_items = [item for item in session.items if os.path.abspath(str(item.path)).startswith(_TTS_TEST_DIR)]
+    if not tts_items:
+        return
+    tts_files = {item.path for item in tts_items}
+    uses_librosa_directly = any("librosa" in getattr(item.module, "__dict__", ()) for item in tts_items)
+    if uses_librosa_directly or len(tts_files) > 1:
+        _warm_librosa_numba_cache()
 
 
 @pytest.fixture()
@@ -82,3 +101,19 @@ def audio_text_pair_example_english(test_data_dir, set_device):
     audio_len = torch.tensor(audio_data.shape[0], device=set_device).long().unsqueeze(0)
 
     return audio, audio_len, text_raw
+
+
+def _warm_librosa_numba_cache() -> None:
+    """Compile librosa's lazy Numba ufuncs at OPT=0 so cold CI containers avoid a ~15s spike on the first test."""
+    try:
+        import numba
+    except ImportError:
+        return
+
+    prev_opt = numba.config.OPT
+    numba.config.OPT = type(prev_opt)(0)
+    try:
+        importlib.import_module("librosa.core.audio")
+        importlib.import_module("librosa.util.utils")
+    finally:
+        numba.config.OPT = prev_opt

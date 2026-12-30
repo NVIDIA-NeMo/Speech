@@ -24,17 +24,82 @@ Loading Checkpoints
     model = nemo_asr.models.ASRModel.from_pretrained("nvidia/parakeet-tdt-0.6b-v2")
 
 
-Exporting a Transformer Encoder to ONNX
----------------------------------------
+Exporting ASR models to ONNX
+----------------------------
 
-Export an offline Transformer encoder with NeMo's existing API:
+Install the optional export packages alongside your ASR installation with
+``pip install 'nemo_toolkit[asr,onnx]'``. In a source checkout, add ``--extra onnx``
+to your usual ``uv sync`` command. For numerical verification with ``check_trace=True``,
+install ``onnxruntime`` or ``onnxruntime-gpu``. Without a runtime, this option checks
+the ONNX graph structure only.
+
+NeMo uses the PyTorch Dynamo exporter with ONNX opset 18 by default.
+Set ``onnx_opset_version`` to request a specific version. If Dynamo produces a different
+opset, NeMo raises ``RuntimeError`` before saving the affected graph.
+Use a separate model instance for deployment because export prepares modules in place.
+
+.. note::
+
+    NeMo Speech has dropped TorchScript support. PyTorch 2.16 removed ``torch.jit.script``.
+    The export API no longer accepts ``.ts`` or ``.pt`` filenames.
+    To migrate, load the original NeMo checkpoint and export it to ONNX.
+    Training checkpoints are unaffected.
+
+    Dynamo exports submodules inline. Leave ``export_modules_as_functions`` set to ``False``.
+    For RNNT inference, replace the scripted loader with ``ONNXGreedyBatchedRNNTInfer``.
+    For speaker diarization, remove ``clustering.parameters.export_script_module``
+    or set it to ``False``.
+
+Standalone RNN-T and TDT components
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For runtimes that load the encoder, LSTM prediction network and joiner separately,
+export each component from an evaluation-mode model.
+
+.. code-block:: python
+
+    model.eval()
+    model.encoder.export("encoder.onnx")
+    model.decoder.export("decoder.onnx")
+    model.joint.export("joiner.onnx")
+
+The decoder takes token IDs, token lengths and two separate LSTM state tensors (hidden and cell).
+Carry both returned states into the next decoding step. The joiner takes encoder and prediction
+features in batch, channel, time order. For TDT, the last dimension of the logits also includes
+the duration scores. Keep any external weights alongside the corresponding graph.
+
+
+Cache-aware streaming Conformer RNN-T
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Load a cache-aware RNN-T checkpoint and enable its streaming interface before export.
+
+.. code-block:: python
+
+    model.eval()
+    model.set_export_config({"cache_support": True})
+    paths, _ = model.export("streaming.onnx", check_trace=True)
+    encoder_path, decoder_joint_path = paths
+
+The encoder consumes preprocessed features, their valid lengths, and three batch-first cache inputs
+(``cache_last_channel``, ``cache_last_time``, ``cache_last_channel_len``). Initialize the caches to zero
+for a new stream. Pass the three corresponding cache outputs to the next chunk in the same order.
+Batch size and feature frame count can vary within the model's streaming constraints.
+The attention context and convolution kernel determine cache capacities.
+Keep each graph alongside its external ``.onnx.data`` weights, if present.
+The offline RNNT greedy example does not manage streaming caches.
+
+Offline Transformer encoder
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Export the encoder separately from the preprocessor and decoder.
 
 .. code-block:: python
 
     model.eval()
     encoder = model.encoder
     encoder.set_max_audio_length(5000)
-    encoder.export("encoder.onnx", onnx_opset_version=17)
+    encoder.export("encoder.onnx")
 
 Set the maximum length to cover the longest feature sequence you need; the exported positional cache cannot grow later.
 Batch size and sequence length may vary within that limit.
@@ -48,6 +113,8 @@ Check outputs, lengths and transcripts with your intended runtime and precision,
 
 Preprocessing, decoding, streaming caches and ``bypass_pre_encode`` are outside this interface.
 For RNNT/TDT, ``model.export("model.onnx")`` exports the encoder and combined prediction/joint network separately.
+Keep each exported ``.onnx`` file alongside its external ``.onnx.data`` weights, if present.
+The RNNT greedy loader expects the blank token last. TDT decoding also requires the duration outputs.
 
 
 Building a TensorRT Engine for a Transformer Encoder
@@ -408,6 +475,12 @@ In Python, call ``set_inference_prompt`` once before decoding:
 
 See :ref:`RNN-T with Prompt Conditioning Configuration <RNNT-Prompt_model__Config>` for the
 full model config reference.
+
+The script also drives the :ref:`unified streaming and offline transducer <Unified-RNNT_model>`
+(:class:`~nemo.collections.asr.models.EncDecUnifiedRNNTBPEModel`); for it, ``target_lang`` must be a
+key of the model's ``language_dictionary``. See
+:ref:`Unified RNN-T Configuration <Unified-RNNT_model__Config>` for its offline and streaming
+inference views.
 
 
 Apple MPS Support

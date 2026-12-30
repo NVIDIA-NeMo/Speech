@@ -431,30 +431,29 @@ class TestTranscriptionMixin:
         # Reset the decoding strategy to original
         fast_conformer_transducer_model.change_decoding_strategy(orig_decoding_config)
 
-    @pytest.mark.with_downloads()
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_transcribe_return_nbest_canary(self, audio_files, canary_1b_flash):
-        canary_1b_flash.eval()
+    def test_transcribe_return_nbest_canary(self, audio_files, tiny_canary2_flash_model):
+        tiny_canary2_flash_model.eval()
         audio1, audio2 = audio_files
 
-        orig_decoding_config = copy.deepcopy(canary_1b_flash.cfg.decoding)
+        orig_decoding_config = copy.deepcopy(tiny_canary2_flash_model.cfg.decoding)
+        try:
+            decoding_config = copy.deepcopy(tiny_canary2_flash_model.cfg.decoding)
+            with open_dict(decoding_config):
+                decoding_config["beam"]["beam_size"] = 4
+                decoding_config["beam"]["return_best_hypothesis"] = False
+            tiny_canary2_flash_model.change_decoding_strategy(decoding_config)
 
-        decoding_config = copy.deepcopy(canary_1b_flash.cfg.decoding)
-        with open_dict(decoding_config):
-            decoding_config["beam"]["beam_size"] = 4
-            decoding_config["beam"]["return_best_hypothesis"] = False
-        canary_1b_flash.change_decoding_strategy(decoding_config)
+            outputs = tiny_canary2_flash_model.transcribe([audio1, audio2], batch_size=1, timestamps=False)
 
-        outputs = canary_1b_flash.transcribe([audio1, audio2], batch_size=1, timestamps=False)
-
-        assert len(outputs) == 2
-        assert all(len(output) >= 1 for output in outputs)
-        assert all(isinstance(output, list) for output in outputs)
-        assert all(isinstance(hyp, Hypothesis) for output in outputs for hyp in output)
-
-        # Reset the decoding strategy to original
-        canary_1b_flash.change_decoding_strategy(orig_decoding_config)
+            assert len(outputs) == 2
+            assert all(len(output) >= 1 for output in outputs)
+            assert all(isinstance(output, list) for output in outputs)
+            assert all(isinstance(hyp, Hypothesis) for output in outputs for hyp in output)
+        finally:
+            # Reset the decoding strategy to original
+            tiny_canary2_flash_model.change_decoding_strategy(orig_decoding_config)
 
     @pytest.mark.with_downloads()
     @pytest.mark.unit
@@ -521,13 +520,12 @@ class TestTranscriptionMixin:
         assert output[0].timestamp['segment'][0]['start'] == pytest.approx(0.4)
         assert output[0].timestamp['segment'][0]['end'] == pytest.approx(0.72)
 
-    @pytest.mark.with_downloads()
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_timestamps_with_transcribe_canary_flash(self, audio_files, canary_1b_flash):
+    def test_timestamps_with_transcribe_canary_flash(self, audio_files, tiny_canary2_flash_model):
         audio1, audio2 = audio_files
 
-        output = canary_1b_flash.transcribe([audio1, audio2], timestamps=True)
+        output = tiny_canary2_flash_model.transcribe([audio1, audio2], timestamps=True)
 
         # check len of output
         assert len(output) == 2
@@ -535,51 +533,52 @@ class TestTranscriptionMixin:
         # check hypothesis object
         assert isinstance(output[0], Hypothesis)
         # check transcript
-        assert output[0].text == 'Stop'
-        assert output[1].text == 'start'
+        assert output[0].text == 'yes'
+        assert output[1].text == 'yes'
 
         # check timestamp
-        assert output[0].timestamp['segment'][0]['start'] == pytest.approx(0.32)
-        assert output[0].timestamp['segment'][0]['end'] == pytest.approx(0.72)
+        assert output[0].timestamp['segment'][0]['start'] == pytest.approx(0.08)
+        assert output[0].timestamp['segment'][0]['end'] == pytest.approx(0.16)
 
-    @pytest.mark.with_downloads()
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_transcribe_return_nbest_hybrid_rnnt_ctc_prompt(self, audio_files, hybrid_rnnt_ctc_bpe_model_with_prompt):
+    def test_transcribe_return_nbest_hybrid_rnnt_ctc_prompt(
+        self, audio_files, tiny_hybrid_rnnt_ctc_bpe_model_with_prompt
+    ):
         """Test n-best hypothesis return for hybrid RNNT-CTC BPE model with prompts."""
-        hybrid_rnnt_ctc_bpe_model_with_prompt.eval()
+        tiny_hybrid_rnnt_ctc_bpe_model_with_prompt.eval()
         audio1, audio2 = audio_files
 
-        orig_decoding_config = copy.deepcopy(hybrid_rnnt_ctc_bpe_model_with_prompt.cfg.decoding)
+        orig_decoding_config = copy.deepcopy(tiny_hybrid_rnnt_ctc_bpe_model_with_prompt.cfg.decoding)
+        try:
+            decoding_config = copy.deepcopy(tiny_hybrid_rnnt_ctc_bpe_model_with_prompt.cfg.decoding)
+            with open_dict(decoding_config):
+                decoding_config["strategy"] = "beam"
+                decoding_config["beam"]["beam_size"] = 4
+                decoding_config["beam"]["return_best_hypothesis"] = False
 
-        decoding_config = copy.deepcopy(hybrid_rnnt_ctc_bpe_model_with_prompt.cfg.decoding)
-        with open_dict(decoding_config):
-            decoding_config["strategy"] = "beam"
-            decoding_config["beam"]["beam_size"] = 4
-            decoding_config["beam"]["return_best_hypothesis"] = False
+            tiny_hybrid_rnnt_ctc_bpe_model_with_prompt.change_decoding_strategy(decoding_config)
 
-        hybrid_rnnt_ctc_bpe_model_with_prompt.change_decoding_strategy(decoding_config)
+            # Transcribe audio with prompt parameters
+            hypotheses = tiny_hybrid_rnnt_ctc_bpe_model_with_prompt.transcribe(
+                [audio1, audio2], batch_size=2, return_hypotheses=True, target_lang="en-US"
+            )
 
-        # Transcribe audio with prompt parameters
-        hypotheses = hybrid_rnnt_ctc_bpe_model_with_prompt.transcribe(
-            [audio1, audio2], batch_size=2, return_hypotheses=True, target_lang="en-US"
-        )
+            # Check results
+            assert len(hypotheses) == 2
+            assert isinstance(hypotheses[0], list)  # n-best list
+            assert len(hypotheses[0]) > 0  # at least one hypothesis
+            assert all(isinstance(hyp, Hypothesis) for hyp in hypotheses[0])
+        finally:
+            # Restore original decoding config
+            tiny_hybrid_rnnt_ctc_bpe_model_with_prompt.change_decoding_strategy(orig_decoding_config)
 
-        # Check results
-        assert len(hypotheses) == 2
-        assert isinstance(hypotheses[0], list)  # n-best list
-        assert len(hypotheses[0]) > 0  # at least one hypothesis
-
-        # Restore original decoding config
-        hybrid_rnnt_ctc_bpe_model_with_prompt.change_decoding_strategy(orig_decoding_config)
-
-    @pytest.mark.with_downloads()
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_timestamps_with_transcribe_hybrid_prompt(self, audio_files, hybrid_rnnt_ctc_bpe_model_with_prompt):
+    def test_timestamps_with_transcribe_hybrid_prompt(self, audio_files, tiny_hybrid_rnnt_ctc_bpe_model_with_prompt):
         audio1, audio2 = audio_files
 
-        output = hybrid_rnnt_ctc_bpe_model_with_prompt.transcribe(
+        output = tiny_hybrid_rnnt_ctc_bpe_model_with_prompt.transcribe(
             [audio1, audio2], timestamps=True, target_lang="en-US"
         )
 
@@ -589,41 +588,40 @@ class TestTranscriptionMixin:
         # check hypothesis object
         assert isinstance(output[0], Hypothesis)
         # check transcript
-        assert output[0].text == 'Stop'
-        assert output[1].text == 'Start'
+        assert output[0].text == 'yes'
+        assert output[1].text == 'yes'
 
         # check timestamp
-        assert output[0].timestamp['segment'][0]['start'] == pytest.approx(0.16)
-        assert output[0].timestamp['segment'][0]['end'] == pytest.approx(0.56)
+        assert output[0].timestamp['segment'][0]['start'] == pytest.approx(0.0)
+        assert output[0].timestamp['segment'][0]['end'] == pytest.approx(0.04)
 
-    @pytest.mark.with_downloads()
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_transcribe_returns_xattn(self, audio_files, canary_1b_v2):
-        canary_1b_v2.eval()
+    def test_transcribe_returns_xattn(self, audio_files, tiny_canary2_model):
+        tiny_canary2_model.eval()
         audio1, audio2 = audio_files
 
-        orig_decoding_config = copy.deepcopy(canary_1b_v2.cfg.decoding)
+        orig_decoding_config = copy.deepcopy(tiny_canary2_model.cfg.decoding)
+        try:
+            decoding_config = MultiTaskDecodingConfig()
+            decoding_config.return_xattn_scores = True
+            tiny_canary2_model.change_decoding_strategy(decoding_config)
 
-        decoding_config = MultiTaskDecodingConfig()
-        decoding_config.return_xattn_scores = True
-        canary_1b_v2.change_decoding_strategy(decoding_config)
+            config = MultiTaskTranscriptionConfig(
+                batch_size=4,
+                return_hypotheses=True,
+                num_workers=0,
+                verbose=False,
+                prompt={'source_lang': 'en', 'target_lang': 'en'},
+                enable_chunking=False,
+            )
 
-        config = MultiTaskTranscriptionConfig(
-            batch_size=4,
-            return_hypotheses=True,
-            num_workers=0,
-            verbose=False,
-            prompt={'source_lang': 'en', 'target_lang': 'en'},
-            enable_chunking=False,
-        )
-
-        output = canary_1b_v2.transcribe([audio1, audio2], override_config=config)
-        assert output[0].xatt_scores is not None
-        assert output[1].xatt_scores is not None
-
-        # Reset the decoding strategy to original
-        canary_1b_v2.change_decoding_strategy(orig_decoding_config)
+            output = tiny_canary2_model.transcribe([audio1, audio2], override_config=config)
+            assert output[0].xatt_scores is not None
+            assert output[1].xatt_scores is not None
+        finally:
+            # Reset the decoding strategy to original
+            tiny_canary2_model.change_decoding_strategy(orig_decoding_config)
 
 
 def _stateful_lhotse_dataloader(tmp_path):

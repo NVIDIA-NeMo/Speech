@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import math
 import re
 import warnings
 from collections import defaultdict
@@ -23,8 +24,9 @@ import torch.distributed as dist
 from lightning import LightningModule
 from omegaconf import DictConfig, OmegaConf
 from torch import Tensor
+from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard, register_fsdp_forward_method
-from torch.distributed.tensor import DTensor
+from torch.distributed.tensor import DTensor, Partial, Replicate
 from torch.distributed.tensor.parallel import loss_parallel
 from transformers import GenerationConfig
 
@@ -33,6 +35,7 @@ from nemo.collections.common.tokenizers import AutoTokenizer
 from nemo.collections.speechlm2.data.salm_dataset import left_collate_vectors
 from nemo.collections.speechlm2.models.salm import _resolve_audios_in_prompt, replace_placeholders_and_build_targets
 from nemo.collections.speechlm2.one_logger import SALMThroughputPolicy
+from nemo.collections.speechlm2.parts.asr_chunk_balancing import ASRChunkBalancing
 from nemo.collections.speechlm2.parts.automodel_lora import ensure_lora_trainable, make_peft_config, maybe_install_lora
 from nemo.collections.speechlm2.parts.encoder_chunking import encode_audio_with_optional_chunking
 from nemo.collections.speechlm2.parts.gc import GarbageCollectionManager
@@ -53,6 +56,7 @@ from nemo.collections.speechlm2.parts.pretrained import (
     setup_speech_encoder,
     update_perception_output_dim,
 )
+from nemo.core.classes.common import safe_instantiate
 from nemo.core.neural_types import AudioSignal, LabelsType, LengthsType, MaskType, NeuralType
 from nemo.core.utils.lightning_utils import read_batch
 from nemo.lightning.callback_group import with_model_init_callbacks
@@ -65,6 +69,8 @@ from nemo.utils import logging, logging_mode
 class SALMAutomodel(LightningModule, HFHubMixin):
     # Compute dtype of weights stored in another dtype (``trainer.strategy.param_storage_dtype``); None otherwise.
     _weight_compute_dtype: torch.dtype | None = None
+    _asr_chunk_balance: ASRChunkBalancing | None = None
+    _perception_fsdp_mesh: DeviceMesh | None = None
 
     def __init__(self, cfg) -> None:
         assert isinstance(cfg, dict), (
@@ -78,7 +84,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
 
         # Importing Automodel registers its config classes with HF AutoConfig, including model types that
         # Transformers lacks; the tokenizer below reads the LLM's config.json through AutoConfig.
-        from nemo_automodel import NeMoAutoModelForCausalLM  # noqa: F401
+        _import_automodel()
 
         tokenizer_src = self.cfg.get("tokenizer_path", None) or self.cfg.pretrained_llm
         self.tokenizer = AutoTokenizer(
@@ -98,10 +104,13 @@ class SALMAutomodel(LightningModule, HFHubMixin):
 
             self.ctc_timestamp = CTCTimestampCheckpoint(self.cfg.ctc_timestamp_artifact)
 
+        if self.cfg.get("balance_asr_encoder_chunks", False):
+            self._asr_chunk_balance = ASRChunkBalancing()
         self._use_fsdp = False
         self._use_tp = False
         self._weight_compute_dtype = None
         self._garbage_collection = GarbageCollectionManager(self.cfg.get("gc_every_steps", None))
+        self._llm_num_loops: int | None = None  # this training step's loop count (see _llm_train_step_start)
         self._fused_linear_cross_entropy = None
         cross_entropy_backend = str(self.cfg.get("cross_entropy_backend", "eager"))
         if cross_entropy_backend not in ("eager", "fused_linear"):
@@ -159,6 +168,16 @@ class SALMAutomodel(LightningModule, HFHubMixin):
             return 1
         return int(device_mesh["cp"].size())
 
+    def _packed_token_alignment(self) -> int:
+        """Multiple that packed LLM token counts are padded to.
+
+        Transformer Engine FP8 GEMMs need the token count divisible by 16: the forward GEMM needs 8, and the
+        weight-gradient GEMM uses the token count as its leading dimension, which cuBLASLt requires to be a multiple
+        of 16.
+        """
+        te_fp8 = getattr(getattr(self.llm, "backend", None), "te_fp8", None)
+        return 16 if te_fp8 is not None else 1
+
     @property
     def embed_tokens(self):
         """The LLM's input embedding layer (kept inside the LLM)."""
@@ -173,20 +192,44 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         avoid triggering FSDP2 pre-forward hooks (which lazily initialize the
         child before the root LLM module, causing a ``RuntimeError``).
 
-        When the weight is a sharded ``DTensor`` (FSDP2), we ``full_tensor()``
-        it first to all-gather the complete embedding table — the same operation
-        FSDP2 performs inside the LLM's forward pass.
+        A sharded ``DTensor`` weight (FSDP2, optionally with tensor parallelism) is gathered whole first.
         """
         weight = self._in_compute_dtype(self.embed_tokens.weight)
         if isinstance(weight, DTensor):
-            weight = weight.full_tensor()
+            weight = self._gather_embedding_weight(weight)
         return torch.nn.functional.embedding(input_ids, weight)
+
+    def _gather_embedding_weight(self, weight: DTensor) -> torch.Tensor:
+        """Gather a sharded embedding weight whole, so that its gradient still reaches every shard correctly.
+
+        FSDP2 does not reduce the gradient of a weight read outside the LLM's forward, so the gather does it:
+        the gradient is summed over the data-parallel ranks, which embed different tokens, and averaged as FSDP2
+        does. Tensor-parallel ranks embed the same tokens, so each keeps its own shard of the gradient.
+        """
+        if not (weight.requires_grad and torch.is_grad_enabled()):
+            return weight.full_tensor()
+        mesh = weight.device_mesh
+        names = mesh.mesh_dim_names or (None,) * mesh.ndim
+        data_size = math.prod(mesh.size(dim) for dim, name in enumerate(names) if name != "tp")
+        dp_group = self._get_moe_dp_group()
+        dp_size = dp_group.size() if dp_group is not None else 1
+        if dp_size != data_size:
+            raise NotImplementedError(
+                "Training the LLM's input embedding needs its weight sharded over all data-parallel ranks "
+                f"(data-parallel size {dp_size}, the weight's data-parallel shards {data_size}). Freeze the embedding "
+                "or use FSDP2 on all data-parallel ranks."
+            )
+        if data_size == 1:
+            return weight.full_tensor()
+        full = weight.full_tensor(grad_placements=tuple(Replicate() if name == "tp" else Partial() for name in names))
+        full.register_hook(lambda grad: grad / data_size)
+        return full
 
     def _lm_head_weight(self) -> torch.Tensor:
         """The LM head's logit weight ``W`` (``logits = hidden @ W.T``), for fused linear CE.
 
         A head whose logits are not a plain projection by its ``weight`` (e.g. a learned per-token logit scale)
-        provides ``W`` as ``logits_weight()`` (see parts/llm_hooks.py).
+        provides ``W`` as ``logits_weight()``, with ``logits == hidden @ W.T``.
         """
         lm_head = self.llm.get_output_embeddings() if hasattr(self.llm, "get_output_embeddings") else None
         if lm_head is None:
@@ -397,7 +440,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         spk_target_lengths = batch.get("spk_target_length", None)
         spk_target_cu_seqlens = batch.get("spk_target_cu_seqlens", None)
         cp_mesh, _, _ = get_cp_mesh(device_mesh)
-        fsdp_sync_group = get_perception_fsdp_group(device_mesh)
+        fsdp_sync_group = get_perception_fsdp_group(device_mesh, fsdp_mesh=self._perception_fsdp_mesh)
         packed_encoder_sequences = bool(self.cfg.get("packed_encoder_sequences", False))
         packed_encoder_cp = bool(self.cfg.get("packed_encoder_cp", False))
         audio_lens = batch["audio_lens"]
@@ -450,7 +493,11 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         if self.cfg.get("packed_sequences", False):
             from nemo.collections.speechlm2.parts.packed_sequences import prepare_packed_llm_inputs
 
-            te_fp8 = getattr(getattr(self.llm, "backend", None), "te_fp8", None)
+            text_embs = []
+
+            def embed_tokens(input_ids: torch.Tensor) -> torch.Tensor:
+                text_embs.append(self._embed_tokens(input_ids))
+                return text_embs[-1]
 
             ans = prepare_packed_llm_inputs(
                 input_ids=batch["input_ids"],
@@ -461,10 +508,11 @@ class SALMAutomodel(LightningModule, HFHubMixin):
                 placeholder_id=self.audio_locator_tag_id,
                 device_mesh=device_mesh,
                 mtp_num_depths=self._mtp_num_depths if include_mtp_inputs else 0,
-                embed_tokens=self._embed_tokens,
+                embed_tokens=embed_tokens,
                 text_cu_seqlens=batch.get("text_cu_seqlens"),
-                token_alignment=8 if te_fp8 is not None else 1,
+                token_alignment=self._packed_token_alignment(),
             )
+            ans["input_embeds"] = _keep_text_embedding_grad(ans["input_embeds"], text_embs)
             if dummy_audio_loss is not None:
                 ans["dummy_audio_loss"] = dummy_audio_loss
             return ans
@@ -481,6 +529,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
             # Automodel's padded-batch kernels (TE padding attention, Mamba) assume right padding.
             padding_side="right",
         )
+        input_embs = _keep_text_embedding_grad(input_embs, [text_embs])
         input_embs = input_embs[:, :-1]
         # A position is a real input only if it has a next token: this drops each row's last token,
         # which is not always in the last column when rows are right-padded.
@@ -513,13 +562,23 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         self._validate_parallelism_compatibility()
         self._configure_moe_aux_loss_scaler()
         self._garbage_collection.on_fit_start()
+        if self._asr_chunk_balance is not None:
+            self._asr_chunk_balance.setup_perception(
+                self.perception,
+                getattr(self, "_device_mesh", None),
+                self._perception_fsdp_mesh,
+                sequence_packed=self.cfg.get("packed_encoder_sequences", False),
+            )
+
+    def configure_callbacks(self):
+        callbacks = super().configure_callbacks()
+        if self._asr_chunk_balance is not None:
+            callbacks.append(self._asr_chunk_balance)
+        return callbacks
 
     def optimizer_step(self, epoch, batch_idx, optimizer, optimizer_closure=None) -> None:
-        """Run the LLM's optional ``on_optimizer_step`` hook and configured manual GC after each optimizer step."""
+        """Run the configured manual GC after each optimizer step."""
         super().optimizer_step(epoch, batch_idx, optimizer, optimizer_closure)
-        llm = getattr(self, "llm", None)
-        if hasattr(llm, "on_optimizer_step"):  # see parts/llm_hooks.py
-            llm.on_optimizer_step(getattr(optimizer, "optimizer", optimizer))  # unwrap LightningOptimizer
         self._garbage_collection.on_optimizer_step()
 
     def on_validation_start(self) -> None:
@@ -577,22 +636,34 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         # ``dataloader_iter`` signature → Lightning selects
         # ``_DataLoaderIterDataFetcher`` (no prefetch) which is required for
         # bit-identical checkpoint resumption. See ``read_batch`` docstring.
-        batch, batch_idx = read_batch(dataloader_iter, self)
-        return self._training_step_batch(batch, batch_idx)
+        balancer = self._asr_chunk_balance
+        batches = balancer.stage_batches(dataloader_iter) if balancer is not None else nullcontext(dataloader_iter)
+        with batches as staged:
+            batch, batch_idx = read_batch(staged, self)
+            return self._training_step_batch(batch, batch_idx)
 
     def _llm_train_step_start(self) -> None:
-        """Run the LLM's optional ``on_train_step_start`` hook (see parts/llm_hooks.py) and log its metrics."""
-        llm = getattr(self, "llm", None)
-        if not hasattr(llm, "on_train_step_start"):
+        """Draw this step's recurrent loop count when the LLM has a loop schedule, and log it as ``num_loops``.
+
+        A looped LLM with a loop schedule (e.g. Dory) runs a different number of recurrent loops at each step.
+        Every training forward of the step then gets that count as ``num_loops``.
+        """
+        from nemo_automodel.components.training.loop_schedule import LoopScheduled
+
+        self._llm_num_loops = None
+        llm = _unwrap_compiled(getattr(self, "llm", None))
+        if not isinstance(llm, LoopScheduled) or llm.loop_schedule is None:
             return
         if self._trainer is not None:
             step = int(self.trainer.global_step)
         else:  # outside a trainer (e.g. tests): count the calls
-            step = getattr(self, "_llm_hook_step", 0)
-            self._llm_hook_step = step + 1
-        metrics = llm.on_train_step_start(step, self._get_moe_dp_group())
-        for name, value in (metrics or {}).items():
-            self.log(name, float(value), on_step=True, on_epoch=False, batch_size=1)
+            step = getattr(self, "_llm_schedule_step", 0)
+            self._llm_schedule_step = step + 1
+        # Ranks that share a sequence through context parallelism must run the same number of loops.
+        dp_group = self._get_moe_dp_group(include_cp=False)
+        dp_rank, dp_size = (dp_group.rank(), dp_group.size()) if dp_group is not None else (0, 1)
+        self._llm_num_loops = int(llm.loop_schedule(step, dp_rank, dp_size))
+        self.log("num_loops", float(self._llm_num_loops), on_step=True, on_epoch=False, batch_size=1)
 
     def _compute_training_cross_entropy_sum(
         self,
@@ -649,11 +720,10 @@ class SALMAutomodel(LightningModule, HFHubMixin):
             batch = self._build_empty_training_batch()
         inputs = self.prepare_inputs(batch)
         self._record_training_stats(batch, inputs)
-        forward_outputs = self(
-            inputs["input_embeds"],
-            attention_mask=inputs["attention_mask"],
-            **inputs.get("llm_kwargs", {}),
-        )
+        llm_kwargs = dict(inputs.get("llm_kwargs", {}))
+        if self._llm_num_loops is not None:
+            llm_kwargs["num_loops"] = self._llm_num_loops
+        forward_outputs = self(inputs["input_embeds"], attention_mask=inputs["attention_mask"], **llm_kwargs)
         num_frames = (inputs["target_ids"] != -100).long().sum()
 
         # Match Automodel's training recipe: normalize CE by the *global* token count across
@@ -1057,6 +1127,9 @@ class SALMAutomodel(LightningModule, HFHubMixin):
     def configure_gradient_clipping(self, optimizer, gradient_clip_val, gradient_clip_algorithm=None):
         """Override Lightning's gradient clipping to handle mixed FSDP device meshes.
 
+        With FSDP clipping enabled, a non-finite global norm raises a ``RuntimeError``
+        before any gradients are rescaled.
+
         When automodel parallelizes the LLM, some parameters end up as DTensors
         on the ``(dp_replicate, dp_shard_cp)`` mesh while others may be on the
         flattened ``dp`` mesh.  PyTorch's ``clip_grad_norm_`` requires all norms
@@ -1070,7 +1143,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
 
         params = [p for group in optimizer.param_groups for p in group["params"] if p.grad is not None]
         if params:
-            _clip_grad_norm_impl(params, max_norm=gradient_clip_val)
+            _clip_grad_norm_impl(params, max_norm=gradient_clip_val, error_if_nonfinite=True)
 
     @torch.no_grad()
     def generate_ctc_timestamps(
@@ -1401,12 +1474,12 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         # ``MisconfigurationException`` on the very first training step.
         self.log_dict(metrics, on_step=True, batch_size=1)
 
-    def _get_moe_dp_group(self):
+    def _get_moe_dp_group(self, include_cp: bool = True):
         """Return the DP process group for MoE metrics all-reduce.
 
         Mirrors Automodel's ``_get_dp_group(include_cp=True)`` pattern: prefers
         the ``dp_cp`` submesh (includes context parallelism) for the broadest
-        reduction, falling back to ``dp``. ``dp`` and ``dp_cp`` are flattened
+        reduction, falling back to ``dp``. ``include_cp=False`` always returns ``dp``. ``dp`` and ``dp_cp`` are flattened
         submeshes registered in ``device_mesh._flatten_mapping`` — they are not
         in ``mesh_dim_names`` of the root mesh, so resolve them via
         ``get_flat_mesh`` (same helper Automodel's ``base_recipe`` uses).
@@ -1420,7 +1493,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         from nemo_automodel.components.distributed.mesh_utils import get_flat_mesh
 
         try:
-            if "cp" in device_mesh.mesh_dim_names and device_mesh["cp"].size() > 1:
+            if include_cp and "cp" in device_mesh.mesh_dim_names and device_mesh["cp"].size() > 1:
                 return get_flat_mesh(device_mesh, "dp_cp").get_group()
             return get_flat_mesh(device_mesh, "dp").get_group()
         except KeyError:
@@ -1444,7 +1517,14 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         MoEAuxLossAutoScaler.main_loss_backward_scale = torch.tensor(1.0)
 
     def configure_optimizers(self):
-        return configure_optimizers(self)
+        from nemo_automodel.components.optim.hypersphere import UnitHypersphereWeights, register_hypersphere_projection
+
+        ans = configure_optimizers(self)
+        llm = _unwrap_compiled(self.llm)
+        if isinstance(llm, UnitHypersphereWeights):
+            # nGPT-style LLMs keep these weights at unit norm: every optimizer step ends by projecting them back.
+            register_hypersphere_projection(ans["optimizer"], llm)
+        return ans
 
     def _apply_mtp_training_mode(self, training_mode: str) -> None:
         """Apply the optimizer-facing parameter policy for an MTP run.
@@ -1666,7 +1746,10 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         if extra_automodel_kwargs:
             # Extra NeMoAutoModelForCausalLM arguments, e.g. a native Automodel LLM's constructor options or HF config
             # fields; Automodel routes each key. Keys this class sets from its own config cannot be overridden here.
-            extra_automodel_kwargs = OmegaConf.to_container(extra_automodel_kwargs, resolve=True)
+            # A value with `_target_` is built into that object. Automodel must be imported first so its classes
+            # can be found.
+            _import_automodel()
+            extra_automodel_kwargs = safe_instantiate(extra_automodel_kwargs, _convert_="all")
             reserved = set(automodel_kwargs) | {"pretrained_weights", "dtype", "trust_remote_code"}
             clash = sorted(reserved & set(extra_automodel_kwargs))
             if clash:
@@ -1759,20 +1842,16 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         if device_mesh["tp"].size() > 1:
             self._use_tp = True
 
-        # Use the same FSDP mesh as automodel uses for the LLM so that
-        # gradient clipping can torch.stack norms from all parameters.
-        dim_names = device_mesh.mesh_dim_names
-        if "dp_replicate" in dim_names and "dp_shard_cp" in dim_names:
-            fsdp_mesh = device_mesh["dp_replicate", "dp_shard_cp"]
-        elif "dp_shard_cp" in dim_names:
-            fsdp_mesh = device_mesh["dp_shard_cp"]
-        else:
-            fsdp_mesh = device_mesh["dp"]
+        from nemo.collections.speechlm2.parts.cp_helpers import get_perception_fsdp_mesh
+
+        balance_chunks = self._asr_chunk_balance is not None
+        fsdp_mesh = get_perception_fsdp_mesh(device_mesh, use_native_layout=balance_chunks)
 
         # With a separate storage dtype the perception is FSDP2-wrapped even on one rank: its mixed-precision policy
         # casts the stored parameters to the compute dtype.
         if fsdp_mesh.size() > 1 or separate_storage:
             self._use_fsdp = True
+            self._perception_fsdp_mesh = fsdp_mesh if balance_chunks else None
             self.perception = _fully_shard_perception(
                 self.perception,
                 fsdp_mesh,
@@ -1881,6 +1960,14 @@ def _fully_shard_perception(
                 "perception_fsdp_wrap_asr_layers=true requires perception.encoder.layers "
                 "or perception.encoder.asr_encoder.layers to be a non-empty torch.nn.ModuleList."
             )
+        if (
+            mixed_precision is not None
+            and mixed_precision.output_dtype is not None
+            and getattr(asr_encoder, "retain_packed_output_dropout_mask", False)
+        ):
+            raise ValueError(
+                "retain_packed_output_dropout_mask requires no FSDP output dtype cast on individual encoder layers."
+            )
         logging.info(
             "FSDP2-sharding %d perception ASR encoder layers before the perception root.",
             len(layers),
@@ -1924,3 +2011,36 @@ def _llm_is_fsdp2_sharded(device_mesh) -> bool:
     from nemo_automodel.components.distributed.fsdp2 import fsdp2_sharding_enabled
 
     return fsdp2_sharding_enabled(device_mesh)
+
+
+def _keep_text_embedding_grad(input_embeds: torch.Tensor, text_embeds: list[torch.Tensor]) -> torch.Tensor:
+    """Return ``input_embeds`` with a zero-weight dependency on every tensor in ``text_embeds``.
+
+    A trainable FSDP2 text embedding reduces its gradient across data-parallel ranks in the backward pass, so every
+    rank's backward must reach its text embeddings. A batch of audio placeholders only replaces all of them, and
+    without this dependency that rank would skip the reduction and stall the other ranks.
+    """
+    for embeds in text_embeds:
+        if embeds.requires_grad:
+            input_embeds = input_embeds + embeds.sum() * 0
+    return input_embeds
+
+
+def _unwrap_compiled(module):
+    """Return the module inside a ``torch.compile`` wrapper, or ``module`` itself."""
+    return getattr(module, "_orig_mod", module)
+
+
+def _import_automodel() -> None:
+    """Import NeMo Automodel, or explain how to install the version SALMAutomodel needs."""
+    try:
+        from nemo_automodel import NeMoAutoModelForCausalLM  # noqa: F401
+        from nemo_automodel.components.optim.hypersphere import UnitHypersphereWeights  # noqa: F401
+        from nemo_automodel.components.training.loop_schedule import LoopScheduled  # noqa: F401
+    except ImportError as e:
+        raise ImportError(
+            "SALMAutomodel needs a newer NeMo Automodel than the installed one (PyPI releases up to 0.7.0 are too "
+            "old). Install the pinned Automodel commit as shown in "
+            "https://docs.nvidia.com/nemo/speech/nightly/starthere/install.html#install-from-pypi, "
+            "or install NeMo Speech with `uv sync`."
+        ) from e

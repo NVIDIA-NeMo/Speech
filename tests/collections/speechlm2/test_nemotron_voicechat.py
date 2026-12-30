@@ -13,24 +13,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
-
 import pytest
 import torch
 from lhotse import CutSet, SupervisionSegment
 from lhotse.testing.dummies import dummy_cut, dummy_recording
 
 from nemo.collections.common.data.utils import move_data_to_device
+from nemo.collections.common.tokenizers import AutoTokenizer
 from nemo.collections.speechlm2 import DuplexSTTDataset
 from nemo.collections.speechlm2.models import NemotronVoiceChat
 
 # Run on CUDA when available, without leaking the default device to other test modules (see conftest.py).
 pytestmark = pytest.mark.usefixtures("cuda_default_device")
 
-
-pretrained_llm = "TinyLlama/TinyLlama_v1.1"
-if os.path.exists("/home/TestData/speechlm/pretrained_models"):
-    pretrained_llm = "/home/TestData/speechlm/pretrained_models/TinyLlama--TinyLlama_v1.1"
 
 # STT sampling rate
 source_sample_rate = 16000
@@ -39,6 +34,9 @@ target_sample_rate = 22050
 
 
 def create_model(
+    pretrained_llm,
+    scoring_asr,
+    log_dir,
     predict_user_text=False,
     force_use_noise_augmentation=False,
     old_noise_prob=0.0,
@@ -46,6 +44,14 @@ def create_model(
     old_noise_max_snr=0.0,
 ):
     """Helper function to create a model with configurable settings."""
+    tts_vocab_size = AutoTokenizer(
+        pretrained_llm,
+        use_fast=True,
+        bos_token="<s>",
+        eos_token="</s>",
+        pad_token="<SPECIAL_12>",
+    ).vocab_size
+
     test_stt_cfg = {
         "model": {
             "pretrained_llm": pretrained_llm,
@@ -53,26 +59,34 @@ def create_model(
             "audio_loss_weight": 1,
             "text_loss_weight": 3,
             "source_sample_rate": source_sample_rate,
-            "validation_save_path": "/tmp/test_duplex_stt_logs",
+            "validation_save_path": str(log_dir / "stt_logs"),
             "perception": {
                 "_target_": "nemo.collections.speechlm2.modules.perception.AudioPerceptionModule",
                 "preprocessor": {
                     "_target_": "nemo.collections.asr.modules.AudioToMelSpectrogramPreprocessor",
-                    "features": 80,
+                    "features": 16,
+                    "n_fft": 256,
+                    "window_size": 0.016,
+                    "window_stride": 0.01,
+                    "dither": 0.0,
                 },
                 "encoder": {
                     "_target_": "nemo.collections.asr.modules.ConformerEncoder",
-                    "feat_in": 80,
-                    "d_model": 512,
-                    "n_heads": 8,
+                    "feat_in": 16,
+                    "d_model": 32,
+                    "n_heads": 4,
                     "n_layers": 1,
+                    "ff_expansion_factor": 2,
+                    "conv_kernel_size": 3,
+                    "subsampling_conv_channels": 16,
                     "subsampling_factor": 8,
+                    "use_triton": False,
                 },
                 "modality_adapter": {
                     "_target_": "nemo.collections.speechlm2.modules.perception.IdentityConnector",
-                    "d_model": 512,
+                    "d_model": 32,
                 },
-                "output_dim": 2048,
+                "output_dim": 32,
             },
             "predict_user_text": predict_user_text,
             "force_use_noise_augmentation": force_use_noise_augmentation,
@@ -85,7 +99,7 @@ def create_model(
             "source_sample_rate": 16000,
         },
         "exp_manager": {
-            "explicit_log_dir": "/tmp/test_duplex_stt_logs",
+            "explicit_log_dir": str(log_dir / "stt_logs"),
         },
     }
 
@@ -94,7 +108,7 @@ def create_model(
             "pretrained_lm_name": pretrained_llm,
             "pretrained_ae_dir": None,
             "pretrained_tts_model": None,
-            "scoring_asr": "stt_en_fastconformer_transducer_large",
+            "scoring_asr": scoring_asr,
             "freeze_params": [
                 r"^audio_codec\..+$",  # Keep audio codec frozen as it only provides supervision for training.
                 r"^embed_tokens\..+$",  # Keep embed_tokens frozen as done in eartts
@@ -125,41 +139,42 @@ def create_model(
                 "max_steps": 100_000_000,
             },
             "codec_config": {
-                "latent_size": 512,
-                "n_fft": 16,
-                "hop_length": 4,
-                "base_hidden_size": 384,
-                "channel_mult": [1, 2, 4],
-                "rates": [7, 7, 9],
-                "num_blocks": 3,
+                "latent_size": 16,
+                "n_fft": 72,
+                "hop_length": 36,
+                "base_hidden_size": 16,
+                "channel_mult": [1, 2],
+                "rates": [7, 7],
+                "num_blocks": 1,
                 "kernel_size": 7,
                 "groups": 1,
-                "codebook_size": 1024,
-                "num_quantizers": 31,
+                "codebook_size": 16,
+                "num_quantizers": 4,
                 "wav_to_token_ratio": 1764,
             },
+            "num_delay_speech_tokens": 2,
             "tts_config": {
                 "use_gated_fusion_for_text_audio": True,
                 "disable_eos_prediction": True,
                 "use_bos_eos_emb": True,
                 "use_subword_flag_emb": True,
-                "num_delay_speech_tokens": 2,
                 "backbone_type": "gemma3_text",
                 "backbone_model_class": None,
                 "backbone_config_class": None,
                 "backbone_config": {
-                    "hidden_size": 1152,
-                    "intermediate_size": 4608,
+                    "hidden_size": 64,
+                    "intermediate_size": 128,
                     "num_hidden_layers": 1,
-                    "num_attention_heads": 16,
-                    "num_key_value_heads": 16,
-                    "head_dim": 72,
+                    "num_attention_heads": 4,
+                    "num_key_value_heads": 4,
+                    "head_dim": 16,
+                    "vocab_size": tts_vocab_size,
                     "attention_dropout": 0.1,
                     "use_cache": False,
                 },
-                "latent_size": 512,
-                "codebook_size": 1024,
-                "num_quantizers": 31,
+                "latent_size": 16,
+                "codebook_size": 16,
+                "num_quantizers": 4,
                 "context_hidden_size": None,
                 "cas_config": {
                     "backbone_type": "t5gemma",
@@ -168,22 +183,23 @@ def create_model(
                     "backbone_config": {
                         "is_encoder_decoder": False,
                         "encoder": {
-                            "hidden_size": 1152,
-                            "intermediate_size": 4608,
+                            "hidden_size": 64,
+                            "intermediate_size": 128,
                             "num_hidden_layers": 1,
-                            "num_attention_heads": 16,
-                            "num_key_value_heads": 16,
-                            "head_dim": 72,
+                            "num_attention_heads": 4,
+                            "num_key_value_heads": 4,
+                            "head_dim": 16,
+                            "vocab_size": tts_vocab_size,
                             "use_cache": False,
                             "attention_dropout": 0.1,
                         },
                     },
                 },
                 "mog_head_config": {
-                    "intermediate_size": 4608,
-                    "num_layers": 3,
-                    "low_rank": 64,
-                    "num_predictions": 1024,
+                    "intermediate_size": 128,
+                    "num_layers": 2,
+                    "low_rank": 8,
+                    "num_predictions": 16,
                     "min_log_std": -4.0,
                     "eps": 1e-6,
                 },
@@ -204,13 +220,13 @@ def create_model(
             "target_sample_rate": target_sample_rate,
         },
         "exp_manager": {
-            "explicit_log_dir": "/tmp/test_duplex_stt_logs",
+            "explicit_log_dir": str(log_dir / "tts_logs"),
         },
     }
 
     test_config = {
         "model": {
-            "scoring_asr": "stt_en_fastconformer_transducer_large",
+            "scoring_asr": scoring_asr,
             "stt": test_stt_cfg,
             "speech_generation": test_tts_config,
         },
@@ -222,7 +238,7 @@ def create_model(
             "output_roles": ["agent", "Assistant", "assistant", "Agent"],
         },
         "exp_manager": {
-            "explicit_log_dir": "/tmp/test_nemotron_voicechat_logs",
+            "explicit_log_dir": str(log_dir / "voicechat_logs"),
         },
     }
     model = NemotronVoiceChat(test_config)
@@ -232,14 +248,25 @@ def create_model(
 
 
 @pytest.fixture(scope="module")
-def model(cuda_default_device):
-    return create_model(predict_user_text=False)
+def model(
+    cuda_default_device,
+    speechlm2_tiny_llama_checkpoint,
+    speechlm2_tiny_scoring_asr_checkpoint,
+    tmp_path_factory,
+):
+    return create_model(
+        pretrained_llm=speechlm2_tiny_llama_checkpoint,
+        scoring_asr=speechlm2_tiny_scoring_asr_checkpoint,
+        log_dir=tmp_path_factory.mktemp("nemotron_voicechat"),
+        predict_user_text=False,
+    )
 
 
 @pytest.fixture(scope="module")
-def dataset(model):
+def dataset(speechlm2_tiny_llama_checkpoint):
+    tokenizer = AutoTokenizer(speechlm2_tiny_llama_checkpoint, use_fast=True)
     return DuplexSTTDataset(
-        model.stt_model.tokenizer,
+        tokenizer,
         frame_length=0.08,
         source_sample_rate=source_sample_rate,
         input_roles=["user"],

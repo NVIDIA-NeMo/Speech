@@ -22,3 +22,4 @@ NEMO_ENV_DATA_STORE_CACHE_DIR = "NEMO_DATA_STORE_CACHE_DIR"  # Used to change de
 NEMO_ENV_DATA_STORE_CACHE_SHARED = "NEMO_DATA_STORE_CACHE_SHARED"  # Shared among nodes (1) or not shared (0)
 
 NEMO_ENV_TRUST_REMOTE_CODE = "NEMO_TRUST_REMOTE_CODE"  # Runtime opt-in for vetted Transformers components
+NEMO_ENV_ALLOWED_TARGET_PREFIXES = "NEMO_ALLOWED_TARGET_PREFIXES"  # Modules trusted as config targets

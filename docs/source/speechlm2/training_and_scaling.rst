@@ -377,11 +377,10 @@ sequence rounding aligns naturally with CP's ``2*cp_size`` requirement.
    worker scheduling jitter, etc.) as a source of NCCL deadlocks under CP.
    See :doc:`/dataloaders` for the standalone API.
 
-Set ``data.broadcast_packed_audio: true`` to reduce transfer time for
-large packed waveforms in CP or TP training. With NCCL, each rank receives
-nonempty, contiguous FP32 ``packed_audio_samples`` directly on its GPU.
-Other fields keep their usual device placement. Leave this option off if
-a batch transform requires audio on the CPU.
+   Training and evaluation batches automatically deliver dense tensor
+   fields to each rank's current GPU with NCCL. This includes packed and
+   padded audio, token IDs and masks. The ASR chunk planner copies just
+   the lengths it needs to the host.
 
 .. note::
    **TE/THD exploding-gradients workaround on some GPUs.** On certain GPU

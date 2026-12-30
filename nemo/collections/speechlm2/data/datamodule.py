@@ -101,13 +101,7 @@ class DataModule(LightningDataModule):
                     )
                 else:
                     source = None
-                self._train_dl = BroadcastingDataLoader(
-                    source=source,
-                    device_mesh=mesh,
-                    device_tensor_key=(
-                        "packed_audio_samples" if self.cfg.get("broadcast_packed_audio", False) else None
-                    ),
-                )
+                self._train_dl = BroadcastingDataLoader(source=source, device_mesh=mesh)
         return self._train_dl
 
     # state_dict / load_state_dict are intentionally NOT overridden.

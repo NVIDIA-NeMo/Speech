@@ -59,49 +59,22 @@ def an4_train_manifest_corrected(tmp_path_factory, test_data_dir):
 
 @pytest.fixture(scope="package")
 def _stt_en_conformer_transducer_small_raw():
-    if CHECKPOINTS_PATH.exists():
-        model = ASRModel.restore_from(
-            str(CHECKPOINTS_PATH / "stt_en_conformer_transducer_small.nemo"), map_location="cpu"
-        )
-    else:
-        model_name = "stt_en_conformer_transducer_small"
-        model = ASRModel.from_pretrained(model_name, map_location="cpu")
-    make_preprocessor_deterministic(model)
-    return model
+    return _load_decoding_model("stt_en_conformer_transducer_small", "stt_en_conformer_transducer_small.nemo")
 
 
 @pytest.fixture(scope="package")
 def _stt_en_fastconformer_transducer_large_raw():
-    if CHECKPOINTS_PATH.exists():
-        model = ASRModel.restore_from(
-            str(CHECKPOINTS_PATH / "stt_en_fastconformer_transducer_large.nemo"), map_location="cpu"
-        )
-    else:
-        model_name = "stt_en_fastconformer_transducer_large"
-        model = ASRModel.from_pretrained(model_name, map_location="cpu")
-    make_preprocessor_deterministic(model)
-    return model
+    return _load_decoding_model("stt_en_fastconformer_transducer_large", "stt_en_fastconformer_transducer_large.nemo")
 
 
 @pytest.fixture(scope="package")
 def _stt_en_fastconformer_tdt_large_raw():
-    if CHECKPOINTS_PATH.exists():
-        model = ASRModel.restore_from(
-            str(CHECKPOINTS_PATH / "stt_en_fastconformer_tdt_large.nemo"), map_location="cpu"
-        )
-    else:
-        model_name = "nvidia/stt_en_fastconformer_tdt_large"
-        model = ASRModel.from_pretrained(model_name, map_location="cpu")
-    make_preprocessor_deterministic(model)
-    return model
+    return _load_decoding_model("nvidia/stt_en_fastconformer_tdt_large", "stt_en_fastconformer_tdt_large.nemo")
 
 
 @pytest.fixture(scope="package")
 def _canary_180m_flash_raw():
-    model_name = "nvidia/canary-180m-flash"
-    model = ASRModel.from_pretrained(model_name, map_location="cpu")
-    make_preprocessor_deterministic(model)
-    return model
+    return _load_decoding_model("nvidia/canary-180m-flash", "canary-180m-flash.nemo")
 
 
 @pytest.fixture
@@ -134,3 +107,21 @@ def canary_180m_flash(_canary_180m_flash_raw):
     model = _canary_180m_flash_raw
     with preserve_decoding_cfg_and_cpu_device(model):
         yield model
+
+
+def _disable_encoder_triton_subsampling(model: ASRModel) -> None:
+    """Use the PyTorch subsampling path so decoding tests avoid cold Triton autotune overhead."""
+    conv = getattr(getattr(getattr(model, "encoder", None), "pre_encode", None), "conv", None)
+    if hasattr(conv, "fuse_triton"):
+        conv.fuse_triton = False
+
+
+def _load_decoding_model(model_name: str, checkpoint_filename: str) -> ASRModel:
+    checkpoint_path = CHECKPOINTS_PATH / checkpoint_filename
+    if checkpoint_path.is_file():
+        model = ASRModel.restore_from(str(checkpoint_path), map_location="cpu")
+    else:
+        model = ASRModel.from_pretrained(model_name, map_location="cpu")
+    make_preprocessor_deterministic(model)
+    _disable_encoder_triton_subsampling(model)
+    return model

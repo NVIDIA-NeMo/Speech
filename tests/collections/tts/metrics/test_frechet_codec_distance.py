@@ -16,6 +16,7 @@
 from pathlib import Path
 
 import pytest
+import soundfile as sf
 import torch
 
 from nemo.collections.tts.metrics.frechet_codec_distance import FrechetCodecDistance
@@ -86,12 +87,14 @@ class TestFrechetCodecDistance:
         assert fcd == 0.0
 
     @pytest.mark.unit
-    def test_update_from_audio_file(self, metric, test_data_dir):
+    def test_update_from_audio_file(self, metric, test_data_dir, tmp_path):
         """Test the update_from_audio_file method."""
-
         wavs = Path(test_data_dir) / "tts/mini_ljspeech/wavs"
-        metric.update_from_audio_file(str(wavs / "LJ019-0373.wav"), is_real=True)
-        metric.update_from_audio_file(str(wavs / "LJ050-0234.wav"), is_real=False)
+        # Trim the 10s fixtures to 1s clips (~21 codec frames each) to keep single-threaded CPU encoding fast.
+        real_clip = _write_short_clip(wavs / "LJ019-0373.wav", tmp_path / "real.wav")
+        fake_clip = _write_short_clip(wavs / "LJ050-0234.wav", tmp_path / "fake.wav")
+        metric.update_from_audio_file(str(real_clip), is_real=True)
+        metric.update_from_audio_file(str(fake_clip), is_real=False)
 
         fcd = metric.compute()
         assert isinstance(fcd, torch.Tensor)
@@ -104,3 +107,10 @@ class TestFrechetCodecDistance:
         codes = torch.ones(1, codebooks, 10, device=device, dtype=torch.long)
         metric.update(codes, torch.tensor([10], device=device), is_real=True)
         assert not metric.updated_since_last_reset
+
+
+def _write_short_clip(source: Path, dest: Path, duration_sec: float = 1.0) -> Path:
+    sr = sf.info(source).samplerate
+    samples, sr = sf.read(source, stop=int(duration_sec * sr))
+    sf.write(dest, samples, sr)
+    return dest

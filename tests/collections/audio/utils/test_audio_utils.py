@@ -15,7 +15,6 @@
 
 import os
 
-import librosa
 import numpy as np
 import pytest
 import scipy
@@ -35,6 +34,7 @@ from nemo.collections.audio.parts.utils.audio import (
     rms,
     theoretical_coherence,
     toeplitz,
+    transform_to_match_coherence,
 )
 
 
@@ -132,7 +132,18 @@ class TestGenerateApproximateNoiseField:
         )
 
         # estimated
-        N = librosa.stft(noise_field.transpose(), n_fft=fft_length)
+        noise_field_t = torch.from_numpy(np.ascontiguousarray(noise_field.transpose()))
+        window = torch.hann_window(fft_length, periodic=True, dtype=noise_field_t.dtype, device=noise_field_t.device)
+        N = torch.stft(
+            noise_field_t,
+            n_fft=fft_length,
+            hop_length=fft_length // 4,
+            win_length=fft_length,
+            window=window,
+            center=True,
+            pad_mode='constant',
+            return_complex=True,
+        ).numpy()
         # (channel, subband, frame) -> (subband, frame, channel)
         N = N.transpose(1, 2, 0)
         uut_coherence = estimated_coherence(N)
@@ -151,7 +162,7 @@ class TestGenerateApproximateNoiseField:
             if not os.path.exists(figure_dir):
                 os.mkdir(figure_dir)
 
-            freq = librosa.fft_frequencies(sr=sample_rate, n_fft=fft_length)
+            freq = np.fft.rfftfreq(fft_length, d=1.0 / sample_rate)
             freq = freq / 1e3  # kHz
 
             plt.figure(figsize=(7, 10))
@@ -179,6 +190,38 @@ class TestGenerateApproximateNoiseField:
                 )
             )
             plt.close()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        'case',
+        ['silent_non_ref', 'silent_ref', 'all_silent', 'constant_channel', 'nan', 'pos_inf', 'neg_inf'],
+    )
+    def test_transform_to_match_coherence_rejects_silent_and_nonfinite_inputs(self, case: str):
+        """Silent, constant, NaN, and infinite channels raise instead of silently returning NaNs."""
+        from librosa.util.exceptions import ParameterError
+
+        rng = np.random.default_rng(0)
+        signal = rng.standard_normal((1024, 2))
+        if case == 'silent_non_ref':
+            signal[:, 1] = 0.0
+        elif case == 'silent_ref':
+            signal[:, 0] = 0.0
+        elif case == 'all_silent':
+            signal[:] = 0.0
+        elif case == 'constant_channel':
+            signal[:, 1] = 3.5
+        elif case == 'nan':
+            signal[10, 0] = np.nan
+        elif case == 'pos_inf':
+            signal[10, 0] = np.inf
+        elif case == 'neg_inf':
+            signal[10, 1] = -np.inf
+
+        mic_positions = np.array([[0.0, 0.0, 0.0], [0.1, 0.0, 0.0]])
+        desired_coherence = theoretical_coherence(mic_positions, sample_rate=8000, fft_length=256)
+
+        with pytest.raises(ParameterError, match='Audio buffer is not finite everywhere'):
+            transform_to_match_coherence(signal=signal, desired_coherence=desired_coherence)
 
 
 class TestAudioUtilsElements:

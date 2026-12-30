@@ -102,10 +102,10 @@ class TestBNR2Model:
     @pytest.mark.parametrize(
         "batch_size, sample_len",
         [
-            # Note: Must be a multiple of 10ms @ 16kkHz
-            (4, 16),  # Example 1
-            (2, 8),  # Example 2
-            (1, 32),  # Example 3
+            # Multiples of 10ms @ 16kHz (160 samples); covers >= 7-frame conv receptive field and GRU steps
+            (4, 16),  # Example 1: 160ms (15 frames)
+            (2, 8),  # Example 2: 80ms (7 frames)
+            (1, 32),  # Example 3: 320ms (31 frames)
         ],
     )
     def test_forward_infer(self, maxine_inference_model_fixture, batch_size, sample_len):
@@ -113,7 +113,8 @@ class TestBNR2Model:
         model = maxine_inference_model_fixture.eval()
         confdict = model.to_config_dict()
         sampling_rate = confdict['sample_rate']
-        input_signal = torch.randn(size=(batch_size, 1, sample_len * sampling_rate))
+        frame_samples = sampling_rate // 100
+        input_signal = torch.randn(size=(batch_size, 1, sample_len * frame_samples))
 
         abs_tol = 1e-5
 

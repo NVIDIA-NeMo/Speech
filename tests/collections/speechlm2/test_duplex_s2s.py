@@ -12,14 +12,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import os
-
 import pytest
 import torch
 from lhotse import CutSet, SupervisionSegment
 from lhotse.testing.dummies import dummy_cut, dummy_recording
 
 from nemo.collections.common.data.utils import move_data_to_device
+from nemo.collections.common.tokenizers import AutoTokenizer
 from nemo.collections.speechlm2.data import DuplexS2SDataset
 from nemo.collections.speechlm2.models import DuplexS2SModel
 
@@ -27,76 +26,66 @@ from nemo.collections.speechlm2.models import DuplexS2SModel
 pytestmark = pytest.mark.usefixtures("cuda_default_device")
 
 
-def resolve_pretrained_models():
-    if os.path.exists("/home/TestData/speechlm/pretrained_models"):
-        # CI pre-cached paths:
-        return {
-            "pretrained_llm": "/home/TestData/speechlm/pretrained_models/TinyLlama--TinyLlama_v1.1",
-            "pretrained_audio_codec": "/home/TestData/speechlm/pretrained_models/low-frame-rate-speech-codec-22khz.nemo",
-            "pretrained_asr": "/home/TestData/speechlm/pretrained_models/stt_en_fastconformer_hybrid_large_streaming_80ms.nemo",
-            "scoring_asr": "/home/TestData/speechlm/pretrained_models/stt_en_fastconformer_transducer_large.nemo",
-        }
-    else:
-        # HF URLs:
-        return {
-            "pretrained_asr": "stt_en_fastconformer_hybrid_large_streaming_80ms",
-            "scoring_asr": "stt_en_fastconformer_transducer_large",
-            "pretrained_llm": "TinyLlama/TinyLlama_v1.1",
-            "pretrained_audio_codec": "nvidia/low-frame-rate-speech-codec-22khz",
-        }
-
-
 @pytest.fixture(scope="module")
-def model(cuda_default_device):
+def model(
+    cuda_default_device,
+    speechlm2_tiny_llama_checkpoint,
+    speechlm2_tiny_audio_codec_checkpoint,
+    speechlm2_tiny_scoring_asr_checkpoint,
+):
     cfg = {
-        **resolve_pretrained_models(),
+        "pretrained_llm": speechlm2_tiny_llama_checkpoint,
+        "pretrained_audio_codec": speechlm2_tiny_audio_codec_checkpoint,
+        "pretrained_asr": speechlm2_tiny_scoring_asr_checkpoint,
+        "scoring_asr": speechlm2_tiny_scoring_asr_checkpoint,
         "pretrained_weights": False,
         "freeze_params": ["^audio_codec\\..+$"],
         "audio_loss_weight": 1,
         "text_loss_weight": 3,
         "perception": {
             "target": "nemo.collections.speechlm2.modules.perception.AudioPerceptionModule",
-            "output_dim": 2048,
+            "output_dim": 32,
             "encoder": {
                 "_target_": "nemo.collections.asr.modules.ConformerEncoder",
                 "att_context_size": [-1, -1],
                 "causal_downsampling": False,
                 "conv_context_size": None,
-                "conv_kernel_size": 9,
+                "conv_kernel_size": 3,
                 "conv_norm_type": "batch_norm",
-                "d_model": 1024,
+                "d_model": 32,
                 "dropout": 0.1,
                 "dropout_att": 0.1,
                 "dropout_emb": 0.0,
                 "dropout_pre_encoder": 0.1,
-                "feat_in": 128,
+                "feat_in": 16,
                 "feat_out": -1,
-                "ff_expansion_factor": 4,
-                "n_heads": 8,
-                "n_layers": 2,
-                "pos_emb_max_len": 5000,
+                "ff_expansion_factor": 2,
+                "n_heads": 4,
+                "n_layers": 1,
+                "pos_emb_max_len": 512,
                 "self_attention_model": "rel_pos",
                 "subsampling": "dw_striding",
-                "subsampling_conv_channels": 256,
+                "subsampling_conv_channels": 16,
                 "subsampling_factor": 8,
+                "use_triton": False,
             },
             "modality_adapter": {
                 "_target_": "nemo.collections.speechlm2.modules.perception.IdentityConnector",
-                "d_model": 1024,
+                "d_model": 32,
             },
             "preprocessor": {
                 "_target_": "nemo.collections.asr.modules.AudioToMelSpectrogramPreprocessor",
-                "dither": 1e-05,
-                "features": 128,
+                "dither": 0.0,
+                "features": 16,
                 "frame_splicing": 1,
                 "log": True,
-                "n_fft": 512,
+                "n_fft": 256,
                 "normalize": "per_feature",
                 "pad_to": 0,
                 "pad_value": 0.0,
                 "sample_rate": 16000,
                 "window": "hann",
-                "window_size": 0.025,
+                "window_size": 0.016,
                 "window_stride": 0.01,
             },
         },
@@ -109,9 +98,10 @@ def model(cuda_default_device):
 
 
 @pytest.fixture(scope="module")
-def dataset(model):
+def dataset(speechlm2_tiny_llama_checkpoint):
+    tokenizer = AutoTokenizer(speechlm2_tiny_llama_checkpoint, use_fast=True)
     return DuplexS2SDataset(
-        model.tokenizer,
+        tokenizer,
         frame_length=0.08,
         source_sample_rate=16000,
         target_sample_rate=22050,
@@ -179,8 +169,12 @@ def test_s2s_dataset(dataset, training_cutset_batch):
     assert batch["source_audio"].shape == (1, 16000)
     assert batch["target_audio"].shape == (1, 22050)
     assert batch["target_texts"] == ["hello okay"]
-    assert batch["target_tokens"].tolist() == [[0, 0, 0, 0, 1, 2, 0, 0, 1, 20759, 0, 0, 0]]
-    assert batch["source_tokens"].tolist() == [[1, 2, 0, 0, 0, 0, 1, 3431, 2, 0, 0, 0, 0]]
+    ok_ids = dataset.tokenizer.text_to_ids("ok")
+    okay_ids = dataset.tokenizer.text_to_ids("okay")
+    assert len(ok_ids) == 1
+    assert len(okay_ids) == 1
+    assert batch["target_tokens"].tolist() == [[0, 0, 0, 0, 1, 2, 0, 0, 1, okay_ids[0], 0, 0, 0]]
+    assert batch["source_tokens"].tolist() == [[1, 2, 0, 0, 0, 0, 1, ok_ids[0], 2, 0, 0, 0, 0]]
 
 
 @pytest.mark.gpu

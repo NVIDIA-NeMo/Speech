@@ -229,8 +229,14 @@ def _take(cuts_path, mode: str, num_batches: int, state=None, num_workers: int =
     if state is not None:
         dloader.load_state_dict(state)
     it = iter(dloader)
-    batches = [next(it) for _ in range(num_batches)]
-    return batches, dloader.state_dict()
+    try:
+        batches = [next(it) for _ in range(num_batches)]
+        return batches, dloader.state_dict()
+    finally:
+        # Close the iterable stream generator so its reference cycle with the persistent-worker
+        # dataloader breaks cleanly instead of hitting the 5s-per-worker GC shutdown timeout.
+        if hasattr(it, "close"):
+            it.close()
 
 
 def test_builder_enables_checkpointed_rng_only_for_stateful_loader(cuts_path):

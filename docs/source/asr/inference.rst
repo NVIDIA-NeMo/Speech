@@ -511,12 +511,12 @@ Install the optional build/runtime dependencies with pip or uv:
 
 .. code-block:: bash
 
-    pip install 'nemo-toolkit[asr,trt]'
+    pip install 'nemo-toolkit[asr,onnx,trt]'
     # Or:
-    uv pip install 'nemo-toolkit[asr,trt]'
+    uv pip install 'nemo-toolkit[asr,onnx,trt]'
 
 The ``trt`` extra targets Linux with TensorRT 10.13.3 or later in the 10.x series, using its CUDA 13 package, plus Polygraphy.
-ONNX is already a base NeMo dependency.
+The ``onnx`` extra provides the ONNX export that the engines are built from.
 Use a CUDA 13-compatible NVIDIA driver and PyTorch installation; see the `TensorRT installation guide <https://docs.nvidia.com/deeplearning/tensorrt/latest/installing-tensorrt/install-pip.html>`_.
 Torch-TensorRT and Triton Inference Server are separate optional tools.
 

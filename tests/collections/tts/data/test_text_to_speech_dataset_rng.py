@@ -18,6 +18,7 @@ from nemo.collections.tts.modules.magpietts_inference.inference import (
     MagpieInferenceConfig,
     MagpieInferenceRunner,
 )
+from nemo.collections.tts.parts.utils.tts_dataset_utils import _read_audio, load_audio
 from tests.collections.tts.data.test_magpietts_dataset_lhotse import (
     CODEC_MODEL_SAMPLES_PER_FRAME,
     G2P_TEXT,
@@ -184,6 +185,31 @@ def test_magpie_inference_honors_context_duration_range(tmp_path, minimum, maxim
 
     if minimum < maximum:
         assert len(long_context_lengths) > 1
+
+
+@pytest.mark.parametrize("context", ["audio_file", "cached_codes"])
+def test_deterministic_16khz_context_starts_at_zero(tmp_path, context):
+    manifest_path = _write_manifest(tmp_path, context)
+    dataset = _make_dataset(tmp_path, manifest_path, context)
+    dataset.randomize_context = False
+    dataset.load_16khz_audio = True
+
+    if context == "audio_file":
+        audio = _read_audio(tmp_path / "context.wav", sample_rate=16000, offset=0, duration=1.0).samples
+    else:
+        audio, _, _ = load_audio(
+            manifest_entry=dataset.data_samples[0].manifest_entry,
+            audio_dir=tmp_path,
+            sample_rate=16000,
+            volume_norm=dataset.volume_norm,
+        )
+    expected = torch.from_numpy(audio[:9600])
+
+    for seed in (0, 1234):
+        dataset.rng.seed(seed)
+        example = dataset[0]
+        assert example["audio_len_16khz"] == 9600
+        torch.testing.assert_close(example["audio_16khz"], expected, rtol=0, atol=0)
 
 
 def _context_manifest(tmp_path, cached, units_per_second):

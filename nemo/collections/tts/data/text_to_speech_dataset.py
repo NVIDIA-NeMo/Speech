@@ -382,7 +382,7 @@ class MagpieTTSDataset(StatefulRandomMixin, TextToSpeechDataset):
         context_duration_min: Minimum duration of context audio in seconds.
         context_duration_max: Maximum duration of context audio in seconds.
         randomize_context: Sample context duration and offset when enabled. When disabled, take the longest
-            permitted slice from the start of the context. Defaults to True.
+            permitted slice from the start of the context, including speaker-verification audio. Defaults to True.
         text_context_remapping: Dict defining mapping of multiple text contexts to a single text context.
         text_context_remapping_prob: Probability of remapping the original text context to a remapped text context.
     """
@@ -667,7 +667,10 @@ class MagpieTTSDataset(StatefulRandomMixin, TextToSpeechDataset):
             _context_duration_to_slice = _sample_context_duration_with_available_limit(_available_context_duration)
             _num_samples_to_slice = int(_context_duration_to_slice * 16000)
             if _num_samples_to_slice < len(audio_array_16khz):
-                start_idx = self.rng.randint(0, len(audio_array_16khz) - _num_samples_to_slice)
+                if self.randomize_context:
+                    start_idx = self.rng.randint(0, len(audio_array_16khz) - _num_samples_to_slice)
+                else:
+                    start_idx = 0
                 audio_array_16khz = audio_array_16khz[start_idx : start_idx + _num_samples_to_slice]
             audio_16khz = torch.tensor(audio_array_16khz, dtype=torch.float32)
             audio_len_16khz = audio_16khz.shape[0]

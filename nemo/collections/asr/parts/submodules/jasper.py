@@ -161,8 +161,7 @@ def get_asymtric_padding(kernel_size, stride, dilation, future_context):
     return (left_context, right_context)
 
 
-@torch.jit.script
-def _se_pool_step_script_infer(x: torch.Tensor, context_window: int, mask: torch.Tensor):
+def _se_pool_step_infer(x: torch.Tensor, context_window: int, mask: torch.Tensor):
     """
     Calculates the masked average over padded limited context segment during inference mode.
 
@@ -190,8 +189,7 @@ def _se_pool_step_script_infer(x: torch.Tensor, context_window: int, mask: torch
     return y
 
 
-@torch.jit.script
-def _se_pool_step_script_train(x: torch.Tensor, context_window: int, mask: torch.Tensor):
+def _se_pool_step_train(x: torch.Tensor, context_window: int, mask: torch.Tensor):
     """
     Calculates the masked average over padded limited context segment during training mode.
     Randomly slices a segment of length `context_window` from signal+padded input tensor across all channels and
@@ -220,7 +218,6 @@ def _se_pool_step_script_train(x: torch.Tensor, context_window: int, mask: torch
     return y
 
 
-@torch.jit.script
 def _masked_conv_init_lens(lens: torch.Tensor, current_maxlen: int, original_maxlen: torch.Tensor):
     if current_maxlen > original_maxlen:
         new_lens = torch.arange(current_maxlen)
@@ -508,9 +505,9 @@ class SqueezeExcite(nn.Module):
             # During training randomly subsegments a context_window chunk of timesteps.
             # During inference selects only the first context_window chunk of timesteps.
             if self.training:
-                y = _se_pool_step_script_train(x, self.context_window, mask)
+                y = _se_pool_step_train(x, self.context_window, mask)
             else:
-                y = _se_pool_step_script_infer(x, self.context_window, mask)
+                y = _se_pool_step_infer(x, self.context_window, mask)
         return y
 
     def set_max_len(self, max_len, seq_range=None):

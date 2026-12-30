@@ -45,10 +45,13 @@ pytest tests/collections/tts -m unit -v                  # TTS unit tests
 pytest -k "test_name" tests/                             # Single test by name
 ```
 
-Markers: `unit`, `integration`, `system`, `gpu`, `pleasefixme` (broken — skip), `skipduringci`.
+Markers: `unit`, `integration`, `system`, `gpu`, `production_kernel`, `pleasefixme` (broken — skip), `skipduringci`.
 
 Mark tests that exercise CUDA with `@pytest.mark.gpu`: on pull requests the GPU CI jobs run only those tests, and every
-test runs in the CPU jobs. See "GPU tests" in [`CONTRIBUTING.md`](CONTRIBUTING.md).
+test runs in the CPU jobs. Mark slow production-shape Triton kernel tests with `@pytest.mark.production_kernel` (skipped
+on regular PRs; run on Triton-changing PRs, scheduled nightly runs, and `"Run e2e nightly"` PRs); keep small-shape
+kernel correctness tests in regular PR L0 GPU runs, and request the `fast_triton_tiles` fixture (`tests/conftest.py`) in
+integration tests that do not need production tile ladders. See "GPU tests" in [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## CI & PRs
 

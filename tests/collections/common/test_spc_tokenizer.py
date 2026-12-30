@@ -13,6 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
+import pickle
+
 import pytest
 
 from nemo.collections.common.tokenizers.sentencepiece_tokenizer import SentencePieceTokenizer
@@ -194,3 +197,30 @@ class TestSentencePieceTokenizer:
 
         for i in range(len(result)):
             assert result[i] == tokens[i]
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "copy_fn", [lambda x: pickle.loads(pickle.dumps(x)), copy.deepcopy], ids=["pickle", "deepcopy"]
+    )
+    def test_copy_keeps_processor_attributes(self, test_data_dir, copy_fn):
+        tokenizer = SentencePieceTokenizer(test_data_dir + self.model_name)
+        tokenizer.tokenizer.vocab_size = 7
+
+        tokenizer_copy = copy_fn(tokenizer)
+
+        assert tokenizer_copy.tokenizer.vocab_size == 7
+        text = "a b c <sep> e f"
+        assert tokenizer_copy.text_to_ids(text) == tokenizer.text_to_ids(text)
+
+    @pytest.mark.unit
+    def test_unpickle_format_without_getstate(self, test_data_dir, monkeypatch):
+        tokenizer = SentencePieceTokenizer(test_data_dir + self.model_name)
+        # the format of pickles written before SentencePieceTokenizer defined __getstate__
+        monkeypatch.delattr(SentencePieceTokenizer, "__getstate__")
+        data = pickle.dumps(tokenizer)
+        monkeypatch.undo()
+
+        tokenizer_copy = pickle.loads(data)
+
+        text = "a b c <sep> e f"
+        assert tokenizer_copy.text_to_ids(text) == tokenizer.text_to_ids(text)

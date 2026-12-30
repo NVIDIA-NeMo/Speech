@@ -64,6 +64,10 @@ class ModelPT(LightningModule, Model):
     Interface for Pytorch-lightning based NeMo models
     """
 
+    def to_torchscript(self, *args, **kwargs):
+        """Reject the legacy Lightning entry point after TorchScript removal."""
+        raise NotImplementedError("TorchScript is deprecated as of PyTorch 2.16. Use model.export('model.onnx').")
+
     def __init__(self, cfg: DictConfig, trainer: Trainer = None):
         """
         Base class from which all NeMo models should inherit
@@ -907,6 +911,21 @@ class ModelPT(LightningModule, Model):
             return self._optimizer
         else:
             return [self._optimizer], [self._scheduler]
+
+    def training_loss(self, batch: Any) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+        """The tensor part of ``training_step``, which ``CUDAGraphCallback(compile_step=...)`` compiles.
+
+        A model that supports the compiled step overrides this method and calls it from ``training_step``.
+        It must not log, read the trainer or copy a tensor value to the host.
+        Calls from outside ``training_step`` are not compiled.
+
+        Args:
+            batch: The training batch.
+
+        Returns:
+            The loss and the scalar tensors to log, by name.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not implement training_loss")
 
     def propagate_model_guid(self):
         """

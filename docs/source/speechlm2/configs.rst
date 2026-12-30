@@ -402,6 +402,18 @@ backend per branch, device and precision:
   ``sequence_packed_unsupported_reason`` names, the chunking front end) hold in
   both modes.
 
+Set ``model.balance_asr_encoder_chunks: true`` to distribute independent ASR
+chunks more evenly within each FSDP shard group during training. This requires
+a packed ``TransformerEncoder`` ASR branch with post-stacking chunking, a log-mel
+frontend, and node-local FSDP shard groups. Set ``sync_max_audio_length: false``.
+When tensor parallelism is enabled, each TP lane balances independently with
+the same plan for its replicated inputs. With context parallelism, balancing
+uses the per-rank audio slices before gathering embeddings back in original
+utterance order. The option uses the backbone's data/context parallel sharding
+layout for perception. Keep the setting fixed across continuations. A singleton
+FSDP shard keeps its chunks local. With dropout
+enabled, moving chunks changes which rank samples their dropout masks.
+
 DuplexS2SModel Configuration
 -----------------------------
 

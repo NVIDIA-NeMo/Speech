@@ -15,5 +15,5 @@
 source tests/functional_tests/_gpu_unit_test_selection.sh
 NEMO_NUMBA_MINVER=0.53 CUDA_VISIBLE_DEVICES=0 coverage run -a --data-file=/workspace/.coverage --source=/workspace/ -m pytest \
     tests/collections/asr \
-    --shard-id=1 --num-shards=3 \
+    --shard-id=1 --num-shards=4 \
     "${GPU_TEST_SELECTION[@]}" --with_downloads

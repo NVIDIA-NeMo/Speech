@@ -1134,7 +1134,8 @@ With `Triton <https://triton-lang.org>`_ installed, the ``dw_striding`` pre-enco
 separate PyTorch convolutions. Weights and checkpoints are identical either way, so only speed and peak memory change.
 
 The kernels need ``dw_striding``, a ``subsampling_factor`` of 4 or more, a ReLU activation and CUDA inputs. Anything
-else uses the PyTorch path, as do tracing and export. Use ``use_triton`` to control this:
+else uses the PyTorch path, as do tracing and export. Use ``use_triton`` to control this
+(the kernel of the sequence-packed first stage is described under "Channels-Last Packed Subsampling"):
 
 .. code-block:: yaml
 
@@ -1205,6 +1206,15 @@ In float32 with TF32 allowed in cuDNN, the PyTorch default,
 the channels-last convolutions round differently from the padded ``forward``;
 with ``torch.backends.cudnn.allow_tf32`` off the two agree to float32 rounding.
 
+With Triton installed, one kernel computes the first stage (convolution, ReLU and max-pool) on CUDA,
+which is faster and stores no convolution output, also under ``torch.compile``.
+The stage needs a ReLU and a ``freq_pools`` of 2 to 8, with any time stride and any number of channels,
+and the features must be float32, bfloat16 or float16 and require no gradient;
+everything else runs the layers above, as does a stage with a hook on one of its layers.
+``use_triton: false`` in the same ``pre_encode`` section turns the kernel off, as does ``packed_channels_last: false``;
+the encoder's ``use_triton`` does not reach a ``pre_encode`` block.
+In the kernel's pool the first of two equal values gets the gradient, as in ``nn.MaxPool2d``.
+
 
 Fused Attention Projections in the Transformer Decoder
 ------------------------------------------------------
@@ -1239,6 +1249,40 @@ A state dict that holds only some parts of a fused projection, for example after
 of ``init_from_ptl_ckpt``, or two layouts at once, is refused, also by a non-strict load.
 To resume training with optimizer state, keep the original layout:
 the optimizer state follows the shapes of the parameters and is not converted.
+
+
+Sequence-Packed Causal Subsampling
+----------------------------------
+
+``ConformerEncoder.forward_sequence_packed`` runs the encoder over the valid frames of a batch only.
+An encoder with ``causal_downsampling: true`` takes that path only with ``causal_downsampling_packed: true``:
+
+.. code-block:: yaml
+
+   model:
+      # ...
+      encoder:
+        # ...
+        causal_downsampling: true
+        causal_downsampling_packed: true  # false, the default, keeps this encoder on the padded batch
+
+The option is off by default because it changes the outputs with ``instance_norm`` and ``group_norm<N>`` (see below).
+Without it the encoder reports that it has no sequence-packed form (``sequence_packed_unsupported_reason``),
+so a wrapper with ``allow_padded_fallback: true`` (``ParallelExpertEncoder``, the SpeechLM2 ``speaker_encoder``)
+keeps running it on the padded batch, and one without raises.
+With it the encoder runs sequence-packed.
+For a batch with unequal lengths, whether the two forms give the same outputs on the valid frames
+depends on ``conv_norm_type``:
+
+* ``batch_norm`` (the default), ``layer_norm`` and ``fused_batch_norm``: the same in both modes.
+  In training mode both forms take the batch statistics of ``batch_norm`` from the valid frames only,
+  so the outputs, the gradients and the running statistics agree.
+* ``instance_norm`` and ``group_norm<N>``: different in both modes, so the option also changes inference.
+  The packed forward takes the statistics of an utterance from its valid frames,
+  the padded one also counts its padding.
+
+Training with causal subsampling and ``att_context_style: chunked_limited`` has no sequence-packed form
+with either value: it is refused, or runs on the padded batch under ``allow_padded_fallback: true``.
 
 
 .. _Hybrid-Transducer-CTC-Prompt_model__Config:

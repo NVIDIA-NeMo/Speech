@@ -114,6 +114,16 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
             the backend before the kernel, which computes in float32 and has no attention dropout.
             Keyword-only; defaults to 'triton'. In float64 both run the dense reference attention.
             A limited attention context runs FlexAttention with either value: the kernel has no key window.
+        causal_downsampling_packed (bool): whether ``forward_sequence_packed`` runs an encoder
+            with ``causal_downsampling``. Keyword-only; defaults to False, which reports the causal subsampling
+            as having no sequence-packed form, so that a wrapper with ``allow_padded_fallback`` keeps running
+            this encoder on the padded batch.
+            On the valid frames of a batch with unequal lengths, the packed and the padded forward agree
+            with ``conv_norm_type`` ``batch_norm``, ``layer_norm`` and ``fused_batch_norm``,
+            in training and in evaluation mode,
+            and never with ``instance_norm`` and ``group_norm<N>``.
+            A capacity batch (``bounded``) is refused: the causal stack gives an utterance without frames
+            one output frame, so the unused slots would become utterances.
         reduction (str, Optional): the method of reduction, choices=['pooling', 'striding']. If no value
             is passed, then no reduction is performed and the models runs with the original 4x subsampling.
         reduction_position (int, Optional): the index of the layer to apply reduction. If -1, apply reduction
@@ -401,6 +411,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         norm: ModuleBlock | None = None,
         *,
         packed_rel_pos_attention: str = 'triton',
+        causal_downsampling_packed: bool = False,
     ):
         super().__init__()
         d_ff = d_model * ff_expansion_factor
@@ -415,6 +426,9 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         if packed_rel_pos_attention not in ('triton', 'flex'):
             raise ValueError(f"packed_rel_pos_attention must be 'triton' or 'flex', got {packed_rel_pos_attention!r}.")
         self.packed_rel_pos_attention = packed_rel_pos_attention
+        if not isinstance(causal_downsampling_packed, bool):
+            raise TypeError(f"causal_downsampling_packed must be a bool, got {causal_downsampling_packed!r}.")
+        self.causal_downsampling_packed = causal_downsampling_packed
         self.global_tokens = global_tokens
         self.global_attn_separate = global_attn_separate
         self.global_tokens_spacing = global_tokens_spacing
@@ -937,7 +951,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
 
         Configurations without a sequence-packed form (streaming caches, ``rel_pos_local_attn`` with global tokens
         or different context sizes on the two sides, context sizes that ``att_context_style`` does not define,
-        reduction layers, causal or VGGNet subsampling,
+        VGGNet subsampling, causal subsampling without ``causal_downsampling_packed``,
         the ``save_encoder_tensors`` capture,
         and in training mode attention dropout where FlexAttention would have to apply it)
         are named by ``sequence_packed_unsupported_reason`` and refused here with ``NotImplementedError``;
@@ -946,6 +960,11 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         which runs the padded path with a warning; the plain perception module reports the reason.
         Of the adapters, only those are refused that ``ConformerLayer.sequence_packed_adapters_unsupported_reason``
         names: enabled linear and Conformer attention adapters run on the token-flat states.
+
+        A reduction layer (``reduction_position``) pools or strides within every utterance,
+        see ``SubsamplingReductionModule.forward_packed``,
+        and the layers after it run on the reduced utterances with their own boundaries and positions.
+        A bounded batch (capacity mode) is refused for such an encoder.
 
         InterCTC captures are registered token-flat:
         ``interctc/layer_output_X`` is a ``PackedEncoderActivations`` with data ``(sum(T'_i), feat_out)``
@@ -966,6 +985,8 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         cur_att_context_size = self._current_att_context_size()
         packed = self._packed_input(audio_signal, length, bypass_pre_encode)
         linear_pre_encode = isinstance(_unwrap_checkpoint(self.pre_encode), nn.Linear)
+        if packed.bounded and self.reduction_subsampling is not None:
+            raise NotImplementedError(self.reduction_subsampling.CAPACITY_MODE_REFUSAL)
         if packed.bounded and self.training:
             # host draws: a captured step would repeat the draw of its capture
             if any(p > 0.0 for p in self.layer_drop_probs):
@@ -1025,22 +1046,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
             if self.pos_enc.xscale:
                 x = x * self.pos_enc.xscale
             x = self.pos_enc.dropout(x)
-            if self.self_attention_model == 'rel_pos_local_attn':
-                # the relative positions of the window, as LocalAttRelPositionalEncoding.forward
-                pos_emb = self.pos_enc.pe[:, : self.pos_enc.left_context + self.pos_enc.right_context + 1]
-            else:
-                # the relative positions L - 1 down to -(L - 1) for the table length L,
-                # as RelPositionalEncoding.forward
-                center_pos = self.pos_enc.pe.size(1) // 2 + 1
-                table_len = attention_context.rel_pos_max_seqlen
-                if attention_context.key_window_is_bounded and packed.max_seqlen > 0:
-                    # no key is further from its query than the window reaches, so a shorter table serves it
-                    positions = torch.arange(packed.max_seqlen)
-                    reach = max((positions - key_window[0]).max(), (key_window[1] - positions).max())
-                    table_len = min(table_len, int(reach) + 1)
-                pos_emb = self.pos_enc.pe[:, center_pos - table_len : center_pos + table_len - 1]
-            if self.pos_enc.dropout_emb:
-                pos_emb = self.pos_enc.dropout_emb(pos_emb)
+            pos_emb = self._packed_rel_pos_emb(attention_context, key_window)
 
         # the depthwise convolutions take the boundaries from the context where their Triton kernel runs;
         # elsewhere, or for a block without the context argument, they run over one gapped layout
@@ -1063,6 +1069,22 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
                     x = x * 0.0 + original_signal
                 else:
                     x = (x - original_signal) / (1.0 - drop_prob) + original_signal
+            if self.reduction_position == lth:
+                packed = self.reduction_subsampling.forward_packed(
+                    PackedEncoderActivations.from_validated(
+                        x, packed.lengths, packed.cu_seqlens, packed.max_seqlen, bounded=packed.bounded
+                    )
+                )
+                x = packed.data
+                # the following layers see the reduced utterances, the context size counts reduced frames
+                key_window = self._packed_key_window(cur_att_context_size, packed.max_seqlen)
+                attention_context = PackedAttentionContext(
+                    packed, key_window=key_window, rel_pos_kernel=self.packed_rel_pos_attention == 'triton'
+                )
+                if conv_layout is not None:
+                    conv_layout = packed_slot_layout(packed, gap=conv_gap)
+                if pos_emb is not None:
+                    pos_emb = self._packed_rel_pos_emb(attention_context, key_window)
             if self.is_access_enabled(getattr(self, "model_guid", None)):
                 if self.interctc_capture_at_layers is None:
                     self.interctc_capture_at_layers = self.access_cfg.get('interctc', {}).get('capture_layers', [])
@@ -1080,9 +1102,12 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         if self.out_proj is not None:
             x = self.out_proj(x)
         # encoder outputs pad with zeros, whatever padding metadata the input carried
-        return PackedEncoderActivations.from_validated(
+        packed = PackedEncoderActivations.from_validated(
             x, packed.lengths, packed.cu_seqlens, packed.max_seqlen, bounded=packed.bounded
         )
+        if self.reduction_position == -1:
+            packed = self.reduction_subsampling.forward_packed(packed)
+        return packed
 
     @property
     def supports_sequence_packed_output(self) -> bool:
@@ -1100,12 +1125,16 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
 
         Without a sequence-packed form: ``rel_pos_local_attn`` with global tokens or with different context sizes
         on the two sides, attention context sizes that ``att_context_style`` does not define
-        (see ``_att_context_unsupported_reason``), reduction layers,
+        (see ``_att_context_unsupported_reason``),
         what ``ConformerLayer.sequence_packed_adapters_unsupported_reason`` names of the enabled adapters
         (linear and Conformer attention adapters run on the token-flat states, disabled adapters do not run),
         the ``save_encoder_tensors`` capture (its consumers expect padded tensors),
         frontends other than a linear layer or a ``ConvSubsampling`` that names no reason of its own,
         and whatever the convolution module of a layer names (both by ``sequence_packed_unsupported_reason``).
+        Causal subsampling unless ``causal_downsampling_packed`` is set: the option is off by default,
+        so that an encoder which a wrapper ran on the padded batch (``allow_padded_fallback``) stays there.
+        With it, training with ``att_context_style: chunked_limited`` and causal subsampling: the padded forward
+        then pads every utterance with silence before the subsampling and drops the frames of that padding.
         Attention dropout in training mode on CUDA: FlexAttention has no dropout, so ``rel_pos`` attention
         keeps its dropout only through its Triton kernel
         (``packed_rel_pos_attention: triton``, Triton installed, float32, bfloat16 or float16)
@@ -1136,8 +1165,6 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
                 if reason is not None:
                     return reason
             limited_context = not all(self._att_context_is_full(size) for size in att_context_sizes)
-        if self.reduction_position is not None:
-            return "Reduction layers have no sequence-packed form."
         if self.is_access_enabled(getattr(self, "model_guid", None)) and self.access_cfg.get(
             'save_encoder_tensors', False
         ):
@@ -1150,6 +1177,23 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
             reason = pre_encode.sequence_packed_unsupported_reason()
             if reason is not None:
                 return reason
+            if pre_encode.is_causal and not self.causal_downsampling_packed:
+                return (
+                    "Causal subsampling runs sequence-packed only with causal_downsampling_packed=True, "
+                    "the encoder option that is off by default."
+                )
+            # the condition of forward_internal, which then pads every utterance with silence before the
+            # subsampling and drops the frames of that padding after it; the packed forward does neither
+            if (
+                self.training
+                and self.att_context_style == "chunked_limited"
+                and pre_encode.is_causal
+                and pre_encode._subsampling in ("striding", "dw_striding", "striding_conv1d")
+            ):
+                return (
+                    "Training with att_context_style: chunked_limited and causal subsampling pads the first chunk "
+                    "with silence and drops the extra pre-encoded frames, which has no sequence-packed form."
+                )
         elif not isinstance(pre_encode, nn.Linear):
             return f"{type(pre_encode).__name__} has no sequence-packed form."
         # the self-attention of every layer and its enabled attention adapters, which run the same packed attention
@@ -1232,6 +1276,30 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
                 f"Packed audio_signal must have feature width {expected_width}, got {packed.data.shape[-1]}."
             )
         return packed
+
+    def _packed_rel_pos_emb(
+        self,
+        attention_context: PackedAttentionContext,
+        key_window: tuple[torch.Tensor | None, torch.Tensor | None] | None,
+    ) -> torch.Tensor:
+        """The relative positions the packed attention reads for ``attention_context``, with their dropout."""
+        if self.self_attention_model == 'rel_pos_local_attn':
+            # the relative positions of the window, as LocalAttRelPositionalEncoding.forward
+            pos_emb = self.pos_enc.pe[:, : self.pos_enc.left_context + self.pos_enc.right_context + 1]
+        else:
+            # the relative positions L - 1 down to -(L - 1) for the table length L,
+            # as RelPositionalEncoding.forward
+            center_pos = self.pos_enc.pe.size(1) // 2 + 1
+            table_len = attention_context.rel_pos_max_seqlen
+            if attention_context.key_window_is_bounded and attention_context.max_seqlen > 0:
+                # no key is further from its query than the window reaches, so a shorter table serves it
+                positions = torch.arange(attention_context.max_seqlen)
+                reach = max((positions - key_window[0]).max(), (key_window[1] - positions).max())
+                table_len = min(table_len, int(reach) + 1)
+            pos_emb = self.pos_enc.pe[:, center_pos - table_len : center_pos + table_len - 1]
+        if self.pos_enc.dropout_emb:
+            pos_emb = self.pos_enc.dropout_emb(pos_emb)
+        return pos_emb
 
     def _current_att_context_size(self) -> list[int]:
         # select a random att_context_size with the distribution specified by att_context_probs during training

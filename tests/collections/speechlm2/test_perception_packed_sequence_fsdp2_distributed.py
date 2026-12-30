@@ -353,7 +353,8 @@ def _run_balanced_pee_test(rank, init_file, device_type, dp_size, cp_size, tp_si
                 )
 
             reference_out, ref_dummy = encode(reference)
-            training_batches = iter([({"audio_lens": host_lengths}, 0, 0)])
+            # The CP loader now delivers lengths directly on the collective device.
+            training_batches = iter([({"audio_lens": lengths if cp_size > 1 else host_lengths}, 0, 0)])
             with (
                 balancer.stage_batches(training_batches) as staged,
                 patch.object(_ChunkExchange, "_exchange", autospec=True, side_effect=original_exchange) as exchange,

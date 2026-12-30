@@ -16,13 +16,18 @@ set -e
 source tests/functional_tests/_gpu_unit_test_selection.sh
 NEMO_NUMBA_MINVER=0.53 CUDA_VISIBLE_DEVICES=0 coverage run -a --data-file=/workspace/.coverage --source=/workspace/ -m pytest \
     tests/collections/asr \
-    --shard-id=0 --num-shards=3 \
+    --shard-id=0 --num-shards=4 \
     "${GPU_TEST_SELECTION[@]}" --with_downloads
 
-# The run above sees one GPU. The test of a device that is not current needs a second one,
-# and a runner without it fails here instead of skipping.
-CUDA_VISIBLE_DEVICES=0,1 python -c "import torch; assert torch.cuda.device_count() >= 2, torch.cuda.device_count()"
+# The regular ASR and common passes expose one GPU. Require both devices
+# and NCCL here so the distributed tests cannot silently skip.
+CUDA_VISIBLE_DEVICES=0,1 python - <<'PYTHON'
+import torch
+
+if torch.cuda.device_count() < 2 or not torch.distributed.is_nccl_available():
+    raise SystemExit("The two-GPU test pass requires two visible CUDA devices and NCCL.")
+PYTHON
 NEMO_NUMBA_MINVER=0.53 CUDA_VISIBLE_DEVICES=0,1 coverage run -a --data-file=/workspace/.coverage --source=/workspace/ -m pytest \
-    tests/collections/asr/test_packed_depthwise_conv.py \
-    -k test_runs_on_a_device_that_is_not_current \
+    tests/collections/asr/test_packed_depthwise_conv.py::TestPackedDepthwiseConvKernel::test_runs_on_a_device_that_is_not_current \
+    tests/collections/common/data/lhotse/test_broadcasting.py::test_nccl_device_tensor_broadcast_and_source_errors \
     "${GPU_TEST_SELECTION[@]}" --with_downloads

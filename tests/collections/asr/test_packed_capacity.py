@@ -615,6 +615,17 @@ class TestPackedCapacityMode:
             encoder.train().forward_sequence_packed(bounded)
         assert encoder.eval().forward_sequence_packed(bounded).bounded
 
+    @pytest.mark.parametrize("reduction", ["pooling", "striding"])
+    @pytest.mark.parametrize("reduction_position", [0, -1])
+    def test_bounded_refuses_reduction_layers(self, reduction, reduction_position):
+        dyn_features, bounded = _same_features_on([128, 3, 50], slots=5, rows=256, device="cpu")
+        encoder = _encoder(reduction=reduction, reduction_position=reduction_position, reduction_factor=2).eval()
+        with pytest.raises(NotImplementedError, match="without reduction layers"):
+            encoder.forward_sequence_packed(bounded)
+        with pytest.raises(NotImplementedError, match="without reduction layers"):
+            encoder.reduction_subsampling.forward_packed(bounded)
+        assert not encoder.forward_sequence_packed(dyn_features).bounded
+
     def test_capacity_check(self):
         capacity = PackedCapacity(num_utterances=3, samples=100, max_samples=60)
         capacity.check(torch.tensor([60, 40]))
@@ -1031,6 +1042,7 @@ class TestPackedCapacityAttentionCuda:
 
 
 @pytest.mark.gpu
+@pytest.mark.usefixtures("fast_triton_tiles")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 class TestPackedCapacityTransformerCuda:
     """The Transformer encoder on CUDA, bounded against dynamic."""
@@ -1061,11 +1073,17 @@ class TestPackedCapacityTransformerCuda:
         assert backend == "flash_attention_varlen"
 
     @pytest.mark.parametrize("pre_encoded", [False, True])
-    @pytest.mark.parametrize("position", ["rope", "abs_pos", "no_pos"])
-    def test_flash_attention_copies_nothing_to_the_cpu(self, position, pre_encoded):
+    @pytest.mark.parametrize("position", ["rope", "abs_pos", "no_pos", "rel_pos"])
+    def test_attention_copies_nothing_to_the_cpu(self, position, pre_encoded):
         """Under bfloat16 autocast the bounded forward runs without a synchronizing copy, as a capture needs it."""
+        expected_backend = "rel_pos_triton" if position == "rel_pos" else "flash_attention_varlen"
+        if expected_backend == "rel_pos_triton" and not TRITON_AVAILABLE:
+            pytest.skip("the rel_pos kernel needs Triton")
         probe = torch.zeros(1, 2, 16, device="cuda", dtype=torch.bfloat16)
-        if transformer_encoder_utils_module._select_flash_attention_varlen(probe, static_eligible=True) is None:
+        if (
+            expected_backend == "flash_attention_varlen"
+            and transformer_encoder_utils_module._select_flash_attention_varlen(probe, static_eligible=True) is None
+        ):
             pytest.skip("no variable-length FlashAttention provider")
         encoder = _transformer_encoder(position).to("cuda")
         features = TestPackedCapacityConsumers()._features(slack=46)
@@ -1090,14 +1108,31 @@ class TestPackedCapacityTransformerCuda:
             step()
         finally:
             torch.cuda.set_sync_debug_mode("default")
-        assert encoder.layers[0].attn._last_sequence_packed_backend == "flash_attention_varlen"
+        assert encoder.layers[0].attn._last_sequence_packed_backend == expected_backend
 
-    @pytest.mark.parametrize("position", ["rope", "rel_pos"])
-    def test_reference_attention_equals_dynamic(self, position):
+    @pytest.mark.parametrize(
+        "position, attention, expected_backend",
+        [
+            ("rope", "full", "flex_attention_reference"),
+            ("rel_pos", "full", "rel_pos_triton"),
+            ("rel_pos", "causal", "flex_attention_reference"),
+        ],
+    )
+    def test_float32_attention_equals_dynamic(self, position, attention, expected_backend):
+        if expected_backend == "rel_pos_triton" and not TRITON_AVAILABLE:
+            pytest.skip("the rel_pos kernel needs Triton")
         backend = _check_transformer_bounded_equals_dynamic(
-            TestPackedCapacityConsumers(), position, "full", False, device="cuda", dtype=torch.float32
+            TestPackedCapacityConsumers(), position, attention, False, device="cuda", dtype=torch.float32
         )
-        assert backend == "flex_attention_reference"
+        assert backend == expected_backend
+
+    @pytest.mark.skipif(not TRITON_AVAILABLE, reason="the rel_pos kernel needs Triton")
+    @pytest.mark.parametrize("pre_encoded", [False, True])
+    def test_rel_pos_kernel_bfloat16_equals_dynamic(self, pre_encoded):
+        backend = _check_transformer_bounded_equals_dynamic(
+            TestPackedCapacityConsumers(), "rel_pos", "full", pre_encoded, device="cuda", dtype=torch.bfloat16
+        )
+        assert backend == "rel_pos_triton"
 
 
 class _CapacityStep(torch.nn.Module):
@@ -1114,7 +1149,7 @@ class _CapacityStep(torch.nn.Module):
                 else _encoder(n_layers=1, subsampling_factor=2, conv_norm_type="layer_norm")
             )
         else:
-            self.encoder = _transformer_encoder(n_layers=1)
+            self.encoder = _transformer_encoder("rel_pos" if kind == "transformer_rel_pos" else "rope", n_layers=1)
         self.head = torch.nn.Linear(16 if kind == "conformer" else 32, 7)
         # every utterance of the test is long enough for its two labels: an infinite loss would show
         self.loss = CTCLoss(num_classes=6, reduction="mean_batch", zero_infinity=False) if ctc else None
@@ -1146,7 +1181,7 @@ class TestPackedCapacityStepCuda:
     capacity = PackedCapacity(num_utterances=5, samples=32_000, max_samples=16_000)
 
     @pytest.mark.parametrize("traced", [False, True])
-    @pytest.mark.parametrize("kind", ["conformer", "transformer"])
+    @pytest.mark.parametrize("kind", ["conformer", "transformer", "transformer_rel_pos"])
     def test_step_is_captured(self, kind, traced):
         """A CUDA graph of the step, eager and traced ahead of time into one graph that Inductor compiles.
 

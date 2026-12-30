@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Transfer the cache mount on the same Buildx builder as the Speech image.
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE} AS restore
+RUN --mount=type=bind,target=/seed --mount=type=cache,target=/tmp/uv-compiled \
+    cp -a /seed/. /tmp/uv-compiled/
+
+FROM ${BASE_IMAGE} AS collect
+# Keep built wheels and their metadata. Git checkouts can exceed the Actions cache quota.
+RUN --mount=type=cache,target=/tmp/uv-compiled \
+    mkdir /export && cp -a /tmp/uv-compiled/sdists-* /export/
+
+FROM scratch AS export
+COPY --from=collect /export/ /

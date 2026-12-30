@@ -23,8 +23,10 @@ import logging
 import os
 import random
 import re
+import threading
 import traceback
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -1286,17 +1288,66 @@ class EnglishTextProcessor(TextProcessor):
         return text
 
 
+_TEXT_PROCESSORS: Dict[str, TextProcessor] = {}
+_TEXT_PROCESSORS_LOCK = threading.Lock()
+
+
 def get_text_processor(language: str) -> TextProcessor:
+    """Return the WER text processor for ``language``.
+
+    English normalization compiles a Pynini ``ClassifyFst`` (about 15-20s on a cold cache). The compiled grammars are
+    cached on disk by ``EnglishTextProcessor``, and the processor object itself is reused for the rest of the
+    process so a second dataset or repeat does not compile them again.
+    """
     language = (language or "").replace("_", "-").lower().split("-")[0]
-    if language == "en":
-        return EnglishTextProcessor()
-    if language == "ja":
-        return JapaneseTextProcessor()
-    elif language == "zh":
-        return NoSpaceTextProcessor()
-    else:
-        logging.info(f"Text processing not implemented for language {language}; using default processor")
-        return DefaultTextProcessor()
+    with _TEXT_PROCESSORS_LOCK:
+        cached = _TEXT_PROCESSORS.get(language)
+        if cached is not None:
+            return cached
+        if language == "en":
+            processor: TextProcessor = EnglishTextProcessor()
+        elif language == "ja":
+            processor = JapaneseTextProcessor()
+        elif language == "zh":
+            processor = NoSpaceTextProcessor()
+        else:
+            logging.info(f"Text processing not implemented for language {language}; using default processor")
+            processor = DefaultTextProcessor()
+        _TEXT_PROCESSORS[language] = processor
+        return processor
+
+
+@contextmanager
+def skip_slow_weight_init():
+    """Skip expensive random initializers while a checkpoint is about to overwrite every parameter.
+
+    ``kaiming`` / ``xavier`` initialization of a codec or a large ASR/TTS network runs on CPU and is then discarded by
+    ``load_state_dict``. Constant and standard fills (``zeros_``, ``ones_``, ``constant_``, ``normal_``, ``uniform_``)
+    still run so buffers, RoPE defaults, and biases keep their usual values when not stored in the checkpoint.
+    The original initializers are always restored when the context exits.
+    """
+    import torch.nn.init as torch_init
+
+    slow_inits = (
+        "kaiming_uniform_",
+        "kaiming_normal_",
+        "xavier_uniform_",
+        "xavier_normal_",
+    )
+
+    def _keep_tensor(tensor, *args, **kwargs):
+        return tensor
+
+    originals = {}
+    for name in slow_inits:
+        if hasattr(torch_init, name):
+            originals[name] = getattr(torch_init, name)
+            setattr(torch_init, name, _keep_tensor)
+    try:
+        yield
+    finally:
+        for name, fn in originals.items():
+            setattr(torch_init, name, fn)
 
 
 class Transcriber(ABC):
@@ -1322,15 +1373,19 @@ class NemoTranscriber(Transcriber):
     """Transcriber for NeMo ASR models"""
 
     def __init__(self, device, model_name="stt_en_conformer_transducer_large"):
-        if model_name.endswith('.nemo'):
-            model = ASRModel.restore_from(restore_path=model_name)
-        else:
-            model = ASRModel.from_pretrained(model_name=model_name)
+        # Random init is overwritten by the checkpoint. Skipping it keeps the loaded weights identical.
+        with skip_slow_weight_init():
+            if model_name.endswith('.nemo'):
+                model = ASRModel.restore_from(restore_path=model_name)
+            else:
+                model = ASRModel.from_pretrained(model_name=model_name)
 
         self.model = model.to(device).eval()
 
     def transcribe(self, audio_paths: List[Path], batch_size: int, language: Optional[str]) -> List[str]:
-        override_config = TranscribeConfig(batch_size=batch_size, use_lhotse=False)
+        # Avoid spawning a DataLoader worker pool for a single batch.
+        num_workers = 0 if len(audio_paths) <= batch_size else None
+        override_config = TranscribeConfig(batch_size=batch_size, use_lhotse=False, num_workers=num_workers)
         transcribe_results = self.model.transcribe(audio_paths, override_config=override_config)
         transcriptions = [result.text for result in transcribe_results]
         return transcriptions
@@ -1340,10 +1395,11 @@ class NemoTranscriberWithPrompt(Transcriber):
     """Transcriber for NeMo ASR models that accept language as an optional prompt (``target_lang``)"""
 
     def __init__(self, device, model_name):
-        if model_name.endswith('.nemo'):
-            model = ASRModel.restore_from(restore_path=model_name, map_location=torch.device(device))
-        else:
-            model = ASRModel.from_pretrained(model_name=model_name, map_location=torch.device(device))
+        with skip_slow_weight_init():
+            if model_name.endswith('.nemo'):
+                model = ASRModel.restore_from(restore_path=model_name, map_location=torch.device(device))
+            else:
+                model = ASRModel.from_pretrained(model_name=model_name, map_location=torch.device(device))
 
         if not hasattr(model.get_transcribe_config(), 'target_lang'):
             raise ValueError(
@@ -1372,8 +1428,13 @@ class NemoTranscriberWithPrompt(Transcriber):
         # the language itself and raises if it is unsupported or ambiguous.
         if self.language_prompt_map.get(language) in self.model.cfg.model_defaults.get('prompt_dictionary', {}):
             target_lang = self.language_prompt_map[language]
+        num_workers = 0 if len(audio_paths) <= batch_size else None
         override_config = replace(
-            self.model.get_transcribe_config(), batch_size=batch_size, use_lhotse=False, target_lang=target_lang
+            self.model.get_transcribe_config(),
+            batch_size=batch_size,
+            use_lhotse=False,
+            target_lang=target_lang,
+            num_workers=num_workers,
         )
 
         transcribe_results = self.model.transcribe(audio_paths, override_config=override_config)

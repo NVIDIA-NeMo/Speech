@@ -87,8 +87,9 @@ class TestMagpieTTSInferenceCLI:
         [
             ("--disable_fcd", "frechet_codec_distance", "utmosv2_avg"),
             ("--disable_utmosv2", "utmosv2_avg", "frechet_codec_distance"),
+            ("--disable_alternate_sv", "ssim_pred_context_avg_alternate", "ssim_pred_context_avg"),
         ],
-        ids=["disable_fcd", "disable_utmosv2"],
+        ids=["disable_fcd", "disable_utmosv2", "disable_alternate_sv"],
     )
     def test_disable_metric_produces_nan(self, tmp_path, monkeypatch, disable_flag, metric_key, enabled_metric_key):
         """
@@ -150,9 +151,13 @@ class TestMagpieTTSInferenceCLI:
             assert runner_calls == [False]
             assert fcd_calls == []
             assert len(utmosv2_calls) == 1
-        else:
+        elif disable_flag == "--disable_utmosv2":
             assert runner_calls == [True]
             assert utmosv2_calls == []
+            assert len(fcd_calls) == 1
+        else:
+            assert runner_calls == [True]
+            assert len(utmosv2_calls) == 1
             assert len(fcd_calls) == 1
 
 
@@ -872,8 +877,8 @@ def _patch_cli_heavy_backends(monkeypatch, records, expected_model_config):
             os.path.normpath(path): 3.5 + 0.5 * idx for idx, path in enumerate(find_generated_audio_files(audio_dir))
         }
 
-    def fake_compute_fcd(gt_audio_paths, predicted_codes_paths, codec_model_path, device="cuda"):
-        fcd_calls.append((gt_audio_paths, predicted_codes_paths, codec_model_path))
+    def fake_compute_fcd(gt_audio_paths, predicted_codes_paths, codec_model_path, device="cuda", codec_model=None):
+        fcd_calls.append((gt_audio_paths, predicted_codes_paths, codec_model_path, codec_model))
         return 1.234
 
     monkeypatch.setattr(f"{EXAMPLE_MODULE}.load_magpie_model", fake_load_magpie_model)
@@ -884,8 +889,8 @@ def _patch_cli_heavy_backends(monkeypatch, records, expected_model_config):
         lambda **kwargs: {
             "asr_model": _FakeASR(),
             "feature_extractor": None,
-            "sv_model": None,
-            "sv_model_alternate": None,
+            "sv_model": object(),
+            "sv_model_alternate": object() if kwargs.get("with_alternate_sv", True) else None,
             "emotion_model": None,
         },
     )
@@ -896,3 +901,216 @@ def _patch_cli_heavy_backends(monkeypatch, records, expected_model_config):
     monkeypatch.setattr(f"{EVALUATE_MODULE}.compute_utmosv2_scores", fake_compute_utmosv2_scores)
     monkeypatch.setattr(f"{EVALUATE_MODULE}.compute_fcd", fake_compute_fcd)
     return load_requests, runner_calls, utmosv2_calls, fcd_calls
+
+
+@pytest.mark.unit
+def test_skip_slow_weight_init_restores_kaiming():
+    import torch.nn as nn
+    from torch.nn import init as torch_init
+
+    from nemo.collections.tts.parts.utils.tts_dataset_utils import skip_slow_weight_init
+
+    original = torch_init.kaiming_uniform_
+    with skip_slow_weight_init():
+        assert torch_init.kaiming_uniform_ is not original
+        layer = nn.Linear(3, 5)
+        assert layer.weight.shape == (5, 3)
+        assert torch_init.zeros_ is not None
+    assert torch_init.kaiming_uniform_ is original
+
+
+@pytest.mark.unit
+def test_get_text_processor_reuses_the_english_processor():
+    from nemo.collections.tts.parts.utils.tts_dataset_utils import get_text_processor
+
+    first = get_text_processor("en")
+    second = get_text_processor("en-US")
+    assert first is second
+
+
+@pytest.mark.unit
+def test_nemo_transcriber_single_batch_uses_zero_workers():
+    from types import SimpleNamespace
+
+    from nemo.collections.tts.parts.utils.tts_dataset_utils import NemoTranscriber
+
+    seen_configs = []
+
+    class _DummyASRModel:
+        def transcribe(self, audio_paths, override_config):
+            seen_configs.append(override_config)
+            return [SimpleNamespace(text=f"txt-{idx}") for idx in range(len(audio_paths))]
+
+    transcriber = object.__new__(NemoTranscriber)
+    transcriber.model = _DummyASRModel()
+
+    assert transcriber.transcribe(["a.wav", "b.wav"], batch_size=4, language="en") == ["txt-0", "txt-1"]
+    assert seen_configs[-1].num_workers == 0
+
+    assert transcriber.transcribe(["a.wav", "b.wav", "c.wav"], batch_size=2, language="en") == [
+        "txt-0",
+        "txt-1",
+        "txt-2",
+    ]
+    assert seen_configs[-1].num_workers is None
+
+
+@pytest.mark.unit
+def test_longform_subset_preserves_real_sentences_and_slices_manifest(tmp_path):
+    from tests.functional_tests._tts_longform_subset import (
+        shorten_to_multi_chunk,
+        write_ci_longform_subset,
+        write_ci_slice_subset,
+    )
+
+    silk_road = (
+        "The Silk Road was an ancient network of trade routes connecting East Asia with the Mediterranean world, "
+        "facilitating commerce and cultural exchange for over one thousand five hundred years. "
+        "The name Silk Road was coined in the nineteenth century, though the routes themselves date back to at least "
+        "the Han Dynasty around one hundred thirty BCE. "
+        "Chinese silk was the most sought after commodity prized throughout the Roman Empire."
+    )
+    shortened = shorten_to_multi_chunk(silk_road)
+    assert shortened.endswith("BCE.")
+    assert "Chinese silk" not in shortened
+    assert "Mediterranean world," in shortened
+    assert len(shortened.split()) >= 50
+
+    unpunctuated = " ".join(["silk"] * 200)
+    chopped = shorten_to_multi_chunk(unpunctuated)
+    assert chopped.count(".") == 2
+    assert 50 <= len(chopped.split()) <= 60
+
+    src = tmp_path / "long.jsonl"
+    src.write_text(
+        "\n".join(
+            [
+                json.dumps({"text": "no", "audio_filepath": "a.wav", "context_audio_filepath": "c.wav"}),
+                json.dumps(
+                    {
+                        "text": silk_road,
+                        "normalized_text": silk_road.lower(),
+                        "audio_filepath": "b.wav",
+                        "context_audio_filepath": "d.wav",
+                    }
+                ),
+                json.dumps(
+                    {"text": "enter five six eight", "audio_filepath": "e.wav", "context_audio_filepath": "f.wav"}
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    dataset_name = write_ci_longform_subset(
+        str(src), str(tmp_path / "long_out.json"), str(tmp_path / "long_eval.json")
+    )
+    assert dataset_name == "an4_val_ci_longform_ci"
+    record = json.loads((tmp_path / "long_out.json").read_text(encoding="utf-8"))
+    assert record["audio_filepath"] == "b.wav"
+    assert record["text"] == record["normalized_text"]
+    assert record["text"].endswith("BCE.")
+    evalset = json.loads((tmp_path / "long_eval.json").read_text(encoding="utf-8"))
+    assert evalset[dataset_name]["manifest_path"].endswith("long_out.json")
+
+    slice_name = write_ci_slice_subset(
+        str(src),
+        str(tmp_path / "slice_out.json"),
+        str(tmp_path / "slice_eval.json"),
+        start=1,
+        count=2,
+        dataset_name="custom_slice",
+        tokenizer_names=["nemotron_nano_30b"],
+    )
+    assert slice_name == "custom_slice"
+    sliced_rows = [
+        json.loads(line) for line in (tmp_path / "slice_out.json").read_text(encoding="utf-8").splitlines() if line
+    ]
+    assert [row["audio_filepath"] for row in sliced_rows] == ["b.wav", "e.wav"]
+    slice_eval = json.loads((tmp_path / "slice_eval.json").read_text(encoding="utf-8"))
+    assert slice_eval["custom_slice"]["tokenizer_names"] == ["nemotron_nano_30b"]
+
+
+@pytest.mark.unit
+def test_disable_alternate_sv_is_opt_in():
+    from examples.tts.magpietts_inference import create_argument_parser
+
+    parser = create_argument_parser()
+    base = [
+        "--datasets_json_path",
+        "x.json",
+        "--out_dir",
+        "out",
+        "--nemo_files",
+        "a.nemo",
+        "--codecmodel_path",
+        "codec.nemo",
+    ]
+    assert parser.parse_args(base).disable_alternate_sv is False
+    assert parser.parse_args(base + ["--disable_alternate_sv"]).disable_alternate_sv is True
+
+
+@pytest.mark.unit
+def test_evaluation_config_keeps_loaded_codec_and_alternate_sv_default():
+    sentinel = object()
+    config = EvaluationConfig(codec_model=sentinel, with_fcd=True, codec_model_path="codec.nemo")
+    assert config.with_alternate_sv is True
+    assert config.codec_model is sentinel
+    assert EvaluationConfig().codec_model is None
+    assert EvaluationConfig().with_alternate_sv is True
+
+
+@pytest.mark.unit
+def test_compute_global_metrics_forwards_loaded_codec_and_keeps_legacy_signature(monkeypatch):
+    from nemo.collections.tts.modules.magpietts_inference.evaluate_generated_audio import compute_global_metrics
+
+    calls = []
+
+    def legacy_four_arg_fcd(gt_audio_paths, predicted_codes_paths, codec_model_path, device="cuda"):
+        calls.append(("legacy", codec_model_path, device))
+        return 0.5
+
+    sample_row = {
+        "pred_text": "hello",
+        "gt_text": "hello",
+        "gt_audio_text": "hello",
+        "cer": 0.0,
+        "wer": 0.0,
+        "pred_gt_ssim": 0.9,
+        "pred_context_ssim": 0.8,
+        "gt_context_ssim": 0.85,
+        "pred_gt_ssim_alternate": float("nan"),
+        "pred_context_ssim_alternate": float("nan"),
+        "gt_context_ssim_alternate": float("nan"),
+        "utmosv2": float("nan"),
+        "total_gen_audio_seconds": 1.0,
+    }
+
+    monkeypatch.setattr(f"{EVALUATE_MODULE}.compute_fcd", legacy_four_arg_fcd)
+    metrics = compute_global_metrics(
+        [sample_row],
+        gt_audio_paths=["a.wav"],
+        predicted_codes_paths=["a.pt"],
+        codec_model_path="codec.nemo",
+        device="cpu",
+    )
+    assert metrics["frechet_codec_distance"] == 0.5
+    assert calls == [("legacy", "codec.nemo", "cpu")]
+
+    sentinel_codec = object()
+
+    def codec_aware_fcd(gt_audio_paths, predicted_codes_paths, codec_model_path, device="cuda", codec_model=None):
+        calls.append(("reused", codec_model))
+        return 0.25
+
+    monkeypatch.setattr(f"{EVALUATE_MODULE}.compute_fcd", codec_aware_fcd)
+    metrics = compute_global_metrics(
+        [sample_row],
+        gt_audio_paths=["a.wav"],
+        predicted_codes_paths=["a.pt"],
+        codec_model_path="codec.nemo",
+        device="cpu",
+        codec_model=sentinel_codec,
+    )
+    assert metrics["frechet_codec_distance"] == 0.25
+    assert calls[-1] == ("reused", sentinel_codec)

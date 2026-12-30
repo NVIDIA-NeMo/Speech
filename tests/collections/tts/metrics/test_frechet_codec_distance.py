@@ -114,3 +114,66 @@ def _write_short_clip(source: Path, dest: Path, duration_sec: float = 1.0) -> Pa
     samples, sr = sf.read(source, stop=int(duration_sec * sr))
     sf.write(dest, samples, sr)
     return dest
+
+
+@pytest.mark.unit
+def test_frechet_codec_distance_reuses_external_and_cached_codec(monkeypatch, tmp_path):
+    """External or cached codecs are reused without reparenting or calling restore_from again."""
+    from types import SimpleNamespace
+
+    from nemo.collections.tts.metrics.frechet_codec_distance import (
+        AudioCodecModel,
+        release_loaded_codecs,
+        remember_loaded_codec,
+    )
+
+    class _StubCodec(torch.nn.Module):
+        def __init__(self, num_codebooks=4, codebook_dim=8):
+            super().__init__()
+            self.num_codebooks = num_codebooks
+            self.codebook_size = 16
+            self.sample_rate = 16000
+            self.vector_quantizer = SimpleNamespace(codebook_dim=codebook_dim)
+            self.proj = torch.nn.Embedding(self.codebook_size, codebook_dim)
+
+        @property
+        def device(self):
+            return self.proj.weight.device
+
+        def dequantize(self, tokens, tokens_len):
+            # tokens: (B, C, T) -> embeddings: (B, D, T)
+            emb = self.proj(tokens).mean(dim=1)  # (B, T, D)
+            return emb.permute(0, 2, 1)
+
+    owner = torch.nn.Module()
+    stub = _StubCodec()
+    owner.add_module("_codec_model", stub)
+
+    # 1. Explicit external codec is reused without reparenting it out of `owner`.
+    metric = FrechetCodecDistance(codec=stub)
+    assert metric.codec is stub
+    assert "codec" not in metric._modules
+    assert "codec" not in metric.inception._modules
+    assert owner._codec_model is stub
+
+    codes = torch.randint(0, stub.codebook_size, (2, stub.num_codebooks, 12))
+    codes_len = torch.tensor([12, 10], dtype=torch.long)
+    metric.update(codes, codes_len, is_real=True)
+    metric.update(codes, codes_len, is_real=False)
+    fcd = metric.compute()
+    assert fcd.item() < 1e-3
+
+    # 2. Remembered codec path is reused without invoking AudioCodecModel.restore_from.
+    codec_path = str(tmp_path / "dummy_codec.nemo")
+    monkeypatch.setattr(
+        AudioCodecModel,
+        "restore_from",
+        staticmethod(lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("should not restore"))),
+    )
+    try:
+        remember_loaded_codec(codec_path, stub)
+        cached_metric = FrechetCodecDistance(codec_name=codec_path)
+        assert cached_metric.codec is stub
+        assert "codec" not in cached_metric._modules
+    finally:
+        release_loaded_codecs()

@@ -22,6 +22,7 @@ import re
 import tempfile
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 from typing import Optional, Union
@@ -51,6 +52,7 @@ from nemo.collections.tts.parts.utils.tts_dataset_utils import (
     TextProcessor,
     WhisperTranscriber,
     get_text_processor,
+    skip_slow_weight_init,
 )
 from nemo.utils import logging
 
@@ -365,6 +367,7 @@ def load_evaluation_models(
     device="cuda",
     with_prosody_metrics=False,
     prosody_model_size="small",
+    with_alternate_sv=True,
 ):
     """Load the ASR and speaker-verification models used for evaluation.
 
@@ -378,6 +381,8 @@ def load_evaluation_models(
         with_prosody_metrics: Whether to compute ESIM/EMS plus pitch,
             intensity, and speech-rate distance metrics.
         prosody_model_size: Size of the emotion encoder. Supported values are ``"small"`` or ``"large"``.
+        with_alternate_sv: Whether to load ``titanet_small`` for the alternate SSIM metrics. The primary
+            speaker model (and the SSIM reported against ``--ssim_target``) is unchanged when this is ``False``.
 
     Returns:
         Dictionary containing:
@@ -390,7 +395,7 @@ def load_evaluation_models(
             ``sv_model_type="wavlm"``; otherwise ``None``.
             - ``sv_model``: Primary speaker-verification model.
             - ``sv_model_alternate``: Alternate ``titanet_small``
-            speaker-verification model.
+            speaker-verification model, or ``None`` when ``with_alternate_sv=False``.
             - ``emotion_model``: Emotion encoder when ``with_prosody_metrics=True``;
             otherwise ``None``. It is also ``None`` if loading fails.
 
@@ -421,16 +426,23 @@ def load_evaluation_models(
         models['feature_extractor'] = Wav2Vec2FeatureExtractor.from_pretrained('microsoft/wavlm-base-plus-sv')
         models['sv_model'] = WavLMForXVector.from_pretrained('microsoft/wavlm-base-plus-sv').to(device).eval()
     else:
-        models['sv_model'] = (
-            nemo_asr.models.EncDecSpeakerLabelModel.from_pretrained(model_name='titanet_large').to(device).eval()
-        )
+        with skip_slow_weight_init():
+            models['sv_model'] = nemo_asr.models.EncDecSpeakerLabelModel.from_pretrained(model_name='titanet_large')
+        models['sv_model'] = models['sv_model'].to(device).eval()
 
-    logging.info("Loading `titanet_small` model...")
-    with logging.temp_verbosity(logging.ERROR):
-        models['sv_model_alternate'] = nemo_asr.models.EncDecSpeakerLabelModel.from_pretrained(
-            model_name='titanet_small'
+    if with_alternate_sv:
+        logging.info("Loading `titanet_small` model...")
+        with logging.temp_verbosity(logging.ERROR):
+            with skip_slow_weight_init():
+                models['sv_model_alternate'] = nemo_asr.models.EncDecSpeakerLabelModel.from_pretrained(
+                    model_name='titanet_small'
+                )
+        models['sv_model_alternate'] = models['sv_model_alternate'].to(device).eval()
+    else:
+        logging.info(
+            "Skipping alternate `titanet_small` speaker model. Primary speaker-verification SSIM is unchanged."
         )
-    models['sv_model_alternate'] = models['sv_model_alternate'].to(device).eval()
+        models['sv_model_alternate'] = None
 
     if with_prosody_metrics:
         logging.info("Loading emotion encoder for ESIM/EMS prosody metrics...")
@@ -528,6 +540,7 @@ def evaluate_dir(
     eou_batch_size=32,
     device="cuda",
     eou_model_name=None,
+    with_alternate_sv=True,
 ):
     """Compute per-file evaluation metrics for a directory of generated audio.
 
@@ -555,58 +568,81 @@ def evaluate_dir(
     gt_audio_paths = [_resolve_path(audio_dir, r.get('audio_filepath')) for r in records]
     context_audio_paths = [_resolve_path(audio_dir, r.get('context_audio_filepath')) for r in records]
 
-    # 2. Load models
-    models = load_evaluation_models(
-        sv_model_type=sv_model_type,
-        asr_model_name=asr_model_name,
-        asr_model_type=asr_model_type,
-        device=device,
-        with_prosody_metrics=with_prosody_metrics,
-        prosody_model_size=prosody_model_size,
-    )
+    # Overlap cold English Pynini ClassifyFst compilation on CPU with ASR/SV/EoU model loading and transcription.
+    normalized_language = (language or "").replace("_", "-").lower().split("-")[0]
+    text_processor_executor = None
+    text_processor_future = None
+    if normalized_language == "en":
+        text_processor_executor = ThreadPoolExecutor(max_workers=1)
+        text_processor_future = text_processor_executor.submit(get_text_processor, language)
 
-    asr_model = models['asr_model']
-    feature_extractor = models['feature_extractor']
-    speaker_verification_model = models['sv_model']
-    speaker_verification_model_alternate = models['sv_model_alternate']
-    emotion_model = models['emotion_model']
+    try:
+        # 2. Load models
+        models = load_evaluation_models(
+            sv_model_type=sv_model_type,
+            asr_model_name=asr_model_name,
+            asr_model_type=asr_model_type,
+            device=device,
+            with_prosody_metrics=with_prosody_metrics,
+            prosody_model_size=prosody_model_size,
+            with_alternate_sv=with_alternate_sv,
+        )
 
-    # 3. EoU classifier (support for English only)
-    if language == "en":
-        eou_kwargs = {"device": device}
-        if eou_model_name is not None:
-            eou_kwargs["model_name"] = eou_model_name
-        eou_classifier = EoUClassifier(**eou_kwargs)
-    else:
-        eou_classifier = None
+        asr_model = models['asr_model']
+        feature_extractor = models['feature_extractor']
+        speaker_verification_model = models['sv_model']
+        speaker_verification_model_alternate = models['sv_model_alternate']
+        emotion_model = models['emotion_model']
 
-    # 4. Compute UTMOSv2 scores
-    utmosv2_scores = None
-    if with_utmosv2:
-        if not UTMOSV2_AVAILABLE:
-            logging.warning(
-                "UTMOSv2 was requested (with_utmosv2=True) but the UTMOSv2 library is not available. "
-                "UTMOSv2 scores will be set to NaN for all files."
+        # 3. EoU classifier (support for English only)
+        if language == "en":
+            eou_kwargs = {"device": device}
+            if eou_model_name is not None:
+                eou_kwargs["model_name"] = eou_model_name
+            eou_classifier = EoUClassifier(**eou_kwargs)
+        else:
+            eou_classifier = None
+
+        # 4. Compute UTMOSv2 scores
+        utmosv2_scores = None
+        if with_utmosv2:
+            if not UTMOSV2_AVAILABLE:
+                logging.warning(
+                    "UTMOSv2 was requested (with_utmosv2=True) but the UTMOSv2 library is not available. "
+                    "UTMOSv2 scores will be set to NaN for all files."
+                )
+            utmosv2_scores = compute_utmosv2_scores(generated_audio_dir, device)
+
+        # 5. ASR transcription in batches
+        logging.info(f"Doing batched ASR transcription with batch size {asr_batch_size}...")
+
+        # Transcribe predicted and ground truth audios before waiting on text_processor.
+        pred_texts = asr_model.transcribe(audio_paths=audio_file_lists, language=language, batch_size=asr_batch_size)
+        if len(gt_audio_paths) > 0:
+            gt_audio_texts = asr_model.transcribe(
+                audio_paths=gt_audio_paths, language=language, batch_size=asr_batch_size
             )
-        utmosv2_scores = compute_utmosv2_scores(generated_audio_dir, device)
+        else:
+            gt_audio_texts = [None] * len(records)
 
-    # 5. ASR transcription in batches
-    logging.info(f"Doing batched ASR transcription with batch size {asr_batch_size}...")
+        text_processor = (
+            text_processor_future.result() if text_processor_future is not None else get_text_processor(language)
+        )
+    except Exception:
+        if text_processor_executor is not None:
+            text_processor_executor.shutdown(wait=False)
+        raise
+    else:
+        if text_processor_executor is not None:
+            text_processor_executor.shutdown(wait=True)
 
-    # Transcribe predicted audios
-    text_processor = get_text_processor(language)
-    pred_texts = asr_model.transcribe(audio_paths=audio_file_lists, language=language, batch_size=asr_batch_size)
     if strip_text_annotations_for_metrics:
         pred_texts = [strip_text_annotations_from_text(text) for text in pred_texts]
     pred_texts = [text_processor.process_text_for_wer(text) for text in pred_texts]
-    # Transcribe ground truth audios
     if len(gt_audio_paths) > 0:
-        gt_audio_texts = asr_model.transcribe(audio_paths=gt_audio_paths, language=language, batch_size=asr_batch_size)
         if strip_text_annotations_for_metrics:
             gt_audio_texts = [strip_text_annotations_from_text(text) for text in gt_audio_texts]
         gt_audio_texts = [text_processor.process_text_for_wer(text) for text in gt_audio_texts]
-    else:
-        gt_audio_texts = [None] * len(records)
 
     # 6. Pre-compute ground-truth texts for all records
     record_texts, gt_texts_processed, stripped_spans = build_metric_reference_texts(
@@ -721,15 +757,19 @@ def evaluate_dir(
                 ).item()
 
                 # Ground truth vs. predicted (alternate model)
-                gt_speaker_embedding_alternate = extract_embedding_fn_alternate(audio_path=gt_audio_filepath)
-                pred_speaker_embedding_alternate = extract_embedding_fn_alternate(audio_path=pred_audio_filepath)
-                pred_gt_ssim_alternate = torch.nn.functional.cosine_similarity(
-                    gt_speaker_embedding_alternate, pred_speaker_embedding_alternate, dim=0
-                ).item()
+                if speaker_verification_model_alternate is not None:
+                    gt_speaker_embedding_alternate = extract_embedding_fn_alternate(audio_path=gt_audio_filepath)
+                    pred_speaker_embedding_alternate = extract_embedding_fn_alternate(audio_path=pred_audio_filepath)
+                    pred_gt_ssim_alternate = torch.nn.functional.cosine_similarity(
+                        gt_speaker_embedding_alternate, pred_speaker_embedding_alternate, dim=0
+                    ).item()
 
             if context_audio_filepath is not None:
                 context_speaker_embedding = extract_embedding_fn(audio_path=context_audio_filepath)
-                context_speaker_embedding_alternate = extract_embedding_fn_alternate(audio_path=context_audio_filepath)
+                if speaker_verification_model_alternate is not None:
+                    context_speaker_embedding_alternate = extract_embedding_fn_alternate(
+                        audio_path=context_audio_filepath
+                    )
 
                 # Predicted vs. context
                 pred_context_ssim = torch.nn.functional.cosine_similarity(
@@ -742,14 +782,15 @@ def evaluate_dir(
                     ).item()
 
                 # Predicted vs. context (alternate model)
-                pred_context_ssim_alternate = torch.nn.functional.cosine_similarity(
-                    pred_speaker_embedding_alternate, context_speaker_embedding_alternate, dim=0
-                ).item()
-                # Ground truth vs. context (alternate model)
-                if gt_audio_filepath is not None:
-                    gt_context_ssim_alternate = torch.nn.functional.cosine_similarity(
-                        gt_speaker_embedding_alternate, context_speaker_embedding_alternate, dim=0
+                if speaker_verification_model_alternate is not None:
+                    pred_context_ssim_alternate = torch.nn.functional.cosine_similarity(
+                        pred_speaker_embedding_alternate, context_speaker_embedding_alternate, dim=0
                     ).item()
+                    # Ground truth vs. context (alternate model)
+                    if gt_audio_filepath is not None:
+                        gt_context_ssim_alternate = torch.nn.functional.cosine_similarity(
+                            gt_speaker_embedding_alternate, context_speaker_embedding_alternate, dim=0
+                        ).item()
             file_duration = get_wav_file_duration(pred_audio_filepath)
             total_generated_audio_seconds += file_duration
 
@@ -829,6 +870,8 @@ def evaluate(
     eou_batch_size=32,
     device="cuda",
     eou_model_name=None,
+    with_alternate_sv=True,
+    codec_model=None,
 ):
     """Evaluate generated audio, computing both per-file and global metrics.
 
@@ -868,6 +911,7 @@ def evaluate(
         eou_batch_size=eou_batch_size,
         device=device,
         eou_model_name=eou_model_name,
+        with_alternate_sv=with_alternate_sv,
     )
 
     gt_audio_paths = None
@@ -881,6 +925,7 @@ def evaluate(
         gt_audio_paths=gt_audio_paths,
         predicted_codes_paths=predicted_codes_paths,
         codec_model_path=codec_model_path,
+        codec_model=codec_model,
         device=device,
     )
 
@@ -922,10 +967,12 @@ def evaluate_with_config(manifest_path, audio_dir, generated_audio_dir, config: 
         eou_model_name=config.eou_model_name,
         asr_batch_size=config.asr_batch_size,
         eou_batch_size=config.eou_batch_size,
+        with_alternate_sv=config.with_alternate_sv,
+        codec_model=config.codec_model,
     )
 
 
-def compute_fcd(gt_audio_paths, predicted_codes_paths, codec_model_path, device="cuda"):
+def compute_fcd(gt_audio_paths, predicted_codes_paths, codec_model_path, device="cuda", codec_model=None):
     """Compute Frechet Codec Distance from ground-truth audio paths and predicted codec codes paths.
 
     Args:
@@ -933,11 +980,15 @@ def compute_fcd(gt_audio_paths, predicted_codes_paths, codec_model_path, device=
         predicted_codes_paths: List of paths to predicted codec codes (.pt) files.
         codec_model_path: Path or name of the codec model for FCD computation.
         device: Device to use for computation.
+        codec_model: Optional already-loaded codec model to reuse instead of restoring ``codec_model_path``.
 
     Returns:
         FCD score (float).
     """
-    fcd_metric = FrechetCodecDistance(codec_name=codec_model_path).to(device)
+    if codec_model is not None:
+        fcd_metric = FrechetCodecDistance(codec=codec_model).to(device)
+    else:
+        fcd_metric = FrechetCodecDistance(codec_name=codec_model_path).to(device)
     for gt_path, codes_path in zip(gt_audio_paths, predicted_codes_paths):
         fcd_metric.update_from_audio_file(gt_path, True)
         predicted_codes = torch.load(codes_path).unsqueeze(0).to(device)  # B, C, T
@@ -966,6 +1017,7 @@ def compute_global_metrics(
     predicted_codes_paths=None,
     codec_model_path=None,
     device="cuda",
+    codec_model=None,
 ):
     """Aggregate metrics from per-file results.
 
@@ -976,6 +1028,8 @@ def compute_global_metrics(
         gt_audio_paths: Optional list of ground-truth audio paths for FCD computation.
         predicted_codes_paths: Optional list of predicted codec codes paths for FCD computation.
         codec_model_path: Optional codec model path/name for FCD computation.
+        device: Device to use for FCD computation.
+        codec_model: Optional already-loaded codec. When set, FCD does not restore ``codec_model_path`` again.
 
     Returns:
         dict of global metrics (same keys as evaluate() avg_metrics).
@@ -1063,8 +1117,14 @@ def compute_global_metrics(
 
     # FCD: compute only if all required paths are provided
     if gt_audio_paths and predicted_codes_paths and codec_model_path:
+        fcd_kwargs = {"device": device}
+        if codec_model is not None:
+            fcd_kwargs["codec_model"] = codec_model
         avg_metrics['frechet_codec_distance'] = compute_fcd(
-            gt_audio_paths, predicted_codes_paths, codec_model_path, device=device
+            gt_audio_paths,
+            predicted_codes_paths,
+            codec_model_path,
+            **fcd_kwargs,
         )
     else:
         avg_metrics['frechet_codec_distance'] = float('nan')

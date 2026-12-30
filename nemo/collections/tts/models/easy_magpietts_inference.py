@@ -248,6 +248,8 @@ class EasyMagpieTTSInferenceModel(ModelPT):
         codec_model_cfg = AudioCodecModel.restore_from(codec_model_path, return_config=True)
         if "use_scl_loss" in codec_model_cfg:
             codec_model_cfg.use_scl_loss = False
+        if "discriminator" in codec_model_cfg:
+            codec_model_cfg.discriminator = None
         codec_model = AudioCodecModel.restore_from(
             codec_model_path, strict=False, override_config_path=codec_model_cfg
         )

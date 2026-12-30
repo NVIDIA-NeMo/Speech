@@ -13,7 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Tuple
+import os
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 import torch
@@ -26,6 +27,27 @@ from nemo.collections.tts.models import AudioCodecModel
 from nemo.utils import logging
 
 
+# Codecs already restored for inference, keyed by absolute .nemo path. Evaluation reuses them instead of
+# restoring the same checkpoint a second time. Values are not registered into another module tree.
+_LOADED_CODECS: Dict[str, AudioCodecModel] = {}
+
+
+def remember_loaded_codec(codec_path: Optional[str], codec: Optional[AudioCodecModel]) -> None:
+    """Remember a codec that inference already restored, so Frechet Codec Distance can reuse it."""
+    if not codec_path or codec is None:
+        return
+    _LOADED_CODECS[os.path.abspath(os.path.expanduser(codec_path))] = codec
+
+
+def release_loaded_codecs() -> None:
+    """Drop codecs remembered for Frechet Codec Distance so a later load can use the GPU."""
+    _LOADED_CODECS.clear()
+
+
+def _cached_codec(codec_path: str) -> Optional[AudioCodecModel]:
+    return _LOADED_CODECS.get(os.path.abspath(os.path.expanduser(codec_path)))
+
+
 class CodecEmbedder(nn.Module):
     """
     Converts codec codes to dequantized codec embeddings.
@@ -33,9 +55,13 @@ class CodecEmbedder(nn.Module):
     provided to `torchmetrics.image.fid`.
     """
 
-    def __init__(self, codec: AudioCodecModel):
+    def __init__(self, codec: AudioCodecModel, owns_codec: bool = True):
         super().__init__()
-        self.codec = codec
+        if owns_codec:
+            self.codec = codec
+        else:
+            # Do not reparent a codec that still belongs to the inference model.
+            object.__setattr__(self, "codec", codec)
 
     def forward(self, x: Tensor) -> Tensor:
         """
@@ -52,12 +78,13 @@ class CodecEmbedder(nn.Module):
         # we don't have the per-batch-element lengths at this point due to FID API limitations
 
         # Consturct a length tensor: one batch element, all frames.
-        x_len = torch.tensor(x.shape[0], device=x.device, dtype=torch.long).unsqueeze(0)  # (1, 1)
-        tokens = x.permute(1, 0).unsqueeze(0)  # 1, C, B*T
+        codec_device = self.codec.device
+        x_len = torch.tensor(x.shape[0], device=codec_device, dtype=torch.long).unsqueeze(0)  # (1, 1)
+        tokens = x.permute(1, 0).unsqueeze(0).to(codec_device)  # 1, C, B*T
         embeddings = self.codec.dequantize(tokens=tokens, tokens_len=x_len)  # (B, D, T)
         # we treat each time step as a separate example
         embeddings = rearrange(embeddings, 'B D T -> (B T) D')
-        return embeddings
+        return embeddings.to(x.device)
 
     @property
     def num_features(self) -> int:
@@ -75,7 +102,7 @@ class FrechetCodecDistance(FrechetInceptionDistance):
     embedder as a custom feature extractor.
     """
 
-    def __init__(self, codec_name: str):
+    def __init__(self, codec_name: Optional[str] = None, codec: Optional[AudioCodecModel] = None):
         """
         Initializes the FrechetCodecDistance metric.
 
@@ -84,21 +111,36 @@ class FrechetCodecDistance(FrechetInceptionDistance):
                 Can be a local .nemo file or a HuggingFace or NGC model.
                 If the name ends with ".nemo", it is assumed to be a local .nemo file.
                 Otherwise, it should start with "nvidia/", and is assumed to be a HuggingFace or NGC model.
+                Ignored when ``codec`` is provided. A codec previously registered with
+                ``remember_loaded_codec`` for this path is reused instead of restoring the file again.
+            codec: Already-loaded codec. It is not reparented out of the model that owns it.
         """
-        if codec_name.endswith(".nemo"):
-            # Local .nemo file
-            codec = AudioCodecModel.restore_from(codec_name, strict=False)
-        elif codec_name.startswith("nvidia/"):
-            # Model on HuggingFace or NGC
-            codec = AudioCodecModel.from_pretrained(codec_name)
-        else:
-            raise ValueError(
-                f"Invalid codec name: {codec_name}. Must be a local .nemo file or a HuggingFace or NGC model name starting with 'nvidia/'"
-            )
+        external_codec = codec is not None
+        if codec is None:
+            if not codec_name:
+                raise ValueError("codec_name or codec is required to compute Frechet Codec Distance.")
+            cached = _cached_codec(codec_name)
+            if cached is not None:
+                logging.info("Reusing the audio codec already loaded for inference; not restoring it again for FCD.")
+                codec = cached
+                external_codec = True
+            elif codec_name.endswith(".nemo"):
+                # Local .nemo file
+                codec = AudioCodecModel.restore_from(codec_name, strict=False)
+            elif codec_name.startswith("nvidia/"):
+                # Model on HuggingFace or NGC
+                codec = AudioCodecModel.from_pretrained(codec_name)
+            else:
+                raise ValueError(
+                    f"Invalid codec name: {codec_name}. Must be a local .nemo file or a HuggingFace or NGC model name starting with 'nvidia/'"
+                )
         codec.eval()
-        feature = CodecEmbedder(codec)
+        feature = CodecEmbedder(codec, owns_codec=not external_codec)
         super().__init__(feature=feature)
-        self.codec = codec
+        if external_codec:
+            object.__setattr__(self, "codec", codec)
+        else:
+            self.codec = codec
         self.updated_since_last_reset = False
 
     def _encode_audio_file(self, audio_path: str) -> Tuple[Tensor, Tensor]:

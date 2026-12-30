@@ -330,7 +330,10 @@ def load_magpie_model(config: ModelLoadConfig, device: str = "cuda") -> Tuple[Ma
 
         started = time.perf_counter()
         logging.info("Constructing Magpie model and restoring its codec...")
-        model = MagpieTTSModel(cfg=model_cfg)
+        from nemo.collections.tts.parts.utils.tts_dataset_utils import skip_slow_weight_init
+
+        with skip_slow_weight_init():
+            model = MagpieTTSModel(cfg=model_cfg)
         logging.info(f"Magpie construction and codec restore took {time.perf_counter() - started:.2f}s")
         model.use_kv_cache_for_inference = True
 
@@ -363,7 +366,10 @@ def load_magpie_model(config: ModelLoadConfig, device: str = "cuda") -> Tuple[Ma
                     config.legacy_text_conditioning,
                 )
 
-            model = MagpieTTSModel.restore_from(config.nemo_file, override_config_path=model_cfg)
+            from nemo.collections.tts.parts.utils.tts_dataset_utils import skip_slow_weight_init
+
+            with skip_slow_weight_init():
+                model = MagpieTTSModel.restore_from(config.nemo_file, override_config_path=model_cfg)
             model.use_kv_cache_for_inference = True
             checkpoint_name = os.path.basename(config.nemo_file).replace(".nemo", "")
 
@@ -374,6 +380,7 @@ def load_magpie_model(config: ModelLoadConfig, device: str = "cuda") -> Tuple[Ma
     # Move to device and set to eval mode
     model.to(device)
     model.eval()
+    _remember_inference_codec(config.codecmodel_path, model)
     logging.info("Model loaded and ready for inference.")
 
     return model, checkpoint_name
@@ -422,7 +429,10 @@ def load_easy_magpie_model(config: ModelLoadConfig, device: str = "cuda") -> Tup
             if config.phoneme_tokenizer_path and hasattr(model_cfg, 'phoneme_tokenizer'):
                 model_cfg.phoneme_tokenizer.tokenizer_path = config.phoneme_tokenizer_path
 
-        model = EasyMagpieTTSInferenceModel(cfg=model_cfg)
+        from nemo.collections.tts.parts.utils.tts_dataset_utils import skip_slow_weight_init
+
+        with skip_slow_weight_init():
+            model = EasyMagpieTTSInferenceModel(cfg=model_cfg)
 
         logging.info(f"Loading weights from checkpoint: {config.checkpoint_file}")
         ckpt = torch.load(config.checkpoint_file)
@@ -450,15 +460,32 @@ def load_easy_magpie_model(config: ModelLoadConfig, device: str = "cuda") -> Tup
                 # Override target so restore_from instantiates the inference class,
                 # not the training subclass stored in the .nemo config.
                 model_cfg.target = 'nemo.collections.tts.models.easy_magpietts_inference.EasyMagpieTTSInferenceModel'
+                # Allocate the HF decoder on the meta device and load the checkpoint into it. Randomly
+                # initializing Qwen/Nemotron weights just to overwrite them dominates EasyMagpie restore.
+                model_cfg.use_meta_init_for_decoder = True
 
-            model = EasyMagpieTTSInferenceModel.restore_from(config.nemo_file, override_config_path=model_cfg)
+            from nemo.collections.tts.parts.utils.tts_dataset_utils import skip_slow_weight_init
+
+            with skip_slow_weight_init():
+                model = EasyMagpieTTSInferenceModel.restore_from(config.nemo_file, override_config_path=model_cfg)
             checkpoint_name = os.path.basename(config.nemo_file).replace(".nemo", "")
 
     model.to(device)
     model.eval().float()
+    _remember_inference_codec(config.codecmodel_path, model)
     logging.info("EasyMagpieTTS model loaded and ready for inference.")
 
     return model, checkpoint_name
+
+
+def _remember_inference_codec(codec_path: Optional[str], model) -> None:
+    """Let Frechet Codec Distance reuse the codec this model just restored."""
+    codec = getattr(model, "_codec_model", None)
+    if codec is None or not codec_path:
+        return
+    from nemo.collections.tts.metrics.frechet_codec_distance import remember_loaded_codec
+
+    remember_loaded_codec(codec_path, codec)
 
 
 def _log_transformer_component(name: str, cfg: DictConfig, use_moe: bool = False) -> dict:
@@ -1336,6 +1363,14 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         default=['cer', 'pred_context_ssim', 'utmosv2'],
     )
     eval_group.add_argument('--disable_fcd', action='store_true')
+    eval_group.add_argument(
+        '--disable_alternate_sv',
+        action='store_true',
+        help=(
+            'Skip the alternate titanet_small speaker model. Primary --sv_model SSIM, including the value '
+            'compared with --ssim_target, is unchanged. Alternate SSIM metrics are reported as NaN.'
+        ),
+    )
     eval_group.add_argument("--asr_batch_size", type=int, default=32)
     eval_group.add_argument("--eou_batch_size", type=int, default=32)
 

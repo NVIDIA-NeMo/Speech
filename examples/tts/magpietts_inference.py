@@ -442,6 +442,7 @@ def main(argv=None):
         with_utmosv2=not args.disable_utmosv2,
         with_fcd=not args.disable_fcd,
         codec_model_path=args.codecmodel_path if not args.disable_fcd else None,
+        with_alternate_sv=not args.disable_alternate_sv,
         with_prosody_metrics=args.with_prosody_metrics,
         prosody_model_size=args.prosody_model_size,
         asr_batch_size=args.asr_batch_size,
@@ -474,6 +475,9 @@ def main(argv=None):
 
             # Load model
             model, checkpoint_name = load_fn(model_config)
+            if getattr(model, "_codec_model", None) is not None:
+                # FCD reuses this module instead of restoring the codec checkpoint again.
+                eval_config.codec_model = model._codec_model
             # Log architecture summary and get MoE info + FLOPs metrics
             moe_info, flops_per_component = log_model_architecture_summary(model)
 
@@ -518,6 +522,9 @@ def main(argv=None):
 
             # Load model
             model, checkpoint_name = load_fn(model_config)
+            if getattr(model, "_codec_model", None) is not None:
+                # FCD reuses this module instead of restoring the codec checkpoint again.
+                eval_config.codec_model = model._codec_model
             # Log architecture summary and get MoE info + FLOPs metrics
             moe_info, flops_per_component = log_model_architecture_summary(model)
 

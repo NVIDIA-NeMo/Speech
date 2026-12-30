@@ -133,7 +133,7 @@ class CTCLoss(nn.CTCLoss, Serialization, Typing):
                 target_lengths,
                 blank=self._blank,
                 zero_infinity=self.zero_infinity,
-                bounded=bounded,
+                check_lengths=not bounded,
             )
         else:
             # a bounded batch without the packed kernel: one loss per utterance from the padded kernel,

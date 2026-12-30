@@ -355,12 +355,17 @@ Enable via the strategy:
 CP.** Each utterance is its own attention segment and the per-utterance
 sequence rounding aligns naturally with CP's ``2*cp_size`` requirement.
 
-For packed Dory models with striped context parallelism support in Automodel,
-set ``model.automodel_kwargs.striped_cp: true`` and ``model.automodel_backend.attn: te``.
-The CP size must divide the query and key/value head counts. Each rank receives
-every ``cp_size``-th token, which spreads a long supervised suffix across ranks.
-Position IDs, shifted targets, and future-token inputs follow the same rows.
-The default partition still assigns two chunks of each document to each rank.
+For decoders that support contiguous packed CP, set
+``model.automodel_kwargs.contiguous_cp: true`` and ``model.automodel_backend.attn: te``.
+Each rank owns one contiguous block of the padded pack. Position IDs, shifted
+targets and future-token inputs follow the same rows. Use TP size 1 and a CP
+size that divides both query and key/value head counts.
+
+Set ``model.cross_entropy_backend: fused_linear`` to balance the main training
+loss across these ranks. A long masked prefix or a supervised suffix can
+otherwise leave one rank with most of the vocabulary projections. Only surplus
+supervised hidden rows move, and their gradients return to the original ranks.
+The default TE partition and eager loss are unchanged.
 
 .. warning::
    **BSHD + CP is not supported.** TE's fused-attention CP path supports

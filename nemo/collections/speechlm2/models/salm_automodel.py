@@ -338,8 +338,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         if use_fused_linear_ce:
             llm_kwargs["output_hidden_states"] = True
             llm_kwargs["compute_logits"] = False
-            if llm_kwargs.get("striped_cp"):
-                # Only the final state needs to return to the loss-owning ranks.
+            if llm_kwargs.get("contiguous_cp"):
                 llm_kwargs["final_hidden_only"] = True
 
         backend = getattr(self.llm, "backend", None)
@@ -514,7 +513,8 @@ class SALMAutomodel(LightningModule, HFHubMixin):
                 embed_tokens=embed_tokens,
                 text_cu_seqlens=batch.get("text_cu_seqlens"),
                 token_alignment=self._packed_token_alignment(),
-                striped_cp=getattr(_unwrap_compiled(self.llm), "striped_cp", False) is True,
+                contiguous_cp=getattr(_unwrap_compiled(self.llm), "contiguous_cp", False) is True,
+                balance_cp_loss=self.training and getattr(self, "_fused_linear_cross_entropy", None) is not None,
             )
             ans["input_embeds"] = _keep_text_embedding_grad(ans["input_embeds"], text_embs)
             if dummy_audio_loss is not None:
@@ -751,10 +751,18 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         mtp_h = forward_outputs.get("mtp_per_depth_h", None)
         shared_lm_weight, mtp_lm_weight = self._materialize_lm_weights(mtp_h is not None, dp_group)
 
+        # Only fused main CE changes ownership. MTP and input statistics stay in decoder order.
+        ce_targets = inputs["target_ids"]
+        ce_frames = num_frames
+        if (plan := inputs.get("cp_loss_plan")) is not None:
+            hidden, ce_targets = plan.distribute(forward_outputs["hidden_states"])
+            forward_outputs = {**forward_outputs, "hidden_states": hidden}
+            ce_frames = (ce_targets != -100).long().sum()
+
         with loss_parallel():
             loss_sum, logits = self._compute_training_cross_entropy_sum(
                 forward_outputs,
-                inputs["target_ids"],
+                ce_targets,
                 dp_group,
                 lm_weight=shared_lm_weight,
             )
@@ -772,7 +780,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         # Display the local per-token CE so logged values stay on the same scale as before
         # this fix. The gradient-carrying ``loss`` above is the globally-normalized quantity.
         with torch.no_grad():
-            loss_display = loss_sum.detach() / num_frames.clamp(min=1)
+            loss_display = loss_sum.detach() / ce_frames.clamp(min=1)
 
         # Multi-Token Prediction auxiliary loss. Compute the aggregate and per-head losses
         # in one pass so WandB can show each MTP depth without repeating the expensive

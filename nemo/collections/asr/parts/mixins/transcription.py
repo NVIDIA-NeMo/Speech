@@ -230,6 +230,8 @@ class TranscriptionMixin(ABC):
         Args:
             audio: (a single or list) of paths to audio files or a np.ndarray audio array.
                 Can also be a dataloader object that provides values that can be consumed by the model.
+                A single path ending in `.json` or `.jsonl` is read as a manifest; relative `audio_filepath`
+                values in it are resolved against the manifest's directory.
                 Recommended length per file is between 5 and 25 seconds.
                 But it is possible to pass a few hours long file if enough GPU memory is available.
             use_lhotse: (bool) If audio is not a dataloder, defines whether to create a lhotse dataloader or a
@@ -624,10 +626,19 @@ class TranscriptionMixin(ABC):
 
         # Check if audio is a list of strings (filepaths or manifests)
         if isinstance(audio[0], str):
-            if len(audio) == 1 and audio[0].endswith('.json') or audio[0].endswith('.jsonl'):
+            if len(audio) == 1 and audio[0].endswith(('.json', '.jsonl')):
+                from nemo.collections.common.parts.preprocessing.manifest import get_full_path
+
                 # Assume it is a path to a manifest file
-                trcfg._internal.manifest_filepath = audio[0]
-                audio = manifest_utils.read_manifest(audio[0])
+                manifest_filepath = audio[0]
+                trcfg._internal.manifest_filepath = manifest_filepath
+                audio = manifest_utils.read_manifest(manifest_filepath)
+                # Resolve relative audio paths against the manifest directory, like the ASR datasets do
+                for entry in audio:
+                    if 'audio_filepath' in entry:
+                        entry['audio_filepath'] = get_full_path(
+                            entry['audio_filepath'], manifest_file=manifest_filepath
+                        )
 
             audio_files = list(audio)
 

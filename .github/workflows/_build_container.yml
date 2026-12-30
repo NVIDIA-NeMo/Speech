@@ -57,16 +57,42 @@ jobs:
       - name: Identify compatible compiled dependencies
         id: uv-compat
         if: steps.uv-version.outputs.version != ''
-        shell: bash
+        shell: python3 {0}
         env:
           UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/uv-plan
         run: |
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import tomllib
+          from pathlib import Path
+
+          recipe = Path("docker/Dockerfile").read_text()
+          python = next(line.split("=")[1] for line in recipe.splitlines() if line.startswith("ENV UV_PYTHON="))
           # An empty environment includes every selected dependency in the installation plan.
-          python_version=$(sed -n 's/^ENV UV_PYTHON=//p' docker/Dockerfile)
-          hash=$(uv sync --frozen --dry-run --quiet --output-format json \
-            --python "$python_version" --python-platform x86_64-unknown-linux-gnu \
-            --extra all --extra cu13 --extra compiled --group test | python3 .github/scripts/uv_cache_key.py)
-          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+          plan = subprocess.check_output([
+              "uv", "sync", "--frozen", "--dry-run", "--quiet", "--output-format", "json",
+              "--python", python, "--python-platform", "x86_64-unknown-linux-gnu",
+              "--extra", "all", "--extra", "cu13", "--extra", "compiled", "--group", "test",
+          ])
+          selected = {p["name"]: p.get("version") for p in json.loads(plan)["sync"]["changes"]}
+          native = {"torch", "triton", "numpy", "setuptools", "packaging", "ninja", "apache-tvm-ffi"}
+          if not selected.get("torch"):
+              raise ValueError("Expected PyTorch in the CUDA 13 installation plan")
+          packages = tomllib.loads(Path("uv.lock").read_text())["package"]
+          dependencies = [
+              (p["name"], p["version"], p["source"])
+              for p in packages
+              if (p["name"] in native or p["name"].startswith(("cuda-", "nvidia-")))
+              and p["name"] in selected
+              and selected[p["name"]] in (None, p["version"])
+          ]
+          settings = tomllib.loads(Path("pyproject.toml").read_text())["tool"]["uv"]
+          variables = {k: v for k, v in settings.items() if "build" in k}
+          inputs = json.dumps([recipe, dependencies, variables], sort_keys=True)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"hash={hashlib.sha256(inputs.encode()).hexdigest()}", file=output)
 
       - name: Get last merged PR
         id: cache_from
@@ -127,13 +153,13 @@ jobs:
         run: |
           set -eo pipefail
           base=$(sed -n 's/^ARG BASE_IMAGE=//p' docker/Dockerfile)
-          if ! digest=$(docker buildx imagetools inspect "$base" --format '{{json .Manifest}}' | jq -er '.digest'); then
-            echo "::error::The cache trial requires a pinned CUDA base."
-            exit 1
+          if ! digest=$(docker buildx imagetools inspect "$base" --format '{{json .Manifest}}' | jq -er '.digest') ||
+              [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::warning::Cannot pin the CUDA base. Building without shared uv cache."
+            exit 0
           fi
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "base=$base@$digest" >> "$GITHUB_OUTPUT"
-          echo "prefix=uv-trial-16990-linux-amd64-${digest#sha256:}-$COMPAT-" >> "$GITHUB_OUTPUT"
+          echo "prefix=uv-compiled-v1-linux-amd64-${digest#sha256:}-$COMPAT-" >> "$GITHUB_OUTPUT"
 
       - name: Restore compiled wheels
         id: restore
@@ -161,7 +187,7 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           WARM_UV: >-
             ${{ github.repository == 'NVIDIA-NeMo/Speech' && github.event_name == 'push' &&
-                github.ref == 'refs/heads/pull-request/16990' && steps.uv.outputs.prefix != '' && steps.restore.outputs.cache-primary-key != '' &&
+                github.ref == 'refs/heads/main' && steps.uv.outputs.prefix != '' && steps.restore.outputs.cache-primary-key != '' &&
                 steps.restore.outputs.cache-hit != 'true' }}
           MERGED_CACHES: ${{ needs.pre-flight.outputs.cache-from }}
         run: |

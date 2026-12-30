@@ -14,10 +14,16 @@ on:
         default: 'false'
         type: string
 
+permissions:
+  contents: read
+
 jobs:
   linting:
     name: "Domain: ${{ matrix.domain }}"
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     strategy:
       fail-fast: false
       matrix:
@@ -29,6 +35,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Get PR info
         id: get-pr-info
@@ -130,6 +137,7 @@ jobs:
         env:
           PYLINT: ${{ steps.pylint.outputs.exit-code == 0 }}
           FLAKE8: ${{ steps.flake8.outputs.exit-code == 0 }}
+          FILTER: ${{ steps.filter.outputs.main }}
         run: |
 
           if [[ "$PYLINT" != "true" ]]; then
@@ -152,7 +160,7 @@ jobs:
             echo "The following directories got scanned:" | tee -a $GITHUB_STEP_SUMMARY
 
             echo '```' | tee -a $GITHUB_STEP_SUMMARY
-            echo ${{ steps.filter.outputs.main }} | tee -a $GITHUB_STEP_SUMMARY
+            echo "$FILTER" | tee -a $GITHUB_STEP_SUMMARY
             echo '```' | tee -a $GITHUB_STEP_SUMMARY
 
             exit 1
@@ -162,6 +170,7 @@ jobs:
     needs: linting
     runs-on: ubuntu-latest
     if: always()
+    permissions: {}
     steps:
       - name: Main
         env:

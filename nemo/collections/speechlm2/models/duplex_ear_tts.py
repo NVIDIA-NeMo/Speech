@@ -41,6 +41,7 @@ from nemo.collections.common.tokenizers import AutoTokenizer
 from nemo.collections.speechlm2.data.utils import get_pad_id
 from nemo.collections.speechlm2.modules.ear_tts_model import RVQEARTTSModel
 from nemo.collections.speechlm2.modules.ear_tts_vae_codec import RVQVAEModel
+from nemo.collections.speechlm2.one_logger import SpeechToSpeechThroughputPolicy
 from nemo.collections.speechlm2.parts.hf_hub import HFHubMixin
 from nemo.collections.speechlm2.parts.metrics.asr_bleu import ASRBLEU
 from nemo.collections.speechlm2.parts.metrics.asr_cer_wer import Intelligibility
@@ -57,9 +58,13 @@ from nemo.collections.speechlm2.parts.pretrained import (
     load_pretrained_hf,
     set_model_dict_for_partial_init,
 )
+from nemo.lightning.callback_group import with_model_init_callbacks
+from nemo.lightning.speech_throughput import register_throughput_policy
 from nemo.utils import logging
 
 
+@register_throughput_policy(SpeechToSpeechThroughputPolicy)
+@with_model_init_callbacks
 class DuplexEARTTS(LightningModule, HFHubMixin):
     def __init__(self, cfg: dict) -> None:
         assert isinstance(cfg, dict), (
@@ -113,9 +118,14 @@ class DuplexEARTTS(LightningModule, HFHubMixin):
         # compute samples per frame
         self.source_samples_per_frame = int(self.source_sample_rate * cfg.data.frame_length)
 
-        # get codec silence tokens
-        codec_silence_tokens = self.get_codec_silence_frame()
-        self.register_buffer("codec_silence_tokens", codec_silence_tokens)
+        # Placeholder (-1) until loaded from a checkpoint or computed on first use by get_codec_silence_tokens(),
+        # which avoids running the codec on CPU at construction time.
+        self.register_buffer(
+            "codec_silence_tokens",
+            torch.full((self.audio_codec.config.num_quantizers,), -1, dtype=torch.long, device=self.device),
+        )
+        self._codec_silence_tokens_checked = False
+        self.register_load_state_dict_post_hook(_reset_codec_silence_tokens_check)
 
         # cached for quicker audio decoding
         self.register_buffer(
@@ -126,6 +136,15 @@ class DuplexEARTTS(LightningModule, HFHubMixin):
         self._use_fsdp = False
         self._use_tp = False
         self.audio_prompt_latents = nn.ParameterDict()
+
+    def get_codec_silence_tokens(self) -> torch.Tensor:
+        """Returns the codec silence tokens, computing them on first use if no checkpoint provided them."""
+        if not self._codec_silence_tokens_checked:
+            if (self.codec_silence_tokens < 0).any():
+                with torch.no_grad():
+                    self.codec_silence_tokens.copy_(self.get_codec_silence_frame())
+            self._codec_silence_tokens_checked = True
+        return self.codec_silence_tokens
 
     def get_codec_silence_frame_last_one(self):
         audio = torch.zeros(1, 10 * self.target_sample_rate).float().to(self.device)
@@ -670,7 +689,7 @@ class DuplexEARTTS(LightningModule, HFHubMixin):
 
         # decode audio
         tf_audio_codes_pred = replace_control_speech_codes(
-            tf_audio_codes_pred, self._control_codes, self.codec_silence_tokens
+            tf_audio_codes_pred, self._control_codes, self.get_codec_silence_tokens()
         )
         with ensures_target_precision(self.audio_codec_run_dtype), torch.no_grad():
             audio_pred, audio_len = self.audio_codec.decode(tf_audio_codes_pred, inputs["output_lens"])
@@ -740,10 +759,17 @@ class DuplexEARTTS(LightningModule, HFHubMixin):
             ]
         )
 
+        prompt_lens = torch.as_tensor(dataset_batch["prompt_lens"], dtype=torch.long, device=self.device)
+        # each row's codec frames after its prompt: the speech delay and the codec frame rounding
+        # are in output_lens, not in target_token_lens
+        next_subword_lens = (inputs["output_lens"].to(self.device) - prompt_lens).clamp(
+            min=0, max=next_subword_ids.size(-1)
+        )
         results["audio"], results["audio_len"] = self.offline_inference(
             next_subword_ids=next_subword_ids,
             task=dataset_batch["task"][0],
             init_inputs=init_inputs,
+            next_subword_lens=next_subword_lens,
         )
 
         # remove prompt padding from the user audio as autoregressive inference does not return the prompt
@@ -757,14 +783,7 @@ class DuplexEARTTS(LightningModule, HFHubMixin):
         target_audio_no_prompt = dataset_batch["target_audio"][
             :, -int(next_subword_ids.size(-1) * self.target_samples_per_frame) :
         ]
-        target_audio_no_prompt_lens = dataset_batch["target_audio_lens"] - (
-            torch.tensor(
-                dataset_batch["prompt_lens"],
-                dtype=torch.long,
-                device=dataset_batch["target_audio_lens"].device,
-            )
-            * self.target_samples_per_frame
-        )
+        target_audio_no_prompt_lens = dataset_batch["target_audio_lens"] - prompt_lens * self.target_samples_per_frame
 
         with fp32_precision():  # resample is fragile to bfloat16 default dtype
             metric_audio_pred = results["audio"]
@@ -1194,7 +1213,7 @@ class DuplexEARTTS(LightningModule, HFHubMixin):
 
         # force silence as next token
         if self.cfg.get('inference_force_speech_silence_on_eos', True):
-            silence_codes = self.codec_silence_tokens.view(1, 1, -1).expand(prev_audio_tokens.shape)
+            silence_codes = self.get_codec_silence_tokens().view(1, 1, -1).expand(prev_audio_tokens.shape)
             prev_audio_tokens = torch.where(
                 current_subword_id.unsqueeze(-1) == self.text_eos_id,
                 silence_codes,  # silence
@@ -1237,7 +1256,7 @@ class DuplexEARTTS(LightningModule, HFHubMixin):
                 gen_audio_codes_history = gen_audio_codes_history[:, -number_prev_tokens:]
 
             gen_audio_codes_history = replace_control_speech_codes(
-                gen_audio_codes_history, self._control_codes, self.codec_silence_tokens
+                gen_audio_codes_history, self._control_codes, self.get_codec_silence_tokens()
             )
             gen_audio_codes_lens = torch.tensor(
                 [gen_audio_codes_history.size(1)] * gen_audio_codes_history.size(0), device=self.device
@@ -1258,6 +1277,8 @@ class DuplexEARTTS(LightningModule, HFHubMixin):
         guidance_enabled: bool = True,
         generation_config: dict = None,
         incremental_audio_decoding: bool = False,
+        *,
+        next_subword_lens: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """
         Runs offline autoregressive inference for the Duplex EAR-TTS speech decoder.
@@ -1304,6 +1325,11 @@ class DuplexEARTTS(LightningModule, HFHubMixin):
                 autoregressive generation.
                 If False, waveform decoding occurs only after all audio tokens are produced.
 
+            next_subword_lens (torch.Tensor, optional):
+                Number of valid tokens of each row of ``next_subword_ids``, shape (B,).
+                The returned ``audio_len`` covers that many frames per row.
+                ``None`` means every row is as long as ``next_subword_ids``.
+
         Returns:
             dict[str, torch.Tensor]:
                 Contains:
@@ -1336,6 +1362,17 @@ class DuplexEARTTS(LightningModule, HFHubMixin):
 
         # use the text tokens to stop generation
         max_steps = next_subword_ids.size(-1)
+        if next_subword_lens is None:
+            next_subword_lens = torch.full((B,), max_steps, device=self.device, dtype=torch.long)
+        else:
+            next_subword_lens = next_subword_lens.to(device=self.device, dtype=torch.long)
+            if next_subword_lens.shape != (B,):
+                raise ValueError(f"next_subword_lens must have shape ({B},), got {tuple(next_subword_lens.shape)}.")
+            if bool((next_subword_lens > max_steps).any()):
+                raise ValueError(
+                    f"next_subword_lens must not exceed the width of next_subword_ids ({max_steps}), "
+                    f"got {next_subword_lens.tolist()}."
+                )
         # create variable to store the audios
         gen_audio_codes = torch.zeros(
             B, max_steps, self.tts_model.config.num_quantizers, device=self.device, dtype=torch.long
@@ -1386,21 +1423,19 @@ class DuplexEARTTS(LightningModule, HFHubMixin):
                     audio_pred = audio_pred_i
                 else:
                     audio_pred = torch.cat([audio_pred, audio_pred_i], dim=1)
-                audio_pred_len += audio_pred_i_len
+                # the step counts only for the rows whose text reaches it
+                audio_pred_len += audio_pred_i_len * (next_subword_lens > i)
 
             step_time = time.time() - step_start
             logging.info(f"Autoregressive inference step: {i} of {max_steps} take around {step_time}s")
 
         if not incremental_audio_decoding:
-            gen_audio_codes_lens = torch.tensor(
-                [gen_audio_codes.shape[1]] * gen_audio_codes.shape[0], dtype=torch.long
-            ).to(self.device)
             # decode audio. Note that it is not necessary because the prompt is removed, so no special token should be on the output, but lets do it for safety
             gen_audio_codes = replace_control_speech_codes(
-                gen_audio_codes, self._control_codes, self.codec_silence_tokens
+                gen_audio_codes, self._control_codes, self.get_codec_silence_tokens()
             )
             with ensures_target_precision(self.audio_codec_run_dtype), torch.no_grad():
-                audio_pred, audio_pred_len = self.audio_codec.decode(gen_audio_codes, gen_audio_codes_lens)
+                audio_pred, audio_pred_len = self.audio_codec.decode(gen_audio_codes, next_subword_lens)
 
         return audio_pred.squeeze(1), audio_pred_len
 
@@ -1661,6 +1696,10 @@ def replace_control_speech_codes(
         )
     else:
         return torch.where(torch.isin(speech_codes, control_codes), speech_codes[:, :1], speech_codes)
+
+
+def _reset_codec_silence_tokens_check(module, incompatible_keys):
+    module._codec_silence_tokens_checked = False
 
 
 def setup_audio_codec(model):

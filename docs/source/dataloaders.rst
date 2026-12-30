@@ -335,7 +335,12 @@ Let's briefly go over each of the Lhotse dataloading arguments:
 * ``num_buckets`` is the number of buckets in the bucketing sampler. Bigger value means less padding but also less randomization.
 * ``num_cuts_for_bins_estimate`` is the number of utterance we will sample before the start of the training to estimate the duration bins for buckets. Larger number results in a more accurate estimatation but also a bigger lag before starting the training.
 * ``bucket_buffer_size`` is the number of utterances (data and metadata) we will hold in memory to be distributed between buckets. With bigger ``batch_duration``, this number may need to be increased for dynamic bucketing sampler to work properly (typically it will emit a warning if this is too low).
-* ``shuffle_buffer_size`` is an extra number of utterances we will hold in memory to perform approximate shuffling (via reservoir-like sampling). Bigger number means more memory usage but also better randomness.
+* ``shuffle_buffer_size`` is an extra number of utterances we will hold in
+  memory to perform approximate shuffling (via reservoir-like sampling).
+  Bigger values mean more memory usage but also better randomness. When
+  ``use_packed_sequence_sampling: true``, this option is repurposed as the
+  size of the single post-filter best-fit packing pool; the sampler disables
+  its reservoir because indexed sources are already Feistel-shuffled.
 
 The PyTorch Lightning ``trainer`` related arguments:
 
@@ -345,7 +350,7 @@ The PyTorch Lightning ``trainer`` related arguments:
     because Lhotse makes the dataloader infinite, so we'd never go past epoch 0. This approach guarantees
     we will never hang the training because the dataloader in some node has less mini-batches than the others
     in some epochs. The value provided here will be the effective length of each "pseudo-epoch" after which we'll
-    trigger the validation loop.
+    trigger the validation loop. With ``use_stateful_dataloader: true``, the stream continues across pseudo-epochs.
 * ``max_steps`` is the total number of steps we expect to be training for. It is required for the same reason as ``limit_train_batches``; since we'd never go past epoch 0, the training would have never finished.
 
 Some other Lhotse related arguments we support:
@@ -371,15 +376,18 @@ Some other Lhotse related arguments we support:
     When ``batch_duration`` is not set, it acts as a static batch size.
 * ``seed`` sets a random seed for the shuffle buffer.
 
-* ``indexed`` (default ``False``) opts the dataloader into Lhotse's indexed-manifest
+* ``indexed`` (default unset) opts the dataloader into Lhotse's indexed-manifest
   path, giving every adapter O(1) random access and graph-token-based exact restore.
-  Requires ``.idx`` sidecars next to every JSONL/tar file. See
+  Requires ``.idx`` sidecars next to every JSONL/tar file (or under
+  ``indexes_root``), built before training. When unset, it's ``true`` with
+  ``use_stateful_dataloader: true`` and auto-detected per source otherwise. See
   :ref:`indexed-resumable-dataloading` below.
 
 * ``use_stateful_dataloader`` (default ``False``) swaps PyTorch's
   ``DataLoader`` for ``torchdata.stateful_dataloader.StatefulDataLoader`` so
   that per-worker iterator state is captured in checkpoints and restored
-  exactly on resume. Pair with ``indexed: true`` for full O(1) restore.
+  exactly on resume. Every input must be indexed; an unset ``indexed`` means
+  ``true``.
 
 The full and always up-to-date list of supported options can be found in ``LhotseDataLoadingConfig`` class.
 
@@ -399,6 +407,17 @@ is very useful when combining multiple datasets with different properties.
 The dataset class which converts these examples to tensors can partition the mini-batch and apply
 different processing to each group.
 For example, you may want to construct different prompts for the model using metadata in ``tags``.
+
+With ``force_iterable_dataset: true``, a finite blend can repeat selected
+sources. Set ``force_finite: true`` on the parent and ``force_finite: false``
+on each source or group that should repeat. This also works for a group
+with one untarred manifest. A nonempty repeating source keeps the blend
+running after finite siblings end. Use a step limit for training and keep
+all validation sources finite.
+
+For a stateful loader, adding repetition changes the saved iterator
+structure. Start with a fresh loader state if an older version treated
+the same singleton as finite.
 
 How ``tags`` is applied
 ^^^^^^^^^^^^^^^^^^^^^^^
@@ -622,6 +641,14 @@ Dataloading configuration example::
       - type: multimodal_conversation
         manifest_filepath: /path/to/chat_{0..N}.jsonl
         audio_locator_tag: [audio]
+        tags:
+          system_prompt: You are a helpful assistant.
+          override_system_prompt: true
+
+``system_prompt`` is inserted when the source conversation has no system turn.
+By default, a system prompt already present in the data takes precedence. Set
+``override_system_prompt: true`` to remove data-provided system turns and use
+the configured prompt instead.
 
 Python object example::
 
@@ -680,6 +707,15 @@ intentionally streaming-only. See :ref:`indexed-resumable-dataloading`.
 
 * (multimodal-only) ``token_equivalent_duration: 0.08`` is used to be able to measure audio examples in the number of "tokens". For example, if we're using fbank with 0.01s frame shift and an acoustic model that has a subsampling factor of 0.08, then a reasonable setting for this could be 0.08 (which means every subsampled frame counts as one token). Calibrate this value to fit your needs.
 
+* (multimodal-only) ``audio_token_estimator`` replaces the duration approximation
+  with sample-exact integer length arithmetic for the audio preprocessor,
+  encoder subsampling, and optional encoder chunking. Both repeated
+  convolution/pooling stages (``type: conv``) and feature stacking
+  (``type: feature_stacking``) are supported. Use it
+  whenever ``batch_tokens`` must be a hard limit on the sequence actually passed
+  to the model. ``chunk_size_seconds`` must match the model's encoder chunking
+  option; rounding is applied independently to every chunk.
+
 **Text/multimodal bucketing and OOMptimizer.** Analogous to bucketing for audio data, we provide two scripts to support efficient bucketing:
 
 * ``scripts/speech_llm/estimate_token_bins.py`` which estimates 1D or 2D buckets based on the input config, tokenizer, and prompt format. It also estimates input/output token count distribution and suggested ``max_tpt`` (token-per-token) filtering values.
@@ -694,7 +730,67 @@ To enable bucketing, set ``batch_size: null`` and use the following options:
 
 * (oomptimizer-only) ``bucket_batch_size`` - the output of OOMptimizer.
 
-* (non-oomptimizer-only) ``batch_tokens`` is the maximum number of tokens we want to find inside a mini-batch. Similarly to ``batch_duration``, this number does consider padding tokens too, therefore enabling bucketing is recommended to maximize the ratio of real vs padding tokens. Note that it's just a heuristic for determining the optimal batch sizes for different buckets, and may be less efficient than using OOMptimizer.
+* (non-oomptimizer-only) ``batch_tokens`` is the maximum number of tokens we want to find inside a mini-batch. By default, similarly to ``batch_duration``, this number considers padding tokens too, therefore enabling bucketing is recommended to maximize the ratio of real vs padding tokens. Note that it's just a heuristic for determining the optimal batch sizes for different buckets, and may be less efficient than using OOMptimizer.
+
+* ``use_packed_sequence_sampling: true`` changes ``batch_tokens`` accounting
+  from ``batch_size * longest_sequence`` to the sum of the measured sequence
+  lengths. For heterogeneous, non-bucketed batches, NeMo fills a bounded
+  post-filter pool of ``shuffle_buffer_size`` candidates and chooses the exact
+  best-fit subset without exceeding the budget. The oldest candidate is always
+  included, which bounds displacement and prevents starvation. ``batch_tokens``
+  is therefore a hard upper bound. The sampler passes ``shuffle=False`` to its
+  ``DynamicCutSampler`` parent so that this packing pool is the only buffer;
+  with indexed input and ``shuffle: true``, the lazy data source supplies the
+  random Feistel permutation. Set ``max_tokens`` less than or equal to
+  ``batch_tokens`` so an individual over-budget example is filtered before
+  batching. Use this option only when the dataset and model preserve a
+  padding-free representation through the expensive model path.
+
+* ``batch_output_tokens`` (packed sequence sampling only) is a second cap of a packed batch
+  on the total number of output tokens, for encoder-decoder models whose decoder activations and loss grow with the targets:
+  the ``answer_ids`` of cuts tokenized with a ``prompt_format``,
+  the supervision ``tokens`` of cuts tokenized without one,
+  and the answer length of prompt-formatted text examples.
+  The best fit stays exact for ``batch_tokens``;
+  when the selected candidates exceed the output cap, the ones with the most output tokens are dropped
+  and the remaining candidates are backfilled under both limits.
+  It needs tokenized examples, so pass a tokenizer with ``pretokenize: true`` (with or without ``prompt_format``);
+  an untokenized example raises, and so does a single example above the cap, which ``max_tokens`` filters beforehand.
+  A configuration that selects a sampler without packed sequence sampling raises when it sets ``batch_output_tokens``.
+
+* ``packing_buffer_size`` (packed sequence sampling only) is the number of candidates in the best-fit pool, 1024 by default.
+  It should be larger than the number of examples in a batch;
+  without bucketing, a warning is logged when the pool limits a batch.
+  Without bucketing, ``packing_buffer_size: 0`` (or less) disables the pool:
+  each batch is filled in reading order and closed before the first example that would exceed
+  ``batch_tokens``, ``batch_output_tokens`` or ``batch_size``.
+  This leaves more of ``batch_tokens`` empty than the best fit
+  unless the budget is much larger than the longest example.
+  Unlike the sampler without ``use_packed_sequence_sampling``, which also batches in order,
+  it counts the sum of lengths and never exceeds a cap.
+  With bucketing, a size of 0 or less raises.
+  A checkpoint resumes with the ``packing_buffer_size`` it was saved with;
+  without bucketing, a warning is logged when the configured one differs.
+
+  .. code-block:: yaml
+
+      use_multimodal_sampling: true
+      use_packed_sequence_sampling: true
+      packing_buffer_size: 0
+      batch_tokens: 60000
+      batch_output_tokens: 30000
+      batch_size: 1000
+
+* ``packed_batch_balance_window`` (non-bucketed packed sequence sampling only)
+  orders consecutive batches by the sum of squared sequence lengths. The
+  weighted default of 1 leaves batch order unchanged. Finite epochs use 4
+  by default. Each iterable rank and worker
+  orders its own batches so devices tend to process similarly costly batches
+  at the same time. A larger window delays the first batch and keeps more
+  batch metadata in memory. Batch membership and token limits are preserved.
+  A finite final window can contain fewer batches. Resume with the same
+  window size and indexed data to preserve the remaining batch order.
+  In a multi-config dataloader, set the option in each applicable sub-config.
 
 * (non-oomptimizer-only) ``quadratic_factor`` is a quadratic penalty to equalize the GPU memory usage between buckets of short and long sequence lengths for models with quadratic memory usage. It is only a heuristic and may not be as efficient as using OOMptimizer.
 
@@ -802,6 +898,20 @@ A :class:`~lhotse.dataset.sampling.base.SamplingConstraint` decides what
   and a ``token_equivalent_duration`` so audio cuts are measured in
   equivalent-token units alongside text. Enforces all of the above plus
   ``min_tpt``/``max_tpt`` (token-per-token ratio filtering).
+  With ``use_packed_sequence_sampling: true``, it wraps a packed token
+  constraint that budgets the sum of per-example lengths. The non-bucketing
+  sampler performs deterministic best-fit selection from the bounded
+  ``shuffle_buffer_size`` packing pool while requiring its oldest candidate.
+  For indexed sources, buffered candidates are saved as immutable graph-origin
+  tokens and reconstructed by random access for exact O(1) resume.
+  Audio examples additionally require ``audio_token_estimator`` in this mode;
+  ``token_equivalent_duration`` cannot guarantee a hard cap because frame and
+  subsampling rounding (especially at encoder chunk boundaries) is discrete.
+  One-dimensional ``bucket_duration_bins`` and ``bucket_batch_size`` may be
+  combined with ``batch_tokens`` to impose a per-bucket example-count cap in
+  addition to the exact aggregate token budget. Two-dimensional fixed buckets
+  retain the regular padded sampler and their existing strict/lenient and
+  token-ratio semantics.
 * ``FixedBucketBatchSizeConstraint2D`` — activated automatically when
   ``bucket_duration_bins`` is given as a list of ``[duration, tokens]``
   pairs **and** ``bucket_batch_size`` is set. Each bucket gets its own
@@ -811,6 +921,81 @@ A :class:`~lhotse.dataset.sampling.base.SamplingConstraint` decides what
 You usually don't pick a constraint by name — it's inferred from the
 combination of YAML options. The names matter when you read NeMo's source,
 extend the system with a custom constraint, or interpret error messages.
+
+Packed sequence sampling contract
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+``use_packed_sequence_sampling`` changes sampling accounting only; it does
+not pack tensors or alter a model's attention behavior. The complete contract
+has three parts:
+
+* **Examples visible to the sampler.** Each example must be either a Lhotse
+  ``Cut`` or NeMo ``Formattable``. A ``Cut`` normally uses
+  ``token_equivalent_duration`` to convert audio duration to tokens;
+  with ``measure_total_length: true``, tokenized supervision text is added.
+  A ``Formattable`` must have been prompt-formatted/tokenized so its
+  ``input_length`` and ``total_length`` are available. The multimodal
+  constraint records the resulting scalar as ``example.num_tokens`` for the
+  downstream dataset. For exact packed audio sampling,
+  ``audio_token_estimator`` is mandatory and supersedes the duration estimate
+  in both token filters and sampling constraints. Its ``preprocessor`` mapping
+  specifies ``n_fft``, ``hop_length``, and per-side ``stft_pad_amount``;
+  ``subsampling`` is one mapping (or a list of mappings). A ``type: conv`` stage
+  specifies ``kernel_size``, ``stride``, per-side ``padding``, ``repeat``, and
+  ``ceil_mode``. A ``type: feature_stacking`` stage specifies ``factor`` and
+  applies ceiling division, matching PEE's feature-stacking encoder. Omitting
+  ``type`` retains backward compatibility by selecting ``conv``. This metadata
+  must describe every temporal reduction before audio embeddings replace the
+  locator token. ``chunk_size_seconds`` must equal the model's encoder chunk
+  size (or be ``null`` when chunking is disabled). NeMo fails clearly on the
+  first audio example if packed sampling is requested without this metadata.
+
+* **Dataset/collator output.** The Dataset class must accept the sampler's
+  ``CutSet`` mini-batch and retain the individual sequence boundaries while
+  constructing a contiguous representation. For SALM encoder packing,
+  ``SALMDataset(pack_audio=True)`` returns ``packed_audio_samples``,
+  ``audio_cu_seqlens``, and ``audio_lens``. When ``batch_tokens`` is also
+  supplied, it emits ``packing_efficiency = sum(example.num_tokens) /
+  batch_tokens`` after fault-tolerant collation; SALMAutomodel logs this scalar
+  on training steps. Under exact packed sampling the metric is at most ``1.0``;
+  lower values represent unused token budget. The metric is omitted if exact
+  sampler measurements are unavailable.
+
+* **Model forward signature.** The forward path must consume both the packed
+  values and explicit boundaries (for example cumulative sequence lengths and
+  the maximum sequence length), and its attention kernels must honor those
+  boundaries so examples cannot attend to one another. A model that only
+  accepts padded ``[B, T, ...]`` tensors, or ignores the boundary metadata,
+  does not satisfy this contract. SALM's packed encoder consumes the waveform
+  keys above, while its packed LLM path uses flattened THD activations plus
+  cumulative sequence-length metadata.
+
+For SALMAutomodel, a typical training configuration ties sampler accounting to
+the actual encoder execution mode::
+
+    use_multimodal_sampling: true
+    measure_total_length: true
+    batch_tokens: 16384
+    max_tokens: 16384
+    audio_token_estimator:
+      preprocessor:
+        n_fft: 512
+        hop_length: 160
+        stft_pad_amount: 256
+      subsampling:
+        type: conv
+        kernel_size: 3
+        stride: 2
+        padding: 1
+        repeat: 3
+        ceil_mode: false
+      chunk_size_seconds: ${model.encoder_chunk_size_seconds}
+    use_packed_sequence_sampling: ${model.packed_encoder_sequences}
+    shuffle: true
+    shuffle_buffer_size: 128
+
+Do not enable the option merely because the LLM is packed if the dominant
+encoder path still pads to the longest example.
 
 .. _indexed-resumable-dataloading:
 
@@ -832,11 +1017,22 @@ When set at the top level, ``indexed: true`` is propagated by
 top-level flag covers every nested ``input_cfg`` group. You can still override
 it per-source if needed.
 
+With ``use_stateful_dataloader: true``, an unset (or ``null``) ``indexed`` means
+``true`` for every source, including nested ``input_cfg`` groups,
+``multi_config`` sub-configs and ``noise_path``. Without it, an unset ``indexed`` is auto-detected
+per source: a ``lhotse`` ``cuts_path`` uses its ``.idx`` file if one exists, and
+other source types stream.
+
+Build indexes before training with ``python scripts/dataloading/build_indexes.py
+<input_cfg>`` (add ``--indexes-root`` if you train with ``indexes_root``). NeMo
+never builds them at startup: a missing index raises ``MissingIndexError``, which
+lists the missing files.
+
 Per-adapter support
 ^^^^^^^^^^^^^^^^^^^
 
-The following ``input_cfg`` types accept ``indexed: true`` today and require an
-``.idx`` sidecar next to each data file:
+The following ``input_cfg`` types accept ``indexed: true`` today and require a
+pre-built ``.idx`` sidecar next to each data file (or under ``indexes_root``):
 
 * ``nemo`` / ``nemo_tarred`` — JSONL manifest gets ``manifest.json.idx``;
   every audio tar in ``tarred_audio_filepaths`` gets ``shard.tar.idx``.
@@ -862,10 +1058,20 @@ Two caveats to be aware of:
   ``.tar.gz``, etc.) and only files on a backend that supports indexed reads
   (local FS, S3-compatible object stores, AIStore).
 
+Lazy URL-backed ``nemo_tarred`` rows (indexed loading and AIS GetBatch) must
+also provide trusted source sampling-rate metadata.  Put ``sampling_rate`` (or
+the legacy ``sample_rate`` spelling) on each JSONL row.  If every source in a
+dataset has the same rate, set ``input_sampling_rate`` on that dataset instead.
+This source-rate setting is deliberately separate from top-level
+``sample_rate``, which remains the model target rate used for resampling.  NeMo
+never opens an audio member or probes its header while iterating or looking up
+the indexed JSONL; missing source-rate metadata therefore raises an actionable
+error before audio loading.
+
 Building ``.idx`` sidecars
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Two equivalent ways:
+Two ways, which differ for tar files:
 
 1. Lhotse's CLI per file::
 
@@ -873,20 +1079,56 @@ Two equivalent ways:
        lhotse index tar  path/to/shard.tar
        lhotse index shar path/to/shar_dir/
 
+   ``lhotse index tar`` writes the Lhotse Shar/WebDataset paired layout (one
+   entry per JSON + payload member pair). Use it only for ``lhotse_shar`` tars.
+   Do **not** use it for ``nemo``/``nemo_tarred`` audio tars (or other tars
+   with one member per sample): there it lists only half of the samples.
+   Indexed ``nemo_tarred`` loading rejects such an index at startup when an
+   active manifest row lies past the tar index's last entry and no route
+   sidecar (see below) maps the rows. Rows marked with ``_skipme`` never touch
+   the tar and are allowed there.
+
 2. NeMo's batch helper that takes a config and indexes everything it
-   references in one shot::
+   references in one shot. **Use this for** ``nemo_tarred`` **tars**::
 
        python scripts/dataloading/build_indexes.py path/to/input_cfg.yaml
 
    The script walks ``input_cfg`` (including nested ``group`` entries and
    per-entry YAML references), dispatches the right tar layout for each
    adapter (NeMo one-member-per-sample vs. WebDataset/Shar pair format), and
-   skips files that already have an up-to-date ``.idx``. Use ``--force`` to
-   rebuild, ``--workers N`` for parallelism, ``--dry-run`` to preview.
+   skips files that already have an up-to-date ``.idx``. An existing NeMo tar
+   ``.idx`` in the paired layout (e.g. written by ``lhotse index tar``) is not
+   up to date and is rebuilt. Use ``--force`` to rebuild everything,
+   ``--workers N`` for parallelism, ``--dry-run`` to preview.
 
    Pass ``--indexes-root /path/to/mirror`` to write the sidecars to a
    separate directory tree that mirrors the data files' layout instead of
    placing them next to the data — see :ref:`lhotse-indexes-root` below.
+
+   For ``nemo``/``nemo_tarred`` entries the script also writes **route
+   sidecars** when manifest row ``i`` can't be read positionally from tar
+   member ``i``:
+
+   * a manifest whose rows don't map 1:1 to its tar members, e.g. several
+     ``-subN`` rows that share one audio member, or a filtered manifest; and
+   * one (non-sharded) manifest paired with several tars, where each row's
+     ``shard_id`` selects its tar.
+
+   Route sidecars (``<manifest>.nemo-tar-ordinal.idx`` and, for one manifest
+   with several tars, ``<manifest>.nemo-tar-shard.idx``) hold one uint32 per
+   manifest row: the row's tar member ordinal and tar position. They are the
+   same arrays that ``convert_indexes_to_idxpack.py`` embeds in a version-3
+   ``.idxpack``, so lookup stays O(1) and resume stays exact. Members are
+   matched by name, so the selected member is validated strictly when its
+   audio loads. Route sidecars must be local: for remote manifests, pass a
+   local ``--indexes-root``. Stored ordinals and tar positions only apply to
+   the tars they were built for, so each route records its ordered tar paths
+   in ``<manifest>.nemo-tar-ordinal.idx.tars.json``. Rerunning the script
+   rebuilds a route when the manifest or tar indexes it was built from are
+   newer, or when the entry now pairs the manifest with different tars (or
+   the same tars in a different order). Indexed loading fails at startup with
+   an actionable error when a required route sidecar is missing or was built
+   for different tars.
 
 Packing sidecars into dataset-level ``.idxpack`` files
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -900,7 +1142,10 @@ read-only memory map and faults in offset pages on demand; it does not preload
 the offset payload into Python or NumPy memory.
 
 Build loose sidecars first, then convert each independently configured dataset
-to its own pack. Conversion does not rescan the source manifests or tar files:
+to its own pack. Most sidecars are copied directly. For paired native NeMo
+manifests and tars, conversion reads each indexed manifest row and each tar
+member header once (but never reads audio payloads) to embed the exact routing
+between them:
 
 .. code-block:: bash
 
@@ -927,12 +1172,36 @@ indexed adapters can continue to use loose sidecars.
 
 Native tar ``.idx`` files remain the headerless sequence of
 little-endian uint64 offsets; no format marker or companion sidecar is
-required. Before packing member offsets, the converter compares the final
-size sentinel with current local or remote object metadata. A matching
-index is accepted unchanged. A mismatch is rejected because it cannot safely
-describe the current source; rebuild it explicitly with
+required. The converter stores the native manifest-row-to-tar-member mapping
+as a fixed uint32 collection inside the single ``.idxpack`` output. Reordered
+or filtered manifests, repeated ``-subN`` rows, and explicit ``_skipme`` rows
+therefore retain constant-time lookup without an extra runtime header probe or
+tar scan. The selected member name is validated from the same byte range when
+the audio payload is eventually loaded; a mismatch fails instead of scanning
+the tar.
+
+Use ``--native-tar-route-workers N`` to build independent native manifest/tar
+shards concurrently. Work is scheduled across all routing maps and shards, and
+the generated pack remains byte-identical to a single-worker build. Each active
+worker opens one manifest and one tar shard, so choose the worker count with the
+available file-descriptor and storage limits in mind.
+
+Before packing member offsets, the converter compares the final size sentinel
+with current local or remote object metadata. A matching index is accepted
+unchanged. A mismatch is rejected because it cannot safely describe the
+current source; rebuild it explicitly with
 ``python scripts/dataloading/build_indexes.py --force`` (and the same
 ``--indexes-root`` used for conversion, when applicable).
+
+Version-2 packs without the embedded mapping remain readable for compatibility.
+When their manifest and tar orders differ, the first mismatched audio load may
+scan the complete tar to build an in-process member-name index. Reconvert the dataset to a
+version-3 pack to remove that fallback cost. ``--native-tar-paths-only`` keeps
+the existing AIS URL/path-only behavior and intentionally does not embed the
+mapping.
+
+``rebind_idxpack_collections.py`` preserves and rekeys embedded native route
+arrays during rebinding or relocation; version-2 source packs remain route-free.
 
 At runtime, set a shared ``index_pack_root`` and declare the pack explicitly on
 each owning outer ``input_cfg`` entry:
@@ -1026,6 +1295,17 @@ Two ways to populate the mirror:
    and copies it into the local mirror. Use ``--source-indexes-root``
    when the source sidecars themselves live under another mirror.
 
+   For ``nemo``/``nemo_tarred`` datasets that need route sidecars (repeated
+   ``-subN`` rows, filtered manifests, or one manifest paired with several
+   tars), prefetch copies only the offset indexes. Build the local routes
+   with the same ``indexes_root`` before starting training::
+
+       python scripts/dataloading/build_indexes.py \
+           --indexes-root /scratch/idx path/to/input_cfg.yaml
+
+   This reuses the prefetched ``.idx`` files and only writes the missing
+   routes, reading the manifests and tar headers (not audio payloads).
+
 Both scripts accept ``--force``, ``--workers N``, and ``--dry-run``.
 
 End-to-end YAML example
@@ -1056,6 +1336,8 @@ End-to-end YAML example
           - type: nemo_tarred
             manifest_filepath: /data/asr/manifest__OP_0..127_CL_.jsonl
             tarred_audio_filepaths: /data/asr/audio__OP_0..127_CL_.tar
+            # Use only when these source manifests omit per-row sampling_rate.
+            input_sampling_rate: 16000
             weight: 0.7
           - type: lhotse
             cuts_path: /data/extra/cuts.jsonl
@@ -1072,15 +1354,147 @@ resume:
   position 0);
 * ``set_epoch`` is a no-op while restored state is pending, so the resumed run
   continues the same epoch instead of starting a new one;
+* later epochs match an uninterrupted run, whether they end naturally or at
+  ``limit_train_batches``;
 * ``num_workers`` and ``world_size`` must match between save and restore (a
   hard requirement of ``StatefulDataLoader``).
 
-Non-indexed pipelines fall back to Lhotse's ``_fast_forward()`` replay (O(N)
-in batches consumed before the checkpoint) and require ``num_workers`` only to
-be consistent for replay-based restore — not exact restore.
+Every input, including ``noise_path``, must be indexed; otherwise the dataloader raises an error.
+
+Training resumes at exactly the next batch after the checkpoint. Lightning
+normally reads one batch ahead, so the saved state would already include that
+batch and the resumed run would skip it. To prevent this, when the train
+dataloader is stateful, models run ``training_step`` through a
+``training_step(dataloader_iter)`` adapter, which turns off Lightning's
+prefetch. Models need no changes. ``ModelPT`` models (ASR, TTS, audio) always
+get it; other ``LightningModule`` classes, such as the speechlm2 models, get it
+from ``StatefulTrainStepCallback``, which ``exp_manager`` adds. Side effects:
+
+* ``on_train_batch_start`` gets the previous batch (``None`` at the first step);
+* step timings include data loading;
+* ``self.log`` of an epoch mean before the batch is read (e.g. in
+  ``on_train_batch_start``) needs an explicit ``batch_size``.
+
+Models whose ``training_step`` already takes ``dataloader_iter`` (e.g.
+``SALMAutomodel``) are unchanged.
 
 For the iterator graph contract itself, see Lhotse's
 `indexed manifests guide <https://lhotse.readthedocs.io/en/latest/indexed-manifests.html>`_.
+
+Blends
+^^^^^^
+
+An iterable blend of indexed sources (``input_cfg`` with ``weight`` entries,
+or a weighted ``manifest_filepath`` / ``shar_path`` list) can't use
+``shard_seed: randomized`` when it's read by more than one shard
+(``num_workers > 1`` or more than one rank): each shard would pick sources with
+its own RNG and skew the blend weights. The dataloader raises a ``ValueError``.
+Set an integer ``shard_seed``. It doesn't duplicate data, because each shard
+reads its own slice of every index.
+
+.. _finite-epochs:
+
+Finite global epochs for packed batches
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Choose ``sampling_mode: finite_epochs`` to control how much of each indexed
+source participates in an epoch. The default ``weighted`` mode is unchanged.
+Start with a packed multimodal recipe that supplies a tokenizer, prompt format
+and audio length estimator. Replace the training blend and remove any
+``weight`` or ``reweight_temperature`` settings, including those in nested
+files. Task-specific choices such as ``preference_sampling.weights`` still apply.
+
+.. code-block:: yaml
+
+    data:
+      train_ds:
+        sampling_mode: finite_epochs
+        indexed: true
+        use_stateful_dataloader: true
+        force_finite: true
+        force_iterable_dataset: true
+        force_map_dataset: false
+        seed: 42
+        shard_seed: 42
+        shuffle: true
+        num_workers: 2
+        use_multimodal_sampling: true
+        use_packed_sequence_sampling: true
+        measure_total_length: true
+        batch_size: null
+        batch_tokens: 8192
+        max_tokens: 8192
+        packing_buffer_size: 256
+        blend_windows_per_epoch: 100
+        packed_batch_balance_window: 4
+        fault_tolerant_audio_loading: false
+        input_cfg:
+          - type: multimodal_conversation
+            manifest_filepath: /data/conversations.jsonl
+            repetitions: 1
+          - type: group
+            repetitions: "1/2"
+            input_cfg:
+              - type: multimodal_conversation
+                manifest_filepath: /data/questions.jsonl
+                repetitions: 1
+              - type: multimodal_conversation
+                manifest_filepath: /data/dialogues.jsonl
+                repetitions: 3
+
+See ``examples/speechlm2/conf/salm_finite_epochs.yaml`` for a complete
+configuration. Replace the paths, build the indexes and enable
+``model.packed_sequences``. For Lightning, use ``trainer.limit_train_batches: 1.0``
+to let the iterator end each epoch. For validation every 1,000 steps across
+epochs, set ``val_check_interval: 1000`` and ``check_val_every_n_epoch: null``.
+Packed step counts become known during iteration.
+
+**How much data is scheduled?** Each entry defaults to one pass. Group and
+leaf factors multiply, so the example schedules half a pass of questions and
+one and a half passes of dialogues. Zero disables a source. Decimal and quoted
+rational factors are supported. After E epochs, a source with N rows and
+effective factor r has scheduled ``floor(E * N * r)`` visits. Five rows at
+``"1/2"`` yield two visits and then the remaining three. A new pass gets a
+new permutation. Filters consume visits without replacement. An epoch with no
+scheduled visits advances to the next nonempty interval. Rejecting every
+scheduled row yields an empty iterator.
+
+**How is the blend distributed?** Planning uses index sizes and lazy shuffled
+ranges. The loader distributes each quota across ``blend_windows_per_epoch``
+windows with a random offset per source. For any consecutive whole windows,
+each source's count differs from its proportional share by less than one
+visit. With ``shuffle: true`` the loader also shuffles within each window.
+This bound applies before filtering and packing. Token and audio proportions
+depend on the data. Window boundaries never flush a packing buffer.
+
+**How do ranks stay together?** Iterable workers read disjoint ranges,
+tokenize and pack rows. Workers can sort small groups of packs by attention
+cost. Set ``packed_batch_balance_window: 1`` to disable this sorting. The
+data-parallel ranks exchange row references and counts before decoding audio.
+After each full round of one pack per worker on each rank, cumulative example
+counts across workers differ by at most the largest pack so far. This can
+reach twice that size during a round. The loader redistributes whole packs
+as needed and repacks leftovers once at the end. All ranks get the same
+number of steps. Only the last step can leave a rank without a pack. Such
+ranks receive ``None``, which ``SALMAutomodel`` handles with a no-label batch.
+Other consumers must also support this case.
+
+**Validation.** For ``scripts/dataloading/validate_dataloader.py``, provide a
+resolved training configuration and run the single-rank ``groundtruth`` phase
+as well as a full epoch on all ranks. Consolidation compares visit counts
+including repetitions. Without ground truth it skips the two coverage checks.
+It also checks that each rank produced the same steps.
+
+**Resume and compatibility.** Inspect ``loader.epoch_state.progress`` on the
+source loader for the zero-based epoch, steps, assigned examples and total
+scheduled visits. The native cursor records delivered packs and pending row
+references. Keep the blend, seeds, worker count and data-parallel topology
+fixed. A restore after the last yield finishes that iterator. A restore after
+exhaustion begins the next epoch. Use a single indexed blend with deterministic
+transforms and positive token and packing budgets. Fixed batch sizes, bucketing,
+map-style loading, ``drop_last``, stream limits, random augmentation and
+row-expanding transforms are incompatible. For strict coverage, keep
+``fault_tolerant_audio_loading: false`` so decode errors stop the run.
 
 Pre-computing bucket duration bins
 ------------------------------------
@@ -1194,6 +1608,20 @@ For Canary-1B, we'll also provide the special tokens tokenizer. Example:
         --sub-buckets 5 \
         input_cfg.yaml
 
+Strict 2D bucketing (``bucketing_2d_strict_mode: true``, the default) also selects the training data:
+a cut that fits none of the bins is discarded.
+The option ``filter_duration_bins`` applies this selection on its own, with any sampler.
+Use it to train on the same data as a 2D-bucketed setup with a sampler that does not take 2D buckets,
+such as packed sequence sampling (``use_packed_sequence_sampling: true``),
+or to bound the number of tokens by the duration of a cut without bucketing.
+
+.. code-block:: yaml
+
+    filter_duration_bins: [[5.0, 20], [5.0, 40], [10.0, 35], [10.0, 70]]
+
+With ``multi_config: true`` the option goes into each sub-config it should apply to, next to that sub-config's sampling options;
+at the top level it raises an error.
+
 Pushing GPU utilization to the limits with bucketing and OOMptimizer
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -1283,9 +1711,98 @@ Other, more exotic configurations:
 
 * With ``shard_seed=<int>``, all dataloading workers will yield the same results. This is only useful for unit testing and maybe debugging.
 
+* Indexed ``nemo`` manifest sources (``indexed: true``) ignore ``shard_seed="trng"`` and ``shard_seed="randomized"`` and shuffle shards with a fixed seed of 0, so every rank and worker uses the same order and reads its own disjoint slice. NeMo logs a warning about this once per process. Set an integer ``shard_seed`` to choose a different order.
+
+.. note::
+
+   On the iterable path (tarred, Lhotse Shar, Parquet, or ``force_iterable_dataset: true``) with non-indexed
+   sources, an integer ``shard_seed`` makes every dataloading worker on every rank yield the identical stream, so each
+   batch would be seen ``num_workers * world_size`` times. The dataloader raises a ``ValueError`` for this combination
+   whenever ``max(num_workers, 1) * world_size > 1``; use ``shard_seed: "randomized"`` for deterministic,
+   reproducible order instead. The check uses each source's effective settings after ``input_cfg`` overrides: a
+   non-indexed source that sets ``shard_seed: randomized`` (or ``trng``) together with ``shuffle: true`` or a
+   ``slice_length`` (random per-shard slices) is accepted under a loader-level integer ``shard_seed``, while every other
+   active non-indexed source in the blend that inherits the integer seed is still rejected. Zero-weight blend members
+   are ignored because they never contribute examples. A ``slice_length`` that covers whole shards selects no random
+   offset, but detecting that would require reading every manifest, so the check accepts it. Conversely, a source that
+   shuffles with its own integer ``shard_seed`` is rejected under a ``"randomized"``/``"trng"`` loader unless the
+   selected sampler shuffles: ``shuffle: true`` with the default or bucketing samplers does, while the non-bucketing
+   ``use_packed_sequence_sampling`` sampler never shuffles. Indexed sources (``indexed: true``) partition data across
+   ranks and workers, so they accept an integer ``shard_seed`` (and indexed weighted blends require one; see the
+   item above for how indexed ``nemo`` sources treat string seeds). Single-process loading (``num_workers <= 1`` on one rank) and map-style loading also still accept an integer
+   ``shard_seed``.
+
 * With ``seed="trng"``, the base random seed itself will be drawn using a TRNG. It will be different on each GPU training process. This setting is not recommended.
 
 * With ``seed="randomized"``, the base random seed is set to Python's global RNG seed. It might be different on each GPU training process. This setting is not recommended.
+
+Randomness inside datasets
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Per-example randomness in a dataset's ``__getitem__`` (random crops, context slicing, text augmentation, ...)
+must not use the global ``random`` / ``np.random`` generators: their state is not part of the
+``StatefulDataLoader`` checkpoint, so a resumed run would read the same cuts as the uninterrupted run but
+transform them differently. Datasets inherit
+``nemo.collections.common.data.lhotse.stateful_rng.StatefulRandomMixin`` and draw from ``self.rng`` instead::
+
+    class MyDataset(StatefulRandomMixin, torch.utils.data.Dataset):
+        def __getitem__(self, cuts):
+            offsets = [self.rng.uniform(0, cut.duration) for cut in cuts]
+            ...
+
+This is opt-in: the dataloader builder enables it when ``use_stateful_dataloader=True``. Otherwise ``self.rng`` is
+the global ``random`` module and the dataset draws exactly the same numbers as before. When enabled, the generator
+is seeded per dataloading process from the dataloader seed and the data-parallel rank (the builder's
+``global_rank``, so ranks differ whatever the worker start method), and its state is saved and
+restored with the dataloader state: by ``StatefulDataLoader`` itself for map-style datasets, and by NeMo's
+``StatefulIterableDatasetWrapper`` for iterable-style datasets. A wrapper placed around the dataset must forward
+``state_dict()`` / ``load_state_dict()``, or the state is not saved (``FallbackDataset`` does). Across epochs: with
+``num_workers=0`` or persistent workers, the same generator continues its sequence, so a cut gets new random draws
+when it is read again. With non-persistent workers, each epoch starts new workers whose generators are seeded
+from that epoch's worker seeds, so the draws still differ between epochs but don't continue the previous
+sequence. Exact resume is guaranteed within an epoch.
+
+Not covered yet: these datasets still draw from the global ``random`` / ``np.random`` / ``torch`` generators, so
+they don't resume exactly even with ``use_stateful_dataloader=True``: ``LhotseAudioNoiseDataset``
+(``nemo/collections/asr/data/ssl_dataset.py``) and the speechlm2 duplex datasets
+(``nemo/collections/speechlm2/data/duplex_stt_dataset.py`` and ``duplex_ear_tts_dataset.py``).
+
+Randomness inside components a dataset calls must come from the same generator. For example, with checkpointed
+randomness enabled the TTS datasets pass ``self.rng`` to their tokenizers' G2P modules (``set_g2p_rng`` in
+``nemo.collections.tts.parts.utils.tts_dataset_utils``), so ``phoneme_probability`` decisions are restored on resume
+as well. Otherwise a G2P module draws from its own unseeded generator, as before.
+
+Audio augmentation with an ``AudioAugmentor`` (``nemo.collections.asr.parts.preprocessing.perturb``) uses the global
+``random`` module by default. A dataset assigns its generator with ``augmentor.rng = self.rng`` before calling
+``augmentor.perturb(...)``. That generator is then used by every perturbation in the pipeline, including nested
+ones, so augmentation is restored on resume as well. ``LhotseSpeechToTextBpeEOUDataset`` does this. This holds
+for perturbations that draw from ``self.rng``, as all built-in ones do. A custom perturbation added with
+``register_perturbation`` must also draw from ``self.rng``; one that draws from the global ``random`` /
+``np.random`` keeps doing so and is not restored on resume.
+With an injected generator, noise and RIR perturbations that read tarred audio (``audio_tar_filepaths``) choose
+a manifest entry with that generator and read its file by random access, from its own source's tars. On the first
+draw the manifest is checked against the tar members, and an entry that is not in the tars raises an error. They use the
+``.idx`` next to each tar; a local tar without one gets a cached temporary index, and a remote tar must have its
+``.idx`` (build it with ``scripts/dataloading/build_indexes.py``). The sequential tar reader is not used, because
+its position is not checkpointed. Random access needs uncompressed tars (a ``.tar.gz`` raises an error), and with
+``shard_strategy: scatter`` each rank samples only from the entries in its own shards.
+
+Noise mixing with ``noise_path`` (``CutSet.mix``) keeps the noise input as configured (repetition, blend weights,
+``max_open_streams``). Indexed noise with a length is sampled by index. Indexed noise without a length (repeated or
+blended tarred/Shar noise), which used to fail on the first batch with an "infinite iterator" error, is mixed as a
+stream; this bug fix applies with or without ``use_stateful_dataloader``. With ``use_stateful_dataloader=True``, the
+noise shards are shuffled with the data's ``shard_seed`` unless ``noise_path`` sets its own, so with an integer
+``shard_seed`` the mixed audio is reproducible and identical after a resume. Without it, the noise keeps its own
+default ``shard_seed`` (``"trng"``), as before. With ``use_stateful_dataloader=True``,
+``noise_path`` must be one indexed source (shards are fine; blends and ``max_open_streams`` are not).
+``rir_path`` reverb draws from a generator that is saved with the sampler state, and it is restored exactly as well.
+
+Random transforms applied to the ``CutSet`` itself (``.map(...)`` in a data type parser) can't keep a checkpointed
+generator. They can seed a generator from the cut ID instead, e.g. ``random.Random(f"{seed}:{cut.id}")``, so the
+result is a pure function of the cut, and a cut then gets the same draw in every epoch. The
+``lhotse_magpietts_data_as_continuation`` parser does this for ``add_extra_end_silence`` when
+``extra_end_silence_seed`` is set; set it for exact resume. Without it, the silence is drawn from the global
+``random`` module as before and is not restored on resume.
 
 CP/TP-safe batches with ``BroadcastingDataLoader``
 ---------------------------------------------------
@@ -1307,8 +1824,9 @@ The :class:`~nemo.collections.common.data.lhotse.broadcasting.BroadcastingDataLo
 fixes this at the data layer: construct the real Lhotse loader on a
 single DP-source rank (``cp_rank == 0`` and ``tp_rank == 0``) and let the
 wrapper broadcast each batch to the other ranks in the ``(cp, tp)``
-sub-mesh over NCCL. Iteration ends in lockstep via a continue/stop
-broadcast — no length needs to be known up-front.
+sub-mesh over NCCL. Each step broadcasts one framed message containing a
+batch, clean-exhaustion signal, or source-side error, so all ranks finish
+or fail in lockstep without requiring the loader length up-front.
 
 .. code-block:: python
 
@@ -1455,6 +1973,13 @@ optional ``lang``):
     })
     pq.write_table(table, "shard_000.parquet")  # row-group stats kept by default
 
+The ``audio`` column must hold encoded audio bytes (or a struct with a
+``bytes`` field). ``text`` is optional: a missing column or a null value gives
+no transcript. Malformed rows always raise: a missing ``audio`` column, null or
+non-bytes audio, or text that is not a string. Audio that fails to decode
+follows ``fault_tolerant_audio_loading``: ``true`` (default) skips the row with
+a warning, ``false`` raises. Random access by row index always raises.
+
 Once your manifests are written, build the indexed sidecars in one shot::
 
     python scripts/dataloading/build_indexes.py path/to/input_cfg.yaml
@@ -1543,8 +2068,7 @@ The most common foot-guns when standing up a NeMo Lhotse recipe:
 
 4. **Mismatched** ``num_workers`` / ``world_size`` **on resume.** Exact
    per-worker resume with ``StatefulDataLoader`` requires both to match
-   between save and restore. Replay-based restore with the regular
-   ``DataLoader`` is more lenient.
+   between save and restore.
 
 5. ``indexed: true`` **is incompatible with** ``extra_fields`` **and**
    ``slice_length`` on ``nemo`` / ``nemo_tarred``. Both expand or rewrite
@@ -1553,8 +2077,9 @@ The most common foot-guns when standing up a NeMo Lhotse recipe:
 
 6. ``shard_seed: "trng"`` **deadlocks under TP/PP.** Tensor- and pipeline-
    parallel ranks must see the same shard order, but ``"trng"`` draws an
-   independent seed per worker. Use ``shard_seed: "randomized"`` whenever
-   you have model parallelism on top of DDP.
+   independent seed per worker. Use an integer ``shard_seed`` for indexed
+   iterable loading and finite epochs. Other weighted loaders can use
+   ``shard_seed: "randomized"`` to share a seed across model-parallel ranks.
 
 7. **Missing** ``force_finite: true`` **on validation.** Validation configs
    that reuse training infrastructure inherit the infinite-mux behavior;
@@ -1572,11 +2097,32 @@ options by what they control.
 
 **Inputs.** ``input_cfg``, ``manifest_filepath``,
 ``tarred_audio_filepaths``, ``cuts_path``, ``shar_path``,
-``skip_missing_manifest_entries``.
+``skip_missing_manifest_entries``, ``fault_tolerant_audio_loading``.
+
+The two failure policies are independent and loader-wide:
+
+* ``skip_missing_manifest_entries`` defaults to ``false``. Set it to ``true``
+  only for sequential paired-tar inputs where the tar may contain audio members
+  that have no corresponding JSONL row. It does not suppress malformed JSON,
+  missing required manifest fields, or audio I/O and decoder errors.
+* ``fault_tolerant_audio_loading`` defaults to ``true`` and drops examples whose
+  audio cannot be read, fetched, or decoded so training can continue past a
+  small number of corrupt files. Set it to ``false`` for fail-fast diagnostics.
+  It also covers Parquet audio that fails to decode; malformed Parquet rows
+  always raise.
+
+For example, strict manifest/tar alignment with fault-tolerant audio loading is
+the default. To tolerate filtered JSONL manifests while still failing on a bad
+audio payload, configure:
+
+.. code-block:: yaml
+
+   skip_missing_manifest_entries: true
+   fault_tolerant_audio_loading: false
 
 **Sampling — basic.** ``batch_size``, ``batch_duration``,
 ``quadratic_duration``, ``min_duration``, ``max_duration``, ``min_tps``,
-``max_tps``.
+``max_tps``, ``filter_duration_bins``.
 
 **Sampling — bucketing.** ``use_bucketing``, ``num_buckets``,
 ``bucket_duration_bins``, ``bucket_batch_size``, ``bucket_buffer_size``,
@@ -1584,7 +2130,8 @@ options by what they control.
 
 **Sampling — multimodal.** ``use_multimodal_sampling``, ``prompt_format``,
 ``pretokenize``, ``audio_locator_tag``, ``token_equivalent_duration``,
-``batch_tokens``, ``quadratic_factor``, ``min_tokens``, ``max_tokens``,
+``audio_token_estimator``, ``batch_tokens``, ``use_packed_sequence_sampling``, ``packed_batch_balance_window``, ``quadratic_factor``,
+``min_tokens``, ``max_tokens``,
 ``min_tpt``, ``max_tpt``, ``measure_total_length``.
 
 **Sampling — fusion (multi-config).** ``multi_config``, ``sampler_fusion``,
@@ -1595,7 +2142,10 @@ options by what they control.
 ``index_pack_max_open_files``. See :ref:`indexed-resumable-dataloading` and
 :ref:`lhotse-indexes-root`.
 
-**Mixing & weighting.** ``reweight_temperature``, ``max_open_streams``.
+**Mixing & weighting.** ``sampling_mode``, ``reweight_temperature``,
+``max_open_streams``. For ``finite_epochs``, see :ref:`finite-epochs` for
+``blend_windows_per_epoch``, ``packed_batch_balance_window`` and per-entry
+``repetitions``.
 
 **I/O & distributed.** ``num_workers``, ``pin_memory``, ``shard_seed``,
 ``seed``, ``shuffle``, ``shuffle_buffer_size``, ``drop_last``,
@@ -1605,7 +2155,8 @@ options by what they control.
 **On-the-fly augmentation.**
 
 * Speed/RIR — ``perturb_speed``, ``rir_enabled``, ``rir_path``, ``rir_prob``.
-* Noise — ``noise_path``, ``noise_snr``, ``noise_mix_prob``.
+* Noise — ``noise_path``, ``noise_snr``, ``noise_mix_prob``. A noisy cut keeps
+  its source cut's ID, so IDs stay the same after a resume.
 * Lowpass — ``lowpass_enabled``, ``lowpass_frequencies_interval``,
   ``lowpass_prob``.
 * Compression — ``compression_enabled``, ``compression_prob``,
@@ -1626,7 +2177,95 @@ options by what they control.
 **Field-name overrides.** ``text_field``, ``lang_field``,
 ``channel_selector``, ``sample_rate``.
 
-**Filtering.** ``max_cer``, ``min_context_speaker_similarity``, ``keep``.
+**Filtering.** ``max_cer``, ``min_context_speaker_similarity``, ``keep``,
+``custom_field_filter``.
+
+``custom_field_filter`` selects examples by their custom fields (``cut.custom``).
+For a mixed cut, each field comes from the first unmuted data track that has it,
+as with attribute access on the cut (``cut.verified``),
+not from the merged ``cut.custom`` mapping, in which a later track overrides an earlier one.
+For NeMo manifests these are the additional keys of a row,
+that is, all keys except the ones the reader consumes, such as ``audio_filepath`` and ``duration``;
+the ``tags`` of an ``input_cfg`` entry are custom fields as well.
+The option maps a field name to a condition on its value.
+An example is kept when the conditions of all fields hold:
+
+.. code-block:: yaml
+
+   custom_field_filter:
+     verified: true                    # short for {eq: true}
+     snr: {gt: 5.0, le: 10.5}          # all operators of a field must hold
+     quality: {in: [very_high, high, medium]}
+     language: {neq: unknown, keep_if_missing: false}
+
+The operators of a condition are:
+
+* ``eq``, ``neq``: the value equals, or does not equal, the operand (a bool, a number or a string).
+  A bool, a number or a string in place of the condition stands for ``eq``.
+* ``gt``, ``ge``, ``lt``, ``le``: the value is greater than, at least, less than, or at most the operand (a number).
+* ``in``: the value equals one of the operands (a list of bools, numbers or strings).
+* ``keep_if_missing`` (default ``true``): whether an example that does not have the field is kept.
+  With the default, as with ``keep`` and ``max_cer``,
+  a field that only some of the data has filters only that part,
+  and a field name that no example has filters nothing.
+  With ``false``, an example without the field is dropped;
+  ``{keep_if_missing: false}`` alone keeps exactly the examples that have the field.
+
+An unknown operator or an operand of another type raises an error when the dataloader is built.
+
+* The values are compared as Python values: ``true`` matches ``true`` and ``1``
+  but not the string ``"true"``.
+  A bool value orders as the number ``1`` or ``0``.
+* A ``null`` in the manifest is a value, not a missing field:
+  it differs from every operand, so it fails ``eq`` and ``in`` and passes ``neq``.
+  A value that is not a number, such as ``null`` or a string, does not meet ``gt``, ``ge``, ``lt`` or ``le``,
+  and a value that is a list or a mapping meets no operator, also not ``neq``;
+  in both cases the example is dropped.
+* ``keep_if_missing`` belongs inside the condition of a field; at the top level of the option it raises an error.
+* In YAML, quote strings that YAML reads as another type:
+  an unquoted ``yes`` or ``on`` is a bool there and does not match the string ``"yes"``.
+* The filter looks at the fields of the cut, not of its supervisions.
+  Text and conversation examples are filtered by their custom fields the same way;
+  for text sources these are the ``tags`` only, since the reader keeps no other key of a row.
+* It is applied first, before tokenization and augmentation.
+* It is an option of the dataloader config.
+  Inside an ``input_cfg`` entry it is ignored, like the other dataloader options.
+  With ``multi_config: true`` it goes into the sub-configs;
+  at the top level it raises an error.
+* When no example passes, a dataloader over an infinite source yields nothing and does not stop,
+  as with the other filters.
+
+How ``custom_field_filter`` relates to the other ways to drop examples by their metadata:
+
+* ``_skipme`` is a key of a NeMo manifest row.
+  The reader drops a row with a truthy ``_skipme`` before it builds the cut,
+  so no cut is built for it, and an indexed tarred set does not read its audio.
+  The selection is part of the data: every dataloader that reads the manifest skips the row,
+  and another selection needs another copy of the manifests.
+  ``custom_field_filter`` leaves the manifests as they are and selects in the config,
+  so several configs select differently from the same manifests,
+  on any source type and with conditions beyond a flag.
+  It runs after the reader, on the built cut,
+  so the reader's work for a rejected example is already spent;
+  with a sequentially read tarred source that includes reading its audio from the tar.
+  Use ``_skipme`` for a fixed exclusion,
+  or when one fixed subset is all that is needed and rewriting the manifests is acceptable;
+  use ``custom_field_filter`` to select by metadata per experiment.
+  Both can be combined: a skipped row never reaches the filter.
+
+  ``_skipme`` keeps a row with broken audio out of the data
+  only where the reader does not open the audio of a skipped row:
+  with non-tarred manifests and with indexed tarred sets.
+  The sequential tar reader reads and inspects every member before it looks at the marker,
+  so a corrupt member still raises there unless ``fault_tolerant_audio_loading`` is set.
+* ``keep`` applies the same equality rule to the fixed cut field ``validation_status``,
+  but the two options are not interchangeable.
+  ``keep`` looks at mono cuts only and runs later in the pipeline, after padding with ``pad_min_duration``,
+  which turns a short cut into a mixed cut that ``keep`` lets pass.
+  ``custom_field_filter: {validation_status: pass}`` runs first and also covers mixed cuts and text examples,
+  so it drops such a cut.
+* ``max_cer`` and ``min_context_speaker_similarity`` read fields of the first supervision,
+  which ``custom_field_filter`` does not look at.
 
 For exact types and defaults, see the dataclass definition in the source
 file — it is the single source of truth.

@@ -106,7 +106,10 @@ def test_sb_sampler_sde_clamps_negative_tmp_before_sqrt():
     "device",
     [
         "cpu",
-        pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")),
+        pytest.param(
+            "cuda",
+            marks=[pytest.mark.gpu, pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")],
+        ),
     ],
 )
 def test_sb_noise_schedule_max_properties(noise_schedule_type, device):

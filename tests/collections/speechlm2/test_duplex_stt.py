@@ -13,32 +13,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
-
 import pytest
 import torch
 from lhotse import CutSet, SupervisionSegment
 from lhotse.testing.dummies import dummy_cut, dummy_recording
 
 from nemo.collections.common.data.utils import move_data_to_device
+from nemo.collections.common.tokenizers import AutoTokenizer
 from nemo.collections.speechlm2.data import DuplexSTTDataset
 from nemo.collections.speechlm2.models import DuplexSTTModel
 
-if torch.cuda.is_available():
-    torch.set_default_device('cuda')
-
-
-def resolve_pretrained_models():
-    if os.path.exists("/home/TestData/speechlm/pretrained_models"):
-        return {
-            "pretrained_llm": "/home/TestData/speechlm/pretrained_models/TinyLlama--TinyLlama_v1.1",
-        }
-    return {
-        "pretrained_llm": "TinyLlama/TinyLlama_v1.1",
-    }
+# Run on CUDA when available, without leaking the default device to other test modules (see conftest.py).
+pytestmark = pytest.mark.usefixtures("cuda_default_device")
 
 
 def create_model(
+    pretrained_llm,
+    log_dir,
     predict_user_text=False,
     force_use_noise_augmentation=False,
     old_noise_prob=0.0,
@@ -48,32 +39,40 @@ def create_model(
     """Helper function to create a model with configurable settings."""
     cfg = {
         "model": {
-            **resolve_pretrained_models(),
+            "pretrained_llm": pretrained_llm,
             "pretrained_weights": False,
             "trust_remote_code": True,
             "audio_loss_weight": 1,
             "text_loss_weight": 3,
             "source_sample_rate": 16000,
-            "validation_save_path": "/tmp/test_duplex_stt_logs",
+            "validation_save_path": str(log_dir),
             "perception": {
                 "_target_": "nemo.collections.speechlm2.modules.perception.AudioPerceptionModule",
                 "preprocessor": {
                     "_target_": "nemo.collections.asr.modules.AudioToMelSpectrogramPreprocessor",
-                    "features": 80,
+                    "features": 16,
+                    "n_fft": 256,
+                    "window_size": 0.016,
+                    "window_stride": 0.01,
+                    "dither": 0.0,
                 },
                 "encoder": {
                     "_target_": "nemo.collections.asr.modules.ConformerEncoder",
-                    "feat_in": 80,
-                    "d_model": 512,
-                    "n_heads": 8,
+                    "feat_in": 16,
+                    "d_model": 32,
+                    "n_heads": 4,
                     "n_layers": 1,
+                    "ff_expansion_factor": 2,
+                    "conv_kernel_size": 3,
+                    "subsampling_conv_channels": 16,
                     "subsampling_factor": 8,
+                    "use_triton": False,
                 },
                 "modality_adapter": {
                     "_target_": "nemo.collections.speechlm2.modules.perception.IdentityConnector",
-                    "d_model": 512,
+                    "d_model": 32,
                 },
-                "output_dim": 2048,
+                "output_dim": 32,
             },
             "predict_user_text": predict_user_text,
             "force_use_noise_augmentation": force_use_noise_augmentation,
@@ -86,7 +85,7 @@ def create_model(
             "source_sample_rate": 16000,
         },
         "exp_manager": {
-            "explicit_log_dir": "/tmp/test_duplex_stt_logs",
+            "explicit_log_dir": str(log_dir),
         },
     }
     model = DuplexSTTModel(cfg["model"])
@@ -95,15 +94,20 @@ def create_model(
     return model
 
 
-@pytest.fixture(scope="session")
-def model():
-    return create_model(predict_user_text=False)
+@pytest.fixture(scope="module")
+def model(cuda_default_device, speechlm2_tiny_llama_checkpoint, tmp_path_factory):
+    return create_model(
+        pretrained_llm=speechlm2_tiny_llama_checkpoint,
+        log_dir=tmp_path_factory.mktemp("duplex_stt_logs"),
+        predict_user_text=False,
+    )
 
 
-@pytest.fixture(scope="session")
-def dataset(model):
+@pytest.fixture(scope="module")
+def dataset(speechlm2_tiny_llama_checkpoint):
+    tokenizer = AutoTokenizer(speechlm2_tiny_llama_checkpoint, use_fast=True)
     return DuplexSTTDataset(
-        model.tokenizer,
+        tokenizer,
         frame_length=0.08,
         source_sample_rate=16000,
         input_roles=["user"],
@@ -111,8 +115,8 @@ def dataset(model):
     )
 
 
-@pytest.fixture(scope="session")
-def training_cutset_batch():
+@pytest.fixture(scope="module")
+def training_cutset_batch(cuda_default_device):
     cut = dummy_cut(0, recording=dummy_recording(0, with_data=True))
     cut.supervisions = [
         SupervisionSegment(
@@ -151,6 +155,7 @@ def training_cutset_batch():
     return CutSet([cut])
 
 
+@pytest.mark.gpu
 def test_stt_training_step(model, dataset, training_cutset_batch):
     model.on_train_epoch_start()
     batch = dataset[training_cutset_batch]
@@ -161,16 +166,22 @@ def test_stt_training_step(model, dataset, training_cutset_batch):
     assert results["loss"] > 0
 
 
-@pytest.fixture(scope="function")
-def model_with_asr():
+@pytest.fixture(scope="module")
+def model_with_asr(cuda_default_device, speechlm2_tiny_llama_checkpoint, tmp_path_factory):
     """Model fixture with ASR head enabled."""
-    return create_model(predict_user_text=True)
+    return create_model(
+        pretrained_llm=speechlm2_tiny_llama_checkpoint,
+        log_dir=tmp_path_factory.mktemp("duplex_stt_asr_logs"),
+        predict_user_text=True,
+    )
 
 
 @pytest.fixture(scope="function")
-def model_with_noise():
+def model_with_noise(speechlm2_tiny_llama_checkpoint, tmp_path):
     """Model fixture with noise augmentation enabled."""
     model = create_model(
+        pretrained_llm=speechlm2_tiny_llama_checkpoint,
+        log_dir=tmp_path,
         force_use_noise_augmentation=True,
         old_noise_prob=0.9,
         old_noise_min_snr=5.0,
@@ -180,9 +191,11 @@ def model_with_noise():
 
 
 @pytest.fixture(scope="function")
-def model_with_asr_and_noise():
+def model_with_asr_and_noise(speechlm2_tiny_llama_checkpoint, tmp_path):
     """Model fixture with both ASR head and noise augmentation enabled."""
     model = create_model(
+        pretrained_llm=speechlm2_tiny_llama_checkpoint,
+        log_dir=tmp_path,
         predict_user_text=True,
         force_use_noise_augmentation=True,
         old_noise_prob=0.9,
@@ -192,6 +205,7 @@ def model_with_asr_and_noise():
     return model
 
 
+@pytest.mark.gpu
 def test_stt_training_step_with_asr(model_with_asr, dataset, training_cutset_batch):
     model_with_asr.on_train_epoch_start()
     batch = dataset[training_cutset_batch]
@@ -207,6 +221,7 @@ def test_stt_training_step_with_asr(model_with_asr, dataset, training_cutset_bat
     assert results["asr_loss"] >= 0
 
 
+@pytest.mark.gpu
 def test_stt_training_step_with_noise(model_with_asr_and_noise, dataset, training_cutset_batch):
     model_with_asr_and_noise.on_train_epoch_start()
     batch = dataset[training_cutset_batch]
@@ -222,6 +237,7 @@ def test_stt_training_step_with_noise(model_with_asr_and_noise, dataset, trainin
     assert results["asr_loss"] >= 0
 
 
+@pytest.mark.gpu
 def test_stt_validation_step(model, dataset, training_cutset_batch):
     model.on_validation_epoch_start()
     batch = dataset[training_cutset_batch]
@@ -230,6 +246,7 @@ def test_stt_validation_step(model, dataset, training_cutset_batch):
     assert results is None  # no return value
 
 
+@pytest.mark.gpu
 def test_stt_offline_generation(model):
     # 16000 samples == 1 second == 12.5 frames ~= 14 frames after encoder padding
     ans = model.streaming_inference.offline_inference(
@@ -257,6 +274,7 @@ def test_stt_offline_generation(model):
     assert (gen_text < model.text_vocab_size).all()
 
 
+@pytest.mark.gpu
 def test_stt_offline_generation_with_asr(model_with_asr):
     """Test offline generation with ASR head enabled for user text prediction."""
     # 16000 samples == 1 second == 12.5 frames ~= 14 frames after encoder padding
@@ -299,9 +317,14 @@ def test_stt_offline_generation_with_asr(model_with_asr):
     assert (asr_tokens < model_with_asr.text_vocab_size).all()
 
 
-def test_trailing_pad_loss_scale_is_masked(dataset, training_cutset_batch):
+@pytest.mark.gpu
+def test_trailing_pad_loss_scale_is_masked(dataset, training_cutset_batch, speechlm2_tiny_llama_checkpoint, tmp_path):
     """Test that trailing pad positions (from batching) have loss_scale=0 when token_loss_weight is set."""
-    model = create_model(predict_user_text=True)
+    model = create_model(
+        pretrained_llm=speechlm2_tiny_llama_checkpoint,
+        log_dir=tmp_path,
+        predict_user_text=True,
+    )
     # Enable token_loss_weight with non-zero pad weight
     model.cfg["token_loss_weight"] = {"pad": 1.0, "bos": 10.0, "eos": 5.0, "text": 5.0}
     model.cfg["mask_sequence_loss"] = True

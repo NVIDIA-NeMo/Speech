@@ -21,6 +21,7 @@ from nemo.collections.common.data.fallback import FallbackDataset
 from nemo.collections.common.data.lhotse import get_lhotse_dataloader_from_config
 from nemo.collections.common.data.lhotse.broadcasting import BroadcastingDataLoader, is_dp_source_rank
 from nemo.collections.common.tokenizers import TokenizerSpec
+from nemo.lightning.callback_group import callback_context
 
 
 class DataModule(LightningDataModule):
@@ -72,23 +73,35 @@ class DataModule(LightningDataModule):
         self.dataset = dataset
         self._train_dl = None
 
+    def _dataset_for_config(self, cfg, *, training: bool) -> torch.utils.data.Dataset:
+        """Apply the loader's audio I/O failure policy to the shared dataset."""
+        fault_tolerant_audio_loading = bool(cfg.get("fault_tolerant_audio_loading", True))
+        dataset = self.dataset
+        configure_policy = getattr(dataset, "with_fault_tolerant_audio_loading", None)
+        if callable(configure_policy):
+            dataset = configure_policy(fault_tolerant_audio_loading)
+        if training and fault_tolerant_audio_loading and cfg.get("sampling_mode") != "finite_epochs":
+            dataset = FallbackDataset(dataset)
+        return dataset
+
     def train_dataloader(self):
         if "train_ds" not in self.cfg:
             return None
         mesh = self._get_device_mesh()
         if self._train_dl is None:
-            if is_dp_source_rank(mesh):
-                source = get_lhotse_dataloader_from_config(
-                    config=self.cfg.train_ds,
-                    global_rank=self._get_dp_rank(),
-                    world_size=self._get_world_size(),
-                    dataset=FallbackDataset(self.dataset),
-                    tokenizer=self.tokenizer,
-                    dp_group=self._get_dp_group(),
-                )
-            else:
-                source = None
-            self._train_dl = BroadcastingDataLoader(source=source, device_mesh=mesh)
+            with callback_context('on_dataloader_init_start', 'on_dataloader_init_end'):
+                if is_dp_source_rank(mesh):
+                    source = get_lhotse_dataloader_from_config(
+                        config=self.cfg.train_ds,
+                        global_rank=self._get_dp_rank(),
+                        world_size=self._get_world_size(),
+                        dataset=self._dataset_for_config(self.cfg.train_ds, training=True),
+                        tokenizer=self.tokenizer,
+                        dp_group=self._get_dp_group(),
+                    )
+                else:
+                    source = None
+                self._train_dl = BroadcastingDataLoader(source=source, device_mesh=mesh)
         return self._train_dl
 
     # state_dict / load_state_dict are intentionally NOT overridden.
@@ -158,7 +171,7 @@ class DataModule(LightningDataModule):
                     config=cfg,
                     global_rank=self._get_dp_rank(),
                     world_size=self._get_world_size(),
-                    dataset=self.dataset,
+                    dataset=self._dataset_for_config(cfg, training=False),
                     tokenizer=self.tokenizer,
                     dp_group=self._get_dp_group(),
                 )

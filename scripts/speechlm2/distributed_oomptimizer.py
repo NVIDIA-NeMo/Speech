@@ -80,7 +80,9 @@ The main control flow is:
    the original tool, while preserving the per-probe logs for debugging.
 """
 
+import gc
 import importlib
+import inspect
 import json
 import math
 import os
@@ -95,6 +97,7 @@ from pathlib import Path
 import click
 import lightning.pytorch as pl
 import torch
+from lightning.pytorch.strategies.launchers import _MultiProcessingLauncher
 from omegaconf import OmegaConf
 from torch.utils.data import DataLoader, IterableDataset
 
@@ -103,6 +106,23 @@ from nemo.utils import logging
 from nemo.utils.oomptimizer import SequenceLengthResolver
 from nemo.utils.oomptimizer import is_2d_bucketing as _is_2d_bucketing
 from nemo.utils.trainer_utils import resolve_trainer_cfg
+
+
+def _run_training_step(model: pl.LightningModule, batch, batch_idx: int):
+    if hasattr(model, "_training_step_batch"):
+        return model._training_step_batch(batch, batch_idx)
+
+    signature = inspect.signature(model.training_step)
+    params = [
+        param
+        for param in signature.parameters.values()
+        if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        and param.default is inspect.Parameter.empty
+    ]
+    has_varargs = any(param.kind == inspect.Parameter.VAR_POSITIONAL for param in signature.parameters.values())
+    if has_varargs or len(params) >= 2:
+        return model.training_step(batch, batch_idx)
+    return model.training_step(batch)
 
 
 class ProfilingBatchGenerator:
@@ -1216,6 +1236,46 @@ def _emit_profile(profile: dict, buckets, memory_fraction: float, ddp: bool, dty
     click.secho("\tbucket_batch_size=[" + ",".join(str(bs) for seqlen, bs in final_profile) + "]", bold=True)
 
 
+def _single_process_trainer_cfg(trainer_cfg: dict) -> dict:
+    """Restrict a resolved trainer config to one device while keeping the configured strategy.
+
+    The strategy is kept so that a single-GPU probe builds the model the same way single-GPU training does.
+    For example, ``AutomodelParallelStrategy`` provides the device mesh that makes SALMAutomodel cast its
+    perception module to the training dtype; without it the trainable parameters would stay in fp32 and the
+    profiled memory (and optimizer setup) would not match real training.
+    """
+    return {**trainer_cfg, "devices": 1, "num_nodes": 1}
+
+
+def _validate_in_process_launcher(trainer: pl.Trainer) -> None:
+    """Reject strategies that run ``fit`` in spawned/forked child processes.
+
+    The OOMptimizer warm-up fit uses a function-local synthetic dataset that cannot be pickled, and profiling
+    continues in the current process after ``fit`` returns, so it must run in-process.
+    """
+    if isinstance(trainer.strategy.launcher, _MultiProcessingLauncher):
+        raise click.ClickException(
+            f"Strategy {type(trainer.strategy).__name__} launches training in spawned or forked worker processes "
+            f"(start_method={trainer.strategy.launcher._start_method!r}), which the OOMptimizer does not support. "
+            "Use 'ddp' (or another strategy that runs in the current process) in trainer.strategy instead."
+        )
+
+
+def _release_warmup_optimizers(trainer: pl.Trainer) -> None:
+    """Free optimizer state created by the warm-up ``fit`` before profiling builds its own optimizer.
+
+    Lightning's generic ``Strategy.teardown`` offloads optimizer state to CPU, but ``ModelParallelStrategy``
+    (and ``AutomodelParallelStrategy``) leave it on the GPU. Without this, profiling would measure two sets of
+    optimizer state. The model itself is not moved or recast. The optimizer objects stay registered with the trainer
+    because some models read e.g. ``trainer.optimizers[0].param_groups`` in ``training_step``.
+    """
+    for optimizer in trainer.optimizers:
+        optimizer.state.clear()
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 def _is_oom_like(error: RuntimeError) -> bool:
     error_msg = str(error)
     return (
@@ -1496,8 +1556,7 @@ def oomptimizer(
     model_cls = getattr(importlib.import_module(namespace), name)
     trainer_cfg = resolve_trainer_cfg(cfg.trainer)
     if not distributed:
-        trainer_cfg = {**trainer_cfg, "devices": 1, "num_nodes": 1}
-        trainer_cfg.pop("strategy", None)
+        trainer_cfg = _single_process_trainer_cfg(trainer_cfg)
     trainer = pl.Trainer(
         **{
             **trainer_cfg,
@@ -1507,6 +1566,7 @@ def oomptimizer(
             "val_check_interval": 0.0,
         }
     )
+    _validate_in_process_launcher(trainer)
     with trainer.init_module():
         model = model_cls(OmegaConf.to_container(cfg.model, resolve=True))
     model = model.to(device)
@@ -1550,6 +1610,7 @@ def oomptimizer(
 
     # initialize everything PTL needs
     trainer.fit(model, DataLoader(_GenDataset(), batch_size=None))
+    _release_warmup_optimizers(trainer)
     model = model.to(device)
     optimizer = model.configure_optimizers()["optimizer"]
     model.log = lambda *args, **kwargs: None  # no logging
@@ -1591,7 +1652,7 @@ def oomptimizer(
                 try:
                     click.echo(f"\tCurrent gap: {gen.current_rel_gap}... ", nl=False)
                     optimizer.zero_grad()
-                    out = model.training_step(batch, batch_idx)
+                    out = _run_training_step(model, batch, batch_idx)
                     out['loss'].sum().backward()
                     optimizer.step()
                     peak_allocated = torch.cuda.max_memory_allocated()
@@ -1599,13 +1660,7 @@ def oomptimizer(
                     oom = True
                     status = "OOM!"
                 except RuntimeError as e:
-                    error_msg = str(e)
-                    oom_like = (
-                        "cuFFT error: CUFFT_INTERNAL_ERROR" in error_msg
-                        or "CUDA out of memory" in error_msg
-                        or "CUDACachingAllocator" in error_msg
-                    )
-                    if not oom_like:
+                    if not _is_oom_like(e):
                         raise
                     oom = True
                     status = "OOM!"
@@ -1690,7 +1745,7 @@ class ProbeWorkerRunner:
                 try:
                     self.optimizer.zero_grad()
                     batch = self.gen(self.seq_len_in, self.seq_len_out)
-                    out = self.model.training_step(batch, batch_idx)
+                    out = _run_training_step(self.model, batch, batch_idx)
                     out['loss'].sum().backward()
                     self.optimizer.step()
                     torch.cuda.synchronize(self.device)

@@ -25,6 +25,9 @@ from omegaconf import OmegaConf
 
 from nemo.collections.common.data.lhotse.dataloader import get_lhotse_dataloader_from_config
 
+# Every cut in the RNG fixture lasts one second.
+_BUCKET_DURATION_BINS = [1.0]
+
 
 class _Identity:
     def __getitem__(self, cuts):
@@ -96,6 +99,7 @@ def test_dataloader_multiple_ranks_deterministic_rng(nemo_tarred_manifest_path: 
             "use_bucketing": True,
             "concurrent_bucketing": False,
             "num_buckets": 2,
+            "num_cuts_for_bins_estimate": 10,
             "drop_last": False,
             "batch_duration": 4.0,  # seconds
             "quadratic_duration": 15.0,  # seconds
@@ -160,6 +164,7 @@ def test_dataloader_multiple_ranks_trng(nemo_tarred_manifest_path: tuple[str, st
             "use_bucketing": True,
             "concurrent_bucketing": False,
             "num_buckets": 2,
+            "bucket_duration_bins": _BUCKET_DURATION_BINS,
             "drop_last": False,
             "batch_duration": 4.0,  # seconds
             "quadratic_duration": 15.0,  # seconds

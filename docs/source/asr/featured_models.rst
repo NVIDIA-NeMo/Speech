@@ -1,9 +1,25 @@
 Featured Models
 ===============
 
-NeMo's ASR collection supports several model architectures. This page covers the key model families and their capabilities.
+NeMo Speech supports several speech recognition architectures across the ASR and SpeechLM2 collections.
+This page covers the key model families and their capabilities.
 For pretrained checkpoints, see :doc:`All Checkpoints <./asr_checkpoints>`.
 For config file details, see :doc:`Configuration Files <./configs>`.
+
+Nemotron 3.5 Transcribe
+~~~~~~~~~~~~~~~~~~~~~~~
+
+:doc:`Nemotron 3.5 Transcribe </speechlm2/nemotron_transcribe>` is an offline speech-augmented language model
+for multilingual transcription, speech translation, and audio understanding. Instructions control transcript
+style and vocabulary context; speaker attribution and word timestamps support meeting and media workflows.
+
+* `NVIDIA-Nemotron-3.5-Transcribe-30B-A4B <https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B>`__
+  — 40 languages, recordings up to one hour, BF16 reference checkpoint
+* Published FP8 and NVFP4 variants are linked in the :doc:`model guide </speechlm2/nemotron_transcribe>`.
+
+Serve this model with the SpeechLM2 vLLM plugin using the model guide. For real-time speech recognition,
+see Nemotron-3.5-ASR-Streaming below.
+
 
 Parakeet
 ~~~~~~~~
@@ -24,7 +40,6 @@ Canary models are encoder-decoder models with a :ref:`FastConformer Encoder <Fas
 They support ASR in 25 EU languages, speech translation (AST), and punctuation/capitalization (PnC).
 
 * `Canary-1B V2 <https://huggingface.co/nvidia/canary-1b-v2>`__ — Flagship: 25 languages, PnC, timestamps
-* `Canary-Qwen-2.5B <https://huggingface.co/nvidia/canary-qwen-2.5b>`__ — English only, PnC, highest accuracy
 * `Canary-1B Flash <https://huggingface.co/nvidia/canary-1b-flash>`__ / `180M Flash <https://huggingface.co/nvidia/canary-180m-flash>`__ — Optimized for speed
 
 Canary supports chunked and `streaming inference <https://github.com/NVIDIA-NeMo/Speech/blob/main/tutorials/asr/Streaming_ASR_Pipelines.ipynb>`__.
@@ -87,6 +102,33 @@ Configs: ``examples/asr/conf/fastconformer/cache_aware_streaming/``
 script accepts a ``target_lang`` flag to select the prompt at runtime
 (see :ref:`RNN-T with Prompt Conditioning Configuration <RNNT-Prompt_model__Config>`).
 Config: ``fastconformer_transducer_bpe_streaming_prompt.yaml``
+
+.. _Unified-RNNT_model:
+
+Unified Streaming and Offline Transducer
+----------------------------------------
+
+One RNN-T model for both cache-aware streaming and offline decoding, the
+`Unified ASR Transducer <https://arxiv.org/abs/2604.19079>`__
+(:class:`~nemo.collections.asr.models.EncDecUnifiedRNNTBPEModel`). The streaming Transformer
+encoder, prediction network and joint are shared; streaming and offline are two views of the same
+weights:
+
+* **streaming** — ``chunked_limited`` attention with one ``att_context_size`` context sampled per
+  batch, matching cache-aware streaming inference exactly;
+* **offline** — full attention on per-utterance normalized features.
+
+Training optimizes both views, either together in every step (``dual``, optionally with a
+consistency loss between the views) or one view drawn per step (``hybrid``). The encoder can also be
+conditioned on the utterance language, with a language-agnostic ``auto`` prompt mixed into training
+so one model serves both prompted and language-agnostic decoding.
+
+* Training script: ``examples/asr/asr_transducer/speech_to_text_unified_rnnt_bpe.py``
+* Streaming inference: ``examples/asr/asr_cache_aware_streaming/speech_to_text_cache_aware_streaming_infer.py``
+* Offline inference: ``examples/asr/transcribe_speech.py``
+
+See :ref:`Unified RNN-T Configuration <Unified-RNNT_model__Config>`.
+Config: ``examples/asr/conf/transformer/unified_transformer_rnnt_bpe.yaml``
 
 
 Multitalker Streaming

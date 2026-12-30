@@ -32,8 +32,10 @@ from nemo.core.neural_types import HypothesisType, LengthsType, LogprobsType, Ne
 from nemo.core.utils.cuda_python_utils import (
     NeMoCUDAPythonException,
     check_cuda_python_cuda_graphs_conditional_nodes_supported,
+    create_conditional_node_mempool,
     cu_call,
     run_nvrtc,
+    use_conditional_node_mempool,
     with_conditional_node,
 )
 from nemo.core.utils.optional_libs import CUDA_PYTHON_AVAILABLE, cuda_python_required
@@ -78,6 +80,7 @@ class CTCDecoderCudaGraphsState:
     prediction_logprobs: torch.Tensor
 
     full_graph = None
+    full_graph_mempool = None
 
     def __init__(
         self,
@@ -295,7 +298,8 @@ class GreedyCTCInfer(Typing, ConfidenceMethodMixin):
                 prediction_cpu_tensor = torch.empty(
                     decoder_output.shape, dtype=decoder_output.dtype, device=torch.device("cpu"), pin_memory=True
                 )
-                prediction_cpu_tensor.copy_(decoder_output, non_blocking=True)
+                # Not non_blocking: otherwise nothing waits for this copy when decoder_lengths is on the CPU or None.
+                prediction_cpu_tensor.copy_(decoder_output)
             else:
                 prediction_cpu_tensor = decoder_output
 
@@ -866,10 +870,12 @@ class GreedyBatchedCTCInfer(Typing, ConfidenceMethodMixin, WithOptionalCudaGraph
         stream_for_graph = torch.cuda.Stream(self.state.device)
         stream_for_graph.wait_stream(torch.cuda.default_stream(self.state.device))
         self.state.full_graph = torch.cuda.CUDAGraph()
+        self.state.full_graph_mempool = create_conditional_node_mempool(self.state.device)
         with (
             torch.cuda.stream(stream_for_graph),
             torch.inference_mode(),
             torch.cuda.graph(self.state.full_graph, stream=stream_for_graph, capture_error_mode="thread_local"),
+            use_conditional_node_mempool(self.state.full_graph_mempool, self.state.device),
         ):
             self._before_loop()
 

@@ -14,7 +14,9 @@
 # limitations under the License.
 
 import copy
+import multiprocessing
 import os
+import pickle
 import shutil
 import tempfile
 
@@ -22,7 +24,7 @@ import pytest
 import torch
 from lhotse import CutSet, MonoCut
 from lhotse.testing.dummies import DummyManifest
-from omegaconf import DictConfig
+from omegaconf import DictConfig, open_dict
 
 from nemo.collections.asr.data import audio_to_text
 from nemo.collections.asr.data.audio_to_text_lhotse import LhotseSpeechToTextBpeDataset
@@ -81,6 +83,14 @@ def asr_model(test_data_dir):
     return model_instance
 
 
+@pytest.fixture()
+def spawn_start_method():
+    start_method = multiprocessing.get_start_method(allow_none=True)
+    multiprocessing.set_start_method("spawn", force=True)
+    yield
+    multiprocessing.set_start_method(start_method, force=True)
+
+
 class TestEncDecCTCModel:
     @pytest.mark.with_downloads()
     @pytest.mark.unit
@@ -137,6 +147,7 @@ class TestEncDecCTCModel:
 
     @pytest.mark.with_downloads()
     @pytest.mark.unit
+    @pytest.mark.gpu
     def test_save_restore_artifact(self, asr_model):
         with tempfile.TemporaryDirectory() as tmpdir:
             save_path = os.path.join(tmpdir, 'ctc_bpe.nemo')
@@ -151,6 +162,7 @@ class TestEncDecCTCModel:
 
     @pytest.mark.with_downloads()
     @pytest.mark.unit
+    @pytest.mark.gpu
     def test_save_restore_artifact_spe(self, asr_model, test_data_dir):
         with tempfile.TemporaryDirectory() as tmpdir:
             tokenizer_dir = os.path.join(test_data_dir, "asr", "tokenizers", "an4_spe_128")
@@ -172,6 +184,7 @@ class TestEncDecCTCModel:
 
     @pytest.mark.with_downloads()
     @pytest.mark.unit
+    @pytest.mark.gpu
     def test_save_restore_artifact_agg(self, asr_model, test_data_dir):
         tokenizer_dir = os.path.join(test_data_dir, "asr", "tokenizers", "an4_spe_128")
         tok_en = {"dir": tokenizer_dir, "type": "wpe"}
@@ -195,6 +208,7 @@ class TestEncDecCTCModel:
 
     @pytest.mark.with_downloads()
     @pytest.mark.unit
+    @pytest.mark.gpu
     def test_vocab_change(self, test_data_dir, asr_model):
         old_vocab = copy.deepcopy(asr_model.decoder.vocabulary)
 
@@ -282,6 +296,29 @@ class TestEncDecCTCModel:
 
             finally:
                 os.rename(old_tokenizer_dir + '.bkp', old_tokenizer_dir)
+
+    @pytest.mark.unit
+    def test_wer_text_normalize(self, test_data_dir, asr_model):
+        assert asr_model.wer.wer_text_normalize is False
+
+        cfg = copy.deepcopy(asr_model.cfg)
+        with open_dict(cfg):
+            cfg.wer_text_normalize = True
+        model = EncDecCTCModelBPE(cfg=cfg)
+        assert model.wer.wer_text_normalize is True
+
+        # flag is preserved when WER is re-created
+        model.change_decoding_strategy(decoding_cfg=CTCBPEDecodingConfig(strategy='greedy'))
+        assert model.wer.wer_text_normalize is True
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            new_tokenizer_dir = os.path.join(tmpdir, 'tokenizer')
+            os.makedirs(new_tokenizer_dir, exist_ok=True)
+            shutil.copy2(
+                os.path.join(test_data_dir, "asr", "tokenizers", "an4_wpe_128", 'vocab.txt'), new_tokenizer_dir
+            )
+            model.change_vocabulary(new_tokenizer_dir=new_tokenizer_dir, new_tokenizer_type='wpe')
+        assert model.wer.wer_text_normalize is True
 
     @pytest.mark.unit
     def test_decoding_change(self, asr_model):
@@ -428,3 +465,43 @@ class TestEncDecCTCModel:
         assert signatures_match
         assert cls_subset is None
         assert dataclass_subset is None
+
+
+class TestSpawnDataLoaderWorkers:
+    @pytest.mark.unit
+    @pytest.mark.parametrize("tokenizer_type", ["bpe", "agg"])
+    def test_tokenizer_pickles(self, asr_model, test_data_dir, tokenizer_type):
+        # DataLoader workers started with spawn or forkserver receive the dataset, and its tokenizer, by pickle.
+        tokenizer_dir = os.path.join(test_data_dir, "asr", "tokenizers", "an4_spe_128")
+        if tokenizer_type == "agg":
+            tok = {"dir": tokenizer_dir, "type": "bpe"}
+            tokenizer_dir = DictConfig({"type": "agg", "langs": {"en": tok, "es": tok}})
+            args = ("hello world", "es")
+        else:
+            args = ("hello world",)
+        asr_model.change_vocabulary(new_tokenizer_dir=tokenizer_dir, new_tokenizer_type=tokenizer_type)
+
+        tokenizer = pickle.loads(pickle.dumps(asr_model.tokenizer))
+
+        assert tokenizer.text_to_ids(*args) == asr_model.tokenizer.text_to_ids(*args)
+        if tokenizer_type == "agg":
+            spe, spe_ref = tokenizer.tokenizers_dict["es"], asr_model.tokenizer.tokenizers_dict["es"]
+        else:
+            spe, spe_ref = tokenizer, asr_model.tokenizer
+        assert spe.tokenizer.get_vocab() == spe_ref.tokenizer.get_vocab()
+        assert spe.tokenizer.vocab_size == spe_ref.tokenizer.vocab_size == 128
+
+    @pytest.mark.unit
+    def test_transcribe_with_spawned_workers(self, asr_model, test_data_dir, spawn_start_method):
+        tokenizer_dir = os.path.join(test_data_dir, "asr", "tokenizers", "an4_spe_128")
+        asr_model.change_vocabulary(new_tokenizer_dir=tokenizer_dir, new_tokenizer_type="bpe")
+        asr_model.eval()
+        with open_dict(asr_model.cfg):
+            asr_model.cfg.validation_ds = {"use_start_end_token": False}
+        audio_dir = os.path.join(test_data_dir, "asr", "train", "an4", "wav")
+        audio_files = [os.path.join(audio_dir, name) for name in ("an46-mmap-b.wav", "an104-mrcb-b.wav")]
+
+        expected = asr_model.transcribe(audio_files, batch_size=1, num_workers=0)
+        outputs = asr_model.transcribe(audio_files, batch_size=1, num_workers=1)
+
+        assert [hyp.text for hyp in outputs] == [hyp.text for hyp in expected]

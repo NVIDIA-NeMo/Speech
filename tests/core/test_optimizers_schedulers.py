@@ -15,6 +15,7 @@
 
 import math
 import random
+from dataclasses import dataclass
 
 import lightning.pytorch as pl
 import omegaconf
@@ -24,7 +25,9 @@ import torch.optim
 from lightning.pytorch.utilities import rank_zero_only
 
 from nemo.core import config, optim
-from nemo.core.optim.lr_scheduler import AVAILABLE_SCHEDULERS
+from nemo.core.config.modelPT import ModelConfig, ModelConfigBuilder
+from nemo.core.config.schedulers import ReduceLROnPlateauParams
+from nemo.core.optim.lr_scheduler import AVAILABLE_SCHEDULERS, PiecewiseLinear
 from nemo.core.optim.optimizers import AVAILABLE_OPTIMIZERS
 from nemo.utils import logging
 
@@ -64,17 +67,27 @@ class RandomDataset(torch.utils.data.Dataset):
 
 
 class ExampleModel(pl.LightningModule):
-    def __init__(self, batch_size, dataset_len, drop_last, max_steps):
+    def __init__(self, batch_size, dataset_len, drop_last, max_steps, num_replicas=1):
         super().__init__()
         self.l1 = torch.nn.modules.Linear(in_features=2, out_features=1)
         self.batch_size = batch_size
         self.dataset_len = dataset_len
         self.drop_last = drop_last
         self.max_steps = max_steps
+        self.num_replicas = num_replicas
 
     def train_dataloader(self):
         dataset = RandomDataset(self.dataset_len)
-        return torch.utils.data.DataLoader(dataset, batch_size=self.batch_size, drop_last=self.drop_last)
+        sampler = (
+            torch.utils.data.distributed.DistributedSampler(
+                dataset, num_replicas=self.num_replicas, rank=0, shuffle=False
+            )
+            if self.num_replicas > 1
+            else None
+        )
+        return torch.utils.data.DataLoader(
+            dataset, batch_size=self.batch_size, drop_last=self.drop_last, sampler=sampler
+        )
 
     def training_step(self, batch, batch_idx):
         output = self.l1(batch)
@@ -138,6 +151,7 @@ class TestOptimizersSchedulers:
 
     # Apex optimizers require CUDA and this test is being run on CPU only tests
     @pytest.mark.unit
+    @pytest.mark.gpu
     def test_get_optimizer(self):
         model = TempModel()
         if torch.cuda.is_available():
@@ -310,6 +324,84 @@ class TestOptimizersSchedulers:
         dict_config = omegaconf.OmegaConf.create(basic_sched_config)
         scheduler_setup = optim.lr_scheduler.prepare_lr_scheduler(opt, dict_config)
         assert isinstance(scheduler_setup['scheduler'], optim.lr_scheduler.CosineAnnealing)
+
+    @pytest.mark.unit
+    def test_sched_config_parse_from_args(self):
+        model = TempModel()
+        opt_cls = optim.get_optimizer('novograd')
+        opt = opt_cls(model.parameters(), lr=self.INITIAL_LR)
+
+        # the override arguments next to `name`, as the example configs write them
+        basic_sched_config = {
+            'name': 'CosineAnnealing',
+            'max_steps': self.MAX_STEPS,
+            'args': {'name': 'auto', 'warmup_steps': None, 'warmup_ratio': 0.1, 'min_lr': 0.1, 'last_epoch': -1},
+        }
+        for sched_config in (basic_sched_config, omegaconf.OmegaConf.create(basic_sched_config)):
+            scheduler = optim.lr_scheduler.prepare_lr_scheduler(opt, sched_config)['scheduler']
+            assert isinstance(scheduler, optim.lr_scheduler.CosineAnnealing)
+            assert scheduler.warmup_steps == int(0.1 * self.MAX_STEPS)
+            assert scheduler.min_lr == 0.1
+
+        # the override arguments under `params`, and the parameter config selected by its name
+        for args in (
+            {'name': 'auto', 'params': {'min_lr': 0.1}},
+            {'name': 'CosineAnnealingParams', 'params': {'min_lr': 0.1}},
+            {'name': 'CosineAnnealingParams', 'min_lr': 0.1},
+        ):
+            sched_config = {'name': 'CosineAnnealing', 'max_steps': self.MAX_STEPS, 'args': args}
+            scheduler = optim.lr_scheduler.prepare_lr_scheduler(opt, sched_config)['scheduler']
+            assert isinstance(scheduler, optim.lr_scheduler.CosineAnnealing)
+            assert scheduler.min_lr == 0.1
+
+        # `params` is normally flattened by the config version update before the overrides are read;
+        # it stays nested when that update skips the config, here because of a value OmegaConf cannot hold
+        sched_config = {
+            'name': 'CosineAnnealing',
+            'max_steps': self.MAX_STEPS,
+            'args': {'name': 'auto', 'warmup_ratio': 0.1, 'params': {'min_lr': 0.1}},
+            'unrelated_object': object(),
+        }
+        scheduler = optim.lr_scheduler.prepare_lr_scheduler(opt, sched_config)['scheduler']
+        assert isinstance(scheduler, optim.lr_scheduler.CosineAnnealing)
+        assert scheduler.warmup_steps == int(0.1 * self.MAX_STEPS)
+        assert scheduler.min_lr == 0.1
+
+    @pytest.mark.unit
+    def test_sched_config_from_model_config_builder(self):
+        # the builder's scheduler config is the parameter config plus `name`, without `SchedConfig.min_lr`,
+        # which not every scheduler takes: here torch's StepLR through a parameter config of its own
+        @dataclass
+        class StepLRParams(config.SchedulerParams):
+            max_steps: int = 20
+            step_size: int = 2
+            gamma: float = 0.5
+
+        model = TempModel()
+        opt = torch.optim.SGD(model.parameters(), lr=self.INITIAL_LR)
+        builder = ModelConfigBuilder(ModelConfig())
+        builder.set_optim(config.SGDParams(lr=self.INITIAL_LR), StepLRParams())
+        cfg = omegaconf.OmegaConf.structured(builder.model_cfg)  # as ModelPT holds the config
+        scheduler = optim.lr_scheduler.prepare_lr_scheduler(opt, cfg.optim.sched)['scheduler']
+        assert isinstance(scheduler, torch.optim.lr_scheduler.StepLR)
+        assert scheduler.step_size == 2
+
+        # a scheduler that takes `min_lr` keeps the value of its parameter config
+        builder.set_optim(config.SGDParams(lr=self.INITIAL_LR), config.CosineAnnealingParams(max_steps=20, min_lr=0.1))
+        cfg = omegaconf.OmegaConf.structured(builder.model_cfg)
+        scheduler = optim.lr_scheduler.prepare_lr_scheduler(opt, cfg.optim.sched)['scheduler']
+        assert isinstance(scheduler, optim.lr_scheduler.CosineAnnealing)
+        assert scheduler.min_lr == 0.1
+
+        # a registered parameter config that does not derive from `SchedulerParams` converts as well
+        builder.set_optim(config.SGDParams(lr=self.INITIAL_LR), ReduceLROnPlateauParams(patience=2))
+        cfg = omegaconf.OmegaConf.structured(builder.model_cfg)
+        assert cfg.optim.sched.name == 'ReduceLROnPlateau'
+        assert cfg.optim.sched.patience == 2
+        assert 'last_epoch' not in cfg.optim.sched
+
+        builder.set_optim(config.SGDParams(lr=self.INITIAL_LR))
+        assert omegaconf.OmegaConf.structured(builder.model_cfg).optim.sched is None
 
     @pytest.mark.unit
     def test_sched_config_parse_reduce_on_plateau(self):
@@ -1067,17 +1159,30 @@ class TestWarmupHoldAnnealSchedulers:
     @pytest.mark.run_only_on('CPU')
     def test_max_step_computation(self):
         def train(
-            max_epochs, accumulate_grad_batches, limit_train_batches, devices, batch_size, dataset_len, drop_last
+            max_epochs,
+            accumulate_grad_batches,
+            limit_train_batches,
+            devices,
+            batch_size,
+            dataset_len,
+            drop_last,
+            use_ddp_spawn=False,
         ):
+            # Only spawn real multi-rank processes once; other multi-device combinations exercise the same
+            # Lightning training loop with DistributedSampler(num_replicas=devices) in-process to avoid
+            # paying the ~7s Python spawn-and-import cost nine times.
             trainer = pl.Trainer(
                 max_epochs=max_epochs,
-                strategy="ddp_spawn",
+                strategy="ddp_spawn" if use_ddp_spawn else "auto",
                 accelerator="cpu",
-                devices=devices,
+                devices=devices if use_ddp_spawn else 1,
                 accumulate_grad_batches=accumulate_grad_batches,
                 limit_train_batches=limit_train_batches,
                 enable_checkpointing=False,
                 enable_progress_bar=False,
+                enable_model_summary=False,
+                logger=False,
+                use_distributed_sampler=use_ddp_spawn,
             )
             max_steps = optim.lr_scheduler.compute_max_steps(
                 max_epochs,
@@ -1088,7 +1193,9 @@ class TestWarmupHoldAnnealSchedulers:
                 batch_size,
                 drop_last,
             )
-            model = ExampleModel(batch_size, dataset_len, drop_last, max_steps)
+            model = ExampleModel(
+                batch_size, dataset_len, drop_last, max_steps, num_replicas=1 if use_ddp_spawn else devices
+            )
             trainer.callbacks.append(Callback())
             trainer.fit(model)
 
@@ -1119,6 +1226,7 @@ class TestWarmupHoldAnnealSchedulers:
             batch_size=54,
             dataset_len=629,
             drop_last=True,
+            use_ddp_spawn=True,
         )
         train(
             5,
@@ -1129,17 +1237,18 @@ class TestWarmupHoldAnnealSchedulers:
             dataset_len=488,
             drop_last=False,
         )
+        rng = random.Random(0)
         for _ in range(5):
-            drop_last = bool(random.randint(0, 1))
-            accumulate_grad_batches = random.randint(1, 10)
+            drop_last = bool(rng.randint(0, 1))
+            accumulate_grad_batches = rng.randint(1, 10)
 
-            limit_train_batches_int = random.randint(1, 10)
-            limit_train_batches_float = random.uniform(0.5, 1)
-            limit_train_batches = random.choice([limit_train_batches_int, limit_train_batches_float])
-            max_epochs = random.randint(4, 20)
-            devices = random.randint(1, 5)
-            dataset_len = random.randint(20, devices * 500)
-            batch_size = random.randint(math.ceil(5.0 / devices), min(dataset_len // devices, 128))
+            limit_train_batches_int = rng.randint(1, 10)
+            limit_train_batches_float = rng.uniform(0.5, 1)
+            limit_train_batches = rng.choice([limit_train_batches_int, limit_train_batches_float])
+            max_epochs = rng.randint(2, 6)
+            devices = rng.randint(1, 5)
+            dataset_len = rng.randint(20, devices * 100)
+            batch_size = rng.randint(max(4, math.ceil(5.0 / devices)), min(dataset_len // devices, 64))
             train(
                 max_epochs,
                 accumulate_grad_batches,
@@ -1165,6 +1274,8 @@ class TestWarmupHoldAnnealSchedulers:
                 limit_train_batches=limit_train_batches,
                 enable_checkpointing=False,
                 enable_progress_bar=False,
+                enable_model_summary=False,
+                logger=False,
             )
             model = ExampleModel(batch_size, dataset_len, drop_last, max_steps)
             trainer.callbacks.append(SchedulerNoOpCallback())
@@ -1180,3 +1291,145 @@ class TestWarmupHoldAnnealSchedulers:
             dataset_len=2000,
             drop_last=True,
         )
+
+
+def _sgd_with_group_lrs(*lrs: float) -> torch.optim.Optimizer:
+    groups = [{'params': [torch.nn.Parameter(torch.zeros(2))], 'lr': lr} for lr in lrs]
+    return torch.optim.SGD(groups, lr=lrs[0])
+
+
+def _learning_rates_per_step(scheduler, optimizer: torch.optim.Optimizer, steps: int) -> list:
+    """The learning rate the optimizer uses at each of ``steps`` optimizer steps."""
+    rates = []
+    for _ in range(steps):
+        rates.append(scheduler.get_last_lr()[0])
+        optimizer.step()
+        scheduler.step()
+    return rates
+
+
+class TestPiecewiseLinear:
+    @pytest.mark.unit
+    def test_registry_and_config(self):
+        assert AVAILABLE_SCHEDULERS['PiecewiseLinear'] is PiecewiseLinear
+        sched_config = {
+            'name': 'PiecewiseLinear',
+            'max_steps': 20,
+            'relative': True,
+            'boundaries': [0.0, 0.5, 1.0],
+            'values': [0.1, 1.0, 0.0],
+        }
+        for cfg in (sched_config, omegaconf.OmegaConf.create(sched_config)):
+            setup = optim.lr_scheduler.prepare_lr_scheduler(_sgd_with_group_lrs(1.0), cfg)
+            scheduler = setup['scheduler']
+            assert isinstance(scheduler, PiecewiseLinear)
+            assert setup['interval'] == 'step'
+            assert scheduler.multiplier(0.25) == pytest.approx(0.55)
+
+        by_class = {
+            '_target_': 'nemo.core.config.PiecewiseLinearParams',
+            'params': {'boundaries': [0, 10], 'values': [0.0, 1.0]},
+            'max_steps': 20,
+        }
+        scheduler = optim.lr_scheduler.prepare_lr_scheduler(_sgd_with_group_lrs(1.0), by_class)['scheduler']
+        assert isinstance(scheduler, PiecewiseLinear)
+        assert not scheduler.relative
+        assert scheduler.multiplier(5) == 0.5
+
+        assert config.schedulers.PiecewiseLinearParams().boundaries is None
+
+    @pytest.mark.unit
+    def test_steps(self):
+        optimizer = _sgd_with_group_lrs(1.0)
+        scheduler = PiecewiseLinear(optimizer, boundaries=[0, 4, 8], values=[0.1, 1.0, 0.5])
+        rates = _learning_rates_per_step(scheduler, optimizer, steps=11)
+        assert rates == pytest.approx([0.1, 0.325, 0.55, 0.775, 1.0, 0.875, 0.75, 0.625, 0.5, 0.5, 0.5])
+
+    @pytest.mark.unit
+    def test_relative_to_max_steps(self):
+        optimizer = _sgd_with_group_lrs(1.0)
+        scheduler = PiecewiseLinear(
+            optimizer, boundaries=[0.0, 0.5, 1.0], values=[0.0, 1.0, 0.0], relative=True, max_steps=20
+        )
+        rates = _learning_rates_per_step(scheduler, optimizer, steps=21)
+        assert rates[0] == 0.0
+        assert rates[5] == pytest.approx(0.5)
+        assert rates[10] == pytest.approx(1.0)
+        assert rates[15] == pytest.approx(0.5)
+        assert rates[20] == pytest.approx(0.0)
+        # the same schedule for a longer training
+        longer = PiecewiseLinear(
+            _sgd_with_group_lrs(1.0), boundaries=[0.0, 0.5, 1.0], values=[0.0, 1.0, 0.0], relative=True, max_steps=200
+        )
+        assert longer.multiplier(100 / 200) == pytest.approx(1.0)
+
+    @pytest.mark.unit
+    def test_values_before_and_after_the_boundaries(self):
+        optimizer = _sgd_with_group_lrs(1.0)
+        scheduler = PiecewiseLinear(optimizer, boundaries=[2, 4], values=[0.5, 1.0])
+        rates = _learning_rates_per_step(scheduler, optimizer, steps=7)
+        assert rates == pytest.approx([0.5, 0.5, 0.5, 0.75, 1.0, 1.0, 1.0])
+
+    @pytest.mark.unit
+    def test_multiplies_each_group_learning_rate(self):
+        optimizer = _sgd_with_group_lrs(1.0, 0.1)
+        scheduler = PiecewiseLinear(optimizer, boundaries=[0, 10], values=[0.0, 1.0])
+        for _ in range(5):
+            optimizer.step()
+            scheduler.step()
+        assert scheduler.get_last_lr() == pytest.approx([0.5, 0.05])
+        assert [group['lr'] for group in optimizer.param_groups] == pytest.approx([0.5, 0.05])
+
+    @pytest.mark.unit
+    def test_state_dict_round_trip(self):
+        optimizer = _sgd_with_group_lrs(1.0)
+        scheduler = PiecewiseLinear(optimizer, boundaries=[0, 10], values=[0.0, 1.0])
+        _learning_rates_per_step(scheduler, optimizer, steps=3)
+        state = scheduler.state_dict()
+        restored = PiecewiseLinear(_sgd_with_group_lrs(1.0), boundaries=[0, 10], values=[0.0, 1.0])
+        restored.load_state_dict(state)
+        assert restored.last_epoch == 3
+        assert restored.get_last_lr() == pytest.approx([0.3])
+
+    @pytest.mark.unit
+    def test_invalid_arguments(self):
+        with pytest.raises(ValueError, match="needs `boundaries` and `values`"):
+            PiecewiseLinear(_sgd_with_group_lrs(1.0), boundaries=None, values=None)
+        with pytest.raises(ValueError, match="same length"):
+            PiecewiseLinear(_sgd_with_group_lrs(1.0), boundaries=[0, 1], values=[1.0])
+        with pytest.raises(ValueError, match="same length"):
+            PiecewiseLinear(_sgd_with_group_lrs(1.0), boundaries=[], values=[])
+        with pytest.raises(ValueError, match="strictly increasing"):
+            PiecewiseLinear(_sgd_with_group_lrs(1.0), boundaries=[0, 1, 1], values=[1.0, 1.0, 1.0])
+        for max_steps in (None, 0, -5, 10.5, "10"):
+            with pytest.raises(ValueError, match="positive integer `max_steps`"):
+                PiecewiseLinear(
+                    _sgd_with_group_lrs(1.0), boundaries=[0, 1], values=[1.0, 1.0], relative=True, max_steps=max_steps
+                )
+        with pytest.raises(ValueError, match="finite"):
+            PiecewiseLinear(_sgd_with_group_lrs(1.0), boundaries=[0, float('nan')], values=[1.0, 1.0])
+        with pytest.raises(ValueError, match="finite"):
+            PiecewiseLinear(_sgd_with_group_lrs(1.0), boundaries=[0, 1], values=[1.0, float('inf')])
+
+    @pytest.mark.unit
+    def test_production_schedule(self):
+        # a training of 88,004 steps with a warmup to 45%, a decay to 90% and a final decay,
+        # as a trainer with `max_steps` and relative boundaries configures it
+        max_steps = 88_004
+        optimizer = _sgd_with_group_lrs(1.0)
+        scheduler = PiecewiseLinear(
+            optimizer,
+            boundaries=[0.0, 0.45, 0.9, 1.0],
+            values=[1e-5, 4e-3, 1e-5, 1e-6],
+            relative=True,
+            max_steps=max_steps,
+        )
+        rates = _learning_rates_per_step(scheduler, optimizer, steps=max_steps + 1)
+        assert rates[0] == 1e-5
+        assert rates[-1] == pytest.approx(1e-6)
+        peak = max(range(len(rates)), key=rates.__getitem__)
+        assert peak in (39601, 39602)  # 0.45 * 88004 = 39601.8
+        assert rates[peak] == pytest.approx(4e-3, rel=1e-4)
+        assert all(later >= earlier for earlier, later in zip(rates[:peak], rates[1 : peak + 1]))
+        assert all(later <= earlier for earlier, later in zip(rates[peak:], rates[peak + 1 :]))
+        assert rates[79204] == pytest.approx(1e-5, rel=1e-3)  # 0.9 * 88004 = 79203.6

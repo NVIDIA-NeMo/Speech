@@ -37,8 +37,7 @@ def test_preprocessor_tensorrt_numerics(tmp_path, record_property, monkeypatch):
     graph_path, plan_path = tmp_path / "preprocessor.onnx", tmp_path / "preprocessor.plan"
     model.export(
         str(graph_path),
-        input_example=(torch.zeros(1, 3200), torch.tensor([3200])),
-        onnx_opset_version=17,
+        input_example=(torch.zeros(2, 3200), torch.tensor([3200, 3200])),
         dynamic_axes={
             "input_signal": {0: "batch", 1: "samples"},
             "length": {0: "batch"},

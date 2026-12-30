@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 import torch
 
+from examples.asr.export.build_trt_preprocessor import export_preprocessor
 from nemo.collections.asr.modules import AudioToMelSpectrogramPreprocessor
 
 
@@ -33,7 +34,6 @@ def test_dynamic_preprocessor_onnx(tmp_path, pad_to):
     model.export(
         str(path),
         input_example=(torch.randn(2, 16000), torch.tensor([16000, 12000])),
-        onnx_opset_version=17,
         dynamic_axes={
             "input_signal": {0: "batch", 1: "samples"},
             "length": {0: "batch"},
@@ -51,3 +51,21 @@ def test_dynamic_preprocessor_onnx(tmp_path, pad_to):
         np.testing.assert_array_equal(actual_lengths, expected_lengths.numpy())
         np.testing.assert_allclose(actual, expected.numpy(), rtol=1e-4, atol=1e-4)
         assert np.isfinite(actual).all()
+
+
+@pytest.mark.unit
+def test_builder_export_keeps_batch_dynamic(tmp_path):
+    pytest.importorskip("onnx")
+    ort = pytest.importorskip("onnxruntime")
+    torch.manual_seed(17)
+    model = AudioToMelSpectrogramPreprocessor(features=128, n_fft=512, pad_to=0).eval()
+    path = tmp_path / "preprocessor.onnx"
+    export_preprocessor(model, path, samples=3200)
+    session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    for batch in (1, 2, 3):
+        signal = torch.randn(batch, 2400)
+        lengths = torch.full((batch,), 2400)
+        expected, expected_lengths = model(input_signal=signal, length=lengths)
+        actual, actual_lengths = session.run(None, {"input_signal": signal.numpy(), "length": lengths.numpy()})
+        np.testing.assert_array_equal(actual_lengths, expected_lengths.numpy())
+        np.testing.assert_allclose(actual, expected.numpy(), rtol=1e-4, atol=1e-4)

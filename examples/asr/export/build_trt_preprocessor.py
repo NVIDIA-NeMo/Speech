@@ -25,6 +25,25 @@ from nemo.collections.asr.modules import AudioToMelSpectrogramPreprocessor
 from nemo.utils.trt_utils import build_engine
 
 
+def export_preprocessor(preprocessor: AudioToMelSpectrogramPreprocessor, path: Path, samples: int) -> None:
+    """Export a waveform preprocessor to ONNX with a dynamic batch size and number of samples.
+
+    Args:
+        preprocessor: module to export.
+        path: ONNX file to write.
+        samples: number of samples of the example waveforms.
+    """
+    preprocessor.export(
+        str(path),
+        # Two rows: an example of one row fixes the batch dimension in the exported shapes.
+        input_example=(torch.zeros(2, samples), torch.tensor([samples, samples])),
+        dynamic_axes={
+            "input_signal": {0: "batch", 1: "samples"},
+            "length": {0: "batch"},
+        },
+    )
+
+
 def main() -> None:
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True, help="Source .nemo checkpoint.")
@@ -53,15 +72,7 @@ def main() -> None:
         raise ValueError("Dynamic export currently supports per_feature or no normalization.")
     if preprocessor.featurizer.frame_splicing != 1:
         raise ValueError("Dynamic export currently requires frame_splicing=1.")
-    preprocessor.export(
-        str(args.onnx),
-        input_example=(torch.zeros(1, args.opt_samples), torch.tensor([args.opt_samples])),
-        onnx_opset_version=17,
-        dynamic_axes={
-            "input_signal": {0: "batch", 1: "samples"},
-            "length": {0: "batch"},
-        },
-    )
+    export_preprocessor(preprocessor, args.onnx, args.opt_samples)
     del model, preprocessor
     torch.cuda.init()
     build_engine(

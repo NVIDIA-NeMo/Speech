@@ -1034,6 +1034,21 @@ def test_longform_subset_preserves_real_sentences_and_slices_manifest(tmp_path):
     slice_eval = json.loads((tmp_path / "slice_eval.json").read_text(encoding="utf-8"))
     assert slice_eval["custom_slice"]["tokenizer_names"] == ["nemotron_nano_30b"]
 
+    strided_name = write_ci_slice_subset(
+        str(src),
+        str(tmp_path / "strided_out.json"),
+        str(tmp_path / "strided_eval.json"),
+        start=0,
+        count=2,
+        step=2,
+        dataset_name="strided_slice",
+    )
+    assert strided_name == "strided_slice"
+    strided_rows = [
+        json.loads(line) for line in (tmp_path / "strided_out.json").read_text(encoding="utf-8").splitlines() if line
+    ]
+    assert [row["audio_filepath"] for row in strided_rows] == ["a.wav", "e.wav"]
+
 
 @pytest.mark.unit
 def test_disable_alternate_sv_is_opt_in():

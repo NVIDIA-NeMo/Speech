@@ -12,8 +12,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-# Slice 32 full multi-word utterances (rows 96..127, 2 GPU batches at batch_size=16) for fast CI evaluation
-# while keeping CER/SSIM quality targets stable and intact; --disable_alternate_sv skips titanet_small only.
+# Take a uniform 1-in-3 strided subset across the full 130-utterance manifest (44 utterances, 3 GPU batches
+# at batch_size=16) so both utterance-length distribution (SSIM) and CER mirror the full set under ~2 minutes;
+# --disable_alternate_sv skips titanet_small only.
 set -euo pipefail
 CI_SUBSET_DIR="$(mktemp -d)"
 trap 'rm -rf "${CI_SUBSET_DIR}"' EXIT
@@ -23,8 +24,9 @@ python tests/functional_tests/_tts_longform_subset.py \
     --manifest "${CI_SUBSET_DIR}/manifest.json" \
     --evalset "${CI_SUBSET_DIR}/evalset.json" \
     --dataset_name an4_val_ci_subset \
-    --start 96 \
-    --count 32 >/dev/null
+    --start 0 \
+    --step 3 \
+    --count 44 >/dev/null
 
 CUBLAS_WORKSPACE_CONFIG=:4096:8 HF_HUB_OFFLINE=1 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 \
 coverage run -a --data-file=/workspace/.coverage --source=/workspace/nemo examples/tts/magpietts_inference.py \

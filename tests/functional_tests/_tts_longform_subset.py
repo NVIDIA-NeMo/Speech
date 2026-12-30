@@ -173,16 +173,19 @@ def write_ci_slice_subset(
     dest_evalset: str,
     start: int = 32,
     count: int = 16,
+    step: int = 1,
     dataset_name: str = "an4_val_ci_subset",
     tokenizer_names: Optional[Sequence[str]] = None,
 ) -> str:
-    """Write a deterministic slice ``records[start : start + count]`` and an evalset JSON pointing at it."""
-    if start < 0 or count <= 0:
-        raise ValueError(f"Expected start >= 0 and count > 0, got start={start}, count={count}.")
+    """Write a deterministic strided slice ``records[start::step][:count]`` and an evalset JSON pointing at it."""
+    if start < 0 or count <= 0 or step <= 0:
+        raise ValueError(
+            f"Expected start >= 0, count > 0, and step > 0, got start={start}, count={count}, step={step}."
+        )
     records = _read_manifest_records(src_manifest)
-    sliced = records[start : start + count]
+    sliced = records[start::step][:count]
     if not sliced:
-        raise ValueError(f"Slice [{start}:{start + count}] of {src_manifest} ({len(records)} records) is empty.")
+        raise ValueError(f"Slice [{start}::{step}][:{count}] of {src_manifest} ({len(records)} records) is empty.")
     return _write_subset_files(
         sliced,
         dest_manifest,
@@ -201,6 +204,7 @@ def main() -> None:
     parser.add_argument("--dataset_name", default=None, help="Optional dataset key written into the evalset JSON.")
     parser.add_argument("--start", type=int, default=32, help="Start record index for --mode slice.")
     parser.add_argument("--count", type=int, default=16, help="Number of records for --mode slice.")
+    parser.add_argument("--step", type=int, default=1, help="Stride between selected records for --mode slice.")
     parser.add_argument(
         "--tokenizer_names", nargs="*", default=None, help="Optional tokenizer_names evalset override."
     )
@@ -220,6 +224,7 @@ def main() -> None:
             args.evalset,
             start=args.start,
             count=args.count,
+            step=args.step,
             dataset_name=args.dataset_name or "an4_val_ci_subset",
             tokenizer_names=args.tokenizer_names,
         )

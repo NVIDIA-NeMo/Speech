@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import contextlib
+import functools
+import threading
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple, Union
 
@@ -42,42 +44,81 @@ _SKIP_RANDOM_INIT_FUNCS = (
 )
 
 
+_SKIP_INIT_LOCK = threading.Lock()
+_SKIP_INIT_LOCAL = threading.local()
+_SKIP_INIT_ACTIVE = 0
+_SKIP_INIT_ORIGINALS: Dict[str, Any] = {}
+_SKIP_INIT_PRETRAINED_CLS: Any = None
+_SKIP_INIT_ORIG_PRETRAINED_INIT: Any = None
+
+
+def _make_thread_scoped_init(orig_fn: Any) -> Any:
+    @functools.wraps(orig_fn)
+    def _dispatch(tensor, *args, **kwargs):
+        if getattr(_SKIP_INIT_LOCAL, "depth", 0) > 0:
+            return tensor
+        return orig_fn(tensor, *args, **kwargs)
+
+    return _dispatch
+
+
 @contextlib.contextmanager
 def _skip_redundant_weight_init():
-    """Skip expensive CPU random weight initialization that is immediately overwritten by safetensors.
+    """Skip expensive CPU random weight initialization that is immediately overwritten by a full checkpoint.
 
+    Uses a reference-counted, thread-scoped dispatcher so overlapping or nested calls never leave global
+    initializers patched and concurrent unrelated threads continue to initialize weights normally.
     Leaves constant/norm initializers (``zeros_``, ``ones_``, ``constant_``, ``eye_``, ``dirac_``)
     and ``PreTrainedModel.tie_weights`` active so tied weights, norms, LoRA B weights, and
     deterministic buffers (e.g. RoPE ``inv_freq``) are constructed identically.
     """
-    saved_nn = {name: getattr(torch.nn.init, name) for name in _SKIP_RANDOM_INIT_FUNCS if hasattr(torch.nn.init, name)}
+    global _SKIP_INIT_ACTIVE, _SKIP_INIT_PRETRAINED_CLS, _SKIP_INIT_ORIG_PRETRAINED_INIT
 
-    def _noop_init(tensor, *args, **kwargs):
-        return tensor
+    with _SKIP_INIT_LOCK:
+        if _SKIP_INIT_ACTIVE == 0:
+            _SKIP_INIT_ORIGINALS.clear()
+            for name in _SKIP_RANDOM_INIT_FUNCS:
+                if hasattr(torch.nn.init, name):
+                    orig_fn = getattr(torch.nn.init, name)
+                    _SKIP_INIT_ORIGINALS[name] = orig_fn
+                    setattr(torch.nn.init, name, _make_thread_scoped_init(orig_fn))
+            _SKIP_INIT_PRETRAINED_CLS = None
+            _SKIP_INIT_ORIG_PRETRAINED_INIT = None
+            try:
+                from transformers import PreTrainedModel
 
-    pretrained_cls = None
-    orig_initialize_weights = None
+                if hasattr(PreTrainedModel, "initialize_weights"):
+                    orig_hf_init = PreTrainedModel.initialize_weights
+                    _SKIP_INIT_PRETRAINED_CLS = PreTrainedModel
+                    _SKIP_INIT_ORIG_PRETRAINED_INIT = orig_hf_init
+
+                    @functools.wraps(orig_hf_init)
+                    def _dispatch_hf_init(self):
+                        if getattr(_SKIP_INIT_LOCAL, "depth", 0) > 0:
+                            return None
+                        return orig_hf_init(self)
+
+                    PreTrainedModel.initialize_weights = _dispatch_hf_init
+            except ImportError:
+                # transformers is optional; leave PreTrainedModel.initialize_weights untouched when unavailable.
+                pass
+        _SKIP_INIT_ACTIVE += 1
+
+    _SKIP_INIT_LOCAL.depth = getattr(_SKIP_INIT_LOCAL, "depth", 0) + 1
     try:
-        from transformers import PreTrainedModel
-
-        if hasattr(PreTrainedModel, "initialize_weights"):
-            pretrained_cls = PreTrainedModel
-            orig_initialize_weights = PreTrainedModel.initialize_weights
-    except ImportError:
-        # transformers is optional; leave PreTrainedModel.initialize_weights untouched when unavailable.
-        pass
-
-    try:
-        for name in saved_nn:
-            setattr(torch.nn.init, name, _noop_init)
-        if pretrained_cls is not None:
-            pretrained_cls.initialize_weights = lambda self: None
         yield
     finally:
-        for name, fn in saved_nn.items():
-            setattr(torch.nn.init, name, fn)
-        if pretrained_cls is not None and orig_initialize_weights is not None:
-            pretrained_cls.initialize_weights = orig_initialize_weights
+        _SKIP_INIT_LOCAL.depth = max(getattr(_SKIP_INIT_LOCAL, "depth", 1) - 1, 0)
+        with _SKIP_INIT_LOCK:
+            _SKIP_INIT_ACTIVE -= 1
+            if _SKIP_INIT_ACTIVE == 0:
+                for name, fn in _SKIP_INIT_ORIGINALS.items():
+                    setattr(torch.nn.init, name, fn)
+                _SKIP_INIT_ORIGINALS.clear()
+                if _SKIP_INIT_PRETRAINED_CLS is not None and _SKIP_INIT_ORIG_PRETRAINED_INIT is not None:
+                    _SKIP_INIT_PRETRAINED_CLS.initialize_weights = _SKIP_INIT_ORIG_PRETRAINED_INIT
+                _SKIP_INIT_PRETRAINED_CLS = None
+                _SKIP_INIT_ORIG_PRETRAINED_INIT = None
 
 
 def _read_safetensors_shapes(weight_file: Optional[Union[str, Path]]) -> Optional[Dict[str, Tuple[int, ...]]]:
@@ -96,43 +137,37 @@ def _read_safetensors_shapes(weight_file: Optional[Union[str, Path]]) -> Optiona
         return None
 
 
-def _reinit_unloaded_parameters(model: Any, checkpoint_shapes: Dict[str, Tuple[int, ...]]) -> None:
-    """Re-initialize any parameters not populated from ``checkpoint_shapes`` (e.g. ``strict=False``)."""
+def _has_unloaded_state(
+    model: Any,
+    checkpoint_shapes: Dict[str, Tuple[int, ...]],
+    *,
+    ignore_ctc_timestamp: bool = False,
+) -> bool:
+    """Return True if any parameter or persistent buffer in ``model`` was not loaded from ``checkpoint_shapes``."""
     if not isinstance(model, torch.nn.Module):
-        return
+        return False
 
-    loaded_param_ids = {
-        id(param)
-        for name, param in model.named_parameters(remove_duplicate=False)
-        if name in checkpoint_shapes and tuple(param.shape) == checkpoint_shapes[name]
+    state = model.state_dict()
+    loaded_ptrs = {
+        tensor.data_ptr()
+        for key, tensor in state.items()
+        if isinstance(tensor, torch.Tensor)
+        and key in checkpoint_shapes
+        and tuple(tensor.shape) == checkpoint_shapes[key]
     }
-    if all(id(param) in loaded_param_ids for _, param in model.named_parameters(remove_duplicate=False)):
-        return
-
-    try:
-        from transformers import PreTrainedModel
-    except ImportError:
-        PreTrainedModel = ()
-
-    def _visit(module: torch.nn.Module, hf_owner: Optional[torch.nn.Module]) -> None:
-        current_owner = module if isinstance(module, PreTrainedModel) else hf_owner
-        local_params = list(module.named_parameters(recurse=False))
-        unloaded_local = [name for name, param in local_params if id(param) not in loaded_param_ids]
-        if unloaded_local:
-            saved_loaded = {name: param.data.clone() for name, param in local_params if id(param) in loaded_param_ids}
-            reset_fn = getattr(module, "reset_parameters", None)
-            with torch.no_grad():
-                if callable(reset_fn):
-                    reset_fn()
-                if current_owner is not None and hasattr(current_owner, "_init_weights"):
-                    current_owner._init_weights(module)
-                if saved_loaded:
-                    for name, orig in saved_loaded.items():
-                        getattr(module, name).copy_(orig)
-        for child in module.children():
-            _visit(child, current_owner)
-
-    _visit(model, None)
+    for key, tensor in state.items():
+        if key == "_extra_state" or key.endswith("._extra_state"):
+            continue
+        if ignore_ctc_timestamp and (key == "ctc_timestamp" or key.startswith("ctc_timestamp.")):
+            continue
+        if not isinstance(tensor, torch.Tensor):
+            continue
+        if key in checkpoint_shapes and tuple(tensor.shape) == checkpoint_shapes[key]:
+            continue
+        if tensor.data_ptr() in loaded_ptrs:
+            continue
+        return True
+    return False
 
 
 class HFHubMixin(
@@ -248,10 +283,11 @@ class HFHubMixin(
                 or nested_cfg.get("pretrained_asr_weights", False)
             )
             checkpoint_shapes = None if loads_child_pretrained else _read_safetensors_shapes(weight_file)
-            init_ctx = _skip_redundant_weight_init() if checkpoint_shapes is not None else contextlib.nullcontext()
-            with init_ctx:
+            base_from_pretrained = super()._from_pretrained
+
+            def _load_once():
                 if weights_path is None:
-                    model = super()._from_pretrained(
+                    return base_from_pretrained(
                         model_id=model_id,
                         revision=revision,
                         cache_dir=cache_dir,
@@ -262,11 +298,21 @@ class HFHubMixin(
                         strict=strict,
                         **model_kwargs,
                     )
-                    weights_path = cached_file(model_id, SAFETENSORS_SINGLE_FILE, **_cached_file_kwargs)
-                else:
-                    model = _load_from_local_weights(cls, model_kwargs, weights_path, map_location, strict)
+                return _load_from_local_weights(cls, model_kwargs, weights_path, map_location, strict)
+
             if checkpoint_shapes is not None:
-                _reinit_unloaded_parameters(model, checkpoint_shapes)
+                with _skip_redundant_weight_init():
+                    model = _load_once()
+                if _has_unloaded_state(model, checkpoint_shapes, ignore_ctc_timestamp=ctc_config is not None):
+                    # Partial checkpoint (e.g. strict=False with omitted parameters or buffers): reconstruct
+                    # with normal initialization so constructor-initialized parameters and loaded buffers match base.
+                    del model
+                    model = _load_once()
+            else:
+                model = _load_once()
+
+            if weights_path is None:
+                weights_path = cached_file(model_id, SAFETENSORS_SINGLE_FILE, **_cached_file_kwargs)
             if weights_path is not None:
                 _attach_bundled_ctc_timestamp(model, weights_path)
             ctc_timestamp = getattr(model, "ctc_timestamp", None)

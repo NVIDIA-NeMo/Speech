@@ -19,9 +19,22 @@ source tests/functional_tests/_fast_triton_env.sh
 SALM_EVAL_INPUTS=$(mktemp /tmp/salm_hf_eval_inputs.XXXXXX.jsonl)
 trap 'rm -f "$SALM_EVAL_INPUTS"' EXIT
 python3 -c '
-import gzip, sys
-with gzip.open(sys.argv[1], "rb") as src, open(sys.argv[2], "wb") as dst:
-    dst.writelines(src.readlines()[-2:])
+import gzip, json, os, sys
+src_path, dst_path = sys.argv[1], sys.argv[2]
+base_dir = os.path.dirname(os.path.abspath(src_path))
+def resolve_sources(cut):
+    for src in cut.get("recording", {}).get("sources", []):
+        p = src.get("source", "")
+        if p and not os.path.isabs(p):
+            src["source"] = os.path.normpath(os.path.join(base_dir, p))
+    for track in cut.get("tracks", []):
+        if isinstance(track, dict) and isinstance(track.get("cut"), dict):
+            resolve_sources(track["cut"])
+with gzip.open(src_path, "rt", encoding="utf-8") as src, open(dst_path, "w", encoding="utf-8") as dst:
+    for line in src.readlines()[-2:]:
+        cut = json.loads(line)
+        resolve_sources(cut)
+        dst.write(json.dumps(cut) + "\n")
 ' /home/TestData/speechlm/lhotse/libri/librispeech_cuts_lower_dev-clean-2-first10.jsonl.gz "$SALM_EVAL_INPUTS"
 
 # Run training -> HF export -> generation -> WER eval in a single Python process.

@@ -12,8 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-# Keep one multi-chunk utterance (first real sentences >= 50 words) instead of both full 8-sentence passages;
-# --disable_alternate_sv skips titanet_small only while keeping CER and primary titanet SSIM targets intact.
+# Preserve all 6 manifest rows (short + longform mixed batch, speakers, and CER/SSIM targets intact) while
+# shortening the longform passages to multi-chunk prefixes (>= 50 words); --disable_alternate_sv skips titanet_small only.
 set -euo pipefail
 LONGFORM_CI_DIR="$(mktemp -d)"
 trap 'rm -rf "${LONGFORM_CI_DIR}"' EXIT

@@ -14,7 +14,9 @@
 # limitations under the License.
 
 import os
-from typing import Dict, Optional, Tuple
+import threading
+import weakref
+from typing import Optional, Tuple
 
 import numpy as np
 import torch
@@ -27,25 +29,29 @@ from nemo.collections.tts.models import AudioCodecModel
 from nemo.utils import logging
 
 
-# Codecs already restored for inference, keyed by absolute .nemo path. Evaluation reuses them instead of
-# restoring the same checkpoint a second time. Values are not registered into another module tree.
-_LOADED_CODECS: Dict[str, AudioCodecModel] = {}
+# Weak lookup of codecs already restored for inference, keyed by absolute .nemo path. Evaluation reuses
+# them while the owning inference model stays alive, and dropping the owner releases the codec automatically.
+_LOADED_CODECS: "weakref.WeakValueDictionary[str, AudioCodecModel]" = weakref.WeakValueDictionary()
+_LOADED_CODECS_LOCK = threading.Lock()
 
 
 def remember_loaded_codec(codec_path: Optional[str], codec: Optional[AudioCodecModel]) -> None:
     """Remember a codec that inference already restored, so Frechet Codec Distance can reuse it."""
     if not codec_path or codec is None:
         return
-    _LOADED_CODECS[os.path.abspath(os.path.expanduser(codec_path))] = codec
+    with _LOADED_CODECS_LOCK:
+        _LOADED_CODECS[os.path.abspath(os.path.expanduser(codec_path))] = codec
 
 
 def release_loaded_codecs() -> None:
-    """Drop codecs remembered for Frechet Codec Distance so a later load can use the GPU."""
-    _LOADED_CODECS.clear()
+    """Clear weak codec cache entries explicitly."""
+    with _LOADED_CODECS_LOCK:
+        _LOADED_CODECS.clear()
 
 
 def _cached_codec(codec_path: str) -> Optional[AudioCodecModel]:
-    return _LOADED_CODECS.get(os.path.abspath(os.path.expanduser(codec_path)))
+    with _LOADED_CODECS_LOCK:
+        return _LOADED_CODECS.get(os.path.abspath(os.path.expanduser(codec_path)))
 
 
 class CodecEmbedder(nn.Module):

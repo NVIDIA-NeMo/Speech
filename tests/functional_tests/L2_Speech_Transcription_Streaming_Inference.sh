@@ -32,6 +32,7 @@ coverage run -a --data-file=/workspace/.coverage --source=/workspace/nemo \
     asr_output_granularity=segment \
     -- \
     --config-name=buffered_rnnt.yaml \
+    asr.model_name="/home/TestData/asr/stt_en_fastconformer_transducer_large.nemo" \
     audio_file="/home/TestData/an4_transcribe/test_subset/" \
     output_filename="/tmp/buffered_rnnt_test_res.json" \
     output_dir="/tmp/buffered_rnnt_test_dir" \

@@ -337,3 +337,90 @@ def test_hub_rejects_external_resolvers_in_overwritten_fields(tmp_path, monkeypa
             token=None,
             torch_dtype=torch.bfloat16,
         )
+
+
+@pytest.mark.unit
+def test_skip_redundant_weight_init_thread_safety_and_restoration():
+    import threading
+    import torch.nn as nn
+    import torch.nn.init as torch_init
+
+    orig_kaiming = torch_init.kaiming_uniform_
+    t1_entered = threading.Event()
+    t2_entered = threading.Event()
+    t1_exited = threading.Event()
+    other_thread_ok = []
+
+    def worker_1():
+        with hf_hub._skip_redundant_weight_init():
+            t1_entered.set()
+            t2_entered.wait(timeout=5)
+        t1_exited.set()
+
+    def worker_2():
+        t1_entered.wait(timeout=5)
+        with hf_hub._skip_redundant_weight_init():
+            t2_entered.set()
+            t1_exited.wait(timeout=5)
+
+    def unrelated_worker():
+        t2_entered.wait(timeout=5)
+        # Unrelated thread must still run normal initialization even while other threads skip init.
+        buf = torch.full((4, 4), float("nan"))
+        torch_init.kaiming_uniform_(buf)
+        other_thread_ok.append(bool(torch.isfinite(buf).all().item()))
+
+    t1 = threading.Thread(target=worker_1)
+    t2 = threading.Thread(target=worker_2)
+    t3 = threading.Thread(target=unrelated_worker)
+    t1.start()
+    t2.start()
+    t3.start()
+    t1.join(timeout=5)
+    t2.join(timeout=5)
+    t3.join(timeout=5)
+
+    assert other_thread_ok == [True]
+    assert torch_init.kaiming_uniform_ is orig_kaiming
+
+    # Verify post-exit construction initializes normally (overwrites NaN backing memory).
+    buf = torch.full((4, 4), float("nan"))
+    torch_init.kaiming_uniform_(buf)
+    assert torch.isfinite(buf).all()
+    layer = nn.Linear(4, 4)
+    assert torch.isfinite(layer.weight).all()
+
+
+@pytest.mark.unit
+def test_from_pretrained_partial_checkpoint_preserves_constructor_init_and_buffers(tmp_path):
+    import json
+
+    class _PartialModel(torch.nn.Module, HFHubMixin):
+        def __init__(self, cfg):
+            super().__init__()
+            self.cfg = cfg
+            # Constructor-only parameter (no reset_parameters hook, no HF owner).
+            raw = torch.full((4, 4), float("nan"))
+            torch.nn.init.normal_(raw, mean=0.0, std=0.02)
+            self.init_hidden = torch.nn.Parameter(raw)
+            self.bn = torch.nn.BatchNorm1d(2)
+
+    (tmp_path / hf_hub.CONFIG_NAME).write_text(json.dumps({"dummy": True}))
+    # Omit init_hidden and bn.bias, while saving non-default BatchNorm buffers and bn.weight.
+    save_file(
+        {
+            "bn.weight": torch.tensor([2.0, 2.0]),
+            "bn.running_mean": torch.tensor([3.0, 3.0]),
+            "bn.running_var": torch.tensor([5.0, 5.0]),
+            "bn.num_batches_tracked": torch.tensor(7),
+        },
+        tmp_path / hf_hub.SAFETENSORS_SINGLE_FILE,
+    )
+
+    loaded = _PartialModel.from_pretrained(str(tmp_path), local_files_only=True, strict=False)
+    assert torch.isfinite(loaded.init_hidden).all()
+    assert torch.isfinite(loaded.bn.bias).all()
+    torch.testing.assert_close(loaded.bn.weight.data, torch.tensor([2.0, 2.0]))
+    torch.testing.assert_close(loaded.bn.running_mean, torch.tensor([3.0, 3.0]))
+    torch.testing.assert_close(loaded.bn.running_var, torch.tensor([5.0, 5.0]))
+    assert int(loaded.bn.num_batches_tracked.item()) == 7

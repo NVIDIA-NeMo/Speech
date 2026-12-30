@@ -15,10 +15,11 @@
 """Build deterministic, fast CI manifest slices for MagpieTTS functional tests.
 
 Two modes are supported:
-- ``longform``: Pick the longest passage from the longform CI manifest and keep the
-  shortest prefix of at least two complete real sentences reaching ``>= 50`` words
-  (crossing Magpie's 45-word English multi-chunk threshold without synthesizing all
-  8 sentences of every passage).
+- ``longform``: Preserve all rows of the longform CI manifest (so short + longform mixed
+  batching, speaker distribution, and SSIM/CER statistics stay intact) while shortening
+  every multi-chunk passage to the shortest prefix of at least two complete real sentences
+  reaching ``>= 50`` words (crossing Magpie's 45-word English multi-chunk threshold without
+  synthesizing all 8 sentences of every passage).
 - ``slice``: Take a deterministic contiguous slice of utterances (e.g. rows 32..47 of
   ``an4_val_context_v1.json``) so CER/SSIM evaluation reflects real multi-word speech
   instead of ultra-short single-word utterances while keeping runtime under 2 minutes.
@@ -147,10 +148,23 @@ def write_ci_longform_subset(
     dataset_name: str = "an4_val_ci_longform_ci",
     min_words: int = MIN_WORDS,
 ) -> str:
-    """Write one shortened multi-chunk longform record and an evalset JSON pointing at it."""
+    """Shorten every longform passage while preserving all manifest rows and speakers."""
     records = _read_manifest_records(src_manifest)
-    record = apply_shortening(select_longform_record(records), min_words=min_words)
-    return _write_subset_files([record], dest_manifest, dest_evalset, dataset_name=dataset_name)
+    if not records:
+        raise ValueError(f"Longform manifest {src_manifest} is empty.")
+    updated: list[dict] = []
+    shortened_any = False
+    for record in records:
+        if len(_longest_text(record).split()) >= min_words:
+            updated.append(apply_shortening(record, min_words=min_words))
+            shortened_any = True
+        else:
+            updated.append(dict(record))
+    if not shortened_any:
+        longest = select_longform_record(records)
+        longest_idx = records.index(longest)
+        updated[longest_idx] = apply_shortening(longest, min_words=min_words)
+    return _write_subset_files(updated, dest_manifest, dest_evalset, dataset_name=dataset_name)
 
 
 def write_ci_slice_subset(

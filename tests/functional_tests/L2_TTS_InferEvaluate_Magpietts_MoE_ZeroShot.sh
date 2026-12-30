@@ -12,8 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-# Slice 16 real multi-word utterances (rows 32..47) for fast CI evaluation under 2 minutes while keeping
-# full CER/SSIM quality targets intact; --disable_alternate_sv skips titanet_small only.
+# Slice 32 real multi-word utterances (rows 16..47, 2 GPU batches at batch_size=16) for fast CI evaluation
+# while keeping CER/SSIM quality targets stable and intact; --disable_alternate_sv skips titanet_small only.
 set -euo pipefail
 CI_SUBSET_DIR="$(mktemp -d)"
 trap 'rm -rf "${CI_SUBSET_DIR}"' EXIT
@@ -23,8 +23,8 @@ python tests/functional_tests/_tts_longform_subset.py \
     --manifest "${CI_SUBSET_DIR}/manifest.json" \
     --evalset "${CI_SUBSET_DIR}/evalset.json" \
     --dataset_name an4_val_ci_subset \
-    --start 32 \
-    --count 16 >/dev/null
+    --start 16 \
+    --count 32 >/dev/null
 
 CUBLAS_WORKSPACE_CONFIG=:4096:8 HF_HUB_OFFLINE=1 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 \
 coverage run -a --data-file=/workspace/.coverage --source=/workspace/nemo examples/tts/magpietts_inference.py \
@@ -34,7 +34,7 @@ coverage run -a --data-file=/workspace/.coverage --source=/workspace/nemo exampl
     --datasets_json_path "${CI_SUBSET_DIR}/evalset.json" \
     --datasets "an4_val_ci_subset" \
     --out_dir "./mp_moe_zs_0" \
-    --batch_size 8 \
+    --batch_size 16 \
     --use_cfg \
     --cfg_scale 2.5 \
     --temperature 0.6 \

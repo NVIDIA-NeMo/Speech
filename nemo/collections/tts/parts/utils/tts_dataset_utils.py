@@ -23,6 +23,8 @@ import logging
 import os
 import random
 import re
+import subprocess
+import sys
 import threading
 import traceback
 from abc import ABC, abstractmethod
@@ -1288,33 +1290,104 @@ class EnglishTextProcessor(TextProcessor):
         return text
 
 
-_TEXT_PROCESSORS: Dict[str, TextProcessor] = {}
-_TEXT_PROCESSORS_LOCK = threading.Lock()
+_TEXT_PROCESSORS_LOCAL = threading.local()
+_PREWARM_EN_TN_SCRIPT = (
+    "import sys; "
+    "from filelock import FileLock; "
+    "from nemo_text_processing.text_normalization.normalize import Normalizer; "
+    "cache_dir = sys.argv[1]; "
+    "with FileLock(cache_dir + '/en.lock'): "
+    "Normalizer(lang='en', input_case='cased', cache_dir=cache_dir)"
+)
+
+
+def _thread_text_processors() -> Dict[str, TextProcessor]:
+    cache = getattr(_TEXT_PROCESSORS_LOCAL, "cache", None)
+    if cache is None:
+        cache = {}
+        _TEXT_PROCESSORS_LOCAL.cache = cache
+    return cache
+
+
+@contextmanager
+def prewarm_english_text_processor():
+    """Compile the English Pynini normalization cache in a separate process while GPU work runs.
+
+    ``EnglishTextProcessor`` takes ~15-20s on a cold cache and holds the Python GIL during grammar compilation.
+    Running the compilation in a lightweight subprocess that imports only ``nemo_text_processing`` overlaps it
+    with model loading and synthesis without GIL contention; ``EnglishTextProcessor`` shares the same ``en.lock``
+    file lock so reading the cached ``.far`` files is always race-free.
+    """
+    proc = None
+    if PYNINI_AVAILABLE and "en" not in _thread_text_processors() and os.environ.get("RANK", "0") == "0":
+        try:
+            cache_dir = resolve_cache_dir() / "text_normalization" / version("nemo_text_processing")
+            if not any(cache_dir.glob("*cased*tokenize*.far")):
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", _PREWARM_EN_TN_SCRIPT, str(cache_dir)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+        except (OSError, PackageNotFoundError) as error:
+            logging.debug(f"Skipping English text processor prewarm: {error}")
+    try:
+        yield proc
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
 
 
 def get_text_processor(language: str) -> TextProcessor:
     """Return the WER text processor for ``language``.
 
     English normalization compiles a Pynini ``ClassifyFst`` (about 15-20s on a cold cache). The compiled grammars are
-    cached on disk by ``EnglishTextProcessor``, and the processor object itself is reused for the rest of the
-    process so a second dataset or repeat does not compile them again.
+    cached on disk by ``EnglishTextProcessor``, and each thread keeps its own cached processor instance so repeated
+    evaluations reuse it without sharing mutable parser state across threads.
     """
     language = (language or "").replace("_", "-").lower().split("-")[0]
-    with _TEXT_PROCESSORS_LOCK:
-        cached = _TEXT_PROCESSORS.get(language)
-        if cached is not None:
-            return cached
-        if language == "en":
-            processor: TextProcessor = EnglishTextProcessor()
-        elif language == "ja":
-            processor = JapaneseTextProcessor()
-        elif language == "zh":
-            processor = NoSpaceTextProcessor()
-        else:
-            logging.info(f"Text processing not implemented for language {language}; using default processor")
-            processor = DefaultTextProcessor()
-        _TEXT_PROCESSORS[language] = processor
-        return processor
+    cache = _thread_text_processors()
+    cached = cache.get(language)
+    if cached is not None:
+        return cached
+    if language == "en":
+        processor: TextProcessor = EnglishTextProcessor()
+    elif language == "ja":
+        processor = JapaneseTextProcessor()
+    elif language == "zh":
+        processor = NoSpaceTextProcessor()
+    else:
+        logging.info(f"Text processing not implemented for language {language}; using default processor")
+        processor = DefaultTextProcessor()
+    cache[language] = processor
+    return processor
+
+
+_SLOW_INIT_LOCK = threading.Lock()
+_SLOW_INIT_LOCAL = threading.local()
+_SLOW_INIT_ACTIVE = 0
+_SLOW_INIT_ORIGINALS: Dict[str, Any] = {}
+_SLOW_INIT_FUNCS = (
+    "kaiming_uniform_",
+    "kaiming_normal_",
+    "xavier_uniform_",
+    "xavier_normal_",
+)
+
+
+def _make_thread_scoped_slow_init(orig_fn: Any) -> Any:
+    @functools.wraps(orig_fn)
+    def _dispatch(tensor, *args, **kwargs):
+        if getattr(_SLOW_INIT_LOCAL, "depth", 0) > 0:
+            return tensor
+        return orig_fn(tensor, *args, **kwargs)
+
+    return _dispatch
 
 
 @contextmanager
@@ -1322,32 +1395,35 @@ def skip_slow_weight_init():
     """Skip expensive random initializers while a checkpoint is about to overwrite every parameter.
 
     ``kaiming`` / ``xavier`` initialization of a codec or a large ASR/TTS network runs on CPU and is then discarded by
-    ``load_state_dict``. Constant and standard fills (``zeros_``, ``ones_``, ``constant_``, ``normal_``, ``uniform_``)
-    still run so buffers, RoPE defaults, and biases keep their usual values when not stored in the checkpoint.
-    The original initializers are always restored when the context exits.
+    ``load_state_dict``. Uses a reference-counted, thread-scoped dispatcher so overlapping or nested contexts never
+    leave global PyTorch initializers patched and concurrent unrelated threads continue to initialize weights normally.
+    Constant and standard fills (``zeros_``, ``ones_``, ``constant_``, ``normal_``, ``uniform_``) still run so buffers,
+    RoPE defaults, and biases keep their usual values when not stored in the checkpoint.
     """
+    global _SLOW_INIT_ACTIVE
     import torch.nn.init as torch_init
 
-    slow_inits = (
-        "kaiming_uniform_",
-        "kaiming_normal_",
-        "xavier_uniform_",
-        "xavier_normal_",
-    )
+    with _SLOW_INIT_LOCK:
+        if _SLOW_INIT_ACTIVE == 0:
+            _SLOW_INIT_ORIGINALS.clear()
+            for name in _SLOW_INIT_FUNCS:
+                if hasattr(torch_init, name):
+                    orig_fn = getattr(torch_init, name)
+                    _SLOW_INIT_ORIGINALS[name] = orig_fn
+                    setattr(torch_init, name, _make_thread_scoped_slow_init(orig_fn))
+        _SLOW_INIT_ACTIVE += 1
 
-    def _keep_tensor(tensor, *args, **kwargs):
-        return tensor
-
-    originals = {}
-    for name in slow_inits:
-        if hasattr(torch_init, name):
-            originals[name] = getattr(torch_init, name)
-            setattr(torch_init, name, _keep_tensor)
+    _SLOW_INIT_LOCAL.depth = getattr(_SLOW_INIT_LOCAL, "depth", 0) + 1
     try:
         yield
     finally:
-        for name, fn in originals.items():
-            setattr(torch_init, name, fn)
+        _SLOW_INIT_LOCAL.depth = max(getattr(_SLOW_INIT_LOCAL, "depth", 1) - 1, 0)
+        with _SLOW_INIT_LOCK:
+            _SLOW_INIT_ACTIVE -= 1
+            if _SLOW_INIT_ACTIVE == 0:
+                for name, fn in _SLOW_INIT_ORIGINALS.items():
+                    setattr(torch_init, name, fn)
+                _SLOW_INIT_ORIGINALS.clear()
 
 
 class Transcriber(ABC):

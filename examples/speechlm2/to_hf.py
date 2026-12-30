@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import contextlib
 import inspect
 import json
 import os
@@ -27,7 +28,7 @@ import torch.distributed as dist
 from omegaconf import DictConfig, OmegaConf
 from safetensors.torch import save_file
 
-from nemo.collections.speechlm2.parts.hf_hub import LLM_BACKBONE_DIR
+from nemo.collections.speechlm2.parts.hf_hub import LLM_BACKBONE_DIR, _skip_redundant_weight_init
 from nemo.collections.speechlm2.vllm.salm.config import (
     _mtp_pattern_from_backbone_config,
     _resolve_speechlm_mtp_config,
@@ -728,7 +729,9 @@ def main(cfg: HfExportConfig) -> None:
         accepts_skip = "skip_llm_initialization" in inspect.signature(cls).parameters
         if accepts_skip and cfg.checkpoint_format == "lightning":
             init_kwargs["skip_llm_initialization"] = True
-        model = cls(model_cfg, **init_kwargs)
+        init_ctx = _skip_redundant_weight_init() if cfg.checkpoint_format == "lightning" else contextlib.nullcontext()
+        with init_ctx:
+            model = cls(model_cfg, **init_kwargs)
         load_checkpoint(model, cfg.ckpt_path, cfg.checkpoint_format)
         # A single rank loads the full model without reconstructing the training mesh.
         # It still needs the dtype-aware serializer to preserve protected FP32 weights.

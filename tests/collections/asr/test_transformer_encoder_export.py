@@ -30,7 +30,7 @@ def _check_export(tmp_path, position="rope", mask="full", subsampling="feature_s
     torch.manual_seed(42)
     model = TransformerEncoder(
         feat_in=8,
-        d_model=16,
+        d_model=32,
         n_heads=2,
         n_layers=1,
         feat_out=12,

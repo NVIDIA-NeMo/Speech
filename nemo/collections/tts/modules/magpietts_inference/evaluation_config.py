@@ -21,7 +21,7 @@ without an import cycle.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Optional
 
 # Supported ASR backends: the values of --asr_model_type and of the "type" field of an evalset "asr_model" entry.
@@ -88,14 +88,14 @@ class EvaluationConfig:
     with_utmosv2: bool = True
     with_fcd: bool = True
     codec_model_path: str = None
-    codec_model: Any = None
-    with_alternate_sv: bool = True
     with_prosody_metrics: bool = False
     prosody_model_size: str = "small"
     strip_text_annotations_for_metrics: bool = False
     device: str = "cuda"
     asr_batch_size: int = 32
     eou_batch_size: int = 32
+    codec_model: Any = field(default=None, kw_only=True)
+    with_alternate_sv: bool = field(default=True, kw_only=True)
 
 
 def validate_evalset_entry(info: dict, dataset_name: Optional[str] = None) -> None:

@@ -56,6 +56,7 @@ Example usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
@@ -100,6 +101,7 @@ from nemo.collections.tts.modules.magpietts_inference.utils import (
     write_csv_header_if_needed,
 )
 from nemo.collections.tts.modules.magpietts_inference.visualization import create_combined_box_plot, create_violin_plot
+from nemo.collections.tts.parts.utils.tts_dataset_utils import prewarm_english_text_processor
 from nemo.utils import logging
 
 
@@ -450,104 +452,111 @@ def main(argv=None):
     )
 
     cer, ssim = None, None
+    prewarm_lang = (args.language or "en").replace("_", "-").lower().split("-")[0]
+    prewarm_ctx = (
+        prewarm_english_text_processor()
+        if (args.run_evaluation and prewarm_lang == "en")
+        else contextlib.nullcontext()
+    )
 
-    # Iterate over model files (checkpoint or nemo)
-    if has_checkpoint_mode:
-        hparam_files = args.hparams_files.split(",")
-        checkpoint_files = args.checkpoint_files.split(",")
+    with prewarm_ctx:
+        # Iterate over model files (checkpoint or nemo)
+        if has_checkpoint_mode:
+            hparam_files = args.hparams_files.split(",")
+            checkpoint_files = args.checkpoint_files.split(",")
 
-        if len(hparam_files) != len(checkpoint_files):
-            parser.error("Number of hparams_files must match number of checkpoint_files")
+            if len(hparam_files) != len(checkpoint_files):
+                parser.error("Number of hparams_files must match number of checkpoint_files")
 
-        for hparams_file, checkpoint_file in zip(hparam_files, checkpoint_files):
-            logging.info(f"Processing checkpoint: {checkpoint_file}")
+            for hparams_file, checkpoint_file in zip(hparam_files, checkpoint_files):
+                logging.info(f"Processing checkpoint: {checkpoint_file}")
 
-            model_config = ModelLoadConfig(
-                hparams_file=hparams_file,
-                checkpoint_file=checkpoint_file,
-                codecmodel_path=args.codecmodel_path,
-                legacy_codebooks=args.legacy_codebooks,
-                legacy_text_conditioning=args.legacy_text_conditioning,
-                hparams_from_wandb=args.hparams_file_from_wandb,
-                phoneme_tokenizer_path=getattr(args, 'phoneme_tokenizer_path', None),
-                disable_cas_for_context_text=args.disable_cas_for_context_text,
-            )
+                model_config = ModelLoadConfig(
+                    hparams_file=hparams_file,
+                    checkpoint_file=checkpoint_file,
+                    codecmodel_path=args.codecmodel_path,
+                    legacy_codebooks=args.legacy_codebooks,
+                    legacy_text_conditioning=args.legacy_text_conditioning,
+                    hparams_from_wandb=args.hparams_file_from_wandb,
+                    phoneme_tokenizer_path=getattr(args, 'phoneme_tokenizer_path', None),
+                    disable_cas_for_context_text=args.disable_cas_for_context_text,
+                )
 
-            # Load model
-            model, checkpoint_name = load_fn(model_config)
-            if getattr(model, "_codec_model", None) is not None:
-                # FCD reuses this module instead of restoring the codec checkpoint again.
-                eval_config.codec_model = model._codec_model
-            # Log architecture summary and get MoE info + FLOPs metrics
-            moe_info, flops_per_component = log_model_architecture_summary(model)
+                # Load model
+                model, checkpoint_name = load_fn(model_config)
+                if getattr(model, "_codec_model", None) is not None:
+                    # FCD reuses this module instead of restoring the codec checkpoint again.
+                    eval_config.codec_model = model._codec_model
+                # Log architecture summary and get MoE info + FLOPs metrics
+                moe_info, flops_per_component = log_model_architecture_summary(model)
 
-            # Add experiment name prefix if requested
-            if args.log_exp_name and model_config.checkpoint_file:
-                exp_name = get_experiment_name_from_checkpoint_path(model_config.checkpoint_file)
-                checkpoint_name = f"{exp_name}__{checkpoint_name}"
+                # Add experiment name prefix if requested
+                if args.log_exp_name and model_config.checkpoint_file:
+                    exp_name = get_experiment_name_from_checkpoint_path(model_config.checkpoint_file)
+                    checkpoint_name = f"{exp_name}__{checkpoint_name}"
 
-            # Create inference runner
-            runner = runner_cls(model, inference_config)
+                # Create inference runner
+                runner = runner_cls(model, inference_config)
 
-            cer, ssim = run_inference_and_evaluation(
-                runner=runner,
-                checkpoint_name=checkpoint_name,
-                inference_config=inference_config,
-                eval_config=eval_config,
-                dataset_meta_info=dataset_meta_info,
-                datasets=datasets,
-                out_dir=args.out_dir,
-                flops_per_component=flops_per_component,
-                moe_info=moe_info,
-                num_repeats=args.num_repeats,
-                confidence_level=args.confidence_level,
-                violin_plot_metrics=args.violin_plot_metrics,
-                clean_up_disk=args.clean_up_disk,
-                skip_evaluation=not args.run_evaluation,
-                ignore_manifest_language=args.ignore_manifest_language,
-            )
+                cer, ssim = run_inference_and_evaluation(
+                    runner=runner,
+                    checkpoint_name=checkpoint_name,
+                    inference_config=inference_config,
+                    eval_config=eval_config,
+                    dataset_meta_info=dataset_meta_info,
+                    datasets=datasets,
+                    out_dir=args.out_dir,
+                    flops_per_component=flops_per_component,
+                    moe_info=moe_info,
+                    num_repeats=args.num_repeats,
+                    confidence_level=args.confidence_level,
+                    violin_plot_metrics=args.violin_plot_metrics,
+                    clean_up_disk=args.clean_up_disk,
+                    skip_evaluation=not args.run_evaluation,
+                    ignore_manifest_language=args.ignore_manifest_language,
+                )
 
-    else:  # nemo mode
-        for nemo_file in args.nemo_files.split(","):
-            logging.info(f"Processing NeMo file: {nemo_file}")
+        else:  # nemo mode
+            for nemo_file in args.nemo_files.split(","):
+                logging.info(f"Processing NeMo file: {nemo_file}")
 
-            model_config = ModelLoadConfig(
-                nemo_file=nemo_file,
-                codecmodel_path=args.codecmodel_path,
-                legacy_codebooks=args.legacy_codebooks,
-                legacy_text_conditioning=args.legacy_text_conditioning,
-                phoneme_tokenizer_path=getattr(args, 'phoneme_tokenizer_path', None),
-                disable_cas_for_context_text=args.disable_cas_for_context_text,
-            )
+                model_config = ModelLoadConfig(
+                    nemo_file=nemo_file,
+                    codecmodel_path=args.codecmodel_path,
+                    legacy_codebooks=args.legacy_codebooks,
+                    legacy_text_conditioning=args.legacy_text_conditioning,
+                    phoneme_tokenizer_path=getattr(args, 'phoneme_tokenizer_path', None),
+                    disable_cas_for_context_text=args.disable_cas_for_context_text,
+                )
 
-            # Load model
-            model, checkpoint_name = load_fn(model_config)
-            if getattr(model, "_codec_model", None) is not None:
-                # FCD reuses this module instead of restoring the codec checkpoint again.
-                eval_config.codec_model = model._codec_model
-            # Log architecture summary and get MoE info + FLOPs metrics
-            moe_info, flops_per_component = log_model_architecture_summary(model)
+                # Load model
+                model, checkpoint_name = load_fn(model_config)
+                if getattr(model, "_codec_model", None) is not None:
+                    # FCD reuses this module instead of restoring the codec checkpoint again.
+                    eval_config.codec_model = model._codec_model
+                # Log architecture summary and get MoE info + FLOPs metrics
+                moe_info, flops_per_component = log_model_architecture_summary(model)
 
-            # Create inference runner
-            runner = runner_cls(model, inference_config)
+                # Create inference runner
+                runner = runner_cls(model, inference_config)
 
-            cer, ssim = run_inference_and_evaluation(
-                runner=runner,
-                checkpoint_name=checkpoint_name,
-                inference_config=inference_config,
-                eval_config=eval_config,
-                dataset_meta_info=dataset_meta_info,
-                datasets=datasets,
-                out_dir=args.out_dir,
-                flops_per_component=flops_per_component,
-                moe_info=moe_info,
-                num_repeats=args.num_repeats,
-                confidence_level=args.confidence_level,
-                violin_plot_metrics=args.violin_plot_metrics,
-                clean_up_disk=args.clean_up_disk,
-                skip_evaluation=not args.run_evaluation,
-                ignore_manifest_language=args.ignore_manifest_language,
-            )
+                cer, ssim = run_inference_and_evaluation(
+                    runner=runner,
+                    checkpoint_name=checkpoint_name,
+                    inference_config=inference_config,
+                    eval_config=eval_config,
+                    dataset_meta_info=dataset_meta_info,
+                    datasets=datasets,
+                    out_dir=args.out_dir,
+                    flops_per_component=flops_per_component,
+                    moe_info=moe_info,
+                    num_repeats=args.num_repeats,
+                    confidence_level=args.confidence_level,
+                    violin_plot_metrics=args.violin_plot_metrics,
+                    clean_up_disk=args.clean_up_disk,
+                    skip_evaluation=not args.run_evaluation,
+                    ignore_manifest_language=args.ignore_manifest_language,
+                )
 
     # Check quality targets
     if cer is not None and args.cer_target is not None:

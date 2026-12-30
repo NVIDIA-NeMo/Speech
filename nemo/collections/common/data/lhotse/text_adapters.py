@@ -52,6 +52,7 @@ from nemo.collections.common.data.lhotse.indexed_adapters import (
     IndexedTarSampleReader,
     PackedTarMemberReader,
     PackedTarSampleBundleReader,
+    SkippedIndexedRow,
     _split_json_audio_pair,
     open_indexed_jsonl,
     wds_v2_index_path,
@@ -221,7 +222,7 @@ class LhotseTextJsonlAdapter(IteratorNode):
         shard_idx, local_idx = self._resolve(idx)
         ex = self._data_to_example(self._readers[shard_idx][local_idx])
         if ex is None:
-            raise IndexError(
+            raise SkippedIndexedRow(
                 f"Index {idx} in {self.paths[shard_idx]} has no '{self.text_field}' field; "
                 f"cannot satisfy random-access __getitem__."
             )
@@ -1513,7 +1514,7 @@ class NeMoMultimodalConversationJsonlAdapter(IteratorNode):
             else:
                 convo = self._build_conversation_local(data, manifest_path=self._cuts_readers[shard_idx].path)
         if convo is None:
-            raise IndexError(
+            raise SkippedIndexedRow(
                 f"Conversation at index {idx} (shard {shard_idx}, local {local_idx}) "
                 f"could not be built; cannot satisfy random-access __getitem__."
             )
@@ -2319,7 +2320,7 @@ class NeMoMultimodalConversationShareGPTJsonlAdapter(IteratorNode):
             data = self._cuts_readers[shard_idx][local_idx]
             convo = self._build_one(data, shard_idx, route_row_idx=physical_idx)
         if convo is None:
-            raise IndexError(
+            raise SkippedIndexedRow(
                 f"ShareGPT sample at logical index {logical_idx} (physical index {physical_idx}) is not decodable; "
                 "cannot satisfy random-access __getitem__."
             )
@@ -2651,7 +2652,7 @@ class NeMoMultimodalConversationShareGPTWebdatasetAdapter(IteratorNode):
         sample = self._tar_readers[shard_idx][local_idx]
         convo = self._build_wds_sample(sample, sample_idx=idx)
         if convo is None:
-            raise IndexError(
+            raise SkippedIndexedRow(
                 f"ShareGPT WebDataset sample at index {idx} is not decodable; "
                 "cannot satisfy random-access __getitem__."
             )

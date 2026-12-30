@@ -57,6 +57,8 @@ def _cfg(sources, **overrides):
         "seed": 0,
         "shard_seed": 0,
         "shuffle": True,
+        # Avoid filling the default 10,000-cut shuffle buffer over infinite blended streams of 4-cut fixtures.
+        "shuffle_buffer_size": 16,
         "num_workers": 0,
         "use_stateful_dataloader": True,
         "force_map_dataset": True,

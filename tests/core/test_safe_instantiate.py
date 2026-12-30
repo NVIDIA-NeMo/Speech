@@ -179,6 +179,37 @@ def test_safe_instantiate_blocks_unsafe_targets_before_hydra(target):
 
 
 @pytest.mark.unit
+def test_safe_instantiate_requires_explicit_approval_for_asr_functions():
+    config = DictConfig({"_target_": "nemo.collections.asr.parts.submodules.tdnn_attention.lens_to_mask"})
+    with patch("hydra.utils.instantiate") as instantiate_mock, pytest.raises(UnsafeTargetError):
+        safe_instantiate(config)
+
+    instantiate_mock.assert_not_called()
+
+
+@pytest.mark.unit
+def test_missing_dependency_does_not_approve_unresolved_asr_functions():
+    target = "nemo.collections.asr.parts.submodules.tdnn_attention.lens_to_mask"
+    with (
+        patch("hydra.utils.get_class", side_effect=ImportError("No module named optional")),
+        patch("hydra.utils.get_object", side_effect=ImportError("No module named optional")),
+    ):
+        assert not _is_target_allowed(target)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "target",
+    [
+        "nemo.collections.asr.modules.transformer.get_nemo_transformer",
+        "nemo.collections.asr.modules.transformer.transformer_utils.get_nemo_transformer",
+    ],
+)
+def test_safe_instantiate_allows_asr_transformer_factory(target):
+    assert _is_target_allowed(target)
+
+
+@pytest.mark.unit
 def test_safe_instantiate_validates_nested_targets_before_hydra():
     config = DictConfig(
         {

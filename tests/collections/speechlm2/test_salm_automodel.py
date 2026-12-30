@@ -884,6 +884,7 @@ def test_salm_automodel_prepare_inputs_right_pads_padded_batches(device):
 
 @pytest.mark.gpu
 @requires_cuda
+@pytest.mark.usefixtures("disable_triton_autotune_benchmarking")
 @pytest.mark.parametrize(
     "blocks",
     [["mamba", "attention", "mlp", "mamba", "attention", "mlp"], ["mamba", "attention", "moe", "attention"]],
@@ -897,20 +898,20 @@ def test_salm_automodel_padded_batch_matches_single_sequences_on_nemotron_h(bloc
     from transformers import NemotronHConfig
 
     torch.manual_seed(0)
-    hidden = 256
+    hidden = 128
     config = NemotronHConfig(
         layers_block_type=blocks,
         vocab_size=128,
         hidden_size=hidden,
-        intermediate_size=512,
-        num_attention_heads=4,
-        num_key_value_heads=2,
+        intermediate_size=256,
+        num_attention_heads=2,
+        num_key_value_heads=1,
         head_dim=64,
-        mamba_num_heads=8,
+        mamba_num_heads=4,
         mamba_head_dim=32,
         ssm_state_size=16,
         n_groups=1,
-        mamba_chunk_size=64,
+        mamba_chunk_size=16,
         n_routed_experts=4,
         num_experts_per_tok=2,
         moe_intermediate_size=128,

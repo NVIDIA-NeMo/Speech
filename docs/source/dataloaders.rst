@@ -1853,6 +1853,18 @@ or fail in lockstep without requiring the loader length up-front.
 
     return BroadcastingDataLoader(source=source, device_mesh=mesh)
 
+When a group broadcasts a batch, plain dense tensors arrive on each rank's
+current GPU with NCCL or on the CPU with Gloo. This applies to tensors at
+the top level and inside plain dictionaries, lists and tuples. A custom
+pre-transfer hook that requires CPU data should move only the required
+fields to the host.
+
+The loader preserves shapes, dtypes, values and repeated references to
+the same tensor. Different views may arrive as independent contiguous
+tensors. Objects such as conversation records, tensor subclasses, tensors
+requiring gradients and sparse or quantized tensors keep their usual
+serialization behavior.
+
 The wrapper delegates ``state_dict`` / ``load_state_dict`` to the source
 loader on the source rank (no-ops on non-source ranks), so checkpoint and
 resume keep working transparently with regular ``DataLoader``,

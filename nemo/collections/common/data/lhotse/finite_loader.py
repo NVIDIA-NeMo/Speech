@@ -120,14 +120,15 @@ class FiniteDataLoader(torch.utils.data.DataLoader):
                     s.finish()
                     self._generation += 1
                     return
-                if not dispatch and self._prefetched is not None and len(s.pending) == s.workers:
-                    # Pull the last round ahead of the next proposals. While
-                    # the GPU trains on it, the workers decode the next group.
-                    # Checkpoints retain only references and the last yielded RNG.
-                    with self._worker_phase("prefetch"):
-                        self._buffer.extend(next(self._reader) for _ in range(s.workers))
-                    self._prepare()
-                    dispatch = True
+                if not dispatch and self._prefetched is not None:
+                    if len(s.pending) == s.workers:
+                        if self._prefetched.failure is not None:
+                            raise self._prefetched.failure
+                        self._buffer_pending()
+                        self._prepare()
+                        dispatch = True
+                    elif s.overlap_refills and s.workers < len(s.pending) <= 2 * s.workers:
+                        self._advance_refill()
                 yield self._deliver(dispatch)
         except Exception:
             self.close()
@@ -156,33 +157,69 @@ class FiniteDataLoader(torch.utils.data.DataLoader):
         pool_size = self.dataset.pool_size
         # Leave slack for filtering and pack-size variance without reading beyond three pools.
         target = pool_size + min(2 * pool_size, (group_size - 1) * per_pack * 3 // 2)
-        return s.requests([max(0, target - n) for n in s.sizes], [group_size] * s.slots, first=True)
+        requests, stop = s.requests(
+            s.position, [max(0, target - n) for n in s.sizes], [group_size] * s.slots, first=True
+        )
+        return requests, _PackGroup(s, group_size, stop)
+
+    def _buffer_pending(self):
+        # The reader returns all decoded batches before the next sampling proposals.
+        remaining = len(self.epoch_state.pending) - len(self._buffer)
+        if remaining:
+            with self._worker_phase("prefetch"):
+                self._buffer.extend(next(self._reader) for _ in range(remaining))
+
+    def _advance_refill(self):
+        # Give each additional read a training step to finish. Publish the group
+        # only at the usual final round so checkpoints describe the same cursor.
+        group = self._prefetched
+        if group.ready or group.failure is not None:
+            return
+        try:
+            self._buffer_pending()
+            requests = self._read_round(group, None)
+            if requests is not None:
+                with self._worker_phase("refill"):
+                    self._send(requests)
+        except Exception as exc:
+            # Defer only failures shared across ranks. Collective failures must
+            # escape immediately, before the next training step starts.
+            if self.epoch_state.world > 1 and not isinstance(exc, _WorkerFailure):
+                raise
+            group.failure = exc
+
+    def _read_round(self, group, requests):
+        s = self.epoch_state
+        results = self._propose(group, requests)
+        needs = []
+        for i, (packs, rejected, tail, need, size) in enumerate(results):
+            group.proposals[i].extend(packs)
+            group.rejected.update(rejected)
+            group.tails.extend(tail)
+            group.sizes[i] = size
+            needs.append(need)
+        group.ready = not any(needs)
+        if not group.ready:
+            remaining = [group.count - len(p) for p in group.proposals]
+            requests, group.position = s.requests(group.position, needs, remaining, first=False)
+            return requests
 
     def _prepare(self):
         s = self.epoch_state
         if self._prefetched is None:
-            requests, s.position = self._initial_read()
-            group_size = requests[0].count
+            requests, group = self._initial_read()
         else:
-            group_size, s.position = self._prefetched
+            group = self._prefetched
             self._prefetched = None
             requests = None
-        proposals = [[] for _ in range(s.slots)]
-        needs = [0] * s.slots
-        while True:
-            results = self._propose(requests)
-            for i, (packs, rejected, tail, need, size) in enumerate(results):
-                proposals[i].extend(packs)
-                s.rejected.update(rejected)
-                s.tails.extend(tail)
-                s.sizes[i] = size
-                needs[i] = need
-            if not any(needs):
-                break
-            requests, s.position = s.requests(needs, [group_size - len(p) for p in proposals], first=False)
-        for packs in proposals:
+        while not group.ready:
+            requests = self._read_round(group, requests)
+        s.position, s.pools, s.sizes = group.position, group.pools, group.sizes
+        s.rejected.update(group.rejected)
+        s.tails.extend(group.tails)
+        for packs in group.proposals:
             packs.sort(key=lambda pair: pair[0])
-        ready = [group[j][1] for j in range(group_size) for group in proposals if j < len(group)]
+        ready = [packs[j][1] for j in range(group.count) for packs in group.proposals if j < len(packs)]
         if s.drained and s.tails:
             # Each rank's first worker repacks the same measured residuals.
             with self._worker_phase("final packing"):
@@ -192,7 +229,7 @@ class FiniteDataLoader(torch.utils.data.DataLoader):
             s.tails = []
         s.assign(ready)
 
-    def _propose(self, requests):
+    def _propose(self, group, requests):
         s = self.epoch_state
         local = []
         failure = None
@@ -203,7 +240,7 @@ class FiniteDataLoader(torch.utils.data.DataLoader):
                 reply = next(self._reader)
                 if not isinstance(reply, Proposal) or reply.worker != worker:
                     raise RuntimeError("Out-of-order worker proposal")
-                s.pools[worker] = reply.pool
+                group.pools[worker] = reply.pool
                 local.append((reply.packs, reply.rejected, reply.tail, reply.needed, len(reply.pool)))
         except Exception as exc:
             if s.world == 1:
@@ -211,7 +248,7 @@ class FiniteDataLoader(torch.utils.data.DataLoader):
             failure = exc
         replies = s.gather(local if failure is None else None)
         if None in replies:
-            raise RuntimeError(f"Finite worker failed reading global range ending at {s.position}") from failure
+            raise _WorkerFailure(f"Finite worker failed reading global range ending at {group.position}") from failure
         # Flatten worker-major, rank-minor, matching PyTorch's round robin.
         return [replies[r][w] for w in range(s.workers) for r in range(s.world)]
 
@@ -228,11 +265,12 @@ class FiniteDataLoader(torch.utils.data.DataLoader):
                 # Queue only one future read per worker. Its proposals and
                 # position are speculative until _prepare consumes them.
                 if self.num_workers and not s.drained:
-                    requests, stop = self._initial_read()
+                    requests, self._prefetched = self._initial_read()
                     self._send(requests)
-                    self._prefetched = requests[0].count, stop
                 for _ in range(begin):
                     next(self._reader)
+            if not self._buffer and self._prefetched is not None and self._prefetched.failure is not None:
+                raise self._prefetched.failure
             batch = self._buffer.popleft() if self._buffer else next(self._reader)
             if not isinstance(batch, Batch) or batch.worker != s.step % s.workers:
                 raise RuntimeError("Unexpected finite iterable worker order")
@@ -263,7 +301,7 @@ class FiniteDataLoader(torch.utils.data.DataLoader):
         failed = torch.tensor(int(failure is not None), device=device, dtype=torch.int32)
         dist.all_reduce(failed, group=s.group)
         if failed.item():
-            raise RuntimeError(
+            raise _WorkerFailure(
                 f"Finite worker failed during {phase} at epoch {s.plan.epoch}, step {s.step}"
             ) from failure
 
@@ -326,6 +364,25 @@ def validate_finite_config(config):
         raise ValueError("finite_epochs requires deterministic pad_direction")
 
 
+class _WorkerFailure(RuntimeError):
+    """A worker error reported to every data-parallel source rank."""
+
+
+class _PackGroup:
+    """Proposals in flight. No row references or worker state enter the live cursor until assignment."""
+
+    def __init__(self, state, count, position):
+        self.count = count
+        self.position = position
+        self.pools = [()] * state.workers
+        self.sizes = [0] * state.slots
+        self.proposals = [[] for _ in range(state.slots)]
+        self.rejected = Counter()
+        self.tails = []
+        self.ready = False
+        self.failure = None
+
+
 class _EpochState:
     """Small, replicated DP ledger. All graph reads and packing happen inside the workers."""
 
@@ -337,7 +394,11 @@ class _EpochState:
         self.slots = self.workers * world
         signature = (dataset.sources, source_identity(config), world)
         self.signature = hashlib.sha256(repr(signature).encode()).hexdigest()
-        if len(set(self.gather(self.signature))) != 1:
+        # Two decoded rounds and one proposal must fit in each worker's prefetch queue.
+        # The prefetch factor can differ by rank, but the collective order must agree.
+        signatures, overlap = zip(*self.gather((self.signature, (config.prefetch_factor or 0) >= 3)))
+        self.overlap_refills = all(overlap)
+        if len(set(signatures)) != 1:
             raise ValueError("Different finite epoch configurations or source inventories on DP ranks")
         self.dataset_states = [None] * self.workers
         if not config.num_workers and dataset.stateful:
@@ -425,20 +486,20 @@ class _EpochState:
         self.ended = state["ended"]
         self.dataset_states = list(state["dataset_states"])
 
-    def requests(self, needs, counts, *, first):
+    def requests(self, position, needs, counts, *, first):
         """Split the next global range proportionally, materializing only local worker requests.
 
         A short final range uses the same rounded boundary on each side of a split.
         Only consuming the proposals commits the new global position.
         """
         offsets = list(accumulate(needs, initial=0))
-        available = self.plan.total - self.position
+        available = self.plan.total - position
         requested = offsets[-1]
         if requested > available:
             offsets = [n * available // requested for n in offsets]
-        stop = self.position + offsets[-1]
+        stop = position + offsets[-1]
         requests = [
-            Read(self.position + offsets[i], self.position + offsets[i + 1], counts[i], first, stop == self.plan.total)
+            Read(position + offsets[i], position + offsets[i + 1], counts[i], first, stop == self.plan.total)
             for i in range(self.rank, self.slots, self.world)
         ]
         return requests, stop

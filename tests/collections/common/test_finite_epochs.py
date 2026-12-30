@@ -42,7 +42,7 @@ from nemo.collections.common.data.lhotse.dataloader import (
     make_structured_with_schema_warnings,
 )
 from nemo.collections.common.data.lhotse.finite_epoch import EpochPlan, Source, assign_packs, repetitions
-from nemo.collections.common.data.lhotse.finite_worker import PackRefs
+from nemo.collections.common.data.lhotse.finite_worker import PackRefs, Read
 from nemo.collections.common.data.lhotse.stateful_rng import StatefulRandomMixin
 from nemo.collections.speechlm2.data.salm_dataset import SALMDataset
 
@@ -315,6 +315,61 @@ def test_restore_during_overlapped_refill(tmp_path):
     resumed.load_state_dict(state)
     assert list(resumed) == rest
     assert sorted(int(i) for ids, _ in prefix + rest for i in ids) == list(range(133))
+
+
+def test_early_refill_preserves_requests_and_delivered_cursor(tmp_path):
+    cfg = _config(tmp_path, n=330, workers=2)
+    cfg.update(batch_tokens=300, packing_buffer_size=6, packed_batch_balance_window=6)
+
+    def fresh(prefetch):
+        return get_lhotse_dataloader_from_config(
+            dict(cfg, prefetch_factor=prefetch), 0, 1, _RandomIds(), _CharTokenizer()
+        )
+
+    def run(prefetch):
+        loader = fresh(prefetch)
+        reads = []
+        send = loader._inner._send
+
+        def record(commands):
+            if isinstance(commands[0], Read):
+                reads.append((loader.epoch_state.step, commands))
+            send(commands)
+
+        loader._inner._send = record
+        try:
+            batches = [(batch, loader.state_dict()) for batch in loader]
+        finally:
+            loader.close()
+        return batches, reads
+
+    reference, late = run(2)
+    actual, early = run(4)
+    assert actual == reference
+    assert [cmd for _, cmd in early] == [cmd for _, cmd in late]
+    # Two workers can cover two successive refills with earlier deliveries.
+    assert any(early_step < late_step for (early_step, _), (late_step, _) in zip(early, late))
+    for i in (11, 12):
+        resumed = fresh(4)
+        resumed.load_state_dict(actual[i - 1][1])
+        assert list(resumed) == [batch for batch, _ in reference[i:]]
+        resumed.close()
+
+
+@pytest.mark.parametrize("factors", [(4, 4), (4, 2)])
+def test_refill_failure_reaches_all_ranks_at_the_same_delivery(tmp_path, factors):
+    path = tmp_path / "data.jsonl"
+    with path.open("w") as stream:
+        for i in range(330):
+            turns = [
+                {"from": "User", "type": "text", "value": "bad row" if i == 246 else "x"},
+                {"from": "Assistant", "type": "text", "value": "answer"},
+            ]
+            print(json.dumps({"id": str(i), "conversations": turns}), file=stream)
+    create_jsonl_index(path)
+    cfg = _config(tmp_path, workers=2)
+    cfg.update(shuffle=False, batch_tokens=300, packing_buffer_size=6, packed_batch_balance_window=6)
+    _run_dp(tmp_path, 2, _dp_refill_failure, cfg, factors)
 
 
 def test_invalid_topology_is_reported_before_dispatch(tmp_path):
@@ -811,6 +866,28 @@ class _RaiseOnRankZero:
         if self.rank == 0:
             raise IndexError("deliberate worker lookup failure")
         return [c.id for c in cuts]
+
+
+class _FailingTokenizer(_CharTokenizer):
+    def text_to_ids(self, text):
+        if "bad row" in text:
+            raise ValueError("Cannot tokenize this row")
+        return super().text_to_ids(text)
+
+
+def _dp_refill_failure(rank, world, cfg, factors):
+    loader = get_lhotse_dataloader_from_config(
+        dict(cfg, prefetch_factor=factors[rank]), rank, world, _Ids(), _FailingTokenizer()
+    )
+    # The failing row belongs to the next group. The penultimate round
+    # must still arrive on both ranks, even when only one worker fails.
+    stream = iter(loader)
+    for _ in range(12):
+        assert len(next(stream)) == 6
+    state = loader.state_dict()
+    with pytest.raises(RuntimeError, match="failed reading global range"):
+        next(stream)
+    assert loader.state_dict() == state
 
 
 def _dp_failure(rank, world, cfg):

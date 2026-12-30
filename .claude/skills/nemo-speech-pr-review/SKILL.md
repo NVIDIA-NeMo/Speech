@@ -138,6 +138,10 @@ While reviewing:
   - Test through the real path, such as `get_lhotse_dataloader_from_config`, with collation of at least two items.
   - New scripts and model paths get a functional test with a local `.nemo` and CI data.
   - Add new fixtures instead of changing shared ones. Seed statistical tests.
+  - Use the smallest local models, inputs and step counts that preserve coverage.
+  - Reuse fixtures, loaded checkpoints and deterministic outputs. Reset mutable state.
+  - Skip unnecessary preprocessing, gradients, metrics, compilation and autotuning.
+  - Avoid excess threads, workers and process launches. Close loaders and shut down workers.
   - Tests assert the expected values where they can be stated, not only counts or lengths. Build the object under test
     through its constructor, not `object.__new__` with hand-set attributes. A test sits in the directory that mirrors
     the source, and its name describes the behavior, not the bug that was fixed.
@@ -241,49 +245,6 @@ code the PR introduces; for pre-existing shape, ask for a tracking issue at most
 - A test that asserts nothing, or a config that hard-codes machine-specific model, tokenizer, or data paths
   unavailable to its intended users or CI, is a finding. Repository fixtures and prepared local test assets are valid.
 - A PR that keeps an old path behind a flag needs a test that still reaches the old path.
-
-### Avoidable test cost
-
-Check changed tests, fixtures and CI scripts for work the assertions do not need. Treat 10 seconds per unit test
-or 2 minutes per functional job as prompts to investigate, not limits. Use CI timings, `pytest --durations=10` or a
-count of repeated operations. Include cold setup and teardown. Report the cost and one cheaper way to preserve
-the same coverage, assertions and quality gates.
-
-Unit and integration patterns from [#16979](https://github.com/NVIDIA-NeMo/Speech/pull/16979) and its follow-up:
-
-- **Heavy dependencies.** When only the architecture or serialization matters, replace downloads and full
-  pretrained weights with a tiny deterministic local model or `.nemo`. Stub only unrelated backends, such as a
-  normalizer in a CLI test. Keep real checkpoints for compatibility and quality checks.
-- **Repeated setup.** If each parameter rebuilds a tokenizer, restores a model or re-encodes the same audio,
-  share a scoped fixture or cache the deterministic reference. Reset mutable state such as decoding strategy.
-- **Oversized inputs.** Shrink layers, tensor dimensions, audio, batches and shuffle buffers to fit the case.
-  Show that the smaller input still crosses the relevant boundary, such as a second chunk, padding or overflow.
-- **Expensive thresholds.** For timer or recompilation tests, lower the test-local limit and still assert that
-  the intended stop or error fires.
-- **Unused computation.** Skip loss branches and metrics that do not affect the check. For forward-only checks
-  use `no_grad` or `inference_mode`. For dropout statistics, sum detached draws and keep gradients only where tested.
-- **Cold preprocessing.** Avoid resampling and a cold librosa/Numba compile just to read a WAV. Use matching-rate
-  audio and the shared decoding `load_audio` helper, or warm a required JIT once for the affected suite.
-- **Incidental compilation.** Use eager references when only the tested path needs compilation. For integration
-  tests that need real kernels but not tile selection or benchmark sweeps, use `fast_triton_tiles` or
-  `disable_triton_autotune_benchmarking`. Keep small GPU correctness cases in regular PRs. Add
-  `@pytest.mark.production_kernel` alongside `@pytest.mark.gpu` for slow production-shape Triton cases only.
-- **Excess parallelism.** For tiny workloads, check for oversized Torch, OpenMP or ONNX thread pools and loaders
-  spawning workers for one batch. Cap threads locally and use `num_workers=0` when workers are irrelevant.
-  Close iterators and loaders in teardown instead of leaving persistent workers to garbage collection.
-- **Repeated process launches.** Check sampler arithmetic in-process with `DistributedSampler` instead of running
-  `ddp_spawn` for every combination. Keep real multi-rank and worker coverage; reuse a preloaded CPU forkserver
-  where the start method is not under test.
-
-Functional and nightly patterns from [#16998](https://github.com/NVIDIA-NeMo/Speech/pull/16998):
-
-- **Smoke tests at training scale.** Bound training, validation, decoding steps and search probes. Use a
-  deterministic representative manifest subset that still exercises required languages, batches or longform
-  splits. Verify that resume, export and evaluation still run where intended.
-- **Fresh Python per stage.** Group compatible streaming cases by checkpoint or run train, export and inference
-  in one process. Reset state between stages, propagate failures and keep separate processes for isolation tests.
-- **Repeated checkpoint I/O.** Stage large network files locally, safely extract each archive once and bound
-  prefetching. Reuse an already loaded codec. Skip random initialization only for weights the restore overwrites.
 
 ## Verify before reporting
 

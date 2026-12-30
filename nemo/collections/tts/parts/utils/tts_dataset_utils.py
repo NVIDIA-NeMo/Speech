@@ -1291,13 +1291,15 @@ class EnglishTextProcessor(TextProcessor):
 
 
 _TEXT_PROCESSORS_LOCAL = threading.local()
-_PREWARM_EN_TN_SCRIPT = (
-    "import sys; "
-    "from filelock import FileLock; "
-    "from nemo_text_processing.text_normalization.normalize import Normalizer; "
-    "cache_dir = sys.argv[1]; "
-    "with FileLock(cache_dir + '/en.lock'): "
-    "Normalizer(lang='en', input_case='cased', cache_dir=cache_dir)"
+_PREWARM_EN_TN_SCRIPT = "\n".join(
+    (
+        "import os, sys",
+        "from filelock import FileLock",
+        "from nemo_text_processing.text_normalization.normalize import Normalizer",
+        "cache_dir = sys.argv[1]",
+        "with FileLock(os.path.join(cache_dir, 'en.lock')):",
+        "    Normalizer(lang='en', input_case='cased', cache_dir=cache_dir)",
+    )
 )
 
 
@@ -1370,8 +1372,7 @@ def get_text_processor(language: str) -> TextProcessor:
 
 _SLOW_INIT_LOCK = threading.Lock()
 _SLOW_INIT_LOCAL = threading.local()
-_SLOW_INIT_ACTIVE = 0
-_SLOW_INIT_ORIGINALS: Dict[str, Any] = {}
+_SLOW_INIT_STATE: Dict[str, Any] = {"active": 0, "originals": {}}
 _SLOW_INIT_FUNCS = (
     "kaiming_uniform_",
     "kaiming_normal_",
@@ -1400,18 +1401,18 @@ def skip_slow_weight_init():
     Constant and standard fills (``zeros_``, ``ones_``, ``constant_``, ``normal_``, ``uniform_``) still run so buffers,
     RoPE defaults, and biases keep their usual values when not stored in the checkpoint.
     """
-    global _SLOW_INIT_ACTIVE
     import torch.nn.init as torch_init
 
     with _SLOW_INIT_LOCK:
-        if _SLOW_INIT_ACTIVE == 0:
-            _SLOW_INIT_ORIGINALS.clear()
+        if _SLOW_INIT_STATE["active"] == 0:
+            originals = _SLOW_INIT_STATE["originals"]
+            originals.clear()
             for name in _SLOW_INIT_FUNCS:
                 if hasattr(torch_init, name):
                     orig_fn = getattr(torch_init, name)
-                    _SLOW_INIT_ORIGINALS[name] = orig_fn
+                    originals[name] = orig_fn
                     setattr(torch_init, name, _make_thread_scoped_slow_init(orig_fn))
-        _SLOW_INIT_ACTIVE += 1
+        _SLOW_INIT_STATE["active"] += 1
 
     _SLOW_INIT_LOCAL.depth = getattr(_SLOW_INIT_LOCAL, "depth", 0) + 1
     try:
@@ -1419,11 +1420,11 @@ def skip_slow_weight_init():
     finally:
         _SLOW_INIT_LOCAL.depth = max(getattr(_SLOW_INIT_LOCAL, "depth", 1) - 1, 0)
         with _SLOW_INIT_LOCK:
-            _SLOW_INIT_ACTIVE -= 1
-            if _SLOW_INIT_ACTIVE == 0:
-                for name, fn in _SLOW_INIT_ORIGINALS.items():
+            _SLOW_INIT_STATE["active"] -= 1
+            if _SLOW_INIT_STATE["active"] == 0:
+                for name, fn in _SLOW_INIT_STATE["originals"].items():
                     setattr(torch_init, name, fn)
-                _SLOW_INIT_ORIGINALS.clear()
+                _SLOW_INIT_STATE["originals"].clear()
 
 
 class Transcriber(ABC):

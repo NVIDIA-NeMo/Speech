@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-# Slice 32 real multi-word utterances (rows 16..47, 2 GPU batches at batch_size=16) for fast CI evaluation
+# Slice 32 full multi-word utterances (rows 96..127, 2 GPU batches at batch_size=16) for fast CI evaluation
 # while keeping CER/SSIM quality targets stable and intact; --disable_alternate_sv skips titanet_small only.
 set -euo pipefail
 CI_SUBSET_DIR="$(mktemp -d)"
@@ -23,7 +23,7 @@ python tests/functional_tests/_tts_longform_subset.py \
     --manifest "${CI_SUBSET_DIR}/manifest.json" \
     --evalset "${CI_SUBSET_DIR}/evalset.json" \
     --dataset_name an4_val_ci_subset \
-    --start 16 \
+    --start 96 \
     --count 32 >/dev/null
 
 CUBLAS_WORKSPACE_CONFIG=:4096:8 HF_HUB_OFFLINE=1 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 \

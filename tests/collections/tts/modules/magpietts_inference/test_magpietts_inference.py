@@ -1140,6 +1140,9 @@ def test_prewarm_english_text_processor_skips_warm_cache_and_cleans_up_proc(tmp_
 
     from nemo.collections.tts.parts.utils import tts_dataset_utils as utils_mod
 
+    # Ensure the inline subprocess prewarm snippet is valid Python syntax.
+    compile(utils_mod._PREWARM_EN_TN_SCRIPT, "<prewarm_en_tn>", "exec")
+
     monkeypatch.setattr(utils_mod, "PYNINI_AVAILABLE", True)
     monkeypatch.setattr(utils_mod, "_TEXT_PROCESSORS_LOCAL", threading.local())
     monkeypatch.setattr(utils_mod, "resolve_cache_dir", lambda: tmp_path)

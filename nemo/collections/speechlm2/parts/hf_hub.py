@@ -46,10 +46,12 @@ _SKIP_RANDOM_INIT_FUNCS = (
 
 _SKIP_INIT_LOCK = threading.Lock()
 _SKIP_INIT_LOCAL = threading.local()
-_SKIP_INIT_ACTIVE = 0
-_SKIP_INIT_ORIGINALS: Dict[str, Any] = {}
-_SKIP_INIT_PRETRAINED_CLS: Any = None
-_SKIP_INIT_ORIG_PRETRAINED_INIT: Any = None
+_SKIP_INIT_STATE: Dict[str, Any] = {
+    "active": 0,
+    "originals": {},
+    "pretrained_cls": None,
+    "orig_pretrained_init": None,
+}
 
 
 def _make_thread_scoped_init(orig_fn: Any) -> Any:
@@ -72,25 +74,24 @@ def _skip_redundant_weight_init():
     and ``PreTrainedModel.tie_weights`` active so tied weights, norms, LoRA B weights, and
     deterministic buffers (e.g. RoPE ``inv_freq``) are constructed identically.
     """
-    global _SKIP_INIT_ACTIVE, _SKIP_INIT_PRETRAINED_CLS, _SKIP_INIT_ORIG_PRETRAINED_INIT
-
     with _SKIP_INIT_LOCK:
-        if _SKIP_INIT_ACTIVE == 0:
-            _SKIP_INIT_ORIGINALS.clear()
+        if _SKIP_INIT_STATE["active"] == 0:
+            originals = _SKIP_INIT_STATE["originals"]
+            originals.clear()
             for name in _SKIP_RANDOM_INIT_FUNCS:
                 if hasattr(torch.nn.init, name):
                     orig_fn = getattr(torch.nn.init, name)
-                    _SKIP_INIT_ORIGINALS[name] = orig_fn
+                    originals[name] = orig_fn
                     setattr(torch.nn.init, name, _make_thread_scoped_init(orig_fn))
-            _SKIP_INIT_PRETRAINED_CLS = None
-            _SKIP_INIT_ORIG_PRETRAINED_INIT = None
+            _SKIP_INIT_STATE["pretrained_cls"] = None
+            _SKIP_INIT_STATE["orig_pretrained_init"] = None
             try:
                 from transformers import PreTrainedModel
 
                 if hasattr(PreTrainedModel, "initialize_weights"):
                     orig_hf_init = PreTrainedModel.initialize_weights
-                    _SKIP_INIT_PRETRAINED_CLS = PreTrainedModel
-                    _SKIP_INIT_ORIG_PRETRAINED_INIT = orig_hf_init
+                    _SKIP_INIT_STATE["pretrained_cls"] = PreTrainedModel
+                    _SKIP_INIT_STATE["orig_pretrained_init"] = orig_hf_init
 
                     @functools.wraps(orig_hf_init)
                     def _dispatch_hf_init(self):
@@ -102,7 +103,7 @@ def _skip_redundant_weight_init():
             except ImportError:
                 # transformers is optional; leave PreTrainedModel.initialize_weights untouched when unavailable.
                 pass
-        _SKIP_INIT_ACTIVE += 1
+        _SKIP_INIT_STATE["active"] += 1
 
     _SKIP_INIT_LOCAL.depth = getattr(_SKIP_INIT_LOCAL, "depth", 0) + 1
     try:
@@ -110,15 +111,17 @@ def _skip_redundant_weight_init():
     finally:
         _SKIP_INIT_LOCAL.depth = max(getattr(_SKIP_INIT_LOCAL, "depth", 1) - 1, 0)
         with _SKIP_INIT_LOCK:
-            _SKIP_INIT_ACTIVE -= 1
-            if _SKIP_INIT_ACTIVE == 0:
-                for name, fn in _SKIP_INIT_ORIGINALS.items():
+            _SKIP_INIT_STATE["active"] -= 1
+            if _SKIP_INIT_STATE["active"] == 0:
+                for name, fn in _SKIP_INIT_STATE["originals"].items():
                     setattr(torch.nn.init, name, fn)
-                _SKIP_INIT_ORIGINALS.clear()
-                if _SKIP_INIT_PRETRAINED_CLS is not None and _SKIP_INIT_ORIG_PRETRAINED_INIT is not None:
-                    _SKIP_INIT_PRETRAINED_CLS.initialize_weights = _SKIP_INIT_ORIG_PRETRAINED_INIT
-                _SKIP_INIT_PRETRAINED_CLS = None
-                _SKIP_INIT_ORIG_PRETRAINED_INIT = None
+                _SKIP_INIT_STATE["originals"].clear()
+                pretrained_cls = _SKIP_INIT_STATE["pretrained_cls"]
+                orig_pretrained_init = _SKIP_INIT_STATE["orig_pretrained_init"]
+                if pretrained_cls is not None and orig_pretrained_init is not None:
+                    pretrained_cls.initialize_weights = orig_pretrained_init
+                _SKIP_INIT_STATE["pretrained_cls"] = None
+                _SKIP_INIT_STATE["orig_pretrained_init"] = None
 
 
 def _read_safetensors_shapes(weight_file: Optional[Union[str, Path]]) -> Optional[Dict[str, Tuple[int, ...]]]:

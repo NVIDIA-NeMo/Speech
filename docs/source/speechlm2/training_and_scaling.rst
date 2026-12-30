@@ -377,6 +377,12 @@ sequence rounding aligns naturally with CP's ``2*cp_size`` requirement.
    worker scheduling jitter, etc.) as a source of NCCL deadlocks under CP.
    See :doc:`/dataloaders` for the standalone API.
 
+Set ``data.broadcast_packed_audio: true`` to reduce transfer time for
+large packed waveforms in CP or TP training. With NCCL, each rank receives
+nonempty, contiguous FP32 ``packed_audio_samples`` directly on its GPU.
+Other fields keep their usual device placement. Leave this option off if
+a batch transform requires audio on the CPU.
+
 .. note::
    **TE/THD exploding-gradients workaround on some GPUs.** On certain GPU
    architectures (notably Blackwell ``sm_120``), the cuDNN backend that

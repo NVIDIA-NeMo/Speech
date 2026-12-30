@@ -435,3 +435,68 @@ def test_broadcasting_dataloader_propagates_iterator_creation_error():
     assert "iterator creation failed" in results_by_rank[0][4]
     assert results_by_rank[1][:4] == ("err", 1, [], "RuntimeError")
     assert "source iterator creation failed" in results_by_rank[1][4]
+
+
+def test_stage_tensor_keeps_source_batch_intact():
+    audio = torch.arange(12, dtype=torch.float32)
+    packet = ("data", {"audio": audio, "length": 12})
+    (kind, (key, shape, metadata)), tensor = broadcasting._stage_tensor(packet, "audio", torch.device("cpu"))
+    assert kind == "tensor"
+    assert key == "audio" and shape == audio.shape
+    assert metadata == {"audio": None, "length": 12}
+    assert packet[1]["audio"] is audio
+    torch.testing.assert_close(tensor, audio)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [None, torch.empty(0), torch.arange(3), torch.zeros(3, requires_grad=True), torch.zeros(2, 3).T],
+)
+def test_stage_tensor_keeps_unsupported_fields_in_metadata(field):
+    packet = ("data", {"audio": field})
+    header, tensor = broadcasting._stage_tensor(packet, "audio", torch.device("cpu"))
+    assert header is packet and tensor is None
+
+
+def _device_tensor_worker(rank, url):
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    from nemo.utils.trainer_utils import AutomodelBF16Precision
+
+    torch.cuda.set_device(rank)
+    dist.init_process_group("nccl", rank=rank, world_size=2, init_method=url, timeout=timedelta(seconds=45))
+    try:
+        mesh = dist.init_device_mesh("cuda", (2,), mesh_dim_names=("cp",))
+        key = "packed_audio_samples"
+        audio = torch.linspace(-1, 1, 8193).pin_memory()
+        source = [
+            {key: audio, "audio_lens": torch.tensor([audio.numel()])},
+            {key: torch.empty(0)},
+            {"text": "done"},
+        ]
+
+        def loader(batches):
+            return BroadcastingDataLoader(batches if rank == 0 else None, mesh, device_tensor_key=key)
+
+        first, empty, text = loader(source)
+        assert first[key].device == torch.device("cuda", rank)
+        assert first["audio_lens"].device.type == "cpu"
+        torch.testing.assert_close(AutomodelBF16Precision().convert_input(first)[key].cpu(), audio, rtol=0, atol=0)
+        assert source[0][key] is audio and not audio.is_cuda
+        assert empty[key].numel() == 0 and not empty[key].is_cuda
+        assert text == source[-1]
+
+        with pytest.raises(TypeError if rank == 0 else RuntimeError, match="intentionally unpicklable"):
+            list(loader([{key: audio, "extra": _UnpicklableBatch()}]))
+        with patch.object(broadcasting, "_stage_tensor", side_effect=RuntimeError("staging failure")):
+            with pytest.raises(RuntimeError, match="staging failure"):
+                list(loader(source))
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(torch.cuda.device_count() < 2 or not dist.is_nccl_available(), reason="Requires two GPUs and NCCL")
+def test_nccl_device_tensor_broadcast_and_source_errors(tmp_path):
+    mp.spawn(_device_tensor_worker, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2)

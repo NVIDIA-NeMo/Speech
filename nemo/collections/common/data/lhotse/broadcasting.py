@@ -126,6 +126,12 @@ class BroadcastingDataLoader:
     ``torchdata.StatefulDataLoader``, or any other source that implements
     those methods.
 
+    Set ``device_tensor_key`` to broadcast a large FP32 tensor separately
+    from the rest of a dictionary batch. All ranks receive that field on
+    their current GPU when using NCCL. The source must provide a nonempty,
+    contiguous CPU tensor without gradients. Other fields and ineligible
+    batches follow the standard serialization path.
+
     No-op when ``device_mesh`` is None or every named axis present has
     size 1 — iteration delegates to the source loader unchanged.
     """
@@ -135,7 +141,10 @@ class BroadcastingDataLoader:
         source: Iterable | None,
         device_mesh,
         axes: tuple[str, ...] = ("cp", "tp"),
+        *,
+        device_tensor_key: str | None = None,
     ):
+        self._device_tensor_key = device_tensor_key
         self._source = source
         self._mesh = device_mesh
         self._axes = axes
@@ -187,14 +196,14 @@ class BroadcastingDataLoader:
                     _broadcast_packet(_error_packet(error, "source iterator failed"), group, src)
                     raise
 
-                _broadcast_packet((_PACKET_DATA, batch), group, src)
-                yield batch
+                yield _packet_payload(_broadcast_packet((_PACKET_DATA, batch), group, src, self._device_tensor_key))
         else:
             while True:
                 packet = _broadcast_packet(None, group, src)
                 if packet[0] == _PACKET_STOP:
                     return
                 yield _packet_payload(packet)
+                del packet
 
     def __len__(self) -> int:
         # Pass-through when the source defines __len__; raise TypeError
@@ -220,6 +229,7 @@ class BroadcastingDataLoader:
 
 
 _PACKET_DATA = "data"
+_PACKET_TENSOR = "tensor"
 _PACKET_STOP = "stop"
 _PACKET_ERROR = "error"
 
@@ -262,7 +272,24 @@ def _resolve_group_and_source(device_mesh, axes: Sequence[str]):
     return group, source_global_rank
 
 
-def _broadcast_packet(packet, group, src: int):
+def _stage_tensor(packet, key: str, device: torch.device):
+    """Keep a large FP32 field on the collective device without changing the source batch."""
+    kind, batch = packet
+    tensor = batch.get(key) if kind == _PACKET_DATA and type(batch) is dict else None
+    if (
+        type(tensor) is torch.Tensor
+        and tensor.device.type == "cpu"
+        and tensor.dtype == torch.float32
+        and tensor.numel() > 0
+        and tensor.is_contiguous()
+        and not tensor.requires_grad
+    ):
+        header = (_PACKET_TENSOR, (key, tensor.shape, {**batch, key: None}))
+        return header, tensor.to(device, non_blocking=True)
+    return packet, None
+
+
+def _broadcast_packet(packet, group, src: int, device_tensor_key: str | None = None):
     """Broadcast one pre-serialized protocol packet over ``group``.
 
     Serializing before the first tensor collective lets the source replace an
@@ -271,18 +298,23 @@ def _broadcast_packet(packet, group, src: int):
     handled by the process-group timeout and distributed job teardown.
     """
     is_source = dist.get_rank() == src
+    device = _broadcast_device(group)
+    tensor = None
     source_error = None
     if is_source:
+        context = "batch staging failed"
         try:
+            if device_tensor_key is not None and device.type == "cuda":
+                packet, tensor = _stage_tensor(packet, device_tensor_key, device)
+            context = "batch serialization failed"
             serialized = pickle.dumps(packet, protocol=pickle.HIGHEST_PROTOCOL)
         except Exception as error:
             source_error = error
-            packet = _error_packet(error, "batch serialization failed")
+            packet = _error_packet(error, context)
             serialized = pickle.dumps(packet, protocol=pickle.HIGHEST_PROTOCOL)
     else:
         serialized = b""
 
-    device = _broadcast_device(group)
     serialized_size = torch.tensor([len(serialized)], dtype=torch.long, device=device)
     dist.broadcast(serialized_size, src=src, group=group)
 
@@ -298,6 +330,14 @@ def _broadcast_packet(packet, group, src: int):
     if not is_source:
         packet = pickle.loads(serialized_tensor.cpu().numpy().tobytes())
     _validate_packet(packet)
+    # The shared header decides whether every rank enters the extra collective.
+    if packet[0] == _PACKET_TENSOR:
+        key, shape, batch = packet[1]
+        if not is_source:
+            tensor = torch.empty(shape, dtype=torch.float32, device=device)
+        dist.broadcast(tensor, src=src, group=group)
+        batch[key] = tensor
+        return _PACKET_DATA, batch
     return packet
 
 
@@ -321,5 +361,5 @@ def _error_packet(error: Exception, context: str):
 def _validate_packet(packet) -> None:
     if not isinstance(packet, tuple) or len(packet) != 2:
         raise RuntimeError(f"Received an invalid broadcast packet: {type(packet).__name__}")
-    if packet[0] not in (_PACKET_DATA, _PACKET_STOP, _PACKET_ERROR):
+    if packet[0] not in (_PACKET_DATA, _PACKET_STOP, _PACKET_ERROR, _PACKET_TENSOR):
         raise RuntimeError(f"Received an unknown broadcast packet kind: {packet[0]!r}")

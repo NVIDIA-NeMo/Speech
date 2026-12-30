@@ -1853,6 +1853,11 @@ or fail in lockstep without requiring the loader length up-front.
 
     return BroadcastingDataLoader(source=source, device_mesh=mesh)
 
+For large FP32 tensors, pass ``device_tensor_key`` to receive one field of
+a dictionary batch directly on each rank's current GPU. The field must
+be a contiguous, nonempty CPU tensor without gradients. Other fields,
+unsupported inputs and groups without NCCL keep their usual behavior.
+
 The wrapper delegates ``state_dict`` / ``load_state_dict`` to the source
 loader on the source rank (no-ops on non-source ranks), so checkpoint and
 resume keep working transparently with regular ``DataLoader``,

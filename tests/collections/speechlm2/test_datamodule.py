@@ -161,7 +161,12 @@ def test_datamodule_fault_tolerant_audio_loading_defaults_true():
     assert configured.dataset.fault_tolerant_audio_loading is True
 
 
-def test_datamodule_train_dataloader_caches_broadcast_wrapper_and_passes_dp_group(data_config, tokenizer, monkeypatch):
+@pytest.mark.parametrize("packed_audio", [False, True])
+def test_datamodule_train_dataloader_caches_broadcast_wrapper_and_passes_dp_group(
+    data_config, tokenizer, monkeypatch, packed_audio
+):
+    if packed_audio:
+        data_config.broadcast_packed_audio = True
     data = DataModule(data_config, tokenizer=tokenizer, dataset=Identity())
     mesh = SimpleNamespace(mesh_dim_names=())
     dp_group = object()
@@ -190,6 +195,7 @@ def test_datamodule_train_dataloader_caches_broadcast_wrapper_and_passes_dp_grou
     assert dl1 is dl2
     assert isinstance(dl1, BroadcastingDataLoader)
     assert dl1._source is source
+    assert dl1._device_tensor_key == ("packed_audio_samples" if packed_audio else None)
     assert len(calls) == 1
     assert calls[0]["global_rank"] == 3
     assert calls[0]["world_size"] == 8

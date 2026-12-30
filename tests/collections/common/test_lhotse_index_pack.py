@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import functools
 import io
 import json
 import multiprocessing as mp
@@ -55,30 +56,25 @@ from nemo.collections.common.data.lhotse.nemo_tar_routing import (
     nemo_tar_shard_map_collection_key,
 )
 
-_FORKSERVER_CONTEXT = None
-_FORKSERVER_INITIALIZED = False
 
-
+@functools.lru_cache(maxsize=1)
 def _get_preloaded_forkserver_context():
     """Start a clean single-threaded forkserver with the idxpack worker modules preloaded once per shard.
 
     Avoids paying ~6.5s of cold NeMo/PyTorch imports on every ProcessPoolExecutor("spawn") call while
     still executing real multi-process IPC and pickling across worker processes.
     """
-    global _FORKSERVER_CONTEXT, _FORKSERVER_INITIALIZED
-    if not _FORKSERVER_INITIALIZED:
-        _FORKSERVER_INITIALIZED = True
-        if "forkserver" in mp.get_all_start_methods() and _mp_forkserver._forkserver._forkserver_pid is None:
-            ctx = mp.get_context("forkserver")
-            ctx.set_forkserver_preload(
-                [
-                    "scripts.dataloading.convert_indexes_to_idxpack",
-                    "scripts.dataloading.validate_idxpack_records",
-                ]
-            )
-            _mp_forkserver.ensure_running()
-            _FORKSERVER_CONTEXT = ctx
-    return _FORKSERVER_CONTEXT
+    if "forkserver" in mp.get_all_start_methods() and _mp_forkserver._forkserver._forkserver_pid is None:
+        ctx = mp.get_context("forkserver")
+        ctx.set_forkserver_preload(
+            [
+                "scripts.dataloading.convert_indexes_to_idxpack",
+                "scripts.dataloading.validate_idxpack_records",
+            ]
+        )
+        _mp_forkserver.ensure_running()
+        return ctx
+    return None
 
 
 @pytest.fixture(autouse=True)

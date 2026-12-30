@@ -62,6 +62,7 @@ def _magpie_archive_prefetcher():
             )
             archive_paths.append(cached)
         except Exception:
+            # Revision archive is not in the local HF cache yet; skip prefetching and let the test download it.
             pass
     archive_paths.append(os.path.join(MODEL_DIR, NEMO_FILE))
 

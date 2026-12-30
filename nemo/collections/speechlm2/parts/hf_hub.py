@@ -64,6 +64,7 @@ def _skip_redundant_weight_init():
             pretrained_cls = PreTrainedModel
             orig_initialize_weights = PreTrainedModel.initialize_weights
     except ImportError:
+        # transformers is optional; leave PreTrainedModel.initialize_weights untouched when unavailable.
         pass
 
     try:

@@ -136,10 +136,7 @@ def test_skip_weight_init_preserves_constants_and_restores_hooks():
 
 @pytest.mark.unit
 def test_nightly_conftest_triton_fixture_patches_and_restores(monkeypatch):
-    try:
-        import triton.runtime.autotuner as triton_autotuner
-    except ImportError:
-        pytest.skip("requires Triton")
+    triton_autotuner = pytest.importorskip("triton.runtime.autotuner")
 
     from tests import _triton_test_utils
 

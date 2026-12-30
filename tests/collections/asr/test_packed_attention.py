@@ -1555,12 +1555,17 @@ class TestPackedMemoryEfficientAttention:
             q, k, v, context, rel_pos_bias=None, dropout_p=0.0, scale=head_dim**-0.5
         )
         torch.testing.assert_close(without_dropout, reference, atol=1e-5, rtol=1e-5)
-        draws = torch.stack([packed_attention(q, k, v, context, dropout_p=0.3) for _ in range(1000)])
-        assert calls == [0.3] * 1000
-        assert (draws[0] - draws[1]).abs().max() > 1e-3
-        torch.testing.assert_close(draws.mean(0), without_dropout, atol=0.1, rtol=0)
-        gradients = torch.autograd.grad(draws[0].sum(), (q, k, v))
+        first_draw = packed_attention(q, k, v, context, dropout_p=0.3)
+        gradients = torch.autograd.grad(first_draw.sum(), (q, k, v))
         assert all(torch.isfinite(gradient).all() and gradient.abs().max() > 0 for gradient in gradients)
+        with torch.no_grad():
+            second_draw = packed_attention(q, k, v, context, dropout_p=0.3)
+            draw_sum = first_draw.detach() + second_draw
+            for _ in range(998):
+                draw_sum = draw_sum + packed_attention(q, k, v, context, dropout_p=0.3)
+        assert calls == [0.3] * 1000
+        assert (first_draw.detach() - second_draw).abs().max() > 1e-3
+        torch.testing.assert_close(draw_sum / 1000, without_dropout, atol=0.1, rtol=0)
 
 
 @pytest.mark.unit

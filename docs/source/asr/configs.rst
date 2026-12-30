@@ -535,6 +535,21 @@ Two opt-in options apply to ``TransformerEncoder`` and ``StreamingTransformerEnc
       ff_activation: swiglu
       ff_expansion: 2.7
 
+Set ``packed_flash_attention_3: true`` to use FlashAttention 3 for bidirectional
+BF16 packed attention with 128-dimensional heads on Hopper.
+Install a `FlashAttention 3 build <https://github.com/Dao-AILab/flash-attention#flashattention-3-beta>`_
+with variable-length backward support for the running PyTorch and CUDA versions.
+Eligible packed inputs require this package when the option is enabled.
+Other inputs and deterministic execution use the standard attention selection.
+For a Transformer ASR encoder loaded through a ParallelExpertEncoder bundle,
+set ``model.pe_encoder_overrides.asr_packed_flash_attention_3: true`` in the SALM recipe.
+
+For sequence-packed Transformer training on NVIDIA CUDA with Triton and non-reentrant activation
+checkpointing, set ``retain_packed_output_dropout_mask: true`` to avoid replaying the feed-forward
+output projection. The final dropout mask uses one bit per activation. With FSDP2 sharding of
+individual encoder layers, leave their output dtype unset. Padded training, inference, and unsupported
+configurations use the existing path. A compiled full encoder may choose its own recomputation.
+
 
 Streaming Transformer
 ~~~~~~~~~~~~~~~~~~~~~

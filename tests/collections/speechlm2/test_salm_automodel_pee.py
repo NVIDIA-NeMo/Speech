@@ -52,6 +52,8 @@ from tests.collections.asr.test_parallel_expert_encoder import (
     _N_SPK,
     _SUBSAMPLING_FACTOR,
     build_toy_pe_encoder,
+    toy_asr_encoder_cfg,
+    toy_packed_diarization_model_cfg,
 )
 
 # SALMAutomodel.configure_model() pulls in the (gitignored) nemo_automodel package,
@@ -131,7 +133,11 @@ def mount_dummy_pe_encoder(model: SALMAutomodel) -> ParallelExpertEncoder:
     encoder, disables the outer preprocessor normalization (the PE encoder
     re-applies ASR normalization internally), and matches the model dtype/device.
     """
-    pe_encoder = build_toy_pe_encoder()
+    asr_cfg = toy_asr_encoder_cfg()
+    asr_cfg.conv_kernel_size = 3
+    diar_cfg = toy_packed_diarization_model_cfg()
+    diar_cfg.encoder.self_attention_model = "abs_pos"
+    pe_encoder = build_toy_pe_encoder(asr_encoder_cfg=asr_cfg, diarization_model_cfg=diar_cfg)
     # The PE encoder consumes un-normalised mels; turn off the perception
     # preprocessor's normalization just like the real mounting helper does.
     model.perception.preprocessor.featurizer.normalize = None
@@ -148,6 +154,7 @@ def model():
     cfg = {
         **resolve_pretrained_models(),
         "pretrained_weights": False,
+        "automodel_backend": {"rms_norm": "torch"},
         "prompt_format": PROMPT,
         "audio_locator_tag": AUDIO_LOCATOR_TAG,
         "perception": {
@@ -270,6 +277,7 @@ def test_salm_automodel_pee_dataset_emits_speaker_targets(dataset, prompt_format
 
 @requires_cuda
 @pytest.mark.gpu
+@pytest.mark.usefixtures("fast_triton_tiles")
 def test_salm_automodel_pee_training_step(model, dataset, prompt_formatter, training_cutset_batch):
     training_cutset_batch = training_cutset_batch.map(lambda c: c.apply_prompt_format(prompt_formatter), apply_fn=None)
     batch = dataset[training_cutset_batch]
@@ -283,6 +291,7 @@ def test_salm_automodel_pee_training_step(model, dataset, prompt_formatter, trai
 
 @requires_cuda
 @pytest.mark.gpu
+@pytest.mark.usefixtures("fast_triton_tiles")
 @pytest.mark.skipif(not TRITON_AVAILABLE, reason="the native packed rel_pos path with attention dropout needs Triton")
 @pytest.mark.parametrize("dropout_att", [0.1, 1.0], ids=["partial_dropout", "full_dropout"])
 def test_salm_automodel_pee_packed_training_step_with_attention_dropout(

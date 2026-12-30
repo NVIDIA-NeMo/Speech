@@ -541,8 +541,8 @@ in Python or, for a model attribute, through ``optim_param_groups``:
                 weight_decay: 0.0
 
 The step runs in its multi-tensor form by default (``foreach: true``):
-one batched Newton-Schulz iteration per matrix shape,
-faster, with transient memory for the stacked matrices of the largest shape group.
+batched Newton-Schulz iterations over the matrices of one shape,
+faster, with bounded transient memory for the batched matrices.
 ``foreach: false`` selects the per-parameter loop, which computes the same update up to bfloat16 rounding.
 For a step captured in a CUDA graph or compiled with ``torch.compile``,
 pass the learning rate as a one-element tensor on the device and set ``capturable: true``.
@@ -737,10 +737,10 @@ as shown below we can update this config prior to restoring the model.
 Allowed Config Targets
 ~~~~~~~~~~~~~~~~~~~~~~
 
-NeMo instantiates a ``_target_`` of a model config only from its own namespaces and a short list of libraries,
-so that a ``.nemo`` file from an untrusted source cannot run arbitrary code; every other target raises ``UnsafeTargetError``.
-To use a class or function of another package, for example a custom attention block,
-name the package in the environment variable ``NEMO_ALLOWED_TARGET_PREFIXES`` (comma-separated module names)
+NeMo model configs can instantiate approved classes and functions. The ASR callable allowlist includes the
+transformer factory used by model recipes. Other ASR functions require explicit trust.
+A target that is disallowed raises ``UnsafeTargetError``. To trust another module, for example one containing
+a custom attention block, name it in ``NEMO_ALLOWED_TARGET_PREFIXES`` (comma-separated module names)
 or call :func:`~nemo.core.classes.common.add_allowed_target_prefixes` before the model is built:
 
 .. code-block:: Python

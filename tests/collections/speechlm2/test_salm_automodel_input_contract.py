@@ -124,7 +124,7 @@ def test_salm_automodel_qwen3_packed_gpu_matches_independent_sequences(with_batc
         use_cache=False,
     )
     config._attn_implementation = "sdpa"
-    backend = BackendConfig(attn="te", linear="torch", rms_norm="torch_fp32", rope_fusion=False)
+    backend = BackendConfig(attn="te", linear="torch", rms_norm="torch", rope_fusion=False)
     model = SALMAutomodel.__new__(SALMAutomodel)
     LightningModule.__init__(model)
     model.llm = qwen3.Qwen3ForCausalLM(config, backend=backend).to(device="cuda", dtype=torch.bfloat16).train()
@@ -183,6 +183,7 @@ def test_salm_automodel_qwen3_packed_gpu_matches_independent_sequences(with_batc
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.usefixtures("disable_triton_autotune_benchmarking")
 @pytest.mark.parametrize("precomputed_mtp_embeddings", [False, True])
 @pytest.mark.parametrize("with_batch_dimension", [False, True])
 def test_salm_automodel_nemotron_h_mtp_packed_gpu_without_input_ids(with_batch_dimension, precomputed_mtp_embeddings):
@@ -215,7 +216,7 @@ def test_salm_automodel_nemotron_h_mtp_packed_gpu_without_input_ids(with_batch_d
         num_nextn_predict_layers=1,
         mtp_hybrid_override_pattern="*",
     )
-    backend = BackendConfig(attn="te", linear="torch", rms_norm="torch_fp32", rope_fusion=False)
+    backend = BackendConfig(attn="te", linear="torch", rms_norm="torch", rope_fusion=False)
     model = SALMAutomodel.__new__(SALMAutomodel)
     LightningModule.__init__(model)
     model.llm = nemotron.NemotronHForCausalLM(config, backend=backend).to(device="cuda", dtype=torch.bfloat16).train()
@@ -259,3 +260,86 @@ def test_salm_automodel_nemotron_h_mtp_packed_gpu_without_input_ids(with_batch_d
         )
     # BF16 THD kernels (TE attention, Mamba varlen scan) vs per-document BSHD reductions.
     torch.testing.assert_close(out["logits"].detach(), reference_logits, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.unit
+@pytest.mark.usefixtures("disable_triton_autotune_benchmarking")
+def test_disable_triton_autotune_benchmarking_first_call_fallback_and_cache_hit():
+    """Shared Autotuner.run patch selects/caches the first valid config, falls back on OutOfResources, and reuses cache."""
+    triton = pytest.importorskip("triton")
+    from triton.runtime.autotuner import Autotuner
+    from triton.runtime.errors import OutOfResources
+
+    events = []
+    pre_hook_calls = []
+
+    class _FakeKernel:
+        def __init__(self, fail_single_stage: bool):
+            self.fail_single_stage = fail_single_stage
+
+        def run(self, *args, **kwargs):
+            entry = (kwargs["BLOCK"], kwargs["num_warps"], kwargs["num_stages"])
+            events.append(entry)
+            if self.fail_single_stage and kwargs["num_stages"] == 1:
+                raise OutOfResources(2, 1, "shared memory")
+            return entry
+
+    def _make_autotuner(fail_single_stage: bool):
+        big_cfg = triton.Config(
+            {"BLOCK": 64},
+            num_warps=4,
+            num_stages=3,
+            pre_hook=lambda nargs: pre_hook_calls.append(("cfg", nargs["BLOCK"])),
+        )
+        small_cfg = triton.Config(
+            {"BLOCK": 16},
+            num_warps=2,
+            num_stages=2,
+            pre_hook=lambda nargs: pre_hook_calls.append(("cfg", nargs["BLOCK"])),
+        )
+        tuner = Autotuner.__new__(Autotuner)
+        tuner.fn = _FakeKernel(fail_single_stage=fail_single_stage)
+        tuner.arg_names = ["x", "n"]
+        tuner.keys = ["n"]
+        tuner.configs = [big_cfg, small_cfg]
+        tuner.cache = {}
+        tuner.best_config = None
+        tuner.nargs = None
+        tuner.prune_calls = 0
+        tuner.pre_hook = lambda nargs, reset_only=False: pre_hook_calls.append(("tuner", reset_only))
+
+        def _prune_configs(kwargs):
+            tuner.prune_calls += 1
+            return [big_cfg, small_cfg]
+
+        tuner.prune_configs = _prune_configs
+        return tuner
+
+    x = torch.zeros(4, dtype=torch.float32)
+
+    # First-call happy path: chooses smallest config cloned with num_stages=1, then cache hit skips pruning.
+    fast_tuner = _make_autotuner(fail_single_stage=False)
+    assert fast_tuner.run(x, 8) == (16, 2, 1)
+    assert fast_tuner.prune_calls == 1
+    assert fast_tuner.nargs is None
+    assert fast_tuner.best_config.num_stages == 1
+    assert fast_tuner.run(x, 8) == (16, 2, 1)
+    assert fast_tuner.prune_calls == 1
+    assert events == [(16, 2, 1), (16, 2, 1)]
+
+    # First-call OutOfResources fallback: fast num_stages=1 attempt fails, falls back to first pruned config, caches it.
+    events.clear()
+    pre_hook_calls.clear()
+    fallback_tuner = _make_autotuner(fail_single_stage=True)
+    assert fallback_tuner.run(x, 8) == (64, 4, 3)
+    assert fallback_tuner.prune_calls == 1
+    assert fallback_tuner.nargs is None
+    assert fallback_tuner.best_config.kwargs["BLOCK"] == 64
+    assert events == [(16, 2, 1), (64, 4, 3)]
+
+    # Cache hit: goes directly to cached fallback config without re-pruning or retrying num_stages=1.
+    assert fallback_tuner.run(x, 8) == (64, 4, 3)
+    assert fallback_tuner.prune_calls == 1
+    assert fallback_tuner.nargs is None
+    assert events == [(16, 2, 1), (64, 4, 3), (64, 4, 3)]
+    assert pre_hook_calls[-1] == ("cfg", 64)

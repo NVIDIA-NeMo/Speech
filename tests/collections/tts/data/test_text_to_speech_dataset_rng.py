@@ -12,16 +12,17 @@ import torch
 
 from nemo.collections.tts.data.text_to_speech_dataset import MagpieTTSDataset
 from tests.collections.tts.data.test_magpietts_dataset_lhotse import (
-    CODEC_MODEL_SAMPLES_PER_FRAME,
     G2P_TEXT,
     NUM_AUDIO_CODEBOOKS,
-    SAMPLE_RATE,
     _cached_codes,
     _g2p_tokenizer,
 )
 
 pytestmark = pytest.mark.unit
 
+# Match the 16 kHz SV-audio target rate (same 20 ms codec frame shift) so RNG tests avoid redundant resampling.
+SAMPLE_RATE = 16000
+CODEC_MODEL_SAMPLES_PER_FRAME = 320
 CONTEXT_TEXT = "hello world"
 
 

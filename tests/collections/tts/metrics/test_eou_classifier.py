@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+
 import librosa
 import pytest
 
@@ -20,6 +22,7 @@ from nemo.collections.tts.metrics.eou_classifier import EoUClassification, EoUCl
 
 # Path to the test data
 DATA_PATH = "/home/TestData/tts/eou_classifier_unit_test"
+_LOCAL_MODEL_PATH = "/home/TestData/tts/pretrained_models/wav2vec2-base-960h"
 
 # TEST_NAME, EoU_TYPE, AUDIO_PATH, TEXT
 _CLASSIFICATION_CASES: list[tuple[str, EoUType, str, str]] = [
@@ -50,7 +53,18 @@ _CLASSIFICATION_CASES: list[tuple[str, EoUType, str, str]] = [
 def classifier(request):
     """Load the Wav2Vec2 model once for the entire test module."""
     device = "cpu" if request.config.getoption("--cpu") else "cuda"
-    return EoUClassifier(device=device)
+    model_name = (
+        _LOCAL_MODEL_PATH
+        if os.path.isfile(os.path.join(_LOCAL_MODEL_PATH, "config.json"))
+        else "facebook/wav2vec2-base-960h"
+    )
+    return EoUClassifier(model_name=model_name, device=device)
+
+
+@pytest.fixture(scope="module")
+def single_sample_results():
+    """Cache per-path single-sample results across tests in this module to avoid redundant forward passes."""
+    return {}
 
 
 # ── classification tests (one per class) ──────────────────────────────────
@@ -63,9 +77,9 @@ def classifier(request):
     ids=[p for p, _, _, _ in _CLASSIFICATION_CASES],
 )
 @pytest.mark.gpu
-def test_classification_matches_expected_class(classifier, eou_type, audio_path, text):
+def test_classification_matches_expected_class(classifier, single_sample_results, eou_type, audio_path, text):
     """Each sample should be classified as its expected EoU type."""
-    result = classifier.classify(audio_path, text)
+    result = _classify_single(classifier, single_sample_results, audio_path, text)
 
     assert isinstance(result, EoUClassification)
     assert result.eou_type == eou_type, (
@@ -80,12 +94,12 @@ def test_classification_matches_expected_class(classifier, eou_type, audio_path,
 
 @pytest.mark.unit
 @pytest.mark.gpu
-def test_classify_accepts_numpy_array(classifier):
+def test_classify_accepts_numpy_array(classifier, single_sample_results):
     """Classifier should accept a pre-loaded numpy array instead of a path."""
     _, _, audio_path, text = next(c for c in _CLASSIFICATION_CASES if c[1] == EoUType.GOOD)
     samples, _ = librosa.load(audio_path, sr=classifier.sr)
 
-    result_from_path = classifier.classify(audio_path, text)
+    result_from_path = _classify_single(classifier, single_sample_results, audio_path, text)
     result_from_array = classifier.classify(samples, text, sample_rate=classifier.sr)
 
     assert result_from_path.eou_type == result_from_array.eou_type
@@ -94,12 +108,12 @@ def test_classify_accepts_numpy_array(classifier):
 
 @pytest.mark.unit
 @pytest.mark.gpu
-def test_classify_resamples_numpy_array(classifier):
+def test_classify_resamples_numpy_array(classifier, single_sample_results):
     """Passing a numpy array at a non-16 kHz rate should produce the same result after resampling."""
     _, _, audio_path, text = next(c for c in _CLASSIFICATION_CASES if c[1] == EoUType.GOOD)
     samples_44k, _ = librosa.load(audio_path, sr=44100)
 
-    result_from_path = classifier.classify(audio_path, text)
+    result_from_path = _classify_single(classifier, single_sample_results, audio_path, text)
     result_from_array = classifier.classify(samples_44k, text, sample_rate=44100)
 
     assert result_from_path.eou_type == result_from_array.eou_type
@@ -121,10 +135,10 @@ def test_classify_numpy_without_sample_rate_raises(classifier):
 
 @pytest.mark.unit
 @pytest.mark.gpu
-def test_classification_result_structure(classifier):
+def test_classification_result_structure(classifier, single_sample_results):
     """Verify the returned dataclass fields have correct types and reasonable ranges."""
     _, _, audio_path, text = next(c for c in _CLASSIFICATION_CASES if c[1] == EoUType.GOOD)
-    result = classifier.classify(audio_path, text)
+    result = _classify_single(classifier, single_sample_results, audio_path, text)
 
     assert isinstance(result.eou_type, EoUType)
     assert result.alignment.speech_end >= 0.0
@@ -152,7 +166,7 @@ def test_classification_result_structure(classifier):
 
 @pytest.mark.unit
 @pytest.mark.gpu
-def test_batch_matches_unbatched(classifier):
+def test_batch_matches_unbatched(classifier, single_sample_results):
     """Batched inference must produce identical classifications to single-sample."""
     items = [(a, tx) for _, _, a, tx in _CLASSIFICATION_CASES]
     batch_results = classifier.classify_batch(items)
@@ -160,7 +174,7 @@ def test_batch_matches_unbatched(classifier):
     assert len(batch_results) == len(_CLASSIFICATION_CASES)
 
     for i, (name, expected_type, audio_path, text) in enumerate(_CLASSIFICATION_CASES):
-        single_result = classifier.classify(audio_path, text)
+        single_result = _classify_single(classifier, single_sample_results, audio_path, text)
         assert (
             batch_results[i].eou_type == single_result.eou_type
         ), f"Mismatch for {name!r}: batch={batch_results[i].eou_type}, single={single_result.eou_type}"
@@ -183,3 +197,15 @@ def test_batch_basic(classifier):
     assert len(results) == 2
     for r in results:
         assert isinstance(r, EoUClassification)
+
+
+def _classify_single(
+    classifier: EoUClassifier,
+    cache: dict[tuple[str, str], EoUClassification],
+    audio_path: str,
+    text: str,
+) -> EoUClassification:
+    key = (audio_path, text)
+    if key not in cache:
+        cache[key] = classifier.classify(audio_path, text)
+    return cache[key]

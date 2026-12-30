@@ -16,7 +16,9 @@
 import os
 import tempfile
 
+import numpy as np
 import pytest
+import soundfile as sf
 import torch
 from lhotse import CutSet, MonoCut, SupervisionSegment
 from lhotse.testing.dummies import DummyManifest, dummy_cut
@@ -27,6 +29,7 @@ from nemo.collections.asr.data.audio_to_text_lhotse_prompted import (
     PromptedAudioToTextLhotseDataset,
     PromptedAudioToTextMiniBatch,
 )
+from nemo.collections.asr.models import EncDecCTCModelBPE
 from nemo.collections.asr.models.aed_multitask_models import EncDecMultiTaskModel
 from nemo.collections.asr.parts.submodules import multitask_beam_decoding as beam_decode
 from nemo.collections.asr.parts.utils.rnnt_utils import Hypothesis
@@ -321,11 +324,23 @@ class TestEncDecMultiTaskModel:
 
             assert len(new_model.tokenizer.tokenizer.get_vocab()) == 32 + 128 + 128
 
-    @pytest.mark.with_downloads()
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_restore_with_timestamps_asr_model(self, canary_1b_v2):
-        assert canary_1b_v2.timestamps_asr_model is not None
+    def test_restore_with_timestamps_asr_model(self, tiny_canary2_with_timestamps_nemo_path, device):
+        from nemo.utils import AppState
+
+        map_location = torch.device("cpu" if device == "CPU" or not torch.cuda.is_available() else "cuda")
+        app_state = AppState()
+        prev_restore_path = app_state.model_restore_path
+        try:
+            restored = EncDecMultiTaskModel.restore_from(
+                str(tiny_canary2_with_timestamps_nemo_path), map_location=map_location
+            )
+            assert restored.timestamps_asr_model is not None
+            assert isinstance(restored.timestamps_asr_model, EncDecCTCModelBPE)
+            assert not restored.timestamps_asr_model.training
+        finally:
+            app_state.model_restore_path = prev_restore_path
 
     # @pytest.mark.with_downloads()
     # @pytest.mark.unit
@@ -486,19 +501,18 @@ class TestEncDecMultiTaskModel:
         assert hyp.alignments is None
 
     # test transcribe with canary2 model with torch tensor input
-    @pytest.mark.with_downloads()
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_transcribe_with_canary2_model_with_torch_tensor_input(self, canary_1b_v2, test_data_dir):
-        import soundfile as sf
-
+    def test_transcribe_with_canary2_model_with_torch_tensor_input(self, tiny_canary2_model, test_data_dir):
         audio_file = os.path.join(test_data_dir, "asr", "train", "an4", "wav", "an46-mmap-b.wav")
-        audio, sr = sf.read(audio_file, dtype='float32')
+        audio, _ = sf.read(audio_file, dtype='float32')
 
-        # Numpy array test
-        outputs = canary_1b_v2.transcribe(audio, batch_size=1)
-        assert len(outputs) == 1
-        assert isinstance(outputs[0].text, str)
+        # Numpy array and torch.Tensor input test (exercises TensorDataset + chunking path)
+        for audio_input in (audio, torch.from_numpy(audio)):
+            outputs = tiny_canary2_model.transcribe(audio_input, batch_size=1)
+            assert len(outputs) == 1
+            assert isinstance(outputs[0].text, str)
+            assert outputs[0].text == "yes. no"
 
     @pytest.mark.unit
     def test_transcribe_tensor(self, asr_model, test_data_dir):
@@ -572,23 +586,24 @@ class TestEncDecMultiTaskModel:
         outputs = model.transcribe()
         assert isinstance(outputs, Hypothesis)
 
-    @pytest.mark.with_downloads()
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_FrameBatchMultiTaskAED_with_timestamps(self, canary_1b_flash):
-        canary_1b_flash.eval()
+    def test_FrameBatchMultiTaskAED_with_timestamps(self, tiny_canary2_flash_model, tmp_path):
+        tiny_canary2_flash_model.eval()
         model = FrameBatchMultiTaskAED(
-            canary_1b_flash,
-            frame_len=10.0,
-            total_buffer=10.0,
-            batch_size=8,
+            tiny_canary2_flash_model,
+            frame_len=1.0,
+            total_buffer=1.0,
+            batch_size=2,
         )
 
-        audio_file = "/home/TestData/asr/longform/earnings22/sample_4469669.wav"
+        # 2.5s synthetic audio splits into 3 chunks (0s, 1s, 2s) across 2 batches.
+        audio_file = str(tmp_path / "streaming_2p5s.wav")
+        sf.write(audio_file, np.random.RandomState(0).randn(int(2.5 * 16000)).astype(np.float32) * 0.1, 16000)
 
         meta = {
             'audio_filepath': audio_file,
-            'duration': 100000,
+            'duration': 2.5,
             'source_lang': 'en',
             'taskname': 'asr',
             'target_lang': 'en',
@@ -596,19 +611,25 @@ class TestEncDecMultiTaskModel:
             'answer': 'nothing',
             'timestamp': 'yes',
         }
-        model_stride_in_secs = 0.01 * 8  # feature_stride in sec * model_stride
+        model_stride_in_secs = 0.01 * 4  # feature_stride in sec * model_stride
         model.read_audio_file(audio_file, delay=0.0, model_stride_in_secs=model_stride_in_secs, meta_data=meta)
         outputs = model.transcribe(timestamps=True)
 
         # check hypothesis object
         assert isinstance(outputs, Hypothesis)
 
-        # check part of transcript
-        assert outputs.text[:13] == "Now it's time", f"{outputs}"
+        # check transcript joined across all 3 streaming chunks
+        assert outputs.text == "yes yes yes", f"{outputs}"
 
-        # check timestamps
-        assert outputs.timestamp['segment'][0]['start'] == pytest.approx(5.68)
-        assert outputs.timestamp['segment'][0]['end'] == pytest.approx(9.68)
+        # check chunk-offset-adjusted segment timestamps across all 3 chunks
+        segments = outputs.timestamp['segment']
+        assert len(segments) == 3
+        assert segments[0]['start'] == pytest.approx(0.08)
+        assert segments[0]['end'] == pytest.approx(0.16)
+        assert segments[1]['start'] == pytest.approx(1.08)
+        assert segments[1]['end'] == pytest.approx(1.16)
+        assert segments[2]['start'] == pytest.approx(2.08)
+        assert segments[2]['end'] == pytest.approx(2.16)
 
 
 @pytest.mark.unit
@@ -920,23 +941,22 @@ def test_aed_timestamp_processing():
     assert processed[0].timestamp['segment'] == []
 
 
-@pytest.mark.with_downloads()
 @pytest.mark.unit
 @pytest.mark.gpu
-def test_aed_forced_aligned_timestamps(canary_1b_v2):
+def test_aed_forced_aligned_timestamps(tiny_canary2_model, test_data_dir):
 
-    audio_file = "/home/TestData/asr/canary/dev-other-wav/8173-294714-0040.wav"
+    audio_file = os.path.join(test_data_dir, "asr", "train", "an4", "wav", "an46-mmap-b.wav")
     audio_batch = [audio_file, audio_file]
 
     # Testing with batch_size=2 to avoid dynamic_chunking and test pure timestamps extraction
     # Dynamic chunking with timestamps are tested in other tests
 
-    hypotheses = canary_1b_v2.transcribe(audio_batch, timestamps=False, batch_size=2)
+    hypotheses = tiny_canary2_model.transcribe(audio_batch, timestamps=False, batch_size=2)
     assert len(hypotheses) == 2
     assert hypotheses[0].timestamp == []
     assert hypotheses[1].timestamp == []
 
-    ts_hypotheses = canary_1b_v2.transcribe(audio_batch, timestamps=True, batch_size=2)
+    ts_hypotheses = tiny_canary2_model.transcribe(audio_batch, timestamps=True, batch_size=2)
     assert len(ts_hypotheses) == 2
 
     assert "word" in ts_hypotheses[0].timestamp
@@ -972,28 +992,26 @@ def test_aed_forced_aligned_timestamps(canary_1b_v2):
     )
 
 
-@pytest.mark.with_downloads()
 @pytest.mark.unit
 @pytest.mark.gpu
-def test_aed_forced_aligned_timestamps_audio_tensor(canary_1b_v2):
-    import librosa
-
-    audio_file = "/home/TestData/asr/canary/dev-other-wav/8173-294714-0040.wav"
+def test_aed_forced_aligned_timestamps_audio_tensor(tiny_canary2_model, test_data_dir):
+    audio_file = os.path.join(test_data_dir, "asr", "train", "an4", "wav", "an46-mmap-b.wav")
+    audio, _ = sf.read(audio_file, dtype='float32')
 
     audio_batch = [
-        torch.from_numpy(librosa.load(audio_file, sr=16000)[0]),
-        torch.from_numpy(librosa.load(audio_file, sr=16000)[0]),
+        torch.from_numpy(audio.copy()),
+        torch.from_numpy(audio.copy()),
     ]
 
     # Testing with batch_size=2 to avoid dynamic_chunking and test pure timestamps extraction
     # Dynamic chunking with timestamps are tested in other tests
 
-    hypotheses = canary_1b_v2.transcribe(audio_batch, timestamps=False, batch_size=2)
+    hypotheses = tiny_canary2_model.transcribe(audio_batch, timestamps=False, batch_size=2)
     assert len(hypotheses) == 2
     assert hypotheses[0].timestamp == []
     assert hypotheses[1].timestamp == []
 
-    ts_hypotheses = canary_1b_v2.transcribe(audio_batch, timestamps=True, batch_size=2, enable_chunking=False)
+    ts_hypotheses = tiny_canary2_model.transcribe(audio_batch, timestamps=True, batch_size=2, enable_chunking=False)
     assert len(ts_hypotheses) == 2
 
     assert "word" in ts_hypotheses[0].timestamp
@@ -1029,19 +1047,18 @@ def test_aed_forced_aligned_timestamps_audio_tensor(canary_1b_v2):
     )
 
 
-@pytest.mark.with_downloads()
 @pytest.mark.unit
-@pytest.mark.run_only_on('GPU')  # Long-form Canary-1B-v2 inference takes minutes on CPU and timed out in CI.
-def test_aed_parallel_chunking(canary_1b_v2):
+@pytest.mark.gpu
+def test_aed_parallel_chunking(tiny_canary2_model, tmp_path):
+    # 45s audio exceeds the 40s max chunk size, splitting into 2 overlapping chunks for merge_parallel_chunks.
+    audio_file = str(tmp_path / "longform_45s.wav")
+    sf.write(audio_file, np.random.RandomState(2).randn(45 * 16000).astype(np.float32) * 0.1, 16000)
 
-    audio_file = "/home/TestData/asr/longform/earnings22/sample_4469669.wav"
-    # Testing on long audio file to check chunking and timestamps extraction
-
-    hypotheses = canary_1b_v2.transcribe(audio_file, timestamps=False)
+    hypotheses = tiny_canary2_model.transcribe(audio_file, timestamps=False)
     assert len(hypotheses) == 1
     assert hypotheses[0].timestamp == []
 
-    ts_hypotheses = canary_1b_v2.transcribe(audio_file, timestamps=True)
+    ts_hypotheses = tiny_canary2_model.transcribe(audio_file, timestamps=True)
     assert len(ts_hypotheses) == 1
 
     # timestamps=True and timestamps=False use different merge algorithms

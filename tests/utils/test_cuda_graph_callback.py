@@ -422,10 +422,11 @@ class TestCUDAGraphCallbackCompiledStep:
         batch = (torch.randn(4, 7, device="cuda"), torch.randn(4, 3, device="cuda"))
         torch._dynamo.reset()
         try:
-            with pytest.raises(torch._dynamo.exc.FailOnRecompileLimitHit):
-                for scale in range(1, 2 * torch._dynamo.config.recompile_limit):
-                    model.scale = scale
-                    compiled(batch)
+            with torch._dynamo.config.patch(recompile_limit=2):
+                with pytest.raises(torch._dynamo.exc.FailOnRecompileLimitHit):
+                    for scale in range(1, 2 * torch._dynamo.config.recompile_limit + 1):
+                        model.scale = scale
+                        compiled(batch)
         finally:
             torch._dynamo.reset()
 

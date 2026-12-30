@@ -420,6 +420,7 @@ class TestPackedConformerAdapters:
 
 
 @pytest.mark.gpu
+@pytest.mark.usefixtures("fast_triton_tiles")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 class TestPackedConformerAdaptersCuda:
     @pytest.fixture(autouse=True)

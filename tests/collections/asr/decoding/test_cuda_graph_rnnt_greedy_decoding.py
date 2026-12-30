@@ -353,6 +353,7 @@ def test_full_graph_memory_survives_empty_cache(
 
 
 @pytest.mark.with_downloads
+@pytest.mark.usefixtures("disable_triton_autotune_benchmarking")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA decoder can run only on CUDA")
 @pytest.mark.parametrize(
     ("model_name", "batch_size", "enable_bfloat16"),

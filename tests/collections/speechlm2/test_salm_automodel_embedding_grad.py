@@ -91,11 +91,11 @@ def _run(rank, port):
 
 
 @pytest.mark.unit
-def test_embedding_gradient_is_reduced_across_data_parallel_ranks():
+def test_embedding_gradient_is_reduced_across_data_parallel_ranks(speechlm2_cpu_mp_start_method):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    mp.spawn(_run, args=(port,), nprocs=WORLD, join=True)
+    mp.start_processes(_run, args=(port,), nprocs=WORLD, join=True, start_method=speechlm2_cpu_mp_start_method)
 
 
 def _audio(rank: int) -> torch.Tensor:
@@ -167,11 +167,13 @@ def _run_audio_only_rank(rank, port, packed):
 
 @pytest.mark.unit
 @pytest.mark.parametrize("packed", [False, True], ids=["dense", "packed"])
-def test_a_rank_with_only_audio_still_joins_the_embedding_gradient_reduction(packed):
+def test_a_rank_with_only_audio_still_joins_the_embedding_gradient_reduction(packed, speechlm2_cpu_mp_start_method):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    mp.spawn(_run_audio_only_rank, args=(port, packed), nprocs=WORLD, join=True)
+    mp.start_processes(
+        _run_audio_only_rank, args=(port, packed), nprocs=WORLD, join=True, start_method=speechlm2_cpu_mp_start_method
+    )
 
 
 def _run_tensor_parallel(rank, port, style):
@@ -203,11 +205,17 @@ def _run_tensor_parallel(rank, port, style):
 
 @pytest.mark.unit
 @pytest.mark.parametrize("style", ["rowwise", "colwise"])
-def test_embedding_gradient_with_tensor_parallelism(style):
+def test_embedding_gradient_with_tensor_parallelism(style, speechlm2_cpu_mp_start_method):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    mp.spawn(_run_tensor_parallel, args=(port, style), nprocs=2 * WORLD, join=True)
+    mp.start_processes(
+        _run_tensor_parallel,
+        args=(port, style),
+        nprocs=2 * WORLD,
+        join=True,
+        start_method=speechlm2_cpu_mp_start_method,
+    )
 
 
 def _run_mismatched_mesh(rank, port):
@@ -234,8 +242,10 @@ def _run_mismatched_mesh(rank, port):
 
 
 @pytest.mark.unit
-def test_trainable_embedding_with_a_mismatched_mesh_raises():
+def test_trainable_embedding_with_a_mismatched_mesh_raises(speechlm2_cpu_mp_start_method):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    mp.spawn(_run_mismatched_mesh, args=(port,), nprocs=1, join=True)
+    mp.start_processes(
+        _run_mismatched_mesh, args=(port,), nprocs=1, join=True, start_method=speechlm2_cpu_mp_start_method
+    )

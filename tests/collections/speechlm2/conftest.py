@@ -13,14 +13,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import copy
+import importlib
+import multiprocessing.forkserver as _mp_forkserver
 import os
+import sys
 from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import Callable
 
 import pytest
 import torch
+import torch.multiprocessing as mp
 from omegaconf import DictConfig
 from tokenizers.models import BPE
 from transformers import LlamaConfig, LlamaForCausalLM, LlamaTokenizer, Qwen3Config, Qwen3ForCausalLM
@@ -32,6 +35,153 @@ from nemo.collections.common.tokenizers.sentencepiece_tokenizer import create_sp
 from nemo.collections.tts.models import AudioCodecModel
 
 _MAX_CPU_TEST_THREADS = 4
+_SPEECHLM2_TEST_DIR = os.path.dirname(os.path.abspath(__file__))
+_CPU_FORKSERVER_PRELOAD_ENV = "_NEMO_SPEECHLM2_CPU_FORKSERVER"
+_CPU_FORKSERVER_PRELOADED_MODULES: set[str] = set()
+
+if os.environ.get(_CPU_FORKSERVER_PRELOAD_ENV) == "1":
+    # Pre-initialize single-threaded CPU execution and the PyTorch FakeTensor CUDA guard
+    # inside the clean forkserver process before forking workers.
+    torch.set_num_threads(1)
+    torch._C._ensureCUDADeviceGuardSet()
+
+# SpeechLM2 test files whose fixtures or bodies instantiate FilterbankFeatures/AudioCodecModel
+# and would otherwise pay a ~14s cold librosa Numba JIT spike on the first test in a CI shard.
+_LIBROSA_WARMUP_FILES = frozenset(
+    {
+        "test_duplex_s2s.py",
+        "test_duplex_s2s_speech_decoder.py",
+        "test_force_align.py",
+        "test_perception_packed_sequence_fsdp2_distributed.py",
+        "test_salm.py",
+        "test_salm_asr_decoder.py",
+        "test_salm_asr_decoder_multilayerproj.py",
+        "test_salm_automodel.py",
+        "test_salm_automodel_pee.py",
+    }
+)
+
+# Map (test_filename, test_originalname_or_None) -> preload module for the shared CPU forkserver.
+_CPU_FORKSERVER_TRIGGERS: dict[tuple[str, str | None], str] = {
+    (
+        "test_perception_packed_sequence_fsdp2_distributed.py",
+        "test_balanced_transformer_pee_with_parallel_subgroups",
+    ): "tests.collections.speechlm2.test_perception_packed_sequence_fsdp2_distributed",
+    (
+        "test_salm_automodel_embedding_grad.py",
+        None,
+    ): "tests.collections.speechlm2.test_salm_automodel_embedding_grad",
+    (
+        "test_salm_automodel_param_storage_dtype.py",
+        "test_compute_dtype_cast_on_dp_and_tp_sharded_weights",
+    ): "tests.collections.speechlm2.test_salm_automodel_param_storage_dtype",
+    (
+        "test_salm_automodel_param_storage_dtype.py",
+        "test_lm_head_weight_is_gathered_in_storage_dtype_then_cast",
+    ): "tests.collections.speechlm2.test_salm_automodel_param_storage_dtype",
+    (
+        "test_vllm_ctc_timestamps.py",
+        "test_the_search_worker_process_returns_what_the_server_process_would",
+    ): "nemo.collections.speechlm2.vllm.salm.ctc_timestamps",
+}
+
+_MODULE_PRELOAD_TARGETS: dict[str, str] = {
+    "tests.collections.speechlm2.test_vllm_ctc_timestamps": "nemo.collections.speechlm2.vllm.salm.ctc_timestamps",
+}
+
+
+def _noop_forkserver_worker() -> None:
+    return None
+
+
+def _warm_librosa_numba_cache() -> None:
+    """Compile librosa's lazy Numba ufuncs at OPT=0 so cold CI containers avoid a ~14s spike on the first test."""
+    try:
+        import numba
+    except ImportError:
+        return
+
+    prev_opt = numba.config.OPT
+    numba.config.OPT = type(prev_opt)(0)
+    try:
+        importlib.import_module("librosa.core.audio")
+        importlib.import_module("librosa.util.utils")
+    finally:
+        numba.config.OPT = prev_opt
+
+
+def _ensure_cpu_forkserver(preload_modules: list[str]) -> bool:
+    """Start one clean single-threaded CPU forkserver with the given modules preloaded."""
+    if "forkserver" not in mp.get_all_start_methods():
+        return False
+    if _mp_forkserver._forkserver._forkserver_pid is not None:
+        return all(mod in _CPU_FORKSERVER_PRELOADED_MODULES for mod in preload_modules)
+    unique_modules = list(dict.fromkeys([__name__, *preload_modules]))
+    ctx = mp.get_context("forkserver")
+    ctx.set_forkserver_preload(unique_modules)
+    env_overrides = {
+        _CPU_FORKSERVER_PRELOAD_ENV: "1",
+        "CUDA_VISIBLE_DEVICES": "",
+        "OMP_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        "OPENBLAS_NUM_THREADS": "1",
+    }
+    previous = {key: os.environ.get(key) for key in env_overrides}
+    os.environ.update(env_overrides)
+    try:
+        _mp_forkserver.ensure_running()
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+    proc = ctx.Process(target=_noop_forkserver_worker)
+    proc.start()
+    proc.join()
+    if proc.exitcode == 0:
+        _CPU_FORKSERVER_PRELOADED_MODULES.update(unique_modules)
+        return True
+    return False
+
+
+def pytest_collection_finish(session) -> None:
+    """Warm librosa Numba ufuncs and start a shared CPU forkserver once per shard before test timing begins."""
+    if session.config.option.collectonly:
+        return
+    speechlm2_items = [
+        item for item in session.items if os.path.abspath(str(item.path)).startswith(_SPEECHLM2_TEST_DIR)
+    ]
+    if not speechlm2_items:
+        return
+    speechlm2_filenames = {os.path.basename(str(item.path)) for item in speechlm2_items}
+    if (
+        "librosa" in sys.modules
+        and "librosa.util.utils" not in sys.modules
+        and (len(speechlm2_filenames) > 1 or bool(speechlm2_filenames & _LIBROSA_WARMUP_FILES))
+    ):
+        _warm_librosa_numba_cache()
+
+    preload_modules: list[str] = []
+    for item in speechlm2_items:
+        filename = os.path.basename(str(item.path))
+        func_name = getattr(item, "originalname", item.name)
+        target = _CPU_FORKSERVER_TRIGGERS.get((filename, func_name)) or _CPU_FORKSERVER_TRIGGERS.get((filename, None))
+        if target is not None and target not in preload_modules:
+            preload_modules.append(target)
+    if preload_modules:
+        _ensure_cpu_forkserver(preload_modules)
+
+
+@pytest.fixture(scope="module")
+def speechlm2_cpu_mp_start_method(request) -> str:
+    """Return 'forkserver' when the shared single-threaded CPU forkserver is preloaded for this module, else 'spawn'."""
+    target = _MODULE_PRELOAD_TARGETS.get(request.module.__name__, request.module.__name__)
+    if target in _CPU_FORKSERVER_PRELOADED_MODULES:
+        return "forkserver"
+    if _ensure_cpu_forkserver([target]):
+        return "forkserver"
+    return "spawn"
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -55,23 +205,6 @@ def _cap_cpu_torch_threads(request):
             yield
         finally:
             torch.set_num_threads(previous)
-
-
-@pytest.fixture
-def disable_triton_autotune_benchmarking(monkeypatch):
-    """Select the smallest valid Triton autotune config without benchmarking all candidates."""
-    try:
-        from triton.compiler.errors import CompileTimeAssertionFailure
-        from triton.runtime.autotuner import Autotuner
-        from triton.runtime.errors import OutOfResources, PTXASError
-    except ImportError:
-        return
-
-    monkeypatch.setattr(
-        Autotuner,
-        "run",
-        _build_fast_autotuner_run((OutOfResources, CompileTimeAssertionFailure, PTXASError)),
-    )
 
 
 @pytest.fixture(scope="module")
@@ -477,58 +610,3 @@ def _build_tiny_speaker_encoder() -> EncDecSpeakerLabelModel:
         }
     )
     return EncDecSpeakerLabelModel(cfg=se_cfg).eval()
-
-
-def _build_fast_autotuner_run(retry_errors: tuple[type[BaseException], ...]) -> Callable:
-    def _run_first_valid_config(self, *args, **kwargs):
-        self.nargs = dict(zip(self.arg_names, args))
-        if len(self.configs) > 1:
-            all_args = {**self.nargs, **kwargs}
-            _args = {k: v for k, v in all_args.items() if k in self.arg_names}
-            key = [_args[k] for k in self.keys if k in _args]
-            for _, arg in _args.items():
-                if hasattr(arg, "dtype"):
-                    key.append(str(arg.dtype))
-            key = tuple(key)
-            if key not in self.cache:
-                pruned = list(self.prune_configs(kwargs))
-                smallest = min(
-                    pruned,
-                    key=lambda cfg: (
-                        cfg.num_stages,
-                        cfg.num_warps,
-                        sum(v for v in cfg.kwargs.values() if isinstance(v, int)),
-                    ),
-                )
-                fast_cfg = copy.copy(smallest)
-                fast_cfg.num_stages = 1
-                last_err = None
-                for cfg in (fast_cfg, *pruned):
-                    full_nargs = {**self.nargs, **kwargs, **cfg.all_kwargs()}
-                    if cfg.pre_hook is not None:
-                        cfg.pre_hook(full_nargs)
-                    if self.pre_hook is not None:
-                        self.pre_hook(full_nargs, reset_only=True)
-                    try:
-                        ret = self.fn.run(*args, **kwargs, **cfg.all_kwargs())
-                    except retry_errors as err:
-                        last_err = err
-                        continue
-                    self.cache[key] = cfg
-                    self.best_config = cfg
-                    self.nargs = None
-                    return ret
-                self.nargs = None
-                raise last_err
-            config = self.cache[key]
-        else:
-            config = self.configs[0]
-        self.best_config = config
-        if config.pre_hook is not None:
-            full_nargs = {**self.nargs, **kwargs, **config.all_kwargs()}
-            config.pre_hook(full_nargs)
-        ret = self.fn.run(*args, **kwargs, **config.all_kwargs())
-        self.nargs = None
-        return ret
-
-    return _run_first_valid_config

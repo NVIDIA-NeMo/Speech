@@ -259,6 +259,19 @@ def fast_triton_tiles(monkeypatch):
     monkeypatch.setattr(rel_pos_attention, "_tiles_in_use", {})
 
 
+@pytest.fixture
+def disable_triton_autotune_benchmarking(monkeypatch):
+    """Select the smallest valid Triton autotune config without benchmarking all candidates."""
+    try:
+        from triton.runtime.autotuner import Autotuner
+    except ImportError:
+        return
+
+    from tests._triton_test_utils import build_fast_autotuner_run, get_triton_fallback_errors
+
+    monkeypatch.setattr(Autotuner, "run", build_fast_autotuner_run(get_triton_fallback_errors()))
+
+
 def pytest_configure(config):
     config.addinivalue_line(
         "markers",

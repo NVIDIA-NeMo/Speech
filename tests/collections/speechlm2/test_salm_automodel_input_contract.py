@@ -52,7 +52,9 @@ def test_salm_automodel_accepts_precomputed_embeddings(layout, model_kind, confi
         use_cache=False,
     )
     config._attn_implementation = "sdpa"
-    backend = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch_fp32", rope_fusion=False)
+    # Use native nn.RMSNorm ("torch") rather than torch.compiled Float32RMSNorm ("torch_fp32");
+    # inputs are fp32, so math is identical without triggering a ~12s cold Inductor C++ compile on CPU.
+    backend = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch", rope_fusion=False)
     model = SALMAutomodel.__new__(SALMAutomodel)
     LightningModule.__init__(model)
     model.llm = getattr(native_model, model_cls_name)(config, backend=backend)

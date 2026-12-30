@@ -1168,10 +1168,60 @@ class TestSaveRestore:
     @pytest.mark.unit
     @pytest.mark.with_downloads
     @pytest.mark.gpu
-    def test_mock_model_nested_child_from_pretrained(self):
+    def test_mock_model_nested_child_from_pretrained(self, test_data_dir, monkeypatch, tmp_path):
         """
         Test nested model with child initialized from pretrained model
         """
+        # Build a compact real EncDecCTCModelBPE .nemo archive and serve it via from_pretrained
+        # so the nested from_pretrained -> save_to -> restore_from path is exercised without
+        # packing/unpacking a 52MB 16-layer Conformer checkpoint four times.
+        tiny_cfg = OmegaConf.create(
+            {
+                "sample_rate": 16000,
+                "train_ds": None,
+                "validation_ds": None,
+                "test_ds": None,
+                "tokenizer": {
+                    "dir": os.path.join(test_data_dir, "asr/tokenizers/an4_spe_128"),
+                    "type": "bpe",
+                },
+                "preprocessor": {
+                    "_target_": "nemo.collections.asr.modules.AudioToMelSpectrogramPreprocessor",
+                    "sample_rate": 16000,
+                    "features": 16,
+                    "n_fft": 512,
+                    "window_size": 0.025,
+                    "window_stride": 0.01,
+                },
+                "encoder": {
+                    "_target_": "nemo.collections.asr.modules.ConformerEncoder",
+                    "feat_in": 16,
+                    "n_layers": 1,
+                    "d_model": 16,
+                    "subsampling": "striding",
+                    "subsampling_factor": 4,
+                    "subsampling_conv_channels": 16,
+                    "ff_expansion_factor": 2,
+                    "self_attention_model": "rel_pos",
+                    "n_heads": 2,
+                    "conv_kernel_size": 3,
+                },
+                "decoder": {
+                    "_target_": "nemo.collections.asr.modules.ConvASRDecoder",
+                    "feat_in": 16,
+                    "num_classes": 128,
+                    "vocabulary": [],
+                },
+            }
+        )
+        tiny_nemo_path = str(tmp_path / "tiny_conformer_ctc.nemo")
+        EncDecCTCModelBPE(cfg=tiny_cfg, trainer=None).save_to(tiny_nemo_path)
+        monkeypatch.setattr(
+            EncDecCTCModelBPE,
+            "_get_ngc_pretrained_model_info",
+            classmethod(lambda cls, model_name, refresh_cache=False: (cls, tiny_nemo_path)),
+        )
+
         cfg = _mock_model_with_child_encdecctcbpe_config("stt_en_conformer_ctc_small")
         parent = MockModelWithChildEncDecCTCBPE(cfg=cfg.model, trainer=None)
         with tempfile.TemporaryDirectory() as tmpdir_parent:

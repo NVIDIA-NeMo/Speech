@@ -14,6 +14,7 @@
 # limitations under the License.
 
 set -euo pipefail
+source tests/functional_tests/_fast_triton_env.sh
 
 scratch=$(mktemp -d "${NEMOTRON35_TEST_SCRATCH:-/tmp}/nemotron35-serving.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
@@ -22,6 +23,9 @@ export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
 export VLLM_PLUGINS=nemo_speechlm
 export VLLM_USE_V2_MODEL_RUNNER=0
+# Run vLLM EngineCore in-process to avoid spawning two extra cold Python+CUDA child
+# processes and to collect coverage across both standard and MTP decoding in one run.
+export VLLM_ENABLE_V1_MULTIPROCESSING=0
 export CUDA_VISIBLE_DEVICES=0
 export COVERAGE_FILE="${NEMOTRON35_COVERAGE_FILE:-/workspace/.coverage}"
 
@@ -30,10 +34,6 @@ cp -r "${NEMOTRON35_SERVING_FIXTURE:-/home/TestData/nemo-speech-ci-models/nemotr
 export NEMOTRON35_SERVING_DIR="$scratch"
 test_script=tests/functional_tests/nemotron35_transcribe_inference.py
 
-echo "Standard decoding"
-NEMOTRON35_MTP=0 coverage run --parallel-mode --source="$PWD/nemo" \
-    -m pytest --noconftest -v "$test_script" -k "not mtp"
-
-echo "Two-token MTP decoding"
-NEMOTRON35_MTP=1 coverage run --parallel-mode --source="$PWD/nemo" \
+echo "Standard + two-token MTP decoding"
+NEMOTRON35_MTP=both coverage run --parallel-mode --source="$PWD/nemo" \
     -m pytest --noconftest -v "$test_script"

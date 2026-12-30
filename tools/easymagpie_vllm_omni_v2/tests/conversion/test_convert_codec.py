@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 from types import SimpleNamespace
 
 import convert_codec as converter
@@ -20,7 +21,30 @@ import pytest
 import torch
 from easymagpie_vllm_omni.codec.encoder import EasyMagpieCodecEncoder
 from easymagpie_vllm_omni.codec.encoder_config import EasyMagpieCodecEncoderConfig
+from omegaconf import OmegaConf
 from safetensors.torch import load_file
+
+from nemo.collections.tts.models import AudioCodecModel
+from nemo.collections.tts.modules.audio_codec_modules import GroupFiniteScalarQuantizer, VectorQuantizerIndexConverter
+
+
+def _warm_librosa_numba_cache() -> None:
+    """Compile librosa's lazy Numba ufuncs at OPT=0 because --confcutdir skips tests/collections/tts/conftest.py."""
+    try:
+        import numba
+    except ImportError:
+        return
+
+    prev_opt = numba.config.OPT
+    numba.config.OPT = type(prev_opt)(0)
+    try:
+        importlib.import_module("librosa.core.audio")
+        importlib.import_module("librosa.util.utils")
+    finally:
+        numba.config.OPT = prev_opt
+
+
+_warm_librosa_numba_cache()
 
 
 def _valid_decoder_config() -> dict:
@@ -151,14 +175,6 @@ def test_build_encoder_config_preserves_both_hybrid_branches(tmp_path):
 
 @torch.inference_mode()
 def test_hybrid_codec_archive_exports_both_encoders_with_speech_parity(tmp_path, monkeypatch):
-    from omegaconf import OmegaConf
-
-    from nemo.collections.tts.models import AudioCodecModel
-    from nemo.collections.tts.modules.audio_codec_modules import (
-        GroupFiniteScalarQuantizer,
-        VectorQuantizerIndexConverter,
-    )
-
     def codec_config(sample_rate, samples_per_frame, out_dim, upsample_rates):
         losses = "nemo.collections.tts.losses.audio_codec_loss."
         return {

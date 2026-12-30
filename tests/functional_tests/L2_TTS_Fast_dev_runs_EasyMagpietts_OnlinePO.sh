@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 coverage run -a --data-file=/workspace/.coverage --source=/workspace/nemo examples/tts/easy_magpietts.py \
+HF_HUB_OFFLINE=1 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 coverage run -a --data-file=/workspace/.coverage --source=/workspace/nemo examples/tts/easy_magpietts.py \
     --config-name easy_magpietts \
     name="EasyMagpieTTS-OnlinePO-FastDev" \
     +mode="onlinepo_train" \
@@ -27,7 +27,11 @@ TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 coverage run -a --data-file=/workspace/.cover
     +val_ds_meta.an4.tokenizer_names="[nemotron_nano_30b]" \
     +val_ds_meta.an4.feature_dir=null \
     max_epochs=1 \
-    batch_size=2 \
+    batch_size=1 \
+    model.disable_lm_text_head=true \
+    +model.use_meta_init_for_decoder=true \
+    +model.disable_cas_for_context_text=true \
+    +model.inference_use_cfg_in_val=false \
     model.codecmodel_path="/home/TestData/tts/25fps_spectral_codec_with_bandwidth_extension.nemo" \
     +model.vector_quantizer._target_="nemo.collections.tts.modules.audio_codec_modules.GroupFiniteScalarQuantizer" \
     +model.vector_quantizer.num_groups=8 \
@@ -39,15 +43,15 @@ TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 coverage run -a --data-file=/workspace/.cover
     +model.loss_type=grpo \
     +model.scale_rewards=true \
     +model.grpo_beta=0.0 \
-    ++model.normalize_whisper_transcript=true \
+    ++model.normalize_whisper_transcript=false \
     ++model.reward_asr_model=whisper \
     ++model.speaker_verification_model_name=titanet_large \
     ++model.use_pesq=false \
     +model.n_generations_per_item=2 \
     +model.batch_size_for_chunked_tf=2 \
-    +model.max_decoder_steps=300 \
+    +model.max_decoder_steps=64 \
     +model.min_valid_codes_len=4 \
-    +model.max_valid_codes_len=490 \
+    +model.max_valid_codes_len=127 \
     ++model.aux_phoneme_loss_weight=0.1 \
     ++model.best_cer_threshold=1.0 \
     ++model.worst_cer_threshold=1.0 \
@@ -67,13 +71,13 @@ TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 coverage run -a --data-file=/workspace/.cover
     model.optim.lr=5e-6 \
     ~model.optim.sched \
     trainer.log_every_n_steps=1 \
-    trainer.precision=32 \
+    trainer.precision=bf16-mixed \
     trainer.gradient_clip_val=0.0 \
     trainer.devices="[0]" \
     +trainer.limit_train_batches=1 \
     +trainer.limit_val_batches=1 \
-    +trainer.val_check_interval=1 \
+    trainer.check_val_every_n_epoch=2 \
     trainer.strategy=auto \
+    exp_manager.create_checkpoint_callback=false \
     model.train_ds.dataloader_params.num_workers=0 \
-    model.validation_ds.dataloader_params.num_workers=0 \
-    ~trainer.check_val_every_n_epoch
+    model.validation_ds.dataloader_params.num_workers=0

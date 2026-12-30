@@ -15,9 +15,55 @@
 
 """Shared fixtures for per-model functional tests."""
 
+import importlib.util
 from pathlib import Path
 
 import pytest
+
+
+def _load_triton_test_utils():
+    try:
+        from tests import _triton_test_utils
+
+        return _triton_test_utils
+    except ImportError:
+        helper_path = Path(__file__).resolve().parents[1] / "_triton_test_utils.py"
+        spec = importlib.util.spec_from_file_location("_triton_test_utils", helper_path)
+        if spec is None or spec.loader is None:
+            return None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+
+@pytest.fixture(scope="session", autouse=True)
+def disable_triton_autotune_benchmarking_nightly():
+    """Select the smallest valid Triton autotune config without benchmarking all candidates.
+
+    Nightly model-support tests still execute real Triton kernels on GPU, but avoid spending
+    ~75-85s per model (or ~170-263s per shared-architecture shard) on cold autotune sweeps.
+    """
+    try:
+        import triton.runtime.autotuner as triton_autotuner
+    except ImportError:
+        yield
+        return
+
+    triton_utils = _load_triton_test_utils()
+    if triton_utils is None:
+        yield
+        return
+
+    autotuner_cls = getattr(triton_autotuner, "Autotuner", None)
+    already_patched = autotuner_cls is not None and hasattr(autotuner_cls.run, triton_utils._ORIG_RUN_ATTR)
+    patched = triton_utils.patch_triton_autotuner(triton_autotuner)
+    try:
+        yield
+    finally:
+        if patched and not already_patched and autotuner_cls is not None:
+            orig_run = getattr(autotuner_cls.run, triton_utils._ORIG_RUN_ATTR, None)
+            if orig_run is not None:
+                autotuner_cls.run = orig_run
 
 
 def pytest_collection_modifyitems(config, items):

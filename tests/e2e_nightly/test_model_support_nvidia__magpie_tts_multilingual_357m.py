@@ -32,16 +32,61 @@ MODEL_DIR = os.environ.get(
 )
 _DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 _model = None
+_archive_prefetcher = None
+
+
+def _import_e2e_utils():
+    try:
+        from tests.e2e_nightly import e2e_utils
+
+        return e2e_utils
+    except ImportError:
+        import e2e_utils
+
+        return e2e_utils
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _magpie_archive_prefetcher():
+    """Extract all cached MagpieTTS .nemo archives in parallel while MagpieTTSModel imports."""
+    global _archive_prefetcher
+    e2e_utils = _import_e2e_utils()
+    archive_paths = []
+    for revision in MODEL_RELEASES:
+        try:
+            cached = hf_hub_download(
+                repo_id=MODEL_NAME,
+                filename=HF_NEMO_FILE,
+                revision=revision,
+                local_files_only=True,
+            )
+            archive_paths.append(cached)
+        except Exception:
+            pass
+    archive_paths.append(os.path.join(MODEL_DIR, NEMO_FILE))
+
+    with e2e_utils.NemoArchivePrefetcher(archive_paths, max_workers=4, prefetch=4) as prefetcher:
+        _archive_prefetcher = prefetcher
+        try:
+            yield prefetcher
+        finally:
+            _archive_prefetcher = None
 
 
 def _load_model():
     global _model
     if _model is not None:
         return _model
+    e2e_utils = _import_e2e_utils()
     from nemo.collections.tts.models import MagpieTTSModel
 
     filepath = os.path.join(MODEL_DIR, NEMO_FILE)
-    _model = MagpieTTSModel.restore_from(filepath, map_location="cpu").to(_DEVICE)
+    extracted_dir = _archive_prefetcher.acquire(filepath) if _archive_prefetcher is not None else None
+    try:
+        _model = e2e_utils.restore_from_extracted(MagpieTTSModel, filepath, extracted_dir, map_location=_DEVICE)
+    finally:
+        if _archive_prefetcher is not None:
+            _archive_prefetcher.release(filepath)
     return _model
 
 
@@ -62,10 +107,16 @@ def test_model_release_restore(revision):
     A vocabulary rebuilt from anything but the values a release was trained with shifts every token ID,
     which surfaces during ``restore_from`` as a text embedding size mismatch.
     """
+    e2e_utils = _import_e2e_utils()
     from nemo.collections.tts.models import MagpieTTSModel
 
     filepath = hf_hub_download(repo_id=MODEL_NAME, filename=HF_NEMO_FILE, revision=revision)
-    model = MagpieTTSModel.restore_from(filepath, map_location="cpu")
+    extracted_dir = _archive_prefetcher.acquire(filepath) if _archive_prefetcher is not None else None
+    try:
+        model = e2e_utils.restore_from_extracted(MagpieTTSModel, filepath, extracted_dir, map_location="cpu")
+    finally:
+        if _archive_prefetcher is not None:
+            _archive_prefetcher.release(filepath)
 
     assert model is not None
     # Independent restatement of the sizing in MagpieTTSModel.__init__, so this still catches drift if

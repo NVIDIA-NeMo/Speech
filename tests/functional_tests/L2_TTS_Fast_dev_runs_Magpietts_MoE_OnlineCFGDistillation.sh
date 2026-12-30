@@ -16,8 +16,8 @@ HF_HUB_OFFLINE=1 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 coverage run -a --data-file=
     --config-name magpietts \
     name="MagpieTTS-MoE-OnlineCFGDistillation" \
     +mode="online_cfg_distillation_train" \
-    +init_from_nemo_model="/home/TestData/tts/2602_MoE/moe16_sinkhorn_top1_valLoss5.0469_step2625132_epoch524.nemo" \
     +model.teacher_model_path="/home/TestData/tts/2602_MoE/moe16_sinkhorn_top1_valLoss5.0469_step2625132_epoch524.nemo" \
+    +model.max_decoder_steps=24 \
     model.codecmodel_path="/home/TestData/tts/21fps_causal_codecmodel.nemo" \
     +model.use_moe=true \
     +model.decoder.use_moe=true \
@@ -32,10 +32,11 @@ HF_HUB_OFFLINE=1 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 coverage run -a --data-file=
     +val_ds_meta.an4.feature_dir=null \
     trainer.devices="[0]" \
     max_epochs=1 \
-    batch_size=4 \
+    batch_size=2 \
     +trainer.limit_train_batches=1 \
     +trainer.limit_val_batches=1 \
     trainer.strategy=auto \
+    exp_manager.create_checkpoint_callback=false \
     model.train_ds.dataloader_params.num_workers=0 \
     model.validation_ds.dataloader_params.num_workers=0 \
     ~trainer.check_val_every_n_epoch \

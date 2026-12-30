@@ -404,6 +404,7 @@ def test_example_configs_accept_new_encoder_options(config_name):
 
 @pytest.mark.gpu
 @pytest.mark.run_only_on('GPU')
+@pytest.mark.usefixtures("disable_triton_autotune_benchmarking")
 @pytest.mark.skipif(not TRITON_AVAILABLE, reason="Triton is not available")
 def test_window_conv_triton_matches_torch(monkeypatch):
     """The fused kernels give the PyTorch stack's outputs and weight gradients.
@@ -435,6 +436,7 @@ def test_window_conv_triton_matches_torch(monkeypatch):
 
 @pytest.mark.gpu
 @pytest.mark.run_only_on('GPU')
+@pytest.mark.usefixtures("disable_triton_autotune_benchmarking")
 def test_swiglu_window_conv_bf16_training_step():
     enc = TransformerEncoder(
         feat_in=128,
@@ -1129,8 +1131,12 @@ class TestTransformerEncoder:
     @pytest.mark.run_only_on('GPU')
     @pytest.mark.gpu
     @pytest.mark.parametrize("self_attention_model, qk_norm", [("rope", False), ("abs_pos", True), ("rope", True)])
-    def test_compiled_matches_eager_on_short_input(self, self_attention_model, qk_norm):
+    def test_compiled_matches_eager_on_short_input(self, self_attention_model, qk_norm, monkeypatch):
         """Compiled output matches eager below 128 frames, where FlexAttention uses its decoding kernel."""
+        from torch.nn.attention.flex_attention import flex_attention
+
+        from nemo.collections.asr.modules import transformer_encoder_utils
+
         torch.manual_seed(0)
         model = TransformerEncoder(
             feat_in=8,
@@ -1148,7 +1154,10 @@ class TestTransformerEncoder:
 
         torch._dynamo.reset()
         with torch.no_grad():
-            expected, out_lengths = model(audio_signal=x, length=lengths)
+            with monkeypatch.context() as mp_ctx:
+                # Compute the eager reference without paying a separate cold compile of FlexAttention.
+                mp_ctx.setattr(transformer_encoder_utils, "_get_flex_attention", lambda _: flex_attention)
+                expected, out_lengths = model(audio_signal=x, length=lengths)
             out, _ = torch.compile(model, fullgraph=True)(audio_signal=x, length=lengths)
 
         valid = torch.arange(out.shape[-1], device='cuda') < out_lengths[:, None, None]

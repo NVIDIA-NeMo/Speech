@@ -15,16 +15,27 @@
 
 """Check a tiny Transcribe checkpoint through the vLLM SpeechLM plugin."""
 
+import dataclasses
+import gc
 import json
 import os
 from pathlib import Path
 
 import pytest
 import soundfile as sf
+import torch
 from transformers import AutoTokenizer
 from vllm import LLM, SamplingParams
 
 GREEDY = SamplingParams(temperature=0, max_tokens=6, ignore_eos=True, skip_special_tokens=False)
+
+_REQUEST_CASES = [
+    ("short-audio", 136),
+    ("long-contextual-audio", 376),
+    ("two-audio-clips", 512),
+    ("text-only", 0),
+]
+_REQUEST_CASE_IDS = ["short-audio", "long-contextual-audio", "two-audio-clips", "text-only"]
 
 
 @pytest.fixture(scope="module")
@@ -46,11 +57,28 @@ def clips(work_dir):
     return short, long
 
 
-@pytest.fixture(scope="module")
-def engine(work_dir, clips):
-    speculative_config = None
-    if os.environ.get("NEMOTRON35_MTP") == "1":
-        speculative_config = {"method": "mtp", "num_speculative_tokens": 2}
+def _flashinfer_autotune_kwargs():
+    """Disable per-engine FlashInfer autotuning when supported by the installed vLLM."""
+    try:
+        import vllm.config as vllm_config
+        from vllm.engine.arg_utils import EngineArgs
+    except Exception:
+        return {}
+
+    field_names = {field.name for field in dataclasses.fields(EngineArgs)}
+    if "kernel_config" in field_names:
+        kernel_cls = getattr(vllm_config, "KernelConfig", None)
+        if kernel_cls is not None and any(
+            field.name == "enable_flashinfer_autotune" for field in dataclasses.fields(kernel_cls)
+        ):
+            return {"kernel_config": kernel_cls(enable_flashinfer_autotune=False)}
+    if "enable_flashinfer_autotune" in field_names:
+        return {"enable_flashinfer_autotune": False}
+    return {}
+
+
+def _create_engine(work_dir, clips, *, use_mtp: bool):
+    speculative_config = {"method": "mtp", "num_speculative_tokens": 2} if use_mtp else None
     return LLM(
         model=str(work_dir / "fixture/model"),
         dtype="bfloat16",
@@ -66,7 +94,19 @@ def engine(work_dir, clips):
         async_scheduling=False,
         disable_log_stats=False,
         speculative_config=speculative_config,
+        **_flashinfer_autotune_kwargs(),
     )
+
+
+def _shutdown_engine(engine):
+    llm_engine = getattr(engine, "llm_engine", None)
+    engine_core = getattr(llm_engine, "engine_core", None)
+    if engine_core is not None and hasattr(engine_core, "shutdown"):
+        engine_core.shutdown()
+    del engine
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 @pytest.fixture(scope="module")
@@ -93,26 +133,7 @@ def requests(work_dir, model_config, clips):
     }
 
 
-@pytest.fixture(scope="module")
-def cold_batch(engine, requests, work_dir):
-    outputs = engine.generate(list(requests.values()), GREEDY, use_tqdm=False)
-    results = dict(zip(requests, outputs, strict=True))
-    if os.environ.get("NEMOTRON35_MTP") != "1":
-        (work_dir / "standard-tokens.json").write_text(json.dumps(_tokens_by_request(results)))
-    return results
-
-
-@pytest.mark.parametrize(
-    ("case", "audio_tokens"),
-    [
-        ("short-audio", 136),
-        ("long-contextual-audio", 376),
-        ("two-audio-clips", 512),
-        ("text-only", 0),
-    ],
-    ids=["short-audio", "long-contextual-audio", "two-audio-clips", "text-only"],
-)
-def test_each_request_reserves_audio_tokens_and_completes(cold_batch, model_config, case, audio_tokens):
+def _assert_request_completes(cold_batch, model_config, case, audio_tokens):
     output = cold_batch[case]
     assert output.prompt_token_ids.count(model_config["audio_token_id"]) == audio_tokens
     assert output.finished
@@ -123,7 +144,7 @@ def test_each_request_reserves_audio_tokens_and_completes(cold_batch, model_conf
     assert all(0 <= token < model_config["llm_config"]["vocab_size"] for token in completion.token_ids)
 
 
-def test_replaying_requests_hits_prefix_cache_and_keeps_tokens(engine, requests, cold_batch):
+def _assert_replay_hits_prefix_cache(engine, requests, cold_batch):
     hits_before = _metric_count(engine, "vllm:prefix_cache_hits")
     reversed_names = list(reversed(requests))
     replay = engine.generate([requests[name] for name in reversed_names], GREEDY, use_tqdm=False)
@@ -131,13 +152,61 @@ def test_replaying_requests_hits_prefix_cache_and_keeps_tokens(engine, requests,
     assert _tokens_by_request(dict(zip(reversed_names, replay, strict=True))) == _tokens_by_request(cold_batch)
 
 
-def test_mtp_drafts_tokens(engine, cold_batch):
-    assert _metric_count(engine, "vllm:spec_decode_num_draft_tokens") > 0
+class TestStandardDecoding:
+    @pytest.fixture(scope="class")
+    def engine(self, work_dir, clips):
+        if os.environ.get("NEMOTRON35_MTP", "0") == "1":
+            pytest.skip("NEMOTRON35_MTP=1 selects MTP decoding only")
+        llm = _create_engine(work_dir, clips, use_mtp=False)
+        try:
+            yield llm
+        finally:
+            _shutdown_engine(llm)
+
+    @pytest.fixture(scope="class")
+    def cold_batch(self, engine, requests, work_dir):
+        outputs = engine.generate(list(requests.values()), GREEDY, use_tqdm=False)
+        results = dict(zip(requests, outputs, strict=True))
+        (work_dir / "standard-tokens.json").write_text(json.dumps(_tokens_by_request(results)))
+        return results
+
+    @pytest.mark.parametrize(("case", "audio_tokens"), _REQUEST_CASES, ids=_REQUEST_CASE_IDS)
+    def test_each_request_reserves_audio_tokens_and_completes(self, cold_batch, model_config, case, audio_tokens):
+        _assert_request_completes(cold_batch, model_config, case, audio_tokens)
+
+    def test_replaying_requests_hits_prefix_cache_and_keeps_tokens(self, engine, requests, cold_batch):
+        _assert_replay_hits_prefix_cache(engine, requests, cold_batch)
 
 
-def test_mtp_matches_standard_greedy_tokens(work_dir, cold_batch):
-    standard_tokens = json.loads((work_dir / "standard-tokens.json").read_text())
-    assert _tokens_by_request(cold_batch) == standard_tokens
+class TestMtpDecoding:
+    @pytest.fixture(scope="class")
+    def engine(self, work_dir, clips):
+        if os.environ.get("NEMOTRON35_MTP", "0") == "0":
+            pytest.skip("NEMOTRON35_MTP=0 selects standard decoding only")
+        llm = _create_engine(work_dir, clips, use_mtp=True)
+        try:
+            yield llm
+        finally:
+            _shutdown_engine(llm)
+
+    @pytest.fixture(scope="class")
+    def cold_batch(self, engine, requests):
+        outputs = engine.generate(list(requests.values()), GREEDY, use_tqdm=False)
+        return dict(zip(requests, outputs, strict=True))
+
+    @pytest.mark.parametrize(("case", "audio_tokens"), _REQUEST_CASES, ids=_REQUEST_CASE_IDS)
+    def test_each_request_reserves_audio_tokens_and_completes(self, cold_batch, model_config, case, audio_tokens):
+        _assert_request_completes(cold_batch, model_config, case, audio_tokens)
+
+    def test_replaying_requests_hits_prefix_cache_and_keeps_tokens(self, engine, requests, cold_batch):
+        _assert_replay_hits_prefix_cache(engine, requests, cold_batch)
+
+    def test_mtp_drafts_tokens(self, engine, cold_batch):
+        assert _metric_count(engine, "vllm:spec_decode_num_draft_tokens") > 0
+
+    def test_mtp_matches_standard_greedy_tokens(self, work_dir, cold_batch):
+        standard_tokens = json.loads((work_dir / "standard-tokens.json").read_text())
+        assert _tokens_by_request(cold_batch) == standard_tokens
 
 
 def _tokens_by_request(outputs):

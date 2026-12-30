@@ -70,7 +70,7 @@ def _preprocessor():
     )
 
 
-def _encoder(n_layers=2, **overrides):
+def _encoder(n_layers=2, subsampling_factor=4, **overrides):
     return ConformerEncoder(
         **overrides,
         feat_in=16,
@@ -79,7 +79,7 @@ def _encoder(n_layers=2, **overrides):
         n_heads=2,
         ff_expansion_factor=2,
         subsampling="striding",
-        subsampling_factor=4,
+        subsampling_factor=subsampling_factor,
         subsampling_conv_channels=4,
         conv_kernel_size=5,
         self_attention_model="rel_pos",
@@ -1107,7 +1107,14 @@ class _CapacityStep(torch.nn.Module):
         super().__init__()
         self.kind, self.capacity = kind, capacity
         self.preprocessor = _preprocessor()
-        self.encoder = _encoder(n_layers=1) if kind == "conformer" else _transformer_encoder(n_layers=1)
+        if kind == "conformer":
+            self.encoder = (
+                _encoder(n_layers=1)
+                if ctc
+                else _encoder(n_layers=1, subsampling_factor=2, conv_norm_type="layer_norm")
+            )
+        else:
+            self.encoder = _transformer_encoder(n_layers=1)
         self.head = torch.nn.Linear(16 if kind == "conformer" else 32, 7)
         # every utterance of the test is long enough for its two labels: an infinite loss would show
         self.loss = CTCLoss(num_classes=6, reduction="mean_batch", zero_infinity=False) if ctc else None
@@ -1234,14 +1241,25 @@ def _fast_inductor_options():
         "triton.autotune_pointwise": False,
         "triton.persistent_reductions": False,
         "triton.autotune_cublasLt": False,
+        "triton.cudagraphs": False,
+        "triton.cudagraph_trees": False,
+        "triton.tile_reductions": False,
+        "triton.prefer_nd_tiling": False,
+        "triton.multi_kernel": 0,
         "benchmark_epilogue_fusion": False,
+        "benchmark_fusion": False,
         "epilogue_fusion": False,
+        "combo_kernels": False,
+        "coordinate_descent_tuning": False,
+        "loop_ordering_after_fusion": False,
         "fx_graph_cache": False,
         "bundle_triton_into_fx_graph_cache": False,
         "layout_optimization": False,
         "reorder_for_locality": False,
         "reorder_for_peak_memory": False,
         "split_reductions": False,
+        "size_asserts": False,
+        "alignment_asserts": False,
     }
     options = {}
     for key, value in candidates.items():

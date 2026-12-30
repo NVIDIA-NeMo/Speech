@@ -1287,6 +1287,7 @@ class TestPackedConformerEncoderAttentionContext:
 
 
 @pytest.mark.gpu
+@pytest.mark.usefixtures("fast_triton_tiles")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 class TestPackedConformerEncoderAttentionContextCuda:
     """A limited attention context through FlexAttention: the block mask of the window, with and without a bias."""
@@ -1413,6 +1414,7 @@ class TestPackedConformerEncoderAttentionContextCuda:
 
 
 @pytest.mark.gpu
+@pytest.mark.usefixtures("fast_triton_tiles")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 class TestPackedConformerEncoderCuda:
     @pytest.mark.unit
@@ -1661,6 +1663,7 @@ class TestPackedConformerEncoderCuda:
 
 
 @pytest.mark.gpu
+@pytest.mark.usefixtures("fast_triton_tiles", "disable_triton_autotune_benchmarking")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 class TestPackedFastConformerSmoke:
     """A released FastConformer on real speech: the packed forward against the padded one.

@@ -487,11 +487,23 @@ class TestTransformerDecoderBlockComposition:
             return input_ids, decoder_mask, encoder_states, encoder_mask, decoder_mems
 
         pytest.importorskip("onnxscript")
-        ReferenceEvaluator = pytest.importorskip("onnx.reference").ReferenceEvaluator
+        try:
+            import onnxruntime as ort
+        except ImportError:
+            ort = None
+            ReferenceEvaluator = pytest.importorskip("onnx.reference").ReferenceEvaluator
 
         path = str(tmp_path / "decoder.onnx")
         decoder.export(path, input_example=example(4), check_trace=False)
-        exported = ReferenceEvaluator(path)
+        if ort is not None:
+            options = ort.SessionOptions()
+            options.intra_op_num_threads = 1
+            options.inter_op_num_threads = 1
+            exported = ort.InferenceSession(path, sess_options=options, providers=["CPUExecutionProvider"])
+            exported_input_names = [inp.name for inp in exported.get_inputs()]
+        else:
+            exported = ReferenceEvaluator(path)
+            exported_input_names = exported.input_names
         for length in (4, 5, 8):
             input_ids, decoder_mask, encoder_states, encoder_mask, decoder_mems = example(length)
             with torch.no_grad():
@@ -506,7 +518,7 @@ class TestTransformerDecoderBlockComposition:
             inputs = dict(
                 zip(decoder.input_names, (input_ids, decoder_mask, encoder_states, encoder_mask, decoder_mems))
             )
-            actual = exported.run(None, {name: inputs[name].numpy() for name in exported.input_names})
+            actual = exported.run(None, {name: inputs[name].numpy() for name in exported_input_names})
             assert len(actual) == 1
             torch.testing.assert_close(torch.from_numpy(actual[0]), expected, atol=2e-5, rtol=2e-5)
 

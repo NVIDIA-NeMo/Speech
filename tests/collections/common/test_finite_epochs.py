@@ -387,24 +387,46 @@ def test_chained_serialized_resumes_including_both_sides_of_stop(tmp_path, n, wo
         packet = io.BytesIO()
         torch.save(old.state_dict(), packet)
         packet.seek(0)
+        old.close()
         new = fresh()
         new.load_state_dict(torch.load(packet, weights_only=True))
         return new
 
     loader = fresh()
-    expected = [list(loader) for _ in range(3)]
+    try:
+        expected = [list(loader) for _ in range(3)]
+    finally:
+        loader.close()
     loader = restore(fresh())
-    for epoch, batches in enumerate(expected):
-        it = iter(loader)
-        for i, batch in enumerate(batches):
-            assert next(it) == batch
-            assert (loader.epoch_state.progress.epoch, loader.epoch_state.progress.steps) == (epoch, i + 1)
-            if i in (0, len(batches) // 2, len(batches) - 1):
+    try:
+        for epoch, batches in enumerate(expected):
+            # Cover every resume position (first batch, mid-epoch, pre-stop, and post-stop across
+            # epoch boundaries) while avoiding redundant multi-worker pool restarts on every epoch.
+            if workers == 0:
+                resume_steps = (0, len(batches) // 2, len(batches) - 1)
+                resume_after_stop = True
+            elif epoch == 0:
+                resume_steps = (0, len(batches) - 1)
+                resume_after_stop = True
+            elif epoch == 1:
+                resume_steps = (len(batches) // 2,)
+                resume_after_stop = True
+            else:
+                resume_steps = ()
+                resume_after_stop = False
+            it = iter(loader)
+            for i, batch in enumerate(batches):
+                assert next(it) == batch
+                assert (loader.epoch_state.progress.epoch, loader.epoch_state.progress.steps) == (epoch, i + 1)
+                if i in resume_steps:
+                    loader = restore(loader)
+                    it = iter(loader)
+            assert next(it, None) is None
+            if resume_after_stop:
                 loader = restore(loader)
-                it = iter(loader)
-        assert next(it, None) is None
-        loader = restore(loader)
-        assert loader.epoch_state.ended
+            assert loader.epoch_state.ended
+    finally:
+        loader.close()
 
 
 @pytest.mark.parametrize("workers", [0, 3])

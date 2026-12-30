@@ -85,6 +85,10 @@ Key differences from SALM:
   ``SALM`` via ``model.encoder_chunk_size_seconds`` in ``salm.yaml`` (defaults to
   ``null`` there to preserve existing behavior).
 
+``SALMAutomodel`` logs ``loss`` as mean main-head cross-entropy over all
+supervised tokens across ranks and microbatches in an optimizer update.
+It excludes auxiliary losses and is zero for an empty update.
+
 CTC word timestamps
 ~~~~~~~~~~~~~~~~~~~
 

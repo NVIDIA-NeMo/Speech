@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
+
 import pytest
 import torch
 
@@ -94,7 +96,7 @@ def test_independent_dual_encoder_rejects_mismatched_frame_rates():
         raise AssertionError("Expected mismatched subsampling factors to be rejected.")
 
 
-def make_conformer_encoder(dropout_att: float) -> ConformerEncoder:
+def make_conformer_encoder(dropout_att: float, **overrides) -> ConformerEncoder:
     return ConformerEncoder(
         feat_in=4,
         n_layers=1,
@@ -108,6 +110,7 @@ def make_conformer_encoder(dropout_att: float) -> ConformerEncoder:
         dropout_pre_encoder=0.0,
         dropout_emb=0.0,
         dropout_att=dropout_att,
+        **overrides,
     )
 
 
@@ -143,6 +146,72 @@ def test_independent_dual_encoder_needs_the_padded_fallback_for_a_branch_without
     assert any(parameter.grad is not None for parameter in asr.parameters())
     dual.eval()
     assert asr.supports_sequence_packed_output
+
+
+def _batch_norm_statistics(encoder: ConformerEncoder) -> dict[str, torch.Tensor]:
+    return {
+        name: buffer.clone()
+        for name, buffer in encoder.named_buffers()
+        if name.endswith(("running_mean", "running_var"))
+    }
+
+
+@pytest.mark.parametrize("causal_downsampling_packed", [False, True])
+def test_independent_dual_encoder_runs_a_causal_branch_packed_only_with_the_encoder_option(causal_downsampling_packed):
+    """A training branch with causal subsampling and batch norm under ``allow_padded_fallback=True``.
+
+    Without ``causal_downsampling_packed`` the branch runs on the padded batch, as before the packed form existed;
+    with the option it runs sequence-packed.
+    The recorded calls tell which form ran: with batch norm both take the batch statistics from the valid frames,
+    so the outputs and the running statistics of the two forms agree, also for the unequal lengths here.
+    """
+    torch.manual_seed(7)
+    asr = make_conformer_encoder(
+        dropout_att=0.0, causal_downsampling=True, causal_downsampling_packed=causal_downsampling_packed
+    ).double()
+    padded_reference = copy.deepcopy(asr).train()
+    packed_reference = copy.deepcopy(asr).train()
+    packed_reference.causal_downsampling_packed = True
+    dual = IndependentDualEncoder(
+        asr, make_encoder(32).double(), frame_shift_seconds=0.01, allow_padded_fallback=True
+    ).train()
+    assert asr.training and asr.supports_sequence_packed_output is causal_downsampling_packed
+    initial = _batch_norm_statistics(asr)
+    assert initial
+    calls = []
+    packed_forward, padded_forward = asr.forward_sequence_packed, asr.forward
+
+    def record_packed_call(*args, **kwargs):
+        calls.append("packed")
+        return packed_forward(*args, **kwargs)
+
+    def record_padded_call(*args, **kwargs):
+        calls.append("padded")
+        return padded_forward(*args, **kwargs)
+
+    asr.forward_sequence_packed = record_packed_call
+    asr.forward = record_padded_call
+
+    features = torch.randn(2, 17, 4, dtype=torch.float64)
+    # odd lengths: the causal stack and the feature stacking of the other branch then give the same frame count
+    lengths = torch.tensor([17, 11], dtype=torch.int64)
+    packed_features = pack_encoder_output(features, lengths)
+    output = dual.forward_sequence_packed(packed_features, lengths)
+    assert calls == ["packed" if causal_downsampling_packed else "padded"]
+    with torch.no_grad():
+        padded_states, padded_lengths = padded_reference(audio_signal=features.transpose(1, 2), length=lengths)
+        padded_output = pack_encoder_output(padded_states.transpose(1, 2), padded_lengths)
+        packed_output = packed_reference.forward_sequence_packed(packed_features, lengths)
+
+    padded_statistics = _batch_norm_statistics(padded_reference)
+    packed_statistics = _batch_norm_statistics(packed_reference)
+    for name, value in _batch_norm_statistics(asr).items():
+        assert not torch.allclose(value, initial[name]), name
+        torch.testing.assert_close(value, padded_statistics[name], msg=name)
+        torch.testing.assert_close(value, packed_statistics[name], msg=name)
+    assert torch.equal(output.lengths, padded_output.lengths) and torch.equal(output.lengths, packed_output.lengths)
+    torch.testing.assert_close(output.data[:, : asr.d_model], padded_output.data)
+    torch.testing.assert_close(output.data[:, : asr.d_model], packed_output.data)
 
 
 _UNSUPPORTED_REASON = "This toy configuration has no sequence-packed form."

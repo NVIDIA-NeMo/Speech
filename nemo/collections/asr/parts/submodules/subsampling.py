@@ -37,6 +37,7 @@ from nemo.core.utils.optional_libs import TRITON_AVAILABLE, triton_required
 from nemo.utils import logging
 
 if TRITON_AVAILABLE:
+    from nemo.collections.asr.parts.triton.conv_relu_pool import conv_relu_pool, conv_relu_pool_supported
     from nemo.collections.asr.parts.triton.depthwise_conv import dw_conv2d
     from nemo.collections.asr.parts.triton.subsampling import fused_conv_relu_dw
 
@@ -316,6 +317,9 @@ class ConvSubsampling(torch.nn.Module):
         conv_channels: number of channels of the convolution layers,
             one value for all stages, or one per stage together with `conv_strides`
         activation (Module): activation function, default is nn.ReLU()
+        use_triton: Triton kernels: for "dw_striding" in `forward`, and in `forward_packed` for a first stage
+            of a convolution, a ReLU and a `freq_pools` of 2 to 8, with `packed_channels_last`;
+            `None` uses them when Triton is available
         conv_strides: for "striding", the time stride of each 3x3 stage instead of stride 2 on both axes;
             the frequency axis is then reduced only by `freq_pools`,
             and the product of the strides must equal `subsampling_factor`
@@ -703,13 +707,20 @@ class ConvSubsampling(torch.nn.Module):
         # [dw, pw, act], with ReLU baked in; a factor of 2 stops after [conv, act], leaving no
         # depthwise to fuse.
         supported = subsampling == 'dw_striding' and self._sampling_num >= 2 and isinstance(activation, nn.ReLU)
-        if use_triton and not supported:
+        # `forward_packed` has a kernel for a first stage [conv from one channel, ReLU, pool over features]
+        packed_first_stage_supported = packed_channels_last and _first_stage_pool_width(layers) is not None
+        if use_triton and not (supported or packed_first_stage_supported):
             logging.warning(
                 "use_triton=True was requested, but the fused kernels only cover dw_striding with "
-                "subsampling_factor >= 4 and a ReLU activation, falling back to PyTorch instead."
+                "subsampling_factor >= 4 and a ReLU activation, and the sequence-packed first stage of "
+                "conv_strides with packed_channels_last, a ReLU and a frequency pool of 2 to 8, "
+                "falling back to PyTorch instead."
             )
         if self.conv2d_subsampling:
             self.conv.fuse_triton = supported and (TRITON_AVAILABLE if use_triton is None else use_triton)
+        self._packed_first_stage_triton = packed_first_stage_supported and (
+            TRITON_AVAILABLE if use_triton is None else use_triton
+        )
 
     def get_sampling_frames(self):
         return [1, self.subsampling_factor]
@@ -763,12 +774,14 @@ class ConvSubsampling(torch.nn.Module):
 
         The utterances are laid out on one gapped time axis (``PackedSlotLayout``):
         every slot starts at a multiple of the subsampling factor
-        and keeps at least one empty frame after the utterance at every stage,
+        and keeps at least as many empty frames after the utterance as a layer pads, at every stage,
         and the frames outside the utterances are zeroed before every layer as the padded forward masks them.
         The strided convolutions therefore keep their stride phase per utterance and read zeros beyond it,
+        on the left as well, where the padding of a causal stack is the gap after the utterance before,
         and the result equals ``forward`` on the padded batch at the valid frames.
-        Only the non-causal ``striding`` and ``dw_striding`` stacks are supported;
-        VGGNet pools with ``ceil_mode``, which the floor-mode lengths of the gapped layout do not model.
+        The ``striding`` and ``dw_striding`` stacks are supported, causal or not.
+        A capacity batch (``packed.bounded``) is refused with a causal stack:
+        the stack gives an utterance without frames one output frame, so the unused slots would become utterances.
 
         Args:
             packed: features of all utterances, data of shape ``(sum(T_i), feat_in)``.
@@ -781,7 +794,13 @@ class ConvSubsampling(torch.nn.Module):
             raise NotImplementedError(reason)
         if packed.data.shape[1] != self._feat_in:
             raise ValueError(f"Packed features must have width {self._feat_in}, got {packed.data.shape[1]}.")
-        self._check_packed_stack_gaps()
+        gap = self._check_packed_stack_gaps()
+        if packed.bounded and self.is_causal:
+            raise NotImplementedError(
+                "Causal subsampling (is_causal=True) has no capacity mode: "
+                "the stack gives an utterance without frames one output frame, "
+                "so the unused slots of a capacity batch would become utterances."
+            )
         if packed.batch_size == 0:
             # a rank without utterances keeps every parameter in the graph, as the packed attention does
             anchor = packed.data.sum() * 0.0
@@ -789,7 +808,7 @@ class ConvSubsampling(torch.nn.Module):
                 anchor = anchor + parameter.sum().to(anchor.dtype) * 0.0
             empty = self.out(packed.data.new_zeros((0, self.out.in_features))) + anchor
             return PackedEncoderActivations.from_validated(empty, packed.lengths, packed.cu_seqlens, 0)
-        layout = packed_slot_layout(packed, alignment=self.subsampling_factor, gap=self.subsampling_factor)
+        layout = packed_slot_layout(packed, alignment=self.subsampling_factor, gap=gap)
         if packed.bounded:
             # capacity mode: one group over the slot capacity, the output buffer sized by the frame capacity,
             # nothing read on the host; the slot buffer stays below the indexing limit when
@@ -843,25 +862,34 @@ class ConvSubsampling(torch.nn.Module):
     def sequence_packed_unsupported_reason(self) -> str | None:
         """Why ``forward_packed`` cannot run this stack, or None when it can.
 
-        Only the non-causal ``striding`` and ``dw_striding`` stacks have a sequence-packed form;
-        VGGNet pools with ``ceil_mode``, which the floor-mode lengths of the gapped layout do not model.
+        The ``striding`` and ``dw_striding`` stacks have one, causal or not;
+        VGGNet pools with ``ceil_mode``, which the floor-mode lengths of the gapped layout do not model,
+        and the Conv1d stacks are not laid out on the gapped axis.
+        A ``subsampling_factor`` that is no power of two builds a default stack that subsamples by less,
+        while the slots are aligned to the factor, so the utterances would lose their stride phase.
         """
+        # TODO(albertz): a packed form for these stacks once their padded forward runs again,
+        # https://github.com/NVIDIA-NeMo/Speech/issues/16223
         if not self.conv2d_subsampling or self._subsampling == 'vggnet':
             return f"subsampling={self._subsampling!r} has no sequence-packed form."
-        if self.is_causal:
-            return "Causal subsampling has no sequence-packed form."
+        if self._time_strides is None and 2**self._sampling_num != self.subsampling_factor:
+            return (
+                f"subsampling_factor={self.subsampling_factor} is not a power of two: the stack subsamples by "
+                f"{2**self._sampling_num}, which the sequence-packed form does not lay out."
+            )
         return None
 
-    def _check_packed_stack_gaps(self):
-        """Verify that no layer of the stack reads across utterances on the gapped time axis.
+    def _check_packed_stack_gaps(self) -> int:
+        """Verify that no layer of the stack reads across utterances on the gapped time axis; returns the input gap.
 
         At the input stage every slot starts at a multiple of the subsampling factor
-        and leaves at least that many empty frames after its utterance.
+        and leaves at least that many empty frames after its utterance for every frame a layer pads:
+        the causal stacks pad two frames on the left, which the gap before an utterance holds at every stage.
         A layer with time kernel k (dilation included), stride s and padding (left, right) reads at most
         max(left, right) frames beyond an utterance, which must stay inside the gap,
         and leaves at least ceil((gap + k - left - right - s) / s) empty frames behind it.
         """
-        gap = self.subsampling_factor
+        gap = input_gap = self.subsampling_factor * max(self._left_padding, self._right_padding)
         for layer in self.conv:
             if not isinstance(layer, (nn.Conv1d, nn.Conv2d, nn.MaxPool2d)):
                 continue  # activations
@@ -874,6 +902,7 @@ class ConvSubsampling(torch.nn.Module):
                     "between utterances; this convolution stack has no sequence-packed form."
                 )
             gap = -(-(gap + kernel - left - right - stride) // stride)
+        return input_gap
 
     def _packed_sequence_groups(self, layout: PackedSlotLayout) -> list[tuple[int, int]]:
         """Split the utterances into groups whose convolution activations stay below the indexing limit.
@@ -926,7 +955,18 @@ class ConvSubsampling(torch.nn.Module):
         x = x.view(1, 1, total_slots, -1)
         current_lengths = lengths.to(torch.int64)
         current_offsets = slot_offsets
-        for layer in self.conv:
+        layers = list(self.conv)
+        pool = None
+        if self.packed_channels_last and self._packed_first_stage_triton and x.is_cuda:
+            pool = _first_stage_pool_width(layers)  # the layers may have been replaced
+        if pool is not None and not any(_has_hooks(layer) for layer in layers[:3]):
+            conv = layers[0]
+            fused = _first_stage_fused(conv, pool, x)  # the rows outside the utterances are still zero
+            if fused is not None:
+                x, layers = fused, layers[3:]
+                # the ReLU and the pool keep the time axis
+                current_lengths, current_offsets = _packed_time_axis_after(conv, current_lengths, current_offsets)
+        for layer in layers:
             x = x * self._packed_stage_mask(x, current_offsets, current_lengths)
             # exactly these types and no hooks: the helpers would skip a subclass's forward and the hooks
             channels_last = self.packed_channels_last and not _has_hooks(layer)
@@ -940,11 +980,7 @@ class ConvSubsampling(torch.nn.Module):
                 x = _max_pool2d_tiled(layer, x)
             else:
                 x = layer(x)
-            if hasattr(layer, 'stride') and layer.stride != (1, 1):
-                current_lengths = calculate_conv_output_size(
-                    current_lengths, layer.kernel_size[0], layer.stride[0], _layer_padding(layer)
-                )
-                current_offsets = torch.div(current_offsets, layer.stride[0], rounding_mode='floor')
+            current_lengths, current_offsets = _packed_time_axis_after(layer, current_lengths, current_offsets)
         x = x * self._packed_stage_mask(x, current_offsets, current_lengths)
 
         if total_out is None:
@@ -1488,6 +1524,58 @@ def _conv2d_one_channel(conv: nn.Conv2d, x: torch.Tensor) -> torch.Tensor:
         )
     )
     return out.view(x.shape[0], height, width, conv.out_channels).permute(0, 3, 1, 2)
+
+
+def _packed_time_axis_after(
+    layer: nn.Module, lengths: torch.Tensor, slot_offsets: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The valid lengths and the slot offsets of the utterances after a layer of the packed convolution stack."""
+    if not hasattr(layer, 'stride') or layer.stride == (1, 1):
+        return lengths, slot_offsets
+    lengths = calculate_conv_output_size(lengths, layer.kernel_size[0], layer.stride[0], _layer_padding(layer))
+    return lengths, torch.div(slot_offsets, layer.stride[0], rounding_mode='floor')
+
+
+def _first_stage_pool_width(layers: list[nn.Module]) -> int | None:
+    """The pool width when the first three layers are a stage that `_first_stage_fused` computes, or None.
+
+    The stage is a convolution from one channel with a bias and zero padding, of any stride and dilation
+    and at most 63 taps, a ReLU, and a max-pool whose windows of 2 to 8 values tile the feature axis alone.
+    A first stage without a pool is left to the layers: the kernel is not faster there.
+    """
+    if len(layers) < 3:
+        return None
+    conv, activation, pool = layers[:3]
+    # exactly these types: a subclass may change its forward, which the kernel would skip
+    if not (type(conv) is nn.Conv2d and type(activation) is nn.ReLU and type(pool) is nn.MaxPool2d):
+        return None
+    if (conv.in_channels, conv.groups, conv.padding_mode) != (1, 1, "zeros") or conv.bias is None:
+        return None
+    if isinstance(conv.padding, str):  # "same" and "valid"
+        return None
+    if conv.kernel_size[0] * conv.kernel_size[1] > 63:  # MAX_TAPS of the kernel
+        return None
+    if not isinstance(pool.kernel_size, tuple) or pool.kernel_size[0] != 1:
+        return None
+    if not 2 <= pool.kernel_size[1] <= 8:  # MAX_POOL of the kernel
+        return None
+    if (pool.stride, pool.padding, pool.dilation, pool.ceil_mode) != (pool.kernel_size, 0, 1, False):
+        return None
+    return pool.kernel_size[1]
+
+
+@triton_required
+def _first_stage_fused(conv: nn.Conv2d, pool: int, x: torch.Tensor) -> torch.Tensor | None:
+    """``conv(x)``, a ReLU and a max-pool over ``pool`` features as one Triton kernel; None where it does not run."""
+    dtype = x.dtype
+    if torch.is_autocast_enabled(x.device.type) and dtype != torch.float64:  # autocast leaves float64 alone
+        dtype = torch.get_autocast_dtype(x.device.type)
+    features, weight, bias = x[0, 0].to(dtype), conv.weight[:, 0].to(dtype), conv.bias.to(dtype)
+    geometry = (conv.stride, conv.padding, conv.dilation, pool)
+    if not conv_relu_pool_supported(features, weight, bias, *geometry):
+        return None
+    out = conv_relu_pool(features, weight, bias, *geometry)
+    return out.unsqueeze(0).permute(0, 3, 1, 2)  # the strides of a channels-last tensor, also for the batch axis
 
 
 def _conv2d_channels_last(conv: nn.Conv2d, x: torch.Tensor) -> torch.Tensor:

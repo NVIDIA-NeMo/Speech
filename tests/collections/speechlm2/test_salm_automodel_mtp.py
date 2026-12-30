@@ -411,7 +411,6 @@ def test_forward_passes_cp_precomputed_mtp_inputs_to_automodel():
 def test_validation_epoch_end_logs_mtp_teacher_forced_agreement():
     '''on_validation_epoch_end reports teacher-forced prefix agreement
     probabilities and the corresponding prefix length.'''
-    from collections import defaultdict
 
     model = _bare_model()
     model._get_moe_dp_group = lambda: None  # single-rank: _reduce_validation_metric_sums is a no-op
@@ -420,15 +419,13 @@ def test_validation_epoch_end_logs_mtp_teacher_forced_agreement():
     logged = {}
     model.log = lambda name, value, **kwargs: logged.__setitem__(name, float(value))
 
-    # Standard val metrics still need populating — the method aggregates them first.
-    model._partial_val_loss_sums = defaultdict(list, {'ds': [torch.tensor(4.0)]})
-    model._partial_val_corrects = defaultdict(list, {'ds': [torch.tensor(8.0)]})
-    model._partial_val_num_frames = defaultdict(list, {'ds': [torch.tensor(10.0)]})
-    model._partial_val_lss = defaultdict(list)
-
-    # Depth-1 prefix: 8/10 agree; depth-2 prefix: 5/10 agree.
-    model._partial_val_mtp_correct = defaultdict(list, {'ds': [torch.tensor([8.0, 5.0])]})
-    model._partial_val_mtp_valid = defaultdict(list, {'ds': [torch.tensor([10.0, 10.0])]})
+    model.on_validation_epoch_start()
+    stats = model._validation_metrics
+    stats.loss_sums["ds"].append(torch.tensor(4.0))
+    stats.corrects["ds"].append(torch.tensor(8.0))
+    stats.num_targets["ds"].append(torch.tensor(10.0))
+    stats.mtp_correct["ds"].append(torch.tensor([8, 5]))
+    stats.mtp_valid["ds"].append(torch.tensor([10, 10]))
 
     SALMAutomodel.on_validation_epoch_end(model)
 
@@ -461,15 +458,15 @@ def test_validation_step_preserves_mtp_counter_precision_with_bf16_logits(monkey
         "mtp_per_depth_h": [torch.zeros(1, 2, 4)],
     }
     monkeypatch.setattr(
-        salm_module,
+        salm_module.metrics,
         "calculate_mtp_teacher_forced_agreement",
         lambda **_kwargs: ([torch.tensor(10_001)], [torch.tensor(10_003)]),
     )
 
     SALMAutomodel.validation_step(model, {"ds": {}}, batch_idx=0)
 
-    correct = model._partial_val_mtp_correct["ds"][0]
-    valid = model._partial_val_mtp_valid["ds"][0]
+    correct = model._validation_metrics.mtp_correct["ds"][0]
+    valid = model._validation_metrics.mtp_valid["ds"][0]
     assert correct.dtype == torch.int64
     assert valid.dtype == torch.int64
     assert correct.item() == 10_001
@@ -518,7 +515,7 @@ def test_validation_step_warns_when_cp_disables_mtp_teacher_forced_metrics(monke
 
     model.forward = _forward
     monkeypatch.setattr(
-        salm_module,
+        salm_module.metrics,
         "calculate_mtp_teacher_forced_agreement",
         lambda **_kwargs: pytest.fail("CP validation must not calculate rank-local agreement metrics"),
     )
@@ -540,8 +537,8 @@ def test_validation_step_warns_when_cp_disables_mtp_teacher_forced_metrics(monke
             {"mode": salm_module.logging_mode.ONCE},
         )
     ]
-    assert not model._partial_val_mtp_correct["ds"]
-    assert not model._partial_val_mtp_valid["ds"]
+    assert not model._validation_metrics.mtp_correct["ds"]
+    assert not model._validation_metrics.mtp_valid["ds"]
 
 
 def test_calculate_mtp_teacher_forced_agreement_with_heads_counts(monkeypatch):
@@ -672,7 +669,6 @@ def test_training_step_forwards_packed_cu_seqlens_to_mtp_loss(monkeypatch):
     model._get_moe_dp_group = lambda: None
     model.log = lambda *_args, **_kwargs: None
     model.log_dict = lambda *_args, **_kwargs: None
-    model.maybe_log_moe_metrics = lambda: None
 
     cu_seqlens = torch.tensor([0, 3, 5], dtype=torch.int32)
     inputs = {
@@ -756,7 +752,6 @@ def test_training_step_shares_one_materialized_lm_weight_with_main_and_mtp_losse
     model._get_moe_dp_group = lambda: None
     model.log = lambda *_args, **_kwargs: None
     model.log_dict = lambda *_args, **_kwargs: None
-    model.maybe_log_moe_metrics = lambda: None
 
     inputs = {
         "input_embeds": torch.zeros(5, 4),

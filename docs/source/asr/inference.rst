@@ -516,7 +516,7 @@ Install the optional build/runtime dependencies with pip or uv:
     uv pip install 'nemo-toolkit[asr,onnx,trt]'
 
 The ``trt`` extra targets Linux with TensorRT 10.13.3 or later in the 10.x series, using its CUDA 13 package, plus Polygraphy.
-The ``onnx`` extra provides the ONNX export that the engines are built from.
+The ``onnx`` extra installs the packages that the ONNX export needs.
 Use a CUDA 13-compatible NVIDIA driver and PyTorch installation; see the `TensorRT installation guide <https://docs.nvidia.com/deeplearning/tensorrt/latest/installing-tensorrt/install-pip.html>`_.
 Torch-TensorRT and Triton Inference Server are separate optional tools.
 
@@ -568,7 +568,7 @@ Build a standalone log-mel preprocessor from the same checkpoint as the encoder:
     python examples/asr/export/build_trt_preprocessor.py \
         --model model.nemo --onnx preprocessor.onnx --engine preprocessor.plan
 
-Building requires NeMo, PyTorch, TensorRT and Polygraphy.
+Building requires NeMo with the ``onnx`` and ``trt`` extras, as installed above.
 The engine uses the checkpoint's evaluation settings, FP32 with TF32 disabled, and no dithering or training augmentation.
 Dynamic export supports per-feature or no normalization with ``frame_splicing=1``.
 Defaults cover batches 1–16 and 800–640000 padded waveform samples; use ``--help`` to adjust them and ensure the resulting features fit the encoder.

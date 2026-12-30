@@ -729,7 +729,14 @@ def main(cfg: HfExportConfig) -> None:
         accepts_skip = "skip_llm_initialization" in inspect.signature(cls).parameters
         if accepts_skip and cfg.checkpoint_format == "lightning":
             init_kwargs["skip_llm_initialization"] = True
-        init_ctx = _skip_redundant_weight_init() if cfg.checkpoint_format == "lightning" else contextlib.nullcontext()
+        # Only skip redundant weight initialization when the model uses PyTorch's strict
+        # load_state_dict (so partial checkpoints cannot silently succeed with uninitialized weights).
+        strict_loader = getattr(cls, "load_state_dict", None) is torch.nn.Module.load_state_dict
+        init_ctx = (
+            _skip_redundant_weight_init()
+            if cfg.checkpoint_format == "lightning" and strict_loader
+            else contextlib.nullcontext()
+        )
         with init_ctx:
             model = cls(model_cfg, **init_kwargs)
         load_checkpoint(model, cfg.ckpt_path, cfg.checkpoint_format)

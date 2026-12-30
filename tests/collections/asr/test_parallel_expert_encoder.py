@@ -2205,6 +2205,7 @@ def test_packed_diarization_branch_never_pads(monkeypatch, variant):
 
 
 @pytest.mark.gpu
+@pytest.mark.usefixtures("fast_triton_tiles")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("autocast", [False, True], ids=["fp32", "bf16"])
 @pytest.mark.parametrize("variant", ["dropout", "causal"])
@@ -2392,6 +2393,7 @@ def test_fastconformer_asr_branch_runs_packed_in_training_mode(monkeypatch):
 
 @pytest.mark.unit
 @pytest.mark.run_only_on("GPU")
+@pytest.mark.usefixtures("fast_triton_tiles")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="PEE GPU test requires CUDA")
 def test_fastconformer_asr_branch_with_attention_dropout_in_packed_training(monkeypatch):
     """rel_pos attention over packed sequences keeps its dropout through its Triton kernel;
@@ -2450,6 +2452,7 @@ def test_fastconformer_asr_branch_with_attention_dropout_in_packed_training(monk
 
 @pytest.mark.unit
 @pytest.mark.run_only_on("GPU")
+@pytest.mark.usefixtures("fast_triton_tiles")
 @pytest.mark.skipif(not (torch.cuda.is_available() and TRITON_AVAILABLE), reason="requires CUDA and Triton")
 def test_fastconformer_asr_branch_with_full_attention_dropout_trains_packed(monkeypatch):
     """``dropout_att: 1.0`` is a valid ``nn.Dropout`` setting: the native packed path drops every attention weight

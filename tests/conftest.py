@@ -244,6 +244,21 @@ def k2_cuda_is_enabled(k2_is_appropriate) -> Tuple[bool, str]:
         return False, "k2 needs CUDA to be available in torch."
 
 
+@pytest.fixture
+def fast_triton_tiles(monkeypatch):
+    """Pin small single-stage Triton tiles for packed ASR kernels to cut cold JIT compile time."""
+    from nemo.core.utils.optional_libs import TRITON_AVAILABLE
+
+    if not TRITON_AVAILABLE:
+        return
+    from nemo.collections.asr.parts.triton import packed_depthwise_conv, rel_pos_attention
+
+    monkeypatch.setattr(packed_depthwise_conv, "BLOCK_R", 8)
+    for name in ("FORWARD_TILES", "BACKWARD_TILES", "BACKWARD_TILES_WIDE"):
+        monkeypatch.setattr(rel_pos_attention, name, (getattr(rel_pos_attention, name)[-1],))
+    monkeypatch.setattr(rel_pos_attention, "_tiles_in_use", {})
+
+
 def pytest_configure(config):
     config.addinivalue_line(
         "markers",

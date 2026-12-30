@@ -92,6 +92,9 @@ jobs:
           - script: L0_Unit_Tests_GPU_ASR_3
             runner: ${{ inputs.runner }}
             timeout: ${{ github.event_name == 'schedule' && 40 || 15 }}
+          - script: L0_Unit_Tests_GPU_ASR_4
+            runner: ${{ inputs.runner }}
+            timeout: ${{ github.event_name == 'schedule' && 40 || 15 }}
           - script: L0_Unit_Tests_CPU_ASR_1
             runner: ${{ inputs.cpu-runner }}
             cpu-only: true

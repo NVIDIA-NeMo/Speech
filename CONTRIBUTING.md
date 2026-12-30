@@ -86,13 +86,22 @@ graph or kernel test, or a test that runs a model on the GPU. `@pytest.mark.run_
 Tests that run the same CPU code in both modes must not be marked.
 
 ```
-pytest -m "gpu and not pleasefixme" path/to/relevant_tests   # what the GPU jobs run on a pull request
+pytest -m "gpu and not pleasefixme and not production_kernel" path/to/relevant_tests   # regular PR GPU job
+pytest -m "gpu and not pleasefixme" path/to/relevant_tests                             # Triton PR or nightly PR GPU job
 ```
 
 The scheduled nightly run executes the whole suite on GPU with `--check-gpu-markers`, which fails if a test without
 the marker allocates CUDA memory. The audit sees only PyTorch's CUDA allocator, so a test that runs CUDA only through
 Numba, DALI, or another library must be marked by hand. For a test parametrized over devices, mark only the CUDA case:
 `pytest.param("cuda", marks=pytest.mark.gpu)`.
+
+Mark slow GPU tests that compile production shapes and default Triton tiles with `@pytest.mark.production_kernel`
+alongside `@pytest.mark.gpu`. Keep small-shape kernel correctness tests unmarked so every pull request validates kernel
+logic in L0 GPU unit runs. Regular pull requests skip `@pytest.mark.production_kernel` tests; Triton-changing pull
+requests, scheduled nightly runs, and pull requests labeled `"Run e2e nightly"` execute them.
+
+Request the `fast_triton_tiles` fixture (`tests/conftest.py`) in integration tests that invoke Triton kernels without
+needing production tile ladders.
 
 ### Writing tests
 

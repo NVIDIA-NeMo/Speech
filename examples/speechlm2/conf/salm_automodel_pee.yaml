@@ -44,6 +44,7 @@ model:
   # The training dataset also keeps raw waveforms packed through preprocessing when enabled.
   # Default false preserves historical behavior; generation always keeps its streaming-safe path.
   packed_encoder_sequences: false
+  balance_asr_encoder_chunks: false
   # Separately opt in to the flattened differentiable CP gather.
   packed_encoder_cp: false
 

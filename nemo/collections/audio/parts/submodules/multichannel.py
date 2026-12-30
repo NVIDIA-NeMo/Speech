@@ -616,7 +616,7 @@ class ParametricMultichannelWienerFilter(NeuralModule):
             else:
                 raise RuntimeError(f'Unexpected rank {self.rank}')
 
-            if torch.jit.isinstance(self.ref_channel, int):
+            if isinstance(self.ref_channel, int):
                 # Fixed ref channel
                 # (B, F, C, 1)
                 W = W[..., self.ref_channel].unsqueeze(-1)

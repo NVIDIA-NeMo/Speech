@@ -1,0 +1,277 @@
+# Trains a speech LLM from three parts: the Dory LLM (NVIDIA-Nemotron-Labs-Dory), an ASR encoder and a
+# speaker-diarization encoder. All parts train together on a weighted mix of tasks.
+#
+# Launch: python examples/speechlm2/salm_train.py --config-name=salm_dory
+# Procedure, preflight checks and pitfalls: .claude/skills/train-speech-llm/SKILL.md
+#
+# Set every ??? before launching (Hydra refuses to start otherwise). Replace every <placeholder>.
+# Comments point out settings where a wrong value causes no error.
+model:
+  pretrained_llm: nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16  # also the tokenizer source
+  pad_token: <unk>  # the LLM tokenizer's padding token
+  # An ASR .nemo checkpoint. It supplies the preprocessor; its encoder is replaced by the pe_encoder_path bundle.
+  pretrained_asr: ???
+  # A ParallelExpertEncoder .nemo bundle: the ASR and diarization encoders, combined frame by frame.
+  pe_encoder_path: ???
+  pe_encoder_overrides:
+    # Use the same feature normalization in training and serving. A mismatch gives no error, only worse WER.
+    asr_normalize_type: per_feature
+    diar_normalize_type: NA
+    speaker_feature_mode: thresholded
+    speaker_activity_threshold: 0.5
+    speaker_feature_config_version: 1
+    sync_max_audio_length: false
+  spk_kernel_scale: 1.0
+  pretrained_weights: true
+  init_from_checkpoint: null  # loads weights only; exp_manager resumes a run with its full state
+  use_nemo_automodel: true
+  trust_remote_code: false
+  gc_every_steps: 10  # all ranks run Python garbage collection together, every 10 steps
+
+  # The main stage trains everything except the feature extractor.
+  freeze_params:
+    - "^perception\\.preprocessor\\..+$"
+  prevent_freeze_params: []
+
+  prompt_format: nemotron-nano-v3  # Dory's chat template
+  audio_locator_tag: "<|audio|>"
+  encoder_chunk_size_seconds: 30.0  # long recordings are encoded in 30 s windows
+
+  cross_entropy_backend: fused_linear  # saves memory: never builds the full-vocabulary logits
+  packed_sequences: true  # the LLM sees examples joined end to end, without padding
+  # The encoders also get examples joined without padding. Needs a TransformerEncoder or ParallelExpertEncoder, an
+  # IdentityConnector and perception.rote: null. A FastConformer encoder raises an error.
+  packed_encoder_sequences: true
+
+  # Training-only options of Automodel's DoryForCausalLM; exported checkpoints keep the released config.
+  # Each step runs the recurrent block a random number of times (1 to max_loops). 10% of the ranks run it once.
+  # Gradients flow through the last loop only. Inference uses the model's default of 2 loops.
+  automodel_kwargs:
+    loop_schedule:
+      _target_: nemo_automodel.components.models.dory.LoopSchedule
+      max_loops: 4
+      one_loop_rank_fraction: 0.1
+      sampler: hash
+    truncation_depth: 1
+    # Ranks run different loop counts, so the recurrent blocks (16-55) must be in the root FSDP unit.
+    fsdp_root_layers: 16-55
+    # Activation checkpointing over pairs of blocks. Use it instead of activation_checkpointing_llm.
+    checkpoint_group_size: 2
+
+  automodel_backend:
+    attn: te  # required for packed sequences
+    linear: te
+    te_fp8:
+      recipe: block
+
+  perception:
+    target: nemo.collections.speechlm2.modules.perception.AudioPerceptionModule
+    output_dim: 2560  # replaced by the LLM hidden size when the model loads
+    # Dory's text embeddings have length 1, so scale audio embeddings to length 1 too.
+    normalize_output: true
+    spec_augment:
+      _target_: nemo.collections.asr.modules.SpectrogramAugmentation
+      freq_masks: 2
+      time_masks: 10
+      freq_width: 27
+      time_width: 5
+    # No adapter layers: one Linear maps the encoder output to the LLM width.
+    modality_adapter:
+      _target_: nemo.collections.speechlm2.modules.perception.IdentityConnector
+      d_model: ???  # the ParallelExpertEncoder's output width; a mismatch raises at load
+
+  optimizer:
+    _target_: nemo.core.optim.muon.Muon
+    lr: 6.0e-5
+    weight_decay: 0.0  # nGPT keeps its weights at length 1, so the LLM needs no weight decay
+    momentum: 0.95
+    nesterov: true
+    ns_steps: 5
+    scale_mode: rms  # updates as large as AdamW's, so AdamW learning rates work
+    adam_betas: [0.9, 0.95]  # for parameters Muon updates with Adam (embeddings, vectors)
+    adam_eps: 1.0e-8
+    adam_lr_ratio: 1.0
+  # Different learning rate and weight decay for parameters whose names match the regex.
+  lr_multipliers:
+    ^perception\.:
+      lr_multiplier: 3.0
+      weight_decay: 0.05
+  lr_scheduler:
+    _target_: nemo.core.optim.lr_scheduler.CosineAnnealing
+    warmup_steps: 0  # nGPT training uses no warmup
+    min_lr: 0.0
+    max_steps: ${trainer.max_steps}
+
+trainer:
+  devices: -1
+  accelerator: gpu
+  num_nodes: ???
+  # Automodel chooses parameter dtypes, so the LLM's FP32 tensors stay FP32.
+  # Never use bf16-true: it silently casts them to BF16.
+  precision: bf16-automodel
+  logger: false  # provided by exp_manager
+  enable_checkpointing: false
+  use_distributed_sampler: false
+  max_steps: 30000
+  limit_train_batches: 500  # one Lightning "epoch"; the dataloader itself never ends
+  val_check_interval: ${trainer.limit_train_batches}
+  limit_val_batches: 0  # pick checkpoints by decoding, not validation loss; raise it to watch for divergence
+  num_sanity_val_steps: 0
+  log_every_n_steps: 10
+  gradient_clip_val: 1.0
+  accumulate_grad_batches: 1
+  strategy:
+    _target_: nemo.collections.speechlm2.parts.parallel.AutomodelParallelStrategy
+    # Store parameters in FP32; compute stays BF16. Muon keeps no FP32 copy, so in BF16 its small updates would
+    # round to zero.
+    param_storage_dtype: float32
+    dp_size: null  # FSDP over all ranks
+    dp_replicate_size: 1
+    tp_size: 1
+    pp_size: 1
+    cp_size: 1
+    ep_size: 1
+    timeout_minutes: 60
+    activation_checkpointing_llm: false  # see model.automodel_kwargs.checkpoint_group_size
+    activation_checkpointing_perception: true
+    perception_fsdp_wrap_asr_layers: true
+
+data:
+  # Speaker labels for multi-speaker data. Must match the diarization encoder.
+  # Rows without speaker timing (no RTTM) get speaker labels from the diarization encoder.
+  multispeaker_cfg:
+    num_speakers: 8
+    max_alignment_permutations: 720  # 6!: speaker orders tried when matching a transcript to diarization
+    sample_rate: ${data.train_ds.sample_rate}
+    window_stride: 0.01  # preprocessor hop in seconds
+    subsampling_factor: 8  # encoder frames per output frame
+
+  train_ds:
+    seed: 42
+    shard_seed: 42
+    shuffle: true
+    num_workers: 4
+    prefetch_factor: 4
+    sample_rate: 16000
+    prompt_format: ${model.prompt_format}
+    audio_locator_tag: ${model.audio_locator_tag}
+    text_field: answer
+    lang_field: target_lang
+
+    # Each batch holds batch_tokens tokens per rank, counting prompt and audio.
+    use_multimodal_sampling: true
+    use_packed_sequence_sampling: true
+    measure_total_length: true
+    batch_tokens: 98304
+    max_tokens: 65536  # longer examples are dropped without a warning
+    min_tokens: 2
+    min_duration: 0.1
+    packing_buffer_size: 4096  # how many examples are pooled to fill each batch
+    use_bucketing: false  # packing already removes padding
+    token_equivalent_duration: 0.08
+    audio_token_estimator: &audio_token_estimator  # must match the encoder's front end
+      preprocessor:
+        n_fft: 512
+        hop_length: 160
+        stft_pad_amount: 256
+      subsampling:
+        type: feature_stacking
+        factor: 8
+      chunk_size_seconds: null
+
+    # After a restart, training continues with exactly the same data order.
+    # See .claude/skills/migrate-to-resumable-dataloader/SKILL.md.
+    indexed: true
+    use_stateful_dataloader: true
+    force_iterable_dataset: true
+    force_finite: true
+    indexes_root: <indexes_root>
+    index_pack_root: <immutable index-pack root, one per blend revision>
+    skip_missing_manifest_entries: false  # raise an error on missing data
+    fault_tolerant_audio_loading: true
+
+    # Weights are sampling probabilities. Set them from the measured answer tokens per example (see the skill).
+    # force_finite: false restarts a source that runs out instead of ending the mix.
+    input_cfg:
+      # Speech rows with several possible targets: each time, one task is picked at random.
+      # preference_sampling works only inside lhotse_as_conversation.
+      - type: lhotse_as_conversation
+        force_finite: false
+        input_cfg: <multi_target_speech.yaml>
+        index_pack: <multi_target_speech.idxpack>
+        weight: <weight>
+        preference_sampling:
+          seed: 42
+          fallback_text_field: text
+          skip_invalid_target: true
+          weights: {<task_a>: 0.6, <task_b>: 0.4}
+        # Tags replace the fields with the same names on every row. These two remove the system prompt.
+        tags:
+          system_prompt: ''
+          override_system_prompt: true
+      # Speech with one target and a fixed instruction.
+      - type: lhotse_as_conversation
+        force_finite: false
+        input_cfg: <single_target_speech.yaml>
+        index_pack: <single_target_speech.idxpack>
+        weight: <weight>
+        tags:
+          system_prompt: ''
+          override_system_prompt: true
+          context: Transcribe the audio.
+      # Data already in conversation form, such as multi-speaker transcripts, or text-only chat that keeps the
+      # LLM's text skills.
+      - type: group
+        force_finite: false
+        input_cfg: <conversations.yaml>
+        index_pack: <conversations.idxpack>
+        weight: <weight>
+
+  validation_ds:
+    prompt_format: ${model.prompt_format}
+    audio_locator_tag: ${model.audio_locator_tag}
+    token_equivalent_duration: 0.08
+    audio_token_estimator: *audio_token_estimator
+    sample_rate: 16000
+    batch_size: 4
+    seed: 42
+    shard_seed: 42
+    num_workers: 2
+    indexed: true
+    use_stateful_dataloader: false
+    force_map_dataset: true
+    force_finite: true
+    indexes_root: ${data.train_ds.indexes_root}
+    index_pack_root: ${data.train_ds.index_pack_root}
+    datasets:
+      dev_asr:
+        input_cfg: <dev_asr.yaml>
+        index_pack: <dev_asr.idxpack>
+
+exp_manager:
+  exp_dir: null
+  explicit_log_dir: <log directory, unique per run and per fork>
+  name: <experiment name>
+  create_tensorboard_logger: false
+  create_checkpoint_callback: true
+  use_datetime_version: true
+  # Stop and save a few minutes before the job's wall-time limit, in DD:HH:MM:SS (e.g. 00:03:45:00 for 4 hours).
+  max_time_per_run: ???
+  resume_from_checkpoint: null  # a fork's starting checkpoint; ignored once the log directory holds a -last checkpoint
+  resume_if_exists: true
+  resume_select_latest_last_checkpoint: true  # several -last files after a crash: take the highest step
+  resume_ignore_no_checkpoint: true
+  create_wandb_logger: true
+  wandb_logger_kwargs:
+    name: <experiment name>
+    project: <project>
+    resume: true
+  checkpoint_callback_params:
+    filename: "{step}"
+    monitor: step
+    mode: max
+    every_n_train_steps: 500
+    save_on_train_epoch_end: false
+    save_top_k: -1  # keep every checkpoint; selection happens by decoding
+    save_last: true
+    always_save_nemo: false

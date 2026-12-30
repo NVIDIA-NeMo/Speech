@@ -52,7 +52,9 @@ from nemo.collections.common.data.lhotse.indexed_adapters import (
     IndexedTarSampleReader,
     PackedTarMemberReader,
     PackedTarSampleBundleReader,
+    SkippedIndexedRow,
     _split_json_audio_pair,
+    open_indexed_jsonl,
     wds_v2_index_path,
 )
 from nemo.collections.common.data.lhotse.nemo_adapters import (
@@ -175,10 +177,8 @@ class LhotseTextJsonlAdapter(IteratorNode):
         self._cum_lens: list[int] = []
         self._iter_state = PartitionedIndexedIterator()
         if self.indexed:
-            from lhotse.indexing import IndexedJsonlReader, index_file_path
-
             for p in self.paths:
-                self._readers.append(IndexedJsonlReader(p, index_path=index_file_path(p, self.indexes_root)))
+                self._readers.append(open_indexed_jsonl(p, self.indexes_root))
             cum = 0
             self._cum_lens.append(cum)
             for r in self._readers:
@@ -222,7 +222,7 @@ class LhotseTextJsonlAdapter(IteratorNode):
         shard_idx, local_idx = self._resolve(idx)
         ex = self._data_to_example(self._readers[shard_idx][local_idx])
         if ex is None:
-            raise IndexError(
+            raise SkippedIndexedRow(
                 f"Index {idx} in {self.paths[shard_idx]} has no '{self.text_field}' field; "
                 f"cannot satisfy random-access __getitem__."
             )
@@ -441,10 +441,8 @@ class NeMoSFTJsonlAdapter(IteratorNode):
         self._cum_lens: list[int] = []
         self._iter_state = PartitionedIndexedIterator()
         if self.indexed:
-            from lhotse.indexing import IndexedJsonlReader, index_file_path
-
             for p in self.paths:
-                self._readers.append(IndexedJsonlReader(p, index_path=index_file_path(p, self.indexes_root)))
+                self._readers.append(open_indexed_jsonl(p, self.indexes_root))
             cum = 0
             self._cum_lens.append(cum)
             for r in self._readers:
@@ -789,7 +787,7 @@ class NemotronTextConversationAdapter(IteratorNode):
         self._packed_indexed = True
 
     def _init_indexed(self) -> None:
-        from lhotse.indexing import IndexedJsonlReader, index_file_path
+        from lhotse.indexing import index_file_path
 
         for p in self.paths:
             path = Path(p)
@@ -802,7 +800,7 @@ class NemotronTextConversationAdapter(IteratorNode):
             elif path.suffix == ".tar":
                 self._add_indexed_tar_reader(p, index_file_path(p, self.indexes_root))
             else:
-                self._readers.append(IndexedJsonlReader(p, index_path=index_file_path(p, self.indexes_root)))
+                self._readers.append(open_indexed_jsonl(p, self.indexes_root))
                 self._reader_kinds.append("jsonl")
                 self._source_paths.append(p)
         self._finish_indexed_init()
@@ -815,7 +813,7 @@ class NemotronTextConversationAdapter(IteratorNode):
             self._cum_lens.append(cum)
 
     def _add_indexed_tar_reader(self, tar_path: str, idx_path: Pathlike) -> None:
-        self._readers.append(IndexedTarMemberReader(tar_path, idx_path=idx_path))
+        self._readers.append(IndexedTarMemberReader(tar_path, idx_path=idx_path, auto_create_index=False))
         self._reader_kinds.append("tar")
         self._source_paths.append(tar_path)
 
@@ -1428,17 +1426,19 @@ class NeMoMultimodalConversationJsonlAdapter(IteratorNode):
         return self.indexed
 
     def _init_indexed(self) -> None:
-        from lhotse.indexing import IndexedJsonlReader, index_file_path
+        from lhotse.indexing import index_file_path
 
         if self.slice_length is not None:
             raise ValueError("NeMoMultimodalConversationJsonlAdapter(indexed=True) does not support slice_length.")
         for p in self.manifest_filepath:
-            self._cuts_readers.append(IndexedJsonlReader(p, index_path=index_file_path(p, self.indexes_root)))
+            self._cuts_readers.append(open_indexed_jsonl(p, self.indexes_root))
         if self.tarred_audio_filepaths is not None:
             from nemo.collections.common.data.lhotse.indexed_adapters import IndexedTarMemberReader
 
             for p in self.tarred_audio_filepaths:
-                self._tar_readers.append(IndexedTarMemberReader(p, idx_path=index_file_path(p, self.indexes_root)))
+                self._tar_readers.append(
+                    IndexedTarMemberReader(p, idx_path=index_file_path(p, self.indexes_root), auto_create_index=False)
+                )
         cum = 0
         self._cum_lens.append(cum)
         for r in self._cuts_readers:
@@ -1514,7 +1514,7 @@ class NeMoMultimodalConversationJsonlAdapter(IteratorNode):
             else:
                 convo = self._build_conversation_local(data, manifest_path=self._cuts_readers[shard_idx].path)
         if convo is None:
-            raise IndexError(
+            raise SkippedIndexedRow(
                 f"Conversation at index {idx} (shard {shard_idx}, local {local_idx}) "
                 f"could not be built; cannot satisfy random-access __getitem__."
             )
@@ -1984,14 +1984,14 @@ class NeMoMultimodalConversationShareGPTJsonlAdapter(IteratorNode):
         return self.indexed
 
     def _init_indexed(self, source_spec) -> None:
-        from lhotse.indexing import IndexedJsonlReader, index_file_path
+        from lhotse.indexing import index_file_path
 
         if self.slice_length is not None:
             raise ValueError(
                 "NeMoMultimodalConversationShareGPTJsonlAdapter(indexed=True) does not support slice_length."
             )
         for p in self.manifest_filepath:
-            self._cuts_readers.append(IndexedJsonlReader(p, index_path=index_file_path(p, self.indexes_root)))
+            self._cuts_readers.append(open_indexed_jsonl(p, self.indexes_root))
         if self.tarred_audio_filepaths is not None:
             if self.tar_lookup_mode == "collection":
                 self._collection_tar_readers = [
@@ -2004,7 +2004,11 @@ class NeMoMultimodalConversationShareGPTJsonlAdapter(IteratorNode):
                 ]
             else:
                 for p in self.tarred_audio_filepaths:
-                    self._tar_readers.append(IndexedTarMemberReader(p, idx_path=index_file_path(p, self.indexes_root)))
+                    self._tar_readers.append(
+                        IndexedTarMemberReader(
+                            p, idx_path=index_file_path(p, self.indexes_root), auto_create_index=False
+                        )
+                    )
         cum = 0
         self._cum_lens.append(cum)
         for r in self._cuts_readers:
@@ -2316,7 +2320,7 @@ class NeMoMultimodalConversationShareGPTJsonlAdapter(IteratorNode):
             data = self._cuts_readers[shard_idx][local_idx]
             convo = self._build_one(data, shard_idx, route_row_idx=physical_idx)
         if convo is None:
-            raise IndexError(
+            raise SkippedIndexedRow(
                 f"ShareGPT sample at logical index {logical_idx} (physical index {physical_idx}) is not decodable; "
                 "cannot satisfy random-access __getitem__."
             )
@@ -2648,7 +2652,7 @@ class NeMoMultimodalConversationShareGPTWebdatasetAdapter(IteratorNode):
         sample = self._tar_readers[shard_idx][local_idx]
         convo = self._build_wds_sample(sample, sample_idx=idx)
         if convo is None:
-            raise IndexError(
+            raise SkippedIndexedRow(
                 f"ShareGPT WebDataset sample at index {idx} is not decodable; "
                 "cannot satisfy random-access __getitem__."
             )

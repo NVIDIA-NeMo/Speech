@@ -16,9 +16,11 @@ import os
 import tempfile
 
 import pytest
-import torch
 
 from nemo.collections.tts.models import FastPitchModel, HifiGanModel
+
+
+pytest.importorskip("onnxscript")
 
 
 @pytest.fixture()

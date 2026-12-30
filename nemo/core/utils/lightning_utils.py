@@ -13,9 +13,63 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Helpers for working with PyTorch Lightning's ``training_step``."""
+import inspect
+import types
 from typing import Any, Iterator, Tuple
 
 import lightning.pytorch as pl
+import torch
+from lightning.pytorch import LightningDataModule, LightningModule
+from lightning.pytorch.utilities import CombinedLoader
+from lightning.pytorch.utilities.data import extract_batch_size
+from lightning.pytorch.utilities.exceptions import MisconfigurationException
+from lightning.pytorch.utilities.signature_utils import is_param_in_hook_signature
+
+
+class StatefulTrainStepCallback(pl.Callback):
+    """Resume a stateful train dataloader at the next batch, for any ``LightningModule``.
+
+    ``exp_manager`` adds it. See :func:`use_stateful_train_step`.
+    """
+
+    def on_fit_start(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
+        use_stateful_train_step(pl_module)
+
+
+def use_stateful_train_step(model: pl.LightningModule) -> None:
+    """Turn off Lightning's batch prefetch when the train dataloader is stateful.
+
+    With prefetch, a checkpoint's loader state already includes the next batch, so a resumed run skips it.
+    Lightning doesn't prefetch for ``training_step(dataloader_iter)``, so this replaces the instance's
+    ``training_step`` with such an adapter that calls the model's own ``training_step(batch[, batch_idx])``.
+    It also wraps the instance's ``log`` to fill in ``batch_size``, which Lightning requires in that mode.
+    Call it before Lightning picks its data fetcher: in ``setup('fit')`` or ``on_fit_start``.
+    """
+    installed = '_batch_training_step' in model.__dict__
+    if installed:  # undo the previous call; this fit may use another loader
+        model.training_step = model.__dict__.pop('_batch_training_step')
+        del model.log
+        _attach_log_to_callbacks(model)
+    if not _has_stateful_dataloader(_active_fit_train_dataloaders(model)):
+        return
+    if is_param_in_hook_signature(model.training_step, "dataloader_iter", explicit=True):
+        return
+    if not installed:
+        from nemo.utils import logging
+
+        logging.info(
+            "Stateful train dataloader: turning off batch prefetch so a checkpoint resumes at the next batch."
+        )
+    model._batch_training_step = model.training_step
+    model.training_step = types.MethodType(_training_step_from_dataloader_iter, model)
+    model.log = types.MethodType(_log_with_batch_size, model)
+    # Same check Lightning uses to decide whether to pass ``batch_idx`` to ``training_step``.
+    model._batch_training_step_takes_idx = is_param_in_hook_signature(
+        model._batch_training_step, "batch_idx", min_args=2
+    )
+    model._dataloader_iter_train_batch = None
+    model._dataloader_iter_train_batch_size = None
+    _attach_log_to_callbacks(model)
 
 
 def read_batch(dataloader_iter: Iterator, model: pl.LightningModule) -> Tuple[Any, int]:
@@ -152,3 +206,104 @@ def _force_fire_stateless_timer(trainer: pl.Trainer) -> None:
         if isinstance(cb, StatelessTimer):
             cb._check_time_remaining(trainer)
             return
+
+
+def _training_step_from_dataloader_iter(self: pl.LightningModule, dataloader_iter: Iterator) -> Any:
+    """``training_step(dataloader_iter)`` adapter installed by :func:`use_stateful_train_step`.
+
+    Reads one batch per training batch. Repeated calls for the same batch (e.g. LBFGS closures) reuse it.
+    """
+    counter = self.trainer.fit_loop.epoch_loop.batch_progress.total.ready
+    if self._dataloader_iter_train_batch is None or self._dataloader_iter_train_batch[0] != counter:
+        try:
+            batch, batch_idx = read_batch(dataloader_iter, self)
+        except StopIteration:
+            # The epoch ended. Lightning already counted this step, so record that it has no batch.
+            self._dataloader_iter_train_batch = (counter, None, None)
+            raise
+        self._dataloader_iter_train_batch = (counter, batch, batch_idx)
+        self._dataloader_iter_train_batch_size = None  # inferred lazily by _log_with_batch_size
+    _, batch, batch_idx = self._dataloader_iter_train_batch
+    if self._batch_training_step_takes_idx:
+        return self._batch_training_step(batch, batch_idx)
+    return self._batch_training_step(batch)
+
+
+def _attach_log_to_callbacks(model: pl.LightningModule) -> None:
+    """Give callbacks the model's current ``log``; Lightning hands them ``model.log`` before ``setup``."""
+    for callback in model.trainer.callbacks:
+        callback.log = model.log
+
+
+def _log_with_batch_size(self: pl.LightningModule, *args, **kwargs) -> None:
+    """``LightningModule.log`` that fills in a missing ``batch_size`` during training, installed by
+    :func:`use_stateful_train_step`. Lightning can't infer it for ``training_step(dataloader_iter)``.
+    """
+    trainer = self._trainer
+    if trainer is None or not trainer.training:
+        return type(self).log(self, *args, **kwargs)
+    call = _LIGHTNING_LOG_SIGNATURE.bind(self, *args, **kwargs)
+    call.apply_defaults()
+    if call.arguments['batch_size'] is None:
+        call.arguments['batch_size'] = _inferred_log_batch_size(self, call.arguments)
+    return type(self).log(*call.args, **call.kwargs)
+
+
+def _inferred_log_batch_size(model: pl.LightningModule, log_args: dict) -> int:
+    """``batch_size`` for a training ``self.log`` call, inferred as Lightning does.
+
+    Only an epoch mean needs the size of the current batch; other values get 1. Raises if the batch hasn't been
+    read yet (e.g. in ``on_train_batch_start``).
+    """
+    from lightning.pytorch.trainer.connectors.logger_connector.fx_validator import _FxValidator
+    from torchmetrics import Metric
+
+    if model._current_fx_name is None or isinstance(log_args['value'], Metric):
+        return 1
+    _, on_epoch = _FxValidator.check_logging_and_get_default_levels(
+        model._current_fx_name, on_step=log_args['on_step'], on_epoch=log_args['on_epoch']
+    )
+    reduce_fx = log_args['reduce_fx']
+    is_mean = reduce_fx is torch.mean or (isinstance(reduce_fx, str) and reduce_fx.lower() in ('mean', 'avg'))
+    progress = model.trainer.fit_loop.epoch_loop.batch_progress.total
+    within_batch = progress.ready > progress.completed
+    if not (on_epoch and is_mean and within_batch):
+        return 1
+    if model._dataloader_iter_train_batch is None or model._dataloader_iter_train_batch[0] != progress.ready:
+        raise MisconfigurationException(
+            f"self.log({log_args['name']!r}, ...) in {model._current_fx_name} needs the batch size, "
+            "but the batch isn't read yet. Pass batch_size= explicitly."
+        )
+    if model._dataloader_iter_train_batch[1] is None:  # the epoch ended; no batch to size
+        return 1
+    if model._dataloader_iter_train_batch_size is None:
+        model._dataloader_iter_train_batch_size = extract_batch_size(model._dataloader_iter_train_batch[1])
+    return model._dataloader_iter_train_batch_size
+
+
+_LIGHTNING_LOG_SIGNATURE = inspect.signature(LightningModule.log)
+
+
+def _active_fit_train_dataloaders(model: pl.LightningModule) -> Any:
+    """The train dataloader(s) of the current ``trainer.fit``: the model's own, the datamodule's, or
+    ``train_dataloaders=``."""
+    source = getattr(model.trainer.fit_loop, '_data_source', None)
+    instance = getattr(source, 'instance', None)
+    if instance is None or instance is model:
+        return model.train_dataloader()
+    if isinstance(instance, LightningDataModule):
+        # Lightning calls this hook again when it sets up the fit loop; only the loader's type is inspected here.
+        return instance.train_dataloader()
+    return instance
+
+
+def _has_stateful_dataloader(dataloaders: Any) -> bool:
+    """Whether any of ``dataloaders`` has ``state_dict`` and ``load_state_dict``, as Lightning checks."""
+    if dataloaders is None:
+        return False
+    if not isinstance(dataloaders, CombinedLoader):
+        dataloaders = CombinedLoader(dataloaders)
+    return any(
+        callable(getattr(dl, 'state_dict', None)) and callable(getattr(dl, 'load_state_dict', None))
+        for dl in dataloaders.flattened
+    )

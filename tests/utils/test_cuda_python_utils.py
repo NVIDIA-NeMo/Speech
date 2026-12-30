@@ -13,124 +13,88 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import ctypes
 import enum
-import importlib
-import sys
-from types import ModuleType
+import inspect
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from nemo.core.utils import cuda_python_utils
 
 
 class _DummyNvrtcResult(enum.IntEnum):
-    """Subset of cuda-python nvrtc result enum used by the helper."""
-
     NVRTC_SUCCESS = 0
 
 
 class _DummyCudaResult(enum.IntEnum):
-    """Subset of cuda-python driver error enum used by the helper."""
-
     CUDA_SUCCESS = 0
+    CUDA_ERROR_INVALID_PTX = 218
+    CUDA_ERROR_UNSUPPORTED_PTX_VERSION = 222
 
 
-class _DummyCudartResult(enum.IntEnum):
-    """Subset of cuda-python cudart error enum used by the helper."""
+@pytest.mark.unit
+@pytest.mark.parametrize("ptx_result", list(_DummyCudaResult), ids=lambda result: result.name)
+def test_run_nvrtc(monkeypatch, ptx_result):
+    """Only a PTX version mismatch should retry with a binary for the current device."""
+    success = _DummyNvrtcResult.NVRTC_SUCCESS
+    compile_program = Mock(return_value=(success,))
+    get_log = Mock(side_effect=_write_buffer(b"\0"))
+    nvrtc = SimpleNamespace(
+        nvrtcResult=_DummyNvrtcResult,
+        nvrtcCreateProgram=Mock(return_value=(success, "prog")),
+        nvrtcCompileProgram=compile_program,
+        nvrtcGetProgramLogSize=Mock(return_value=(success, 1)),
+        nvrtcGetProgramLog=get_log,
+        nvrtcGetPTXSize=Mock(return_value=(success, 4)),
+        nvrtcGetPTX=_write_buffer(b"ptx\0"),
+        nvrtcGetCUBINSize=Mock(return_value=(success, 4)),
+        nvrtcGetCUBIN=_write_buffer(b"c\0ub"),
+        nvrtcDestroyProgram=Mock(return_value=(success,)),
+    )
+    images = []
 
-    cudaSuccess = 0
-
-
-def test_run_nvrtc_uses_mutable_output_buffers(monkeypatch):
-    import nemo.core.utils as core_utils
-    import nemo.core.utils.optional_libs as optional_libs
-
-    module_name = "nemo.core.utils.cuda_python_utils"
-    original_cuda_python_utils = sys.modules.get(module_name)
-    missing = object()
-    original_package_attr = getattr(core_utils, "cuda_python_utils", missing)
-    get_program_log_calls = {"called": False}
-    get_ptx_calls = {"called": False}
-
-    def fake_nvrtc_create_program(*_args):
-        return _DummyNvrtcResult.NVRTC_SUCCESS, "prog"
-
-    def fake_nvrtc_compile_program(*_args):
-        return (_DummyNvrtcResult.NVRTC_SUCCESS,)
-
-    def fake_nvrtc_get_program_log_size(*_args):
-        return _DummyNvrtcResult.NVRTC_SUCCESS, 1
-
-    def fake_nvrtc_get_program_log(*_args):
-        _, buf = _args
-        get_program_log_calls["called"] = True
-        assert isinstance(buf, (bytearray, memoryview))
-        if len(buf) > 0:
-            buf[0] = 42
-        return (_DummyNvrtcResult.NVRTC_SUCCESS,)
-
-    def fake_nvrtc_get_ptx_size(*_args):
-        return _DummyNvrtcResult.NVRTC_SUCCESS, 4
-
-    def fake_nvrtc_get_ptx(*_args):
-        _, buf = _args
-        get_ptx_calls["called"] = True
-        assert isinstance(buf, (bytearray, memoryview))
-        buf[:] = b"ptx\0"
-        return (_DummyNvrtcResult.NVRTC_SUCCESS,)
-
-    def fake_cuda_module_load_data(*_args):
+    def load_module(ptr):
+        image = ctypes.string_at(ptr, 4)
+        images.append(image)
+        if image == b"ptx\0":
+            return ptx_result, "module"
+        assert image == b"c\0ub"
         return _DummyCudaResult.CUDA_SUCCESS, "module"
 
-    def fake_cuda_module_get_function(*_args):
-        return _DummyCudaResult.CUDA_SUCCESS, "kernel"
+    driver = SimpleNamespace(
+        CUresult=_DummyCudaResult,
+        cuModuleLoadData=load_module,
+        cuModuleGetFunction=Mock(return_value=(_DummyCudaResult.CUDA_SUCCESS, "kernel")),
+    )
+    monkeypatch.setattr(cuda_python_utils, "nvrtc", nvrtc, raising=False)
+    monkeypatch.setattr(cuda_python_utils, "cuda", driver, raising=False)
+    monkeypatch.setattr(cuda_python_utils.torch.cuda, "get_device_capability", lambda: (10, 3))
+    # Exercise the loader on CPU builds where the optional cuda-python guard raises on entry.
+    monkeypatch.setattr(cuda_python_utils, "assert_drv", inspect.unwrap(cuda_python_utils.assert_drv))
+    run_nvrtc = inspect.unwrap(cuda_python_utils.run_nvrtc)
 
-    fake_nvrtc = ModuleType("cuda.bindings.nvrtc")
-    fake_nvrtc.nvrtcResult = _DummyNvrtcResult
-    fake_nvrtc.nvrtcCreateProgram = fake_nvrtc_create_program
-    fake_nvrtc.nvrtcCompileProgram = fake_nvrtc_compile_program
-    fake_nvrtc.nvrtcGetProgramLogSize = fake_nvrtc_get_program_log_size
-    fake_nvrtc.nvrtcGetProgramLog = fake_nvrtc_get_program_log
-    fake_nvrtc.nvrtcGetPTXSize = fake_nvrtc_get_ptx_size
-    fake_nvrtc.nvrtcGetPTX = fake_nvrtc_get_ptx
+    if ptx_result == _DummyCudaResult.CUDA_ERROR_INVALID_PTX:
+        with pytest.raises(cuda_python_utils.NeMoCUDAPythonException):
+            run_nvrtc("kernel", b"kernel_name", b"kernel")
+    else:
+        assert run_nvrtc("kernel", b"kernel_name", b"kernel") == "kernel"
 
-    fake_driver = ModuleType("cuda.bindings.driver")
-    fake_driver.CUresult = _DummyCudaResult
-    fake_driver.cuModuleLoadData = fake_cuda_module_load_data
-    fake_driver.cuModuleGetFunction = fake_cuda_module_get_function
+    assert get_log.called
+    nvrtc.nvrtcDestroyProgram.assert_called_once_with("prog")
+    if ptx_result == _DummyCudaResult.CUDA_ERROR_UNSUPPORTED_PTX_VERSION:
+        assert images == [b"ptx\0", b"c\0ub"]
+        assert compile_program.call_args.args[2] == [b"--gpu-architecture=sm_103"]
+    else:
+        assert images == [b"ptx\0"]
 
-    fake_runtime = ModuleType("cuda.bindings.runtime")
-    fake_runtime.cudaError_t = _DummyCudartResult
 
-    fake_bindings = ModuleType("cuda.bindings")
-    fake_bindings.__version__ = "12.6.0"
-    fake_bindings.driver = fake_driver
-    fake_bindings.runtime = fake_runtime
-    fake_bindings.nvrtc = fake_nvrtc
+def _write_buffer(data):
+    def write(_prog, buf):
+        assert isinstance(buf, (bytearray, memoryview))
+        assert len(buf) == len(data)
+        buf[:] = data
+        return (_DummyNvrtcResult.NVRTC_SUCCESS,)
 
-    fake_cuda = ModuleType("cuda")
-    fake_cuda.bindings = fake_bindings
-
-    try:
-        with monkeypatch.context() as patch:
-            patch.setitem(sys.modules, "cuda", fake_cuda)
-            patch.setitem(sys.modules, "cuda.bindings", fake_bindings)
-            patch.setitem(sys.modules, "cuda.bindings.driver", fake_driver)
-            patch.setitem(sys.modules, "cuda.bindings.runtime", fake_runtime)
-            patch.setitem(sys.modules, "cuda.bindings.nvrtc", fake_nvrtc)
-            patch.setattr(optional_libs, "CUDA_PYTHON_AVAILABLE", True)
-            patch.setattr(optional_libs, "cuda_python_required", lambda func: func)
-            patch.delitem(sys.modules, module_name, raising=False)
-
-            cuda_python_utils = importlib.import_module(module_name)
-            kernel = cuda_python_utils.run_nvrtc("kernel", b"kernel_name", b"kernel")
-    finally:
-        if original_cuda_python_utils is None:
-            sys.modules.pop(module_name, None)
-        else:
-            sys.modules[module_name] = original_cuda_python_utils
-        if original_package_attr is missing:
-            if hasattr(core_utils, "cuda_python_utils"):
-                delattr(core_utils, "cuda_python_utils")
-        else:
-            core_utils.cuda_python_utils = original_package_attr
-
-    assert kernel == "kernel"
-    assert get_program_log_calls["called"] is True
-    assert get_ptx_calls["called"] is True
+    return write

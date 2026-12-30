@@ -1,0 +1,9 @@
+# Runtime dependencies used by EasyMagpie or the speech-serving endpoint.
+numpy>=1.26
+PyYAML>=6.0
+safetensors>=0.8.0
+soundfile>=0.13.1
+tokenizers
+transformers==5.16.1
+vllm==0.32.0  # vLLM and vLLM-Omni must use the same major/minor version.
+vllm-omni==0.32.0  # vLLM and vLLM-Omni must use the same major/minor version.

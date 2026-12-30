@@ -219,7 +219,15 @@ class NeMoSpeechLMForConditionalGeneration(
             # Graphs are captured at the first encoder call, after this.
             self._encoder_graphs.ctc_timestamp_inputs = active_aligner() is not None
 
-        self.make_empty_intermediate_tensors = self.language_model.make_empty_intermediate_tensors
+        make_empty = getattr(self.language_model, "make_empty_intermediate_tensors", None)
+        if make_empty is None:
+            # Backbones without pipeline parallelism (e.g. vLLM's Dory); vLLM builds them only for PP > 1.
+            def make_empty(*args, **kwargs):
+                raise NotImplementedError(
+                    f"{type(self.language_model).__name__} does not support pipeline parallelism."
+                )
+
+        self.make_empty_intermediate_tensors = make_empty
 
     def _maybe_enable_ctc_timestamps(self, ctc_config: Any, vllm_config: VllmConfig) -> None:
         """Arm CTC timestamp capture when the checkpoint names a CTC adapter or bundles the head.
@@ -249,12 +257,17 @@ class NeMoSpeechLMForConditionalGeneration(
             return
         encoder = self.perception.encoder
         speaker_prior_weight = read_speaker_prior_weight(ctc_config)
+        if speaker_prior_weight is not None:
+            encoder.ctc_timestamp_alignment = {
+                **(getattr(encoder, 'ctc_timestamp_alignment', None) or {}),
+                'speaker_logprob_weight': speaker_prior_weight,
+            }
         encoder.ctc_timestamp_model_path = adapter_path
         device = next(encoder.parameters()).device
         # Load now rather than on the first timestamped request, so a bad artifact
         # path fails at startup instead of mid-serve.
-        aligner = get_ctc_timestamp_aligner(encoder, adapter_path, device)
-        aligner.speaker_logprob_weight = speaker_prior_weight
+        checkpoint_config = ctc_config if isinstance(ctc_config, dict) else vars(ctc_config)
+        aligner = get_ctc_timestamp_aligner(encoder, adapter_path, device, checkpoint_config=checkpoint_config)
 
         register_aligner(aligner, tokenizer_special_tokens(vllm_config.model_config))
         install_encoder_cache_binding(getattr(vllm_config, "use_v2_model_runner", False))
@@ -570,3 +583,15 @@ class NeMoSpeechLMForConditionalGeneration(
     @classmethod
     def get_mamba_state_copy_func(cls) -> Any:
         return HybridBackend.get_mamba_state_copy_func()
+
+
+class NeMoSpeechLMNonHybridForConditionalGeneration(NeMoSpeechLMForConditionalGeneration):
+    """NeMo SpeechLM for non-hybrid backbones that keep their own ``layer_types`` (e.g. Dory's sliding / full
+    attention and MLP-only blocks).
+
+    The shared class declares ``IsHybrid`` for NemotronH, and such ``layer_types`` would make vLLM treat the model as
+    hybrid, so this subclass opts out at the class level instead of rewriting ``layer_types``.
+    """
+
+    is_hybrid = False
+    supports_mamba_prefix_caching = False

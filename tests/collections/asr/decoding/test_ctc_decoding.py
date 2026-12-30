@@ -31,6 +31,7 @@ from nemo.collections.asr.parts.submodules.ctc_decoding import (
     CTCDecoding,
     CTCDecodingConfig,
 )
+from nemo.collections.asr.parts.submodules.ctc_greedy_decoding import GreedyCTCInfer
 from nemo.collections.asr.parts.submodules.ngram_lm.ngram_lm_batched import NGramGPULanguageModel
 from nemo.collections.asr.parts.utils.asr_confidence_utils import ConfidenceConfig
 from nemo.collections.asr.parts.utils.rnnt_utils import Hypothesis
@@ -120,6 +121,7 @@ class TestCTCDecoding:
     @pytest.mark.parametrize('alignments', [False, True])
     @pytest.mark.parametrize('timestamps', [False, True])
     def test_char_decoding_greedy_forward_hypotheses(self, alignments, timestamps):
+        torch.manual_seed(0)
         cfg = CTCDecodingConfig(strategy='greedy', preserve_alignments=alignments, compute_timestamps=timestamps)
         vocab = char_vocabulary()
         decoding = CTCDecoding(decoding_cfg=cfg, vocabulary=vocab)
@@ -149,6 +151,20 @@ class TestCTCDecoding:
                 # timestamps check
                 if timestamps:
                     BaseTimestampsTest.check_char_timestamps(hyp, decoding)
+
+    @pytest.mark.unit
+    def test_char_timestamps_keep_spaced_punctuation_in_previous_word(self):
+        vocab = char_vocabulary()
+        decoding = CTCDecoding(CTCDecodingConfig(strategy='greedy', compute_timestamps=True), vocabulary=vocab)
+        # A blank frame between two spaces keeps both; decoding then strips one space before the period.
+        blank = len(vocab)
+        ids = torch.tensor([vocab.index(char) for char in 'b.e '] + [blank] + [vocab.index(char) for char in ' .'])
+        logits = torch.nn.functional.one_hot(ids, len(vocab) + 1).float().unsqueeze(0)
+
+        hyp = decoding.ctc_decoder_predictions_tensor(logits, torch.tensor([len(ids)]), return_hypotheses=True)[0]
+
+        assert [word['word'] for word in hyp.timestamp['word']] == ['b.e .']
+        BaseTimestampsTest.check_char_timestamps(hyp, decoding)
 
     @pytest.mark.unit
     def test_subword_decoding_greedy_forward(self, tmp_tokenizer):
@@ -214,10 +230,13 @@ class TestCTCDecoding:
             torch.device("cpu"),
             pytest.param(
                 torch.device("cuda"),
-                marks=pytest.mark.skipif(
-                    not torch.cuda.is_available(),
-                    reason='CUDA required for test.',
-                ),
+                marks=[
+                    pytest.mark.gpu,
+                    pytest.mark.skipif(
+                        not torch.cuda.is_available(),
+                        reason='CUDA required for test.',
+                    ),
+                ],
             ),
         ],
     )
@@ -227,10 +246,13 @@ class TestCTCDecoding:
             torch.device("cpu"),
             pytest.param(
                 torch.device("cuda"),
-                marks=pytest.mark.skipif(
-                    not torch.cuda.is_available(),
-                    reason='CUDA required for test.',
-                ),
+                marks=[
+                    pytest.mark.gpu,
+                    pytest.mark.skipif(
+                        not torch.cuda.is_available(),
+                        reason='CUDA required for test.',
+                    ),
+                ],
             ),
         ],
     )
@@ -296,10 +318,13 @@ class TestCTCDecoding:
             torch.device("cpu"),
             pytest.param(
                 torch.device("cuda"),
-                marks=pytest.mark.skipif(
-                    not torch.cuda.is_available(),
-                    reason='CUDA required for test.',
-                ),
+                marks=[
+                    pytest.mark.gpu,
+                    pytest.mark.skipif(
+                        not torch.cuda.is_available(),
+                        reason='CUDA required for test.',
+                    ),
+                ],
             ),
         ],
     )
@@ -309,10 +334,13 @@ class TestCTCDecoding:
             torch.device("cpu"),
             pytest.param(
                 torch.device("cuda"),
-                marks=pytest.mark.skipif(
-                    not torch.cuda.is_available(),
-                    reason='CUDA required for test.',
-                ),
+                marks=[
+                    pytest.mark.gpu,
+                    pytest.mark.skipif(
+                        not torch.cuda.is_available(),
+                        reason='CUDA required for test.',
+                    ),
+                ],
             ),
         ],
     )
@@ -351,6 +379,29 @@ class TestCTCDecoding:
                 if timestamps:
                     assert hyp.timestamp == batched_hyp.timestamp
 
+    @pytest.mark.unit
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required for test.')
+    @pytest.mark.parametrize('lengths_on_cpu', [True, False])
+    @pytest.mark.parametrize('input_is_labels', [True, False])
+    @pytest.mark.gpu
+    def test_greedy_decoding_waits_for_device_to_host_copy(self, input_is_labels: bool, lengths_on_cpu: bool):
+        blank_id = 128
+        generator = torch.Generator(device='cuda').manual_seed(2 * input_is_labels + lengths_on_cpu)
+        labels = torch.randint(blank_id + 1, size=(4, 20), device='cuda', generator=generator)
+        if input_is_labels:
+            decoder_output = labels
+        else:
+            decoder_output = torch.nn.functional.one_hot(labels, blank_id + 1).float().log()
+        lengths = torch.full((4,), 20) if lengths_on_cpu else None
+        expected = labels.tolist()
+
+        # Keep the stream busy so that a copy nobody waits for lands after the decoder reads its result.
+        torch.cuda._sleep(1_000_000_000)
+        with torch.inference_mode():
+            (hyps,) = GreedyCTCInfer(blank_id=blank_id)(decoder_output=decoder_output, decoder_lengths=lengths)
+
+        assert [torch.as_tensor(hyp.y_sequence).tolist() for hyp in hyps] == expected
+
 
 class TestCTCTimestamps(BaseTimestampsTest):
     """CTC-specific timestamp tests that inherit from BaseTimestampsTest"""
@@ -385,6 +436,7 @@ class TestCTCTimestamps(BaseTimestampsTest):
         super().test_word_offsets_subword_wpe_other_delimiter()
 
 
+@pytest.mark.gpu
 class TestCTCGreedyDecodingWithNGPU_LM:
     @pytest.mark.with_downloads
     @pytest.mark.unit
@@ -421,6 +473,7 @@ class TestCTCGreedyDecodingWithNGPU_LM:
         model.change_decoding_strategy(decoding_config)
 
 
+@pytest.mark.gpu
 class TestCTCGreedyDecodingCudaGrpahs:
     """
     Tests CudaGraphs implementations from CTC models greedy decoding

@@ -193,6 +193,15 @@ def test_config_inject_validator_modes_override_explicit_nested_false():
 
 
 @pytest.mark.unit
+def test_groundtruth_preserves_finite_sampling():
+    cfg = OmegaConf.create(dict(num_workers=2, sampling_mode="finite_epochs", use_stateful_dataloader=True))
+    config_inject.inject_groundtruth_flags(cfg)
+    assert cfg.num_workers == 0
+    assert cfg.use_stateful_dataloader
+    assert not cfg.get("force_map_dataset")
+
+
+@pytest.mark.unit
 def test_groundtruth_overrides_iterable_recipe_with_map_loader():
     cfg = OmegaConf.create(
         {
@@ -261,7 +270,7 @@ def test_missing_manifest_policy_overrides_external_input_cfg_yaml(tmp_path, mon
     config_inject.inject_missing_manifest_policy(cfg, skip_missing_manifest_entries=False)
     observed = []
 
-    def capture_group(item, propagate_attrs):
+    def capture_group(item, propagate_attrs, *, repeat_singleton=False, enforce_finite=False):
         observed.append((item, propagate_attrs.copy()))
         return object(), False
 
@@ -298,7 +307,7 @@ def test_audio_loading_policy_overrides_external_input_cfg_yaml(tmp_path, monkey
     )
     observed = []
 
-    def capture_group(item, propagate_attrs):
+    def capture_group(item, propagate_attrs, *, repeat_singleton=False, enforce_finite=False):
         observed.append((item, propagate_attrs.copy()))
         return object(), False
 
@@ -419,6 +428,50 @@ def test_pre_validation_constant_time_leaves_fail_for_map_style_too():
 
 
 @pytest.mark.unit
+def test_pre_validation_unset_indexed_with_stateful_counts_as_indexed():
+    # The dataloader resolves an unset 'indexed' to True when use_stateful_dataloader is on.
+    cfg = _base_cfg()
+    del cfg["indexed"]
+    cfg["input_cfg"][0]["input_cfg"][0]["slice_length"] = 50
+    checks = {c.check_id: c.status for c in pv.run_pre_validation(cfg).checks}
+    assert checks["constant-time-leaves"] == pv.PASS
+    assert checks["indexed-implies-root"] == pv.PASS
+    assert checks["slice-length-vs-indexed"] == pv.FAIL
+
+
+@pytest.mark.unit
+def test_pre_validation_carries_inherited_indexed_into_leaves():
+    # A group's 'indexed: false' reaches children whose own value is absent or null (as the dataloader propagates
+    # it), even though the stateful default makes the unset root 'true'.
+    cfg = _base_cfg()
+    del cfg["indexed"]
+    group = cfg["input_cfg"][0]
+    group["indexed"] = False
+    group["input_cfg"][1]["indexed"] = None
+    checks = {c.check_id: c for c in pv.run_pre_validation(cfg).checks}
+    assert checks["constant-time-leaves"].status == pv.FAIL
+    assert len(checks["constant-time-leaves"].extra["streaming"]) == 2
+
+    # Streaming leaves aren't subject to indexed-only incompatibilities.
+    group["input_cfg"][0]["slice_length"] = 50
+    group["input_cfg"][1]["cut_map_fns"] = ["some.module:fn"]
+    checks = {c.check_id: c.status for c in pv.run_pre_validation(cfg).checks}
+    assert checks["slice-length-vs-indexed"] != pv.FAIL
+    assert checks["cut-map-fns-vs-indexed"] != pv.FAIL
+
+    # Children explicitly selecting True beneath a false group are indexed; inherited stateful indexing passes.
+    for leaf in group["input_cfg"]:
+        leaf["indexed"] = True
+        leaf.pop("slice_length", None)
+        leaf.pop("cut_map_fns", None)
+    assert {c.check_id: c.status for c in pv.run_pre_validation(cfg).checks}["constant-time-leaves"] == pv.PASS
+    del group["indexed"]
+    for leaf in group["input_cfg"]:
+        del leaf["indexed"]
+    assert {c.check_id: c.status for c in pv.run_pre_validation(cfg).checks}["constant-time-leaves"] == pv.PASS
+
+
+@pytest.mark.unit
 def test_pre_validation_slice_length_with_indexed_fail():
     cfg = _base_cfg()
     cfg["input_cfg"][0]["input_cfg"][0]["slice_length"] = 50
@@ -476,6 +529,26 @@ def _row(rank, step, cut_ids, *, worker_id=0):
         "t_total_ms": 1.0,
         "t_first_batch_ms": None,
     }
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("other", "statuses"),
+    [
+        (["a"], [cons.PASS, cons.PASS, cons.PASS]),
+        (["a", "a"], [cons.FAIL, cons.PASS, cons.PASS]),
+        ([], [cons.PASS, cons.FAIL, cons.PASS]),
+        (None, [cons.PASS, cons.FAIL, cons.FAIL]),
+    ],
+)
+def test_consolidate_finite_visits_and_rank_steps(tmp_path, other, statuses):
+    base = tmp_path / "baseline" / "run0"
+    _write_jsonl(base / "rank_000.jsonl", [dict(_row(0, 0, ["a"]), finite_epoch=True)])
+    if other is not None:
+        _write_jsonl(base / "rank_001.jsonl", [dict(_row(1, 0, other), finite_epoch=True)])
+    _write_jsonl(tmp_path / "groundtruth" / "cuts.jsonl", [{"cut_ids": ["a", "a"]}])
+    report = cons.consolidate(tmp_path, checkpoint_at=0, num_determinism_runs=1)
+    assert [q.status for q in report.questions[:3]] == statuses
 
 
 @pytest.mark.unit

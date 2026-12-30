@@ -35,18 +35,27 @@
 # This file contains code artifacts adapted from https://github.com/ryanleary/patter
 import math
 import random
+from collections.abc import Mapping
+from typing import Optional
 
 import librosa
 import numpy as np
 import torch
 import torch.nn as nn
 
-from nemo.collections.asr.parts.packed_sequence import PackedEncoderActivations, _new_packed_encoder_activations
+from nemo.collections.asr.parts.packed_sequence import (
+    PackedCapacity,
+    PackedEncoderActivations,
+    _new_packed_encoder_activations,
+    utterance_of_rows,
+)
 from nemo.collections.asr.parts.preprocessing.perturb import AudioAugmentor
 from nemo.collections.asr.parts.preprocessing.segment import AudioSegment
+from nemo.collections.common.parts.utils import build_module
 from nemo.utils import logging
 
 CONSTANT = 1e-5
+ZERO_LEVEL_SPEC_DB_VAL = -16.635  # Log-mel spectrogram value for zero signal.
 
 
 def normalize_batch(x, seq_len, normalize_type):
@@ -165,7 +174,6 @@ def splice_frames(x, frame_splicing):
     return torch.cat(seq, dim=1)
 
 
-@torch.jit.script_if_tracing
 def make_seq_mask_like(
     lengths: torch.Tensor, like: torch.Tensor, time_dim: int = -1, valid_ones: bool = True
 ) -> torch.Tensor:
@@ -296,6 +304,10 @@ class FilterbankFeatures(nn.Module):
         nb_augmentation_prob=0.0,
         nb_max_freq=4000,
         mel_norm="slaney",
+        mel_scale: str = "slaney",
+        periodic_window: bool = False,
+        snip_edges: bool = False,
+        log_base: Optional[float] = None,
         stft_exact_pad=False,  # Deprecated arguments; kept for config compatibility
         stft_conv=False,  # Deprecated arguments; kept for config compatibility
     ):
@@ -306,6 +318,8 @@ class FilterbankFeatures(nn.Module):
                 "for FilterbankFeatures and AudioToMelSpectrogramPreprocessor. Please set exact_pad to True "
                 "as needed."
             )
+        if exact_pad and snip_edges:
+            raise ValueError(f"{self} received both exact_pad and snip_edges; they are different framings.")
         if exact_pad and n_window_stride % 2 == 1:
             raise NotImplementedError(
                 f"{self} received exact_pad == True, but hop_size was odd. If audio_length % hop_size == 0. Then the "
@@ -331,6 +345,7 @@ class FilterbankFeatures(nn.Module):
         self.n_fft = n_fft or 2 ** math.ceil(math.log2(self.win_length))
         self.stft_pad_amount = (self.n_fft - self.hop_length) // 2 if exact_pad else None
         self.exact_pad = exact_pad
+        self.snip_edges = snip_edges
         self.sample_rate = sample_rate
 
         if exact_pad:
@@ -343,7 +358,7 @@ class FilterbankFeatures(nn.Module):
             'none': None,
         }
         window_fn = torch_windows.get(window, None)
-        window_tensor = window_fn(self.win_length, periodic=False) if window_fn else None
+        window_tensor = window_fn(self.win_length, periodic=periodic_window) if window_fn else None
         self.register_buffer("window", window_tensor)
 
         self.normalize = normalize
@@ -355,9 +370,17 @@ class FilterbankFeatures(nn.Module):
         self.pad_to = pad_to
         highfreq = highfreq or sample_rate / 2
 
+        if mel_scale not in ("slaney", "htk"):
+            raise ValueError(f"{self} received mel_scale={mel_scale!r}; it must be 'slaney' or 'htk'.")
         filterbanks = torch.tensor(
             librosa.filters.mel(
-                sr=sample_rate, n_fft=self.n_fft, n_mels=nfilt, fmin=lowfreq, fmax=highfreq, norm=mel_norm
+                sr=sample_rate,
+                n_fft=self.n_fft,
+                n_mels=nfilt,
+                fmin=lowfreq,
+                fmax=highfreq,
+                htk=mel_scale == "htk",
+                norm=mel_norm,
             ),
             dtype=torch.float,
         ).unsqueeze(0)
@@ -377,6 +400,32 @@ class FilterbankFeatures(nn.Module):
                 f"{self} received {log_zero_guard_type} for the "
                 f"log_zero_guard_type parameter. It must be either 'add' or "
                 f"'clamp'."
+            )
+
+        if log_base is not None and (log_base <= 0 or log_base == 1):
+            raise ValueError(f"{self} received log_base={log_base!r}; it must be a positive number other than 1.")
+        self.log_base = log_base
+        self.norm = None
+        if callable(normalize) or (isinstance(normalize, Mapping) and "_target_" in normalize):
+            self.norm = build_module(normalize, num_features=nfilt * frame_splicing)
+            if not use_grads and any(parameter.requires_grad for parameter in self.norm.parameters()):
+                raise ValueError(
+                    f"{self} received normalize={normalize!r}, a block with trainable parameters, "
+                    "but computes its features without gradients (use_grads=False), so they could never train; "
+                    "configure the block without trainable parameters (MaskedBatchNorm1d: affine=False), "
+                    "or set use_grads=True."
+                )
+        elif isinstance(normalize, Mapping):
+            if "fixed_mean" not in normalize or "fixed_std" not in normalize:
+                raise ValueError(
+                    f"{self} received normalize={normalize!r}; "
+                    "a mapping needs fixed_mean and fixed_std, or _target_ for a normalization block."
+                )
+        elif normalize not in (None, False, "", "NA", "None", "per_feature", "all_features"):
+            raise ValueError(
+                f"{self} received normalize={normalize!r}; it must be 'per_feature', 'all_features', "
+                "a mapping with fixed_mean and fixed_std, a normalization block, or None, 'NA' or 'None' for no "
+                "normalization."
             )
 
         self.use_grads = use_grads
@@ -406,7 +455,7 @@ class FilterbankFeatures(nn.Module):
 
     def stft(self, x, *, center=None):
         if center is None:
-            center = not self.exact_pad
+            center = not (self.exact_pad or self.snip_edges)
         return torch.stft(
             x,
             n_fft=self.n_fft,
@@ -434,16 +483,51 @@ class FilterbankFeatures(nn.Module):
             return self.log_zero_guard_value
 
     def get_seq_len(self, seq_len):
+        frames = self._num_frames(seq_len)
+        if not isinstance(frames, torch.Tensor):
+            # only a plain number: torch.as_tensor would move a tensor to the default device of a device context
+            frames = torch.tensor(frames)
+        return frames.to(dtype=torch.long)
+
+    def _num_frames(self, samples: torch.Tensor | int) -> torch.Tensor | int:
+        """Frames of ``samples`` samples, for a tensor or an int."""
+        if self.snip_edges:
+            # Frames that lie entirely inside the signal, all of them valid;
+            # the padded framings below report one frame fewer than their STFT produces.
+            frames = (samples - self.win_length) // self.hop_length + 1
+            return torch.clamp(frames, min=0) if isinstance(frames, torch.Tensor) else max(frames, 0)
         # Assuming that center is True is stft_pad_amount = 0
         pad_amount = self.stft_pad_amount * 2 if self.stft_pad_amount is not None else self.n_fft // 2 * 2
-        seq_len = torch.floor_divide((seq_len + pad_amount - self.n_fft), self.hop_length)
-        return seq_len.to(dtype=torch.long)
+        return (samples + pad_amount - self.n_fft) // self.hop_length
+
+    def _signal_padding(self) -> tuple[int, int]:
+        """Zeros before and after the signal that give ``torch.stft(center=False)`` the configured framing."""
+        if self.snip_edges:
+            # torch centers a window shorter than n_fft inside the frame;
+            # this offset puts the first frame's window on the first samples of the signal.
+            left = (self.n_fft - self.win_length) // 2
+            return left, self.n_fft - self.win_length - left
+        if self.stft_pad_amount is not None:
+            return self.stft_pad_amount, self.stft_pad_amount
+        return self.n_fft // 2, self.n_fft // 2
 
     @property
     def filter_banks(self):
         return self.fb
 
-    def forward_packed(self, x, seq_len, cu_seqlens, linear_spec=False) -> PackedEncoderActivations:
+    def packed_frame_capacity(self, capacity: PackedCapacity) -> tuple[int, int]:
+        """Rows of the packed feature buffer and the frame bound per utterance for a waveform capacity.
+
+        The framing ``f`` is subadditive up to one frame per utterance (``f(a) + f(b) <= f(a + b) + f(0) + 1``),
+        so the frames of any batch within the capacity fit ``f(samples) + num_utterances * (f(0) + 1)`` rows.
+        """
+        # host arithmetic: a trace of the step cannot read a number out of a tensor
+        total = self._num_frames(capacity.samples) + capacity.num_utterances * (self._num_frames(0) + 1)
+        return total, self._num_frames(capacity.max_samples)
+
+    def forward_packed(
+        self, x, seq_len, cu_seqlens, linear_spec=False, *, capacity: PackedCapacity | None = None
+    ) -> PackedEncoderActivations:
         """Compute features from concatenated waveforms with one vectorized STFT.
 
         Each utterance is placed in a hop-aligned block with the same zero guard
@@ -453,39 +537,76 @@ class FilterbankFeatures(nn.Module):
 
         ``pad_to`` is intentionally ignored: it is a dense-layout optimization and
         packed output contains exactly ``sum(output_lengths)`` frames.
+
+        With ``capacity`` (capacity mode) ``x`` is a buffer of ``capacity.samples`` rows whose first
+        ``cu_seqlens[-1]`` samples are the batch, the output is a bounded ``PackedEncoderActivations``
+        of :meth:`packed_frame_capacity` rows, and nothing is read on the host, so the call can run
+        under CUDA-graph capture.
         """
-        seq_len, cu_seqlens, host_seq_len = _validate_packed_waveforms(x, seq_len, cu_seqlens)
-        feature_lengths = torch.where(seq_len == 0, 0, self.get_seq_len(seq_len))
-        host_feature_lengths = torch.where(host_seq_len == 0, 0, self.get_seq_len(host_seq_len))
-        padded_length = _dense_feature_width(host_feature_lengths, self.pad_to, self.max_length)
-        max_seqlen = int(host_feature_lengths.max()) if host_feature_lengths.numel() else 0
-        total_frames = int(host_feature_lengths.sum())
-        if bool((host_feature_lengths < 0).any()):
-            raise ValueError(
-                "Packed waveform lengths are too short for this STFT configuration; "
-                f"computed feature lengths {host_feature_lengths.tolist()}."
+        if capacity is None:
+            seq_len, cu_seqlens, host_seq_len = _validate_packed_waveforms(x, seq_len, cu_seqlens)
+            feature_lengths = torch.where(seq_len == 0, 0, self.get_seq_len(seq_len))
+            host_feature_lengths = torch.where(host_seq_len == 0, 0, self.get_seq_len(host_seq_len))
+            padded_length = _dense_feature_width(
+                host_feature_lengths, self.pad_to, self.max_length, extra_frame=not self.snip_edges
             )
-        if seq_len.numel() == 0 or total_frames == 0:
-            feature_dim = self.n_fft // 2 + 1 if linear_spec else self.nfilt * self.frame_splicing
-            return _empty_packed_features(
-                x,
-                feature_lengths,
-                feature_dim,
-                padding_value=self.pad_value,
-                padded_length=padded_length,
-                max_seqlen=max_seqlen,
+            max_seqlen = int(host_feature_lengths.max()) if host_feature_lengths.numel() else 0
+            total_frames = int(host_feature_lengths.sum())
+            if bool((host_feature_lengths < 0).any()):
+                raise ValueError(
+                    "Packed waveform lengths are too short for this STFT configuration; "
+                    f"computed feature lengths {host_feature_lengths.tolist()}."
+                )
+            if seq_len.numel() == 0 or total_frames == 0:
+                feature_dim = self.n_fft // 2 + 1 if linear_spec else self.nfilt * self.frame_splicing
+                return _empty_packed_features(
+                    x,
+                    feature_lengths,
+                    feature_dim,
+                    padding_value=self.pad_value,
+                    padded_length=padded_length,
+                    max_seqlen=max_seqlen,
+                )
+            pad_left, pad_right = self._signal_padding()
+            guarded_size = int(_round_up(host_seq_len + pad_left + pad_right, self.hop_length).sum())
+            dump_sample = None
+        else:
+            if self.stft_pad_amount is not None or (self.normalize and self.norm is None):
+                raise NotImplementedError(
+                    "capacity mode supports the centered framing and a normalization block only "
+                    "(exact_pad and per-utterance normalization read the batch on the host)."
+                )
+            if self.training and self.nb_augmentation_prob > 0.0:
+                raise NotImplementedError("capacity mode has no narrowband augmentation (it draws on the host).")
+            if x.ndim != 1 or x.numel() != capacity.samples or seq_len.numel() != capacity.num_utterances:
+                raise ValueError(
+                    f"capacity mode needs {capacity.samples} samples and {capacity.num_utterances} lengths, "
+                    f"got {tuple(x.shape)} and {tuple(seq_len.shape)}."
+                )
+            seq_len = seq_len.to(torch.int64)
+            cu_seqlens = cu_seqlens.to(torch.int64)
+            feature_lengths = torch.where(seq_len == 0, 0, self.get_seq_len(seq_len))
+            total_frames, max_seqlen = self.packed_frame_capacity(capacity)
+            padded_length = max_seqlen + int(not self.snip_edges)
+            pad_left, pad_right = self._signal_padding()
+            # the blocks of any batch, plus one dump sample for the slack rows of the buffer
+            guarded_size = (
+                capacity.samples + capacity.num_utterances * (pad_left + pad_right + self.hop_length - 1) + 1
             )
-
-        guard = self.stft_pad_amount if self.stft_pad_amount is not None else self.n_fft // 2
-        block_lengths = _round_up(seq_len + 2 * guard, self.hop_length)
-        block_offsets = torch.cat([seq_len.new_zeros(1), block_lengths.cumsum(0)])
-        guarded_size = int(_round_up(host_seq_len + 2 * guard, self.hop_length).sum())
+            dump_sample = guarded_size - 1
         guarded = x.new_zeros(guarded_size)
+        block_lengths = _round_up(seq_len + pad_left + pad_right, self.hop_length)
+        block_offsets = torch.cat([seq_len.new_zeros(1), block_lengths.cumsum(0)])
 
-        guarded_positions = torch.arange(x.numel(), device=x.device)
-        sample_sequence_ids = torch.bucketize(guarded_positions, cu_seqlens[1:], right=True)
-        guarded_positions -= cu_seqlens[sample_sequence_ids]
-        guarded_positions += block_offsets[sample_sequence_ids] + guard
+        sample_indices = torch.arange(x.numel(), device=x.device)
+        sample_sequence_ids = utterance_of_rows(sample_indices, cu_seqlens)
+        guarded_positions = sample_indices - cu_seqlens[sample_sequence_ids]
+        guarded_positions += block_offsets[sample_sequence_ids] + pad_left
+        if dump_sample is not None:
+            in_batch = sample_indices < cu_seqlens[-1]
+            guarded_positions = torch.where(in_batch, guarded_positions, dump_sample)
+            # selected, not multiplied: a non-finite slack sample must not reach the dump sample
+            x = torch.where(in_batch, x, 0.0)
 
         if self.stft_pad_amount is None:
             samples = _dither_and_preemphasize_packed(
@@ -509,10 +630,13 @@ class FilterbankFeatures(nn.Module):
 
         frame_cu_seqlens = torch.cat([feature_lengths.new_zeros(1), feature_lengths.cumsum(0)])
         frame_indices = torch.arange(total_frames, device=x.device)
-        frame_sequence_ids = torch.bucketize(frame_indices, frame_cu_seqlens[1:], right=True)
+        frame_sequence_ids = utterance_of_rows(frame_indices, frame_cu_seqlens)
         local_frames = frame_indices - frame_cu_seqlens[frame_sequence_ids]
         global_frames = torch.div(block_offsets[frame_sequence_ids], self.hop_length, rounding_mode="floor")
         global_frames = global_frames + local_frames
+        if capacity is not None:
+            # the slack frames of the buffer read the last frame of the guard, whose content is never used
+            global_frames = global_frames.clamp(max=spectra.shape[-1] - 1)
         spectra = spectra.index_select(-1, global_frames).transpose(0, 1)
 
         guard_value = 0 if not self.use_grads else CONSTANT
@@ -537,6 +661,7 @@ class FilterbankFeatures(nn.Module):
                 padding_value=self.pad_value,
                 padded_length=padded_length,
                 max_seqlen=max_seqlen,
+                bounded=capacity is not None,
             )
 
         with torch.amp.autocast(x.device.type, enabled=False):
@@ -548,9 +673,15 @@ class FilterbankFeatures(nn.Module):
                 features = torch.log(torch.clamp(features, min=self.log_zero_guard_value_fn(features)))
             else:
                 raise ValueError("log_zero_guard_type was not understood")
+            if self.log_base is not None:
+                features = features * (1.0 / math.log(self.log_base))
         if self.frame_splicing > 1:
             features = features.repeat(1, self.frame_splicing)
-        if self.normalize:
+        if self.norm is not None and capacity is None:
+            features = self.norm.forward_packed(features)
+        elif self.norm is not None:
+            features = self.norm.forward_packed(features, frame_indices < frame_cu_seqlens[-1])
+        elif self.normalize:
             features = _normalize_packed_features(features, feature_lengths, frame_sequence_ids, self.normalize)
         return _make_packed_features(
             features,
@@ -558,6 +689,7 @@ class FilterbankFeatures(nn.Module):
             padding_value=self.pad_value,
             padded_length=padded_length,
             max_seqlen=max_seqlen,
+            bounded=capacity is not None,
         )
 
     def forward(self, x, seq_len, linear_spec=False):
@@ -580,6 +712,13 @@ class FilterbankFeatures(nn.Module):
             timemask = torch.arange(x.shape[1], device=x.device).unsqueeze(0) < seq_len_time.unsqueeze(1)
             x = torch.cat((x[:, 0].unsqueeze(1), x[:, 1:] - self.preemph * x[:, :-1]), dim=1)
             x = x.masked_fill(~timemask, 0.0)
+
+        if self.snip_edges:
+            x = torch.nn.functional.pad(x, self._signal_padding(), "constant")
+            if x.shape[1] < self.n_fft:
+                # No signal in the batch holds one window, so every length is 0;
+                # torch.stft still needs n_fft samples, and the frame it produces is masked below.
+                x = torch.nn.functional.pad(x, (0, self.n_fft - x.shape[1]), "constant")
 
         # disable autocast to get full range of stft values
         with torch.amp.autocast(x.device.type, enabled=False):
@@ -617,13 +756,17 @@ class FilterbankFeatures(nn.Module):
                 x = torch.log(torch.clamp(x, min=self.log_zero_guard_value_fn(x)))
             else:
                 raise ValueError("log_zero_guard_type was not understood")
+            if self.log_base is not None:
+                x = x * (1.0 / math.log(self.log_base))
 
         # frame splicing if required
         if self.frame_splicing > 1:
             x = splice_frames(x, self.frame_splicing)
 
         # normalize if required
-        if self.normalize:
+        if self.norm is not None:
+            x = self.norm(x, seq_len)
+        elif self.normalize:
             x, _, _ = normalize_batch(x, seq_len, normalize_type=self.normalize)
 
         # mask to zero any values beyond seq_len in batch, pad to multiple of `pad_to` (for efficiency)
@@ -677,8 +820,9 @@ def _round_up(values, multiple):
     return torch.div(values + multiple - 1, multiple, rounding_mode="floor") * multiple
 
 
-def _dense_feature_width(lengths, pad_to, max_length):
-    width = int(lengths.max().item()) + 1 if lengths.numel() else 0
+def _dense_feature_width(lengths, pad_to, max_length, extra_frame: bool = True):
+    # The padded framings produce one frame beyond the reported length; see FilterbankFeatures.get_seq_len.
+    width = int(lengths.max().item()) + int(extra_frame) if lengths.numel() else 0
     if pad_to == "max":
         return int(max_length)
     if pad_to > 0 and width % pad_to:
@@ -691,8 +835,12 @@ def _dither_and_preemphasize_packed(x, lengths, cu_seqlens, preemph, dither):
     if preemph is None or samples.numel() == 0:
         return samples
     emphasized = torch.cat([samples[:1], samples[1:] - preemph * samples[:-1]])
-    starts = cu_seqlens[:-1][lengths > 0]
-    return emphasized.scatter(0, starts, samples.index_select(0, starts))
+    # the first sample of every utterance keeps its value; an empty utterance starts where the next one does,
+    # so marking every start (one past the end for trailing empty ones) needs no data-dependent selection
+    is_start = torch.zeros(samples.numel() + 1, dtype=torch.bool, device=samples.device)
+    # index_fill_, not an indexed assignment, whose value is copied from the CPU (refused in a CUDA graph capture)
+    is_start.index_fill_(0, cu_seqlens[:-1].to(torch.int64), True)
+    return torch.where(is_start[:-1], samples, emphasized)
 
 
 def _dither_and_preemphasize_exact_pad_blocks(guarded, lengths, block_lengths, block_offsets, preemph, dither):
@@ -789,12 +937,12 @@ def _expand_packed_padding(padding_value, features, lengths):
     return features.new_full((lengths.numel(), features.shape[1]), padding_value)
 
 
-def _make_packed_features(features, lengths, *, padding_value=0.0, padded_length=None, max_seqlen=None):
+def _make_packed_features(features, lengths, *, padding_value=0.0, padded_length=None, max_seqlen=None, bounded=False):
     cu_seqlens = torch.cat([lengths.new_zeros(1, dtype=torch.int32), lengths.cumsum(0, dtype=torch.int32)])
     if max_seqlen is None:
         max_seqlen = int(lengths.max().item()) if lengths.numel() else 0
     return _new_packed_encoder_activations(
-        features, lengths.to(torch.int64), cu_seqlens, max_seqlen, padding_value, padded_length
+        features, lengths.to(torch.int64), cu_seqlens, max_seqlen, padding_value, padded_length, bounded
     )
 
 

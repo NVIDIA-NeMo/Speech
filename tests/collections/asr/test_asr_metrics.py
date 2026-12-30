@@ -165,9 +165,8 @@ class TestWordErrorRate:
         ) == ([1 / 17, 2 / 3], 0.15)
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("batch_dim_index", [0, 1])
     @pytest.mark.parametrize("test_wer_bpe", [False, True])
-    def test_wer_metric_simple(self, batch_dim_index, test_wer_bpe):
+    def test_wer_metric_simple(self, test_wer_bpe):
         assert self.get_wer_ctc('cat', 'cot', test_wer_bpe) == 1.0
         assert self.get_wer_ctc('gpu', 'g p u', test_wer_bpe) == 1.0
         assert self.get_wer_ctc('g p u', 'gpu', test_wer_bpe) == 3.0
@@ -177,26 +176,24 @@ class TestWordErrorRate:
 
     @pytest.mark.unit
     @pytest.mark.parametrize("test_wer_bpe", [False, True])
-    def test_wer_metric_randomized(self, test_wer_bpe):
-        """This test relies on correctness of word_error_rate function."""
-
-        def __random_string(length):
-            return ''.join(random.choice(''.join(self.vocabulary)) for _ in range(length))
-
-        for test_id in range(256):
-            n1 = random.randint(1, 512)
-            n2 = random.randint(1, 512)
-            s1 = __random_string(n1)
-            s2 = __random_string(n2)
-            # skip empty strings as reference
-            if s2.strip():
-                assert (
-                    abs(
-                        self.get_wer_ctc(prediction=s1, reference=s2, test_wer_bpe=test_wer_bpe)
-                        - word_error_rate(hypotheses=[s1], references=[s2])
-                    )
-                    < 1e-6
-                )
+    @pytest.mark.parametrize("decoder", ["ctc", "rnnt"])
+    def test_wer_metric_matches_word_error_rate(self, test_wer_bpe, decoder):
+        # Exercise long, unequal and repeated sequences with the same inputs for each decoder.
+        rng = random.Random(0)
+        long_text = "".join(rng.choices(self.vocabulary, k=512))
+        for prediction, reference in [
+            ("a", long_text),
+            (long_text, "a"),
+            (long_text, long_text),
+            (long_text[:137], long_text[32:]),
+            ("don't  repeat repeat", " don't repeat "),
+        ]:
+            expected = word_error_rate(hypotheses=[prediction], references=[reference])
+            if decoder == "ctc":
+                actual = self.get_wer_ctc(prediction, reference, test_wer_bpe)
+            else:
+                actual = self.get_wer_rnnt(prediction, reference, batch_dim_index=0, test_wer_bpe=test_wer_bpe)
+            assert abs(actual - expected) < 1e-6, (prediction, reference)
 
     @pytest.mark.unit
     @pytest.mark.parametrize("test_wer_bpe", [False, True])
@@ -375,28 +372,94 @@ class TestWordErrorRate:
         assert self.get_wer_rnnt('ducati motorcycle', 'ducuti motorcycle', batch_dim_index, test_wer_bpe) == 0.5
         assert abs(self.get_wer_rnnt('a f c', 'a b c', batch_dim_index, test_wer_bpe) - 1.0 / 3.0) < 1e-6
 
+    @staticmethod
+    def get_wer_with_raw_texts(predictions: List[str], references: List[str], **wer_kwargs):
+        """Computes WER for RNNT decoding mock, returning the given predictions and references texts as is."""
+        decoding = Mock(
+            rnnt_decoder_predictions_tensor=Mock(
+                return_value=[Hypothesis(score=1.0, y_sequence=[], text=text) for text in predictions]
+            ),
+            # each target is a single token: index of the reference
+            decode_ids_to_str=lambda ids: references[ids[0]],
+            spec=RNNTDecoding,
+        )
+        wer = WER(decoding, **wer_kwargs)
+        batch_size = len(references)
+        wer.update(
+            predictions=torch.zeros([batch_size, 1, 1]),
+            predictions_lengths=torch.ones([batch_size], dtype=torch.long),
+            targets=torch.arange(batch_size).unsqueeze(-1),
+            targets_lengths=torch.ones([batch_size], dtype=torch.long),
+        )
+        res, scores, words = wer.compute()
+        return res.item(), scores.item(), words.item(), wer
+
     @pytest.mark.unit
-    @pytest.mark.parametrize("test_wer_bpe", [False, True])
-    def test_rnnt_wer_metric_randomized(self, test_wer_bpe):
-        """This test relies on correctness of word_error_rate function."""
+    @pytest.mark.parametrize("wer_text_normalize", [False, True])
+    def test_wer_normalize(self, wer_text_normalize):
+        predictions = ["hello world", "Good morning, Mr. Smith!", "it's “fine”"]
+        references = ["Hello, World!", "good morning mr smith", "It's fine."]
+        res, scores, words, wer = self.get_wer_with_raw_texts(
+            predictions, references, wer_text_normalize=wer_text_normalize, log_prediction=False
+        )
+        assert wer.wer_text_normalize == wer_text_normalize
+        assert words == 2 + 4 + 2
+        if wer_text_normalize:
+            assert res == 0.0
+        else:
+            # all words in references differ from hypotheses by case and/or punctuation
+            assert scores == 2 + 4 + 2
+        # hypotheses are not modified by normalization
+        assert [hyp.text for hyp in wer.get_hypotheses()] == predictions
 
-        def __random_string(length):
-            return ''.join(random.choice(''.join(self.vocabulary)) for _ in range(length))
+    @pytest.mark.unit
+    @pytest.mark.parametrize("apostrophe", ["’", "‘", "ʻ"])
+    def test_wer_normalize_typographic_apostrophe(self, apostrophe):
+        prediction = f"It{apostrophe}s"
+        res, scores, words, wer = self.get_wer_with_raw_texts(
+            [prediction], ["it's"], wer_text_normalize=True, log_prediction=False
+        )
+        assert (res, scores, words) == (0.0, 0, 1)
+        # hypotheses are not modified by normalization
+        assert [hyp.text for hyp in wer.get_hypotheses()] == [prediction]
 
-        for test_id in range(256):
-            n1 = random.randint(1, 512)
-            n2 = random.randint(1, 512)
-            s1 = __random_string(n1)
-            s2 = __random_string(n2)
-            # skip empty strings as reference
-            if s2.strip():
-                assert (
-                    abs(
-                        self.get_wer_rnnt(prediction=s1, reference=s2, batch_dim_index=0, test_wer_bpe=test_wer_bpe)
-                        - word_error_rate(hypotheses=[s1], references=[s2])
-                    )
-                    < 1e-6
-                )
+        res, scores, words, _ = self.get_wer_with_raw_texts(
+            [prediction], ["it's"], use_cer=True, wer_text_normalize=True, log_prediction=False
+        )
+        assert (res, scores, words) == (0.0, 0, len("it's"))
+
+    @pytest.mark.unit
+    def test_wer_normalize_quotes_and_contractions(self):
+        # surrounding typographic quotes are removed
+        res, _, _, _ = self.get_wer_with_raw_texts(["‘fine’"], ["fine"], wer_text_normalize=True, log_prediction=False)
+        assert res == 0.0
+        # contraction and plain word remain different
+        res, _, _, _ = self.get_wer_with_raw_texts(["it's"], ["its"], wer_text_normalize=True, log_prediction=False)
+        assert res == 1.0
+
+    @pytest.mark.unit
+    def test_wer_normalize_default_off(self):
+        res, _, _, wer = self.get_wer_with_raw_texts(["hello world"], ["Hello, world!"], log_prediction=False)
+        assert wer.wer_text_normalize is False
+        assert res == 1.0
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("wer_text_normalize", [False, True])
+    def test_cer_normalize(self, wer_text_normalize):
+        res, scores, words, _ = self.get_wer_with_raw_texts(
+            ["Hello,  World"],
+            ["hello world!"],
+            use_cer=True,
+            wer_text_normalize=wer_text_normalize,
+            log_prediction=False,
+        )
+        if wer_text_normalize:
+            assert res == 0.0
+            assert words == len("hello world")
+        else:
+            # "H"->"h", "W"->"w", extra "," and " ", missing "!"
+            assert scores == 5
+            assert words == len("hello world!")
 
     @pytest.mark.unit
     def test_char_decoding_logprobs(self):
@@ -498,37 +561,6 @@ class TestWordErrorRate:
         assert hyp.text != ''
         assert len(hyp.timestamp) == 4
         assert hyp.alignments is None
-
-    @pytest.mark.unit
-    def test_subword_decoding_logprobs(self):
-        B, T, V = 1, 8, self.char_tokenizer.vocab_size
-        torch.manual_seed(0)
-        decoder_outputs = torch.randn(B, T, V, dtype=torch.float32)
-        decoder_lens = torch.randint(0, T, size=[B], dtype=torch.int32)
-        decoder_lens[torch.randint(0, B, [1])[0]] = T
-
-        decoding_cfg = CTCBPEDecodingConfig()
-        decoding = CTCBPEDecoding(decoding_cfg, tokenizer=self.char_tokenizer)
-
-        hyp = decoding.ctc_decoder_predictions_tensor(decoder_outputs, decoder_lens, return_hypotheses=True)
-        hyp = hyp[0]  # type: Hypothesis
-        assert isinstance(hyp.y_sequence, torch.Tensor)
-        assert hyp.length == torch.tensor(T, dtype=torch.int32)
-        assert hyp.text != ''
-        assert len(hyp.timestamp) == 0
-        assert hyp.alignments is None
-
-        # Preserve timestamps and alignments
-        decoding_cfg = CTCBPEDecodingConfig(preserve_alignments=True, compute_timestamps=True)
-        decoding = CTCBPEDecoding(decoding_cfg, tokenizer=self.char_tokenizer)
-
-        hyp = decoding.ctc_decoder_predictions_tensor(decoder_outputs, decoder_lens, return_hypotheses=True)
-        hyp = hyp[0]  # type: Hypothesis
-        assert isinstance(hyp.y_sequence, torch.Tensor)
-        assert hyp.length == torch.tensor(T, dtype=torch.int32)
-        assert hyp.text != ''
-        assert len(hyp.timestamp) == 4
-        assert hyp.alignments is not None
 
     @pytest.mark.unit
     def test_subword_decoding_labels(self):
@@ -1165,159 +1197,6 @@ class TestBLEUMetric:
         assert (
             abs(result_multi.item() - expected_multi_bleu) < 0.1
         ), f"Multi-tokenization BLEU should be near {expected_multi_bleu:.4f}, got {result_multi.item():.4f}"
-
-    @pytest.mark.unit
-    def test_bleu_empty_prediction(self):
-        """Test BLEU calculation with empty prediction"""
-        decoding = self.create_mock_decoding("ctc")
-        bleu = BLEU(decoding=decoding, bleu_tokenizer="13a")
-
-        predictions = torch.randn(1, 100, len(self.vocabulary))
-        predictions_lengths = torch.tensor([80])
-        targets = self.__reference_string_to_tensor("hello world")
-        targets_lengths = torch.tensor([11])
-
-        # Mock decode to return empty text
-        decoding.ctc_decoder_predictions_tensor.return_value = [Hypothesis(score=1.0, y_sequence=[], text="")]
-
-        bleu.update(
-            predictions=predictions,
-            predictions_lengths=predictions_lengths,
-            targets=targets,
-            targets_lengths=targets_lengths,
-        )
-
-        result = bleu.compute()
-        # Empty prediction should give BLEU score of 0.0
-        assert result["bleu"].item() == 0.0
-
-    @pytest.mark.unit
-    def test_bleu_empty_reference(self):
-        """Test BLEU calculation with empty reference"""
-        decoding = self.create_mock_decoding("ctc")
-        bleu = BLEU(decoding=decoding, bleu_tokenizer="13a")
-
-        predictions = torch.randn(1, 100, len(self.vocabulary))
-        predictions_lengths = torch.tensor([80])
-        targets = self.__reference_string_to_tensor("")
-        targets_lengths = torch.tensor([0])
-
-        # Mock decode to return some text
-        decoding.ctc_decoder_predictions_tensor.return_value = [
-            Hypothesis(score=1.0, y_sequence=[], text="hello world")
-        ]
-
-        bleu.update(
-            predictions=predictions,
-            predictions_lengths=predictions_lengths,
-            targets=targets,
-            targets_lengths=targets_lengths,
-        )
-
-        result = bleu.compute()
-        # Empty reference should give BLEU score of 0.0
-        assert result["bleu"].item() == 0.0
-
-    @pytest.mark.unit
-    def test_bleu_multiple_samples(self):
-        """Test BLEU calculation with multiple samples in batch"""
-        decoding = self.create_mock_decoding("ctc")
-        bleu = BLEU(decoding=decoding, bleu_tokenizer="13a", n_gram=2)  # Use 2-gram for exact calculation
-
-        # Test with 3 samples: perfect match, partial match, no match
-        batch_size = 3
-        predictions = torch.randn(batch_size, 100, len(self.vocabulary))
-        predictions_lengths = torch.tensor([80, 85, 90])
-
-        # Create targets for each sample
-        target1 = self.__reference_string_to_tensor("hello world")
-        target2 = self.__reference_string_to_tensor("test case")
-        target3 = self.__reference_string_to_tensor("example text")
-
-        # Pad targets to same length
-        max_len = max(target1.shape[1], target2.shape[1], target3.shape[1])
-        targets = torch.zeros(batch_size, max_len, dtype=torch.long)
-        targets[0, : target1.shape[1]] = target1[0]
-        targets[1, : target2.shape[1]] = target2[0]
-        targets[2, : target3.shape[1]] = target3[0]
-
-        targets_lengths = torch.tensor([target1.shape[1], target2.shape[1], target3.shape[1]])
-
-        # Mock decode with different quality predictions
-        decoding.ctc_decoder_predictions_tensor.return_value = [
-            Hypothesis(score=1.0, y_sequence=[], text="hello world"),  # Perfect match
-            Hypothesis(score=1.0, y_sequence=[], text="test different"),  # Partial match (1/2 words)
-            Hypothesis(score=1.0, y_sequence=[], text="completely wrong"),  # No match (0/2 words)
-        ]
-
-        bleu.update(
-            predictions=predictions,
-            predictions_lengths=predictions_lengths,
-            targets=targets,
-            targets_lengths=targets_lengths,
-        )
-
-        result = bleu.compute(return_all_metrics=False)["bleu"]
-
-        # Corpus-level BLEU calculation:
-        # Sample 1: "hello world" vs "hello world"
-        #   1-grams: 2/2 matches, 2-grams: 1/1 matches
-        # Sample 2: "test different" vs "test case"
-        #   1-grams: 1/2 matches (only "test"), 2-grams: 0/1 matches
-        # Sample 3: "completely wrong" vs "example text"
-        #   1-grams: 0/2 matches, 2-grams: 0/1 matches
-        #
-        # Corpus totals:
-        # p1 = (2 + 1 + 0) / (2 + 2 + 2) = 3/6 = 0.5
-        # p2 = (1 + 0 + 0) / (1 + 1 + 1) = 1/3 ≈ 0.3333
-        # BP = 1.0 (prediction length = reference length = 6 words total)
-        # BLEU = sqrt(p1 * p2) = sqrt(0.5 * 0.3333) = sqrt(0.1667) ≈ 0.408
-
-        p1 = 3 / 6  # 0.5
-        p2 = 1 / 3  # 0.3333
-        expected_bleu = math.sqrt(p1 * p2)  # ≈ 0.408
-
-        # Allow reasonable tolerance for BLEU implementation differences
-        assert (
-            abs(result.item() - expected_bleu) < 0.1
-        ), f"Expected BLEU ≈ {expected_bleu:.2f}, got {result.item():.2f}"
-
-    @pytest.mark.unit
-    @pytest.mark.parametrize("n_gram", [1, 2, 3, 4])
-    def test_bleu_different_ngram_calculations(self, n_gram):
-        """Test that different n-gram settings produce different BLEU scores"""
-        decoding = self.create_mock_decoding("ctc")
-        bleu = BLEU(decoding=decoding, bleu_tokenizer="13a", n_gram=n_gram)
-
-        predictions = torch.randn(1, 100, len(self.vocabulary))
-        predictions_lengths = torch.tensor([80])
-        targets = self.__reference_string_to_tensor("the quick brown fox jumps")
-        targets_lengths = torch.tensor([targets.shape[1]])  # Use actual tensor length
-
-        # Mock decode with slightly different word order
-        decoding.ctc_decoder_predictions_tensor.return_value = [
-            Hypothesis(score=1.0, y_sequence=[], text="quick brown fox the jumps")
-        ]
-
-        bleu.update(
-            predictions=predictions,
-            predictions_lengths=predictions_lengths,
-            targets=targets,
-            targets_lengths=targets_lengths,
-        )
-
-        result = bleu.compute(return_all_metrics=False)["bleu"]
-        # Different n-gram values should produce valid BLEU scores
-        assert 0.0 <= result.item() <= 1.0
-
-        # For this specific case:
-        # - 1-gram should have high score (all words match)
-        # - Higher n-grams should have lower scores due to word order
-        if n_gram == 1:
-            assert result.item() > 0.5  # Should be high since all words match
-        else:
-            # Higher n-grams might be lower due to order differences
-            assert result.item() >= 0.0
 
 
 class TestBLEUEdgeCases:

@@ -881,6 +881,8 @@ class ConformerFeedForward(nn.Module):
         if fused_activation is not None:
             broadcast = isinstance(self.dropout, BroadcastDropout)
             packed = broadcast and context is not None
+            if packed and context.bounded:
+                raise NotImplementedError("BroadcastDropout has no capacity mode: it takes no bounded context.")
             return activation_dropout_linear(
                 x,
                 fused_activation,

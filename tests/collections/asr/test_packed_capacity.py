@@ -40,7 +40,10 @@ from nemo.collections.asr.parts.packed_sequence import (
 from nemo.collections.asr.parts.submodules import packed_attention as packed_attention_module
 from nemo.collections.asr.parts.submodules.batchnorm import replace_bn_with_fused_bn_all
 from nemo.collections.asr.parts.submodules.broadcast_dropout import BroadcastDropout
-from nemo.collections.asr.parts.submodules.conformer_modules import packed_depthwise_conv_kernel_available
+from nemo.collections.asr.parts.submodules.conformer_modules import (
+    ConformerFeedForward,
+    packed_depthwise_conv_kernel_available,
+)
 from nemo.collections.asr.parts.submodules.multi_head_attention import RotaryPositionalEncoding
 from nemo.collections.asr.parts.submodules.packed_attention import (
     PackedAttentionContext,
@@ -615,6 +618,16 @@ class TestPackedCapacityMode:
             encoder.train().forward_sequence_packed(bounded)
         assert encoder.eval().forward_sequence_packed(bounded).bounded
 
+    def test_bounded_training_refuses_dropout_broadcast(self):
+        """The mask per sequence takes no bounded packing; evaluation applies no dropout."""
+        _, bounded = _same_features_on([128, 3, 50], slots=5, rows=256, device="cpu")
+        # refused by the option: the rates of this encoder are zero
+        encoder = _encoder(dropout_broadcast=True)
+        with pytest.raises(NotImplementedError, match="without dropout_broadcast"):
+            encoder.train().forward_sequence_packed(bounded)
+        assert encoder.eval().forward_sequence_packed(bounded).bounded
+        assert _encoder().train().forward_sequence_packed(bounded).bounded
+
     @pytest.mark.parametrize("reduction", ["pooling", "striding"])
     @pytest.mark.parametrize("reduction_position", [0, -1])
     def test_bounded_refuses_reduction_layers(self, reduction, reduction_position):
@@ -936,6 +949,20 @@ class TestPackedCapacityModeCuda:
     def test_bounded_equals_dynamic(self, case):
         assert packed_depthwise_conv_kernel_available(torch.zeros(1, 16, device="cuda"))
         _check_bounded_equals_dynamic(case, "cuda")
+
+    def test_fused_feed_forward_refuses_a_bounded_context(self):
+        """A block with its own broadcast dropout: the fused kernel refuses as `BroadcastDropout` does."""
+        lengths = torch.tensor([5, 3, 0], device="cuda")
+        data = torch.randn(16, 16, device="cuda")
+        cu_seqlens = lengths_to_cu_seqlens(lengths)
+        bounded = PackedAttentionContext(PackedEncoderActivations(data, lengths, cu_seqlens, 8, bounded=True))
+        dynamic = PackedAttentionContext(PackedEncoderActivations(data[:8], lengths, cu_seqlens, 5))
+        block = ConformerFeedForward(16, 32, 0.3, dropout_broadcast=True).cuda().train()
+        assert block._fused_activation(block.linear1(data)) is not None
+        with pytest.raises(NotImplementedError, match="no bounded context"):
+            block(data, bounded)
+        assert torch.isfinite(block(data[:8], dynamic)).all()
+        assert torch.isfinite(block.eval()(data, bounded)).all()
 
     @pytest.mark.parametrize("reduction", ["none", "sum", "mean", "mean_batch", "mean_volume"])
     def test_ctc_kernel_counts_the_utterances_in_use(self, reduction):

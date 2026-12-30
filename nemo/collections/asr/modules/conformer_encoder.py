@@ -431,6 +431,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
             use_pytorch_sdpa_backends = []
         self.use_pytorch_sdpa_backends = use_pytorch_sdpa_backends
         self.sync_max_audio_length = sync_max_audio_length
+        self.dropout_broadcast = dropout_broadcast
 
         assert conv_context_style in ["regular", "dcc"], f"Invalid conv_context_style: {conv_context_style}!"
         self.conv_context_style = conv_context_style
@@ -939,7 +940,8 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         instance and group normalization take the statistics of every utterance from its own frames, in both modes,
         while the padded forward of a batch counts the padded frames of the shorter utterances into theirs
         (see ``ConformerConvolution.forward_packed``).
-        Dropout draws its masks per token, so same-seed elementwise equality with the padded forward is not promised.
+        Dropout draws its masks per token (with ``dropout_broadcast`` per utterance),
+        so same-seed elementwise equality with the padded forward is not promised.
         A ``dw_striding`` frontend runs its stack layer by layer here, while the padded forward may run the fused
         Triton kernel (``use_triton``), so with the fusion on the two forms differ by that kernel's precision:
         2e-2 at most and 2e-4 on average on the released 110M FastConformer over a five-second and a one-second
@@ -967,7 +969,8 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         A reduction layer (``reduction_position``) pools or strides within every utterance,
         see ``SubsamplingReductionModule.forward_packed``,
         and the layers after it run on the reduced utterances with their own boundaries and positions.
-        A bounded batch (capacity mode) is refused for such an encoder.
+        A bounded batch (capacity mode) is refused for such an encoder,
+        and in training mode for an encoder with ``dropout_broadcast``.
 
         InterCTC captures are registered token-flat:
         ``interctc/layer_output_X`` is a ``PackedEncoderActivations`` with data ``(sum(T'_i), feat_out)``
@@ -991,6 +994,11 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         if packed.bounded and self.reduction_subsampling is not None:
             raise NotImplementedError(self.reduction_subsampling.CAPACITY_MODE_REFUSAL)
         if packed.bounded and self.training:
+            if self.dropout_broadcast:
+                raise NotImplementedError(
+                    "capacity mode trains without dropout_broadcast (dropout_broadcast: false): "
+                    "BroadcastDropout takes no bounded context."
+                )
             # host draws: a captured step would repeat the draw of its capture
             if any(p > 0.0 for p in self.layer_drop_probs):
                 raise NotImplementedError(

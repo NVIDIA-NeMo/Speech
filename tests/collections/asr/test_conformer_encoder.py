@@ -817,6 +817,39 @@ class TestDropoutBroadcast:
         kept = captured[0][1] != 0
         assert not torch.equal(kept[:1].expand_as(kept), kept)
 
+    @pytest.mark.unit
+    @pytest.mark.parametrize("device_type", ["cpu", pytest.param("cuda", marks=pytest.mark.run_only_on("GPU"))])
+    @pytest.mark.parametrize("reduction", ["pooling", "striding"])
+    def test_packed_forward_passes_the_reduced_packing_after_a_reduction_layer(self, device_type, reduction):
+        """The layers after a reduction layer give every reduced token the mask of its sequence."""
+        torch.manual_seed(0)
+        encoder = _packed_encoder(
+            n_layers=2,
+            dropout=0.3,
+            dropout_pre_encoder=0.2,
+            dropout_broadcast=True,
+            reduction=reduction,
+            reduction_position=0,
+            reduction_factor=2,
+        )
+        encoder = encoder.to(device_type).train()
+        lengths = torch.tensor([40, 25, 61], device=device_type)
+        features = _packed_test_features(lengths, dtype=torch.float32, device=device_type)
+        captured = []
+        encoder.layers[1].dropout.register_forward_hook(lambda module, args, out: captured.append((args[0], out)))
+        packed = encoder.forward_sequence_packed(features, lengths)
+        assert len(captured) == 4 and torch.isfinite(packed.data).all()
+        reduced = packed.lengths.tolist()
+        for branch, out in captured:
+            assert out.shape[0] == sum(reduced)
+            kept = [
+                (rows != 0)[inputs.ne(0).all(1)] for inputs, rows in zip(branch.split(reduced), out.split(reduced))
+            ]
+            assert all(torch.equal(rows, rows[:1].expand_as(rows)) for rows in kept)
+            assert not torch.equal(kept[0][0], kept[2][0])
+        packed.data.square().mean().backward()
+        assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in encoder.parameters())
+
     @pytest.mark.run_only_on('GPU')
     @pytest.mark.unit
     @pytest.mark.parametrize("attention", ["rel_pos", "abs_pos", "rope", "rel_pos_local_attn"])

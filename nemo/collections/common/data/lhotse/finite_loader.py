@@ -36,6 +36,7 @@ from nemo.collections.common.data.lhotse.finite_worker import (
     Proposal,
     Read,
     Start,
+    WorkerStatus,
 )
 from nemo.utils import logging
 
@@ -120,15 +121,12 @@ class FiniteDataLoader(torch.utils.data.DataLoader):
                     s.finish()
                     self._generation += 1
                     return
-                if not dispatch and self._prefetched is not None:
-                    if len(s.pending) == s.workers:
-                        if self._prefetched.failure is not None:
-                            raise self._prefetched.failure
-                        self._buffer_pending()
-                        self._prepare()
-                        dispatch = True
-                    elif s.overlap_refills and s.workers < len(s.pending) <= 2 * s.workers:
-                        self._advance_refill()
+                if not dispatch and self._prefetched is not None and len(s.pending) == s.workers:
+                    if self._prefetched.failure is not None:
+                        raise self._prefetched.failure
+                    self._buffer_pending(len(s.pending))
+                    self._prepare()
+                    dispatch = True
                 yield self._deliver(dispatch)
         except Exception:
             self.close()
@@ -141,7 +139,7 @@ class FiniteDataLoader(torch.utils.data.DataLoader):
             return  # Restored immediately after the last yield.
         with self._worker_phase("worker startup"):
             if self._reader is None:
-                self.dataset.open()
+                self.dataset.open(overlap_refills=s.overlap_refills)
                 self._reader = super().__iter__()
             self._send([Start(s.plan.epoch, pool, rng) for pool, rng in zip(s.pools, s.dataset_states)])
 
@@ -162,21 +160,19 @@ class FiniteDataLoader(torch.utils.data.DataLoader):
         )
         return requests, _PackGroup(s, group_size, stop)
 
-    def _buffer_pending(self):
+    def _buffer_pending(self, count):
         # The reader returns all decoded batches before the next sampling proposals.
-        remaining = len(self.epoch_state.pending) - len(self._buffer)
+        remaining = count - len(self._buffer)
         if remaining:
             with self._worker_phase("prefetch"):
                 self._buffer.extend(next(self._reader) for _ in range(remaining))
 
-    def _advance_refill(self):
+    def _advance_refill(self, group):
         # Give each additional read a training step to finish. Publish the group
         # only at the usual final round so checkpoints describe the same cursor.
-        group = self._prefetched
-        if group.ready or group.failure is not None:
-            return
         try:
-            self._buffer_pending()
+            # The current batch has already left the reader.
+            self._buffer_pending(len(self.epoch_state.pending) - 1)
             requests = self._read_round(group, None)
             if requests is not None:
                 with self._worker_phase("refill"):
@@ -199,10 +195,11 @@ class FiniteDataLoader(torch.utils.data.DataLoader):
             group.sizes[i] = size
             needs.append(need)
         group.ready = not any(needs)
-        if not group.ready:
-            remaining = [group.count - len(p) for p in group.proposals]
-            requests, group.position = s.requests(group.position, needs, remaining, first=False)
-            return requests
+        if group.ready:
+            return None
+        remaining = [group.count - len(p) for p in group.proposals]
+        requests, group.position = s.requests(group.position, needs, remaining, first=False)
+        return requests
 
     def _prepare(self):
         s = self.epoch_state
@@ -254,7 +251,10 @@ class FiniteDataLoader(torch.utils.data.DataLoader):
 
     def _deliver(self, dispatch):
         s = self.epoch_state
-        with self._worker_phase("delivery"):
+        poll = None
+        if not dispatch and s.overlap_refills and s.workers < len(s.pending) <= 2 * s.workers:
+            poll = self._prefetched
+        with self._worker_phase("delivery", poll):
             if dispatch:
                 # Realign the worker cursor without collating skipped slots.
                 begin = s.step % s.workers
@@ -277,33 +277,43 @@ class FiniteDataLoader(torch.utils.data.DataLoader):
             if len(s.pending) == 1:
                 for _ in range(-(s.step + 1) % s.workers):
                     next(self._reader)
+        if poll is not None and poll.can_refill and poll.failure is None:
+            self._advance_refill(poll)
         s.commit(batch)
         return batch.data
 
     def _send(self, commands):
+        if self.dataset.read_status is not None and isinstance(commands[0], Read):
+            self.dataset.read_status[:] = [WorkerStatus.PENDING] * len(commands)
         for inbox, command in zip(self.dataset.inboxes, commands, strict=True):
             inbox.put(command)
 
     @contextmanager
-    def _worker_phase(self, phase):
-        # Avoid letting peers enter a model collective when a worker on
-        # another rank failed. Only DP source processes participate.
+    def _worker_phase(self, phase, poll=None):
         s = self.epoch_state
-        if s.world == 1:
-            yield
-            return
         failure = None
         try:
             yield
-        except Exception as exc:  # noqa: BLE001 - re-raised below on every source rank
+        except Exception as exc:
+            if s.world == 1:
+                raise
             failure = exc
-        device = "cuda" if dist.get_backend(s.group) == "nccl" else "cpu"
-        failed = torch.tensor(int(failure is not None), device=device, dtype=torch.int32)
-        dist.all_reduce(failed, group=s.group)
-        if failed.item():
-            raise _WorkerFailure(
-                f"Finite worker failed during {phase} at epoch {s.plan.epoch}, step {s.step}"
-            ) from failure
+        # Share readiness in the existing failure vote. A pending worker on
+        # any rank takes precedence over a refill elsewhere.
+        status = WorkerStatus.READY if poll is None else max(self.dataset.read_status[:])
+        if s.world > 1:
+            device = "cuda" if dist.get_backend(s.group) == "nccl" else "cpu"
+            vote = torch.tensor(
+                WorkerStatus.FAILED if failure is not None else status, device=device, dtype=torch.int32
+            )
+            dist.all_reduce(vote, op=dist.ReduceOp.MAX, group=s.group)
+            status = vote.item()
+            if status == WorkerStatus.FAILED:
+                raise _WorkerFailure(
+                    f"Finite worker failed during {phase} at epoch {s.plan.epoch}, step {s.step}"
+                ) from failure
+        if poll is not None:
+            poll.can_refill = status == WorkerStatus.REFILL
 
 
 @dataclass(frozen=True)
@@ -380,6 +390,7 @@ class _PackGroup:
         self.rejected = Counter()
         self.tails = []
         self.ready = False
+        self.can_refill = False
         self.failure = None
 
 

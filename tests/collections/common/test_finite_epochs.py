@@ -18,10 +18,12 @@ import json
 import os
 import pickle
 import random
+import time
 from collections import Counter
 from fractions import Fraction
 from itertools import chain
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -42,7 +44,7 @@ from nemo.collections.common.data.lhotse.dataloader import (
     make_structured_with_schema_warnings,
 )
 from nemo.collections.common.data.lhotse.finite_epoch import EpochPlan, Source, assign_packs, repetitions
-from nemo.collections.common.data.lhotse.finite_worker import PackRefs, Read
+from nemo.collections.common.data.lhotse.finite_worker import PackRefs, Read, WorkerStatus
 from nemo.collections.common.data.lhotse.stateful_rng import StatefulRandomMixin
 from nemo.collections.speechlm2.data.salm_dataset import SALMDataset
 
@@ -338,7 +340,12 @@ def test_early_refill_preserves_requests_and_delivered_cursor(tmp_path):
 
         loader._inner._send = record
         try:
-            batches = [(batch, loader.state_dict()) for batch in loader]
+            batches = []
+            for batch in loader:
+                batches.append((batch, loader.state_dict()))
+                if prefetch == 4 and len(batches) in (10, 11):
+                    # Model a consumer that gives the workers time to finish.
+                    _wait_for_refill(loader)
         finally:
             loader.close()
         return batches, reads
@@ -348,7 +355,8 @@ def test_early_refill_preserves_requests_and_delivered_cursor(tmp_path):
     assert actual == reference
     assert [cmd for _, cmd in early] == [cmd for _, cmd in late]
     # Two workers can cover two successive refills with earlier deliveries.
-    assert any(early_step < late_step for (early_step, _), (late_step, _) in zip(early, late))
+    assert [step for step, cmd in early if 10 <= step <= 12 and not cmd[0].first] == [10, 11]
+    assert [step for step, cmd in late if 10 <= step <= 12 and not cmd[0].first] == [12, 12]
     for i in (11, 12):
         resumed = fresh(4)
         resumed.load_state_dict(actual[i - 1][1])
@@ -356,18 +364,41 @@ def test_early_refill_preserves_requests_and_delivered_cursor(tmp_path):
         resumed.close()
 
 
+def test_slow_tokenizer_does_not_hold_up_decoded_batches(tmp_path):
+    cfg = _refill_config(tmp_path, n=1500, workers=4, marked_row=850)
+    cfg.update(
+        shuffle=False, batch_tokens=300, packing_buffer_size=64, packed_batch_balance_window=8, prefetch_factor=4
+    )
+    tokenizer = _SlowTokenizer()
+    loader = get_lhotse_dataloader_from_config(cfg, 0, 1, _Ids(), tokenizer)
+    stream = iter(loader)
+    try:
+        # Four initial packs, then six rounds of four packs. Workers are
+        # already tokenizing the next group, which fits in a single read.
+        for _ in range(28):
+            next(stream)
+        assert tokenizer.waiting.wait(5)
+        for _ in range(4):
+            next(stream)
+        assert not tokenizer.timed_out.is_set()
+        tokenizer.release.set()
+        next(stream)
+    finally:
+        tokenizer.release.set()
+        loader.close()
+
+
+def test_pending_worker_defers_refill_across_ranks(tmp_path):
+    cfg = _refill_config(tmp_path, n=500, workers=2, marked_row=212)
+    cfg.update(
+        shuffle=False, batch_tokens=300, packing_buffer_size=6, packed_batch_balance_window=6, prefetch_factor=4
+    )
+    _run_dp(tmp_path, 2, _dp_pending_worker, cfg)
+
+
 @pytest.mark.parametrize("factors", [(4, 4), (4, 2)])
 def test_refill_failure_reaches_all_ranks_at_the_same_delivery(tmp_path, factors):
-    path = tmp_path / "data.jsonl"
-    with path.open("w") as stream:
-        for i in range(330):
-            turns = [
-                {"from": "User", "type": "text", "value": "bad row" if i == 246 else "x"},
-                {"from": "Assistant", "type": "text", "value": "answer"},
-            ]
-            print(json.dumps({"id": str(i), "conversations": turns}), file=stream)
-    create_jsonl_index(path)
-    cfg = _config(tmp_path, workers=2)
+    cfg = _refill_config(tmp_path, n=330, workers=2, marked_row=246)
     cfg.update(shuffle=False, batch_tokens=300, packing_buffer_size=6, packed_batch_balance_window=6)
     _run_dp(tmp_path, 2, _dp_refill_failure, cfg, factors)
 
@@ -868,9 +899,72 @@ class _RaiseOnRankZero:
         return [c.id for c in cuts]
 
 
+def _refill_config(tmp_path, n, workers, marked_row):
+    path = tmp_path / "data.jsonl"
+    with path.open("w") as stream:
+        for i in range(n):
+            turns = [
+                {"from": "User", "type": "text", "value": "marked row" if i == marked_row else "x"},
+                {"from": "Assistant", "type": "text", "value": "answer"},
+            ]
+            print(json.dumps({"id": str(i), "conversations": turns}), file=stream)
+    create_jsonl_index(path)
+    return _config(tmp_path, workers=workers)
+
+
+class _SlowTokenizer(_CharTokenizer):
+    def __init__(self):
+        self.waiting = mp.Event()
+        self.release = mp.Event()
+        self.timed_out = mp.Event()
+
+    def text_to_ids(self, text):
+        if "marked row" in text:
+            self.waiting.set()
+            if not self.release.wait(5):
+                self.timed_out.set()
+        return super().text_to_ids(text)
+
+
+def _wait_for_refill(loader):
+    deadline = time.monotonic() + 5
+    while max(loader.dataset.read_status[:]) == WorkerStatus.PENDING:
+        assert time.monotonic() < deadline
+        time.sleep(0.001)
+    assert max(loader.dataset.read_status[:]) == WorkerStatus.REFILL
+
+
+def _dp_pending_worker(rank, world, cfg):
+    tokenizer = _SlowTokenizer()
+    loader = get_lhotse_dataloader_from_config(cfg, rank, world, _Ids(), tokenizer)
+    stream = iter(loader)
+    try:
+        for _ in range(10):
+            next(stream)
+        if rank == 1:
+            assert tokenizer.waiting.wait(5)
+        else:
+            _wait_for_refill(loader)
+
+        # The existing delivery vote is enough to keep both ranks on the same schedule.
+        with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as votes:
+            next(stream)
+            next(stream)
+            assert votes.call_count == 2
+        assert not tokenizer.timed_out.is_set()
+        state = loader.state_dict()
+        tokenizer.release.set()
+        rest = list(stream)
+        loader.load_state_dict(state)
+        assert list(loader) == rest
+    finally:
+        tokenizer.release.set()
+        loader.close()
+
+
 class _FailingTokenizer(_CharTokenizer):
     def text_to_ids(self, text):
-        if "bad row" in text:
+        if "marked row" in text:
             raise ValueError("Cannot tokenize this row")
         return super().text_to_ids(text)
 

@@ -1481,9 +1481,11 @@ Other consumers must also support this case.
 
 **Overlapping refills.** With ``prefetch_factor`` of at least three on every
 data-parallel rank, workers can refill the packing buffer while training
-consumes the previous group. During this overlap, the loader can retain two
-decoded batches per worker. Prefetching preserves pack order and the checkpoint
-cursor. Lower prefetch factors keep the single-round schedule.
+consumes the previous group. The loader keeps delivering batches on the
+usual schedule while any worker is still preparing its proposal. During
+overlap, the loader can retain two decoded batches per worker. Prefetching
+preserves pack order and the checkpoint cursor. Lower prefetch factors keep
+the single-round schedule.
 
 **Validation.** For ``scripts/dataloading/validate_dataloader.py``, provide a
 resolved training configuration and run the single-rank ``groundtruth`` phase

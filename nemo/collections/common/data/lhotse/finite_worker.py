@@ -22,6 +22,7 @@ import queue
 import struct
 from collections import Counter
 from dataclasses import dataclass
+from enum import IntEnum
 from typing import NamedTuple
 
 import torch
@@ -41,6 +42,15 @@ Pack = tuple[Ref, ...]
 _REFERENCE = struct.Struct("<IQ")
 
 
+class WorkerStatus(IntEnum):
+    """A refill can start only if all workers are ready and at least one needs more rows."""
+
+    READY = 0
+    REFILL = 1
+    PENDING = 2
+    FAILED = 3
+
+
 class FiniteIterableDataset(torch.utils.data.IterableDataset):
     """Read disjoint ranges and collate assigned packs without entering collectives in workers."""
 
@@ -52,7 +62,7 @@ class FiniteIterableDataset(torch.utils.data.IterableDataset):
         self.config = config
         self.dataset = dataset
         self.stateful = _is_stateful(dataset)
-        self.inboxes = self.closed = None
+        self.inboxes = self.closed = self.read_status = None
 
     def plan(self, epoch):
         cfg = self.config
@@ -70,11 +80,13 @@ class FiniteIterableDataset(torch.utils.data.IterableDataset):
             rejected[slot, "filter"] += 1
         return None
 
-    def open(self):
+    def open(self, *, overlap_refills=False):
         if self.config.num_workers:
             ctx = multiprocessing.get_context()
             self.inboxes = [ctx.Queue() for _ in range(self.config.num_workers)]
             self.closed = ctx.RawValue("b", 0)
+            if overlap_refills:
+                self.read_status = ctx.Array("b", self.config.num_workers)
         else:
             self.inboxes = [queue.SimpleQueue()]
 
@@ -84,7 +96,7 @@ class FiniteIterableDataset(torch.utils.data.IterableDataset):
             for inbox in self.inboxes:
                 inbox.cancel_join_thread()
                 inbox.close()
-        self.inboxes = self.closed = None
+        self.inboxes = self.closed = self.read_status = None
 
     def __iter__(self):
         info = torch.utils.data.get_worker_info()
@@ -104,7 +116,10 @@ class FiniteIterableDataset(torch.utils.data.IterableDataset):
                 if command.state is not None:
                     self.dataset.load_state_dict(command.state)
             elif isinstance(command, Read):
-                yield sampler.propose(command, worker, self.closed)
+                reply = sampler.propose(command, worker, self.closed)
+                if self.read_status is not None and reply is not None:
+                    self.read_status[worker] = WorkerStatus.REFILL if reply.needed else WorkerStatus.READY
+                yield reply
             elif isinstance(command, Merge):
                 yield sampler.merge(command.rows)
             elif isinstance(command, Deliver):

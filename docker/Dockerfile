@@ -221,7 +221,8 @@ mkdir -p /opt/automodel-src
 EOF
 
 COPY external/patches/flash_attn_4_varlen_gqa_dkv_accum_offset.patch /tmp/patches/
-RUN <<"EOF" bash -euxo pipefail
+ARG UV_COMPILED_CACHE=0
+RUN --mount=type=cache,target=/tmp/uv-compiled <<"EOF" bash -euxo pipefail
 source /usr/local/bin/automodel-build-env
 uv pip install --upgrade \
     cmake \
@@ -251,10 +252,19 @@ sync_args=(
     --extra "${automodel_extra}"
     --group test
 )
-# TransformerEngine builds without isolation and its setup.py needs the nvidia-cudnn-frontend headers, so install
-# the locked dependencies first and build TransformerEngine in a second pass.
-uv sync "${sync_args[@]}" --no-install-package transformer-engine
-uv sync "${sync_args[@]}"
+(
+    if [[ "$UV_COMPILED_CACHE" == 1 ]]; then
+        unset UV_NO_CACHE
+        export UV_CACHE_DIR=/tmp/uv-compiled
+    fi
+    # Transformer Engine needs the locked cuDNN frontend headers before compilation.
+    uv sync "${sync_args[@]}" --no-install-package transformer-engine
+    uv sync "${sync_args[@]}"
+    if [[ "$UV_COMPILED_CACHE" == 1 ]]; then
+        uv cache prune --ci
+        du -sh "$UV_CACHE_DIR"/*
+    fi
+)
 nemo-install-cuda-python
 
 automodel_site_packages="$(

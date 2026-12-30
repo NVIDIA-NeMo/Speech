@@ -262,8 +262,12 @@ class TestMuon:
 
     @pytest.mark.unit
     def test_production_shape_update_rms(self):
-        # the first feed-forward matrix of a width-1024 Conformer, in torch's (out, in) layout
-        matrix = torch.nn.Parameter(torch.randn(4096, 1024, generator=torch.Generator().manual_seed(5)))
+        # a width-1024 Conformer FFN shape stays below the AdamW threshold with the 4:1 fan_in scale
+        assert Muon.selects_muon(torch.empty(4096, 1024), use_muon=None, adam_dim_threshold=8192)
+        assert update_scale((4096, 1024), 'fan_in') == 2.0
+        # run the full Newton-Schulz step on a width-256 Conformer FFN matrix (same 4:1 (out, in) layout,
+        # 64x fewer bfloat16 CPU matmul FLOPs than (4096, 1024))
+        matrix = torch.nn.Parameter(torch.randn(1024, 256, generator=torch.Generator().manual_seed(5)))
         assert Muon.selects_muon(matrix, use_muon=None, adam_dim_threshold=8192)
         initial = matrix.detach().clone()
         optimizer = Muon([matrix], lr=1.0)
@@ -272,8 +276,8 @@ class TestMuon:
         update = initial - matrix.detach()
         # fan_in: the update of an (out, in) matrix has root mean square 1 / sqrt(fan_in),
         # up to the Newton-Schulz approximation of the singular values
-        assert update.pow(2).mean().sqrt().item() == pytest.approx(1 / 1024**0.5, rel=0.15)
-        assert update.shape == (4096, 1024)
+        assert update.pow(2).mean().sqrt().item() == pytest.approx(1 / 256**0.5, rel=0.15)
+        assert update.shape == (1024, 256)
 
     @pytest.mark.unit
     def test_small_vocabulary_embedding_needs_an_explicit_exclusion(self):

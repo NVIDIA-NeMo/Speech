@@ -135,7 +135,12 @@ class TemplateRun:
         shutil.rmtree(self.workdir, ignore_errors=True)
 
 
-def expected_calls(workdir: Path, context: dict[str, str], hf_offline: str = "0") -> list[list[str]]:
+def expected_calls(
+    workdir: Path,
+    context: dict[str, str],
+    hf_offline: str = "0",
+    run_production_kernel_tests: str = "",
+) -> list[list[str]]:
     """Build the exact command lines a valid caller produces today."""
     container = f"nemo_container_{RUN_ID}_{context['inputs.runner']}"
     gpu = [] if context["inputs.cpu-only"] == "true" else ["--runtime=nvidia", "--gpus", "all"]
@@ -146,6 +151,7 @@ def expected_calls(workdir: Path, context: dict[str, str], hf_offline: str = "0"
     run += ["--env", "NEMO_HOME=/home/TestData/nemo_home", "--env", "HYDRA_FULL_ERROR=1"]
     run += ["--env", "HF_HOME=/home/TestData/HF_HOME", "--env", f"RUN_ID={RUN_ID}"]
     run += ["--env", f"CI_EVENT_NAME={context['github.event_name']}"]
+    run += ["--env", f"RUN_PRODUCTION_KERNEL_TESTS={run_production_kernel_tests}"]
     run += ["--volume", f"{workdir}/{RUN_ID}/{context['steps.uuid.outputs.id']}/NeMo:/workspace"]
     run += ["--volume", f"{context['inputs.test-data-path']}:/home/TestData", context["inputs.image"]]
     run += ["bash", "-c", f"sleep {sleep}"]
@@ -176,8 +182,19 @@ class TestTemplateInputs(unittest.TestCase):
     def test_valid_inputs_keep_docker_arguments(self) -> None:
         """Representative callers produce today's exact docker, exec and test-script arguments."""
         cases = {
-            "cpu-unit": (caller(), {}, "0"),
-            "gpu-unit": (caller(**{"inputs.cpu-only": "false", "inputs.script": "L0_Unit_Tests_GPU_ASR_1"}), {}, "0"),
+            "cpu-unit": (caller(), {}, "0", ""),
+            "gpu-unit": (
+                caller(**{"inputs.cpu-only": "false", "inputs.script": "L0_Unit_Tests_GPU_ASR_1"}),
+                {"RUN_PRODUCTION_KERNEL_TESTS": "0"},
+                "0",
+                "0",
+            ),
+            "gpu-unit-production-kernels": (
+                caller(**{"inputs.cpu-only": "false", "inputs.script": "L0_Unit_Tests_GPU_ASR_1"}),
+                {"RUN_PRODUCTION_KERNEL_TESTS": "1"},
+                "0",
+                "1",
+            ),
             "speech-e2e": (
                 caller(
                     **{
@@ -190,6 +207,7 @@ class TestTemplateInputs(unittest.TestCase):
                 ),
                 {"HF_HUB_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"},
                 "1",
+                "",
             ),
             "nightly-serving": (
                 caller(
@@ -203,13 +221,17 @@ class TestTemplateInputs(unittest.TestCase):
                 ),
                 {},
                 "0",
+                "",
             ),
         }
-        for label, (context, extra_env, hf_offline) in cases.items():
+        for label, (context, extra_env, hf_offline, run_prod_kernels) in cases.items():
             with self.subTest(case=label):
                 result = self.scratch(extra_env)
                 self.assertEqual(result.run_all(context), [0, 0, 0])
-                self.assertEqual(result.docker_calls(), expected_calls(result.workdir, context, hf_offline))
+                self.assertEqual(
+                    result.docker_calls(),
+                    expected_calls(result.workdir, context, hf_offline, run_prod_kernels),
+                )
                 outputs = result.output.read_text().splitlines()
                 prefix = "unit-test" if context["inputs.is_unit_test"] == "true" else "e2e"
                 self.assertIn(f"coverage-prefix={prefix}", outputs)
@@ -260,6 +282,16 @@ class TestTemplateInputs(unittest.TestCase):
                     self.assertFalse(sentinel.exists())
                     self.assertFalse((run.workdir / RUN_ID / "job.sh").exists())
                     self.assertEqual(run.output.read_text(), "")
+
+    def test_invalid_production_kernel_flag_fails_before_docker(self) -> None:
+        """Non-boolean RUN_PRODUCTION_KERNEL_TESTS values stop Start container before docker runs."""
+        for template in ("true", "2", '0"; touch {0}; "', "$(touch {0})"):
+            sentinel = self.sentinel()
+            with self.subTest(value=template):
+                run = self.scratch({"RUN_PRODUCTION_KERNEL_TESTS": template.format(sentinel)})
+                self.assertNotEqual(run.step("Start container", caller()), 0)
+                self.assertEqual(run.docker_calls(), [])
+                self.assertFalse(sentinel.exists())
 
 
 if __name__ == "__main__":

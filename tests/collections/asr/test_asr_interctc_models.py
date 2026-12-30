@@ -1001,6 +1001,7 @@ class TestSequencePackedInterCTC:
 
 
 @pytest.mark.gpu
+@pytest.mark.usefixtures("fast_triton_tiles")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 class TestSequencePackedInterCTCCuda:
     """The FastConformer layout (``dw_striding`` by 8, ``rel_pos``) with InterCTC."""

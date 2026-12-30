@@ -351,7 +351,9 @@ class TestFusedQKVAttentionCuda:
         if packed and self_attention_model != "rel_pos" and flash_attention is None:
             pytest.skip("requires a variable-length FlashAttention provider")
         torch.manual_seed(6)
-        separate, fused = _encoder_pair(self_attention_model, dtype=torch.float32, device="cuda", d_model=32)
+        separate, fused = _encoder_pair(
+            self_attention_model, dtype=torch.float32, device="cuda", d_model=32, conv_kernel_size=9
+        )
         separate.train()
         fused.train()
         features, lengths = _features(torch.tensor([300, 7, 150, 1, 260]), dtype=torch.float32, device="cuda")

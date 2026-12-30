@@ -21,7 +21,7 @@ import pytest
 import torch
 from omegaconf import DictConfig
 
-from nemo.collections.asr.models import ASRModel, EncDecCTCModel
+from nemo.collections.asr.models import EncDecCTCModel
 
 
 def getattr2(object, attr):
@@ -33,33 +33,51 @@ def getattr2(object, attr):
 
 
 class TestASRLocalAttention:
-    @pytest.mark.with_downloads()
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_forward(self):
-        asr_model = ASRModel.from_pretrained("stt_en_conformer_ctc_small")
-        asr_model = asr_model.eval()
+    def test_forward(self, device):
+        target_device = torch.device("cuda" if device == "GPU" and torch.cuda.is_available() else "cpu")
+        asr_model = _build_local_attn_conformer_ctc_model().to(target_device).eval()
 
-        len = 16000 * 60 * 30  # 30 minutes, OOM without local attention
-        input_signal_long = torch.randn(size=(1, len), device=asr_model.device)
-        length_long = torch.tensor([len], device=asr_model.device)
+        # 25s -> 625 valid encoder frames (628 padded): exceeds pos_emb_max_len=256 and both 2*w
+        # window sizes (128, 384) with non-zero chunk padding in each pass.
+        signal_len = 16000 * 25
+        input_signal_long = torch.randn(size=(1, signal_len), device=target_device)
+        length_long = torch.tensor([signal_len], device=target_device)
 
         # switch to local attn
         asr_model.change_attention_model(self_attention_model="rel_pos_local_attn", att_context_size=(64, 64))
+        assert asr_model.encoder.self_attention_model == "rel_pos_local_attn"
+        assert asr_model.encoder.att_context_size == [64, 64]
+        assert asr_model.encoder.pos_enc.pe.shape[1] == 64 + 64 + 1
         with torch.no_grad():
-            asr_model.forward(input_signal=input_signal_long, input_signal_length=length_long)
+            log_probs, encoded_len, _ = asr_model.forward(
+                input_signal=input_signal_long, input_signal_length=length_long
+            )
+        assert log_probs.shape[0] == 1
+        assert log_probs.shape[1] >= int(encoded_len.item()) > 2 * 192
+        assert log_probs.shape[2] == asr_model.decoder.num_classes_with_blank
+        assert torch.isfinite(log_probs).all()
 
         # switch context size only (keep local)
         asr_model.change_attention_model(att_context_size=(192, 192))
+        assert asr_model.encoder.self_attention_model == "rel_pos_local_attn"
+        assert asr_model.encoder.att_context_size == [192, 192]
+        assert asr_model.encoder.pos_enc.pe.shape[1] == 192 + 192 + 1
         with torch.no_grad():
-            asr_model.forward(input_signal=input_signal_long, input_signal_length=length_long)
+            log_probs, encoded_len, _ = asr_model.forward(
+                input_signal=input_signal_long, input_signal_length=length_long
+            )
+        assert log_probs.shape[0] == 1
+        assert log_probs.shape[1] >= int(encoded_len.item()) > 2 * 192
+        assert log_probs.shape[2] == asr_model.decoder.num_classes_with_blank
+        assert torch.isfinite(log_probs).all()
 
-    @pytest.mark.with_downloads()
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_change_save_restore(self):
-
-        model = ASRModel.from_pretrained("stt_en_conformer_ctc_small")
+    def test_change_save_restore(self, device):
+        target_device = torch.device("cuda" if device == "GPU" and torch.cuda.is_available() else "cpu")
+        model = _build_local_attn_conformer_ctc_model().to(target_device)
         model.change_attention_model(self_attention_model="rel_pos_local_attn", att_context_size=(64, 64))
         attr_for_eq_check = ["encoder.self_attention_model", "encoder.att_context_size"]
 
@@ -179,7 +197,7 @@ class TestASRLocalAttention:
         # Explicitly pass accelerator as cpu, since default val in PTL >= 2.0 is auto and it picks cuda
         # which further causes an error in all reduce at: https://github.com/NVIDIA-NeMo/Speech/blob/v1.18.1/nemo/collections/asr/modules/conformer_encoder.py#L462
         # and in ConvASREncoder where device is CPU
-        trainer = pl.Trainer(max_epochs=1, accelerator='cpu')
+        trainer = pl.Trainer(max_epochs=1, accelerator='cpu', logger=False, enable_checkpointing=False)
         trainer.fit(
             asr_model,
             train_dataloaders=torch.utils.data.DataLoader(
@@ -198,3 +216,40 @@ class TestASRLocalAttention:
                 collate_fn=lambda x: x[0],
             ),
         )
+
+
+def _build_local_attn_conformer_ctc_model():
+    vocabulary = [' ', "'"] + [chr(ord('a') + i) for i in range(26)]
+    model_config = DictConfig(
+        {
+            'preprocessor': {
+                '_target_': 'nemo.collections.asr.modules.AudioToMelSpectrogramPreprocessor',
+                'features': 64,
+            },
+            'encoder': {
+                '_target_': 'nemo.collections.asr.modules.ConformerEncoder',
+                'feat_in': 64,
+                'n_layers': 2,
+                'd_model': 16,
+                'n_heads': 4,
+                'subsampling': 'striding',
+                'subsampling_factor': 4,
+                'subsampling_conv_channels': 16,
+                'self_attention_model': 'rel_pos',
+                'att_context_size': [-1, -1],
+                'pos_emb_max_len': 256,
+                'conv_kernel_size': 9,
+                'dropout': 0.0,
+                'dropout_pre_encoder': 0.0,
+                'dropout_emb': 0.0,
+                'dropout_att': 0.0,
+            },
+            'decoder': {
+                '_target_': 'nemo.collections.asr.modules.ConvASRDecoder',
+                'feat_in': 16,
+                'num_classes': len(vocabulary),
+                'vocabulary': vocabulary,
+            },
+        }
+    )
+    return EncDecCTCModel(cfg=model_config)

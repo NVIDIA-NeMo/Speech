@@ -250,8 +250,8 @@ def test_token_alignment_must_be_positive():
         )
 
 
-@pytest.mark.parametrize("contiguous_cp", [False, True])
-def test_mtp_inputs_are_shifted_before_context_parallel_partition(monkeypatch, contiguous_cp):
+@pytest.mark.parametrize("head_exchange_cp", [False, True])
+def test_mtp_inputs_are_shifted_before_context_parallel_partition(monkeypatch, head_exchange_cp):
     """Each CP rank receives globally shifted MTP inputs and targets."""
     labels = torch.tensor([10, 11, 12, 13, 20, 21, 22, 23, 24, 25, 26, 27])
     cu_seqlens = torch.tensor([0, 4, 12], dtype=torch.int32)
@@ -296,10 +296,12 @@ def test_mtp_inputs_are_shifted_before_context_parallel_partition(monkeypatch, c
     local_results = []
     for cp_rank in range(2):
         rank["value"] = cp_rank
-        local_packed, local_mtp = _shard_packed_for_cp(packed, _CPMesh(), global_mtp, contiguous_cp=contiguous_cp)
+        local_packed, local_mtp = _shard_packed_for_cp(
+            packed, _CPMesh(), global_mtp, head_exchange_cp=head_exchange_cp
+        )
         indices = (
             torch.arange(labels.numel()).chunk(2)[cp_rank]
-            if contiguous_cp
+            if head_exchange_cp
             else _partition_indices(cu_seqlens, labels.numel(), 2, cp_rank)
         )
         for key in ("inputs_embeds", "position_ids"):
@@ -365,9 +367,9 @@ def test_mtp_inputs_are_shifted_before_context_parallel_partition(monkeypatch, c
         placeholder_id=AUDIO,
         device_mesh=SimpleNamespace(mesh_dim_names=()),
         mtp_num_depths=2,
-        contiguous_cp=contiguous_cp,
+        head_exchange_cp=head_exchange_cp,
     )
-    assert ("contiguous_cp" in prepared["llm_kwargs"]) == contiguous_cp
+    assert ("head_exchange_cp" in prepared["llm_kwargs"]) == head_exchange_cp
     assert len(prepared["llm_kwargs"]["mtp_embed_inputs"]) == 2
     assert len(prepared["llm_kwargs"]["mtp_per_depth_position_ids"]) == 2
     assert len(prepared["mtp_per_depth_targets"]) == 2
@@ -383,7 +385,7 @@ def test_mtp_inputs_are_shifted_before_context_parallel_partition(monkeypatch, c
     assert not torch.equal(local_results[0][2].targets[0], rank_zero_wrong_local_targets[0])
 
 
-def test_contiguous_cp_preserves_packed_audio_labels_and_alignment(monkeypatch):
+def test_head_exchange_cp_preserves_packed_audio_labels_and_alignment(monkeypatch):
     """Reassemble all four blocks and check the same audio/text rows and loss mask."""
     from nemo.collections.speechlm2.parts import cp_helpers
 
@@ -396,10 +398,10 @@ def test_contiguous_cp_preserves_packed_audio_labels_and_alignment(monkeypatch):
         padding_id=PAD,
         placeholder_id=AUDIO,
         token_alignment=16,
-        contiguous_cp=True,
+        head_exchange_cp=True,
     )
     unsharded = prepare_packed_llm_inputs(**args, balance_cp_loss=True)
-    assert "contiguous_cp" not in unsharded["llm_kwargs"]
+    assert "head_exchange_cp" not in unsharded["llm_kwargs"]
     assert "cp_loss_plan" not in unsharded
     packed = pack_audio_into_text_embeds(
         input_ids=ids,
@@ -423,7 +425,7 @@ def test_contiguous_cp_preserves_packed_audio_labels_and_alignment(monkeypatch):
         torch.testing.assert_close(balanced["target_ids"], result["target_ids"])
         torch.testing.assert_close(plan.local_rows, torch.where(result["target_ids"] != -100)[0])
         assert plan.targets.tolist() == [[1], [4], [5], []][rank]
-        assert result["llm_kwargs"]["contiguous_cp"] is True
+        assert result["llm_kwargs"]["head_exchange_cp"] is True
         assert result["input_embeds"].shape[0] % 16 == 0
         torch.testing.assert_close(result["input_embeds"], packed["inputs_embeds"].chunk(4)[rank])
         torch.testing.assert_close(result["target_ids"], packed["labels"].chunk(4)[rank])

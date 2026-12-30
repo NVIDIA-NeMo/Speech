@@ -339,7 +339,7 @@ def _shard_packed_for_cp(
     cp_mesh,
     mtp_inputs: _PackedMTPInputs | None = None,
     *,
-    contiguous_cp: bool = False,
+    head_exchange_cp: bool = False,
 ) -> tuple[dict[str, Tensor], _PackedMTPInputs | None]:
     """Partition a packed THD batch across CP ranks.
 
@@ -354,7 +354,7 @@ def _shard_packed_for_cp(
         mtp_inputs: Optional globally shifted and boundary-masked MTP tensors.
             Embeddings have shape [tokens, hidden]; position IDs and targets
             have shape [tokens].
-        contiguous_cp: Give each rank one contiguous block of the global pack. The default
+        head_exchange_cp: Give each rank one contiguous block of the global pack. The default
             uses Transformer Engine's two chunks per document.
 
     Returns:
@@ -370,9 +370,9 @@ def _shard_packed_for_cp(
     labels = packed["labels"]  # [T]
     position_ids = packed["position_ids"]  # [T]
 
-    if contiguous_cp:
+    if head_exchange_cp:
         if inputs_embeds.shape[0] % cp_size:
-            raise ValueError("Contiguous CP requires the packed token count to be divisible by the CP size")
+            raise ValueError("Head exchange requires the packed token count to be divisible by the CP size")
         rows = inputs_embeds.shape[0] // cp_size
         index = torch.arange(cp_rank * rows, (cp_rank + 1) * rows, device=inputs_embeds.device)
     else:
@@ -419,7 +419,7 @@ def prepare_packed_llm_inputs(
     embed_tokens: Callable[[Tensor], Tensor] | None = None,
     text_cu_seqlens: Tensor | None = None,
     token_alignment: int = 1,
-    contiguous_cp: bool = False,
+    head_exchange_cp: bool = False,
     balance_cp_loss: bool = False,
 ) -> dict[str, Any]:
     """Pack a SALM minibatch and (optionally) shard it across CP ranks.
@@ -445,8 +445,8 @@ def prepare_packed_llm_inputs(
             when ``input_ids`` is flat and omitted for padded inputs.
         token_alignment: Required multiple for the packed-token count seen by
             each CP rank. The default is 1.
-        contiguous_cp: Assign equal contiguous blocks of the padded pack to CP ranks.
-        balance_cp_loss: Plan supervised row redistribution for fused loss with contiguous CP.
+        head_exchange_cp: Assign equal contiguous blocks of the padded pack to CP ranks.
+        balance_cp_loss: Plan supervised row redistribution for fused loss with head exchange.
 
     Returns:
         Mapping containing rank-local THD model inputs. ``input_embeds`` has
@@ -508,12 +508,12 @@ def prepare_packed_llm_inputs(
     if cp_mesh is not None and mtp_num_depths > 0:
         mtp_inputs = _build_packed_mtp_inputs(packed, mtp_num_depths)
     cp_loss_plan = None
-    if cp_mesh is not None and contiguous_cp and balance_cp_loss:
+    if cp_mesh is not None and head_exchange_cp and balance_cp_loss:
         from nemo.collections.speechlm2.parts.cp_loss import CPLossPlan
 
         cp_loss_plan = CPLossPlan.from_labels(packed["labels"], cp_mesh.get_group())
     if cp_mesh is not None:
-        packed, mtp_inputs = _shard_packed_for_cp(packed, cp_mesh, mtp_inputs, contiguous_cp=contiguous_cp)
+        packed, mtp_inputs = _shard_packed_for_cp(packed, cp_mesh, mtp_inputs, head_exchange_cp=head_exchange_cp)
 
     result = {
         "input_embeds": packed["inputs_embeds"],
@@ -537,8 +537,8 @@ def prepare_packed_llm_inputs(
     }
     if cp_loss_plan is not None:
         result["cp_loss_plan"] = cp_loss_plan
-    if cp_mesh is not None and contiguous_cp:
-        result["llm_kwargs"]["contiguous_cp"] = True
+    if cp_mesh is not None and head_exchange_cp:
+        result["llm_kwargs"]["head_exchange_cp"] = True
     if mtp_inputs is not None:
         result["llm_kwargs"]["mtp_embed_inputs"] = mtp_inputs.embed_inputs
         result["llm_kwargs"]["mtp_per_depth_position_ids"] = mtp_inputs.position_ids

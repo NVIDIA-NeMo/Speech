@@ -338,7 +338,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
         if use_fused_linear_ce:
             llm_kwargs["output_hidden_states"] = True
             llm_kwargs["compute_logits"] = False
-            if llm_kwargs.get("contiguous_cp"):
+            if llm_kwargs.get("head_exchange_cp"):
                 llm_kwargs["final_hidden_only"] = True
 
         backend = getattr(self.llm, "backend", None)
@@ -513,7 +513,7 @@ class SALMAutomodel(LightningModule, HFHubMixin):
                 embed_tokens=embed_tokens,
                 text_cu_seqlens=batch.get("text_cu_seqlens"),
                 token_alignment=self._packed_token_alignment(),
-                contiguous_cp=getattr(_unwrap_compiled(self.llm), "contiguous_cp", False) is True,
+                head_exchange_cp=getattr(_unwrap_compiled(self.llm), "head_exchange_cp", False) is True,
                 balance_cp_loss=self.training and getattr(self, "_fused_linear_cross_entropy", None) is not None,
             )
             ans["input_embeds"] = _keep_text_embedding_grad(ans["input_embeds"], text_embs)

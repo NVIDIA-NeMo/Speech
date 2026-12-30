@@ -37,7 +37,7 @@ class CPLossPlan:
         """Plan from the global flat labels before CP sharding. Keep already balanced packs local."""
         size, rank = group.size(), group.rank()
         if labels.ndim != 1 or labels.numel() % size:
-            raise ValueError("Contiguous CP needs a flat label vector divisible by the CP size")
+            raise ValueError("Loss balancing needs a flat label vector divisible by the CP size")
         valid = labels != -100
         block = labels.numel() // size
         counts = valid.view(size, block).sum(1).tolist()

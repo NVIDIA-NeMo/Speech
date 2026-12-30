@@ -355,8 +355,8 @@ Enable via the strategy:
 CP.** Each utterance is its own attention segment and the per-utterance
 sequence rounding aligns naturally with CP's ``2*cp_size`` requirement.
 
-For decoders that support contiguous packed CP, set
-``model.automodel_kwargs.contiguous_cp: true`` and ``model.automodel_backend.attn: te``.
+For decoders that support head exchange for packed attention, set
+``model.automodel_kwargs.head_exchange_cp: true`` and ``model.automodel_backend.attn: te``.
 Each rank owns one contiguous block of the padded pack. Position IDs, shifted
 targets and future-token inputs follow the same rows. Use TP size 1 and a CP
 size that divides both query and key/value head counts.

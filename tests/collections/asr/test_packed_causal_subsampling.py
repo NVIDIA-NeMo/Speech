@@ -186,6 +186,29 @@ class TestPackedCausalConvSubsampling:
 
     @pytest.mark.unit
     @pytest.mark.parametrize("subsampling", ["striding", "dw_striding"])
+    @pytest.mark.parametrize("reduction", ["striding", "pooling"])
+    def test_encoder_with_a_reduction_layer_matches_padded(self, subsampling, reduction):
+        """The reduction layer reads the frames of the causal stack, among them the single frame
+        of an utterance without frames, which the pooling reduces to none."""
+        torch.manual_seed(9)
+        encoder = _encoder(subsampling, n_layers=3, reduction=reduction, reduction_position=1, reduction_factor=2)
+        encoder = encoder.double().train()
+        assert encoder.supports_sequence_packed_output
+        lengths = torch.tensor([48, 1, 4, 0, 8, 31])
+        features = torch.randn(6, FEAT_IN, 48, dtype=torch.float64, requires_grad=True)
+        packed = encoder.forward_sequence_packed(features, lengths)
+        _, padded_lengths = encoder(audio_signal=features, length=lengths)
+        padded = _encoder_padded(encoder, features, lengths)
+        assert packed.lengths.tolist() == padded_lengths.tolist()
+        assert packed.lengths[3] == (0 if reduction == "pooling" else 1)
+        torch.testing.assert_close(packed.data, padded)
+        packed_grads = _gradients(encoder, features, _weighted_sum(packed.data))
+        padded_grads = _gradients(encoder, features, _weighted_sum(padded))
+        for name, gradient in packed_grads.items():
+            torch.testing.assert_close(gradient, padded_grads[name], msg=name)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("subsampling", ["striding", "dw_striding"])
     def test_encoder_with_batch_norm_matches_padded_in_training(self, subsampling):
         """Both forms take the batch statistics from the valid frames, not from the padding:
         the outputs, the gradients and the running statistics agree for unequal lengths,

@@ -13,7 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import ast
+import base64
 import importlib.util
+import io
 import json
 import re
 import sys
@@ -49,6 +51,58 @@ def test_sde_top_level_imports_are_in_requirements():
     assert not missing, f"data_explorer.py imports modules missing from requirements.txt: {missing}"
 
 
+@pytest.mark.parametrize("comparison", [False, True])
+def test_sde_playback_resolves_manifest_selection(tmp_path, monkeypatch, comparison):
+    for module in ("dash", "dash_bootstrap_components", "diff_match_patch", "kaldialign", "librosa", "plotly"):
+        pytest.importorskip(module)
+    import soundfile as sf
+
+    sample_rate = 16000
+    manifest = tmp_path / "manifest.json"
+    with manifest.open("w") as f:
+        for idx, value in enumerate((0.25, 0.5)):
+            audio_path = tmp_path / f"{idx}.wav"
+            sf.write(audio_path, np.full(3200, value, dtype=np.float32), sample_rate)
+            row = {
+                "audio_filepath": str(audio_path),
+                "duration": 0.1,
+                "offset": 0.05,
+                "text": "hello",
+                "pred_text": "hello",
+                "first": "hello",
+                "second": "hello",
+            }
+            f.write(json.dumps(row) + "\n")
+
+    argv = [str(SDE_SCRIPT), str(manifest)]
+    if comparison:
+        argv += ["--names_compared", "first", "second"]
+    monkeypatch.setattr(sys, "argv", argv)
+    spec = importlib.util.spec_from_file_location("_sde_data_explorer_playback_test", SDE_SCRIPT)
+    sde = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sde)
+
+    if comparison:
+        rows = sde.data_with_metrics
+        player_output, graph_output = "player-1.src", "signal-graph-1.figure"
+        position = 1
+    else:
+        rows, _ = sde.update_datatable(0, [{"column_id": "audio_filepath", "direction": "desc"}], "")
+        player_output, graph_output = "player.src", "signal-graph.figure"
+        position = 0
+
+    # The selection only needs its row identifier, independent of the visible table columns.
+    selections = [{"_manifest_row_id": row.get("_manifest_row_id")} for row in rows]
+    playback = sde.app.callback_map[player_output]["callback"].__wrapped__
+    waveform = sde.app.callback_map[graph_output]["callback"].__wrapped__
+    wav_data = playback([position], selections)
+    audio, rate = sf.read(io.BytesIO(base64.b64decode(wav_data.split(",", 1)[1])))
+    assert rate == sample_rate
+    np.testing.assert_array_equal(audio, np.full(1600, 0.5))
+    figure = waveform([position], selections)
+    np.testing.assert_array_equal(figure.data[0].y, audio)
+
+
 def test_sde_load_manifest_with_predictions(tmp_path, monkeypatch):
     for module in ("dash", "dash_bootstrap_components", "diff_match_patch", "kaldialign", "librosa", "plotly"):
         pytest.importorskip(module)
@@ -81,6 +135,27 @@ def test_sde_load_manifest_with_predictions(tmp_path, monkeypatch):
     assert (second["WMR"], second["I"], second["D"], second["D-I"]) == (33.33, 0, 2, 2)
     # Corpus-level word match rate: (3 + 1) hits over 7 reference words.
     assert sde.wmr == pytest.approx(4 / 7 * 100, abs=0.01)
+
+
+def test_sde_limits_transcript_diff_display(tmp_path, monkeypatch):
+    for module in ("dash", "dash_bootstrap_components", "diff_match_patch", "kaldialign", "librosa", "plotly"):
+        pytest.importorskip(module)
+
+    manifest = tmp_path / "manifest.json"
+    entry = {"audio_filepath": "sample.wav", "duration": 1.0, "text": "First draft", "pred_text": "Final draft"}
+    manifest.write_text(json.dumps(entry) + "\n")
+    monkeypatch.setattr(sys, "argv", [str(SDE_SCRIPT), str(manifest)])
+    spec = importlib.util.spec_from_file_location("_sde_data_explorer_under_test", SDE_SCRIPT)
+    sde = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sde)
+
+    for output in ("_diff.srcDoc", "__diff.srcDoc"):
+        callback = sde.app.callback_map[output]["callback"].__wrapped__
+        rendered = callback([0], [entry])
+        assert "<del" in rendered and "<ins" in rendered
+        long_transcript = "Example transcript. " * 1100
+        long_entry = {**entry, "text": long_transcript, "pred_text": long_transcript}
+        assert "Transcript is too long to display a diff." in callback([0], [long_entry])
 
 
 def _normalize(name):

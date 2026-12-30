@@ -107,6 +107,8 @@ _BUNDLE_CONFIG_OVERRIDE_KEYS = frozenset(
     {
         "allow_padded_fallback",
         "asr_normalize_type",
+        "asr_packed_flash_attention_3",
+        "asr_retain_packed_output_dropout_mask",
         "chunk_size_seconds",
         "diar_normalize_type",
         "diar_packed_rel_pos_attention",
@@ -397,11 +399,23 @@ class ParallelExpertEncoderPT(ModelPT):
         self._validate_bundle_schema(cfg)
         super().__init__(cfg=cfg, trainer=trainer)
         speaker_feature_mode, speaker_activity_threshold = _resolve_speaker_feature_contract(self._cfg)
+        asr_encoder_cfg = self._cfg.asr_encoder_cfg
+        asr_encoder_type = self._cfg.get("asr_encoder_type", "fastconformer")
+        retain_dropout_mask = self._cfg.get("asr_retain_packed_output_dropout_mask")
+        if retain_dropout_mask is not None:
+            if not isinstance(retain_dropout_mask, bool):
+                raise TypeError("asr_retain_packed_output_dropout_mask must be a bool.")
+            if _normalize_asr_encoder_type(asr_encoder_type) != "transformer":
+                raise ValueError("asr_retain_packed_output_dropout_mask requires a Transformer ASR branch.")
+            asr_encoder_cfg = _clone_config(asr_encoder_cfg)
+            with open_dict(asr_encoder_cfg):
+                asr_encoder_cfg.retain_packed_output_dropout_mask = retain_dropout_mask
         self.encoder = ParallelExpertEncoder(
-            asr_encoder_cfg=self._cfg.get("asr_encoder_cfg", None),
+            asr_encoder_cfg=asr_encoder_cfg,
             diarization_model_cfg=self._cfg.get("diarization_model_cfg", None),
-            asr_encoder_type=self._cfg.get("asr_encoder_type", "fastconformer"),
+            asr_encoder_type=asr_encoder_type,
             asr_normalize_type=self._cfg.get("asr_normalize_type", None),
+            asr_packed_flash_attention_3=self._cfg.get("asr_packed_flash_attention_3", None),
             diar_normalize_type=self._cfg.get("diar_normalize_type", None),
             freeze_diar=self._cfg.get("freeze_diar", True),
             freeze_asr=self._cfg.get("freeze_asr", False),
@@ -656,6 +670,8 @@ class ParallelExpertEncoderPT(ModelPT):
 
         shell = cls(cfg=template_cfg, trainer=None)
         shell.encoder = encoder
+        if isinstance(encoder.asr_encoder, TransformerEncoder):
+            template_cfg.asr_packed_flash_attention_3 = encoder.asr_encoder.packed_flash_attention_3
         template_cfg.diar_normalize_type = encoder.diar_normalize_type
         template_cfg.speaker_feature_config_version = _SPEAKER_FEATURE_CONFIG_VERSION
         template_cfg.speaker_feature_mode = encoder.speaker_feature_mode
@@ -665,6 +681,8 @@ class ParallelExpertEncoderPT(ModelPT):
         template_cfg.sync_max_audio_length = encoder.sync_max_audio_length
         template_cfg.max_speaker_count = encoder.max_speaker_count
         template_cfg.allow_padded_fallback = encoder.allow_padded_fallback
+        if template_asr_encoder_type == "transformer":
+            template_cfg.asr_retain_packed_output_dropout_mask = encoder.asr_encoder.retain_packed_output_dropout_mask
         template_cfg.ctc_timestamp_model_path = None
         shell._cfg = template_cfg
         shell.save_to(output_nemo_path)
@@ -715,6 +733,7 @@ class ParallelExpertEncoder(nn.Module):
         ctc_timestamp_alignment: Optional[Dict[str, Any]] = None,
         diar_packed_rel_pos_attention: Optional[str] = None,
         allow_padded_fallback: bool = False,
+        asr_packed_flash_attention_3: Optional[bool] = None,
     ):
         """
         Initialize the ASR and diarization experts and their fusion layers.
@@ -756,6 +775,8 @@ class ParallelExpertEncoder(nn.Module):
                 without a sequence-packed form for its configuration on the padded batch, with one warning.
                 By default such a branch is an error with the encoder's reason, not the slower path.
                 The Sortformer head after the diarization encoder always runs sequence-packed.
+            asr_packed_flash_attention_3: Override the Transformer ASR branch's packed FA3 preference.
+                ``None`` keeps the bundle's setting.
         """
         super().__init__()
         if not isinstance(allow_padded_fallback, bool):
@@ -772,7 +793,12 @@ class ParallelExpertEncoder(nn.Module):
             )
 
         self.asr_encoder_type = _normalize_asr_encoder_type(asr_encoder_type)
-        self.asr_encoder = Serialization.from_config_dict(_clone_config(asr_encoder_cfg))
+        asr_encoder_cfg = _clone_config(asr_encoder_cfg)
+        if asr_packed_flash_attention_3 is not None:
+            if self.asr_encoder_type != "transformer":
+                raise ValueError("asr_packed_flash_attention_3 requires a Transformer ASR encoder.")
+            asr_encoder_cfg.packed_flash_attention_3 = asr_packed_flash_attention_3
+        self.asr_encoder = Serialization.from_config_dict(asr_encoder_cfg)
         expected_encoder_class = _ASR_ENCODER_TYPES[self.asr_encoder_type]
         if not isinstance(self.asr_encoder, expected_encoder_class):
             raise TypeError(

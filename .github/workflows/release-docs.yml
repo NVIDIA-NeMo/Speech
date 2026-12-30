@@ -99,6 +99,7 @@ permissions:
 
 jobs:
   build-docs:
+    cache-mode: none
     permissions:
       contents: read
     uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_build_docs.yml@ccb88af2bcd7109ec01a9ddacd371bedf0780b8b # v0.83.0

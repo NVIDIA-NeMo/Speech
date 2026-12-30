@@ -28,7 +28,7 @@ import torch.distributed as dist
 from omegaconf import DictConfig, OmegaConf
 from safetensors.torch import save_file
 
-from nemo.collections.speechlm2.parts.hf_hub import LLM_BACKBONE_DIR, _skip_redundant_weight_init
+from nemo.collections.speechlm2.parts.hf_hub import LLM_BACKBONE_DIR
 from nemo.collections.speechlm2.vllm.salm.config import (
     _mtp_pattern_from_backbone_config,
     _resolve_speechlm_mtp_config,
@@ -38,6 +38,7 @@ from nemo.core.classes.common import safe_instantiate
 from nemo.core.config import hydra_runner
 from nemo.utils.dtype import str_to_dtype
 from nemo.utils.model_utils import import_class_by_path
+from nemo.utils.weight_init import skip_redundant_weight_init, uses_strict_module_loader
 
 
 @dataclass
@@ -731,10 +732,9 @@ def main(cfg: HfExportConfig) -> None:
             init_kwargs["skip_llm_initialization"] = True
         # Only skip redundant weight initialization when the model uses PyTorch's strict
         # load_state_dict (so partial checkpoints cannot silently succeed with uninitialized weights).
-        strict_loader = getattr(cls, "load_state_dict", None) is torch.nn.Module.load_state_dict
         init_ctx = (
-            _skip_redundant_weight_init()
-            if cfg.checkpoint_format == "lightning" and strict_loader
+            skip_redundant_weight_init()
+            if cfg.checkpoint_format == "lightning" and uses_strict_module_loader(cls)
             else contextlib.nullcontext()
         )
         with init_ctx:

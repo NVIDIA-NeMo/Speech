@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -26,85 +26,6 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Iterable, Optional
 
 import torch
-
-_SKIP_RANDOM_INIT_FUNCS = (
-    "uniform_",
-    "normal_",
-    "trunc_normal_",
-    "xavier_uniform_",
-    "xavier_normal_",
-    "kaiming_uniform_",
-    "kaiming_normal_",
-    "orthogonal_",
-    "sparse_",
-)
-
-
-@contextlib.contextmanager
-def skip_weight_init():
-    """Temporarily no-op expensive random CPU parameter initializers during checkpoint restore.
-
-    Leaves constant/norm initializers (``zeros_``, ``ones_``, ``constant_``, ``eye_``, ``dirac_``)
-    and ``PreTrainedModel.tie_weights`` untouched so norm layers, LoRA B weights, tied weights,
-    and deterministic buffers remain exact. Use only when all parameters are immediately
-    overwritten by a checkpoint load.
-    """
-    saved_nn = {name: getattr(torch.nn.init, name) for name in _SKIP_RANDOM_INIT_FUNCS if hasattr(torch.nn.init, name)}
-
-    def _noop_init(tensor, *args, **kwargs):
-        return tensor
-
-    pretrained_cls = None
-    orig_initialize_weights = None
-    try:
-        from transformers import PreTrainedModel
-
-        if hasattr(PreTrainedModel, "initialize_weights"):
-            pretrained_cls = PreTrainedModel
-            orig_initialize_weights = PreTrainedModel.initialize_weights
-    except ImportError:
-        # transformers is optional; leave PreTrainedModel.initialize_weights untouched when unavailable.
-        pass
-
-    try:
-        for name in saved_nn:
-            setattr(torch.nn.init, name, _noop_init)
-        if pretrained_cls is not None:
-            pretrained_cls.initialize_weights = lambda self: None
-        yield
-    finally:
-        for name, fn in saved_nn.items():
-            setattr(torch.nn.init, name, fn)
-        if pretrained_cls is not None and orig_initialize_weights is not None:
-            pretrained_cls.initialize_weights = orig_initialize_weights
-
-
-def _pread_exact(fd: int, size: int, offset: int) -> bytes:
-    """Read up to ``size`` bytes at ``offset``, retrying short reads until EOF."""
-    chunks = []
-    remaining = size
-    pos = offset
-    while remaining > 0:
-        data = os.pread(fd, remaining, pos)
-        if not data:
-            break
-        chunks.append(data)
-        read_len = len(data)
-        pos += read_len
-        remaining -= read_len
-    return b"".join(chunks)
-
-
-def _pwrite_exact(fd: int, data: bytes, offset: int) -> None:
-    """Write all bytes of ``data`` at ``offset``, retrying short writes."""
-    view = memoryview(data)
-    written = 0
-    total = len(view)
-    while written < total:
-        n = os.pwrite(fd, view[written:], offset + written)
-        if n <= 0:
-            raise OSError(f"Short pwrite at offset {offset + written}")
-        written += n
 
 
 def stage_file_parallel(
@@ -332,7 +253,7 @@ def restore_from_extracted(
     strict: bool = True,
     **kwargs,
 ):
-    """Restore a NeMo model from a pre-extracted directory (when available) with fast init."""
+    """Restore a NeMo model from a pre-extracted directory when available."""
     restore_kwargs = dict(kwargs)
     if extracted_dir is not None:
         from nemo.core.connectors.save_restore_connector import SaveRestoreConnector
@@ -340,25 +261,7 @@ def restore_from_extracted(
         connector = SaveRestoreConnector()
         connector.model_extracted_dir = extracted_dir
         restore_kwargs["save_restore_connector"] = connector
-    ctx = skip_weight_init() if strict else contextlib.nullcontext()
-    with ctx:
-        return model_cls.restore_from(filepath, map_location=map_location, strict=strict, **restore_kwargs)
-
-
-class _MinimalTrainerStub:
-    """Provides just enough Trainer-like interface for training_step()."""
-
-    global_step = 0
-    log_every_n_steps = 1_000_000  # large value to skip WER computation during test
-
-    # Lightning's log() checks these attributes:
-    training = True
-    sanity_checking = False
-    barebones = False
-
-    @property
-    def callback_metrics(self):
-        return {}
+    return model_cls.restore_from(filepath, map_location=map_location, strict=strict, **restore_kwargs)
 
 
 def prepare_for_training_step(model):
@@ -378,3 +281,47 @@ def prepare_for_training_step(model):
     # to log the learning rate. Provide a minimal stand-in if no optimizer is set.
     if getattr(model, '_optimizer', None) is None:
         model._optimizer = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=1e-4)
+
+
+def _pread_exact(fd: int, size: int, offset: int) -> bytes:
+    """Read up to ``size`` bytes at ``offset``, retrying short reads until EOF."""
+    chunks = []
+    remaining = size
+    pos = offset
+    while remaining > 0:
+        data = os.pread(fd, remaining, pos)
+        if not data:
+            break
+        chunks.append(data)
+        read_len = len(data)
+        pos += read_len
+        remaining -= read_len
+    return b"".join(chunks)
+
+
+def _pwrite_exact(fd: int, data: bytes, offset: int) -> None:
+    """Write all bytes of ``data`` at ``offset``, retrying short writes."""
+    view = memoryview(data)
+    written = 0
+    total = len(view)
+    while written < total:
+        n = os.pwrite(fd, view[written:], offset + written)
+        if n <= 0:
+            raise OSError(f"Short pwrite at offset {offset + written}")
+        written += n
+
+
+class _MinimalTrainerStub:
+    """Provides just enough Trainer-like interface for training_step()."""
+
+    global_step = 0
+    log_every_n_steps = 1_000_000  # large value to skip WER computation during test
+
+    # Lightning's log() checks these attributes:
+    training = True
+    sanity_checking = False
+    barebones = False
+
+    @property
+    def callback_metrics(self):
+        return {}

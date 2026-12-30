@@ -40,15 +40,6 @@ from pathlib import Path
 from hydra.core.global_hydra import GlobalHydra
 from nemo.constants import NEMO_ENV_VARNAME_VERSION
 
-_DIST_ENV_KEYS = (
-    "RANK",
-    "LOCAL_RANK",
-    "WORLD_SIZE",
-    "LOCAL_WORLD_SIZE",
-    "GROUP_RANK",
-    "NODE_RANK",
-)
-
 
 @dataclass
 class StageSpec:
@@ -102,6 +93,46 @@ def resolve_arg(arg: str) -> str:
     return arg
 
 
+def run_stage(stage: StageSpec, stage_index: int) -> None:
+    script_path = Path(stage.script)
+    resolved_args = [resolve_arg(a) for a in stage.args]
+
+    GlobalHydra.instance().clear()
+    os.environ.pop(NEMO_ENV_VARNAME_VERSION, None)
+
+    saved_argv = sys.argv
+    saved_dist_env: dict[str, str] = {}
+    if stage.clear_dist_env:
+        for key in _DIST_ENV_KEYS:
+            if key in os.environ:
+                saved_dist_env[key] = os.environ.pop(key)
+
+    try:
+        sys.argv = [str(script_path), *resolved_args]
+        _run_script_as_main(script_path)
+    finally:
+        sys.argv = saved_argv
+        for key, value in saved_dist_env.items():
+            os.environ[key] = value
+        _cleanup_after_stage()
+
+
+def main(argv: list[str] | None = None) -> None:
+    stages = parse_stages(sys.argv[1:] if argv is None else argv)
+    for idx, stage in enumerate(stages):
+        run_stage(stage, idx)
+
+
+_DIST_ENV_KEYS = (
+    "RANK",
+    "LOCAL_RANK",
+    "WORLD_SIZE",
+    "LOCAL_WORLD_SIZE",
+    "GROUP_RANK",
+    "NODE_RANK",
+)
+
+
 def _run_script_as_main(script_path: Path) -> None:
     """Execute ``script_path`` with ``__name__ == '__main__'`` and matching ``__file__``.
 
@@ -142,36 +173,6 @@ def _cleanup_after_stage() -> None:
             torch.cuda.empty_cache()
     except Exception:
         gc.collect()
-
-
-def run_stage(stage: StageSpec, stage_index: int) -> None:
-    script_path = Path(stage.script)
-    resolved_args = [resolve_arg(a) for a in stage.args]
-
-    GlobalHydra.instance().clear()
-    os.environ.pop(NEMO_ENV_VARNAME_VERSION, None)
-
-    saved_argv = sys.argv
-    saved_dist_env: dict[str, str] = {}
-    if stage.clear_dist_env:
-        for key in _DIST_ENV_KEYS:
-            if key in os.environ:
-                saved_dist_env[key] = os.environ.pop(key)
-
-    try:
-        sys.argv = [str(script_path), *resolved_args]
-        _run_script_as_main(script_path)
-    finally:
-        sys.argv = saved_argv
-        for key, value in saved_dist_env.items():
-            os.environ[key] = value
-        _cleanup_after_stage()
-
-
-def main(argv: list[str] | None = None) -> None:
-    stages = parse_stages(sys.argv[1:] if argv is None else argv)
-    for idx, stage in enumerate(stages):
-        run_stage(stage, idx)
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ import tempfile
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from typing import Optional, Union
@@ -52,7 +53,6 @@ from nemo.collections.tts.parts.utils.tts_dataset_utils import (
     TextProcessor,
     WhisperTranscriber,
     get_text_processor,
-    skip_slow_weight_init,
 )
 from nemo.utils import logging
 
@@ -426,17 +426,16 @@ def load_evaluation_models(
         models['feature_extractor'] = Wav2Vec2FeatureExtractor.from_pretrained('microsoft/wavlm-base-plus-sv')
         models['sv_model'] = WavLMForXVector.from_pretrained('microsoft/wavlm-base-plus-sv').to(device).eval()
     else:
-        with skip_slow_weight_init():
-            models['sv_model'] = nemo_asr.models.EncDecSpeakerLabelModel.from_pretrained(model_name='titanet_large')
-        models['sv_model'] = models['sv_model'].to(device).eval()
+        models['sv_model'] = (
+            nemo_asr.models.EncDecSpeakerLabelModel.from_pretrained(model_name='titanet_large').to(device).eval()
+        )
 
     if with_alternate_sv:
         logging.info("Loading `titanet_small` model...")
         with logging.temp_verbosity(logging.ERROR):
-            with skip_slow_weight_init():
-                models['sv_model_alternate'] = nemo_asr.models.EncDecSpeakerLabelModel.from_pretrained(
-                    model_name='titanet_small'
-                )
+            models['sv_model_alternate'] = nemo_asr.models.EncDecSpeakerLabelModel.from_pretrained(
+                model_name='titanet_small'
+            )
         models['sv_model_alternate'] = models['sv_model_alternate'].to(device).eval()
     else:
         logging.info(
@@ -568,15 +567,7 @@ def evaluate_dir(
     gt_audio_paths = [_resolve_path(audio_dir, r.get('audio_filepath')) for r in records]
     context_audio_paths = [_resolve_path(audio_dir, r.get('context_audio_filepath')) for r in records]
 
-    # Overlap cold English Pynini ClassifyFst compilation on CPU with ASR/SV/EoU model loading and transcription.
-    normalized_language = (language or "").replace("_", "-").lower().split("-")[0]
-    text_processor_executor = None
-    text_processor_future = None
-    if normalized_language == "en":
-        text_processor_executor = ThreadPoolExecutor(max_workers=1)
-        text_processor_future = text_processor_executor.submit(get_text_processor, language)
-
-    try:
+    with _prefetch_text_processor(language) as resolve_text_processor:
         # 2. Load models
         models = load_evaluation_models(
             sv_model_type=sv_model_type,
@@ -625,16 +616,7 @@ def evaluate_dir(
         else:
             gt_audio_texts = [None] * len(records)
 
-        text_processor = (
-            text_processor_future.result() if text_processor_future is not None else get_text_processor(language)
-        )
-    except Exception:
-        if text_processor_executor is not None:
-            text_processor_executor.shutdown(wait=False)
-        raise
-    else:
-        if text_processor_executor is not None:
-            text_processor_executor.shutdown(wait=True)
+        text_processor = resolve_text_processor()
 
     if strip_text_annotations_for_metrics:
         pred_texts = [strip_text_annotations_from_text(text) for text in pred_texts]
@@ -1131,6 +1113,24 @@ def compute_global_metrics(
 
     pprint.pprint(avg_metrics)
     return avg_metrics
+
+
+@contextmanager
+def _prefetch_text_processor(language: str):
+    """Overlap cold English Pynini ClassifyFst compilation on CPU with model loading and ASR."""
+    normalized = (language or "").replace("_", "-").lower().split("-")[0]
+    if normalized != "en":
+        yield lambda: get_text_processor(language)
+        return
+    executor = ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(get_text_processor, language)
+    try:
+        yield future.result
+    except BaseException:
+        executor.shutdown(wait=False)
+        raise
+    else:
+        executor.shutdown(wait=True)
 
 
 def _span_was_spoken(span: str, pred_text: str, no_space: bool = False) -> bool:

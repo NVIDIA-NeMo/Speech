@@ -20,7 +20,7 @@ from __future__ import annotations
 import copy
 from typing import Any, Callable
 
-_ORIG_RUN_ATTR = "_nemo_orig_triton_autotuner_run"
+ORIG_RUN_ATTR = "_nemo_orig_triton_autotuner_run"
 
 
 def get_triton_fallback_errors() -> tuple[type[BaseException], ...]:
@@ -29,6 +29,42 @@ def get_triton_fallback_errors() -> tuple[type[BaseException], ...]:
     from triton.runtime.errors import OutOfResources, PTXASError
 
     return (OutOfResources, CompileTimeAssertionFailure, PTXASError)
+
+
+def build_fast_autotuner_run(
+    fallback_errors: tuple[type[BaseException], ...] | None = None,
+) -> Callable:
+    """Build a drop-in ``Autotuner.run`` that runs the first valid config without benchmarking."""
+    return _build_fast_autotuner_run(fallback_errors=fallback_errors)
+
+
+def patch_triton_autotuner(module: Any = None) -> bool:
+    """Idempotently patch ``triton.runtime.autotuner.Autotuner.run`` with the fast single-config runner.
+
+    Stores the original ``Autotuner.run`` on the patched function's ``ORIG_RUN_ATTR`` attribute so
+    calling this function multiple times is a no-op. Fallback error classes are resolved lazily on
+    first cache miss to avoid importing ``triton.compiler`` while ``triton`` is initializing.
+
+    Returns ``True`` if ``Autotuner.run`` is patched (now or previously), ``False`` otherwise.
+    """
+    if module is None:
+        try:
+            import triton.runtime.autotuner as module
+        except ImportError:
+            return False
+
+    autotuner_cls = getattr(module, "Autotuner", None)
+    if autotuner_cls is None:
+        return False
+
+    if hasattr(autotuner_cls.run, ORIG_RUN_ATTR):
+        return True
+
+    original_run = autotuner_cls.run
+    fast_run = _build_fast_autotuner_run(fallback_errors=None, module=module)
+    setattr(fast_run, ORIG_RUN_ATTR, original_run)
+    autotuner_cls.run = fast_run
+    return True
 
 
 def _resolve_fallback_errors(
@@ -135,39 +171,3 @@ def _build_fast_autotuner_run(
             self.nargs = None
 
     return _run_first_valid_config
-
-
-def build_fast_autotuner_run(
-    fallback_errors: tuple[type[BaseException], ...] | None = None,
-) -> Callable:
-    """Build a drop-in ``Autotuner.run`` that runs the first valid config without benchmarking."""
-    return _build_fast_autotuner_run(fallback_errors=fallback_errors)
-
-
-def patch_triton_autotuner(module: Any = None) -> bool:
-    """Idempotently patch ``triton.runtime.autotuner.Autotuner.run`` with the fast single-config runner.
-
-    Stores the original ``Autotuner.run`` on the patched function's ``_nemo_orig_triton_autotuner_run``
-    attribute so calling this function multiple times is a no-op. Fallback error classes are resolved
-    lazily on first cache miss to avoid importing ``triton.compiler`` while ``triton`` is initializing.
-
-    Returns ``True`` if ``Autotuner.run`` is patched (now or previously), ``False`` otherwise.
-    """
-    if module is None:
-        try:
-            import triton.runtime.autotuner as module
-        except ImportError:
-            return False
-
-    autotuner_cls = getattr(module, "Autotuner", None)
-    if autotuner_cls is None:
-        return False
-
-    if hasattr(autotuner_cls.run, _ORIG_RUN_ATTR):
-        return True
-
-    original_run = autotuner_cls.run
-    fast_run = _build_fast_autotuner_run(fallback_errors=None, module=module)
-    setattr(fast_run, _ORIG_RUN_ATTR, original_run)
-    autotuner_cls.run = fast_run
-    return True

@@ -51,61 +51,6 @@ from omegaconf import OmegaConf
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def _load_script_module(rel_path: str, module_name: str):
-    script_path = REPO_ROOT / rel_path
-    spec = importlib.util.spec_from_file_location(module_name, script_path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Could not load script module from {script_path}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-def _split_cases(tokens: Sequence[str]) -> list[list[str]]:
-    cases: list[list[str]] = []
-    current: list[str] = []
-    for token in tokens:
-        if token == "--":
-            if current:
-                cases.append(current)
-                current = []
-        else:
-            current.append(token)
-    if current:
-        cases.append(current)
-    if not cases:
-        raise ValueError("Expected at least one test case separated by '--'.")
-    return cases
-
-
-def _clear_cuda_cache() -> None:
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-
-
-def _parse_streaming_pipeline_case(case_tokens: Sequence[str]) -> tuple[str, list[str]]:
-    config_name = None
-    overrides: list[str] = []
-    idx = 0
-    while idx < len(case_tokens):
-        tok = case_tokens[idx]
-        if tok.startswith("--config-name="):
-            config_name = tok.split("=", 1)[1]
-        elif tok == "--config-name":
-            if idx + 1 >= len(case_tokens):
-                raise ValueError("--config-name requires a value")
-            config_name = case_tokens[idx + 1]
-            idx += 1
-        else:
-            overrides.append(tok)
-        idx += 1
-    if not config_name:
-        raise ValueError(f"Each streaming_pipeline case must specify --config-name (got {case_tokens!r})")
-    return config_name, overrides
-
-
 def run_chunked_rnnt_suite(cases: Sequence[Sequence[str]], *, dry_run_compose: bool = False) -> None:
     mod = _load_script_module(
         "examples/asr/asr_chunked_inference/rnnt/speech_to_text_streaming_infer_rnnt.py",
@@ -224,6 +169,61 @@ def main(argv: Sequence[str] | None = None) -> None:
         run_streaming_pipeline_suite(config_dir, cases, dry_run_compose=dry_run_compose)
     else:
         raise SystemExit(f"Unsupported suite mode: {mode!r} (expected 'chunked_rnnt' or 'streaming_pipeline')")
+
+
+def _load_script_module(rel_path: str, module_name: str):
+    script_path = REPO_ROOT / rel_path
+    spec = importlib.util.spec_from_file_location(module_name, script_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not load script module from {script_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _split_cases(tokens: Sequence[str]) -> list[list[str]]:
+    cases: list[list[str]] = []
+    current: list[str] = []
+    for token in tokens:
+        if token == "--":
+            if current:
+                cases.append(current)
+                current = []
+        else:
+            current.append(token)
+    if current:
+        cases.append(current)
+    if not cases:
+        raise ValueError("Expected at least one test case separated by '--'.")
+    return cases
+
+
+def _clear_cuda_cache() -> None:
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def _parse_streaming_pipeline_case(case_tokens: Sequence[str]) -> tuple[str, list[str]]:
+    config_name = None
+    overrides: list[str] = []
+    idx = 0
+    while idx < len(case_tokens):
+        tok = case_tokens[idx]
+        if tok.startswith("--config-name="):
+            config_name = tok.split("=", 1)[1]
+        elif tok == "--config-name":
+            if idx + 1 >= len(case_tokens):
+                raise ValueError("--config-name requires a value")
+            config_name = case_tokens[idx + 1]
+            idx += 1
+        else:
+            overrides.append(tok)
+        idx += 1
+    if not config_name:
+        raise ValueError(f"Each streaming_pipeline case must specify --config-name (got {case_tokens!r})")
+    return config_name, overrides
 
 
 if __name__ == "__main__":

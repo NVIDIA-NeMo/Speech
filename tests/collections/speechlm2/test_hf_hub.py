@@ -18,7 +18,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from huggingface_hub import PyTorchModelHubMixin
-from safetensors.torch import save_file
+from safetensors.torch import save_file, save_model
 
 import nemo.collections.speechlm2.parts.hf_hub as hf_hub
 from nemo.collections.speechlm2.parts.ctc_timestamp_utils import CTC_TIMESTAMP_ARTIFACT_FORMAT
@@ -340,58 +340,6 @@ def test_hub_rejects_external_resolvers_in_overwritten_fields(tmp_path, monkeypa
 
 
 @pytest.mark.unit
-def test_skip_redundant_weight_init_thread_safety_and_restoration():
-    import threading
-    import torch.nn as nn
-    import torch.nn.init as torch_init
-
-    orig_kaiming = torch_init.kaiming_uniform_
-    t1_entered = threading.Event()
-    t2_entered = threading.Event()
-    t1_exited = threading.Event()
-    other_thread_ok = []
-
-    def worker_1():
-        with hf_hub._skip_redundant_weight_init():
-            t1_entered.set()
-            t2_entered.wait(timeout=5)
-        t1_exited.set()
-
-    def worker_2():
-        t1_entered.wait(timeout=5)
-        with hf_hub._skip_redundant_weight_init():
-            t2_entered.set()
-            t1_exited.wait(timeout=5)
-
-    def unrelated_worker():
-        t2_entered.wait(timeout=5)
-        # Unrelated thread must still run normal initialization even while other threads skip init.
-        buf = torch.full((4, 4), float("nan"))
-        torch_init.kaiming_uniform_(buf)
-        other_thread_ok.append(bool(torch.isfinite(buf).all().item()))
-
-    t1 = threading.Thread(target=worker_1)
-    t2 = threading.Thread(target=worker_2)
-    t3 = threading.Thread(target=unrelated_worker)
-    t1.start()
-    t2.start()
-    t3.start()
-    t1.join(timeout=5)
-    t2.join(timeout=5)
-    t3.join(timeout=5)
-
-    assert other_thread_ok == [True]
-    assert torch_init.kaiming_uniform_ is orig_kaiming
-
-    # Verify post-exit construction initializes normally (overwrites NaN backing memory).
-    buf = torch.full((4, 4), float("nan"))
-    torch_init.kaiming_uniform_(buf)
-    assert torch.isfinite(buf).all()
-    layer = nn.Linear(4, 4)
-    assert torch.isfinite(layer.weight).all()
-
-
-@pytest.mark.unit
 def test_from_pretrained_partial_checkpoint_preserves_constructor_init_and_buffers(tmp_path):
     import json
 
@@ -424,3 +372,97 @@ def test_from_pretrained_partial_checkpoint_preserves_constructor_init_and_buffe
     torch.testing.assert_close(loaded.bn.running_mean, torch.tensor([3.0, 3.0]))
     torch.testing.assert_close(loaded.bn.running_var, torch.tensor([5.0, 5.0]))
     assert int(loaded.bn.num_batches_tracked.item()) == 7
+
+
+@pytest.mark.unit
+def test_hf_hub_fast_init_full_and_partial_safetensors(tmp_path):
+    class _ToyHubModule(torch.nn.Module, HFHubMixin):
+        def __init__(self, cfg):
+            super().__init__()
+            self.cfg = cfg
+            self.embed = torch.nn.Embedding(16, 8)
+            self.proj = torch.nn.Linear(8, 8, bias=True)
+            self.head = torch.nn.Linear(8, 16, bias=False)
+            self.norm = torch.nn.LayerNorm(8)
+            self.register_buffer("inv_freq", torch.arange(4, dtype=torch.float32), persistent=False)
+            if cfg.get("tie_weights", True):
+                self.head.weight = self.embed.weight
+
+    torch.manual_seed(0)
+    ref = _ToyHubModule({"tie_weights": True})
+    ref_dir = tmp_path / "full"
+    ref_dir.mkdir()
+    (ref_dir / "config.json").write_text('{"tie_weights": true}')
+    save_model(ref, str(ref_dir / "model.safetensors"))
+
+    loaded = _ToyHubModule.from_pretrained(str(ref_dir), local_files_only=True, strict=False)
+    assert loaded.head.weight is loaded.embed.weight
+    for name, p in ref.named_parameters(remove_duplicate=False):
+        assert torch.equal(dict(loaded.named_parameters(remove_duplicate=False))[name], p)
+    assert torch.equal(loaded.inv_freq, ref.inv_freq)
+
+    # Partial checkpoint: omit proj.bias and embed/head -> unloaded params must be cleanly re-initialized
+    # while loaded params (proj.weight, norm.*) remain bitwise identical.
+    partial_dir = tmp_path / "partial"
+    partial_dir.mkdir()
+    (partial_dir / "config.json").write_text('{"tie_weights": false}')
+    save_file(
+        {
+            "proj.weight": ref.proj.weight.detach().clone(),
+            "norm.weight": ref.norm.weight.detach().clone(),
+            "norm.bias": ref.norm.bias.detach().clone(),
+        },
+        str(partial_dir / "model.safetensors"),
+    )
+
+    partial = _ToyHubModule.from_pretrained(str(partial_dir), local_files_only=True, strict=False)
+    assert torch.equal(partial.proj.weight, ref.proj.weight)
+    assert torch.equal(partial.norm.weight, ref.norm.weight)
+    assert torch.equal(partial.norm.bias, ref.norm.bias)
+    assert torch.isfinite(partial.proj.bias).all()
+    assert torch.isfinite(partial.embed.weight).all()
+    assert torch.isfinite(partial.head.weight).all()
+    assert partial.embed.weight.abs().sum().item() > 0
+    assert partial.head.weight.abs().sum().item() > 0
+
+
+@pytest.mark.unit
+def test_hf_hub_fast_init_qwen3_lora_tied_weights_and_rope_buffers(tmp_path):
+    from peft import LoraConfig, get_peft_model
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+
+    class _QwenLoraHubModel(torch.nn.Module, HFHubMixin):
+        def __init__(self, cfg):
+            super().__init__()
+            self.cfg = cfg
+            qcfg = Qwen3Config(
+                vocab_size=128,
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=2,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                tie_word_embeddings=True,
+            )
+            base = Qwen3ForCausalLM(qcfg)
+            self.llm = get_peft_model(base, LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "v_proj"]))
+
+    torch.manual_seed(7)
+    ref = _QwenLoraHubModel({})
+    ckpt_dir = tmp_path / "qwen_lora"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "config.json").write_text("{}")
+    save_model(ref, str(ckpt_dir / "model.safetensors"))
+
+    loaded = _QwenLoraHubModel.from_pretrained(str(ckpt_dir), local_files_only=True, strict=False)
+    assert loaded.llm.base_model.model.lm_head.weight is loaded.llm.base_model.model.model.embed_tokens.weight
+    for name, p in ref.named_parameters(remove_duplicate=False):
+        assert torch.equal(dict(loaded.named_parameters(remove_duplicate=False))[name], p)
+    for name, b in ref.named_buffers():
+        assert torch.equal(dict(loaded.named_buffers())[name], b)
+
+    ids = torch.randint(0, 128, (2, 6))
+    ref.eval()
+    loaded.eval()
+    with torch.no_grad():
+        assert torch.equal(ref.llm(ids).logits, loaded.llm(ids).logits)

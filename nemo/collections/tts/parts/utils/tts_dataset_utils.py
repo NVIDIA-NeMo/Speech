@@ -1290,27 +1290,6 @@ class EnglishTextProcessor(TextProcessor):
         return text
 
 
-_TEXT_PROCESSORS_LOCAL = threading.local()
-_PREWARM_EN_TN_SCRIPT = "\n".join(
-    (
-        "import os, sys",
-        "from filelock import FileLock",
-        "from nemo_text_processing.text_normalization.normalize import Normalizer",
-        "cache_dir = sys.argv[1]",
-        "with FileLock(os.path.join(cache_dir, 'en.lock')):",
-        "    Normalizer(lang='en', input_case='cased', cache_dir=cache_dir)",
-    )
-)
-
-
-def _thread_text_processors() -> Dict[str, TextProcessor]:
-    cache = getattr(_TEXT_PROCESSORS_LOCAL, "cache", None)
-    if cache is None:
-        cache = {}
-        _TEXT_PROCESSORS_LOCAL.cache = cache
-    return cache
-
-
 @contextmanager
 def prewarm_english_text_processor():
     """Compile the English Pynini normalization cache in a separate process while GPU work runs.
@@ -1370,61 +1349,25 @@ def get_text_processor(language: str) -> TextProcessor:
     return processor
 
 
-_SLOW_INIT_LOCK = threading.Lock()
-_SLOW_INIT_LOCAL = threading.local()
-_SLOW_INIT_STATE: Dict[str, Any] = {"active": 0, "originals": {}}
-_SLOW_INIT_FUNCS = (
-    "kaiming_uniform_",
-    "kaiming_normal_",
-    "xavier_uniform_",
-    "xavier_normal_",
+_TEXT_PROCESSORS_LOCAL = threading.local()
+_PREWARM_EN_TN_SCRIPT = "\n".join(
+    (
+        "import os, sys",
+        "from filelock import FileLock",
+        "from nemo_text_processing.text_normalization.normalize import Normalizer",
+        "cache_dir = sys.argv[1]",
+        "with FileLock(os.path.join(cache_dir, 'en.lock')):",
+        "    Normalizer(lang='en', input_case='cased', cache_dir=cache_dir)",
+    )
 )
 
 
-def _make_thread_scoped_slow_init(orig_fn: Any) -> Any:
-    @functools.wraps(orig_fn)
-    def _dispatch(tensor, *args, **kwargs):
-        if getattr(_SLOW_INIT_LOCAL, "depth", 0) > 0:
-            return tensor
-        return orig_fn(tensor, *args, **kwargs)
-
-    return _dispatch
-
-
-@contextmanager
-def skip_slow_weight_init():
-    """Skip expensive random initializers while a checkpoint is about to overwrite every parameter.
-
-    ``kaiming`` / ``xavier`` initialization of a codec or a large ASR/TTS network runs on CPU and is then discarded by
-    ``load_state_dict``. Uses a reference-counted, thread-scoped dispatcher so overlapping or nested contexts never
-    leave global PyTorch initializers patched and concurrent unrelated threads continue to initialize weights normally.
-    Constant and standard fills (``zeros_``, ``ones_``, ``constant_``, ``normal_``, ``uniform_``) still run so buffers,
-    RoPE defaults, and biases keep their usual values when not stored in the checkpoint.
-    """
-    import torch.nn.init as torch_init
-
-    with _SLOW_INIT_LOCK:
-        if _SLOW_INIT_STATE["active"] == 0:
-            originals = _SLOW_INIT_STATE["originals"]
-            originals.clear()
-            for name in _SLOW_INIT_FUNCS:
-                if hasattr(torch_init, name):
-                    orig_fn = getattr(torch_init, name)
-                    originals[name] = orig_fn
-                    setattr(torch_init, name, _make_thread_scoped_slow_init(orig_fn))
-        _SLOW_INIT_STATE["active"] += 1
-
-    _SLOW_INIT_LOCAL.depth = getattr(_SLOW_INIT_LOCAL, "depth", 0) + 1
-    try:
-        yield
-    finally:
-        _SLOW_INIT_LOCAL.depth = max(getattr(_SLOW_INIT_LOCAL, "depth", 1) - 1, 0)
-        with _SLOW_INIT_LOCK:
-            _SLOW_INIT_STATE["active"] -= 1
-            if _SLOW_INIT_STATE["active"] == 0:
-                for name, fn in _SLOW_INIT_STATE["originals"].items():
-                    setattr(torch_init, name, fn)
-                _SLOW_INIT_STATE["originals"].clear()
+def _thread_text_processors() -> Dict[str, TextProcessor]:
+    cache = getattr(_TEXT_PROCESSORS_LOCAL, "cache", None)
+    if cache is None:
+        cache = {}
+        _TEXT_PROCESSORS_LOCAL.cache = cache
+    return cache
 
 
 class Transcriber(ABC):
@@ -1450,12 +1393,10 @@ class NemoTranscriber(Transcriber):
     """Transcriber for NeMo ASR models"""
 
     def __init__(self, device, model_name="stt_en_conformer_transducer_large"):
-        # Random init is overwritten by the checkpoint. Skipping it keeps the loaded weights identical.
-        with skip_slow_weight_init():
-            if model_name.endswith('.nemo'):
-                model = ASRModel.restore_from(restore_path=model_name)
-            else:
-                model = ASRModel.from_pretrained(model_name=model_name)
+        if model_name.endswith('.nemo'):
+            model = ASRModel.restore_from(restore_path=model_name)
+        else:
+            model = ASRModel.from_pretrained(model_name=model_name)
 
         self.model = model.to(device).eval()
 
@@ -1472,11 +1413,10 @@ class NemoTranscriberWithPrompt(Transcriber):
     """Transcriber for NeMo ASR models that accept language as an optional prompt (``target_lang``)"""
 
     def __init__(self, device, model_name):
-        with skip_slow_weight_init():
-            if model_name.endswith('.nemo'):
-                model = ASRModel.restore_from(restore_path=model_name, map_location=torch.device(device))
-            else:
-                model = ASRModel.from_pretrained(model_name=model_name, map_location=torch.device(device))
+        if model_name.endswith('.nemo'):
+            model = ASRModel.restore_from(restore_path=model_name, map_location=torch.device(device))
+        else:
+            model = ASRModel.from_pretrained(model_name=model_name, map_location=torch.device(device))
 
         if not hasattr(model.get_transcribe_config(), 'target_lang'):
             raise ValueError(

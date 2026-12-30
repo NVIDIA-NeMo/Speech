@@ -898,6 +898,24 @@ class Typing(ABC):
 
 class Serialization(ABC):  # pylint: disable=C0115
     @classmethod
+    def resolve_config_target_class(cls, config: 'DictConfig'):
+        """Resolve the class that ``from_config_dict`` will instantiate for ``config``, or ``None`` if unavailable."""
+        target_path = config.get("_target_") or config.get("target") or config.get("cls")
+        if not target_path:
+            return cls
+        if target_path in ALLOWED_LEGACY_FALLBACK_TARGETS:
+            return cls
+        if not _is_target_allowed(target_path):
+            return None
+        try:
+            imported_cls = import_class_by_path(target_path)
+        except Exception:
+            return cls if ("target" in config and "params" not in config and "_target_" not in config) else None
+        if isinstance(imported_cls, type) and issubclass(cls, imported_cls):
+            return cls
+        return imported_cls
+
+    @classmethod
     def from_config_dict(cls, config: 'DictConfig', trainer: Optional['Trainer'] = None):  # noqa: F821
         """Instantiates object using DictConfig-based configuration"""
         # Resolve the config dict

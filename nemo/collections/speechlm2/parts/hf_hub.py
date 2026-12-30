@@ -12,9 +12,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import contextlib
-import functools
-import threading
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple, Union
 
@@ -27,150 +24,10 @@ from transformers.utils import cached_file
 from nemo.collections.speechlm2.vllm.salm.config import checkpoint_architecture
 from nemo.utils import logging
 from nemo.utils.config_utils import resolve_model_config, validate_model_config_resolvers
+from nemo.utils.weight_init import skip_redundant_weight_init
 
 SAFETENSORS_SINGLE_FILE = "model.safetensors"
 LLM_BACKBONE_DIR = "llm_backbone"
-
-_SKIP_RANDOM_INIT_FUNCS = (
-    "uniform_",
-    "normal_",
-    "trunc_normal_",
-    "xavier_uniform_",
-    "xavier_normal_",
-    "kaiming_uniform_",
-    "kaiming_normal_",
-    "orthogonal_",
-    "sparse_",
-)
-
-
-_SKIP_INIT_LOCK = threading.Lock()
-_SKIP_INIT_LOCAL = threading.local()
-_SKIP_INIT_STATE: Dict[str, Any] = {
-    "active": 0,
-    "originals": {},
-    "pretrained_cls": None,
-    "orig_pretrained_init": None,
-}
-
-
-def _make_thread_scoped_init(orig_fn: Any) -> Any:
-    @functools.wraps(orig_fn)
-    def _dispatch(tensor, *args, **kwargs):
-        if getattr(_SKIP_INIT_LOCAL, "depth", 0) > 0:
-            return tensor
-        return orig_fn(tensor, *args, **kwargs)
-
-    return _dispatch
-
-
-@contextlib.contextmanager
-def _skip_redundant_weight_init():
-    """Skip expensive CPU random weight initialization that is immediately overwritten by a full checkpoint.
-
-    Uses a reference-counted, thread-scoped dispatcher so overlapping or nested calls never leave global
-    initializers patched and concurrent unrelated threads continue to initialize weights normally.
-    Leaves constant/norm initializers (``zeros_``, ``ones_``, ``constant_``, ``eye_``, ``dirac_``)
-    and ``PreTrainedModel.tie_weights`` active so tied weights, norms, LoRA B weights, and
-    deterministic buffers (e.g. RoPE ``inv_freq``) are constructed identically.
-    """
-    with _SKIP_INIT_LOCK:
-        if _SKIP_INIT_STATE["active"] == 0:
-            originals = _SKIP_INIT_STATE["originals"]
-            originals.clear()
-            for name in _SKIP_RANDOM_INIT_FUNCS:
-                if hasattr(torch.nn.init, name):
-                    orig_fn = getattr(torch.nn.init, name)
-                    originals[name] = orig_fn
-                    setattr(torch.nn.init, name, _make_thread_scoped_init(orig_fn))
-            _SKIP_INIT_STATE["pretrained_cls"] = None
-            _SKIP_INIT_STATE["orig_pretrained_init"] = None
-            try:
-                from transformers import PreTrainedModel
-
-                if hasattr(PreTrainedModel, "initialize_weights"):
-                    orig_hf_init = PreTrainedModel.initialize_weights
-                    _SKIP_INIT_STATE["pretrained_cls"] = PreTrainedModel
-                    _SKIP_INIT_STATE["orig_pretrained_init"] = orig_hf_init
-
-                    @functools.wraps(orig_hf_init)
-                    def _dispatch_hf_init(self):
-                        if getattr(_SKIP_INIT_LOCAL, "depth", 0) > 0:
-                            return None
-                        return orig_hf_init(self)
-
-                    PreTrainedModel.initialize_weights = _dispatch_hf_init
-            except ImportError:
-                # transformers is optional; leave PreTrainedModel.initialize_weights untouched when unavailable.
-                pass
-        _SKIP_INIT_STATE["active"] += 1
-
-    _SKIP_INIT_LOCAL.depth = getattr(_SKIP_INIT_LOCAL, "depth", 0) + 1
-    try:
-        yield
-    finally:
-        _SKIP_INIT_LOCAL.depth = max(getattr(_SKIP_INIT_LOCAL, "depth", 1) - 1, 0)
-        with _SKIP_INIT_LOCK:
-            _SKIP_INIT_STATE["active"] -= 1
-            if _SKIP_INIT_STATE["active"] == 0:
-                for name, fn in _SKIP_INIT_STATE["originals"].items():
-                    setattr(torch.nn.init, name, fn)
-                _SKIP_INIT_STATE["originals"].clear()
-                pretrained_cls = _SKIP_INIT_STATE["pretrained_cls"]
-                orig_pretrained_init = _SKIP_INIT_STATE["orig_pretrained_init"]
-                if pretrained_cls is not None and orig_pretrained_init is not None:
-                    pretrained_cls.initialize_weights = orig_pretrained_init
-                _SKIP_INIT_STATE["pretrained_cls"] = None
-                _SKIP_INIT_STATE["orig_pretrained_init"] = None
-
-
-def _read_safetensors_shapes(weight_file: Optional[Union[str, Path]]) -> Optional[Dict[str, Tuple[int, ...]]]:
-    """Read tensor shapes from a safetensors header without reading tensor data."""
-    if weight_file is None:
-        return None
-    path = Path(weight_file)
-    if path.suffix != ".safetensors" or not path.is_file():
-        return None
-    try:
-        from safetensors import safe_open
-
-        with safe_open(str(path), framework="pt", device="cpu") as checkpoint:
-            return {key: tuple(checkpoint.get_slice(key).get_shape()) for key in checkpoint.keys()}
-    except Exception:
-        return None
-
-
-def _has_unloaded_state(
-    model: Any,
-    checkpoint_shapes: Dict[str, Tuple[int, ...]],
-    *,
-    ignore_ctc_timestamp: bool = False,
-) -> bool:
-    """Return True if any parameter or persistent buffer in ``model`` was not loaded from ``checkpoint_shapes``."""
-    if not isinstance(model, torch.nn.Module):
-        return False
-
-    state = model.state_dict()
-    loaded_ptrs = {
-        tensor.data_ptr()
-        for key, tensor in state.items()
-        if isinstance(tensor, torch.Tensor)
-        and key in checkpoint_shapes
-        and tuple(tensor.shape) == checkpoint_shapes[key]
-    }
-    for key, tensor in state.items():
-        if key == "_extra_state" or key.endswith("._extra_state"):
-            continue
-        if ignore_ctc_timestamp and (key == "ctc_timestamp" or key.startswith("ctc_timestamp.")):
-            continue
-        if not isinstance(tensor, torch.Tensor):
-            continue
-        if key in checkpoint_shapes and tuple(tensor.shape) == checkpoint_shapes[key]:
-            continue
-        if tensor.data_ptr() in loaded_ptrs:
-            continue
-        return True
-    return False
 
 
 class HFHubMixin(
@@ -277,15 +134,9 @@ class HFHubMixin(
         _apply_remote_code_policy(model_kwargs['cfg'], trust_remote_code)
 
         if device_mesh is None:
-            resolved_cfg = model_kwargs['cfg']
-            nested_cfg = resolved_cfg.get("model") if isinstance(resolved_cfg.get("model"), dict) else {}
-            loads_child_pretrained = bool(
-                resolved_cfg.get("pretrained_llm_weights", False)
-                or resolved_cfg.get("pretrained_asr_weights", False)
-                or nested_cfg.get("pretrained_llm_weights", False)
-                or nested_cfg.get("pretrained_asr_weights", False)
+            checkpoint_shapes = (
+                None if _loads_child_pretrained(model_kwargs['cfg']) else _read_safetensors_shapes(weight_file)
             )
-            checkpoint_shapes = None if loads_child_pretrained else _read_safetensors_shapes(weight_file)
             base_from_pretrained = super()._from_pretrained
 
             def _load_once():
@@ -304,7 +155,7 @@ class HFHubMixin(
                 return _load_from_local_weights(cls, model_kwargs, weights_path, map_location, strict)
 
             if checkpoint_shapes is not None:
-                with _skip_redundant_weight_init():
+                with skip_redundant_weight_init():
                     model = _load_once()
                 if _has_unloaded_state(model, checkpoint_shapes, ignore_ctc_timestamp=ctc_config is not None):
                     # Partial checkpoint (e.g. strict=False with omitted parameters or buffers): reconstruct
@@ -577,3 +428,63 @@ def _apply_remote_code_policy(cfg: dict, trust_remote_code: bool) -> None:
     cfg['trust_remote_code'] = trust_remote_code
     if isinstance(cfg.get('model'), dict):
         cfg['model']['trust_remote_code'] = trust_remote_code
+
+
+def _loads_child_pretrained(cfg: dict) -> bool:
+    """Return True when ``cfg`` requests pretrained child weights that must not be skipped."""
+    nested = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
+    return bool(
+        cfg.get("pretrained_llm_weights", False)
+        or cfg.get("pretrained_asr_weights", False)
+        or nested.get("pretrained_llm_weights", False)
+        or nested.get("pretrained_asr_weights", False)
+    )
+
+
+def _read_safetensors_shapes(weight_file: Optional[Union[str, Path]]) -> Optional[Dict[str, Tuple[int, ...]]]:
+    """Read tensor shapes from a safetensors header without reading tensor data."""
+    if weight_file is None:
+        return None
+    path = Path(weight_file)
+    if path.suffix != ".safetensors" or not path.is_file():
+        return None
+    try:
+        from safetensors import safe_open
+
+        with safe_open(str(path), framework="pt", device="cpu") as checkpoint:
+            return {key: tuple(checkpoint.get_slice(key).get_shape()) for key in checkpoint.keys()}
+    except Exception:
+        return None
+
+
+def _has_unloaded_state(
+    model: Any,
+    checkpoint_shapes: Dict[str, Tuple[int, ...]],
+    *,
+    ignore_ctc_timestamp: bool = False,
+) -> bool:
+    """Return True if any parameter or persistent buffer in ``model`` was not loaded from ``checkpoint_shapes``."""
+    if not isinstance(model, torch.nn.Module):
+        return False
+
+    state = model.state_dict()
+    loaded_ptrs = {
+        tensor.data_ptr()
+        for key, tensor in state.items()
+        if isinstance(tensor, torch.Tensor)
+        and key in checkpoint_shapes
+        and tuple(tensor.shape) == checkpoint_shapes[key]
+    }
+    for key, tensor in state.items():
+        if key == "_extra_state" or key.endswith("._extra_state"):
+            continue
+        if ignore_ctc_timestamp and (key == "ctc_timestamp" or key.startswith("ctc_timestamp.")):
+            continue
+        if not isinstance(tensor, torch.Tensor):
+            continue
+        if key in checkpoint_shapes and tuple(tensor.shape) == checkpoint_shapes[key]:
+            continue
+        if tensor.data_ptr() in loaded_ptrs:
+            continue
+        return True
+    return False

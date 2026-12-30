@@ -77,7 +77,7 @@ def _load_triton_test_utils():
     if cached is not None:
         return cached
 
-    utils_path = Path(__file__).resolve().parents[2] / "_triton_test_utils.py"
+    utils_path = Path(__file__).resolve().parents[2] / "triton_test_utils.py"
     if not utils_path.is_file():
         return None
 

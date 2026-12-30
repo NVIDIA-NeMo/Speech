@@ -40,6 +40,7 @@ from nemo.utils.get_rank import is_global_rank_zero
 from nemo.utils.model_utils import inject_model_parallel_rank
 from nemo.utils.msc_utils import import_multistorageclient, is_multistorageclient_url
 from nemo.utils.tar_utils import is_safe_tar_member, safe_extract
+from nemo.utils.weight_init import skip_redundant_weight_init, uses_strict_module_loader
 
 
 class SaveRestoreConnector:
@@ -52,6 +53,7 @@ class SaveRestoreConnector:
     """
 
     _artifact_restore_context = ContextVar("artifact_restore_context", default=None)
+    _in_restore_from = ContextVar("in_restore_from", default=False)
 
     def __init__(self, allow_external_artifacts: bool = False) -> None:
         self._model_config_yaml = "model_config.yaml"
@@ -206,9 +208,16 @@ class SaveRestoreConnector:
                 # get the class
                 calling_cls._set_model_restore_state(is_being_restored=True, folder=tmpdir)
                 artifact_context = self._artifact_restore_context.set((tmpdir, self.allow_external_artifacts))
+                skip_init = self._should_skip_weight_init(calling_cls, conf, strict)
+                init_ctx = skip_redundant_weight_init() if skip_init else nullcontext()
+                nested_restore_token = self._in_restore_from.set(False)
                 try:
-                    instance = calling_cls.from_config_dict(config=conf, trainer=trainer)
+                    with init_ctx:
+                        instance = calling_cls.from_config_dict(config=conf, trainer=trainer)
+                    if skip_init and not uses_strict_module_loader(type(instance)):
+                        instance = calling_cls.from_config_dict(config=conf, trainer=trainer)
                 finally:
+                    self._in_restore_from.reset(nested_restore_token)
                     self._artifact_restore_context.reset(artifact_context)
                 instance = instance.to(map_location)
                 # add load_state_dict override
@@ -294,16 +303,20 @@ class SaveRestoreConnector:
         try:
             # Get path where the command is executed - the artifacts will be "retrieved" there
             # (original .nemo behavior)
-            loaded_params = self.load_config_and_state_dict(
-                calling_cls,
-                restore_path,
-                override_config_path,
-                map_location,
-                strict,
-                return_config,
-                trainer,
-                validate_access_integrity,
-            )
+            restore_token = self._in_restore_from.set(True)
+            try:
+                loaded_params = self.load_config_and_state_dict(
+                    calling_cls,
+                    restore_path,
+                    override_config_path,
+                    map_location,
+                    strict,
+                    return_config,
+                    trainer,
+                    validate_access_integrity,
+                )
+            finally:
+                self._in_restore_from.reset(restore_token)
             if not isinstance(loaded_params, tuple) or return_config is True:
                 return loaded_params
             conf, instance, state_dict = loaded_params
@@ -815,6 +828,18 @@ class SaveRestoreConnector:
                 SaveRestoreConnector._safe_extract(tar, out_folder, members)
             tar.close()
         return out_folder
+
+    def _should_skip_weight_init(self, calling_cls, conf, strict: bool) -> bool:
+        """Skip random weight init only during strict ``restore_from`` with PyTorch's strict loader."""
+        if (
+            not strict
+            or not self._in_restore_from.get()
+            or type(self).load_instance_with_state_dict is not SaveRestoreConnector.load_instance_with_state_dict
+        ):
+            return False
+        resolver = getattr(calling_cls, "resolve_config_target_class", None)
+        target_cls = resolver(conf) if callable(resolver) else calling_cls
+        return target_cls is not None and uses_strict_module_loader(target_cls)
 
     @staticmethod
     def _save_state_dict_to_disk(state_dict, filepath):

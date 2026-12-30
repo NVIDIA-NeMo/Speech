@@ -553,7 +553,7 @@ class TestFastTritonAutotune:
     def test_patch_triton_autotuner_is_idempotent_and_restorable(self):
         import types
 
-        from tests._triton_test_utils import _ORIG_RUN_ATTR, patch_triton_autotuner
+        from tests.triton_test_utils import ORIG_RUN_ATTR, patch_triton_autotuner
 
         class _DummyAutotuner:
             def run(self, *args, **kwargs):
@@ -566,16 +566,16 @@ class TestFastTritonAutotune:
         assert patch_triton_autotuner(fake_mod) is True
         patched_run = _DummyAutotuner.run
         assert patched_run is not orig_run
-        assert getattr(patched_run, _ORIG_RUN_ATTR) is orig_run
+        assert getattr(patched_run, ORIG_RUN_ATTR) is orig_run
 
         # Calling a second time is a strict no-op.
         assert patch_triton_autotuner(fake_mod) is True
         assert _DummyAutotuner.run is patched_run
 
         # Restoring original allows clean re-patching.
-        _DummyAutotuner.run = getattr(patched_run, _ORIG_RUN_ATTR)
+        _DummyAutotuner.run = getattr(patched_run, ORIG_RUN_ATTR)
         assert patch_triton_autotuner(fake_mod) is True
-        assert getattr(_DummyAutotuner.run, _ORIG_RUN_ATTR) is orig_run
+        assert getattr(_DummyAutotuner.run, ORIG_RUN_ATTR) is orig_run
 
     @pytest.mark.unit
     def test_build_fast_autotuner_run_handles_restore_value_and_user_post_hook(self):
@@ -583,7 +583,7 @@ class TestFastTritonAutotune:
         from triton.runtime.autotuner import Autotuner
         from triton.runtime.errors import OutOfResources
 
-        from tests._triton_test_utils import build_fast_autotuner_run
+        from tests.triton_test_utils import build_fast_autotuner_run
 
         fast_run = build_fast_autotuner_run((OutOfResources,))
         big_cfg = triton.Config({"BLOCK": 64}, num_warps=4, num_stages=3)

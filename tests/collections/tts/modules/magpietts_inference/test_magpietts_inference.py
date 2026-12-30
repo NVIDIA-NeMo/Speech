@@ -904,22 +904,6 @@ def _patch_cli_heavy_backends(monkeypatch, records, expected_model_config):
 
 
 @pytest.mark.unit
-def test_skip_slow_weight_init_restores_kaiming():
-    import torch.nn as nn
-    from torch.nn import init as torch_init
-
-    from nemo.collections.tts.parts.utils.tts_dataset_utils import skip_slow_weight_init
-
-    original = torch_init.kaiming_uniform_
-    with skip_slow_weight_init():
-        assert torch_init.kaiming_uniform_ is not original
-        layer = nn.Linear(3, 5)
-        assert layer.weight.shape == (5, 3)
-        assert torch_init.zeros_ is not None
-    assert torch_init.kaiming_uniform_ is original
-
-
-@pytest.mark.unit
 def test_get_text_processor_reuses_the_english_processor():
     from nemo.collections.tts.parts.utils.tts_dataset_utils import get_text_processor
 
@@ -957,7 +941,7 @@ def test_nemo_transcriber_single_batch_uses_zero_workers():
 
 @pytest.mark.unit
 def test_longform_subset_preserves_real_sentences_and_slices_manifest(tmp_path):
-    from tests.functional_tests._tts_longform_subset import (
+    from tests.functional_tests.tts_manifest_subset import (
         shorten_to_multi_chunk,
         write_ci_longform_subset,
         write_ci_slice_subset,
@@ -1206,50 +1190,6 @@ def test_prewarm_english_text_processor_skips_warm_cache_and_cleans_up_proc(tmp_
 
 
 @pytest.mark.unit
-def test_skip_slow_weight_init_overlapping_threads_restore_originals():
-    import threading
-    from torch.nn import init as torch_init
-
-    from nemo.collections.tts.parts.utils.tts_dataset_utils import skip_slow_weight_init
-
-    original = torch_init.kaiming_uniform_
-    t1_entered = threading.Event()
-    t2_entered = threading.Event()
-    t1_exited = threading.Event()
-    unrelated_ok = []
-
-    def worker_1():
-        with skip_slow_weight_init():
-            t1_entered.set()
-            t2_entered.wait(timeout=5)
-        t1_exited.set()
-
-    def worker_2():
-        t1_entered.wait(timeout=5)
-        with skip_slow_weight_init():
-            t2_entered.set()
-            t1_exited.wait(timeout=5)
-
-    def unrelated_worker():
-        t2_entered.wait(timeout=5)
-        buf = torch.full((4, 4), float("nan"))
-        torch_init.kaiming_uniform_(buf)
-        unrelated_ok.append(bool(torch.isfinite(buf).all().item()))
-
-    threads = [threading.Thread(target=fn) for fn in (worker_1, worker_2, unrelated_worker)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=5)
-
-    assert unrelated_ok == [True]
-    assert torch_init.kaiming_uniform_ is original
-    buf = torch.full((4, 4), float("nan"))
-    torch_init.kaiming_uniform_(buf)
-    assert torch.isfinite(buf).all()
-
-
-@pytest.mark.unit
 def test_get_text_processor_isolates_concurrent_threads(monkeypatch):
     import threading
 
@@ -1293,7 +1233,7 @@ def test_remember_loaded_codec_uses_weak_reference(tmp_path):
     import gc
     import weakref
 
-    from nemo.collections.tts.metrics.frechet_codec_distance import _cached_codec, remember_loaded_codec
+    from nemo.collections.tts.metrics.frechet_codec_distance import get_loaded_codec, remember_loaded_codec
 
     class _DummyCodec:
         pass
@@ -1302,12 +1242,12 @@ def test_remember_loaded_codec_uses_weak_reference(tmp_path):
     codec = _DummyCodec()
     codec_ref = weakref.ref(codec)
     remember_loaded_codec(codec_path, codec)
-    assert _cached_codec(codec_path) is codec
+    assert get_loaded_codec(codec_path) is codec
 
     del codec
     gc.collect()
     assert codec_ref() is None
-    assert _cached_codec(codec_path) is None
+    assert get_loaded_codec(codec_path) is None
 
 
 @pytest.mark.unit

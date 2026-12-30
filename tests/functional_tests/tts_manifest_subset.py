@@ -20,9 +20,8 @@ Two modes are supported:
   every multi-chunk passage to the shortest prefix of at least two complete real sentences
   reaching ``>= 50`` words (crossing Magpie's 45-word English multi-chunk threshold without
   synthesizing all 8 sentences of every passage).
-- ``slice``: Take a deterministic contiguous slice of utterances (e.g. rows 32..47 of
-  ``an4_val_context_v1.json``) so CER/SSIM evaluation reflects real multi-word speech
-  instead of ultra-short single-word utterances while keeping runtime under 2 minutes.
+- ``slice``: Take a deterministic strided slice of utterances so CER/SSIM evaluation reflects
+  real multi-word speech while keeping runtime under 2 minutes.
 
 This module uses only the Python standard library so functional-test shell scripts can
 run it before importing NeMo.
@@ -39,20 +38,6 @@ from typing import Optional, Sequence
 # Magpie splits English once the whole utterance reaches 45 words, then decodes one chunk per sentence.
 MIN_WORDS = 50
 TARGET_WORDS = 56
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
-
-
-def _plain_words(text: str) -> list[str]:
-    words = []
-    for raw in text.split():
-        word = raw.strip(".,!?;:\"'()[]")
-        if word:
-            words.append(word)
-    return words
-
-
-def _as_sentence(words: list[str]) -> str:
-    return " ".join(words).strip() + "."
 
 
 def shorten_to_multi_chunk(text: str, min_words: int = MIN_WORDS, target_words: int = TARGET_WORDS) -> str:
@@ -88,11 +73,6 @@ def shorten_to_multi_chunk(text: str, min_words: int = MIN_WORDS, target_words: 
     return f"{_as_sentence(words[:midpoint])} {_as_sentence(words[midpoint:])}"
 
 
-def _longest_text(record: dict) -> str:
-    candidates = [record.get("text") or "", record.get("normalized_text") or "", record.get("original_text") or ""]
-    return max(candidates, key=lambda value: len(value.split()))
-
-
 def select_longform_record(records: list[dict]) -> dict:
     """Pick the manifest row whose text will actually exercise multi-chunk decoding."""
     if not records:
@@ -112,33 +92,6 @@ def apply_shortening(record: dict, min_words: int = MIN_WORDS) -> dict:
     if not wrote_text:
         updated["text"] = shortened
     return updated
-
-
-def _read_manifest_records(src_manifest: str) -> list[dict]:
-    with open(src_manifest, encoding="utf-8") as manifest_file:
-        return [json.loads(line) for line in manifest_file if line.strip()]
-
-
-def _write_subset_files(
-    records: list[dict],
-    dest_manifest: str,
-    dest_evalset: str,
-    dataset_name: str,
-    audio_dir: str = "/",
-    tokenizer_names: Optional[Sequence[str]] = None,
-) -> str:
-    os.makedirs(os.path.dirname(os.path.abspath(dest_manifest)) or ".", exist_ok=True)
-    os.makedirs(os.path.dirname(os.path.abspath(dest_evalset)) or ".", exist_ok=True)
-    with open(dest_manifest, "w", encoding="utf-8") as manifest_file:
-        for record in records:
-            manifest_file.write(json.dumps(record, ensure_ascii=False) + "\n")
-    entry: dict = {"manifest_path": os.path.abspath(dest_manifest), "audio_dir": audio_dir}
-    if tokenizer_names:
-        entry["tokenizer_names"] = list(tokenizer_names)
-    evalset = {dataset_name: entry}
-    with open(dest_evalset, "w", encoding="utf-8") as evalset_file:
-        json.dump(evalset, evalset_file)
-    return dataset_name
 
 
 def write_ci_longform_subset(
@@ -229,6 +182,54 @@ def main() -> None:
             tokenizer_names=args.tokenizer_names,
         )
     print(dataset_name)
+
+
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+
+
+def _plain_words(text: str) -> list[str]:
+    words = []
+    for raw in text.split():
+        word = raw.strip(".,!?;:\"'()[]")
+        if word:
+            words.append(word)
+    return words
+
+
+def _as_sentence(words: list[str]) -> str:
+    return " ".join(words).strip() + "."
+
+
+def _longest_text(record: dict) -> str:
+    candidates = [record.get("text") or "", record.get("normalized_text") or "", record.get("original_text") or ""]
+    return max(candidates, key=lambda value: len(value.split()))
+
+
+def _read_manifest_records(src_manifest: str) -> list[dict]:
+    with open(src_manifest, encoding="utf-8") as manifest_file:
+        return [json.loads(line) for line in manifest_file if line.strip()]
+
+
+def _write_subset_files(
+    records: list[dict],
+    dest_manifest: str,
+    dest_evalset: str,
+    dataset_name: str,
+    audio_dir: str = "/",
+    tokenizer_names: Optional[Sequence[str]] = None,
+) -> str:
+    os.makedirs(os.path.dirname(os.path.abspath(dest_manifest)) or ".", exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(dest_evalset)) or ".", exist_ok=True)
+    with open(dest_manifest, "w", encoding="utf-8") as manifest_file:
+        for record in records:
+            manifest_file.write(json.dumps(record, ensure_ascii=False) + "\n")
+    entry: dict = {"manifest_path": os.path.abspath(dest_manifest), "audio_dir": audio_dir}
+    if tokenizer_names:
+        entry["tokenizer_names"] = list(tokenizer_names)
+    evalset = {dataset_name: entry}
+    with open(dest_evalset, "w", encoding="utf-8") as evalset_file:
+        json.dump(evalset, evalset_file)
+    return dataset_name
 
 
 if __name__ == "__main__":

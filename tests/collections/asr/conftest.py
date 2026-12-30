@@ -13,12 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import importlib
-import multiprocessing.forkserver as _mp_forkserver
 import os
 import random
 import sys
-from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Type
@@ -26,87 +23,27 @@ from typing import Optional, Type
 import numpy as np
 import pytest
 import torch
-import torch.multiprocessing as mp
 from omegaconf import DictConfig
 
 from nemo.collections.asr.models import ASRModel
 from nemo.utils.tar_utils import safe_extract
+from tests.cpu_test_utils import (
+    cap_cpu_torch_threads,
+    cpu_mp_start_method,
+    ensure_cpu_forkserver,
+    warm_librosa_numba_cache,
+)
 
 _ASR_TEST_DIR = os.path.dirname(os.path.abspath(__file__))
-_MAX_CPU_TEST_THREADS = 4
-_ASR_FORKSERVER_ENV = "_NEMO_ASR_CPU_FORKSERVER"
-_ASR_FORKSERVER_READY = False
 _ASR_FORKSERVER_PRELOAD_MODULES = {
     "test_packed_chunk_balance.py": "tests.collections.asr.test_packed_chunk_balance",
     "test_parallel_expert_encoder.py": "tests.collections.asr.test_parallel_expert_encoder",
 }
 
-if os.environ.get(_ASR_FORKSERVER_ENV) == "1":
-    # Pre-initialize single-threaded CPU execution and the PyTorch CUDA device guard inside the
-    # clean forkserver process before forking distributed CPU workers.
-    torch.set_num_threads(1)
-    torch._C._ensureCUDADeviceGuardSet()
-
-
-def _noop_forkserver_worker():
-    return None
-
-
-def _warm_librosa_numba_cache() -> None:
-    """Compile librosa's lazy Numba ufuncs at OPT=0 so cold CI shards avoid a ~15s spike on the first test."""
-    try:
-        import numba
-    except ImportError:
-        return
-
-    prev_opt = numba.config.OPT
-    numba.config.OPT = type(prev_opt)(0)
-    try:
-        importlib.import_module("librosa.core.audio")
-        importlib.import_module("librosa.filters")
-        importlib.import_module("librosa.util.utils")
-    finally:
-        numba.config.OPT = prev_opt
-
-
-def _start_cpu_forkserver(preload_modules: list[str]) -> bool:
-    """Start a clean single-threaded forkserver with worker modules preloaded once per CPU shard."""
-    global _ASR_FORKSERVER_READY
-    if _ASR_FORKSERVER_READY:
-        return True
-    if "forkserver" not in mp.get_all_start_methods():
-        return False
-    if _mp_forkserver._forkserver._forkserver_pid is not None:
-        return False
-    ctx = mp.get_context("forkserver")
-    ctx.set_forkserver_preload([__name__, *preload_modules])
-    env_overrides = {
-        _ASR_FORKSERVER_ENV: "1",
-        "CUDA_VISIBLE_DEVICES": "",
-        "OMP_NUM_THREADS": "1",
-        "MKL_NUM_THREADS": "1",
-        "OPENBLAS_NUM_THREADS": "1",
-    }
-    previous = {key: os.environ.get(key) for key in env_overrides}
-    os.environ.update(env_overrides)
-    try:
-        _mp_forkserver.ensure_running()
-    finally:
-        for key, value in previous.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
-    proc = ctx.Process(target=_noop_forkserver_worker)
-    proc.start()
-    proc.join()
-    _ASR_FORKSERVER_READY = proc.exitcode == 0
-    return _ASR_FORKSERVER_READY
-
 
 def asr_cpu_mp_start_method() -> str:
     """Return ``'forkserver'`` when the preloaded ASR CPU forkserver is ready, otherwise ``'spawn'``."""
-    return "forkserver" if _ASR_FORKSERVER_READY else "spawn"
+    return cpu_mp_start_method()
 
 
 def pytest_collection_finish(session):
@@ -122,7 +59,7 @@ def pytest_collection_finish(session):
             item.path.name == "test_decoding_utils.py" and "librosa" in item.name for item in asr_items
         )
         if uses_librosa:
-            _warm_librosa_numba_cache()
+            warm_librosa_numba_cache()
 
     is_cpu_run = not torch.cuda.is_available() or bool(getattr(session.config.option, "cpu", False))
     if is_cpu_run:
@@ -141,30 +78,15 @@ def pytest_collection_finish(session):
             }
         )
         if needed_preload:
-            _start_cpu_forkserver(needed_preload)
+            ensure_cpu_forkserver(needed_preload)
 
 
 @pytest.fixture(scope="session", autouse=True)
 def _cap_cpu_torch_threads(request):
     """Avoid OpenMP/BLAS thread oversubscription on many-core CI hosts when OMP_NUM_THREADS is unset."""
     is_cpu_run = not torch.cuda.is_available() or bool(getattr(request.config.option, "cpu", False))
-    if not is_cpu_run or os.environ.get("OMP_NUM_THREADS") is not None:
+    with cap_cpu_torch_threads(is_cpu_run):
         yield
-        return
-    previous = torch.get_num_threads()
-    if previous <= _MAX_CPU_TEST_THREADS:
-        yield
-        return
-    torch.set_num_threads(_MAX_CPU_TEST_THREADS)
-    with ExitStack() as stack:
-        with suppress(ImportError):
-            import threadpoolctl
-
-            stack.enter_context(threadpoolctl.threadpool_limits(limits=_MAX_CPU_TEST_THREADS))
-        try:
-            yield
-        finally:
-            torch.set_num_threads(previous)
 
 
 class RNNTTestHelper:

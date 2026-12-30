@@ -18,7 +18,7 @@
 set -euo pipefail
 CI_SUBSET_DIR="$(mktemp -d)"
 trap 'rm -rf "${CI_SUBSET_DIR}"' EXIT
-python tests/functional_tests/_tts_longform_subset.py \
+python tests/functional_tests/tts_manifest_subset.py \
     --mode slice \
     --src /home/TestData/an4_dataset/an4_val_context_v1.json \
     --manifest "${CI_SUBSET_DIR}/manifest.json" \

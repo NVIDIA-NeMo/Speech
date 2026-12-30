@@ -13,17 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import importlib
-import multiprocessing.forkserver as _mp_forkserver
 import os
 import sys
-from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import Callable
 
 import pytest
 import torch
-import torch.multiprocessing as mp
 from omegaconf import DictConfig
 from tokenizers.models import BPE
 from transformers import LlamaConfig, LlamaForCausalLM, LlamaTokenizer, Qwen3Config, Qwen3ForCausalLM
@@ -33,17 +29,14 @@ from nemo.collections.asr.models import EncDecSpeakerLabelModel
 from nemo.collections.asr.models.rnnt_bpe_models import EncDecRNNTBPEModel
 from nemo.collections.common.tokenizers.sentencepiece_tokenizer import create_spt_model
 from nemo.collections.tts.models import AudioCodecModel
+from tests.cpu_test_utils import (
+    cap_cpu_torch_threads,
+    cpu_mp_start_method,
+    ensure_cpu_forkserver,
+    warm_librosa_numba_cache,
+)
 
-_MAX_CPU_TEST_THREADS = 4
 _SPEECHLM2_TEST_DIR = os.path.dirname(os.path.abspath(__file__))
-_CPU_FORKSERVER_PRELOAD_ENV = "_NEMO_SPEECHLM2_CPU_FORKSERVER"
-_CPU_FORKSERVER_PRELOADED_MODULES: set[str] = set()
-
-if os.environ.get(_CPU_FORKSERVER_PRELOAD_ENV) == "1":
-    # Pre-initialize single-threaded CPU execution and the PyTorch FakeTensor CUDA guard
-    # inside the clean forkserver process before forking workers.
-    torch.set_num_threads(1)
-    torch._C._ensureCUDADeviceGuardSet()
 
 # SpeechLM2 test files whose fixtures or bodies instantiate FilterbankFeatures/AudioCodecModel
 # and would otherwise pay a ~14s cold librosa Numba JIT spike on the first test in a CI shard.
@@ -90,61 +83,6 @@ _MODULE_PRELOAD_TARGETS: dict[str, str] = {
 }
 
 
-def _noop_forkserver_worker() -> None:
-    return None
-
-
-def _warm_librosa_numba_cache() -> None:
-    """Compile librosa's lazy Numba ufuncs at OPT=0 so cold CI containers avoid a ~14s spike on the first test."""
-    try:
-        import numba
-    except ImportError:
-        return
-
-    prev_opt = numba.config.OPT
-    numba.config.OPT = type(prev_opt)(0)
-    try:
-        importlib.import_module("librosa.core.audio")
-        importlib.import_module("librosa.util.utils")
-    finally:
-        numba.config.OPT = prev_opt
-
-
-def _ensure_cpu_forkserver(preload_modules: list[str]) -> bool:
-    """Start one clean single-threaded CPU forkserver with the given modules preloaded."""
-    if "forkserver" not in mp.get_all_start_methods():
-        return False
-    if _mp_forkserver._forkserver._forkserver_pid is not None:
-        return all(mod in _CPU_FORKSERVER_PRELOADED_MODULES for mod in preload_modules)
-    unique_modules = list(dict.fromkeys([__name__, *preload_modules]))
-    ctx = mp.get_context("forkserver")
-    ctx.set_forkserver_preload(unique_modules)
-    env_overrides = {
-        _CPU_FORKSERVER_PRELOAD_ENV: "1",
-        "CUDA_VISIBLE_DEVICES": "",
-        "OMP_NUM_THREADS": "1",
-        "MKL_NUM_THREADS": "1",
-        "OPENBLAS_NUM_THREADS": "1",
-    }
-    previous = {key: os.environ.get(key) for key in env_overrides}
-    os.environ.update(env_overrides)
-    try:
-        _mp_forkserver.ensure_running()
-    finally:
-        for key, value in previous.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
-    proc = ctx.Process(target=_noop_forkserver_worker)
-    proc.start()
-    proc.join()
-    if proc.exitcode == 0:
-        _CPU_FORKSERVER_PRELOADED_MODULES.update(unique_modules)
-        return True
-    return False
-
-
 def pytest_collection_finish(session) -> None:
     """Warm librosa Numba ufuncs and start a shared CPU forkserver once per shard before test timing begins."""
     if session.config.option.collectonly:
@@ -160,7 +98,7 @@ def pytest_collection_finish(session) -> None:
         and "librosa.util.utils" not in sys.modules
         and (len(speechlm2_filenames) > 1 or bool(speechlm2_filenames & _LIBROSA_WARMUP_FILES))
     ):
-        _warm_librosa_numba_cache()
+        warm_librosa_numba_cache(modules=("librosa.core.audio", "librosa.util.utils"))
 
     preload_modules: list[str] = []
     for item in speechlm2_items:
@@ -170,41 +108,22 @@ def pytest_collection_finish(session) -> None:
         if target is not None and target not in preload_modules:
             preload_modules.append(target)
     if preload_modules:
-        _ensure_cpu_forkserver(preload_modules)
+        ensure_cpu_forkserver(preload_modules)
 
 
 @pytest.fixture(scope="module")
 def speechlm2_cpu_mp_start_method(request) -> str:
     """Return 'forkserver' when the shared single-threaded CPU forkserver is preloaded for this module, else 'spawn'."""
     target = _MODULE_PRELOAD_TARGETS.get(request.module.__name__, request.module.__name__)
-    if target in _CPU_FORKSERVER_PRELOADED_MODULES:
-        return "forkserver"
-    if _ensure_cpu_forkserver([target]):
-        return "forkserver"
-    return "spawn"
+    return cpu_mp_start_method(target)
 
 
 @pytest.fixture(scope="session", autouse=True)
 def _cap_cpu_torch_threads(request):
     """Avoid OpenMP/BLAS thread oversubscription on many-core CI hosts when OMP_NUM_THREADS is unset."""
     is_cpu_run = not torch.cuda.is_available() or bool(getattr(request.config.option, "cpu", False))
-    if not is_cpu_run or os.environ.get("OMP_NUM_THREADS") is not None:
+    with cap_cpu_torch_threads(is_cpu_run):
         yield
-        return
-    previous = torch.get_num_threads()
-    if previous <= _MAX_CPU_TEST_THREADS:
-        yield
-        return
-    torch.set_num_threads(_MAX_CPU_TEST_THREADS)
-    with ExitStack() as stack:
-        with suppress(ImportError):
-            import threadpoolctl
-
-            stack.enter_context(threadpoolctl.threadpool_limits(limits=_MAX_CPU_TEST_THREADS))
-        try:
-            yield
-        finally:
-            torch.set_num_threads(previous)
 
 
 @pytest.fixture(scope="module")

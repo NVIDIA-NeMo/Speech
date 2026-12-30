@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -21,21 +21,6 @@ from pathlib import Path
 import pytest
 
 
-def _load_triton_test_utils():
-    try:
-        from tests import _triton_test_utils
-
-        return _triton_test_utils
-    except ImportError:
-        helper_path = Path(__file__).resolve().parents[1] / "_triton_test_utils.py"
-        spec = importlib.util.spec_from_file_location("_triton_test_utils", helper_path)
-        if spec is None or spec.loader is None:
-            return None
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module
-
-
 @pytest.fixture(scope="session", autouse=True)
 def disable_triton_autotune_benchmarking_nightly():
     """Select the smallest valid Triton autotune config without benchmarking all candidates.
@@ -55,13 +40,13 @@ def disable_triton_autotune_benchmarking_nightly():
         return
 
     autotuner_cls = getattr(triton_autotuner, "Autotuner", None)
-    already_patched = autotuner_cls is not None and hasattr(autotuner_cls.run, triton_utils._ORIG_RUN_ATTR)
+    already_patched = autotuner_cls is not None and hasattr(autotuner_cls.run, triton_utils.ORIG_RUN_ATTR)
     patched = triton_utils.patch_triton_autotuner(triton_autotuner)
     try:
         yield
     finally:
         if patched and not already_patched and autotuner_cls is not None:
-            orig_run = getattr(autotuner_cls.run, triton_utils._ORIG_RUN_ATTR, None)
+            orig_run = getattr(autotuner_cls.run, triton_utils.ORIG_RUN_ATTR, None)
             if orig_run is not None:
                 autotuner_cls.run = orig_run
 
@@ -74,3 +59,18 @@ def pytest_collection_modifyitems(config, items):
     for item in items:
         if Path(item.path).is_relative_to(nightly_dir) and item.get_closest_marker("timeout") is None:
             item.add_marker(pytest.mark.timeout(1200))
+
+
+def _load_triton_test_utils():
+    try:
+        from tests import triton_test_utils
+
+        return triton_test_utils
+    except ImportError:
+        helper_path = Path(__file__).resolve().parents[1] / "triton_test_utils.py"
+        spec = importlib.util.spec_from_file_location("triton_test_utils", helper_path)
+        if spec is None or spec.loader is None:
+            return None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module

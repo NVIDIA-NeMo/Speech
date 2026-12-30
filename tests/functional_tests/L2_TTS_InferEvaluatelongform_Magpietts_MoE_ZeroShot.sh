@@ -17,7 +17,7 @@
 set -euo pipefail
 LONGFORM_CI_DIR="$(mktemp -d)"
 trap 'rm -rf "${LONGFORM_CI_DIR}"' EXIT
-python tests/functional_tests/_tts_longform_subset.py \
+python tests/functional_tests/tts_manifest_subset.py \
     --mode longform \
     --src /home/TestData/an4_dataset/an4_val_context_v1_longform_tiny_normalized.json \
     --manifest "${LONGFORM_CI_DIR}/manifest.json" \

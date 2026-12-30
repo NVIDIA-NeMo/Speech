@@ -29,29 +29,24 @@ from nemo.collections.tts.models import AudioCodecModel
 from nemo.utils import logging
 
 
-# Weak lookup of codecs already restored for inference, keyed by absolute .nemo path. Evaluation reuses
-# them while the owning inference model stays alive, and dropping the owner releases the codec automatically.
-_LOADED_CODECS: "weakref.WeakValueDictionary[str, AudioCodecModel]" = weakref.WeakValueDictionary()
-_LOADED_CODECS_LOCK = threading.Lock()
-
-
 def remember_loaded_codec(codec_path: Optional[str], codec: Optional[AudioCodecModel]) -> None:
     """Remember a codec that inference already restored, so Frechet Codec Distance can reuse it."""
     if not codec_path or codec is None:
         return
     with _LOADED_CODECS_LOCK:
-        _LOADED_CODECS[os.path.abspath(os.path.expanduser(codec_path))] = codec
+        _LOADED_CODECS[_normalize_codec_path(codec_path)] = codec
+
+
+def get_loaded_codec(codec_path: str) -> Optional[AudioCodecModel]:
+    """Return a previously remembered inference codec for ``codec_path``, or ``None``."""
+    with _LOADED_CODECS_LOCK:
+        return _LOADED_CODECS.get(_normalize_codec_path(codec_path))
 
 
 def release_loaded_codecs() -> None:
     """Clear weak codec cache entries explicitly."""
     with _LOADED_CODECS_LOCK:
         _LOADED_CODECS.clear()
-
-
-def _cached_codec(codec_path: str) -> Optional[AudioCodecModel]:
-    with _LOADED_CODECS_LOCK:
-        return _LOADED_CODECS.get(os.path.abspath(os.path.expanduser(codec_path)))
 
 
 class CodecEmbedder(nn.Module):
@@ -125,7 +120,7 @@ class FrechetCodecDistance(FrechetInceptionDistance):
         if codec is None:
             if not codec_name:
                 raise ValueError("codec_name or codec is required to compute Frechet Codec Distance.")
-            cached = _cached_codec(codec_name)
+            cached = get_loaded_codec(codec_name)
             if cached is not None:
                 logging.info("Reusing the audio codec already loaded for inference; not restoring it again for FCD.")
                 codec = cached
@@ -240,3 +235,13 @@ class FrechetCodecDistance(FrechetInceptionDistance):
         # FCD should be non-negative
         fcd = fcd.clamp(min=0)
         return fcd
+
+
+# Weak lookup of codecs already restored for inference, keyed by absolute .nemo path. Evaluation reuses
+# them while the owning inference model stays alive, and dropping the owner releases the codec automatically.
+_LOADED_CODECS: "weakref.WeakValueDictionary[str, AudioCodecModel]" = weakref.WeakValueDictionary()
+_LOADED_CODECS_LOCK = threading.Lock()
+
+
+def _normalize_codec_path(codec_path: str) -> str:
+    return os.path.abspath(os.path.expanduser(codec_path))

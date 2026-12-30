@@ -267,7 +267,7 @@ def disable_triton_autotune_benchmarking(monkeypatch):
     except ImportError:
         return
 
-    from tests._triton_test_utils import build_fast_autotuner_run, get_triton_fallback_errors
+    from tests.triton_test_utils import build_fast_autotuner_run, get_triton_fallback_errors
 
     monkeypatch.setattr(Autotuner, "run", build_fast_autotuner_run(get_triton_fallback_errors()))
 

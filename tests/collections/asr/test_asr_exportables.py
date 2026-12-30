@@ -47,28 +47,23 @@ def onnx():
 
 class TestExportable:
     @pytest.mark.unit
-    def test_streaming_conformer_rnnt(self, tmp_path, citrinet_rnnt_model, onnx):
+    def test_conformer_default_export(self, tmp_path, onnx):
+        encoder = ConformerEncoder(feat_in=4, n_layers=1, d_model=8, n_heads=2, subsampling=None).eval()
+        path = str(tmp_path / "conformer.onnx")
+        encoder.export(path, input_example=(torch.randn(2, 4, 16), torch.tensor([16, 12])))
+        assert all(p.requires_grad for p in encoder.parameters())
+        graph = onnx.load(path)
+        onnx.checker.check_model(graph, full_check=True)
+        assert [port.name for port in graph.graph.input] == ["audio_signal", "length"]
+        assert "bypass_pre_encode" in encoder.input_types
+
+    @pytest.mark.unit
+    def test_streaming_conformer_rnnt(self, tmp_path, onnx):
         ort = pytest.importorskip("onnxruntime")
         torch.manual_seed(42)
-        cfg = citrinet_rnnt_model.cfg.copy()
-        cfg.encoder = {
-            "_target_": "nemo.collections.asr.modules.ConformerEncoder",
-            "feat_in": 8,
-            "n_layers": 2,
-            "d_model": 16,
-            "n_heads": 2,
-            "feat_out": 640,
-            "subsampling": "striding",
-            "subsampling_factor": 4,
-            "subsampling_conv_channels": 8,
-            "att_context_size": [9, 2],
-            "att_context_style": "chunked_limited",
-            "conv_kernel_size": 5,
-            "conv_context_size": "causal",
-        }
-        model = EncDecRNNTModel(cfg=cfg).eval()
+        model = EncDecRNNTModel(cfg=_compact_streaming_conformer_rnnt_cfg()).eval()
         model.set_export_config({"cache_support": True})
-        paths, _ = model.export(str(tmp_path / "streaming.onnx"))
+        paths, _ = model.export(str(tmp_path / "streaming.onnx"), use_dynamo=True)
         session = ort.InferenceSession(paths[0], providers=["CPUExecutionProvider"])
         names = [node.name for node in session.get_inputs()]
         assert names == ["audio_signal", "length", "cache_last_channel", "cache_last_time", "cache_last_channel_len"]
@@ -89,6 +84,7 @@ class TestExportable:
                     actual = tuple(torch.from_numpy(x) for x in session.run(None, feed))
                     torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-5)
                     state, ort_state = expected[2:], actual[2:]
+                assert state[0].abs().max() > 0 and state[1].abs().max() > 0 and state[2].max() > 0
 
     @pytest.mark.unit
     def test_mismatched_opset_rejected_before_save(self, tmp_path, monkeypatch, onnx):
@@ -136,17 +132,6 @@ class TestExportable:
                 outputs = session.run(None, {"audio_signal": audio.numpy(), "length": lengths.numpy()})
                 torch.testing.assert_close(torch.from_numpy(outputs[0]), expected, atol=2e-5, rtol=2e-5)
                 torch.testing.assert_close(torch.from_numpy(outputs[1]), encoded_lengths, atol=0, rtol=0)
-
-    @pytest.mark.unit
-    def test_conformer_default_export(self, tmp_path, onnx):
-        encoder = ConformerEncoder(feat_in=4, n_layers=1, d_model=8, n_heads=2, subsampling=None).eval()
-        path = str(tmp_path / "conformer.onnx")
-        encoder.export(path, input_example=(torch.randn(2, 4, 16), torch.tensor([16, 12])))
-        assert all(p.requires_grad for p in encoder.parameters())
-        graph = onnx.load(path)
-        onnx.checker.check_model(graph, full_check=True)
-        assert [port.name for port in graph.graph.input] == ["audio_signal", "length"]
-        assert "bypass_pre_encode" in encoder.input_types
 
     @pytest.mark.unit
     @pytest.mark.parametrize("runtime", [False, True])
@@ -875,3 +860,45 @@ class TestTransformerDecoderExportInputs:
                 'encoder_mask',
                 'decoder_mems',
             ]
+
+
+def _compact_streaming_conformer_rnnt_cfg():
+    return DictConfig(
+        {
+            'preprocessor': {
+                '_target_': 'nemo.collections.asr.modules.AudioToMelSpectrogramPreprocessor',
+                'features': 8,
+            },
+            'labels': ['a', 'b', 'c', 'd'],
+            'model_defaults': {'enc_hidden': 8, 'pred_hidden': 8, 'joint_hidden': 8},
+            'encoder': {
+                '_target_': 'nemo.collections.asr.modules.ConformerEncoder',
+                'feat_in': 8,
+                'n_layers': 1,
+                'd_model': 8,
+                'n_heads': 2,
+                'feat_out': -1,
+                'ff_expansion_factor': 1,
+                'subsampling': 'stacking',
+                'subsampling_factor': 4,
+                'att_context_size': [4, 1],
+                'att_context_style': 'chunked_limited',
+                'conv_kernel_size': 3,
+                'conv_context_size': 'causal',
+                'pos_emb_max_len': 64,
+                'xscaling': False,
+                'untie_biases': False,
+                'use_bias': False,
+            },
+            'decoder': {
+                '_target_': 'nemo.collections.asr.modules.RNNTDecoder',
+                'prednet': {'pred_hidden': 8, 'pred_rnn_layers': 1, 'dropout': 0.0},
+            },
+            'joint': {
+                '_target_': 'nemo.collections.asr.modules.RNNTJoint',
+                'fuse_loss_wer': False,
+                'jointnet': {'joint_hidden': 8, 'activation': 'relu', 'dropout': 0.0},
+            },
+            'decoding': {'strategy': 'greedy_batch', 'greedy': {'max_symbols': 2}},
+        }
+    )

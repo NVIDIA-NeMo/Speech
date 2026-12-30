@@ -17,29 +17,14 @@ import json
 import multiprocessing
 import os
 from dataclasses import dataclass, field
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from omegaconf import OmegaConf
 
-from nemo.core.classes.common import safe_instantiate
-
-nemo_text_processing = pytest.importorskip("nemo_text_processing", reason="Requires nemo_text_processing to run")
-
-try:
-    from nemo_text_processing.text_normalization.normalize import Normalizer
-except (ImportError, ModuleNotFoundError):
-    raise ModuleNotFoundError(
-        "The package `nemo_text_processing` was not installed in this environment. Please refer to"
-        " https://github.com/NVIDIA/NeMo-text-processing and install this package before using "
-        "this script"
-    )
-
 from nemo.collections.asr.data.text_to_text import TextToTextDataset, TextToTextItem, TextToTextIterableDataset
 from nemo.collections.common import tokenizers
-
-BASE_DIR = Path(__file__).parent.parent.parent.parent
+from nemo.core.classes.common import safe_instantiate
 
 
 @pytest.fixture(scope="module")
@@ -92,15 +77,9 @@ def textonly_unnormalized_manifest_path(tmp_path_factory):
     return path
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture()
 def tts_normalizer():
-    normalizer = Normalizer(
-        lang="en",
-        input_case="cased",
-        overwrite_cache=True,
-        cache_dir=None,
-    )
-    return normalizer
+    return _StubNormalizer()
 
 
 @pytest.fixture(scope="module")
@@ -111,12 +90,18 @@ def asr_tokenizer(test_data_dir):
 
 
 @pytest.fixture(scope="module")
-def tts_tokenizer():
+def tts_tokenizer(tmp_path_factory):
+    g2p_dir = tmp_path_factory.mktemp("tts_g2p")
+    cmudict_path = g2p_dir / "cmudict.txt"
+    cmudict_path.write_text("SIT  S IH1 T\nNINETEEN  N AY1 N T IY1 N\n", encoding="utf-8")
+    heteronyms_path = g2p_dir / "heteronyms.txt"
+    heteronyms_path.write_text("read\n", encoding="utf-8")
+
     @dataclass
     class G2PConfig:
         _target_: str = "nemo.collections.tts.g2p.models.en_us_arpabet.EnglishG2p"
-        phoneme_dict: str = str(BASE_DIR / "scripts/tts_dataset_files/cmudict-0.7b_nv22.10")
-        heteronyms: str = str(BASE_DIR / "scripts/tts_dataset_files/heteronyms-052722")
+        phoneme_dict: str = str(cmudict_path)
+        heteronyms: str = str(heteronyms_path)
         phoneme_probability: float = 0.5
 
     @dataclass
@@ -171,6 +156,7 @@ class TestTextToTextDataset:
         """
         Test TextToTextDataset with ASR and TTS tokenizers with non-normalized text
         """
+        call_kwargs = {"punct_post_process": True}
         dataset = TextToTextDataset(
             manifest_filepath=textonly_unnormalized_manifest_path,
             speakers_filepath=speakers_path,
@@ -179,9 +165,17 @@ class TestTextToTextDataset:
             tts_parser=tts_tokenizer,
             tts_text_pad_id=0,
             tts_text_normalizer=tts_normalizer,
-            tts_text_normalizer_call_kwargs=dict(),
+            tts_text_normalizer_call_kwargs=call_kwargs,
         )
         assert len(dataset) == 2
+        assert isinstance(dataset[0], TextToTextItem)
+        assert isinstance(dataset[1], TextToTextItem)
+        assert tts_normalizer.calls == [
+            ("Lorem ipsum dolor sit amet, consectetur adipiscing elit.", call_kwargs),
+            ("Nullam rhoncus sapien eros, eu mollis sem euismod non 19.", call_kwargs),
+        ]
+        assert dataset[1].tts_text.numel() > 0
+        assert dataset[1].transcript.numel() > 0
 
     @pytest.mark.unit
     @pytest.mark.parametrize("tokenizer_workers", [1, 2])
@@ -211,3 +205,14 @@ class TestTextToTextDataset:
         assert len(dataset) == 2
         item = next(iter(dataset))
         assert isinstance(item, TextToTextItem)
+
+
+class _StubNormalizer:
+    """Lightweight test double matching nemo_text_processing Normalizer.normalize()."""
+
+    def __init__(self):
+        self.calls = []
+
+    def normalize(self, text: str, **kwargs) -> str:
+        self.calls.append((text, dict(kwargs)))
+        return text.replace("19", "nineteen")

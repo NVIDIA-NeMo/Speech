@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import multiprocessing.forkserver as _mp_forkserver
+import os
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -36,6 +38,13 @@ from nemo.collections.speechlm2.parts.cp_helpers import (
 )
 from nemo.collections.speechlm2.parts.parallel import AutomodelParallelStrategy
 from tests.collections.asr.test_parallel_expert_encoder import _MEL_FEATURES, build_toy_packed_pe_encoder
+
+_FORKSERVER_PRELOAD_ENV = "_NEMO_FSDP2_CPU_FORKSERVER"
+if os.environ.get(_FORKSERVER_PRELOAD_ENV) == "1":
+    # Pre-initialize single-threaded CPU execution and the PyTorch FakeTensor CUDA guard
+    # inside the clean forkserver process before forking workers.
+    torch.set_num_threads(1)
+    torch._C._ensureCUDADeviceGuardSet()
 
 
 class _FeaturePassthrough(torch.nn.Module):
@@ -67,14 +76,15 @@ class _ScalePerception(torch.nn.Module):
         return pack_encoder_output(input_signal.unsqueeze(-1) * self.scale, input_signal_length)
 
 
-def _make_perception(device) -> AudioPerceptionModule:
+def _make_perception(device, *, retain_packed_output_dropout_mask=False) -> AudioPerceptionModule:
     encoder = TransformerEncoder(
         feat_in=8,
         d_model=32,
         n_heads=2,
         n_layers=2,
         subsampling_factor=1,
-        drop_rate=0.0,
+        drop_rate=0.2 if retain_packed_output_dropout_mask else 0.0,
+        retain_packed_output_dropout_mask=retain_packed_output_dropout_mask,
         dropout_pre_encoder=0.0,
         dropout_emb=0.0,
         self_attention_model="rope",
@@ -105,7 +115,7 @@ def _make_pee_perception(device) -> AudioPerceptionModule:
     return perception.train()
 
 
-def _run_fsdp2_packed_perception_test(rank: int, world_size: int, init_file: str):
+def _run_fsdp2_packed_perception_test(rank: int, world_size: int, init_file: str, retain_packed_output_dropout_mask):
     torch.cuda.set_device(rank)
     dist.init_process_group("nccl", init_method=f"file://{init_file}", rank=rank, world_size=world_size)
     try:
@@ -115,7 +125,9 @@ def _run_fsdp2_packed_perception_test(rank: int, world_size: int, init_file: str
         # Exercise the production custom perception entry point. Rank 1 owns no
         # valid tokens, while rank 0 has audio; both ranks must reach identical
         # FSDP2 collectives and materialize gradients for every sharded parameter.
-        perception = _fully_shard_perception(_make_perception(device), mesh)
+        perception = _make_perception(device, retain_packed_output_dropout_mask=retain_packed_output_dropout_mask)
+        perception.set_activation_checkpointing(retain_packed_output_dropout_mask)
+        perception = _fully_shard_perception(perception, mesh, wrap_asr_layers=retain_packed_output_dropout_mask)
         optimizer = torch.optim.AdamW(perception.parameters(), lr=1e-2)
         optimizer_parameters = tuple(parameter for group in optimizer.param_groups for parameter in group["params"])
         projection_parameter = perception.proj.weight
@@ -241,8 +253,14 @@ def test_canonical_pee_packed_perception_fsdp2_empty_rank_all_empty_and_cp(tmp_p
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 2, reason="Test requires 2 GPUs")
 @pytest.mark.gpu
-def test_packed_perception_fsdp2_custom_forward_empty_rank_and_cp_gather(tmp_path):
-    mp.spawn(_run_fsdp2_packed_perception_test, args=(2, str(tmp_path / "fsdp2_init")), nprocs=2, join=True)
+@pytest.mark.parametrize("retain_packed_output_dropout_mask", [False, True])
+def test_packed_perception_fsdp2_custom_forward_empty_rank_and_cp_gather(tmp_path, retain_packed_output_dropout_mask):
+    mp.spawn(
+        _run_fsdp2_packed_perception_test,
+        args=(2, str(tmp_path / "fsdp2_init"), retain_packed_output_dropout_mask),
+        nprocs=2,
+        join=True,
+    )
 
 
 @pytest.mark.skipif(not dist.is_nccl_available() or torch.cuda.device_count() < 2, reason="Test requires 2 GPUs")
@@ -263,12 +281,15 @@ def test_balanced_transformer_pee_matches_sharded_perception(tmp_path, cp_size):
     ("dp_size", "cp_size", "tp_size", "dp_replicas"),
     [(2, 1, 2, 1), (1, 2, 2, 1), (2, 2, 1, 1), (2, 2, 1, 2)],
 )
-def test_balanced_transformer_pee_with_parallel_subgroups(tmp_path, dp_size, cp_size, tp_size, dp_replicas):
-    mp.spawn(
+def test_balanced_transformer_pee_with_parallel_subgroups(
+    tmp_path, dp_size, cp_size, tp_size, dp_replicas, _cpu_forkserver_ready
+):
+    mp.start_processes(
         _run_balanced_pee_test,
         args=(str(tmp_path / "balanced_pee_subgroups"), "cpu", dp_size, cp_size, tp_size, dp_replicas),
         nprocs=4,
         join=True,
+        start_method="forkserver" if _cpu_forkserver_ready else "spawn",
     )
 
 
@@ -277,6 +298,8 @@ def _run_balanced_pee_test(rank, init_file, device_type, dp_size, cp_size, tp_si
     device = torch.device(device_type, rank) if device_type == "cuda" else torch.device("cpu")
     if device.type == "cuda":
         torch.cuda.set_device(device)
+    else:
+        torch.set_num_threads(1)
     timeout = timedelta(seconds=45)
     backend = "gloo" if device.type == "cpu" else "nccl"
     dist.init_process_group(
@@ -375,10 +398,52 @@ def _run_balanced_pee_test(rank, init_file, device_type, dp_size, cp_size, tp_si
 
 
 def _make_balance_perception(device):
-    perception = _make_pee_perception(device).float()
-    perception.encoder = build_toy_packed_pe_encoder(chunk_size_seconds=0.32).to(device)
+    encoder = build_toy_packed_pe_encoder(chunk_size_seconds=0.32).to(device)
+    perception = AudioPerceptionModule.__new__(AudioPerceptionModule)
+    torch.nn.Module.__init__(perception)
     perception.preprocessor = AudioToMelSpectrogramPreprocessor(
         sample_rate=16000, features=_MEL_FEATURES, dither=0.0
     ).to(device)
+    perception._modules['encoder'] = encoder
+    perception.modality_adapter = IdentityConnector()
+    perception.proj = torch.nn.Linear(encoder.d_model, 24, device=device)
+    perception.spec_augmentation = None
+    perception.rote = None
     perception.set_activation_checkpointing(True)
-    return perception
+    return perception.train()
+
+
+def _noop_worker():
+    return None
+
+
+@pytest.fixture(scope="module")
+def _cpu_forkserver_ready():
+    """Start a clean single-threaded forkserver with this module preloaded once per shard."""
+    if "forkserver" not in mp.get_all_start_methods():
+        return False
+    if _mp_forkserver._forkserver._forkserver_pid is not None:
+        return False
+    ctx = mp.get_context("forkserver")
+    ctx.set_forkserver_preload([__name__])
+    env_overrides = {
+        _FORKSERVER_PRELOAD_ENV: "1",
+        "CUDA_VISIBLE_DEVICES": "",
+        "OMP_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        "OPENBLAS_NUM_THREADS": "1",
+    }
+    previous = {key: os.environ.get(key) for key in env_overrides}
+    os.environ.update(env_overrides)
+    try:
+        _mp_forkserver.ensure_running()
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+    proc = ctx.Process(target=_noop_worker)
+    proc.start()
+    proc.join()
+    return proc.exitcode == 0

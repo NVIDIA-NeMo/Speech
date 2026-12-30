@@ -108,6 +108,7 @@ _BUNDLE_CONFIG_OVERRIDE_KEYS = frozenset(
         "allow_padded_fallback",
         "asr_normalize_type",
         "asr_packed_flash_attention_3",
+        "asr_retain_packed_output_dropout_mask",
         "chunk_size_seconds",
         "diar_normalize_type",
         "diar_packed_rel_pos_attention",
@@ -398,10 +399,21 @@ class ParallelExpertEncoderPT(ModelPT):
         self._validate_bundle_schema(cfg)
         super().__init__(cfg=cfg, trainer=trainer)
         speaker_feature_mode, speaker_activity_threshold = _resolve_speaker_feature_contract(self._cfg)
+        asr_encoder_cfg = self._cfg.asr_encoder_cfg
+        asr_encoder_type = self._cfg.get("asr_encoder_type", "fastconformer")
+        retain_dropout_mask = self._cfg.get("asr_retain_packed_output_dropout_mask")
+        if retain_dropout_mask is not None:
+            if not isinstance(retain_dropout_mask, bool):
+                raise TypeError("asr_retain_packed_output_dropout_mask must be a bool.")
+            if _normalize_asr_encoder_type(asr_encoder_type) != "transformer":
+                raise ValueError("asr_retain_packed_output_dropout_mask requires a Transformer ASR branch.")
+            asr_encoder_cfg = _clone_config(asr_encoder_cfg)
+            with open_dict(asr_encoder_cfg):
+                asr_encoder_cfg.retain_packed_output_dropout_mask = retain_dropout_mask
         self.encoder = ParallelExpertEncoder(
-            asr_encoder_cfg=self._cfg.get("asr_encoder_cfg", None),
+            asr_encoder_cfg=asr_encoder_cfg,
             diarization_model_cfg=self._cfg.get("diarization_model_cfg", None),
-            asr_encoder_type=self._cfg.get("asr_encoder_type", "fastconformer"),
+            asr_encoder_type=asr_encoder_type,
             asr_normalize_type=self._cfg.get("asr_normalize_type", None),
             asr_packed_flash_attention_3=self._cfg.get("asr_packed_flash_attention_3", None),
             diar_normalize_type=self._cfg.get("diar_normalize_type", None),
@@ -658,6 +670,8 @@ class ParallelExpertEncoderPT(ModelPT):
 
         shell = cls(cfg=template_cfg, trainer=None)
         shell.encoder = encoder
+        if isinstance(encoder.asr_encoder, TransformerEncoder):
+            template_cfg.asr_packed_flash_attention_3 = encoder.asr_encoder.packed_flash_attention_3
         template_cfg.diar_normalize_type = encoder.diar_normalize_type
         template_cfg.speaker_feature_config_version = _SPEAKER_FEATURE_CONFIG_VERSION
         template_cfg.speaker_feature_mode = encoder.speaker_feature_mode
@@ -667,6 +681,8 @@ class ParallelExpertEncoderPT(ModelPT):
         template_cfg.sync_max_audio_length = encoder.sync_max_audio_length
         template_cfg.max_speaker_count = encoder.max_speaker_count
         template_cfg.allow_padded_fallback = encoder.allow_padded_fallback
+        if template_asr_encoder_type == "transformer":
+            template_cfg.asr_retain_packed_output_dropout_mask = encoder.asr_encoder.retain_packed_output_dropout_mask
         template_cfg.ctc_timestamp_model_path = None
         shell._cfg = template_cfg
         shell.save_to(output_nemo_path)

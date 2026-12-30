@@ -31,11 +31,12 @@ import soundfile as sf
 from lhotse import CutSet, Features, MonoCut, Recording, SupervisionSegment
 from lhotse.array import Array, TemporalArray
 from lhotse.cut import Cut, MixedCut, PaddingCut
-from lhotse.lazy import LazyIteratorChain
+from lhotse.lazy import LazyIteratorChain, resolve_iterator_source
 from lhotse.serialization import load_yaml
 from lhotse.utils import fastcopy
 from omegaconf import DictConfig, ListConfig, OmegaConf
 
+from nemo.collections.common.data.lhotse.finite_epoch import repetitions, source_identity
 from nemo.collections.common.data.lhotse.indexed_adapters import require_prebuilt_indexes
 from nemo.collections.common.data.lhotse.nemo_adapters import (
     LazyNeMoIterator,
@@ -314,6 +315,8 @@ def read_dataset_config(config, *, enforce_finite: bool = False) -> tuple[CutSet
         "reweight_temperature": config.get("reweight_temperature", None),
     }
 
+    if config.get("sampling_mode") == "finite_epochs":
+        propagate_attrs["sampling_mode"] = "finite_epochs"
     validate_and_standardize_reweight_temperature(config, propagate_attrs)
 
     cuts, is_tarred = parse_and_combine_datasets(
@@ -706,6 +709,7 @@ def parse_and_combine_datasets(
             containing_dir = Path(config_path).parent
     assert len(config_list) > 0, "Empty group in dataset config list."
 
+    finite = propagate_attrs.get("sampling_mode") == "finite_epochs"
     for item in config_list:
         # External blend YAMLs may refer to another YAML relative to their own
         # location. Resolve that reference before descending so frozen blend
@@ -742,6 +746,32 @@ def parse_and_combine_datasets(
             else:
                 next_propagate_attrs[k] = item[k]
 
+        for option in ("blend_windows_per_epoch", "packed_batch_balance_window"):
+            if option in item:
+                raise ValueError(f"Set {option} on the dataloader, not on input_cfg entries")
+        if finite:
+            if "weight" in item or item.get("reweight_temperature") is not None:
+                raise ValueError("finite_epochs accepts repetitions instead of weight or reweight_temperature")
+            for name in (
+                "sampling_mode",
+                "indexed",
+                "force_finite",
+                "force_iterable_dataset",
+                "force_map_dataset",
+                "max_open_streams",
+                "slice_length",
+                "shuffle",
+                "shard_seed",
+            ):
+                if item[name] != propagate_attrs[name]:
+                    raise ValueError(f"finite_epochs cannot override {name} in an input_cfg entry")
+            factor = repetitions(item.get("repetitions", 1))
+            identity = source_identity(item, for_shuffle=True)
+        elif item.get("sampling_mode", "weighted") != "weighted":
+            raise ValueError("Set sampling_mode on the dataloader, not on input_cfg entries")
+        elif "repetitions" in item:
+            raise ValueError("Dataset repetitions require sampling_mode=finite_epochs")
+
         # A finite mux leaves repetition to its children. Carry an override through
         # single-child groups until a mux or a reader can take responsibility for it.
         repeat_child = (
@@ -754,6 +784,11 @@ def parse_and_combine_datasets(
         item_cuts, item_is_tarred = parse_group(
             item, next_propagate_attrs, repeat_singleton=repeat_child, enforce_finite=enforce_finite
         )
+        if finite:
+            # A singleton group can collapse to its child's node. Keep both factors.
+            node = resolve_iterator_source(item_cuts)
+            node._epoch_repetitions = factor * getattr(node, "_epoch_repetitions", 1)
+            node._epoch_identity = identity + getattr(node, "_epoch_identity", "")
         cuts.append(item_cuts)
         tarred_status.append(item_is_tarred)
         if (w := item.get("weight")) is not None:

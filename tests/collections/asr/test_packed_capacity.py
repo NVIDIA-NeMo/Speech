@@ -615,6 +615,17 @@ class TestPackedCapacityMode:
             encoder.train().forward_sequence_packed(bounded)
         assert encoder.eval().forward_sequence_packed(bounded).bounded
 
+    @pytest.mark.parametrize("reduction", ["pooling", "striding"])
+    @pytest.mark.parametrize("reduction_position", [0, -1])
+    def test_bounded_refuses_reduction_layers(self, reduction, reduction_position):
+        dyn_features, bounded = _same_features_on([128, 3, 50], slots=5, rows=256, device="cpu")
+        encoder = _encoder(reduction=reduction, reduction_position=reduction_position, reduction_factor=2).eval()
+        with pytest.raises(NotImplementedError, match="without reduction layers"):
+            encoder.forward_sequence_packed(bounded)
+        with pytest.raises(NotImplementedError, match="without reduction layers"):
+            encoder.reduction_subsampling.forward_packed(bounded)
+        assert not encoder.forward_sequence_packed(dyn_features).bounded
+
     def test_capacity_check(self):
         capacity = PackedCapacity(num_utterances=3, samples=100, max_samples=60)
         capacity.check(torch.tensor([60, 40]))

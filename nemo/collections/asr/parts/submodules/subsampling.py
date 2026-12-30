@@ -26,6 +26,8 @@ from nemo.collections.asr.parts.packed_sequence import (
     PackedEncoderActivations,
     PackedSlotLayout,
     lengths_to_cu_seqlens,
+    packed_encoder_position_ids,
+    packed_sequence_ids,
     packed_slot_layout,
     utterance_of_rows,
     zero_slack_rows,
@@ -1216,6 +1218,8 @@ def calc_length(lengths, all_paddings, kernel_size, stride, ceil_mode, repeat_nu
 class SubsamplingReductionModule(nn.Module):
     """Downsamples the audio signal in time dimension."""
 
+    CAPACITY_MODE_REFUSAL = "capacity mode runs without reduction layers (reduction_position: null)."
+
     def __init__(self, reduction: str, d_model: int, reduction_factor: int = 2):
         super().__init__()
 
@@ -1262,6 +1266,41 @@ class SubsamplingReductionModule(nn.Module):
             x = torch.transpose(x, 1, 2)  # [B, T, C]
 
         return x, lengths
+
+    def forward_packed(self, packed: PackedEncoderActivations) -> PackedEncoderActivations:
+        """Downsample token-flat states within every utterance, equal to ``forward`` at the valid frames.
+
+        A window never spans two utterances, and pooling drops the incomplete window at the end of an utterance.
+        A batch whose utterances all lose every frame gives an empty result with zero lengths.
+        A bounded batch (capacity mode) is refused.
+
+        Args:
+            packed: states of all utterances, data of shape ``(sum(T_i), C)``;
+                striding needs ``C = d_model``, pooling takes any width.
+
+        Returns:
+            The downsampled states with their lengths, data of shape ``(sum(T'_i), C)``.
+        """
+        if not isinstance(packed, PackedEncoderActivations):
+            raise TypeError(
+                f"forward_packed expects PackedEncoderActivations, got {type(packed).__name__}; "
+                "padded (B, T, C) states go to forward."
+            )
+        if packed.bounded:
+            raise NotImplementedError(self.CAPACITY_MODE_REFUSAL)
+        if self.reduction == 'striding':
+            return self.reduction_enc.forward_packed(packed)
+        lengths = torch.div(packed.lengths, self.kernel_size, rounding_mode='floor')
+        in_complete_window = (
+            packed_encoder_position_ids(packed) < (lengths * self.kernel_size)[packed_sequence_ids(packed)]
+        )
+        data = packed.data[in_complete_window]
+        if data.shape[0] > 0:
+            # all windows on one time axis: every utterance keeps a multiple of the kernel size
+            data = self.reduction_enc(data.t().unsqueeze(0)).squeeze(0).t()
+        return PackedEncoderActivations.from_validated(
+            data, lengths, lengths_to_cu_seqlens(lengths), packed.max_seqlen // self.kernel_size
+        )
 
 
 def apply_channel_mask(tensor, mask, fill_value: float | None = None):

@@ -84,11 +84,15 @@ class ValidationReport:
 def consolidate(output_dir: Path, *, checkpoint_at: int, num_determinism_runs: int) -> ValidationReport:
     """Read every artifact under ``output_dir`` and produce a ValidationReport."""
     baseline = _load_phase(output_dir / "baseline" / "run0")
-    questions: list[QResult] = []
-
-    questions.append(_q1_no_duplication(baseline))
-    questions.append(_q2_no_skipping(baseline, output_dir / "groundtruth" / "cuts.jsonl"))
-    questions.append(_q3_partition_correctness(baseline))
+    groundtruth = output_dir / "groundtruth" / "cuts.jsonl"
+    if baseline and baseline[0].get("finite_epoch"):
+        questions = _check_finite_epoch(baseline, groundtruth)
+    else:
+        questions = [
+            _q1_no_duplication(baseline),
+            _q2_no_skipping(baseline, groundtruth),
+            _q3_partition_correctness(baseline),
+        ]
     questions.append(
         _q4_exact_resume(
             baseline,
@@ -109,6 +113,31 @@ def consolidate(output_dir: Path, *, checkpoint_at: int, num_determinism_runs: i
 # --------------------------------------------------------------------------- #
 # Question implementations.
 # --------------------------------------------------------------------------- #
+
+
+def _check_finite_epoch(rows: list[dict], groundtruth: Path) -> list[QResult]:
+    """A row may be scheduled on multiple ranks or more than once per epoch."""
+    if groundtruth.exists():
+        with groundtruth.open() as stream:
+            expected = Counter(cut for line in stream for cut in json.loads(line)["cut_ids"])
+        actual = Counter(cut for row in rows for cut in row["cut_ids"])
+        extra = (actual - expected).total()
+        missing = (expected - actual).total()
+        q1 = QResult("Q1", FAIL if extra else PASS, detail=f"{extra} excess visits")
+        q2 = QResult("Q2", FAIL if missing else PASS, detail=f"{missing} missing visits")
+    else:
+        q1, q2 = (QResult(q, SKIP, detail="finite visit counts require groundtruth") for q in ("Q1", "Q2"))
+
+    world = rows[0]["world_size"]
+    steps = max(row["step"] for row in rows) + 1
+    cells = {(row["rank"], row["step"]) for row in rows}
+    synced = len(rows) == len(cells) == world * steps and all(
+        row["world_size"] == world and 0 <= row["rank"] < world and row["step"] >= 0 for row in rows
+    )
+    q3 = QResult(
+        "Q3", PASS if synced else FAIL, detail=f"expected one batch per rank for {world} ranks and {steps} steps"
+    )
+    return [q1, q2, q3]
 
 
 def _q1_no_duplication(rows: list[dict]) -> QResult:

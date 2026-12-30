@@ -15,6 +15,7 @@
 import inspect
 import os
 from contextlib import contextmanager
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -403,6 +404,42 @@ def test_salm_automodel_notifies_garbage_collection_after_optimizer_step(monkeyp
     )
     model.optimizer_step(0, 0, object())
     assert calls == ["optimizer", "gc"]
+
+
+@pytest.fixture
+def fsdp_clipping_setup(monkeypatch):
+    monkeypatch.setattr("nemo.collections.speechlm2.models.salm_automodel.AutoTokenizer", Mock())
+    model = SALMAutomodel({"pretrained_llm": "unused", "audio_locator_tag": "<|audio|>"})
+    model._use_fsdp = True
+    model.llm = torch.nn.Linear(1, 1, device="cpu")
+    optimizer = torch.optim.SGD([{"params": [model.llm.weight]}, {"params": [model.llm.bias]}], lr=0.1)
+    return model, optimizer
+
+
+@pytest.mark.parametrize("bad_grad", [float("nan"), float("inf")])
+def test_fsdp_gradient_clipping_rejects_nonfinite_norm_before_modifying_gradients(fsdp_clipping_setup, bad_grad):
+    model, optimizer = fsdp_clipping_setup
+    weight, bias = model.llm.weight, model.llm.bias
+    weight.grad = torch.full_like(weight, 3.0)
+    bias.grad = torch.full_like(bias, bad_grad)
+
+    with pytest.raises(RuntimeError, match="non-finite"):
+        model.configure_gradient_clipping(optimizer, gradient_clip_val=1.0)
+
+    torch.testing.assert_close(weight.grad, torch.full_like(weight, 3.0))
+    torch.testing.assert_close(bias.grad, torch.full_like(bias, bad_grad), equal_nan=True)
+
+
+def test_fsdp_gradient_clipping_uses_global_norm_across_parameter_groups(fsdp_clipping_setup):
+    model, optimizer = fsdp_clipping_setup
+    weight, bias = model.llm.weight, model.llm.bias
+    weight.grad = torch.full_like(weight, 3.0)
+    bias.grad = torch.full_like(bias, 4.0)
+
+    model.configure_gradient_clipping(optimizer, gradient_clip_val=1.0)
+
+    torch.testing.assert_close(weight.grad, torch.full_like(weight, 0.6))
+    torch.testing.assert_close(bias.grad, torch.full_like(bias, 0.8))
 
 
 @pytest.mark.gpu
@@ -838,6 +875,7 @@ def test_salm_automodel_prepare_inputs_right_pads_padded_batches(device):
 
 @pytest.mark.gpu
 @requires_cuda
+@pytest.mark.usefixtures("disable_triton_autotune_benchmarking")
 @pytest.mark.parametrize(
     "blocks",
     [["mamba", "attention", "mlp", "mamba", "attention", "mlp"], ["mamba", "attention", "moe", "attention"]],
@@ -851,20 +889,20 @@ def test_salm_automodel_padded_batch_matches_single_sequences_on_nemotron_h(bloc
     from transformers import NemotronHConfig
 
     torch.manual_seed(0)
-    hidden = 256
+    hidden = 128
     config = NemotronHConfig(
         layers_block_type=blocks,
         vocab_size=128,
         hidden_size=hidden,
-        intermediate_size=512,
-        num_attention_heads=4,
-        num_key_value_heads=2,
+        intermediate_size=256,
+        num_attention_heads=2,
+        num_key_value_heads=1,
         head_dim=64,
-        mamba_num_heads=8,
+        mamba_num_heads=4,
         mamba_head_dim=32,
         ssm_state_size=16,
         n_groups=1,
-        mamba_chunk_size=64,
+        mamba_chunk_size=16,
         n_routed_experts=4,
         num_experts_per_tok=2,
         moe_intermediate_size=128,

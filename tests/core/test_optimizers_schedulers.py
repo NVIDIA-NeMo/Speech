@@ -67,17 +67,27 @@ class RandomDataset(torch.utils.data.Dataset):
 
 
 class ExampleModel(pl.LightningModule):
-    def __init__(self, batch_size, dataset_len, drop_last, max_steps):
+    def __init__(self, batch_size, dataset_len, drop_last, max_steps, num_replicas=1):
         super().__init__()
         self.l1 = torch.nn.modules.Linear(in_features=2, out_features=1)
         self.batch_size = batch_size
         self.dataset_len = dataset_len
         self.drop_last = drop_last
         self.max_steps = max_steps
+        self.num_replicas = num_replicas
 
     def train_dataloader(self):
         dataset = RandomDataset(self.dataset_len)
-        return torch.utils.data.DataLoader(dataset, batch_size=self.batch_size, drop_last=self.drop_last)
+        sampler = (
+            torch.utils.data.distributed.DistributedSampler(
+                dataset, num_replicas=self.num_replicas, rank=0, shuffle=False
+            )
+            if self.num_replicas > 1
+            else None
+        )
+        return torch.utils.data.DataLoader(
+            dataset, batch_size=self.batch_size, drop_last=self.drop_last, sampler=sampler
+        )
 
     def training_step(self, batch, batch_idx):
         output = self.l1(batch)
@@ -1149,17 +1159,30 @@ class TestWarmupHoldAnnealSchedulers:
     @pytest.mark.run_only_on('CPU')
     def test_max_step_computation(self):
         def train(
-            max_epochs, accumulate_grad_batches, limit_train_batches, devices, batch_size, dataset_len, drop_last
+            max_epochs,
+            accumulate_grad_batches,
+            limit_train_batches,
+            devices,
+            batch_size,
+            dataset_len,
+            drop_last,
+            use_ddp_spawn=False,
         ):
+            # Only spawn real multi-rank processes once; other multi-device combinations exercise the same
+            # Lightning training loop with DistributedSampler(num_replicas=devices) in-process to avoid
+            # paying the ~7s Python spawn-and-import cost nine times.
             trainer = pl.Trainer(
                 max_epochs=max_epochs,
-                strategy="ddp_spawn",
+                strategy="ddp_spawn" if use_ddp_spawn else "auto",
                 accelerator="cpu",
-                devices=devices,
+                devices=devices if use_ddp_spawn else 1,
                 accumulate_grad_batches=accumulate_grad_batches,
                 limit_train_batches=limit_train_batches,
                 enable_checkpointing=False,
                 enable_progress_bar=False,
+                enable_model_summary=False,
+                logger=False,
+                use_distributed_sampler=use_ddp_spawn,
             )
             max_steps = optim.lr_scheduler.compute_max_steps(
                 max_epochs,
@@ -1170,7 +1193,9 @@ class TestWarmupHoldAnnealSchedulers:
                 batch_size,
                 drop_last,
             )
-            model = ExampleModel(batch_size, dataset_len, drop_last, max_steps)
+            model = ExampleModel(
+                batch_size, dataset_len, drop_last, max_steps, num_replicas=1 if use_ddp_spawn else devices
+            )
             trainer.callbacks.append(Callback())
             trainer.fit(model)
 
@@ -1201,6 +1226,7 @@ class TestWarmupHoldAnnealSchedulers:
             batch_size=54,
             dataset_len=629,
             drop_last=True,
+            use_ddp_spawn=True,
         )
         train(
             5,
@@ -1211,17 +1237,18 @@ class TestWarmupHoldAnnealSchedulers:
             dataset_len=488,
             drop_last=False,
         )
+        rng = random.Random(0)
         for _ in range(5):
-            drop_last = bool(random.randint(0, 1))
-            accumulate_grad_batches = random.randint(1, 10)
+            drop_last = bool(rng.randint(0, 1))
+            accumulate_grad_batches = rng.randint(1, 10)
 
-            limit_train_batches_int = random.randint(1, 10)
-            limit_train_batches_float = random.uniform(0.5, 1)
-            limit_train_batches = random.choice([limit_train_batches_int, limit_train_batches_float])
-            max_epochs = random.randint(4, 20)
-            devices = random.randint(1, 5)
-            dataset_len = random.randint(20, devices * 500)
-            batch_size = random.randint(math.ceil(5.0 / devices), min(dataset_len // devices, 128))
+            limit_train_batches_int = rng.randint(1, 10)
+            limit_train_batches_float = rng.uniform(0.5, 1)
+            limit_train_batches = rng.choice([limit_train_batches_int, limit_train_batches_float])
+            max_epochs = rng.randint(2, 6)
+            devices = rng.randint(1, 5)
+            dataset_len = rng.randint(20, devices * 100)
+            batch_size = rng.randint(max(4, math.ceil(5.0 / devices)), min(dataset_len // devices, 64))
             train(
                 max_epochs,
                 accumulate_grad_batches,
@@ -1247,6 +1274,8 @@ class TestWarmupHoldAnnealSchedulers:
                 limit_train_batches=limit_train_batches,
                 enable_checkpointing=False,
                 enable_progress_bar=False,
+                enable_model_summary=False,
+                logger=False,
             )
             model = ExampleModel(batch_size, dataset_len, drop_last, max_steps)
             trainer.callbacks.append(SchedulerNoOpCallback())

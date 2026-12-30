@@ -49,6 +49,11 @@ on:
         default: 'false'
         type: string
         description: "Set to 'true' to run the nightly e2e suite"
+      run_production_kernel_tests:
+        required: false
+        default: 'true'
+        type: string
+        description: "Set to 'false' to skip @pytest.mark.production_kernel tests on pull requests without Triton changes"
 
 permissions:
   contents: read
@@ -147,6 +152,8 @@ jobs:
           persist-credentials: false
       - name: main
         uses: $/.github/actions/test-template
+        env:
+          RUN_PRODUCTION_KERNEL_TESTS: ${{ inputs.run_production_kernel_tests == 'false' && '0' || '1' }}
         with:
           runner: ${{ runner.name }}
           script: ${{ matrix.script }}

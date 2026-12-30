@@ -146,6 +146,15 @@ to ignore the lint errors by adding the "skip-linting" label to the PR.
 
 To run the nightly e2e test suite on a PR, add the "Run e2e nightly" label. Labels are read once by the `pre-flight` job at the start of each run, so the label must be present before CI starts. If CI is already running when you add the label, cancel the active workflow run and re-trigger by pushing a new commit.
 
+### Compiled dependencies in CI
+
+The default Linux x86-64 Speech image reuses wheels that uv built from source. Update dependencies and
+`uv.lock` as usual. An unrelated lockfile change can reuse the previous wheels. Changes to the CUDA base,
+native dependencies such as PyTorch, or the Docker build recipe start a new cache.
+
+PRs can restore the cache. Only successful container builds on pushes to `main` save it.
+Local builds keep the cache disabled by default.
+
 ## Whom should you ask for review:
 Please tag @nithinraok for NeMo core and ASR related PRs and @blisc for TTS related PRs.
 

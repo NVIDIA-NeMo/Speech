@@ -49,6 +49,7 @@ source loader fails.
 from __future__ import annotations
 
 import pickle
+from dataclasses import dataclass
 from typing import Any, Iterable, Iterator, Sequence
 
 import torch
@@ -89,9 +90,8 @@ def broadcast_batch(
     """Broadcast ``batch`` from the DP source rank to all ranks in the
     sub-mesh covering ``axes``. Returns the source's batch on every rank.
 
-    Low-level primitive used internally by :class:`BroadcastingDataLoader`.
-    Most callers should use the class wrapper rather than calling this
-    directly.
+    Plain dense data tensors arrive on the current GPU with NCCL or on
+    CPU with Gloo. See :class:`BroadcastingDataLoader` for the batch contract.
 
     No-op (returns ``batch`` unchanged) when ``device_mesh`` is None, every
     present named axis has size 1, or distributed isn't initialized.
@@ -125,6 +125,12 @@ class BroadcastingDataLoader:
     working transparently with ``torch.utils.data.DataLoader``,
     ``torchdata.StatefulDataLoader``, or any other source that implements
     those methods.
+
+    Ordinary dense data tensors arrive on the collective device (current
+    CUDA device for NCCL, CPU for Gloo). This includes tensors in plain
+    dictionaries, lists and tuples. Repeated references stay shared, but
+    distinct views may arrive as independent contiguous tensors. Custom
+    objects and tensors requiring gradients use the metadata frame.
 
     No-op when ``device_mesh`` is None or every named axis present has
     size 1 — iteration delegates to the source loader unchanged.
@@ -187,14 +193,14 @@ class BroadcastingDataLoader:
                     _broadcast_packet(_error_packet(error, "source iterator failed"), group, src)
                     raise
 
-                _broadcast_packet((_PACKET_DATA, batch), group, src)
-                yield batch
+                yield _packet_payload(_broadcast_packet((_PACKET_DATA, batch), group, src))
         else:
             while True:
                 packet = _broadcast_packet(None, group, src)
                 if packet[0] == _PACKET_STOP:
                     return
                 yield _packet_payload(packet)
+                del packet
 
     def __len__(self) -> int:
         # Pass-through when the source defines __len__; raise TypeError
@@ -220,6 +226,7 @@ class BroadcastingDataLoader:
 
 
 _PACKET_DATA = "data"
+_PACKET_TENSOR = "tensor"
 _PACKET_STOP = "stop"
 _PACKET_ERROR = "error"
 
@@ -262,6 +269,71 @@ def _resolve_group_and_source(device_mesh, axes: Sequence[str]):
     return group, source_global_rank
 
 
+@dataclass(frozen=True)
+class _TensorRef:
+    group: int
+    offset: int
+    shape: torch.Size
+
+
+def _map_batch(value, visit, memo):
+    """Transform plain batch containers while preserving repeated references."""
+    if type(value) not in (dict, list, tuple, torch.Tensor, _TensorRef):
+        return value
+    key = id(value)
+    if key in memo:
+        return memo[key]
+    if type(value) is dict:
+        memo[key] = {}
+        memo[key].update((k, _map_batch(v, visit, memo)) for k, v in value.items())
+    elif type(value) is list:
+        memo[key] = []
+        memo[key].extend(_map_batch(v, visit, memo) for v in value)
+    elif type(value) is tuple:
+        memo.setdefault(key, tuple(_map_batch(v, visit, memo) for v in value))
+    else:
+        memo[key] = visit(value)
+    return memo[key]
+
+
+def _stage_tensors(packet, device):
+    """Coalesce small fields by dtype. Keep large fields independent to avoid copying pinned buffers."""
+    small = {}
+    groups = []
+    specs = []
+
+    def stage(tensor):
+        if (
+            tensor.layout != torch.strided
+            or tensor.is_nested
+            or tensor.is_quantized
+            or tensor.requires_grad
+            or tensor.is_conj()
+            or tensor.is_neg()
+            or tensor.device.type not in ("cpu", device.type)
+        ):
+            return tensor
+        i = len(groups)
+        if tensor.nbytes < 64 * 1024:
+            i = small.setdefault((tensor.device, tensor.dtype), i)
+        if i == len(groups):
+            groups.append([])
+            specs.append((tensor.dtype, 0))
+        _, offset = specs[i]
+        groups[i].append(tensor.contiguous().view(-1))
+        specs[i] = tensor.dtype, offset + tensor.numel()
+        return _TensorRef(i, offset, tensor.shape)
+
+    batch = _map_batch(packet[1], stage, {})
+    if not groups:
+        return packet, []
+    payloads = []
+    for group in groups:
+        flat = group[0] if len(group) == 1 else torch.cat(group)
+        payloads.append(flat.to(device, non_blocking=True, copy=len(group) == 1))
+    return (_PACKET_TENSOR, (batch, specs)), payloads
+
+
 def _broadcast_packet(packet, group, src: int):
     """Broadcast one pre-serialized protocol packet over ``group``.
 
@@ -271,18 +343,22 @@ def _broadcast_packet(packet, group, src: int):
     handled by the process-group timeout and distributed job teardown.
     """
     is_source = dist.get_rank() == src
+    device = _broadcast_device(group)
     source_error = None
     if is_source:
+        context = "batch staging failed"
         try:
+            if packet[0] == _PACKET_DATA:
+                packet, payloads = _stage_tensors(packet, device)
+            context = "batch serialization failed"
             serialized = pickle.dumps(packet, protocol=pickle.HIGHEST_PROTOCOL)
         except Exception as error:
             source_error = error
-            packet = _error_packet(error, "batch serialization failed")
+            packet = _error_packet(error, context)
             serialized = pickle.dumps(packet, protocol=pickle.HIGHEST_PROTOCOL)
     else:
         serialized = b""
 
-    device = _broadcast_device(group)
     serialized_size = torch.tensor([len(serialized)], dtype=torch.long, device=device)
     dist.broadcast(serialized_size, src=src, group=group)
 
@@ -298,6 +374,26 @@ def _broadcast_packet(packet, group, src: int):
     if not is_source:
         packet = pickle.loads(serialized_tensor.cpu().numpy().tobytes())
     _validate_packet(packet)
+    if packet[0] == _PACKET_TENSOR:
+        batch, specs = packet[1]
+        if not is_source:
+            payloads = [torch.empty(n, dtype=dtype, device=device) for dtype, n in specs]
+        for flat in payloads:
+            if flat.numel():
+                # Sending bytes also supports dtypes without a native collective.
+                dist.broadcast(flat.view(torch.uint8), src=src, group=group)
+
+        def restore(ref):
+            if type(ref) is not _TensorRef:
+                return ref
+            flat = payloads[ref.group]
+            count = ref.shape.numel()
+            if flat.numel() == count:
+                return flat.view(ref.shape)
+            # Independent aligned storage avoids sharing version counters between unrelated fields.
+            return flat.narrow(0, ref.offset, count).clone().view(ref.shape)
+
+        return _PACKET_DATA, _map_batch(batch, restore, {})
     return packet
 
 
@@ -321,5 +417,5 @@ def _error_packet(error: Exception, context: str):
 def _validate_packet(packet) -> None:
     if not isinstance(packet, tuple) or len(packet) != 2:
         raise RuntimeError(f"Received an invalid broadcast packet: {type(packet).__name__}")
-    if packet[0] not in (_PACKET_DATA, _PACKET_STOP, _PACKET_ERROR):
+    if packet[0] not in (_PACKET_DATA, _PACKET_STOP, _PACKET_ERROR, _PACKET_TENSOR):
         raise RuntimeError(f"Received an unknown broadcast packet kind: {packet[0]!r}")

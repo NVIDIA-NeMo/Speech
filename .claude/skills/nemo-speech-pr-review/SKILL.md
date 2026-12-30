@@ -138,6 +138,10 @@ While reviewing:
   - Test through the real path, such as `get_lhotse_dataloader_from_config`, with collation of at least two items.
   - New scripts and model paths get a functional test with a local `.nemo` and CI data.
   - Add new fixtures instead of changing shared ones. Seed statistical tests.
+  - Use the smallest local models, inputs and step counts that preserve coverage.
+  - Reuse fixtures, loaded checkpoints and deterministic outputs. Reset mutable state.
+  - Skip unnecessary preprocessing, gradients, metrics, compilation and autotuning.
+  - Avoid excess threads, workers and process launches. Close loaders and shut down workers.
   - Tests assert the expected values where they can be stated, not only counts or lengths. Build the object under test
     through its constructor, not `object.__new__` with hand-set attributes. A test sits in the directory that mirrors
     the source, and its name describes the behavior, not the bug that was fixed.

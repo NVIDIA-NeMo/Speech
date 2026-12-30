@@ -1479,6 +1479,14 @@ number of steps. Only the last step can leave a rank without a pack. Such
 ranks receive ``None``, which ``SALMAutomodel`` handles with a no-label batch.
 Other consumers must also support this case.
 
+**Overlapping refills.** With ``prefetch_factor`` of at least three on every
+data-parallel rank, workers can refill the packing buffer while training
+consumes the previous group. The loader keeps delivering batches on the
+usual schedule while any worker is still preparing its proposal. During
+overlap, the loader can retain two decoded batches per worker. Prefetching
+preserves pack order and the checkpoint cursor. Lower prefetch factors keep
+the single-round schedule.
+
 **Validation.** For ``scripts/dataloading/validate_dataloader.py``, provide a
 resolved training configuration and run the single-rank ``groundtruth`` phase
 as well as a full epoch on all ranks. Consolidation compares visit counts
@@ -1852,6 +1860,18 @@ or fail in lockstep without requiring the loader length up-front.
         source = None
 
     return BroadcastingDataLoader(source=source, device_mesh=mesh)
+
+When a group broadcasts a batch, plain dense tensors arrive on each rank's
+current GPU with NCCL or on the CPU with Gloo. This applies to tensors at
+the top level and inside plain dictionaries, lists and tuples. A custom
+pre-transfer hook that requires CPU data should move only the required
+fields to the host.
+
+The loader preserves shapes, dtypes, values and repeated references to
+the same tensor. Different views may arrive as independent contiguous
+tensors. Objects such as conversation records, tensor subclasses, tensors
+requiring gradients and sparse or quantized tensors keep their usual
+serialization behavior.
 
 The wrapper delegates ``state_dict`` / ``load_state_dict`` to the source
 loader on the source rank (no-ops on non-source ranks), so checkpoint and

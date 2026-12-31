@@ -567,6 +567,55 @@ class TestMagpieTTSLhotseDatasets:
         assert context_audio_codes is None
         torch.testing.assert_close(context_audio, torch.from_numpy(expected))
 
+    @pytest.mark.parametrize("with_target_codes", [False, True])
+    def test_multiturn_one_output_turn_requires_explicit_context(self, with_target_codes):
+        dataset = _dataset_with_fake_tokenizers(MagpieTTSLhotseMultiturnDataset)
+        cut = _multiturn_fallback_cut(with_target_codes)
+        cut.task = "dialog"
+        cut.supervisions.insert(
+            0,
+            SupervisionSegment(
+                id="user-turn",
+                recording_id=cut.recording_id,
+                start=0.0,
+                duration=0.2,
+                text="hello",
+                language="en",
+                speaker="user",
+            ),
+        )
+
+        with pytest.raises(ValueError, match=rf"Cut '{cut.id}' has one output turn and no explicit context"):
+            dataset[CutSet.from_cuts([cut])]
+
+    @pytest.mark.parametrize("context", ["waveform", "codes", "text", "text_with_target_codes"])
+    def test_multiturn_one_output_turn_accepts_explicit_context(self, context):
+        dataset = _dataset_with_fake_tokenizers(MagpieTTSLhotseMultiturnDataset)
+        dataset.output_roles.add("agent")
+        dataset.use_text_conditioning_tokenizer = True
+        dataset.text_tokenizer.tokenizer_pad_ids = {BPE_TOKENIZER_NAME: dataset.pad_id}
+        dataset.context_duration_min = dataset.context_duration_max = 0.04
+        cut = _multiturn_fallback_cut(with_target_codes=context == "text_with_target_codes")
+        if context == "waveform":
+            cut.context_audio = dummy_recording(13, duration=0.04, with_data=True, sampling_rate=SAMPLE_RATE)
+        elif context == "codes":
+            cut.context_codes = _memory_temporal_array(_cached_codes(num_frames=2))
+        else:
+            cut.supervisions[0].context_text = "text prompt"
+
+        batch = dataset[CutSet.from_cuts([cut])]
+
+        assert batch["sample_id"] == [cut.id]
+        assert batch["has_text_context"].tolist() == [context.startswith("text")]
+        if context == "waveform":
+            torch.testing.assert_close(batch["context_audio"][0], torch.from_numpy(cut.context_audio.load_audio()[0]))
+        elif context == "codes":
+            torch.testing.assert_close(batch["context_audio_codes"][0], torch.from_numpy(_cached_codes(num_frames=2)))
+        elif context == "text":
+            torch.testing.assert_close(batch["context_audio"][0], torch.zeros(CODEC_MODEL_SAMPLES_PER_FRAME))
+        else:
+            assert batch["context_audio_codes_lens"].tolist() == [0]
+
 
 def _dataset_with_fake_tokenizers(dataset_class):
     kwargs = _dataset_kwargs()

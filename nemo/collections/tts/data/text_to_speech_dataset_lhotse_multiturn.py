@@ -619,6 +619,11 @@ class MagpieTTSLhotseMultiturnDataset(StatefulRandomMixin, torch.utils.data.Data
             return None, self._load_context_codes(cut)
         elif cut.has_custom("context_audio"):
             return self._load_context_audio(cut), None
+        if context_text is None and sum(sup.speaker in self.output_roles for sup in cut.supervisions) == 1:
+            raise ValueError(
+                f"Cut '{cut.id}' has one output turn and no explicit context. "
+                "Provide context audio, cached context codes, or a text prompt."
+            )
         return self._load_fallback_context(cut, context_text)
 
     def _load_audio_16khz(self, cut: Cut) -> torch.Tensor:

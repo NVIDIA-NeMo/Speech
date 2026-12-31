@@ -164,7 +164,9 @@ def get_words_offsets(
         elif curr_punctuation and not built_tokens and word_offsets:
             last_built_word = word_offsets[-1]
             last_built_word['end_offset'] = char_offset['end_offset']
-            if last_built_word['word'][-1] == ' ':
+            if 'end' in char_offset:
+                last_built_word['end'] = char_offset['end']
+            if last_built_word['word'].endswith(' '):
                 last_built_word['word'] = last_built_word['word'][:-1]
             last_built_word['word'] += char_text
         # If the token is a punctuation mark and there is a built word,

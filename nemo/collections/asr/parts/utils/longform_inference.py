@@ -15,6 +15,9 @@ output from a read interval in its native representation:
 * AED times its decoded words by matching them to the greedy words of its CTC timestamp model,
   then keeps the words in the owned interval. Without a timestamp model, neighbouring windows
   are joined at the longest run of words they share in their overlap.
+
+Neighbouring windows time the words they both decode differently. Where both decode the same
+words, the earlier window's times decide which window keeps them, so each word is kept once.
 """
 
 import difflib
@@ -131,16 +134,64 @@ def select_chunk_words(words: list[dict], chunk: AudioChunk, sample_rate: int) -
     offset = chunk.read_start / sample_rate
     for word in words:
         start, end = word['start'], word['end']
-        if not math.isfinite(start) or not math.isfinite(end) or start < 0 or end < start:
-            raise ValueError('Aligned chunk words must have finite, nonnegative, ordered timestamps.')
-        # Twice the midpoint, in whole samples. Frame-aligned word times land on half samples, so
-        # rounding removes only float error and neighbouring windows agree at their shared boundary.
-        midpoint2 = 2 * chunk.read_start + round((start + end) * sample_rate)
+        midpoint2 = _midpoint2(word, chunk, sample_rate)
         # The last chunk also owns words whose timing runs past the source end.
         if 2 * chunk.keep_start <= midpoint2 and (chunk.is_last or midpoint2 < 2 * chunk.keep_end):
             entry = {k: v for k, v in word.items() if k not in ('start_offset', 'end_offset')}
             entry.update(start=offset + start, end=offset + end)
             selected.append(entry)
+    return selected
+
+
+def join_chunk_words(parts: list[list[dict]], plan: list[AudioChunk], sample_rate: int) -> list[dict]:
+    """Join the timed words of one source's read windows, keeping each spoken word once.
+
+    Neighbouring windows both decode the words around their join, but time them differently: a
+    word near the start of a read window is often timed late. Selecting each window's words by
+    its own times can then keep a word in both windows. Where the two windows decode the same
+    words around a join, the earlier window's times decide which window owns them. Every other
+    word belongs to the window whose owned interval contains its midpoint, as in
+    :func:`select_chunk_words`.
+
+    Args:
+        parts: For each chunk of ``plan``, its words with times in seconds from its read start.
+        plan: The source's chunks, in order.
+        sample_rate: Model sample rate.
+
+    Returns:
+        Selected words with times in seconds from the source start.
+    """
+    if len(parts) != len(plan):
+        raise ValueError('Every chunk needs one list of words.')
+    midpoints = [[_midpoint2(word, chunk, sample_rate) for word in words] for words, chunk in zip(parts, plan)]
+    keep = [
+        [2 * chunk.keep_start <= m and (chunk.is_last or m < 2 * chunk.keep_end) for m in mids]
+        for mids, chunk in zip(midpoints, plan)
+    ]
+    for k in range(1, len(plan)):
+        prev, chunk = plan[k - 1], plan[k]
+        # Words that both windows decoded lie in their shared read interval.
+        low, high = 2 * chunk.read_start, 2 * prev.read_end
+        prev_idx = [i for i, m in enumerate(midpoints[k - 1]) if low <= m < high]
+        idx = [j for j, m in enumerate(midpoints[k]) if low <= m < high]
+        matcher = difflib.SequenceMatcher(
+            None,
+            [_word_key(parts[k - 1][i]['word']) for i in prev_idx],
+            [_word_key(parts[k][j]['word']) for j in idx],
+            autojunk=False,
+        )
+        for block in matcher.get_matching_blocks():
+            for i, j in zip(prev_idx[block.a : block.a + block.size], idx[block.b : block.b + block.size]):
+                owned_by_next = midpoints[k - 1][i] >= 2 * chunk.keep_start
+                keep[k][j] = owned_by_next and (chunk.is_last or midpoints[k][j] < 2 * chunk.keep_end)
+    selected = []
+    for words, flags, chunk in zip(parts, keep, plan):
+        offset = chunk.read_start / sample_rate
+        for word, flag in zip(words, flags):
+            if flag:
+                entry = {k: v for k, v in word.items() if k not in ('start_offset', 'end_offset')}
+                entry.update(start=offset + word['start'], end=offset + word['end'])
+                selected.append(entry)
     return selected
 
 
@@ -310,3 +361,13 @@ def _spread(times: list, i1: int, i2: int, start: float, end: float) -> None:
     step = (end - start) / (i2 - i1)
     for k in range(i2 - i1):
         times[i1 + k] = (start + k * step, start + (k + 1) * step)
+
+
+def _midpoint2(word: dict, chunk: AudioChunk, sample_rate: int) -> int:
+    """Twice a window-timed word's midpoint, in whole samples from the source start."""
+    start, end = word['start'], word['end']
+    if not math.isfinite(start) or not math.isfinite(end) or start < 0 or end < start:
+        raise ValueError('Aligned chunk words must have finite, nonnegative, ordered timestamps.')
+    # Frame-aligned word times land on half samples, so rounding removes only float error and
+    # neighbouring windows agree at their shared boundary.
+    return 2 * chunk.read_start + round((start + end) * sample_rate)

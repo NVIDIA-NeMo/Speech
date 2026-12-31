@@ -301,6 +301,7 @@ asr = [
     "lhotse==2.0.1",
     "librosa>=0.10.1",
     "packaging",
+    "pythainlp==5.3.4",
     "sacrebleu",
     "scipy>=0.14",
     "soundfile",

@@ -30,8 +30,8 @@ holds the request's capture answers. vLLM's chat route serves the request itself
 check included; every other request passes through untouched.
 
 Speaker tags reach the aligner only when the model writes them and the request keeps
-them with ``"skip_special_tokens": false``. The middleware does not read the prompt: a
-transcript without tags is aligned as one speaker, with a warning. With ``"stream": true``,
+them with ``"skip_special_tokens": false``. Untagged text is aligned in transcript order
+across the audio, using speech activity from all diarization speakers. With ``"stream": true``,
 text deltas stream immediately and ``ctc_timestamps`` accompanies the final choice's
 ``finish_reason``, before any final usage chunk and ``[DONE]``. Only stream completion
 waits for alignment. Requests with ``n`` above 1 are refused. A request that fails,

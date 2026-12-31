@@ -677,7 +677,8 @@ def align_finished_requests(finished: Sequence[tuple[str, str]], *, release: boo
         start-time order, speaker being the transcript's ``<spk:N>`` tag),
         ``diarization`` (10 ms Sortformer activity segments, ``speaker`` being the
         Sortformer speaker index), ``speaker_tag_to_diarization_speaker`` linking the
-        two, and ``error``. Score diarization (DER) with ``diarization`` only: word
+        two, and ``error``. Untagged words use stream label ``"0"`` without a diarization mapping.
+        Score diarization (DER) with ``diarization`` only: word
         timestamps mark where each word is, not continuous speech activity, so a DER
         computed from them is poor. ``diarization`` needs only the capture, so it is
         returned even when the words cannot be aligned. ``error`` is ``None`` when the
@@ -801,17 +802,6 @@ def _prepare_finished_requests(finished: Sequence[tuple[str, str]], isolate: boo
             _byte_limit() / 1e9,
             _RETENTION_GB_ENV,
         )
-    # A transcript without any tag is aligned as one speaker: the model wrote none, or decoding removed them.
-    untagged = [finished[index][0] for index, text, _ in pending if "<spk:" not in text]
-    if untagged:
-        logging.warning(
-            "[NeMoSpeechLM] %d of %d transcripts have no <spk:N> speaker tags (first: %s) and are aligned as "
-            "one speaker: the model wrote none, or skip_special_tokens=True removed them.",
-            len(untagged),
-            len(pending),
-            untagged[0],
-        )
-
     device = next(aligner.ctc_decoder.parameters()).device
     failed: dict[int, str] | None = {} if isolate else None
     for chunk in _head_batches(aligner, pending):
@@ -1237,6 +1227,9 @@ def _public_result(result: dict) -> dict:
     Times are rounded to milliseconds; further digits are float noise from frame
     arithmetic.
     """
+    rows = (word for speaker_words in (result.get("speaker_word_timestamps") or {}).values() for word in speaker_words)
+    if result.get("alignment_mode") == "serialized":
+        rows = sorted(rows, key=lambda word: word["start"])
     words = [
         {
             "word": word["word"],
@@ -1244,19 +1237,21 @@ def _public_result(result: dict) -> dict:
             "end": _seconds(word["end"]),
             "speaker": str(word["speaker"]),
         }
-        for speaker_words in (result.get("speaker_word_timestamps") or {}).values()
-        for word in speaker_words
+        for word in rows
     ]
-    words.sort(key=lambda w: (w["start"], w["end"]))
+    transcript_order = result.get("speaker_assignment_mode") == "none"
+    if not transcript_order:
+        words.sort(key=lambda w: (w["start"], w["end"]))
     mapping = {
         str(tag): None if column is None else int(column)
         for tag, column in (result.get("speaker_tag_to_sortformer_column") or {}).items()
     }
+    failed_streams = result.get("alignment_diagnostics", {}).get("failed_streams")
     return {
         "words": words,
         "diarization": _public_diarization(result.get("diarization_timestamps") or ()),
         "speaker_tag_to_diarization_speaker": mapping,
-        "error": None,
+        "error": "alignment_failed" if transcript_order and failed_streams and not words else None,
     }
 
 

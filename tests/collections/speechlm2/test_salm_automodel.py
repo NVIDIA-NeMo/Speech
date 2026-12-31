@@ -326,7 +326,8 @@ def test_salm_automodel_pad_token_override_preserves_eot_labels(monkeypatch):
 
 
 @pytest.mark.gpu
-def test_salm_automodel_fused_linear_forward_keeps_hidden_states_without_logits():
+@pytest.mark.parametrize("head_exchange", [False, True])
+def test_salm_automodel_fused_linear_forward_keeps_hidden_states_without_logits(head_exchange):
     class FakeLLM(torch.nn.Module):
         def __init__(self):
             super().__init__()
@@ -346,8 +347,9 @@ def test_salm_automodel_fused_linear_forward_keeps_hidden_states_without_logits(
     model.train()
     inputs = torch.randn(1, 5, 4)
 
-    outputs = model.forward(inputs)
+    outputs = model.forward(inputs, **({"head_exchange_cp": True} if head_exchange else {}))
 
+    assert model.llm.kwargs.get("final_hidden_only", False) is head_exchange
     assert model.llm.kwargs["compute_logits"] is False
     assert model.llm.kwargs["output_hidden_states"] is True
     assert "compute_mtp" not in model.llm.kwargs

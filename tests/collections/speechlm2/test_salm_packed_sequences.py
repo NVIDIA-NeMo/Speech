@@ -250,16 +250,17 @@ def test_token_alignment_must_be_positive():
         )
 
 
-def test_mtp_inputs_are_shifted_before_te_context_parallel_partition(monkeypatch):
+@pytest.mark.parametrize("head_exchange_cp", [False, True])
+def test_mtp_inputs_are_shifted_before_context_parallel_partition(monkeypatch, head_exchange_cp):
     """Each CP rank receives globally shifted MTP inputs and targets."""
-    labels = torch.tensor([10, 11, 12, 13, 20, 21, 22, 23])
-    cu_seqlens = torch.tensor([0, 4, 8], dtype=torch.int32)
+    labels = torch.tensor([10, 11, 12, 13, 20, 21, 22, 23, 24, 25, 26, 27])
+    cu_seqlens = torch.tensor([0, 4, 12], dtype=torch.int32)
     packed = {
-        "inputs_embeds": torch.arange(16, dtype=torch.float32).reshape(8, 2).requires_grad_(),
+        "inputs_embeds": torch.arange(24, dtype=torch.float32).reshape(12, 2).requires_grad_(),
         "labels": labels,
-        "position_ids": torch.tensor([0, 1, 2, 3, 0, 1, 2, 3]),
+        "position_ids": torch.tensor([0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7]),
         "cu_seqlens": cu_seqlens,
-        "max_seqlen": torch.tensor(4, dtype=torch.int32),
+        "max_seqlen": torch.tensor(8, dtype=torch.int32),
         "qkv_format": "thd",
     }
     global_mtp = _build_packed_mtp_inputs(packed, 2)
@@ -295,8 +296,17 @@ def test_mtp_inputs_are_shifted_before_te_context_parallel_partition(monkeypatch
     local_results = []
     for cp_rank in range(2):
         rank["value"] = cp_rank
-        local_packed, local_mtp = _shard_packed_for_cp(packed, _CPMesh(), global_mtp)
-        indices = _partition_indices(cu_seqlens, labels.numel(), 2, cp_rank)
+        local_packed, local_mtp = _shard_packed_for_cp(
+            packed, _CPMesh(), global_mtp, head_exchange_cp=head_exchange_cp
+        )
+        indices = (
+            torch.arange(labels.numel()).chunk(2)[cp_rank]
+            if head_exchange_cp
+            else _partition_indices(cu_seqlens, labels.numel(), 2, cp_rank)
+        )
+        for key in ("inputs_embeds", "position_ids"):
+            torch.testing.assert_close(local_packed[key], packed[key].index_select(0, indices))
+        torch.testing.assert_close(local_packed["cu_seqlens"], cu_seqlens)
 
         assert local_mtp is not None
         torch.testing.assert_close(local_packed["labels"], labels.index_select(0, indices))
@@ -326,8 +336,8 @@ def test_mtp_inputs_are_shifted_before_te_context_parallel_partition(monkeypatch
 
     # Future inputs never leak across either packed-document boundary.
     torch.testing.assert_close(global_mtp.embed_inputs[0][3], torch.zeros(2))
-    torch.testing.assert_close(global_mtp.embed_inputs[0][7], torch.zeros(2))
-    assert global_mtp.targets[0][[3, 7]].tolist() == [-100, -100]
+    torch.testing.assert_close(global_mtp.embed_inputs[0][11], torch.zeros(2))
+    assert global_mtp.targets[0][[3, 11]].tolist() == [-100, -100]
 
     weights = tuple(
         torch.arange(value.numel(), dtype=value.dtype).reshape_as(value) + 1 for value in global_mtp.embed_inputs
@@ -357,7 +367,9 @@ def test_mtp_inputs_are_shifted_before_te_context_parallel_partition(monkeypatch
         placeholder_id=AUDIO,
         device_mesh=SimpleNamespace(mesh_dim_names=()),
         mtp_num_depths=2,
+        head_exchange_cp=head_exchange_cp,
     )
+    assert ("head_exchange_cp" in prepared["llm_kwargs"]) == head_exchange_cp
     assert len(prepared["llm_kwargs"]["mtp_embed_inputs"]) == 2
     assert len(prepared["llm_kwargs"]["mtp_per_depth_position_ids"]) == 2
     assert len(prepared["mtp_per_depth_targets"]) == 2
@@ -371,6 +383,54 @@ def test_mtp_inputs_are_shifted_before_te_context_parallel_partition(monkeypatch
     rank_zero_labels = local_results[0][1]["labels"]
     rank_zero_wrong_local_targets = list(iter_mtp_depth_targets(rank_zero_labels, 2))
     assert not torch.equal(local_results[0][2].targets[0], rank_zero_wrong_local_targets[0])
+
+
+def test_head_exchange_cp_preserves_packed_audio_labels_and_alignment(monkeypatch):
+    """Reassemble all four blocks and check the same audio/text rows and loss mask."""
+    from nemo.collections.speechlm2.parts import cp_helpers
+
+    ids, text, targets, audio = _basic_batch()
+    args = dict(
+        input_ids=ids,
+        text_embs=text,
+        audio_embs=audio,
+        target_ids=targets,
+        padding_id=PAD,
+        placeholder_id=AUDIO,
+        token_alignment=16,
+        head_exchange_cp=True,
+    )
+    unsharded = prepare_packed_llm_inputs(**args, balance_cp_loss=True)
+    assert "head_exchange_cp" not in unsharded["llm_kwargs"]
+    assert "cp_loss_plan" not in unsharded
+    packed = pack_audio_into_text_embeds(
+        input_ids=ids,
+        embeds=text,
+        replacements=audio,
+        target_ids=targets,
+        padding_id=PAD,
+        placeholder_id=AUDIO,
+        cp_size=4,
+        token_alignment=16,
+    )
+    group = SimpleNamespace(size=lambda: 4, rank=lambda: rank)
+    mesh = SimpleNamespace(size=group.size, get_group=lambda: group)
+    monkeypatch.setattr(cp_helpers, "get_cp_mesh", lambda _: (mesh, 4, rank))
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group: rank)
+    for rank in range(4):
+        result = prepare_packed_llm_inputs(**args)
+        assert "cp_loss_plan" not in result
+        balanced = prepare_packed_llm_inputs(**args, balance_cp_loss=True, mtp_num_depths=1)
+        plan = balanced["cp_loss_plan"]
+        torch.testing.assert_close(balanced["target_ids"], result["target_ids"])
+        torch.testing.assert_close(plan.local_rows, torch.where(result["target_ids"] != -100)[0])
+        assert plan.targets.tolist() == [[1], [4], [5], []][rank]
+        assert result["llm_kwargs"]["head_exchange_cp"] is True
+        assert result["input_embeds"].shape[0] % 16 == 0
+        torch.testing.assert_close(result["input_embeds"], packed["inputs_embeds"].chunk(4)[rank])
+        torch.testing.assert_close(result["target_ids"], packed["labels"].chunk(4)[rank])
+        torch.testing.assert_close(result["llm_kwargs"]["position_ids"], packed["position_ids"].chunk(4)[rank])
+        torch.testing.assert_close(result["llm_kwargs"]["cu_seqlens"], packed["cu_seqlens"])
 
 
 def test_build_packed_mtp_inputs_reuses_resolved_seq_idx(monkeypatch):

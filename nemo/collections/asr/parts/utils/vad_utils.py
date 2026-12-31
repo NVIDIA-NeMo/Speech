@@ -875,7 +875,7 @@ def vad_construct_supervisions_per_file(
     """
 
     pred = pd.read_csv(vad_table_filepath, sep=" ", header=None)
-    label = pd.read_csv(groundtruth_RTTM_file, sep=" ", delimiter=None, header=None)
+    label = pd.read_csv(groundtruth_RTTM_file, sep=" ", header=None)
     label = label.rename(columns={3: "start", 4: "dur", 7: "speaker"})
 
     rec_id = os.path.splitext(os.path.basename(groundtruth_RTTM_file))[0]
@@ -1321,7 +1321,7 @@ def extract_labels(path2ground_truth_label: str, time: list) -> list:
     time (list) : a list of array representing time period.
     """
 
-    data = pd.read_csv(path2ground_truth_label, sep=r"\s+", delimiter=None, header=None)
+    data = pd.read_csv(path2ground_truth_label, sep=r"\s+", header=None)
     data = data.rename(columns={3: "start", 4: "dur", 7: "speaker"})
     labels = []
     for pos in time:
@@ -1544,7 +1544,7 @@ def load_rttm_file(filepath: str) -> pd.DataFrame:
     """
     if not Path(filepath).exists():
         raise ValueError(f"File not found: {filepath}")
-    data = pd.read_csv(filepath, sep=r"\s+", delimiter=None, header=None)
+    data = pd.read_csv(filepath, sep=r"\s+", header=None)
     data = data.rename(columns={3: "start", 4: "dur", 7: "speaker"})
 
     data['start'] = data['start'].astype(float)
@@ -1790,7 +1790,7 @@ def read_rttm_as_supervisions(rttm_file: str, speaker_override: Optional[str] = 
     """
     rec_id = os.path.splitext(os.path.basename(rttm_file))[0]
     annotation: List[SupervisionSegment] = []
-    data = pd.read_csv(rttm_file, sep=r"\s+", delimiter=None, header=None)
+    data = pd.read_csv(rttm_file, sep=r"\s+", header=None)
     data = data.rename(columns={3: "start", 4: "dur", 7: "speaker"})
     for _index, row in data.iterrows():
         start = float(row['start'])

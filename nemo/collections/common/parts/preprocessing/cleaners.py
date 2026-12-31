@@ -22,6 +22,7 @@ from nemo.utils.dependency import assert_optional_dependency_available, import_o
 # pylint: disable=missing-class-docstring,missing-function-docstring
 
 
+DIGIT_CHECK = re.compile(r'[0-9]')
 NUM_CHECK = re.compile(r'([$]?)(^|\s)(\S*[0-9]\S*)(?=(\s|$)((\S*)(\s|$))?)')
 
 TIME_CHECK = re.compile(r'([0-9]{1,2}):([0-9]{2})(am|pm)?')
@@ -169,6 +170,8 @@ def warn_common_chars(string):
 
 
 def clean_numbers(string):
+    if not DIGIT_CHECK.search(string):
+        return string
     cleaner = NumberCleaner()
     string = NUM_CHECK.sub(cleaner.clean, string)
     return string

@@ -27,6 +27,7 @@ import inspect
 import math
 import threading
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -59,7 +60,6 @@ if TRITON_AVAILABLE:
     )
     from nemo.collections.asr.parts.turbo_transducer import rnnt_joint_fused_vocab_triton as fused_vocab_triton_module
     from nemo.collections.asr.parts.turbo_transducer import utils_triton
-    from nemo.collections.asr.parts.turbo_transducer.rnnt_joint_fused_vocab_triton import FusedVocabBackwardMode
 
 pytestmark = pytest.mark.unit
 
@@ -284,9 +284,13 @@ class TestFusedVocabJoint:
         else:
             inputs, kernel_kwargs = make_joint_inputs(), FULL_PRECISION
 
+        layout = inputs.packed_layout()
+
+        layout = inputs.packed_layout()
+
         def run_forward_backward():
             target_logprobs, blank_logprobs = rnnt_joint_fused_vocab(
-                **inputs.kernel_kwargs(inputs.leaves()), backward_mode=backward_mode, **kernel_kwargs
+                **inputs.kernel_kwargs(inputs.leaves(), layout), backward_mode=backward_mode, **kernel_kwargs
             )
             (target_logprobs.sum() + blank_logprobs.sum()).backward()
 
@@ -303,20 +307,13 @@ def test_default_backend_and_backward_mode(monkeypatch):
     """Without explicit backend and backward mode: Triton backend with the chunked backward"""
     inputs = make_joint_inputs()
     leaves, reference_leaves = inputs.leaves(), inputs.leaves(torch.float64)
-    selected_modes = []
-    original_normalize = fused_vocab_triton_module._normalize_backward_options
-
-    def record_backward_mode(*args):
-        backward_mode, backward_pruning_range_size = original_normalize(*args)
-        selected_modes.append(backward_mode)
-        return backward_mode, backward_pruning_range_size
-
-    monkeypatch.setattr(fused_vocab_triton_module, "_normalize_backward_options", record_backward_mode)
+    chunked = Mock(wraps=fused_vocab_triton_module._rnnt_joint_fused_vocab_bwd_chunked)
+    monkeypatch.setattr(fused_vocab_triton_module, "_rnnt_joint_fused_vocab_bwd_chunked", chunked)
     outputs = rnnt_joint_fused_vocab(**inputs.kernel_kwargs(leaves), backend=None, **FULL_PRECISION)
-    assert selected_modes == [FusedVocabBackwardMode.CHUNKED]
     expected_outputs = reference_outputs(inputs, reference_leaves)
     assert_close_to_reference(outputs, expected_outputs, FULL_PRECISION_TOLERANCE, OUTPUT_NAMES)
     torch.autograd.backward(outputs, [torch.ones_like(output) for output in outputs])
+    chunked.assert_called_once()
     torch.autograd.backward(expected_outputs, [torch.ones_like(output) for output in expected_outputs])
     assert_close_to_reference(
         [leaf.grad for leaf in leaves], [leaf.grad for leaf in reference_leaves], FULL_PRECISION_TOLERANCE, GRAD_NAMES
@@ -492,7 +489,7 @@ def test_small_batches_are_autotuned_separately(monkeypatch):
     monkeypatch.setattr(kernel, "configs", configs)
     monkeypatch.setattr(kernel, "cache", {})
     inputs = make_joint_inputs()
-    num_rows = math.prod(inputs.lattice_shape)
+    num_rows = inputs.packed_layout().rows
     size_class_index = kernel.keys.index("autotune_size_class")
     for min_rows, expected_size_classes in [(num_rows + 1, [0]), (num_rows, [0, 1])]:
         monkeypatch.setattr(fused_vocab_triton_module, "_AUTOTUNE_MIN_ROWS", min_rows)
@@ -611,40 +608,34 @@ def test_autotuned_kernels_have_size_class():
     "invalid_kwargs,error",
     [
         # targets [B, U+1] instead of [B, U]: labels of all utterances except the first one would be shifted
-        (dict(targets=torch.zeros(3, 8, dtype=torch.long)), ValueError),
-        (dict(targets=torch.zeros(2, 7, dtype=torch.long)), ValueError),
-        (dict(targets=torch.zeros(3, 7)), ValueError),
+        (dict(row_labels=torch.zeros(3, 8, dtype=torch.long)), ValueError),
+        (dict(row_labels=torch.zeros(2, 7, dtype=torch.long)), ValueError),
+        (dict(row_labels=torch.zeros(3, 7)), ValueError),
         (dict(weight=torch.zeros(35, 41)), ValueError),
         (dict(bias=torch.zeros(34)), ValueError),
-        (dict(src_lengths=torch.ones(2, dtype=torch.long)), ValueError),
-        (dict(tgt_lengths=torch.ones(4, dtype=torch.long)), ValueError),
         (dict(blank_id=35), ValueError),
         (dict(blank_id=-1), ValueError),
         (dict(joint_hidden=torch.zeros(3, 31, 8)), ValueError),
         # FP64 would be computed in FP32 silently
-        (dict(joint_hidden=torch.zeros(3, 31, 8, 40, dtype=torch.float64)), TypeError),
+        (dict(joint_hidden=torch.zeros(5, 40, dtype=torch.float64)), TypeError),
     ],
 )
 def test_rejects_inconsistent_inputs(invalid_kwargs, error):
     """The kernels index the tensors by the shape of the joint hidden: inconsistent inputs are rejected"""
     inputs = make_joint_inputs(device="cpu")
     assert inputs.lattice_shape == (3, 31, 8) and inputs.joint_hidden.shape[-1] == 40 and inputs.blank_id == 34
-    kernel_kwargs = dict(inputs.kernel_kwargs(inputs.leaves()), **invalid_kwargs)
+    kernel_kwargs = dict(
+        joint_hidden=torch.zeros(5, 40),
+        targets=inputs.targets,
+        layout=inputs.packed_layout(),
+        row_labels=torch.zeros(5, dtype=torch.int32),
+        weight=inputs.weight,
+        bias=inputs.bias,
+        blank_id=inputs.blank_id,
+    )
+    kernel_kwargs.update(invalid_kwargs)
     with pytest.raises(error):
         rnnt_joint_fused_vocab(**kernel_kwargs)
-
-
-@requires_triton
-@pytest.mark.parametrize("capability", [(7, 5), (8, 6), (9, 0), (10, 3), (12, 0)])
-@pytest.mark.parametrize("bf16_atomics_available", [True, False])
-def test_default_backward_mode(capability, bf16_atomics_available, monkeypatch):
-    """Chunked backward is the default for all GPUs and versions of Triton; atomic backward is only by request"""
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
-    monkeypatch.setattr(fused_vocab_triton_module, "BF16_ATOMICS_AVAILABLE", bf16_atomics_available)
-    joint_hidden = torch.empty(1, 2, 4, 8)
-    for backward_mode, expected_mode in [(None, "chunked"), ("chunked", "chunked"), ("atomic", "atomic")]:
-        selected_mode, _ = fused_vocab_triton_module._normalize_backward_options(joint_hidden, backward_mode, None)
-        assert selected_mode is FusedVocabBackwardMode(expected_mode)
 
 
 @requires_triton
@@ -660,14 +651,14 @@ def test_atomic_backward_requires_bf16_atomics(monkeypatch):
 @pytest.mark.parametrize("backend", [TurboTransducerBackend.CUTILE, "cutile"])
 def test_cutile_backend_is_not_implemented(backend):
     """cuTile backend is planned: the request is rejected, not replaced silently with Triton"""
-    tensor_args = dict.fromkeys(["joint_hidden", "targets", "tgt_lengths", "src_lengths", "weight", "bias"])
+    tensor_args = dict.fromkeys(["joint_hidden", "targets", "layout", "row_labels", "weight", "bias"])
     with pytest.raises(NotImplementedError, match="cuTile"):
         rnnt_joint_fused_vocab(**tensor_args, blank_id=0, backend=backend)
 
 
 @pytest.mark.parametrize("backend", ["torch", "unknown"])
 def test_rejects_unsupported_backend(backend):
-    tensor_args = dict.fromkeys(["joint_hidden", "targets", "tgt_lengths", "src_lengths", "weight", "bias"])
+    tensor_args = dict.fromkeys(["joint_hidden", "targets", "layout", "row_labels", "weight", "bias"])
     with pytest.raises(ValueError):
         rnnt_joint_fused_vocab(**tensor_args, blank_id=0, backend=backend)
 

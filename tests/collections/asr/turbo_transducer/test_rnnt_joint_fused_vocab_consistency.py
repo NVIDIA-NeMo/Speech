@@ -25,6 +25,7 @@ import torch
 
 from nemo.collections.asr.modules.rnnt import RNNTJoint
 from nemo.collections.asr.parts.turbo_transducer.rnnt_joint_fused_vocab import (
+    PackedLattice,
     rnnt_joint_fused_vocab,
     rnnt_joint_fused_vocab_with_consistency,
 )
@@ -44,7 +45,6 @@ from tests.collections.asr.turbo_transducer.utils import (
     VOCAB_SIZE,
     assert_close_to_reference,
     count_compiled_kernels,
-    gather_pruning_ranges,
     make_joint_inputs,
     random_pruning_range_starts,
     reference_outputs,
@@ -210,9 +210,11 @@ class TestFusedVocabJointWithConsistency:
         skip_if_bf16_atomics_unsupported(backward_mode)
         inputs = make_joint_inputs(hidden_dtype=torch.bfloat16, double_batch=True)
 
+        layout = inputs.packed_layout()
+
         def run_forward_backward():
             outputs = rnnt_joint_fused_vocab_with_consistency(
-                **inputs.kernel_kwargs(inputs.leaves()), backward_mode=backward_mode
+                **inputs.kernel_kwargs(inputs.leaves(), layout), backward_mode=backward_mode
             )
             sum(output.sum() for output in outputs).backward()
 
@@ -321,22 +323,16 @@ def test_default_precision_logprobs_match_kernel_without_consistency(hidden_dtyp
     """
     inputs = make_joint_inputs(hidden_dtype=hidden_dtype, double_batch=True)
     # confident predictions: logits of the order of 100
-    kernel_kwargs = inputs.kernel_kwargs([inputs.joint_hidden, 100 * inputs.weight, inputs.bias])
-    range_starts, paired_range_starts = None, None
-    if not pruned_lattice:
-        # the first utterance (of each half of the double batch): a label outside the vocabulary, NaN log-probability
-        # (NB: for the pruned lattice the kernel without the consistency loss sets NaN also outside the ranges)
-        kernel_kwargs["targets"] = inputs.targets.clone()
-        kernel_kwargs["targets"][:: len(SRC_LENGTHS), 2] = VOCAB_SIZE
+    if pruned_lattice:
+        starts = random_pruning_range_starts(inputs, PRUNING_RANGE_SIZE, paired=True)
     else:
-        paired_range_starts = random_pruning_range_starts(inputs, PRUNING_RANGE_SIZE, paired=True)
-        range_starts = paired_range_starts.repeat(2, 1)
-        kernel_kwargs["joint_hidden"] = gather_pruning_ranges(
-            inputs.joint_hidden, paired_range_starts, PRUNING_RANGE_SIZE
-        )
-
-    expected_outputs = rnnt_joint_fused_vocab(**kernel_kwargs, pruning_range_starts=range_starts)
-    outputs = rnnt_joint_fused_vocab_with_consistency(**kernel_kwargs, pruning_range_starts=paired_range_starts)[:2]
+        starts = None
+        # An invalid label in the first utterance of each half must give a NaN target log-probability.
+        inputs.targets[:: len(SRC_LENGTHS), 2] = VOCAB_SIZE
+    leaves = [inputs.joint_hidden, 100 * inputs.weight, inputs.bias]
+    kernel_kwargs = inputs.kernel_kwargs(leaves, inputs.packed_layout(starts))
+    expected_outputs = rnnt_joint_fused_vocab(**kernel_kwargs)
+    outputs = rnnt_joint_fused_vocab_with_consistency(**kernel_kwargs)[:2]
 
     assert torch.isnan(outputs[0]).any() == (not pruned_lattice) and not torch.isnan(outputs[1]).any()
     for logprobs, expected_logprobs, name in zip(outputs, expected_outputs, OUTPUT_NAMES):
@@ -368,10 +364,10 @@ def test_dominant_blank_logit_gives_non_negative_loss():
     src_lengths = torch.ones(2, dtype=torch.long, device="cuda")
     tgt_lengths = torch.zeros(2, dtype=torch.long, device="cuda")
     target_logprobs, blank_logprobs, _ = rnnt_joint_fused_vocab_with_consistency(
-        joint_hidden=joint_hidden,
-        targets=torch.zeros(2, 1, dtype=torch.long, device="cuda"),
-        tgt_lengths=tgt_lengths,
-        src_lengths=src_lengths,
+        joint_hidden=joint_hidden.reshape(2, -1),
+        targets=torch.empty((2, 0), dtype=torch.long, device="cuda"),
+        layout=PackedLattice(src_lengths, tgt_lengths, (2, 1, 1), paired=True),
+        row_labels=torch.full((2,), -1, device="cuda", dtype=torch.long),
         weight=weight,
         bias=torch.zeros(VOCAB_SIZE, device="cuda"),
         blank_id=BLANK_ID,
@@ -477,13 +473,21 @@ def test_chunked_backward_is_autotuned_only_for_first_chunk(monkeypatch):
 
 @requires_triton
 def test_rejects_odd_batch():
-    inputs = make_joint_inputs(src_lengths=(3,), tgt_lengths=(2,), device="cpu")
+    inputs = make_joint_inputs(src_lengths=(1,), tgt_lengths=(2,), device="cpu")
     with pytest.raises(ValueError, match="double batch"):
-        rnnt_joint_fused_vocab_with_consistency(**inputs.kernel_kwargs(inputs.leaves()))
+        rnnt_joint_fused_vocab_with_consistency(
+            torch.ones(3, 4),
+            inputs.targets,
+            inputs.packed_layout(),
+            torch.ones(6, 4),
+            torch.zeros(6),
+            5,
+            row_labels=torch.zeros(3, dtype=torch.int32),
+        )
 
 
 def test_cutile_backend_is_not_implemented():
-    tensor_args = dict.fromkeys(["joint_hidden", "targets", "tgt_lengths", "src_lengths", "weight", "bias"])
+    tensor_args = dict.fromkeys(["joint_hidden", "targets", "layout", "row_labels", "weight", "bias"])
     with pytest.raises(NotImplementedError, match="cuTile"):
         rnnt_joint_fused_vocab_with_consistency(**tensor_args, blank_id=0, backend="cutile")
 

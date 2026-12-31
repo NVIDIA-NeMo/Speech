@@ -65,7 +65,7 @@ class TurboJointKernelType(PrettyStrEnum):
     """
     Optimized (training-only) Joint kernel.
 
-    - FUSED_VOCAB: the vocabulary projection is fused with log-softmax, the Joint hidden `[B, T, U+1, D]` is
+    - FUSED_VOCAB: the vocabulary projection is fused with log-softmax, the packed Joint hidden `[N, D]` is
       materialized, but the logits `[B, T, U+1, V]` are not.
     """
 

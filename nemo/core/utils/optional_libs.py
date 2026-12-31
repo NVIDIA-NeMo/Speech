@@ -43,7 +43,8 @@ __all__ = [
 ]
 
 import importlib.util
-from functools import wraps
+from collections.abc import Callable
+from functools import cache, wraps
 
 from packaging.version import Version
 
@@ -72,7 +73,19 @@ NUMBA_INSTALLATION_MESSAGE = (
     "For GPU support install with `pip install numba-cuda[cu12]` or `pip install numba-cuda[cu13]`"
 )
 
-NUMBA_CUDA_AVAILABLE = numba_cuda_is_supported(__NUMBA_MINIMUM_VERSION__)
+
+# `NUMBA_CUDA_AVAILABLE` is checked on first access, since the check initializes the CUDA driver.
+@cache
+def _numba_cuda_available() -> bool:
+    return numba_cuda_is_supported(__NUMBA_MINIMUM_VERSION__)
+
+
+def __getattr__(name: str) -> bool:
+    if name == "NUMBA_CUDA_AVAILABLE":
+        return _numba_cuda_available()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 NUMBA_CUDA_INSTALLATION_MESSAGE = (
     "Numba with GPU support is not available. "
     "For GPU support install with `pip install numba-cuda[cu12]` or `pip install numba-cuda[cu13]`"
@@ -139,9 +152,18 @@ cuda_python_required = _lib_required(
     is_available=CUDA_PYTHON_AVAILABLE, name="cuda_python", message=CUDA_PYTHON_INSTALLATION_MESSAGE
 )
 numba_required = _lib_required(is_available=NUMBA_AVAILABLE, name="numba", message=NUMBA_INSTALLATION_MESSAGE)
-numba_cuda_required = _lib_required(
-    is_available=NUMBA_CUDA_AVAILABLE, name="numba-cuda", message=NUMBA_CUDA_INSTALLATION_MESSAGE
-)
+
+
+def numba_cuda_required(f: Callable) -> Callable:
+    """Returns `f` unchanged if Numba CUDA is available, else a stub that raises `ModuleNotFoundError` when called.
+
+    The check runs when `f` is decorated.
+    """
+    return _lib_required(
+        is_available=_numba_cuda_available(), name="numba-cuda", message=NUMBA_CUDA_INSTALLATION_MESSAGE
+    )(f)
+
+
 graphviz_required = _lib_required(
     is_available=GRAPHVIZ_AVAILABLE, name="graphviz", message=GRAPHVIZ_INSTALLATION_MESSAGE
 )

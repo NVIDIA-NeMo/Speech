@@ -34,9 +34,11 @@ from nemo.collections.asr.parts.packed_sequence import (
     zero_slack_rows,
 )
 from nemo.collections.asr.parts.preprocessing.features import ZERO_LEVEL_SPEC_DB_VAL
+from nemo.collections.asr.parts.submodules.broadcast_dropout import BroadcastDropout
 from nemo.collections.asr.parts.submodules.causal_convs import CausalConv1D
 from nemo.collections.asr.parts.submodules.conformer_modules import (
     ConformerLayer,
+    apply_dropout,
     build_self_attention,
     packed_depthwise_conv_kernel_available,
 )
@@ -196,6 +198,11 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
             Defaults to 0.1.
         dropout_att (float): the dropout rate used for the attention layer
             Defaults to 0.0.
+        dropout_broadcast (bool): draw the masks of the pre-encoder dropout and of the feed-forward and residual
+            dropouts of every layer once per sequence over the feature axis and share them over the sequence's
+            positions, instead of a mask per element (see `ConformerLayer` and `PositionalEncoding`);
+            the positional-embedding and attention dropouts stay per element.
+            Defaults to False.
         stochastic_depth_drop_prob (float): if non-zero, will randomly drop
             layers during training. The higher this value, the more often layers
             are dropped. Defaults to 0.0.
@@ -412,6 +419,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         *,
         packed_rel_pos_attention: str = 'triton',
         causal_downsampling_packed: bool = False,
+        dropout_broadcast: bool = False,
     ):
         super().__init__()
         d_ff = d_model * ff_expansion_factor
@@ -437,6 +445,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
             use_pytorch_sdpa_backends = []
         self.use_pytorch_sdpa_backends = use_pytorch_sdpa_backends
         self.sync_max_audio_length = sync_max_audio_length
+        self.dropout_broadcast = dropout_broadcast
 
         assert conv_context_style in ["regular", "dcc"], f"Invalid conv_context_style: {conv_context_style}!"
         self.conv_context_style = conv_context_style
@@ -539,6 +548,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
                 max_len=pos_emb_max_len,
                 xscale=self.xscale,
                 dropout_rate_emb=dropout_emb,
+                dropout_broadcast=dropout_broadcast,
             )
         elif self_attention_model == 'rel_pos_local_attn':
             if max(att_context_size) <= 0:
@@ -550,15 +560,22 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
                 max_len=pos_emb_max_len,
                 xscale=self.xscale,
                 dropout_rate_emb=dropout_emb,
+                dropout_broadcast=dropout_broadcast,
             )
         elif self_attention_model == "abs_pos":
             pos_bias_u = None
             pos_bias_v = None
             self.pos_enc = PositionalEncoding(
-                d_model=d_model, dropout_rate=dropout_pre_encoder, max_len=pos_emb_max_len, xscale=self.xscale
+                d_model=d_model,
+                dropout_rate=dropout_pre_encoder,
+                max_len=pos_emb_max_len,
+                xscale=self.xscale,
+                dropout_broadcast=dropout_broadcast,
             )
         elif self_attention_model == "rope":
-            self.dropout_pre_encoder = torch.nn.Dropout(dropout_pre_encoder)
+            self.dropout_pre_encoder = (
+                BroadcastDropout(dropout_pre_encoder) if dropout_broadcast else torch.nn.Dropout(dropout_pre_encoder)
+            )
             self.pos_enc = RotaryPositionalEncoding(
                 d_k=d_model // n_heads,
                 rotary_fraction=rotary_fraction,
@@ -584,6 +601,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
                 conv_context_size=self.conv_context_size,
                 dropout=dropout,
                 dropout_att=dropout_att,
+                dropout_broadcast=dropout_broadcast,
                 pos_bias_u=pos_bias_u,
                 pos_bias_v=pos_bias_v,
                 att_context_size=self.att_context_size,
@@ -936,7 +954,8 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         instance and group normalization take the statistics of every utterance from its own frames, in both modes,
         while the padded forward of a batch counts the padded frames of the shorter utterances into theirs
         (see ``ConformerConvolution.forward_packed``).
-        Dropout draws its masks per token, so same-seed elementwise equality with the padded forward is not promised.
+        Dropout draws its masks per token (with ``dropout_broadcast`` per utterance),
+        so same-seed elementwise equality with the padded forward is not promised.
         A ``dw_striding`` frontend runs its stack layer by layer here, while the padded forward may run the fused
         Triton kernel (``use_triton``), so with the fusion on the two forms differ by that kernel's precision:
         2e-2 at most and 2e-4 on average on the released 110M FastConformer over a five-second and a one-second
@@ -964,7 +983,8 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         A reduction layer (``reduction_position``) pools or strides within every utterance,
         see ``SubsamplingReductionModule.forward_packed``,
         and the layers after it run on the reduced utterances with their own boundaries and positions.
-        A bounded batch (capacity mode) is refused for such an encoder.
+        A bounded batch (capacity mode) is refused for such an encoder,
+        and in training mode for an encoder with ``dropout_broadcast``.
 
         InterCTC captures are registered token-flat:
         ``interctc/layer_output_X`` is a ``PackedEncoderActivations`` with data ``(sum(T'_i), feat_out)``
@@ -988,6 +1008,11 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         if packed.bounded and self.reduction_subsampling is not None:
             raise NotImplementedError(self.reduction_subsampling.CAPACITY_MODE_REFUSAL)
         if packed.bounded and self.training:
+            if self.dropout_broadcast:
+                raise NotImplementedError(
+                    "capacity mode trains without dropout_broadcast (dropout_broadcast: false): "
+                    "BroadcastDropout takes no bounded context."
+                )
             # host draws: a captured step would repeat the draw of its capture
             if any(p > 0.0 for p in self.layer_drop_probs):
                 raise NotImplementedError(
@@ -1029,10 +1054,11 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         else:
             self.update_max_seq_length(seq_length=attention_context.rel_pos_max_seqlen, device=packed.data.device)
         x = packed.data
+        # a broadcast pre-encoder dropout takes the packing to give every row the mask of its sequence
         if self.self_attention_model == 'rope':
             if self.xscale:
                 x = x * self.xscale
-            x = self.dropout_pre_encoder(x)
+            x = apply_dropout(self.dropout_pre_encoder, x, attention_context)
             pos_emb = None
         elif self.self_attention_model == 'abs_pos':
             if self.pos_enc.xscale:
@@ -1040,12 +1066,12 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
             token_pos_emb = self.pos_enc.pe[0].index_select(0, attention_context.position_ids)
             if self.pos_enc.dropout_emb:
                 token_pos_emb = self.pos_enc.dropout_emb(token_pos_emb)
-            x = self.pos_enc.dropout(x + token_pos_emb)
+            x = apply_dropout(self.pos_enc.dropout, x + token_pos_emb, attention_context)
             pos_emb = None
         else:
             if self.pos_enc.xscale:
                 x = x * self.pos_enc.xscale
-            x = self.pos_enc.dropout(x)
+            x = apply_dropout(self.pos_enc.dropout, x, attention_context)
             pos_emb = self._packed_rel_pos_emb(attention_context, key_window)
 
         # the depthwise convolutions take the boundaries from the context where their Triton kernel runs;
@@ -1803,6 +1829,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         if self_attention_model == 'rel_pos_local_attn' and max(att_context_size) <= 0:
             raise ValueError("When using local attention, context size must be set > 0")
 
+        dropout_broadcast = getattr(self._cfg, 'dropout_broadcast', False)
         if self_attention_model == "rel_pos":
             new_pos_enc = RelPositionalEncoding(
                 d_model=self._cfg.d_model,
@@ -1810,6 +1837,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
                 max_len=self._cfg.pos_emb_max_len,
                 xscale=self.xscale,
                 dropout_rate_emb=self._cfg.dropout_emb,
+                dropout_broadcast=dropout_broadcast,
             )
         elif self_attention_model == 'rel_pos_local_attn':
             new_pos_enc = LocalAttRelPositionalEncoding(
@@ -1819,6 +1847,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
                 max_len=self._cfg.pos_emb_max_len,
                 xscale=self.xscale,
                 dropout_rate_emb=self._cfg.dropout_emb,
+                dropout_broadcast=dropout_broadcast,
             )
         elif self_attention_model == "abs_pos":
             new_pos_enc = PositionalEncoding(
@@ -1826,9 +1855,13 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
                 dropout_rate=self._cfg.dropout,
                 max_len=self._cfg.pos_emb_max_len,
                 xscale=self.xscale,
+                dropout_broadcast=dropout_broadcast,
             )
         elif self_attention_model == "rope":
-            self.dropout_pre_encoder = torch.nn.Dropout(getattr(self._cfg, 'dropout_pre_encoder', 0.1))
+            dropout_pre_encoder = getattr(self._cfg, 'dropout_pre_encoder', 0.1)
+            self.dropout_pre_encoder = (
+                BroadcastDropout(dropout_pre_encoder) if dropout_broadcast else torch.nn.Dropout(dropout_pre_encoder)
+            )
             new_pos_enc = RotaryPositionalEncoding(
                 d_k=self._cfg.d_model // self._cfg.n_heads,
                 rotary_fraction=rotary_fraction,

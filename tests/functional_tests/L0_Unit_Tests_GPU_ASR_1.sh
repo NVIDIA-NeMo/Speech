@@ -29,5 +29,6 @@ if torch.cuda.device_count() < 2 or not torch.distributed.is_nccl_available():
 PYTHON
 NEMO_NUMBA_MINVER=0.53 CUDA_VISIBLE_DEVICES=0,1 coverage run -a --data-file=/workspace/.coverage --source=/workspace/ -m pytest \
     tests/collections/asr/test_packed_depthwise_conv.py::TestPackedDepthwiseConvKernel::test_runs_on_a_device_that_is_not_current \
+    tests/collections/asr/test_activation_dropout.py::TestActivationDropoutDevice::test_on_a_device_that_is_not_current \
     tests/collections/common/data/lhotse/test_broadcasting.py::test_nccl_device_tensor_broadcast_and_source_errors \
     "${GPU_TEST_SELECTION[@]}" --with_downloads

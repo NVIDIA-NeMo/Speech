@@ -575,17 +575,27 @@ def speaker_to_target(
     if isinstance(a_cut, MixedCut):
         cut_list = [track.cut for track in a_cut.tracks if isinstance(track.cut, MonoCut)]
         offsets = [track.offset for track in a_cut.tracks if isinstance(track.cut, MonoCut)]
+        speech_tracks = {
+            i
+            for i, cut in enumerate(cut_list)
+            if getattr(cut, 'rttm_filepath', None)
+            or any(s.speaker or s.text not in (None, "", "-") for s in cut.supervisions)
+        }
     elif isinstance(a_cut, MonoCut):
         cut_list = [a_cut]
         offsets = [0]
+        speech_tracks = {0}
     else:
         raise ValueError(f"Unsupported cut type type{a_cut}: only MixedCut and MonoCut are supported")
 
     segments_total = []
 
     for i, cut in enumerate(cut_list):
-        if cut.custom.get('rttm_filepath', None):
-            rttms = read_rttm_supervisions_lenient(cut.rttm_filepath)
+        if speech_tracks and i not in speech_tracks:
+            continue
+        rttm_filepath = cut.custom.get('rttm_filepath', None)
+        if rttm_filepath:
+            rttms = read_rttm_supervisions_lenient(rttm_filepath)
         elif cut.supervisions:
             rttms = SupervisionSet(cut.supervisions)
         else:
@@ -605,7 +615,10 @@ def speaker_to_target(
                 logging.warning(f"No rttm or supervisions found for cut {cut.id}")
                 continue
 
-        start = cut.offset if hasattr(cut, 'offset') else cut.start
+        # Keep the original window for noise-only mixes and recording-relative RTTM.
+        start = 0.0
+        if rttm_filepath or not speech_tracks:
+            start = cut.offset if hasattr(cut, 'offset') else cut.start
         end = start + cut.duration
         recording_id = rttms[0].recording_id if len(rttms) > 0 else cut.recording_id
         if boundary_segments:  # segments with seg_start < total_end and seg_end > total_start are included
@@ -843,7 +856,6 @@ class MultiSpeakerMixtureGenerator:
                 rttms=SupervisionSet(supervisions),
                 start_after=segment_offset,
                 end_before=segment_offset + segment_duration,
-                adjust_offset=False,
             ),
         }
         cut = self._json_to_cut(json_dict)

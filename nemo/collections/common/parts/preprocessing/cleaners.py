@@ -153,7 +153,9 @@ def clean_text(string, table, punctuation_to_replace, abbreviation_version=None)
     from text_unidecode import unidecode
 
     warn_common_chars(string)
-    string = unidecode(string)
+    # unidecode returns ASCII text unchanged, one character at a time.
+    if not string.isascii():
+        string = unidecode(string)
     string = string.lower()
     string = re.sub(r'\s+', " ", string)
     string = clean_numbers(string)

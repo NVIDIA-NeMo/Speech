@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import pytest
+
 from nemo.collections.common.prompts.canary import CanaryPromptFormatter
 
 
@@ -63,3 +65,18 @@ def test_canary_prompt_formatter_inference(canary_tokenizer):
     assert ans["input_ids"].tolist() == ans["context_ids"].tolist()
     assert canary_tokenizer.ids_to_text(ans["input_ids"].tolist()) == '<|startoftranscript|><|en|><|transcribe|><|en|><|pnc|>'
     # fmt: on
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "value,expected",
+    [("Yes", "<|pnc|>"), ("yes", "<|pnc|>"), ("True", "<|pnc|>"), ("No", "<|nopnc|>"), ("false", "<|nopnc|>")],
+)
+def test_canary_prompt_formatter_maps_pnc_flag(canary_tokenizer, value, expected):
+    formatter = CanaryPromptFormatter(canary_tokenizer)
+    ans = formatter.encode_dialog(
+        [{"role": "user", "slots": {"source_lang": "en", "target_lang": "en", "task": "asr", "pnc": value}}]
+    )
+    assert canary_tokenizer.ids_to_text(ans["input_ids"].tolist()) == (
+        f"<|startoftranscript|><|en|><|transcribe|><|en|>{expected}"
+    )

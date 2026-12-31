@@ -49,9 +49,9 @@ HF_HUB_OFFLINE=1 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 coverage run -a --data-file=
     ++model.use_pesq=false \
     +model.n_generations_per_item=2 \
     +model.batch_size_for_chunked_tf=2 \
-    +model.max_decoder_steps=64 \
+    +model.max_decoder_steps=300 \
     +model.min_valid_codes_len=4 \
-    +model.max_valid_codes_len=127 \
+    +model.max_valid_codes_len=490 \
     ++model.aux_phoneme_loss_weight=0.1 \
     ++model.best_cer_threshold=1.0 \
     ++model.worst_cer_threshold=1.0 \
@@ -76,8 +76,9 @@ HF_HUB_OFFLINE=1 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 coverage run -a --data-file=
     trainer.devices="[0]" \
     +trainer.limit_train_batches=1 \
     +trainer.limit_val_batches=1 \
-    trainer.check_val_every_n_epoch=2 \
+    +trainer.val_check_interval=1 \
     trainer.strategy=auto \
     exp_manager.create_checkpoint_callback=false \
     model.train_ds.dataloader_params.num_workers=0 \
-    model.validation_ds.dataloader_params.num_workers=0
+    model.validation_ds.dataloader_params.num_workers=0 \
+    ~trainer.check_val_every_n_epoch

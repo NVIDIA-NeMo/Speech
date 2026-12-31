@@ -72,7 +72,6 @@ HF_HUB_OFFLINE=1 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 coverage run -a --data-file=
     batch_size=1 \
     +model.grpo_beta=0.0 \
     +model.n_generations_per_item=2 \
-    +model.max_decoder_steps=32 \
     +model.normalize_whisper_transcript=false \
     +model.reference_free=true \
     +model.inference_cfg_prob=0.0 \

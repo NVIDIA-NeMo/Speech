@@ -32,7 +32,6 @@ HF_HUB_OFFLINE=1 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 coverage run -a --data-file=
     model.disable_lm_text_head=true \
     +model.use_meta_init_for_decoder=true \
     +model.disable_cas_for_context_text=true \
-    +model.max_decoder_steps=32 \
     model.codecmodel_path="/home/TestData/tts/25fps_spectral_codec_with_bandwidth_extension.nemo" \
     +model.vector_quantizer._target_="nemo.collections.tts.modules.audio_codec_modules.GroupFiniteScalarQuantizer" \
     +model.vector_quantizer.num_groups=8 \

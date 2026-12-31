@@ -15,7 +15,7 @@
 
 import torch
 
-from nemo.collections.speechlm2.parts.label_prep import maybe_prepend_prompt_tokens
+from nemo.collections.speechlm2.parts.label_prep import maybe_prepend_prompt_tokens, prepare_text_and_asr_labels
 
 
 def test_maybe_prepend_prompt_tokens_with_source_tokens():
@@ -137,3 +137,29 @@ def test_maybe_prepend_prompt_tokens_no_prompt():
     assert torch.equal(out_encoded, source_encoded)
     assert torch.equal(out_lens, source_encoded_lens)
     assert torch.equal(out_tokens, target_tokens)
+
+
+def test_duplex_source_delay_after_trimming():
+    target_tokens = torch.tensor([[1, 21, 22, 23, 3, 0, 0]])
+    source_tokens = torch.tensor([[1, 11, 12, 13, 3]])
+    source_encoded = torch.zeros(1, 7, 4)
+
+    result = prepare_text_and_asr_labels(
+        batch={
+            "target_token_lens": torch.tensor([7]),
+            "source_tokens": source_tokens,
+        },
+        target_tokens=target_tokens,
+        source_encoded=source_encoded,
+        cfg={"predict_user_text": True, "delay_source_text_by": 2},
+        text_pad_id=0,
+        text_bos_id=1,
+        text_eos_id=3,
+    )
+
+    assert torch.equal(result["text_inputs"], torch.tensor([[1, 21, 22, 23]]))
+    assert torch.equal(result["text_labels"], torch.tensor([[21, 22, 23, 3]]))
+    assert torch.equal(result["asr_inputs"], torch.tensor([[0, 0, 1, 11]]))
+    assert torch.equal(result["asr_labels"], torch.tensor([[0, 1, 11, 12]]))
+    assert torch.equal(result["target_token_lens"], torch.tensor([5]))
+    assert result["source_encoded"].shape == (1, 5, 4)

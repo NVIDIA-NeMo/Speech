@@ -1588,11 +1588,11 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
     def supports_consistency_loss(self) -> bool:
         """
         Whether `forward_for_loss` can compute the consistency loss:
-        for the materialized logits and for the `fused_vocab` turbo kernel.
+        for the materialized logits and both turbo kernels.
         """
         if not self.supports_loss_logprobs:
             return False
-        return self._turbo_kernel_type in (None, TurboJointKernelType.FUSED_VOCAB)
+        return self._turbo_kernel_type in (None, TurboJointKernelType.FUSED_VOCAB, TurboJointKernelType.TWO_STAGE)
 
     def forward_for_loss(
         self,
@@ -1604,6 +1604,8 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
         compute_consistency: bool = False,
         consistency_symmetrical: bool = True,
         current_step: Optional[int] = None,
+        *,
+        logit_grad_bound: Optional[torch.Tensor] = None,
     ) -> JointLossInputs:
         """
         Run a Joint forward that returns per-position quantities for the losses (target/blank
@@ -1627,6 +1629,7 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
             consistency_symmetrical: if True, compute symmetric KL divergence for the consistency loss
             current_step: optimizer step, supplied by the model during training. Required in training mode
                 if pruning is scheduled with a positive `turbo_kernel.pruning.start_step`.
+            logit_grad_bound: optional FP32 buffer [B] shared with the loss for two-stage gradient clamping.
 
         Returns:
             `JointLossInputs`
@@ -1655,6 +1658,19 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
                     consistency_symmetrical=consistency_symmetrical,
                 )
             )
+        if self._turbo_kernel_type is TurboJointKernelType.TWO_STAGE:
+            return self._two_stage_after_projection(
+                encoder_output_projected,
+                predictor_output_projected,
+                encoder_lengths,
+                transcripts,
+                transcript_lengths,
+                logit_grad_bound,
+                compute_consistency,
+                consistency_symmetrical,
+                current_step,
+            )
+
         if self._turbo_kernel_type is not TurboJointKernelType.FUSED_VOCAB:
             raise NotImplementedError(f"Turbo kernel `{self._turbo_kernel_type}` is not implemented")
 
@@ -2067,6 +2083,98 @@ class RNNTJoint(rnnt_abstract.AbstractRNNTJoint, Exportable, AdapterModuleMixin)
         if not self.training or not torch.is_grad_enabled():
             return None
         return self._turbo_kernel_cfg.get_active_pruning(current_step)
+
+    def _two_stage_after_projection(
+        self,
+        encoder: torch.Tensor,
+        predictor: torch.Tensor,
+        encoder_lengths: torch.Tensor,
+        transcripts: torch.Tensor,
+        transcript_lengths: torch.Tensor,
+        logit_grad_bound: Optional[torch.Tensor],
+        compute_consistency: bool,
+        consistency_symmetrical: bool,
+        current_step: Optional[int],
+    ) -> JointLossInputs:
+        """Score packed positions in two stages, checkpointing the hidden states and vocabulary projection together."""
+        from nemo.core.utils.optional_libs import TRITON_AVAILABLE
+
+        if not TRITON_AVAILABLE:
+            raise RuntimeError("Triton is required for the two-stage joint")
+
+        from nemo.collections.asr.parts.triton.rnnt_joint import PackedLattice, packed_joint_logprobs
+
+        if self.get_enabled_adapters():
+            raise ValueError("The two-stage joint does not support enabled joint adapters")
+        layers = self.joint_net
+        activations = {torch.nn.ReLU: "relu", torch.nn.Sigmoid: "sigmoid", torch.nn.Tanh: "tanh"}
+        if (
+            type(layers) is not torch.nn.Sequential
+            or tuple(map(type, layers))[1:] not in ((torch.nn.Linear,), (torch.nn.Dropout, torch.nn.Linear))
+            or type(layers[0]) not in activations
+        ):
+            raise ValueError("The two-stage joint requires ReLU, Sigmoid or Tanh, optional Dropout, and Linear")
+        dropout = layers[1] if len(layers) == 3 else None
+        output = layers[-1]
+        if output.out_features != self.num_classes_with_blank:
+            raise ValueError("The two-stage joint requires one output per vocabulary token plus the blank")
+
+        shape = (encoder.shape[0], encoder.shape[1], predictor.shape[1])
+        predictor_mask = torch.ones(predictor.shape[:2], device=predictor.device, dtype=torch.bool)
+        pruning = self._get_active_pruning(current_step)
+        width = pruning.range_size if pruning is not None and pruning.range_size < shape[2] else None
+        layout, pruned = PackedLattice.from_lengths(
+            encoder_lengths, transcript_lengths, shape, paired=compute_consistency, range_size=width
+        )
+        full_lattice_loss = None
+        if pruned is not None:
+            with torch.no_grad():
+                # The range estimate uses deterministic transition scores, without dropout, predictor masking or KL.
+                scores = packed_joint_logprobs(
+                    encoder,
+                    predictor,
+                    transcripts,
+                    layout,
+                    output.weight,
+                    output.bias,
+                    activations[type(layers[0])],
+                    0.0,
+                    self._vocab_size,
+                    self._turbo_kernel_cfg,
+                    predictor_mask,
+                )
+                starts, full_lattice_loss = rnnt_pruning_range_starts(
+                    target_logprobs=scores.target_logprobs,
+                    blank_logprobs=scores.blank_logprobs,
+                    src_lengths=encoder_lengths,
+                    tgt_lengths=transcript_lengths,
+                    range_size=width,
+                    paired=compute_consistency,
+                )
+                del scores
+                starts = starts.clamp(0, shape[2] - width).int()
+                pruned.starts = starts.repeat(2, 1) if compute_consistency else starts
+                layout = pruned
+
+        if self.training and self.masking_prob > 0:
+            predictor_mask = torch.rand(predictor.shape[:2], device=predictor.device) > self.masking_prob
+        scores = packed_joint_logprobs(
+            encoder,
+            predictor,
+            transcripts,
+            layout,
+            output.weight,
+            output.bias,
+            activations[type(layers[0])],
+            dropout.p if dropout is not None and dropout.training else 0.0,
+            self._vocab_size,
+            self._turbo_kernel_cfg,
+            predictor_mask,
+            consistency=compute_consistency,
+            symmetrical=consistency_symmetrical,
+            logit_grad_bound=logit_grad_bound,
+        )
+        return JointLossInputs(*scores, full_lattice_loss=full_lattice_loss)
 
     def _estimate_pruning_range_starts(
         self, f: torch.Tensor, g: torch.Tensor, range_size: int, paired: bool, kernel_kwargs: Dict[str, Any]

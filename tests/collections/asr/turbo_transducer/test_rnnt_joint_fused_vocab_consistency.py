@@ -413,6 +413,7 @@ def test_tensor_descriptors_and_pointers_match_reference(tensor_descriptors_allo
 
 @pytest.mark.gpu
 @requires_triton_cuda
+@pytest.mark.usefixtures("multi_warp_pair_blocks")
 @pytest.mark.parametrize("backward_mode", BACKWARD_MODES)
 def test_backward_with_rows_tile_of_several_warps(backward_mode, monkeypatch):
     """
@@ -420,16 +421,6 @@ def test_backward_with_rows_tile_of_several_warps(backward_mode, monkeypatch):
     ("PassManager::run failed"). The labels loaded with a mask broke a pass of the compiler for the tiles of 32+ rows
     with 2+ warps, which the tile of the other tests (16 rows) does not cover.
     """
-    for kernel in (
-        consistency_triton_module._rnnt_joint_fused_vocab_consistency_bwd_triton_kernel,
-        consistency_triton_module._rnnt_joint_fused_vocab_consistency_bwd_grad_logits_triton_kernel,
-    ):
-        config = kernel.configs[0]
-        assert config.num_warps >= 2
-        rows_tile_config = triton.Config(
-            dict(config.kwargs, PAIR_BLOCK=32), num_warps=config.num_warps, num_stages=config.num_stages
-        )
-        monkeypatch.setattr(kernel, "configs", [rows_tile_config])
     _use_min_chunk_size(monkeypatch)
     inputs = make_joint_inputs(double_batch=True)
     leaves, reference_leaves = inputs.leaves(), inputs.leaves(torch.float64)

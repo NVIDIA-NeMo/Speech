@@ -481,16 +481,23 @@ class RNNTLoss(Loss):
 
         return losses
 
+    @property
+    def requires_joint_clamping(self) -> bool:
+        """Whether the joint must clamp gradients when supplying transition log-probabilities."""
+        return isinstance(self._loss, TurboRnntLoss) and self._loss.clamp > 0
+
     def forward_from_logprobs(
         self,
         target_logprobs: torch.Tensor,
         blank_logprobs: torch.Tensor,
         input_lengths: torch.Tensor,
         target_lengths: torch.Tensor,
+        *,
+        logit_grad_bound: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
         Compute the RNN-T loss from target and blank log-probabilities instead of the full Joint output.
-        Supported only by the losses with `supports_logprobs_input`.
+        A joint that applies gradient clamping shares a per-utterance buffer with the loss.
 
         Unlike `forward`, the lengths are not validated against the shapes to avoid host-device synchronization.
 
@@ -499,11 +506,12 @@ class RNNTLoss(Loss):
             blank_logprobs: log-probabilities for the blank label of size [B, T, U+1]
             input_lengths: lengths of the source sequences of size [B]
             target_lengths: lengths of the targets of size [B]
+            logit_grad_bound: optional FP32 buffer [B] for the scaled clamp bounds.
 
         Returns:
             loss, reduced according to `reduction`
         """
-        if not self.supports_logprobs_input:
+        if not self.supports_logprobs_input and not (self.requires_joint_clamping and logit_grad_bound is not None):
             raise NotImplementedError(
                 f"{type(self._loss).__name__} can't be computed from target and blank log-probabilities"
             )
@@ -520,6 +528,7 @@ class RNNTLoss(Loss):
                 blank_logprobs=blank_logprobs.contiguous(),
                 act_lens=input_lengths,
                 label_lens=target_lengths,
+                **({"logit_grad_bound": logit_grad_bound} if logit_grad_bound is not None else {}),
             )
         finally:
             self._loss.reduction = loss_reduction

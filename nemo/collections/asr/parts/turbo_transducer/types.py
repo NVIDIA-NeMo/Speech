@@ -67,9 +67,12 @@ class TurboJointKernelType(PrettyStrEnum):
 
     - FUSED_VOCAB: the vocabulary projection is fused with log-softmax, the Joint hidden `[B, T, U+1, D]` is
       materialized, but the logits `[B, T, U+1, V]` are not.
+    - TWO_STAGE: compute hidden states for a tile of valid positions, then score its vocabulary in blocks.
+      Checkpoint the tile so backward can recompute the hidden states.
     """
 
     FUSED_VOCAB = "fused_vocab"
+    TWO_STAGE = "two_stage"
 
 
 class FusedVocabBackwardMode(PrettyStrEnum):
@@ -170,6 +173,7 @@ class TurboJointKernelConfig:
         weight_grad_full_precision: accumulate the gradient for the vocabulary projection weight in FP32.
         backward_mode: backward algorithm, see `FusedVocabBackwardMode`: `chunked` (default, also if None)
             or `atomic` (experimental). The gradient precision flags affect only the `atomic` mode.
+        max_joint_rows: maximum number of positions in a two-stage tile (default 200000, counting both halves for KL).
         pruning: optional pruning of the lattice, see `TurboJointPruningConfig`. None disables pruning.
     """
 
@@ -181,6 +185,7 @@ class TurboJointKernelConfig:
     weight_grad_full_precision: bool = False
     backward_mode: Optional[str] = FusedVocabBackwardMode.CHUNKED.value
     pruning: Optional[TurboJointPruningConfig] = None
+    max_joint_rows: Optional[int] = None
 
     @classmethod
     def from_config(cls, config: Optional[Mapping[str, Any]]) -> "TurboJointKernelConfig":
@@ -200,6 +205,15 @@ class TurboJointKernelConfig:
                 FusedVocabBackwardMode(kernel_config.backward_mode)  # validate
             if kernel_config.pruning is not None:
                 kernel_config.pruning.validate()
+        if kernel_config.kernel_type is TurboJointKernelType.TWO_STAGE:
+            if kernel_config.max_joint_rows is None:
+                kernel_config.max_joint_rows = 200_000
+            if kernel_config.max_joint_rows <= 0:
+                raise ValueError("max_joint_rows must be positive")
+            if kernel_config.uses_pruning and kernel_config.pruning.pruning_type is TurboJointPruningType.BACKWARD:
+                raise ValueError("The two-stage joint does not support backward pruning")
+        elif kernel_config.max_joint_rows is not None:
+            raise ValueError("max_joint_rows requires turbo_kernel.type=two_stage")
         return kernel_config
 
     @property

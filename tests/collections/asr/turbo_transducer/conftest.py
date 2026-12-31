@@ -23,6 +23,7 @@ if TRITON_AVAILABLE:
     from nemo.collections.asr.parts.turbo_transducer import (
         rnnt_joint_fused_vocab_consistency_triton,
         rnnt_joint_fused_vocab_triton,
+        rnnt_joint_two_stage_triton,
     )
     from nemo.collections.asr.parts.turbo_transducer.utils_triton import TENSOR_DESCRIPTORS_AVAILABLE
 
@@ -58,6 +59,18 @@ def production_kernel_configs(small_kernel_configs, monkeypatch):
     return _get_autotuned_kernels()
 
 
+@pytest.fixture
+def multi_warp_pair_blocks(small_kernel_configs, monkeypatch):
+    """Triton 3.7's masked label load regression occurs with 32+ rows and two or more warps."""
+    for kernel in (
+        rnnt_joint_fused_vocab_consistency_triton._rnnt_joint_fused_vocab_consistency_bwd_triton_kernel,
+        rnnt_joint_fused_vocab_consistency_triton._rnnt_joint_fused_vocab_consistency_bwd_grad_logits_triton_kernel,
+    ):
+        config = kernel.configs[0]
+        assert config.num_warps >= 2
+        monkeypatch.setitem(config.kwargs, "PAIR_BLOCK", 32)
+
+
 # Production configs by the name of the kernel, stored by `small_kernel_configs` before the first replacement
 _PRODUCTION_CONFIGS = {}
 
@@ -75,7 +88,11 @@ def _get_autotuned_kernels() -> dict:
         return {}
     return {
         name: kernel
-        for module in (rnnt_joint_fused_vocab_triton, rnnt_joint_fused_vocab_consistency_triton)
+        for module in (
+            rnnt_joint_fused_vocab_triton,
+            rnnt_joint_fused_vocab_consistency_triton,
+            rnnt_joint_two_stage_triton,
+        )
         for name, kernel in vars(module).items()
         if isinstance(kernel, Autotuner)
     }

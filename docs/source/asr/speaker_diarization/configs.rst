@@ -227,5 +227,5 @@ The following configuration needs to be appended under ``diarizer`` to run ASR w
       word_ts_anchor_pos: "start" # Select which part of the word timestamp we want to use. The options are: 'start', 'end', 'mid'.
       fix_word_ts_with_VAD: False # Fix the word timestamp using VAD output. You must provide a VAD model to use this feature.
       colored_text: False # If True, use colored text to distinguish speakers in the output transcript.
-      print_time: True # If True, the start of the end time of each speaker turn is printed in the output transcript.
+      print_time: True # Show elapsed start and end times for each speaker turn. Hours continue past 24.
       break_lines: False # If True, the output transcript breaks the line to fix the line width (default is 90 chars)

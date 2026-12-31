@@ -15,6 +15,7 @@
 
 import json
 import math
+import time
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -31,6 +32,7 @@ from omegaconf import OmegaConf
 from nemo.collections.asr.models.configs.asr_models_config import CacheAwareStreamingConfig
 from nemo.collections.asr.parts.utils.diarization_utils import (
     collect_diar_predictions,
+    print_sentences,
     write_and_score_diar_predictions,
 )
 from nemo.collections.asr.parts.utils.multispk_transcribe_utils import (
@@ -194,6 +196,38 @@ def asr_model(offline_asr_model):
     offline_asr_model.encoder.get_initial_cache_state = get_initial_cache_state
 
     return offline_asr_model
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="Changing the process time zone requires tzset")
+@pytest.mark.parametrize("tz", ["UTC0", "UTC+8", "UTC-8", "UTC-5:30"])
+def test_print_sentences_uses_elapsed_time(tz: str) -> None:
+    sentences = [
+        {"speaker": "speaker_0", "start_time": 61.5, "end_time": 63.009, "text": "hello"},
+        {"speaker": "speaker_1", "start_time": 3661.5, "end_time": 3663.0, "words": "there"},
+    ]
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setenv("TZ", tz)
+            time.tzset()
+            transcript = print_sentences(sentences, {"white": ""}, {"print_time": True})
+    finally:
+        time.tzset()
+    assert transcript == "[01:01.50-01:03.00] [ Speaker-0 ] hello\n[01:01:01.50-01:01:03.00] [ Speaker-1 ] there\n"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "start,end,expected",
+    [
+        (-0.1, 0.29, "00:00.00-00:00.29"),
+        (86399.99, 86400, "23:59:59.99-24:00:00.00"),
+        (90061.5, 360061.5, "25:01:01.50-100:01:01.50"),
+    ],
+)
+def test_print_sentences_time_range(start: float, end: float, expected: str) -> None:
+    sentences = [{"speaker": "speaker_0", "start_time": start, "end_time": end, "text": "hi"}]
+    assert print_sentences(sentences, {}, {"print_time": True}) == f"\033[0;30m[{expected}] [ Speaker-0 ] hi\n"
 
 
 class TestGetNewSentenceDict:

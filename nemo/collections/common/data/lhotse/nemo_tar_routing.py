@@ -9,6 +9,7 @@ import json
 import os
 import re
 import struct
+import uuid
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -261,10 +262,11 @@ def write_nemo_tar_route_sidecars(
     manifest_index_path = index_file_path(manifest_path, indexes_root)
     tar_index_paths = tuple(index_file_path(tar_path, indexes_root) for tar_path in tar_paths)
     ordinal_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_ordinal = Path(f"{ordinal_path}.tmp.{os.getpid()}")
-    tmp_shard = Path(f"{shard_path}.tmp.{os.getpid()}")
+    tmp_suffix = f".tmp.{os.getpid()}.{uuid.uuid4().hex}"
+    tmp_ordinal = Path(f"{ordinal_path}{tmp_suffix}")
+    tmp_shard = Path(f"{shard_path}{tmp_suffix}")
     binding_path = nemo_tar_route_binding_path(ordinal_path)
-    tmp_binding = Path(f"{binding_path}.tmp.{os.getpid()}")
+    tmp_binding = Path(f"{binding_path}{tmp_suffix}")
     try:
         ordinal_path.unlink(missing_ok=True)
         if len(tar_paths) == 1:

@@ -28,6 +28,7 @@ from lightning.pytorch.utilities import CombinedLoader
 from lightning.pytorch.utilities.compile import from_compiled
 from omegaconf import OmegaConf
 from torch import nn
+from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, TensorDataset
 
 from nemo.core.classes.modelPT import ModelPT
@@ -61,6 +62,24 @@ class _RecordingModule(LightningModule):
         super().__init__()
         self.step_indices = []
         self.decorator_indices = []
+
+
+class _FitModule(LightningModule):
+    """Counts the calls of its step, which returns the given keys."""
+
+    def __init__(self, keys):
+        super().__init__()
+        self.linear = nn.Linear(3, 3)
+        self.keys = keys
+        self.calls = 0
+
+    def training_step(self, batch, batch_idx):
+        self.calls += 1
+        loss = (self.linear(batch[0]) - batch[0]).square().mean()
+        return {key: loss if key == "loss" else loss.detach() * 2 for key in self.keys}
+
+    def configure_optimizers(self):
+        return torch.optim.SGD(self.parameters(), lr=0.1)
 
 
 def _indexed(self, batch, batch_idx):
@@ -167,6 +186,34 @@ class TestCUDAGraphCallbackPatches:
         module.__orig_training_step__ = module.training_step
         module.training_step = MethodType(get_training_step(CUDAGraphState(capture_iteration=12)), module)
         assert float(module.training_step(torch.ones(2), 3)["loss"]) == 5.0
+
+    @pytest.mark.unit
+    @pytest.mark.run_only_on('GPU')
+    def test_every_fit_captures_its_own_module(self, monkeypatch):
+        monkeypatch.setenv("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
+        # a fit that raises skips the callback's teardown: restore what its setup replaces
+        for owner, name in (
+            (torch.autocast, "__init__"),
+            (DistributedDataParallel, "__init__"),
+            (LightningModule, "_LightningModule__to_tensor"),
+        ):
+            monkeypatch.setattr(owner, name, getattr(owner, name))
+        callback = CUDAGraphCallback(capture_iteration=12)
+        for keys in (("loss",), ("loss", "twice")):
+            module = _FitModule(keys)
+            trainer = Trainer(
+                accelerator="gpu",
+                devices=1,
+                max_steps=15,
+                logger=False,
+                enable_checkpointing=False,
+                enable_progress_bar=False,
+                enable_model_summary=False,
+                callbacks=[callback],
+            )
+            trainer.fit(module, DataLoader(TensorDataset(torch.ones(30, 3)), batch_size=2))
+            assert module.calls == 13  # 12 eager steps and the capture; the last two steps are replays
+            assert set(callback.state.output) == set(keys)
 
     @pytest.mark.unit
     @pytest.mark.parametrize(

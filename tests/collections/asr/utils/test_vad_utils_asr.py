@@ -13,8 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+from pathlib import Path
+
 import numpy as np
 import pytest
+import soundfile as sf
 import torch
 from lhotse import SupervisionSegment
 
@@ -23,11 +27,14 @@ from nemo.collections.asr.parts.utils.vad_utils import (
     cal_vad_onset_offset,
     convert_labels_to_speech_segments,
     frame_vad_construct_supervisions_per_file,
+    generate_vad_frame_pred,
     get_frame_labels,
     get_nonspeech_segments,
+    get_vad_frame_slices,
     load_speech_overlap_segments_from_rttm,
     load_speech_segments_from_rttm,
     percentile,
+    prepare_manifest,
     read_rttm_as_supervisions,
 )
 
@@ -59,6 +66,97 @@ def get_simple_rttm_with_silence(rttm_file="test3.rttm"):
 
 
 class TestVADUtils:
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "sample_rate,split,overlap", [(16000, 0.4, 0), (8000, 0.315, 0), (22050, 0.5, 0.08), (16000, 0.3, 0.02)]
+    )
+    def test_frame_vad_matches_unsplit_timeline(self, tmp_path, sample_rate, split, overlap):
+        audio = tmp_path / "call.wav"
+        sf.write(audio, np.linspace(-1, 1, sample_rate), sample_rate)
+        hop = sample_rate // 50
+
+        class FrameModel:
+            device = torch.device("cpu")
+
+            def test_dataloader(self):
+                return batches
+
+            def __call__(self, input_signal, input_signal_length):
+                # A centered analysis window includes a final frame at the end of a whole number of hops.
+                frames = torch.nn.functional.pad(input_signal, (0, 1))[:, ::hop]
+                return torch.stack((-frames, frames), dim=-1)
+
+        def predict(seconds, out):
+            out.mkdir()
+            manifest = prepare_manifest(
+                {
+                    "input": [{"audio_filepath": str(audio)}],
+                    "out_dir": str(out),
+                    "split_duration": seconds,
+                    "window_length_in_sec": 0,
+                    "shift_length_in_sec": 0.02,
+                }
+            )
+            entries = [json.loads(line) for line in Path(manifest).read_text().splitlines()]
+            batches.clear()
+            for i, entry in enumerate(entries):
+                if i:
+                    entry["offset"] -= overlap
+                    entry["duration"] += overlap
+                samples, _ = sf.read(
+                    audio, start=round(entry["offset"] * sample_rate), frames=round(entry["duration"] * sample_rate)
+                )
+                batches.append((torch.tensor(samples[None], dtype=torch.float32), torch.tensor([len(samples)])))
+            Path(manifest).write_text("".join(json.dumps(entry) + "\n" for entry in entries))
+            generate_vad_frame_pred(FrameModel(), 0, 0.02, manifest, str(out))
+            return (out / "call.frame").read_text().splitlines()
+
+        batches = []
+        reference = predict(2, tmp_path / "whole")
+        assert len(reference) == 51
+        assert predict(split, tmp_path / "split") == reference
+
+    @pytest.mark.unit
+    def test_feature_vad_uses_recording_relative_frame_boundaries(self, tmp_path):
+        from contextlib import nullcontext
+
+        from examples.asr.asr_vad.speech_to_text_with_vad import generate_vad_frame_pred as predict_features
+
+        manifest = tmp_path / "features.json"
+        entries = [dict(audio_filepath="call.wav", offset=offset, duration=0.05) for offset in (1.01, 1.06, 1.11)]
+        manifest.write_text("".join(json.dumps(entry) + "\n" for entry in entries))
+
+        class FeatureModel:
+            device = torch.device("cpu")
+
+            def test_dataloader(self):
+                return [(torch.arange(i, i + 3).float(), torch.tensor([3])) for i in (0, 3, 5)]
+
+            def __call__(self, processed_signal, processed_signal_length):
+                return torch.stack((torch.zeros_like(processed_signal), processed_signal), dim=-1).unsqueeze(0)
+
+        predict_features(FeatureModel(), 0, 0.02, manifest, str(tmp_path), use_feat=True, record_fn=nullcontext)
+        np.testing.assert_allclose(np.loadtxt(tmp_path / "call.frame"), torch.arange(8).sigmoid(), atol=0.00005)
+
+    @pytest.mark.unit
+    def test_segment_vad_preserves_window_trimming(self, tmp_path):
+        manifest = tmp_path / "segments.json"
+        manifest.write_text('{"audio_filepath": "a.wav"}\n' * 3 + '{"audio_filepath": "b.wav"}\n')
+        _, _, slices = get_vad_frame_slices(manifest, 0.1, 0.02)
+        assert slices == [slice(-2), slice(2, -3), slice(3, None), slice(None)]
+
+    @pytest.mark.unit
+    def test_frame_vad_rejects_split_shorter_than_shift(self, tmp_path):
+        with pytest.raises(ValueError, match="split_duration"):
+            prepare_manifest(
+                {
+                    "input": [{"audio_filepath": "call.wav"}],
+                    "out_dir": str(tmp_path),
+                    "split_duration": 0.015,
+                    "window_length_in_sec": 0,
+                }
+            )
+
     @pytest.mark.parametrize(["logits_len", "labels_len"], [(20, 10), (20, 11), (20, 9), (10, 21), (10, 19)])
     @pytest.mark.unit
     def test_align_label_logits(self, logits_len, labels_len):

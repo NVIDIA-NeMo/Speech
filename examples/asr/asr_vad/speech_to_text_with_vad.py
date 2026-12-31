@@ -73,13 +73,13 @@ from tqdm import tqdm
 from nemo.collections.asr.data import feature_to_text_dataset
 from nemo.collections.asr.metrics.wer import word_error_rate
 from nemo.collections.asr.models import ASRModel, EncDecClassificationModel
-from nemo.collections.asr.parts.submodules import CTCDecodingConfig
+from nemo.collections.asr.parts.submodules.ctc_decoding import CTCDecodingConfig
 from nemo.collections.asr.parts.submodules.rnnt_decoding import RNNTDecodingConfig
 from nemo.collections.asr.parts.utils.manifest_utils import read_manifest, write_manifest
 from nemo.collections.asr.parts.utils.vad_utils import (
     generate_overlap_vad_seq,
     generate_vad_segment_table,
-    get_vad_stream_status,
+    get_vad_frame_slices,
     init_frame_vad_model,
     init_vad_model,
 )
@@ -422,19 +422,8 @@ def generate_vad_frame_pred(
     """
     Generate VAD frame level prediction and write to out_dir
     """
-    time_unit = int(window_length_in_sec / shift_length_in_sec)
-    trunc = int(time_unit / 2)
-    trunc_l = time_unit - trunc
     all_len = 0
-
-    data = []
-    with open(manifest_vad_input, 'r', encoding='utf-8') as fin:
-        for line in fin.readlines():
-            file = json.loads(line)['audio_filepath'].split("/")[-1]
-            data.append(file.split(".wav")[0])
-    logging.info(f"Inference on {len(data)} audio files/json lines!")
-
-    status = get_vad_stream_status(data)
+    data, status, slices = get_vad_frame_slices(manifest_vad_input, window_length_in_sec, shift_length_in_sec)
 
     with record_fn("vad_infer_loop"):
         for i, test_batch in enumerate(tqdm(vad_model.test_dataloader(), total=len(vad_model.test_dataloader()))):
@@ -453,18 +442,7 @@ def generate_vad_frame_pred(
                         probs = probs.squeeze(0)  # [1,T,C] -> [T,C]
                     pred = probs[:, 1]
 
-                    if window_length_in_sec == 0:
-                        to_save = pred
-                    elif status[i] == 'start':
-                        to_save = pred[:-trunc]
-                    elif status[i] == 'next':
-                        to_save = pred[trunc:-trunc_l]
-                    elif status[i] == 'end':
-                        to_save = pred[trunc_l:]
-                    else:
-                        to_save = pred
-
-                    to_save = to_save.cpu().tolist()
+                    to_save = pred[slices[i]].cpu().tolist()
                     all_len += len(to_save)
 
                     outpath = os.path.join(out_dir, data[i] + ".frame")

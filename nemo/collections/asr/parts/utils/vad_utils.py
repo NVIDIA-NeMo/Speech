@@ -131,6 +131,7 @@ def prepare_manifest(config: dict) -> str:
         'label': 'infer',
         'split_duration': config['split_duration'],
         'window_length_in_sec': config['window_length_in_sec'],
+        'shift_length_in_sec': config.get('shift_length_in_sec', 0.02),
         'manifest_dir': Path(config['input']).parent if type(config['input']) == str else '',
     }
 
@@ -188,6 +189,11 @@ def write_vad_infer_manifest(file: dict, args_func: dict) -> list:
     label = args_func['label']
     split_duration = args_func['split_duration']
     window_length_in_sec = args_func['window_length_in_sec']
+    if window_length_in_sec == 0:
+        shift = args_func.get('shift_length_in_sec', 0.02)
+        frames = floor(round(split_duration / shift, 10))
+        if frames < 1:
+            raise ValueError("Frame-VAD split_duration must be at least one frame shift.")
     filepath = file['audio_filepath']
     in_duration = file.get('duration', None)
     in_offset = file.get('offset', 0)
@@ -202,6 +208,20 @@ def write_vad_infer_manifest(file: dict, args_func: dict) -> list:
         sr = 16000
         x, _sr = librosa.load(filepath, sr=sr, offset=in_offset, duration=in_duration)
         duration = librosa.get_duration(y=x, sr=sr)
+        if window_length_in_sec == 0 and duration > split_duration:
+            # Use whole frame shifts and integer samples so chunk starts stay on the recording's frame grid.
+            step = round(frames * shift * sr)
+            return [
+                {
+                    'audio_filepath': filepath,
+                    'duration': min(step, len(x) - start) / sr,
+                    'label': label,
+                    'text': '_',
+                    'offset': in_offset + start / sr,
+                }
+                for start in range(0, len(x), step)
+            ]
+
         left = duration
         current_offset = in_offset
 
@@ -1333,6 +1353,39 @@ def extract_labels(path2ground_truth_label: str, time: list) -> list:
     return labels
 
 
+def get_vad_frame_slices(manifest_vad_input: str, window_length_in_sec: float, shift_length_in_sec: float):
+    """Return output names, stream positions and the prediction range owned by each VAD chunk."""
+    with open(manifest_vad_input, encoding='utf-8') as fin:
+        entries = [json.loads(line) for line in fin]
+    data = [entry['audio_filepath'].split("/")[-1].split(".wav")[0] for entry in entries]
+    logging.info(f"Inference on {len(data)} audio files/json lines!")
+    status = get_vad_stream_status(data)
+    if window_length_in_sec != 0:
+        time_unit = int(window_length_in_sec / shift_length_in_sec)
+        trunc = int(time_unit / 2)
+        trunc_l = time_unit - trunc
+        ranges = {'start': slice(-trunc), 'next': slice(trunc, -trunc_l), 'end': slice(trunc_l, None)}
+        return data, status, [ranges.get(pos, slice(None)) for pos in status]
+
+    slices = []
+    for i, pos in enumerate(status):
+        if pos == 'single':
+            slices.append(slice(None))
+            continue
+        if pos == 'start':
+            origin = entries[i].get('offset', 0)
+            start = 0
+        # The next chunk owns the seam. Only the last chunk includes the recording endpoint.
+        if pos == 'end':
+            end = entries[i]['offset'] + entries[i]['duration'] - origin
+            stop = floor(round(end / shift_length_in_sec, 10)) + 1
+        else:
+            stop = ceil(round((entries[i + 1]['offset'] - origin) / shift_length_in_sec, 10))
+        slices.append(slice(stop - start))
+        start = stop
+    return data, status, slices
+
+
 def generate_vad_frame_pred(
     vad_model,
     window_length_in_sec: float,
@@ -1344,19 +1397,8 @@ def generate_vad_frame_pred(
     """
     Generate VAD frame level prediction and write to out_dir
     """
-    time_unit = int(window_length_in_sec / shift_length_in_sec)
-    trunc = int(time_unit / 2)
-    trunc_l = time_unit - trunc
     all_len = 0
-
-    data = []
-    with open(manifest_vad_input, 'r', encoding='utf-8') as f:
-        for line in f:
-            file = json.loads(line)['audio_filepath'].split("/")[-1]
-            data.append(file.split(".wav")[0])
-    logging.info(f"Inference on {len(data)} audio files/json lines!")
-
-    status = get_vad_stream_status(data)
+    data, status, slices = get_vad_frame_slices(manifest_vad_input, window_length_in_sec, shift_length_in_sec)
     for i, test_batch in enumerate(tqdm(vad_model.test_dataloader(), total=len(vad_model.test_dataloader()))):
         test_batch = [x.to(vad_model.device) for x in test_batch]
         with torch.amp.autocast(vad_model.device.type):
@@ -1370,18 +1412,7 @@ def generate_vad_frame_pred(
                 probs = probs.squeeze(0)  # [1,T,C] -> [T,C]
             pred = probs[:, 1]
 
-            if window_length_in_sec == 0:
-                to_save = pred
-            elif status[i] == 'start':
-                to_save = pred[:-trunc]
-            elif status[i] == 'next':
-                to_save = pred[trunc:-trunc_l]
-            elif status[i] == 'end':
-                to_save = pred[trunc_l:]
-            else:
-                to_save = pred
-
-            to_save = to_save.cpu().tolist()
+            to_save = pred[slices[i]].cpu().tolist()
             all_len += len(to_save)
             outpath = os.path.join(out_dir, data[i] + ".frame")
             with open(outpath, "a", encoding='utf-8') as fout:

@@ -67,8 +67,7 @@ def char_vocabulary():
     return [' ', 'a', 'b', 'c', 'd', 'e', 'f', '.']
 
 
-@pytest.fixture()
-@lru_cache(maxsize=8)
+@pytest.fixture(scope="module")
 def tmp_tokenizer(test_data_dir):
     cfg = DictConfig({'dir': os.path.join(test_data_dir, "asr", "tokenizers", "an4_wpe_128"), 'type': 'wpe'})
 

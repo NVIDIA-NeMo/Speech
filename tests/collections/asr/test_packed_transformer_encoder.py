@@ -998,6 +998,8 @@ def test_sequence_packed_cuda_fast_path_matrix(dtype, position, attention, qk_no
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA FlexAttention")
 @pytest.mark.gpu
 def test_sequence_packed_cuda_fp32_relative_position_fallback_gradients(monkeypatch):
+    from torch.nn.attention.flex_attention import flex_attention
+
     # the per-utterance FlexAttention reference, which causal attention and installs without Triton use
     monkeypatch.setattr(transformer_encoder_utils_module, "_can_use_rel_pos_kernel", lambda x: False)
     torch.manual_seed(0)
@@ -1007,10 +1009,14 @@ def test_sequence_packed_cuda_fp32_relative_position_fallback_gradients(monkeypa
     packed_input = padded_input.detach().clone().requires_grad_()
     lengths = torch.tensor([8, 3], device="cuda")
 
-    padded, _ = padded_encoder(padded_input, lengths, bypass_pre_encode=True)
-    packed = packed_encoder.forward_sequence_packed(packed_input, lengths, bypass_pre_encode=True)
     valid = torch.arange(8, device="cuda")[None, :] < lengths[:, None]
-    padded.transpose(1, 2)[valid].square().mean().backward()
+    with monkeypatch.context() as mp_ctx:
+        # Run the padded reference with eager CUDA FlexAttention so only the tested packed path pays compilation.
+        mp_ctx.setattr(transformer_encoder_utils_module, "_get_flex_attention", lambda _: flex_attention)
+        padded, _ = padded_encoder(padded_input, lengths, bypass_pre_encode=True)
+        padded.transpose(1, 2)[valid].square().mean().backward()
+
+    packed = packed_encoder.forward_sequence_packed(packed_input, lengths, bypass_pre_encode=True)
     packed.data.square().mean().backward()
 
     torch.testing.assert_close(packed_input.grad[valid], padded_input.grad[valid], rtol=2e-4, atol=2e-5)
@@ -1046,8 +1052,11 @@ def test_sequence_packed_cuda_causal_relative_position_keeps_reference():
 @pytest.mark.skipif(not TRITON_AVAILABLE, reason="the rel_pos kernel needs Triton")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.gpu
+@pytest.mark.usefixtures("fast_triton_tiles")
 @pytest.mark.parametrize("autocast, tolerance", [(False, 1e-4), (True, 5e-2)])
 def test_sequence_packed_cuda_relative_position_kernel_gradients(monkeypatch, autocast, tolerance):
+    from torch.nn.attention.flex_attention import flex_attention
+
     torch.manual_seed(0)
     padded_encoder = _make_encoder(position="rel_pos").cuda().train()
     with torch.no_grad():
@@ -1063,8 +1072,9 @@ def test_sequence_packed_cuda_relative_position_kernel_gradients(monkeypatch, au
 
     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
         packed = packed_encoder.forward_sequence_packed(packed_input, lengths, bypass_pre_encode=True).data.float()
-        # the padded reference on FlexAttention
+        # the padded reference on eager CUDA FlexAttention so only the tested Triton kernel compiles
         monkeypatch.setattr(transformer_encoder_utils_module, "_can_use_rel_pos_kernel", lambda x: False)
+        monkeypatch.setattr(transformer_encoder_utils_module, "_get_flex_attention", lambda _: flex_attention)
         padded = padded_encoder(padded_input, lengths, bypass_pre_encode=True)[0].transpose(1, 2)[valid].float()
     (packed * projection).sum().backward()
     (padded * projection).sum().backward()
@@ -1081,7 +1091,10 @@ def test_sequence_packed_cuda_relative_position_kernel_gradients(monkeypatch, au
 
 @requires_cuda_varlen_flash_attention
 @pytest.mark.gpu
+@pytest.mark.usefixtures("disable_triton_autotune_benchmarking")
 def test_sequence_packed_reduces_forward_backward_peak_memory_for_uneven_batch():
+    from torch._inductor import config as inductor_config
+
     torch.manual_seed(0)
     encoder = TransformerEncoder(
         feat_in=64,
@@ -1118,11 +1131,23 @@ def test_sequence_packed_reduces_forward_backward_peak_memory_for_uneven_batch()
         del output, inputs
         return peak
 
+    fast_opts = {
+        key: val
+        for key, val in {
+            "triton.autotune_pointwise": False,
+            "triton.cudagraphs": False,
+            "triton.cudagraph_trees": False,
+            "combo_kernels": False,
+            "coordinate_descent_tuning": False,
+        }.items()
+        if hasattr(inductor_config, key.split(".")[0])
+    }
     # Warm both kernel families so compilation and allocator setup are excluded.
-    run(sequence_packed=False)
-    run(sequence_packed=True)
-    padded_peak = run(sequence_packed=False, measure=True)
-    packed_peak = run(sequence_packed=True, measure=True)
+    with inductor_config.patch(fast_opts):
+        run(sequence_packed=False)
+        run(sequence_packed=True)
+        padded_peak = run(sequence_packed=False, measure=True)
+        packed_peak = run(sequence_packed=True, measure=True)
 
     assert encoder.layers[0].attn._last_sequence_packed_backend == "flash_attention_varlen"
     assert encoder.layers[0].attn._last_sequence_packed_provider in {"aten", "external"}

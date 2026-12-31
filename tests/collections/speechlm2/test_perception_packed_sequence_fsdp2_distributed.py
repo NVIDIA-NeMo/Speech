@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import multiprocessing.forkserver as _mp_forkserver
-import os
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -38,13 +36,6 @@ from nemo.collections.speechlm2.parts.cp_helpers import (
 )
 from nemo.collections.speechlm2.parts.parallel import AutomodelParallelStrategy
 from tests.collections.asr.test_parallel_expert_encoder import _MEL_FEATURES, build_toy_packed_pe_encoder
-
-_FORKSERVER_PRELOAD_ENV = "_NEMO_FSDP2_CPU_FORKSERVER"
-if os.environ.get(_FORKSERVER_PRELOAD_ENV) == "1":
-    # Pre-initialize single-threaded CPU execution and the PyTorch FakeTensor CUDA guard
-    # inside the clean forkserver process before forking workers.
-    torch.set_num_threads(1)
-    torch._C._ensureCUDADeviceGuardSet()
 
 
 class _FeaturePassthrough(torch.nn.Module):
@@ -282,14 +273,14 @@ def test_balanced_transformer_pee_matches_sharded_perception(tmp_path, cp_size):
     [(2, 1, 2, 1), (1, 2, 2, 1), (2, 2, 1, 1), (2, 2, 1, 2)],
 )
 def test_balanced_transformer_pee_with_parallel_subgroups(
-    tmp_path, dp_size, cp_size, tp_size, dp_replicas, _cpu_forkserver_ready
+    tmp_path, dp_size, cp_size, tp_size, dp_replicas, speechlm2_cpu_mp_start_method
 ):
     mp.start_processes(
         _run_balanced_pee_test,
         args=(str(tmp_path / "balanced_pee_subgroups"), "cpu", dp_size, cp_size, tp_size, dp_replicas),
         nprocs=4,
         join=True,
-        start_method="forkserver" if _cpu_forkserver_ready else "spawn",
+        start_method=speechlm2_cpu_mp_start_method,
     )
 
 
@@ -412,39 +403,3 @@ def _make_balance_perception(device):
     perception.rote = None
     perception.set_activation_checkpointing(True)
     return perception.train()
-
-
-def _noop_worker():
-    return None
-
-
-@pytest.fixture(scope="module")
-def _cpu_forkserver_ready():
-    """Start a clean single-threaded forkserver with this module preloaded once per shard."""
-    if "forkserver" not in mp.get_all_start_methods():
-        return False
-    if _mp_forkserver._forkserver._forkserver_pid is not None:
-        return False
-    ctx = mp.get_context("forkserver")
-    ctx.set_forkserver_preload([__name__])
-    env_overrides = {
-        _FORKSERVER_PRELOAD_ENV: "1",
-        "CUDA_VISIBLE_DEVICES": "",
-        "OMP_NUM_THREADS": "1",
-        "MKL_NUM_THREADS": "1",
-        "OPENBLAS_NUM_THREADS": "1",
-    }
-    previous = {key: os.environ.get(key) for key in env_overrides}
-    os.environ.update(env_overrides)
-    try:
-        _mp_forkserver.ensure_running()
-    finally:
-        for key, value in previous.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
-    proc = ctx.Process(target=_noop_worker)
-    proc.start()
-    proc.join()
-    return proc.exitcode == 0

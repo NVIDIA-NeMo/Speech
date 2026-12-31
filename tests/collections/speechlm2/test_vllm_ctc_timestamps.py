@@ -403,7 +403,9 @@ def _record_searches(monkeypatch):
     return searches
 
 
-def test_the_search_worker_process_returns_what_the_server_process_would(monkeypatch):
+def test_the_search_worker_process_returns_what_the_server_process_would(monkeypatch, speechlm2_cpu_mp_start_method):
+    import multiprocessing
+
     from nemo.collections.speechlm2.parts.ctc_timestamp_utils import MultiSpeakerSOTWordTimestampAligner
 
     class Tokenizer:
@@ -419,6 +421,13 @@ def test_the_search_worker_process_returns_what_the_server_process_would(monkeyp
         diarization_labels=torch.rand(2, 2, 96) > 0.5,
     )
     monkeypatch.setattr(ct, "_registry", {})
+    if speechlm2_cpu_mp_start_method == "forkserver":
+        orig_get_context = multiprocessing.get_context
+        monkeypatch.setattr(
+            multiprocessing,
+            "get_context",
+            lambda method=None: orig_get_context("forkserver") if method == "spawn" else orig_get_context(method),
+        )
     try:
         # The empty group start_search_worker sends only starts the process.
         started = asyncio.run(_search_in_worker([]))

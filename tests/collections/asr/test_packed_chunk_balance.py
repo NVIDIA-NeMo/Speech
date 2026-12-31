@@ -11,6 +11,7 @@ import torch.multiprocessing as mp
 
 from nemo.collections.asr.parts.packed_chunk_balance import PackedChunkBalance, _balanced_destinations
 from nemo.collections.asr.parts.packed_sequence import PackedEncoderActivations, lengths_to_cu_seqlens
+from tests.collections.asr.conftest import asr_cpu_mp_start_method
 from tests.collections.asr.test_parallel_expert_encoder import _MEL_FEATURES, build_toy_packed_pe_encoder
 
 
@@ -24,7 +25,13 @@ def test_chunk_planner_preserves_chunks_and_improves_heaviest_rank():
 @pytest.mark.unit
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
 def test_chunk_exchange_preserves_results_and_gradients_across_shards(tmp_path):
-    mp.spawn(_check_chunk_exchange, args=(str(tmp_path / "rendezvous"), "gloo", 4), nprocs=4, join=True)
+    mp.start_processes(
+        _check_chunk_exchange,
+        args=(str(tmp_path / "rendezvous"), "gloo", 4),
+        nprocs=4,
+        join=True,
+        start_method=asr_cpu_mp_start_method(),
+    )
 
 
 @pytest.mark.gpu
@@ -46,6 +53,8 @@ def _check_chunk_exchange(rank, rendezvous, backend, world_size):
     device = torch.device(f"cuda:{rank}" if backend == "nccl" else "cpu")
     if backend == "nccl":
         torch.cuda.set_device(rank)
+    else:
+        torch.set_num_threads(1)
     dist.init_process_group(
         backend, init_method=f"file://{rendezvous}", rank=rank, world_size=world_size, timeout=timeout
     )

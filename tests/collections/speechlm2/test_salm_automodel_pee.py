@@ -277,7 +277,7 @@ def test_salm_automodel_pee_dataset_emits_speaker_targets(dataset, prompt_format
 
 @requires_cuda
 @pytest.mark.gpu
-@pytest.mark.usefixtures("fast_triton_tiles")
+@pytest.mark.usefixtures("fast_triton_tiles", "disable_triton_autotune_benchmarking")
 def test_salm_automodel_pee_training_step(model, dataset, prompt_formatter, training_cutset_batch):
     training_cutset_batch = training_cutset_batch.map(lambda c: c.apply_prompt_format(prompt_formatter), apply_fn=None)
     batch = dataset[training_cutset_batch]
@@ -291,7 +291,7 @@ def test_salm_automodel_pee_training_step(model, dataset, prompt_formatter, trai
 
 @requires_cuda
 @pytest.mark.gpu
-@pytest.mark.usefixtures("fast_triton_tiles")
+@pytest.mark.usefixtures("fast_triton_tiles", "disable_triton_autotune_benchmarking")
 @pytest.mark.skipif(not TRITON_AVAILABLE, reason="the native packed rel_pos path with attention dropout needs Triton")
 @pytest.mark.parametrize("dropout_att", [0.1, 1.0], ids=["partial_dropout", "full_dropout"])
 def test_salm_automodel_pee_packed_training_step_with_attention_dropout(

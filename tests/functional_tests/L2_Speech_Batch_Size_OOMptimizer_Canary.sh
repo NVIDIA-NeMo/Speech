@@ -12,6 +12,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+set -e
+source "$(dirname "${BASH_SOURCE[0]}")/_fast_triton_env.sh"
+
 coverage run -a --data-file=/workspace/.coverage --source=/workspace/nemo scripts/speech_recognition/oomptimizer.py \
   -c /home/TestData/oomptimizer/fast-conformer_aed.yaml \
   -m nemo.collections.asr.models.EncDecMultiTaskModel \

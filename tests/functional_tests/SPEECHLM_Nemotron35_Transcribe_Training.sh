@@ -14,6 +14,7 @@
 # limitations under the License.
 
 set -euo pipefail
+source tests/functional_tests/_fast_triton_env.sh
 
 scratch=$(mktemp -d "${NEMOTRON35_TEST_SCRATCH:-/tmp}/nemotron35-training.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT

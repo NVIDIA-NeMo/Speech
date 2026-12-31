@@ -2339,7 +2339,15 @@ def _run_ddp_with_an_empty_rank(rank, world_size, init_file):
 
 @pytest.mark.unit
 def test_packed_high_resolution_head_trains_under_ddp_with_an_empty_rank(tmp_path):
-    mp.spawn(_run_ddp_with_an_empty_rank, args=(2, str(tmp_path / "ddp_init")), nprocs=2, join=True)
+    from tests.collections.asr.conftest import asr_cpu_mp_start_method
+
+    mp.start_processes(
+        _run_ddp_with_an_empty_rank,
+        args=(2, str(tmp_path / "ddp_init")),
+        nprocs=2,
+        join=True,
+        start_method=asr_cpu_mp_start_method(),
+    )
 
 
 @pytest.mark.unit
@@ -2393,7 +2401,7 @@ def test_fastconformer_asr_branch_runs_packed_in_training_mode(monkeypatch):
 
 @pytest.mark.unit
 @pytest.mark.run_only_on("GPU")
-@pytest.mark.usefixtures("fast_triton_tiles")
+@pytest.mark.usefixtures("fast_triton_tiles", "disable_triton_autotune_benchmarking")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="PEE GPU test requires CUDA")
 def test_fastconformer_asr_branch_with_attention_dropout_in_packed_training(monkeypatch):
     """rel_pos attention over packed sequences keeps its dropout through its Triton kernel;
@@ -2412,6 +2420,9 @@ def test_fastconformer_asr_branch_with_attention_dropout_in_packed_training(monk
     diarization_model_cfg = toy_diarization_model_cfg()
     diarization_model_cfg.encoder.n_heads = 2
     encoder = build_toy_pe_encoder(asr_encoder_cfg=asr_encoder_cfg, diarization_model_cfg=diarization_model_cfg)
+    # Keep the FastConformer dw_striding stack without cold-compiling unrelated Triton subsampling kernels on fallback.
+    if hasattr(encoder.asr_encoder.pre_encode, "conv") and hasattr(encoder.asr_encoder.pre_encode.conv, "fuse_triton"):
+        encoder.asr_encoder.pre_encode.conv.fuse_triton = False
     encoder = encoder.train().cuda()
     native_calls = []
     native_forward = encoder.asr_encoder.forward_sequence_packed

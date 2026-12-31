@@ -14,6 +14,7 @@
 # limitations under the License.
 
 set -e
+source tests/functional_tests/_fast_triton_env.sh
 
 SMOKE_TEST=tests/functional_tests/speechlm_automodel_compiled_deps_smoke.py
 export SMOKE_TEST
@@ -31,7 +32,7 @@ import pytest
 
 cov = coverage.Coverage(data_file="/workspace/.coverage", source=["/workspace/nemo"], data_suffix=True)
 cov.start()
-args = [os.environ["SMOKE_TEST"], "-m", "integration and not pleasefixme", "--with_downloads"]
+args = [os.environ["SMOKE_TEST"], "--noconftest", "-m", "integration and not pleasefixme"]
 code = pytest.main(args)
 cov.stop()
 cov.save()

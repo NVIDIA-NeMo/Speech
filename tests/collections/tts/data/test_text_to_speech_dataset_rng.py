@@ -26,6 +26,12 @@ CODEC_MODEL_SAMPLES_PER_FRAME = 320
 CONTEXT_TEXT = "hello world"
 
 
+RANDOM_FIELDS = {
+    "cached_codes": ["tokens", "context_audio_codes"],
+    "audio_file": ["tokens", "context_audio", "audio_16khz", "context_text_tokens"],
+}
+
+
 def _write_manifest(tmp_path, context: str) -> str:
     rng = np.random.default_rng(0)
     sf.write(str(tmp_path / "target.wav"), rng.uniform(-0.5, 0.5, SAMPLE_RATE), SAMPLE_RATE)
@@ -68,12 +74,6 @@ def _make_dataset(tmp_path, manifest_path: str, context: str) -> MagpieTTSDatase
 
 
 # The example fields that come from random draws in each configuration.
-RANDOM_FIELDS = {
-    "cached_codes": ["tokens", "context_audio_codes"],
-    "audio_file": ["tokens", "context_audio", "audio_16khz", "context_text_tokens"],
-}
-
-
 @pytest.mark.parametrize("context", ["cached_codes", "audio_file"])
 def test_non_lhotse_dataset_restores_random_draws(tmp_path, context):
     manifest_path = _write_manifest(tmp_path, context)

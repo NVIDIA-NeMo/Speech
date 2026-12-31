@@ -290,13 +290,27 @@ class TestEncDecUnifiedRNNTBPEModel:
         ],
     )
     def test_training_and_validation_steps(self, test_data_dir, monkeypatch, mode, unified, expected_train_keys):
-        model = EncDecUnifiedRNNTBPEModel(cfg=_config(test_data_dir, mode, language=True, **unified)).cuda()
+        from torch.nn.attention.flex_attention import flex_attention
+
+        from nemo.collections.asr.modules import transformer_encoder_utils
+
+        # Use eager CUDA FlexAttention + PyTorch RNNT loss + non-CUDAGraph greedy decoding to test
+        # unified training/validation orchestration without paying cold Inductor/Numba-CUDA JIT compile overhead.
+        monkeypatch.setattr(transformer_encoder_utils, "_get_flex_attention", lambda _: flex_attention)
+        cfg = _config(test_data_dir, mode, language=True, **unified)
+        cfg.encoder.n_layers = 1
+        cfg.encoder.d_model = 32
+        cfg.encoder.n_heads = 2
+        cfg.model_defaults.enc_hidden = 32
+        cfg.loss = DictConfig({'loss_name': 'pytorch'})
+        cfg.decoding.greedy.use_cuda_graph_decoder = False
+        model = EncDecUnifiedRNNTBPEModel(cfg=cfg).cuda()
         model._trainer = SimpleNamespace(global_step=0, log_every_n_steps=1)
         model._optimizer = SimpleNamespace(param_groups=[{'lr': 1e-3}])
         logged = {}
         monkeypatch.setattr(model, 'log_dict', lambda logs, **kwargs: logged.update(logs))
         monkeypatch.setattr(model, 'log', lambda *args, **kwargs: None)
-        batch = tuple(tensor.cuda() for tensor in (*_batch(model), torch.tensor([0, 5])))
+        batch = tuple(tensor.cuda() for tensor in (*_batch(model, num_samples=6400), torch.tensor([0, 5])))
 
         model.train()
         loss = model.training_step(batch, 0)['loss']

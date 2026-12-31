@@ -113,7 +113,8 @@ def _extract_rank_mapping(sym_val, world_size):
         (1, 2, 2, 1, 1),
         (1, 1, 2, 1, 1),
         (2, 3, 2, 1, 2),
-        (2, 2, 4, 2, 2),
+        (1, 2, 3, 2, 2),
+        (2, 2, 2, 2, 2),
     ],
 )
 def test_dp_rank_via_strategy(fake_dist, pp, dp_rep, dp_shard, cp, tp):

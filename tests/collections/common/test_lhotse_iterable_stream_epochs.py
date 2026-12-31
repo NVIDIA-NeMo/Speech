@@ -47,21 +47,37 @@ def cuts_path(tmp_path_factory):
     return path
 
 
+def _close_dataloader(dloader) -> None:
+    """Break the _PerRankStatefulDataLoader._live_iter cycle and shut down persistent workers immediately."""
+    live_iter = getattr(dloader, "_live_iter", None)
+    if live_iter is not None:
+        live_iter.close()
+        dloader._live_iter = None
+    inner = getattr(dloader, "_inner", None)
+    inner_iter = getattr(inner, "_iterator", None)
+    if inner_iter is not None and hasattr(inner_iter, "_shutdown_workers"):
+        inner_iter._shutdown_workers()
+        inner._iterator = None
+
+
 @pytest.mark.unit
 def test_dataloader_does_not_drop_batches_at_epoch_boundaries(cuts_path):
     dloader = _make_dataloader(cuts_path)
-    consumed = []
-    for _ in range(TOTAL // LIMIT):  # what Lightning does at each epoch boundary
-        consumed.extend(batch for _, batch in zip(range(LIMIT), dloader))
-    # The stream is finite: the next iter() continues it to the end ...
-    consumed.extend(dloader)
-    _assert_no_gaps(consumed)
-    # ... every cut is seen exactly once (indexed inputs are partitioned across workers) ...
-    cut_ids = [cut_id for batch in consumed for cut_id in batch["cut_ids"]]
-    assert sorted(cut_ids) == sorted(set(cut_ids)) and len(cut_ids) == NUM_CUTS
-    num_batches_per_pass = len(consumed)
-    # ... and once it has ended, iter() starts a new pass.
-    assert len(list(dloader)) == num_batches_per_pass
+    try:
+        consumed = []
+        for _ in range(TOTAL // LIMIT):  # what Lightning does at each epoch boundary
+            consumed.extend(batch for _, batch in zip(range(LIMIT), dloader))
+        # The stream is finite: the next iter() continues it to the end ...
+        consumed.extend(dloader)
+        _assert_no_gaps(consumed)
+        # ... every cut is seen exactly once (indexed inputs are partitioned across workers) ...
+        cut_ids = [cut_id for batch in consumed for cut_id in batch["cut_ids"]]
+        assert sorted(cut_ids) == sorted(set(cut_ids)) and len(cut_ids) == NUM_CUTS
+        num_batches_per_pass = len(consumed)
+        # ... and once it has ended, iter() starts a new pass.
+        assert len(list(dloader)) == num_batches_per_pass
+    finally:
+        _close_dataloader(dloader)
 
 
 @pytest.mark.unit
@@ -84,10 +100,17 @@ def test_lightning_epochs_consume_every_batch_and_resume_exactly(tmp_path, cuts_
 def test_iterable_dataloader_is_picklable(cuts_path):
     # Spawn-based launchers pickle models that hold their dataloaders.
     dloader = _make_dataloader(cuts_path, num_workers=0)
-    expected = next(iter(_make_dataloader(cuts_path, num_workers=0)))
-    restored = pickle.loads(pickle.dumps(dloader))
-    assert type(restored) is type(dloader)
-    assert next(iter(restored))["cut_ids"] == expected["cut_ids"]
+    ref_dloader = _make_dataloader(cuts_path, num_workers=0)
+    restored = None
+    try:
+        expected = next(iter(ref_dloader))
+        restored = pickle.loads(pickle.dumps(dloader))
+        assert type(restored) is type(dloader)
+        assert next(iter(restored))["cut_ids"] == expected["cut_ids"]
+    finally:
+        for dl in (dloader, ref_dloader, restored):
+            if dl is not None:
+                _close_dataloader(dl)
 
 
 class _WorkerCountingDataset(torch.utils.data.Dataset):
@@ -107,9 +130,12 @@ class _Model(pl.LightningModule):
         self.cuts_path = cuts_path
         self.weight = torch.nn.Parameter(torch.ones(1))
         self.seen: list[tuple[int, dict]] = []
+        self._dataloaders: list = []
 
     def train_dataloader(self):
-        return _make_dataloader(self.cuts_path)
+        dloader = _make_dataloader(self.cuts_path)
+        self._dataloaders.append(dloader)
+        return dloader
 
     def configure_optimizers(self):
         return torch.optim.SGD(self.parameters(), lr=0.01)
@@ -143,8 +169,12 @@ def _fit(root: Path, cuts_path: Path, ckpt_path: Path | None = None) -> list[tup
         enable_progress_bar=False,
     )
     model = _Model(cuts_path)
-    trainer.fit(model, ckpt_path=str(ckpt_path) if ckpt_path is not None else None)
-    return model.seen
+    try:
+        trainer.fit(model, ckpt_path=str(ckpt_path) if ckpt_path is not None else None)
+        return model.seen
+    finally:
+        for dloader in model._dataloaders:
+            _close_dataloader(dloader)
 
 
 def _make_dataloader(cuts_path: Path, num_workers: int = NUM_WORKERS):

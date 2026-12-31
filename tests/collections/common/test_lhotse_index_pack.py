@@ -12,8 +12,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import functools
 import io
 import json
+import multiprocessing as mp
+import multiprocessing.forkserver as _mp_forkserver
 import struct
 import tarfile
 from concurrent.futures import Future
@@ -52,6 +55,41 @@ from nemo.collections.common.data.lhotse.nemo_tar_routing import (
     nemo_tar_ordinal_map_source_spec,
     nemo_tar_shard_map_collection_key,
 )
+
+
+@functools.lru_cache(maxsize=1)
+def _get_preloaded_forkserver_context():
+    """Start a clean single-threaded forkserver with the idxpack worker modules preloaded once per shard.
+
+    Avoids paying ~6.5s of cold NeMo/PyTorch imports on every ProcessPoolExecutor("spawn") call while
+    still executing real multi-process IPC and pickling across worker processes.
+    """
+    if "forkserver" in mp.get_all_start_methods() and _mp_forkserver._forkserver._forkserver_pid is None:
+        ctx = mp.get_context("forkserver")
+        ctx.set_forkserver_preload(
+            [
+                "scripts.dataloading.convert_indexes_to_idxpack",
+                "scripts.dataloading.validate_idxpack_records",
+            ]
+        )
+        _mp_forkserver.ensure_running()
+        return ctx
+    return None
+
+
+@pytest.fixture(autouse=True)
+def _use_preloaded_forkserver_for_spawn_pools(monkeypatch):
+    orig_get_context = mp.get_context
+
+    def _fast_get_context(method=None):
+        if method == "spawn":
+            ctx = _get_preloaded_forkserver_context()
+            if ctx is not None:
+                return ctx
+        return orig_get_context(method)
+
+    monkeypatch.setattr(converter, "get_context", _fast_get_context)
+    monkeypatch.setattr(record_validator.multiprocessing, "get_context", _fast_get_context)
 
 
 def _make_native_tar_dataset(tmp_path):

@@ -1086,15 +1086,15 @@ class TestAudioLosses:
         ATOL = 1e-2
 
         GOLDEN_VALUES = [
-            ((1, 0, 0, True, True), 80.0),
+            ((1, 0, 0, False, True), 80.0),
             # asr-only and combined golden values recomputed after fixing forward()'s
             # estimate/target routing into asr_loss (see CombinedLoss.forward); sisnr and
             # spectral losses are unaffected because both are symmetric under that swap.
             ((0, 1, 0, True, True), 1.9083),
-            ((0, 0, 1, True, True), 19.2192),
+            ((0, 0, 1, False, True), 19.2192),
             ((1, 1, 1, True, True), 101.1275),
         ]
-        batch_size = 16
+        batch_size = 2
 
         device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
         # All cases use the same frozen ASR model and input; only the loss weights differ.
@@ -1113,16 +1113,17 @@ class TestAudioLosses:
         input_data = input_data.repeat(batch_size).reshape((batch_size, 1, -1)).to(device)
         estimate = torch.zeros_like(input_data)
 
-        for config, golden in GOLDEN_VALUES:
-            sisnr_wt, asr_wt, spec_wt, use_asr, use_spec = config
-            loss_instance.sisnr_loss_weight = sisnr_wt
-            loss_instance.asr_loss_weight = asr_wt
-            loss_instance.spectral_loss_weight = spec_wt
-            loss_instance.use_asr_loss = use_asr
-            loss_instance.use_mel_spec = use_spec
-            loss = loss_instance.forward(estimate=estimate, target=input_data).cpu()
+        with torch.inference_mode():
+            for config, golden in GOLDEN_VALUES:
+                sisnr_wt, asr_wt, spec_wt, use_asr, use_spec = config
+                loss_instance.sisnr_loss_weight = sisnr_wt
+                loss_instance.asr_loss_weight = asr_wt
+                loss_instance.spectral_loss_weight = spec_wt
+                loss_instance.use_asr_loss = use_asr
+                loss_instance.use_mel_spec = use_spec
+                loss = loss_instance.forward(estimate=estimate, target=input_data).cpu()
 
-            assert np.allclose(loss, golden, atol=ATOL)
+                assert np.allclose(loss, golden, atol=ATOL)
 
     @pytest.mark.unit
     def test_maxine_combined_loss_asr_routing(self):

@@ -26,7 +26,7 @@ from nemo.collections.speechlm2.data import SALMDataset
 from nemo.collections.speechlm2.models.salm_asr_decoder import SALMWithAsrDecoder
 
 # Run on CUDA when available, without leaking the default device to other test modules (see conftest.py).
-pytestmark = pytest.mark.usefixtures("cuda_default_device")
+pytestmark = pytest.mark.usefixtures("cuda_default_device", "disable_triton_autotune_benchmarking")
 
 AUDIO_LOCATOR_TAG = "<|audioplaceholder|>"
 PROMPT = "llama2"

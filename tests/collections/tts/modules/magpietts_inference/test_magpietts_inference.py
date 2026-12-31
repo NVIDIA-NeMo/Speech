@@ -20,6 +20,8 @@ Tests for MagpieTTS inference.
 import csv
 import json
 import os
+import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -87,8 +89,9 @@ class TestMagpieTTSInferenceCLI:
         [
             ("--disable_fcd", "frechet_codec_distance", "utmosv2_avg"),
             ("--disable_utmosv2", "utmosv2_avg", "frechet_codec_distance"),
+            ("--disable_alternate_sv", "ssim_pred_context_avg_alternate", "ssim_pred_context_avg"),
         ],
-        ids=["disable_fcd", "disable_utmosv2"],
+        ids=["disable_fcd", "disable_utmosv2", "disable_alternate_sv"],
     )
     def test_disable_metric_produces_nan(self, tmp_path, monkeypatch, disable_flag, metric_key, enabled_metric_key):
         """
@@ -150,9 +153,13 @@ class TestMagpieTTSInferenceCLI:
             assert runner_calls == [False]
             assert fcd_calls == []
             assert len(utmosv2_calls) == 1
-        else:
+        elif disable_flag == "--disable_utmosv2":
             assert runner_calls == [True]
             assert utmosv2_calls == []
+            assert len(fcd_calls) == 1
+        else:
+            assert runner_calls == [True]
+            assert len(utmosv2_calls) == 1
             assert len(fcd_calls) == 1
 
 
@@ -872,8 +879,8 @@ def _patch_cli_heavy_backends(monkeypatch, records, expected_model_config):
             os.path.normpath(path): 3.5 + 0.5 * idx for idx, path in enumerate(find_generated_audio_files(audio_dir))
         }
 
-    def fake_compute_fcd(gt_audio_paths, predicted_codes_paths, codec_model_path, device="cuda"):
-        fcd_calls.append((gt_audio_paths, predicted_codes_paths, codec_model_path))
+    def fake_compute_fcd(gt_audio_paths, predicted_codes_paths, codec_model_path, device="cuda", codec_model=None):
+        fcd_calls.append((gt_audio_paths, predicted_codes_paths, codec_model_path, codec_model))
         return 1.234
 
     monkeypatch.setattr(f"{EXAMPLE_MODULE}.load_magpie_model", fake_load_magpie_model)
@@ -884,8 +891,8 @@ def _patch_cli_heavy_backends(monkeypatch, records, expected_model_config):
         lambda **kwargs: {
             "asr_model": _FakeASR(),
             "feature_extractor": None,
-            "sv_model": None,
-            "sv_model_alternate": None,
+            "sv_model": object(),
+            "sv_model_alternate": object() if kwargs.get("with_alternate_sv", True) else None,
             "emotion_model": None,
         },
     )
@@ -896,3 +903,414 @@ def _patch_cli_heavy_backends(monkeypatch, records, expected_model_config):
     monkeypatch.setattr(f"{EVALUATE_MODULE}.compute_utmosv2_scores", fake_compute_utmosv2_scores)
     monkeypatch.setattr(f"{EVALUATE_MODULE}.compute_fcd", fake_compute_fcd)
     return load_requests, runner_calls, utmosv2_calls, fcd_calls
+
+
+@pytest.mark.unit
+def test_get_text_processor_reuses_the_english_processor():
+    from nemo.collections.tts.parts.utils.tts_dataset_utils import get_text_processor
+
+    first = get_text_processor("en")
+    second = get_text_processor("en-US")
+    assert first is second
+
+
+@pytest.mark.unit
+def test_nemo_transcriber_single_batch_uses_zero_workers():
+    from types import SimpleNamespace
+
+    from nemo.collections.tts.parts.utils.tts_dataset_utils import NemoTranscriber
+
+    seen_configs = []
+
+    class _DummyASRModel:
+        def transcribe(self, audio_paths, override_config):
+            seen_configs.append(override_config)
+            return [SimpleNamespace(text=f"txt-{idx}") for idx in range(len(audio_paths))]
+
+    transcriber = object.__new__(NemoTranscriber)
+    transcriber.model = _DummyASRModel()
+
+    assert transcriber.transcribe(["a.wav", "b.wav"], batch_size=4, language="en") == ["txt-0", "txt-1"]
+    assert seen_configs[-1].num_workers == 0
+
+    assert transcriber.transcribe(["a.wav", "b.wav", "c.wav"], batch_size=2, language="en") == [
+        "txt-0",
+        "txt-1",
+        "txt-2",
+    ]
+    assert seen_configs[-1].num_workers is None
+
+
+@pytest.mark.unit
+def test_longform_subset_preserves_real_sentences_and_slices_manifest(tmp_path):
+    from tests.functional_tests.tts_manifest_subset import (
+        shorten_to_multi_chunk,
+        write_ci_longform_subset,
+        write_ci_slice_subset,
+    )
+
+    silk_road = (
+        "The Silk Road was an ancient network of trade routes connecting East Asia with the Mediterranean world, "
+        "facilitating commerce and cultural exchange for over one thousand five hundred years. "
+        "The name Silk Road was coined in the nineteenth century, though the routes themselves date back to at least "
+        "the Han Dynasty around one hundred thirty BCE. "
+        "Chinese silk was the most sought after commodity prized throughout the Roman Empire."
+    )
+    shortened = shorten_to_multi_chunk(silk_road)
+    assert shortened.endswith("BCE.")
+    assert "Chinese silk" not in shortened
+    assert "Mediterranean world," in shortened
+    assert len(shortened.split()) >= 50
+
+    unpunctuated = " ".join(["silk"] * 200)
+    chopped = shorten_to_multi_chunk(unpunctuated)
+    assert chopped.count(".") == 2
+    assert 50 <= len(chopped.split()) <= 60
+
+    src = tmp_path / "long.jsonl"
+    src.write_text(
+        "\n".join(
+            [
+                json.dumps({"text": "no", "audio_filepath": "a.wav", "context_audio_filepath": "c.wav"}),
+                json.dumps(
+                    {
+                        "text": silk_road,
+                        "normalized_text": silk_road.lower(),
+                        "audio_filepath": "b.wav",
+                        "context_audio_filepath": "d.wav",
+                    }
+                ),
+                json.dumps(
+                    {"text": "enter five six eight", "audio_filepath": "e.wav", "context_audio_filepath": "f.wav"}
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    dataset_name = write_ci_longform_subset(
+        str(src), str(tmp_path / "long_out.json"), str(tmp_path / "long_eval.json")
+    )
+    assert dataset_name == "an4_val_ci_longform_ci"
+    long_rows = [
+        json.loads(line) for line in (tmp_path / "long_out.json").read_text(encoding="utf-8").splitlines() if line
+    ]
+    assert [row["audio_filepath"] for row in long_rows] == ["a.wav", "b.wav", "e.wav"]
+    assert long_rows[0]["text"] == "no"
+    assert long_rows[1]["text"] == long_rows[1]["normalized_text"]
+    assert long_rows[1]["text"].endswith("BCE.")
+    assert long_rows[2]["text"] == "enter five six eight"
+    evalset = json.loads((tmp_path / "long_eval.json").read_text(encoding="utf-8"))
+    assert evalset[dataset_name]["manifest_path"].endswith("long_out.json")
+
+    slice_name = write_ci_slice_subset(
+        str(src),
+        str(tmp_path / "slice_out.json"),
+        str(tmp_path / "slice_eval.json"),
+        start=1,
+        count=2,
+        dataset_name="custom_slice",
+        tokenizer_names=["nemotron_nano_30b"],
+    )
+    assert slice_name == "custom_slice"
+    sliced_rows = [
+        json.loads(line) for line in (tmp_path / "slice_out.json").read_text(encoding="utf-8").splitlines() if line
+    ]
+    assert [row["audio_filepath"] for row in sliced_rows] == ["b.wav", "e.wav"]
+    slice_eval = json.loads((tmp_path / "slice_eval.json").read_text(encoding="utf-8"))
+    assert slice_eval["custom_slice"]["tokenizer_names"] == ["nemotron_nano_30b"]
+
+    strided_name = write_ci_slice_subset(
+        str(src),
+        str(tmp_path / "strided_out.json"),
+        str(tmp_path / "strided_eval.json"),
+        start=0,
+        count=2,
+        step=2,
+        dataset_name="strided_slice",
+    )
+    assert strided_name == "strided_slice"
+    strided_rows = [
+        json.loads(line) for line in (tmp_path / "strided_out.json").read_text(encoding="utf-8").splitlines() if line
+    ]
+    assert [row["audio_filepath"] for row in strided_rows] == ["a.wav", "e.wav"]
+
+
+@pytest.mark.unit
+def test_disable_alternate_sv_is_opt_in():
+    from examples.tts.magpietts_inference import create_argument_parser
+
+    parser = create_argument_parser()
+    base = [
+        "--datasets_json_path",
+        "x.json",
+        "--out_dir",
+        "out",
+        "--nemo_files",
+        "a.nemo",
+        "--codecmodel_path",
+        "codec.nemo",
+    ]
+    assert parser.parse_args(base).disable_alternate_sv is False
+    assert parser.parse_args(base + ["--disable_alternate_sv"]).disable_alternate_sv is True
+
+
+@pytest.mark.unit
+def test_evaluation_config_keeps_loaded_codec_and_alternate_sv_default():
+    sentinel = object()
+    config = EvaluationConfig(codec_model=sentinel, with_fcd=True, codec_model_path="codec.nemo")
+    assert config.with_alternate_sv is True
+    assert config.codec_model is sentinel
+    assert EvaluationConfig().codec_model is None
+    assert EvaluationConfig().with_alternate_sv is True
+
+
+@pytest.mark.unit
+def test_compute_global_metrics_forwards_loaded_codec_and_keeps_legacy_signature(monkeypatch):
+    from nemo.collections.tts.modules.magpietts_inference.evaluate_generated_audio import compute_global_metrics
+
+    calls = []
+
+    def legacy_four_arg_fcd(gt_audio_paths, predicted_codes_paths, codec_model_path, device="cuda"):
+        calls.append(("legacy", codec_model_path, device))
+        return 0.5
+
+    sample_row = {
+        "pred_text": "hello",
+        "gt_text": "hello",
+        "gt_audio_text": "hello",
+        "cer": 0.0,
+        "wer": 0.0,
+        "pred_gt_ssim": 0.9,
+        "pred_context_ssim": 0.8,
+        "gt_context_ssim": 0.85,
+        "pred_gt_ssim_alternate": float("nan"),
+        "pred_context_ssim_alternate": float("nan"),
+        "gt_context_ssim_alternate": float("nan"),
+        "utmosv2": float("nan"),
+        "total_gen_audio_seconds": 1.0,
+    }
+
+    monkeypatch.setattr(f"{EVALUATE_MODULE}.compute_fcd", legacy_four_arg_fcd)
+    metrics = compute_global_metrics(
+        [sample_row],
+        gt_audio_paths=["a.wav"],
+        predicted_codes_paths=["a.pt"],
+        codec_model_path="codec.nemo",
+        device="cpu",
+    )
+    assert metrics["frechet_codec_distance"] == 0.5
+    assert calls == [("legacy", "codec.nemo", "cpu")]
+
+    sentinel_codec = object()
+
+    def codec_aware_fcd(gt_audio_paths, predicted_codes_paths, codec_model_path, device="cuda", codec_model=None):
+        calls.append(("reused", codec_model))
+        return 0.25
+
+    monkeypatch.setattr(f"{EVALUATE_MODULE}.compute_fcd", codec_aware_fcd)
+    metrics = compute_global_metrics(
+        [sample_row],
+        gt_audio_paths=["a.wav"],
+        predicted_codes_paths=["a.pt"],
+        codec_model_path="codec.nemo",
+        device="cpu",
+        codec_model=sentinel_codec,
+    )
+    assert metrics["frechet_codec_distance"] == 0.25
+    assert calls[-1] == ("reused", sentinel_codec)
+
+
+@pytest.mark.unit
+def test_create_violin_plot_handles_single_sample_and_all_nan(tmp_path):
+    from nemo.collections.tts.modules.magpietts_inference.visualization import create_violin_plot
+
+    out_png = tmp_path / "single.png"
+    create_violin_plot(
+        metrics=[{"cer": 0.01, "ssim": 0.75, "utmosv2": float("nan")}],
+        metric_keys=["cer", "ssim", "utmosv2"],
+        output_path=out_png,
+    )
+    assert out_png.is_file()
+    assert out_png.stat().st_size > 0
+
+
+@pytest.mark.unit
+def test_prewarm_english_text_processor_skips_warm_cache_and_cleans_up_proc(tmp_path, monkeypatch):
+    import threading
+
+    from nemo.collections.tts.parts.utils import tts_dataset_utils as utils_mod
+
+    monkeypatch.setattr(utils_mod, "PYNINI_AVAILABLE", True)
+    monkeypatch.setattr(utils_mod, "_TEXT_PROCESSORS_LOCAL", threading.local())
+    monkeypatch.setattr(utils_mod, "resolve_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(utils_mod, "version", lambda _pkg: "1.1.0")
+    monkeypatch.delenv("RANK", raising=False)
+
+    cache_dir = tmp_path / "text_normalization" / "1.1.0"
+    cache_dir.mkdir(parents=True)
+    spawned = []
+
+    class DummyProc:
+        def __init__(self):
+            self.terminated = False
+            self.waited = False
+
+        def poll(self):
+            return None if not self.terminated else 0
+
+        def terminate(self):
+            self.terminated = True
+
+        def wait(self, timeout=None):
+            self.waited = True
+            return 0
+
+    def fake_popen(cmd, **kwargs):
+        proc = DummyProc()
+        spawned.append((cmd, proc))
+        return proc
+
+    monkeypatch.setattr(utils_mod.subprocess, "Popen", fake_popen)
+
+    # Cold cache spawns subprocess and terminates it on context exit if still running.
+    with utils_mod.prewarm_english_text_processor() as proc:
+        assert proc is not None
+        assert len(spawned) == 1
+        executable, worker, cache_arg = spawned[0][0]
+        assert executable == sys.executable
+        assert Path(worker) == Path(utils_mod.__file__).with_name("_prewarm_english_tn.py")
+        assert Path(worker).is_file()
+        assert cache_arg == str(cache_dir)
+    assert spawned[0][1].terminated
+    assert spawned[0][1].waited
+
+    # Warm cache skips spawning.
+    (cache_dir / "en_tn_True_deterministic_cased__tokenize.far").write_bytes(b"far")
+    with utils_mod.prewarm_english_text_processor() as proc:
+        assert proc is None
+    assert len(spawned) == 1
+
+
+@pytest.mark.unit
+def test_prewarm_english_tn_worker_builds_cache_under_lock(tmp_path, monkeypatch):
+    from types import ModuleType
+
+    from filelock import FileLock, Timeout
+
+    from nemo.collections.tts.parts.utils import _prewarm_english_tn
+
+    lock = FileLock(str(tmp_path / "en.lock"))
+    normalizer_module = ModuleType("nemo_text_processing.text_normalization.normalize")
+    calls = []
+
+    def normalizer(**kwargs):
+        with pytest.raises(Timeout):
+            lock.acquire(timeout=0)
+        calls.append(kwargs)
+
+    normalizer_module.Normalizer = normalizer
+    monkeypatch.setitem(sys.modules, normalizer_module.__name__, normalizer_module)
+
+    _prewarm_english_tn.main(tmp_path)
+
+    assert calls == [{"lang": "en", "input_case": "cased", "cache_dir": str(tmp_path)}]
+    with lock.acquire(timeout=0):
+        assert lock.is_locked
+
+
+@pytest.mark.unit
+def test_get_text_processor_isolates_concurrent_threads(monkeypatch):
+    import threading
+
+    from nemo.collections.tts.parts.utils import tts_dataset_utils as utils_mod
+
+    monkeypatch.setattr(utils_mod, "_TEXT_PROCESSORS_LOCAL", threading.local())
+    barrier = threading.Barrier(2)
+
+    class _StatefulProcessor(utils_mod.TextProcessor):
+        def __init__(self):
+            self.current = None
+
+        def normalize_text(self, text: str) -> str:
+            self.current = text
+            barrier.wait(timeout=5)
+            return self.current
+
+        def process_text_for_wer(self, text: str) -> str:
+            return self.normalize_text(text)
+
+    monkeypatch.setattr(utils_mod, "EnglishTextProcessor", _StatefulProcessor)
+
+    results = {}
+
+    def run(idx: int, word: str):
+        proc = utils_mod.get_text_processor("en")
+        assert utils_mod.get_text_processor("en-US") is proc
+        results[idx] = proc.process_text_for_wer(word)
+
+    t0 = threading.Thread(target=run, args=(0, "alice"))
+    t1 = threading.Thread(target=run, args=(1, "bob"))
+    t0.start()
+    t1.start()
+    t0.join(timeout=5)
+    t1.join(timeout=5)
+    assert [results[0], results[1]] == ["alice", "bob"]
+
+
+@pytest.mark.unit
+def test_remember_loaded_codec_uses_weak_reference(tmp_path):
+    import gc
+    import weakref
+
+    from nemo.collections.tts.metrics.frechet_codec_distance import get_loaded_codec, remember_loaded_codec
+
+    class _DummyCodec:
+        pass
+
+    codec_path = str(tmp_path / "weak_codec.nemo")
+    codec = _DummyCodec()
+    codec_ref = weakref.ref(codec)
+    remember_loaded_codec(codec_path, codec)
+    assert get_loaded_codec(codec_path) is codec
+
+    del codec
+    gc.collect()
+    assert codec_ref() is None
+    assert get_loaded_codec(codec_path) is None
+
+
+@pytest.mark.unit
+def test_evaluation_config_preserves_legacy_positional_arguments():
+    cfg = EvaluationConfig(
+        "wavlm",
+        "asr_model",
+        "whisper",
+        "eou_model",
+        "de",
+        False,
+        False,
+        "codec.nemo",
+        True,
+        "large",
+        True,
+        "cpu",
+        8,
+        16,
+    )
+    assert cfg.sv_model == "wavlm"
+    assert cfg.asr_model_name == "asr_model"
+    assert cfg.asr_model_type == "whisper"
+    assert cfg.eou_model_name == "eou_model"
+    assert cfg.language == "de"
+    assert cfg.with_utmosv2 is False
+    assert cfg.with_fcd is False
+    assert cfg.codec_model_path == "codec.nemo"
+    assert cfg.with_prosody_metrics is True
+    assert cfg.prosody_model_size == "large"
+    assert cfg.strip_text_annotations_for_metrics is True
+    assert cfg.device == "cpu"
+    assert cfg.asr_batch_size == 8
+    assert cfg.eou_batch_size == 16
+    assert cfg.codec_model is None
+    assert cfg.with_alternate_sv is True

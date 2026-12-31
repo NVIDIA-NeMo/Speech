@@ -72,6 +72,7 @@ def _multi_task_encoder_outputs_cache():
 
 
 @pytest.mark.with_downloads
+@pytest.mark.usefixtures("disable_triton_autotune_benchmarking")
 @pytest.mark.parametrize(
     "device",
     # Keep the existing IDs so retained cases stay in their CI shards.

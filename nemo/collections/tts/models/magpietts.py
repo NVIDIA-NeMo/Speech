@@ -348,14 +348,17 @@ class MagpieTTSModel(ModelPT):
             codec_model_cfg = AudioCodecModel.restore_from(codec_model_path, return_config=True)
             if "use_scl_loss" in codec_model_cfg:
                 codec_model_cfg.use_scl_loss = False
+            if "discriminator" in codec_model_cfg:
+                codec_model_cfg.discriminator = None
             codec_model = AudioCodecModel.restore_from(
                 codec_model_path, strict=False, override_config_path=codec_model_cfg
             )
         self.sample_rate = codec_model.sample_rate
         self.output_sample_rate = codec_model.output_sample_rate
         self.codec_model_samples_per_frame = codec_model.samples_per_frame
-        # del codec discriminator to free memory
-        del codec_model.discriminator
+        if hasattr(codec_model, "discriminator"):
+            # del codec discriminator to free memory
+            del codec_model.discriminator
 
         # When using FSQ tokens, the codebook structure can be changed at any time.
         # An FSQ definition can be provided in `vector_quantizer` config to train with a codebook structure

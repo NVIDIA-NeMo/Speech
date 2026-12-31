@@ -19,6 +19,12 @@ from easymagpie_vllm_omni.codec.reference_speaker_encoder import EasyMagpieRefer
 from easymagpie_vllm_omni.codec.weight_conversion import convert_encoder_state_dict
 from transformers import PretrainedConfig
 
+from nemo.collections.tts.modules.audio_codec_modules import (
+    GroupFiniteScalarQuantizer,
+    MultiResolutionSTFTEncoder,
+    VectorQuantizerIndexConverter,
+)
+
 
 def _tiny_config() -> EasyMagpieCodecEncoderConfig:
     return EasyMagpieCodecEncoderConfig(
@@ -74,12 +80,6 @@ def test_codec_encoder_config_preserves_constructed_semantic_config(tmp_path):
 
 @torch.inference_mode()
 def test_encoder_matches_speech_encoder_and_fsq_repacking_for_a_batch():
-    from nemo.collections.tts.modules.audio_codec_modules import (
-        GroupFiniteScalarQuantizer,
-        MultiResolutionSTFTEncoder,
-        VectorQuantizerIndexConverter,
-    )
-
     torch.manual_seed(7)
     config = _tiny_config()
     speech_encoder = MultiResolutionSTFTEncoder(

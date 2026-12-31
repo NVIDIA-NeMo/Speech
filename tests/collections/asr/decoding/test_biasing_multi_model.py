@@ -46,11 +46,10 @@ def create_boosting_model(phrases: list[str], tokenizer, device: torch.device) -
 
 class TestGPUBiasingMultiModel:
     @pytest.mark.unit
-    @pytest.mark.with_downloads
     @pytest.mark.parametrize("device", DEVICES)
-    def test_add_models_incremental(self, stt_en_conformer_transducer_small, device: torch.device):
+    def test_add_models_incremental(self, an4_tokenizer, device: torch.device):
         """Test adding 2 boosting models one-by-one, verifying arcs and states are correctly merged."""
-        tokenizer = stt_en_conformer_transducer_small.tokenizer
+        tokenizer = an4_tokenizer
         vocab_size = tokenizer.vocab_size
 
         # Create empty multi-model
@@ -101,11 +100,10 @@ class TestGPUBiasingMultiModel:
         assert init_states.device.type == device.type
 
     @pytest.mark.unit
-    @pytest.mark.with_downloads
     @pytest.mark.parametrize("device", DEVICES)
-    def test_add_then_remove_model(self, stt_en_conformer_transducer_small, device: torch.device):
+    def test_add_then_remove_model(self, an4_tokenizer, device: torch.device):
         """Test adding 2 models then removing the first one."""
-        tokenizer = stt_en_conformer_transducer_small.tokenizer
+        tokenizer = an4_tokenizer
         vocab_size = tokenizer.vocab_size
 
         multi_model = GPUBiasingMultiModel(vocab_size=vocab_size).to(device)
@@ -158,11 +156,10 @@ class TestGPUBiasingMultiModel:
         assert torch.all(multi_model.model2num_arcs_extended[inactive] == 0)
 
     @pytest.mark.unit
-    @pytest.mark.with_downloads
     @pytest.mark.parametrize("device", DEVICES)
     @pytest.mark.parametrize("remove_index", [0, 1, 2])
     def test_offsets_stay_non_negative_for_any_removal_position(
-        self, stt_en_conformer_transducer_small, device: torch.device, remove_index: int
+        self, an4_tokenizer, device: torch.device, remove_index: int
     ):
         """Removing a model from any position leaves every offset a valid arena index.
 
@@ -170,7 +167,7 @@ class TestGPUBiasingMultiModel:
         which every unused reserved slot also holds, so a shift that does not exclude inactive slots
         drives all of them negative.
         """
-        tokenizer = stt_en_conformer_transducer_small.tokenizer
+        tokenizer = an4_tokenizer
         vocab_size = tokenizer.vocab_size
 
         multi_model = GPUBiasingMultiModel(vocab_size=vocab_size).to(device)
@@ -206,11 +203,10 @@ class TestGPUBiasingMultiModel:
         assert torch.equal(scores_before, scores_after)
 
     @pytest.mark.unit
-    @pytest.mark.with_downloads
     @pytest.mark.parametrize("device", DEVICES)
-    def test_model_id_reuse(self, stt_en_conformer_transducer_small, device):
+    def test_model_id_reuse(self, an4_tokenizer, device):
         """Test that removed model IDs are reused."""
-        tokenizer = stt_en_conformer_transducer_small.tokenizer
+        tokenizer = an4_tokenizer
         vocab_size = tokenizer.vocab_size
 
         multi_model = GPUBiasingMultiModel(vocab_size=vocab_size).to(device)
@@ -239,16 +235,15 @@ class TestGPUBiasingMultiModel:
         assert multi_model.model2active[model_id3].item() is True
 
     @pytest.mark.unit
-    @pytest.mark.with_downloads
     @pytest.mark.parametrize("device", DEVICES)
     @pytest.mark.parametrize("batch_size", [1, 4])
     @pytest.mark.parametrize("use_triton", USE_TRITON_OPTIONS)
     @pytest.mark.parametrize("bos", [True, False])
     def test_advance_matches_reference(
-        self, stt_en_conformer_transducer_small, device: torch.device, batch_size: int, use_triton, bos: bool
+        self, an4_tokenizer, device: torch.device, batch_size: int, use_triton, bos: bool
     ):
         """Verify GPUBiasingMultiModel produces same scores/states as reference implementation."""
-        tokenizer = stt_en_conformer_transducer_small.tokenizer
+        tokenizer = an4_tokenizer
         vocab_size = tokenizer.vocab_size
 
         # Create both implementations
@@ -302,14 +297,13 @@ class TestGPUBiasingMultiModel:
         assert torch.equal(next_states_mm, next_states_ref), "Next states mismatch"
 
     @pytest.mark.unit
-    @pytest.mark.with_downloads
     @pytest.mark.skipif(not TRITON_AVAILABLE, reason="Triton is not available")
     @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires at least 2 CUDA devices")
     @pytest.mark.gpu
-    def test_triton_on_non_current_device(self, stt_en_conformer_transducer_small, batch_size=2):
+    def test_triton_on_non_current_device(self, an4_tokenizer, batch_size=2):
         """Triton advance works when the model is not on the current CUDA device"""
         device = torch.device("cuda:1")
-        tokenizer = stt_en_conformer_transducer_small.tokenizer
+        tokenizer = an4_tokenizer
         multi_model = GPUBiasingMultiModel(vocab_size=tokenizer.vocab_size, use_triton=True).to(device)
         reference = GPUBiasingMultiModelReference(vocab_size=tokenizer.vocab_size).to(device)
         phrases = ["hello world", "test"]
@@ -344,11 +338,10 @@ class TestGPUBiasingMultiModel:
         assert (init_states == GPUBiasingMultiModel.START_STATE).all()
 
     @pytest.mark.unit
-    @pytest.mark.with_downloads
     @pytest.mark.parametrize("device", DEVICES)
-    def test_get_alphas(self, stt_en_conformer_transducer_small, device: torch.device):
+    def test_get_alphas(self, an4_tokenizer, device: torch.device):
         """Per-stream alpha lookup returns model weight or 0 for invalid ids."""
-        tokenizer = stt_en_conformer_transducer_small.tokenizer
+        tokenizer = an4_tokenizer
         vocab_size = tokenizer.vocab_size
         multi_model = GPUBiasingMultiModel(vocab_size=vocab_size).to(device)
         model1 = create_boosting_model(["hello"], tokenizer, device)

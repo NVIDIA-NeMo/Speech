@@ -59,18 +59,26 @@ def create_violin_plot(
             logging.warning(f"Metric '{column}' not found in data, skipping.")
             continue
 
-        axs[i].violinplot(df[column], showmedians=True, positions=[i], widths=0.5)
+        values = df[column].dropna()
+        if len(values) >= 2:
+            axs[i].violinplot(values, showmedians=True, positions=[i], widths=0.5)
+        elif len(values) == 1:
+            # matplotlib's KDE-based violinplot requires at least two finite observations.
+            axs[i].plot(i, values.iloc[0], "o", color="C0", markersize=6)
         axs[i].set_title(column)
         axs[i].set_xticks([i])
         axs[i].set_xticklabels([column])
         axs[i].grid(True, linestyle="dotted")
 
+        if values.empty:
+            continue
+
         # Calculate and display mean with 95% CI
-        mean = df[column].mean()
-        sem = df[column].sem()
+        mean = values.mean()
+        sem = values.sem()
         axs[i].plot(i, mean, "o", color="red", markersize=4, label="Mean (95%CI)")
 
-        label_numeric = f"{mean:.2f}±{1.96 * sem:.2f}"
+        label_numeric = f"{mean:.2f}" if np.isnan(sem) else f"{mean:.2f}±{1.96 * sem:.2f}"
         axs[i].text(i + 0.06, mean, label_numeric, ha="center", va="top")
 
     # Create a single legend for all subplots

@@ -343,16 +343,13 @@ class TestTranscriptionMixin:
         assert outputs[0][1] == 2.0
         assert outputs[0][2] == 3.0
 
-    pytest.mark.with_downloads()
-
-    @pytest.mark.with_downloads()
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_transcribe_return_hypothesis(self, test_data_dir, fast_conformer_ctc_model):
+    def test_transcribe_return_hypothesis(self, test_data_dir, tiny_ctc_bpe_model):
         audio_file = os.path.join(test_data_dir, "asr", "train", "an4", "wav", "an46-mmap-b.wav")
 
         # Audio file test
-        outputs = fast_conformer_ctc_model.transcribe(audio_file, batch_size=1, return_hypotheses=True)
+        outputs = tiny_ctc_bpe_model.transcribe(audio_file, batch_size=1, return_hypotheses=True)
         assert len(outputs) == 1
         assert isinstance(outputs[0], Hypothesis)
 
@@ -361,36 +358,33 @@ class TestTranscriptionMixin:
         assert isinstance(hyp.y_sequence, torch.Tensor)
         assert isinstance(hyp.alignments, torch.Tensor)
 
-    @pytest.mark.with_downloads()
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_transcribe_tensor(self, audio_files, fast_conformer_ctc_model):
+    def test_transcribe_tensor(self, audio_files, tiny_ctc_bpe_model):
 
         audio, _ = audio_files
         # Numpy array test
-        outputs = fast_conformer_ctc_model.transcribe(audio, batch_size=1)
+        outputs = tiny_ctc_bpe_model.transcribe(audio, batch_size=1)
         assert len(outputs) == 1
         assert isinstance(outputs[0], Hypothesis)
 
-    @pytest.mark.with_downloads()
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_transcribe_multiple_tensor(self, audio_files, fast_conformer_ctc_model):
+    def test_transcribe_multiple_tensor(self, audio_files, tiny_ctc_bpe_model):
 
         audio, audio_2 = audio_files
         # Mix second audio to torch.tensor()
         audio_2 = torch.tensor(audio_2)
 
         # Numpy array test
-        outputs = fast_conformer_ctc_model.transcribe([audio, audio_2], batch_size=2)
+        outputs = tiny_ctc_bpe_model.transcribe([audio, audio_2], batch_size=2)
         assert len(outputs) == 2
         assert isinstance(outputs[0], Hypothesis)
         assert isinstance(outputs[1], Hypothesis)
 
-    @pytest.mark.with_downloads()
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_transcribe_dataloader(self, audio_files, fast_conformer_ctc_model):
+    def test_transcribe_dataloader(self, audio_files, tiny_ctc_bpe_model):
 
         audio, audio2 = audio_files
 
@@ -399,37 +393,36 @@ class TestTranscriptionMixin:
         dataloader = DataLoader(dataset, batch_size=2, shuffle=False, num_workers=0, collate_fn=collate_fn)
 
         # DataLoader test
-        outputs = fast_conformer_ctc_model.transcribe(dataloader, batch_size=1)
+        outputs = tiny_ctc_bpe_model.transcribe(dataloader, batch_size=1)
         assert len(outputs) == 2
         assert isinstance(outputs[0], Hypothesis)
         assert isinstance(outputs[1], Hypothesis)
 
-    @pytest.mark.with_downloads()
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_transcribe_return_nbest_rnnt(self, audio_files, fast_conformer_transducer_model):
-        fast_conformer_transducer_model.eval()
+    def test_transcribe_return_nbest_rnnt(self, audio_files, tiny_rnnt_bpe_model):
+        tiny_rnnt_bpe_model.eval()
         audio1, audio2 = audio_files
 
-        orig_decoding_config = copy.deepcopy(fast_conformer_transducer_model.cfg.decoding)
+        orig_decoding_config = copy.deepcopy(tiny_rnnt_bpe_model.cfg.decoding)
+        try:
+            decoding_config = copy.deepcopy(tiny_rnnt_bpe_model.cfg.decoding)
+            with open_dict(decoding_config):
+                decoding_config["strategy"] = "malsd_batch"
+                decoding_config["beam"]["beam_size"] = 4
+                decoding_config["beam"]["return_best_hypothesis"] = False
+                decoding_config["beam"]["allow_cuda_graphs"] = False
+            tiny_rnnt_bpe_model.change_decoding_strategy(decoding_config)
 
-        decoding_config = copy.deepcopy(fast_conformer_transducer_model.cfg.decoding)
-        with open_dict(decoding_config):
-            decoding_config["strategy"] = "malsd_batch"
-            decoding_config["beam"]["beam_size"] = 4
-            decoding_config["beam"]["return_best_hypothesis"] = False
-            decoding_config["beam"]["allow_cuda_graphs"] = False
-        fast_conformer_transducer_model.change_decoding_strategy(decoding_config)
+            outputs = tiny_rnnt_bpe_model.transcribe([audio1, audio2], batch_size=1, timestamps=False)
 
-        outputs = fast_conformer_transducer_model.transcribe([audio1, audio2], batch_size=1, timestamps=False)
-
-        assert len(outputs) == 2
-        assert all(len(output) >= 1 for output in outputs)
-        assert all(isinstance(output, list) for output in outputs)
-        assert all(isinstance(hyp, Hypothesis) for output in outputs for hyp in output)
-
-        # Reset the decoding strategy to original
-        fast_conformer_transducer_model.change_decoding_strategy(orig_decoding_config)
+            assert len(outputs) == 2
+            assert all(len(output) >= 1 for output in outputs)
+            assert all(isinstance(output, list) for output in outputs)
+            assert all(isinstance(hyp, Hypothesis) for output in outputs for hyp in output)
+        finally:
+            # Reset the decoding strategy to original
+            tiny_rnnt_bpe_model.change_decoding_strategy(orig_decoding_config)
 
     @pytest.mark.unit
     @pytest.mark.gpu
@@ -455,13 +448,12 @@ class TestTranscriptionMixin:
             # Reset the decoding strategy to original
             tiny_canary2_flash_model.change_decoding_strategy(orig_decoding_config)
 
-    @pytest.mark.with_downloads()
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_timestamps_with_transcribe(self, audio_files, fast_conformer_ctc_model):
+    def test_timestamps_with_transcribe(self, audio_files, tiny_ctc_bpe_model):
         audio1, audio2 = audio_files
 
-        output = fast_conformer_ctc_model.transcribe([audio1, audio2], timestamps=True)
+        output = tiny_ctc_bpe_model.transcribe([audio1, audio2], timestamps=True)
 
         # check len of output
         assert len(output) == 2
@@ -469,20 +461,22 @@ class TestTranscriptionMixin:
         # check hypothesis object
         assert isinstance(output[0], Hypothesis)
         # check transcript
-        assert output[0].text == 'stop'
-        assert output[1].text == 'start'
+        assert output[0].text == 'yes'
+        assert output[1].text == 'yes'
 
         # check timestamp
-        assert output[0].timestamp['segment'][0]['start'] == pytest.approx(0.4)
-        assert output[0].timestamp['segment'][0]['end'] == pytest.approx(0.48)
+        assert output[0].timestamp['segment'][0]['segment'] == 'yes'
+        assert output[0].timestamp['word'][0]['word'] == 'yes'
+        assert len(output[0].timestamp['timestep']) > 0
+        assert output[0].timestamp['segment'][0]['start'] == pytest.approx(0.0)
+        assert output[0].timestamp['segment'][0]['end'] == pytest.approx(0.0)
 
-    @pytest.mark.with_downloads()
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_timestamps_with_transcribe_hybrid(self, audio_files, fast_conformer_hybrid_model):
+    def test_timestamps_with_transcribe_hybrid(self, audio_files, tiny_hybrid_tdt_ctc_bpe_model):
         audio1, audio2 = audio_files
 
-        output = fast_conformer_hybrid_model.transcribe([audio1, audio2], timestamps=True)
+        output = tiny_hybrid_tdt_ctc_bpe_model.transcribe([audio1, audio2], timestamps=True)
 
         # check len of output
         assert len(output) == 2
@@ -490,35 +484,39 @@ class TestTranscriptionMixin:
         # check hypothesis object
         assert isinstance(output[0], Hypothesis)
         # check transcript
-        assert output[0].text == 'Stop?'
-        assert output[1].text == 'Start.'
+        assert output[0].text == 'yes'
+        assert output[1].text == 'yes'
 
         # check timestamp
-        assert output[0].timestamp['segment'][0]['start'] == pytest.approx(0.48)
-        assert output[0].timestamp['segment'][0]['end'] == pytest.approx(0.72)
+        assert output[0].timestamp['segment'][0]['start'] == pytest.approx(0.0)
+        assert output[0].timestamp['segment'][0]['end'] == pytest.approx(0.04)
 
-    @pytest.mark.with_downloads()
     @pytest.mark.unit
     @pytest.mark.gpu
-    def test_timestamps_with_transcribe_hybrid_ctc_head(self, audio_files, fast_conformer_hybrid_model):
+    def test_timestamps_with_transcribe_hybrid_ctc_head(self, audio_files, tiny_hybrid_tdt_ctc_bpe_model):
         audio1, audio2 = audio_files
 
-        fast_conformer_hybrid_model.change_decoding_strategy(decoder_type='ctc')
+        tiny_hybrid_tdt_ctc_bpe_model.change_decoding_strategy(decoder_type='ctc')
+        try:
+            output = tiny_hybrid_tdt_ctc_bpe_model.transcribe([audio1, audio2], timestamps=True)
 
-        output = fast_conformer_hybrid_model.transcribe([audio1, audio2], timestamps=True)
+            # check len of output
+            assert len(output) == 2
 
-        # check len of output
-        assert len(output) == 2
+            # check hypothesis object
+            assert isinstance(output[0], Hypothesis)
+            # check transcript
+            assert output[0].text == 'yes'
+            assert output[1].text == 'yes'
 
-        # check hypothesis object
-        assert isinstance(output[0], Hypothesis)
-        # check transcript
-        assert output[0].text in ['Stop', 'Stop?']
-        assert output[1].text in ['Start', 'Start.']
-
-        # check timestamp
-        assert output[0].timestamp['segment'][0]['start'] == pytest.approx(0.4)
-        assert output[0].timestamp['segment'][0]['end'] == pytest.approx(0.72)
+            # check timestamp
+            assert output[0].timestamp['segment'][0]['segment'] == 'yes'
+            assert output[0].timestamp['word'][0]['word'] == 'yes'
+            assert len(output[0].timestamp['timestep']) > 0
+            assert output[0].timestamp['segment'][0]['start'] == pytest.approx(0.0)
+            assert output[0].timestamp['segment'][0]['end'] == pytest.approx(0.0)
+        finally:
+            tiny_hybrid_tdt_ctc_bpe_model.change_decoding_strategy(decoder_type='rnnt')
 
     @pytest.mark.unit
     @pytest.mark.gpu

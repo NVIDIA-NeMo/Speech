@@ -563,7 +563,8 @@ class EncDecTransfModelBPE(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRTran
         super()._transcribe_on_begin(audio, trcfg)
 
         # Freeze the encoder and decoder modules
-        self.transf_decoder.freeze()
+        if trcfg._internal.owns_model_state:
+            self.transf_decoder.freeze()
 
     def _transcribe_forward(self, batch: Any, trcfg: TranscribeConfig):
         log_probs, encoded_len, enc_states, enc_mask = self.forward(
@@ -619,4 +620,5 @@ class EncDecTransfModelBPE(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRTran
         super()._transcribe_on_end(trcfg)
 
         # Unfreeze the encoder and decoder modules
-        self.transf_decoder.unfreeze(partial=True)
+        if trcfg._internal.owns_model_state:
+            self.transf_decoder.unfreeze(partial=True)

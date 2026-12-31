@@ -209,13 +209,13 @@ class EncDecHybridRNNTCTCModel(EncDecRNNTModel, ASRBPEMixin, InterCTCMixin, ASRT
     def _transcribe_on_begin(self, audio, trcfg: TranscribeConfig):
         super()._transcribe_on_begin(audio, trcfg)
 
-        if hasattr(self, 'ctc_decoder'):
+        if trcfg._internal.owns_model_state and hasattr(self, 'ctc_decoder'):
             self.ctc_decoder.freeze()
 
     def _transcribe_on_end(self, trcfg: TranscribeConfig):
         super()._transcribe_on_end(trcfg)
 
-        if hasattr(self, 'ctc_decoder'):
+        if trcfg._internal.owns_model_state and hasattr(self, 'ctc_decoder'):
             self.ctc_decoder.unfreeze(partial=True)
 
     def _transcribe_forward(self, batch: Any, trcfg: TranscribeConfig):

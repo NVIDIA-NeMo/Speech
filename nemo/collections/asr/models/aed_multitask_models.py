@@ -1017,7 +1017,8 @@ class EncDecMultiTaskModel(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRModu
         super()._transcribe_on_begin(audio, trcfg)
 
         # Switch model to evaluation mode
-        self.transf_decoder.freeze()
+        if trcfg._internal.owns_model_state:
+            self.transf_decoder.freeze()
 
         if isinstance(audio, list):
             logging.debug(f"Found 'audio' to be a list of {len(audio)} items.")
@@ -1278,7 +1279,8 @@ class EncDecMultiTaskModel(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRModu
         """
         super()._transcribe_on_end(trcfg)
 
-        self.transf_decoder.unfreeze(partial=True)
+        if trcfg._internal.owns_model_state:
+            self.transf_decoder.unfreeze(partial=True)
 
     def _may_be_make_dict_and_fix_paths(self, json_items, manifest_path, trcfg: MultiTaskTranscriptionConfig):
         """

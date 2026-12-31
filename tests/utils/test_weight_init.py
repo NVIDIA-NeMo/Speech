@@ -38,6 +38,7 @@ class _StrictToyModel(ModelPT):
         dim = int(cfg.hidden_dim)
         self.proj = torch.nn.Linear(dim, dim)
         self.extra = torch.nn.Linear(dim, dim)
+        self.kw_weight = torch.nn.Parameter(torch.nn.init.xavier_uniform_(tensor=torch.empty(dim, dim)))
         self.norm = torch.nn.LayerNorm(dim)
 
     def setup_training_data(self, train_data_config):
@@ -100,15 +101,22 @@ def test_skip_redundant_weight_init_preserves_constants_and_restores_on_exit():
         assert torch.equal(ln.bias, torch.zeros(8))
 
         buf = torch.full((4, 4), float("nan"))
-        torch.nn.init.kaiming_uniform_(buf)
+        assert torch.nn.init.kaiming_uniform_(buf) is buf
         assert torch.isnan(buf).all()
+
+        kw_buf = torch.full((2, 2), float("nan"))
+        assert torch.nn.init.xavier_uniform_(tensor=kw_buf) is kw_buf
+        assert torch.isnan(kw_buf).all()
 
     assert torch.nn.init.kaiming_uniform_ is orig_kaiming
     assert torch.nn.init.normal_ is orig_normal
 
+    def _raise_boom():
+        raise RuntimeError("boom")
+
     with pytest.raises(RuntimeError, match="boom"):
         with skip_redundant_weight_init():
-            raise RuntimeError("boom")
+            _raise_boom()
     assert torch.nn.init.kaiming_uniform_ is orig_kaiming
 
 

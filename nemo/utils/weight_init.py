@@ -78,11 +78,17 @@ _PATCH_STATE: dict[str, Any] = {
 }
 
 
-def _wrap_thread_scoped(orig_fn: Any, *, return_first_arg: bool) -> Any:
+def _wrap_thread_scoped(orig_fn: Any, *, return_tensor_arg: bool) -> Any:
     @functools.wraps(orig_fn)
     def _dispatch(*args, **kwargs):
         if getattr(_THREAD_LOCAL, "depth", 0) > 0:
-            return args[0] if return_first_arg and args else None
+            if not return_tensor_arg:
+                return None
+            if args:
+                return args[0]
+            if "tensor" in kwargs:
+                return kwargs["tensor"]
+            return orig_fn(*args, **kwargs)
         return orig_fn(*args, **kwargs)
 
     return _dispatch
@@ -96,7 +102,7 @@ def _install_patches() -> None:
             orig_fn = getattr(torch.nn.init, name, None)
             if orig_fn is not None:
                 originals[name] = orig_fn
-                setattr(torch.nn.init, name, _wrap_thread_scoped(orig_fn, return_first_arg=True))
+                setattr(torch.nn.init, name, _wrap_thread_scoped(orig_fn, return_tensor_arg=True))
 
     # Avoid importing transformers (~2.5s cold) for pure-PyTorch/ASR restores; patch it only when already loaded.
     if _PATCH_STATE["pretrained_cls"] is None and "transformers" in sys.modules:
@@ -105,7 +111,7 @@ def _install_patches() -> None:
         if pretrained_cls is not None and orig_hf_init is not None:
             _PATCH_STATE["pretrained_cls"] = pretrained_cls
             _PATCH_STATE["orig_pretrained_init"] = orig_hf_init
-            pretrained_cls.initialize_weights = _wrap_thread_scoped(orig_hf_init, return_first_arg=False)
+            pretrained_cls.initialize_weights = _wrap_thread_scoped(orig_hf_init, return_tensor_arg=False)
 
 
 def _restore_patches() -> None:

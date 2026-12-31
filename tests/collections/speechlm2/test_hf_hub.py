@@ -466,3 +466,23 @@ def test_hf_hub_fast_init_qwen3_lora_tied_weights_and_rope_buffers(tmp_path):
     loaded.eval()
     with torch.no_grad():
         assert torch.equal(ref.llm(ids).logits, loaded.llm(ids).logits)
+
+
+@pytest.mark.unit
+def test_hf_hub_fast_init_keyword_tensor_initializer_roundtrip(tmp_path):
+    class _KeywordInitHubModule(torch.nn.Module, HFHubMixin):
+        def __init__(self, cfg):
+            super().__init__()
+            self.cfg = cfg
+            self.weight = torch.nn.Parameter(torch.nn.init.xavier_uniform_(tensor=torch.empty(2, 2)))
+
+    torch.manual_seed(0)
+    ref = _KeywordInitHubModule({})
+    ckpt_dir = tmp_path / "kw_init"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "config.json").write_text("{}")
+    save_model(ref, str(ckpt_dir / "model.safetensors"))
+
+    loaded = _KeywordInitHubModule.from_pretrained(str(ckpt_dir), local_files_only=True, strict=True)
+    assert loaded.weight.shape == (2, 2)
+    torch.testing.assert_close(loaded.weight, ref.weight, rtol=0, atol=0)

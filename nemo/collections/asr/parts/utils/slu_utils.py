@@ -127,16 +127,13 @@ class SequenceGenerator:
 
     def get_seq_length(self, seq: torch.Tensor) -> torch.Tensor:
         """
-        Get sequence length.
+        Get sequence length up to the first occurrence of ``self.eos_id``.
         Params:
-        -   seq: batched sequence tensor of shape BxTxD
+        -   seq: batched sequence tensor of shape BxT
         Returns:
         -   tensor of shape B, where each element is the length of the sequence
         """
-        lengths = seq.size(1) * torch.ones(seq.size(0), device=seq.device).long()
-        pos = (seq == self.eos_id).long().nonzero()
-        seq_lengths = torch.scatter(lengths, dim=0, index=pos[:, 0], src=pos[:, 1])
-        return seq_lengths
+        return get_seq_length(seq, self.eos_id)
 
     def decode_semantics_from_tokens(self, seq_tokens: torch.Tensor) -> List[str]:
         """
@@ -162,17 +159,19 @@ class SequenceGenerator:
 
 def get_seq_length(seq: torch.Tensor, eos_id: int) -> torch.Tensor:
     """
-    Get sequence length.
+    Get sequence length up to the first occurrence of ``eos_id``.
     Params:
-    -   seq: batched sequence tensor of shape BxTxD
+    -   seq: batched sequence tensor of shape BxT
     -   eos_id: integer representing the end of sentence
     Returns:
     -   tensor of shape B, where each element is the length of the sequence
     """
-    lengths = seq.size(1) * torch.ones(seq.size(0), device=seq.device).long()
-    pos = (seq == eos_id).long().nonzero()
-    seq_lengths = torch.scatter(lengths, dim=0, index=pos[:, 0], src=pos[:, 1])
-    return seq_lengths
+    seq_len = seq.size(1)
+    if seq_len == 0:
+        return torch.zeros(seq.size(0), dtype=torch.long, device=seq.device)
+    positions = torch.arange(seq_len, dtype=torch.long, device=seq.device).unsqueeze(0)
+    eos_positions = torch.where(seq == eos_id, positions, seq_len)
+    return eos_positions.min(dim=1).values
 
 
 def pad_sequence(seq: torch.Tensor, max_len: int, pad_token: int = 0) -> torch.Tensor:

@@ -140,6 +140,19 @@ def prepare_output_dirs(cfg: HFDatasetConversionConfig):
     cfg.split_output_dir = None
 
 
+def get_audio_path(audio):
+    """
+    Helper method to get the source path of a decoded audio sample.
+
+    Args:
+        audio: Dictionary with a "path" key (datasets < 4.0) or a torchcodec AudioDecoder (datasets >= 4.0).
+
+    Returns:
+        String path of the audio file inside the dataset.
+    """
+    return audio['path'] if isinstance(audio, dict) else audio.metadata.path
+
+
 def infer_dataset_segments(batch):
     """
     Helper method to run in batch mode over a mapped Dataset.
@@ -150,7 +163,7 @@ def infer_dataset_segments(batch):
         A cleaned list of path segments
     """
     segments = []
-    segment, path = os.path.split(batch['audio']['path'])
+    segment, path = os.path.split(get_audio_path(batch['audio']))
     segments.insert(0, path)
     while segment not in ('', os.path.sep):
         segment, path = os.path.split(segment)
@@ -207,7 +220,7 @@ def build_map_dataset_to_nemo_func(cfg: HFDatasetConversionConfig, basedir):
     def map_dataset_to_nemo(batch):
         # Write audio file to correct path
         if cfg.streaming:
-            batch['audio_filepath'] = batch['audio']['path'].split("::")[0].replace("zip://", "")
+            batch['audio_filepath'] = get_audio_path(batch['audio']).split("::")[0].replace("zip://", "")
         else:
             segments = infer_dataset_segments(batch)
             audio_filepath = os.path.join(*segments)
@@ -285,8 +298,9 @@ def convert_streaming_dataset_to_nemo(
             tqdm.tqdm(ds_iter, desc=f'Processing {cfg.path} (split: {cfg.split}):', unit=' samples')
         ):
 
-            audio_filepath = sample['audio']['path'].split("::")[0].replace("zip://", "")
-            audio_filepath = os.path.abspath(os.path.join(basedir, audio_filepath))
+            audio_filepath = get_audio_path(sample['audio']).split("::")[0].replace("zip://", "")
+            # A local dataset has absolute paths. Keep the output below basedir, away from the source files.
+            audio_filepath = os.path.abspath(os.path.join(basedir, audio_filepath.lstrip(os.path.sep)))
             audio_filepath = prepare_audio_filepath(audio_filepath)
 
             soundfile.write(audio_filepath, sample['audio']['array'], samplerate=cfg.sampling_rate, format='wav')
@@ -294,7 +308,7 @@ def convert_streaming_dataset_to_nemo(
             manifest_line = {
                 'audio_filepath': audio_filepath,
                 'text': sample['text'],
-                'duration': librosa.get_duration(sample['audio']['array'], sr=cfg.sampling_rate),
+                'duration': librosa.get_duration(y=sample['audio']['array'], sr=cfg.sampling_rate),
             }
 
             # remove large components from sample
@@ -305,7 +319,7 @@ def convert_streaming_dataset_to_nemo(
 
             manifest_line.update(sample)
 
-            manifest_f.write(f"{json.dumps(sample, ensure_ascii=cfg.ensure_ascii)}\n")
+            manifest_f.write(f"{json.dumps(manifest_line, ensure_ascii=cfg.ensure_ascii)}\n")
 
 
 def process_dataset(dataset: IterableDataset, cfg: HFDatasetConversionConfig):
@@ -317,7 +331,8 @@ def process_dataset(dataset: IterableDataset, cfg: HFDatasetConversionConfig):
         dataset: HF Dataset.
         cfg: HFDatasetConvertionConfig
     """
-    dataset = dataset.cast_column("audio", Audio(cfg.sampling_rate, mono=True))
+    # Multi-channel audio is averaged to mono when it is decoded.
+    dataset = dataset.cast_column("audio", Audio(cfg.sampling_rate))
 
     # for Common Voice, "sentence" is used instead of "text" to store the transcript.
     if 'sentence' in dataset.features:

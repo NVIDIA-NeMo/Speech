@@ -63,7 +63,7 @@ def get_embeddings(speaker_model, manifest_file, batch_size=1, embedding_dir='./
             line = line.strip()
             dic = json.loads(line)
             uniq_name = '@'.join(dic['audio_filepath'].split('/')[-3:])
-            out_embeddings[uniq_name] = all_embs[i]
+            out_embeddings[uniq_name] = torch.from_numpy(all_embs[i])
 
     embedding_dir = os.path.join(embedding_dir, 'embeddings')
     if not os.path.exists(embedding_dir):

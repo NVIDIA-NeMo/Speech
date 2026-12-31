@@ -298,10 +298,6 @@ class BaseInferenceRunner(abc.ABC):
             context_duration_min = self.model.cfg.get('context_duration_min', 5.0)
         if context_duration_max is None:
             context_duration_max = self.model.cfg.get('context_duration_max', 5.0)
-        # For multi-encoder models, use fixed 5s context for fair evaluation
-        if context_duration_min < 5.0 and context_duration_max > 5.0:
-            context_duration_min = 5.0
-            context_duration_max = 5.0
         return context_duration_min, context_duration_max
 
     @staticmethod
@@ -385,6 +381,9 @@ class MagpieInferenceRunner(BaseInferenceRunner):
         to automatically handle both short and long texts:
         - Short text (below threshold): processed as single chunk
         - Long text (above threshold): split into sentence chunks
+
+        Audio context duration is sampled within the configured bounds, capped by the available audio.
+        Clips shorter than the minimum are repeated to reach it. Equal bounds fix the duration.
 
         Args:
             dataset_meta: Dataset metadata dictionary with 'manifest_path' and 'audio_dir'.
@@ -957,6 +956,7 @@ class EasyMagpieInferenceRunner(BaseInferenceRunner):
             phoneme_text_eop_marker=self.model.phoneme_text_eop_marker,
             add_language_to_context_text=self.model.add_language_to_context_text,
             default_tokenizer_name=self.config.default_tokenizer_name,
+            randomize_context=False,
         )
         dataset.text_tokenizer = self.model.tokenizer
 

@@ -381,6 +381,8 @@ class MagpieTTSDataset(StatefulRandomMixin, TextToSpeechDataset):
         pad_context_text_to_max_duration: Whether to pad context text to max context audio frames.
         context_duration_min: Minimum duration of context audio in seconds.
         context_duration_max: Maximum duration of context audio in seconds.
+        randomize_context: Sample context duration and offset when enabled. When disabled, take the longest
+            permitted slice from the start of the context, including speaker-verification audio. Defaults to True.
         text_context_remapping: Dict defining mapping of multiple text contexts to a single text context.
         text_context_remapping_prob: Probability of remapping the original text context to a remapped text context.
     """
@@ -417,6 +419,7 @@ class MagpieTTSDataset(StatefulRandomMixin, TextToSpeechDataset):
         add_language_to_context_text: bool = False,
         default_tokenizer_name: str = "english_phoneme",
         load_normalized_text_percent: float = 1.0,
+        randomize_context: bool = True,
     ):
         super().__init__(
             dataset_meta=dataset_meta,
@@ -458,6 +461,7 @@ class MagpieTTSDataset(StatefulRandomMixin, TextToSpeechDataset):
         self.phoneme_text_eop_marker = phoneme_text_eop_marker
         self.add_language_to_context_text = add_language_to_context_text
         self.default_tokenizer_name = default_tokenizer_name
+        self.randomize_context = randomize_context
 
     def get_num_audio_samples_to_slice(self, duration, sample_rate):
         num_codec_frames = int(duration * sample_rate / self.codec_model_samples_per_frame)
@@ -474,6 +478,8 @@ class MagpieTTSDataset(StatefulRandomMixin, TextToSpeechDataset):
         def _sample_context_duration_with_available_limit(available_duration_sec: float) -> float:
             effective_duration_max = min(self.context_duration_max, available_duration_sec)
             effective_duration_max = max(self.context_duration_min, effective_duration_max)
+            if not self.randomize_context:
+                return effective_duration_max
             return self.rng.uniform(self.context_duration_min, effective_duration_max)
 
         if data.tokenizer_names is not None:
@@ -579,7 +585,10 @@ class MagpieTTSDataset(StatefulRandomMixin, TextToSpeechDataset):
                 _context_duration_to_slice * self.sample_rate / self.codec_model_samples_per_frame
             )
             if _num_frames_to_slice < context_audio_codes.shape[1]:
-                start_idx = self.rng.randint(0, context_audio_codes.shape[1] - _num_frames_to_slice)
+                if self.randomize_context:
+                    start_idx = self.rng.randint(0, context_audio_codes.shape[1] - _num_frames_to_slice)
+                else:
+                    start_idx = 0
                 context_audio_codes = context_audio_codes[:, start_idx : start_idx + _num_frames_to_slice]
             else:
                 # Repeaet the audio if it is shorter than the desired duration
@@ -605,7 +614,10 @@ class MagpieTTSDataset(StatefulRandomMixin, TextToSpeechDataset):
             _context_duration_to_slice = _sample_context_duration_with_available_limit(_available_context_duration)
             _num_samples_to_slice = self.get_num_audio_samples_to_slice(_context_duration_to_slice, self.sample_rate)
             if _num_samples_to_slice < len(context_audio_array):
-                start_idx = self.rng.randint(0, len(context_audio_array) - _num_samples_to_slice)
+                if self.randomize_context:
+                    start_idx = self.rng.randint(0, len(context_audio_array) - _num_samples_to_slice)
+                else:
+                    start_idx = 0
                 context_audio_array = context_audio_array[start_idx : start_idx + _num_samples_to_slice]
             else:
                 # Repeaet the audio if it is shorter than the desired duration
@@ -655,7 +667,10 @@ class MagpieTTSDataset(StatefulRandomMixin, TextToSpeechDataset):
             _context_duration_to_slice = _sample_context_duration_with_available_limit(_available_context_duration)
             _num_samples_to_slice = int(_context_duration_to_slice * 16000)
             if _num_samples_to_slice < len(audio_array_16khz):
-                start_idx = self.rng.randint(0, len(audio_array_16khz) - _num_samples_to_slice)
+                if self.randomize_context:
+                    start_idx = self.rng.randint(0, len(audio_array_16khz) - _num_samples_to_slice)
+                else:
+                    start_idx = 0
                 audio_array_16khz = audio_array_16khz[start_idx : start_idx + _num_samples_to_slice]
             audio_16khz = torch.tensor(audio_array_16khz, dtype=torch.float32)
             audio_len_16khz = audio_16khz.shape[0]

@@ -21,12 +21,14 @@ reports throughput, time-to-first-audio (TTFA), and streaming playback metrics.
 Usage:
     python benchmark_server.py --text-file vctk_subset.txt -n 100 -c 8
     python benchmark_server.py --text-file lines.txt -n 50 -c 1 4 8 --url http://localhost:8091
+    python benchmark_server.py --text-file lines.txt -n 100 -c 1 --use-cfg --cfg-scale 3.0 --sample-rate 32000
 """
 from __future__ import annotations
 
 import argparse
 import base64
 import io
+import math
 import random
 import time
 import wave
@@ -71,6 +73,8 @@ def _do_request(task: dict) -> RequestResult:
         "stream_format": "audio",
         "max_new_tokens": task["max_new_tokens"],
     }
+    if task.get("extra_params"):
+        payload["extra_params"] = task["extra_params"]
     if task.get("ref_audio") is not None:
         payload["ref_audio"] = task["ref_audio"]
     else:
@@ -152,6 +156,7 @@ def _make_tasks(
     output_dir,
     reference_audio=None,
     randomize_reference_audio=False,
+    extra_params=None,
 ) -> list[dict]:
     selected_items = random.sample(items, n) if n <= len(items) else random.choices(items, k=n)
     tasks = []
@@ -166,6 +171,7 @@ def _make_tasks(
                 "sample_rate": sample_rate,
                 "timeout": timeout,
                 "output_dir": output_dir,
+                "extra_params": extra_params,
                 "ref_audio": (
                     _reference_audio_data_url(reference_audio, randomize_reference_audio)
                     if reference_audio is not None
@@ -378,7 +384,7 @@ def _print_summary(s: dict) -> None:
     )
 
 
-def main() -> None:
+def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Benchmark the EasyMagpieTTS HTTP server")
     parser.add_argument("--text-file", required=True, help="Path to file with '<uttid>\\t<text>' per line")
     parser.add_argument("-n", "--num-requests", type=int, required=True, help="Requests per concurrency level")
@@ -397,9 +403,19 @@ def main() -> None:
     parser.add_argument("--timeout", type=float, default=300, help="Per-request timeout, s (default: 300)")
     parser.add_argument("--no-warmup", action="store_true", help="Skip warmup phase (concurrency requests)")
     parser.add_argument("--output-dir", default=None, help="If set, write each waveform to <output-dir>/<uttid>.wav")
+    _add_acoustic_arguments(parser)
     args = parser.parse_args()
     if args.randomize_reference_audio and args.reference_audio is None:
         parser.error("--randomize-reference-audio requires --reference-audio")
+    _validate_acoustic_arguments(parser, args)
+    if args.use_cfg and args.reference_audio is not None:
+        parser.error("CFG requires a registered --speaker-id; raw reference audio is unsupported")
+    return args
+
+
+def main() -> None:
+    args = parse_args()
+    extra_params = _acoustic_params(args)
 
     items = _load_items(args.text_file)
     if not items:
@@ -414,6 +430,8 @@ def main() -> None:
     print(
         f"Loaded {len(items)} utterances; {args.num_requests} req/level; concurrency {args.concurrency}; url {args.url}"
     )
+    if extra_params:
+        print(f"Acoustic settings: {extra_params}")
 
     summaries = []
     for concurrency in args.concurrency:
@@ -429,6 +447,7 @@ def main() -> None:
                 None,
                 reference_audio=args.reference_audio,
                 randomize_reference_audio=args.randomize_reference_audio,
+                extra_params=extra_params,
             )
             _run_level(warmup, concurrency, None)
 
@@ -443,6 +462,7 @@ def main() -> None:
             output_dir,
             reference_audio=args.reference_audio,
             randomize_reference_audio=args.randomize_reference_audio,
+            extra_params=extra_params,
         )
         results, wall = _run_level(tasks, concurrency, output_dir)
         summary = _summarize(results, wall, concurrency)
@@ -452,6 +472,35 @@ def main() -> None:
     print("\n=== Summary ===")
     for s in summaries:
         _print_summary(s)
+
+
+def _add_acoustic_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add the acoustic options; an option that is not given is not sent, so the server default applies."""
+    parser.add_argument(
+        "--use-cfg",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Classifier-free guidance; needs a CFG deploy profile",
+    )
+    parser.add_argument("--cfg-scale", type=float, default=None, help="Guidance scale")
+    parser.add_argument("--temperature", type=float, default=None, help="Acoustic temperature; <= 0 is greedy")
+    parser.add_argument("--top-k", type=int, default=None, help="Acoustic top-k")
+
+
+def _validate_acoustic_arguments(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    for name in ("cfg_scale", "temperature"):
+        value = getattr(args, name)
+        if value is not None and not math.isfinite(value):
+            parser.error(f"--{name.replace('_', '-')} must be finite")
+    if args.top_k is not None and args.top_k < 1:
+        parser.error("--top-k must be positive")
+
+
+def _acoustic_params(args: argparse.Namespace) -> dict | None:
+    """Return the acoustic settings given on the command line as ``extra_params``, or None when none was given."""
+    names = ("use_cfg", "cfg_scale", "temperature", "top_k")
+    params = {name: getattr(args, name) for name in names if getattr(args, name) is not None}
+    return params or None
 
 
 if __name__ == "__main__":

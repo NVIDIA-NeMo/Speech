@@ -13,7 +13,8 @@ The serving pipeline has two stages.
 Model definition and pipeline registration live in
 [`easymagpie_vllm_omni/`](easymagpie_vllm_omni/) and
 [`vllm_plugin_easymagpie_omni/`](vllm_plugin_easymagpie_omni/).
-Deployment knobs are in [`deploy/easymagpie.yaml`](deploy/easymagpie.yaml).
+Deployment knobs are in [`deploy/easymagpie.yaml`](deploy/easymagpie.yaml);
+[`deploy/easymagpie_cfg_async.yaml`](deploy/easymagpie_cfg_async.yaml) adds classifier-free guidance.
 
 ### Convert a checkpoint
 
@@ -73,6 +74,32 @@ better kernels; for an explicit sweep, run `python scripts/tune_mamba_ssu.py --m
 
 See the [`offline_demo.ipynb`](notebooks/offline_demo.ipynb) tutorial to check how
 `AsyncOmni` is initialized and used.
+
+### Classifier-free guidance (CFG)
+
+[`deploy/easymagpie_cfg_async.yaml`](deploy/easymagpie_cfg_async.yaml) serves guided and
+conditional-only requests from one server. Start the server with this profile:
+
+```bash
+EASYMAGPIE_DEPLOY_CONFIG=deploy/easymagpie_cfg_async.yaml bash ./scripts/run_server.sh ./converted_model 8091
+```
+
+A request opts in with `use_cfg` in `extra_params`; without it, synthesis is conditional-only.
+The WebSocket endpoint takes the same `extra_params` in `session.config`.
+
+```bash
+curl -X POST http://localhost:8091/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"input":"This is a guided TTS request.","voice":"eng","response_format":"wav",
+       "extra_params":{"use_cfg":true}}' \
+  --output out_cfg.wav
+```
+
+Guided requests need a known `voice`; request-time reference audio is not supported with CFG.
+A model converted before CFG support must be converted again.
+
+See the [CFG guide](docs/cfg.md) for deployment profiles, request settings, incremental text,
+CUDA graphs, and mixed guided/conditional scheduling.
 
 ### Request-time reference and user audio
 

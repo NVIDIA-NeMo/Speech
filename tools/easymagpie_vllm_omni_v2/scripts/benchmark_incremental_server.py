@@ -28,6 +28,8 @@ Examples:
     python scripts/benchmark_incremental_server.py \
         --model ./converted_model --text-file vctk_subset.txt -n 50 \
         --tokens-per-chunk 5 --send-delay-ms 20
+    python scripts/benchmark_incremental_server.py \
+        --model ./converted_model --text-file vctk_subset.txt -n 100 -c 1 --use-cfg --cfg-scale 3.0
 """
 from __future__ import annotations
 
@@ -87,17 +89,16 @@ async def _do_request_async(task: dict) -> IncrementalRequestResult:
                 max_size=64 * 1024 * 1024,
                 close_timeout=5,
             ) as websocket:
-                await websocket.send(
-                    json.dumps(
-                        {
-                            "type": "session.config",
-                            "voice": task["speaker_id"] or "eng",
-                            "stream_audio": True,
-                            "response_format": "pcm",
-                            "max_new_tokens": task["max_new_tokens"],
-                        }
-                    )
-                )
+                config = {
+                    "type": "session.config",
+                    "voice": task["speaker_id"] or "eng",
+                    "stream_audio": True,
+                    "response_format": "pcm",
+                    "max_new_tokens": task["max_new_tokens"],
+                }
+                if task.get("extra_params"):
+                    config["extra_params"] = task["extra_params"]
+                await websocket.send(json.dumps(config))
 
                 async def send_tokens() -> None:
                     nonlocal input_send_s
@@ -198,6 +199,7 @@ def _make_tasks(
     output_dir: str | None,
     tokens_per_chunk: int,
     send_delay_s: float,
+    extra_params: dict | None = None,
 ) -> list[dict]:
     selected_items = random.sample(items, n) if n <= len(items) else random.choices(items, k=n)
     tasks = []
@@ -214,6 +216,7 @@ def _make_tasks(
                 "output_dir": output_dir,
                 "tokens_per_chunk": tokens_per_chunk,
                 "send_delay_s": send_delay_s,
+                "extra_params": extra_params,
             }
         )
     return tasks
@@ -316,7 +319,10 @@ def parse_args():
     parser.add_argument("--timeout", type=float, default=300.0, help="Per-request timeout in seconds")
     parser.add_argument("--no-warmup", action="store_true", help="Skip one warmup request per worker")
     parser.add_argument("--output-dir", default=None, help="If set, save each generated waveform")
-    return parser.parse_args()
+    base._add_acoustic_arguments(parser)
+    args = parser.parse_args()
+    base._validate_acoustic_arguments(parser, args)
+    return args
 
 
 def main() -> None:
@@ -346,6 +352,9 @@ def main() -> None:
         f"concurrency {args.concurrency}; tokens/chunk {args.tokens_per_chunk}; "
         f"send delay {args.send_delay_ms:.1f}ms; url {args.url}"
     )
+    extra_params = base._acoustic_params(args)
+    if extra_params:
+        print(f"Acoustic settings: {extra_params}")
     summaries = []
     for tokens_per_chunk in args.tokens_per_chunk:
         for concurrency in args.concurrency:
@@ -358,6 +367,7 @@ def main() -> None:
                 "output_dir": output_dir,
                 "tokens_per_chunk": tokens_per_chunk,
                 "send_delay_s": args.send_delay_ms / 1000.0,
+                "extra_params": extra_params,
             }
             if not args.no_warmup:
                 warmup_tasks = _make_tasks(items, concurrency, **{**common, "output_dir": None})

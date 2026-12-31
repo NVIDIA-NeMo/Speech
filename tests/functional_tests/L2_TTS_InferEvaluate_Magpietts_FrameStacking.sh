@@ -14,7 +14,6 @@
 # limitations under the License.
 
 # Tests a 4x-stacked model with local transformer inference.
-# TODO: Revisit the temporary 8% CER limit with Roy Fejgin after investigating the CI baseline.
 
 # Slice 16 real multi-word utterances (rows 32..47) for fast CI evaluation under 2 minutes while keeping
 # full CER/SSIM quality targets intact; --disable_alternate_sv skips titanet_small only.

@@ -17,6 +17,7 @@ HF_HUB_OFFLINE=1 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 coverage run -a --data-file=
     name="MagpieTTS-FrameStacking-OnlineCFGDistillation" \
     +mode="online_cfg_distillation_train" \
     +model.teacher_model_path="/home/TestData/tts/2602_FrameStacking4x/frame-stacking-4x-english-nanocodec.ckpt" \
+    +model.max_decoder_steps=20 \
     model.codecmodel_path="/home/TestData/tts/21fps_causal_codecmodel.nemo" \
     +model.frame_stacking_factor=4 \
     +model.distill_local_transformer=true \

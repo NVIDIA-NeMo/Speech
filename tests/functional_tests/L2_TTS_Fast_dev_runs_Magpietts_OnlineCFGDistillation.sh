@@ -17,6 +17,7 @@ HF_HUB_OFFLINE=1 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 coverage run -a --data-file=
     name="MagpieTTS-OnlineCFGDistillation" \
     +mode="online_cfg_distillation_train" \
     +model.teacher_model_path="/home/TestData/tts/2602_MagpieTTS/feb26_Magpie-TTS-ML-V1--val_cer_gt\=0.3258-step\=1000.nemo" \
+    +model.max_decoder_steps=20 \
     model.codecmodel_path="/home/TestData/tts/21fps_causal_codecmodel.nemo" \
     model.prior_scaling_factor=null \
     model.local_transformer_type="autoregressive" \

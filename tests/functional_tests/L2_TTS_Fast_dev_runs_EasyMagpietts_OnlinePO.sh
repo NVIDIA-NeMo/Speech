@@ -31,7 +31,6 @@ HF_HUB_OFFLINE=1 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 coverage run -a --data-file=
     model.disable_lm_text_head=true \
     +model.use_meta_init_for_decoder=true \
     +model.disable_cas_for_context_text=true \
-    +model.inference_use_cfg_in_val=false \
     model.codecmodel_path="/home/TestData/tts/25fps_spectral_codec_with_bandwidth_extension.nemo" \
     +model.vector_quantizer._target_="nemo.collections.tts.modules.audio_codec_modules.GroupFiniteScalarQuantizer" \
     +model.vector_quantizer.num_groups=8 \
@@ -43,7 +42,7 @@ HF_HUB_OFFLINE=1 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 coverage run -a --data-file=
     +model.loss_type=grpo \
     +model.scale_rewards=true \
     +model.grpo_beta=0.0 \
-    ++model.normalize_whisper_transcript=false \
+    ++model.normalize_whisper_transcript=true \
     ++model.reward_asr_model=whisper \
     ++model.speaker_verification_model_name=titanet_large \
     ++model.use_pesq=false \

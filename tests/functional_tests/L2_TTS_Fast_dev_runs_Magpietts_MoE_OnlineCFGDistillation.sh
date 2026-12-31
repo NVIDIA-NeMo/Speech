@@ -17,6 +17,7 @@ HF_HUB_OFFLINE=1 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 coverage run -a --data-file=
     name="MagpieTTS-MoE-OnlineCFGDistillation" \
     +mode="online_cfg_distillation_train" \
     +model.teacher_model_path="/home/TestData/tts/2602_MoE/moe16_sinkhorn_top1_valLoss5.0469_step2625132_epoch524.nemo" \
+    +model.max_decoder_steps=24 \
     model.codecmodel_path="/home/TestData/tts/21fps_causal_codecmodel.nemo" \
     +model.use_moe=true \
     +model.decoder.use_moe=true \

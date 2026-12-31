@@ -180,6 +180,9 @@ def clean_abbreviations(string, version=None):
         abbbreviations = ABBREVIATIONS_TTS_FASTPITCH
     elif version == "expanded":
         abbbreviations.extend = ABBREVIATIONS_EXPANDED
+    # Every abbreviation pattern ends with a period.
+    if "." not in string:
+        return string
     for regex, replacement in abbbreviations:
         string = re.sub(regex, replacement, string)
     return string

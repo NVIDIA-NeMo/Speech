@@ -65,7 +65,6 @@ from dataclasses import dataclass, field, is_dataclass
 from pathlib import Path
 from typing import List, Optional
 
-import msgpack
 import numpy as np
 import torch
 from kaldialign import edit_distance
@@ -182,9 +181,8 @@ def decoding_step(
                 probs_lens,
                 return_hypotheses=True,
             )
-            best_hyp_batch = [dec_hyp[0] for dec_hyp in beams_batch]
         if cfg.decoding_strategy == "greedy_batch":
-            beams_batch = [[x] for x in best_hyp_batch]
+            beams_batch = [[hyp] for hyp in beams_batch]
 
         for beams_idx, beams in enumerate(beams_batch):
             target = target_transcripts[sample_idx + beams_idx]
@@ -290,8 +288,7 @@ def main(cfg: EvalBeamSearchNGramConfig):
     if cfg.probs_cache_file and os.path.exists(cfg.probs_cache_file):
         logging.info(f"Found a cached file of probabilities at '{cfg.probs_cache_file}'.")
         logging.info(f"Loading the cached file of probabilities from '{cfg.probs_cache_file}' ...")
-        with open(cfg.probs_cache_file, 'rb') as probs_file:
-            all_probs = msgpack.load(probs_file)
+        all_probs = torch.load(cfg.probs_cache_file, map_location='cpu')
 
         if len(all_probs) != len(audio_file_paths):
             raise ValueError(
@@ -332,8 +329,7 @@ def main(cfg: EvalBeamSearchNGramConfig):
 
         if cfg.probs_cache_file:
             logging.info(f"Writing cached files of probabilities at '{cfg.probs_cache_file}'...")
-            with open(cfg.probs_cache_file, 'wb') as f_dump:
-                msgpack.dump(all_probs, f_dump)
+            torch.save(all_probs, cfg.probs_cache_file)
 
     if cfg.decoding_strategy == "greedy_batch":
         asr_model = asr_model.to('cpu')

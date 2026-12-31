@@ -61,7 +61,6 @@ from dataclasses import dataclass, field, is_dataclass
 from pathlib import Path
 from typing import List, Optional
 
-import msgpack
 import numpy as np
 import torch
 from kaldialign import edit_distance
@@ -193,7 +192,7 @@ def beam_search_eval(
                     device=packed_batch.device, dtype=packed_batch.dtype
                 )
 
-            _, beams_batch = decoding.ctc_decoder_predictions_tensor(
+            beams_batch = decoding.ctc_decoder_predictions_tensor(
                 packed_batch,
                 decoder_lengths=probs_lens,
                 return_hypotheses=True,
@@ -291,8 +290,7 @@ def main(cfg: EvalWFSTNGramConfig):
     if cfg.probs_cache_file and os.path.exists(cfg.probs_cache_file):
         logging.info(f"Found a cached file of probabilities at '{cfg.probs_cache_file}'.")
         logging.info(f"Loading the cached file of probabilities from '{cfg.probs_cache_file}' ...")
-        with open(cfg.probs_cache_file, 'rb') as probs_file:
-            all_probs = msgpack.load(probs_file)
+        all_probs = torch.load(cfg.probs_cache_file, map_location='cpu')
 
         if len(all_probs) != len(audio_file_paths):
             raise ValueError(
@@ -314,8 +312,7 @@ def main(cfg: EvalWFSTNGramConfig):
         if cfg.probs_cache_file:
             os.makedirs(os.path.split(cfg.probs_cache_file)[0], exist_ok=True)
             logging.info(f"Writing cached files of probabilities at '{cfg.probs_cache_file}'...")
-            with open(cfg.probs_cache_file, 'wb') as f_dump:
-                msgpack.dump(all_probs, f_dump)
+            torch.save(all_probs, cfg.probs_cache_file)
 
     wer_dist_greedy = 0
     cer_dist_greedy = 0
@@ -326,9 +323,9 @@ def main(cfg: EvalWFSTNGramConfig):
         preds_tensor = preds.to(device='cpu').unsqueeze(0)
         preds_lens = torch.tensor([preds_tensor.shape[1]], device='cpu')
         if isinstance(asr_model, EncDecHybridRNNTCTCModel):
-            pred_text = asr_model.ctc_decoding.ctc_decoder_predictions_tensor(preds_tensor, preds_lens)[0]
+            pred_text = asr_model.ctc_decoding.ctc_decoder_predictions_tensor(preds_tensor, preds_lens)[0].text
         else:
-            pred_text = asr_model.decoding.ctc_decoder_predictions_tensor(preds_tensor, preds_lens)[0]
+            pred_text = asr_model.decoding.ctc_decoder_predictions_tensor(preds_tensor, preds_lens)[0].text
 
         if cfg.text_processing.do_lowercase:
             pred_text = punctuation_capitalization.do_lowercase([pred_text])[0]

@@ -38,7 +38,7 @@ python eval_beamsearch_ngram_ctc.py nemo_model_file=<path to the .nemo file of t
            beam_alpha=[<list of the beam alphas, separated with commas>] \
            beam_beta=[<list of the beam betas, separated with commas>] \
            preds_output_folder=<optional folder to store the predictions> \
-           probs_cache_file=null \
+           hyps_cache_file=null \
            decoding_mode=beamsearch_ngram
            ...
 
@@ -94,7 +94,7 @@ class EvalBeamSearchNGramConfig:
     input_manifest: str = MISSING  # The manifest file of the evaluation set
     kenlm_model_file: Optional[str] = None  # The path of the KenLM binary model file
     preds_output_folder: Optional[str] = None  # The optional folder where the predictions are stored
-    hyps_cache_file: Optional[str] = None  # The cache file for storing the logprobs of the model
+    hyps_cache_file: Optional[str] = None  # The cache file for storing the greedy transcripts of the model
 
     # Parameters for inference
     batch_size: int = 16  # The batch size
@@ -281,9 +281,9 @@ def main(cfg: EvalBeamSearchNGramConfig):
         logging.info(f"Found a cached file of hypotheses at '{cfg.hyps_cache_file}'.")
         logging.info(f"Loading the cached file of hypotheses from '{cfg.hyps_cache_file}' ...")
         with open(cfg.hyps_cache_file, 'rb') as probs_file:
-            all_hyps = msgpack.load(probs_file)
+            greedy_texts = msgpack.load(probs_file)
 
-        if len(all_hyps) != len(audio_file_paths):
+        if len(greedy_texts) != len(audio_file_paths):
             raise ValueError(
                 f"The number of samples in the hypotheses file '{cfg.hyps_cache_file}' does not "
                 f"match the manifest file. You may need to delete the hypotheses cached file."
@@ -295,19 +295,20 @@ def main(cfg: EvalBeamSearchNGramConfig):
                 if isinstance(asr_model, EncDecHybridRNNTCTCModel):
                     asr_model.cur_decoder = 'ctc'
                 all_hyps = asr_model.transcribe(audio_file_paths, batch_size=cfg.batch_size)
+        greedy_texts = [hyp.text for hyp in all_hyps]
 
         if cfg.hyps_cache_file:
             os.makedirs(os.path.split(cfg.hyps_cache_file)[0], exist_ok=True)
             logging.info(f"Writing cached files of hypotheses at '{cfg.hyps_cache_file}'...")
             with open(cfg.hyps_cache_file, 'wb') as f_dump:
-                msgpack.dump(all_hyps, f_dump)
+                msgpack.dump(greedy_texts, f_dump)
 
     wer_dist_greedy = 0
     cer_dist_greedy = 0
     words_count = 0
     chars_count = 0
-    for batch_idx, hyp in enumerate(all_hyps):
-        pred_text = apply_text_processing(punctuation_capitalization, cfg, hyp.text)
+    for batch_idx, greedy_text in enumerate(greedy_texts):
+        pred_text = apply_text_processing(punctuation_capitalization, cfg, greedy_text)
 
         pred_split_w = pred_text.split()
         target_split_w = target_transcripts[batch_idx].split()

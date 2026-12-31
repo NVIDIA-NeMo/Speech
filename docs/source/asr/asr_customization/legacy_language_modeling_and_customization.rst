@@ -46,7 +46,7 @@ You can evaluate an ASR model using the following:
            beam_alpha=[<list of the beam alphas, separated with commas>] \
            beam_beta=[<list of the beam betas, separated with commas>] \
            preds_output_folder=<optional folder to store the predictions> \
-           probs_cache_file=null \
+           hyps_cache_file=null \
            decoding_mode=beamsearch_ngram \
            decoding_strategy="<Beam library such as beam, pyctcdecode or flashlight>"
 
@@ -61,7 +61,7 @@ In ``beamsearch`` mode, the evaluation is performed using beam search decoding w
 
 The script initially loads the ASR model and predicts the outputs of the model's encoder as log probabilities. This part is computed in batches on a device specified by --device, which can be either a CPU (`--device=cpu`) or a single GPU (`--device=cuda:0`).
 The batch size for this part is specified by ``--acoustic_batch_size``. Using the largest feasible batch size can speed up the calculation of log probabilities. Additionally, you can use `--use_amp` to accelerate the calculation and allow for larger --acoustic_batch_size values.
-Currently, multi-GPU support is not available for calculating log probabilities. However, using ``--probs_cache_file`` can help. This option stores the log probabilities produced by the model's encoder in a pickle file, allowing you to skip the first step in future runs.
+Currently, multi-GPU support is not available for calculating log probabilities. To skip greedy decoding in future runs, set ``hyps_cache_file`` to a file that stores the greedy transcripts.
 
 The following is the list of the important arguments for the evaluation script:
 
@@ -76,7 +76,7 @@ The following is the list of the important arguments for the evaluation script:
 +--------------------------------------+----------+------------------+-------------------------------------------------------------------------+
 | preds_output_folder                  | str      | None             | The path to an optional folder to store the predictions.                |
 +--------------------------------------+----------+------------------+-------------------------------------------------------------------------+
-| probs_cache_file                     | str      | None             | The cache file for storing the outputs of the model.                    |
+| hyps_cache_file                      | str      | None             | The cache file for storing the greedy transcripts of the model.         |
 +--------------------------------------+----------+------------------+-------------------------------------------------------------------------+
 | acoustic_batch_size                  | int      | 16               | The batch size to calculate log probabilities.                          |
 +--------------------------------------+----------+------------------+-------------------------------------------------------------------------+

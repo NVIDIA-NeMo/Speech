@@ -373,8 +373,6 @@ def generate_overlap_vad_seq_per_tensor(
     prediction with overlapping input window/segments. See description in generate_overlap_vad_seq.
     Use this for single instance pipeline.
     """
-    # This function will be refactor for vectorization but this is okay for now
-
     overlap = per_args['overlap']
     window_length_in_sec = per_args['window_length_in_sec']
     shift_length_in_sec = per_args['shift_length_in_sec']
@@ -396,44 +394,14 @@ def generate_overlap_vad_seq_per_tensor(
         )
 
     target_len = int(len(frame) * shift)
-
-    if smoothing_method == 'mean':
-        preds = torch.zeros(target_len)
-        pred_count = torch.zeros(target_len)
-
-        for i, og_pred in enumerate(frame):
-            if i % jump_on_frame != 0:
-                continue
-            start = i * shift
-            end = start + seg
-            preds[start:end] = preds[start:end] + og_pred
-            pred_count[start:end] = pred_count[start:end] + 1
-
-        preds = preds / pred_count
-        last_non_zero_pred = preds[pred_count != 0][-1]
-        preds[pred_count == 0] = last_non_zero_pred
-
-    elif smoothing_method == 'median':
-        preds = [torch.empty(0) for _ in range(target_len)]
-        for i, og_pred in enumerate(frame):
-            if i % jump_on_frame != 0:
-                continue
-
-            start = i * shift
-            end = start + seg
-            for j in range(start, end):
-                if j <= target_len - 1:
-                    preds[j] = torch.cat((preds[j], og_pred.unsqueeze(0)), 0)
-
-        preds = torch.stack([torch.nanquantile(per_frame_preds, q=0.5) for per_frame_preds in preds])
-        nan_idx = torch.isnan(preds)
-        last_non_nan_pred = preds[~nan_idx][-1]
-        preds[nan_idx] = last_non_nan_pred
-
-    else:
+    if smoothing_method not in ('mean', 'median'):
         raise ValueError("smoothing_method should be either mean or median")
 
-    return preds
+    selected = frame[::jump_on_frame]
+    step = jump_on_frame * shift
+    if smoothing_method == 'mean':
+        return _overlap_mean_preds(selected, target_len, step, seg)
+    return _overlap_median_preds(selected, target_len, step, seg)
 
 
 def generate_overlap_vad_seq_per_file(frame_filepath: str, per_args: dict) -> str:
@@ -513,6 +481,8 @@ def percentile(data: torch.Tensor, perc: int) -> float:
     if not 0 <= perc <= 100:
         raise ValueError(f"Percentile must be between 0 and 100, got {perc}.")
     idx = max(0, int(math.ceil((size * perc) / 100)) - 1)
+    if isinstance(data, torch.Tensor) and data.ndim == 1:
+        return float(torch.kthvalue(data, idx + 1).values.item())
     return float(sorted(data)[idx])
 
 
@@ -540,8 +510,12 @@ def cal_vad_onset_offset(
         if sequence is None or len(sequence) == 0:
             raise ValueError(f"Non-empty `sequence` is required when scale='{scale}'.")
         if scale == "relative":
-            mini = min(sequence)
-            maxi = max(sequence)
+            if isinstance(sequence, torch.Tensor) and sequence.ndim == 1:
+                mini = sequence.min()
+                maxi = sequence.max()
+            else:
+                mini = min(sequence)
+                maxi = max(sequence)
         else:
             mini = percentile(sequence, 1)
             maxi = percentile(sequence, 99)
@@ -576,48 +550,9 @@ def binarization(sequence: torch.Tensor, per_args: Dict[str, float]) -> torch.Te
         speech_segments(torch.Tensor): A tensor of speech segment in the form of:
                                       `torch.Tensor([[start1, end1], [start2, end2]])`.
     """
-    frame_length_in_sec = per_args.get('frame_length_in_sec', 0.01)
-
-    onset = per_args.get('onset', 0.5)
-    offset = per_args.get('offset', 0.5)
-    pad_onset = per_args.get('pad_onset', 0.0)
-    pad_offset = per_args.get('pad_offset', 0.0)
-
-    speech = False
-    start = 0.0
-
-    speech_segments = torch.empty(0)
-
-    for i in range(0, len(sequence)):
-        # Current frame is speech
-        if speech:
-            # Switch from speech to non-speech
-            if sequence[i] < offset:
-                if i * frame_length_in_sec + pad_offset > max(0, start - pad_onset):
-                    new_seg = torch.tensor(
-                        [max(0, start - pad_onset), i * frame_length_in_sec + pad_offset]
-                    ).unsqueeze(0)
-                    speech_segments = torch.cat((speech_segments, new_seg), 0)
-
-                start = i * frame_length_in_sec
-                speech = False
-
-        # Current frame is non-speech
-        else:
-            # Switch from non-speech to speech
-            if sequence[i] > onset:
-                start = i * frame_length_in_sec
-                speech = True
-
-    # if it's speech at the end, add final segment
-    if speech:
-        # The last frame is active, so the segment ends where that frame ends, not where it starts.
-        seg_end = len(sequence) * frame_length_in_sec + pad_offset
-        new_seg = torch.tensor([max(0, start - pad_onset), seg_end]).unsqueeze(0)
-        speech_segments = torch.cat((speech_segments, new_seg), 0)
-
-    # Merge the overlapped speech segments due to padding
-    speech_segments = merge_overlap_segment(speech_segments)  # not sorted
+    speech_segments = _binarize_vectorized_segments(sequence, per_args, time_dtype=torch.float64)
+    if speech_segments.numel() == 0:
+        return torch.empty(0, dtype=speech_segments.dtype, device=speech_segments.device)
     return speech_segments
 
 
@@ -629,9 +564,35 @@ def remove_segments(original_segments: torch.Tensor, to_be_removed_segments: tor
               ->
               torch.Tensor([[start1, end1],[start3, end3]])
     """
-    for y in to_be_removed_segments:
-        original_segments = original_segments[original_segments.eq(y).all(dim=1).logical_not()]
-    return original_segments
+    if original_segments.numel() == 0 or to_be_removed_segments.numel() == 0:
+        return original_segments
+    if (
+        original_segments.ndim == 2
+        and to_be_removed_segments.ndim == 2
+        and original_segments.shape[1] == 2
+        and to_be_removed_segments.shape[1] == 2
+        and original_segments.dtype == torch.float32
+        and to_be_removed_segments.dtype == torch.float32
+    ):
+        rm_valid = ~torch.isnan(to_be_removed_segments).any(dim=1)
+        if not rm_valid.any():
+            return original_segments
+        rm_keys = _pack_float32_segment_pairs(to_be_removed_segments[rm_valid])
+        orig_valid = ~torch.isnan(original_segments).any(dim=1)
+        orig_keys = _pack_float32_segment_pairs(original_segments)
+        return original_segments[~orig_valid | ~torch.isin(orig_keys, rm_keys)]
+
+    remaining = original_segments
+    total_rm = to_be_removed_segments.shape[0]
+    start = 0
+    while start < total_rm and remaining.shape[0] > 0:
+        chunk_size = max(1, (1 << 18) // max(remaining.shape[0], 1))
+        rm_chunk = to_be_removed_segments[start : start + chunk_size]
+        matched = (remaining[:, None, :] == rm_chunk[None, :, :]).all(dim=-1).any(dim=1)
+        if matched.any():
+            remaining = remaining[~matched]
+        start += chunk_size
+    return remaining
 
 
 def get_gap_segments(segments: torch.Tensor) -> torch.Tensor:
@@ -671,7 +632,7 @@ def filtering(speech_segments: torch.Tensor, per_args: Dict[str, float]) -> torc
             A tensor of filtered speech segments in the format
             torch.Tensor([[start1, end1], [start2, end2]]).
     """
-    if speech_segments.shape == torch.Size([0]):
+    if speech_segments.numel() == 0:
         return speech_segments
 
     min_duration_on = per_args.get('min_duration_on', 0.0)
@@ -684,29 +645,19 @@ def filtering(speech_segments: torch.Tensor, per_args: Dict[str, float]) -> torc
             speech_segments = filter_short_segments(speech_segments, min_duration_on)
         # Filter out the shorter non-speech segments and return to be as speech segments
         if min_duration_off > 0.0:
-            # Find non-speech segments
             non_speech_segments = get_gap_segments(speech_segments)
-            # Find shorter non-speech segments
-            short_non_speech_segments = remove_segments(
-                non_speech_segments, filter_short_segments(non_speech_segments, min_duration_off)
-            )
-            # Return shorter non-speech segments to be as speech segments
+            short_non_speech_segments = non_speech_segments[
+                ~(non_speech_segments[:, 1] - non_speech_segments[:, 0] >= min_duration_off)
+            ]
             speech_segments = torch.cat((speech_segments, short_non_speech_segments), 0)
-
-            # Merge the overlapped speech segments
             speech_segments = merge_overlap_segment(speech_segments)
     else:
         if min_duration_off > 0.0:
-            # Find non-speech segments
             non_speech_segments = get_gap_segments(speech_segments)
-            # Find shorter non-speech segments
-            short_non_speech_segments = remove_segments(
-                non_speech_segments, filter_short_segments(non_speech_segments, min_duration_off)
-            )
-
+            short_non_speech_segments = non_speech_segments[
+                ~(non_speech_segments[:, 1] - non_speech_segments[:, 0] >= min_duration_off)
+            ]
             speech_segments = torch.cat((speech_segments, short_non_speech_segments), 0)
-
-            # Merge the overlapped speech segments
             speech_segments = merge_overlap_segment(speech_segments)
         if min_duration_on > 0.0:
             speech_segments = filter_short_segments(speech_segments, min_duration_on)
@@ -2040,72 +1991,7 @@ def binarization_vectorized(sequence: torch.Tensor, per_args: Dict[str, float]) 
         speech_segments (torch.Tensor): Tensor with shape (num_segments, 2)
             containing [start, end] in seconds. Empty output has shape (0, 2).
     """
-    frame_length_in_sec = per_args.get('frame_length_in_sec', 0.01)
-    onset = per_args.get('onset', 0.5)
-    offset = per_args.get('offset', 0.5)
-    pad_onset = per_args.get('pad_onset', 0.0)
-    pad_offset = per_args.get('pad_offset', 0.0)
-
-    device = sequence.device
-    empty_segments = torch.empty((0, 2), dtype=torch.float32, device=device)
-
-    if len(sequence) == 0:
-        return empty_segments
-
-    num_frames = sequence.shape[0]
-    positions = torch.arange(1, num_frames + 1, device=device)
-
-    if onset >= offset:
-        force_on = sequence > onset
-        force_off = sequence < offset
-        has_event = force_on | force_off
-        event_positions = torch.where(has_event, positions, torch.zeros_like(positions))
-        last_event_positions = torch.cummax(event_positions, dim=0).values
-
-        event_states = torch.cat([torch.zeros(1, dtype=torch.bool, device=device), force_on])
-        above = event_states[last_event_positions]
-    else:
-        force_on = sequence >= offset
-        force_off = sequence <= onset
-        toggle = (sequence > onset) & (sequence < offset)
-
-        has_reset = force_on | force_off
-        reset_positions = torch.where(has_reset, positions, torch.zeros_like(positions))
-        last_reset_positions = torch.cummax(reset_positions, dim=0).values
-
-        reset_states = torch.cat([torch.zeros(1, dtype=torch.long, device=device), force_on.to(torch.long)])
-        base_state = reset_states[last_reset_positions]
-
-        toggle_prefix = torch.cat(
-            [
-                torch.zeros(1, dtype=torch.long, device=device),
-                torch.cumsum(toggle.to(torch.long), dim=0),
-            ]
-        )
-        toggles_since_reset = toggle_prefix[positions] - toggle_prefix[last_reset_positions]
-        above = torch.logical_xor(base_state.bool(), toggles_since_reset.remainder(2).bool())
-
-    padded = torch.nn.functional.pad(above.float(), (1, 1), value=0.0)
-    diff = padded[1:] - padded[:-1]
-    starts = torch.where(diff > 0.5)[0]
-    ends = torch.where(diff < -0.5)[0]
-
-    if len(starts) == 0:
-        return empty_segments
-
-    start_times = starts.float() * frame_length_in_sec - pad_onset
-    start_times = torch.clamp(start_times, min=0.0)
-    end_times = ends.float() * frame_length_in_sec + pad_offset
-
-    valid = end_times > start_times
-    if not valid.any():
-        return empty_segments
-    speech_segments = torch.stack([start_times[valid], end_times[valid]], dim=1)
-
-    if pad_onset > 0 or pad_offset > 0:
-        speech_segments = merge_overlap_segment(speech_segments)
-
-    return speech_segments
+    return _binarize_vectorized_segments(sequence, per_args, time_dtype=torch.float32)
 
 
 def predlist_to_timestamps(
@@ -2195,6 +2081,141 @@ def predlist_to_timestamps(
 
         total_speaker_timestamps.append(speaker_timestamps)
     return total_speaker_timestamps
+
+
+def _binarize_vectorized_segments(
+    sequence: torch.Tensor, per_args: Dict[str, float], time_dtype: torch.dtype
+) -> torch.Tensor:
+    frame_length_in_sec = per_args.get('frame_length_in_sec', 0.01)
+    onset = per_args.get('onset', 0.5)
+    offset = per_args.get('offset', 0.5)
+    pad_onset = per_args.get('pad_onset', 0.0)
+    pad_offset = per_args.get('pad_offset', 0.0)
+
+    device = sequence.device
+    empty_segments = torch.empty((0, 2), dtype=torch.float32, device=device)
+
+    if len(sequence) == 0:
+        return empty_segments
+
+    num_frames = sequence.shape[0]
+    positions = torch.arange(1, num_frames + 1, device=device)
+
+    if onset >= offset:
+        force_on = sequence > onset
+        force_off = sequence < offset
+        has_event = force_on | force_off
+        event_positions = torch.where(has_event, positions, torch.zeros_like(positions))
+        last_event_positions = torch.cummax(event_positions, dim=0).values
+
+        event_states = torch.cat([torch.zeros(1, dtype=torch.bool, device=device), force_on])
+        above = event_states[last_event_positions]
+    else:
+        force_on = sequence >= offset
+        force_off = sequence <= onset
+        toggle = (sequence > onset) & (sequence < offset)
+
+        has_reset = force_on | force_off
+        reset_positions = torch.where(has_reset, positions, torch.zeros_like(positions))
+        last_reset_positions = torch.cummax(reset_positions, dim=0).values
+
+        reset_states = torch.cat([torch.zeros(1, dtype=torch.long, device=device), force_on.to(torch.long)])
+        base_state = reset_states[last_reset_positions]
+
+        toggle_prefix = torch.cat(
+            [
+                torch.zeros(1, dtype=torch.long, device=device),
+                torch.cumsum(toggle.to(torch.long), dim=0),
+            ]
+        )
+        toggles_since_reset = toggle_prefix[positions] - toggle_prefix[last_reset_positions]
+        above = torch.logical_xor(base_state.bool(), toggles_since_reset.remainder(2).bool())
+
+    padded = torch.nn.functional.pad(above, (1, 1), value=False)
+    starts = torch.where(~padded[:-1] & padded[1:])[0]
+    ends = torch.where(padded[:-1] & ~padded[1:])[0]
+
+    if len(starts) == 0:
+        return empty_segments
+
+    start_times = torch.clamp(starts.to(time_dtype) * frame_length_in_sec - pad_onset, min=0.0)
+    end_times = ends.to(time_dtype) * frame_length_in_sec + pad_offset
+
+    valid = end_times > start_times
+    if not valid.any():
+        return empty_segments
+    speech_segments = torch.stack([start_times[valid], end_times[valid]], dim=1).to(torch.float32)
+
+    if pad_onset > 0 or pad_offset > 0:
+        speech_segments = merge_overlap_segment(speech_segments)
+
+    return speech_segments
+
+
+def _overlap_mean_preds(selected: torch.Tensor, target_len: int, step: int, seg: int) -> torch.Tensor:
+    device = selected.device
+    num_windows = selected.shape[0]
+    j = torch.arange(target_len, device=device)
+    k_hi = torch.clamp(j // step, max=max(num_windows - 1, 0))
+    k_lo = torch.clamp(torch.div(j - seg, step, rounding_mode='floor') + 1, min=0)
+    count = (
+        torch.clamp(k_hi - k_lo + 1, min=0)
+        if num_windows > 0
+        else torch.zeros(target_len, dtype=torch.long, device=device)
+    )
+    valid = count > 0
+
+    if torch.isfinite(selected).all():
+        prefix = torch.nn.functional.pad(torch.cumsum(selected.to(torch.float64), dim=0), (1, 0))
+        safe_lo = torch.where(valid, k_lo, 0)
+        safe_hi = torch.where(valid, k_hi + 1, 0)
+        sums = prefix[safe_hi] - prefix[safe_lo]
+        preds = (sums / count.clamp_min(1).to(torch.float64)).to(torch.float32)
+    else:
+        max_overlap = max(1, (seg + step - 1) // step)
+        chunk_size = max(1, (1 << 20) // max_overlap)
+        selected_f32 = selected.to(torch.float32)
+        w = torch.arange(max_overlap, device=device)
+        preds = torch.empty(target_len, dtype=torch.float32, device=device)
+        for c_start in range(0, target_len, chunk_size):
+            c_end = min(c_start + chunk_size, target_len)
+            j_chunk = j[c_start:c_end]
+            k_chunk = k_hi[c_start:c_end, None] - w[None, :]
+            valid_w = (k_chunk >= 0) & (j_chunk[:, None] < k_chunk * step + seg)
+            vals = torch.where(valid_w, selected_f32[k_chunk.clamp_min(0)], 0.0)
+            preds[c_start:c_end] = vals.sum(dim=1) / count[c_start:c_end].clamp_min(1).to(torch.float32)
+
+    preds[~valid] = preds[valid][-1]
+    return preds
+
+
+def _overlap_median_preds(selected: torch.Tensor, target_len: int, step: int, seg: int) -> torch.Tensor:
+    device = selected.device
+    out_dtype = torch.result_type(torch.empty(0, device=device), selected)
+    selected_out = selected.to(out_dtype)
+    num_windows = selected_out.shape[0]
+    max_overlap = max(1, (seg + step - 1) // step)
+    chunk_size = max(1, (1 << 20) // max_overlap)
+    w = torch.arange(max_overlap, device=device)
+    preds = torch.empty(target_len, dtype=out_dtype, device=device)
+    for c_start in range(0, target_len, chunk_size):
+        c_end = min(c_start + chunk_size, target_len)
+        j_chunk = torch.arange(c_start, c_end, device=device)
+        k_hi = torch.clamp(j_chunk // step, max=max(num_windows - 1, 0))
+        k_chunk = k_hi[:, None] - w[None, :]
+        valid_w = (k_chunk >= 0) & (k_chunk < num_windows) & (j_chunk[:, None] < k_chunk * step + seg)
+        vals = torch.where(valid_w, selected_out[k_chunk.clamp(0, max(num_windows - 1, 0))], float('nan'))
+        preds[c_start:c_end] = torch.nanquantile(vals, q=0.5, dim=1)
+
+    nan_idx = torch.isnan(preds)
+    preds[nan_idx] = preds[~nan_idx][-1]
+    return preds
+
+
+def _pack_float32_segment_pairs(segments: torch.Tensor) -> torch.Tensor:
+    canonical = (segments + 0.0).contiguous()
+    bits = canonical.view(torch.int32).to(torch.int64)
+    return (bits[:, 0] << 32) | (bits[:, 1] & 0xFFFFFFFF)
 
 
 def _get_notebook_plotting_modules():

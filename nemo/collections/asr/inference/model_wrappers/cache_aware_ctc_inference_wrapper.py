@@ -96,7 +96,8 @@ class CacheAwareCTCInferenceWrapper(CacheAwareASRInferenceWrapper):
         drop_left_context: int | None = None,
         valid_out_len: int | None = None,
         return_tail_result: bool = False,
-    ) -> tuple[Tensor, Tensor | None, CacheAwareContext]:
+        keep_all_outputs_mask: list[bool] | None = None,
+    ) -> tuple[Tensor | list[Tensor], Tensor | list[Tensor | None] | None, CacheAwareContext]:
         """
         Executes a single streaming step.
         Args:
@@ -108,9 +109,16 @@ class CacheAwareCTCInferenceWrapper(CacheAwareASRInferenceWrapper):
             drop_left_context: (int | None) number of left context frames to drop.
             valid_out_len: (int | None) number of valid output frames.
             return_tail_result: (bool) whether to return tail result or not.
+            keep_all_outputs_mask: (list[bool] | None) for a batch that mixes last and non-last chunks, whether each
+                stream is on its last chunk; keep_all_outputs is ignored when it is given. The encoder then keeps every
+                output of every stream in one call, and each stream gets what a step of its own would have given it:
+                everything for a stream that is last, the head (and the tail) for the others.
         Returns:
-            (tuple[Tensor, Tensor | None, CacheAwareContext]) log probabilities, tail log probabilities and new context.
+            (tuple[Tensor | list[Tensor], Tensor | list[Tensor | None] | None, CacheAwareContext]) log probabilities,
+            tail log probabilities and new context. With a mask the log probabilities and the tail are lists with one
+            entry per stream, as views; the tail is None unless it is asked for and there is one.
         """
+        per_sample_keep = keep_all_outputs_mask is not None
 
         (
             encoded,
@@ -124,7 +132,7 @@ class CacheAwareCTCInferenceWrapper(CacheAwareASRInferenceWrapper):
             cache_last_channel=context.cache_last_channel,
             cache_last_time=context.cache_last_time,
             cache_last_channel_len=context.cache_last_channel_len,
-            keep_all_outputs=keep_all_outputs,
+            keep_all_outputs=True if per_sample_keep else keep_all_outputs,
             drop_extra_pre_encoded=drop_extra_pre_encoded,
         )
 
@@ -138,11 +146,20 @@ class CacheAwareCTCInferenceWrapper(CacheAwareASRInferenceWrapper):
             all_log_probs = self.asr_model.decoder(encoder_output=encoded)
 
         tail_log_probs = None
-        if valid_out_len and not keep_all_outputs:
+        if per_sample_keep:
+            log_probs, tail_log_probs = self.split_mixed_log_probs(
+                all_log_probs,
+                keep_all_outputs_mask,
+                drop_left_context,
+                valid_out_len,
+                return_tail_result,
+                has_cache=context.cache_last_channel is not None,
+            )
+        elif valid_out_len and not keep_all_outputs:
             # drop right context if any
-            log_probs = all_log_probs[:, :valid_out_len, :]
+            log_probs, tail = self.head_and_tail(all_log_probs, valid_out_len)
             if return_tail_result:
-                tail_log_probs = all_log_probs[:, valid_out_len:, :]
+                tail_log_probs = tail
         else:
             log_probs = all_log_probs
 
@@ -164,7 +181,8 @@ class CacheAwareCTCInferenceWrapper(CacheAwareASRInferenceWrapper):
         drop_left_context: int | None = None,
         valid_out_len: int | None = None,
         return_tail_result: bool = False,
-    ) -> tuple[Tensor, Tensor | None, CacheAwareContext]:
+        keep_all_outputs_mask: list[bool] | None = None,
+    ) -> tuple[Tensor | list[Tensor], Tensor | list[Tensor | None] | None, CacheAwareContext]:
         """
         Executes a single streaming step.
         Args:
@@ -176,8 +194,11 @@ class CacheAwareCTCInferenceWrapper(CacheAwareASRInferenceWrapper):
             drop_left_context: (int | None) number of left context frames to drop.
             valid_out_len: (int | None) number of valid output frames.
             return_tail_result: (bool) whether to return tail result or not.
+            keep_all_outputs_mask: (list[bool] | None) for each stream whether it is on its last chunk, which serves a
+                batch mixing last and non-last chunks in one call, see `execute_step`.
         Returns:
-            (tuple[Tensor, Tensor | None, CacheAwareContext]) log probabilities, tail log probabilities and new context.
+            (tuple[Tensor | list[Tensor], Tensor | list[Tensor | None] | None, CacheAwareContext]) log probabilities,
+            tail log probabilities and new context, see `execute_step`.
         """
 
         if processed_signal.device != self.device:
@@ -207,5 +228,60 @@ class CacheAwareCTCInferenceWrapper(CacheAwareASRInferenceWrapper):
                 drop_left_context,
                 valid_out_len,
                 return_tail_result,
+                keep_all_outputs_mask,
             )
         return log_probs, tail_log_probs, new_context
+
+    @staticmethod
+    def head_and_tail(log_probs: Tensor, valid_out_len: int | None) -> tuple[Tensor, Tensor | None]:
+        """
+        Split the output of a step along time: valid_out_len frames are the head, the right context after them the tail.
+        Args:
+            log_probs: (Tensor) log probabilities, [T, V] or [B, T, V].
+            valid_out_len: (int | None) number of valid output frames; without it everything is the head.
+        Returns:
+            (tuple[Tensor, Tensor | None]) the head and the tail, as views. The tail is None without valid_out_len.
+        """
+        if not valid_out_len:
+            return log_probs, None
+        return log_probs[..., :valid_out_len, :], log_probs[..., valid_out_len:, :]
+
+    def split_mixed_log_probs(
+        self,
+        log_probs: Tensor,
+        is_last: list[bool],
+        drop_left_context: int | None,
+        valid_out_len: int | None,
+        return_tail_result: bool,
+        has_cache: bool,
+    ) -> tuple[list[Tensor], list[Tensor | None] | None]:
+        """
+        Cut the log probabilities of a step that kept every output into what each stream would have had in a step of
+        its own: all frames for a stream on its last chunk, the head (and the tail) for the others.
+
+        A step of a stream that is not last differs in two ways: with caches the encoder returns at most its own
+        valid_out_len frames, of which the left context is then dropped; and valid_out_len splits what is left into
+        the head and the tail, as `head_and_tail` does in a step of non-last streams alone.
+        Args:
+            log_probs: (Tensor) log probabilities of the whole batch, shape [B, T, V], the left context dropped.
+            is_last: (list[bool]) for each stream whether it is on its last chunk.
+            drop_left_context: (int | None) number of left context frames that were dropped.
+            valid_out_len: (int | None) number of valid output frames.
+            return_tail_result: (bool) whether to return tail result or not.
+            has_cache: (bool) whether the step ran with caches; without them the encoder does not cap its output.
+        Returns:
+            (tuple[list[Tensor], list[Tensor | None] | None]) the log probabilities and the tail log probabilities, one
+            entry per stream, as views. The tail is None unless it is asked for and there is one.
+        """
+        kept = log_probs.shape[1]
+        encoder_valid_out_len = self.asr_model.encoder.streaming_cfg.valid_out_len
+        if has_cache and encoder_valid_out_len > 0:
+            kept = min(kept, max(encoder_valid_out_len - (drop_left_context or 0), 0))
+        pieces = [
+            (row, None) if last else self.head_and_tail(row[:kept], valid_out_len)
+            for row, last in zip(log_probs, is_last)
+        ]
+        heads = [head for head, _ in pieces]
+        if not (return_tail_result and valid_out_len):
+            return heads, None
+        return heads, [tail for _, tail in pieces]

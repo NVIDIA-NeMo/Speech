@@ -22,9 +22,10 @@ from typing import Dict, List, Optional, Tuple
 import lhotse
 import numpy as np
 import pytest
+import soundfile as sf
 import torch
-from lhotse import CutSet, MonoCut, NumpyFilesWriter, Recording, compute_num_samples
-from lhotse.audio import AudioLoadingError
+from lhotse import CutSet, MonoCut, NumpyFilesWriter, Recording, SupervisionSegment, compute_num_samples
+from lhotse.audio import AudioLoadingError, AudioSource
 from lhotse.cut import Cut, MixedCut, PaddingCut
 from lhotse.dataset import RoundRobinSampler, ZipSampler
 from lhotse.indexing import create_jsonl_index
@@ -437,7 +438,7 @@ def test_dataloader_from_lhotse_cuts_channel_selector(mc_cutset_path: Path):
     # exactly 10 cuts were used
 
     # Apply channel selector
-    for channel_selector in [None, 0, 1]:
+    for channel_selector in [None, 0, 1, "average"]:
 
         config_cs = OmegaConf.create(
             {
@@ -460,9 +461,195 @@ def test_dataloader_from_lhotse_cuts_channel_selector(mc_cutset_path: Path):
             if channel_selector is None:
                 # no channel selector, needs to match the original dataset
                 assert torch.equal(b_cs["audio"], batches[n]["audio"])
+            elif channel_selector == "average":
+                torch.testing.assert_close(b_cs["audio"], batches[n]["audio"].mean(dim=1))
             else:
                 # channel selector, needs to match the selected channel
                 assert torch.equal(b_cs["audio"], batches[n]["audio"][:, channel_selector, :])
+
+
+def _load_with_channel_selector(cut: Cut, path: Path, channel_selector) -> tuple[CutSet, torch.Tensor]:
+    CutSet.from_cuts([cut]).to_file(path)
+    return _load_config_with_channel_selector({"cuts_path": path}, channel_selector)
+
+
+def _load_config_with_channel_selector(source: dict, channel_selector) -> tuple[CutSet, torch.Tensor]:
+    config = {
+        **source,
+        "channel_selector": channel_selector,
+        "sample_rate": 16000,
+        "use_lhotse": True,
+        "num_workers": 0,
+        "batch_size": 1,
+    }
+    dl = get_lhotse_dataloader_from_config(
+        config=OmegaConf.create(config), global_rank=0, world_size=1, dataset=Identity()
+    )
+    (batch,) = dl
+    audio, _ = lhotse.dataset.collation.collate_audio(batch)
+    return batch, audio
+
+
+@pytest.fixture
+def four_channel_cut(tmp_path: Path) -> Cut:
+    """2s, 4-channel cut where channel ``c`` is a constant 0.1 * (c + 1) in the first second and 0 in the second."""
+    levels = np.array([0.1, 0.2, 0.3, 0.4], dtype=np.float32)
+    samples = np.concatenate([np.tile(levels, (16000, 1)), np.zeros((16000, 4), dtype=np.float32)])
+    sf.write(tmp_path / "audio.wav", samples, 16000, subtype="FLOAT")
+    cut = Recording.from_file(tmp_path / "audio.wav").to_cut()
+    cut.supervisions = [
+        SupervisionSegment(id="sup", recording_id=cut.recording_id, start=0, duration=2, channel=[0, 1, 2, 3])
+    ]
+    return cut
+
+
+def test_channel_selector_average_returns_mono_cut(tmp_path: Path, four_channel_cut: Cut):
+    (cut,), audio = _load_with_channel_selector(four_channel_cut, tmp_path / "cuts.jsonl", "average")
+
+    assert isinstance(cut, MonoCut)
+    assert cut.num_channels == 1
+    assert cut.id == four_channel_cut.id
+    assert [s.channel for s in cut.supervisions] == [0]
+    torch.testing.assert_close(audio, torch.cat([torch.full((1, 16000), 0.25), torch.zeros(1, 16000)], dim=1))
+
+
+def test_channel_selector_average_uses_only_channels_and_span_of_cut(tmp_path: Path, four_channel_cut: Cut):
+    cut = four_channel_cut.with_channels([1, 3]).truncate(offset=0.5, duration=1.0)
+
+    (cut,), audio = _load_with_channel_selector(cut, tmp_path / "cuts.jsonl", "average")
+
+    expected = torch.cat([torch.full((1, 8000), 0.3), torch.zeros(1, 8000)], dim=1)
+    torch.testing.assert_close(audio, expected)
+    torch.testing.assert_close(torch.from_numpy(cut.recording.load_audio(offset=0.5, duration=1.0)), expected)
+
+
+def test_channel_selector_average_reads_only_sources_of_selected_channels(tmp_path: Path, four_channel_cut: Cut):
+    recording = four_channel_cut.recording
+    missing = AudioSource(type="file", channels=[4], source=str(tmp_path / "missing.wav"))
+    recording.sources = [missing, *recording.sources]
+    recording.channel_ids = [0, 1, 2, 3, 4]
+
+    (cut,), audio = _load_with_channel_selector(four_channel_cut, tmp_path / "cuts.jsonl", "average")
+
+    torch.testing.assert_close(audio[:, :16000], torch.full((1, 16000), 0.25))
+    torch.testing.assert_close(torch.from_numpy(cut.recording.load_audio()), audio)
+
+
+@pytest.mark.parametrize("num_channels", [None, 4])
+@pytest.mark.parametrize("rate_field", [None, "sampling_rate", "sample_rate"])
+def test_channel_selector_average_with_nemo_manifest(
+    tmp_path: Path, four_channel_cut: Cut, rate_field: str | None, num_channels: int | None
+):
+    entry = {"audio_filepath": str(tmp_path / "audio.wav"), "duration": 2.0, "text": "irrelevant"}
+    if rate_field is not None:
+        entry[rate_field] = 16000
+    if num_channels is not None:
+        entry["num_channels"] = num_channels
+    lhotse.serialization.save_to_jsonl([entry], tmp_path / "manifest.jsonl")
+
+    (cut,), audio = _load_config_with_channel_selector({"manifest_filepath": tmp_path / "manifest.jsonl"}, "average")
+
+    assert isinstance(cut, MonoCut)
+    assert [s.channel for s in cut.supervisions] == [0]
+    expected = torch.cat([torch.full((1, 16000), 0.25), torch.zeros(1, 16000)], dim=1)
+    torch.testing.assert_close(audio, expected)
+    torch.testing.assert_close(torch.from_numpy(cut.recording.load_audio()), expected)
+
+
+@pytest.mark.parametrize("channels", [[0, 1, 2, 3], 2])
+def test_channel_selector_average_with_padded_cut(tmp_path: Path, four_channel_cut: Cut, channels):
+    cut = four_channel_cut.with_channels(channels).pad(duration=3.0)
+
+    (cut,), audio = _load_with_channel_selector(cut, tmp_path / "cuts.jsonl", "average")
+
+    assert cut.num_channels == 1
+    level = 0.25 if isinstance(channels, list) else 0.3
+    torch.testing.assert_close(audio, torch.cat([torch.full((1, 16000), level), torch.zeros(1, 32000)], dim=1))
+
+
+@pytest.fixture
+def stereo_and_noise(tmp_path: Path) -> tuple[Cut, Cut]:
+    """1s cuts with constant samples: stereo with 0.5 and -0.5, so that its average is silent, and mono with 0.25."""
+    sf.write(tmp_path / "stereo.wav", np.tile(np.float32([0.5, -0.5]), (16000, 1)), 16000, subtype="FLOAT")
+    sf.write(tmp_path / "noise.wav", np.full(16000, 0.25, dtype=np.float32), 16000, subtype="FLOAT")
+    return tuple(Recording.from_file(tmp_path / name).to_cut() for name in ("stereo.wav", "noise.wav"))
+
+
+@pytest.mark.parametrize("noise_first", [False, True])
+def test_channel_selector_average_with_mix_without_snr(tmp_path: Path, stereo_and_noise, noise_first: bool):
+    stereo, noise = stereo_and_noise
+    mix = noise.mix(stereo) if noise_first else stereo.mix(noise)
+
+    (cut,), audio = _load_with_channel_selector(mix, tmp_path / "cuts.jsonl", "average")
+
+    assert cut.num_channels == 1
+    torch.testing.assert_close(audio, torch.full((1, 16000), 0.25))
+
+
+@pytest.mark.parametrize("padded", [False, True])
+@pytest.mark.parametrize("noise_first", [False, True])
+@pytest.mark.parametrize("snr", [0, 10])
+def test_channel_selector_average_rejects_multi_channel_mix_with_snr(
+    tmp_path: Path, stereo_and_noise, snr: int, noise_first: bool, padded: bool
+):
+    stereo, noise = stereo_and_noise
+    mix = noise.mix(stereo, snr=snr) if noise_first else stereo.mix(noise, snr=snr)
+    if padded:
+        mix = mix.pad(duration=2.0)
+
+    with pytest.raises(ValueError, match="'average' does not support .* mixed at a given SNR"):
+        _load_with_channel_selector(mix, tmp_path / "cuts.jsonl", "average")
+
+
+@pytest.mark.parametrize("snr", [0, 10])
+def test_channel_selector_average_leaves_mono_mix_with_snr_unchanged(tmp_path: Path, stereo_and_noise, snr: int):
+    stereo, noise = stereo_and_noise
+    mix = stereo.with_channels(0).mix(noise, snr=snr)
+
+    (cut,), audio = _load_with_channel_selector(mix, tmp_path / "cuts.jsonl", "average")
+
+    assert [t.cut.recording for t in cut.tracks] == [stereo.recording, noise.recording]
+    torch.testing.assert_close(audio, torch.full((1, 16000), 0.5 + 0.5 * 10 ** (-snr / 20)))
+
+
+def test_channel_selector_average_is_applied_before_resampling(tmp_path: Path):
+    time = np.arange(44100) / 44100
+    left, right = 0.4 * np.sin(2 * np.pi * 440 * time), 0.2 * np.sin(2 * np.pi * 1000 * time)
+    sf.write(tmp_path / "stereo.wav", np.stack([left, right], axis=1), 44100, subtype="FLOAT")
+    sf.write(tmp_path / "averaged.wav", (left + right) / 2, 44100, subtype="FLOAT")
+
+    stereo, averaged = (Recording.from_file(tmp_path / name).to_cut() for name in ("stereo.wav", "averaged.wav"))
+    _, audio = _load_with_channel_selector(stereo, tmp_path / "stereo.jsonl", "average")
+    _, expected = _load_with_channel_selector(averaged, tmp_path / "averaged.jsonl", None)
+
+    assert audio.shape == (1, 16000)
+    torch.testing.assert_close(audio, expected, rtol=0, atol=1e-6)
+
+
+def test_channel_selector_average_leaves_mono_cut_unchanged(tmp_path: Path, four_channel_cut: Cut):
+    mono = four_channel_cut.with_channels(2)
+
+    (cut,), audio = _load_with_channel_selector(mono, tmp_path / "cuts.jsonl", "average")
+
+    assert (cut.id, cut.channel, cut.recording) == (mono.id, mono.channel, mono.recording)
+    torch.testing.assert_close(audio[:, :16000], torch.full((1, 16000), 0.3))
+
+
+@pytest.mark.parametrize("field", ["best_channel", "average"])
+def test_channel_selector_custom_field(tmp_path: Path, four_channel_cut: Cut, field: str):
+    four_channel_cut.custom = {field: 2}
+
+    _, audio = _load_with_channel_selector(four_channel_cut, tmp_path / "cuts.jsonl", field)
+
+    torch.testing.assert_close(audio[:, :16000], torch.full((1, 16000), 0.3))
+
+
+@pytest.mark.parametrize("custom", [None, {"other": 1}])
+def test_channel_selector_rejects_unknown_custom_field(tmp_path: Path, four_channel_cut: Cut, custom):
+    four_channel_cut.custom = custom
+
+    with pytest.raises(ValueError, match="Channel selector avg not found in cut.custom"):
+        _load_with_channel_selector(four_channel_cut, tmp_path / "cuts.jsonl", "avg")
 
 
 def test_dataloader_from_lhotse_shar_cuts(cutset_shar_path: Path):

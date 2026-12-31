@@ -56,6 +56,13 @@ def test_move_data_to_device(batch):
         assert cuda_batch == batch
 
 
+def test_move_data_to_device_accepts_string_device_with_float64_tensor():
+    tensor = torch.tensor([1.0], dtype=torch.float64)
+    result = move_data_to_device(tensor, device="cpu")
+    assert result.dtype == torch.float64
+    assert result.tolist() == [1.0]
+
+
 def test_get_datastore_object_forwards_retries_to_reader(tmp_path):
     local_path = tmp_path / "cache" / "sample.bin"
     local_path.parent.mkdir()

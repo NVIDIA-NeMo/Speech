@@ -100,6 +100,9 @@ def encode_audio_with_optional_chunking(
         input_signal = pad_sequence(packed_audio_rows, batch_first=True)
         input_signal_cu_seqlens = None
         packed_audio_rows = None
+        if spk_targets is not None and spk_target_lengths is not None:
+            # A CP rank gets targets padded to the whole batch; cut them to these rows, like the audio.
+            spk_targets = spk_targets[:, : int(spk_target_lengths.max().item())]
 
     if input_signal_length.numel() == 0:
         dummy_loss = _run_dummy_chunk_forwards(

@@ -79,8 +79,14 @@ _PATCH_STATE: dict[str, Any] = {
 
 
 def _wrap_thread_scoped(orig_fn: Any, *, return_tensor_arg: bool) -> Any:
+    """Wrap an initializer so it can be skipped for the current thread.
+
+    When skipping, return the input tensor for in-place PyTorch initializers and ``None`` for other initializers.
+    """
+
     @functools.wraps(orig_fn)
     def _dispatch(*args, **kwargs):
+        """Run or skip the initializer according to the calling thread's context."""
         if getattr(_THREAD_LOCAL, "depth", 0) > 0:
             if not return_tensor_arg:
                 return None
@@ -95,6 +101,7 @@ def _wrap_thread_scoped(orig_fn: Any, *, return_tensor_arg: bool) -> Any:
 
 
 def _install_patches() -> None:
+    """Install wrappers for PyTorch and already-loaded Transformers weight initializers."""
     if _PATCH_STATE["active"] == 0:
         originals = _PATCH_STATE["originals"]
         originals.clear()
@@ -115,6 +122,7 @@ def _install_patches() -> None:
 
 
 def _restore_patches() -> None:
+    """Restore the weight initializers replaced by ``_install_patches()``."""
     for name, fn in _PATCH_STATE["originals"].items():
         setattr(torch.nn.init, name, fn)
     _PATCH_STATE["originals"].clear()

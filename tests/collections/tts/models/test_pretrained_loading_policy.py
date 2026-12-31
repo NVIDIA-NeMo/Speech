@@ -18,6 +18,17 @@ from nemo.collections.tts.data.text_to_speech_dataset_lhotse import setup_tokeni
 from nemo.utils.env_var_parsing import CoercionError
 
 
+_CHILD_PROCESS_TOKENIZER_SCRIPT = "; ".join(
+    [
+        "import sys",
+        "from nemo.collections.tts.data.text_to_speech_dataset_lhotse import setup_tokenizers",
+        "from omegaconf import OmegaConf",
+        "cfg = OmegaConf.create({'text': {'_target_': 'AutoTokenizer', 'pretrained_model': sys.argv[1]}})",
+        "assert type(setup_tokenizers(cfg).tokenizers['text']).__name__ == 'CustomTokenizer'",
+    ]
+)
+
+
 @pytest.fixture
 def custom_repository(tmp_path):
     (tmp_path / 'tokenizer_config.json').write_text(
@@ -160,17 +171,6 @@ def test_tts_vetted_tokenizer_can_be_enabled(vetted_tokenizer_repository, monkey
     config = OmegaConf.create({'text': {'_target_': 'AutoTokenizer', 'pretrained_model': vetted_tokenizer_repository}})
     tokenizer = setup_tokenizers(config)
     assert type(tokenizer.tokenizers['text']).__name__ == 'CustomTokenizer'
-
-
-_CHILD_PROCESS_TOKENIZER_SCRIPT = "; ".join(
-    [
-        "import sys",
-        "from nemo.collections.tts.data.text_to_speech_dataset_lhotse import setup_tokenizers",
-        "from omegaconf import OmegaConf",
-        "cfg = OmegaConf.create({'text': {'_target_': 'AutoTokenizer', 'pretrained_model': sys.argv[1]}})",
-        "assert type(setup_tokenizers(cfg).tokenizers['text']).__name__ == 'CustomTokenizer'",
-    ]
-)
 
 
 def _load_tokenizer_in_child_process(repo_path: str, result_queue) -> None:

@@ -54,6 +54,42 @@ from nemo.collections.tts.modules.magpietts_modules import EOSDetectionMethod
 from nemo.utils import logging
 
 
+EXPERIMENT_METRICS_CSV_COLUMNS = (
+    "cer_filewise_avg",
+    "wer_filewise_avg",
+    "cer_cumulative",
+    "wer_cumulative",
+    "cer_pred_gt_audio_filewise_avg",
+    "cer_pred_gt_audio_cumulative",
+    "wer_pred_gt_audio_filewise_avg",
+    "wer_pred_gt_audio_cumulative",
+    "ssim_pred_gt_avg",
+    "ssim_pred_context_avg",
+    "ssim_gt_context_avg",
+    "ssim_pred_gt_avg_alternate",
+    "ssim_pred_context_avg_alternate",
+    "ssim_gt_context_avg_alternate",
+    "esim_pred_gt_avg",
+    "ems_pred_gt_avg",
+    "pitch_distance_avg",
+    "intensity_distance_avg",
+    "speech_rate_distance_avg",
+    "cer_gt_audio_cumulative",
+    "wer_gt_audio_cumulative",
+    "utmosv2_avg",
+    "total_gen_audio_seconds",
+    "frechet_codec_distance",
+    "eou_cutoff_rate",
+    "eou_silence_rate",
+    "eou_noise_rate",
+    "eou_error_rate",
+    "katakana_cer_filewise_avg",
+    "katakana_cer_cumulative",
+    "num_empty_reference_texts",
+)
+EXPERIMENT_METRICS_CSV_HEADER = ",".join(("checkpoint_name", "dataset") + EXPERIMENT_METRICS_CSV_COLUMNS)
+
+
 def compute_ffn_flops_per_token(
     d_model: int,
     d_ffn: int,
@@ -644,42 +680,6 @@ def parse_layer_list(layer_str: Optional[str]) -> Optional[List[int]]:
 # The header and append_metrics_to_csv are both derived from this tuple so they cannot drift apart. Append new
 # metrics at the END so that rows appended to a pre-existing CSV keep their earlier columns aligned
 # (write_csv_header_if_needed warns when the existing header differs).
-EXPERIMENT_METRICS_CSV_COLUMNS = (
-    "cer_filewise_avg",
-    "wer_filewise_avg",
-    "cer_cumulative",
-    "wer_cumulative",
-    "cer_pred_gt_audio_filewise_avg",
-    "cer_pred_gt_audio_cumulative",
-    "wer_pred_gt_audio_filewise_avg",
-    "wer_pred_gt_audio_cumulative",
-    "ssim_pred_gt_avg",
-    "ssim_pred_context_avg",
-    "ssim_gt_context_avg",
-    "ssim_pred_gt_avg_alternate",
-    "ssim_pred_context_avg_alternate",
-    "ssim_gt_context_avg_alternate",
-    "esim_pred_gt_avg",
-    "ems_pred_gt_avg",
-    "pitch_distance_avg",
-    "intensity_distance_avg",
-    "speech_rate_distance_avg",
-    "cer_gt_audio_cumulative",
-    "wer_gt_audio_cumulative",
-    "utmosv2_avg",
-    "total_gen_audio_seconds",
-    "frechet_codec_distance",
-    "eou_cutoff_rate",
-    "eou_silence_rate",
-    "eou_noise_rate",
-    "eou_error_rate",
-    "katakana_cer_filewise_avg",
-    "katakana_cer_cumulative",
-    "num_empty_reference_texts",
-)
-EXPERIMENT_METRICS_CSV_HEADER = ",".join(("checkpoint_name", "dataset") + EXPERIMENT_METRICS_CSV_COLUMNS)
-
-
 def write_csv_header_if_needed(csv_path: str, header: str) -> None:
     """Write the CSV header if the file does not exist; warn if an existing file was written with another header."""
     if not os.path.exists(csv_path):

@@ -82,6 +82,34 @@ PROSODY_DISTANCE_KEYS = [
     'speech_rate_distance',
 ]
 
+FILEWISE_METRICS_TO_SAVE = [
+    'cer',
+    'cer_pred_gt_audio',
+    'wer',
+    'wer_pred_gt_audio',
+    'pred_context_ssim',
+    'pred_gt_esim',
+    'pred_gt_ems',
+    *PROSODY_DISTANCE_KEYS,
+    'pred_text',
+    'gt_audio_text',
+    'tts_text_input',
+    'dataloader_normalized_text',
+    'gt_text',
+    'strip_text_annotations_for_metrics',
+    'predicted_phoneme_text',
+    'predicted_phoneme_tokens',
+    'predicted_phoneme_token_labels',
+    'gt_audio_filepath',
+    'pred_audio_filepath',
+    'context_audio_filepath',
+    'utmosv2',
+    'eou_type',
+    'eou_trailing_duration',
+    'eou_trail_rms_ratio',
+]
+
+
 # Regexes mirrored from the IPA preprocessing script that creates
 # custom["text_without_annotation"]. This is used only for text inputs
 # during metric computation when requested.
@@ -170,34 +198,6 @@ def build_metric_reference_texts(
         gt_texts_processed.append(text_processor.process_text_for_wer(metric_reference_text))
         stripped_spans.append([span for span in spans if span])
     return record_texts, gt_texts_processed, stripped_spans
-
-
-FILEWISE_METRICS_TO_SAVE = [
-    'cer',
-    'cer_pred_gt_audio',
-    'wer',
-    'wer_pred_gt_audio',
-    'pred_context_ssim',
-    'pred_gt_esim',
-    'pred_gt_ems',
-    *PROSODY_DISTANCE_KEYS,
-    'pred_text',
-    'gt_audio_text',
-    'tts_text_input',
-    'dataloader_normalized_text',
-    'gt_text',
-    'strip_text_annotations_for_metrics',
-    'predicted_phoneme_text',
-    'predicted_phoneme_tokens',
-    'predicted_phoneme_token_labels',
-    'gt_audio_filepath',
-    'pred_audio_filepath',
-    'context_audio_filepath',
-    'utmosv2',
-    'eou_type',
-    'eou_trailing_duration',
-    'eou_trail_rms_ratio',
-]
 
 
 def load_evalset_config(config_path: Optional[str] = None, dataset_base_path: Optional[Path] = None) -> dict:

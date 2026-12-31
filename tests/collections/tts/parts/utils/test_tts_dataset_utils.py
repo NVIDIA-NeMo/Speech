@@ -46,6 +46,12 @@ from nemo.core.utils.numba_utils import __NUMBA_MINIMUM_VERSION__ as NUMBA_MINIM
 from nemo.core.utils.numba_utils import NUMBA_INSTALLATION_MESSAGE, numba_cpu_is_supported
 
 
+_requires_rnnt_numba = pytest.mark.skipif(
+    not numba_cpu_is_supported(NUMBA_MINIMUM_VERSION),
+    reason=f"RNNTLoss has not been compiled with appropriate numba version. {NUMBA_INSTALLATION_MESSAGE}",
+)
+
+
 class _FakeTextTokenizer:
     def encode(self, text: str, tokenizer_name: str):
         return [ord(char) for char in text]
@@ -1122,12 +1128,6 @@ class TestGetTokenizerForLanguage:
         )
 
         assert result == "english_phoneme"
-
-
-_requires_rnnt_numba = pytest.mark.skipif(
-    not numba_cpu_is_supported(NUMBA_MINIMUM_VERSION),
-    reason=f"RNNTLoss has not been compiled with appropriate numba version. {NUMBA_INSTALLATION_MESSAGE}",
-)
 
 
 class TestNemoTranscriberWithPrompt:

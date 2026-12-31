@@ -40,6 +40,9 @@ MIN_WORDS = 50
 TARGET_WORDS = 56
 
 
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+
+
 def shorten_to_multi_chunk(text: str, min_words: int = MIN_WORDS, target_words: int = TARGET_WORDS) -> str:
     """Return at least two sentences totaling at least ``min_words`` words.
 
@@ -182,9 +185,6 @@ def main() -> None:
             tokenizer_names=args.tokenizer_names,
         )
     print(dataset_name)
-
-
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 
 
 def _plain_words(text: str) -> list[str]:

@@ -20,6 +20,8 @@ Tests for MagpieTTS inference.
 import csv
 import json
 import os
+import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -1139,9 +1141,6 @@ def test_prewarm_english_text_processor_skips_warm_cache_and_cleans_up_proc(tmp_
 
     from nemo.collections.tts.parts.utils import tts_dataset_utils as utils_mod
 
-    # Ensure the inline subprocess prewarm snippet is valid Python syntax.
-    compile(utils_mod._PREWARM_EN_TN_SCRIPT, "<prewarm_en_tn>", "exec")
-
     monkeypatch.setattr(utils_mod, "PYNINI_AVAILABLE", True)
     monkeypatch.setattr(utils_mod, "_TEXT_PROCESSORS_LOCAL", threading.local())
     monkeypatch.setattr(utils_mod, "resolve_cache_dir", lambda: tmp_path)
@@ -1178,7 +1177,11 @@ def test_prewarm_english_text_processor_skips_warm_cache_and_cleans_up_proc(tmp_
     with utils_mod.prewarm_english_text_processor() as proc:
         assert proc is not None
         assert len(spawned) == 1
-        assert spawned[0][0][-1] == str(cache_dir)
+        executable, worker, cache_arg = spawned[0][0]
+        assert executable == sys.executable
+        assert Path(worker) == Path(utils_mod.__file__).with_name("_prewarm_english_tn.py")
+        assert Path(worker).is_file()
+        assert cache_arg == str(cache_dir)
     assert spawned[0][1].terminated
     assert spawned[0][1].waited
 
@@ -1187,6 +1190,33 @@ def test_prewarm_english_text_processor_skips_warm_cache_and_cleans_up_proc(tmp_
     with utils_mod.prewarm_english_text_processor() as proc:
         assert proc is None
     assert len(spawned) == 1
+
+
+@pytest.mark.unit
+def test_prewarm_english_tn_worker_builds_cache_under_lock(tmp_path, monkeypatch):
+    from types import ModuleType
+
+    from filelock import FileLock, Timeout
+
+    from nemo.collections.tts.parts.utils import _prewarm_english_tn
+
+    lock = FileLock(str(tmp_path / "en.lock"))
+    normalizer_module = ModuleType("nemo_text_processing.text_normalization.normalize")
+    calls = []
+
+    def normalizer(**kwargs):
+        with pytest.raises(Timeout):
+            lock.acquire(timeout=0)
+        calls.append(kwargs)
+
+    normalizer_module.Normalizer = normalizer
+    monkeypatch.setitem(sys.modules, normalizer_module.__name__, normalizer_module)
+
+    _prewarm_english_tn.main(tmp_path)
+
+    assert calls == [{"lang": "en", "input_case": "cased", "cache_dir": str(tmp_path)}]
+    with lock.acquire(timeout=0):
+        assert lock.is_locked
 
 
 @pytest.mark.unit

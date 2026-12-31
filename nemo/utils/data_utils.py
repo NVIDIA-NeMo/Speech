@@ -62,6 +62,9 @@ def resolve_cache_dir() -> pathlib.Path:
 
 def is_datastore_path(path) -> bool:
     """Check if a path is from a data object store."""
+    # A URL scheme ends with a colon, so most local paths need no parsing.
+    if isinstance(path, str) and ":" not in path:
+        return False
     try:
         result = urlparse(path)
         return bool(result.scheme) and bool(result.netloc)

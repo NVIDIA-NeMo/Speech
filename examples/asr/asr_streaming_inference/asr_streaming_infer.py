@@ -41,6 +41,7 @@ python asr_streaming_infer.py \
 Note:
     The output file is a json file with the following structure:
     {"audio_filepath": "path/to/audio/file", "text": "transcription of the audio file", "json_filepath": "path/to/json/file"}
+    The JSON file is named after the audio file. Repeated names get a numeric suffix, e.g. `001.json` and `001_1.json`.
 """
 
 

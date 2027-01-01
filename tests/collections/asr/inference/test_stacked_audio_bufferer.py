@@ -221,7 +221,7 @@ def _pipeline(pipeline_cls, padding_mode, seen):
     pipeline.device = torch.device("cpu")
     pipeline.expected_feature_buffer_len = 1
     pipeline.sample_rate = SAMPLE_RATE
-    pipeline.model_stride_in_secs = 1e9  # the roll back of the model output is not under test
+    pipeline.samples_per_frame = 10**9  # the roll back of the model output is not under test
     pipeline.zero_log_probs = torch.zeros(1, 1)
     pipeline.zero_encoded = torch.zeros(1, 1)
     pipeline.prompt_enabled = False

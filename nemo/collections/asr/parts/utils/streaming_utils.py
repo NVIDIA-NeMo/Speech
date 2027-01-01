@@ -45,6 +45,80 @@ from nemo.core.neural_types import LengthsType, MelSpectrogramType, NeuralType
 MIN_MERGE_SUBSEQUENCE_LEN = 1
 
 
+def seconds_to_samples(seconds: float, sample_rate: int) -> int:
+    """
+    Convert a duration in seconds to the nearest whole number of samples.
+    Args:
+        seconds: (float) Duration in seconds
+        sample_rate: (int) Sample rate in Hz
+    Returns:
+        (int) Number of samples
+    """
+    return round(seconds * sample_rate)
+
+
+def window_stride_to_samples(window_stride: float, sample_rate: int) -> int:
+    """
+    Convert the feature window stride to samples, as the preprocessor does.
+    Args:
+        window_stride: (float) Window stride in seconds
+        sample_rate: (int) Sample rate in Hz
+    Returns:
+        (int) Window stride in samples
+    Raises:
+        ValueError: If the window stride is not a whole number of samples.
+    """
+    hop_length = int(window_stride * sample_rate)
+    # Both sides are the float nearest to their exact value, so they match only for a stride of whole samples.
+    if hop_length / sample_rate != window_stride:
+        raise ValueError(
+            f"Window stride {window_stride} s is not a whole number of samples at {sample_rate} Hz, "
+            "so model frames cannot be counted exactly."
+        )
+    return hop_length
+
+
+def samples_to_frames(num_samples: int, samples_per_frame: int) -> int:
+    """
+    Count the frames needed to cover a number of samples, rounding a partial frame up.
+    Args:
+        num_samples: (int) Number of samples
+        samples_per_frame: (int) Number of samples in one frame
+    Returns:
+        (int) Number of frames
+    """
+    return -(-num_samples // samples_per_frame)
+
+
+def buffered_rnnt_frame_counts(
+    chunk_len_in_secs: float,
+    total_buffer_in_secs: float,
+    window_stride: float,
+    subsampling_factor: int,
+    sample_rate: int,
+) -> tuple[int, int, int]:
+    """
+    Count the model frames of buffered RNNT inference from whole samples.
+    Args:
+        chunk_len_in_secs: (float) Chunk length in seconds
+        total_buffer_in_secs: (float) Buffer length in seconds, chunk included
+        window_stride: (float) Feature window stride in seconds
+        subsampling_factor: (int) Encoder subsampling factor
+        sample_rate: (int) Sample rate in Hz
+    Returns:
+        (tuple[int, int, int]) Frames per chunk, frames up to the middle of the padding after the chunk start
+        (the middle delay), and whole frames of padding (the LCS delay). The first two round a partial frame up.
+    """
+    samples_per_frame = window_stride_to_samples(window_stride, sample_rate) * subsampling_factor
+    chunk_samples = seconds_to_samples(chunk_len_in_secs, sample_rate)
+    buffer_samples = seconds_to_samples(total_buffer_in_secs, sample_rate)
+    tokens_per_chunk = samples_to_frames(chunk_samples, samples_per_frame)
+    # The chunk plus half of the padding is (chunk + buffer) / 2.
+    mid_delay = samples_to_frames(chunk_samples + buffer_samples, 2 * samples_per_frame)
+    lcs_delay = (buffer_samples - chunk_samples) // samples_per_frame
+    return tokens_per_chunk, mid_delay, lcs_delay
+
+
 def print_alignment(alignment):
     """
     Print an alignment matrix of the shape (m + 1, n + 1)

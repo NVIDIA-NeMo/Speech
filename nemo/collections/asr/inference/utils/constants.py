@@ -18,6 +18,11 @@ BIG_EPSILON = 1e-5
 SMALL_EPSILON = 1e-10
 ROUND_PRECISION = 9
 
+# Frames re-decoded at each seam of stateless buffered decoding, so a token that shifts one frame earlier is not lost
+STATELESS_SEAM_OVERLAP_FRAMES = 1
+# Longest token run matched between committed text and a seam re-decode, so a multi-subword word is not repeated
+STATELESS_OVERLAP_SEARCH_TH = 8
+
 # ASR Preprocessing related constants
 LOG_MEL_ZERO = -16.635532333438686  # log(2^-24), matches preprocessor output for silence
 

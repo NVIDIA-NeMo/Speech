@@ -102,6 +102,7 @@ class ContinuousBatchedFrameStreamer:
         n_frames_per_stream: int,
         pad_last_frame: bool = False,
         flush_size_in_secs: float = 0.0,
+        frame_size: int | None = None,
     ):
         """
         Args:
@@ -111,10 +112,12 @@ class ContinuousBatchedFrameStreamer:
             n_frames_per_stream (int): The number of frames per stream
             pad_last_frame (bool): Whether to pad the last frame
             flush_size_in_secs (float): Seconds of silence appended to every stream, 0.0 for none
+            frame_size (int | None): The size of the frame in samples, overrides frame_size_in_secs when given
         """
 
         self.sample_rate = sample_rate
         self.frame_size_in_secs = frame_size_in_secs
+        self.frame_size = frame_size
         self.batch_size = batch_size
         self.pad_last_frame = pad_last_frame
         self.flush_size_in_secs = flush_size_in_secs
@@ -212,6 +215,7 @@ class ContinuousBatchedFrameStreamer:
             stream_id=self.stream_id,
             pad_last_frame=self.pad_last_frame,
             flush_size_in_secs=self.flush_size_in_secs,
+            frame_size=self.frame_size,
         )
         # Load the next audio file
         audio_filepath = self.audio_filepaths[self.stream_id]

@@ -33,6 +33,7 @@ class MonoStream(Stream):
         stream_id: int,
         pad_last_frame: bool = False,
         flush_size_in_secs: float = 0.0,
+        frame_size: int | None = None,
     ):
         """
         Initialize the MonoStream
@@ -42,10 +43,11 @@ class MonoStream(Stream):
             stream_id (int): stream id
             pad_last_frame (bool): whether to pad the last frame up to frame_size
             flush_size_in_secs (float): seconds of silence appended to the audio, 0.0 to append none
+            frame_size (int | None): frame length in samples, overrides frame_size_in_secs when given
         """
 
         self.rate = rate
-        self.frame_size = int(frame_size_in_secs * rate)
+        self.frame_size = int(frame_size_in_secs * rate) if frame_size is None else frame_size
         self.pad_last_frame = pad_last_frame
         self.flush_size = int(flush_size_in_secs * rate)
 

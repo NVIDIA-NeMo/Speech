@@ -46,6 +46,18 @@ from nemo.collections.asr.parts.submodules import packed_attention as packed_att
 from nemo.collections.asr.parts.submodules.multi_head_attention import RotaryPositionalEncoding
 
 
+@pytest.fixture(autouse=True)
+def reset_dynamo_after_each_test():
+    """Leave no compiled state behind for the suites that run after this module.
+
+    The padded forwards of these tests compile FlexAttention with one Dynamo cache for the whole process;
+    past its recompile limit a later compile runs eagerly, and the eager FlexAttention
+    copies from the CPU inside the online CUDA-graph capture of the parallel expert encoder.
+    """
+    yield
+    torch._dynamo.reset()
+
+
 def _supports_cuda_varlen_flash_attention():
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8:
         return False

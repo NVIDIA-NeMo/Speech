@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import json
+import multiprocessing as mp
+import os
 import subprocess
 import sys
 import tarfile
@@ -14,6 +16,17 @@ from transformers import ByT5Tokenizer
 
 from nemo.collections.tts.data.text_to_speech_dataset_lhotse import setup_tokenizers
 from nemo.utils.env_var_parsing import CoercionError
+
+
+_CHILD_PROCESS_TOKENIZER_SCRIPT = "; ".join(
+    [
+        "import sys",
+        "from nemo.collections.tts.data.text_to_speech_dataset_lhotse import setup_tokenizers",
+        "from omegaconf import OmegaConf",
+        "cfg = OmegaConf.create({'text': {'_target_': 'AutoTokenizer', 'pretrained_model': sys.argv[1]}})",
+        "assert type(setup_tokenizers(cfg).tokenizers['text']).__name__ == 'CustomTokenizer'",
+    ]
+)
 
 
 @pytest.fixture
@@ -160,20 +173,34 @@ def test_tts_vetted_tokenizer_can_be_enabled(vetted_tokenizer_repository, monkey
     assert type(tokenizer.tokenizers['text']).__name__ == 'CustomTokenizer'
 
 
-_CHILD_PROCESS_TOKENIZER_SCRIPT = "; ".join(
-    [
-        "import sys",
-        "from nemo.collections.tts.data.text_to_speech_dataset_lhotse import setup_tokenizers",
-        "from omegaconf import OmegaConf",
-        "cfg = OmegaConf.create({'text': {'_target_': 'AutoTokenizer', 'pretrained_model': sys.argv[1]}})",
-        "assert type(setup_tokenizers(cfg).tokenizers['text']).__name__ == 'CustomTokenizer'",
-    ]
-)
+def _load_tokenizer_in_child_process(repo_path: str, result_queue) -> None:
+    cfg = OmegaConf.create({'text': {'_target_': 'AutoTokenizer', 'pretrained_model': repo_path}})
+    result_queue.put((os.getpid(), type(setup_tokenizers(cfg).tokenizers['text']).__name__))
 
 
 @pytest.mark.unit
 def test_tts_remote_code_policy_is_inherited_by_child_process(vetted_tokenizer_repository, monkeypatch):
     monkeypatch.setenv('NEMO_TRUST_REMOTE_CODE', 'true')
+    if 'fork' in mp.get_all_start_methods():
+        # Fork inherits os.environ into a real child OS process without paying ~10s of cold NeMo imports.
+        ctx = mp.get_context('fork')
+        result_queue = ctx.Queue()
+        proc = ctx.Process(target=_load_tokenizer_in_child_process, args=(vetted_tokenizer_repository, result_queue))
+        proc.start()
+        try:
+            proc.join(timeout=60)
+            assert proc.exitcode == 0
+            child_pid, tokenizer_name = result_queue.get(timeout=5)
+            assert child_pid != os.getpid()
+            assert tokenizer_name == 'CustomTokenizer'
+        finally:
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=5)
+            result_queue.close()
+            result_queue.join_thread()
+        return
+
     result = subprocess.run(
         [
             sys.executable,

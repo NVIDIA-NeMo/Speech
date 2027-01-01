@@ -49,6 +49,11 @@ on:
         default: 'false'
         type: string
         description: "Set to 'true' to run the nightly e2e suite"
+      run_production_kernel_tests:
+        required: false
+        default: 'true'
+        type: string
+        description: "Set to 'false' to skip @pytest.mark.production_kernel tests on pull requests without Triton changes"
 
 permissions:
   contents: read
@@ -85,6 +90,9 @@ jobs:
             runner: ${{ inputs.runner }}
             timeout: ${{ github.event_name == 'schedule' && 40 || 15 }}
           - script: L0_Unit_Tests_GPU_ASR_3
+            runner: ${{ inputs.runner }}
+            timeout: ${{ github.event_name == 'schedule' && 40 || 15 }}
+          - script: L0_Unit_Tests_GPU_ASR_4
             runner: ${{ inputs.runner }}
             timeout: ${{ github.event_name == 'schedule' && 40 || 15 }}
           - script: L0_Unit_Tests_CPU_ASR_1
@@ -147,6 +155,8 @@ jobs:
           persist-credentials: false
       - name: main
         uses: $/.github/actions/test-template
+        env:
+          RUN_PRODUCTION_KERNEL_TESTS: ${{ inputs.run_production_kernel_tests == 'false' && '0' || '1' }}
         with:
           runner: ${{ runner.name }}
           script: ${{ matrix.script }}

@@ -88,6 +88,26 @@ class _DefaultParams:
 _DEFAULT_PARAMS = _DefaultParams()
 
 
+def _get_loss_key(
+    key: str,
+    lt_mode: bool = False,
+) -> str:
+    if not lt_mode:
+        return key
+    return f"{key}_lt"
+
+
+_MONITORED_LOSS_KEYS: list[str] = [
+    _get_loss_key("kl_loss"),
+    _get_loss_key("ce_loss"),
+    _get_loss_key("nrmse_loss"),
+    "moe_loss",
+    _get_loss_key("kl_loss", lt_mode=True),
+    _get_loss_key("ce_loss", lt_mode=True),
+    _get_loss_key("nrmse_loss", lt_mode=True),
+]
+
+
 def _validate_configuration(cfg: DictConfig) -> None:
     if not hasattr(cfg, "prior_scaling_factor"):
         raise ValueError("Missing required parameter `prior_scaling_factor` in configuration.")
@@ -675,26 +695,6 @@ def _collect_validation_outputs(
         return None
 
     return torch.stack(values).mean()
-
-
-def _get_loss_key(
-    key: str,
-    lt_mode: bool = False,
-) -> str:
-    if not lt_mode:
-        return key
-    return f"{key}_lt"
-
-
-_MONITORED_LOSS_KEYS: list[str] = [
-    _get_loss_key("kl_loss"),
-    _get_loss_key("ce_loss"),
-    _get_loss_key("nrmse_loss"),
-    "moe_loss",
-    _get_loss_key("kl_loss", lt_mode=True),
-    _get_loss_key("ce_loss", lt_mode=True),
-    _get_loss_key("nrmse_loss", lt_mode=True),
-]
 
 
 class OnlineCFGDistillation(MagpieTTSModel):

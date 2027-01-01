@@ -733,7 +733,7 @@ def test_multimodal_conversation_input_sharegpt_missing_audio_path_skips_when_en
     assert "missing.wav" in caplog.text
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def tokenizer(tmp_path_factory, multimodal_conversations_path):
     tmpdir = tmp_path_factory.mktemp("multi_convo_tokenizer")
     text_path = tmpdir / "text.txt"

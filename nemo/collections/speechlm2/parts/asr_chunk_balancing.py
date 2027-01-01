@@ -104,7 +104,10 @@ class ASRChunkBalancing(Callback):
     def _stage_batch(self, item):
         batch = item[0]
         lengths = batch.get("audio_lens") if batch is not None else None
-        if self._cp_size > 1 and lengths is not None and lengths.numel() and lengths.device.type == "cpu":
+        # The asynchronous planner consumes host lengths even when NCCL delivers the batch on CUDA.
+        if lengths is not None:
+            lengths = lengths.cpu()
+        if self._cp_size > 1 and lengths is not None and lengths.numel():
             rows = cp_audio_range(len(lengths), self._cp_size, self._cp_rank)
             local = lengths[rows.start : rows.stop]
             padding = len(rows) - len(local)

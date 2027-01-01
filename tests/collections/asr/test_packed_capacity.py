@@ -21,6 +21,7 @@ import pytest
 import torch
 from functorch.compile import aot_function
 
+from torch._inductor import config as inductor_config
 from torch._inductor.compile_fx import compile_fx_inner
 from torch._inductor.decomposition import select_decomp_table
 
@@ -69,16 +70,16 @@ def _preprocessor():
     )
 
 
-def _encoder(**overrides):
+def _encoder(n_layers=2, subsampling_factor=4, **overrides):
     return ConformerEncoder(
         **overrides,
         feat_in=16,
-        n_layers=2,
+        n_layers=n_layers,
         d_model=16,
         n_heads=2,
         ff_expansion_factor=2,
         subsampling="striding",
-        subsampling_factor=4,
+        subsampling_factor=subsampling_factor,
         subsampling_conv_channels=4,
         conv_kernel_size=5,
         self_attention_model="rel_pos",
@@ -614,6 +615,17 @@ class TestPackedCapacityMode:
             encoder.train().forward_sequence_packed(bounded)
         assert encoder.eval().forward_sequence_packed(bounded).bounded
 
+    @pytest.mark.parametrize("reduction", ["pooling", "striding"])
+    @pytest.mark.parametrize("reduction_position", [0, -1])
+    def test_bounded_refuses_reduction_layers(self, reduction, reduction_position):
+        dyn_features, bounded = _same_features_on([128, 3, 50], slots=5, rows=256, device="cpu")
+        encoder = _encoder(reduction=reduction, reduction_position=reduction_position, reduction_factor=2).eval()
+        with pytest.raises(NotImplementedError, match="without reduction layers"):
+            encoder.forward_sequence_packed(bounded)
+        with pytest.raises(NotImplementedError, match="without reduction layers"):
+            encoder.reduction_subsampling.forward_packed(bounded)
+        assert not encoder.forward_sequence_packed(dyn_features).bounded
+
     def test_capacity_check(self):
         capacity = PackedCapacity(num_utterances=3, samples=100, max_samples=60)
         capacity.check(torch.tensor([60, 40]))
@@ -841,13 +853,13 @@ class TestPackedCapacityConsumers:
         assert torch.equal(attended, attention.out_proj(torch.zeros(5, 32)))
 
 
-def _transformer_encoder(position="rope", attention="full", pos_emb_max_len=5000):
+def _transformer_encoder(position="rope", attention="full", pos_emb_max_len=5000, n_layers=2):
     torch.manual_seed(5)
     return TransformerEncoder(
         feat_in=16,
         d_model=32,
         n_heads=2,
-        n_layers=2,
+        n_layers=n_layers,
         subsampling_factor=2,
         drop_rate=0.0,
         dropout_pre_encoder=0.0,
@@ -915,6 +927,7 @@ def _check_transformer_bounded_equals_dynamic(consumers, position, attention, pr
 
 
 @pytest.mark.gpu
+@pytest.mark.usefixtures("fast_triton_tiles")
 @pytest.mark.skipif(not (torch.cuda.is_available() and TRITON_AVAILABLE), reason="requires CUDA and Triton")
 class TestPackedCapacityModeCuda:
     """Bounded against dynamic on CUDA, where the Triton kernels run."""
@@ -1029,6 +1042,7 @@ class TestPackedCapacityAttentionCuda:
 
 
 @pytest.mark.gpu
+@pytest.mark.usefixtures("fast_triton_tiles")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 class TestPackedCapacityTransformerCuda:
     """The Transformer encoder on CUDA, bounded against dynamic."""
@@ -1059,11 +1073,17 @@ class TestPackedCapacityTransformerCuda:
         assert backend == "flash_attention_varlen"
 
     @pytest.mark.parametrize("pre_encoded", [False, True])
-    @pytest.mark.parametrize("position", ["rope", "abs_pos", "no_pos"])
-    def test_flash_attention_copies_nothing_to_the_cpu(self, position, pre_encoded):
+    @pytest.mark.parametrize("position", ["rope", "abs_pos", "no_pos", "rel_pos"])
+    def test_attention_copies_nothing_to_the_cpu(self, position, pre_encoded):
         """Under bfloat16 autocast the bounded forward runs without a synchronizing copy, as a capture needs it."""
+        expected_backend = "rel_pos_triton" if position == "rel_pos" else "flash_attention_varlen"
+        if expected_backend == "rel_pos_triton" and not TRITON_AVAILABLE:
+            pytest.skip("the rel_pos kernel needs Triton")
         probe = torch.zeros(1, 2, 16, device="cuda", dtype=torch.bfloat16)
-        if transformer_encoder_utils_module._select_flash_attention_varlen(probe, static_eligible=True) is None:
+        if (
+            expected_backend == "flash_attention_varlen"
+            and transformer_encoder_utils_module._select_flash_attention_varlen(probe, static_eligible=True) is None
+        ):
             pytest.skip("no variable-length FlashAttention provider")
         encoder = _transformer_encoder(position).to("cuda")
         features = TestPackedCapacityConsumers()._features(slack=46)
@@ -1088,14 +1108,31 @@ class TestPackedCapacityTransformerCuda:
             step()
         finally:
             torch.cuda.set_sync_debug_mode("default")
-        assert encoder.layers[0].attn._last_sequence_packed_backend == "flash_attention_varlen"
+        assert encoder.layers[0].attn._last_sequence_packed_backend == expected_backend
 
-    @pytest.mark.parametrize("position", ["rope", "rel_pos"])
-    def test_reference_attention_equals_dynamic(self, position):
+    @pytest.mark.parametrize(
+        "position, attention, expected_backend",
+        [
+            ("rope", "full", "flex_attention_reference"),
+            ("rel_pos", "full", "rel_pos_triton"),
+            ("rel_pos", "causal", "flex_attention_reference"),
+        ],
+    )
+    def test_float32_attention_equals_dynamic(self, position, attention, expected_backend):
+        if expected_backend == "rel_pos_triton" and not TRITON_AVAILABLE:
+            pytest.skip("the rel_pos kernel needs Triton")
         backend = _check_transformer_bounded_equals_dynamic(
-            TestPackedCapacityConsumers(), position, "full", False, device="cuda", dtype=torch.float32
+            TestPackedCapacityConsumers(), position, attention, False, device="cuda", dtype=torch.float32
         )
-        assert backend == "flex_attention_reference"
+        assert backend == expected_backend
+
+    @pytest.mark.skipif(not TRITON_AVAILABLE, reason="the rel_pos kernel needs Triton")
+    @pytest.mark.parametrize("pre_encoded", [False, True])
+    def test_rel_pos_kernel_bfloat16_equals_dynamic(self, pre_encoded):
+        backend = _check_transformer_bounded_equals_dynamic(
+            TestPackedCapacityConsumers(), "rel_pos", "full", pre_encoded, device="cuda", dtype=torch.bfloat16
+        )
+        assert backend == "rel_pos_triton"
 
 
 class _CapacityStep(torch.nn.Module):
@@ -1105,7 +1142,14 @@ class _CapacityStep(torch.nn.Module):
         super().__init__()
         self.kind, self.capacity = kind, capacity
         self.preprocessor = _preprocessor()
-        self.encoder = _encoder() if kind == "conformer" else _transformer_encoder()
+        if kind == "conformer":
+            self.encoder = (
+                _encoder(n_layers=1)
+                if ctc
+                else _encoder(n_layers=1, subsampling_factor=2, conv_norm_type="layer_norm")
+            )
+        else:
+            self.encoder = _transformer_encoder("rel_pos" if kind == "transformer_rel_pos" else "rope", n_layers=1)
         self.head = torch.nn.Linear(16 if kind == "conformer" else 32, 7)
         # every utterance of the test is long enough for its two labels: an infinite loss would show
         self.loss = CTCLoss(num_classes=6, reduction="mean_batch", zero_infinity=False) if ctc else None
@@ -1129,6 +1173,7 @@ class _CapacityStep(torch.nn.Module):
 
 
 @pytest.mark.gpu
+@pytest.mark.usefixtures("fast_triton_tiles")
 @pytest.mark.skipif(not (torch.cuda.is_available() and TRITON_AVAILABLE), reason="requires CUDA and Triton")
 class TestPackedCapacityStepCuda:
     """The step from the waveform buffers to the gradients in a CUDA graph."""
@@ -1136,7 +1181,7 @@ class TestPackedCapacityStepCuda:
     capacity = PackedCapacity(num_utterances=5, samples=32_000, max_samples=16_000)
 
     @pytest.mark.parametrize("traced", [False, True])
-    @pytest.mark.parametrize("kind", ["conformer", "transformer"])
+    @pytest.mark.parametrize("kind", ["conformer", "transformer", "transformer_rel_pos"])
     def test_step_is_captured(self, kind, traced):
         """A CUDA graph of the step, eager and traced ahead of time into one graph that Inductor compiles.
 
@@ -1202,8 +1247,9 @@ class TestPackedCapacityStepCuda:
         first_loss = float(step(tensors)[0])  # state that the modules create in their first call, and the kernels
         run = step
         if traced:
-            run = aot_function(step, fw_compiler=inductor, decompositions=select_decomp_table())
-            torch.testing.assert_close(run(tensors)[0], step(tensors)[0], rtol=1e-2, atol=0.0)
+            with inductor_config.patch(_fast_inductor_options()):
+                run = aot_function(step, fw_compiler=inductor, decompositions=select_decomp_table())
+                torch.testing.assert_close(run(tensors)[0], step(tensors)[0], rtol=1e-2, atol=0.0)
         assert len(compiled_graphs) == int(traced)  # the whole step is one graph
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
@@ -1222,3 +1268,39 @@ class TestPackedCapacityStepCuda:
         for actual, wanted in zip(replayed[1:], expected[1:]):
             assert torch.isfinite(actual).all()
             assert float((actual - wanted).abs().max()) <= tolerance * scale
+
+
+def _fast_inductor_options():
+    """Disable slow Inductor runtime autotune benchmarking while preserving full tracing and codegen."""
+    candidates = {
+        "triton.autotune_pointwise": False,
+        "triton.persistent_reductions": False,
+        "triton.autotune_cublasLt": False,
+        "triton.cudagraphs": False,
+        "triton.cudagraph_trees": False,
+        "triton.tile_reductions": False,
+        "triton.prefer_nd_tiling": False,
+        "triton.multi_kernel": 0,
+        "benchmark_epilogue_fusion": False,
+        "benchmark_fusion": False,
+        "epilogue_fusion": False,
+        "combo_kernels": False,
+        "coordinate_descent_tuning": False,
+        "loop_ordering_after_fusion": False,
+        "fx_graph_cache": False,
+        "bundle_triton_into_fx_graph_cache": False,
+        "layout_optimization": False,
+        "reorder_for_locality": False,
+        "reorder_for_peak_memory": False,
+        "split_reductions": False,
+        "size_asserts": False,
+        "alignment_asserts": False,
+    }
+    options = {}
+    for key, value in candidates.items():
+        obj = inductor_config
+        parts = key.split(".")
+        if all(hasattr(obj, part) and ((obj := getattr(obj, part)) is not None or True) for part in parts[:-1]):
+            if hasattr(obj, parts[-1]):
+                options[key] = value
+    return options

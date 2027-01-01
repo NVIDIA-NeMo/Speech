@@ -272,12 +272,15 @@ def test_balanced_transformer_pee_matches_sharded_perception(tmp_path, cp_size):
     ("dp_size", "cp_size", "tp_size", "dp_replicas"),
     [(2, 1, 2, 1), (1, 2, 2, 1), (2, 2, 1, 1), (2, 2, 1, 2)],
 )
-def test_balanced_transformer_pee_with_parallel_subgroups(tmp_path, dp_size, cp_size, tp_size, dp_replicas):
-    mp.spawn(
+def test_balanced_transformer_pee_with_parallel_subgroups(
+    tmp_path, dp_size, cp_size, tp_size, dp_replicas, speechlm2_cpu_mp_start_method
+):
+    mp.start_processes(
         _run_balanced_pee_test,
         args=(str(tmp_path / "balanced_pee_subgroups"), "cpu", dp_size, cp_size, tp_size, dp_replicas),
         nprocs=4,
         join=True,
+        start_method=speechlm2_cpu_mp_start_method,
     )
 
 
@@ -286,6 +289,8 @@ def _run_balanced_pee_test(rank, init_file, device_type, dp_size, cp_size, tp_si
     device = torch.device(device_type, rank) if device_type == "cuda" else torch.device("cpu")
     if device.type == "cuda":
         torch.cuda.set_device(device)
+    else:
+        torch.set_num_threads(1)
     timeout = timedelta(seconds=45)
     backend = "gloo" if device.type == "cpu" else "nccl"
     dist.init_process_group(
@@ -348,7 +353,8 @@ def _run_balanced_pee_test(rank, init_file, device_type, dp_size, cp_size, tp_si
                 )
 
             reference_out, ref_dummy = encode(reference)
-            training_batches = iter([({"audio_lens": host_lengths}, 0, 0)])
+            # The CP loader now delivers lengths directly on the collective device.
+            training_batches = iter([({"audio_lens": lengths if cp_size > 1 else host_lengths}, 0, 0)])
             with (
                 balancer.stage_batches(training_batches) as staged,
                 patch.object(_ChunkExchange, "_exchange", autospec=True, side_effect=original_exchange) as exchange,
@@ -384,10 +390,16 @@ def _run_balanced_pee_test(rank, init_file, device_type, dp_size, cp_size, tp_si
 
 
 def _make_balance_perception(device):
-    perception = _make_pee_perception(device).float()
-    perception.encoder = build_toy_packed_pe_encoder(chunk_size_seconds=0.32).to(device)
+    encoder = build_toy_packed_pe_encoder(chunk_size_seconds=0.32).to(device)
+    perception = AudioPerceptionModule.__new__(AudioPerceptionModule)
+    torch.nn.Module.__init__(perception)
     perception.preprocessor = AudioToMelSpectrogramPreprocessor(
         sample_rate=16000, features=_MEL_FEATURES, dither=0.0
     ).to(device)
+    perception._modules['encoder'] = encoder
+    perception.modality_adapter = IdentityConnector()
+    perception.proj = torch.nn.Linear(encoder.d_model, 24, device=device)
+    perception.spec_augmentation = None
+    perception.rote = None
     perception.set_activation_checkpointing(True)
-    return perception
+    return perception.train()

@@ -26,6 +26,9 @@ from tqdm import tqdm
 from nemo.utils.tar_utils import safe_extract
 
 
+URL = "https://us.openslr.org/resources/109/hi_fi_tts_v0.tar.gz"
+
+
 def get_args():
     parser = argparse.ArgumentParser(description='Download HiFiTTS and create manifests with predefined split')
     parser.add_argument(
@@ -43,9 +46,6 @@ def get_args():
 
     args = parser.parse_args()
     return args
-
-
-URL = "https://us.openslr.org/resources/109/hi_fi_tts_v0.tar.gz"
 
 
 def __maybe_download_file(source_url, destination_path):

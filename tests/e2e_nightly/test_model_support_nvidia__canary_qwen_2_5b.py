@@ -35,9 +35,32 @@ def _load_model():
     global _model
     if _model is not None:
         return _model
-    from nemo.collections.speechlm2.models import SALM
 
     filepath = os.path.join(MODEL_DIR, NEMO_FILE)
+    local_weights = os.path.join(filepath, "model.safetensors")
+    if os.path.isfile(local_weights):
+        import tempfile
+        from concurrent.futures import ThreadPoolExecutor
+
+        try:
+            from tests.e2e_nightly.e2e_utils import stage_file_parallel
+        except ImportError:
+            from e2e_utils import stage_file_parallel
+
+        # Stage model.safetensors from slow EFS/NFS to fast local /tmp in parallel while importing SALM,
+        # avoiding the ~500s multi-threaded mmap page-fault storm over EFS.
+        with tempfile.TemporaryDirectory(prefix="canary_qwen_stage_") as stage_dir:
+            staged_weights = os.path.join(stage_dir, "model.safetensors")
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                stage_future = pool.submit(stage_file_parallel, local_weights, staged_weights)
+                from nemo.collections.speechlm2.models import SALM
+
+                stage_future.result()
+            _model = SALM.from_pretrained(filepath, weights_path=staged_weights, map_location="cpu").to(_DEVICE)
+        return _model
+
+    from nemo.collections.speechlm2.models import SALM
+
     _model = SALM.from_pretrained(filepath, map_location="cpu").to(_DEVICE)
     return _model
 

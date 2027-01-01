@@ -12,14 +12,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import os.path
 import re
 from functools import cached_property
 from typing import Any
 
-from nemo.collections.asr.models import ASRModel
+import pytest
+import sentencepiece as spm
+
 from nemo.collections.asr.parts.utils.rnnt_utils import Hypothesis
 from nemo.collections.asr.parts.utils.timestamp_utils import get_segment_offsets, get_words_offsets
+from nemo.collections.common.tokenizers.sentencepiece_tokenizer import SentencePieceTokenizer
 
 
 class BaseTimestampsTest:
@@ -29,14 +31,27 @@ class BaseTimestampsTest:
     test_ctc_decoding.py and test_rnnt_decoding.py.
     """
 
+    @pytest.fixture(scope="class", autouse=True)
+    def _setup_bpe_tokenizer(self, request, tmp_path_factory):
+        tok_dir = tmp_path_factory.mktemp("timestamps_bpe_tokenizer")
+        corpus = tok_dir / "corpus.txt"
+        corpus.write_text("discuss absolute' really friend ship friendship\n" * 50, encoding="utf-8")
+        prefix = str(tok_dir / "tokenizer")
+        spm.SentencePieceTrainer.train(
+            input=str(corpus),
+            model_prefix=prefix,
+            model_type="bpe",
+            vocab_size=55,
+            minloglevel=2,
+        )
+        tok = SentencePieceTokenizer(f"{prefix}.model")
+        # Match ASRBPEMixin._setup_tokenizer which exposes vocab_size as an int on the underlying processor.
+        tok.tokenizer.vocab_size = tok.vocab_size
+        request.cls._class_bpe_tokenizer = tok
+
     @cached_property
     def bpe_tokenizer(self):
-        model_path = "/home/TestData/asr/stt_en_conformer_transducer_small.nemo"
-        if os.path.exists(model_path):
-            model = ASRModel.restore_from(model_path, map_location="cpu")
-        else:
-            model = ASRModel.from_pretrained("stt_en_conformer_transducer_small", map_location="cpu")
-        return model.tokenizer
+        return self._class_bpe_tokenizer
 
     @property
     def char_offsets_chars(self):

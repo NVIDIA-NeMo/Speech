@@ -16,6 +16,7 @@
 from pathlib import Path
 
 import pytest
+import soundfile as sf
 import torch
 
 from nemo.collections.tts.metrics.frechet_codec_distance import FrechetCodecDistance
@@ -86,12 +87,14 @@ class TestFrechetCodecDistance:
         assert fcd == 0.0
 
     @pytest.mark.unit
-    def test_update_from_audio_file(self, metric, test_data_dir):
+    def test_update_from_audio_file(self, metric, test_data_dir, tmp_path):
         """Test the update_from_audio_file method."""
-
         wavs = Path(test_data_dir) / "tts/mini_ljspeech/wavs"
-        metric.update_from_audio_file(str(wavs / "LJ019-0373.wav"), is_real=True)
-        metric.update_from_audio_file(str(wavs / "LJ050-0234.wav"), is_real=False)
+        # Trim the 10s fixtures to 1s clips (~21 codec frames each) to keep single-threaded CPU encoding fast.
+        real_clip = _write_short_clip(wavs / "LJ019-0373.wav", tmp_path / "real.wav")
+        fake_clip = _write_short_clip(wavs / "LJ050-0234.wav", tmp_path / "fake.wav")
+        metric.update_from_audio_file(str(real_clip), is_real=True)
+        metric.update_from_audio_file(str(fake_clip), is_real=False)
 
         fcd = metric.compute()
         assert isinstance(fcd, torch.Tensor)
@@ -104,3 +107,73 @@ class TestFrechetCodecDistance:
         codes = torch.ones(1, codebooks, 10, device=device, dtype=torch.long)
         metric.update(codes, torch.tensor([10], device=device), is_real=True)
         assert not metric.updated_since_last_reset
+
+
+def _write_short_clip(source: Path, dest: Path, duration_sec: float = 1.0) -> Path:
+    sr = sf.info(source).samplerate
+    samples, sr = sf.read(source, stop=int(duration_sec * sr))
+    sf.write(dest, samples, sr)
+    return dest
+
+
+@pytest.mark.unit
+def test_frechet_codec_distance_reuses_external_and_cached_codec(monkeypatch, tmp_path):
+    """External or cached codecs are reused without reparenting or calling restore_from again."""
+    from types import SimpleNamespace
+
+    from nemo.collections.tts.metrics.frechet_codec_distance import (
+        AudioCodecModel,
+        release_loaded_codecs,
+        remember_loaded_codec,
+    )
+
+    class _StubCodec(torch.nn.Module):
+        def __init__(self, num_codebooks=4, codebook_dim=8):
+            super().__init__()
+            self.num_codebooks = num_codebooks
+            self.codebook_size = 16
+            self.sample_rate = 16000
+            self.vector_quantizer = SimpleNamespace(codebook_dim=codebook_dim)
+            self.proj = torch.nn.Embedding(self.codebook_size, codebook_dim)
+
+        @property
+        def device(self):
+            return self.proj.weight.device
+
+        def dequantize(self, tokens, tokens_len):
+            # tokens: (B, C, T) -> embeddings: (B, D, T)
+            emb = self.proj(tokens).mean(dim=1)  # (B, T, D)
+            return emb.permute(0, 2, 1)
+
+    owner = torch.nn.Module()
+    stub = _StubCodec()
+    owner.add_module("_codec_model", stub)
+
+    # 1. Explicit external codec is reused without reparenting it out of `owner`.
+    metric = FrechetCodecDistance(codec=stub)
+    assert metric.codec is stub
+    assert "codec" not in metric._modules
+    assert "codec" not in metric.inception._modules
+    assert owner._codec_model is stub
+
+    codes = torch.randint(0, stub.codebook_size, (2, stub.num_codebooks, 12))
+    codes_len = torch.tensor([12, 10], dtype=torch.long)
+    metric.update(codes, codes_len, is_real=True)
+    metric.update(codes, codes_len, is_real=False)
+    fcd = metric.compute()
+    assert fcd.item() < 1e-3
+
+    # 2. Remembered codec path is reused without invoking AudioCodecModel.restore_from.
+    codec_path = str(tmp_path / "dummy_codec.nemo")
+    monkeypatch.setattr(
+        AudioCodecModel,
+        "restore_from",
+        staticmethod(lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("should not restore"))),
+    )
+    try:
+        remember_loaded_codec(codec_path, stub)
+        cached_metric = FrechetCodecDistance(codec_name=codec_path)
+        assert cached_metric.codec is stub
+        assert "codec" not in cached_metric._modules
+    finally:
+        release_loaded_codecs()

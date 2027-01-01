@@ -1300,12 +1300,17 @@ class TestPackedMemoryEfficientAttention:
             q, k, v, context, rel_pos_bias=None, dropout_p=0.0, scale=head_dim**-0.5
         )
         torch.testing.assert_close(without_dropout, reference, atol=1e-5, rtol=1e-5)
-        draws = torch.stack([packed_attention(q, k, v, context, dropout_p=0.3) for _ in range(1000)])
-        assert calls == [0.3] * 1000
-        assert (draws[0] - draws[1]).abs().max() > 1e-3
-        torch.testing.assert_close(draws.mean(0), without_dropout, atol=0.1, rtol=0)
-        gradients = torch.autograd.grad(draws[0].sum(), (q, k, v))
+        first_draw = packed_attention(q, k, v, context, dropout_p=0.3)
+        gradients = torch.autograd.grad(first_draw.sum(), (q, k, v))
         assert all(torch.isfinite(gradient).all() and gradient.abs().max() > 0 for gradient in gradients)
+        with torch.no_grad():
+            second_draw = packed_attention(q, k, v, context, dropout_p=0.3)
+            draw_sum = first_draw.detach() + second_draw
+            for _ in range(998):
+                draw_sum = draw_sum + packed_attention(q, k, v, context, dropout_p=0.3)
+        assert calls == [0.3] * 1000
+        assert (first_draw.detach() - second_draw).abs().max() > 1e-3
+        torch.testing.assert_close(draw_sum / 1000, without_dropout, atol=0.1, rtol=0)
 
 
 @pytest.mark.unit
@@ -1469,8 +1474,14 @@ class TestPackedRelPosAttentionKernel:
     @pytest.mark.unit
     @pytest.mark.parametrize(
         "lengths, head_dim",
-        [([300, 7, 150, 1, 260], 64), ([257, 33], 128), ([5, 0, 1, 3], 64), ([300, 7, 150], 44)],
-        ids=["five_utterances", "odd_widths", "empty_and_single_frame", "head_dim_44"],
+        [
+            pytest.param([300, 7, 150, 1, 260], 32, id="five_utterances"),
+            pytest.param([5, 0, 1, 3], 32, id="empty_and_single_frame"),
+            pytest.param([150, 7, 90], 28, id="head_dim_28"),
+            pytest.param([300, 7, 150, 1, 260], 64, id="five_utterances_64", marks=pytest.mark.production_kernel),
+            pytest.param([257, 33], 128, id="odd_widths", marks=pytest.mark.production_kernel),
+            pytest.param([300, 7, 150], 44, id="head_dim_44", marks=pytest.mark.production_kernel),
+        ],
     )
     def test_matches_float64_reference(self, lengths, head_dim):
         """Outputs and all five gradients in float32, against the reference in float64 and in float32."""
@@ -1509,25 +1520,35 @@ class TestPackedRelPosAttentionKernel:
     def test_tile_ladder_steps_down_where_the_shared_memory_ends(self, monkeypatch):
         """A configuration Triton refuses is skipped once per key and the next one runs; an exhausted ladder raises."""
         torch.manual_seed(12)
-        lengths = [300, 7, 150]
+        lengths = [140, 7, 75]
         context = PackedAttentionContext.from_lengths(torch.tensor(lengths, device="cuda"))
-        q, k, v, pos_query, pos_emb = _rel_pos_inputs(context, heads=2, head_dim=64, pos_scale=0.5)
-        starts, lens, max_seqlen, scale = context.seq_starts, context.seq_lens, context.max_seqlen, 64**-0.5
-        key = ("forward", q.device.index, q.dtype, 64)
+        q, k, v, pos_query, pos_emb = _rel_pos_inputs(context, heads=2, head_dim=32, pos_scale=0.5)
+        starts, lens, max_seqlen, scale = context.seq_starts, context.seq_lens, context.max_seqlen, 32**-0.5
+        key = ("forward", q.device.index, q.dtype, 32)
+
+        def run_forward():
+            with torch.no_grad():
+                return kernel_module.packed_rel_pos_attention(
+                    q, k, v, pos_query, pos_emb, starts, lens, max_seqlen, scale=scale
+                )
+
         monkeypatch.setattr(kernel_module, "_tiles_in_use", {})
-        self._run(q, k, v, pos_query, pos_emb, starts, lens, max_seqlen, scale)
+        run_forward()
         entry = kernel_module._tiles_in_use[key]  # the entry this GPU runs without interference
         oversized = (64, 128, 8, 16)  # 16 pipeline stages of key and value tiles exceed any shared memory
         monkeypatch.setattr(kernel_module, "_tiles_in_use", {})
         monkeypatch.setattr(kernel_module, "FORWARD_TILES", (oversized,) + kernel_module.FORWARD_TILES)
-        kernel = self._run(q, k, v, pos_query, pos_emb, starts, lens, max_seqlen, scale)
-        reference64 = self._reference(q, k, v, pos_query, pos_emb, _lengths_starts(lengths), lengths, scale, kernel[2])
-        self._check(kernel, reference64, tolerance=2e-5)
+        out = run_forward()
+        reference64 = _dense_reference(
+            *(t.detach().double() for t in (q, k, v, pos_query, pos_emb)), _lengths_starts(lengths), lengths, scale
+        )
+        assert torch.isfinite(out).all()
+        assert _max_relative_error(out, reference64) <= 2e-5
         assert kernel_module._tiles_in_use[key] == entry + 1
         monkeypatch.setattr(kernel_module, "_tiles_in_use", {})
         monkeypatch.setattr(kernel_module, "FORWARD_TILES", (oversized,))
         with pytest.raises(kernel_module.OutOfResources):
-            self._run(q, k, v, pos_query, pos_emb, starts, lens, max_seqlen, scale)
+            run_forward()
 
     @pytest.mark.unit
     def test_empty_input_keeps_the_gradient_edges(self):
@@ -1719,17 +1740,16 @@ class TestPackedRelPosAttentionKernel:
     def test_dropout_mask_statistics_and_exact_parity(self):
         """The kept weights follow the probability, and the output equals the reference with the kernel's mask."""
         torch.manual_seed(4)
-        lengths = [300, 7, 150, 260]
+        lengths = [128, 7, 96, 120]
+        starts_list = _lengths_starts(lengths)
         context = PackedAttentionContext.from_lengths(torch.tensor(lengths, device="cuda"))
-        heads, head_dim, dropout_p = 4, 64, 0.3
+        heads, head_dim, dropout_p = 4, 32, 0.3
         q, k, v, pos_query, pos_emb = _rel_pos_inputs(context, heads=heads, head_dim=head_dim, pos_scale=0.5)
         seed = torch.tensor([12345], dtype=torch.int32, device="cuda")
         keep = _keep_mask(context.total_tokens, heads, context.max_seqlen, dropout_p=dropout_p, dropout_seed=seed)
         assert keep.shape == (context.total_tokens, heads, context.max_seqlen)
         valid_pairs = sum(length * length for length in lengths) * heads
-        kept = sum(
-            int(keep[start : start + length, :, :length].sum()) for start, length in zip([0, 300, 307, 457], lengths)
-        )
+        kept = sum(int(keep[start : start + length, :, :length].sum()) for start, length in zip(starts_list, lengths))
         assert abs(kept / valid_pairs - (1.0 - dropout_p)) < 0.01
         scale = head_dim**-0.5
         kernel = self._run(
@@ -1746,7 +1766,7 @@ class TestPackedRelPosAttentionKernel:
             seed=seed,
         )
         reference64 = self._reference(
-            q, k, v, pos_query, pos_emb, [0, 300, 307, 457], lengths, scale, kernel[2], keep=keep, dropout_p=dropout_p
+            q, k, v, pos_query, pos_emb, starts_list, lengths, scale, kernel[2], keep=keep, dropout_p=dropout_p
         )
         self._check(kernel, reference64, tolerance=2e-5)
 
@@ -1852,6 +1872,7 @@ class TestPackedRelPosAttentionKernel:
         assert not torch.equal(first, second)
 
     @pytest.mark.unit
+    @pytest.mark.production_kernel
     def test_production_shape_stays_below_the_int32_bound(self):
         """Eight heads of 128 over a packed batch of the training size: finite, and one call equals two halves.
 
@@ -1871,12 +1892,13 @@ class TestPackedRelPosAttentionKernel:
         self._full_equals_halves(q, k, v, pos_query, pos_emb, lengths, head_dim**-0.5)
 
     @pytest.mark.unit
+    @pytest.mark.production_kernel
     def test_offsets_beyond_the_int32_bound(self):
-        """The position term of 96 utterances of 2,000 frames with four heads exceeds 2**31 elements."""
+        """The position term of 72 utterances of 2,000 frames with four heads exceeds 2**31 elements."""
         if torch.cuda.get_device_properties(0).total_memory < 64 * 1024**3:
             pytest.skip("needs a 64 GiB GPU for the position term and its gradient")
         torch.manual_seed(9)
-        heads, head_dim, seq_len, n_seqs = 4, 64, 2000, 96
+        heads, head_dim, seq_len, n_seqs = 4, 32, 2000, 72
         lengths = [seq_len] * n_seqs
         context = PackedAttentionContext.from_lengths(torch.tensor(lengths, device="cuda"))
         assert heads * context.total_tokens * (2 * seq_len - 1) > 2**31

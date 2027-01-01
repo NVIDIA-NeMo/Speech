@@ -783,7 +783,8 @@ To enable bucketing, set ``batch_size: null`` and use the following options:
 
 * ``packed_batch_balance_window`` (non-bucketed packed sequence sampling only)
   orders consecutive batches by the sum of squared sequence lengths. The
-  default of 1 leaves batch order unchanged. Each iterable rank and worker
+  weighted default of 1 leaves batch order unchanged. Finite epochs use 4
+  by default. Each iterable rank and worker
   orders its own batches so devices tend to process similarly costly batches
   at the same time. A larger window delays the first batch and keeps more
   batch metadata in memory. Batch membership and token limits are preserved.
@@ -1391,6 +1392,118 @@ its own RNG and skew the blend weights. The dataloader raises a ``ValueError``.
 Set an integer ``shard_seed``. It doesn't duplicate data, because each shard
 reads its own slice of every index.
 
+.. _finite-epochs:
+
+Finite global epochs for packed batches
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Choose ``sampling_mode: finite_epochs`` to control how much of each indexed
+source participates in an epoch. The default ``weighted`` mode is unchanged.
+Start with a packed multimodal recipe that supplies a tokenizer, prompt format
+and audio length estimator. Replace the training blend and remove any
+``weight`` or ``reweight_temperature`` settings, including those in nested
+files. Task-specific choices such as ``preference_sampling.weights`` still apply.
+
+.. code-block:: yaml
+
+    data:
+      train_ds:
+        sampling_mode: finite_epochs
+        indexed: true
+        use_stateful_dataloader: true
+        force_finite: true
+        force_iterable_dataset: true
+        force_map_dataset: false
+        seed: 42
+        shard_seed: 42
+        shuffle: true
+        num_workers: 2
+        use_multimodal_sampling: true
+        use_packed_sequence_sampling: true
+        measure_total_length: true
+        batch_size: null
+        batch_tokens: 8192
+        max_tokens: 8192
+        packing_buffer_size: 256
+        blend_windows_per_epoch: 100
+        packed_batch_balance_window: 4
+        fault_tolerant_audio_loading: false
+        input_cfg:
+          - type: multimodal_conversation
+            manifest_filepath: /data/conversations.jsonl
+            repetitions: 1
+          - type: group
+            repetitions: "1/2"
+            input_cfg:
+              - type: multimodal_conversation
+                manifest_filepath: /data/questions.jsonl
+                repetitions: 1
+              - type: multimodal_conversation
+                manifest_filepath: /data/dialogues.jsonl
+                repetitions: 3
+
+See ``examples/speechlm2/conf/salm_finite_epochs.yaml`` for a complete
+configuration. Replace the paths, build the indexes and enable
+``model.packed_sequences``. For Lightning, use ``trainer.limit_train_batches: 1.0``
+to let the iterator end each epoch. For validation every 1,000 steps across
+epochs, set ``val_check_interval: 1000`` and ``check_val_every_n_epoch: null``.
+Packed step counts become known during iteration.
+
+**How much data is scheduled?** Each entry defaults to one pass. Group and
+leaf factors multiply, so the example schedules half a pass of questions and
+one and a half passes of dialogues. Zero disables a source. Decimal and quoted
+rational factors are supported. After E epochs, a source with N rows and
+effective factor r has scheduled ``floor(E * N * r)`` visits. Five rows at
+``"1/2"`` yield two visits and then the remaining three. A new pass gets a
+new permutation. Filters consume visits without replacement. An epoch with no
+scheduled visits advances to the next nonempty interval. Rejecting every
+scheduled row yields an empty iterator.
+
+**How is the blend distributed?** Planning uses index sizes and lazy shuffled
+ranges. The loader distributes each quota across ``blend_windows_per_epoch``
+windows with a random offset per source. For any consecutive whole windows,
+each source's count differs from its proportional share by less than one
+visit. With ``shuffle: true`` the loader also shuffles within each window.
+This bound applies before filtering and packing. Token and audio proportions
+depend on the data. Window boundaries never flush a packing buffer.
+
+**How do ranks stay together?** Iterable workers read disjoint ranges,
+tokenize and pack rows. Workers can sort small groups of packs by attention
+cost. Set ``packed_batch_balance_window: 1`` to disable this sorting. The
+data-parallel ranks exchange row references and counts before decoding audio.
+After each full round of one pack per worker on each rank, cumulative example
+counts across workers differ by at most the largest pack so far. This can
+reach twice that size during a round. The loader redistributes whole packs
+as needed and repacks leftovers once at the end. All ranks get the same
+number of steps. Only the last step can leave a rank without a pack. Such
+ranks receive ``None``, which ``SALMAutomodel`` handles with a no-label batch.
+Other consumers must also support this case.
+
+**Overlapping refills.** With ``prefetch_factor`` of at least three on every
+data-parallel rank, workers can refill the packing buffer while training
+consumes the previous group. The loader keeps delivering batches on the
+usual schedule while any worker is still preparing its proposal. During
+overlap, the loader can retain two decoded batches per worker. Prefetching
+preserves pack order and the checkpoint cursor. Lower prefetch factors keep
+the single-round schedule.
+
+**Validation.** For ``scripts/dataloading/validate_dataloader.py``, provide a
+resolved training configuration and run the single-rank ``groundtruth`` phase
+as well as a full epoch on all ranks. Consolidation compares visit counts
+including repetitions. Without ground truth it skips the two coverage checks.
+It also checks that each rank produced the same steps.
+
+**Resume and compatibility.** Inspect ``loader.epoch_state.progress`` on the
+source loader for the zero-based epoch, steps, assigned examples and total
+scheduled visits. The native cursor records delivered packs and pending row
+references. Keep the blend, seeds, worker count and data-parallel topology
+fixed. A restore after the last yield finishes that iterator. A restore after
+exhaustion begins the next epoch. Use a single indexed blend with deterministic
+transforms and positive token and packing budgets. Fixed batch sizes, bucketing,
+map-style loading, ``drop_last``, stream limits, random augmentation and
+row-expanding transforms are incompatible. For strict coverage, keep
+``fault_tolerant_audio_loading: false`` so decode errors stop the run.
+
 Pre-computing bucket duration bins
 ------------------------------------
 
@@ -1748,6 +1861,18 @@ or fail in lockstep without requiring the loader length up-front.
 
     return BroadcastingDataLoader(source=source, device_mesh=mesh)
 
+When a group broadcasts a batch, plain dense tensors arrive on each rank's
+current GPU with NCCL or on the CPU with Gloo. This applies to tensors at
+the top level and inside plain dictionaries, lists and tuples. A custom
+pre-transfer hook that requires CPU data should move only the required
+fields to the host.
+
+The loader preserves shapes, dtypes, values and repeated references to
+the same tensor. Different views may arrive as independent contiguous
+tensors. Objects such as conversation records, tensor subclasses, tensors
+requiring gradients and sparse or quantized tensors keep their usual
+serialization behavior.
+
 The wrapper delegates ``state_dict`` / ``load_state_dict`` to the source
 loader on the source rank (no-ops on non-source ranks), so checkpoint and
 resume keep working transparently with regular ``DataLoader``,
@@ -1972,8 +2097,9 @@ The most common foot-guns when standing up a NeMo Lhotse recipe:
 
 6. ``shard_seed: "trng"`` **deadlocks under TP/PP.** Tensor- and pipeline-
    parallel ranks must see the same shard order, but ``"trng"`` draws an
-   independent seed per worker. Use ``shard_seed: "randomized"`` whenever
-   you have model parallelism on top of DDP.
+   independent seed per worker. Use an integer ``shard_seed`` for indexed
+   iterable loading and finite epochs. Other weighted loaders can use
+   ``shard_seed: "randomized"`` to share a seed across model-parallel ranks.
 
 7. **Missing** ``force_finite: true`` **on validation.** Validation configs
    that reuse training infrastructure inherit the infinite-mux behavior;
@@ -2036,7 +2162,10 @@ audio payload, configure:
 ``index_pack_max_open_files``. See :ref:`indexed-resumable-dataloading` and
 :ref:`lhotse-indexes-root`.
 
-**Mixing & weighting.** ``reweight_temperature``, ``max_open_streams``.
+**Mixing & weighting.** ``sampling_mode``, ``reweight_temperature``,
+``max_open_streams``. For ``finite_epochs``, see :ref:`finite-epochs` for
+``blend_windows_per_epoch``, ``packed_batch_balance_window`` and per-entry
+``repetitions``.
 
 **I/O & distributed.** ``num_workers``, ``pin_memory``, ``shard_seed``,
 ``seed``, ``shuffle``, ``shuffle_buffer_size``, ``drop_last``,

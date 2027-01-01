@@ -32,8 +32,8 @@ def _check_export(tmp_path, position="rope", mask="full", subsampling="feature_s
         feat_in=8,
         d_model=32,
         n_heads=2,
-        n_layers=2,
-        feat_out=24,
+        n_layers=1,
+        feat_out=12,
         subsampling=subsampling,
         subsampling_factor=4 if subsampling else 1,
         self_attention_model=position,
@@ -71,6 +71,7 @@ def _check_export(tmp_path, position="rope", mask="full", subsampling="feature_s
 
     options = ort.SessionOptions()
     options.intra_op_num_threads = 1
+    options.inter_op_num_threads = 1
     session = ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
     assert [v.name for v in session.get_inputs()] == ["audio_signal", "length"]
     assert [v.name for v in session.get_outputs()] == ["outputs", "encoded_lengths"]

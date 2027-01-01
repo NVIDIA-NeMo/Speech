@@ -143,6 +143,10 @@ class MagpieInferenceConfig(BaseInferenceConfig):
         return "_".join(parts)
 
 
+# Backwards-compatible aliases
+InferenceConfig = MagpieInferenceConfig
+
+
 @dataclass
 class EasyMagpieInferenceConfig(BaseInferenceConfig):
     """Configuration for decoder-only EasyMagpieTTSInferenceModel inference.
@@ -169,10 +173,6 @@ class EasyMagpieInferenceConfig(BaseInferenceConfig):
             f"Phoneme_{self.phoneme_input_type}_{self.phoneme_sampling_method}",
         ]
         return "_".join(parts)
-
-
-# Backwards-compatible aliases
-InferenceConfig = MagpieInferenceConfig
 
 
 class BaseInferenceRunner(abc.ABC):

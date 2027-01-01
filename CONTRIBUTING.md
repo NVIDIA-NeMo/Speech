@@ -86,13 +86,22 @@ graph or kernel test, or a test that runs a model on the GPU. `@pytest.mark.run_
 Tests that run the same CPU code in both modes must not be marked.
 
 ```
-pytest -m "gpu and not pleasefixme" path/to/relevant_tests   # what the GPU jobs run on a pull request
+pytest -m "gpu and not pleasefixme and not production_kernel" path/to/relevant_tests   # regular PR GPU job
+pytest -m "gpu and not pleasefixme" path/to/relevant_tests                             # Triton PR or nightly PR GPU job
 ```
 
 The scheduled nightly run executes the whole suite on GPU with `--check-gpu-markers`, which fails if a test without
 the marker allocates CUDA memory. The audit sees only PyTorch's CUDA allocator, so a test that runs CUDA only through
 Numba, DALI, or another library must be marked by hand. For a test parametrized over devices, mark only the CUDA case:
 `pytest.param("cuda", marks=pytest.mark.gpu)`.
+
+Mark slow GPU tests that compile production shapes and default Triton tiles with `@pytest.mark.production_kernel`
+alongside `@pytest.mark.gpu`. Keep small-shape kernel correctness tests unmarked so every pull request validates kernel
+logic in L0 GPU unit runs. Regular pull requests skip `@pytest.mark.production_kernel` tests; Triton-changing pull
+requests, scheduled nightly runs, and pull requests labeled `"Run e2e nightly"` execute them.
+
+Request the `fast_triton_tiles` fixture (`tests/conftest.py`) in integration tests that invoke Triton kernels without
+needing production tile ladders.
 
 ### Writing tests
 
@@ -136,6 +145,15 @@ Lint checks using flake8 and pylint are ran on the code based on the files that 
 to ignore the lint errors by adding the "skip-linting" label to the PR.
 
 To run the nightly e2e test suite on a PR, add the "Run e2e nightly" label. Labels are read once by the `pre-flight` job at the start of each run, so the label must be present before CI starts. If CI is already running when you add the label, cancel the active workflow run and re-trigger by pushing a new commit.
+
+### Compiled dependencies in CI
+
+The default Linux x86-64 Speech image reuses wheels that uv built from source. Update dependencies and
+`uv.lock` as usual. An unrelated lockfile change can reuse the previous wheels. Changes to the CUDA base,
+native dependencies such as PyTorch, or the Docker build recipe start a new cache.
+
+PRs can restore the cache. Only successful container builds on pushes to `main` save it.
+Local builds keep the cache disabled by default.
 
 ## Whom should you ask for review:
 Please tag @nithinraok for NeMo core and ASR related PRs and @blisc for TTS related PRs.

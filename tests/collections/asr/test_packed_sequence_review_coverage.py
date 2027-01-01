@@ -154,7 +154,11 @@ def test_pee_packed_rejects_mismatched_branch_metadata(monkeypatch):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="PEE packed gradient parity requires CUDA")
 @pytest.mark.gpu
-def test_pee_packed_matches_dense_input_and_parameter_gradients():
+def test_pee_packed_matches_dense_input_and_parameter_gradients(monkeypatch):
+    from torch.nn.attention.flex_attention import flex_attention
+
+    from nemo.collections.asr.modules import transformer_encoder_utils
+
     torch.manual_seed(0)
     dense_encoder = build_toy_packed_pe_encoder(freeze_asr=False, freeze_diar=True).cuda().eval()
     packed_encoder = build_toy_packed_pe_encoder(freeze_asr=False, freeze_diar=True).cuda().eval()
@@ -165,10 +169,14 @@ def test_pee_packed_matches_dense_input_and_parameter_gradients():
     targets = torch.zeros(2, 4, _N_SPK, device="cuda")
     targets[0, :, 0] = 1.0
 
-    dense, output_lengths = dense_encoder(dense_mels, lengths, spk_targets=targets)
+    with monkeypatch.context() as mp_ctx:
+        # Compute the dense reference with eager CUDA FlexAttention so only the tested packed path pays compilation.
+        mp_ctx.setattr(transformer_encoder_utils, "_get_flex_attention", lambda _: flex_attention)
+        dense, output_lengths = dense_encoder(dense_mels, lengths, spk_targets=targets)
+        valid = torch.arange(dense.shape[-1], device="cuda")[None, :] < output_lengths[:, None]
+        dense.transpose(1, 2)[valid].float().square().mean().backward()
+
     packed = packed_encoder.forward_sequence_packed(packed_mels, lengths, spk_targets=targets)
-    valid = torch.arange(dense.shape[-1], device="cuda")[None, :] < output_lengths[:, None]
-    dense.transpose(1, 2)[valid].float().square().mean().backward()
     packed.data.float().square().mean().backward()
 
     torch.testing.assert_close(packed_mels.grad, dense_mels.grad, rtol=2e-3, atol=2e-4)

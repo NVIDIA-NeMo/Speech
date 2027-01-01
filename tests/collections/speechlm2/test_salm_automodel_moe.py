@@ -20,6 +20,7 @@ import torch
 from omegaconf import DictConfig
 
 from nemo.collections.speechlm2.models.salm_automodel import SALMAutomodel
+from nemo.collections.speechlm2.parts.salm_automodel_metrics import maybe_log_moe_metrics
 
 
 def _fake_model(*, global_step: int, every_steps: int = 100, detailed_every_steps: int = 500):
@@ -49,7 +50,7 @@ def test_moe_metrics_skip_collective_between_intervals(monkeypatch):
     monkeypatch.setattr(metrics, "collect_expert_loads", collect)
     model = _fake_model(global_step=99)
 
-    SALMAutomodel.maybe_log_moe_metrics(model)
+    maybe_log_moe_metrics(model)
 
     collect.assert_not_called()
     model._get_moe_dp_group.assert_not_called()
@@ -81,7 +82,7 @@ def test_moe_metrics_use_global_step_for_collection_and_detail_cadence(monkeypat
     monkeypatch.setattr(metrics, "compute_detailed_metrics", detailed)
     model = _fake_model(global_step=global_step)
 
-    SALMAutomodel.maybe_log_moe_metrics(model)
+    maybe_log_moe_metrics(model)
 
     collect.assert_called_once_with(model.llm, dp_group="dp-group")
     if expected_metric == "brief":
@@ -110,7 +111,7 @@ def test_moe_metrics_reject_nonpositive_interval():
     model = _fake_model(global_step=0, every_steps=0)
 
     with pytest.raises(ValueError, match="moe_metrics.every_steps must be positive"):
-        SALMAutomodel.maybe_log_moe_metrics(model)
+        maybe_log_moe_metrics(model)
 
 
 def test_moe_aux_loss_scale_is_independent_of_dp_size(monkeypatch):

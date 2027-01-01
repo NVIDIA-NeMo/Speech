@@ -61,6 +61,7 @@ def test_cutset_from_audio_file():
 
 
 @pytest.mark.gpu
+@pytest.mark.usefixtures("disable_triton_autotune_benchmarking")
 def test_force_align_audio_file(force_aligner, test_cutset_from_audio_file):
     """Test force alignment with a pre-recorded audio file."""
     import re

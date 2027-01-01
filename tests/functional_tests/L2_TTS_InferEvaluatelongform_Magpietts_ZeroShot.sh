@@ -12,11 +12,23 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-CUBLAS_WORKSPACE_CONFIG=:4096:8 HF_HUB_OFFLINE=1 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 coverage run -a --data-file=/workspace/.coverage --source=/workspace/nemo examples/tts/magpietts_inference.py \
+# Preserve all 6 manifest rows (short + longform mixed batch, speakers, and CER/SSIM targets intact) while
+# shortening the longform passages to multi-chunk prefixes (>= 50 words); --disable_alternate_sv skips titanet_small only.
+set -euo pipefail
+LONGFORM_CI_DIR="$(mktemp -d)"
+trap 'rm -rf "${LONGFORM_CI_DIR}"' EXIT
+python tests/functional_tests/tts_manifest_subset.py \
+    --mode longform \
+    --src /home/TestData/an4_dataset/an4_val_context_v1_longform_tiny_normalized.json \
+    --manifest "${LONGFORM_CI_DIR}/manifest.json" \
+    --evalset "${LONGFORM_CI_DIR}/evalset.json" >/dev/null
+
+CUBLAS_WORKSPACE_CONFIG=:4096:8 HF_HUB_OFFLINE=1 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 \
+coverage run -a --data-file=/workspace/.coverage --source=/workspace/nemo examples/tts/magpietts_inference.py \
     --deterministic \
     --codecmodel_path /home/TestData/tts/21fps_causal_codecmodel.nemo \
-    --datasets_json_path examples/tts/evalset_config.json \
-    --datasets an4_val_ci_longform_tiny \
+    --datasets_json_path "${LONGFORM_CI_DIR}/evalset.json" \
+    --datasets an4_val_ci_longform_ci \
     --out_dir ./mplf_zs_0 \
     --batch_size 6 \
     --use_cfg \
@@ -29,6 +41,7 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 HF_HUB_OFFLINE=1 TORCH_FORCE_NO_WEIGHTS_ONLY_LOA
     --estimate_alignment_from_layers "3,4,5,6" \
     --use_local_transformer \
     --run_evaluation \
+    --disable_alternate_sv \
     --clean_up_disk \
     --cer_target 0.02 \
     --ssim_target 0.44 \

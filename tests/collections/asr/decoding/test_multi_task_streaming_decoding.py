@@ -66,7 +66,13 @@ def get_batch_encoder_outputs_from_records(records, model, device):
     return encoded_output, encoded_length
 
 
+@pytest.fixture(scope="module")
+def _multi_task_encoder_outputs_cache():
+    return {}
+
+
 @pytest.mark.with_downloads
+@pytest.mark.usefixtures("disable_triton_autotune_benchmarking")
 @pytest.mark.parametrize(
     "device",
     # Keep the existing IDs so retained cases stay in their CI shards.
@@ -82,6 +88,7 @@ def test_multi_task_streaming_decoding(
     tmp_path_factory,
     an4_val_manifest_corrected,
     canary_180m_flash,
+    _multi_task_encoder_outputs_cache,
     device: torch.device,
     decoding_policy: str,
     chunk_size: int,
@@ -123,11 +130,20 @@ def test_multi_task_streaming_decoding(
         decoding_cfg=streaming_decoding_cfg,
     )
 
+    cache_key = (str(an4_val_manifest_corrected), device.type, batch_size)
     with torch.no_grad(), torch.inference_mode():
-        for i in range(0, len(manifest), batch_size):
-            encoder_output, encoder_output_len = get_batch_encoder_outputs_from_records(
-                manifest[i : i + batch_size], model=model, device=device
-            )
+        if cache_key not in _multi_task_encoder_outputs_cache:
+            cached_batches = []
+            for i in range(0, len(manifest), batch_size):
+                enc_out, enc_len = get_batch_encoder_outputs_from_records(
+                    manifest[i : i + batch_size], model=model, device=device
+                )
+                cached_batches.append((enc_out.cpu(), enc_len.cpu()))
+            _multi_task_encoder_outputs_cache[cache_key] = cached_batches
+
+        for cached_enc_out, cached_enc_len in _multi_task_encoder_outputs_cache[cache_key]:
+            encoder_output = cached_enc_out.to(device=device)
+            encoder_output_len = cached_enc_len.to(device=device)
             local_batch_size = encoder_output_len.shape[0]
             decoder_input_ids = return_decoder_input_ids(streaming_decoding_cfg, model)
             model_state = GreedyBatchedStreamingAEDComputer.initialize_aed_model_state(

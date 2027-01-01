@@ -292,8 +292,14 @@ def _run_sharded_compute_dtype(rank, world_size, init_file):
         dist.destroy_process_group()
 
 
-def test_compute_dtype_cast_on_dp_and_tp_sharded_weights(tmp_path):
-    mp.spawn(_run_sharded_compute_dtype, args=(4, str(tmp_path / "init")), nprocs=4, join=True)
+def test_compute_dtype_cast_on_dp_and_tp_sharded_weights(tmp_path, speechlm2_cpu_mp_start_method):
+    mp.start_processes(
+        _run_sharded_compute_dtype,
+        args=(4, str(tmp_path / "init")),
+        nprocs=4,
+        join=True,
+        start_method=speechlm2_cpu_mp_start_method,
+    )
 
 
 class _FusedCE:
@@ -360,6 +366,12 @@ def _run_weight_paths(rank, world_size, init_file):
         dist.destroy_process_group()
 
 
-def test_lm_head_weight_is_gathered_in_storage_dtype_then_cast(tmp_path):
+def test_lm_head_weight_is_gathered_in_storage_dtype_then_cast(tmp_path, speechlm2_cpu_mp_start_method):
     """Two ranks with different gradients: the cross-rank reduction keeps the fp32 sum (bf16 would lose it)."""
-    mp.spawn(_run_weight_paths, args=(2, str(tmp_path / "init")), nprocs=2, join=True)
+    mp.start_processes(
+        _run_weight_paths,
+        args=(2, str(tmp_path / "init")),
+        nprocs=2,
+        join=True,
+        start_method=speechlm2_cpu_mp_start_method,
+    )

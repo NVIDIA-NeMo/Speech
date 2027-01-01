@@ -53,6 +53,7 @@ class InternalTranscribeConfig:
     device: Optional[torch.device] = None
     dtype: Optional[torch.dtype] = None
     training_mode: bool = False
+    module_training_modes: Dict[str, bool] = field(default_factory=dict)
     logging_level: Optional[Any] = None
 
     # Preprocessor values
@@ -557,6 +558,10 @@ class TranscriptionMixin(ABC):
             audio: Of type `GenericTranscriptionType`
             trcfg: The transcription config dataclass. Subclasses can change this to a different dataclass if needed.
         """
+        # Save the mode of every module, because some of them can be in evaluation mode while the model trains
+        trcfg._internal.training_mode = self.training
+        trcfg._internal.module_training_modes = {name: module.training for name, module in self.named_modules()}
+
         if audio is None:
             return {}
 
@@ -583,9 +588,6 @@ class TranscriptionMixin(ABC):
         # Assign num_workers if available as key in trcfg
         if hasattr(trcfg, 'num_workers'):
             trcfg.num_workers = num_workers
-
-        # Model's mode and device
-        trcfg._internal.training_mode = self.training
 
         # Switch model to evaluation mode
         if hasattr(self, 'preprocessor'):
@@ -779,8 +781,10 @@ class TranscriptionMixin(ABC):
         Args:
             trcfg: The transcription config dataclass. Subclasses can change this to a different dataclass if needed.
         """
-        # set mode back to its original value
+        # set the mode of every module back to its original value
         self.train(mode=trcfg._internal.training_mode)
+        for name, module in self.named_modules():
+            module.training = trcfg._internal.module_training_modes.get(name, module.training)
 
         if hasattr(self, 'preprocessor'):
             if hasattr(self.preprocessor, 'featurizer') and hasattr(self.preprocessor.featurizer, 'dither'):
@@ -925,8 +929,6 @@ class ASRTranscriptionMixin(TranscriptionMixin):
         Args:
             trcfg: The transcription config dataclass. Subclasses can change this to a different dataclass if needed.
         """
-        super()._transcribe_on_end(trcfg)
-
         # Unfreeze the encoder and decoder modules
         if hasattr(self, 'encoder'):
             self.encoder.unfreeze(partial=True)
@@ -936,6 +938,9 @@ class ASRTranscriptionMixin(TranscriptionMixin):
 
         if hasattr(self, 'joint'):
             self.joint.unfreeze(partial=True)
+
+        # Restore the modes last: unfreeze() switches a module to training mode
+        super()._transcribe_on_end(trcfg)
 
     @classmethod
     def get_transcribe_config(cls) -> TranscribeConfig:

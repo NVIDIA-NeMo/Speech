@@ -616,7 +616,7 @@ class EncDecTransfModelBPE(ASRModel, ExportableEncDecModel, ASRBPEMixin, ASRTran
         return beam_hypotheses_out
 
     def _transcribe_on_end(self, trcfg: TranscribeConfig):
-        super()._transcribe_on_end(trcfg)
-
         # Unfreeze the encoder and decoder modules
         self.transf_decoder.unfreeze(partial=True)
+
+        super()._transcribe_on_end(trcfg)

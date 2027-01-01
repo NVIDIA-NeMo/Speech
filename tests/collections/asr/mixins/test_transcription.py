@@ -344,6 +344,31 @@ class TestTranscriptionMixin:
         assert outputs[0][2] == 3.0
 
     @pytest.mark.unit
+    @pytest.mark.parametrize('model_mode', [True, False])
+    def test_transcribe_empty_input_keeps_module_modes(self, dummy_model, model_mode):
+        dummy_model.train(model_mode)
+        dummy_model.encoder.train(not model_mode)
+
+        with pytest.raises(ValueError, match='empty'):
+            dummy_model.transcribe([])
+
+        assert dummy_model.training is model_mode
+        assert dummy_model.encoder.training is not model_mode
+
+    @pytest.mark.unit
+    def test_transcribe_generator_restores_module_modes_when_closed(self, dummy_model):
+        dummy_model.train()
+        dummy_model.encoder.eval()
+
+        generator = dummy_model.transcribe_generator(['1.0', '2.0'], override_config=TranscribeConfig(batch_size=1))
+        next(generator)
+        assert not dummy_model.training
+        generator.close()
+
+        assert dummy_model.training
+        assert not dummy_model.encoder.training
+
+    @pytest.mark.unit
     @pytest.mark.gpu
     def test_transcribe_return_hypothesis(self, test_data_dir, tiny_ctc_bpe_model):
         audio_file = os.path.join(test_data_dir, "asr", "train", "an4", "wav", "an46-mmap-b.wav")

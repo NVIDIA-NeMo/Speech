@@ -1573,6 +1573,12 @@ class StreamingTransformerEncoder(LanguageConditioningMixin, TransformerEncoder,
         fused_qkv: bool = False,
         att_context_size=None,
     ) -> PackedEncoderActivations:
+        """Run sequence-packed forward, optionally overriding ``att_context_size`` for this call.
+
+        Raises:
+            NotImplementedError: when language conditioning is enabled.
+            ValueError: when ``att_context_size`` is not a ``[left, right]`` pair.
+        """
         if self.use_language_conditioning:
             raise NotImplementedError("Sequence-packed forward does not support language conditioning.")
         if att_context_size is not None:

@@ -2580,6 +2580,9 @@ class TestStreamingTransformerEncoderLanguageConditioning:
             packed = enc.forward_sequence_packed(x, lengths, att_context_size=[4, 2])
         valid = torch.arange(padded.shape[-1])[None, :] < out_lengths[:, None]
         torch.testing.assert_close(packed.data, padded.transpose(1, 2)[valid], atol=1e-5, rtol=1e-5)
+        assert enc._att_context_size_override is None
+        with pytest.raises(ValueError, match="pair"):
+            enc.forward_sequence_packed(x, lengths, att_context_size=[8, 1, 0])
 
     @pytest.mark.unit
     def test_sequence_packed_forward_rejects_language_conditioning(self):

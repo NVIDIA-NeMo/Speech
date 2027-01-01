@@ -884,12 +884,51 @@ class TestPackedCapacityConsumers:
             max_seqlen=10,
             bounded=True,
         )
+        context = packed_attention_module.PackedAttentionContext(empty_batch)
         attended = attention.forward_sequence_packed(
             empty_batch.data,
-            packed_attention_module.PackedAttentionContext(empty_batch),
-            pos_emb=torch.zeros(19, 32),
+            context,
+            pos_emb=torch.zeros(1, 2 * context.rel_pos_table_len - 1, 32),
         )
         assert torch.equal(attended, attention.out_proj(torch.zeros(5, 32)))
+
+    def test_transformer_encoder_bounded_causal_tail_equals_dynamic_and_empty_batch(self):
+        """Bounded causal_tail_len matches dynamic on non-finite slack rows and handles empty batches."""
+        torch.manual_seed(5)
+        encoder = TransformerEncoder(
+            feat_in=16,
+            d_model=32,
+            n_heads=2,
+            n_layers=1,
+            subsampling_factor=2,
+            drop_rate=0.0,
+            dropout_pre_encoder=0.0,
+            dropout_emb=0.0,
+            self_attention_model="rope",
+            causal_tail_len=4,
+            causal_tail_block_size=2,
+            pos_emb_max_len=8,
+            sync_max_audio_length=False,
+        )
+        bounded = self._features(slack=46, fill=float("nan"))
+        dynamic = self._features(slack=0, fill=float("nan"))
+        with torch.no_grad():
+            actual = encoder.forward_sequence_packed(bounded, None)
+            expected = encoder.forward_sequence_packed(dynamic, None)
+        rows = expected.data.shape[0]
+        assert actual.bounded and torch.isfinite(actual.data).all()
+        torch.testing.assert_close(actual.data[:rows], expected.data, atol=1e-5, rtol=1e-5)
+        empty_lengths = torch.tensor([], dtype=torch.int64)
+        empty_batch = PackedEncoderActivations(
+            torch.full((6, 16), float("nan")),
+            empty_lengths,
+            lengths_to_cu_seqlens(empty_lengths),
+            max_seqlen=20,
+            bounded=True,
+        )
+        with torch.no_grad():
+            empty_out = encoder.forward_sequence_packed(empty_batch, None)
+        assert empty_out.bounded and empty_out.data.shape == (3, 32) and torch.isfinite(empty_out.data).all()
 
 
 def _transformer_encoder(position="rope", attention="full", pos_emb_max_len=5000, n_layers=2):
@@ -1160,22 +1199,24 @@ class TestPackedCapacityTransformerCuda:
     def test_reference_attention_equals_dynamic(self, position, monkeypatch):
         backends = []
         flex = packed_attention_module._flex_packed_attention
-        rel_pos = packed_attention_module.packed_rel_pos_attention
 
         def record_flex(*args, **kwargs):
             backends.append("flex_attention")
             return flex(*args, **kwargs)
 
-        def record_rel_pos(*args, **kwargs):
-            backends.append("rel_pos_kernel")
-            return rel_pos(*args, **kwargs)
-
         monkeypatch.setattr(packed_attention_module, "_flex_packed_attention", record_flex)
-        monkeypatch.setattr(packed_attention_module, "packed_rel_pos_attention", record_rel_pos)
+        if TRITON_AVAILABLE:
+            rel_pos = packed_attention_module.packed_rel_pos_attention
+
+            def record_rel_pos(*args, **kwargs):
+                backends.append("rel_pos_kernel")
+                return rel_pos(*args, **kwargs)
+
+            monkeypatch.setattr(packed_attention_module, "packed_rel_pos_attention", record_rel_pos)
         _check_transformer_bounded_equals_dynamic(
             TestPackedCapacityConsumers(), position, "full", False, device="cuda", dtype=torch.float32
         )
-        expected_backend = "rel_pos_kernel" if position == "rel_pos" else "flex_attention"
+        expected_backend = "rel_pos_kernel" if position == "rel_pos" and TRITON_AVAILABLE else "flex_attention"
         assert backends and set(backends) == {expected_backend}
 
 

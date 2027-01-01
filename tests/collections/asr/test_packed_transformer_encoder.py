@@ -736,6 +736,49 @@ def test_sequence_packed_fa3_adapts_the_varlen_api(monkeypatch, package_name):
         utils._get_flash_attention_3_varlen.cache_clear()
 
 
+@requires_cuda_varlen_flash_attention
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    ("d_model", "causal", "dropout_p", "expected_prefer_fa3"),
+    [
+        (128, False, 0.0, True),
+        (128, True, 0.0, False),
+        (64, False, 0.0, False),
+        (128, False, 0.1, False),
+    ],
+)
+def test_sequence_packed_prefer_fa3_forwarding(monkeypatch, d_model, causal, dropout_p, expected_prefer_fa3):
+    seen = []
+    select = packed_attention_module._flash_attention_varlen
+
+    def recording_select(q, *, prefer_fa3=False):
+        seen.append(prefer_fa3)
+        return select(q)
+
+    monkeypatch.setattr(packed_attention_module, "_flash_attention_varlen", recording_select)
+    lengths = torch.tensor([3, 2], device="cuda")
+    cu_seqlens = torch.tensor([0, 3, 5], dtype=torch.int32, device="cuda")
+    x = torch.randn(5, d_model, device="cuda", dtype=torch.bfloat16)
+    context = packed_attention_module.PackedAttentionContext(
+        PackedEncoderActivations(x, lengths, cu_seqlens, max_seqlen=3), causal=causal
+    )
+    if dropout_p > 0.0:
+        q = x.view(5, 1, d_model)
+        packed_attention_module.packed_attention(q, q, q, context, dropout_p=dropout_p, prefer_fa3=True)
+    else:
+        cfg = TransformerEncoderConfig(
+            d_model=d_model,
+            n_heads=1,
+            self_attention_model="no_pos",
+            qkv_bias=False,
+            packed_flash_attention_3=True,
+        )
+        attention = MultiHeadAttention(cfg).to(device="cuda", dtype=torch.bfloat16).eval()
+        with torch.no_grad():
+            attention.forward_sequence_packed(x, context)
+    assert seen == [expected_prefer_fa3]
+
+
 def test_sequence_packed_fa3_missing_hopper_package_is_actionable(monkeypatch):
     utils = transformer_encoder_utils_module
     monkeypatch.setattr(utils, "_FLASH_ATTN_3_PACKAGE", None)
@@ -904,10 +947,14 @@ def test_sequence_packed_attention_compiles_without_a_graph_break_without_the_ex
             expected = attention.forward_sequence_packed(x, context)
             explanation = torch._dynamo.explain(attention.forward_sequence_packed)(x, context)
             assert explanation.graph_break_count == 0, [reason.reason for reason in explanation.break_reasons]
+            assert any(
+                node.target is torch.ops.aten._flash_attention_forward
+                for graph in explanation.graphs
+                for node in graph.graph.nodes
+            )
             torch._dynamo.reset()
             output = torch.compile(attention.forward_sequence_packed, fullgraph=True)(x, context)
         torch.testing.assert_close(output, expected)
-        assert packed_attention_module._flash_attention_varlen(probe)._sequence_packed_provider == "aten"
     finally:
         transformer_encoder_utils_module._get_flash_attention_varlen_for_device.cache_clear()
         transformer_encoder_utils_module._get_flash_attention_varlen.cache_clear()

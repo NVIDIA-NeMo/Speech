@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import os
 import shutil
 import tempfile
@@ -115,11 +116,11 @@ class NestedRNNTModel(ASRModel):
                 "inner_model", config_field="inner_model", model=EncDecRNNTBPEModel(self.cfg.inner_model)
             )
         else:
-            # Restore a model from pretrained checkpoint
+            # Build an offline inner BPE model from a local config instead of downloading a large checkpoint.
             self.register_nemo_submodule(
                 "inner_model",
                 config_field="inner_model",
-                model=ASRModel.from_pretrained('stt_en_conformer_transducer_small', map_location='cpu'),
+                model=EncDecRNNTBPEModel(cfg=self.cfg.inner_model_init_cfg),
             )
 
         self.linear = torch.nn.Linear(
@@ -226,6 +227,7 @@ class TestEncDecRNNTBPEModel:
         reason='RNNTLoss has not been compiled with appropriate numba version.',
     )
     @pytest.mark.unit
+    @pytest.mark.gpu
     def test_save_restore_artifact(self, asr_model):
         asr_model.train()
 
@@ -245,6 +247,7 @@ class TestEncDecRNNTBPEModel:
         reason='RNNTLoss has not been compiled with appropriate numba version.',
     )
     @pytest.mark.unit
+    @pytest.mark.gpu
     def test_save_restore_artifact_spe(self, asr_model, test_data_dir):
         asr_model.train()
 
@@ -265,6 +268,7 @@ class TestEncDecRNNTBPEModel:
 
     @pytest.mark.with_downloads()
     @pytest.mark.unit
+    @pytest.mark.gpu
     def test_save_restore_artifact_agg(self, asr_model, test_data_dir):
         tokenizer_dir = os.path.join(test_data_dir, "asr", "tokenizers", "an4_spe_128")
         tok_en = {"dir": tokenizer_dir, "type": "wpe"}
@@ -317,6 +321,33 @@ class TestEncDecRNNTBPEModel:
             joint_joint = 3 * (asr_model.joint.joint_hidden + 1)
             assert asr_model.num_weights == (nw1 + (pred_embedding + joint_joint))
 
+    @pytest.mark.skipif(
+        not NUMBA_RNNT_LOSS_AVAILABLE,
+        reason='RNNTLoss has not been compiled with appropriate numba version.',
+    )
+    @pytest.mark.unit
+    def test_wer_text_normalize(self, test_data_dir, asr_model):
+        assert asr_model.wer.wer_text_normalize is False
+
+        cfg = copy.deepcopy(asr_model.cfg)
+        with open_dict(cfg):
+            cfg.wer_text_normalize = True
+        model = EncDecRNNTBPEModel(cfg=cfg)
+        assert model.wer.wer_text_normalize is True
+
+        # flag is preserved when WER is re-created
+        model.change_decoding_strategy(decoding_cfg=DictConfig({'strategy': 'greedy', 'greedy': {'max_symbols': 10}}))
+        assert model.wer.wer_text_normalize is True
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            new_tokenizer_dir = os.path.join(tmpdir, 'tokenizer')
+            os.makedirs(new_tokenizer_dir, exist_ok=True)
+            shutil.copy2(
+                os.path.join(test_data_dir, "asr", "tokenizers", "an4_wpe_128", 'vocab.txt'), new_tokenizer_dir
+            )
+            model.change_vocabulary(new_tokenizer_dir=new_tokenizer_dir, new_tokenizer_type='wpe')
+        assert model.wer.wer_text_normalize is True
+
     @pytest.mark.with_downloads()
     @pytest.mark.skipif(
         not NUMBA_RNNT_LOSS_AVAILABLE,
@@ -360,15 +391,23 @@ class TestEncDecRNNTBPEModel:
         assert isinstance(asr_model.decoding.decoding, beam_decode.BeamRNNTInfer)
         assert asr_model.decoding.decoding.search_type == "alsd"
 
-    @pytest.mark.with_downloads()
     @pytest.mark.unit
     @pytest.mark.skipif(
         not NUMBA_RNNT_LOSS_AVAILABLE,
         reason='RNNTLoss has not been compiled with appropriate numba version.',
     )
-    def test_save_restore_nested_model(self):
+    def test_save_restore_nested_model(self, asr_model):
         with tempfile.TemporaryDirectory() as tmp_dir:
-            model = NestedRNNTModel(cfg=DictConfig({}), trainer=None)
+            inner_path = os.path.join(tmp_dir, 'inner_only.nemo')
+            asr_model.save_to(inner_path)
+            inner_unpack_dir = os.path.join(tmp_dir, 'inner_unpacked')
+            os.makedirs(inner_unpack_dir, exist_ok=True)
+            EncDecRNNTBPEModel._save_restore_connector._unpack_nemo_file(inner_path, inner_unpack_dir)
+            inner_weights_size = os.path.getsize(os.path.join(inner_unpack_dir, 'model_weights.ckpt'))
+
+            model = NestedRNNTModel(
+                cfg=DictConfig({'inner_model_init_cfg': copy.deepcopy(asr_model.cfg)}), trainer=None
+            )
             path = os.path.join(tmp_dir, 'rnnt_bpe.nemo')
             model.save_to(path)
 
@@ -378,14 +417,14 @@ class TestEncDecRNNTBPEModel:
             assert isinstance(new_model, type(model))
 
             assert new_model.inner_model.vocab_path.endswith('_vocab.txt')
-            assert len(new_model.inner_model.tokenizer.tokenizer.get_vocab()) == 1024
+            assert len(new_model.inner_model.tokenizer.tokenizer.get_vocab()) == 128
 
             # Unpack the nemo file
             NestedRNNTModel._save_restore_connector._unpack_nemo_file(path, tmp_dir)
 
-            # Check size of the checkpoint, which contains weights from pretrained model + linear layer
+            # Check size of the checkpoint, which contains weights from inner model + outer linear layer
             fp_weights = os.path.join(tmp_dir, 'model_weights.ckpt')
-            assert os.path.getsize(fp_weights) > 50 * (2**20)  # Assert the weights are more than 50 MB
+            assert os.path.getsize(fp_weights) > inner_weights_size
 
             # Check if param after restoration is exact match
             original_state_dict = model.inner_model.state_dict()

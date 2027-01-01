@@ -33,16 +33,16 @@ except (ImportError, ModuleNotFoundError):
     )
 
 
+URL = "https://data.keithito.com/data/speech/LJSpeech-1.1.tar.bz2"
+FILELIST_BASE = 'https://raw.githubusercontent.com/NVIDIA/tacotron2/master/filelists'
+
+
 def get_args():
     parser = argparse.ArgumentParser(description='Download LJSpeech and create manifests with predefined split')
     parser.add_argument("--data-root", required=True, type=Path)
 
     args = parser.parse_args()
     return args
-
-
-URL = "https://data.keithito.com/data/speech/LJSpeech-1.1.tar.bz2"
-FILELIST_BASE = 'https://raw.githubusercontent.com/NVIDIA/tacotron2/master/filelists'
 
 
 def _load_sox():

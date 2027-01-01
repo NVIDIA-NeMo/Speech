@@ -954,7 +954,7 @@ class NMESC:
                 The majority voting may contribute to surpress overcounting of the speakers and improve speaker
                 counting accuracy.
             parallelism (bool):
-                If True, turn on parallelism based on torch.jit.script library.
+                Retained for compatibility. The search runs sequentially.
             cuda (bool):
                 Use cuda for Eigen decomposition if cuda=True.
             device (torch.device):
@@ -975,7 +975,6 @@ class NMESC:
         self.cuda: bool = cuda
         self.device: torch.device = device
         self.maj_vote_spk_count: bool = maj_vote_spk_count
-        self.parallelism: bool = parallelism
 
     def forward(self) -> Tuple[torch.Tensor, torch.Tensor]:
         """
@@ -1004,16 +1003,8 @@ class NMESC:
             p_volume,
         )
 
-        if self.parallelism:
-            futures: List[torch.jit.Future[torch.Tensor]] = []
-            for p_idx, p_value in enumerate(self.p_value_list):
-                futures.append(torch.jit.fork(self.getEigRatio, p_value))
-            for future in futures:
-                results.append(torch.jit.wait(future))
-
-        else:
-            for p_idx, p_value in enumerate(self.p_value_list):
-                results.append(self.getEigRatio(p_value))
+        for p_value in self.p_value_list:
+            results.append(self.getEigRatio(p_value))
 
         # Retrieve the eigen analysis results
         for p_idx, p_value in enumerate(self.p_value_list):
@@ -1164,7 +1155,7 @@ class SpeakerClustering(torch.nn.Module):
                 The majority voting may contribute to surpress overcounting of the speakers and improve speaker
                 counting accuracy.
             parallelism (bool):
-                Use dynamic parallelism feature in torch.jit compiler to accelerate the p-value search.
+                Retained for compatibility. The search runs sequentially.
             cuda (bool):
                 Boolean variable for toggling cuda availability.
         """
@@ -1172,7 +1163,6 @@ class SpeakerClustering(torch.nn.Module):
         self.min_samples_for_nmesc: int = min_samples_for_nmesc
         self.nme_mat_size: int = nme_mat_size
         self.sparse_search: bool = sparse_search
-        self.parallelism: bool = parallelism
         self.cuda: bool = cuda
         self.maj_vote_spk_count: bool = maj_vote_spk_count
         self.embeddings_in_scales: List[torch.Tensor] = [torch.Tensor(0)]
@@ -1232,7 +1222,6 @@ class SpeakerClustering(torch.nn.Module):
             fixed_thres=fixed_thres,
             nme_mat_size=self.nme_mat_size,
             maj_vote_spk_count=self.maj_vote_spk_count,
-            parallelism=self.parallelism,
             cuda=self.cuda,
             device=self.device,
         )
@@ -1261,12 +1250,7 @@ class SpeakerClustering(torch.nn.Module):
 
     def forward(self, param_dict: Dict[str, torch.Tensor]) -> torch.LongTensor:
         """
-        A function wrapper designed for inference in exported script format.
-
-        Note:
-            Dict is used to allow easy inference of the exported jit model in Triton server using easy to understand
-            naming convention.
-            See https://github.com/triton-inference-server/server/blob/main/docs/user_guide/model_configuration.md#special-conventions-for-pytorch-backend
+        Run speaker clustering with named tensor inputs.
 
         Args:
             param_dict (dict):

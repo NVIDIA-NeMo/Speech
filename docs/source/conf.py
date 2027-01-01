@@ -193,12 +193,14 @@ exclude_patterns = []
 # The name of the Pygments (syntax highlighting) style to use.
 pygments_style = "default"
 
-# Ignore Github links and downloading a large file
-# Github links are now getting rate limited from the Github Actions
+# Ignore Github links, OpenSLR links, and downloading a large file.
+# Github links are rate limited from GitHub Actions, and openslr.org resets
+# concurrent connections during Sphinx linkcheck.
 linkcheck_ignore = [
     "https://zenodo.org/record/5525342/files/thorsten-neutral_v03.tgz?download=1",
     ".*github\\.com.*",
     ".*githubusercontent\\.com.*",
+    ".*openslr\\.org.*",
 ]
 # Lightning documentation pages are rendered by JavaScript. Their static HTML does not contain the API anchors
 # referenced by the intersphinx inventory, so linkcheck must validate only the page URL.

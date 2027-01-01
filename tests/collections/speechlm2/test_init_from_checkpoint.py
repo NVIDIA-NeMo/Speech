@@ -15,11 +15,10 @@
 """Tests for init_from_checkpoint functionality in speechlm2.
 
 Unit tests use simple nn.Module subclasses (no HF downloads, no CUDA).
-Integration tests use real SALM / SALMAutomodel (require HF config download;
-SALMAutomodel tests also require CUDA).
+Integration tests use real SALM / SALMAutomodel with tiny offline checkpoints
+(SALMAutomodel tests also require CUDA).
 """
 
-import os
 from unittest.mock import Mock, patch
 
 import pytest
@@ -63,6 +62,31 @@ class ConfigurableModel(torch.nn.Module):
         self.cfg = DictConfig(cfg)
         self.linear = torch.nn.Linear(4, 4, bias=False)
         self.norm = torch.nn.LayerNorm(4)
+
+
+class TransformerEngineModule(torch.nn.Module):
+    """Mimics a Transformer Engine module: its serialized FP8 metadata is empty until FP8 runs in the process."""
+
+    def __init__(self, fp8_meta: bytes = b""):
+        super().__init__()
+        self.fp8_meta = torch.tensor(list(fp8_meta), dtype=torch.uint8)
+        self.restored = []
+
+    def get_extra_state(self):
+        return self.fp8_meta.clone()
+
+    def set_extra_state(self, state):
+        self.restored.append(bytes(state.tolist()))
+
+
+TransformerEngineModule.__module__ = "transformer_engine.pytorch.module.base"
+
+
+class TransformerEngineModel(torch.nn.Module):
+    def __init__(self, fp8_meta: bytes = b""):
+        super().__init__()
+        self.linear = torch.nn.Linear(4, 4, bias=False)
+        self.te = TransformerEngineModule(fp8_meta)
 
 
 def _save_ckpt(model, path):
@@ -268,6 +292,16 @@ def test_distributed_hf_loader_requires_complete_parameters_only_when_strict(tmp
                 torch.testing.assert_close(parameter, original[name])
 
 
+@pytest.mark.unit
+def test_distributed_hf_loader_rejects_unexpected_tensors_only_when_exact(tmp_path):
+    model = torch.nn.Linear(3, 2)
+    save_file({**model.state_dict(), "extra": torch.ones(1)}, str(tmp_path / "model.safetensors"))
+
+    _load_state_dict_with_dtensors(model, str(tmp_path), strict=True)
+    with pytest.raises(ValueError, match=r"unexpected tensors=\['extra'\]"):
+        _load_state_dict_with_dtensors(model, str(tmp_path), exact=True)
+
+
 # ---------------------------------------------------------------------------
 # init_from_training_checkpoint — DCP path (mocked)
 # ---------------------------------------------------------------------------
@@ -322,6 +356,18 @@ class TestInitFromTrainingCheckpointDCP:
         mock_compat.assert_called_once_with()
         mock_compat.return_value.__enter__.assert_called_once_with()
         mock_compat.return_value.__exit__.assert_called_once()
+
+    def test_dcp_restores_transformer_engine_fp8_metadata_into_fresh_model(self, tmp_path):
+        """FP8 training saves Transformer Engine metadata that a fresh model, which has not run FP8, cannot hold."""
+        source = TransformerEngineModel(fp8_meta=b"\x01\x02\x03\x04")
+        torch.nn.init.normal_(source.linear.weight)
+        dcp.save({"state_dict": source.state_dict()}, checkpoint_id=str(tmp_path))
+        target = TransformerEngineModel()
+
+        init_from_training_checkpoint(target, str(tmp_path))
+
+        assert target.te.restored == [b"\x01\x02\x03\x04"]
+        torch.testing.assert_close(target.linear.weight, source.linear.weight)
 
 
 def test_load_local_nemo_resolves_concrete_target(tmp_path):
@@ -462,79 +508,57 @@ class TestMaybeLoadPretrainedModels:
 AUDIO_LOCATOR_TAG = "<|audioplaceholder|>"
 SALM_PERCEPTION_CFG = {
     "target": "nemo.collections.speechlm2.modules.perception.AudioPerceptionModule",
-    "output_dim": 2048,
+    "output_dim": 32,
     "encoder": {
         "_target_": "nemo.collections.asr.modules.ConformerEncoder",
         "att_context_size": [-1, -1],
         "causal_downsampling": False,
         "conv_context_size": None,
-        "conv_kernel_size": 9,
+        "conv_kernel_size": 3,
         "conv_norm_type": "batch_norm",
-        "d_model": 1024,
+        "d_model": 32,
         "dropout": 0.1,
         "dropout_att": 0.1,
         "dropout_emb": 0.0,
         "dropout_pre_encoder": 0.1,
-        "feat_in": 128,
+        "feat_in": 16,
         "feat_out": -1,
-        "ff_expansion_factor": 4,
-        "n_heads": 8,
-        "n_layers": 2,
-        "pos_emb_max_len": 5000,
+        "ff_expansion_factor": 2,
+        "n_heads": 4,
+        "n_layers": 1,
+        "pos_emb_max_len": 512,
         "self_attention_model": "rel_pos",
         "subsampling": "dw_striding",
-        "subsampling_conv_channels": 256,
+        "subsampling_conv_channels": 16,
         "subsampling_factor": 8,
+        "use_triton": False,
     },
     "modality_adapter": {
         "_target_": "nemo.collections.speechlm2.modules.perception.IdentityConnector",
-        "d_model": 1024,
+        "d_model": 32,
     },
     "preprocessor": {
         "_target_": "nemo.collections.asr.modules.AudioToMelSpectrogramPreprocessor",
-        "dither": 1e-05,
-        "features": 128,
+        "dither": 0.0,
+        "features": 16,
         "frame_splicing": 1,
         "log": True,
-        "n_fft": 512,
+        "n_fft": 256,
         "normalize": "per_feature",
         "pad_to": 0,
         "pad_value": 0.0,
         "sample_rate": 16000,
         "window": "hann",
-        "window_size": 0.025,
+        "window_size": 0.016,
         "window_stride": 0.01,
     },
 }
 
 
-def _resolve_pretrained_salm():
-    if os.path.exists("/home/TestData/speechlm/pretrained_models"):
-        return {
-            "pretrained_llm": "/home/TestData/speechlm/pretrained_models/TinyLlama--TinyLlama_v1.1",
-            "pretrained_asr": "/home/TestData/speechlm/pretrained_models/canary-1b-flash.nemo",
-        }
-    return {
-        "pretrained_asr": "nvidia/canary-1b-flash",
-        "pretrained_llm": "TinyLlama/TinyLlama_v1.1",
-    }
-
-
-def _resolve_pretrained_automodel():
-    if os.path.exists("/home/TestData/speechlm/pretrained_models"):
-        return {
-            "pretrained_llm": "/home/TestData/speechlm/pretrained_models/Qwen--Qwen3-1.7B",
-            "pretrained_asr": "/home/TestData/speechlm/pretrained_models/canary-1b-flash.nemo",
-        }
-    return {
-        "pretrained_asr": "nvidia/canary-1b-flash",
-        "pretrained_llm": "Qwen/Qwen3-1.7B",
-    }
-
-
-def _make_salm_cfg(**overrides):
+def _make_salm_cfg(pretrained_llm, **overrides):
     cfg = {
-        **_resolve_pretrained_salm(),
+        "pretrained_llm": pretrained_llm,
+        "pretrained_asr": "unused",
         "pretrained_weights": False,
         "prompt_format": "llama2",
         "audio_locator_tag": AUDIO_LOCATOR_TAG,
@@ -545,9 +569,10 @@ def _make_salm_cfg(**overrides):
     return cfg
 
 
-def _make_automodel_cfg(**overrides):
+def _make_automodel_cfg(pretrained_llm, **overrides):
     cfg = {
-        **_resolve_pretrained_automodel(),
+        "pretrained_llm": pretrained_llm,
+        "pretrained_asr": "unused",
         "pretrained_weights": False,
         "prompt_format": "qwen",
         "audio_locator_tag": AUDIO_LOCATOR_TAG,
@@ -559,27 +584,28 @@ def _make_automodel_cfg(**overrides):
     return cfg
 
 
-def test_salm_init_from_checkpoint(tmp_path):
+def test_salm_init_from_checkpoint(tmp_path, speechlm2_tiny_llama_checkpoint):
     from nemo.collections.speechlm2.models import SALM
 
     # Create source model and save checkpoint
-    model1 = SALM(_make_salm_cfg())
+    model1 = SALM(_make_salm_cfg(speechlm2_tiny_llama_checkpoint))
     expected_sd = {k: v.clone().cpu() for k, v in model1.state_dict().items()}
     ckpt_path = str(tmp_path / "source.ckpt")
     _save_ckpt(model1, ckpt_path)
     del model1
 
     # Create target model — init_from_checkpoint overrides the random init
-    model2 = SALM(_make_salm_cfg(init_from_checkpoint=ckpt_path))
+    model2 = SALM(_make_salm_cfg(speechlm2_tiny_llama_checkpoint, init_from_checkpoint=ckpt_path))
     _assert_state_dicts_equal(model2.state_dict(), expected_sd)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="SALMAutomodel requires CUDA")
-def test_salm_automodel_init_from_checkpoint(tmp_path):
+@pytest.mark.gpu
+def test_salm_automodel_init_from_checkpoint(tmp_path, speechlm2_tiny_qwen3_checkpoint):
     from nemo.collections.speechlm2.models import SALMAutomodel
 
     # Create source model and save checkpoint
-    model1 = SALMAutomodel(_make_automodel_cfg())
+    model1 = SALMAutomodel(_make_automodel_cfg(speechlm2_tiny_qwen3_checkpoint))
     model1.configure_model()
     expected_sd = {k: v.clone().cpu() for k, v in model1.state_dict().items()}
     ckpt_path = str(tmp_path / "source.ckpt")
@@ -589,6 +615,6 @@ def test_salm_automodel_init_from_checkpoint(tmp_path):
         torch.cuda.empty_cache()
 
     # Create target model — configure_model loads checkpoint via maybe_load_pretrained_models
-    model2 = SALMAutomodel(_make_automodel_cfg(init_from_checkpoint=ckpt_path))
+    model2 = SALMAutomodel(_make_automodel_cfg(speechlm2_tiny_qwen3_checkpoint, init_from_checkpoint=ckpt_path))
     model2.configure_model()
     _assert_state_dicts_equal(model2.state_dict(), expected_sd)

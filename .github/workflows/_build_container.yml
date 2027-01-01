@@ -25,27 +25,88 @@ on:
         value: ${{ jobs.build.outputs.image }}
 
 permissions:
-  id-token: write
   contents: read
 
 jobs:
   pre-flight:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       build_args: ${{ steps.manifest.outputs.BUILD_ARGS }}
       cache-from: ${{ steps.cache_from.outputs.LAST_PRS }}
+      uv-compat: ${{ steps.uv-compat.outputs.hash }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Read the Speech image's uv version
+        if: inputs.dockerfile == 'docker/Dockerfile'
+        id: uv-version
+        run: sed -n 's/^ARG UV_VERSION=/version=/p' docker/Dockerfile >> "$GITHUB_OUTPUT"
+
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        if: steps.uv-version.outputs.version != ''
+        with:
+          version: ${{ steps.uv-version.outputs.version }}
+          enable-cache: false
+
+      - name: Identify compatible compiled dependencies
+        id: uv-compat
+        if: steps.uv-version.outputs.version != ''
+        shell: python3 {0}
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/uv-plan
+        run: |
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import tomllib
+          from pathlib import Path
+
+          recipe = Path("docker/Dockerfile").read_text()
+          python = next(line.split("=")[1] for line in recipe.splitlines() if line.startswith("ENV UV_PYTHON="))
+          # An empty environment includes every selected dependency in the installation plan.
+          plan = subprocess.check_output([
+              "uv", "sync", "--frozen", "--dry-run", "--quiet", "--output-format", "json",
+              "--python", python, "--python-platform", "x86_64-unknown-linux-gnu",
+              "--extra", "all", "--extra", "cu13", "--extra", "compiled", "--group", "test",
+          ])
+          selected = {p["name"]: p.get("version") for p in json.loads(plan)["sync"]["changes"]}
+          native = {"torch", "triton", "numpy", "setuptools", "packaging", "ninja", "apache-tvm-ffi"}
+          if not selected.get("torch"):
+              raise ValueError("Expected PyTorch in the CUDA 13 installation plan")
+          packages = tomllib.loads(Path("uv.lock").read_text())["package"]
+          dependencies = [
+              (p["name"], p["version"], p["source"])
+              for p in packages
+              if (p["name"] in native or p["name"].startswith(("cuda-", "nvidia-")))
+              and p["name"] in selected
+              and selected[p["name"]] in (None, p["version"])
+          ]
+          settings = tomllib.loads(Path("pyproject.toml").read_text())["tool"]["uv"]
+          variables = {k: v for k, v in settings.items() if "build" in k}
+          cache_helper = Path("docker/uv_compiled_cache_key.py").read_text()
+          inputs = json.dumps([recipe, cache_helper, dependencies, variables], sort_keys=True)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"hash={hashlib.sha256(inputs.encode()).hexdigest()}", file=output)
 
       - name: Get last merged PR
         id: cache_from
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          REGISTRY: ${{ inputs.registry }}
+          IMAGE_NAME: ${{ inputs.image-name }}
         run: |
-          LAST_PRS=$(gh api graphql -f query='
-            query {
-              repository(owner: "NVIDIA", name: "NeMo") {
+          LAST_PRS=$(gh api graphql -f owner="$REPO_OWNER" -f name="$REPO_NAME" -f query='
+            query($owner: String!, $name: String!) {
+              repository(owner: $owner, name: $name) {
                 pullRequests(states: MERGED, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) {
                   nodes {
                     number
@@ -53,7 +114,7 @@ jobs:
                 }
               }
             }' | jq -r '.data.repository.pullRequests.nodes[].number' | while read -r number; do
-              echo "type=registry,ref=${{ inputs.registry }}/nemo-speech:${{ inputs.image-name }}-buildcache-$number,mode=max"
+              echo "type=registry,ref=${REGISTRY}/nemo-speech:${IMAGE_NAME}-buildcache-$number,mode=max"
             done)
 
           echo "LAST_PRS<<EOF" | tee -a $GITHUB_OUTPUT
@@ -63,49 +124,135 @@ jobs:
   build:
     runs-on: ${{ inputs.runner }}
     needs: [pre-flight]
+    permissions:
+      contents: read
+      id-token: write
     outputs:
       image: ${{ steps.image-tag.outputs.image }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Compute image tag
         id: image-tag
+        env:
+          REGISTRY: ${{ inputs.registry }}
+          IMAGE_NAME: ${{ inputs.image-name }}
         run: |
-          echo "image=${{ inputs.registry }}/nemo-speech:${{ inputs.image-name }}-${{ github.run_id }}" | tee -a $GITHUB_OUTPUT
+          echo "image=${REGISTRY}/nemo-speech:${IMAGE_NAME}-${{ github.run_id }}" | tee -a $GITHUB_OUTPUT
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Pin the CUDA base for wheel reuse
+        id: uv
+        if: needs.pre-flight.outputs.uv-compat != '' && runner.arch == 'X64'
+        env:
+          COMPAT: ${{ needs.pre-flight.outputs.uv-compat }}
+        run: |
+          set -eo pipefail
+          base=$(sed -n 's/^ARG BASE_IMAGE=//p' docker/Dockerfile)
+          if ! digest=$(docker buildx imagetools inspect "$base" --format '{{json .Manifest}}' | jq -er '.digest') ||
+              [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::warning::Cannot pin the CUDA base. Building without shared uv cache."
+            exit 0
+          fi
+          echo "base=$base@$digest" >> "$GITHUB_OUTPUT"
+          echo "prefix=uv-compiled-v1-linux-amd64-${digest#sha256:}-$COMPAT-" >> "$GITHUB_OUTPUT"
+
+      - name: Restore compiled wheels
+        id: restore
+        if: steps.uv.outputs.prefix != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/uv-compiled
+          key: ${{ steps.uv.outputs.prefix }}${{ hashFiles('uv.lock') }}
+          restore-keys: ${{ steps.uv.outputs.prefix }}
+
+      - name: Seed the BuildKit cache mount
+        if: steps.restore.outputs.cache-matched-key != ''
+        env:
+          BASE_IMAGE: ${{ steps.uv.outputs.base }}
+        run: |
+          docker buildx build -f docker/Dockerfile.uv-cache --target restore \
+            --build-arg BASE_IMAGE --output type=cacheonly "$RUNNER_TEMP/uv-compiled"
 
       - name: Compute cache keys
         id: cache-keys
+        env:
+          REGISTRY: ${{ inputs.registry }}
+          IMAGE_NAME: ${{ inputs.image-name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          WARM_UV: >-
+            ${{ github.repository == 'NVIDIA-NeMo/Speech' && github.event_name == 'push' &&
+                github.ref == 'refs/heads/main' && steps.uv.outputs.prefix != '' && steps.restore.outputs.cache-primary-key != '' &&
+                steps.restore.outputs.cache-hit != 'true' }}
+          MERGED_CACHES: ${{ needs.pre-flight.outputs.cache-from }}
         run: |
           PR_NUMBER="${{ github.event.pull_request.number }}"
-          if [[ "${{ github.ref }}" == "refs/heads/main" ]]; then
+          # copy-pr-bot pushes PRs to `pull-request/<number>` branches; key their cache by PR number
+          # so that it matches the `buildcache-<number>` refs read through `cache-from`.
+          if [[ -z "$PR_NUMBER" && "$REF" =~ ^refs/heads/pull-request/([0-9]+)$ ]]; then
+            PR_NUMBER="${BASH_REMATCH[1]}"
+          fi
+          if [[ "$REF" == "refs/heads/main" ]]; then
             KEY="main"
           elif [[ -n "$PR_NUMBER" ]]; then
             KEY="$PR_NUMBER"
           else
-            KEY=$(echo "${{ github.ref_name }}" | tr '/' '-' | tr -cd '[:alnum:]._-')
+            KEY=$(echo "$REF_NAME" | tr '/' '-' | tr -cd '[:alnum:]._-')
           fi
-          echo "cache-to=type=registry,ref=${{ inputs.registry }}/nemo-speech:${{ inputs.image-name }}-buildcache-${KEY},mode=max" | tee -a $GITHUB_OUTPUT
+          echo "cache-to=type=registry,ref=${REGISTRY}/nemo-speech:${IMAGE_NAME}-buildcache-${KEY},mode=max" | tee -a $GITHUB_OUTPUT
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+          # A registry layer hit skips uv and leaves a fresh builder's cache mount empty.
+          if [[ "$WARM_UV" == true ]]; then
+            echo "save=true" >> "$GITHUB_OUTPUT"
+          else
+            {
+              echo "cache-from<<EOF"
+              echo "type=registry,ref=${REGISTRY}/nemo-speech:${IMAGE_NAME}-buildcache-main,mode=max"
+              echo "type=registry,ref=${REGISTRY}/nemo-speech:${IMAGE_NAME}-buildcache-${PR_NUMBER:-0},mode=max"
+              echo "$MERGED_CACHES"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Build and push
         uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
         with:
           file: ${{ inputs.dockerfile }}
+          provenance: false
+          sbom: false
           push: true
           context: .
           build-args: |
+            ${{ steps.uv.outputs.base && format('BASE_IMAGE={0}', steps.uv.outputs.base) || '' }}
+            ${{ steps.uv.outputs.base && 'UV_COMPILED_CACHE=1' || '' }}
             IMAGE_LABEL=nemo-core
             NEMO_TAG=${{ github.sha }}
             NEMO_REPO=https://github.com/NVIDIA-NeMo/Speech
             PR_NUMBER=${{ github.event.pull_request.number || 0 }}
-          cache-from: |
-            type=registry,ref=${{ inputs.registry }}/nemo-speech:${{ inputs.image-name }}-buildcache-main,mode=max
-            type=registry,ref=${{ inputs.registry }}/nemo-speech:${{ inputs.image-name }}-buildcache-${{ github.event.pull_request.number || 0 }},mode=max
-            ${{ needs.pre-flight.outputs.cache-from }}
+          cache-from: ${{ steps.cache-keys.outputs.cache-from }}
           cache-to: ${{ steps.cache-keys.outputs.cache-to }}
           tags: |
             ${{ inputs.registry }}/nemo-speech:${{ inputs.image-name }}-${{ github.run_id }}
             ${{ inputs.registry }}/nemo-speech:${{ inputs.image-name }}-${{ github.sha }}
+
+      - name: Export pruned uv cache
+        if: steps.cache-keys.outputs.save == 'true'
+        env:
+          BASE_IMAGE: ${{ steps.uv.outputs.base }}
+        run: |
+          docker buildx build -f docker/Dockerfile.uv-cache --target export --build-arg BASE_IMAGE \
+            --output "type=local,dest=$RUNNER_TEMP/uv-compiled" .
+          du -sh "$RUNNER_TEMP/uv-compiled"
+
+      - name: Save compiled wheels
+        if: steps.cache-keys.outputs.save == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/uv-compiled
+          key: ${{ steps.restore.outputs.cache-primary-key }}

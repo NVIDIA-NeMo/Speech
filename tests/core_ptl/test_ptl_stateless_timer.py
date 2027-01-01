@@ -57,15 +57,15 @@ class ExampleModel(ModelPT):
 
     def train_dataloader(self):
         dataset = OnesDataset(10000)
-        return torch.utils.data.DataLoader(dataset, batch_size=2, num_workers=4)
+        return torch.utils.data.DataLoader(dataset, batch_size=2, num_workers=0)
 
     def val_dataloader(self):
         dataset = OnesDataset(10)
-        return torch.utils.data.DataLoader(dataset, batch_size=2, num_workers=4)
+        return torch.utils.data.DataLoader(dataset, batch_size=2, num_workers=0)
 
     def predict_dataloader(self):
         dataset = OnesDataset(10)
-        return torch.utils.data.DataLoader(dataset, batch_size=2, num_workers=4)
+        return torch.utils.data.DataLoader(dataset, batch_size=2, num_workers=0)
 
     def forward(self, batch):
         return (self.l1(batch) - batch.mean(dim=1)).mean()
@@ -94,17 +94,18 @@ class ExampleModel(ModelPT):
         self.validation_step_outputs.clear()  # free memory
 
 
+@pytest.mark.gpu
 class TestStatelessTimer:
-    def setup_model(self):
-        # Stateless timer for 3 seconds.
-        # Max steps shouldn't matter for it should stop in 3 seconds based on the timer.
+    def setup_model(self, log_dir='./ptl_stateless_timer_check/'):
+        # Stateless timer for 1 second.
+        # Max steps shouldn't matter for it should stop in 1 second based on the timer.
         # Val check interval makes sure a checkpoint is written and can be restored from.
         callback_params = CallbackParams()
         callback_params.monitor = "val_loss"
         callback_params.save_top_k = 1
         trainer = Trainer(
             devices=1,
-            val_check_interval=5,
+            val_check_interval=20,
             max_steps=10000,
             accelerator='gpu',
             strategy='ddp',
@@ -112,14 +113,14 @@ class TestStatelessTimer:
             enable_checkpointing=False,
         )
         exp_manager_cfg = ExpManagerConfig(
-            explicit_log_dir='./ptl_stateless_timer_check/',
+            explicit_log_dir=str(log_dir),
             use_datetime_version=False,
             version="",
             resume_ignore_no_checkpoint=True,
             create_checkpoint_callback=True,
             checkpoint_callback_params=callback_params,
             resume_if_exists=True,
-            max_time_per_run="00:00:00:03",
+            max_time_per_run="00:00:00:01",
             max_time_per_run_from_slurm=False,
         )
         exp_manager(trainer, cfg=OmegaConf.structured(exp_manager_cfg))
@@ -133,17 +134,16 @@ class TestStatelessTimer:
 
     @pytest.mark.run_only_on('GPU')
     @pytest.mark.unit
-    def test_stateless_timer(self):
-        self.cleanup()
-        trainer = self.setup_model()
+    def test_stateless_timer(self, tmp_path):
+        log_dir = tmp_path / "ptl_stateless_timer_check"
+        trainer = self.setup_model(log_dir)
         global_step_1 = trainer.global_step
-        trainer = self.setup_model()
+        trainer = self.setup_model(log_dir)
         global_step_2 = trainer.global_step
-        trainer = self.setup_model()
+        trainer = self.setup_model(log_dir)
         global_step_3 = trainer.global_step
         logging.info(f"Global steps : {global_step_1}, {global_step_2}, {global_step_3}")
         assert global_step_3 > global_step_2 > global_step_1
-        self.cleanup()
 
 
 class TestStatelessTimerSlurmStartTime:
@@ -322,6 +322,20 @@ class TestFlushInFlightBatchProgress:
         # Ready/processed unchanged — we're only closing the completed gap.
         assert batch_progress.current.ready == 500
         assert batch_progress.total.ready == 500
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("automatic", [True, False])
+    def test_logger_counts_optimizer_steps_only_in_automatic_mode(self, automatic):
+        batch_progress = _BatchProgress()
+        batch_progress.current.ready = batch_progress.current.processed = 8
+        batch_progress.current.completed = 7
+        trainer = _make_trainer_with_batch_progress(batch_progress)
+        trainer.global_step = 4
+        trainer.lightning_module.automatic_optimization = automatic
+        loop = trainer.fit_loop.epoch_loop
+        loop._batches_that_stepped = 3
+        _flush_in_flight_batch_progress(trainer)
+        assert loop._batches_that_stepped == (4 if automatic else 3)
 
     @pytest.mark.unit
     def test_noop_when_state_already_consistent(self):

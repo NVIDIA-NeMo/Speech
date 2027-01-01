@@ -3,6 +3,8 @@ Training and Scaling
 
 This page provides detailed information on training speechlm2 models, including setup requirements, running experiments at scale, debugging, and parallelism strategies.
 
+For reward-based transcription fine-tuning, see :ref:`speechlm-gspo`.
+
 Running Experiments
 -------------------
 
@@ -243,6 +245,14 @@ Both default to ``false``. Toggle them independently to trade compute for
 memory at either end of the model. They are SALMAutomodel-specific knobs (the
 HF Transformers SALM path uses HuggingFace's own gradient-checkpointing API).
 
+For a packed Transformer ASR encoder, set
+``model.perception.encoder.retain_packed_output_dropout_mask: true`` to skip replaying each layer's
+feed-forward output projection by retaining its final dropout mask in compact form.
+For a local ParallelExpertEncoder bundle, set
+``model.pe_encoder_overrides.asr_retain_packed_output_dropout_mask: true`` instead.
+With an inline bundle config, use the same override key under ``model.pe_encoder_config``.
+This CUDA and Triton optimization requires packed encoder training and perception activation checkpointing.
+
 .. note::
    Expert Parallelism (EP) reuses the FSDP2 data-parallel axis (``dp_size``).
    Dense layers are sharded via FSDP2, while MoE expert layers use EP for
@@ -367,18 +377,30 @@ sequence rounding aligns naturally with CP's ``2*cp_size`` requirement.
    worker scheduling jitter, etc.) as a source of NCCL deadlocks under CP.
    See :doc:`/dataloaders` for the standalone API.
 
+   Training and evaluation batches automatically deliver dense tensor
+   fields to each rank's current GPU with NCCL. This includes packed and
+   padded audio, token IDs and masks. The ASR chunk planner copies just
+   the lengths it needs to the host.
+
 .. note::
    **TE/THD exploding-gradients workaround on some GPUs.** On certain GPU
    architectures (notably Blackwell ``sm_120``), the cuDNN backend that
-   TransformerEngine 2.14 picks for ``qkv_format="thd"`` with
+   TransformerEngine picks for ``qkv_format="thd"`` with
    ``attn_mask_type="padding_causal"`` returns correct forward activations
-   but gradients amplified 8×–960× per layer. Compounded across the LLM's
+   but gradients amplified 8×–960× per layer (observed with TransformerEngine 2.14 and 2.15). Compounded across the LLM's
    attention stack this drives gradients to ``1e22``-magnitudes at step 0,
    the gradient-clip-by-norm computes ``1.0 / inf = 0``, and Adam's moments
    eventually NaN. Force TE to dispatch FlashAttention instead of cuDNN by
    setting ``NVTE_FUSED_ATTN=0`` in the launcher environment (requires
    ``flash-attn`` to be installed for your GPU arch). The FlashAttention
    THD/``padding_causal`` backward is gradient-correct on the same shapes.
+   On Blackwell, TransformerEngine dispatches this to flash-attn-4 (``flash_attn.cute``), which requires
+   TransformerEngine 2.21 or newer: earlier releases pass the causal mask as a window that flash-attn-4 treats
+   as admitting no keys, so attention outputs and q/k/v gradients are zero while the loss still decreases.
+   SALMAutomodel refuses packed TE attention with ``NVTE_FUSED_ATTN=0`` when flash-attn-4 is installed alongside
+   an older TransformerEngine.
+   ``examples/speechlm2/finetuning/run_training.py`` sets ``NVTE_FUSED_ATTN=0`` automatically for packed
+   training on ``sm_120``.
 
 To configure parallelism, modify the ``trainer.strategy`` section in your YAML config:
 
@@ -407,6 +429,10 @@ For Fully Sharded Data Parallel training:
 
 FSDP2 shards the model parameters across GPUs, all-gathers them for forward/backward passes, and then de-allocates after computation. This allows training of larger models with limited GPU memory.
 See `PyTorch FSDP2 <https://pytorch.org/docs/stable/distributed.fsdp.fully_shard.html>`_ for more details.
+
+Sharded DCP checkpoints restore FusedAdam BF16 moments directly into existing GPU
+buffers when master-weight remainders are enabled. Other optimizer configurations
+use the standard restore path.
 
 Tensor Parallelism Configuration (HF Automodel)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -439,3 +465,11 @@ When customizing the training scripts, keep these points in mind:
 1. **Path Overrides**: Override paths in the YAML configuration files with your own, as needed
 2. **W&B Keys**: Update Weights & Biases API keys in configuration files
 3. **Batch Size Tuning**: Adjust batch size based on your GPU memory and model size
+
+.. _speechlm-gspo:
+
+Post-training
+------------------
+
+See
+`SpeechLM GSPO guide <https://github.com/NVIDIA-NeMo/RL/blob/main/docs/guides/gspo-speechlm.md>`_

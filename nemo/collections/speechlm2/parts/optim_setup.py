@@ -12,8 +12,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import math
 import re
-from typing import Generator, Iterable
+from collections.abc import Mapping
+from typing import Generator, Iterable, Optional
 
 import torch
 from lightning import LightningModule
@@ -21,9 +23,11 @@ from omegaconf import OmegaConf
 
 from nemo.core.classes.common import safe_instantiate
 from nemo.core.optim import patch_flashoptim_uneven_shard_support
+from nemo.lightning.callback_group import with_callback_context
 from nemo.utils import logging
 
 
+@with_callback_context('on_optimizer_init_start', 'on_optimizer_init_end')
 def configure_optimizers(model: LightningModule):
     """
     Re-usable optimizer configuration function for top-level PyTorch Lightning modules in this collection.
@@ -43,12 +47,7 @@ def configure_optimizers(model: LightningModule):
     * (optional) ``lr_scheduler`` with hydra-style ``_target_`` pointing to LR scheduler class,
         and the remaining options passed directly to its ``__init__`` method.
 
-    * (optional) ``lr_multipliers``: a mapping of regex pattern -> float. Parameters whose names
-        match a pattern are placed in their own optimizer parameter group with
-        ``lr = optimizer.lr * multiplier``. Useful when submodules need different rates -- e.g.
-        adapting a speech encoder to a new acoustic condition wants a larger step than the LoRA
-        adapters on a frozen LLM. Patterns are tried in order; the first match wins, and anything
-        unmatched stays at the base LR.
+    * (optional) ``lr_multipliers``: per-parameter learning rate and weight decay. See :func:`build_param_groups`.
 
     Returns:
         PyTorch Lightning Trainer-compatible dict with structure::
@@ -79,6 +78,7 @@ def configure_optimizers(model: LightningModule):
     return ans
 
 
+@with_callback_context('on_optimizer_init_start', 'on_optimizer_init_end')
 def configure_optimizers_exclude_norm_from_wd(model: LightningModule):
     """
     Advanced optimizer configuration function for top-level PyTorch Lightning modules.
@@ -96,6 +96,8 @@ def configure_optimizers_exclude_norm_from_wd(model: LightningModule):
     * (optional) ``freeze_params`` with a list of regex patterns for identifying frozen parameters.
     * (optional) ``prevent_freeze_params`` with a list of regex patterns for keeping specific parameters trainable.
     * (optional) ``lr_scheduler`` with hydra-style ``_target_`` pointing to LR scheduler class.
+    * (optional) ``lr_multipliers``: per-parameter learning rate and weight decay. See :func:`build_param_groups`.
+      Normalization and bias parameters still get no weight decay.
 
     Returns:
         PyTorch Lightning Trainer-compatible dict with structure::
@@ -107,7 +109,6 @@ def configure_optimizers_exclude_norm_from_wd(model: LightningModule):
     """
     assert hasattr(model, "cfg"), "Expected `model.cfg` attribute to exist."
     assert "optimizer" in model.cfg, "Expected `model.cfg` to contain 'optimizer' configuration."
-
     # 1. Identify trainable parameters using the standard freezing logic
     trainable_params_gen = freeze_and_subset(
         model.named_parameters(),
@@ -124,17 +125,15 @@ def configure_optimizers_exclude_norm_from_wd(model: LightningModule):
 
     decay_group = []
     no_decay_group = []
-    no_decay_names = []
     total_trainable_layers = 0
 
     for name, param in model.named_parameters():
         if id(param) in trainable_param_ids:
             total_trainable_layers += 1
             if any(nd in name.lower() for nd in no_decay_keywords):
-                no_decay_group.append(param)
-                no_decay_names.append(name)
+                no_decay_group.append((name, param))
             else:
-                decay_group.append(param)
+                decay_group.append((name, param))
 
     # Logging audit trail
     logging.info("=" * 70)
@@ -145,12 +144,12 @@ def configure_optimizers_exclude_norm_from_wd(model: LightningModule):
         f"REGULARIZATION: Applying weight_decay={model.cfg.optimizer.get('weight_decay', 0.1)} "
         f"to {len(decay_group)} weight layers."
     )
-    logging.info(f"STABILITY: Excluding {len(no_decay_names)} Normalization and Bias layers from weight decay.")
+    logging.info(f"STABILITY: Excluding {len(no_decay_group)} Normalization and Bias layers from weight decay.")
 
-    for n in no_decay_names[:10]:
+    for n, _ in no_decay_group[:10]:
         logging.info(f"  [WD=0.0] -> {n}")
-    if len(no_decay_names) > 10:
-        logging.info(f"  ... (+ {len(no_decay_names) - 10} additional normalization/bias layers)")
+    if len(no_decay_group) > 10:
+        logging.info(f"  ... (+ {len(no_decay_group) - 10} additional normalization/bias layers)")
     logging.info("=" * 70)
 
     # 3. Parameter Grouping
@@ -158,10 +157,18 @@ def configure_optimizers_exclude_norm_from_wd(model: LightningModule):
     # Hydra's instantiate will fail if we pass grouped dicts to the main positional argument
     # but weight_decay is also defined in model.cfg.optimizer.
     base_wd = model.cfg.optimizer.get("weight_decay", 0.01)
-    optim_groups = [
-        {"params": decay_group, "weight_decay": base_wd},
-        {"params": no_decay_group, "weight_decay": 0.0},
-    ]
+    lr_multipliers = model.cfg.get("lr_multipliers", None)
+    if lr_multipliers:
+        base_lr = float(model.cfg.optimizer["lr"])
+        decay_groups = build_param_groups(decay_group, lr_multipliers, base_lr)
+        no_decay_groups = build_param_groups(no_decay_group, lr_multipliers, base_lr)
+        optim_groups = [{"weight_decay": base_wd, **g} for g in decay_groups]
+        optim_groups += [{**g, "weight_decay": 0.0} for g in no_decay_groups]
+    else:
+        optim_groups = [
+            {"params": [p for _, p in decay_group], "weight_decay": base_wd},
+            {"params": [p for _, p in no_decay_group], "weight_decay": 0.0},
+        ]
 
     # 4. Instantiate via Hydra
     optimizer = safe_instantiate(
@@ -183,34 +190,47 @@ def build_param_groups(
     base_lr: float,
 ) -> list[dict]:
     """
-    Split trainable parameters into optimizer groups with per-group learning rates.
+    Give parameters a different learning rate or weight decay, chosen by name.
 
     Args:
         named_parameters: ``(name, parameter)`` pairs for the trainable parameters.
-        lr_multipliers: mapping of regex pattern -> multiplier applied to ``base_lr``.
-            The first matching pattern wins; unmatched parameters keep ``base_lr``.
-        base_lr: the optimizer's configured learning rate.
+        lr_multipliers: maps a regex on the parameter name to either a number or a mapping.
+            A number multiplies the learning rate: ``{"^perception\\.": 3.0}``.
+            A mapping can also set weight decay: ``{"^perception\\.": {lr_multiplier: 3.0, weight_decay: 0.0}}``.
+            Both keys are optional. Without ``lr_multiplier`` the learning rate is unchanged. Without
+            ``weight_decay`` the optimizer's value is used. The first matching regex wins. Parameters that match
+            no regex use the optimizer's settings.
+        base_lr: the optimizer's learning rate.
 
     Returns:
         A list of parameter-group dicts suitable for a PyTorch optimizer.
+
+    Raises:
+        ValueError: if a mapping has unknown keys or a weight decay that is negative or not finite.
     """
-    compiled = [(re.compile(pat), float(mult)) for pat, mult in lr_multipliers.items()]
+    compiled = [(re.compile(pat), *_parse_group_spec(pat, spec)) for pat, spec in lr_multipliers.items()]
     groups = {}
     for name, param in named_parameters:
-        mult = 1.0
-        for pat, m in compiled:
+        key = (1.0, None)
+        for pat, mult, wd in compiled:
             if pat.match(name) is not None:
-                mult = m
+                key = (mult, wd)
                 break
-        groups.setdefault(mult, []).append(param)
+        groups.setdefault(key, []).append(param)
     out = []
-    for mult, params in sorted(groups.items()):
+    for (mult, wd), params in sorted(
+        groups.items(), key=lambda kv: (kv[0][0], -1.0 if kv[0][1] is None else kv[0][1])
+    ):
         n_elem = sum(p.numel() for p in params)
+        group = {"params": params, "lr": base_lr * mult}
+        if wd is not None:
+            group["weight_decay"] = wd
         logging.info(
-            f" | > optimizer group: lr={base_lr * mult:.3e} (x{mult}) "
-            f"{len(params)} tensors, {n_elem/1e6:.1f}M params"
+            f" | > optimizer group: lr={base_lr * mult:.3e} (x{mult})"
+            + (f" weight_decay={wd}" if wd is not None else "")
+            + f" {len(params)} tensors, {n_elem/1e6:.1f}M params"
         )
-        out.append({"params": params, "lr": base_lr * mult})
+        out.append(group)
     return out
 
 
@@ -335,3 +355,18 @@ def _optimizer_config_with_torch_dtypes(config):
                 raise ValueError(f"Invalid {key} for TE FusedAdam: {value!r}")
             resolved[key] = dtype
     return resolved
+
+
+def _parse_group_spec(pattern: str, spec) -> tuple[float, Optional[float]]:
+    """Return ``(lr_multiplier, weight_decay)`` for one ``lr_multipliers`` entry; ``None`` keeps the optimizer's."""
+    if not isinstance(spec, Mapping):
+        return float(spec), None
+    unknown = set(spec.keys()) - {"lr_multiplier", "weight_decay"}
+    if unknown:
+        raise ValueError(f"lr_multipliers[{pattern!r}]: unknown keys {sorted(unknown)}")
+    wd = spec.get("weight_decay", None)
+    if wd is not None:
+        wd = float(wd)
+        if not math.isfinite(wd) or wd < 0:
+            raise ValueError(f"lr_multipliers[{pattern!r}]: weight_decay must be finite and >= 0, got {wd}")
+    return float(spec.get("lr_multiplier", 1.0)), wd

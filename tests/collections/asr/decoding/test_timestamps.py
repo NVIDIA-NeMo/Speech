@@ -12,14 +12,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import os.path
 import re
 from functools import cached_property
 from typing import Any
 
-from nemo.collections.asr.models import ASRModel
+import pytest
+import sentencepiece as spm
+
 from nemo.collections.asr.parts.utils.rnnt_utils import Hypothesis
 from nemo.collections.asr.parts.utils.timestamp_utils import get_segment_offsets, get_words_offsets
+from nemo.collections.common.tokenizers.sentencepiece_tokenizer import SentencePieceTokenizer
 
 
 class BaseTimestampsTest:
@@ -29,14 +31,27 @@ class BaseTimestampsTest:
     test_ctc_decoding.py and test_rnnt_decoding.py.
     """
 
+    @pytest.fixture(scope="class", autouse=True)
+    def _setup_bpe_tokenizer(self, request, tmp_path_factory):
+        tok_dir = tmp_path_factory.mktemp("timestamps_bpe_tokenizer")
+        corpus = tok_dir / "corpus.txt"
+        corpus.write_text("discuss absolute' really friend ship friendship\n" * 50, encoding="utf-8")
+        prefix = str(tok_dir / "tokenizer")
+        spm.SentencePieceTrainer.train(
+            input=str(corpus),
+            model_prefix=prefix,
+            model_type="bpe",
+            vocab_size=55,
+            minloglevel=2,
+        )
+        tok = SentencePieceTokenizer(f"{prefix}.model")
+        # Match ASRBPEMixin._setup_tokenizer which exposes vocab_size as an int on the underlying processor.
+        tok.tokenizer.vocab_size = tok.vocab_size
+        request.cls._class_bpe_tokenizer = tok
+
     @cached_property
     def bpe_tokenizer(self):
-        model_path = "/home/TestData/asr/stt_en_conformer_transducer_small.nemo"
-        if os.path.exists(model_path):
-            model = ASRModel.restore_from(model_path, map_location="cpu")
-        else:
-            model = ASRModel.from_pretrained("stt_en_conformer_transducer_small", map_location="cpu")
-        return model.tokenizer
+        return self._class_bpe_tokenizer
 
     @property
     def char_offsets_chars(self):
@@ -165,12 +180,18 @@ class BaseTimestampsTest:
 
         hypothesis_text = re.sub(r'\s+', ' ', hyp.text.strip())
 
-        words = hyp.text.split(decoding.word_seperator)
-        words = list(filter(lambda x: x != '', words))
+        # A delimiter followed by punctuation does not start a new word: 'b.e .' is one word.
+        punctuation = decoding.supported_punctuation or set()
+        words = []
+        for word in filter(None, hyp.text.split(decoding.word_seperator)):
+            if words and word[0] in punctuation:
+                words[-1] += decoding.word_seperator + word
+            else:
+                words.append(word)
         assert len(hyp.timestamp['word']) == len(words)
 
         words_from_timestamps = [ts['word'] for ts in hyp.timestamp['word']]
-        assert hypothesis_text == decoding.word_seperator.join(words_from_timestamps)
+        assert hypothesis_text == re.sub(r'\s+', ' ', decoding.word_seperator.join(words_from_timestamps))
 
         segments = []
         segment = []
@@ -187,7 +208,7 @@ class BaseTimestampsTest:
         assert len(hyp.timestamp['segment']) == len(segments)
 
         segments_from_timestamps = [ts['segment'] for ts in hyp.timestamp['segment']]
-        assert hypothesis_text == decoding.word_seperator.join(segments_from_timestamps)
+        assert hypothesis_text == re.sub(r'\s+', ' ', decoding.word_seperator.join(segments_from_timestamps))
 
     @staticmethod
     def check_subword_timestamps(hyp: Hypothesis, decoding: Any):

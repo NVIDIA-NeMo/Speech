@@ -23,9 +23,14 @@ import logging
 import os
 import random
 import re
+import subprocess
+import sys
+import threading
 import traceback
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -33,16 +38,18 @@ import librosa
 import numpy as np
 import torch
 from einops import rearrange
+from filelock import FileLock
 from scipy import ndimage
 from torch.special import gammaln
 from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
-from nemo.collections.asr.models import ASRModel, EncDecHybridRNNTCTCBPEModelWithPrompt
-from nemo.collections.asr.models.hybrid_rnnt_ctc_bpe_models_prompt import HybridRNNTCTCPromptTranscribeConfig
+from nemo.collections.asr.models import ASRModel
 from nemo.collections.asr.parts.mixins.transcription import TranscribeConfig
 from nemo.collections.asr.parts.preprocessing.segment import AudioSegment
 from nemo.collections.audio.parts.utils.transforms import resample
 from nemo.collections.common.parts.utils import mask_sequence_tensor
+from nemo.collections.tts.g2p.models.base import BaseG2p
+from nemo.utils.data_utils import resolve_cache_dir
 
 try:
     from nemo_text_processing.text_normalization.normalize import Normalizer
@@ -51,6 +58,144 @@ try:
 except (ImportError, ModuleNotFoundError):
     Normalizer = None
     PYNINI_AVAILABLE = False
+
+# Language tag (e.g. "<en-US>") appended to transcripts by prompt-conditioned multilingual ASR models.
+ASR_LANGUAGE_TAG_PATTERN = re.compile(r"\s*<[a-z]{2,3}(?:-[A-Za-z]{2,4})?>\s*")
+_TEXT_PROCESSORS_LOCAL = threading.local()
+
+
+# Titles that should NEVER cause sentence splits (always followed by names)
+_TITLE_ABBREVIATIONS = {
+    'mr',
+    'mrs',
+    'ms',
+    'dr',
+    'prof',
+    'sr',
+    'jr',
+    'rev',
+    'gov',
+    'gen',
+    'col',
+    'lt',
+    'sgt',
+    'capt',
+}
+
+# =============================================================================
+# Sentence separator definitions
+# =============================================================================
+
+# Default sentence endings (used for all languages)
+_DEFAULT_SENTENCE_ENDINGS = ['.', '?', '!']
+
+# Language-specific sentence endings (includes default endings)
+# Languages in this dict (ja, zh, hi) have special punctuation that splits
+# regardless of following whitespace (since these languages don't use spaces between sentences)
+_SENTENCE_ENDINGS = {
+    "ja": ['。', '？', '！', '…', '.', '?', '!'],  # Japanese + Western
+    "zh": ['。', '？', '！', '…', '.', '?', '!'],  # Chinese + Western
+    "hi": ['।', '॥', '.', '?', '!'],  # Hindi Danda + Western
+}
+
+
+# Centralized mapping from language codes to tokenizer name candidates
+# Used by both do_tts() and ChunkedTTSInferenceDataset
+LANGUAGE_TOKENIZER_MAP: Dict[str, List[str]] = {
+    "en": ["english_phoneme", "english"],
+    "de": ["german_phoneme", "german"],
+    "es": ["spanish_phoneme", "spanish"],
+    "fr": ["french_chartokenizer", "french"],
+    "it": ["italian_phoneme", "italian"],
+    "vi": ["vietnamese_phoneme", "vietnamese"],
+    "zh": ["mandarin_phoneme", "mandarin", "chinese"],
+    "hi": ["hindi_chartokenizer", "hindi"],
+    "ja": ["japanese_phoneme", "japanese"],
+}
+
+
+_G2P_RNG_SKIP_WARNED = set()
+
+
+@dataclass
+class LanguageThresholds:
+    """Language-specific word/character thresholds for determining when to split text.
+
+    Text exceeding the threshold for its language will be split into sentences.
+    Text below the threshold will be processed as a single chunk.
+
+    The thresholds approximate ~20 seconds of audio per language.
+
+    Attributes:
+        thresholds: Dict mapping language code to word count threshold.
+            For character-based languages (like Chinese, Japanese), this is character count;
+            see get_word_count() for which languages use character vs word count.
+    """
+
+    thresholds: Dict[str, int] = field(
+        default_factory=lambda: {
+            "en": 45,  # English: ~20 seconds of audio
+            "es": 73,  # Spanish
+            "fr": 69,  # French
+            "de": 50,  # German
+            "it": 53,  # Italian
+            "vi": 50,  # Vietnamese
+            "zh": 100,  # Chinese (character count)
+            "hi": 50,  # Hindi
+            "ja": 80,  # Japanese (character count)
+        }
+    )
+
+    def get_word_count(self, text: str, language: str) -> int:
+        """Get word/character count for text based on language.
+
+        Args:
+            text: Input text to count.
+            language: Language code (e.g., "en", "zh").
+
+        Returns:
+            Word count for most languages, character count for character-based languages.
+        """
+        if not text or not text.strip():
+            return 0
+
+        if language == "zh":
+            # Chinese: count characters (no word boundaries)
+            return len([c for c in text if not c.isspace()])
+
+        if language == "ja":
+            try:
+                import pyopenjtalk
+
+                # run_frontend returns list of word dictionaries (NJD format)
+                njd = pyopenjtalk.run_frontend(text)
+                # Filter out None/invalid entries and count words
+                word_count = sum(1 for word in njd if isinstance(word, dict) and word.get('string', '').strip())
+                return word_count if word_count > 0 else len([c for c in text if not c.isspace()])
+            except ImportError:
+                # Fallback: use character count for Japanese if pyopenjtalk not available
+                return len([c for c in text if not c.isspace()])
+
+        # Default: whitespace splitting for English, Hindi, and other languages
+        return len(text.split())
+
+    def exceeds_threshold(self, text: str, language: str) -> bool:
+        """Check if text exceeds the threshold for the given language.
+
+        Args:
+            text: Input text to check.
+            language: Language code.
+
+        Returns:
+            True if text should be split into sentences, False for single chunk.
+        """
+        threshold = self.thresholds.get(language, self.thresholds.get("en", 45))
+        count = self.get_word_count(text, language)
+        return count >= threshold
+
+
+# Default language thresholds instance
+DEFAULT_LANGUAGE_THRESHOLDS = LanguageThresholds()
 
 
 def get_abs_rel_paths(input_path: Path, base_path: Path) -> Tuple[Path, Path]:
@@ -119,22 +264,33 @@ def _validate_probability(name: str, value: float):
         raise ValueError(f"`{name}` must be in range [0.0, 1.0], received {value}")
 
 
-def _select_text_for_tts_input(text: str, normalized_text: Optional[str], load_normalized_text_percent: float) -> str:
-    """Select the raw or normalized transcript used as TTS model input."""
+def _select_text_for_tts_input(
+    text: str,
+    normalized_text: Optional[str],
+    load_normalized_text_percent: float,
+    rng: Optional[random.Random] = None,
+) -> str:
+    """Select the raw or normalized transcript used as TTS model input.
+
+    ``rng`` is the caller's random generator; when omitted, the global ``random`` module is used.
+    """
     if normalized_text is None or load_normalized_text_percent == 0.0:
         return text
-    if load_normalized_text_percent == 1.0 or random.random() < load_normalized_text_percent:
+    if load_normalized_text_percent == 1.0 or (rng or random).random() < load_normalized_text_percent:
         return normalized_text
     return text
 
 
-def _sample_probability_range(name: str, min_value: float, max_value: float) -> float:
+def _sample_probability_range(
+    name: str, min_value: float, max_value: float, rng: Optional[random.Random] = None
+) -> float:
     """Sample a probability uniformly from an inclusive configured range.
 
     Args:
         name: Base parameter name to include in validation errors.
         min_value: Lower bound of the probability range.
         max_value: Upper bound of the probability range.
+        rng: Random generator to draw from. Defaults to the global ``random`` module.
 
     Returns:
         A uniformly sampled probability between ``min_value`` and ``max_value``.
@@ -147,7 +303,7 @@ def _sample_probability_range(name: str, min_value: float, max_value: float) -> 
     _validate_probability(f"{name}_max", max_value)
     if min_value > max_value:
         raise ValueError(f"`{name}_min` must be <= `{name}_max`, received {min_value} > {max_value}")
-    return random.uniform(min_value, max_value)
+    return (rng or random).uniform(min_value, max_value)
 
 
 def has_phoneme_text_spans(text: str, bop_marker: str = "<bop>", eop_marker: str = "<eop>") -> bool:
@@ -222,6 +378,7 @@ def partially_phonemize_text(
     full_ipa_text: Optional[str] = None,
     bop_marker: str = "<bop>",
     eop_marker: str = "<eop>",
+    rng: Optional[random.Random] = None,
 ) -> str:
     """Replace a sampled portion of aligned words with marked IPA spans.
 
@@ -239,6 +396,7 @@ def partially_phonemize_text(
         full_ipa_text: IPA transcription of the complete input text.
         bop_marker: Marker to place before each generated IPA span.
         eop_marker: Marker to place after each generated IPA span.
+        rng: Random generator used to select the words. Defaults to the global ``random`` module.
 
     Returns:
         Text with sampled words replaced by marked IPA spans, or the original
@@ -265,7 +423,7 @@ def partially_phonemize_text(
         ipa_ranges.append((ipa_start, ipa_end))
         ipa_cursor = ipa_end
 
-    selected_indices = sorted(random.sample(range(len(ipa_alignment)), num_selected))
+    selected_indices = sorted((rng or random).sample(range(len(ipa_alignment)), num_selected))
     selected_runs = []
     for index in selected_indices:
         if selected_runs and index == selected_runs[-1][1] + 1:
@@ -621,41 +779,6 @@ def sample_audio(
     return audio, audio_filepath_abs, audio_filepath_rel
 
 
-# Titles that should NEVER cause sentence splits (always followed by names)
-_TITLE_ABBREVIATIONS = {
-    'mr',
-    'mrs',
-    'ms',
-    'dr',
-    'prof',
-    'sr',
-    'jr',
-    'rev',
-    'gov',
-    'gen',
-    'col',
-    'lt',
-    'sgt',
-    'capt',
-}
-
-# =============================================================================
-# Sentence separator definitions
-# =============================================================================
-
-# Default sentence endings (used for all languages)
-_DEFAULT_SENTENCE_ENDINGS = ['.', '?', '!']
-
-# Language-specific sentence endings (includes default endings)
-# Languages in this dict (ja, zh, hi) have special punctuation that splits
-# regardless of following whitespace (since these languages don't use spaces between sentences)
-_SENTENCE_ENDINGS = {
-    "ja": ['。', '？', '！', '…', '.', '?', '!'],  # Japanese + Western
-    "zh": ['。', '？', '！', '…', '.', '?', '!'],  # Chinese + Western
-    "hi": ['।', '॥', '.', '?', '!'],  # Hindi Danda + Western
-}
-
-
 def split_by_sentence(
     paragraph: str,
     language: str = "en",
@@ -842,102 +965,6 @@ def chunk_and_tokenize_text_by_sentence(
         chunked_tokens_len.append(tokens_len)
 
     return chunked_tokens, chunked_tokens_len, chunked_text
-
-
-@dataclass
-class LanguageThresholds:
-    """Language-specific word/character thresholds for determining when to split text.
-
-    Text exceeding the threshold for its language will be split into sentences.
-    Text below the threshold will be processed as a single chunk.
-
-    The thresholds approximate ~20 seconds of audio per language.
-
-    Attributes:
-        thresholds: Dict mapping language code to word count threshold.
-            For character-based languages (like Chinese, Japanese), this is character count;
-            see get_word_count() for which languages use character vs word count.
-    """
-
-    thresholds: Dict[str, int] = field(
-        default_factory=lambda: {
-            "en": 45,  # English: ~20 seconds of audio
-            "es": 73,  # Spanish
-            "fr": 69,  # French
-            "de": 50,  # German
-            "it": 53,  # Italian
-            "vi": 50,  # Vietnamese
-            "zh": 100,  # Chinese (character count)
-            "hi": 50,  # Hindi
-            "ja": 80,  # Japanese (character count)
-        }
-    )
-
-    def get_word_count(self, text: str, language: str) -> int:
-        """Get word/character count for text based on language.
-
-        Args:
-            text: Input text to count.
-            language: Language code (e.g., "en", "zh").
-
-        Returns:
-            Word count for most languages, character count for character-based languages.
-        """
-        if not text or not text.strip():
-            return 0
-
-        if language == "zh":
-            # Chinese: count characters (no word boundaries)
-            return len([c for c in text if not c.isspace()])
-
-        if language == "ja":
-            try:
-                import pyopenjtalk
-
-                # run_frontend returns list of word dictionaries (NJD format)
-                njd = pyopenjtalk.run_frontend(text)
-                # Filter out None/invalid entries and count words
-                word_count = sum(1 for word in njd if isinstance(word, dict) and word.get('string', '').strip())
-                return word_count if word_count > 0 else len([c for c in text if not c.isspace()])
-            except ImportError:
-                # Fallback: use character count for Japanese if pyopenjtalk not available
-                return len([c for c in text if not c.isspace()])
-
-        # Default: whitespace splitting for English, Hindi, and other languages
-        return len(text.split())
-
-    def exceeds_threshold(self, text: str, language: str) -> bool:
-        """Check if text exceeds the threshold for the given language.
-
-        Args:
-            text: Input text to check.
-            language: Language code.
-
-        Returns:
-            True if text should be split into sentences, False for single chunk.
-        """
-        threshold = self.thresholds.get(language, self.thresholds.get("en", 45))
-        count = self.get_word_count(text, language)
-        return count >= threshold
-
-
-# Default language thresholds instance
-DEFAULT_LANGUAGE_THRESHOLDS = LanguageThresholds()
-
-
-# Centralized mapping from language codes to tokenizer name candidates
-# Used by both do_tts() and ChunkedTTSInferenceDataset
-LANGUAGE_TOKENIZER_MAP: Dict[str, List[str]] = {
-    "en": ["english_phoneme", "english"],
-    "de": ["german_phoneme", "german"],
-    "es": ["spanish_phoneme", "spanish"],
-    "fr": ["french_chartokenizer", "french"],
-    "it": ["italian_phoneme", "italian"],
-    "vi": ["vietnamese_phoneme", "vietnamese"],
-    "zh": ["mandarin_phoneme", "mandarin", "chinese"],
-    "hi": ["hindi_chartokenizer", "hindi"],
-    "ja": ["japanese_phoneme", "japanese"],
-}
 
 
 def get_tokenizer_for_language(
@@ -1221,6 +1248,8 @@ class JapaneseTextProcessor(NoSpaceTextProcessor):
 class EnglishTextProcessor(TextProcessor):
     """English text processing, which catches some edge cases not covered by normal text normalization.
 
+    Compiled grammars are cached in the NeMo cache directory for the installed text-processing version.
+
     English TN does not work on abbreviations when a period is missing. For example, "mr." will be normalized to "mister",
     but "mr" will not be. This class manually normalizes abbreviations commonly found in public datasets and ASR transcriptions.
     """
@@ -1233,7 +1262,19 @@ class EnglishTextProcessor(TextProcessor):
             logging.warning("`nemo_text_processing` is not installed, will skip default text normalization")
             self.normalizer = None
         else:
-            self.normalizer = Normalizer(lang="en", input_case=input_case)
+            try:
+                cache_dir = resolve_cache_dir() / "text_normalization" / version("nemo_text_processing")
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                with FileLock(str(cache_dir / "en.lock")):
+                    try:
+                        self.normalizer = Normalizer(lang="en", input_case=input_case, cache_dir=str(cache_dir))
+                    except OSError:
+                        self.normalizer = Normalizer(
+                            lang="en", input_case=input_case, cache_dir=str(cache_dir), overwrite_cache=True
+                        )
+            except (OSError, PackageNotFoundError) as error:
+                logging.warning(f"English normalization cache is unavailable; compiling without a cache: {error}")
+                self.normalizer = Normalizer(lang="en", input_case=input_case)
 
     def normalize_text(self, text: str) -> str:
         if self.normalizer is not None:
@@ -1253,17 +1294,71 @@ class EnglishTextProcessor(TextProcessor):
         return text
 
 
+@contextmanager
+def prewarm_english_text_processor():
+    """Compile the English Pynini normalization cache in a separate process while GPU work runs.
+
+    ``EnglishTextProcessor`` takes ~15-20s on a cold cache and holds the Python GIL during grammar compilation.
+    The subprocess overlaps compilation with model loading and synthesis. It shares the ``en.lock`` file lock
+    with ``EnglishTextProcessor`` to coordinate access to the grammar cache.
+    """
+    proc = None
+    if PYNINI_AVAILABLE and "en" not in _thread_text_processors() and os.environ.get("RANK", "0") == "0":
+        try:
+            cache_dir = resolve_cache_dir() / "text_normalization" / version("nemo_text_processing")
+            if not any(cache_dir.glob("*cased*tokenize*.far")):
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                worker = Path(__file__).with_name("_prewarm_english_tn.py")
+                proc = subprocess.Popen(
+                    [sys.executable, str(worker), str(cache_dir)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+        except (OSError, PackageNotFoundError) as error:
+            logging.debug(f"Skipping English text processor prewarm: {error}")
+    try:
+        yield proc
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
 def get_text_processor(language: str) -> TextProcessor:
+    """Return the WER text processor for ``language``.
+
+    English normalization compiles a Pynini ``ClassifyFst`` (about 15-20s on a cold cache). The compiled grammars are
+    cached on disk by ``EnglishTextProcessor``, and each thread keeps its own cached processor instance so repeated
+    evaluations reuse it without sharing mutable parser state across threads.
+    """
     language = (language or "").replace("_", "-").lower().split("-")[0]
+    cache = _thread_text_processors()
+    cached = cache.get(language)
+    if cached is not None:
+        return cached
     if language == "en":
-        return EnglishTextProcessor()
-    if language == "ja":
-        return JapaneseTextProcessor()
+        processor: TextProcessor = EnglishTextProcessor()
+    elif language == "ja":
+        processor = JapaneseTextProcessor()
     elif language == "zh":
-        return NoSpaceTextProcessor()
+        processor = NoSpaceTextProcessor()
     else:
         logging.info(f"Text processing not implemented for language {language}; using default processor")
-        return DefaultTextProcessor()
+        processor = DefaultTextProcessor()
+    cache[language] = processor
+    return processor
+
+
+def _thread_text_processors() -> Dict[str, TextProcessor]:
+    cache = getattr(_TEXT_PROCESSORS_LOCAL, "cache", None)
+    if cache is None:
+        cache = {}
+        _TEXT_PROCESSORS_LOCAL.cache = cache
+    return cache
 
 
 class Transcriber(ABC):
@@ -1297,24 +1392,28 @@ class NemoTranscriber(Transcriber):
         self.model = model.to(device).eval()
 
     def transcribe(self, audio_paths: List[Path], batch_size: int, language: Optional[str]) -> List[str]:
-        override_config = TranscribeConfig(batch_size=batch_size, use_lhotse=False)
+        # Avoid spawning a DataLoader worker pool for a single batch.
+        num_workers = 0 if len(audio_paths) <= batch_size else None
+        override_config = TranscribeConfig(batch_size=batch_size, use_lhotse=False, num_workers=num_workers)
         transcribe_results = self.model.transcribe(audio_paths, override_config=override_config)
         transcriptions = [result.text for result in transcribe_results]
         return transcriptions
 
 
 class NemoTranscriberWithPrompt(Transcriber):
-    """Transcriber for NeMo ASR models that accept language as an optional prompt"""
+    """Transcriber for NeMo ASR models that accept language as an optional prompt (``target_lang``)"""
 
     def __init__(self, device, model_name):
         if model_name.endswith('.nemo'):
-            model = ASRModel.restore_from(restore_path=model_name)
+            model = ASRModel.restore_from(restore_path=model_name, map_location=torch.device(device))
         else:
-            model = ASRModel.from_pretrained(model_name=model_name)
+            model = ASRModel.from_pretrained(model_name=model_name, map_location=torch.device(device))
 
+        if not hasattr(model.get_transcribe_config(), 'target_lang'):
+            raise ValueError(
+                f"Model {model_name} ({type(model).__name__}) does not support prompting: no `target_lang`."
+            )
         self.model = model.to(device).eval()
-        if not isinstance(self.model, EncDecHybridRNNTCTCBPEModelWithPrompt):
-            raise ValueError(f"Model {model_name} does not support prompting")
 
         self.language_prompt_map = {
             "en": "en-US",
@@ -1327,19 +1426,27 @@ class NemoTranscriberWithPrompt(Transcriber):
             "de": "de-DE",
             "fr": "fr-FR",
             "ja": "ja-JP",
+            "pt": "pt-BR",
+            "vi": "vi-VN",
         }
 
     def transcribe(self, audio_paths: List[Path], batch_size: int, language: Optional[str]) -> List[str]:
-        if language:
-            prompt_lang = self.language_prompt_map[language]
-            override_config = HybridRNNTCTCPromptTranscribeConfig(
-                batch_size=batch_size, use_lhotse=False, target_lang=prompt_lang
-            )
-        else:
-            override_config = HybridRNNTCTCPromptTranscribeConfig(batch_size=batch_size, use_lhotse=False)
+        target_lang = language or None
+        # Prefer the default locale (e.g. "en" -> "en-US") when the model has it; otherwise the model resolves
+        # the language itself and raises if it is unsupported or ambiguous.
+        if self.language_prompt_map.get(language) in self.model.cfg.model_defaults.get('prompt_dictionary', {}):
+            target_lang = self.language_prompt_map[language]
+        num_workers = 0 if len(audio_paths) <= batch_size else None
+        override_config = replace(
+            self.model.get_transcribe_config(),
+            batch_size=batch_size,
+            use_lhotse=False,
+            target_lang=target_lang,
+            num_workers=num_workers,
+        )
 
         transcribe_results = self.model.transcribe(audio_paths, override_config=override_config)
-        transcriptions = [result.text for result in transcribe_results]
+        transcriptions = [ASR_LANGUAGE_TAG_PATTERN.sub(" ", result.text).strip() for result in transcribe_results]
         return transcriptions
 
 
@@ -1370,3 +1477,39 @@ class WhisperTranscriber(Transcriber):
             transcriptions = self.processor.batch_decode(predicted_ids, skip_special_tokens=True)
             all_transcriptions.extend(transcriptions)
         return all_transcriptions
+
+
+def set_g2p_rng(tokenizer: Any, rng: random.Random) -> None:
+    """
+    Make every G2P module reachable from ``tokenizer`` draw its random choices (e.g. ``phoneme_probability``)
+    from ``rng``.
+
+    Datasets call this with their checkpointed generator so that G2P randomness is restored on resume together
+    with the dataset's own draws. ``tokenizer`` may be a single TTS tokenizer with a ``g2p`` attribute, an
+    ``AggregatedTTSTokenizer`` (its ``tokenizers`` are visited), or any other tokenizer (ignored).
+    """
+    if tokenizer is None:
+        return
+    sub_tokenizers = getattr(tokenizer, "tokenizers", None)
+    if isinstance(sub_tokenizers, dict):
+        sub_tokenizers = list(sub_tokenizers.values())
+    if isinstance(sub_tokenizers, (list, tuple)):
+        for sub_tokenizer in sub_tokenizers:
+            set_g2p_rng(sub_tokenizer, rng)
+    elif sub_tokenizers is not None:
+        _warn_once_g2p_rng_skipped(tokenizer, f"its 'tokenizers' is a {type(sub_tokenizers).__name__}")
+    g2p = getattr(tokenizer, "g2p", None)
+    if isinstance(g2p, BaseG2p):
+        g2p.rng = rng
+    elif g2p is not None:
+        _warn_once_g2p_rng_skipped(tokenizer, f"its g2p ({type(g2p).__name__}) is not a BaseG2p")
+
+
+def _warn_once_g2p_rng_skipped(tokenizer: Any, reason: str) -> None:
+    key = (type(tokenizer).__name__, reason)
+    if key not in _G2P_RNG_SKIP_WARNED:
+        _G2P_RNG_SKIP_WARNED.add(key)
+        logging.warning(
+            f"set_g2p_rng: skipped {type(tokenizer).__name__} because {reason}; its random G2P choices keep their own "
+            "generator and are not restored on resume."
+        )

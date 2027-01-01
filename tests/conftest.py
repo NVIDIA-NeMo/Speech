@@ -84,6 +84,11 @@ def pytest_addoption(parser):
         action="store_true",
         help="pass this argument to activate tests which have been marked as nightly for nightly quality assurance.",
     )
+    parser.addoption(
+        "--check-gpu-markers",
+        action="store_true",
+        help="fail the session if a test without the `gpu` marker allocates CUDA memory (GPU mode only).",
+    )
 
 
 @pytest.fixture
@@ -95,29 +100,48 @@ def device(request):
         return "GPU"
 
 
-@pytest.fixture(autouse=True)
-def run_only_on_device_fixture(request, device):
-    if request.node.get_closest_marker('run_only_on'):
-        if request.node.get_closest_marker('run_only_on').args[0] != device:
+def pytest_itemcollected(item):
+    # Runs before `-m` filtering, so `-m gpu` also selects `run_only_on('GPU')` tests.
+    _add_gpu_marker_to_gpu_only_tests([item])
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_protocol(item, nextitem):
+    if not item.config.getoption("--check-gpu-markers") or item.config.getoption("--cpu"):
+        yield
+        return
+    import torch
+
+    on_cpu_by_default = torch.get_default_device().type == "cpu"
+    before = _num_cuda_allocations(torch)
+    yield
+    if on_cpu_by_default and item.get_closest_marker("gpu") is None and _num_cuda_allocations(torch) > before:
+        item.config.stash.setdefault(_UNMARKED_CUDA_TESTS, []).append(item.nodeid)
+
+
+def pytest_sessionfinish(session, exitstatus):
+    unmarked = session.config.stash.get(_UNMARKED_CUDA_TESTS, [])
+    if unmarked:
+        print(
+            "\nThese tests allocated CUDA memory but lack `@pytest.mark.gpu`, so the GPU unit-test jobs skip them:\n  "
+            + "\n  ".join(unmarked)
+        )
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
+def pytest_runtest_setup(item):
+    # Skip in a hook rather than an autouse fixture: hooks run before any fixture is set up, so a skipped test
+    # does not first instantiate expensive session-scoped fixtures such as pretrained models.
+    marker = item.get_closest_marker('run_only_on')
+    if marker is not None:
+        device = "CPU" if item.config.getoption("--cpu") else "GPU"
+        if marker.args[0] != device:
             pytest.skip('skipped on this device: {}'.format(device))
 
-
-@pytest.fixture(autouse=True)
-def downloads_weights(request, device):
-    if request.node.get_closest_marker('with_downloads'):
-        if not request.config.getoption("--with_downloads"):
-            pytest.skip(
-                'To run this test, pass --with_downloads option. It will download (and cache) models from cloud.'
-            )
-
-
-@pytest.fixture(autouse=True)
-def run_nightly_test_for_qa(request, device):
-    if request.node.get_closest_marker('nightly'):
-        if not request.config.getoption("--nightly"):
-            pytest.skip(
-                'To run this test, pass --nightly option. It will run any tests marked with "nightly". Currently, These tests are mostly used for QA.'
-            )
+    if item.get_closest_marker("with_downloads") and not item.config.getoption("--with_downloads"):
+        pytest.skip("Pass --with_downloads to download and cache pretrained models.")
+    if item.get_closest_marker("nightly") and not item.config.getoption("--nightly"):
+        pytest.skip("Pass --nightly to run nightly QA tests.")
 
 
 @pytest.fixture(autouse=True)
@@ -156,14 +180,11 @@ def reset_env_vars():
 
 
 @pytest.fixture(scope="session")
-def test_data_dir():
-    """
-    Fixture returns test_data_dir.
-    Use the highest fixture scope `session` to allow other fixtures with any other scope to use it.
-    """
-    # Test dir.
-    test_data_dir_ = join(dirname(__file__), __TEST_DATA_SUBDIR)
-    return test_data_dir_
+def test_data_dir(pytestconfig):
+    """Prepare the shared archive once, when the first test or fixture needs it."""
+    test_dir = join(dirname(__file__), __TEST_DATA_SUBDIR)
+    _prepare_test_data(test_dir, pytestconfig.option.use_local_test_data)
+    return test_dir
 
 
 def extract_data_from_tar(test_dir, test_data_archive, url=None, local_data=False):
@@ -223,91 +244,96 @@ def k2_cuda_is_enabled(k2_is_appropriate) -> Tuple[bool, str]:
         return False, "k2 needs CUDA to be available in torch."
 
 
+@pytest.fixture
+def fast_triton_tiles(monkeypatch):
+    """Pin small single-stage Triton tiles for packed ASR kernels to cut cold JIT compile time."""
+    from nemo.core.utils.optional_libs import TRITON_AVAILABLE
+
+    if not TRITON_AVAILABLE:
+        return
+    from nemo.collections.asr.parts.triton import packed_depthwise_conv, rel_pos_attention
+
+    monkeypatch.setattr(packed_depthwise_conv, "BLOCK_R", 8)
+    for name in ("FORWARD_TILES", "BACKWARD_TILES", "BACKWARD_TILES_WIDE"):
+        monkeypatch.setattr(rel_pos_attention, name, (getattr(rel_pos_attention, name)[-1],))
+    monkeypatch.setattr(rel_pos_attention, "_tiles_in_use", {})
+
+
+@pytest.fixture
+def disable_triton_autotune_benchmarking(monkeypatch):
+    """Select the smallest valid Triton autotune config without benchmarking all candidates."""
+    try:
+        from triton.runtime.autotuner import Autotuner
+    except ImportError:
+        return
+
+    from tests.triton_test_utils import build_fast_autotuner_run, get_triton_fallback_errors
+
+    monkeypatch.setattr(Autotuner, "run", build_fast_autotuner_run(get_triton_fallback_errors()))
+
+
 def pytest_configure(config):
-    """
-    Initial configuration of conftest.
-    The function checks if test_data.tar.gz is present in tests/.data.
-    If so, compares its size with github's test_data.tar.gz.
-    If file absent or sizes not equal, function downloads the archive from github and unpacks it.
-    """
     config.addinivalue_line(
         "markers",
         "run_only_on(device): runs the test only on a given device [CPU | GPU]",
     )
     config.addinivalue_line(
         "markers",
-        "with_downloads: runs the test using data present in tests/.data",
+        "with_downloads: runs tests that download pretrained models.",
     )
     config.addinivalue_line(
         "markers",
         "nightly: runs the nightly test for QA.",
     )
-    # Test dir and archive filepath.
-    test_dir = join(dirname(__file__), __TEST_DATA_SUBDIR)
-    test_data_archive = join(dirname(__file__), __TEST_DATA_SUBDIR, __TEST_DATA_FILENAME)
-
-    # Get size of local test_data archive.
-    try:
-        test_data_local_size = getsize(test_data_archive)
-    except:
-        # File does not exist.
-        test_data_local_size = -1
-
-    if config.option.use_local_test_data:
-        if test_data_local_size == -1:
-            pytest.exit("Test data `{}` is not present in the system".format(test_data_archive))
-        else:
-            print(
-                "Using the local `{}` test archive ({}B) found in the `{}` folder.".format(
-                    __TEST_DATA_FILENAME, test_data_local_size, test_dir
-                )
-            )
-
-    # Get size of remote test_data archive.
-    url = None
-    if not config.option.use_local_test_data:
-        try:
-            url = __TEST_DATA_URL + __TEST_DATA_FILENAME
-            u = _retry_url_operation(lambda: urllib.request.urlopen(url, timeout=300))
-        except:
-            # Couldn't access remote archive.
-            if test_data_local_size == -1:
-                pytest.exit("Test data not present in the system and cannot access the '{}' URL".format(url))
-            else:
-                print(
-                    "Cannot access the '{}' URL, using the test data ({}B) found in the `{}` folder.".format(
-                        url, test_data_local_size, test_dir
-                    )
-                )
-                return
-
-        # Get metadata.
-        meta = u.info()
-        test_data_remote_size = int(meta["Content-Length"])
-
-        # Compare sizes.
-        if test_data_local_size != test_data_remote_size:
-            print(
-                "Downloading the `{}` test archive from `{}`, please wait...".format(
-                    __TEST_DATA_FILENAME, __TEST_DATA_URL
-                )
-            )
-
-            extract_data_from_tar(test_dir, test_data_archive, url=url, local_data=config.option.use_local_test_data)
-
-        else:
-            print(
-                "A valid `{}` test archive ({}B) found in the `{}` folder.".format(
-                    __TEST_DATA_FILENAME, test_data_local_size, test_dir
-                )
-            )
-
-    else:
-        # untar local test data
-        extract_data_from_tar(test_dir, test_data_archive, local_data=config.option.use_local_test_data)
 
     if config.option.relax_numba_compat is not None:
         from nemo.core.utils import numba_utils
 
         print("Setting numba compat :", config.option.relax_numba_compat)
         numba_utils.set_numba_compat_strictness(strict=config.option.relax_numba_compat)
+
+
+def _prepare_test_data(test_dir, use_local_test_data):
+    test_data_archive = join(test_dir, __TEST_DATA_FILENAME)
+    try:
+        local_size = getsize(test_data_archive)
+    except FileNotFoundError:
+        local_size = None
+
+    if use_local_test_data:
+        if local_size is None:
+            pytest.exit(f"Test data `{test_data_archive}` is not present in the system")
+        extract_data_from_tar(test_dir, test_data_archive, local_data=True)
+        return
+
+    url = __TEST_DATA_URL + __TEST_DATA_FILENAME
+    try:
+        with _retry_url_operation(lambda: urllib.request.urlopen(url, timeout=300)) as response:
+            remote_size = int(response.info()["Content-Length"])
+    except OSError:
+        if local_size is None:
+            pytest.exit(f"Test data not present in the system and cannot access the '{url}' URL")
+        print(f"Cannot access '{url}', using the local archive in '{test_dir}'.")
+        return
+
+    if local_size != remote_size:
+        print(f"Downloading `{__TEST_DATA_FILENAME}` from `{__TEST_DATA_URL}`, please wait...")
+        extract_data_from_tar(test_dir, test_data_archive, url=url)
+
+
+_UNMARKED_CUDA_TESTS = pytest.StashKey[list]()
+
+
+def _add_gpu_marker_to_gpu_only_tests(items):
+    """Tests restricted to GPU need a GPU job, so `run_only_on('GPU')` implies the `gpu` marker."""
+    for item in items:
+        marker = item.get_closest_marker('run_only_on')
+        if marker is not None and marker.args[0] == "GPU" and item.get_closest_marker("gpu") is None:
+            item.add_marker(pytest.mark.gpu)
+
+
+def _num_cuda_allocations(torch) -> int:
+    """Cumulative number of CUDA allocations in this process (0 before CUDA is initialized)."""
+    if not torch.cuda.is_available() or not torch.cuda.is_initialized():
+        return 0
+    return torch.cuda.memory_stats().get("allocation.all.allocated", 0)

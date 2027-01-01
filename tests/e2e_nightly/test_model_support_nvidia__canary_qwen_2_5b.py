@@ -35,9 +35,32 @@ def _load_model():
     global _model
     if _model is not None:
         return _model
-    from nemo.collections.speechlm2.models import SALM
 
     filepath = os.path.join(MODEL_DIR, NEMO_FILE)
+    local_weights = os.path.join(filepath, "model.safetensors")
+    if os.path.isfile(local_weights):
+        import tempfile
+        from concurrent.futures import ThreadPoolExecutor
+
+        try:
+            from tests.e2e_nightly.e2e_utils import stage_file_parallel
+        except ImportError:
+            from e2e_utils import stage_file_parallel
+
+        # Stage model.safetensors from slow EFS/NFS to fast local /tmp in parallel while importing SALM,
+        # avoiding the ~500s multi-threaded mmap page-fault storm over EFS.
+        with tempfile.TemporaryDirectory(prefix="canary_qwen_stage_") as stage_dir:
+            staged_weights = os.path.join(stage_dir, "model.safetensors")
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                stage_future = pool.submit(stage_file_parallel, local_weights, staged_weights)
+                from nemo.collections.speechlm2.models import SALM
+
+                stage_future.result()
+            _model = SALM.from_pretrained(filepath, weights_path=staged_weights, map_location="cpu").to(_DEVICE)
+        return _model
+
+    from nemo.collections.speechlm2.models import SALM
+
     _model = SALM.from_pretrained(filepath, map_location="cpu").to(_DEVICE)
     return _model
 
@@ -74,13 +97,16 @@ def test_model_training_step():
     T_audio = sr * 2  # 2 seconds of audio
     audio_locator_id = model.audio_locator_tag_id
 
-    # Build text token sequence: [<bos>, <audio_locator>, tok, tok, ..., <eos>]
+    # Build text token sequence: [<audio_locator>, tok, tok, ...]
     # The audio_locator_tag must appear exactly once to match the single audio sample.
     T_text = 16
-    # Use token id 1 as a generic text token (safe for most LLM tokenizers).
-    text_tok = 1
+    # Token IDs depend on the checkpoint: 1 may itself be the audio locator.
+    text_tok = next(
+        token_id for token_id in range(model.text_vocab_size) if token_id not in {audio_locator_id, model.text_pad_id}
+    )
     input_ids = torch.full((B, T_text), text_tok, dtype=torch.long, device=d)
     input_ids[0, 0] = audio_locator_id  # one placeholder at position 0
+    assert (input_ids == audio_locator_id).sum().item() == B, "Expected one audio placeholder per audio sample"
 
     # loss_mask=True on the final few tokens (the "response" portion).
     loss_mask = torch.zeros(B, T_text, dtype=torch.bool, device=d)

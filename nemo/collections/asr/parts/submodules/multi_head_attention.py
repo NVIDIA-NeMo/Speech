@@ -47,6 +47,7 @@ import torch.nn as nn
 import torch.nn.attention
 import torch.nn.functional as F
 
+from nemo.collections.asr.parts.submodules.packed_attention import PackedAttentionContext, packed_attention
 from nemo.utils import avoid_float16_autocast_context
 
 __all__ = [
@@ -69,6 +70,10 @@ class MultiHeadAttention(nn.Module):
         use_bias (bool): whether to remove bias in linear and conv layers
         use_pytorch_sdpa (bool): use torch sdpa instead of manual attention
         use_pytorch_sdpa_backends list[str]: list of backend names to use in sdpa. None or empty list means all backends. e.g. ["MATH"]
+        fused_qkv (bool): one projection `linear_qkv` of size (3 * n_feat, n_feat) in place of the three separate ones
+
+    With `fused_qkv` the module computes the same function, and a state dict of either layout loads into the other.
+    An optimizer that treats each weight matrix as a whole, such as Muon, then updates the three as one matrix.
     """
 
     def __init__(
@@ -80,6 +85,7 @@ class MultiHeadAttention(nn.Module):
         use_bias=True,
         use_pytorch_sdpa=False,
         use_pytorch_sdpa_backends=None,
+        fused_qkv: bool = False,
     ):
         """Construct an MultiHeadedAttention object."""
         super(MultiHeadAttention, self).__init__()
@@ -101,9 +107,16 @@ class MultiHeadAttention(nn.Module):
         self.d_k = n_feat // n_head
         self.s_d_k = math.sqrt(self.d_k)
         self.h = n_head
-        self.linear_q = nn.Linear(n_feat, n_feat, bias=use_bias)
-        self.linear_k = nn.Linear(n_feat, n_feat, bias=use_bias)
-        self.linear_v = nn.Linear(n_feat, n_feat, bias=use_bias)
+        if not isinstance(fused_qkv, bool):
+            raise TypeError(f"fused_qkv must be a bool, got {fused_qkv!r}")
+        if fused_qkv:
+            self.linear_q = self.linear_k = self.linear_v = None
+            self.linear_qkv = nn.Linear(n_feat, 3 * n_feat, bias=use_bias)
+        else:
+            self.linear_q = nn.Linear(n_feat, n_feat, bias=use_bias)
+            self.linear_k = nn.Linear(n_feat, n_feat, bias=use_bias)
+            self.linear_v = nn.Linear(n_feat, n_feat, bias=use_bias)
+            self.linear_qkv = None
         self.linear_out = nn.Linear(n_feat, n_feat, bias=use_bias)
         self.dropout = nn.Dropout(p=dropout_rate)
 
@@ -121,9 +134,21 @@ class MultiHeadAttention(nn.Module):
             v (torch.Tensor): (batch, head, time2, size)
         """
         n_batch = query.size(0)
-        q = self.linear_q(query).view(n_batch, -1, self.h, self.d_k)
-        k = self.linear_k(key).view(n_batch, -1, self.h, self.d_k)
-        v = self.linear_v(value).view(n_batch, -1, self.h, self.d_k)
+        if self.linear_qkv is None:
+            q, k, v = self.linear_q(query), self.linear_k(key), self.linear_v(value)
+        elif query is key and key is value:
+            q, k, v = self.linear_qkv(query).chunk(3, dim=-1)
+        else:
+            # distinct inputs, as with a streaming cache: each takes its rows of the fused projection
+            weight_q, weight_k, weight_v = self.linear_qkv.weight.chunk(3)
+            bias = self.linear_qkv.bias
+            bias_q, bias_k, bias_v = (None, None, None) if bias is None else bias.chunk(3)
+            q = F.linear(query, weight_q, bias_q)
+            k = F.linear(key, weight_k, bias_k)
+            v = F.linear(value, weight_v, bias_v)
+        q = q.view(n_batch, -1, self.h, self.d_k)
+        k = k.view(n_batch, -1, self.h, self.d_k)
+        v = v.view(n_batch, -1, self.h, self.d_k)
         q = q.transpose(1, 2)
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
@@ -210,6 +235,60 @@ class MultiHeadAttention(nn.Module):
         else:
             return out, cache
 
+    def forward_packed(
+        self, x: torch.Tensor, context: PackedAttentionContext, pos_emb: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Self-attention over token-flat input with explicit utterance boundaries.
+
+        Streaming caches are not supported in this form.
+        The dtype handling is that of ``forward``:
+        the projections run under the autocast context and float16 autocast is avoided.
+
+        Args:
+            x: layer input of all utterances, shape ``(T_total, n_feat)``.
+            context: packing metadata of the batch.
+            pos_emb: relative positional embedding ``(1, 2 * context.rel_pos_max_seqlen - 1, n_feat)``,
+                or a shorter one that covers the reach of a key window bounded on both sides;
+                used by the Transformer-XL subclass only.
+
+        Returns:
+            The attention output, shape ``(T_total, n_feat)``.
+        """
+        if torch.is_autocast_enabled():
+            x = x.to(torch.float32)
+
+        with avoid_float16_autocast_context():
+            if self.linear_qkv is None:
+                q = self.linear_q(x).view(-1, self.h, self.d_k)
+                k = self.linear_k(x).view(-1, self.h, self.d_k)
+                v = self.linear_v(x).view(-1, self.h, self.d_k)
+            else:
+                q, k, v = self.linear_qkv(x).view(-1, 3, self.h, self.d_k).unbind(1)
+            q, k = self._apply_packed_pos_emb(q, k, context)
+            q, pos_query, pos_emb = self._packed_rel_pos_terms(q, pos_emb)
+            out = packed_attention(
+                q,
+                k,
+                v,
+                context,
+                pos_query=pos_query,
+                pos_emb=pos_emb,
+                dropout_p=self.dropout_rate if self.training else 0.0,
+            )
+            return self.linear_out(out.reshape(-1, self.h * self.d_k))
+
+    def _apply_packed_pos_emb(
+        self, q: torch.Tensor, k: torch.Tensor, context: PackedAttentionContext
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Hook for the rotary subclass; q and k have shape (T_total, head, d_k). No-op by default."""
+        return q, k
+
+    def _packed_rel_pos_terms(
+        self, q: torch.Tensor, pos_emb: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """Hook for the Transformer-XL subclass: the query with its content bias and the two position-term factors."""
+        return q, None, None
+
     def update_cache(self, key, value, query, cache):
         if cache is not None:
             key = value = torch.cat([cache, key], dim=1)
@@ -221,6 +300,50 @@ class MultiHeadAttention(nn.Module):
         """Hook for subclasses to apply a positional transformation to Q/K. No-op by default."""
         return q, k
 
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, torch.Tensor],
+        prefix: str,
+        local_metadata: dict,
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        # A state dict of the other projection layout holds the same weights under other names.
+        # What cannot be converted is an error also for a non-strict load, which would skip it silently.
+        n_feat = self.h * self.d_k
+        for name in ('weight', 'bias'):
+            fused_key = f"{prefix}linear_qkv.{name}"
+            separate_keys = [f"{prefix}linear_{part}.{name}" for part in 'qkv']
+            present = [key for key in separate_keys if key in state_dict]
+            if fused_key in state_dict and present:
+                error_msgs.append(f"the state dict has both projection layouts: {fused_key}, {', '.join(present)}")
+                continue
+            if self.linear_qkv is None and fused_key in state_dict:
+                sources, rows = [fused_key], 3 * n_feat
+            elif self.linear_qkv is not None and present:
+                sources, rows = separate_keys, n_feat
+                if len(present) < 3:
+                    missing = ', '.join(key for key in separate_keys if key not in present)
+                    error_msgs.append(f"{fused_key} cannot be restored in part: the state dict has no {missing}")
+                    continue
+            else:
+                continue
+            expected = (rows, n_feat) if name == 'weight' else (rows,)
+            wrong = [
+                f"{key} {tuple(state_dict[key].shape)}" for key in sources if tuple(state_dict[key].shape) != expected
+            ]
+            if wrong:
+                error_msgs.append(f"converting the projection layout needs shape {expected}, got {', '.join(wrong)}")
+            elif self.linear_qkv is None:
+                state_dict.update(zip(separate_keys, state_dict.pop(fused_key).chunk(3)))
+            else:
+                state_dict[fused_key] = torch.cat([state_dict.pop(key) for key in separate_keys])
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+
 
 class RelPositionMultiHeadAttention(MultiHeadAttention):
     """Multi-Head Attention layer of Transformer-XL with support of relative positional encoding.
@@ -230,6 +353,7 @@ class RelPositionMultiHeadAttention(MultiHeadAttention):
         n_feat (int): size of the features
         dropout_rate (float): dropout rate
         use_bias (bool): whether to apply bias in linear and conv layers of MultiHeadAttention
+        fused_qkv (bool): one projection for query, key and value, see `MultiHeadAttention`
     """
 
     def __init__(
@@ -243,6 +367,7 @@ class RelPositionMultiHeadAttention(MultiHeadAttention):
         use_bias=True,
         use_pytorch_sdpa=False,
         use_pytorch_sdpa_backends=None,
+        fused_qkv: bool = False,
     ):
         """Construct an RelPositionMultiHeadedAttention object."""
         super().__init__(
@@ -253,14 +378,15 @@ class RelPositionMultiHeadAttention(MultiHeadAttention):
             use_bias=use_bias,
             use_pytorch_sdpa=use_pytorch_sdpa,
             use_pytorch_sdpa_backends=use_pytorch_sdpa_backends,
+            fused_qkv=fused_qkv,
         )
         # linear transformation for positional encoding
         self.linear_pos = nn.Linear(n_feat, n_feat, bias=False)
         # these two learnable biases are used in matrix c and matrix d
         # as described in https://arxiv.org/abs/1901.02860 Section 3.3
         if pos_bias_u is None or pos_bias_v is None:
-            self.pos_bias_u = nn.Parameter(torch.FloatTensor(self.h, self.d_k))
-            self.pos_bias_v = nn.Parameter(torch.FloatTensor(self.h, self.d_k))
+            self.pos_bias_u = nn.Parameter(torch.empty(self.h, self.d_k))
+            self.pos_bias_v = nn.Parameter(torch.empty(self.h, self.d_k))
             # nn.init.normal_(self.pos_bias_u, 0.0, 0.02)
             # nn.init.normal_(self.pos_bias_v, 0.0, 0.02)
             nn.init.zeros_(self.pos_bias_u)
@@ -366,6 +492,23 @@ class RelPositionMultiHeadAttention(MultiHeadAttention):
         else:
             return out, cache
 
+    def _packed_rel_pos_terms(
+        self, q: torch.Tensor, pos_emb: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """Matrix (c) folded into the query, and the factors of matrices (b) + (d).
+
+        The position query ``(T_total, head, d_k)`` and the projected embedding ``(R, head, d_k)`` form the bias
+        over relative positions inside the attention kernel;
+        its entry ``(R - 1) / 2 - (i - j)`` is the term of query position i and key position j,
+        which is what ``rel_shift`` selects in the padded forward.
+        """
+        if pos_emb is None:
+            raise ValueError("Transformer-XL attention over packed sequences needs pos_emb.")
+        p = self.linear_pos(pos_emb).view(-1, self.h, self.d_k)  # (R, head, d_k)
+        bias_u = self.pos_bias_u.to(q.dtype)
+        bias_v = self.pos_bias_v.to(q.dtype)
+        return q + bias_u, q + bias_v, p
+
 
 class RelPositionMultiHeadAttentionLongformer(RelPositionMultiHeadAttention):
     """Multi-Head Attention layer of Transformer-XL with sliding window local+global attention from Longformer.
@@ -428,6 +571,54 @@ class RelPositionMultiHeadAttentionLongformer(RelPositionMultiHeadAttention):
             self.global_q = nn.Linear(n_feat, n_feat, bias=use_bias)
             self.global_k = nn.Linear(n_feat, n_feat, bias=use_bias)
             self.global_v = nn.Linear(n_feat, n_feat, bias=use_bias)
+
+    def forward_packed(
+        self, x: torch.Tensor, context: PackedAttentionContext, pos_emb: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Local attention over token-flat input, as Transformer-XL attention inside the context's key window.
+
+        Without global tokens and with the same context on both sides, the sliding-window attention of ``forward``
+        is Transformer-XL attention restricted to the keys ``att_context_size`` around the query,
+        so no overlapping chunks are formed here.
+
+        Args:
+            x: layer input of all utterances, shape ``(T_total, n_feat)``.
+            context: packing metadata of the batch, whose ``key_window`` must hold the keys
+                ``att_context_size`` around every query (the positions ``i - w`` to ``i + w`` for query ``i``);
+                the caller's contract, since comparing it would take a device read.
+            pos_emb: relative positional embedding of the window, shape ``(1, 2 * w + 1, n_feat)``
+                for the context ``[w, w]``.
+
+        Returns:
+            The attention output, shape ``(T_total, n_feat)``.
+        """
+        reason = self.sequence_packed_unsupported_reason()
+        if reason is not None:
+            raise NotImplementedError(reason)
+        if not context.key_window_is_bounded:
+            raise ValueError("Local attention over packed sequences needs the key window of att_context_size.")
+        window = 2 * self.att_context_size[0] + 1
+        if pos_emb is None or pos_emb.size(1) != window:
+            raise ValueError(
+                f"Local attention with att_context_size={list(self.att_context_size)} needs pos_emb of "
+                f"{window} relative positions, got {None if pos_emb is None else pos_emb.size(1)}."
+            )
+        return super().forward_packed(x, context, pos_emb=pos_emb)
+
+    def sequence_packed_unsupported_reason(self) -> str | None:
+        """Why ``forward_packed`` cannot run this module, or None when it can."""
+        if self.global_tokens > 0:
+            return (
+                "rel_pos_local_attn with global tokens has no sequence-packed form: the global tokens enter "
+                "the softmax of every query a second time and attend with projections of their own."
+            )
+        if self.att_context_size[0] != self.att_context_size[1]:
+            return (
+                "rel_pos_local_attn has a sequence-packed form for the same context on both sides only, "
+                f"got att_context_size={list(self.att_context_size)}: with different sides the padded forward "
+                "adds the position term to other relative positions than the ones it attends to."
+            )
+        return None
 
     def forward(self, query, key, value, pad_mask, pos_emb, cache=None):
         """Compute Scaled Dot Product Local Attention with rel. positional encoding. using overlapping chunks
@@ -1014,6 +1205,7 @@ class RoPEMultiHeadAttention(MultiHeadAttention):
         use_bias (bool): whether to apply bias in linear and conv layers
         use_pytorch_sdpa (bool): use torch sdpa instead of manual attention
         use_pytorch_sdpa_backends list[str]: list of backend names to use in sdpa.
+        fused_qkv (bool): one projection for query, key and value, see `MultiHeadAttention`
     """
 
     def __init__(
@@ -1026,6 +1218,7 @@ class RoPEMultiHeadAttention(MultiHeadAttention):
         use_bias=True,
         use_pytorch_sdpa=False,
         use_pytorch_sdpa_backends=None,
+        fused_qkv: bool = False,
     ):
         """Construct a RoPEMultiHeadAttention object."""
         super(RoPEMultiHeadAttention, self).__init__(
@@ -1036,6 +1229,7 @@ class RoPEMultiHeadAttention(MultiHeadAttention):
             use_bias=use_bias,
             use_pytorch_sdpa=use_pytorch_sdpa,
             use_pytorch_sdpa_backends=use_pytorch_sdpa_backends,
+            fused_qkv=fused_qkv,
         )
         if pos_enc.d_k != self.d_k:
             raise ValueError(
@@ -1047,6 +1241,16 @@ class RoPEMultiHeadAttention(MultiHeadAttention):
     def _apply_pos_emb(self, q, k):
         """Rotate Q and K via the attached RotaryPositionalEncoding."""
         return self.pos_enc(q, k)
+
+    def _apply_packed_pos_emb(
+        self, q: torch.Tensor, k: torch.Tensor, context: PackedAttentionContext
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Rotate token-flat Q and K by their positions within their utterances."""
+        # a function-level import: the modules package initializes the encoders, which import this module
+        from nemo.collections.asr.modules.transformer_encoder_utils import _apply_packed_rope
+
+        self.pos_enc.extend_pe(context.max_seqlen, q.device, q.dtype)
+        return _apply_packed_rope(self.pos_enc, q, k, context.position_ids)
 
 
 class PositionalEncoding(torch.nn.Module):
@@ -1153,7 +1357,12 @@ class RelPositionalEncoding(PositionalEncoding):
         center_pos = self.pe.size(1) // 2 + 1
         start_pos = center_pos - input_len
         end_pos = center_pos + input_len - 1
-        pos_emb = self.pe[:, start_pos:end_pos]
+        # Explicit indices preserve the symbolic length needed by rel_shift during Dynamo capture.
+        if torch.compiler.is_exporting():
+            positions = torch.arange(2 * input_len - 1, device=x.device) + start_pos
+            pos_emb = self.pe.index_select(1, positions)
+        else:
+            pos_emb = self.pe[:, start_pos:end_pos]
         if self.dropout_emb:
             pos_emb = self.dropout_emb(pos_emb)
         return self.dropout(x), pos_emb
@@ -1209,11 +1418,20 @@ class LocalAttRelPositionalEncoding(PositionalEncoding):
 class RotaryPositionalEncoding(torch.nn.Module):
     """Rotary position embedding.
 
+    The cos and sin tables are plain tensors of the module, not buffers, built for ``max_len`` positions at
+    construction in float32 and moved and converted with the module like its buffers (``.to()``, ``.cuda()``,
+    ``.half()``), so a distributed training has nothing to broadcast for them and a checkpoint nothing to store.
+    ``forward`` brings them to the queries' device when a wrapper moved the parameters and buffers alone (FSDP
+    does), and ``to_empty`` after ``.to("meta")`` rebuilds them for the positions they covered, which the module
+    keeps.
+    They cost ``2 * max_len * d_k * rotary_fraction`` elements per module, 4.9 MiB of float32 for 5,000 positions
+    of 128.
+
     Args:
         d_k (int): per-head feature dim
         rotary_fraction (float): fraction of d_k to rotate
         rope_base (float): theta base
-        max_len (int): maximum input length
+        max_len (int): positions the tables cover from construction on
     """
 
     def __init__(self, d_k, rotary_fraction=1.0, rope_base=10000.0, max_len=5000):
@@ -1232,8 +1450,24 @@ class RotaryPositionalEncoding(torch.nn.Module):
         self.rope_base = rope_base
         self.max_len = max_len
 
-        inv_freq = 1.0 / (rope_base ** (torch.arange(0, d_k_rot, 2, dtype=torch.float32, device="cpu") / d_k_rot))
-        self.register_buffer('inv_freq', inv_freq, persistent=False)
+        self.register_buffer('inv_freq', self._frequencies(), persistent=False)
+        # plain tensors, see the class docstring; `positions` are the ones the tables were built for, a float32
+        # tensor kept on the CPU for a rebuild
+        self.positions = torch.arange(0, max_len, dtype=torch.float32, device="cpu")
+        self.cos, self.sin = self._tables(self.positions)
+
+    def _apply(self, fn, recurse=True):
+        # the tables follow the module like its buffers: `fn` gives the device and dtype (`.to()`, `.cuda()`,
+        # `.half()`, `.to("meta")`), the values are copied from the tables while they have storage and rebuilt
+        # for their positions once they are meta tensors, to which `to_empty` gives storage without values
+        module = super()._apply(fn, recurse)
+        cos, sin = fn(self.cos), fn(self.sin)
+        if self.cos.device.type == "meta":
+            cos, sin = (t.to(device=cos.device, dtype=cos.dtype) for t in self._tables(self.positions))
+        else:
+            cos, sin = self.cos.to(device=cos.device, dtype=cos.dtype), self.sin.to(device=sin.device, dtype=sin.dtype)
+        self.cos, self.sin = cos, sin
+        return module
 
     def _rotate_half(self, x):
         """Split the last dim of x in half and rotate: (x1, x2) -> (-x2, x1)."""
@@ -1249,35 +1483,52 @@ class RotaryPositionalEncoding(torch.nn.Module):
         t_rot = t_rot * cos + self._rotate_half(t_rot) * sin
         return torch.cat((t_rot, t_pass), dim=-1)
 
-    def create_pe(self, positions, dtype):
-        """Build cos/sin buffers covering ``positions`` (1D fp32 tensor).
+    def _frequencies(self) -> torch.Tensor:
+        """The inverse frequencies in float32 on the CPU, from the module's scalars: the one source of every table."""
+        exponents = torch.arange(0, self.d_k_rot, 2, dtype=torch.float32, device="cpu") / self.d_k_rot
+        return 1.0 / (self.rope_base**exponents)
 
-        Frequencies are computed in fp32 for numerical stability and cast to
-        ``dtype`` for storage. The final cast to Q/K runtime dtype happens in
-        ``forward``.
+    def _tables(self, positions):
+        """The cos and sin tables of ``positions`` (1D fp32 tensor), in float32 on the CPU.
+
+        They come from the float32 frequencies of the module's scalars, not from the ``inv_freq`` buffer, which a
+        dtype conversion of the module rounds: a rebuild after such a conversion keeps the rows it already covered.
         """
-        # Build this non-persistent cache with one device-independent fp32
-        # reference. CPU and CUDA transcendental kernels can round differently
+        # Build the tables with one device-independent fp32 reference.
+        # CPU and CUDA transcendental kernels can round differently
         # before the model-dtype cast, making identical weights produce different
         # rotations solely because the model was constructed on another device.
-        target_device = positions.device
         positions_cpu = positions.detach().to(device="cpu", dtype=torch.float32)
-        inv_freq_cpu = self.inv_freq.detach().to(device="cpu", dtype=torch.float32)
-        freqs = torch.outer(positions_cpu, inv_freq_cpu)
+        freqs = torch.outer(positions_cpu, self._frequencies())
         # Duplicate to align with `_rotate_half`: tail half mirrors the head half.
         emb = torch.cat((freqs, freqs), dim=-1)
-        cos = emb.cos().to(device=target_device, dtype=dtype)
-        sin = emb.sin().to(device=target_device, dtype=dtype)
-        if hasattr(self, 'cos'):
-            self.cos = cos
-            self.sin = sin
-        else:
-            self.register_buffer('cos', cos, persistent=False)
-            self.register_buffer('sin', sin, persistent=False)
+        return emb.cos(), emb.sin()
 
-    def extend_pe(self, length, device, dtype):
-        """Reset and extend the cos/sin buffers if needed."""
-        if hasattr(self, 'cos') and self.cos.size(0) >= length:
+    def create_pe(self, positions, dtype=None):
+        """Build the cos/sin tables for ``positions`` (1D fp32 tensor) on their device, stored in ``dtype``.
+
+        The frequencies are float32 (see ``_tables``) and the tables are stored in ``dtype``, their current dtype
+        when it is None; the cast to the Q/K runtime dtype happens in ``forward``.
+        """
+        if dtype is None:
+            dtype = self.cos.dtype
+        self.positions = positions.detach().to(device="cpu", dtype=torch.float32)
+        cos, sin = self._tables(self.positions)
+        self.cos = cos.to(device=positions.device, dtype=dtype)
+        self.sin = sin.to(device=positions.device, dtype=dtype)
+
+    def extend_pe(self, length, device, dtype=None):
+        """Bring the cos/sin tables to ``device`` and grow them when ``length`` exceeds them.
+
+        A device change moves the tables as they are, so a module built under another default device gets them
+        at its first call and positions given to ``create_pe`` stay; growth rebuilds them for ``0`` to
+        ``length - 1`` in ``dtype``, their current dtype when it is None.
+        """
+        device = torch.device(device)
+        same_device = self.cos.device.type == device.type and device.index in (None, self.cos.device.index)
+        if not same_device:
+            self.cos, self.sin = self.cos.to(device), self.sin.to(device)
+        if self.cos.size(0) >= length:
             return
         positions = torch.arange(0, length, dtype=torch.float32, device=device)
         self.create_pe(positions=positions, dtype=dtype)
@@ -1296,14 +1547,16 @@ class RotaryPositionalEncoding(torch.nn.Module):
         t_q = q.size(2)
         t_k = k.size(2)
         cache_len = t_k - t_q
+        # the tables are plain tensors, which a wrapper that moved the parameters and buffers alone (FSDP) leaves
+        # behind; this brings them to the queries' device and grows them when a caller skipped extend_pe
+        self.extend_pe(t_k, q.device)
 
-        cos_k = self.cos[:t_k].view(1, 1, t_k, self.d_k_rot)
-        sin_k = self.sin[:t_k].view(1, 1, t_k, self.d_k_rot)
-        cos_q = self.cos[cache_len:t_k].view(1, 1, t_q, self.d_k_rot)
-        sin_q = self.sin[cache_len:t_k].view(1, 1, t_q, self.d_k_rot)
+        # the rows in the Q/K runtime dtype and on their device
+        cos_k = self.cos[:t_k].to(k).view(1, 1, t_k, self.d_k_rot)
+        sin_k = self.sin[:t_k].to(k).view(1, 1, t_k, self.d_k_rot)
+        cos_q = self.cos[cache_len:t_k].to(q).view(1, 1, t_q, self.d_k_rot)
+        sin_q = self.sin[cache_len:t_k].to(q).view(1, 1, t_q, self.d_k_rot)
 
-        # Buffers are stored in model dtype; cast to Q/K runtime dtype (which may have
-        # been upgraded to fp32 by autocast handling in MultiHeadAttention.forward).
-        q = self._apply_rotary(q, cos_q.to(q.dtype), sin_q.to(q.dtype))
-        k = self._apply_rotary(k, cos_k.to(k.dtype), sin_k.to(k.dtype))
+        q = self._apply_rotary(q, cos_q, sin_q)
+        k = self._apply_rotary(k, cos_k, sin_k)
         return q, k

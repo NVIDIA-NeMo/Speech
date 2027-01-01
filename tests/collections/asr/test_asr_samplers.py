@@ -12,8 +12,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import os
-import tempfile
 
 import numpy as np
 import pytest
@@ -58,101 +56,92 @@ class TestASRSamplers:
     ]
 
     @pytest.mark.unit
-    def test_ssb_sampler(self):
-        # Generate random signals
-        data_min_duration = 0.1
-        data_max_duration = 16.7
+    @pytest.mark.parametrize('num_samples', [1, 2, 7, 128, 1000])
+    @pytest.mark.parametrize('batch_size', [1, 2, 8, 31, 1001])
+    @pytest.mark.parametrize('drop_last', [False, True])
+    @pytest.mark.parametrize('batch_shuffle', [False, True])
+    def test_ssb_sampler(self, num_samples, batch_size, drop_last, batch_shuffle):
+        durations = np.random.default_rng(42).uniform(0.1, 16.7, size=num_samples)
+        sampler = SemiSortBatchSampler(
+            global_rank=0,
+            world_size=1,
+            durations=durations,
+            batch_size=batch_size,
+            batch_shuffle=batch_shuffle,
+            drop_last=drop_last,
+            randomization_factor=0.1,
+            seed=42,
+        )
+        reference = torch.utils.data.BatchSampler(
+            torch.utils.data.SequentialSampler(range(num_samples)), batch_size=batch_size, drop_last=drop_last
+        )
+        batches = list(sampler)
+        reference_batches = list(reference)
+        assert len(batches) == len(sampler) == len(reference_batches)
+        assert sorted(map(len, batches)) == sorted(map(len, reference_batches))
 
-        random_seed = 42
+        indices = [int(index) for batch in batches for index in batch]
+        expected_size = num_samples - num_samples % batch_size if drop_last else num_samples
+        assert len(indices) == len(set(indices)) == expected_size
+        assert all(0 <= index < num_samples for index in indices)
+        if not drop_last:
+            assert sorted(indices) == list(range(num_samples))
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize('batch_size', [1, 3, 16])
+    @pytest.mark.parametrize('drop_last', [False, True])
+    def test_ssb_sampler_audio_dataloader(self, tmp_path, batch_size, drop_last):
         sample_rate = 16000
-
-        _rng = np.random.default_rng(seed=random_seed)
-
-        def generate_samples(num_examples: int) -> list:
-            data_duration = np.round(_rng.uniform(low=data_min_duration, high=data_max_duration, size=num_examples), 3)
-            data_duration_samples = np.floor(data_duration * sample_rate).astype(int)
-            samples = []
-            for data_duration_sample in data_duration_samples:
-                samples.append(_rng.uniform(low=-0.5, high=0.5, size=(data_duration_sample)))
-            return samples
-
-        with tempfile.TemporaryDirectory() as test_dir:
-            # Build metadata for manifest
-            metadata = []
-
-            # Test size of dataloader with and without ssb
-            for num_samples in np.concatenate([np.array([1, 2]), _rng.integers(3, 10, 2), _rng.integers(10, 1000, 2)]):
-                samples = generate_samples(num_samples)
-
-                for n, sample in enumerate(samples):
-                    meta = dict()
-                    signal_filename = f'{n:04d}.wav'
-                    # write audio files
-                    sf.write(os.path.join(test_dir, signal_filename), sample, sample_rate)
-                    # update metadata
-                    meta['audio_filepath'] = os.path.join(test_dir, signal_filename)
-                    meta['duration'] = len(sample) / sample_rate
-                    meta['text'] = 'non empty'
-                    metadata.append(meta)
-
-                # Save manifest
-                manifest_filepath = os.path.join(test_dir, 'manifest.json')
-                write_manifest(manifest_filepath, metadata)
-
-                # Make dataset
-                dataset = audio_to_text.AudioToCharDataset(
-                    manifest_filepath=manifest_filepath,
-                    labels=self.labels,
-                    sample_rate=sample_rate,
-                    max_duration=data_max_duration,
-                    min_duration=data_min_duration,
-                )
-                durations = [sample.duration for sample in dataset.manifest_processor.collection.data]
-
-                # Compare two dataloader
-                for batch_size in _rng.integers(1, n + 20, 5):
-                    batch_size = int(batch_size)
-                    drop_last = True if _rng.integers(0, 2) else False
-                    sampler = SemiSortBatchSampler(
-                        global_rank=0,
-                        world_size=1,
-                        durations=durations,
-                        batch_size=batch_size,
-                        batch_shuffle=True,
-                        drop_last=drop_last,
-                        randomization_factor=0.1,
-                        seed=random_seed,
-                    )
-                    dataloader_with_ssb = torch.utils.data.DataLoader(
-                        dataset=dataset,
-                        batch_size=None,
-                        sampler=sampler,
-                        batch_sampler=None,
-                        collate_fn=lambda x: audio_to_text._speech_collate_fn(x, pad_id=0),
-                    )
-                    dataloader = torch.utils.data.DataLoader(
-                        dataset=dataset,
-                        batch_size=batch_size,
-                        collate_fn=lambda x: audio_to_text._speech_collate_fn(x, pad_id=0),
-                        drop_last=drop_last,
-                        shuffle=True,
-                    )
-
-                    assert abs(len(dataloader) - len(dataloader_with_ssb)) == 0, (
-                        "Different num of batches with batch! Num of batches with ssb is "
-                        f"{len(dataloader_with_ssb)} and without ssb is {len(dataloader)}!"
-                    )
-
-                    dataloader_with_ssb_exception, dataloader_exception = False, False
-
-                    try:
-                        list(dataloader_with_ssb)
-                    except:
-                        dataloader_with_ssb_exception = True
-
-                    try:
-                        list(dataloader)
-                    except:
-                        dataloader_exception = True
-
-                    assert dataloader_with_ssb_exception == dataloader_exception
+        rng = np.random.default_rng(42)
+        metadata = []
+        for index, num_frames in enumerate([160, 320, 640, 240, 480, 400, 560]):
+            path = tmp_path / f'{index}.wav'
+            sf.write(path, rng.uniform(-0.5, 0.5, size=num_frames), sample_rate)
+            metadata.append(
+                {'audio_filepath': str(path), 'duration': num_frames / sample_rate, 'text': 'a' * (index + 1)}
+            )
+        manifest = str(tmp_path / 'manifest.json')
+        write_manifest(manifest, metadata)
+        dataset = audio_to_text.AudioToCharDataset(
+            manifest_filepath=manifest, labels=self.labels, sample_rate=sample_rate, return_sample_id=True
+        )
+        sampler = SemiSortBatchSampler(
+            global_rank=0,
+            world_size=1,
+            durations=[sample.duration for sample in dataset.manifest_processor.collection.data],
+            batch_size=batch_size,
+            batch_shuffle=True,
+            drop_last=drop_last,
+            randomization_factor=0.1,
+            seed=42,
+        )
+        dataloaders = [
+            torch.utils.data.DataLoader(dataset, batch_size=None, sampler=sampler, collate_fn=dataset.collate_fn),
+            torch.utils.data.DataLoader(
+                dataset, batch_size=batch_size, drop_last=drop_last, collate_fn=dataset.collate_fn
+            ),
+        ]
+        batch_sizes = []
+        for dataloader in dataloaders:
+            sample_ids = []
+            sizes = []
+            for audio, audio_lengths, tokens, token_lengths, ids in dataloader:
+                sizes.append(len(ids))
+                if len(ids) > 1:
+                    assert token_lengths.min() < token_lengths.max()
+                for row, sample_id in enumerate(ids.tolist()):
+                    expected_audio, expected_length, expected_tokens, expected_token_length, _ = dataset[sample_id]
+                    assert audio_lengths[row] == expected_length
+                    assert token_lengths[row] == expected_token_length
+                    assert torch.equal(audio[row, :expected_length], expected_audio)
+                    assert torch.count_nonzero(audio[row, expected_length:]) == 0
+                    assert torch.equal(tokens[row, :expected_token_length], expected_tokens)
+                    assert torch.count_nonzero(tokens[row, expected_token_length:]) == 0
+                    sample_ids.append(sample_id)
+            assert len(sizes) == len(dataloader)
+            expected_size = len(dataset) - len(dataset) % batch_size if drop_last else len(dataset)
+            assert len(sample_ids) == len(set(sample_ids)) == expected_size
+            if not drop_last:
+                assert sorted(sample_ids) == list(range(len(dataset)))
+            batch_sizes.append(sorted(sizes))
+        assert batch_sizes[0] == batch_sizes[1]

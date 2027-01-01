@@ -29,7 +29,7 @@ class NsightProfiling(Callback):
           ...
           callbacks:
             - _target_: nemo.collections.speechlm2.parts.nsight.NsightProfiling
-              start_step: 5
+              begin_step: 5
               end_step: 10
               gen_shape: true
               nvtx_ranges: true
@@ -49,7 +49,7 @@ class NsightProfiling(Callback):
         self.nvtx_ranges = nvtx_ranges
 
     def on_train_batch_start(self, trainer: Trainer, pl_module: LightningModule, batch, batch_idx: int) -> None:
-        if batch_idx == self.begin_step:
+        if _current_batch_index(trainer) == self.begin_step:
             print("STARTING NSIGHT PROFILING")
             torch.cuda.profiler.cudart().cudaProfilerStart()
             if self.nvtx_ranges:
@@ -59,8 +59,16 @@ class NsightProfiling(Callback):
                     torch.autograd.profiler.emit_nvtx().__enter__()
 
     def on_train_batch_end(self, trainer: Trainer, pl_module: LightningModule, outputs, batch, batch_idx: int) -> None:
-        if batch_idx == self.end_step:
+        if _current_batch_index(trainer) == self.end_step:
             print("STOPPING NSIGHT PROFILING")
             torch.cuda.profiler.cudart().cudaProfilerStop()
             if self.nvtx_ranges:
                 torch.autograd.profiler.emit_nvtx().__exit__(None, None, None)
+
+
+def _current_batch_index(trainer: Trainer) -> int:
+    """Index of the current training batch in this epoch.
+
+    Lightning's ``batch_idx`` lags by one in ``on_train_batch_start`` when ``training_step`` takes ``dataloader_iter``.
+    """
+    return trainer.fit_loop.epoch_loop.batch_progress.current.ready - 1

@@ -766,6 +766,55 @@ class TestASRAdapterMixin:
 
             AccessMixin.reset_registry(model)
 
+    @pytest.mark.unit
+    @pytest.mark.parametrize('atype', ['linear', 'relmha'])
+    def test_attention_adapter_compatible_types_do_not_warn(self, conformer_ctc_adapter, monkeypatch, atype):
+        from nemo.collections.asr.parts.submodules.adapters import attention_adapter_mixin
+
+        warnings = []
+        monkeypatch.setattr(
+            attention_adapter_mixin.logging, 'warning', lambda msg, *args, **kwargs: warnings.append(msg)
+        )
+
+        conformer_ctc_adapter.eval()
+        conformer_ctc_adapter.add_adapter(name='adapter_0', cfg=get_adapter_cfg(in_features=128, atype=atype))
+        x = torch.randn(2, 512)
+        x_len = torch.tensor([512, 512], dtype=torch.int32)
+        conformer_ctc_adapter(input_signal=x, input_signal_length=x_len)
+
+        assert warnings == []
+
+    @pytest.mark.unit
+    def test_attention_adapter_transformer_mha_skips_post_silently_and_warns_on_incompatible(self, monkeypatch):
+        from nemo.collections.asr.modules.transformer.transformer_encoders import TransformerEncoderBlock
+        from nemo.collections.asr.parts.submodules.adapters import attention_adapter_mixin
+        from nemo.core.classes.mixins import adapter_mixin_strategies
+
+        warnings = []
+        monkeypatch.setattr(
+            attention_adapter_mixin.logging, 'warning', lambda msg, *args, **kwargs: warnings.append(msg)
+        )
+
+        block = TransformerEncoderBlock(hidden_size=16, inner_size=32, num_attention_heads=2)
+        strategy = adapter_mixin_strategies.ResidualAddAdapterStrategy()
+        x = torch.randn(1, 4, 16)
+
+        mha_adapter = transformer_multi_head_attention_adapter_module.TransformerMultiHeadAttentionAdapter(
+            hidden_size=16, num_attention_heads=2
+        )
+        out = block.forward_single_enabled_adapter_(
+            {'x': x, 'loc': 'post'}, mha_adapter, adapter_name='a', adapter_strategy=strategy
+        )
+        assert out['x'] is x
+        assert warnings == []
+
+        out = block.forward_single_enabled_adapter_(
+            {'x': x, 'loc': 'mha'}, torch.nn.Identity(), adapter_name='b', adapter_strategy=strategy
+        )
+        assert out['x'] is x
+        assert len(warnings) == 1
+        assert "No adapter compatible" in warnings[0]
+
 
 @pytest.mark.unit
 @pytest.mark.parametrize('target', ['unregistered_adapter.Adapter', 'unregistered_adapter.Missing'])

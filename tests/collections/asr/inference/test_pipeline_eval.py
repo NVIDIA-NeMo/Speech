@@ -16,7 +16,7 @@
 import pytest
 from omegaconf import OmegaConf
 
-from nemo.collections.asr.inference.utils.pipeline_eval import calculate_asr_laal
+from nemo.collections.asr.inference.utils.pipeline_eval import calculate_asr_laal, calculate_translation_laal
 from nemo.collections.asr.parts.utils.eval_utils import compute_laal
 
 # EoU enabled (stop_history_eou >= 0) so ASR LAAL is computed.
@@ -59,6 +59,24 @@ class TestCalculateAsrLaal:
         assert calculate_asr_laal(output, {"missing.wav": 1.0}, manifest, CFG) is None
 
     @pytest.mark.unit
+    def test_manifest_without_reference_text_returns_none(self):
+        output = {0: {"audio_filepath": "a.wav", "asr_segments": [("hello world", 2.0)]}}
+        assert calculate_asr_laal(output, {"a.wav": 10.0}, [{"audio_filepath": "a.wav"}], CFG) is None
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("reference", [{}, {"text": None}], ids=["missing", "null"])
+    def test_streams_without_reference_text_are_not_scored(self, reference):
+        durations = {"a.wav": 10.0, "b.wav": 10.0}
+        manifest = [{"audio_filepath": "a.wav", "text": "hello world"}, {"audio_filepath": "b.wav", **reference}]
+        output = {
+            0: {"audio_filepath": "a.wav", "asr_segments": [("hello world", 6.0)]},
+            1: {"audio_filepath": "b.wav", "asr_segments": [("foo", 9.0)]},
+        }
+
+        # Two words committed at 6 s, against an ideal pace of one word every 5 s: (6000 + 1000) / 2 ms.
+        assert calculate_asr_laal(output, durations, manifest, CFG) == pytest.approx(3500.0)
+
+    @pytest.mark.unit
     def test_eou_disabled_returns_none(self):
         # EoU disabled (stop_history_eou < 0) -> one segment per utterance, no latency signal -> skipped.
         cfg = OmegaConf.create(
@@ -67,3 +85,12 @@ class TestCalculateAsrLaal:
         manifest = [{"audio_filepath": "a.wav", "text": "hello world"}]
         output = {0: {"audio_filepath": "a.wav", "asr_segments": [("hello world", 2.0)]}}
         assert calculate_asr_laal(output, {"a.wav": 10.0}, manifest, cfg) is None
+
+
+class TestCalculateTranslationLaal:
+    @pytest.mark.unit
+    def test_manifest_without_reference_translation_returns_none(self):
+        cfg = OmegaConf.create({"enable_nmt": True, "metrics": {"nmt": {"gt_text_attr_name": "answer"}}})
+        manifest = [{"audio_filepath": "a.wav", "text": "hello world"}]
+        output = {0: {"audio_filepath": "a.wav", "translation_segments": [("hallo welt", 2.0)]}}
+        assert calculate_translation_laal(output, {"a.wav": 10.0}, manifest, cfg) is None

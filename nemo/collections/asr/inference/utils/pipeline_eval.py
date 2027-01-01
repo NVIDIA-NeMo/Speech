@@ -93,7 +93,9 @@ def _compute_pipeline_laal(
     Returns:
         float | None: Length-Adaptive Average Lagging (ms), or None if no stream had a reference.
     """
-    ref_texts = {item["audio_filepath"]: item[gt_text_attr_name] for item in manifest}
+    ref_texts = {
+        item["audio_filepath"]: item[gt_text_attr_name] for item in manifest if item.get(gt_text_attr_name) is not None
+    }
 
     laal_list = []
     for stream_output in output.values():
@@ -118,6 +120,7 @@ def _compute_pipeline_laal(
         laal_list.append(compute_laal(lagging, duration, num_words_in_ref))
 
     if not laal_list:
+        logging.warning(f"LAAL calculation is skipped because the manifest does not contain `{gt_text_attr_name}`.")
         return None
 
     return sum(laal_list) / len(laal_list)
@@ -135,7 +138,7 @@ def calculate_translation_laal(
         manifest: List of dictionaries containing the ground truth translation for each audio file.
         cfg: Configuration object.
     Returns:
-        float | None: Length-Adaptive Average Lagging (ms), or None if NMT is off or no manifest is given.
+        float | None: Length-Adaptive Average Lagging (ms), or None if NMT is off or no reference translation is given.
     """
 
     if not cfg.enable_nmt:
@@ -165,7 +168,7 @@ def calculate_asr_laal(
         manifest: List of dictionaries containing the ground truth text for each audio file.
         cfg: Configuration object.
     Returns:
-        float | None: Length-Adaptive Average Lagging (ms), or None if EoU is disabled or no manifest is given.
+        float | None: Length-Adaptive Average Lagging (ms), or None if EoU is disabled or no reference text is given.
     """
 
     # EoU disabled (stop_history_eou < 0): one segment finalized at stream end, so no latency signal.

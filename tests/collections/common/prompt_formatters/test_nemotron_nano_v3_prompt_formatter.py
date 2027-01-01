@@ -62,21 +62,6 @@ def test_nemotron_nano_v3_training_with_system(bpe_tokenizer_with_think):
     # fmt: on
 
 
-def test_nemotron_nano_v3_empty_system_auto_inserted(bpe_tokenizer_with_think):
-    """No system provided → empty system turn emitted (uses TEST to stay in BPE vocab)."""
-    formatter = NemotronNanoV3PromptFormatter(bpe_tokenizer_with_think)
-    ans = formatter.encode_dialog(
-        [
-            {"role": "user", "slots": {"message": "TEST"}},
-            {"role": "assistant", "slots": {"message": "TEST"}},
-        ]
-    )
-    # fmt: off
-    # Same as training_basic — the empty system turn is auto-inserted identically.
-    assert bpe_tokenizer_with_think.ids_to_text(ans["input_ids"].tolist()) == '<|im_start|>system\n<|im_end|>\n <|im_start|>user\nTEST<|im_end|>\n <|im_start|>assistant\n<think></think>TEST<|im_end|>\n'
-    # fmt: on
-
-
 def test_nemotron_nano_v3_training_with_thinking(bpe_tokenizer_with_think):
     """Assistant has <think>...</think> content — kept as-is."""
     formatter = NemotronNanoV3PromptFormatter(bpe_tokenizer_with_think)
@@ -91,20 +76,6 @@ def test_nemotron_nano_v3_training_with_thinking(bpe_tokenizer_with_think):
     assert bpe_tokenizer_with_think.ids_to_text(ans["context_ids"].tolist()) == '<|im_start|>system\n<|im_end|>\n <|im_start|>user\nTEST<|im_end|>\n'
     assert bpe_tokenizer_with_think.ids_to_text(ans["answer_ids"].tolist()) == '<|im_start|>assistant\n<think>TEST</think>TEST<|im_end|>\n'
     assert ans["mask"].shape[0] == ans["input_ids"].shape[0]
-    # fmt: on
-
-
-def test_nemotron_nano_v3_training_no_think_prepended(bpe_tokenizer_with_think):
-    """Assistant without think tags gets <think></think> prepended (same output as training_basic)."""
-    formatter = NemotronNanoV3PromptFormatter(bpe_tokenizer_with_think)
-    ans = formatter.encode_dialog(
-        [
-            {"role": "user", "slots": {"message": "TEST"}},
-            {"role": "assistant", "slots": {"message": "TEST"}},
-        ]
-    )
-    # fmt: off
-    assert bpe_tokenizer_with_think.ids_to_text(ans["input_ids"].tolist()) == '<|im_start|>system\n<|im_end|>\n <|im_start|>user\nTEST<|im_end|>\n <|im_start|>assistant\n<think></think>TEST<|im_end|>\n'
     # fmt: on
 
 
@@ -364,7 +335,7 @@ def test_nemotron_nano_v3_inference_multiturn_thinking_enabled(bpe_tokenizer_wit
 # ──────────────────────────────────────────────────────────────────────
 
 MODEL_ID = "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16"
-CI_CACHED_MODEL_PATH = "/home/TestData_/HF_HOME/hub/models--nvidia--NVIDIA-Nemotron-3-Nano-30B-A3B-BF16"
+CI_CACHED_MODEL_PATH = f"/home/TestData_/HF_HOME/hub/models--{MODEL_ID.replace('/', '--')}"
 
 
 @pytest.fixture(scope="module")

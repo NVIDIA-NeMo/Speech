@@ -15,7 +15,9 @@
 
 """Stage the training inputs and record batches from the real training entry point."""
 
+import gc
 import json
+import os
 import shutil
 import sys
 import tarfile
@@ -25,6 +27,7 @@ from unittest.mock import patch
 
 import soundfile as sf
 import torch
+from hydra.core.global_hydra import GlobalHydra
 from lhotse.indexing import create_jsonl_index
 from lightning.pytorch import Callback
 from omegaconf import OmegaConf
@@ -32,6 +35,7 @@ from scripts.dataloading.convert_indexes_to_idxpack import main as convert_index
 from torch.distributed.tensor import DTensor
 
 from nemo.collections.common.data.lhotse.indexed_adapters import create_tar_index
+from nemo.constants import NEMO_ENV_VARNAME_VERSION
 
 SPEAKER_COUNT = 8
 TRAINING_STEPS = 4
@@ -259,11 +263,58 @@ def _max_gradient(module):
     return torch.stack(maxima).amax().item() if maxima else 0.0
 
 
-if __name__ == "__main__":
+def _cleanup_stage():
+    GlobalHydra.instance().clear()
+    os.environ.pop(NEMO_ENV_VARNAME_VERSION, None)
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        torch.distributed.destroy_process_group()
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def _run_training(config: Path):
     from examples.speechlm2 import salm_train
 
-    config = Path(sys.argv[1])
     recorder = RecordTraining(config.with_suffix(".pt"))
-    # Attach the test callback directly while exercising the real training entry point.
-    with patch.object(salm_train, "Trainer", partial(salm_train.Trainer, callbacks=[recorder])):
-        salm_train.train(OmegaConf.load(config))
+    try:
+        # Attach the test callback directly while exercising the real training entry point.
+        with patch.object(salm_train, "Trainer", partial(salm_train.Trainer, callbacks=[recorder])):
+            salm_train.train(OmegaConf.load(config))
+    finally:
+        _cleanup_stage()
+
+
+def _run_export(resumed_config: Path, export_dir: Path):
+    from examples.speechlm2 import to_hf
+
+    resumed_dir = Path(OmegaConf.load(resumed_config).exp_manager.explicit_log_dir)
+    checkpoint = resumed_dir / "checkpoints" / f"step={TRAINING_STEPS}.ckpt"
+    try:
+        GlobalHydra.instance().clear()
+        to_hf.main(
+            OmegaConf.structured(
+                to_hf.HfExportConfig(
+                    class_path="nemo.collections.speechlm2.models.SALMAutomodel",
+                    ckpt_path=str(checkpoint),
+                    ckpt_config=str(resumed_dir / "exp_config.yaml"),
+                    output_dir=str(export_dir),
+                )
+            )
+        )
+    finally:
+        _cleanup_stage()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "--pipeline":
+        if len(sys.argv) != 5:
+            raise SystemExit(
+                "Usage: nemotron35_transcribe_fixture.py --pipeline <continuous.yaml> <resumed.yaml> <export_dir>"
+            )
+        continuous_config, resumed_config, export_dir = (Path(arg) for arg in sys.argv[2:5])
+        _run_training(continuous_config)
+        _run_training(resumed_config)
+        _run_export(resumed_config, export_dir)
+    else:
+        _run_training(Path(sys.argv[1]))

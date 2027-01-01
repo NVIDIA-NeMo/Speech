@@ -24,15 +24,16 @@ def test_transformer_onnx_subsampling(tmp_path, subsampling):
 
 
 def _check_export(tmp_path, position="rope", mask="full", subsampling="feature_stacking"):
-    pytest.importorskip("onnx")
+    onnx = pytest.importorskip("onnx")
+    pytest.importorskip("onnxscript")
     ort = pytest.importorskip("onnxruntime")
     torch.manual_seed(42)
     model = TransformerEncoder(
         feat_in=8,
         d_model=32,
         n_heads=2,
-        n_layers=2,
-        feat_out=24,
+        n_layers=1,
+        feat_out=12,
         subsampling=subsampling,
         subsampling_factor=4 if subsampling else 1,
         self_attention_model=position,
@@ -57,7 +58,9 @@ def _check_export(tmp_path, position="rope", mask="full", subsampling="feature_s
     path = tmp_path / "encoder.onnx"
     with torch.no_grad():
         expected = model(*example)
-        model.export(str(path), input_example=example, onnx_opset_version=17)
+        model.export(str(path), input_example=example, onnx_opset_version=18)
+        imports = onnx.load(path, load_external_data=False).opset_import
+        assert {op.domain: op.version for op in imports}[""] == 18
         # Export must not leave the regular forward using the export implementation.
         actual = model(*example)
         torch.testing.assert_close(actual[0], expected[0], rtol=0, atol=0)
@@ -68,6 +71,7 @@ def _check_export(tmp_path, position="rope", mask="full", subsampling="feature_s
 
     options = ort.SessionOptions()
     options.intra_op_num_threads = 1
+    options.inter_op_num_threads = 1
     session = ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
     assert [v.name for v in session.get_inputs()] == ["audio_signal", "length"]
     assert [v.name for v in session.get_outputs()] == ["outputs", "encoded_lengths"]

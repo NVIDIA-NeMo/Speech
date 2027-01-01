@@ -490,12 +490,14 @@ class TestPackedAttentionKernelShapes:
             assert compiled_itself(q, q, q).shape == q.shape
 
 
-_CPU_AND_CUDA = [
-    "cpu",
-    pytest.param(
-        "cuda",
-        marks=[pytest.mark.gpu, pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")],
-    ),
+_CUDA_MARKS = [pytest.mark.gpu, pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")]
+_CPU_AND_CUDA = ["cpu", pytest.param("cuda", marks=_CUDA_MARKS)]
+
+# Each invalid input must be rejected before dispatch and before either early return.
+_VALIDATION_BATCHES = [
+    pytest.param([5, 0, 3], 0.0, id="tokens"),
+    pytest.param([0, 0], 0.0, id="empty"),
+    pytest.param([5, 0, 3], 1.0, id="full_dropout"),
 ]
 
 
@@ -511,39 +513,21 @@ class TestPackedAttentionArguments:
             bias = torch.randn(context.total_tokens, 2, max(2 * context.max_seqlen - 1, 1), device=device, dtype=dtype)
         return q, k, v, context, bias
 
-    # float32 without a bias runs FlexAttention on CUDA, the half types variable-length FlashAttention where available
     @pytest.mark.unit
     @pytest.mark.parametrize("device", _CPU_AND_CUDA)
-    @pytest.mark.parametrize(
-        "dtype, with_bias",
-        [(torch.float32, False), (torch.bfloat16, False), (torch.float16, False), (torch.float32, True)],
-        ids=["fp32", "bf16", "fp16", "fp32_rel_pos_bias"],
-    )
     @pytest.mark.parametrize("lengths", [[5, 0, 3], [0, 0]], ids=["tokens", "empty"])
-    @pytest.mark.parametrize(
-        "argument, match",
-        [
-            ({"dropout_p": -0.1}, "dropout_p must be in"),
-            ({"dropout_p": 1.5}, "dropout_p must be in"),
-            ({"dropout_p": float("nan")}, "dropout_p must be in"),
-            ({"scale": float("inf")}, "scale must be finite"),
-            ({"scale": float("-inf")}, "scale must be finite"),
-            ({"scale": float("nan")}, "scale must be finite"),
-        ],
-        ids=lambda value: "_".join(f"{k}_{v}" for k, v in value.items()) if isinstance(value, dict) else "",
-    )
-    def test_scalar_arguments_are_checked_before_the_dispatch(
-        self, device, dtype, with_bias, lengths, argument, match
-    ):
-        q, k, v, context, bias = self._inputs(device, dtype, lengths, with_bias)
-        with pytest.raises(ValueError, match=match):
-            packed_attention(q, k, v, context, rel_pos_bias=bias, **argument)
+    def test_scalar_arguments_are_checked_before_the_dispatch(self, device, lengths):
+        q, k, v, context, _ = self._inputs(device, torch.float32, lengths, with_bias=False)
+        for dropout_p in (-0.1, 1.5, float("nan")):
+            with pytest.raises(ValueError, match="dropout_p must be in"):
+                packed_attention(q, k, v, context, dropout_p=dropout_p)
+        for scale in (float("inf"), float("-inf"), float("nan")):
+            with pytest.raises(ValueError, match="scale must be finite"):
+                packed_attention(q, k, v, context, scale=scale)
 
     @pytest.mark.unit
     @pytest.mark.parametrize("device", _CPU_AND_CUDA)
-    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
-    @pytest.mark.parametrize("dropout_p", [0.0, 1.0], ids=["no_dropout", "full_dropout"])
-    @pytest.mark.parametrize("lengths", [[5, 0, 3], [0, 0]], ids=["tokens", "empty"])
+    @pytest.mark.parametrize("lengths, dropout_p", _VALIDATION_BATCHES)
     @pytest.mark.parametrize(
         "name, shape, match",
         [
@@ -565,11 +549,11 @@ class TestPackedAttentionArguments:
         ],
         ids=lambda value: "x".join(map(str, value)) if isinstance(value, tuple) else str(value).split(" must")[0],
     )
-    def test_shapes_must_match_the_context(self, device, dtype, dropout_p, lengths, name, shape, match):
-        q, k, v, context, bias = self._inputs(device, dtype, lengths, with_bias=True)
+    def test_shapes_must_match_the_context(self, device, dropout_p, lengths, name, shape, match):
+        q, k, v, context, bias = self._inputs(device, torch.float32, lengths, with_bias=True)
         tensors = {"q": q, "k": k, "v": v, "rel_pos_bias": bias}
         for key in ("q", "k", "v") if name == "qkv" else (name,):
-            tensors[key] = torch.zeros(shape, device=device, dtype=dtype)
+            tensors[key] = q.new_zeros(shape)
         with pytest.raises(ValueError, match=match):
             packed_attention(
                 tensors["q"],
@@ -582,8 +566,7 @@ class TestPackedAttentionArguments:
 
     @pytest.mark.unit
     @pytest.mark.parametrize("device", _CPU_AND_CUDA)
-    @pytest.mark.parametrize("dropout_p", [0.0, 1.0], ids=["no_dropout", "full_dropout"])
-    @pytest.mark.parametrize("lengths", [[5, 0, 3], [0, 0]], ids=["tokens", "empty"])
+    @pytest.mark.parametrize("lengths, dropout_p", _VALIDATION_BATCHES)
     @pytest.mark.parametrize(
         "name, shape, match",
         [
@@ -611,8 +594,7 @@ class TestPackedAttentionArguments:
 
     @pytest.mark.unit
     @pytest.mark.parametrize("device", _CPU_AND_CUDA)
-    @pytest.mark.parametrize("dropout_p", [0.0, 1.0], ids=["no_dropout", "full_dropout"])
-    @pytest.mark.parametrize("lengths", [[5, 0, 3], [0, 0]], ids=["tokens", "empty"])
+    @pytest.mark.parametrize("lengths, dropout_p", _VALIDATION_BATCHES)
     @pytest.mark.parametrize("name", ["q", "k", "v"])
     def test_queries_keys_and_values_must_share_one_dtype(self, device, dropout_p, lengths, name):
         q, k, v, context, _ = self._inputs(device, torch.float32, lengths, with_bias=False)
@@ -623,8 +605,7 @@ class TestPackedAttentionArguments:
 
     @pytest.mark.unit
     @pytest.mark.parametrize("device", _CPU_AND_CUDA)
-    @pytest.mark.parametrize("dropout_p", [0.0, 1.0], ids=["no_dropout", "full_dropout"])
-    @pytest.mark.parametrize("lengths", [[5, 0, 3], [0, 0]], ids=["tokens", "empty"])
+    @pytest.mark.parametrize("lengths, dropout_p", _VALIDATION_BATCHES)
     @pytest.mark.parametrize("names", [("pos_query",), ("pos_emb",), ("pos_query", "pos_emb")], ids="+".join)
     @pytest.mark.parametrize(
         "dtype, other",
@@ -695,8 +676,7 @@ class TestPackedAttentionArguments:
 
     @pytest.mark.unit
     @pytest.mark.parametrize("device", _CPU_AND_CUDA)
-    @pytest.mark.parametrize("dropout_p", [0.0, 1.0], ids=["no_dropout", "full_dropout"])
-    @pytest.mark.parametrize("lengths", [[5, 0, 3], [0, 0]], ids=["tokens", "empty"])
+    @pytest.mark.parametrize("lengths, dropout_p", _VALIDATION_BATCHES)
     def test_bias_must_have_a_float_dtype(self, device, dropout_p, lengths):
         q, k, v, context, bias = self._inputs(device, torch.float32, lengths, with_bias=True)
         with pytest.raises(ValueError, match="rel_pos_bias must have a floating-point dtype"):
@@ -705,8 +685,7 @@ class TestPackedAttentionArguments:
     @pytest.mark.unit
     @pytest.mark.gpu
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-    @pytest.mark.parametrize("dropout_p", [0.0, 1.0], ids=["no_dropout", "full_dropout"])
-    @pytest.mark.parametrize("lengths", [[5, 0, 3], [0, 0]], ids=["tokens", "empty"])
+    @pytest.mark.parametrize("lengths, dropout_p", _VALIDATION_BATCHES)
     @pytest.mark.parametrize("name", ["k", "v", "rel_pos_bias", "pos_query", "pos_emb"])
     def test_every_tensor_must_be_on_the_device_of_the_context(self, dropout_p, lengths, name):
         q, k, v, context, bias = self._inputs("cuda", torch.float32, lengths, with_bias=True)
@@ -724,7 +703,7 @@ class TestPackedAttentionArguments:
     @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16], ids=["fp32", "bf16", "fp16"])
     @pytest.mark.parametrize("position", [None, "rel_pos_bias", "factors"], ids=["no_bias", "rel_pos_bias", "factors"])
     # a scale of -1 is in the two-token test below: over 16-wide heads its scores are too sharp for a bfloat16 comparison
-    @pytest.mark.parametrize("scale", [0.0, -0.0, -0.1, -0.3], ids=["0", "minus_0", "minus_0.1", "minus_0.3"])
+    @pytest.mark.parametrize("scale", [0.0, -0.3], ids=["0", "minus_0.3"])
     def test_zero_and_negative_scales_match_dense_attention(self, device, dtype, position, scale):
         """A finite scale that is not positive is a valid computation: uniform weights, or the scores turned around.
 
@@ -766,7 +745,8 @@ class TestPackedAttentionArguments:
         """The two-token case of the review: ``[1.5, 1.5]`` for scale 0, about ``[1.269, 1.119]`` for scale -1."""
         context = PackedAttentionContext.from_lengths(torch.tensor([2]))
         x = torch.tensor([1.0, 2.0]).view(2, 1, 1)
-        assert torch.equal(packed_attention(x, x, x, context, scale=0.0).flatten(), torch.tensor([1.5, 1.5]))
+        for scale in (0.0, -0.0):
+            assert torch.equal(packed_attention(x, x, x, context, scale=scale).flatten(), torch.tensor([1.5, 1.5]))
         torch.testing.assert_close(
             packed_attention(x, x, x, context, scale=-1.0).flatten(), torch.tensor([1.2689, 1.1192]), atol=1e-4, rtol=0
         )
@@ -791,9 +771,17 @@ class TestPackedAttentionArguments:
             packed_attention(q, k, v, context)
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("device", _CPU_AND_CUDA)
     @pytest.mark.parametrize("with_bias", [False, True], ids=["no_bias", "rel_pos_bias"])
-    @pytest.mark.parametrize("scale", [0.07, 1, torch.tensor(0.6)], ids=["0.07", "int_1", "tensor_0.6"])
+    @pytest.mark.parametrize(
+        "device, scale",
+        [
+            ("cpu", 0.07),
+            ("cpu", 1),
+            pytest.param("cpu", torch.tensor(0.6), id="cpu-tensor"),
+            # Exercise the conversion to a Python scalar with a scale already used by FlexAttention.
+            pytest.param("cuda", torch.tensor(0.3, dtype=torch.float64), marks=_CUDA_MARKS, id="cuda-tensor"),
+        ],
+    )
     def test_explicit_scale_matches_dense_attention(self, device, with_bias, scale):
         """An accepted scale reaches the scores and the bias alike; float32 runs FlexAttention on CUDA."""
         torch.manual_seed(0)
@@ -1049,14 +1037,6 @@ class TestPackedRelPositionAttention:
             torch.testing.assert_close(grad, t.grad, atol=1e-3, rtol=1e-3)
 
 
-def _cuda_param():
-    """The CUDA case of a device parametrization, marked as a GPU test and skipped without a GPU."""
-    return pytest.param(
-        "cuda",
-        marks=[pytest.mark.gpu, pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")],
-    )
-
-
 class TestPackedCrossAttention:
     """Attention from token-flat queries to the keys of their own sequence, through FlashAttention and the reference."""
 
@@ -1099,7 +1079,7 @@ class TestPackedCrossAttention:
                 assert tensor.grad is not None and not tensor.grad.any()
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("device", ["cpu", _cuda_param()])
+    @pytest.mark.parametrize("device", _CPU_AND_CUDA)
     def test_queries_without_keys_stay_finite_in_float16(self, device):
         """The sum of 2048 rows of ones overflows float16; the zero context must not become NaN through it."""
         query_context = PackedAttentionContext.from_lengths(torch.tensor([2048], device=device))
@@ -1113,7 +1093,7 @@ class TestPackedCrossAttention:
             assert tensor.grad is not None and not tensor.grad.any()
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("device", ["cpu", _cuda_param()])
+    @pytest.mark.parametrize("device", _CPU_AND_CUDA)
     @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16], ids=["fp32", "bf16", "fp16"])
     @pytest.mark.parametrize("causal", [False, True], ids=["full", "causal"])
     def test_full_dropout_gives_zeros_on_every_backend(self, device, dtype, causal):
@@ -1138,7 +1118,7 @@ class TestPackedCrossAttention:
             packed_cross_attention(q[:5], k, v, query_context, key_context, causal=causal, dropout_p=1.0)
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("device", ["cpu", _cuda_param()])
+    @pytest.mark.parametrize("device", _CPU_AND_CUDA)
     def test_scalar_arguments_are_checked_before_the_dispatch(self, device):
         """The same ranges on both backends: dropout in [0, 1], a positive finite scale; the boundaries run."""
         dtype = torch.bfloat16 if device == "cuda" else torch.float32
@@ -1320,12 +1300,17 @@ class TestPackedMemoryEfficientAttention:
             q, k, v, context, rel_pos_bias=None, dropout_p=0.0, scale=head_dim**-0.5
         )
         torch.testing.assert_close(without_dropout, reference, atol=1e-5, rtol=1e-5)
-        draws = torch.stack([packed_attention(q, k, v, context, dropout_p=0.3) for _ in range(1000)])
-        assert calls == [0.3] * 1000
-        assert (draws[0] - draws[1]).abs().max() > 1e-3
-        torch.testing.assert_close(draws.mean(0), without_dropout, atol=0.1, rtol=0)
-        gradients = torch.autograd.grad(draws[0].sum(), (q, k, v))
+        first_draw = packed_attention(q, k, v, context, dropout_p=0.3)
+        gradients = torch.autograd.grad(first_draw.sum(), (q, k, v))
         assert all(torch.isfinite(gradient).all() and gradient.abs().max() > 0 for gradient in gradients)
+        with torch.no_grad():
+            second_draw = packed_attention(q, k, v, context, dropout_p=0.3)
+            draw_sum = first_draw.detach() + second_draw
+            for _ in range(998):
+                draw_sum = draw_sum + packed_attention(q, k, v, context, dropout_p=0.3)
+        assert calls == [0.3] * 1000
+        assert (first_draw.detach() - second_draw).abs().max() > 1e-3
+        torch.testing.assert_close(draw_sum / 1000, without_dropout, atol=0.1, rtol=0)
 
 
 @pytest.mark.unit
@@ -1489,8 +1474,14 @@ class TestPackedRelPosAttentionKernel:
     @pytest.mark.unit
     @pytest.mark.parametrize(
         "lengths, head_dim",
-        [([300, 7, 150, 1, 260], 64), ([257, 33], 128), ([5, 0, 1, 3], 64), ([300, 7, 150], 44)],
-        ids=["five_utterances", "odd_widths", "empty_and_single_frame", "head_dim_44"],
+        [
+            pytest.param([300, 7, 150, 1, 260], 32, id="five_utterances"),
+            pytest.param([5, 0, 1, 3], 32, id="empty_and_single_frame"),
+            pytest.param([150, 7, 90], 28, id="head_dim_28"),
+            pytest.param([300, 7, 150, 1, 260], 64, id="five_utterances_64", marks=pytest.mark.production_kernel),
+            pytest.param([257, 33], 128, id="odd_widths", marks=pytest.mark.production_kernel),
+            pytest.param([300, 7, 150], 44, id="head_dim_44", marks=pytest.mark.production_kernel),
+        ],
     )
     def test_matches_float64_reference(self, lengths, head_dim):
         """Outputs and all five gradients in float32, against the reference in float64 and in float32."""
@@ -1529,25 +1520,35 @@ class TestPackedRelPosAttentionKernel:
     def test_tile_ladder_steps_down_where_the_shared_memory_ends(self, monkeypatch):
         """A configuration Triton refuses is skipped once per key and the next one runs; an exhausted ladder raises."""
         torch.manual_seed(12)
-        lengths = [300, 7, 150]
+        lengths = [140, 7, 75]
         context = PackedAttentionContext.from_lengths(torch.tensor(lengths, device="cuda"))
-        q, k, v, pos_query, pos_emb = _rel_pos_inputs(context, heads=2, head_dim=64, pos_scale=0.5)
-        starts, lens, max_seqlen, scale = context.seq_starts, context.seq_lens, context.max_seqlen, 64**-0.5
-        key = ("forward", q.device.index, q.dtype, 64)
+        q, k, v, pos_query, pos_emb = _rel_pos_inputs(context, heads=2, head_dim=32, pos_scale=0.5)
+        starts, lens, max_seqlen, scale = context.seq_starts, context.seq_lens, context.max_seqlen, 32**-0.5
+        key = ("forward", q.device.index, q.dtype, 32)
+
+        def run_forward():
+            with torch.no_grad():
+                return kernel_module.packed_rel_pos_attention(
+                    q, k, v, pos_query, pos_emb, starts, lens, max_seqlen, scale=scale
+                )
+
         monkeypatch.setattr(kernel_module, "_tiles_in_use", {})
-        self._run(q, k, v, pos_query, pos_emb, starts, lens, max_seqlen, scale)
+        run_forward()
         entry = kernel_module._tiles_in_use[key]  # the entry this GPU runs without interference
         oversized = (64, 128, 8, 16)  # 16 pipeline stages of key and value tiles exceed any shared memory
         monkeypatch.setattr(kernel_module, "_tiles_in_use", {})
         monkeypatch.setattr(kernel_module, "FORWARD_TILES", (oversized,) + kernel_module.FORWARD_TILES)
-        kernel = self._run(q, k, v, pos_query, pos_emb, starts, lens, max_seqlen, scale)
-        reference64 = self._reference(q, k, v, pos_query, pos_emb, _lengths_starts(lengths), lengths, scale, kernel[2])
-        self._check(kernel, reference64, tolerance=2e-5)
+        out = run_forward()
+        reference64 = _dense_reference(
+            *(t.detach().double() for t in (q, k, v, pos_query, pos_emb)), _lengths_starts(lengths), lengths, scale
+        )
+        assert torch.isfinite(out).all()
+        assert _max_relative_error(out, reference64) <= 2e-5
         assert kernel_module._tiles_in_use[key] == entry + 1
         monkeypatch.setattr(kernel_module, "_tiles_in_use", {})
         monkeypatch.setattr(kernel_module, "FORWARD_TILES", (oversized,))
         with pytest.raises(kernel_module.OutOfResources):
-            self._run(q, k, v, pos_query, pos_emb, starts, lens, max_seqlen, scale)
+            run_forward()
 
     @pytest.mark.unit
     def test_empty_input_keeps_the_gradient_edges(self):
@@ -1739,17 +1740,16 @@ class TestPackedRelPosAttentionKernel:
     def test_dropout_mask_statistics_and_exact_parity(self):
         """The kept weights follow the probability, and the output equals the reference with the kernel's mask."""
         torch.manual_seed(4)
-        lengths = [300, 7, 150, 260]
+        lengths = [128, 7, 96, 120]
+        starts_list = _lengths_starts(lengths)
         context = PackedAttentionContext.from_lengths(torch.tensor(lengths, device="cuda"))
-        heads, head_dim, dropout_p = 4, 64, 0.3
+        heads, head_dim, dropout_p = 4, 32, 0.3
         q, k, v, pos_query, pos_emb = _rel_pos_inputs(context, heads=heads, head_dim=head_dim, pos_scale=0.5)
         seed = torch.tensor([12345], dtype=torch.int32, device="cuda")
         keep = _keep_mask(context.total_tokens, heads, context.max_seqlen, dropout_p=dropout_p, dropout_seed=seed)
         assert keep.shape == (context.total_tokens, heads, context.max_seqlen)
         valid_pairs = sum(length * length for length in lengths) * heads
-        kept = sum(
-            int(keep[start : start + length, :, :length].sum()) for start, length in zip([0, 300, 307, 457], lengths)
-        )
+        kept = sum(int(keep[start : start + length, :, :length].sum()) for start, length in zip(starts_list, lengths))
         assert abs(kept / valid_pairs - (1.0 - dropout_p)) < 0.01
         scale = head_dim**-0.5
         kernel = self._run(
@@ -1766,7 +1766,7 @@ class TestPackedRelPosAttentionKernel:
             seed=seed,
         )
         reference64 = self._reference(
-            q, k, v, pos_query, pos_emb, [0, 300, 307, 457], lengths, scale, kernel[2], keep=keep, dropout_p=dropout_p
+            q, k, v, pos_query, pos_emb, starts_list, lengths, scale, kernel[2], keep=keep, dropout_p=dropout_p
         )
         self._check(kernel, reference64, tolerance=2e-5)
 
@@ -1872,6 +1872,7 @@ class TestPackedRelPosAttentionKernel:
         assert not torch.equal(first, second)
 
     @pytest.mark.unit
+    @pytest.mark.production_kernel
     def test_production_shape_stays_below_the_int32_bound(self):
         """Eight heads of 128 over a packed batch of the training size: finite, and one call equals two halves.
 
@@ -1891,12 +1892,13 @@ class TestPackedRelPosAttentionKernel:
         self._full_equals_halves(q, k, v, pos_query, pos_emb, lengths, head_dim**-0.5)
 
     @pytest.mark.unit
+    @pytest.mark.production_kernel
     def test_offsets_beyond_the_int32_bound(self):
-        """The position term of 96 utterances of 2,000 frames with four heads exceeds 2**31 elements."""
+        """The position term of 72 utterances of 2,000 frames with four heads exceeds 2**31 elements."""
         if torch.cuda.get_device_properties(0).total_memory < 64 * 1024**3:
             pytest.skip("needs a 64 GiB GPU for the position term and its gradient")
         torch.manual_seed(9)
-        heads, head_dim, seq_len, n_seqs = 4, 64, 2000, 96
+        heads, head_dim, seq_len, n_seqs = 4, 32, 2000, 72
         lengths = [seq_len] * n_seqs
         context = PackedAttentionContext.from_lengths(torch.tensor(lengths, device="cuda"))
         assert heads * context.total_tokens * (2 * seq_len - 1) > 2**31

@@ -165,9 +165,8 @@ class TestWordErrorRate:
         ) == ([1 / 17, 2 / 3], 0.15)
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("batch_dim_index", [0, 1])
     @pytest.mark.parametrize("test_wer_bpe", [False, True])
-    def test_wer_metric_simple(self, batch_dim_index, test_wer_bpe):
+    def test_wer_metric_simple(self, test_wer_bpe):
         assert self.get_wer_ctc('cat', 'cot', test_wer_bpe) == 1.0
         assert self.get_wer_ctc('gpu', 'g p u', test_wer_bpe) == 1.0
         assert self.get_wer_ctc('g p u', 'gpu', test_wer_bpe) == 3.0
@@ -177,26 +176,24 @@ class TestWordErrorRate:
 
     @pytest.mark.unit
     @pytest.mark.parametrize("test_wer_bpe", [False, True])
-    def test_wer_metric_randomized(self, test_wer_bpe):
-        """This test relies on correctness of word_error_rate function."""
-
-        def __random_string(length):
-            return ''.join(random.choice(''.join(self.vocabulary)) for _ in range(length))
-
-        for test_id in range(256):
-            n1 = random.randint(1, 512)
-            n2 = random.randint(1, 512)
-            s1 = __random_string(n1)
-            s2 = __random_string(n2)
-            # skip empty strings as reference
-            if s2.strip():
-                assert (
-                    abs(
-                        self.get_wer_ctc(prediction=s1, reference=s2, test_wer_bpe=test_wer_bpe)
-                        - word_error_rate(hypotheses=[s1], references=[s2])
-                    )
-                    < 1e-6
-                )
+    @pytest.mark.parametrize("decoder", ["ctc", "rnnt"])
+    def test_wer_metric_matches_word_error_rate(self, test_wer_bpe, decoder):
+        # Exercise long, unequal and repeated sequences with the same inputs for each decoder.
+        rng = random.Random(0)
+        long_text = "".join(rng.choices(self.vocabulary, k=512))
+        for prediction, reference in [
+            ("a", long_text),
+            (long_text, "a"),
+            (long_text, long_text),
+            (long_text[:137], long_text[32:]),
+            ("don't  repeat repeat", " don't repeat "),
+        ]:
+            expected = word_error_rate(hypotheses=[prediction], references=[reference])
+            if decoder == "ctc":
+                actual = self.get_wer_ctc(prediction, reference, test_wer_bpe)
+            else:
+                actual = self.get_wer_rnnt(prediction, reference, batch_dim_index=0, test_wer_bpe=test_wer_bpe)
+            assert abs(actual - expected) < 1e-6, (prediction, reference)
 
     @pytest.mark.unit
     @pytest.mark.parametrize("test_wer_bpe", [False, True])
@@ -463,29 +460,6 @@ class TestWordErrorRate:
             # "H"->"h", "W"->"w", extra "," and " ", missing "!"
             assert scores == 5
             assert words == len("hello world!")
-
-    @pytest.mark.unit
-    @pytest.mark.parametrize("test_wer_bpe", [False, True])
-    def test_rnnt_wer_metric_randomized(self, test_wer_bpe):
-        """This test relies on correctness of word_error_rate function."""
-
-        def __random_string(length):
-            return ''.join(random.choice(''.join(self.vocabulary)) for _ in range(length))
-
-        for test_id in range(256):
-            n1 = random.randint(1, 512)
-            n2 = random.randint(1, 512)
-            s1 = __random_string(n1)
-            s2 = __random_string(n2)
-            # skip empty strings as reference
-            if s2.strip():
-                assert (
-                    abs(
-                        self.get_wer_rnnt(prediction=s1, reference=s2, batch_dim_index=0, test_wer_bpe=test_wer_bpe)
-                        - word_error_rate(hypotheses=[s1], references=[s2])
-                    )
-                    < 1e-6
-                )
 
     @pytest.mark.unit
     def test_char_decoding_logprobs(self):

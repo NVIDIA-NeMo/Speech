@@ -245,6 +245,14 @@ Both default to ``false``. Toggle them independently to trade compute for
 memory at either end of the model. They are SALMAutomodel-specific knobs (the
 HF Transformers SALM path uses HuggingFace's own gradient-checkpointing API).
 
+For a packed Transformer ASR encoder, set
+``model.perception.encoder.retain_packed_output_dropout_mask: true`` to skip replaying each layer's
+feed-forward output projection by retaining its final dropout mask in compact form.
+For a local ParallelExpertEncoder bundle, set
+``model.pe_encoder_overrides.asr_retain_packed_output_dropout_mask: true`` instead.
+With an inline bundle config, use the same override key under ``model.pe_encoder_config``.
+This CUDA and Triton optimization requires packed encoder training and perception activation checkpointing.
+
 .. note::
    Expert Parallelism (EP) reuses the FSDP2 data-parallel axis (``dp_size``).
    Dense layers are sharded via FSDP2, while MoE expert layers use EP for
@@ -368,6 +376,11 @@ sequence rounding aligns naturally with CP's ``2*cp_size`` requirement.
    peers. This eliminates per-rank Lhotse non-determinism (``concurrent_bucketing``,
    worker scheduling jitter, etc.) as a source of NCCL deadlocks under CP.
    See :doc:`/dataloaders` for the standalone API.
+
+   Training and evaluation batches automatically deliver dense tensor
+   fields to each rank's current GPU with NCCL. This includes packed and
+   padded audio, token IDs and masks. The ASR chunk planner copies just
+   the lengths it needs to the host.
 
 .. note::
    **TE/THD exploding-gradients workaround on some GPUs.** On certain GPU

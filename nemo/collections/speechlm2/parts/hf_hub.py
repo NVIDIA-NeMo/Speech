@@ -13,8 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from pathlib import Path
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, Optional, Tuple, Union
 
+import torch
 from huggingface_hub import CONFIG_NAME, PyTorchModelHubMixin
 from huggingface_hub.hub_mixin import DataclassInstance
 from omegaconf import DictConfig, OmegaConf
@@ -23,6 +24,7 @@ from transformers.utils import cached_file
 from nemo.collections.speechlm2.vllm.salm.config import checkpoint_architecture
 from nemo.utils import logging
 from nemo.utils.config_utils import resolve_model_config, validate_model_config_resolvers
+from nemo.utils.weight_init import skip_redundant_weight_init
 
 SAFETENSORS_SINGLE_FILE = "model.safetensors"
 LLM_BACKBONE_DIR = "llm_backbone"
@@ -132,21 +134,39 @@ class HFHubMixin(
         _apply_remote_code_policy(model_kwargs['cfg'], trust_remote_code)
 
         if device_mesh is None:
-            if weights_path is None:
-                model = super()._from_pretrained(
-                    model_id=model_id,
-                    revision=revision,
-                    cache_dir=cache_dir,
-                    force_download=force_download,
-                    local_files_only=local_files_only,
-                    token=token,
-                    map_location=map_location,
-                    strict=strict,
-                    **model_kwargs,
-                )
-                weights_path = cached_file(model_id, SAFETENSORS_SINGLE_FILE, **_cached_file_kwargs)
+            checkpoint_shapes = (
+                None if _loads_child_pretrained(model_kwargs['cfg']) else _read_safetensors_shapes(weight_file)
+            )
+            base_from_pretrained = super()._from_pretrained
+
+            def _load_once():
+                if weights_path is None:
+                    return base_from_pretrained(
+                        model_id=model_id,
+                        revision=revision,
+                        cache_dir=cache_dir,
+                        force_download=force_download,
+                        local_files_only=local_files_only,
+                        token=token,
+                        map_location=map_location,
+                        strict=strict,
+                        **model_kwargs,
+                    )
+                return _load_from_local_weights(cls, model_kwargs, weights_path, map_location, strict)
+
+            if checkpoint_shapes is not None:
+                with skip_redundant_weight_init():
+                    model = _load_once()
+                if _has_unloaded_state(model, checkpoint_shapes, ignore_ctc_timestamp=ctc_config is not None):
+                    # Partial checkpoint (e.g. strict=False with omitted parameters or buffers): reconstruct
+                    # with normal initialization so constructor-initialized parameters and loaded buffers match base.
+                    del model
+                    model = _load_once()
             else:
-                model = _load_from_local_weights(cls, model_kwargs, weights_path, map_location, strict)
+                model = _load_once()
+
+            if weights_path is None:
+                weights_path = cached_file(model_id, SAFETENSORS_SINGLE_FILE, **_cached_file_kwargs)
             if weights_path is not None:
                 _attach_bundled_ctc_timestamp(model, weights_path)
             ctc_timestamp = getattr(model, "ctc_timestamp", None)
@@ -408,3 +428,63 @@ def _apply_remote_code_policy(cfg: dict, trust_remote_code: bool) -> None:
     cfg['trust_remote_code'] = trust_remote_code
     if isinstance(cfg.get('model'), dict):
         cfg['model']['trust_remote_code'] = trust_remote_code
+
+
+def _loads_child_pretrained(cfg: dict) -> bool:
+    """Return True when ``cfg`` requests pretrained child weights that must not be skipped."""
+    nested = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
+    return bool(
+        cfg.get("pretrained_llm_weights", False)
+        or cfg.get("pretrained_asr_weights", False)
+        or nested.get("pretrained_llm_weights", False)
+        or nested.get("pretrained_asr_weights", False)
+    )
+
+
+def _read_safetensors_shapes(weight_file: Optional[Union[str, Path]]) -> Optional[Dict[str, Tuple[int, ...]]]:
+    """Read tensor shapes from a safetensors header without reading tensor data."""
+    if weight_file is None:
+        return None
+    path = Path(weight_file)
+    if path.suffix != ".safetensors" or not path.is_file():
+        return None
+    try:
+        from safetensors import safe_open
+
+        with safe_open(str(path), framework="pt", device="cpu") as checkpoint:
+            return {key: tuple(checkpoint.get_slice(key).get_shape()) for key in checkpoint.keys()}
+    except Exception:
+        return None
+
+
+def _has_unloaded_state(
+    model: Any,
+    checkpoint_shapes: Dict[str, Tuple[int, ...]],
+    *,
+    ignore_ctc_timestamp: bool = False,
+) -> bool:
+    """Return True if any parameter or persistent buffer in ``model`` was not loaded from ``checkpoint_shapes``."""
+    if not isinstance(model, torch.nn.Module):
+        return False
+
+    state = model.state_dict()
+    loaded_ptrs = {
+        tensor.data_ptr()
+        for key, tensor in state.items()
+        if isinstance(tensor, torch.Tensor)
+        and key in checkpoint_shapes
+        and tuple(tensor.shape) == checkpoint_shapes[key]
+    }
+    for key, tensor in state.items():
+        if key == "_extra_state" or key.endswith("._extra_state"):
+            continue
+        if ignore_ctc_timestamp and (key == "ctc_timestamp" or key.startswith("ctc_timestamp.")):
+            continue
+        if not isinstance(tensor, torch.Tensor):
+            continue
+        if key in checkpoint_shapes and tuple(tensor.shape) == checkpoint_shapes[key]:
+            continue
+        if tensor.data_ptr() in loaded_ptrs:
+            continue
+        return True
+    return False

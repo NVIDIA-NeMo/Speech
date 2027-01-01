@@ -1304,3 +1304,88 @@ def test_load_checkpoint_still_rejects_invalid_weights(tmp_path, corrupt):
     path = _save_dcp(tmp_path, state)
     with pytest.raises(CheckpointException, match="plain.weight"):
         to_hf.load_checkpoint(_extra_state_model(), path)
+
+
+def test_to_hf_partial_duplex_stt_checkpoint_initializes_missing_weight(
+    tmp_path, monkeypatch, speechlm2_tiny_llama_checkpoint
+):
+    from nemo.collections.speechlm2.models import DuplexSTTModel
+
+    model_cfg = {
+        "pretrained_llm": speechlm2_tiny_llama_checkpoint,
+        "pretrained_weights": False,
+        "trust_remote_code": True,
+        "audio_loss_weight": 1,
+        "text_loss_weight": 3,
+        "source_sample_rate": 16000,
+        "validation_save_path": str(tmp_path / "val"),
+        "perception": {
+            "_target_": "nemo.collections.speechlm2.modules.perception.AudioPerceptionModule",
+            "preprocessor": {
+                "_target_": "nemo.collections.asr.modules.AudioToMelSpectrogramPreprocessor",
+                "features": 16,
+                "n_fft": 256,
+                "window_size": 0.016,
+                "window_stride": 0.01,
+                "dither": 0.0,
+            },
+            "encoder": {
+                "_target_": "nemo.collections.asr.modules.ConformerEncoder",
+                "feat_in": 16,
+                "d_model": 32,
+                "n_heads": 4,
+                "n_layers": 1,
+                "ff_expansion_factor": 2,
+                "conv_kernel_size": 3,
+                "subsampling_conv_channels": 16,
+                "subsampling_factor": 8,
+                "use_triton": False,
+            },
+            "modality_adapter": {
+                "_target_": "nemo.collections.speechlm2.modules.perception.IdentityConnector",
+                "d_model": 32,
+            },
+            "output_dim": 32,
+        },
+        "predict_user_text": False,
+        "optimizer": {"_target_": "torch.optim.AdamW"},
+    }
+    source = DuplexSTTModel(model_cfg)
+    missing_key = "llm.layers.0.self_attn.q_proj.weight"
+    kept_key = "llm.layers.0.self_attn.k_proj.weight"
+    state_dict = {k: v.detach().cpu().clone() for k, v in source.state_dict().items()}
+    assert missing_key in state_dict
+    del state_dict[missing_key]
+
+    ckpt_path = tmp_path / "partial.ckpt"
+    torch.save({"state_dict": state_dict}, ckpt_path)
+    ckpt_config = tmp_path / "exp_config.yaml"
+    OmegaConf.save({"model": model_cfg}, ckpt_config)
+    output_dir = tmp_path / "hf_export"
+
+    # Deterministically fill newly allocated float tensors with NaN so skipped initialization would leak NaNs.
+    orig_empty = torch.empty
+
+    def _nan_empty(*args, **kwargs):
+        tensor = orig_empty(*args, **kwargs)
+        if tensor.is_floating_point():
+            tensor.fill_(float("nan"))
+        return tensor
+
+    monkeypatch.setattr(torch, "empty", _nan_empty)
+    monkeypatch.delenv("RANK", raising=False)
+    monkeypatch.setattr(to_hf, "_try_prepare_for_vllm", lambda *args, **kwargs: None)
+
+    cfg = to_hf.HfExportConfig(
+        class_path="nemo.collections.speechlm2.models.DuplexSTTModel",
+        ckpt_path=str(ckpt_path),
+        ckpt_config=str(ckpt_config),
+        output_dir=str(output_dir),
+        dtype="float32",
+    )
+    to_hf.main(cfg)
+
+    exported = load_file(output_dir / "model.safetensors")
+    assert missing_key in exported
+    assert torch.isfinite(exported[missing_key]).all()
+    torch.testing.assert_close(exported[kept_key], state_dict[kept_key], rtol=0, atol=0)

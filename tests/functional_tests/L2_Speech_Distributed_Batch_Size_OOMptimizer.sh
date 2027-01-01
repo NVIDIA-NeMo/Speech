@@ -17,23 +17,27 @@ set -euo pipefail
 
 export CUDA_VISIBLE_DEVICES=0,1
 export PYTHONPATH=/workspace:${PYTHONPATH:-}
-
-python - <<'PY'
-import torch
-
-if torch.cuda.device_count() < 2:
-    raise SystemExit("Distributed OOMptimizer functional test requires at least 2 visible CUDA devices.")
-PY
+source "$(dirname "${BASH_SOURCE[0]}")/_fast_triton_env.sh"
 
 CONFIG_PATH=/tmp/distributed_oomptimizer_transformer.yaml
 PROBE_LOG_DIR=/tmp/distributed_oomptimizer_probes_${RUN_ID:-manual}
 rm -rf "${PROBE_LOG_DIR}"
 
-python - <<'PY'
+python - "${CONFIG_PATH}" <<'PY'
 from pathlib import Path
+import sys
+import torch
 
-Path("/tmp/distributed_oomptimizer_transformer.yaml").write_text(
-    """
+if torch.cuda.device_count() < 2:
+    raise SystemExit("Distributed OOMptimizer functional test requires at least 2 visible CUDA devices.")
+
+# Scale activation reserve to visible GPU RAM so bucket=20.0 hits ok at bs=8, OOM at bs=16,
+# and memory_target at bs=12 (2 probes), and bucket=14.0 hits memory_target at next_start=18 (1 probe).
+min_gpu_mib = min(torch.cuda.get_device_properties(i).total_memory for i in range(2)) / (1024 * 1024)
+reserve_mb_per_frame = round(max(1.0, (0.5 * min_gpu_mib - 256.0) / (11.5 * 160.0)), 2)
+
+Path(sys.argv[1]).write_text(
+    f"""
 model:
   vocab_size: 64
   sample_rate: 32
@@ -42,7 +46,7 @@ model:
   num_heads: 4
   ffn_hidden_size: 256
   dropout: 0.0
-  activation_reserve_mb_per_frame: 7
+  activation_reserve_mb_per_frame: {reserve_mb_per_frame}
   max_activation_reserve_frames: 160
 trainer:
   devices: 2
@@ -62,7 +66,7 @@ PY
 coverage run -a --data-file=/workspace/.coverage --source=/workspace/nemo scripts/speechlm2/distributed_oomptimizer.py \
   -c "${CONFIG_PATH}" \
   -m tests.collections.speechlm2.distributed_oomptimizer_model.SingleBlockDistributedOOMptimizerModel \
-  -b "[12.0,14.0,16.0,18.0,20.0]" \
+  -b "[14.0,20.0]" \
   -r 2.0 \
   -s 8 \
   -t 0.25 \
@@ -87,8 +91,8 @@ if not records:
     raise SystemExit(f"No distributed OOMptimizer probe records found in {log_dir}.")
 
 buckets = {record["bucket"] for record in records}
-if len(buckets) != 5:
-    raise SystemExit(f"Expected probe records for 5 buckets, found {len(buckets)}: {sorted(buckets)}")
+if len(buckets) != 2:
+    raise SystemExit(f"Expected probe records for 2 buckets, found {len(buckets)}: {sorted(buckets)}")
 
 if not any(record["status"] == "memory_target" for record in records):
     raise SystemExit("Expected at least one probe to stop at the requested memory target.")

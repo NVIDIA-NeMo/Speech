@@ -16,8 +16,8 @@ HF_HUB_OFFLINE=1 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 coverage run -a --data-file=
     --config-name easy_magpietts \
     name="EasyMagpietts-OnlineCFGDistillation-FastDev" \
     +mode="online_cfg_distillation_train" \
-    +init_from_ptl_ckpt="/home/TestData/tts/2603_EasyMagpieTTS/EMTTS_Pretraining_Qwen_WithCrossLingual_3_5_Delay_126.ckpt" \
-    +model.teacher_model_path="/home/TestData/tts/2603_EasyMagpieTTS/EMTTS_Pretraining_Qwen_WithCrossLingual_3_5_Delay_126.ckpt" \
+    +init_from_nemo_model="/home/TestData/tts/2603_EasyMagpieTTS/EMTTS_Pretraining_Qwen_WithCrossLingual_3_5_Delay.nemo" \
+    +model.teacher_model_path="/home/TestData/tts/2603_EasyMagpieTTS/EMTTS_Pretraining_Qwen_WithCrossLingual_3_5_Delay.nemo" \
     model.phoneme_tokenizer.tokenizer_path="/home/TestData/tts/2603_EasyMagpieTTS/bpe_ipa_tokenizer_2048_en_de_es_fr_hi_it_vi_zh.json" \
     +train_ds_meta.an4.manifest_path="/home/TestData/an4_dataset/ipa_manifests/an4_train_context_v1_ipa.json" \
     +train_ds_meta.an4.audio_dir="/" \
@@ -28,7 +28,10 @@ HF_HUB_OFFLINE=1 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 coverage run -a --data-file=
     +val_ds_meta.an4.tokenizer_names="[nemotron_nano_30b]" \
     +val_ds_meta.an4.feature_dir=null \
     max_epochs=1 \
-    batch_size=2 \
+    batch_size=1 \
+    model.disable_lm_text_head=true \
+    +model.use_meta_init_for_decoder=true \
+    +model.disable_cas_for_context_text=true \
     model.codecmodel_path="/home/TestData/tts/25fps_spectral_codec_with_bandwidth_extension.nemo" \
     +model.vector_quantizer._target_="nemo.collections.tts.modules.audio_codec_modules.GroupFiniteScalarQuantizer" \
     +model.vector_quantizer.num_groups=8 \
@@ -51,6 +54,7 @@ HF_HUB_OFFLINE=1 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 coverage run -a --data-file=
     +trainer.limit_val_batches=1 \
     +trainer.val_check_interval=1 \
     trainer.strategy=auto \
+    exp_manager.create_checkpoint_callback=false \
     model.train_ds.dataloader_params.num_workers=0 \
     model.validation_ds.dataloader_params.num_workers=0 \
     ~trainer.check_val_every_n_epoch

@@ -124,6 +124,10 @@ runs:
         TIMEOUT_MINUTES: ${{ inputs.timeout }}
       run: |
         [[ "$TIMEOUT_MINUTES" =~ ^[0-9]+$ ]] || { echo "::error::timeout must be an integer"; exit 1; }
+        [[ -z "${RUN_PRODUCTION_KERNEL_TESTS:-}" || "${RUN_PRODUCTION_KERNEL_TESTS}" =~ ^[01]$ ]] || {
+          echo "::error::RUN_PRODUCTION_KERNEL_TESTS must be empty, 0, or 1"
+          exit 1
+        }
         mkdir -p $DIR
 
         # Map of runner names to GPU device configurations
@@ -160,6 +164,7 @@ runs:
           --env HF_HOME=/home/TestData/HF_HOME \
           --env RUN_ID=${{ github.run_id }} \
           --env CI_EVENT_NAME=${{ github.event_name }} \
+          --env RUN_PRODUCTION_KERNEL_TESTS="${RUN_PRODUCTION_KERNEL_TESTS:-}" \
           --volume $(pwd)/${{ github.run_id }}/${WORKDIR_ID_Q}/NeMo:/workspace \
           --volume ${TEST_DATA_PATH_Q}:/home/TestData ${IMAGE_Q} \
           bash -c "sleep $(( ${TIMEOUT_MINUTES} * 60 + 60 ))"

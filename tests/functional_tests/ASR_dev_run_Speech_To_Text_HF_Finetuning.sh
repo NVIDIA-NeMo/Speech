@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 set -e
+source "$(dirname "${BASH_SOURCE[0]}")/_fast_triton_env.sh"
 
 # Fine-tune from Hugging Face `datasets` input. CI runs with HF_HUB_OFFLINE=1 and its image has no FFmpeg, which
 # `datasets` needs to decode `Audio` columns. Build a small local Parquet dataset from AN4 that stores the raw samples.
@@ -44,6 +45,7 @@ coverage run -a --data-file=/workspace/.coverage --source=/workspace/nemo exampl
     ~model.train_ds.hf_data_cfg \
     model.train_ds.num_workers=1 \
     model.train_ds.batch_size=2 model.validation_ds.batch_size=2 \
+    model.validation_ds.num_workers=0 \
     model.train_ds.streaming=true \
     +model.train_ds.hf_data_cfg.path="parquet" \
     +model.train_ds.hf_data_cfg.data_files="${HF_DATA_DIR}/train.parquet" \

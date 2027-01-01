@@ -42,6 +42,9 @@ __all__ = [
 ]
 
 
+DEFAULT_VIOLIN_METRICS = ['cer', 'pred_context_ssim', 'utmosv2']
+
+
 def evaluate_generated_audio_dir(
     manifest_path: str,
     audio_dir: str,
@@ -109,6 +112,3 @@ def compute_mean_with_confidence_interval(
         results[key] = [mean, ci]
 
     return results
-
-
-DEFAULT_VIOLIN_METRICS = ['cer', 'pred_context_ssim', 'utmosv2']

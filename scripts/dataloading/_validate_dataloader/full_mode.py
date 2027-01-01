@@ -56,6 +56,8 @@ def build_validation_dataset(full_cfg, tokenizer, *, mode: str, section: str = "
     pack_audio = bool(model_cfg.get("use_nemo_automodel", False) and model_cfg.get("packed_encoder_sequences", False))
     if pack_audio:
         kwargs["pack_audio"] = True
+    if model_cfg.get("use_nemo_automodel", False) and model_cfg.get("packed_sequences", False):
+        kwargs["pack_sequences"] = True
     if (batch_tokens := data_cfg.get(section, {}).get("batch_tokens")) is not None:
         kwargs["batch_tokens"] = batch_tokens
     # FallbackDataset would replay the prior batch after a decode failure and

@@ -21,6 +21,7 @@ import copy
 import hashlib
 import inspect
 import os
+import pickle
 import shutil
 import sys
 import traceback
@@ -94,8 +95,6 @@ ALLOWED_TARGET_PREFIXES = [
 ALLOWED_CALLABLE_PREFIXES = [
     "nemo.collections.common.tokenizers",
     "nemo.collections.common.parts",
-    "nemo.collections.asr.modules",
-    "nemo.collections.asr.parts",
     "nemo.collections.audio.parts",
     "nemo.collections.speechlm",
     "nemo.collections.llm",
@@ -103,6 +102,10 @@ ALLOWED_CALLABLE_PREFIXES = [
     "megatron.core",
     "tests.collections.llm.common",
 ]
+
+ALLOWED_EXACT_CALLABLE_TARGETS = {
+    "nemo.collections.asr.modules.transformer.transformer_utils.get_nemo_transformer",
+}
 
 ALLOWED_ADAPTER_STRATEGY_PREFIXES = [
     "nemo.core.classes.mixins.adapter_mixin_strategies",
@@ -421,12 +424,11 @@ def _is_listed_target_allowed(target: str) -> bool:
             except (ImportError, TypeError):
                 return False
 
-    # If it's a callable function: allow only if in approved submodules.
     if callable(obj) and not isinstance(obj, type):
         module_name = getattr(obj, "__module__", "") or ""
-        if any(module_name.startswith(p) for p in ALLOWED_CALLABLE_PREFIXES):
+        if inspect.isfunction(obj) and f"{module_name}.{obj.__qualname__}" in ALLOWED_EXACT_CALLABLE_TARGETS:
             return True
-        return False
+        return any(module_name.startswith(p) for p in ALLOWED_CALLABLE_PREFIXES)
 
     # otherwise disallow
     return False
@@ -895,6 +897,24 @@ class Typing(ABC):
 
 
 class Serialization(ABC):  # pylint: disable=C0115
+    @classmethod
+    def resolve_config_target_class(cls, config: 'DictConfig'):
+        """Resolve the class that ``from_config_dict`` will instantiate for ``config``, or ``None`` if unavailable."""
+        target_path = config.get("_target_") or config.get("target") or config.get("cls")
+        if not target_path:
+            return cls
+        if target_path in ALLOWED_LEGACY_FALLBACK_TARGETS:
+            return cls
+        if not _is_target_allowed(target_path):
+            return None
+        try:
+            imported_cls = import_class_by_path(target_path)
+        except Exception:
+            return cls if ("target" in config and "params" not in config and "_target_" not in config) else None
+        if isinstance(imported_cls, type) and issubclass(cls, imported_cls):
+            return cls
+        return imported_cls
+
     @classmethod
     def from_config_dict(cls, config: 'DictConfig', trainer: Optional['Trainer'] = None):  # noqa: F821
         """Instantiates object using DictConfig-based configuration"""
@@ -1379,6 +1399,22 @@ class Model(Typing, Serialization, FileIO, HuggingFaceFileIO):
             raise ValueError(f"Model card type {type} not supported.")
 
 
+class _PicklableBoundFunctionWrapper(wrapt.BoundFunctionWrapper):
+    # pickles as `getattr(instance, name)`, e.g. `dataset.collate_fn` for spawned DataLoader workers
+    def __reduce_ex__(self, protocol: int) -> tuple:
+        instance, name = self.__self__, self.__name__
+        if getattr(instance, name) != self:
+            raise pickle.PicklingError(
+                f"cannot pickle {self.__wrapped__.__qualname__} bound to a {type(instance).__qualname__} instance: "
+                f"its attribute {name!r} is another object"
+            )
+        return getattr, (instance, name)
+
+
+class _PicklableFunctionWrapper(wrapt.FunctionWrapper):
+    __bound_function_wrapper__ = _PicklableBoundFunctionWrapper
+
+
 class typecheck:
     """
     A decorator which performs input-output neural type checks, and attaches
@@ -1453,7 +1489,7 @@ class typecheck:
         """Call without typechecking"""
         return wrapped
 
-    @wrapt.decorator(enabled=is_typecheck_enabled)
+    @wrapt.decorator(enabled=is_typecheck_enabled, proxy=_PicklableFunctionWrapper)
     def wrapped_call(self, wrapped, instance: Typing, args, kwargs):
         """
         Wrapper method that can be used on any function of a class that implements :class:`~nemo.core.Typing`.

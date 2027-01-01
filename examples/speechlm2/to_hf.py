@@ -12,6 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import contextlib
+import inspect
 import json
 import os
 from copy import deepcopy
@@ -36,6 +38,7 @@ from nemo.core.classes.common import safe_instantiate
 from nemo.core.config import hydra_runner
 from nemo.utils.dtype import str_to_dtype
 from nemo.utils.model_utils import import_class_by_path
+from nemo.utils.weight_init import skip_redundant_weight_init, uses_strict_module_loader
 
 
 @dataclass
@@ -723,7 +726,19 @@ def main(cfg: HfExportConfig) -> None:
     else:
         model_cfg["init_configure_model"] = True
         model_cfg["pretrained_weights"] = False
-        model = cls(model_cfg)
+        init_kwargs = {}
+        accepts_skip = "skip_llm_initialization" in inspect.signature(cls).parameters
+        if accepts_skip and cfg.checkpoint_format == "lightning":
+            init_kwargs["skip_llm_initialization"] = True
+        # Only skip redundant weight initialization when the model uses PyTorch's strict
+        # load_state_dict (so partial checkpoints cannot silently succeed with uninitialized weights).
+        init_ctx = (
+            skip_redundant_weight_init()
+            if cfg.checkpoint_format == "lightning" and uses_strict_module_loader(cls)
+            else contextlib.nullcontext()
+        )
+        with init_ctx:
+            model = cls(model_cfg, **init_kwargs)
         load_checkpoint(model, cfg.ckpt_path, cfg.checkpoint_format)
         # A single rank loads the full model without reconstructing the training mesh.
         # It still needs the dtype-aware serializer to preserve protected FP32 weights.

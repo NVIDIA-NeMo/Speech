@@ -13,8 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 import random
+import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional, Type
 
 import numpy as np
@@ -23,6 +26,67 @@ import torch
 from omegaconf import DictConfig
 
 from nemo.collections.asr.models import ASRModel
+from nemo.utils.tar_utils import safe_extract
+from tests.cpu_test_utils import (
+    cap_cpu_torch_threads,
+    cpu_mp_start_method,
+    ensure_cpu_forkserver,
+    warm_librosa_numba_cache,
+)
+
+_ASR_TEST_DIR = os.path.dirname(os.path.abspath(__file__))
+_ASR_FORKSERVER_PRELOAD_MODULES = {
+    "test_packed_chunk_balance.py": "tests.collections.asr.test_packed_chunk_balance",
+    "test_parallel_expert_encoder.py": "tests.collections.asr.test_parallel_expert_encoder",
+}
+
+
+def asr_cpu_mp_start_method() -> str:
+    """Return ``'forkserver'`` when the preloaded ASR CPU forkserver is ready, otherwise ``'spawn'``."""
+    return cpu_mp_start_method()
+
+
+def pytest_collection_finish(session):
+    """Pre-warm librosa Numba ufuncs (OPT=0) and CPU distributed forkserver before test timing begins."""
+    if session.config.option.collectonly:
+        return
+    asr_items = [item for item in session.items if os.path.abspath(str(item.path)).startswith(_ASR_TEST_DIR)]
+    if not asr_items:
+        return
+
+    if "librosa.util.utils" not in sys.modules:
+        uses_librosa = "librosa" in sys.modules or any(
+            item.path.name == "test_decoding_utils.py" and "librosa" in item.name for item in asr_items
+        )
+        if uses_librosa:
+            warm_librosa_numba_cache()
+
+    is_cpu_run = not torch.cuda.is_available() or bool(getattr(session.config.option, "cpu", False))
+    if is_cpu_run:
+        needed_preload = sorted(
+            {
+                _ASR_FORKSERVER_PRELOAD_MODULES[item.path.name]
+                for item in asr_items
+                if (
+                    item.path.name == "test_packed_chunk_balance.py"
+                    and "test_chunk_exchange_preserves_results_and_gradients_across_shards" in item.name
+                )
+                or (
+                    item.path.name == "test_parallel_expert_encoder.py"
+                    and "test_packed_high_resolution_head_trains_under_ddp_with_an_empty_rank" in item.name
+                )
+            }
+        )
+        if needed_preload:
+            ensure_cpu_forkserver(needed_preload)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _cap_cpu_torch_threads(request):
+    """Avoid OpenMP/BLAS thread oversubscription on many-core CI hosts when OMP_NUM_THREADS is unset."""
+    is_cpu_run = not torch.cuda.is_available() or bool(getattr(request.config.option, "cpu", False))
+    with cap_cpu_torch_threads(is_cpu_run):
+        yield
 
 
 class RNNTTestHelper:
@@ -351,6 +415,13 @@ class RnntLossSampleData:
 
 
 @pytest.fixture(scope="session")
+def an4_tokenizer(test_data_dir):
+    from nemo.collections.common.tokenizers.sentencepiece_tokenizer import SentencePieceTokenizer
+
+    return SentencePieceTokenizer(str(Path(test_data_dir) / "asr/tokenizers/an4_spe_128/tokenizer.model"))
+
+
+@pytest.fixture(scope="session")
 def rnnt_test_helper() -> Type[RNNTTestHelper]:
     return RNNTTestHelper
 
@@ -438,3 +509,502 @@ def restore_global_rng_state():
     random.setstate(python_state)
     np.random.set_state(numpy_state)
     torch.set_rng_state(torch_state)
+
+
+@pytest.fixture(scope="session")
+def tiny_bpe_tokenizer_dir(tmp_path_factory) -> str:
+    """Session-scoped 48-token SentencePiece BPE tokenizer built offline in <0.05s."""
+    from nemo.collections.common.tokenizers.sentencepiece_tokenizer import create_spt_model
+
+    tok_dir = tmp_path_factory.mktemp("tiny_bpe_tokenizer")
+    corpus_path = tok_dir / "corpus.txt"
+    corpus_path.write_text("\n".join(["yes no stop start hello world . ? !"] * 40))
+    create_spt_model(
+        data_file=str(corpus_path),
+        vocab_size=48,
+        sample_size=-1,
+        do_lower_case=False,
+        tokenizer_type="bpe",
+        output_dir=str(tok_dir),
+        character_coverage=1.0,
+    )
+    return str(tok_dir)
+
+
+@pytest.fixture(scope="session")
+def tiny_canary2_tokenizer_dir(tmp_path_factory) -> str:
+    """Session-scoped CanaryBPETokenizer-compatible SentencePiece BPE tokenizer built offline in <0.05s."""
+    from nemo.collections.common.tokenizers.canary_tokenizer import DEFAULT_TOKENS
+    from nemo.collections.common.tokenizers.sentencepiece_tokenizer import create_spt_model
+
+    tok_dir = tmp_path_factory.mktemp("tiny_canary2_tokenizer")
+    corpus_path = tok_dir / "corpus.txt"
+    corpus_path.write_text("\n".join(["yes no stop start hello world . ? !"] * 40))
+    special_tokens = (
+        list(DEFAULT_TOKENS)
+        + [
+            "<|startofcontext|>",
+            "<|emo:undefined|>",
+            "<|en|>",
+            "<|de|>",
+            "<|itn|>",
+            "<|noitn|>",
+            "<|timestamp|>",
+            "<|notimestamp|>",
+            "<|diarize|>",
+            "<|nodiarize|>",
+        ]
+        + [f"<|{i}|>" for i in range(16)]
+    )
+    create_spt_model(
+        data_file=str(corpus_path),
+        vocab_size=len(special_tokens) + 48,
+        sample_size=-1,
+        do_lower_case=False,
+        tokenizer_type="bpe",
+        output_dir=str(tok_dir),
+        character_coverage=1.0,
+        user_defined_symbols=special_tokens,
+    )
+    return str(tok_dir)
+
+
+@pytest.fixture(scope="session")
+def tiny_ctc_bpe_model(request, tiny_bpe_tokenizer_dir):
+    """Tiny deterministic 1-layer CTC BPE model emitting ``'yes'`` with exact logit 12.0."""
+    return _build_tiny_ctc_bpe_model(
+        tiny_bpe_tokenizer_dir, token_text="yes", token_logit=12.0, device=_tiny_target_device(request)
+    )
+
+
+@pytest.fixture(scope="session")
+def tiny_rnnt_bpe_model(request, tiny_bpe_tokenizer_dir):
+    """Tiny deterministic 1-layer RNNT BPE model emitting ``'yes'`` once with exact logit 12.0."""
+    return _build_tiny_rnnt_bpe_model(
+        tiny_bpe_tokenizer_dir,
+        token_text="yes",
+        token_logit=12.0,
+        blank_after_logit=24.0,
+        device=_tiny_target_device(request),
+    )
+
+
+@pytest.fixture(scope="session")
+def tiny_hybrid_rnnt_ctc_bpe_model_with_prompt(request, tiny_bpe_tokenizer_dir):
+    """Tiny deterministic 1-layer hybrid RNNT-CTC BPE model with language prompts."""
+    return _build_tiny_hybrid_rnnt_ctc_prompt_model(tiny_bpe_tokenizer_dir, device=_tiny_target_device(request))
+
+
+@pytest.fixture(scope="session")
+def tiny_hybrid_tdt_ctc_bpe_model(request, tiny_bpe_tokenizer_dir):
+    """Tiny deterministic 1-layer hybrid TDT-CTC BPE model emitting ``'yes'`` on both TDT and CTC heads."""
+    return _build_tiny_hybrid_tdt_ctc_bpe_model(tiny_bpe_tokenizer_dir, device=_tiny_target_device(request))
+
+
+@pytest.fixture(scope="session")
+def tiny_canary2_model(request, tiny_canary2_tokenizer_dir):
+    """Tiny deterministic Canary2 AED model emitting ``'yes. no'`` with a tiny CTC timestamps model attached."""
+    target_device = _tiny_target_device(request)
+    model = _build_tiny_canary2_model(tiny_canary2_tokenizer_dir, emit_text="yes. no", device=target_device)
+    model.timestamps_asr_model = _build_tiny_ctc_bpe_model(
+        tiny_canary2_tokenizer_dir, token_text="yes", token_logit=6.0, device=target_device
+    )
+    return model
+
+
+@pytest.fixture(scope="session")
+def tiny_canary2_flash_model(request, tiny_canary2_tokenizer_dir):
+    """Tiny deterministic Canary2-Flash AED model emitting native timestamp tokens ``'<|2|> yes <|4|>'``."""
+    return _build_tiny_canary2_model(
+        tiny_canary2_tokenizer_dir, emit_text="<|2|> yes <|4|>", device=_tiny_target_device(request)
+    )
+
+
+@pytest.fixture(scope="session")
+def tiny_canary2_with_timestamps_nemo_path(tmp_path_factory, tiny_canary2_tokenizer_dir) -> Path:
+    """Path to a tiny ``.nemo`` archive bundling a Canary2 AED model and an embedded CTC timestamps ASR model."""
+    return _build_tiny_canary2_timestamps_nemo(
+        tmp_path_factory.mktemp("tiny_canary2_timestamps_nemo"), tiny_canary2_tokenizer_dir
+    )
+
+
+def _tiny_target_device(request) -> torch.device:
+    return torch.device("cpu" if request.config.getoption("--cpu") or not torch.cuda.is_available() else "cuda")
+
+
+def _tiny_preprocessor_cfg() -> dict:
+    return {
+        "_target_": "nemo.collections.asr.modules.AudioToMelSpectrogramPreprocessor",
+        "sample_rate": 16000,
+        "window_stride": 0.01,
+        "features": 16,
+        "dither": 0.0,
+    }
+
+
+def _tiny_conformer_encoder_cfg() -> dict:
+    return {
+        "_target_": "nemo.collections.asr.modules.ConformerEncoder",
+        "feat_in": 16,
+        "n_layers": 1,
+        "d_model": 16,
+        "n_heads": 2,
+        "subsampling": "striding",
+        "subsampling_factor": 4,
+        "subsampling_conv_channels": 8,
+        "ff_expansion_factor": 2,
+        "conv_kernel_size": 3,
+        "dropout": 0.0,
+        "dropout_pre_encoder": 0.0,
+        "dropout_att": 0.0,
+    }
+
+
+def _tiny_empty_validation_ds_cfg() -> dict:
+    return {"manifest_filepath": None, "sample_rate": 16000, "shuffle": False, "use_start_end_token": False}
+
+
+def _configure_rnnt_emit_once(model, token_id: int, token_logit: float, blank_after_logit: float) -> None:
+    """Make an RNNT decoder + joint emit ``token_id`` once at ``u=0`` and ``blank`` on every step ``u>=1``."""
+    blank_id = model.tokenizer.vocab_size
+    with torch.no_grad():
+        for param in model.decoder.parameters():
+            param.zero_()
+        for param in model.joint.parameters():
+            param.zero_()
+        emb = model.decoder.prediction["embed"]
+        emb.weight[:, 0] = 10.0
+        if emb.padding_idx is not None:
+            emb.weight[emb.padding_idx].zero_()
+        lstm = model.decoder.prediction["dec_rnn"].lstm
+        hidden_size = lstm.hidden_size
+        # PyTorch LSTM gate layout: i (0:H), f (H:2H), g (2H:3H), o (3H:4H).
+        lstm.weight_ih_l0[0, 0] = 1.0
+        lstm.weight_ih_l0[2 * hidden_size, 0] = 1.0
+        lstm.weight_ih_l0[3 * hidden_size, 0] = 1.0
+        lstm.weight_hh_l0[hidden_size, 0] = 10.0
+        lstm.bias_hh_l0[hidden_size] = 5.0
+        lstm.bias_hh_l0[3 * hidden_size] = 5.0
+        model.joint.pred.weight[0, 0] = 1.0
+        model.joint.joint_net[-1].weight[blank_id, 0] = blank_after_logit
+        model.joint.joint_net[-1].bias[token_id] = token_logit
+
+
+def _build_tiny_ctc_bpe_model(tokenizer_dir: str, token_text: str, token_logit: float, device: torch.device):
+    from nemo.collections.asr.models import EncDecCTCModelBPE
+
+    cfg = DictConfig(
+        {
+            "target": "nemo.collections.asr.models.ctc_bpe_models.EncDecCTCModelBPE",
+            "sample_rate": 16000,
+            "preprocessor": _tiny_preprocessor_cfg(),
+            "encoder": _tiny_conformer_encoder_cfg(),
+            "decoder": {
+                "_target_": "nemo.collections.asr.modules.ConvASRDecoder",
+                "feat_in": 16,
+                "num_classes": -1,
+                "vocabulary": None,
+            },
+            "tokenizer": {"dir": tokenizer_dir, "type": "bpe"},
+            "decoding": {"strategy": "greedy_batch"},
+            "validation_ds": _tiny_empty_validation_ds_cfg(),
+        }
+    )
+    model = EncDecCTCModelBPE(cfg=cfg).eval()
+    token_id = model.tokenizer.text_to_ids(token_text)[0]
+    with torch.no_grad():
+        model.decoder.decoder_layers[0].weight.zero_()
+        model.decoder.decoder_layers[0].bias.zero_()
+        model.decoder.decoder_layers[0].bias[token_id] = token_logit
+    return model.to(device)
+
+
+def _build_tiny_rnnt_bpe_model(
+    tokenizer_dir: str,
+    token_text: str,
+    token_logit: float,
+    blank_after_logit: float,
+    device: torch.device,
+):
+    from nemo.collections.asr.models import EncDecRNNTBPEModel
+
+    cfg = DictConfig(
+        {
+            "sample_rate": 16000,
+            "preprocessor": _tiny_preprocessor_cfg(),
+            "model_defaults": {"enc_hidden": 16, "pred_hidden": 16},
+            "encoder": _tiny_conformer_encoder_cfg(),
+            "decoder": {
+                "_target_": "nemo.collections.asr.modules.RNNTDecoder",
+                "prednet": {"pred_hidden": 16, "pred_rnn_layers": 1},
+            },
+            "joint": {
+                "_target_": "nemo.collections.asr.modules.RNNTJoint",
+                "jointnet": {"joint_hidden": 16, "activation": "relu"},
+            },
+            "tokenizer": {"dir": tokenizer_dir, "type": "bpe"},
+            "decoding": {
+                "strategy": "greedy_batch",
+                "greedy": {"max_symbols": 1},
+                "beam": {"beam_size": 4, "return_best_hypothesis": True},
+            },
+            "loss": {"loss_name": "default"},
+            "validation_ds": _tiny_empty_validation_ds_cfg(),
+        }
+    )
+    model = EncDecRNNTBPEModel(cfg=cfg).eval()
+    token_id = model.tokenizer.text_to_ids(token_text)[0]
+    _configure_rnnt_emit_once(model, token_id, token_logit=token_logit, blank_after_logit=blank_after_logit)
+    return model.to(device)
+
+
+def _build_tiny_hybrid_rnnt_ctc_prompt_model(tokenizer_dir: str, device: torch.device):
+    from nemo.collections.asr.models.hybrid_rnnt_ctc_bpe_models_prompt import EncDecHybridRNNTCTCBPEModelWithPrompt
+    from nemo.collections.asr.parts.submodules.ctc_decoding import CTCBPEDecodingConfig
+
+    cfg = DictConfig(
+        {
+            "sample_rate": 16000,
+            "subsampling_factor": 4,
+            "preprocessor": _tiny_preprocessor_cfg(),
+            "model_defaults": {
+                "enc_hidden": 16,
+                "pred_hidden": 16,
+                "initialize_prompt_feature": True,
+                "num_prompts": 4,
+                "prompt_dictionary": {"en-US": 0, "es-ES": 1, "auto": 2},
+            },
+            "encoder": _tiny_conformer_encoder_cfg(),
+            "decoder": {
+                "_target_": "nemo.collections.asr.modules.RNNTDecoder",
+                "prednet": {"pred_hidden": 16, "pred_rnn_layers": 1},
+            },
+            "joint": {
+                "_target_": "nemo.collections.asr.modules.RNNTJoint",
+                "jointnet": {"joint_hidden": 16, "activation": "relu"},
+            },
+            "tokenizer": {"dir": tokenizer_dir, "type": "bpe"},
+            "decoding": {
+                "strategy": "greedy_batch",
+                "greedy": {"max_symbols": 1},
+                "beam": {"beam_size": 4, "return_best_hypothesis": True},
+            },
+            "loss": {"loss_name": "default"},
+            "aux_ctc": {
+                "ctc_loss_weight": 0.1,
+                "decoder": {
+                    "_target_": "nemo.collections.asr.modules.ConvASRDecoder",
+                    "feat_in": 16,
+                    "num_classes": -2,
+                    "vocabulary": None,
+                },
+                "decoding": DictConfig(CTCBPEDecodingConfig),
+            },
+            "validation_ds": _tiny_empty_validation_ds_cfg(),
+        }
+    )
+    model = EncDecHybridRNNTCTCBPEModelWithPrompt(cfg=cfg).eval()
+    yes_id = model.tokenizer.text_to_ids("yes")[0]
+    _configure_rnnt_emit_once(model, yes_id, token_logit=6.0, blank_after_logit=16.0)
+    return model.to(device)
+
+
+def _build_tiny_hybrid_tdt_ctc_bpe_model(tokenizer_dir: str, device: torch.device):
+    from nemo.collections.asr.models.hybrid_rnnt_ctc_bpe_models import EncDecHybridRNNTCTCBPEModel
+    from nemo.collections.asr.parts.submodules.ctc_decoding import CTCBPEDecodingConfig
+
+    durations = [0, 1, 2, 3, 4]
+    cfg = DictConfig(
+        {
+            "sample_rate": 16000,
+            "preprocessor": _tiny_preprocessor_cfg(),
+            "model_defaults": {"enc_hidden": 16, "pred_hidden": 16, "tdt_durations": durations},
+            "encoder": _tiny_conformer_encoder_cfg(),
+            "decoder": {
+                "_target_": "nemo.collections.asr.modules.RNNTDecoder",
+                "prednet": {"pred_hidden": 16, "pred_rnn_layers": 1},
+            },
+            "joint": {
+                "_target_": "nemo.collections.asr.modules.RNNTJoint",
+                "num_extra_outputs": len(durations),
+                "jointnet": {"joint_hidden": 16, "activation": "relu"},
+            },
+            "tokenizer": {"dir": tokenizer_dir, "type": "bpe"},
+            "decoding": {
+                "strategy": "greedy_batch",
+                "model_type": "tdt",
+                "durations": durations,
+                "greedy": {"max_symbols": 1},
+            },
+            "loss": {"loss_name": "tdt", "tdt_kwargs": {"durations": durations, "sigma": 0.02}},
+            "aux_ctc": {
+                "ctc_loss_weight": 0.3,
+                "decoder": {
+                    "_target_": "nemo.collections.asr.modules.ConvASRDecoder",
+                    "feat_in": 16,
+                    "num_classes": -2,
+                    "vocabulary": None,
+                },
+                "decoding": DictConfig(CTCBPEDecodingConfig),
+            },
+            "validation_ds": _tiny_empty_validation_ds_cfg(),
+        }
+    )
+    model = EncDecHybridRNNTCTCBPEModel(cfg=cfg).eval()
+    yes_id = model.tokenizer.text_to_ids("yes")[0]
+    _configure_rnnt_emit_once(model, yes_id, token_logit=12.0, blank_after_logit=24.0)
+    with torch.no_grad():
+        # TDT duration logits sit right after blank_id; bias duration=1 (index 1 in [0, 1, 2, 3, 4]).
+        duration_offset = model.tokenizer.vocab_size + 1
+        model.joint.joint_net[-1].bias[duration_offset + 1] = 10.0
+        model.ctc_decoder.decoder_layers[0].weight.zero_()
+        model.ctc_decoder.decoder_layers[0].bias.zero_()
+        model.ctc_decoder.decoder_layers[0].bias[yes_id] = 12.0
+    return model.to(device)
+
+
+def _configure_aed_deterministic_sequence(model, emit_text: str) -> None:
+    """Configure a tiny pre-LN AED decoder with tied output weights to emit ``emit_text`` + EOS deterministically.
+
+    Leaves cross-attention ``query_net`` and ``key_net`` untouched so ``return_xattn_scores=True`` still computes
+    genuine attention maps over encoder frames.
+    """
+    prompt_ids = model.prompt.encode_dialog(model.prompt.get_default_dialog_slots())["context_ids"]
+    prompt_len = len(prompt_ids)
+    seq = model.tokenizer.text_to_ids(emit_text) + [model.tokenizer.eos_id]
+    with torch.no_grad():
+        for layer in model.transf_decoder._decoder.layers:
+            layer.first_sub_layer.out_projection.weight.zero_()
+            layer.first_sub_layer.out_projection.bias.zero_()
+            layer.second_sub_layer.out_projection.weight.zero_()
+            layer.second_sub_layer.out_projection.bias.zero_()
+            layer.third_sub_layer.dense_out.weight.zero_()
+            layer.third_sub_layer.dense_out.bias.zero_()
+        model.transf_decoder._decoder.final_layer_norm.weight.fill_(1.0)
+        model.transf_decoder._decoder.final_layer_norm.bias.zero_()
+        emb = model.transf_decoder._embedding.token_embedding.weight
+        pos = model.transf_decoder._embedding.position_embedding.weight
+        emb.zero_()
+        pos.zero_()
+        model.log_softmax.mlp.layer0.bias.zero_()
+        unique_ids = list(dict.fromkeys(seq))
+        assert len(unique_ids) * 2 <= emb.shape[1]
+        for idx, tid in enumerate(unique_ids):
+            emb[tid, 2 * idx] = 1.0
+            emb[tid, 2 * idx + 1] = -1.0
+        for step, tid in enumerate(seq):
+            idx = unique_ids.index(tid)
+            pos[prompt_len - 1 + step, 2 * idx] = 20.0
+            pos[prompt_len - 1 + step, 2 * idx + 1] = -20.0
+
+
+def _build_tiny_canary2_model(tokenizer_dir: str, emit_text: str, device: torch.device):
+    from nemo.collections.asr.models.aed_multitask_models import EncDecMultiTaskModel
+    from nemo.utils import AppState
+
+    cfg = DictConfig(
+        {
+            "prompt_format": "canary2",
+            "prompt_defaults": [
+                {
+                    "role": "user",
+                    "slots": {
+                        "source_lang": "<|en|>",
+                        "target_lang": "<|en|>",
+                        "pnc": "<|pnc|>",
+                        "itn": "<|noitn|>",
+                        "timestamp": "<|notimestamp|>",
+                        "diarize": "<|nodiarize|>",
+                        "emotion": "<|emo:undefined|>",
+                        "decodercontext": "",
+                    },
+                }
+            ],
+            "sample_rate": 16000,
+            "preprocessor": _tiny_preprocessor_cfg(),
+            "model_defaults": {"asr_enc_hidden": 16, "lm_enc_hidden": 16, "lm_dec_hidden": 16},
+            "encoder": _tiny_conformer_encoder_cfg(),
+            "transf_decoder": {
+                "_target_": "nemo.collections.asr.modules.transformer.get_nemo_transformer",
+                "model_name": None,
+                "pretrained": False,
+                "encoder": None,
+                "pre_ln_final_layer_norm": True,
+                "config_dict": {
+                    "max_sequence_length": 128,
+                    "num_token_types": 0,
+                    "hidden_size": 16,
+                    "inner_size": 32,
+                    "num_layers": 1,
+                    "num_attention_heads": 2,
+                    "pre_ln": True,
+                    "learn_positional_encodings": True,
+                    "vocab_size": None,
+                },
+            },
+            "head": {
+                "_target_": "nemo.collections.asr.parts.submodules.token_classifier.TokenClassifier",
+                "num_layers": 1,
+                "activation": "relu",
+                "log_softmax": True,
+                "hidden_size": 16,
+                "num_classes": None,
+            },
+            "tokenizer": {
+                "dir": tokenizer_dir,
+                "type": "bpe",
+                "custom_tokenizer": {
+                    "_target_": "nemo.collections.common.tokenizers.canary_tokenizer.CanaryBPETokenizer",
+                    "model_path": str(Path(tokenizer_dir) / "tokenizer.model"),
+                },
+            },
+            "decoding": {"strategy": "beam", "beam": {"beam_size": 1}},
+            "loss": {
+                "_target_": "nemo.collections.common.losses.smoothed_cross_entropy.SmoothedCrossEntropyLoss",
+                "label_smoothing": 0.0,
+            },
+        }
+    )
+    # Guard against stale AppState.model_restore_path left by an earlier restore_from test in the same session.
+    app_state = AppState()
+    prev_restore_path = app_state.model_restore_path
+    app_state.model_restore_path = None
+    try:
+        model = EncDecMultiTaskModel(cfg=cfg).eval()
+    finally:
+        app_state.model_restore_path = prev_restore_path
+    _configure_aed_deterministic_sequence(model, emit_text)
+    return model.to(device)
+
+
+def _build_tiny_canary2_timestamps_nemo(work_dir: Path, tokenizer_dir: str) -> Path:
+    import tarfile
+
+    cpu = torch.device("cpu")
+    aed_model = _build_tiny_canary2_model(tokenizer_dir, emit_text="yes. no", device=cpu)
+    ts_model = _build_tiny_ctc_bpe_model(tokenizer_dir, token_text="yes", token_logit=6.0, device=cpu)
+
+    aed_nemo = work_dir / "aed.nemo"
+    ts_nemo = work_dir / "ts.nemo"
+    bundled_nemo = work_dir / "canary2_with_timestamps.nemo"
+    aed_model.save_to(str(aed_nemo))
+    ts_model.save_to(str(ts_nemo))
+
+    aed_extract = work_dir / "aed_extracted"
+    ts_extract = work_dir / "ts_extracted"
+    with tarfile.open(aed_nemo, "r") as tf:
+        safe_extract(tf, str(aed_extract))
+    with tarfile.open(ts_nemo, "r") as tf:
+        safe_extract(tf, str(ts_extract))
+
+    with tarfile.open(bundled_nemo, "w") as out_tf:
+        for item in sorted(aed_extract.iterdir()):
+            out_tf.add(item, arcname=f"./{item.name}")
+        for item in sorted(ts_extract.iterdir()):
+            if item.name == "model_config.yaml":
+                out_tf.add(item, arcname="./timestamps_asr_model_config.yaml")
+            elif item.name == "model_weights.ckpt":
+                out_tf.add(item, arcname="./timestamps_asr_model_weights.ckpt")
+            elif not (aed_extract / item.name).exists():
+                out_tf.add(item, arcname=f"./{item.name}")
+    return bundled_nemo

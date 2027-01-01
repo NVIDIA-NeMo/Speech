@@ -211,6 +211,8 @@ Note the differences from the SALM configuration:
   inside ``pe_encoder_config`` for an inline one,
   and under ``speaker_encoder`` for the independent speaker encoder.
   A config, bundle or exported model without the key refuses the fallback, in training and in serving.
+  A ``ConformerEncoder`` branch with ``causal_downsampling: true`` has a sequence-packed form
+  only with its own ``causal_downsampling_packed: true``, which is off by default.
 * The Sortformer head after the diarization encoder of a ``ParallelExpertEncoder`` always runs sequence-packed,
   every utterance as if it were alone in its batch, so its memory grows with the total number of frames.
   This includes its Transformer layers with enabled adapters and attention dropout.
@@ -401,6 +403,18 @@ backend per branch, device and precision:
   the other packed-mode restrictions (the reasons
   ``sequence_packed_unsupported_reason`` names, the chunking front end) hold in
   both modes.
+
+Set ``model.balance_asr_encoder_chunks: true`` to distribute independent ASR
+chunks more evenly within each FSDP shard group during training. This requires
+a packed ``TransformerEncoder`` ASR branch with post-stacking chunking, a log-mel
+frontend, and node-local FSDP shard groups. Set ``sync_max_audio_length: false``.
+When tensor parallelism is enabled, each TP lane balances independently with
+the same plan for its replicated inputs. With context parallelism, balancing
+uses the per-rank audio slices before gathering embeddings back in original
+utterance order. The option uses the backbone's data/context parallel sharding
+layout for perception. Keep the setting fixed across continuations. A singleton
+FSDP shard keeps its chunks local. With dropout
+enabled, moving chunks changes which rank samples their dropout masks.
 
 DuplexS2SModel Configuration
 -----------------------------

@@ -32,6 +32,7 @@ from nemo.collections.asr.parts.packed_sequence import (
     PackedEncoderActivations,
     pack_encoder_output,
     packed_encoder_position_ids,
+    zero_slack_rows,
 )
 from nemo.collections.asr.parts.submodules.multi_head_attention import (
     PositionalEncoding,
@@ -105,6 +106,7 @@ class TransformerEncoderConfig:
             is :class:`GatedPositionWiseFF` with its gated, bias-free SwiGLU defaults (Shazeer 2020). It
             has three matrices instead of two, so ``ff_expansion=2.7`` keeps the parameter count of
             ``"gelu"`` at ``ff_expansion=4.0``.
+        packed_flash_attention_3: Prefer FlashAttention 3 for supported packed attention on Hopper.
     """
 
     feat_in: int = 128
@@ -124,6 +126,7 @@ class TransformerEncoderConfig:
     rope_base: float = 10000.0
     rotary_fraction: float = 1.0
     ff_activation: str = "gelu"
+    packed_flash_attention_3: bool = False
 
 
 def _make_padding_mod(lengths):
@@ -291,6 +294,7 @@ class MultiHeadAttention(nn.Module):
         self._flash_attention_varlen_static_eligible = (
             not self._uses_rel_pos and self.head_dim <= 256 and self.head_dim % 8 == 0
         )
+        self._prefer_packed_flash_attention_3 = cfg.packed_flash_attention_3 and self.head_dim == 128
         if self.self_attention_model not in _SUPPORTED_SELF_ATTENTION_MODELS:
             raise ValueError(
                 f"self_attention_model='{self.self_attention_model}' is not supported. "
@@ -406,12 +410,29 @@ class MultiHeadAttention(nn.Module):
         # Matrix c: fold u @ K^T into FlexAttention by rewriting Q as (Q + u).
         return score_mod, q + bias_u
 
-    def forward(self, x, block_mask=None, pos_emb=None, attn_mask=None):
+    def forward(self, x, block_mask=None, pos_emb=None, attn_mask=None, *, rel_pos_kernel_lengths=None):
         B, T, _ = x.shape
         H, D = self.n_heads, self.head_dim
 
-        qkv = self.w_qkv(x).view(B, T, 3, H, D).permute(2, 0, 3, 1, 4)
-        q, k, v = qkv.unbind(0)
+        if rel_pos_kernel_lengths is not None:
+            q, k, v = self._project_sequence_packed_qkv(
+                x.reshape(B * T, self.d_model), position_ids=None, fused_qkv=True
+            )
+            out = _transformer_utils._rel_pos_kernel_attention(
+                self,
+                q,
+                k,
+                v,
+                pos_emb=pos_emb,
+                seq_starts=torch.arange(B, device=x.device) * T,
+                seq_lens=rel_pos_kernel_lengths,
+                max_seqlen=T,
+            )
+            return self.out_proj(out.view(B, T, self.d_model))
+
+        # Transform Q/K as (B, T, H, D): torch < 2.15 compiles a transformed (B, H, T, D) query
+        # wrongly below 128 frames (https://github.com/pytorch/pytorch/pull/198543).
+        q, k, v = self.w_qkv(x).view(B, T, 3, H, D).unbind(2)
 
         if self.qk_norm:
             q = self.q_norm(q).to(v.dtype)
@@ -419,8 +440,10 @@ class MultiHeadAttention(nn.Module):
 
         if self._uses_rope:
             # RoPE rotates Q/K in place; it is orthogonal to FlexAttention's score_mod.
-            q, k = self.rope(q, k)
+            positions = torch.arange(T, device=x.device)
+            q, k = _transformer_utils._apply_packed_rope(self.rope, q, k, positions)
 
+        q, k, v = (t.transpose(1, 2) for t in (q, k, v))
         score_mod = None
         if self._uses_rel_pos:
             score_mod, q = self._build_rel_pos_score_mod(q, pos_emb, for_export=attn_mask is not None)
@@ -581,13 +604,16 @@ class MultiHeadAttention(nn.Module):
         causal: bool = False,
         sequence_offsets: Optional[Sequence[int]] = None,
         fused_qkv: bool = False,
+        bounded: bool = False,
     ) -> torch.Tensor:
         """Run self-attention on token-flat encoder states.
 
         CUDA fp16/bf16 RoPE, absolute-position, and no-position inputs use
-        FlashAttention's native variable-length THD kernel when available. Other
-        inputs use a compact per-utterance FlexAttention reference without
-        recreating a padded batch-wide activation.
+        FlashAttention's native variable-length THD kernel when available.
+        CUDA rel_pos inputs in float32, bfloat16 or float16 without causal masking
+        use the Triton relative-position attention kernel when Triton is installed.
+        Other inputs use a compact per-utterance FlexAttention reference
+        without recreating a padded batch-wide activation.
 
         Args:
             x: Token-flat encoder states with shape ``(total_tokens, d_model)``.
@@ -600,6 +626,11 @@ class MultiHeadAttention(nn.Module):
             causal: Whether to prevent queries from attending to future keys.
             sequence_offsets: Optional host-side sequence boundaries for the reference backend.
             fused_qkv: Whether to project Q/K/V with one fused linear operation.
+            bounded: Capacity mode (``PackedEncoderActivations.bounded``):
+                ``x`` holds more rows than the ``cu_seqlens[-1]`` valid tokens,
+                and ``max_seqlen`` is a bound of the lengths.
+                The rows after the valid tokens come back as zeros and get no gradient;
+                the caller keeps their values in ``x`` finite, since the projections compute on them.
 
         Returns:
             Token-flat attention output with shape ``(total_tokens, d_model)``.
@@ -615,6 +646,7 @@ class MultiHeadAttention(nn.Module):
             causal=causal,
             sequence_offsets=sequence_offsets,
             fused_qkv=fused_qkv,
+            bounded=bounded,
         )
 
     def _forward_sequence_packed(
@@ -630,6 +662,7 @@ class MultiHeadAttention(nn.Module):
         causal,
         sequence_offsets,
         fused_qkv,
+        bounded=False,
     ):
         """Project and attend to one token-flat packed batch."""
         q, k, v = self._project_sequence_packed_qkv(x, position_ids=position_ids, fused_qkv=fused_qkv)
@@ -644,6 +677,7 @@ class MultiHeadAttention(nn.Module):
             padded_length=padded_length,
             causal=causal,
             sequence_offsets=sequence_offsets,
+            bounded=bounded,
         )
         return self.out_proj(out.reshape(x.shape[0], self.d_model))
 
@@ -691,12 +725,35 @@ class MultiHeadAttention(nn.Module):
         padded_length,
         causal,
         sequence_offsets,
+        bounded=False,
     ):
-        """Dispatch packed Q/K/V to the fastest compatible attention backend."""
+        """Dispatch packed Q/K/V to the fastest compatible attention backend.
+
+        For a bounded batch the rows after the valid tokens come back as zeros and get no gradient.
+        """
+        if self._uses_rel_pos and not causal and max_seqlen > 0 and _transformer_utils._can_use_rel_pos_kernel(q):
+            self._last_sequence_packed_backend = "rel_pos_triton"
+            self._last_sequence_packed_provider = None
+            return _transformer_utils._rel_pos_kernel_attention(
+                self,
+                q,
+                k,
+                v,
+                pos_emb=pos_emb,
+                seq_starts=cu_seqlens[:-1],
+                seq_lens=lengths,
+                max_seqlen=max_seqlen,
+            )
         flash_attention = _transformer_utils._select_flash_attention_varlen(
-            q, static_eligible=self._flash_attention_varlen_static_eligible
+            q,
+            static_eligible=self._flash_attention_varlen_static_eligible,
+            prefer_fa3=self._prefer_packed_flash_attention_3 and not causal,
         )
         if flash_attention is not None:
+            if bounded:
+                # the kernel neither reads nor writes the rows after the valid tokens,
+                # so its gradients there are undefined: the backward of the selection drops them
+                q, k, v = (zero_slack_rows(t, cu_seqlens) for t in (q, k, v))
             out = flash_attention(
                 q,
                 k,
@@ -709,6 +766,8 @@ class MultiHeadAttention(nn.Module):
                 softmax_scale=None,
                 causal=causal,
             )
+            if bounded:
+                out = zero_slack_rows(out, cu_seqlens)
             self._last_sequence_packed_backend = "flash_attention_varlen"
             self._last_sequence_packed_provider = getattr(flash_attention, "_sequence_packed_provider", "external")
         else:
@@ -728,6 +787,7 @@ class MultiHeadAttention(nn.Module):
                 causal=causal,
                 sequence_offsets=sequence_offsets,
                 use_math_reference=use_math_reference,
+                bounded=bounded,
             )
             self._last_sequence_packed_backend = (
                 "math_attention_reference" if use_math_reference else "flex_attention_reference"
@@ -745,8 +805,15 @@ class TransformerBlock(nn.Module):
         self.norm2 = nn.LayerNorm(cfg.d_model)
         self.ffn = FeedForward(cfg)
 
-    def forward(self, x, block_mask=None, pos_emb=None, attn_mask=None):
-        x = x + self.drop(self.attn(self.norm1(x), block_mask=block_mask, pos_emb=pos_emb, attn_mask=attn_mask))
+    def forward(self, x, block_mask=None, pos_emb=None, attn_mask=None, *, rel_pos_kernel_lengths=None):
+        attn_out = self.attn(
+            self.norm1(x),
+            block_mask=block_mask,
+            pos_emb=pos_emb,
+            attn_mask=attn_mask,
+            rel_pos_kernel_lengths=rel_pos_kernel_lengths,
+        )
+        x = x + self.drop(attn_out)
         x = x + self.drop(self.ffn(self.norm2(x)))
         return x
 
@@ -796,8 +863,10 @@ class TransformerBlock(nn.Module):
         causal,
         sequence_offsets,
         fused_qkv,
+        bounded=False,
+        return_ffn_projection=False,
     ):
-        """Run one Transformer block without materializing batch padding."""
+        """Run one packed block, optionally deferring the output dropout and residual add."""
         attn_out = self.attn.forward_sequence_packed(
             self.norm1(x),
             lengths=lengths,
@@ -809,10 +878,13 @@ class TransformerBlock(nn.Module):
             causal=causal,
             sequence_offsets=sequence_offsets,
             fused_qkv=fused_qkv,
+            bounded=bounded,
         )
-        x = x + self.drop(attn_out)
-        x = x + self.drop(self.ffn(self.norm2(x)))
-        return x
+        residual = x + self.drop(attn_out)
+        projected = self.ffn(self.norm2(residual))
+        if return_ffn_projection:
+            return residual, projected
+        return residual + self.drop(projected)
 
 
 @experimental
@@ -858,6 +930,8 @@ class TransformerEncoder(nn.Module, Exportable):
             projection; FFN input/output stays at ``d_model``. Typical value ``4.0``; ``float``
             allows sub-1x experts for MoE. Equivalent to ``intermediate_size / hidden_size`` in
             HuggingFace and ``dim_feedforward / d_model`` in PyTorch's ``nn.TransformerEncoderLayer``.
+        retain_packed_output_dropout_mask: Retain a compact final dropout mask to skip the feed-forward
+            output projection during eager replay of checkpointed packed blocks.
         ff_activation: FFN type, ``"gelu"`` (default) or the gated ``"swiglu"``. SwiGLU has three
             bias-free matrices instead of two, so ``ff_expansion=2.7`` matches the parameter count of
             ``"gelu"`` at ``ff_expansion=4.0``.
@@ -869,10 +943,10 @@ class TransformerEncoder(nn.Module, Exportable):
             the Conformer encoder's ``self_attention_model`` choices, plus a ``"no_pos"`` option:
 
             - ``"rel_pos"`` (default): Transformer-XL relative positional encoding
-              (https://arxiv.org/abs/1901.02860). The relative-position bias is computed in each
-              layer and injected into FlexAttention via a ``score_mod`` closure (the (b)+(d)
-              terms) plus a ``Q + pos_bias_u`` query rewrite (the (c) term), so the kernel stays
-              FlexAttention.
+              (https://arxiv.org/abs/1901.02860).
+              With full attention on CUDA, Triton installed and float32, bfloat16 or float16 inputs,
+              it runs the Triton relative-position attention kernel;
+              otherwise, and for export, the relative-position bias is added to the FlexAttention scores.
             - ``"abs_pos"``: sinusoidal absolute positional encoding added to the embeddings
               before the first block; standard ``Q @ K^T`` attention via FlexAttention.
             - ``"no_pos"`` (or ``None``): no positional encoding at all — pre-encoder output
@@ -899,6 +973,8 @@ class TransformerEncoder(nn.Module, Exportable):
             largely a no-op for activation magnitudes. Only meaningful when ``pre_block_norm=False``
             or when matching pretrained checkpoints that expect this scaling.
         attn_mode: Attention pattern — ``"full"`` (bidirectional) or ``"causal"``.
+        packed_flash_attention_3: Prefer FlashAttention 3 for bidirectional BF16 packed attention
+            with 128-dimensional heads on Hopper. Requires a compatible FlashAttention 3 build.
         sync_max_audio_length: When true, sync positional encoding allocation length across distributed ranks.
         causal_tail_len: Length of the transient causal tail in encoder frames after subsampling.
             With ``attn_mode="full"``, zero preserves full bidirectional attention. A positive value
@@ -943,10 +1019,16 @@ class TransformerEncoder(nn.Module, Exportable):
         final_norm: bool = True,
         ff_activation: str = "gelu",
         subsampling_conv_channels: int = 256,
+        packed_flash_attention_3: bool = False,
+        retain_packed_output_dropout_mask: bool = False,
     ):
         super().__init__()
+        if not isinstance(retain_packed_output_dropout_mask, bool):
+            raise TypeError("retain_packed_output_dropout_mask must be a bool.")
         if d_model % n_heads != 0:
             raise ValueError(f"d_model ({d_model}) must be divisible by n_heads ({n_heads}).")
+        if not isinstance(packed_flash_attention_3, bool):
+            raise TypeError("packed_flash_attention_3 must be a bool.")
         if attn_mode not in _SUPPORTED_ATTENTION_MODES:
             raise ValueError(
                 f"attn_mode='{attn_mode}' is not yet supported. Supported modes: {_SUPPORTED_ATTENTION_MODES}."
@@ -992,6 +1074,7 @@ class TransformerEncoder(nn.Module, Exportable):
             self_attention_model=self_attention_model,
             rope_base=rope_base,
             rotary_fraction=rotary_fraction,
+            packed_flash_attention_3=packed_flash_attention_3,
         )
         self.d_model = d_model
         self.n_heads = n_heads
@@ -1002,8 +1085,11 @@ class TransformerEncoder(nn.Module, Exportable):
         self.sync_max_audio_length = sync_max_audio_length
         self.self_attention_model = self_attention_model
         self.attn_mode = attn_mode
+        self.packed_flash_attention_3 = packed_flash_attention_3
         self.causal_tail_len = causal_tail_len
         self.causal_tail_block_size = causal_tail_block_size
+        self.retain_packed_output_dropout_mask = retain_packed_output_dropout_mask
+        self._packed_rel_pos_warned = False
 
         if subsampling == 'feature_stacking':
             self.pre_encode = FeatureStacking(subsampling_factor, feat_in, d_model)
@@ -1113,7 +1199,7 @@ class TransformerEncoder(nn.Module, Exportable):
         # Grow the positional cache locally for the example call.
         # update_max_seq_length would all_reduce,
         # and export often runs on rank 0 only, so the collective would wait for ranks that never join.
-        if not torch.jit.is_tracing() and not torch.onnx.is_in_onnx_export():
+        if not torch.onnx.is_in_onnx_export():
             if audio_signal.size(2) > self.max_audio_length:
                 self.set_max_audio_length(audio_signal.size(2))
         return self.forward_internal(audio_signal, length, for_export=True)
@@ -1178,20 +1264,38 @@ class TransformerEncoder(nn.Module, Exportable):
 
         B, T, _ = x.shape
         mask_mod = self._build_mask_mod(length)
-        if for_export:
-            # Broadcast the existing mask function instead of constructing FlexAttention metadata.
-            batch = torch.arange(B, device=x.device)[:, None, None, None]
-            positions = torch.arange(T, device=x.device)
-            attn_mask = mask_mod(batch, 0, positions[None, None, :, None], positions[None, None, None, :])
-            block_mask = None
+        rel_pos_kernel_lengths = None
+        block_mask = None
+        attn_mask = None
+        if (
+            mask_mod is None
+            and not for_export
+            and self.self_attention_model == "rel_pos"
+            and _transformer_utils._can_use_rel_pos_kernel(x)
+        ):
+            # the padding mask treats lengths outside [0, T] as 0 or T; the kernel would read outside the batch row
+            rel_pos_kernel_lengths = length.clamp(min=0, max=T)
         else:
-            block_mask = create_block_mask(mask_mod, B=B, H=1, Q_LEN=T, KV_LEN=T, device=x.device)
-            attn_mask = None
+            if mask_mod is None:
+                mask_mod = _make_padding_mod(length)
+            if for_export:
+                # Broadcast the existing mask function instead of constructing FlexAttention metadata.
+                batch = torch.arange(B, device=x.device)[:, None, None, None]
+                positions = torch.arange(T, device=x.device)
+                attn_mask = mask_mod(batch, 0, positions[None, None, :, None], positions[None, None, None, :])
+            else:
+                block_mask = create_block_mask(mask_mod, B=B, H=1, Q_LEN=T, KV_LEN=T, device=x.device)
         # For ``abs_pos`` the positional information is already baked into ``x``, so we don't
         # need to thread ``pos_emb`` through each layer; only ``rel_pos`` consumes it.
         layer_pos_emb = pos_emb if self.self_attention_model == "rel_pos" else None
         for layer in self.layers:
-            x = layer(x, block_mask=block_mask, pos_emb=layer_pos_emb, attn_mask=attn_mask)
+            x = layer(
+                x,
+                block_mask=block_mask,
+                pos_emb=layer_pos_emb,
+                attn_mask=attn_mask,
+                rel_pos_kernel_lengths=rel_pos_kernel_lengths,
+            )
 
         x = self.final_norm(x)
         if self.out_proj is not None:
@@ -1203,19 +1307,22 @@ class TransformerEncoder(nn.Module, Exportable):
     def _build_mask_mod(self, length):
         """Build the FlexAttention ``mask_mod`` shared by every layer in this forward.
 
-        Returns a callable ``(b, h, q_idx, kv_idx) -> bool`` that selects which keys each
-        query may attend to. The base encoder supports padding-only masking (``attn_mode
-        == "full"``), fully causal masking (``attn_mode == "causal"``), and a transient
-        block-causal refinement of full attention controlled by ``causal_tail_len`` and
-        ``causal_tail_block_size``. Subclasses (e.g. :class:`StreamingTransformerEncoder`)
-        override this to inject other attention patterns such as a sliding window; the single
-        overridable hook keeps ``forward_internal`` agnostic to the masking scheme.
+        Returns ``None`` when each query attends to its whole utterance, only padding masked,
+        and otherwise a callable ``(b, h, q_idx, kv_idx) -> bool`` that selects which keys each query may attend to.
+        The base encoder returns ``None`` for ``attn_mode == "full"``,
+        a causal mask for ``attn_mode == "causal"``,
+        and a transient block-causal refinement of full attention
+        controlled by ``causal_tail_len`` and ``causal_tail_block_size``.
+        Subclasses (e.g. :class:`StreamingTransformerEncoder`)
+        override this to inject other attention patterns such as a sliding window;
+        the single overridable hook keeps ``forward_internal`` agnostic to the masking scheme.
 
         Args:
             length (torch.Tensor): Valid sequence length for each batch element.
 
         Returns:
-            mask_mod (Callable): FlexAttention mask function combining attention and padding constraints.
+            mask_mod (Optional[Callable]): FlexAttention mask function combining attention and padding constraints,
+                or ``None`` for padding only.
         """
         pad_mod = _make_padding_mod(length)
         if not isinstance(self.causal_tail_block_size, int) or isinstance(self.causal_tail_block_size, bool):
@@ -1237,7 +1344,7 @@ class TransformerEncoder(nn.Module, Exportable):
                 _make_block_causal_tail_mod(tail_start, self.causal_tail_block_size),
                 pad_mod,
             )
-        return pad_mod
+        return None
 
     def update_max_seq_length(self, seq_length: int, device):
         """
@@ -1289,6 +1396,14 @@ class TransformerEncoder(nn.Module, Exportable):
         not a promise of fewer launches. The default remains the lower-peak
         independent projection path.
 
+        A bounded packed batch (capacity mode, ``PackedEncoderActivations.bounded``) keeps its rows:
+        the output is bounded with the same number of rows as the states that enter the layers,
+        the valid tokens first, and the rows after them hold values that no consumer may read.
+        With FlashAttention, and with the Triton kernel for ``rel_pos``,
+        nothing of the batch is copied from the GPU to the CPU;
+        the per-utterance reference attention copies the utterance boundaries, as for any batch,
+        so it cannot run inside a CUDA graph capture.
+
         Args:
             audio_signal: A packed feature batch, a padded mel batch with shape ``(B, C, T)``,
                 or padded pre-encoded states with shape ``(B, T, D)``.
@@ -1299,12 +1414,6 @@ class TransformerEncoder(nn.Module, Exportable):
         Returns:
             Token-flat encoded states and their validated packing metadata.
         """
-        if self.self_attention_model == "rel_pos" and not getattr(self, "_packed_rel_pos_warned", False):
-            logging.warning(
-                "Sequence-packed rel_pos attention uses the compact per-utterance reference backend; "
-                "use rope, abs_pos, or no_pos for the CUDA varlen fast path."
-            )
-            self._packed_rel_pos_warned = True
         if isinstance(audio_signal, PackedEncoderActivations):
             if (
                 length is not None
@@ -1318,7 +1427,12 @@ class TransformerEncoder(nn.Module, Exportable):
                     f"Packed audio_signal must have feature width {expected_width}, "
                     f"got {audio_signal.data.shape[-1]}."
                 )
-            self.update_max_seq_length(seq_length=audio_signal.max_seqlen, device=audio_signal.data.device)
+            if audio_signal.bounded:
+                # capacity mode: the bound is a Python int, so no all_reduce across ranks and no copy to the CPU
+                if audio_signal.max_seqlen > self.max_audio_length:
+                    self.set_max_audio_length(audio_signal.max_seqlen)
+            else:
+                self.update_max_seq_length(seq_length=audio_signal.max_seqlen, device=audio_signal.data.device)
             packed, pos_emb, padded_length = self._prepare_packed_input(audio_signal, bypass_pre_encode)
         else:
             if not bypass_pre_encode and audio_signal.shape[-2] != self._feat_in:
@@ -1340,13 +1454,28 @@ class TransformerEncoder(nn.Module, Exportable):
             packed = pack_encoder_output(x, length)
         position_ids = packed_encoder_position_ids(packed) if self.self_attention_model == "rope" else None
         x = packed.data
-        fast_path = (
-            self.self_attention_model != "rel_pos"
-            and _transformer_utils._can_use_flash_attention_varlen_layout(
+        if self.self_attention_model == "rel_pos":
+            fast_path = self.attn_mode != "causal" and _transformer_utils._can_use_rel_pos_kernel(x)
+            if not fast_path and not self._packed_rel_pos_warned:
+                logging.warning(
+                    "Sequence-packed rel_pos attention uses the compact per-utterance reference backend "
+                    "for causal attention, without CUDA or Triton, or outside float32, bfloat16 and float16."
+                )
+                self._packed_rel_pos_warned = True
+        else:
+            # the attention computes in the autocast dtype where autocast is on, the normalized states stay float32
+            device_type = x.device.type
+            attention_dtype = (
+                torch.get_autocast_dtype(device_type) if torch.is_autocast_enabled(device_type) else x.dtype
+            )
+            fast_path = _transformer_utils._can_use_flash_attention_varlen_layout(
                 x,
                 self.d_model // self.n_heads,
+                dtype=attention_dtype,
+                prefer_fa3=(
+                    self.packed_flash_attention_3 and self.d_model // self.n_heads == 128 and self.attn_mode == "full"
+                ),
             )
-        )
         sequence_offsets = None if fast_path else tuple(packed.cu_seqlens.tolist())
         for layer in self.layers:
             x = _transformer_utils._forward_sequence_packed_layer(
@@ -1361,6 +1490,8 @@ class TransformerEncoder(nn.Module, Exportable):
                 causal=self.attn_mode == "causal",
                 sequence_offsets=sequence_offsets,
                 fused_qkv=fused_qkv,
+                bounded=packed.bounded,
+                retain_output_dropout_mask=self.retain_packed_output_dropout_mask,
             )
         x = self.final_norm(x)
         if self.out_proj is not None:
@@ -1398,6 +1529,9 @@ class TransformerEncoder(nn.Module, Exportable):
         """Apply supported pre-encoding and position handling to packed input."""
         if bypass_pre_encode:
             packed = audio_signal
+            if packed.bounded:
+                # the row-wise layers compute on the rows after the valid tokens (the stacking zeroes its own input)
+                packed = packed.with_data(zero_slack_rows(packed.data, packed.cu_seqlens))
         else:
             pre_encode_module = getattr(self.pre_encode, "_checkpoint_wrapped_module", self.pre_encode)
             if type(pre_encode_module).__name__ != "FeatureStacking":
@@ -1805,7 +1939,7 @@ class StreamingTransformerEncoder(LanguageConditioningMixin, TransformerEncoder,
         # ConformerEncoder also collapses to a left-only bound.
         if left < 0 and right < 0:
             # Unbounded on both sides -> full (padding-only) attention.
-            return pad_mod
+            return None
         return and_masks(_make_sliding_window_mod(left, right), pad_mod)
 
     # ------------------------------------------------------------------ #

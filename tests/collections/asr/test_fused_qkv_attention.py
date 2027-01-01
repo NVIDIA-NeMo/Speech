@@ -339,6 +339,7 @@ class TestFusedQKVAttention:
 
 
 @pytest.mark.gpu
+@pytest.mark.usefixtures("fast_triton_tiles")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 class TestFusedQKVAttentionCuda:
     """The training path in bfloat16 autocast: forward and backward through the encoder, padded and packed."""

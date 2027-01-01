@@ -16,8 +16,8 @@ HF_HUB_OFFLINE=1 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 coverage run -a --data-file=
     --config-name magpietts \
     name="MagpieTTS-OnlineCFGDistillation" \
     +mode="online_cfg_distillation_train" \
-    +init_from_nemo_model="/home/TestData/tts/2602_MagpieTTS/feb26_Magpie-TTS-ML-V1--val_cer_gt\=0.3258-step\=1000.nemo" \
     +model.teacher_model_path="/home/TestData/tts/2602_MagpieTTS/feb26_Magpie-TTS-ML-V1--val_cer_gt\=0.3258-step\=1000.nemo" \
+    +model.max_decoder_steps=20 \
     model.codecmodel_path="/home/TestData/tts/21fps_causal_codecmodel.nemo" \
     model.prior_scaling_factor=null \
     model.local_transformer_type="autoregressive" \
@@ -89,10 +89,11 @@ HF_HUB_OFFLINE=1 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 coverage run -a --data-file=
     +model.text_tokenizers.vietnamese_phoneme.pretrained_model="google/byt5-small" \
     trainer.devices="[0]" \
     max_epochs=1 \
-    batch_size=4 \
+    batch_size=2 \
     +trainer.limit_train_batches=1 \
     +trainer.limit_val_batches=1 \
     trainer.strategy=auto \
+    exp_manager.create_checkpoint_callback=false \
     model.train_ds.dataloader_params.num_workers=0 \
     model.validation_ds.dataloader_params.num_workers=0 \
     ~trainer.check_val_every_n_epoch

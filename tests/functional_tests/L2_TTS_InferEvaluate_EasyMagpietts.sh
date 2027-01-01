@@ -18,15 +18,31 @@
 # Setting CUBLAS_WORKSPACE_CONFIG is not sufficient since the error originates inside the
 # transformers library (modeling_qwen2.py Qwen2RotaryEmbedding.forward).
 # This legacy EasyMagpieTTS checkpoint trained context text without adding CAS embeddings.
-CUBLAS_WORKSPACE_CONFIG=:4096:8 HF_HUB_OFFLINE=1 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 coverage run -a --data-file=/workspace/.coverage --source=/workspace/nemo examples/tts/magpietts_inference.py \
+# Slice 16 real multi-word utterances (rows 32..47) with the Nemotron tokenizer for fast CI evaluation under 2 minutes;
+# --disable_alternate_sv skips titanet_small only while keeping CER and primary titanet SSIM targets intact.
+set -euo pipefail
+CI_SUBSET_DIR="$(mktemp -d)"
+trap 'rm -rf "${CI_SUBSET_DIR}"' EXIT
+python tests/functional_tests/tts_manifest_subset.py \
+    --mode slice \
+    --src /home/TestData/an4_dataset/an4_val_context_v1.json \
+    --manifest "${CI_SUBSET_DIR}/manifest.json" \
+    --evalset "${CI_SUBSET_DIR}/evalset.json" \
+    --dataset_name an4_val_ci_subset_nemotronTokenizer \
+    --start 32 \
+    --count 16 \
+    --tokenizer_names nemotron_nano_30b >/dev/null
+
+CUBLAS_WORKSPACE_CONFIG=:4096:8 HF_HUB_OFFLINE=1 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 \
+coverage run -a --data-file=/workspace/.coverage --source=/workspace/nemo examples/tts/magpietts_inference.py \
     --deterministic \
     --codecmodel_path /home/TestData/tts/25fps_spectral_codec_with_bandwidth_extension.nemo \
     --nemo_files /home/TestData/tts/2603_EasyMagpieTTS/EMTTS_Pretraining_Qwen_WithCrossLingual_3_5_Delay.nemo \
     --out_dir ./emp_zs_0 \
     --model_type easy_magpie \
-    --batch_size 4 \
-    --datasets_json_path examples/tts/evalset_config.json \
-    --datasets an4_val_ci_nemotronTokenizer \
+    --batch_size 8 \
+    --datasets_json_path "${CI_SUBSET_DIR}/evalset.json" \
+    --datasets an4_val_ci_subset_nemotronTokenizer \
     --use_local_transformer \
     --topk 80 \
     --use_cfg \
@@ -34,6 +50,7 @@ CUBLAS_WORKSPACE_CONFIG=:4096:8 HF_HUB_OFFLINE=1 TORCH_FORCE_NO_WEIGHTS_ONLY_LOA
     --phoneme_input_type predicted \
     --disable_cas_for_context_text \
     --run_evaluation \
+    --disable_alternate_sv \
     --disable_fcd \
     --phoneme_tokenizer_path /home/TestData/tts/2603_EasyMagpieTTS/bpe_ipa_tokenizer_2048_en_de_es_fr_hi_it_vi_zh.json \
     --temperature 0.6 \

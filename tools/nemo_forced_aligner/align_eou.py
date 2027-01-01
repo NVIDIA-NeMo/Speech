@@ -537,7 +537,7 @@ def process_single_manifest(cfg: AlignmentConfig, model, buffered_chunk_params, 
 
     # adding eou processing here
     input_manifest_lines = []
-    with open(cfg.manifest_filepath, 'r') as f:
+    with open(cfg.manifest_filepath, 'r', encoding='utf-8-sig') as f:
         for line in f.readlines():
             if line.strip():
                 input_manifest_lines.append(json.loads(line))

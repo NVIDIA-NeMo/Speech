@@ -155,15 +155,15 @@ def dump_output(
         # Sort based on the stream id
         ordered_output = [output[k] for k in sorted(output)]
 
+    json_filenames = _get_json_filenames([data["audio_filepath"] for data in ordered_output])
+
     with open(output_filename, 'w') as fout:
-        for data in ordered_output:
+        for data, json_filename in zip(ordered_output, json_filenames):
             audio_filepath = data["audio_filepath"]
             text = data["text"]
             translation = data["translation"]
             segments = data["segments"]
-            stem = get_stem(audio_filepath)
-            stem = os.path.splitext(stem)[0]
-            json_filepath = os.path.join(output_dir, f"{stem}.json")
+            json_filepath = os.path.join(output_dir, json_filename)
             json_filepath = make_abs_path(json_filepath)
             with open(json_filepath, 'w') as json_fout:
                 for segment in segments:
@@ -205,3 +205,28 @@ def calculate_duration(audio_filepaths: list[str]) -> tuple[float, dict[str, flo
         total_duration += duration
         durations[audio_filepath] = duration
     return total_duration, durations
+
+
+def _get_json_filenames(audio_filepaths: list[str]) -> list[str]:
+    """
+    Get a unique JSON filename for each audio file
+    Args:
+        audio_filepaths: (list[str]) List of audio filepaths
+    Returns:
+        (list[str]) `<audio name>.json` for each audio file, with a numeric suffix when the name is repeated
+    """
+    stems = [os.path.splitext(get_stem(audio_filepath))[0] for audio_filepath in audio_filepaths]
+    used_stems = set(stems)
+    repeats = {}
+    filenames = []
+    for stem in stems:
+        unique_stem = stem
+        if stem in repeats:
+            while unique_stem in used_stems:
+                repeats[stem] += 1
+                unique_stem = f"{stem}_{repeats[stem]}"
+            used_stems.add(unique_stem)
+        else:
+            repeats[stem] = 0
+        filenames.append(f"{unique_stem}.json")
+    return filenames

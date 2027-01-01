@@ -113,6 +113,8 @@ class CudaGraphsStreamingEncoderStep(WithOptionalCudaGraphs):
         self.allow_cuda_graphs: bool = True
         self._graphs: dict[tuple, _CapturedStep] = {}
         self._key_counts: dict[tuple, int] = {}
+        self._captured_weights: list[torch.Tensor] = []
+        self._captured_weight_addresses: list[int] = []
         self.maybe_enable_cuda_graphs()
 
     # ------------------------------------------------------------------ WithOptionalCudaGraphs API
@@ -209,6 +211,10 @@ class CudaGraphsStreamingEncoderStep(WithOptionalCudaGraphs):
         ):
             return self.encoder._cache_aware_stream_step_impl(processed_signal, **eager_kwargs)
 
+        if self._graphs and self._captured_weight_addresses != [w.data_ptr() for w in self._captured_weights]:
+            # the graphs read the weights from the addresses used at capture time
+            self.reset_cuda_graphs_state()
+
         key = self._make_key(processed_signal, keep_all_outputs, drop_extra_pre_encoded)
         captured = self._graphs.get(key)
         if captured is not None:
@@ -258,6 +264,9 @@ class CudaGraphsStreamingEncoderStep(WithOptionalCudaGraphs):
         graphs and removes the need to clone outputs on every replay.
         """
         device = signal.device
+        # kept as a list: walking all modules on every step is slow
+        self._captured_weights = list(self.encoder.parameters())
+        self._captured_weight_addresses = [w.data_ptr() for w in self._captured_weights]
         with torch.inference_mode():
             static_inputs = {
                 "signal": signal.clone(),

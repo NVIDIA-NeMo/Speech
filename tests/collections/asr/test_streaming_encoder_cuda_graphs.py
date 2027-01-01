@@ -112,6 +112,28 @@ class TestStreamingEncoderCudaGraphsGPU:
         assert_stream_outputs_equal(reference, graphed)
 
     @pytest.mark.unit
+    def test_moved_weights_are_captured_again(self):
+        """Replays must not read the weights from the memory they had before the encoder was moved."""
+        device = "cuda"
+        encoder = make_encoder(device)
+        chunks = steady_chunks(encoder, 2, num_steps=8, device=device)
+        reference = run_stream(encoder, chunks, 2, device)
+
+        helper = encoder.set_streaming_cuda_graphs(enabled=True, warmup_steps=2)
+        try:
+            run_stream(encoder, chunks, 2, device)
+            assert len(helper._graphs) >= 1
+            old_weights = [param.data for param in encoder.parameters()]
+            encoder.cpu().cuda()
+            for weight in old_weights:
+                weight.zero_()
+            graphed = run_stream(encoder, chunks, 2, device)
+            assert len(helper._graphs) >= 1
+        finally:
+            encoder.set_streaming_cuda_graphs(enabled=False)
+        assert_stream_outputs_equal(reference, graphed)
+
+    @pytest.mark.unit
     def test_input_and_output_cache_buffers_are_distinct(self):
         """The captured step must read caches from the static input buffers and write the next
         caches into separate stable output buffers. If they aliased, a replay would overwrite its

@@ -16,6 +16,7 @@
 import abc
 import contextlib
 import math
+from itertools import chain
 from typing import Any, Callable, Optional
 
 import torch
@@ -94,6 +95,21 @@ class WithOptionalCudaGraphs(abc.ABC):
     def maybe_enable_cuda_graphs(self) -> bool:
         """Enable CUDA graphs if all conditions met, return True if state changed"""
         raise NotImplementedError
+
+
+def get_weights_fingerprint(*modules: nn.Module) -> tuple:
+    """
+    Return a value that changes when the weights of ``modules`` are moved, converted or modified in place.
+
+    A captured CUDA graph reads the weights from the addresses used at capture time, so it must be captured again when
+    the fingerprint changes. Nothing is read from the GPU. Changes made through ``param.data`` in place are not seen.
+    """
+    return tuple(
+        # inference tensors have no version counter
+        (tensor.data_ptr(), tensor.dtype, None if tensor.is_inference() else tensor._version)
+        for module in modules
+        for tensor in chain(module.parameters(), module.buffers())
+    )
 
 
 def capture_cuda_graph(fn: Callable[[], Any], pool=None) -> tuple[torch.cuda.CUDAGraph, Any]:

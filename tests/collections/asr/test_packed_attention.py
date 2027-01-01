@@ -351,29 +351,49 @@ class TestPackedAttentionKeyWindow:
             PackedAttentionContext(packed, key_window_per_token=True)
 
     @pytest.mark.unit
-    def test_rel_pos_table_len_is_the_reach_of_a_window_bounded_on_both_sides(self):
-        packed = pack_encoder_output(torch.zeros(3, 5, 1), torch.tensor([5, 0, 3]))
-        positions = torch.arange(5)
+    def test_rel_pos_table_len_is_the_rounded_reach_of_a_window_bounded_on_both_sides(self):
+        packed = pack_encoder_output(torch.zeros(3, 300, 1), torch.tensor([300, 0, 3]))
+        positions = torch.arange(300)
         full = PackedAttentionContext(packed)
-        assert full.rel_pos_table_len == full.rel_pos_max_seqlen
-        assert PackedAttentionContext(packed, causal=True).rel_pos_table_len == full.rel_pos_max_seqlen
+        assert full.rel_pos_table_len == full.rel_pos_max_seqlen == 512
+        assert PackedAttentionContext(packed, causal=True).rel_pos_table_len == 512
         one_sided = PackedAttentionContext(packed, key_window=(positions - 1, None))
-        assert one_sided.rel_pos_table_len == full.rel_pos_max_seqlen
-        # the farthest key is two positions away: relative positions -2 to 2
-        assert PackedAttentionContext(packed, key_window=(positions - 1, positions + 2)).rel_pos_table_len == 3
-        token_positions = torch.tensor([0, 1, 2, 3, 4, 0, 1, 2])
+        assert one_sided.rel_pos_table_len == 512
+        # the farthest key is 200 positions away: relative positions -200 to 200, rounded up to 256 rows each way
+        assert PackedAttentionContext(packed, key_window=(positions - 200, positions + 2)).rel_pos_table_len == 256
+        # a reach of two rounds up to the smallest length
+        assert PackedAttentionContext(packed, key_window=(positions - 1, positions + 2)).rel_pos_table_len == 128
+        token_positions = torch.cat([torch.arange(300), torch.arange(3)])
         by_token = PackedAttentionContext(
-            packed, key_window=(token_positions - 3, token_positions), key_window_per_token=True
+            packed, key_window=(token_positions - 130, token_positions), key_window_per_token=True
         )
-        assert by_token.rel_pos_table_len == 4
-        # bounds that cross the token keep only the token itself, as in key_spans(): one row, relative position 0
+        assert by_token.rel_pos_table_len == 256
+        # bounds that cross the token keep only the token itself, as in key_spans(): one row, rounded up
         crossed = PackedAttentionContext(packed, key_window=(positions + 1, positions - 1))
-        assert [t.tolist() for t in crossed.key_spans()] == [list(range(8)), list(range(1, 9))]
-        assert crossed.rel_pos_table_len == 1
+        assert [t.tolist() for t in crossed.key_spans()] == [list(range(303)), list(range(1, 304))]
+        assert crossed.rel_pos_table_len == 128
         crossed_by_token = PackedAttentionContext(
             packed, key_window=(token_positions + 1, token_positions - 1), key_window_per_token=True
         )
-        assert crossed_by_token.rel_pos_table_len == 1
+        assert crossed_by_token.rel_pos_table_len == 128
+
+    @pytest.mark.unit
+    def test_rel_pos_table_len_of_a_window_takes_few_values_over_the_lengths(self):
+        """The table of a window keeps its length over the batches, so FlexAttention reuses its compiled kernel.
+
+        The chunks of 28 frames with 140 frames to their left, as the Conformer's chunked_limited [140, 27];
+        the bounds are clamped to the utterance, so their reach follows its length below the window.
+        """
+        lengths = {}
+        for max_seqlen in range(1, 3000, 7):
+            positions = torch.arange(max_seqlen)
+            chunk_start = positions // 28 * 28
+            packed = pack_encoder_output(torch.zeros(1, max_seqlen, 1), torch.tensor([max_seqlen]))
+            context = PackedAttentionContext(packed, key_window=(chunk_start - 140, chunk_start + 27))
+            lengths.setdefault(context.rel_pos_table_len, []).append(max_seqlen)
+        # the window reaches up to 167 frames: 128 up to utterances of 128 frames, 256 for all longer ones
+        assert sorted(lengths) == [128, 256]
+        assert max(lengths[128]) <= 128 < min(lengths[256])
 
     @pytest.mark.unit
     @pytest.mark.parametrize("key_window_per_token", [False, True], ids=["by_position", "by_token"])
@@ -384,7 +404,7 @@ class TestPackedAttentionKeyWindow:
         packed = pack_encoder_output(torch.zeros(1, 3, 1), torch.tensor([3]))
         if side == "first":
             # the last query reaches back to key 0, two positions;
-            # an unclamped subtraction overflows and shortens the table to two rows of reach
+            # an unclamped bound overflows the reach and starts the span of the last query far before the utterance
             bounds = (torch.tensor([0, 0, 0]), torch.tensor([0, 1, 2]))
             limits = (torch.tensor([0, 0, torch.iinfo(torch.int64).min]), bounds[1])
         else:
@@ -401,7 +421,7 @@ class TestPackedAttentionKeyWindow:
                     packed, key_window=(bounds[0], beyond), key_window_per_token=key_window_per_token
                 )
         assert [t.tolist() for t in at_limits.key_spans()] == [t.tolist() for t in inside.key_spans()]
-        assert at_limits.rel_pos_table_len == inside.rel_pos_table_len == 3
+        assert at_limits.rel_pos_table_len == inside.rel_pos_table_len == 128
         q, k, v = (torch.randn(3, 2, 4, dtype=torch.float64) for _ in range(3))
         bias = torch.randn(3, 2, 2 * 3 - 1, dtype=torch.float64)
         out = packed_attention(q, k, v, at_limits, rel_pos_bias=bias)
@@ -412,15 +432,15 @@ class TestPackedAttentionKeyWindow:
     @pytest.mark.gpu
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
     def test_rel_pos_table_len_reads_bounds_on_the_device(self):
-        packed = pack_encoder_output(torch.zeros(3, 5, 1), torch.tensor([5, 0, 3]))
-        positions = torch.arange(5, device="cuda")
-        assert PackedAttentionContext(packed, key_window=(positions - 1, positions + 2)).rel_pos_table_len == 3
-        assert PackedAttentionContext(packed, key_window=(positions + 1, positions - 1)).rel_pos_table_len == 1
-        token_positions = torch.tensor([0, 1, 2, 3, 4, 0, 1, 2], device="cuda")
+        packed = pack_encoder_output(torch.zeros(3, 300, 1), torch.tensor([300, 0, 3]))
+        positions = torch.arange(300, device="cuda")
+        assert PackedAttentionContext(packed, key_window=(positions - 200, positions + 2)).rel_pos_table_len == 256
+        assert PackedAttentionContext(packed, key_window=(positions + 1, positions - 1)).rel_pos_table_len == 128
+        token_positions = torch.cat([torch.arange(300), torch.arange(3)]).cuda()
         by_token = PackedAttentionContext(
-            packed, key_window=(token_positions - 3, token_positions), key_window_per_token=True
+            packed, key_window=(token_positions - 130, token_positions), key_window_per_token=True
         )
-        assert by_token.rel_pos_table_len == 4
+        assert by_token.rel_pos_table_len == 256
 
     @pytest.mark.unit
     def test_causal_context_ends_the_keys_at_the_token(self):
@@ -724,6 +744,33 @@ class TestPackedAttentionKernelShapes:
         with torch._dynamo.config.patch(error_on_recompile=True):
             self._attend_with_flex([40, 35])
             self._attend_with_flex([45, 35, 20])
+
+    @pytest.mark.unit
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA FlexAttention")
+    def test_window_table_does_not_recompile_over_the_lengths(self, flex_attention_only):
+        """Batches of different lengths under the same key window share one kernel.
+
+        The window is clamped to the utterance, so its reach follows the length below the window;
+        the Conformer's chunked_limited [140, 27] gave every length from 32 to 96 a table of its own.
+        """
+
+        def attend(max_seqlen):
+            positions = torch.arange(max_seqlen)
+            chunk_start = positions // 28 * 28
+            packed = pack_encoder_output(
+                torch.zeros(2, max_seqlen, 1, device="cuda"), torch.tensor([max_seqlen, 7], device="cuda")
+            )
+            context = PackedAttentionContext(packed, key_window=(chunk_start - 140, chunk_start + 27))
+            q, k, v, pos_query = (torch.randn(context.total_tokens, 2, 16, device="cuda") for _ in range(4))
+            pos_emb = torch.randn(2 * context.rel_pos_table_len - 1, 2, 16, device="cuda")
+            return packed_attention(q, k, v, context, pos_query=pos_query, pos_emb=pos_emb)
+
+        torch._dynamo.reset()
+        attend(32)
+        with torch._dynamo.config.patch(error_on_recompile=True):
+            for max_seqlen in range(33, 97, 7):
+                attend(max_seqlen)
 
     @pytest.mark.unit
     @pytest.mark.gpu

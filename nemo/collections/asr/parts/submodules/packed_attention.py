@@ -251,19 +251,21 @@ class PackedAttentionContext:
     def rel_pos_table_len(self) -> int:
         """The table length ``L``: ``2 * L - 1`` rows for the relative positions ``-(L - 1)`` to ``L - 1``.
 
-        ``rel_pos_max_seqlen``, or the reach of a key window bounded on both sides plus one;
+        ``rel_pos_max_seqlen``, or the reach of a key window bounded on both sides plus one,
+        rounded up like ``padded_max_seqlen``, so that the compiled FlexAttention kernels see few table shapes;
         bounds on the device cost a device read.
         """
         if self._rel_pos_table_len is None:
             table_len = self.rel_pos_max_seqlen
-            if self.key_window_is_bounded and self.total_tokens > 0:
+            # a bounded batch may have rows but a length bound of zero, and then the bounds have no entry
+            if self.key_window_is_bounded and self.total_tokens > 0 and self.max_seqlen > 0:
                 first_key, last_key = self.key_window
                 if self.key_window_per_token:
                     positions = self.position_ids.to(first_key.device)
                 else:
                     positions = torch.arange(self.max_seqlen, device=first_key.device)
                 reach = torch.maximum((positions - first_key).max(), (last_key.to(first_key.device) - positions).max())
-                table_len = min(table_len, int(reach.clamp(min=0)) + 1)
+                table_len = min(table_len, _padded_size(int(reach.clamp(min=0)) + 1, LENGTH_PADDING))
             self._rel_pos_table_len = table_len
         return self._rel_pos_table_len
 
@@ -281,7 +283,8 @@ class PackedAttentionContext:
                 sequence_ids = torch.where(sequence_ids < self.lengths.numel(), sequence_ids, -1)
             first = offsets[sequence_ids]
             start, end = first, offsets[sequence_ids + 1]
-            if self.key_window is not None:
+            # without a position (a bounded batch without tokens) no bound narrows the empty spans
+            if self.key_window is not None and self.max_seqlen > 0:
                 first_key, last_key = self.key_window
                 positions = self.position_ids
                 # the bounds of every token: as given, or looked up by the token's position

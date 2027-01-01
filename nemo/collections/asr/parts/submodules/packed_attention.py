@@ -31,6 +31,7 @@ from nemo.collections.asr.parts.packed_sequence import (
     lengths_to_cu_seqlens,
     packed_encoder_position_ids,
     packed_sequence_ids,
+    zero_slack_rows,
 )
 from nemo.core.utils.optional_libs import TRITON_AVAILABLE
 
@@ -94,7 +95,7 @@ class PackedAttentionContext:
         packed: the packed activations entering the encoder layers; only their sequence metadata is used.
         key_window: a limited attention context, or None for the whole utterance:
             the first and the last key position that a query at each position of an utterance attends to,
-            two integer tensors of shape ``(max_seqlen,)`` indexed by the query position, on any device,
+            two integer tensors (not uint64) of shape ``(max_seqlen,)`` indexed by the query position, on any device,
             either of them None for a side without a limit (both None is the whole utterance).
             Positions beyond the utterance are cut off, and a token always attends to itself.
         key_window_per_token: whether the ``key_window`` bounds are given per token, shape ``(T_total,)``,
@@ -119,8 +120,11 @@ class PackedAttentionContext:
     ):
         self.lengths = packed.lengths
         self.cu_seqlens = packed.cu_seqlens
+        # a bound in capacity mode (PackedEncoderActivations.bounded), the longest utterance otherwise
         self.max_seqlen = packed.max_seqlen
+        # the rows of the token axis: the valid tokens, or the capacity of a bounded batch
         self.total_tokens = packed.total_tokens
+        self.bounded = packed.bounded
         self.device = packed.data.device
         self.sequence_ids = packed_sequence_ids(packed)
         self.position_ids = packed_encoder_position_ids(packed)
@@ -143,10 +147,19 @@ class PackedAttentionContext:
                         f"key_window bounds must have shape ({entries},), one entry per {entry}, "
                         f"got {tuple(bound.shape)}."
                     )
-                if bound.dtype == torch.bool or bound.is_floating_point() or bound.is_complex():
-                    raise TypeError(f"key_window bounds must be integer tensors, got {bound.dtype}.")
+                # uint64 is the one integer dtype whose values do not all fit the int64 positions
+                if bound.dtype in (torch.bool, torch.uint64) or bound.is_floating_point() or bound.is_complex():
+                    raise TypeError(f"key_window bounds must be integer tensors that fit int64, got {bound.dtype}.")
             if first_key is None and last_key is None:
                 key_window = None
+            else:
+                # bounds outside the positions of the longest utterance keep the same keys when clamped to them,
+                # and the clamped bounds leave no room for an int64 overflow in the spans or the table length
+                last_position = max(self.max_seqlen - 1, 0)
+                key_window = tuple(
+                    None if bound is None else bound.to(torch.int64).clamp(0, last_position)
+                    for bound in (first_key, last_key)
+                )
         self.key_window = key_window
         self.key_window_per_token = key_window_per_token
         self.causal = causal
@@ -167,21 +180,48 @@ class PackedAttentionContext:
         self._seq_lens = None
         self._key_spans = None
         self._rel_pos_table_len = None
+        self._efficient_self_meta = None
 
     @classmethod
-    def from_lengths(cls, lengths: Tensor, *, rel_pos_kernel: bool = True) -> "PackedAttentionContext":
+    def from_lengths(
+        cls,
+        lengths: Tensor,
+        *,
+        rel_pos_kernel: bool = True,
+        total_capacity: int | None = None,
+        max_seqlen: int | None = None,
+    ) -> "PackedAttentionContext":
         """Metadata for token-flat ids or states whose sequences have these lengths, in packing order.
+
+        With ``total_capacity`` and ``max_seqlen`` the context is bounded and nothing is copied to the CPU,
+        so the values of the lengths are not checked: the caller keeps them within the two bounds.
 
         Args:
             lengths: sequence lengths of shape ``(B,)`` in an integer dtype, none negative,
                 with a sum that fits the int32 offsets of the variable-length kernels.
             rel_pos_kernel: as for the constructor.
+            total_capacity: the rows of the token buffer of a bounded context, at least the sum of the lengths;
+                an int in ``[0, 2**31 - 1]``.
+            max_seqlen: a bound of the lengths of a bounded context; an int in ``[0, 2**31 - 1]``.
         """
         if lengths.ndim != 1:
             raise ValueError(f"lengths must have shape (B,), got {tuple(lengths.shape)}.")
         if lengths.dtype == torch.bool or lengths.is_floating_point() or lengths.is_complex():
             raise TypeError(f"lengths must have an integer dtype, got {lengths.dtype}.")
         lengths = lengths.to(torch.int64)
+        if total_capacity is not None or max_seqlen is not None:
+            if total_capacity is None or max_seqlen is None:
+                raise ValueError("total_capacity and max_seqlen come together for a bounded context.")
+            for name, bound in (("total_capacity", total_capacity), ("max_seqlen", max_seqlen)):
+                if not isinstance(bound, int) or isinstance(bound, bool):
+                    raise TypeError(f"{name} must be an int, got {type(bound).__name__}.")
+                if not 0 <= bound <= torch.iinfo(torch.int32).max:
+                    raise ValueError(f"{name} must be in [0, 2**31 - 1], got {bound}.")
+            placeholder = lengths.new_empty((total_capacity, 0), dtype=torch.float32)
+            packed = PackedEncoderActivations.from_validated(
+                placeholder, lengths, lengths_to_cu_seqlens(lengths), max_seqlen, bounded=True
+            )
+            return cls(packed, rel_pos_kernel=rel_pos_kernel)
         # one host copy serves the checks and the host values the kernels need
         host_lengths = lengths.tolist()
         if any(length < 0 for length in host_lengths):
@@ -195,6 +235,10 @@ class PackedAttentionContext:
         )
         return cls(packed, rel_pos_kernel=rel_pos_kernel)
 
+    def valid_rows(self) -> Tensor:
+        """Boolean mask of the rows that hold valid tokens, shape ``(T_total,)``."""
+        return torch.arange(self.total_tokens, device=self.device) < self.cu_seqlens[-1].to(torch.int64)
+
     @property
     def sequence_slices(self) -> tuple[tuple[int, int], ...]:
         """Host copies of the utterance boundaries, for the per-utterance reference path."""
@@ -207,19 +251,21 @@ class PackedAttentionContext:
     def rel_pos_table_len(self) -> int:
         """The table length ``L``: ``2 * L - 1`` rows for the relative positions ``-(L - 1)`` to ``L - 1``.
 
-        ``rel_pos_max_seqlen``, or the reach of a key window bounded on both sides plus one;
+        ``rel_pos_max_seqlen``, or the reach of a key window bounded on both sides plus one,
+        rounded up like ``padded_max_seqlen``, so that the compiled FlexAttention kernels see few table shapes;
         bounds on the device cost a device read.
         """
         if self._rel_pos_table_len is None:
             table_len = self.rel_pos_max_seqlen
-            if self.key_window_is_bounded and self.total_tokens > 0:
+            # a bounded batch may have rows but a length bound of zero, and then the bounds have no entry
+            if self.key_window_is_bounded and self.total_tokens > 0 and self.max_seqlen > 0:
                 first_key, last_key = self.key_window
                 if self.key_window_per_token:
                     positions = self.position_ids.to(first_key.device)
                 else:
                     positions = torch.arange(self.max_seqlen, device=first_key.device)
                 reach = torch.maximum((positions - first_key).max(), (last_key.to(first_key.device) - positions).max())
-                table_len = min(table_len, int(reach.clamp(min=0)) + 1)
+                table_len = min(table_len, _padded_size(int(reach.clamp(min=0)) + 1, LENGTH_PADDING))
             self._rel_pos_table_len = table_len
         return self._rel_pos_table_len
 
@@ -231,15 +277,20 @@ class PackedAttentionContext:
         """
         if self._key_spans is None:
             offsets = self.cu_seqlens.to(torch.int64)
-            first = offsets[self.sequence_ids]
-            start, end = first, offsets[self.sequence_ids + 1]
-            if self.key_window is not None:
+            sequence_ids = self.sequence_ids
+            if self.bounded:
+                # the slack rows belong to no utterance: the sentinel gives them an empty span
+                sequence_ids = torch.where(sequence_ids < self.lengths.numel(), sequence_ids, -1)
+            first = offsets[sequence_ids]
+            start, end = first, offsets[sequence_ids + 1]
+            # without a position (a bounded batch without tokens) no bound narrows the empty spans
+            if self.key_window is not None and self.max_seqlen > 0:
                 first_key, last_key = self.key_window
                 positions = self.position_ids
                 # the bounds of every token: as given, or looked up by the token's position
                 rows = slice(None) if self.key_window_per_token else positions
                 if first_key is not None:
-                    start = first + torch.minimum(first_key.to(self.device)[rows], positions).clamp(min=0)
+                    start = first + torch.minimum(first_key.to(self.device)[rows], positions)
                 if last_key is not None:
                     end = torch.minimum(first + torch.maximum(last_key.to(self.device)[rows], positions) + 1, end)
             if self.causal:
@@ -371,6 +422,7 @@ def packed_attention(
     rel_pos_bias: Tensor | None = None,
     dropout_p: float = 0.0,
     scale: float | None = None,
+    prefer_fa3: bool = False,
 ) -> Tensor:
     """Attend within utterances over token-flat queries, keys and values.
 
@@ -386,6 +438,9 @@ def packed_attention(
     Elsewhere, and for float64 (FlexAttention's kernels compute in float32 at most),
     the utterances are attended one at a time with dense attention,
     which is also the reference of the unit tests.
+    Dense attention and memory-efficient attention copy the utterance boundaries from the GPU to the CPU,
+    also for a bounded context (capacity mode), so they cannot run inside a CUDA graph capture;
+    the other paths copy nothing.
 
     Args:
         q: queries, shape ``(T_total, H, d_k)``.
@@ -414,6 +469,7 @@ def packed_attention(
         scale: finite score scale, ``1 / sqrt(d_k)`` by default; zero gives uniform weights,
             a negative scale turns the order of the scores around;
             a one-element tensor or NumPy scalar is read as a number, so it must not require a gradient.
+        prefer_fa3: prefer FlashAttention 3 on Hopper for bidirectional bfloat16 variable-length FlashAttention.
 
     Returns:
         Context vectors of shape ``(T_total, H, d_k)``.
@@ -488,6 +544,12 @@ def packed_attention(
             f"{2 * context.max_seqlen - 1} (2 * max_seqlen - 1); only a key window bounded on both sides "
             "takes a narrower one."
         )
+    if context.bounded:
+        # the kernels neither read nor write the slack rows, so their gradients there are undefined;
+        # zeroing the inputs routes those gradients to nothing (the backward of where drops them)
+        q, k, v = (_zero_slack_rows(t, context) for t in (q, k, v))
+        if pos_query is not None:
+            pos_query = _zero_slack_rows(pos_query, context)
     if context.total_tokens == 0:
         # keep every projection in the autograd graph when a rank holds no valid token,
         # so distributed gradient reductions see the same parameters on all ranks
@@ -518,10 +580,13 @@ def packed_attention(
     if q.is_cuda and q.dtype != torch.float64:
         # variable-length FlashAttention knows the utterance boundaries only, not a window inside them
         if pos_query is None and rel_pos_bias is None and context.key_window is None:
-            flash = _flash_attention_varlen(q)
+            if prefer_fa3 and not context.causal and dropout_p == 0.0:
+                flash = _flash_attention_varlen(q, prefer_fa3=True)
+            else:
+                flash = _flash_attention_varlen(q)
             if flash is not None:
                 q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
-                return flash(
+                out = flash(
                     q,
                     k,
                     v,
@@ -533,6 +598,7 @@ def packed_attention(
                     softmax_scale=scale,
                     causal=context.causal,
                 )
+                return _zero_slack_rows(out, context)
             if dropout_p > 0.0:
                 # FlexAttention, the path without dropout, keeps the numerics of earlier versions
                 return _efficient_packed_attention(
@@ -563,9 +629,10 @@ def packed_attention(
                 "otherwise, as for a limited attention context, "
                 "set dropout_att: 0 on the encoder for packed sequences."
             )
-        return _flex_packed_attention(
+        out = _flex_packed_attention(
             q, k, v, context, rel_pos_bias=_materialized(pos_query, pos_emb, rel_pos_bias), scale=scale
         )
+        return _zero_slack_rows(out, context)
     return _reference_packed_attention(
         q,
         k,
@@ -624,6 +691,9 @@ def packed_cross_attention(
     where FlashAttention does not apply (float32, a head width above 256 or not divisible by 8, a GPU before Ampere).
     On the CPU, and for float64, the sequences are attended one at a time with dense attention,
     which is also the reference of the unit tests.
+    Dense attention, memory-efficient attention and the length check of ``causal`` with two context objects
+    copy utterance boundaries from the GPU to the CPU, also for bounded contexts (capacity mode),
+    so they cannot run inside a CUDA graph capture; FlashAttention copies nothing.
 
     Args:
         q: queries, shape ``(Q_total, H, d_k)``.
@@ -659,6 +729,9 @@ def packed_cross_attention(
         )
     if causal and query_context is not key_context and not torch.equal(query_context.lengths, key_context.lengths):
         raise ValueError("causal packed attention needs equal query and key lengths per sequence.")
+    if query_context.bounded or key_context.bounded:
+        q = _zero_slack_rows(q, query_context)
+        k, v = _zero_slack_rows(k, key_context), _zero_slack_rows(v, key_context)
     if query_context.total_tokens == 0 or key_context.total_tokens == 0 or dropout_p == 1.0:
         # a zero context without keys, or with every weight dropped as nn.Dropout(1.0) on the attention weights
         # would, the same on every backend (FlashAttention raises for dropout 1.0);
@@ -672,7 +745,7 @@ def packed_cross_attention(
             return _efficient_packed_attention(
                 q, k, v, query_context, key_context, causal=causal, dropout_p=dropout_p, scale=scale
             )
-        return flash(
+        out = flash(
             q.contiguous(),
             k.contiguous(),
             v.contiguous(),
@@ -684,9 +757,15 @@ def packed_cross_attention(
             softmax_scale=scale,
             causal=causal,
         )
+        return _zero_slack_rows(out, query_context)
     return _reference_packed_cross_attention(
         q, k, v, query_context, key_context, causal=causal, dropout_p=dropout_p, scale=scale
     )
+
+
+def _zero_slack_rows(out: Tensor, context: PackedAttentionContext) -> Tensor:
+    """Zero the rows beyond the valid tokens of a bounded batch, which the variable-length kernels leave unwritten."""
+    return zero_slack_rows(out, context.cu_seqlens) if context.bounded else out
 
 
 def _efficient_packed_attention(
@@ -705,50 +784,98 @@ def _efficient_packed_attention(
     The kernel takes neither empty sequences nor every head width: the sequences with queries and keys are attended,
     the queries of a sequence without keys get a zero context, and the head axis is zero-padded and sliced back.
     """
-    query_lengths = [end - start for start, end in query_context.sequence_slices]
-    key_lengths = [end - start for start, end in key_context.sequence_slices]
-    kept = [index for index, lengths in enumerate(zip(query_lengths, key_lengths)) if min(lengths) > 0]
     # empty-slice sums keep the gradient edges to q, k and v, like the empty-batch anchor of packed_cross_attention
-    anchor = (q[:0].sum() + k[:0].sum() + v[:0].sum()).to(q.dtype)
-    if not kept:
-        return q.new_zeros(q.shape) + anchor
-    query_rows = query_context.total_tokens == sum(query_lengths[index] for index in kept)
-    key_rows = key_context.total_tokens == sum(key_lengths[index] for index in kept)
-    query_index = None
-    if not query_rows:
-        query_index = _sequence_rows(query_context, kept, q.device)
-        q = q.index_select(0, query_index)
-    if not key_rows:
-        key_index = _sequence_rows(key_context, kept, k.device)
-        k, v = k.index_select(0, key_index), v.index_select(0, key_index)
+    anchor = (q[:0].sum() + k[:0].sum() + v[:0].sum()).to(q.dtype) if torch.is_grad_enabled() else None
+    if query_context is key_context:
+        meta = query_context._efficient_self_meta
+        if (
+            meta is None
+            or (meta[1] is not None and meta[1].device != q.device)
+            or (meta[2] is not None and meta[2].device != q.device)
+        ):
+            query_lengths = [end - start for start, end in query_context.sequence_slices]
+            kept = [index for index, length in enumerate(query_lengths) if length > 0]
+            if not kept:
+                meta = (False, None, None, 0, 0)
+            else:
+                kept_lengths = [query_lengths[index] for index in kept]
+                query_index = (
+                    None
+                    if query_context.total_tokens == sum(kept_lengths)
+                    else _sequence_rows(query_context, kept, q.device)
+                )
+                totals = [0]
+                running = 0
+                for length in kept_lengths:
+                    running += length
+                    totals.append(running)
+                offsets = torch.tensor(totals, device=q.device, dtype=torch.int64)
+                meta = (True, query_index, offsets, min(kept_lengths), max(kept_lengths))
+            query_context._efficient_self_meta = meta
+        has_kept, query_index, query_offsets, query_min, query_max = meta
+        if not has_kept:
+            zeros = q.new_zeros(q.shape)
+            return zeros + anchor if anchor is not None else zeros
+        if query_index is not None:
+            q, k, v = (tensor.index_select(0, query_index) for tensor in (q, k, v))
+        key_offsets, key_min, key_max = query_offsets, query_min, query_max
+    else:
+        query_lengths = [end - start for start, end in query_context.sequence_slices]
+        key_lengths = [end - start for start, end in key_context.sequence_slices]
+        kept = [index for index, lengths in enumerate(zip(query_lengths, key_lengths)) if min(lengths) > 0]
+        if not kept:
+            zeros = q.new_zeros(q.shape)
+            return zeros + anchor if anchor is not None else zeros
+        query_rows = query_context.total_tokens == sum(query_lengths[index] for index in kept)
+        key_rows = key_context.total_tokens == sum(key_lengths[index] for index in kept)
+        query_index = None
+        if not query_rows:
+            query_index = _sequence_rows(query_context, kept, q.device)
+            q = q.index_select(0, query_index)
+        if not key_rows:
+            key_index = _sequence_rows(key_context, kept, k.device)
+            k, v = k.index_select(0, key_index), v.index_select(0, key_index)
+
+        def jagged_offsets(lengths: list[int]) -> Tensor:
+            totals = [0]
+            running = 0
+            for length in lengths:
+                running += length
+                totals.append(running)
+            return torch.tensor(totals, device=q.device, dtype=torch.int64)
+
+        kept_query_lengths = [query_lengths[index] for index in kept]
+        query_offsets = jagged_offsets(kept_query_lengths)
+        query_min, query_max = min(kept_query_lengths), max(kept_query_lengths)
+        kept_key_lengths = [key_lengths[index] for index in kept]
+        key_offsets = jagged_offsets(kept_key_lengths)
+        key_min, key_max = min(kept_key_lengths), max(kept_key_lengths)
     head_dim = q.shape[-1]
     width_pad = -head_dim % EFFICIENT_HEAD_DIM_MULTIPLE
     if width_pad:
         q, k, v = (F.pad(tensor, (0, width_pad)) for tensor in (q, k, v))
 
-    def jagged(values: Tensor, lengths: list[int]) -> Tensor:
-        offsets = torch.tensor([0] + lengths, device=values.device, dtype=torch.int64).cumsum(0)
+    def jagged(values: Tensor, offsets: Tensor, min_len: int, max_len: int) -> Tensor:
         nested = torch.nested.nested_tensor_from_jagged(
-            values.contiguous(), offsets, min_seqlen=min(lengths), max_seqlen=max(lengths)
+            values.contiguous(), offsets, min_seqlen=min_len, max_seqlen=max_len
         )
         return nested.transpose(1, 2)
 
-    kept_query_lengths = [query_lengths[index] for index in kept]
-    kept_key_lengths = [key_lengths[index] for index in kept]
     with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
         out = F.scaled_dot_product_attention(
-            jagged(q, kept_query_lengths),
-            jagged(k, kept_key_lengths),
-            jagged(v, kept_key_lengths),
+            jagged(q, query_offsets, query_min, query_max),
+            jagged(k, key_offsets, key_min, key_max),
+            jagged(v, key_offsets, key_min, key_max),
             dropout_p=dropout_p,
             is_causal=causal,
             scale=scale,
         )
     out = out.transpose(1, 2).values()[..., :head_dim]
     if query_index is None:
-        return out + anchor
+        return out + anchor if anchor is not None else out
     full = out.new_zeros((query_context.total_tokens,) + tuple(out.shape[1:]))
-    return full.index_copy(0, query_index, out) + anchor
+    result = full.index_copy(0, query_index, out)
+    return result + anchor if anchor is not None else result
 
 
 def _sequence_rows(context: PackedAttentionContext, sequences: list[int], device: torch.device) -> Tensor:
@@ -789,14 +916,16 @@ def _recompile_limit_patch():
     return torch._dynamo.config.patch(**settings)
 
 
-def _flash_attention_varlen(q: Tensor) -> Callable | None:
+def _flash_attention_varlen(q: Tensor, *, prefer_fa3: bool = False) -> Callable | None:
     """The variable-length FlashAttention provider for bias-free attention, or None when it does not apply."""
+    head_dim = q.shape[-1]
+    if q.dtype not in (torch.float16, torch.bfloat16) or head_dim > 256 or head_dim % 8 != 0:
+        return None
     # a function-level import: the modules package initializes the encoders, which import this module
     from nemo.collections.asr.modules.transformer_encoder_utils import _select_flash_attention_varlen
 
-    head_dim = q.shape[-1]
     # the same width rule as packed_attention_supports_dropout
-    return _select_flash_attention_varlen(q, static_eligible=head_dim <= 256 and head_dim % 8 == 0)
+    return _select_flash_attention_varlen(q, static_eligible=True, prefer_fa3=prefer_fa3)
 
 
 def _materialized(pos_query: Tensor | None, pos_emb: Tensor | None, rel_pos_bias: Tensor | None) -> Tensor | None:
@@ -906,7 +1035,22 @@ def _reference_packed_attention(
         if dropout_p > 0.0:
             weights = torch.nn.functional.dropout(weights, p=dropout_p, training=True)
         outputs.append(torch.matmul(weights, vi).transpose(0, 1).to(q.dtype))
-    return torch.cat(outputs, dim=0)
+    if not outputs and q.shape[0] > 0:
+        # a bounded batch without utterances: zeros that keep the gradient edges (empty-slice sums)
+        anchor = q[:0].sum() + k[:0].sum() + v[:0].sum()
+        if rel_pos_bias is not None:
+            anchor = anchor + rel_pos_bias[:0].sum()
+        return torch.zeros_like(v) + anchor.to(v.dtype)
+    return _rows_to_buffer(torch.cat(outputs, dim=0) if outputs else q.new_zeros((0,) + q.shape[1:]), context, q)
+
+
+def _rows_to_buffer(out: Tensor, context: PackedAttentionContext, like: Tensor) -> Tensor:
+    """Pad the per-utterance results to the rows of the token buffer (zeros for the slack rows of a bounded batch)."""
+    if out.shape[0] == like.shape[0]:
+        return out
+    if out.shape[0] > like.shape[0]:
+        raise ValueError(f"the utterances hold {out.shape[0]} rows, more than the {like.shape[0]} rows of the buffer.")
+    return torch.cat([out, like.new_zeros((like.shape[0] - out.shape[0],) + tuple(out.shape[1:]))], dim=0)
 
 
 def _reference_packed_cross_attention(
@@ -943,4 +1087,7 @@ def _reference_packed_cross_attention(
         if dropout_p > 0.0:
             weights = torch.nn.functional.dropout(weights, p=dropout_p, training=True)
         outputs.append(torch.matmul(weights, vi).transpose(0, 1))
-    return torch.cat(outputs, dim=0)
+    if not outputs and q.shape[0] > 0:
+        # a bounded batch without utterances: zeros that keep the gradient edges, as in the self-attention reference
+        return torch.zeros_like(q) + (q[:0].sum() + k[:0].sum() + v[:0].sum()).to(q.dtype)
+    return _rows_to_buffer(torch.cat(outputs, dim=0) if outputs else q.new_zeros((0,) + q.shape[1:]), query_context, q)

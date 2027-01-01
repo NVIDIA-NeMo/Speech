@@ -53,13 +53,20 @@ from nemo.utils import logging
 @register_throughput_policy(SpeechToSpeechThroughputPolicy)
 @with_model_init_callbacks
 class DuplexS2SSpeechDecoderModel(LightningModule, HFHubMixin):
-    def __init__(self, cfg: dict) -> None:
+    def __init__(self, cfg: dict, *, skip_llm_initialization: bool = False) -> None:
+        """Construct the model.
+
+        Args:
+            cfg: Model configuration.
+            skip_llm_initialization: Skip LLM initialization before an immediate strict full-checkpoint restore.
+                The model is not usable until that restore completes. Ordinary training must leave this disabled.
+        """
         assert isinstance(cfg, dict), (
             "You must pass the config to DuplexS2SModel as a Python dict to support hyperparameter serialization "
             f"in PTL checkpoints (we got: '{type(cfg)=}')."
         )
         super().__init__()
-        self.save_hyperparameters()
+        self.save_hyperparameters(ignore=["skip_llm_initialization"])
         self.cfg = DictConfig(cfg)
 
         setup_audio_codec(self)
@@ -72,7 +79,11 @@ class DuplexS2SSpeechDecoderModel(LightningModule, HFHubMixin):
         # to feed them to the audio codec head.
         tokenizer_src = self.cfg.get("tokenizer_path", None) or self.cfg.pretrained_llm
         self.tokenizer = AutoTokenizer(tokenizer_src, use_fast=True)
-        llm = load_pretrained_hf(self.cfg.pretrained_llm, pretrained_weights=self.cfg.pretrained_weights).train()
+        llm = load_pretrained_hf(
+            self.cfg.pretrained_llm,
+            pretrained_weights=self.cfg.pretrained_weights,
+            skip_initialization=skip_llm_initialization,
+        ).train()
         self.llm = llm.model  # fetch PretrainedBaseModel from model "ForCausalLM"
         self.lm_head = llm.lm_head
         # Note: we have to "move out" the token embedding outside of LLM to avoid

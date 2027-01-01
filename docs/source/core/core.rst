@@ -202,7 +202,43 @@ First, instantiate the model and trainer, then call ``.fit``:
     trainer.test(model=model)
 
 All `Trainer arguments <https://lightning.ai/docs/pytorch/stable/common/trainer.html>`_ can be set in the NeMo configuration.
-    
+
+Compiled training step
+~~~~~~~~~~~~~~~~~~~~~~
+
+``CUDAGraphCallback`` captures a whole training iteration (forward, backward and optimizer step) as one CUDA graph.
+With ``compile_step="torch_compile"`` it also runs the forward and backward through ``torch.compile`` as one graph.
+Every batch must have the same shapes, and the model provides the tensor part of its step as ``training_loss``:
+
+.. code-block:: python
+
+    from nemo.utils.callbacks import CUDAGraphCallback
+
+    class MyModel(ModelPT):
+        def training_loss(self, batch):
+            loss = ...  # tensors only: no logging, no .item()
+            return loss, {"train_loss": loss}
+
+        def training_step(self, batch, batch_idx):
+            loss, logs = self.training_loss(batch)
+            return {"loss": loss, "log": logs}
+
+    callback = CUDAGraphCallback(capture_iteration=12, compile_step="torch_compile")
+    # replaces the callbacks of cfg.trainer
+    trainer = pl.Trainer(**{**cfg.trainer, "callbacks": [callback]})
+
+Limitations:
+
+- The option needs PyTorch 2.9 or newer and a model with automatic optimization.
+- Anything in ``training_loss`` that ``torch.compile`` cannot put into one graph raises,
+  for example ``torch.nn.functional.ctc_loss``.
+- A call of a NeMo module with ``@typecheck`` has to pass every argument of its ``forward``,
+  also the optional ones: ``torch.compile`` fails when ``forward`` reads a default that the call left out.
+- Calls of ``training_loss`` from outside ``training_step``, such as from ``validation_step``, run uncompiled.
+
+``Trainer.fit(torch.compile(model))`` is the alternative for a step with changing shapes:
+it compiles ``training_step`` as it is and runs eagerly what cannot be compiled.
+
 
 Configuration
 -------------
@@ -505,8 +541,8 @@ in Python or, for a model attribute, through ``optim_param_groups``:
                 weight_decay: 0.0
 
 The step runs in its multi-tensor form by default (``foreach: true``):
-one batched Newton-Schulz iteration per matrix shape,
-faster, with transient memory for the stacked matrices of the largest shape group.
+batched Newton-Schulz iterations over the matrices of one shape,
+faster, with bounded transient memory for the batched matrices.
 ``foreach: false`` selects the per-parameter loop, which computes the same update up to bfloat16 rounding.
 For a step captured in a CUDA graph or compiled with ``torch.compile``,
 pass the learning rate as a one-element tensor on the device and set ``capturable: true``.
@@ -515,6 +551,11 @@ pass the learning rate as a one-element tensor on the device and set ``capturabl
 
     # a step to be captured in a CUDA graph: the schedule fills the tensor learning rate in place
     optimizer = Muon(model.parameters(), lr=torch.tensor(0.02, device="cuda"), capturable=True)
+
+For FSDP2, set ``distribute_orthogonalization: true`` to share the Newton-Schulz work across shard ranks.
+This option applies to the multi-tensor step when same-shaped matrices are evenly row-sharded along one mesh dimension.
+The batch must contain at least two matrices and enough matrices to use at least half of the shard ranks.
+Other batches use the standard update. The option can be changed when resuming from an optimizer checkpoint.
 
 Optimizer Params
 ~~~~~~~~~~~~~~~~
@@ -692,6 +733,29 @@ as shown below we can update this config prior to restoring the model.
     model = model_class.restore_from('/path/to/model.nemo', override_config_path=config)
     # OR
     model = model_class.from_pretrained('name_of_the_model', override_config_path=config)
+
+Allowed Config Targets
+~~~~~~~~~~~~~~~~~~~~~~
+
+NeMo model configs can instantiate approved classes and functions. The ASR callable allowlist includes the
+transformer factory used by model recipes. Other ASR functions require explicit trust.
+A target that is disallowed raises ``UnsafeTargetError``. To trust another module, for example one containing
+a custom attention block, name it in ``NEMO_ALLOWED_TARGET_PREFIXES`` (comma-separated module names)
+or call :func:`~nemo.core.classes.common.add_allowed_target_prefixes` before the model is built:
+
+.. code-block:: Python
+
+    from nemo.core.classes import ModelPT
+    from nemo.core.classes.common import add_allowed_target_prefixes
+
+    add_allowed_target_prefixes("my_blocks")
+    model = ModelPT.restore_from('/path/to/model.nemo')
+
+A config can then call every class and function defined in that package, with arguments of its choosing,
+so add only packages you trust with every config and ``.nemo`` file you load.
+The environment variable is read once, when NeMo is imported, so set it before the process starts;
+``hydra_runner`` refuses a config that changes it through ``hydra.job.env_set``.
+Modules of the Python standard library are refused.
 
 Register Artifacts
 ------------------

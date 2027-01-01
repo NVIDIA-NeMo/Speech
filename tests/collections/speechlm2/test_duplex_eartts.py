@@ -14,9 +14,10 @@
 # limitations under the License.
 
 import json
-import os
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -24,8 +25,14 @@ from huggingface_hub import PyTorchModelHubMixin
 from lhotse import CutSet, SupervisionSegment
 from lhotse.testing.dummies import dummy_cut, dummy_recording
 from omegaconf import DictConfig
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Whitespace
+from transformers import PreTrainedTokenizerFast
 
+from nemo.collections.asr.models import EncDecSpeakerLabelModel
 from nemo.collections.common.data.utils import move_data_to_device
+from nemo.collections.common.tokenizers import AutoTokenizer
 from nemo.collections.speechlm2.data.duplex_ear_tts_dataset import (
     DuplexEARTTSDataset,
     add_speech_delay,
@@ -164,17 +171,17 @@ test_eartts_config = {
             "max_steps": 100_000_000,
         },
         "codec_config": {
-            "latent_size": 512,
-            "n_fft": 16,
-            "hop_length": 4,
-            "base_hidden_size": 384,
-            "channel_mult": [1, 2, 4],
-            "rates": [7, 7, 9],
-            "num_blocks": 3,
+            "latent_size": 16,
+            "n_fft": 72,
+            "hop_length": 36,
+            "base_hidden_size": 16,
+            "channel_mult": [1, 2],
+            "rates": [7, 7],
+            "num_blocks": 1,
             "kernel_size": 7,
             "groups": 1,
-            "codebook_size": 1024,
-            "num_quantizers": 31,
+            "codebook_size": 16,
+            "num_quantizers": 4,
             "wav_to_token_ratio": 1764,
         },
         "num_delay_speech_tokens": 2,
@@ -187,18 +194,18 @@ test_eartts_config = {
             "backbone_model_class": None,
             "backbone_config_class": None,
             "backbone_config": {
-                "hidden_size": 1152,
-                "intermediate_size": 4608,
+                "hidden_size": 64,
+                "intermediate_size": 128,
                 "num_hidden_layers": 1,
-                "num_attention_heads": 16,
-                "num_key_value_heads": 16,
-                "head_dim": 72,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 4,
+                "head_dim": 16,
                 "attention_dropout": 0.1,
                 "use_cache": False,
             },
-            "latent_size": 512,
-            "codebook_size": 1024,
-            "num_quantizers": 31,
+            "latent_size": 16,
+            "codebook_size": 16,
+            "num_quantizers": 4,
             "context_hidden_size": None,
             "cas_config": {
                 "backbone_type": "t5gemma",
@@ -207,22 +214,22 @@ test_eartts_config = {
                 "backbone_config": {
                     "is_encoder_decoder": False,
                     "encoder": {
-                        "hidden_size": 1152,
-                        "intermediate_size": 4608,
+                        "hidden_size": 64,
+                        "intermediate_size": 128,
                         "num_hidden_layers": 1,
-                        "num_attention_heads": 16,
-                        "num_key_value_heads": 16,
-                        "head_dim": 72,
+                        "num_attention_heads": 4,
+                        "num_key_value_heads": 4,
+                        "head_dim": 16,
                         "use_cache": False,
                         "attention_dropout": 0.1,
                     },
                 },
             },
             "mog_head_config": {
-                "intermediate_size": 4608,
-                "num_layers": 3,
-                "low_rank": 64,
-                "num_predictions": 1024,
+                "intermediate_size": 128,
+                "num_layers": 2,
+                "low_rank": 8,
+                "num_predictions": 16,
                 "min_log_std": -4.0,
                 "eps": 1e-6,
             },
@@ -286,14 +293,29 @@ test_eartts_config = {
     },
 }
 
-# set CI cached path
-if os.path.exists("/home/TestData/nvidia--NVIDIA-Nemotron-Nano-9B-v2/"):
-    test_eartts_config["model"]["pretrained_lm_name"] = "/home/TestData/nvidia--NVIDIA-Nemotron-Nano-9B-v2/"
+
+@pytest.fixture(scope="module")
+def eartts_config(speechlm2_tiny_eartts_tokenizer, speechlm2_tiny_scoring_asr_checkpoint, tmp_path_factory):
+    tokenizer = AutoTokenizer(
+        speechlm2_tiny_eartts_tokenizer,
+        use_fast=True,
+        bos_token="<s>",
+        eos_token="</s>",
+        pad_token="<SPECIAL_12>",
+    )
+    cfg = deepcopy(test_eartts_config)
+    cfg["model"]["pretrained_lm_name"] = speechlm2_tiny_eartts_tokenizer
+    cfg["model"]["scoring_asr"] = speechlm2_tiny_scoring_asr_checkpoint
+    cfg["exp_manager"]["explicit_log_dir"] = str(tmp_path_factory.mktemp("eartts_logs"))
+    tts_cfg = cfg["model"]["tts_config"]
+    for backbone_cfg in (tts_cfg["backbone_config"], tts_cfg["cas_config"]["backbone_config"]["encoder"]):
+        backbone_cfg["vocab_size"] = tokenizer.vocab_size
+    return cfg
 
 
 @pytest.mark.gpu
 @pytest.mark.unit
-def test_codec_silence_tokens_are_computed_lazily(monkeypatch):
+def test_codec_silence_tokens_are_computed_lazily(monkeypatch, eartts_config):
     # Running the codec on CPU at construction time fails with oneDNN on arm64 (long depthwise conv).
     encode_calls = []
     original_encode = RVQVAEModel.encode
@@ -303,7 +325,7 @@ def test_codec_silence_tokens_are_computed_lazily(monkeypatch):
         return original_encode(self, *args, **kwargs)
 
     monkeypatch.setattr(RVQVAEModel, "encode", spy_encode)
-    model = DuplexEARTTS(deepcopy(test_eartts_config))
+    model = DuplexEARTTS(deepcopy(eartts_config))
     assert encode_calls == [], "The audio codec must not run during model construction."
 
     expected = model.get_codec_silence_frame()
@@ -318,7 +340,7 @@ def test_codec_silence_tokens_are_computed_lazily(monkeypatch):
     assert len(encode_calls) == 1
 
     # Silence tokens stored in a checkpoint take precedence and are not recomputed.
-    stored = (expected + 1) % test_eartts_config["model"]["codec_config"]["codebook_size"]
+    stored = (expected + 1) % eartts_config["model"]["codec_config"]["codebook_size"]
     model.load_state_dict({**model.state_dict(), "codec_silence_tokens": stored})
     assert torch.equal(model.get_codec_silence_tokens(), stored.to(model.device))
     assert len(encode_calls) == 1
@@ -330,19 +352,46 @@ def test_codec_silence_tokens_are_computed_lazily(monkeypatch):
 
 
 @pytest.fixture(scope="module")
-def model(cuda_default_device, tmp_path_factory):
-    cfg = deepcopy(test_eartts_config)
-    cfg["exp_manager"]["explicit_log_dir"] = str(tmp_path_factory.mktemp("eartts_logs"))
-    model = DuplexEARTTS(cfg)
+def model(cuda_default_device, eartts_config):
+    model = DuplexEARTTS(deepcopy(eartts_config))
     if torch.cuda.is_available():
         model.to("cuda")
     return model
 
 
+@pytest.fixture()
+def small_model(cuda_default_device, tmp_path: Path, speechlm2_tiny_scoring_asr_checkpoint) -> DuplexEARTTS:
+    """Build the real generation path without pretrained assets or production-sized layers."""
+    tokens = ["<unk>", "<s>", "</s>", "<SPECIAL_12>", "hi", "hello"]
+    vocab = {token: idx for idx, token in enumerate(dict.fromkeys([*tokens, *"".join(tokens)]))}
+    tokenizer = Tokenizer(WordLevel(vocab, unk_token="<unk>"))
+    tokenizer.pre_tokenizer = Whitespace()
+    tokenizer_path = tmp_path / "tokenizer"
+    PreTrainedTokenizerFast(
+        tokenizer_object=tokenizer, unk_token="<unk>", bos_token="<s>", eos_token="</s>", pad_token="<SPECIAL_12>"
+    ).save_pretrained(tokenizer_path)
+
+    cfg = deepcopy(test_eartts_config)
+    cfg["exp_manager"]["explicit_log_dir"] = str(tmp_path)
+    cfg["model"]["tokenizer_path"] = str(tokenizer_path)
+    cfg["model"]["scoring_asr"] = speechlm2_tiny_scoring_asr_checkpoint
+    tts_cfg = cfg["model"]["tts_config"]
+    for backbone_cfg in (tts_cfg["backbone_config"], tts_cfg["cas_config"]["backbone_config"]["encoder"]):
+        backbone_cfg["vocab_size"] = len(vocab)
+    return DuplexEARTTS(cfg).eval()
+
+
 @pytest.fixture(scope="module")
-def dataset(model):
+def dataset(speechlm2_tiny_eartts_tokenizer):
+    tokenizer = AutoTokenizer(
+        speechlm2_tiny_eartts_tokenizer,
+        use_fast=True,
+        bos_token="<s>",
+        eos_token="</s>",
+        pad_token="<SPECIAL_12>",
+    )
     return DuplexEARTTSDataset(
-        model.tokenizer,
+        tokenizer,
         add_text_bos_and_eos_in_each_turn=True,
         add_audio_prompt=True,
         audio_prompt_duration=3.0,
@@ -442,116 +491,19 @@ def test_eartts_dataset(dataset, training_cutset_batch):
 
     # Check target text consistency
     assert batch["target_texts"] == ["hello okay"]
+    bos = dataset.tokenizer.bos_id
+    eos = dataset.tokenizer.eos_id
+    pad = dataset.tokenizer.pad_id
+    ok_ids = dataset.tokenizer.text_to_ids("ok")
+    okay_ids = dataset.tokenizer.text_to_ids("okay")
+    assert len(ok_ids) == 1
+    assert len(okay_ids) == 2
+    prompt_prefix = [eos, *([pad] * 36), eos]
     assert batch["source_tokens"].tolist() == [
-        [
-            2,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            2,
-            1,
-            2,
-            12,
-            12,
-            12,
-            12,
-            1,
-            1662,
-            2,
-            12,
-            12,
-            12,
-            12,
-        ]
+        [*prompt_prefix, bos, eos, pad, pad, pad, pad, bos, ok_ids[0], eos, pad, pad, pad, pad]
     ]
-
     assert batch["target_text_tokens"].tolist() == [
-        [
-            2,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            12,
-            2,
-            12,
-            12,
-            12,
-            12,
-            1,
-            2,
-            12,
-            12,
-            1,
-            2,
-            1417,
-            12,
-            12,
-        ]
+        [*prompt_prefix, pad, pad, pad, pad, bos, eos, pad, pad, bos, eos, okay_ids[1], pad, pad]
     ]
 
     # Check task
@@ -670,7 +622,14 @@ def test_eartts_training_step(model, dataset, training_cutset_batch):
 
 
 @pytest.mark.gpu
-def test_eartts_validation_step(model, dataset, training_cutset_batch):
+def test_eartts_validation_step(
+    model, dataset, training_cutset_batch, monkeypatch, speechlm2_tiny_speaker_encoder_factory
+):
+    monkeypatch.setattr(
+        EncDecSpeakerLabelModel,
+        "from_pretrained",
+        classmethod(lambda cls, *args, **kwargs: speechlm2_tiny_speaker_encoder_factory().to(model.device)),
+    )
     model.eval()
     model.on_validation_epoch_start()
     batch = dataset[training_cutset_batch]
@@ -770,9 +729,11 @@ def test_eartts_offline_generation_rejects_malformed_text_lengths(model, subword
         )
 
 
+@pytest.mark.gpu
 @pytest.mark.parametrize("num_delay_speech_tokens", [0, 2])
-def test_eartts_evaluation_scores_each_row_on_its_own_audio_length(model, monkeypatch, num_delay_speech_tokens):
+def test_eartts_evaluation_scores_each_row_on_its_own_audio_length(small_model, num_delay_speech_tokens):
     """run_evaluation_one_batch scores each row on its own codec frames after the prompt, as the row alone."""
+    model = small_model
     dataset = DuplexEARTTSDataset(
         model.tokenizer,
         add_text_bos_and_eos_in_each_turn=True,
@@ -805,16 +766,21 @@ def test_eartts_evaluation_scores_each_row_on_its_own_audio_length(model, monkey
     batch = move_data_to_device(dataset[CutSet(cuts)], device=model.device)
     assert batch["target_token_lens"][0] > batch["target_token_lens"][1]
 
-    model.eval()
-    model.on_validation_epoch_start()
+    # Check the scoring inputs, not pretrained ASR or speaker-model quality.
     seen = {}
-    asr_bleu_update = model.asr_bleu.update
 
-    def spy(**kwargs):
+    def spy(**kwargs) -> list[str]:
         seen.update(kwargs)
-        return asr_bleu_update(**kwargs)
+        return ["hello"] * len(kwargs["pred_audio_lens"])
 
-    monkeypatch.setattr(model.asr_bleu, "update", spy)
+    model.asr_bleu = Mock()
+    model.asr_bleu.asr.transcribe.side_effect = lambda audios, **kwargs: [
+        SimpleNamespace(text="hello") for _ in audios
+    ]
+    model.asr_bleu.update.side_effect = spy
+    model.intelligibility = Mock()
+    model.secs = Mock()
+    model.results_logger = Mock()
     model.run_evaluation_one_batch("dummy_val_set", batch)
     batched_lens = seen["pred_audio_lens"].tolist()
 

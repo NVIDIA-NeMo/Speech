@@ -15,16 +15,19 @@
 
 import numpy as np
 import pytest
+import torch
 from lhotse import SupervisionSegment
 
 from nemo.collections.asr.parts.utils.vad_utils import (
     align_labels_to_frames,
+    cal_vad_onset_offset,
     convert_labels_to_speech_segments,
     frame_vad_construct_supervisions_per_file,
     get_frame_labels,
     get_nonspeech_segments,
     load_speech_overlap_segments_from_rttm,
     load_speech_segments_from_rttm,
+    percentile,
     read_rttm_as_supervisions,
 )
 
@@ -124,6 +127,39 @@ class TestVADUtils:
         ref, hyp = frame_vad_construct_supervisions_per_file(frame_labels, frame_labels, 0.02)
         assert _annotation_equals(ref, expected)
         assert _annotation_equals(hyp, expected)
+
+    @pytest.mark.unit
+    def test_percentile_bounds_and_validation(self):
+        data = torch.tensor([5.0, 1.0, 3.0, 2.0, 4.0])
+        assert percentile(data, 0) == pytest.approx(1.0)
+        assert percentile(data, 50) == pytest.approx(3.0)
+        assert percentile(data, 100) == pytest.approx(5.0)
+
+        with pytest.raises(ValueError, match="empty"):
+            percentile(torch.tensor([]), 50)
+
+        for invalid_perc in (-1, 101):
+            with pytest.raises(ValueError, match="between 0 and 100"):
+                percentile(data, invalid_perc)
+
+    @pytest.mark.unit
+    def test_cal_vad_onset_offset_scales_and_validation(self):
+        assert cal_vad_onset_offset("absolute", 0.5, 0.2) == pytest.approx((0.5, 0.2))
+        assert cal_vad_onset_offset("relative", 0.5, 0.25, torch.tensor([2.0, 6.0])) == pytest.approx((4.0, 3.0))
+
+        seq = torch.arange(1, 101, dtype=torch.float32)
+        onset, offset = cal_vad_onset_offset("percentile", 0.5, 0.0, seq)
+        assert onset == pytest.approx(50.0)
+        assert offset == pytest.approx(1.0)
+
+        with pytest.raises(ValueError, match="Unsupported scale"):
+            cal_vad_onset_offset("unknown", 0.5, 0.2, seq)
+
+        for scale in ("relative", "percentile"):
+            with pytest.raises(ValueError, match="sequence"):
+                cal_vad_onset_offset(scale, 0.5, 0.2, None)
+            with pytest.raises(ValueError, match="sequence"):
+                cal_vad_onset_offset(scale, 0.5, 0.2, torch.tensor([]))
 
 
 def _annotation_equals(annotation, expected_segments, *, atol=1e-6):

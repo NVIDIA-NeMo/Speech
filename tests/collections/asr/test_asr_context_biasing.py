@@ -16,6 +16,7 @@
 
 import os
 import tempfile
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -24,7 +25,7 @@ from lightning.pytorch import Trainer
 
 from nemo.collections.asr.models import EncDecCTCModelBPE
 from nemo.collections.asr.parts import context_biasing
-from nemo.collections.asr.parts.context_biasing.ctc_based_word_spotter import WSHyp
+from nemo.collections.asr.parts.context_biasing.ctc_based_word_spotter import WSHyp, find_best_hyps
 from nemo.collections.asr.parts.utils import rnnt_utils
 
 
@@ -94,6 +95,69 @@ class TestCTCWordSpotter:
         assert ws_results[0].start_frame == 9
         assert ws_results[0].end_frame == 19
         torch.testing.assert_close(ws_results[0].score, 8.9967, atol=1e-3, rtol=1e-4)
+
+
+class TestOverlappingHyps:
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "spotted_words, expected_words",
+        [
+            # the last hyp overlaps with two hyps and must be better than both of them
+            pytest.param(
+                [("deep learning", 10.0, 0, 10), ("rate", 3.0, 18, 18), ("learning rate", 6.0, 8, 19)],
+                ["deep learning", "rate"],
+                id="worse_than_first_overlapping_hyp",
+            ),
+            pytest.param(
+                [("deep", 2.0, 0, 2), ("learning rate", 10.0, 8, 18), ("keep learning rate", 6.0, 0, 19)],
+                ["deep", "learning rate"],
+                id="worse_than_second_overlapping_hyp",
+            ),
+            pytest.param(
+                [("deep", 2.0, 0, 2), ("learning", 3.0, 8, 10), ("deep learning", 6.0, 0, 11)],
+                ["deep learning"],
+                id="better_than_both_overlapping_hyps",
+            ),
+            # "control" covers less than 10% of "traffic control", but it is completely inside of it
+            pytest.param(
+                [("traffic control", 12.0, 0, 20), ("control", 3.0, 20, 20)],
+                ["traffic control"],
+                id="short_hyp_inside_long_hyp",
+            ),
+            pytest.param([("gpu", 3.0, 0, 4), ("cpu", 5.0, 0, 5)], ["cpu"], id="better_than_overlapping_hyp"),
+            pytest.param([("gpu", 5.0, 0, 4), ("cpu", 3.0, 0, 5)], ["gpu"], id="worse_than_overlapping_hyp"),
+            pytest.param([("gpu", 3.0, 0, 4), ("cpu", 5.0, 5, 9)], ["gpu", "cpu"], id="no_overlap"),
+            pytest.param(
+                [("traffic", 3.0, 0, 19), ("control", 5.0, 19, 38)],
+                ["traffic", "control"],
+                id="overlap_below_threshold",
+            ),
+        ],
+    )
+    def test_find_best_hyps(self, spotted_words, expected_words):
+        best_hyps = find_best_hyps([WSHyp(*spotted_word) for spotted_word in spotted_words])
+        assert [hyp.word for hyp in best_hyps] == expected_words
+
+    @pytest.mark.unit
+    def test_last_word_of_phrase_is_not_repeated(self):
+        vocabulary = ["▁traffic", "▁control"]
+        blank_idx = len(vocabulary)
+        asr_model = SimpleNamespace(tokenizer=SimpleNamespace(ids_to_tokens=lambda ids: [vocabulary[i] for i in ids]))
+
+        # "traffic" is said in the first frame and "control" in the last one
+        preds = np.full(12, blank_idx)
+        preds[0], preds[-1] = 0, 1
+        logprobs = np.full((len(preds), len(vocabulary) + 1), np.log(1e-4))
+        logprobs[np.arange(len(preds)), preds] = np.log(0.9998)
+
+        context_graph = context_biasing.ContextGraphCTC(blank_id=blank_idx)
+        context_graph.add_to_graph([["traffic control", [[0, 1]]], ["control", [[1]]]])
+        ws_results = context_biasing.run_word_spotter(logprobs, context_graph, asr_model, blank_idx=blank_idx)
+        pred_text, raw_text = context_biasing.merge_alignment_with_ws_hyps(
+            preds, asr_model, ws_results, decoder_type="ctc", blank_idx=blank_idx
+        )
+        assert raw_text == "traffic control"
+        assert pred_text == "traffic control"
 
 
 class TestContextBiasingUtils:

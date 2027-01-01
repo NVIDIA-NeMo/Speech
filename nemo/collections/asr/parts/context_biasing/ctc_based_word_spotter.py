@@ -113,7 +113,7 @@ def find_best_hyps(spotted_words: List[WSHyp], intersection_threshold: int = 10)
 
     Args:
         spotted_words: list of spotter hypotheses WSHyp
-        intersection_threshold: minimal intersection threshold (in percentages)
+        intersection_threshold: minimal intersection threshold (in percentages of the shorter hypothesis)
 
     Returns:
         list of best hyps without intersection
@@ -123,23 +123,24 @@ def find_best_hyps(spotted_words: List[WSHyp], intersection_threshold: int = 10)
     for hyp in spotted_words:
         hyp_interval = set(range(hyp.start_frame, hyp.end_frame + 1))
         h_interval_name = f"{hyp.start_frame}_{hyp.end_frame}"
-        insert_new_hyp = True
+        overlapping_keys = []
 
         # check hyp intersection with all the elements in hyp_intervals_dict
         for h_interval_key in hyp_intervals_dict:
             # get left and right interval values
             left, right = int(h_interval_key.split("_")[0]), int(h_interval_key.split("_")[1])
             current_dict_interval = set(range(left, right + 1))
-            intersection_part = 100 / len(current_dict_interval) * len(hyp_interval & current_dict_interval)
+            # use the shorter interval, because a short hyp inside of a long one covers only a small part of it
+            shorter_length = min(len(hyp_interval), len(current_dict_interval))
+            intersection_part = 100 / shorter_length * len(hyp_interval & current_dict_interval)
             # in case of intersection:
             if intersection_part >= intersection_threshold:
-                if hyp.score > hyp_intervals_dict[h_interval_key].score:
-                    hyp_intervals_dict.pop(h_interval_key)
-                    insert_new_hyp = True
-                    break
-                else:
-                    insert_new_hyp = False
-        if insert_new_hyp:
+                overlapping_keys.append(h_interval_key)
+
+        # the new hyp replaces all the intersected elements, but only if it is better than each of them
+        if all(hyp.score > hyp_intervals_dict[key].score for key in overlapping_keys):
+            for key in overlapping_keys:
+                hyp_intervals_dict.pop(key)
             hyp_intervals_dict[h_interval_name] = hyp
 
     best_hyp_list = [hyp_intervals_dict[h_interval_key] for h_interval_key in hyp_intervals_dict]

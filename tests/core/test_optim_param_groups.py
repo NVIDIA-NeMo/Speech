@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import io
 from typing import Dict, Union
 
 import pytest
@@ -78,3 +79,66 @@ class TestModelPTOptimParamGroups:
         optimized = [id(param) for group in model._optimizer.param_groups for param in group['params']]
         assert sorted(optimized) == sorted(id(param) for param in model.parameters())
         assert [group['lr'] for group in model._optimizer.param_groups] == [0.1, 0.01, 0.02]
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        'groups, affected',
+        [
+            ({'encoder': {'lr': 0.01}}, True),
+            ({'encoder': {'lr': 0.01}, 'encoder_decoder_proj': {'lr': 0.02}}, False),
+            ({'decoder': {'lr': 0.03}}, False),
+        ],
+        ids=['prefixed-sibling-unassigned', 'all-prefixed-siblings-assigned', 'no-prefix-overlap'],
+    )
+    def test_optimizer_state_from_previous_prefix_grouping(self, groups, affected):
+        cfg = OmegaConf.create({'optim': {'name': 'adamw', 'lr': 0.1}, 'optim_param_groups': groups})
+        previous = PrefixedAttributesModel(cfg)
+
+        # Reproduce the grouping of earlier versions, which excluded default-group parameters by name prefix.
+        previous_groups = []
+        other_params = []
+        for name, param in previous.named_parameters():
+            if not any(name.startswith(group) for group in groups):
+                other_params.append(param)
+        if other_params:
+            previous_groups.append({'params': other_params})
+        for group, group_cfg in groups.items():
+            previous_groups.append({'params': list(getattr(previous, group).parameters()), **group_cfg})
+        previous_optimizer = torch.optim.AdamW(previous_groups, lr=0.1)
+        for param in previous.parameters():
+            param.grad = torch.ones_like(param)
+        previous_optimizer.step()
+
+        buffer = io.BytesIO()
+        torch.save({'state_dict': previous.state_dict(), 'optimizer': previous_optimizer.state_dict()}, buffer)
+        buffer.seek(0)
+        checkpoint = torch.load(buffer, weights_only=True)
+
+        restored = PrefixedAttributesModel(cfg)
+        restored.load_state_dict(checkpoint['state_dict'])
+        restored.setup_optimization()
+        if affected:
+            with pytest.raises(ValueError, match="parameter group that doesn't match the size of optimizer's group"):
+                restored._optimizer.load_state_dict(checkpoint['optimizer'])
+
+            # Restarting from the model weights keeps the weights and uses a fresh optimizer with every parameter.
+            for name, param in restored.named_parameters():
+                torch.testing.assert_close(param, previous.state_dict()[name])
+            assert not restored._optimizer.state
+            optimized = [id(param) for group in restored._optimizer.param_groups for param in group['params']]
+            assert sorted(optimized) == sorted(id(param) for param in restored.parameters())
+        else:
+            restored._optimizer.load_state_dict(checkpoint['optimizer'])
+            assert [len(group['params']) for group in restored._optimizer.param_groups] == [
+                len(group['params']) for group in previous_optimizer.param_groups
+            ]
+            assert [group['lr'] for group in restored._optimizer.param_groups] == [0.1] + [
+                group_cfg['lr'] for group_cfg in groups.values()
+            ]
+            assert len(restored._optimizer.state) == len(list(restored.parameters()))
+            previous_params = dict(previous.named_parameters())
+            for name, param in restored.named_parameters():
+                for key in ('exp_avg', 'exp_avg_sq', 'step'):
+                    torch.testing.assert_close(
+                        restored._optimizer.state[param][key], previous_optimizer.state[previous_params[name]][key]
+                    )

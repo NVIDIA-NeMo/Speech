@@ -446,6 +446,33 @@ or loads onto other parameters when the group counts and sizes still match;
 keep the rules unchanged when resuming.
 See :func:`nemo.core.optim.param_groups.apply_param_group_rules`.
 
+``optim_param_groups`` puts every parameter that is not part of a named group into the default optimizer group.
+Parameters are matched to the named groups by identity.
+Earlier versions instead treated any parameter whose name started with the name of a group as belonging to that group:
+for example, a group named ``encoder`` left the parameters of a separate ``encoder_decoder_proj`` module out of the optimizer entirely.
+Those parameters are now trained in the default group.
+
+For configurations affected by this prefix overlap, the optimizer parameter groups change,
+so loading an optimizer state saved by an earlier version under the same configuration fails with
+``ValueError: loaded state dict contains a parameter group that doesn't match the size of optimizer's group``.
+To continue training, load only the model weights from your own training checkpoint into the model
+and start a new training run with a fresh optimizer:
+
+.. code-block:: python
+
+    import torch
+
+    checkpoint = torch.load('/path/to/checkpoint.ckpt', map_location='cpu', weights_only=False)
+    model.load_state_dict(checkpoint['state_dict'])
+    trainer.fit(model)
+
+Create a new ``Trainer`` and do not pass the old checkpoint through ``trainer.fit(ckpt_path=...)``,
+``exp_manager.resume_if_exists`` or ``exp_manager.resume_from_checkpoint``,
+since those resume the saved optimizer state as well.
+The optimizer, learning rate scheduler and step count start over.
+Alternatively, restore the model weights from a saved ``.nemo`` file with :meth:`nemo.core.classes.ModelPT.restore_from`.
+Configurations whose grouping did not change can still resume from their existing checkpoints.
+
 .. _optimizers-label:
 
 Optimizers

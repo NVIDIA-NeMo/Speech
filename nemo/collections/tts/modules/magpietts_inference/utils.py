@@ -54,6 +54,42 @@ from nemo.collections.tts.modules.magpietts_modules import EOSDetectionMethod
 from nemo.utils import logging
 
 
+EXPERIMENT_METRICS_CSV_COLUMNS = (
+    "cer_filewise_avg",
+    "wer_filewise_avg",
+    "cer_cumulative",
+    "wer_cumulative",
+    "cer_pred_gt_audio_filewise_avg",
+    "cer_pred_gt_audio_cumulative",
+    "wer_pred_gt_audio_filewise_avg",
+    "wer_pred_gt_audio_cumulative",
+    "ssim_pred_gt_avg",
+    "ssim_pred_context_avg",
+    "ssim_gt_context_avg",
+    "ssim_pred_gt_avg_alternate",
+    "ssim_pred_context_avg_alternate",
+    "ssim_gt_context_avg_alternate",
+    "esim_pred_gt_avg",
+    "ems_pred_gt_avg",
+    "pitch_distance_avg",
+    "intensity_distance_avg",
+    "speech_rate_distance_avg",
+    "cer_gt_audio_cumulative",
+    "wer_gt_audio_cumulative",
+    "utmosv2_avg",
+    "total_gen_audio_seconds",
+    "frechet_codec_distance",
+    "eou_cutoff_rate",
+    "eou_silence_rate",
+    "eou_noise_rate",
+    "eou_error_rate",
+    "katakana_cer_filewise_avg",
+    "katakana_cer_cumulative",
+    "num_empty_reference_texts",
+)
+EXPERIMENT_METRICS_CSV_HEADER = ",".join(("checkpoint_name", "dataset") + EXPERIMENT_METRICS_CSV_COLUMNS)
+
+
 def compute_ffn_flops_per_token(
     d_model: int,
     d_ffn: int,
@@ -328,14 +364,19 @@ def load_magpie_model(config: ModelLoadConfig, device: str = "cuda") -> Tuple[Ma
                 config.legacy_text_conditioning,
             )
 
+        started = time.perf_counter()
+        logging.info("Constructing Magpie model and restoring its codec...")
         model = MagpieTTSModel(cfg=model_cfg)
+        logging.info(f"Magpie construction and codec restore took {time.perf_counter() - started:.2f}s")
         model.use_kv_cache_for_inference = True
 
         # Load weights
         logging.info(f"Loading weights from checkpoint: {config.checkpoint_file}")
+        started = time.perf_counter()
         ckpt = torch.load(config.checkpoint_file)
         state_dict = update_checkpoint_state_dict(ckpt['state_dict'])
         model.load_state_dict(state_dict)
+        logging.info(f"Magpie checkpoint restore took {time.perf_counter() - started:.2f}s")
 
         checkpoint_name = os.path.basename(config.checkpoint_file).replace(".ckpt", "")
 
@@ -369,6 +410,7 @@ def load_magpie_model(config: ModelLoadConfig, device: str = "cuda") -> Tuple[Ma
     # Move to device and set to eval mode
     model.to(device)
     model.eval()
+    _remember_inference_codec(config.codecmodel_path, model)
     logging.info("Model loaded and ready for inference.")
 
     return model, checkpoint_name
@@ -445,15 +487,29 @@ def load_easy_magpie_model(config: ModelLoadConfig, device: str = "cuda") -> Tup
                 # Override target so restore_from instantiates the inference class,
                 # not the training subclass stored in the .nemo config.
                 model_cfg.target = 'nemo.collections.tts.models.easy_magpietts_inference.EasyMagpieTTSInferenceModel'
+                # Allocate the HF decoder on the meta device and load the checkpoint into it. Randomly
+                # initializing Qwen/Nemotron weights just to overwrite them dominates EasyMagpie restore.
+                model_cfg.use_meta_init_for_decoder = True
 
             model = EasyMagpieTTSInferenceModel.restore_from(config.nemo_file, override_config_path=model_cfg)
             checkpoint_name = os.path.basename(config.nemo_file).replace(".nemo", "")
 
     model.to(device)
     model.eval().float()
+    _remember_inference_codec(config.codecmodel_path, model)
     logging.info("EasyMagpieTTS model loaded and ready for inference.")
 
     return model, checkpoint_name
+
+
+def _remember_inference_codec(codec_path: Optional[str], model) -> None:
+    """Let Frechet Codec Distance reuse the codec this model just restored."""
+    codec = getattr(model, "_codec_model", None)
+    if codec is None or not codec_path:
+        return
+    from nemo.collections.tts.metrics.frechet_codec_distance import remember_loaded_codec
+
+    remember_loaded_codec(codec_path, codec)
 
 
 def _log_transformer_component(name: str, cfg: DictConfig, use_moe: bool = False) -> dict:
@@ -624,42 +680,6 @@ def parse_layer_list(layer_str: Optional[str]) -> Optional[List[int]]:
 # The header and append_metrics_to_csv are both derived from this tuple so they cannot drift apart. Append new
 # metrics at the END so that rows appended to a pre-existing CSV keep their earlier columns aligned
 # (write_csv_header_if_needed warns when the existing header differs).
-EXPERIMENT_METRICS_CSV_COLUMNS = (
-    "cer_filewise_avg",
-    "wer_filewise_avg",
-    "cer_cumulative",
-    "wer_cumulative",
-    "cer_pred_gt_audio_filewise_avg",
-    "cer_pred_gt_audio_cumulative",
-    "wer_pred_gt_audio_filewise_avg",
-    "wer_pred_gt_audio_cumulative",
-    "ssim_pred_gt_avg",
-    "ssim_pred_context_avg",
-    "ssim_gt_context_avg",
-    "ssim_pred_gt_avg_alternate",
-    "ssim_pred_context_avg_alternate",
-    "ssim_gt_context_avg_alternate",
-    "esim_pred_gt_avg",
-    "ems_pred_gt_avg",
-    "pitch_distance_avg",
-    "intensity_distance_avg",
-    "speech_rate_distance_avg",
-    "cer_gt_audio_cumulative",
-    "wer_gt_audio_cumulative",
-    "utmosv2_avg",
-    "total_gen_audio_seconds",
-    "frechet_codec_distance",
-    "eou_cutoff_rate",
-    "eou_silence_rate",
-    "eou_noise_rate",
-    "eou_error_rate",
-    "katakana_cer_filewise_avg",
-    "katakana_cer_cumulative",
-    "num_empty_reference_texts",
-)
-EXPERIMENT_METRICS_CSV_HEADER = ",".join(("checkpoint_name", "dataset") + EXPERIMENT_METRICS_CSV_COLUMNS)
-
-
 def write_csv_header_if_needed(csv_path: str, header: str) -> None:
     """Write the CSV header if the file does not exist; warn if an existing file was written with another header."""
     if not os.path.exists(csv_path):
@@ -1331,6 +1351,14 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         default=['cer', 'pred_context_ssim', 'utmosv2'],
     )
     eval_group.add_argument('--disable_fcd', action='store_true')
+    eval_group.add_argument(
+        '--disable_alternate_sv',
+        action='store_true',
+        help=(
+            'Skip the alternate titanet_small speaker model. Primary --sv_model SSIM, including the value '
+            'compared with --ssim_target, is unchanged. Alternate SSIM metrics are reported as NaN.'
+        ),
+    )
     eval_group.add_argument("--asr_batch_size", type=int, default=32)
     eval_group.add_argument("--eou_batch_size", type=int, default=32)
 

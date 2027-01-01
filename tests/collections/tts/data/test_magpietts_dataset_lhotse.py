@@ -57,6 +57,12 @@ except LocalEntryNotFoundError:
     pass
 
 
+G2P_PHONEME_DICT_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "g2p", "phoneme_dict", "test_dict_en.txt"
+)
+G2P_TEXT = " ".join(["hello world nvidia jones airport"] * 4)
+
+
 class _FakeIPATokenizer:
     pad = 0
     bos_token_id = 1
@@ -712,12 +718,6 @@ def test_multiturn_channel_helpers_draw_from_injected_rng(collate):
     assert first == second
     # The draws matter: different generators give different channels.
     assert len({str(out) for out in many}) > 1
-
-
-G2P_PHONEME_DICT_PATH = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "g2p", "phoneme_dict", "test_dict_en.txt"
-)
-G2P_TEXT = " ".join(["hello world nvidia jones airport"] * 4)
 
 
 def _g2p_tokenizer():

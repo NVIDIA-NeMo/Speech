@@ -46,6 +46,12 @@ from nemo.core.utils.numba_utils import __NUMBA_MINIMUM_VERSION__ as NUMBA_MINIM
 from nemo.core.utils.numba_utils import NUMBA_INSTALLATION_MESSAGE, numba_cpu_is_supported
 
 
+_requires_rnnt_numba = pytest.mark.skipif(
+    not numba_cpu_is_supported(NUMBA_MINIMUM_VERSION),
+    reason=f"RNNTLoss has not been compiled with appropriate numba version. {NUMBA_INSTALLATION_MESSAGE}",
+)
+
+
 class _FakeTextTokenizer:
     def encode(self, text: str, tokenizer_name: str):
         return [ord(char) for char in text]
@@ -1124,12 +1130,6 @@ class TestGetTokenizerForLanguage:
         assert result == "english_phoneme"
 
 
-_requires_rnnt_numba = pytest.mark.skipif(
-    not numba_cpu_is_supported(NUMBA_MINIMUM_VERSION),
-    reason=f"RNNTLoss has not been compiled with appropriate numba version. {NUMBA_INSTALLATION_MESSAGE}",
-)
-
-
 class TestNemoTranscriberWithPrompt:
     """The ``nemo_with_prompt`` evaluator transcriber accepts every ASR model whose transcription takes a language."""
 
@@ -1145,14 +1145,21 @@ class TestNemoTranscriberWithPrompt:
         from tests.collections.asr.test_asr_rnnt_prompt_language import build_config
 
         cfg = build_config(test_data_dir, prompt_enabled=True, prompt_dictionary=prompt_dictionary)
+        # Prompt routing needs a local tokenizer, not pretrained tokenizer metadata.
+        cfg.tokenizer.dir = str(Path(test_data_dir) / "asr" / "tokenizers" / "an4_spe_128")
+        cfg.tokenizer.type = "bpe"
+        # Untrained weights can emit max_symbols tokens at every frame.
+        cfg.decoding.greedy.max_symbols = 1
         model_path = tmp_path / "tiny.nemo"
-        EncDecRNNTBPEModelWithPrompt(cfg=cfg).save_to(str(model_path))
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(0)
+            EncDecRNNTBPEModelWithPrompt(cfg=cfg).save_to(str(model_path))
         transcriber = tts_dataset_utils.NemoTranscriberWithPrompt(device="cpu", model_name=str(model_path))
         assert isinstance(transcriber.model, EncDecRNNTBPEModelWithPrompt)
         return transcriber
 
     @staticmethod
-    def _write_wavs(tmp_path, num_samples=(8000, 5000)):
+    def _write_wavs(tmp_path, num_samples=(1600, 1000)):
         import soundfile as sf
 
         paths = []
@@ -1203,7 +1210,7 @@ class TestNemoTranscriberWithPrompt:
 
         assert len(transcripts) == 2 and all(isinstance(t, str) for t in transcripts)
         assert len(seen_forwards) == 1  # both utterances were padded into one batch
-        assert seen_forwards[0]["input_signal_length"].tolist() == [8000, 5000]
+        assert seen_forwards[0]["input_signal_length"].tolist() == [1600, 1000]
         prompt_dictionary = model.cfg.model_defaults.prompt_dictionary
         assert seen_forwards[0]["language_prompt_indices"].tolist() == [prompt_dictionary[expected_prompt]] * 2
         trcfg = seen_configs[0]

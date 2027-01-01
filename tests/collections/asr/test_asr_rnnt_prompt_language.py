@@ -356,6 +356,15 @@ class TestModelPromptLanguage:
         with pytest.raises(ValueError, match="not supported by this model"):
             prompt_model.set_inference_prompt('kl-KL')
 
+    @pytest.mark.unit
+    def test_set_inference_language_prompt_is_the_shared_hook(self, prompt_model):
+        """The streaming script calls one hook name on prompt and language-conditioned models."""
+        prompt_model.set_inference_language_prompt('de')
+        assert prompt_model._inference_prompt_index == 3
+
+        with pytest.raises(ValueError, match="not supported by this model"):
+            prompt_model.set_inference_language_prompt('kl-KL')
+
 
 class TestTranscribeForward:
     """Offline transcription conditions on the dataloader's indices, else on `target_lang`."""

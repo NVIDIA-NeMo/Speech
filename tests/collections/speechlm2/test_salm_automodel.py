@@ -15,6 +15,8 @@
 import inspect
 import os
 from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -29,6 +31,7 @@ from nemo.collections.common.data.utils import move_data_to_device
 from nemo.collections.common.prompts import PromptFormatter
 from nemo.collections.speechlm2.data import SALMDataset
 from nemo.collections.speechlm2.models import SALMAutomodel
+from nemo.collections.speechlm2.parts import salm_automodel_metrics as metrics
 from tests.collections.speechlm2._chunking_helpers import (
     ChunkingTestPerception,
     ChunkingTestTokenizer,
@@ -225,6 +228,37 @@ def test_salm_automodel_forward_enters_configured_te_fp8_context():
     assert events == ["enter", "forward", "exit"]
 
 
+def _packed_fp8_alignment_inputs(te_fp8):
+    cpu = torch.device("cpu")
+    model = _make_chunking_test_model(encoder_chunk_size_seconds=None, sampling_rate=2, device=cpu)
+    model.cfg["packed_sequences"] = True
+    model.llm.backend = type("Backend", (), {"te_fp8": te_fp8})()
+    tag = model.audio_locator_tag_id
+    # 5 audio frames + 8 text tokens, then 3 audio frames + 8 text tokens: 24 packed tokens before alignment.
+    batch = {
+        "audios": torch.arange(1.0, 11.0, device=cpu).reshape(2, 5),
+        "audio_lens": torch.tensor([5, 3], device=cpu),
+        "input_ids": torch.tensor([[tag, *range(10, 18)], [tag, *range(20, 28)]], device=cpu),
+        "loss_mask": torch.tensor([[False] + [True] * 8, [False] + [True] * 8], device=cpu),
+    }
+    return model.prepare_inputs(batch)
+
+
+def test_salm_automodel_pads_packed_fp8_batches_to_16_tokens():
+    # TE FP8 weight-gradient GEMMs need the packed token count divisible by 16.
+    plain = _packed_fp8_alignment_inputs(te_fp8=None)
+    fp8 = _packed_fp8_alignment_inputs(te_fp8=object())
+
+    assert plain["input_embeds"].shape[0] == 24
+    assert fp8["input_embeds"].shape[0] == 32
+    assert torch.equal(fp8["target_ids"][:24], plain["target_ids"])
+    assert (fp8["target_ids"][24:] == -100).all()
+    assert int((fp8["target_ids"] != -100).sum()) == int((plain["target_ids"] != -100).sum()) == 16
+    assert int(fp8["num_tokens"]) == int(plain["num_tokens"]) == 24
+    assert plain["llm_kwargs"]["cu_seqlens"].tolist() == [0, 13, 24]
+    assert fp8["llm_kwargs"]["cu_seqlens"].tolist()[-1] == 32
+
+
 @pytest.mark.gpu
 def test_salm_automodel_backward_does_not_enter_te_fp8_context(monkeypatch):
     events = []
@@ -374,6 +408,51 @@ def test_salm_automodel_notifies_garbage_collection_after_optimizer_step(monkeyp
     assert calls == ["optimizer", "gc"]
 
 
+@pytest.fixture
+def fsdp_clipping_setup(monkeypatch):
+    monkeypatch.setattr("nemo.collections.speechlm2.models.salm_automodel.AutoTokenizer", Mock())
+    model = SALMAutomodel({"pretrained_llm": "unused", "audio_locator_tag": "<|audio|>"})
+    model._use_fsdp = True
+    model.llm = torch.nn.Linear(1, 1, device="cpu")
+    model.trainer = SimpleNamespace(log_every_n_steps=1, global_step=0)
+    model.log = Mock()
+    optimizer = torch.optim.SGD([{"params": [model.llm.weight]}, {"params": [model.llm.bias]}], lr=0.1)
+    return model, optimizer
+
+
+@pytest.mark.parametrize("bad_grad", [float("nan"), float("inf")])
+def test_fsdp_gradient_clipping_rejects_nonfinite_norm_before_modifying_gradients(fsdp_clipping_setup, bad_grad):
+    model, optimizer = fsdp_clipping_setup
+    weight, bias = model.llm.weight, model.llm.bias
+    weight.grad = torch.full_like(weight, 3.0)
+    bias.grad = torch.full_like(bias, bad_grad)
+
+    with pytest.raises(RuntimeError, match="non-finite"):
+        model.configure_gradient_clipping(optimizer, gradient_clip_val=1.0)
+
+    torch.testing.assert_close(weight.grad, torch.full_like(weight, 3.0))
+    torch.testing.assert_close(bias.grad, torch.full_like(bias, bad_grad), equal_nan=True)
+    model.log.assert_not_called()
+
+
+def test_fsdp_gradient_clipping_uses_global_norm_across_parameter_groups(fsdp_clipping_setup):
+    model, optimizer = fsdp_clipping_setup
+    weight, bias = model.llm.weight, model.llm.bias
+    weight.grad = torch.full_like(weight, 3.0)
+    bias.grad = torch.full_like(bias, 4.0)
+
+    model.configure_gradient_clipping(optimizer, gradient_clip_val=1.0)
+
+    torch.testing.assert_close(weight.grad, torch.full_like(weight, 0.6))
+    torch.testing.assert_close(bias.grad, torch.full_like(bias, 0.8))
+    assert model.log.call_count == 2
+    logged = {call.args[0]: call.args[1] for call in model.log.call_args_list}
+    assert logged["grad_norm"].item() == pytest.approx(5.0)
+    assert logged["grad_clip_fraction"].item() == pytest.approx(1.0)
+    for call in model.log.call_args_list:
+        assert call.kwargs == {"on_step": True, "on_epoch": False, "batch_size": 1}
+
+
 @pytest.mark.gpu
 def test_salm_automodel_record_training_stats_uses_thd_metadata():
     model = SALMAutomodel.__new__(SALMAutomodel)
@@ -388,7 +467,7 @@ def test_salm_automodel_record_training_stats_uses_thd_metadata():
         "num_examples": torch.tensor(99),
     }
 
-    model._record_training_stats(batch, inputs)
+    metrics.record_training_stats(model, batch, inputs)
 
     assert torch.equal(model._last_batch_num_tokens, torch.tensor(11))
     assert model._last_batch_num_tokens.data_ptr() == inputs["num_tokens"].data_ptr()
@@ -413,9 +492,9 @@ def test_salm_automodel_validation_epoch_end_uses_token_weighted_metrics():
     model.on_validation_epoch_start()
     model._get_moe_dp_group = lambda: None
 
-    model._partial_val_loss_sums["dummy"].extend([torch.tensor(2.0), torch.tensor(18.0)])
-    model._partial_val_corrects["dummy"].extend([torch.tensor(1.0), torch.tensor(3.0)])
-    model._partial_val_num_frames["dummy"].extend([torch.tensor(1.0), torch.tensor(9.0)])
+    model._validation_metrics.loss_sums["dummy"].extend([torch.tensor(2.0), torch.tensor(18.0)])
+    model._validation_metrics.corrects["dummy"].extend([torch.tensor(1.0), torch.tensor(3.0)])
+    model._validation_metrics.num_targets["dummy"].extend([torch.tensor(1.0), torch.tensor(9.0)])
 
     logged = {}
 
@@ -429,9 +508,7 @@ def test_salm_automodel_validation_epoch_end_uses_token_weighted_metrics():
     assert logged["val_acc_dummy"].item() == pytest.approx(0.4)
     assert logged["val_loss"].item() == pytest.approx(2.0)
     assert logged["val_acc"].item() == pytest.approx(0.4)
-    assert not model._partial_val_loss_sums
-    assert not model._partial_val_corrects
-    assert not model._partial_val_num_frames
+    assert model._validation_metrics is None
 
 
 @requires_cuda
@@ -807,6 +884,7 @@ def test_salm_automodel_prepare_inputs_right_pads_padded_batches(device):
 
 @pytest.mark.gpu
 @requires_cuda
+@pytest.mark.usefixtures("disable_triton_autotune_benchmarking")
 @pytest.mark.parametrize(
     "blocks",
     [["mamba", "attention", "mlp", "mamba", "attention", "mlp"], ["mamba", "attention", "moe", "attention"]],
@@ -820,20 +898,20 @@ def test_salm_automodel_padded_batch_matches_single_sequences_on_nemotron_h(bloc
     from transformers import NemotronHConfig
 
     torch.manual_seed(0)
-    hidden = 256
+    hidden = 128
     config = NemotronHConfig(
         layers_block_type=blocks,
         vocab_size=128,
         hidden_size=hidden,
-        intermediate_size=512,
-        num_attention_heads=4,
-        num_key_value_heads=2,
+        intermediate_size=256,
+        num_attention_heads=2,
+        num_key_value_heads=1,
         head_dim=64,
-        mamba_num_heads=8,
+        mamba_num_heads=4,
         mamba_head_dim=32,
         ssm_state_size=16,
         n_groups=1,
-        mamba_chunk_size=64,
+        mamba_chunk_size=16,
         n_routed_experts=4,
         num_experts_per_tok=2,
         moe_intermediate_size=128,
@@ -914,6 +992,9 @@ class _AutomodelChunkingTestLLM(torch.nn.Module):
         self.generate_kwargs = None
         with torch.no_grad():
             self.model.embed_tokens.weight.zero_()
+
+    def get_input_embeddings(self):
+        return self.model.embed_tokens
 
     def generate(self, **kwargs):
         self.generate_kwargs = kwargs

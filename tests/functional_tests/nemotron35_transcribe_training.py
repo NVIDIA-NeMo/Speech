@@ -43,38 +43,49 @@ def work_dir(tmp_path_factory):
 
 
 @pytest.fixture(scope="module")
-def continuous(work_dir):
-    cfg = prepare_training_inputs(work_dir, Path(os.environ.get("NEMOTRON35_TEST_DATA", "/home/TestData")))
-    config = work_dir / "continuous.yaml"
-    OmegaConf.save(cfg, config)
-    _torchrun("-m", "tests.functional_tests.nemotron35_transcribe_fixture", str(config))
-    return torch.load(work_dir / "continuous.pt", weights_only=True)
+def _pipeline_outputs(work_dir):
+    continuous_cfg = prepare_training_inputs(work_dir, Path(os.environ.get("NEMOTRON35_TEST_DATA", "/home/TestData")))
+    continuous_config = work_dir / "continuous.yaml"
+    OmegaConf.save(continuous_cfg, continuous_config)
 
-
-@pytest.fixture(scope="module")
-def resumed(work_dir, continuous):
-    cfg = OmegaConf.load(work_dir / "continuous.yaml")
-    cfg.exp_manager.explicit_log_dir = str(work_dir / "resumed")
-    cfg.exp_manager.resume_if_exists = True
-    cfg.exp_manager.resume_from_checkpoint = str(work_dir / "continuous/checkpoints" / f"step={RESUME_STEP}.ckpt")
-    config = work_dir / "resumed.yaml"
-    OmegaConf.save(cfg, config)
-    _torchrun("-m", "tests.functional_tests.nemotron35_transcribe_fixture", str(config))
-    return torch.load(work_dir / "resumed.pt", weights_only=True)
-
-
-@pytest.fixture(scope="module")
-def export_dir(work_dir, resumed):
-    output = work_dir / "export"
-    checkpoint = work_dir / "resumed/checkpoints" / f"step={TRAINING_STEPS}.ckpt"
-    _torchrun(
-        "examples/speechlm2/to_hf.py",
-        "class_path=nemo.collections.speechlm2.models.SALMAutomodel",
-        f"ckpt_path='{checkpoint}'",
-        f"ckpt_config={work_dir}/resumed/exp_config.yaml",
-        f"output_dir={output}",
+    resumed_cfg = OmegaConf.load(continuous_config)
+    resumed_cfg.exp_manager.explicit_log_dir = str(work_dir / "resumed")
+    resumed_cfg.exp_manager.resume_if_exists = True
+    resumed_cfg.exp_manager.resume_from_checkpoint = str(
+        work_dir / "continuous/checkpoints" / f"step={RESUME_STEP}.ckpt"
     )
-    return output
+    resumed_config = work_dir / "resumed.yaml"
+    OmegaConf.save(resumed_cfg, resumed_config)
+
+    export_output = work_dir / "export"
+    _torchrun(
+        "-m",
+        "tests.functional_tests.nemotron35_transcribe_fixture",
+        "--pipeline",
+        str(continuous_config),
+        str(resumed_config),
+        str(export_output),
+    )
+    return (
+        torch.load(work_dir / "continuous.pt", weights_only=True),
+        torch.load(work_dir / "resumed.pt", weights_only=True),
+        export_output,
+    )
+
+
+@pytest.fixture(scope="module")
+def continuous(_pipeline_outputs):
+    return _pipeline_outputs[0]
+
+
+@pytest.fixture(scope="module")
+def resumed(_pipeline_outputs):
+    return _pipeline_outputs[1]
+
+
+@pytest.fixture(scope="module")
+def export_dir(_pipeline_outputs):
+    return _pipeline_outputs[2]
 
 
 @pytest.fixture(scope="module")

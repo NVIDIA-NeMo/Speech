@@ -31,11 +31,13 @@ import soundfile as sf
 from lhotse import CutSet, Features, MonoCut, Recording, SupervisionSegment
 from lhotse.array import Array, TemporalArray
 from lhotse.cut import Cut, MixedCut, PaddingCut
-from lhotse.lazy import LazyIteratorChain
+from lhotse.lazy import LazyIteratorChain, resolve_iterator_source
 from lhotse.serialization import load_yaml
 from lhotse.utils import fastcopy
 from omegaconf import DictConfig, ListConfig, OmegaConf
 
+from nemo.collections.common.data.lhotse.finite_epoch import repetitions, source_identity
+from nemo.collections.common.data.lhotse.indexed_adapters import require_prebuilt_indexes
 from nemo.collections.common.data.lhotse.nemo_adapters import (
     LazyNeMoIterator,
     LazyNeMoTarredIterator,
@@ -131,7 +133,7 @@ def validate_and_standardize_reweight_temperature(config: Union[DictConfig, dict
         propagate_attrs["reweight_temperature"] = reweight_temp
 
 
-def read_cutset_from_config(config: Union[DictConfig, dict]) -> Tuple[CutSet, bool]:
+def read_cutset_from_config(config: Union[DictConfig, dict], *, enforce_finite: bool = False) -> Tuple[CutSet, bool]:
     """
     Reads NeMo configuration and creates a CutSet either from Lhotse or NeMo manifests.
 
@@ -141,8 +143,18 @@ def read_cutset_from_config(config: Union[DictConfig, dict]) -> Tuple[CutSet, bo
     if not isinstance(config, DictConfig):
         config = DictConfig(config)
 
+    if enforce_finite:
+        config = deepcopy(config)
+        config.force_finite = True
+
+    # A stateful loader requires indexed inputs, so an unset ``indexed`` means ``True`` there.
+    # Resolve on a copy so the caller's config stays unset.
+    if config.get("use_stateful_dataloader", False) and config.get("indexed") is None:
+        config = deepcopy(config)
+        config.indexed = True
+
     if config.get("input_cfg") is not None:
-        cuts, is_tarred = read_dataset_config(config)
+        cuts, is_tarred = read_dataset_config(config, enforce_finite=enforce_finite)
     else:
         # Now, we'll figure out if we should read Lhotse manifest or NeMo manifest.
         use_nemo_manifest = all(config.get(opt) is None for opt in ("cuts_path", "shar_path"))
@@ -216,7 +228,7 @@ def data_type_parser(name: Union[str, list[str]]):
     return _decorator
 
 
-def read_dataset_config(config) -> tuple[CutSet, bool]:
+def read_dataset_config(config, *, enforce_finite: bool = False) -> tuple[CutSet, bool]:
     """
     Input configuration format examples.
     Example 1. Combine two datasets with equal weights and attach custom metadata in ``tags`` to each cut::
@@ -303,13 +315,19 @@ def read_dataset_config(config) -> tuple[CutSet, bool]:
         "reweight_temperature": config.get("reweight_temperature", None),
     }
 
+    if config.get("sampling_mode") == "finite_epochs":
+        propagate_attrs["sampling_mode"] = "finite_epochs"
     validate_and_standardize_reweight_temperature(config, propagate_attrs)
 
-    cuts, is_tarred = parse_and_combine_datasets(config.input_cfg, propagate_attrs=propagate_attrs)
+    cuts, is_tarred = parse_and_combine_datasets(
+        config.input_cfg, propagate_attrs=propagate_attrs, enforce_finite=enforce_finite
+    )
     return cuts, is_tarred
 
 
-def parse_group(grp_cfg: DictConfig, propagate_attrs: dict) -> [CutSet, bool]:
+def parse_group(
+    grp_cfg: DictConfig, propagate_attrs: dict, *, repeat_singleton: bool = False, enforce_finite: bool = False
+) -> tuple[CutSet, bool]:
     """Parse a group configuration, potentially combining multiple datasets."""
     assert grp_cfg.type in get_known_config_data_types(), f"Unknown item type in dataset config list: {grp_cfg.type=}"
 
@@ -319,10 +337,19 @@ def parse_group(grp_cfg: DictConfig, propagate_attrs: dict) -> [CutSet, bool]:
     if grp_cfg.type != "group":
         parser_fn = get_parser_fn(grp_cfg.type)
         cuts, is_tarred = parser_fn(grp_cfg)
+        # An unpacked list of NeMo buckets already goes through mux() in the reader.
+        bucketed = (
+            isinstance(grp_cfg.get("manifest_filepath"), (list, tuple, ListConfig))
+            and grp_cfg.get("index_pack") is None
+        )
+        if repeat_singleton and not is_tarred and not bucketed:
+            cuts = cuts.repeat(preserve_id=True)
     else:
         cuts, is_tarred = parse_and_combine_datasets(
             grp_cfg.input_cfg,
             propagate_attrs=propagate_attrs,
+            repeat_singleton=repeat_singleton,
+            enforce_finite=enforce_finite,
         )
     # Attach extra tags to every utterance dynamically, if provided.
     if (extra_tags := grp_cfg.get("tags")) is not None:
@@ -557,7 +584,7 @@ def read_share_gpt_webdataset_as_conversation(config) -> tuple[CutSet, bool]:
 
 def _resolve_shar_inputs(path: Union[str, Path], only_metadata: bool) -> dict:
     if only_metadata:
-        return dict(fields={"cuts": sorted(Path(path).glob("cuts.*"))})
+        return dict(fields={"cuts": sorted(p for p in Path(path).glob("cuts.*") if p.suffix != ".idx")})
     else:
         return dict(in_dir=path)
 
@@ -653,7 +680,11 @@ def count_input_cfg_levels(config: Union[DictConfig, dict]) -> int:
 
 @data_type_parser("group")
 def parse_and_combine_datasets(
-    config_list: Union[list[DictConfig], ListConfig, str, Path], propagate_attrs: dict
+    config_list: Union[list[DictConfig], ListConfig, str, Path],
+    propagate_attrs: dict,
+    *,
+    repeat_singleton: bool = False,
+    enforce_finite: bool = False,
 ) -> tuple[CutSet, bool]:
     """Parse a list of dataset configurations, potentially combining multiple datasets."""
     cuts = []
@@ -678,6 +709,7 @@ def parse_and_combine_datasets(
             containing_dir = Path(config_path).parent
     assert len(config_list) > 0, "Empty group in dataset config list."
 
+    finite = propagate_attrs.get("sampling_mode") == "finite_epochs"
     for item in config_list:
         # External blend YAMLs may refer to another YAML relative to their own
         # location. Resolve that reference before descending so frozen blend
@@ -693,6 +725,9 @@ def parse_and_combine_datasets(
         # and preserving one authoritative policy also avoids changing existing
         # external-input_cfg override semantics. Keep top-level values authoritative
         # through external YAMLs.
+        # Explicit one-pass reads (e.g. indexed noise) take precedence over child overrides.
+        if enforce_finite:
+            item.force_finite = True
         next_propagate_attrs = propagate_attrs.copy()
         for k, v in propagate_attrs.items():
             if k in ("skip_missing_manifest_entries", "fault_tolerant_audio_loading"):
@@ -705,13 +740,55 @@ def parse_and_combine_datasets(
                     )
                 item[k] = v
                 next_propagate_attrs[k] = v
-            elif k not in item:
+            elif k not in item or (k == "indexed" and item[k] is None):
+                # ``indexed: null`` on an entry means "unset": inherit, like an absent key.
                 item[k] = v
             else:
                 next_propagate_attrs[k] = item[k]
 
-        # Load the item (which may also be another group) as a CutSet.
-        item_cuts, item_is_tarred = parse_group(item, next_propagate_attrs)
+        for option in ("blend_windows_per_epoch", "packed_batch_balance_window"):
+            if option in item:
+                raise ValueError(f"Set {option} on the dataloader, not on input_cfg entries")
+        if finite:
+            if "weight" in item or item.get("reweight_temperature") is not None:
+                raise ValueError("finite_epochs accepts repetitions instead of weight or reweight_temperature")
+            for name in (
+                "sampling_mode",
+                "indexed",
+                "force_finite",
+                "force_iterable_dataset",
+                "force_map_dataset",
+                "max_open_streams",
+                "slice_length",
+                "shuffle",
+                "shard_seed",
+            ):
+                if item[name] != propagate_attrs[name]:
+                    raise ValueError(f"finite_epochs cannot override {name} in an input_cfg entry")
+            factor = repetitions(item.get("repetitions", 1))
+            identity = source_identity(item, for_shuffle=True)
+        elif item.get("sampling_mode", "weighted") != "weighted":
+            raise ValueError("Set sampling_mode on the dataloader, not on input_cfg entries")
+        elif "repetitions" in item:
+            raise ValueError("Dataset repetitions require sampling_mode=finite_epochs")
+
+        # A finite mux leaves repetition to its children. Carry an override through
+        # single-child groups until a mux or a reader can take responsibility for it.
+        repeat_child = (
+            (propagate_attrs["force_finite"] or (repeat_singleton and len(config_list) == 1))
+            and not item.force_finite
+            and item.force_iterable_dataset
+            and not propagate_attrs["metadata_only"]
+            and not item.metadata_only
+        )
+        item_cuts, item_is_tarred = parse_group(
+            item, next_propagate_attrs, repeat_singleton=repeat_child, enforce_finite=enforce_finite
+        )
+        if finite:
+            # A singleton group can collapse to its child's node. Keep both factors.
+            node = resolve_iterator_source(item_cuts)
+            node._epoch_repetitions = factor * getattr(node, "_epoch_repetitions", 1)
+            node._epoch_identity = identity + getattr(node, "_epoch_identity", "")
         cuts.append(item_cuts)
         tarred_status.append(item_is_tarred)
         if (w := item.get("weight")) is not None:
@@ -780,6 +857,8 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
         if config.get("cuts_path") is not None:
             warnings.warn("Note: lhotse.cuts_path will be ignored because lhotse.shar_path was provided.")
         if isinstance(config.shar_path, (str, Path)):
+            if indexed:
+                _require_prebuilt_shar_indexes(_resolve_shar_inputs(config.shar_path, metadata_only), indexes_root)
             cuts = CutSet.from_shar(
                 **_resolve_shar_inputs(config.shar_path, metadata_only),
                 shuffle_shards=True,
@@ -787,6 +866,7 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
                 slice_length=config.get("slice_length", None),
                 indexed=indexed,
                 indexes_root=indexes_root,
+                auto_create_index=False,
             )
             if not metadata_only and not force_finite:
                 cuts = cuts.repeat(preserve_id=True)
@@ -798,6 +878,8 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
             for item in config.shar_path:
                 if isinstance(item, (str, Path)):
                     path = item
+                    if indexed:
+                        _require_prebuilt_shar_indexes(_resolve_shar_inputs(path, metadata_only), indexes_root)
                     cs = CutSet.from_shar(
                         **_resolve_shar_inputs(path, metadata_only),
                         shuffle_shards=True,
@@ -805,6 +887,7 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
                         slice_length=config.get("slice_length", None),
                         indexed=indexed,
                         indexes_root=indexes_root,
+                        auto_create_index=False,
                     )
                     weight = len(cs)
                 else:
@@ -815,6 +898,8 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
                         f"We got: '{item}'"
                     )
                     path, weight = item
+                    if indexed:
+                        _require_prebuilt_shar_indexes(_resolve_shar_inputs(path, metadata_only), indexes_root)
                     cs = CutSet.from_shar(
                         **_resolve_shar_inputs(path, metadata_only),
                         shuffle_shards=True,
@@ -822,6 +907,7 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
                         slice_length=config.get("slice_length", None),
                         indexed=indexed,
                         indexes_root=indexes_root,
+                        auto_create_index=False,
                     )
                 cutsets.append(cs)
                 weights.append(weight)
@@ -841,6 +927,8 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
             )
             if metadata_only:
                 fields = {"cuts": fields["cuts"]}
+            if indexed:
+                _require_prebuilt_shar_indexes({"fields": fields}, indexes_root)
             cuts = CutSet.from_shar(
                 fields=fields,
                 shuffle_shards=True,
@@ -848,6 +936,7 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
                 slice_length=config.get("slice_length", None),
                 indexed=indexed,
                 indexes_root=indexes_root,
+                auto_create_index=False,
             )
             if not metadata_only and not force_finite:
                 cuts = cuts.repeat(preserve_id=True)
@@ -864,6 +953,9 @@ def read_lhotse_manifest(config) -> tuple[CutSet, bool]:
 
         indexes_root = config.get("indexes_root", None)
         from_file_kwargs = {"indexed": config.get("indexed", None)}
+        # Lhotse reads indexed when indexed=None and an index path is given.
+        if from_file_kwargs["indexed"] or (from_file_kwargs["indexed"] is None and indexes_root is not None):
+            require_prebuilt_indexes([path], indexes_root)
         if indexes_root is not None:
             from_file_kwargs["index_path"] = index_file_path(path, indexes_root)
         cuts = CutSet.from_file(path, **from_file_kwargs).map(partial(resolve_relative_paths, manifest_path=path))
@@ -884,6 +976,8 @@ def read_parquet_manifest(config: DictConfig) -> tuple[CutSet, bool]:
     - sampling_rate: default sampling rate if not present (default: 16000)
     - shuffle: whether to shuffle shards (default: False)
     - shard_seed: seed for shuffling (default: "trng")
+    - fault_tolerant_audio_loading: True (default) skips rows whose audio fails to decode; False raises.
+      Malformed rows always raise.
     """
     # 1. Get the path(s)
     paths = config.manifest_filepath
@@ -914,6 +1008,7 @@ def read_parquet_manifest(config: DictConfig) -> tuple[CutSet, bool]:
             lang_field=lang_field,
             sampling_rate=sampling_rate,
             indexed=indexed,
+            fault_tolerant_audio_loading=config.get("fault_tolerant_audio_loading", True),
         )
         iterators.append(adapter)
 
@@ -1965,6 +2060,7 @@ def guess_parse_cutset(
     inp: Union[str, dict, omegaconf.DictConfig],
     shard_seed: Union[int, str, None] = None,
     force_finite: bool = False,
+    use_stateful_dataloader: bool = False,
 ) -> CutSet:
     """
     Utility function that supports opening a CutSet from:
@@ -1980,6 +2076,8 @@ def guess_parse_cutset(
     (the default is ``"trng"``, which makes the shard order differ between runs).
 
     ``force_finite=True`` reads the inputs once instead of repeating them indefinitely, whatever ``inp`` sets.
+
+    ``use_stateful_dataloader=True`` makes an unset ``indexed`` mean ``True``, as in the main data config.
     """
     from nemo.collections.common.data.lhotse.dataloader import make_structured_with_schema_warnings
 
@@ -1989,9 +2087,9 @@ def guess_parse_cutset(
             if shard_seed is not None and "shard_seed" not in inp:
                 dotlist.append(f"shard_seed={shard_seed}")
             config = make_structured_with_schema_warnings(OmegaConf.from_dotlist(dotlist))
-            if force_finite:
-                config.force_finite = True
-            cuts, _ = read_cutset_from_config(config)
+            if use_stateful_dataloader:
+                config.use_stateful_dataloader = True
+            cuts, _ = read_cutset_from_config(config, enforce_finite=force_finite)
             return cuts
         except Exception as e:
             raise RuntimeError(
@@ -2009,9 +2107,9 @@ def guess_parse_cutset(
             config = make_structured_with_schema_warnings(OmegaConf.from_dotlist([f"manifest_filepath={inp}"]))
         if shard_seed is not None:
             config.shard_seed = shard_seed
-        if force_finite:
-            config.force_finite = True
-        cuts, _ = read_cutset_from_config(config)
+        if use_stateful_dataloader:
+            config.use_stateful_dataloader = True
+        cuts, _ = read_cutset_from_config(config, enforce_finite=force_finite)
         return cuts
     else:
         raise RuntimeError(f'Unsupported input type: {type(inp)} (expected a dict or a string)')
@@ -2136,3 +2234,20 @@ def read_nemo_tarred_to_duplex(config) -> tuple[CutSet, bool]:
     cuts = cuts.map(convert_fn)
 
     return cuts, is_tarred
+
+
+def _require_prebuilt_shar_indexes(shar_inputs: dict, indexes_root) -> None:
+    """Raise :class:`MissingIndexError` listing every missing ``.idx`` of a local Shar input.
+
+    Shard files are found like ``build_indexes.py`` finds them. Remote directories are skipped here; Lhotse
+    rejects their missing indexes because NeMo passes ``auto_create_index=False``.
+    """
+    if (fields := shar_inputs.get("fields")) is not None:
+        files = [str(p) for paths in fields.values() for p in paths]
+    else:
+        in_dir = str(shar_inputs["in_dir"])
+        if "://" in in_dir or not Path(in_dir).is_dir():
+            return
+        files = [str(p) for p in sorted(Path(in_dir).iterdir()) if p.suffix in (".jsonl", ".tar")]
+    files = [f for f in files if f.endswith((".jsonl", ".tar"))]
+    require_prebuilt_indexes(files, indexes_root)

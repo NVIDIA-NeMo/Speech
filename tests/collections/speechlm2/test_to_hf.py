@@ -30,6 +30,7 @@ import torch
 from omegaconf import OmegaConf
 from safetensors.torch import load_file
 from torch.distributed.checkpoint import save as save_dcp
+from torch.distributed.checkpoint.api import CheckpointException
 
 _TO_HF_PATH = Path(__file__).parents[3] / "examples" / "speechlm2" / "to_hf.py"
 _spec = importlib.util.spec_from_file_location("to_hf_for_test", _TO_HF_PATH)
@@ -1223,3 +1224,168 @@ def test_save_hf_checkpoint_preserves_frozen_ctc_storage_and_metadata(tmp_path):
         assert exported[name].dtype == state[name].dtype
         assert torch.equal(exported[name], state[name].cpu())
     assert exported['ordinary_weight'].dtype == torch.bfloat16
+
+
+class _ExtraStateLinear(torch.nn.Linear):
+    """A linear layer whose ``_extra_state`` is metadata that is non-empty only after (FP8) training."""
+
+    def __init__(self, metadata: bytes = b""):
+        super().__init__(2, 3)
+        self.metadata = metadata
+
+    def get_extra_state(self):
+        return torch.frombuffer(bytearray(self.metadata), dtype=torch.uint8) if self.metadata else torch.empty(0)
+
+    def set_extra_state(self, state):
+        self.metadata = bytes(state.to(torch.uint8).tolist())
+
+
+class _TransformerEngineLinear(_ExtraStateLinear):
+    """Mirrors a Transformer Engine module, whose ``_extra_state`` holds FP8 scaling metadata."""
+
+    def get_extra_state(self):
+        return super().get_extra_state()
+
+    def set_extra_state(self, state):
+        super().set_extra_state(state)
+
+
+_TransformerEngineLinear.__module__ = "transformer_engine.pytorch.module.linear"
+
+
+def _extra_state_model(te_metadata: bytes = b"", other_metadata: bytes = b"") -> torch.nn.Module:
+    model = torch.nn.Module()
+    model.te = _TransformerEngineLinear(te_metadata)
+    model.other = _ExtraStateLinear(other_metadata)
+    model.plain = torch.nn.Linear(3, 2)
+    return model
+
+
+def _save_dcp(tmp_path, state_dict) -> str:
+    from torch.distributed.checkpoint import save
+
+    path = tmp_path / "dcp"
+    save({"state_dict": state_dict}, checkpoint_id=str(path))
+    return str(path)
+
+
+def test_load_checkpoint_skips_transformer_engine_extra_state(tmp_path):
+    trained = _extra_state_model(te_metadata=b"fp8-scaling", other_metadata=b"keep")
+    path = _save_dcp(tmp_path, trained.state_dict())
+    fresh = _extra_state_model(other_metadata=b"zzzz")
+    assert fresh.state_dict()["te._extra_state"].numel() == 0  # size differs from the saved 11 bytes
+
+    to_hf.load_checkpoint(fresh, path)
+
+    for name, value in trained.state_dict().items():
+        if not name.endswith("_extra_state"):
+            assert torch.equal(fresh.state_dict()[name], value), name
+    assert fresh.te.metadata == b""  # fresh Transformer Engine metadata kept
+    assert fresh.other.metadata == b"keep"  # other modules' extra state still loads
+
+
+def test_load_checkpoint_keeps_non_transformer_engine_extra_state_strict(tmp_path):
+    state = _extra_state_model(other_metadata=b"keep").state_dict()
+    path = _save_dcp(tmp_path, {k: v for k, v in state.items() if k != "other._extra_state"})
+    with pytest.raises(CheckpointException, match="other._extra_state"):
+        to_hf.load_checkpoint(_extra_state_model(), path)
+
+
+@pytest.mark.parametrize(
+    "corrupt",
+    [
+        pytest.param(lambda state: state.pop("plain.weight"), id="missing_weight"),
+        pytest.param(lambda state: state.update({"plain.weight": torch.zeros(3, 3)}), id="wrong_shape_weight"),
+    ],
+)
+def test_load_checkpoint_still_rejects_invalid_weights(tmp_path, corrupt):
+    state = _extra_state_model(te_metadata=b"fp8-scaling").state_dict()
+    corrupt(state)
+    path = _save_dcp(tmp_path, state)
+    with pytest.raises(CheckpointException, match="plain.weight"):
+        to_hf.load_checkpoint(_extra_state_model(), path)
+
+
+def test_to_hf_partial_duplex_stt_checkpoint_initializes_missing_weight(
+    tmp_path, monkeypatch, speechlm2_tiny_llama_checkpoint
+):
+    from nemo.collections.speechlm2.models import DuplexSTTModel
+
+    model_cfg = {
+        "pretrained_llm": speechlm2_tiny_llama_checkpoint,
+        "pretrained_weights": False,
+        "trust_remote_code": True,
+        "audio_loss_weight": 1,
+        "text_loss_weight": 3,
+        "source_sample_rate": 16000,
+        "validation_save_path": str(tmp_path / "val"),
+        "perception": {
+            "_target_": "nemo.collections.speechlm2.modules.perception.AudioPerceptionModule",
+            "preprocessor": {
+                "_target_": "nemo.collections.asr.modules.AudioToMelSpectrogramPreprocessor",
+                "features": 16,
+                "n_fft": 256,
+                "window_size": 0.016,
+                "window_stride": 0.01,
+                "dither": 0.0,
+            },
+            "encoder": {
+                "_target_": "nemo.collections.asr.modules.ConformerEncoder",
+                "feat_in": 16,
+                "d_model": 32,
+                "n_heads": 4,
+                "n_layers": 1,
+                "ff_expansion_factor": 2,
+                "conv_kernel_size": 3,
+                "subsampling_conv_channels": 16,
+                "subsampling_factor": 8,
+                "use_triton": False,
+            },
+            "modality_adapter": {
+                "_target_": "nemo.collections.speechlm2.modules.perception.IdentityConnector",
+                "d_model": 32,
+            },
+            "output_dim": 32,
+        },
+        "predict_user_text": False,
+        "optimizer": {"_target_": "torch.optim.AdamW"},
+    }
+    source = DuplexSTTModel(model_cfg)
+    missing_key = "llm.layers.0.self_attn.q_proj.weight"
+    kept_key = "llm.layers.0.self_attn.k_proj.weight"
+    state_dict = {k: v.detach().cpu().clone() for k, v in source.state_dict().items()}
+    assert missing_key in state_dict
+    del state_dict[missing_key]
+
+    ckpt_path = tmp_path / "partial.ckpt"
+    torch.save({"state_dict": state_dict}, ckpt_path)
+    ckpt_config = tmp_path / "exp_config.yaml"
+    OmegaConf.save({"model": model_cfg}, ckpt_config)
+    output_dir = tmp_path / "hf_export"
+
+    # Deterministically fill newly allocated float tensors with NaN so skipped initialization would leak NaNs.
+    orig_empty = torch.empty
+
+    def _nan_empty(*args, **kwargs):
+        tensor = orig_empty(*args, **kwargs)
+        if tensor.is_floating_point():
+            tensor.fill_(float("nan"))
+        return tensor
+
+    monkeypatch.setattr(torch, "empty", _nan_empty)
+    monkeypatch.delenv("RANK", raising=False)
+    monkeypatch.setattr(to_hf, "_try_prepare_for_vllm", lambda *args, **kwargs: None)
+
+    cfg = to_hf.HfExportConfig(
+        class_path="nemo.collections.speechlm2.models.DuplexSTTModel",
+        ckpt_path=str(ckpt_path),
+        ckpt_config=str(ckpt_config),
+        output_dir=str(output_dir),
+        dtype="float32",
+    )
+    to_hf.main(cfg)
+
+    exported = load_file(output_dir / "model.safetensors")
+    assert missing_key in exported
+    assert torch.isfinite(exported[missing_key]).all()
+    torch.testing.assert_close(exported[kept_key], state_dict[kept_key], rtol=0, atol=0)

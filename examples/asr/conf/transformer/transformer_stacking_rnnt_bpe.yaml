@@ -80,8 +80,11 @@ model:
     qkv_bias: false
     qk_norm: true
     ff_expansion: 4
+    ff_activation: gelu # gelu, swiglu
     pre_block_norm: true
+    subsampling: feature_stacking # feature_stacking, window_conv
     subsampling_factor: 8
+    subsampling_conv_channels: 256 # window_conv only
 
   decoder:
     _target_: nemo.collections.asr.modules.RNNTDecoder

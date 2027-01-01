@@ -15,14 +15,14 @@
 
 import copy
 import math
-from typing import Sequence, Tuple
+from typing import Optional, Sequence, Tuple
 from unittest import mock
 
 import pytest
 import torch
 
 from nemo.core import config, optim
-from nemo.core.optim.muon import Muon, update_scale, zeropower_via_newtonschulz5
+from nemo.core.optim.muon import SCALE_MODES, Muon, update_scale, zeropower_via_newtonschulz5
 from nemo.core.optim.optimizers import AVAILABLE_OPTIMIZERS
 
 LR = 0.02
@@ -72,6 +72,7 @@ class TestMuon:
         assert parsed['adam_lr_ratio'] == config.optimizers.MuonParams().adam_lr_ratio
         assert parsed['scale_mode'] == 'fan_in'
         assert parsed['use_muon'] is None
+        assert parsed['distribute_orthogonalization'] is False
 
     @pytest.mark.unit
     def test_parameter_selection(self):
@@ -105,7 +106,7 @@ class TestMuon:
         normalized = torch.linalg.svdvals(grad.double() / grad.double().norm())
         assert normalized.min() < 0.5
 
-        # the iteration runs on the wide orientation, so a transposed input gives exactly the transposed result
+        # a tall matrix is iterated as the transpose of the wide one, so a transposed input gives the transposed result
         assert torch.equal(zeropower_via_newtonschulz5(grad.T), orthogonal.T)
         with pytest.raises(ValueError, match="matrix"):
             zeropower_via_newtonschulz5(torch.zeros(5))
@@ -130,7 +131,10 @@ class TestMuon:
         assert torch.equal(optimizer.state[parameters['hidden']]['momentum_buffer'], buf)
 
     @pytest.mark.unit
-    def test_adamw_fallback_matches_torch_adamw(self):
+    @pytest.mark.parametrize('scale_mode', ['fan_in', 'rms'])
+    def test_adamw_fallback_matches_torch_adamw(self, scale_mode):
+        # With adam_lr_ratio=1.0 the fallback parameters train exactly as torch AdamW at the same learning rate,
+        # also with the AdamW-matched 'rms' scale of the Muon matrices.
         parameters = _parameters()
         reference = copy.deepcopy(parameters)
         betas, eps = (0.9, 0.95), 1e-8
@@ -141,6 +145,7 @@ class TestMuon:
             adam_betas=betas,
             adam_eps=eps,
             adam_lr_ratio=1.0,
+            scale_mode=scale_mode,
         )
         adamw_names = ['bias', 'conv', 'embedding']
         adamw = torch.optim.AdamW(
@@ -184,6 +189,7 @@ class TestMuon:
         assert update_scale((16, 64), 'fan_in') == 1.0
         assert update_scale((16, 64), 'fan_out') == 2.0
         assert update_scale((64, 16), 'none') == 1.0
+        assert update_scale((64, 16), 'rms') == pytest.approx(0.2 * 8.0)
 
         updates = {}
         for mode in ('fan_in', 'fan_out', 'none'):
@@ -256,8 +262,12 @@ class TestMuon:
 
     @pytest.mark.unit
     def test_production_shape_update_rms(self):
-        # the first feed-forward matrix of a width-1024 Conformer, in torch's (out, in) layout
-        matrix = torch.nn.Parameter(torch.randn(4096, 1024, generator=torch.Generator().manual_seed(5)))
+        # a width-1024 Conformer FFN shape stays below the AdamW threshold with the 4:1 fan_in scale
+        assert Muon.selects_muon(torch.empty(4096, 1024), use_muon=None, adam_dim_threshold=8192)
+        assert update_scale((4096, 1024), 'fan_in') == 2.0
+        # run the full Newton-Schulz step on a width-256 Conformer FFN matrix (same 4:1 (out, in) layout,
+        # 64x fewer bfloat16 CPU matmul FLOPs than (4096, 1024))
+        matrix = torch.nn.Parameter(torch.randn(1024, 256, generator=torch.Generator().manual_seed(5)))
         assert Muon.selects_muon(matrix, use_muon=None, adam_dim_threshold=8192)
         initial = matrix.detach().clone()
         optimizer = Muon([matrix], lr=1.0)
@@ -266,8 +276,8 @@ class TestMuon:
         update = initial - matrix.detach()
         # fan_in: the update of an (out, in) matrix has root mean square 1 / sqrt(fan_in),
         # up to the Newton-Schulz approximation of the singular values
-        assert update.pow(2).mean().sqrt().item() == pytest.approx(1 / 1024**0.5, rel=0.15)
-        assert update.shape == (4096, 1024)
+        assert update.pow(2).mean().sqrt().item() == pytest.approx(1 / 256**0.5, rel=0.15)
+        assert update.shape == (1024, 256)
 
     @pytest.mark.unit
     def test_small_vocabulary_embedding_needs_an_explicit_exclusion(self):
@@ -283,6 +293,31 @@ class TestMuon:
         # a wide embedding falls back by shape alone
         assert not Muon.selects_muon(torch.empty(8192, 16), use_muon=None, adam_dim_threshold=8192)
 
+    @pytest.mark.unit
+    @pytest.mark.parametrize('foreach', [False, True])
+    def test_rms_scale_matches_adamw_update_rms(self, foreach):
+        # 'rms' (Moonlight): the update root mean square is 0.2 * lr, independent of the shape
+        for shape in ((256, 64), (64, 256), (448, 160)):
+            matrix = torch.nn.Parameter(torch.zeros(*shape))
+            matrix.grad = torch.randn(*shape, generator=torch.Generator().manual_seed(0))
+            Muon([matrix], lr=1.0, scale_mode='rms', foreach=foreach).step()
+            assert matrix.detach().pow(2).mean().sqrt().item() == pytest.approx(0.2, rel=0.15)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(('foreach', 'distribute_work'), [(False, False), (True, False), (True, True)])
+    @pytest.mark.parametrize('tensor_rate', [False, True])
+    def test_sharded_update_equals_unsharded(self, foreach, distribute_work, tensor_rate):
+        # FSDP2-style sharding over two CPU ranks: each rank's shard equals the unsharded update up to float32 rounding
+        torch.multiprocessing.spawn(
+            _sharded_worker, args=(2, _free_port(), foreach, distribute_work, tensor_rate), nprocs=2, join=True
+        )
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize('foreach', [False, True])
+    def test_state_restored_into_another_layout_keeps_accumulating(self, foreach):
+        # a state saved with replicated parameters loads into sharded ones (and back); training continues as unsharded
+        torch.multiprocessing.spawn(_relayout_worker, args=(2, _free_port(), foreach), nprocs=2, join=True)
+
 
 def _layered_parameters(seed: int = 0) -> torch.nn.ParameterDict:
     """Parameters in repeated shapes of both orientations, as the layers of one model have them."""
@@ -294,7 +329,7 @@ def _layered_parameters(seed: int = 0) -> torch.nn.ParameterDict:
     parameters = torch.nn.ParameterDict()
     for layer in range(3):
         parameters[f'tall_{layer}'] = param(40, 16)  # Muon, fan_in scale sqrt(2.5)
-        parameters[f'wide_{layer}'] = param(16, 40)  # Muon, iterated on the transposed orientation
+        parameters[f'wide_{layer}'] = param(16, 40)  # Muon
         parameters[f'square_{layer}'] = param(24, 24)  # Muon
         parameters[f'bias_{layer}'] = param(40)  # AdamW
         parameters[f'conv_{layer}'] = param(8, 4, 3)  # AdamW by shape, Muon when forced
@@ -360,11 +395,12 @@ class TestMuonForeach:
         assert [group['foreach'] for group in mixed.param_groups] == [False, True]
 
     @pytest.mark.unit
-    def test_foreach_matches_the_loop_on_mixed_shape_groups(self):
+    @pytest.mark.parametrize('scale_mode', ['fan_in', 'rms'])
+    def test_foreach_matches_the_loop_on_mixed_shape_groups(self, scale_mode):
         loop_params = _layered_parameters()
         foreach_params = _layered_parameters()
-        loop = _layered_optimizer(loop_params, foreach=False)
-        foreach = _layered_optimizer(foreach_params, foreach=True)
+        loop = _layered_optimizer(loop_params, foreach=False, scale_mode=scale_mode)
+        foreach = _layered_optimizer(foreach_params, foreach=True, scale_mode=scale_mode)
         _run_layered(loop, loop_params, steps=3)
         _run_layered(foreach, foreach_params, steps=3)
         _assert_same_result(loop, foreach, loop_params, foreach_params)
@@ -375,6 +411,21 @@ class TestMuonForeach:
         # the updates moved the parameters
         for name, param in foreach_params.items():
             assert not torch.equal(param, _layered_parameters()[name]), name
+
+    @pytest.mark.unit
+    def test_foreach_batches_a_matrix_with_a_filter_of_the_same_flattened_shape(self):
+        # a (16, 16) matrix and a pointwise (16, 16, 1) filter are orthogonalized together as (16, 16)
+        def run(foreach):
+            generator = torch.Generator().manual_seed(0)
+            linear = torch.nn.Parameter(torch.randn(16, 16, generator=generator))
+            pointwise = torch.nn.Parameter(torch.randn(16, 16, 1, generator=generator))
+            for param in (linear, pointwise):
+                param.grad = torch.randn(param.shape, generator=generator)
+            Muon([{'params': [linear, pointwise], 'use_muon': True}], lr=LR, foreach=foreach).step()
+            return linear.detach(), pointwise.detach()
+
+        for loop, batched in zip(run(foreach=False), run(foreach=True)):
+            torch.testing.assert_close(batched, loop)
 
     @pytest.mark.unit
     def test_foreach_without_nesterov_and_without_decay(self):
@@ -390,11 +441,12 @@ class TestMuonForeach:
     def test_state_dict_moves_between_the_forms(self):
         for first, second in ((False, True), (True, False)):
             parameters = _layered_parameters()
-            optimizer = _layered_optimizer(parameters, foreach=first)
+            optimizer = _layered_optimizer(parameters, foreach=first, distribute_orthogonalization=first)
             _run_layered(optimizer, parameters, steps=2)
             continued_params = copy.deepcopy(parameters)
-            continued = _layered_optimizer(continued_params, foreach=second)
+            continued = _layered_optimizer(continued_params, foreach=second, distribute_orthogonalization=second)
             continued.load_state_dict(copy.deepcopy(optimizer.state_dict()))
+            assert all(group['distribute_orthogonalization'] is second for group in continued.param_groups)
             _set_gradients(parameters, 600)
             _set_gradients(continued_params, 600)
             optimizer.step()
@@ -408,7 +460,7 @@ class TestMuonForeach:
     @pytest.mark.parametrize('foreach', [None, False, True])
     @pytest.mark.parametrize('capturable', [False, True])
     def test_state_dict_saved_without_the_options_loads(self, capturable, foreach):
-        # a state saved by the Muon before these options has neither `foreach` nor `capturable` in its groups
+        # Older optimizer checkpoints omit execution options.
         parameters = _layered_parameters()
         optimizer = _layered_optimizer(parameters, foreach=False)
         _run_layered(optimizer, parameters, steps=2)
@@ -416,21 +468,28 @@ class TestMuonForeach:
         for group in saved['param_groups']:
             del group['foreach']
             del group['capturable']
+            del group['distribute_orthogonalization']
         restored_params = copy.deepcopy(parameters)
         # the destination's choice is kept, the default is the multi-tensor form
         options = {} if foreach is None else {'foreach': foreach}
-        restored = _layered_optimizer(restored_params, capturable=capturable, **options)
+        restored = _layered_optimizer(
+            restored_params, capturable=capturable, distribute_orthogonalization=True, **options
+        )
         restored.load_state_dict(saved)
         assert all(group['foreach'] is (foreach is not False) for group in restored.param_groups)
         assert all(group['capturable'] is capturable for group in restored.param_groups)
+        assert all(group['distribute_orthogonalization'] for group in restored.param_groups)
         # an unpickled optimizer of that time gets the default as well
         legacy = copy.deepcopy(optimizer.__getstate__())
-        for group in legacy['param_groups']:
+        for group in [legacy['defaults'], *legacy['param_groups']]:
             del group['foreach']
             del group['capturable']
+            del group['distribute_orthogonalization']
         unpickled = Muon.__new__(Muon)
         unpickled.__setstate__(legacy)
+        unpickled.add_param_group({'params': [torch.nn.Parameter(torch.ones(2, 2))]})
         assert all(group['foreach'] is True and group['capturable'] is False for group in unpickled.param_groups)
+        assert all(group['distribute_orthogonalization'] is False for group in unpickled.param_groups)
         assert isinstance(restored.state[restored_params['bias_0']]['step'], torch.Tensor) is capturable
         _set_gradients(parameters, 650)
         _set_gradients(restored_params, 650)
@@ -492,10 +551,122 @@ class TestMuonForeach:
             torch.testing.assert_close(batched[index], single, atol=2**-5, rtol=0.0)
             singular_values = torch.linalg.svdvals(batched[index].double())
             assert 0.5 < singular_values.min() and singular_values.max() < 1.5
-        # the batch of tall matrices is iterated on the transposed orientation
+        # a batch of tall matrices is iterated as the transpose of the wide batch
         assert torch.equal(zeropower_via_newtonschulz5(matrices.mT), batched.mT)
         with pytest.raises(ValueError, match="matrix"):
             zeropower_via_newtonschulz5(torch.zeros(2, 3, 4, 5))
+
+
+def _newton_schulz_float64(grad: torch.Tensor) -> torch.Tensor:
+    """The polynomial of `zeropower_via_newtonschulz5` in float64, on the wide orientation."""
+    x = grad.double()
+    tall = x.size(-2) > x.size(-1)
+    if tall:
+        x = x.mT
+    x = x / x.norm(dim=(-2, -1), keepdim=True)
+    for _ in range(5):
+        aa = x @ x.mT
+        x = 3.4445 * x + (-4.7750 * aa + 2.0315 * aa @ aa) @ x
+    return x.mT if tall else x
+
+
+class TestMuonIteration:
+    @pytest.mark.unit
+    def test_newton_schulz_is_close_to_the_float64_polynomial(self):
+        # bfloat16 keeps the result within 2.5 percent of the float64 polynomial
+        generator = torch.Generator().manual_seed(3)
+        for shape in ((8, 96, 32), (8, 32, 96), (8, 48, 48)):
+            grad = torch.randn(*shape, generator=generator)
+            exact = _newton_schulz_float64(grad)
+            distance = (zeropower_via_newtonschulz5(grad).double() - exact).flatten(1).norm(dim=1)
+            assert (distance / exact.flatten(1).norm(dim=1)).mean() < 0.025, shape
+
+    @pytest.mark.unit
+    def test_newton_schulz_keeps_its_input_and_shape(self):
+        for dtype in (torch.float32, torch.bfloat16):
+            grad = torch.randn(16, 40, generator=torch.Generator().manual_seed(4)).to(dtype)
+            saved = grad.clone()
+            zeropower_via_newtonschulz5(grad)
+            zeropower_via_newtonschulz5(grad.T)
+            assert torch.equal(grad, saved), dtype
+        for shape in ((0, 7), (7, 0), (2, 0, 7)):
+            assert zeropower_via_newtonschulz5(torch.zeros(shape)).shape == shape
+
+    @pytest.mark.unit
+    def test_newton_schulz_is_differentiable(self):
+        # the gradient of a random projection against the float64 polynomial's, up to bfloat16 rounding
+        generator = torch.Generator().manual_seed(5)
+        for shape in ((16, 40), (40, 16), (2, 24, 24)):
+            grad = torch.randn(shape, generator=generator, requires_grad=True)
+            projection = torch.randn(shape, generator=generator)
+            (zeropower_via_newtonschulz5(grad) * projection).sum().backward()
+            exact = grad.detach().double().requires_grad_()
+            (_newton_schulz_float64(exact) * projection.double()).sum().backward()
+            error = (grad.grad.double() - exact.grad).norm() / exact.grad.norm()
+            assert error < 0.15, (shape, error)
+
+    @pytest.mark.unit
+    def test_batches_are_bounded(self):
+        # with a bound of two (40, 16) matrices, the shape groups of three are iterated in two batches
+        bounded_params, unbounded_params = _layered_parameters(), _layered_parameters()
+        bounded, unbounded = _layered_optimizer(bounded_params), _layered_optimizer(unbounded_params)
+        _run_layered(unbounded, unbounded_params, steps=2)
+        iteration = optim.muon._newton_schulz
+        with (
+            mock.patch.object(optim.muon, 'BATCH_ELEMENTS', 2 * 40 * 16),
+            mock.patch.object(optim.muon, '_newton_schulz', wraps=iteration) as spy,
+        ):
+            _run_layered(bounded, bounded_params, steps=2)
+        sizes = [tuple(call.args[0].shape) for call in spy.call_args_list]
+        # step 1: tall, wide and square matrices in batches of two and one, the three (8, 12) filters in one;
+        # step 2: one tall matrix has no gradient
+        assert sizes == [
+            *[(2, 40, 16), (1, 40, 16), (2, 16, 40), (1, 16, 40), (2, 24, 24), (1, 24, 24), (3, 8, 12)],
+            *[(2, 40, 16), (2, 16, 40), (1, 16, 40), (2, 24, 24), (1, 24, 24), (3, 8, 12)],
+        ]
+        for name in unbounded_params:
+            assert torch.equal(bounded_params[name], unbounded_params[name]), name
+
+    @pytest.mark.unit
+    def test_batches_are_bounded_per_rank(self):
+        # the bound holds per rank: ranks that share the work take that many times the matrices per batch
+        square = 4096 * 4096  # three per bound
+        assert optim.muon._batch_sizes(7, square, 1) == [3, 3, 1]
+        assert optim.muon._batch_sizes(96, square, 8) == [24] * 4
+        # shared batches of even sizes leave no rest for every rank
+        assert optim.muon._batch_sizes(29, square, 8) == [15, 14]
+        assert optim.muon._batch_sizes(31, square, 16) == [31]
+        assert optim.muon._batch_sizes(55, square, 16) == [28, 27]
+        # a matrix above the bound: one per rank, or alone
+        assert optim.muon._batch_sizes(32, 4096 * 16384, 8) == [8] * 4
+        # too few to share: as for one rank
+        assert optim.muon._batch_sizes(3, 4096 * 16384, 8) == [1] * 3
+        assert optim.muon._batch_sizes(3, 4096 * 16384, 2) == [2, 1]
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize('foreach', [False, True])
+    @pytest.mark.parametrize('scale_mode', SCALE_MODES)
+    def test_step_on_empty_matrices(self, foreach, scale_mode):
+        # matrices with zero rows or columns, two (0, 7) matrices in one batch, and a filter with zero rows
+        params = [torch.nn.Parameter(torch.empty(*shape)) for shape in ((0, 7), (0, 7), (7, 0), (0, 5, 3))]
+        sum(param.sum() for param in params).backward()
+        optimizer = Muon(
+            [{'params': params[:3]}, {'params': params[3:], 'use_muon': True}], scale_mode=scale_mode, foreach=foreach
+        )
+        optimizer.step()
+        assert all('momentum_buffer' in optimizer.state[param] for param in params)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize('distribute_work', [False, True])
+    @pytest.mark.parametrize('tensor_rate', [False, True])
+    def test_sharded_update_equals_unsharded_in_bounded_batches(self, distribute_work, tensor_rate):
+        # a bound of one (48, 32) matrix per rank splits the batches of three: in two and one when shared, else in ones
+        torch.multiprocessing.spawn(
+            _sharded_worker,
+            args=(2, _free_port(), True, distribute_work, tensor_rate, 48 * 32),
+            nprocs=2,
+            join=True,
+        )
 
 
 def _run_with_learning_rates(
@@ -896,3 +1067,214 @@ class TestMuonCapturable:
             group['lr'] = torch.tensor(LR)
         with pytest.raises(RuntimeError, match="tensor on the parameters' device"):
             capture(on_the_host)
+
+
+def _free_port() -> int:
+    import socket
+
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
+def _sharded_worker(
+    rank: int,
+    world_size: int,
+    port: int,
+    foreach: bool,
+    distribute_work: bool,
+    tensor_rate: bool,
+    batch_elements: Optional[int] = None,
+) -> None:
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
+    from torch.distributed.tensor.placement_types import _StridedShard
+
+    if batch_elements is not None:
+        optim.muon.BATCH_ELEMENTS = batch_elements
+    dist.init_process_group('gloo', init_method=f'tcp://127.0.0.1:{port}', rank=rank, world_size=world_size)
+    try:
+        mesh = init_device_mesh('cpu', (world_size,))
+        generator = torch.Generator().manual_seed(0)
+        # odd dimensions split unevenly, as FSDP2 does for dimensions not divisible by the world size
+        layouts = {
+            'even_0': ((48, 32), [Shard(0)]),  # Muon, evenly row-sharded: the batches the ranks can share
+            'even_1': ((48, 32), [Shard(0)]),
+            'even_2': ((48, 32), [Shard(0)]),
+            'rows_0': ((49, 32), [Shard(0)]),  # Muon, batched with rows_1
+            'rows_1': ((49, 32), [Shard(0)]),
+            'columns': ((32, 49), [Shard(1)]),  # Muon, sharded along the columns
+            'replicated': ((24, 24), [Replicate()]),  # Muon
+            'plain': ((16, 16), None),  # Muon, not a DTensor, in the same parameter group
+            'bias': ((49,), [Shard(0)]),  # AdamW
+            'filter': ((9, 4, 3), [Shard(0)]),  # Muon when forced, orthogonalized as (9, 12)
+            'flat': ((9, 12), [Shard(0)]),  # Muon when forced, the filter's (rows, columns) in the same group
+        }
+        full = {name: torch.randn(*shape, generator=generator) for name, (shape, _) in layouts.items()}
+        grads = [
+            {name: torch.randn(*shape, generator=generator) for name, (shape, _) in layouts.items()} for _ in range(3)
+        ]
+
+        def distribute(name, tensor):
+            placements = layouts[name][1]
+            return tensor.clone() if placements is None else distribute_tensor(tensor.clone(), mesh, placements)
+
+        def optimizer(params):
+            forced = [param for name, param in params.items() if name in ('filter', 'flat')]
+            others = [param for name, param in params.items() if name not in ('filter', 'flat')]
+            rate = torch.tensor(LR, dtype=torch.float64) if tensor_rate else LR
+            return Muon(
+                [{'params': others}, {'params': forced, 'use_muon': True}],
+                lr=rate,
+                scale_mode='rms',
+                weight_decay=WEIGHT_DECAY,
+                foreach=foreach,
+                distribute_orthogonalization=distribute_work,
+            )
+
+        reference = {name: torch.nn.Parameter(tensor.clone()) for name, tensor in full.items()}
+        sharded = {name: torch.nn.Parameter(distribute(name, tensor)) for name, tensor in full.items()}
+        opt_ref, opt_sh = optimizer(reference), optimizer(sharded)
+        for step, step_grads in enumerate(grads):
+            for name in layouts:
+                # Skipping gradients changes the Muon batch size and the AdamW step count.
+                missing = step == 1 and name in ('bias', 'rows_1', 'even_2')
+                reference[name].grad = None if missing else step_grads[name].clone()
+                sharded[name].grad = None if missing else distribute(name, step_grads[name])
+            opt_ref.step()
+            with mock.patch(
+                'nemo.core.optim.muon.zeropower_via_newtonschulz5', wraps=zeropower_via_newtonschulz5
+            ) as ns:
+                opt_sh.step()
+            if foreach:
+                batches = [call.args[0].size(0) for call in ns.call_args_list if call.args[0].shape[-2:] == (48, 32)]
+                count = 2 if step == 1 else 3
+                # the bound holds per rank, so two ranks that share the work take twice the matrices per batch
+                per_rank = batch_elements // (48 * 32) if batch_elements is not None else count
+                per_batch = per_rank * (2 if distribute_work else 1)
+                sizes = [min(per_batch, count - start) for start in range(0, count, per_batch)]
+                # a batch of one matrix cannot share work
+                expected = [(size + 1 - rank) // 2 if distribute_work and size > 1 else size for size in sizes]
+                assert batches == expected
+        for name, param in sharded.items():
+            state = opt_sh.state[param]
+            if isinstance(param, DTensor):
+                # the momentum and moment buffers stay sharded as their parameter; the step count is a scalar
+                buffers = [value for key, value in state.items() if key != 'step']
+                assert buffers and all(isinstance(value, DTensor) for value in buffers), name
+                param = param.full_tensor()
+            _assert_equal_up_to_float32_rounding(param.detach(), reference[name].detach(), len(grads), name)
+        # a strided shard (FSDP2 over tensor parallelism on the same dimension) is not a contiguous slice
+        strided = torch.nn.Parameter(
+            DTensor.from_local(torch.zeros(8, 16), mesh, [_StridedShard(0, split_factor=2)], run_check=False)
+        )
+        strided.grad = torch.ones_like(strided)
+        with pytest.raises(ValueError, match="Shard and Replicate"):
+            optimizer({'filter': strided}).step()
+    finally:
+        dist.destroy_process_group()
+
+
+def _assert_equal_up_to_float32_rounding(actual: torch.Tensor, expected: torch.Tensor, steps: int, msg: str) -> None:
+    # a CPU kernel may round `x + alpha * y` once or twice, depending on the element's place in the tensor,
+    # so a shard and the whole tensor may differ by one float32 rounding per step of the tensor's largest value
+    rounding = steps * 2**-23
+    atol = rounding * float(torch.as_tensor(expected).abs().max())
+    torch.testing.assert_close(actual, expected, rtol=rounding, atol=atol, msg=msg)
+
+
+def _relayout_worker(rank: int, world_size: int, port: int, foreach: bool) -> None:
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
+
+    dist.init_process_group('gloo', init_method=f'tcp://127.0.0.1:{port}', rank=rank, world_size=world_size)
+    try:
+        mesh = init_device_mesh('cpu', (world_size,))
+        generator = torch.Generator().manual_seed(0)
+        shapes = {
+            'even': (48, 32),  # Muon
+            'uneven': (49, 32),  # Muon, uneven row shards
+            'embedding': (49, 16),  # AdamW by the group option
+            'bias': (49,),  # AdamW
+        }
+        full = {name: torch.randn(*shape, generator=generator) for name, shape in shapes.items()}
+        grads = [{name: torch.randn(*shape, generator=generator) for name, shape in shapes.items()} for _ in range(5)]
+
+        def optimizer(params):
+            return Muon(
+                [
+                    {'params': [params[name] for name in ('even', 'uneven', 'bias')]},
+                    {'params': [params['embedding']], 'use_muon': False},
+                ],
+                lr=LR,
+                weight_decay=WEIGHT_DECAY,
+                foreach=foreach,
+            )
+
+        def run(opt, params, step_grads, placements=None):
+            for grad in step_grads:
+                for name, param in params.items():
+                    param.grad = (
+                        grad[name].clone() if placements is None else distribute_tensor(grad[name], mesh, placements)
+                    )
+                opt.step()
+
+        def full_tensor(tensor):
+            return tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
+
+        for saved, loaded in (([Replicate()], [Shard(0)]), ([Shard(0)], [Replicate()])):
+            reference = {name: torch.nn.Parameter(tensor.clone()) for name, tensor in full.items()}
+            opt_ref = optimizer(reference)
+            run(opt_ref, reference, grads)
+
+            before = {
+                name: torch.nn.Parameter(distribute_tensor(tensor, mesh, saved)) for name, tensor in full.items()
+            }
+            opt_before = optimizer(before)
+            run(opt_before, before, grads[:2], saved)
+            after = {
+                name: torch.nn.Parameter(distribute_tensor(param.detach().full_tensor(), mesh, loaded))
+                for name, param in before.items()
+            }
+            opt_after = optimizer(after)
+            opt_after.load_state_dict(copy.deepcopy(opt_before.state_dict()))
+            run(opt_after, after, grads[2:], loaded)
+
+            for name, param in after.items():
+                msg = f'{saved} -> {loaded}: {name}'
+                _assert_equal_up_to_float32_rounding(
+                    param.detach().full_tensor(), reference[name].detach(), len(grads), msg
+                )
+                state, state_ref = opt_after.state[param], opt_ref.state[reference[name]]
+                assert state.keys() == state_ref.keys(), msg
+                for key, value in state.items():
+                    if key != 'step':
+                        # the persisted buffers take the parameter's layout
+                        assert value.placements == param.placements, msg
+                    _assert_equal_up_to_float32_rounding(
+                        full_tensor(value), state_ref[key], len(grads), f'{msg} {key}'
+                    )
+
+        # a state on another device mesh is not converted
+        other_mesh = init_device_mesh('cpu', (1, world_size))
+        params = {
+            name: torch.nn.Parameter(distribute_tensor(tensor, mesh, [Shard(0)])) for name, tensor in full.items()
+        }
+        opt = optimizer(params)
+        run(opt, params, grads[:1], [Shard(0)])
+        moved = {
+            name: torch.nn.Parameter(
+                distribute_tensor(param.detach().full_tensor(), other_mesh, [Replicate(), Shard(0)])
+            )
+            for name, param in params.items()
+        }
+        opt_moved = optimizer(moved)
+        opt_moved.load_state_dict(copy.deepcopy(opt.state_dict()))
+        for name, param in moved.items():
+            param.grad = distribute_tensor(grads[1][name], other_mesh, [Replicate(), Shard(0)])
+        with pytest.raises(ValueError, match="device mesh"):
+            opt_moved.step()
+    finally:
+        dist.destroy_process_group()

@@ -20,7 +20,7 @@ import os
 import warnings
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Union
 
 import torch
 import torch.distributed as dist
@@ -36,6 +36,9 @@ _MIN_TE_VERSION_FOR_FLASH_ATTN_4 = Version("2.21")
 # Blackwell sm_120, where TE's cuDNN fused-attention backward kernel (observed
 # with TE 2.14 and 2.15) silently amplifies THD/padding_causal gradients 8x-960x per layer.
 _SM120 = (12, 0)
+
+# Module-name parts that wrappers insert but canonical state-dict keys omit.
+_WRAPPER_NAME_PARTS = frozenset({"_checkpoint_wrapped_module", "_orig_mod"})
 
 
 def _validate_missing_optimizer_state(
@@ -111,6 +114,45 @@ def _optimizer_load_planner(optimizer_state: dict, metadata, optimizer_key: str)
     if not missing_parameters:
         return strict_planner, missing_parameters
     return DefaultLoadPlanner(allow_partial_load=True), missing_parameters
+
+
+def _transformer_engine_extra_state_keys(model: torch.nn.Module) -> set[str]:
+    """Return the state-dict keys of the ``_extra_state`` owned by Transformer Engine modules in ``model``.
+
+    Only modules whose ``get_extra_state`` is Transformer Engine's own qualify; other extra state is not matched.
+    Keys use the canonical names of ``get_model_state_dict`` (no activation-checkpoint or compile wrappers).
+    """
+    keys = set()
+    for name, module in model.named_modules():
+        owner = next((cls for cls in type(module).__mro__ if "get_extra_state" in vars(cls)), None)
+        if owner is None or not owner.__module__.startswith("transformer_engine."):
+            continue
+        parts = [part for part in name.split(".") if part not in _WRAPPER_NAME_PARTS] if name else []
+        keys.add(".".join(parts + [torch.nn.modules.module._EXTRA_STATE_KEY_SUFFIX]))
+    return keys
+
+
+def _size_transformer_engine_extra_state_like_checkpoint(model_state: dict, te_keys: set[str], metadata) -> None:
+    """Replace Transformer Engine extra-state load targets with buffers of the size saved in the checkpoint.
+
+    Transformer Engine serializes FP8 metadata into a byte tensor whose length depends on whether FP8 has run in the
+    process, so a fresh model's target cannot hold the saved bytes. Only 1-D byte tensors in the checkpoint qualify;
+    any other mismatch is left for the strict load to report. ``model_state`` is updated in place.
+    """
+    from torch.distributed.checkpoint.metadata import TensorStorageMetadata
+
+    for key in te_keys & model_state.keys():
+        saved = metadata.state_dict_metadata.get(f"state_dict.{key}")
+        current = model_state[key]
+        if (
+            isinstance(saved, TensorStorageMetadata)
+            and saved.properties.dtype == torch.uint8
+            and len(saved.size) == 1
+            and isinstance(current, torch.Tensor)
+            and current.dtype == torch.uint8
+            and current.shape != saved.size
+        ):
+            model_state[key] = torch.empty(saved.size, dtype=torch.uint8, device=current.device)
 
 
 def validate_parallelism_compatibility(
@@ -326,6 +368,17 @@ class AutomodelParallelStrategy(ModelParallelStrategy):
             layer as its own FSDP2 unit before wrapping the perception root.
             This reduces the perception root's peak all-gather footprint while
             preserving the same data-parallel mesh. Disabled by default.
+        param_storage_dtype: Dtype in which the model's parameters (and their
+            gradients) are stored, e.g. ``"float32"``, while forward and
+            backward run in the compute dtype of the FSDP2 mixed-precision
+            policy (``distributed_config.mp_policy.param_dtype``, bfloat16 by
+            default). Optimizers then update parameters of this dtype, which
+            matters for optimizers without a separate higher-precision master
+            copy. Requires ``trainer.precision: bf16-automodel``, an FSDP2
+            ``distributed_config`` whose ``mp_policy.param_dtype`` is bfloat16 and
+            more than one data-parallel rank; other settings raise an error.
+            Unknown dtype names raise as well. ``None`` (default) stores the
+            parameters in the compute dtype.
         save_distributed_checkpoint: If True, each rank saves its shard of weights
             and optimizer states. If False, full state is assembled on rank 0.
         process_group_backend: Distributed backend (e.g. ``"nccl"``).
@@ -336,8 +389,9 @@ class AutomodelParallelStrategy(ModelParallelStrategy):
     def load_checkpoint(self, checkpoint_path, weights_only: Optional[bool] = None):
         """Load DCP optimizer state while preserving lazy-state semantics.
 
-        Model tensors remain strict. Optimizer loading alone permits a complete
-        per-parameter state to be absent when the parameter never received a
+        Model tensors remain strict; Transformer Engine FP8 metadata is restored
+        even when this process has not run FP8 yet. Optimizer loading alone
+        permits a complete per-parameter state to be absent when the parameter never received a
         gradient before the save; partial states and missing optimizer metadata
         remain hard errors.
         """
@@ -358,11 +412,15 @@ class AutomodelParallelStrategy(ModelParallelStrategy):
 
         assert self.model is not None
         assert self.lightning_module is not None
-        module_state = {"state_dict": get_model_state_dict(self.model)}
+        metadata = FileSystemReader(path).read_metadata()
+        model_state = get_model_state_dict(self.model)
+        _size_transformer_engine_extra_state_like_checkpoint(
+            model_state, _transformer_engine_extra_state_keys(self.model), metadata
+        )
+        module_state = {"state_dict": model_state}
         load(module_state, checkpoint_id=path)
         self.model.load_state_dict(module_state["state_dict"], strict=self.lightning_module.strict_loading)
 
-        metadata = FileSystemReader(path).read_metadata()
         for idx, optimizer in enumerate(self.optimizers):
             optimizer_key = f"optimizer_{idx}"
             restore_optimizer = get_fused_adam_restore_optimizer(optimizer) or optimizer
@@ -407,6 +465,7 @@ class AutomodelParallelStrategy(ModelParallelStrategy):
         process_group_backend: Optional[str] = None,
         timeout: Optional[timedelta] = default_pg_timeout,
         timeout_minutes: Optional[float] = None,
+        param_storage_dtype: Optional[Union[str, torch.dtype]] = None,
     ) -> None:
         # YAML-friendly override that avoids NeMo's _target_ allowlist blocking
         # datetime.timedelta. Pass `timeout_minutes: <N>` in the strategy config
@@ -440,6 +499,13 @@ class AutomodelParallelStrategy(ModelParallelStrategy):
                 f"got {type(perception_fsdp_wrap_asr_layers).__name__}."
             )
         self._perception_fsdp_wrap_asr_layers = perception_fsdp_wrap_asr_layers
+        if param_storage_dtype is not None:
+            from nemo.utils.dtype import str_to_dtype
+
+            param_storage_dtype = str_to_dtype(param_storage_dtype)  # unknown names raise
+        if param_storage_dtype not in (None, torch.float32, torch.bfloat16):
+            raise ValueError(f"param_storage_dtype must be float32, bfloat16 or None, got {param_storage_dtype!r}.")
+        self._param_storage_dtype = param_storage_dtype
         self._moe_mesh = None
         self._distributed_setup = None
         self._checkpoint_keepalive = None
@@ -476,6 +542,38 @@ class AutomodelParallelStrategy(ModelParallelStrategy):
     def perception_fsdp_wrap_asr_layers(self) -> bool:
         """Whether perception ASR layers are separate FSDP2 units."""
         return self._perception_fsdp_wrap_asr_layers
+
+    @property
+    def param_storage_dtype(self) -> Optional[torch.dtype]:
+        """Dtype in which parameters are stored, or None to store them in the compute dtype."""
+        return self._param_storage_dtype
+
+    def _validate_param_storage_dtype(self) -> None:
+        """Reject settings under which ``param_storage_dtype`` would not take effect or would be cast away."""
+        if self._param_storage_dtype is None:
+            return
+        from nemo_automodel.components.distributed.config import FSDP2Config
+
+        from nemo.utils.trainer_utils import AutomodelBF16Precision
+
+        if not isinstance(self.precision_plugin, AutomodelBF16Precision):
+            # Other precision plugins either cast the whole model to one dtype (bf16-true, bf16-flash) or add an
+            # autocast on top of FSDP2's casts (bf16-mixed); the storage dtype would be lost or not honored.
+            raise ValueError(
+                "trainer.strategy.param_storage_dtype requires trainer.precision: bf16-automodel, "
+                f"got {type(self.precision_plugin).__name__}."
+            )
+        if not isinstance(self._distributed_config, FSDP2Config):
+            raise ValueError(
+                "trainer.strategy.param_storage_dtype requires an FSDP2 distributed_config: the compute-dtype cast is "
+                f"FSDP2's mixed-precision policy. Got {type(self._distributed_config).__name__}."
+            )
+        compute_dtype = getattr(self._distributed_config.mp_policy, "param_dtype", None)
+        if compute_dtype != torch.bfloat16:
+            raise ValueError(
+                "trainer.strategy.param_storage_dtype requires distributed_config.mp_policy.param_dtype=bfloat16 "
+                f"(the bf16-automodel compute dtype), got {compute_dtype}."
+            )
 
     @property
     def distributed_setup(self):
@@ -524,6 +622,7 @@ class AutomodelParallelStrategy(ModelParallelStrategy):
         self._setup_distributed()
 
         self.create_device_mesh()
+        self._validate_param_storage_dtype()
 
         # Make device mesh accessible to the LightningModule via self.device_mesh
         assert self.lightning_module is not None

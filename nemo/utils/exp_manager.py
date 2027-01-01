@@ -45,6 +45,7 @@ from omegaconf import DictConfig, OmegaConf, open_dict
 from nemo.collections.common.callbacks import EMA
 from nemo.collections.common.callbacks.ipl_epoch_stopper import IPLEpochStopper
 from nemo.constants import NEMO_ENV_VARNAME_TESTING, NEMO_ENV_VARNAME_VERSION
+from nemo.core.utils.lightning_utils import StatefulTrainStepCallback
 from nemo.utils import logging, timers
 from nemo.utils.app_state import AppState
 from nemo.utils.callbacks import NeMoModelCheckpoint, PreemptionCallback
@@ -701,6 +702,9 @@ def exp_manager(trainer: 'lightning.pytorch.Trainer', cfg: Optional[Union[DictCo
     elif cfg.log_step_timing:
         timing_callback = TimingCallback(timer_kwargs=cfg.step_timing_kwargs or {})
         trainer.callbacks.insert(0, timing_callback)
+
+    # Resume stateful train dataloaders at the next batch.
+    trainer.callbacks.append(StatefulTrainStepCallback())
 
     if cfg.ema.enable:
         ema_callback = EMA(
@@ -1594,11 +1598,19 @@ def _flush_in_flight_batch_progress(trainer: lightning.pytorch.Trainer) -> None:
     :meth:`StatelessTimer._check_time_remaining` for the off-by-one it avoids.
     """
     try:
-        batch_progress = trainer.fit_loop.epoch_loop.batch_progress
+        epoch_loop = trainer.fit_loop.epoch_loop
+        batch_progress = epoch_loop.batch_progress
     except AttributeError:
         return
     if batch_progress.current.ready > batch_progress.current.completed:
         batch_progress.increment_completed()
+        # Lightning 2.6 normally advances the logger after the batch-end hooks.
+        # Flushing marks this batch complete, so restart will skip that increment.
+        if (
+            batch_progress.current.processed == batch_progress.current.ready
+            and trainer.lightning_module.automatic_optimization
+        ):
+            epoch_loop._batches_that_stepped = trainer.global_step
 
 
 def _save_last_checkpoint_and_exit(trainer: lightning.pytorch.Trainer, reason: str) -> None:
@@ -1698,9 +1710,18 @@ class SkipResumeTrainingValidationLoop(_TrainingEpochLoop):
 
     def on_advance_end(self, data_fetcher) -> None:
         """Clear the one-shot restart-validation skip after normal epoch-loop bookkeeping."""
+        # A timer checkpoint may already include the last optimizer step.
+        # Keep Lightning's bookkeeping, but do not count that update twice.
+        already_counted = (
+            self._skip_resume_validation_once
+            and self.trainer.lightning_module.automatic_optimization
+            and self._batches_that_stepped == self.trainer.global_step
+        )
         try:
             return super().on_advance_end(data_fetcher)
         finally:
+            if already_counted:
+                self._batches_that_stepped = self.trainer.global_step
             self._skip_resume_validation_once = False
 
     def _should_check_val_fx(self, data_fetcher) -> bool:

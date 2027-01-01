@@ -22,7 +22,6 @@ TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 NEMO_NUMBA_MINVER=0.53 CUDA_VISIBLE_DEVICES=0
     --ignore=tests/collections/multimodal \
     --ignore=tests/collections/nlp \
     --ignore=tests/collections/speechlm2 \
-    --ignore=tests/collections/tts/easymagpie_vllm_omni/serving \
     --ignore=tests/export \
     --ignore=tests/deploy \
     --ignore=tests/functional_tests

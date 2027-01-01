@@ -45,10 +45,13 @@ pytest tests/collections/tts -m unit -v                  # TTS unit tests
 pytest -k "test_name" tests/                             # Single test by name
 ```
 
-Markers: `unit`, `integration`, `system`, `gpu`, `pleasefixme` (broken — skip), `skipduringci`.
+Markers: `unit`, `integration`, `system`, `gpu`, `production_kernel`, `pleasefixme` (broken — skip), `skipduringci`.
 
 Mark tests that exercise CUDA with `@pytest.mark.gpu`: on pull requests the GPU CI jobs run only those tests, and every
-test runs in the CPU jobs. See "GPU tests" in [`CONTRIBUTING.md`](CONTRIBUTING.md).
+test runs in the CPU jobs. Mark slow production-shape Triton kernel tests with `@pytest.mark.production_kernel` (skipped
+on regular PRs; run on Triton-changing PRs, scheduled nightly runs, and `"Run e2e nightly"` PRs); keep small-shape
+kernel correctness tests in regular PR L0 GPU runs, and request the `fast_triton_tiles` fixture (`tests/conftest.py`) in
+integration tests that do not need production tile ladders. See "GPU tests" in [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## CI & PRs
 
@@ -73,12 +76,12 @@ identity.
 Before committing or requesting review:
 
 1. Review the full diff against the target branch and run `git diff --check`.
-2. Run pre-commit and the smallest relevant test set. Bug fixes require a regression test that fails before the fix; behavior changes require unit tests covering the new behavior and important edge cases.
+2. Run pre-commit and the smallest relevant test set. Bug fixes require a regression test that fails before the fix; behavior changes require unit tests covering the new behavior and important edge cases. Changes confined to `.github/workflows/` do not require committed tests; validate syntax, run targeted command checks where practical, and record the results in the PR description.
 3. Check whether public APIs, configuration, CLI behavior, examples, or user workflows changed. Update the relevant documentation in the same PR, or state why no documentation change is needed.
 4. Record the exact checks run and any intentionally skipped checks in the PR description.
 5. Compose the PR description according to `.github/PULL_REQUEST_TEMPLATE.md`.
 
-When reviewing a PR, explicitly assess whether unit test coverage is appropriate for the changed behavior and whether affected documentation is accurate and complete. Treat unjustified gaps in either area as actionable review findings.
+When reviewing a PR, explicitly assess whether unit test coverage is appropriate for the changed behavior and whether affected documentation is accurate and complete. Treat unjustified gaps in either area as actionable review findings. Apply the workflow-only exception above; missing committed tests alone is not a blocking finding for those changes.
 
 For external contributions, also verify that every commit has a `Signed-off-by` identity that exactly matches its
 author. If any sign-off is missing or mismatched, leave a blocking review that clearly states the PR cannot be
@@ -172,9 +175,9 @@ Four frequently used data/training helpers:
 
 When fixing a bug, always:
 1. First reproduce the issue with a minimal test case
-2. Add the reproduction as a unit test
+2. Add the reproduction as a unit test, or use the workflow-only validation exception above
 3. Then fix the issue
-4. Verify the test passes
+4. Verify the test or workflow validation passes
 
 ## Forbidden Operations
 

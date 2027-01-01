@@ -21,8 +21,8 @@ without an import cycle.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
-from typing import Optional
+from dataclasses import dataclass, field, replace
+from typing import Any, Optional
 
 # Supported ASR backends: the values of --asr_model_type and of the "type" field of an evalset "asr_model" entry.
 ASR_MODEL_TYPES = ("nemo", "nemo_with_prompt", "whisper")
@@ -58,6 +58,11 @@ class EvaluationConfig:
         codec_model_path: Path to the audio codec model. Required when ``with_fcd`` is True
             (``evaluate_generated_audio_dir`` raises otherwise); set ``with_fcd=False`` to skip the Frechet Codec
             Distance metric.
+        codec_model: Codec already loaded for inference. When set, Frechet Codec Distance reuses it instead of
+            restoring ``codec_model_path`` again. ``None`` keeps the previous restore-from-path behavior.
+        with_alternate_sv: Load the alternate ``titanet_small`` speaker model used for the ``*_alternate`` SSIM
+            metrics. The primary ``sv_model`` SSIM (the metric compared with ``--ssim_target``) does not use it.
+            Default ``True`` preserves the historical metric set.
         with_prosody_metrics: Whether to compute ESIM/EMS plus pitch,
             intensity, and speech-rate distance metrics.
         prosody_model_size: Emotion encoder size ("small" or "large").
@@ -89,6 +94,8 @@ class EvaluationConfig:
     device: str = "cuda"
     asr_batch_size: int = 32
     eou_batch_size: int = 32
+    codec_model: Any = field(default=None, kw_only=True)
+    with_alternate_sv: bool = field(default=True, kw_only=True)
 
 
 def validate_evalset_entry(info: dict, dataset_name: Optional[str] = None) -> None:

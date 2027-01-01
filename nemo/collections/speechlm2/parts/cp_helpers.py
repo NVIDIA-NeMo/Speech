@@ -55,20 +55,39 @@ def get_cp_mesh(device_mesh) -> tuple[Optional[object], int, int]:
     return cp_mesh, cp_mesh.size(), cp_rank
 
 
-def get_perception_fsdp_group(device_mesh):
-    """Return the process group used to FSDP-shard the perception module, if any."""
-    if device_mesh is None:
-        return None
+def get_perception_fsdp_mesh(device_mesh, *, use_native_layout: bool = False):
+    """Select the perception mesh, optionally using the backbone's DP/CP layout."""
+    if use_native_layout:
+        from nemo_automodel.components.distributed.mesh_utils import get_fsdp_dp_mesh
+
+        return get_fsdp_dp_mesh(device_mesh)
+
     dim_names = device_mesh.mesh_dim_names or ()
     if "dp_replicate" in dim_names and "dp_shard_cp" in dim_names:
-        fsdp_mesh = device_mesh["dp_replicate", "dp_shard_cp"]
-    elif "dp_shard_cp" in dim_names:
-        fsdp_mesh = device_mesh["dp_shard_cp"]
-    else:
-        fsdp_mesh = device_mesh["dp"]
-    if fsdp_mesh.size() <= 1:
+        return device_mesh["dp_replicate", "dp_shard_cp"]
+    if "dp_shard_cp" in dim_names:
+        return device_mesh["dp_shard_cp"]
+    return device_mesh["dp"]
+
+
+def get_perception_fsdp_group(device_mesh, *, fsdp_mesh=None):
+    """Return all perception FSDP participants, including shard replicas."""
+    if device_mesh is None:
         return None
-    return fsdp_mesh.get_group()
+    if fsdp_mesh is None:
+        fsdp_mesh = get_perception_fsdp_mesh(device_mesh)
+    if fsdp_mesh.ndim > 1:
+        from nemo_automodel.components.distributed.mesh_utils import get_flat_mesh
+
+        fsdp_mesh = get_flat_mesh(device_mesh, "dp_cp" if get_cp_mesh(device_mesh)[1] > 1 else "dp")
+    return fsdp_mesh.get_group() if fsdp_mesh.size() > 1 else None
+
+
+def cp_audio_range(num_audios: int, cp_size: int, cp_rank: int) -> range:
+    """Return the local row range in CP's right-padded audio batch."""
+    rows_per_rank = (num_audios + cp_size - 1) // cp_size
+    start = cp_rank * rows_per_rank
+    return range(start, start + rows_per_rank)
 
 
 def encode_audio_with_cp_distribution(
@@ -176,7 +195,8 @@ def encode_audio_with_cp_distribution(
     cp_rank = dist.get_rank(group=cp_group)
     device = audios.device
 
-    per_rank = (B_aud + cp_size - 1) // cp_size
+    local_rows = cp_audio_range(B_aud, cp_size, cp_rank)
+    per_rank = len(local_rows)
     B_padded = per_rank * cp_size
     pad_n = B_padded - B_aud
 
@@ -202,8 +222,7 @@ def encode_audio_with_cp_distribution(
                 dummy_target_lengths = spk_target_lengths[shortest_idx].expand(pad_n)
                 spk_target_lengths = torch.cat([spk_target_lengths, dummy_target_lengths], dim=0)
 
-    start = cp_rank * per_rank
-    end = start + per_rank
+    start, end = local_rows.start, local_rows.stop
     local_audio_lens = audio_lens[start:end]
     if audio_cu_seqlens is None:
         local_audios = audios[start:end]
@@ -252,7 +271,7 @@ def encode_audio_with_cp_distribution(
             local_stack[i, : embedding.shape[0]] = embedding
             local_lens[i] = embedding.shape[0]
         gathered_lens = [torch.zeros_like(local_lens) for _ in range(cp_size)]
-        gathered_stack = differentiable_all_gather(local_stack, group=cp_group)
+        gathered_stack = _gather_cp_embeddings(local_stack, cp_group)
         dist.all_gather(gathered_lens, local_lens, group=cp_group)
         full_embs = []
         for rank in range(cp_size):
@@ -277,7 +296,7 @@ def encode_audio_with_cp_distribution(
     max_tokens = int(max_tokens_t.item())
     padded_flat = torch.zeros(max_tokens, H, device=device, dtype=local_flat.dtype)
     padded_flat[: local_flat.shape[0]] = local_flat
-    gathered_flat = differentiable_all_gather(padded_flat, group=cp_group)
+    gathered_flat = _gather_cp_embeddings(padded_flat, cp_group)
 
     full_embs: list[Tensor] = []
     for r in range(cp_size):
@@ -291,6 +310,17 @@ def encode_audio_with_cp_distribution(
             offset += L
 
     return (full_embs, dummy_loss) if return_dummy_loss else full_embs
+
+
+def _gather_cp_embeddings(local: Tensor, group):
+    if dist.get_backend(group) != "gloo":
+        return differentiable_all_gather(local, group=group)
+
+    # nn.functional.all_gather's Gloo backward treats subgroup ranks as global ranks.
+    from torch.distributed._functional_collectives import all_gather_tensor_autograd
+
+    gathered = all_gather_tensor_autograd(local, gather_dim=0, group=group)
+    return gathered.chunk(dist.get_world_size(group), dim=0)
 
 
 def _fsdp_group_has_audio(B_aud: int, device: torch.device, fsdp_sync_group=None) -> bool:

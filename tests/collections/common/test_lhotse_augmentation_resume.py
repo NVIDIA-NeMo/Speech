@@ -80,6 +80,8 @@ def _noise_path(data_dir, aug):
         return {"shar_path": [str(data_dir / "noise_a"), str(data_dir / "noise_b")], "max_open_streams": 1}
     if aug == "noise_nemo_shards":
         return {"manifest_filepath": str(data_dir / "noise_nemo__OP_0..1_CL_.jsonl"), "indexed": True}
+    if aug == "noise":
+        return {"shar_path": str(data_dir / aug), "indexed": False}  # streamed
     return {"shar_path": str(data_dir / aug)}
 
 
@@ -165,7 +167,7 @@ def test_noise_shard_seed_follows_the_stateful_flag(data_dir, monkeypatch, use_s
 
     calls = []
 
-    def fake_guess_parse_cutset(inp, shard_seed=None, force_finite=False):
+    def fake_guess_parse_cutset(inp, shard_seed=None, force_finite=False, **kwargs):
         calls.append((shard_seed, force_finite))
         return CutSet.from_shar(in_dir=data_dir / "noise_indexed", indexed=True)
 

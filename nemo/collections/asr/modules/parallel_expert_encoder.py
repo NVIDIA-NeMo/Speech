@@ -47,11 +47,11 @@ from tqdm import tqdm
 from nemo.collections.asr.modules.conformer_encoder import ConformerEncoder
 from nemo.collections.asr.modules.online_encoder_graphs import OnlineGraphs
 from nemo.collections.asr.modules.transformer_encoder import TransformerEncoder
+from nemo.collections.asr.parts.packed_chunk_balance import PackedChunkBalance
 from nemo.collections.asr.parts.packed_sequence import (
     PackedEncoderActivations,
     forward_padded_fallback,
     pack_encoder_output,
-    unpack_encoder_output,
 )
 from nemo.collections.asr.parts.preprocessing.features import normalize_batch, normalize_packed_batch
 from nemo.core.classes import ModelPT
@@ -107,6 +107,8 @@ _BUNDLE_CONFIG_OVERRIDE_KEYS = frozenset(
     {
         "allow_padded_fallback",
         "asr_normalize_type",
+        "asr_packed_flash_attention_3",
+        "asr_retain_packed_output_dropout_mask",
         "chunk_size_seconds",
         "diar_normalize_type",
         "diar_packed_rel_pos_attention",
@@ -397,11 +399,23 @@ class ParallelExpertEncoderPT(ModelPT):
         self._validate_bundle_schema(cfg)
         super().__init__(cfg=cfg, trainer=trainer)
         speaker_feature_mode, speaker_activity_threshold = _resolve_speaker_feature_contract(self._cfg)
+        asr_encoder_cfg = self._cfg.asr_encoder_cfg
+        asr_encoder_type = self._cfg.get("asr_encoder_type", "fastconformer")
+        retain_dropout_mask = self._cfg.get("asr_retain_packed_output_dropout_mask")
+        if retain_dropout_mask is not None:
+            if not isinstance(retain_dropout_mask, bool):
+                raise TypeError("asr_retain_packed_output_dropout_mask must be a bool.")
+            if _normalize_asr_encoder_type(asr_encoder_type) != "transformer":
+                raise ValueError("asr_retain_packed_output_dropout_mask requires a Transformer ASR branch.")
+            asr_encoder_cfg = _clone_config(asr_encoder_cfg)
+            with open_dict(asr_encoder_cfg):
+                asr_encoder_cfg.retain_packed_output_dropout_mask = retain_dropout_mask
         self.encoder = ParallelExpertEncoder(
-            asr_encoder_cfg=self._cfg.get("asr_encoder_cfg", None),
+            asr_encoder_cfg=asr_encoder_cfg,
             diarization_model_cfg=self._cfg.get("diarization_model_cfg", None),
-            asr_encoder_type=self._cfg.get("asr_encoder_type", "fastconformer"),
+            asr_encoder_type=asr_encoder_type,
             asr_normalize_type=self._cfg.get("asr_normalize_type", None),
+            asr_packed_flash_attention_3=self._cfg.get("asr_packed_flash_attention_3", None),
             diar_normalize_type=self._cfg.get("diar_normalize_type", None),
             freeze_diar=self._cfg.get("freeze_diar", True),
             freeze_asr=self._cfg.get("freeze_asr", False),
@@ -656,6 +670,8 @@ class ParallelExpertEncoderPT(ModelPT):
 
         shell = cls(cfg=template_cfg, trainer=None)
         shell.encoder = encoder
+        if isinstance(encoder.asr_encoder, TransformerEncoder):
+            template_cfg.asr_packed_flash_attention_3 = encoder.asr_encoder.packed_flash_attention_3
         template_cfg.diar_normalize_type = encoder.diar_normalize_type
         template_cfg.speaker_feature_config_version = _SPEAKER_FEATURE_CONFIG_VERSION
         template_cfg.speaker_feature_mode = encoder.speaker_feature_mode
@@ -665,6 +681,8 @@ class ParallelExpertEncoderPT(ModelPT):
         template_cfg.sync_max_audio_length = encoder.sync_max_audio_length
         template_cfg.max_speaker_count = encoder.max_speaker_count
         template_cfg.allow_padded_fallback = encoder.allow_padded_fallback
+        if template_asr_encoder_type == "transformer":
+            template_cfg.asr_retain_packed_output_dropout_mask = encoder.asr_encoder.retain_packed_output_dropout_mask
         template_cfg.ctc_timestamp_model_path = None
         shell._cfg = template_cfg
         shell.save_to(output_nemo_path)
@@ -715,6 +733,7 @@ class ParallelExpertEncoder(nn.Module):
         ctc_timestamp_alignment: Optional[Dict[str, Any]] = None,
         diar_packed_rel_pos_attention: Optional[str] = None,
         allow_padded_fallback: bool = False,
+        asr_packed_flash_attention_3: Optional[bool] = None,
     ):
         """
         Initialize the ASR and diarization experts and their fusion layers.
@@ -755,7 +774,9 @@ class ParallelExpertEncoder(nn.Module):
             allow_padded_fallback (bool): Whether ``forward_sequence_packed`` may run a branch encoder
                 without a sequence-packed form for its configuration on the padded batch, with one warning.
                 By default such a branch is an error with the encoder's reason, not the slower path.
-                The Sortformer modules after the diarization encoder always run padded.
+                The Sortformer head after the diarization encoder always runs sequence-packed.
+            asr_packed_flash_attention_3: Override the Transformer ASR branch's packed FA3 preference.
+                ``None`` keeps the bundle's setting.
         """
         super().__init__()
         if not isinstance(allow_padded_fallback, bool):
@@ -772,7 +793,12 @@ class ParallelExpertEncoder(nn.Module):
             )
 
         self.asr_encoder_type = _normalize_asr_encoder_type(asr_encoder_type)
-        self.asr_encoder = Serialization.from_config_dict(_clone_config(asr_encoder_cfg))
+        asr_encoder_cfg = _clone_config(asr_encoder_cfg)
+        if asr_packed_flash_attention_3 is not None:
+            if self.asr_encoder_type != "transformer":
+                raise ValueError("asr_packed_flash_attention_3 requires a Transformer ASR encoder.")
+            asr_encoder_cfg.packed_flash_attention_3 = asr_packed_flash_attention_3
+        self.asr_encoder = Serialization.from_config_dict(asr_encoder_cfg)
         expected_encoder_class = _ASR_ENCODER_TYPES[self.asr_encoder_type]
         if not isinstance(self.asr_encoder, expected_encoder_class):
             raise TypeError(
@@ -832,6 +858,7 @@ class ParallelExpertEncoder(nn.Module):
         if self.frame_shift_seconds <= 0:
             raise ValueError(f"frame_shift_seconds must be positive, got {frame_shift_seconds}.")
         self.chunk_size_seconds = self._validate_chunk_size("chunk_size_seconds", chunk_size_seconds)
+        self._asr_chunk_balance: PackedChunkBalance | None = None
         self.online_inference_length = int(online_inference_length)
         self.online_inference_enabled: Optional[bool] = None
         self.chunk_left_context = max(0, int(chunk_left_context))
@@ -1047,6 +1074,17 @@ class ParallelExpertEncoder(nn.Module):
             return packed
         return packed.with_data(packed.data.to(dtype=parameter.dtype))
 
+    @contextlib.contextmanager
+    def balance_asr_chunks(self, planner: PackedChunkBalance):
+        """Use a node-local chunk plan for the ASR branch in this training step."""
+        if self._asr_chunk_balance is not None:
+            raise RuntimeError("ASR chunk balancing is already active.")
+        self._asr_chunk_balance = planner
+        try:
+            yield
+        finally:
+            self._asr_chunk_balance = None
+
     def _forward_packed_branch(
         self,
         encoder: nn.Module,
@@ -1083,7 +1121,8 @@ class ParallelExpertEncoder(nn.Module):
                     + (f" in this configuration: {reason}" if reason else ".")
                 )
             return forward_padded_fallback(encoder, features, allowed=self.allow_padded_fallback)
-        if max_tokens is None or features.max_seqlen <= max_tokens:
+        planner = self._asr_chunk_balance if encoder is self.asr_encoder else None
+        if max_tokens is None or (planner is None and features.max_seqlen <= max_tokens):
             return packed_forward(features, features.lengths)
 
         pre_encode = getattr(encoder, "pre_encode", None)
@@ -1095,12 +1134,16 @@ class ParallelExpertEncoder(nn.Module):
             )
         pre_encoded = pre_encode(features)
         chunked = self._chunk_metadata(pre_encoded, max_tokens)
-        encoded_chunks = packed_forward(
-            chunked,
-            chunked.lengths,
-            bypass_pre_encode=True,
-        )
-        return pre_encoded.with_data(encoded_chunks.data)
+        plan = planner.finish() if planner is not None else None
+        if plan is None:
+            encoded = packed_forward(chunked, chunked.lengths, bypass_pre_encode=True).data
+        else:
+
+            def encode(chunks: PackedEncoderActivations) -> PackedEncoderActivations:
+                return packed_forward(chunks, chunks.lengths, bypass_pre_encode=True)
+
+            encoded = plan.apply(chunked, encode)
+        return pre_encoded.with_data(encoded)
 
     def _asr_output_frame_boundary(self, input_frame_boundary: Union[int, torch.Tensor]) -> Union[int, torch.Tensor]:
         """
@@ -1534,10 +1577,8 @@ class ParallelExpertEncoder(nn.Module):
 
     def _run_diarization_packed(self, features: PackedEncoderActivations) -> PackedEncoderActivations:
         """
-        Normalize each utterance, then run the frozen streaming-trained Sortformer.
-        Without post-encoder layers or high-resolution output, the speaker head runs
-        token-flat. Otherwise the embeddings are unpacked for ``forward_infer`` and the
-        predictions are re-packed.
+        Normalize each utterance, then run the frozen streaming-trained Sortformer encoder token-flat
+        and its speaker head (see ``_diarization_head_packed``).
 
         Args:
             features (PackedEncoderActivations): Packed mel features shaped ``(T_total, D)``.
@@ -1554,24 +1595,36 @@ class ParallelExpertEncoder(nn.Module):
                 features,
                 self.chunk_size_seconds,
             )
-            modules = self.diarization_model.sortformer_modules
-            projected = embeddings.data
-            if modules.encoder_proj is not None:
-                projected = modules.encoder_proj(projected)
+            return self._diarization_head_packed(embeddings)
 
-            post_encoder = self.diarization_model.transformer_encoder
-            has_post_layers = post_encoder is not None and len(post_encoder.layers) > 0
-            if has_post_layers or self.diarization_model.high_resolution:
-                padded = unpack_encoder_output(embeddings)
-                if modules.encoder_proj is not None:
-                    padded = modules.encoder_proj(padded)
-                predictions = self.diarization_model.forward_infer(padded, embeddings.lengths)
-                predictions = self._align_diarization_output_resolution(predictions, embeddings.lengths)
-                return pack_encoder_output(predictions, embeddings.lengths)
-            if post_encoder is not None and post_encoder.final_layer_norm is not None:
-                projected = post_encoder.final_layer_norm(projected)
-            predictions = modules.forward_speaker_sigmoids(projected)
-            return embeddings.with_data(predictions)
+    def _diarization_head_packed(self, embeddings: PackedEncoderActivations) -> PackedEncoderActivations:
+        """
+        Run the Sortformer speaker head on packed encoder states, on the ASR frame grid.
+        Each utterance is processed as if it were alone in its batch, which ``forward_infer`` with
+        ``mask_padding=True`` reproduces on a padded batch.
+
+        Args:
+            embeddings (PackedEncoderActivations): Packed Sortformer encoder states shaped ``(T_total, D)``.
+
+        Returns:
+            PackedEncoderActivations: Packed speaker probabilities shaped ``(T_total, S)`` with the metadata of
+                ``embeddings``.
+        """
+        model = self.diarization_model
+        modules = model.sortformer_modules
+        projected = embeddings.data
+        if modules.encoder_proj is not None:
+            projected = modules.encoder_proj(projected)
+        predictions = model.forward_infer_packed(embeddings.with_data(projected))
+        native_factor = 1 if model.high_resolution else int(model.encoder.subsampling_factor)
+        downsample_factor = int(model.output_subsampling_factor) // native_factor
+        predictions = modules.downsample_preds_packed(predictions, downsample_factor)
+        if not torch.equal(predictions.lengths, embeddings.lengths):
+            raise RuntimeError(
+                "Packed Sortformer predictions did not align with the encoder frames: "
+                f"diar={predictions.lengths.tolist()} encoder={embeddings.lengths.tolist()}."
+            )
+        return embeddings.with_data(predictions.data)
 
     def _run_asr_packed(self, features: PackedEncoderActivations) -> PackedEncoderActivations:
         """
@@ -1621,16 +1674,20 @@ class ParallelExpertEncoder(nn.Module):
             targets = self._align_diar_frames(spk_targets, asr_encoded.max_seqlen).to(
                 device=asr_encoded.data.device, dtype=asr_encoded.data.dtype
             )
+            packed_targets = pack_encoder_output(targets, asr_encoded.lengths)
             if bool(use_diarization.any().item()):
                 if diarization_preds is None:
                     raise ValueError("diarization_preds are required for missing speaker-target rows.")
-                padded_preds = unpack_encoder_output(diarization_preds)
-                targets = torch.where(
-                    use_diarization.to(device=targets.device, dtype=torch.bool).view(-1, 1, 1),
-                    padded_preds.to(device=targets.device, dtype=targets.dtype),
-                    targets,
+                token_rows = use_diarization.to(device=targets.device, dtype=torch.bool).repeat_interleave(
+                    asr_encoded.lengths.to(targets.device), output_size=asr_encoded.total_tokens
                 )
-            packed_targets = pack_encoder_output(targets, asr_encoded.lengths)
+                packed_targets = packed_targets.with_data(
+                    torch.where(
+                        token_rows.unsqueeze(-1),
+                        diarization_preds.data.to(device=targets.device, dtype=targets.dtype),
+                        packed_targets.data,
+                    )
+                )
 
         if not torch.equal(packed_targets.lengths, asr_encoded.lengths):
             raise RuntimeError("Packed speaker attributions must match ASR output lengths.")

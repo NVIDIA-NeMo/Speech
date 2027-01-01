@@ -202,6 +202,7 @@ def test_encode_audio_cp_distribution_preserves_local_autograd(monkeypatch):
         gathered_lens[1].fill_(2)
 
     monkeypatch.setattr("nemo.collections.speechlm2.parts.cp_helpers.dist.get_rank", lambda group: 0)
+    monkeypatch.setattr("nemo.collections.speechlm2.parts.cp_helpers.dist.get_backend", lambda group: "nccl")
     monkeypatch.setattr("nemo.collections.speechlm2.parts.cp_helpers.dist.all_reduce", lambda *args, **kwargs: None)
     monkeypatch.setattr("nemo.collections.speechlm2.parts.cp_helpers.dist.all_gather", fake_lens_all_gather)
     monkeypatch.setattr("nemo.collections.speechlm2.parts.cp_helpers.differentiable_all_gather", fake_all_gather)
@@ -339,6 +340,7 @@ def test_sequence_packed_cp_uses_flat_gather_and_preserves_local_autograd(monkey
         gathered_lens[1].copy_(local_lens)
 
     monkeypatch.setattr("nemo.collections.speechlm2.parts.cp_helpers.dist.get_rank", lambda group: 0)
+    monkeypatch.setattr("nemo.collections.speechlm2.parts.cp_helpers.dist.get_backend", lambda group: "nccl")
     monkeypatch.setattr("nemo.collections.speechlm2.parts.cp_helpers.dist.all_reduce", lambda *args, **kwargs: None)
     monkeypatch.setattr("nemo.collections.speechlm2.parts.cp_helpers.dist.all_gather", fake_lens_all_gather)
     monkeypatch.setattr("nemo.collections.speechlm2.parts.cp_helpers.differentiable_all_gather", fake_all_gather)
@@ -376,6 +378,7 @@ def test_packed_waveform_cp_slices_before_local_frontend(monkeypatch):
         gathered_lens[1].copy_(local_lens)
 
     monkeypatch.setattr("nemo.collections.speechlm2.parts.cp_helpers.dist.get_rank", lambda group: 0)
+    monkeypatch.setattr("nemo.collections.speechlm2.parts.cp_helpers.dist.get_backend", lambda group: "nccl")
     monkeypatch.setattr("nemo.collections.speechlm2.parts.cp_helpers.dist.all_reduce", lambda *args, **kwargs: None)
     monkeypatch.setattr("nemo.collections.speechlm2.parts.cp_helpers.dist.all_gather", fake_lens_all_gather)
     monkeypatch.setattr("nemo.collections.speechlm2.parts.cp_helpers.differentiable_all_gather", fake_all_gather)

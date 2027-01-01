@@ -12,17 +12,24 @@ import torch
 
 from nemo.collections.tts.data.text_to_speech_dataset import MagpieTTSDataset
 from tests.collections.tts.data.test_magpietts_dataset_lhotse import (
-    CODEC_MODEL_SAMPLES_PER_FRAME,
     G2P_TEXT,
     NUM_AUDIO_CODEBOOKS,
-    SAMPLE_RATE,
     _cached_codes,
     _g2p_tokenizer,
 )
 
 pytestmark = pytest.mark.unit
 
+# Match the 16 kHz SV-audio target rate (same 20 ms codec frame shift) so RNG tests avoid redundant resampling.
+SAMPLE_RATE = 16000
+CODEC_MODEL_SAMPLES_PER_FRAME = 320
 CONTEXT_TEXT = "hello world"
+
+
+RANDOM_FIELDS = {
+    "cached_codes": ["tokens", "context_audio_codes"],
+    "audio_file": ["tokens", "context_audio", "audio_16khz", "context_text_tokens"],
+}
 
 
 def _write_manifest(tmp_path, context: str) -> str:
@@ -67,12 +74,6 @@ def _make_dataset(tmp_path, manifest_path: str, context: str) -> MagpieTTSDatase
 
 
 # The example fields that come from random draws in each configuration.
-RANDOM_FIELDS = {
-    "cached_codes": ["tokens", "context_audio_codes"],
-    "audio_file": ["tokens", "context_audio", "audio_16khz", "context_text_tokens"],
-}
-
-
 @pytest.mark.parametrize("context", ["cached_codes", "audio_file"])
 def test_non_lhotse_dataset_restores_random_draws(tmp_path, context):
     manifest_path = _write_manifest(tmp_path, context)

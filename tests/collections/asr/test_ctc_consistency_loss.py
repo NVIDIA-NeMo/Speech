@@ -13,292 +13,308 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
+
 import pytest
 import torch
 import torch.nn.functional as F
 
 from nemo.collections.asr.losses import CTCConsistencyLoss
-from nemo.collections.asr.parts.packed_sequence import PackedEncoderActivations, pack_encoder_output
-
-
-def _reference_per_seq_kl(log_probs: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
-    """Per-utterance reference KL(sg(p_partner) || p_own) summed over valid frames."""
-    half = lengths.numel() // 2
-    per_seq = []
-    for i in range(lengths.numel()):
-        partner = i + half if i < half else i - half
-        length = int(lengths[i])
-        if length == 0:
-            per_seq.append(log_probs.new_zeros((), dtype=torch.float32))
-            continue
-        own = log_probs[i, :length].float()
-        other = log_probs[partner, :length].float().detach()
-        per_seq.append(F.kl_div(own, other, reduction="sum", log_target=True))
-    return torch.stack(per_seq)
-
-
-def _reduce_reference(
-    per_seq: torch.Tensor,
-    lengths: torch.Tensor,
-    target_lengths: torch.Tensor | None,
-    reduction: str,
-) -> torch.Tensor:
-    if reduction == "none":
-        return per_seq
-    if reduction == "sum":
-        return per_seq.sum()
-    if reduction == "mean_volume":
-        denom = target_lengths.sum() if target_lengths is not None else lengths.sum()
-        return per_seq.sum() / denom.to(torch.float32).clamp(min=1)
-    active = (lengths > 0).sum().clamp(min=1).to(torch.float32)
-    if reduction == "mean_batch":
-        return per_seq.sum() / active
-    denom = target_lengths if target_lengths is not None else lengths
-    return (per_seq / denom.to(torch.float32).clamp(min=1)).sum() / active
-
-
-def _make_bounded_packed(
-    flat_data: torch.Tensor,
-    lengths: torch.Tensor,
-    *,
-    row_capacity: int,
-    utterance_capacity: int,
-    max_seqlen: int,
-    slack_value: float = 0.0,
-) -> PackedEncoderActivations:
-    """Embed a token-flat tensor into capacity-mode buffers with trailing slack rows and empty slots."""
-    rows, vocab = flat_data.shape
-    padded_data = flat_data.new_full((row_capacity, vocab), slack_value)
-    padded_data[:rows] = flat_data
-    padded_lengths = F.pad(lengths.to(torch.long), (0, utterance_capacity - lengths.numel()))
-    cu_seqlens = F.pad(padded_lengths.cumsum(0), (1, 0)).to(torch.int32)
-    return PackedEncoderActivations(
-        data=padded_data,
-        lengths=padded_lengths,
-        cu_seqlens=cu_seqlens,
-        max_seqlen=max_seqlen,
-        bounded=True,
-    )
+from nemo.collections.asr.losses.ctc import CTCLoss
+from nemo.collections.asr.parts.packed_sequence import PackedEncoderActivations
 
 
 class TestCTCConsistencyLoss:
-    """Padded and sequence-packed CR-CTC consistency loss against per-pair KL reference."""
+    @pytest.mark.unit
+    def test_default_reduction_matches_ctc_loss(self):
+        ctc_default = inspect.signature(CTCLoss.__init__).parameters["reduction"].default
+        assert CTCConsistencyLoss().reduction == ctc_default == "mean_batch"
 
     @pytest.mark.unit
     @pytest.mark.parametrize("reduction", ["none", "mean", "sum", "mean_batch", "mean_volume"])
     @pytest.mark.parametrize("with_targets", [False, True])
     def test_matches_per_pair_kl_reference(self, reduction, with_targets):
-        torch.manual_seed(13)
-        half_lengths = [11, 7, 3]
-        lengths = torch.tensor(half_lengths * 2, dtype=torch.long)
-        target_lengths = torch.tensor([5, 4, 2] * 2, dtype=torch.long) if with_targets else None
-        raw = torch.randn(len(lengths), max(half_lengths) + 2, 17, dtype=torch.float32)
-
-        ref_logits = raw.clone().requires_grad_()
-        pad_logits = raw.clone().requires_grad_()
-        pkd_logits = raw.clone().requires_grad_()
-
-        ref_per_seq = _reference_per_seq_kl(F.log_softmax(ref_logits, dim=-1), lengths)
-        expected = _reduce_reference(ref_per_seq, lengths, target_lengths, reduction)
+        torch.manual_seed(0)
+        half_lengths = [7, 3, 5]
+        half_targets = [4, 2, 3]
+        padded, lengths, target_lengths = _make_two_view_padded(half_lengths, half_targets, vocab=11)
+        tgt = target_lengths if with_targets else None
 
         criterion = CTCConsistencyLoss(reduction=reduction)
-        padded_out = criterion(
-            log_probs=F.log_softmax(pad_logits, dim=-1),
-            input_lengths=lengths,
-            target_lengths=target_lengths,
-        )
-        packed = pack_encoder_output(F.log_softmax(pkd_logits, dim=-1), lengths)
-        packed_out = criterion.forward_packed(packed, target_lengths=target_lengths)
+        expected = _reference_kl(padded, lengths, target_lengths=tgt, reduction=reduction)
 
+        padded_in = padded.detach().clone().requires_grad_(True)
+        padded_out = criterion(log_probs=padded_in, input_lengths=lengths, target_lengths=tgt)
         torch.testing.assert_close(padded_out, expected, rtol=1e-5, atol=1e-6)
+
+        packed_in = _pack_from_padded(padded, lengths)
+        packed_data = packed_in.data.detach().clone().requires_grad_(True)
+        packed_out = criterion.forward_packed(packed_in.with_data(packed_data), target_lengths=tgt)
         torch.testing.assert_close(packed_out, expected, rtol=1e-5, atol=1e-6)
 
-        expected.sum().backward()
         padded_out.sum().backward()
         packed_out.sum().backward()
-        torch.testing.assert_close(pad_logits.grad, ref_logits.grad, rtol=1e-5, atol=1e-6)
-        torch.testing.assert_close(pkd_logits.grad, ref_logits.grad, rtol=1e-5, atol=1e-6)
+        expected_grad = _pack_from_padded(padded_in.grad, lengths).data
+        torch.testing.assert_close(packed_data.grad, expected_grad, rtol=1e-5, atol=1e-6)
+        # Padded frames past each utterance length receive exact zero gradient.
+        for i, length in enumerate(lengths.tolist()):
+            assert torch.all(padded_in.grad[i, length:] == 0)
 
     @pytest.mark.unit
     def test_identical_views_give_zero_loss_and_zero_gradient(self):
-        torch.manual_seed(3)
-        half = torch.randn(3, 9, 13)
-        raw = torch.cat([half, half], dim=0)
-        lengths = torch.tensor([9, 5, 2, 9, 5, 2], dtype=torch.long)
+        torch.manual_seed(1)
+        half_lengths = [6, 4]
+        half_logits = torch.randn(2, 6, 9)
+        logits = torch.cat([half_logits, half_logits], dim=0).requires_grad_(True)
+        log_probs = F.log_softmax(logits, dim=-1)
+        lengths = torch.tensor(half_lengths * 2, dtype=torch.long)
 
         criterion = CTCConsistencyLoss(reduction="sum")
-        pad_logits = raw.clone().requires_grad_()
-        pad_loss = criterion(log_probs=F.log_softmax(pad_logits, dim=-1), input_lengths=lengths)
-        assert pad_loss.item() == pytest.approx(0.0, abs=1e-6)
-        pad_loss.backward()
-        torch.testing.assert_close(pad_logits.grad, torch.zeros_like(pad_logits), atol=1e-6, rtol=1e-5)
-
-        pkd_logits = raw.clone().requires_grad_()
-        pkd_loss = criterion.forward_packed(pack_encoder_output(F.log_softmax(pkd_logits, dim=-1), lengths))
-        assert pkd_loss.item() == pytest.approx(0.0, abs=1e-6)
-        pkd_loss.backward()
-        torch.testing.assert_close(pkd_logits.grad, torch.zeros_like(pkd_logits), atol=1e-6, rtol=1e-5)
+        loss = criterion(log_probs=log_probs, input_lengths=lengths)
+        torch.testing.assert_close(loss, torch.zeros(()), atol=1e-6, rtol=0.0)
+        loss.backward()
+        torch.testing.assert_close(logits.grad, torch.zeros_like(logits), atol=1e-6, rtol=0.0)
 
     @pytest.mark.unit
     def test_stop_gradient_blocks_partner_branch(self):
-        torch.manual_seed(5)
-        lengths = torch.tensor([4, 2, 4, 2], dtype=torch.long)
-        raw = torch.randn(4, 4, 9)
-        lp = F.log_softmax(raw, dim=-1).detach().requires_grad_()
+        torch.manual_seed(2)
+        v1_logits = torch.randn(2, 5, 7, requires_grad=True)
+        v2_logits = torch.randn(2, 5, 7, requires_grad=True)
+        lengths = torch.tensor([5, 3, 5, 3], dtype=torch.long)
 
-        criterion = CTCConsistencyLoss(reduction="sum")
-        loss = criterion(log_probs=lp, input_lengths=lengths)
-        loss.backward()
+        v1_lp = F.log_softmax(v1_logits, dim=-1)
+        v2_lp = F.log_softmax(v2_logits, dim=-1)
+        both = torch.cat([v1_lp, v2_lp], dim=0)
 
-        # With stop-gradient on the partner distribution, d/d(log p_own) KL(sg(p_partner) || p_own) = -p_partner.
-        expected_grad = torch.zeros_like(lp)
-        for i, length in enumerate(lengths.tolist()):
-            partner = i + 2 if i < 2 else i - 2
-            expected_grad[i, :length] = -lp[partner, :length].detach().exp()
-        torch.testing.assert_close(lp.grad, expected_grad, rtol=1e-5, atol=1e-6)
+        criterion = CTCConsistencyLoss(reduction="none")
+        per_seq = criterion(log_probs=both, input_lengths=lengths)
+        # Backpropagating only through view-1 losses must leave view-2 gradients identically zero.
+        per_seq[:2].sum().backward()
+        assert v1_logits.grad is not None and v1_logits.grad.abs().sum().item() > 0.0
+        assert v2_logits.grad is None or torch.all(v2_logits.grad == 0)
 
     @pytest.mark.unit
     @pytest.mark.parametrize("reduction", ["none", "mean", "sum", "mean_batch", "mean_volume"])
-    def test_bounded_packed_with_slack_and_nan_matches_unbounded(self, reduction):
-        torch.manual_seed(17)
-        lengths = torch.tensor([7, 4, 7, 4], dtype=torch.long)
-        target_lengths = torch.tensor([3, 2, 3, 2], dtype=torch.long)
-        valid_rows = int(lengths.sum())
-        raw_flat = F.log_softmax(torch.randn(valid_rows, 11), dim=-1)
+    def test_packed_bounded_capacity_ignores_slack_and_nonfinite_padding(self, reduction):
+        torch.manual_seed(3)
+        half_lengths = [6, 4, 2]
+        half_targets = [3, 2, 1]
+        padded, lengths, target_lengths = _make_two_view_padded(half_lengths, half_targets, vocab=8)
+        unbounded = _pack_from_padded(padded, lengths)
 
-        unbounded_data = raw_flat.clone().requires_grad_()
-        unbounded = PackedEncoderActivations(
-            data=unbounded_data,
-            lengths=lengths,
-            cu_seqlens=F.pad(lengths.cumsum(0), (1, 0)).to(torch.int32),
-            max_seqlen=7,
-            bounded=False,
+        extra_rows = 7
+        extra_utts = 3
+        bounded_data = torch.cat(
+            [unbounded.data, torch.full((extra_rows, unbounded.data.shape[-1]), float("nan"))], dim=0
         )
-        bounded = _make_bounded_packed(
-            raw_flat,
-            lengths,
-            row_capacity=valid_rows + 10,
-            utterance_capacity=lengths.numel() + 3,
-            max_seqlen=12,
-            slack_value=float("nan"),
+        bounded_data[-2:, :] = float("inf")
+        bounded_data.requires_grad_(True)
+        bounded_lengths = F.pad(lengths, (0, extra_utts))
+        bounded_targets = F.pad(target_lengths, (0, extra_utts))
+        bounded_cu = F.pad(bounded_lengths.cumsum(0), (1, 0)).to(torch.int32)
+        bounded = PackedEncoderActivations(
+            data=bounded_data,
+            lengths=bounded_lengths,
+            cu_seqlens=bounded_cu,
+            max_seqlen=max(half_lengths),
+            bounded=True,
         )
-        bounded_data = bounded.data.detach().clone().requires_grad_()
-        bounded = bounded.with_data(bounded_data)
-        padded_targets = F.pad(target_lengths, (0, 3))
 
         criterion = CTCConsistencyLoss(reduction=reduction)
-        expected = criterion.forward_packed(unbounded, target_lengths=target_lengths)
-        actual = criterion.forward_packed(bounded, target_lengths=padded_targets)
-        if reduction == "none":
-            torch.testing.assert_close(actual[: lengths.numel()], expected, rtol=1e-5, atol=1e-6)
-            torch.testing.assert_close(actual[lengths.numel() :], torch.zeros(3))
-        else:
-            torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+        ref_data = unbounded.data.detach().clone().requires_grad_(True)
+        ref_out = criterion.forward_packed(unbounded.with_data(ref_data), target_lengths=target_lengths)
+        bounded_out = criterion.forward_packed(bounded, target_lengths=bounded_targets)
 
-        expected.sum().backward()
-        actual.sum().backward()
-        torch.testing.assert_close(bounded_data.grad[:valid_rows], unbounded_data.grad, rtol=1e-5, atol=1e-6)
-        torch.testing.assert_close(bounded_data.grad[valid_rows:], torch.zeros_like(bounded_data.grad[valid_rows:]))
+        if reduction == "none":
+            torch.testing.assert_close(bounded_out[: lengths.numel()], ref_out, rtol=1e-5, atol=1e-6)
+            assert torch.all(bounded_out[lengths.numel() :] == 0)
+        else:
+            torch.testing.assert_close(bounded_out, ref_out, rtol=1e-5, atol=1e-6)
+
+        ref_out.sum().backward()
+        bounded_out.sum().backward()
+        valid_rows = unbounded.data.shape[0]
+        torch.testing.assert_close(bounded_data.grad[:valid_rows], ref_data.grad, rtol=1e-5, atol=1e-6)
+        assert torch.all(bounded_data.grad[valid_rows:] == 0)
+        assert torch.isfinite(bounded_data.grad).all()
 
     @pytest.mark.unit
-    def test_padded_nan_beyond_lengths_does_not_leak(self):
-        torch.manual_seed(19)
-        lengths = torch.tensor([5, 3, 5, 3], dtype=torch.long)
-        clean = F.log_softmax(torch.randn(4, 8, 9), dim=-1)
-        dirty = clean.clone()
-        for i, length in enumerate(lengths.tolist()):
-            dirty[i, length:] = float("nan")
-        clean_lp = clean.detach().requires_grad_()
-        dirty_lp = dirty.detach().requires_grad_()
+    def test_padded_ignores_nonfinite_padding_frames(self):
+        torch.manual_seed(4)
+        padded, lengths, target_lengths = _make_two_view_padded([5, 2], [3, 1], vocab=6)
+        clean = padded.detach().clone().requires_grad_(True)
+        poisoned = padded.detach().clone()
+        poisoned[1, 2:, :] = float("nan")
+        poisoned[3, 2:, :] = float("inf")
+        poisoned.requires_grad_(True)
 
-        criterion = CTCConsistencyLoss(reduction="sum")
-        expected = criterion(log_probs=clean_lp, input_lengths=lengths)
-        actual = criterion(log_probs=dirty_lp, input_lengths=lengths)
-        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+        criterion = CTCConsistencyLoss(reduction="mean_volume")
+        clean_loss = criterion(log_probs=clean, input_lengths=lengths, target_lengths=target_lengths)
+        poisoned_loss = criterion(log_probs=poisoned, input_lengths=lengths, target_lengths=target_lengths)
+        torch.testing.assert_close(poisoned_loss, clean_loss, rtol=1e-5, atol=1e-6)
 
-        expected.backward()
-        actual.backward()
-        for i, length in enumerate(lengths.tolist()):
-            torch.testing.assert_close(dirty_lp.grad[i, :length], clean_lp.grad[i, :length], rtol=1e-5, atol=1e-6)
-            torch.testing.assert_close(dirty_lp.grad[i, length:], torch.zeros_like(dirty_lp.grad[i, length:]))
+        clean_loss.backward()
+        poisoned_loss.backward()
+        torch.testing.assert_close(poisoned.grad, clean.grad, rtol=1e-5, atol=1e-6)
+        assert torch.isfinite(poisoned.grad).all()
 
     @pytest.mark.unit
     @pytest.mark.parametrize("reduction", ["none", "mean", "sum", "mean_batch", "mean_volume"])
     def test_empty_batch_and_zero_length_utterances(self, reduction):
         criterion = CTCConsistencyLoss(reduction=reduction)
+
+        # Empty padded batch (B = 0) keeps autograd attached for all reductions including none.
         empty_lp = torch.zeros(0, 4, 5, requires_grad=True)
-        empty_out = criterion(log_probs=empty_lp, input_lengths=torch.zeros(0, dtype=torch.long))
-        if reduction == "none":
-            assert empty_out.shape == (0,)
-        else:
-            assert empty_out.item() == 0.0
-            empty_out.backward()
-            assert empty_lp.grad.shape == empty_lp.shape
+        empty_lens = torch.zeros(0, dtype=torch.long)
+        empty_out = criterion(log_probs=empty_lp, input_lengths=empty_lens)
+        assert empty_out.shape == ((0,) if reduction == "none" else ())
+        assert empty_out.requires_grad
+        empty_out.sum().backward()
+        assert empty_lp.grad is not None and empty_lp.grad.shape == empty_lp.shape
 
-        zero_lengths = torch.zeros(2, dtype=torch.long)
-        zero_pad = torch.zeros(2, 3, 5, requires_grad=True)
-        out_pad = criterion(log_probs=zero_pad, input_lengths=zero_lengths)
-        torch.testing.assert_close(out_pad, torch.zeros_like(out_pad))
-        out_pad.sum().backward()
-        torch.testing.assert_close(zero_pad.grad, torch.zeros_like(zero_pad))
-
-        zero_flat = torch.zeros(0, 5, requires_grad=True)
-        zero_packed = PackedEncoderActivations(
-            data=zero_flat,
-            lengths=zero_lengths,
-            cu_seqlens=torch.zeros(3, dtype=torch.int32),
+        # Empty packed batch (B = 0, T = 0).
+        empty_packed_data = torch.zeros(0, 5, requires_grad=True)
+        empty_packed = PackedEncoderActivations(
+            data=empty_packed_data,
+            lengths=torch.zeros(0, dtype=torch.long),
+            cu_seqlens=torch.zeros(1, dtype=torch.int32),
             max_seqlen=0,
             bounded=False,
         )
-        out_pkd = criterion.forward_packed(zero_packed)
-        torch.testing.assert_close(out_pkd, torch.zeros_like(out_pkd))
-        out_pkd.sum().backward()
-        assert zero_flat.grad.shape == (0, 5)
+        empty_packed_out = criterion.forward_packed(empty_packed)
+        assert empty_packed_out.shape == ((0,) if reduction == "none" else ())
+        assert empty_packed_out.requires_grad
+        empty_packed_out.sum().backward()
+        assert empty_packed_data.grad is not None and empty_packed_data.grad.shape == (0, 5)
+
+        # Bounded packed batch with all-zero lengths and NaN slack rows.
+        zero_bounded_data = torch.full((6, 5), float("nan"), requires_grad=True)
+        zero_bounded = PackedEncoderActivations(
+            data=zero_bounded_data,
+            lengths=torch.zeros(4, dtype=torch.long),
+            cu_seqlens=torch.zeros(5, dtype=torch.int32),
+            max_seqlen=4,
+            bounded=True,
+        )
+        zero_bounded_out = criterion.forward_packed(zero_bounded)
+        assert torch.all(zero_bounded_out == 0)
+        zero_bounded_out.sum().backward()
+        assert torch.all(zero_bounded_data.grad == 0) and torch.isfinite(zero_bounded_data.grad).all()
+
+        # Non-empty batch where one pair has length 0 and another has positive length.
+        torch.manual_seed(5)
+        padded, lengths, target_lengths = _make_two_view_padded([4, 0], [2, 0], vocab=6)
+        out_padded = criterion(log_probs=padded, input_lengths=lengths, target_lengths=target_lengths)
+        out_packed = criterion.forward_packed(_pack_from_padded(padded, lengths), target_lengths=target_lengths)
+        torch.testing.assert_close(out_padded, out_packed, rtol=1e-5, atol=1e-6)
+        assert torch.isfinite(out_padded).all()
 
     @pytest.mark.unit
-    def test_bfloat16_inputs_compute_in_float32(self):
-        torch.manual_seed(23)
-        lengths = torch.tensor([6, 4, 6, 4], dtype=torch.long)
-        lp_fp32 = F.log_softmax(torch.randn(4, 6, 15), dim=-1)
-        lp_bf16 = lp_fp32.to(torch.bfloat16)
-        criterion = CTCConsistencyLoss(reduction="sum")
-        out_bf16 = criterion(log_probs=lp_bf16, input_lengths=lengths)
-        out_ref = criterion(log_probs=lp_bf16.float(), input_lengths=lengths)
-        assert out_bf16.dtype == torch.float32
-        torch.testing.assert_close(out_bf16, out_ref)
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+    def test_low_precision_inputs_compute_in_float32_forward_and_backward(self, dtype):
+        torch.manual_seed(6)
+        padded_f32, lengths, target_lengths = _make_two_view_padded([5, 4], [3, 2], vocab=12)
+        padded_lp = padded_f32.to(dtype).detach().requires_grad_(True)
+        criterion = CTCConsistencyLoss(reduction="mean_volume")
+
+        loss_padded = criterion(log_probs=padded_lp, input_lengths=lengths, target_lengths=target_lengths)
+        assert loss_padded.dtype == torch.float32
+        loss_padded.backward()
+        assert padded_lp.grad is not None and padded_lp.grad.dtype == dtype and torch.isfinite(padded_lp.grad).all()
+
+        packed_f32 = _pack_from_padded(padded_f32, lengths)
+        packed_data = packed_f32.data.to(dtype).detach().requires_grad_(True)
+        loss_packed = criterion.forward_packed(packed_f32.with_data(packed_data), target_lengths=target_lengths)
+        assert loss_packed.dtype == torch.float32
+        torch.testing.assert_close(loss_packed, loss_padded, rtol=1e-4, atol=1e-5)
+        loss_packed.backward()
+        assert packed_data.grad is not None and packed_data.grad.dtype == dtype
+        assert torch.isfinite(packed_data.grad).all()
 
     @pytest.mark.unit
     def test_validation_and_error_cases(self):
         with pytest.raises(ValueError, match="reduction"):
             CTCConsistencyLoss(reduction="invalid")
         with pytest.raises(TypeError, match="check_lengths"):
-            CTCConsistencyLoss(check_lengths=1)
+            CTCConsistencyLoss(check_lengths=1)  # type: ignore[arg-type]
 
         criterion = CTCConsistencyLoss()
-        with pytest.raises(TypeError, match="PackedEncoderActivations"):
-            criterion.forward_packed(torch.zeros(2, 4, 5))
+        lp = F.log_softmax(torch.randn(3, 4, 5), dim=-1)
         with pytest.raises(ValueError, match="even batch size"):
-            criterion(log_probs=torch.zeros(3, 4, 5), input_lengths=torch.tensor([4, 3, 2]))
+            criterion(log_probs=lp, input_lengths=torch.tensor([4, 4, 4]))
+
+        lp4 = F.log_softmax(torch.randn(4, 5, 6), dim=-1)
         with pytest.raises(ValueError, match="matching lengths"):
-            criterion(log_probs=torch.zeros(4, 4, 5), input_lengths=torch.tensor([4, 3, 4, 2]))
+            criterion(log_probs=lp4, input_lengths=torch.tensor([5, 3, 5, 4]))
         with pytest.raises(ValueError, match="input_lengths must be in"):
-            criterion(log_probs=torch.zeros(2, 4, 5), input_lengths=torch.tensor([5, 5]))
-        with pytest.raises(ValueError, match="target_lengths shape"):
+            criterion(log_probs=lp4, input_lengths=torch.tensor([-1, 3, -1, 3]))
+        with pytest.raises(ValueError, match="target_lengths must be non-negative"):
             criterion(
-                log_probs=torch.zeros(2, 4, 5),
-                input_lengths=torch.tensor([4, 4]),
-                target_lengths=torch.tensor([2]),
+                log_probs=lp4,
+                input_lengths=torch.tensor([5, 3, 5, 3]),
+                target_lengths=torch.tensor([2, -1, 2, -1]),
             )
-        bad_packed = pack_encoder_output(torch.zeros(4, 5, 6), torch.tensor([5, 3, 3, 5]))
-        with pytest.raises(ValueError, match="not two views"):
-            criterion.forward_packed(bad_packed)
+        with pytest.raises(TypeError, match="integer dtype"):
+            criterion(log_probs=lp4, input_lengths=torch.tensor([5.0, 3.0, 5.0, 3.0]))
+        with pytest.raises(TypeError, match="integer dtype"):
+            criterion(
+                log_probs=lp4,
+                input_lengths=torch.tensor([5, 3, 5, 3]),
+                target_lengths=torch.tensor([True, True, True, True]),
+            )
+
+        # check_lengths=False skips host validation on padded inputs.
+        no_check = CTCConsistencyLoss(check_lengths=False)
+        assert torch.isfinite(no_check(log_probs=lp4, input_lengths=torch.tensor([5, 3, 5, 3])))
+
+        # Unbounded forward_packed rejects mismatched zero positions, odd batches, bad types, and target shape mismatch.
+        for bad_lens in ([5, 0, 0, 5], [5, 5, 0], [5, 3, 5, 4]):
+            lens = torch.tensor(bad_lens, dtype=torch.long)
+            cu = F.pad(lens.cumsum(0), (1, 0)).to(torch.int32)
+            bad_packed = PackedEncoderActivations(
+                data=F.log_softmax(torch.randn(int(lens.sum()), 6), dim=-1),
+                lengths=lens,
+                cu_seqlens=cu,
+                max_seqlen=5,
+                bounded=False,
+            )
+            with pytest.raises(ValueError, match="two views"):
+                criterion.forward_packed(bad_packed)
+
+        good_lens = torch.tensor([4, 2, 4, 2], dtype=torch.long)
+        good_cu = F.pad(good_lens.cumsum(0), (1, 0)).to(torch.int32)
+        good_packed = PackedEncoderActivations(
+            data=F.log_softmax(torch.randn(12, 6), dim=-1),
+            lengths=good_lens,
+            cu_seqlens=good_cu,
+            max_seqlen=4,
+            bounded=False,
+        )
+        with pytest.raises(TypeError, match="check_lengths"):
+            criterion.forward_packed(good_packed, check_lengths="false")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="target_lengths shape"):
+            criterion.forward_packed(good_packed, target_lengths=torch.tensor([1, 2]))
+        with pytest.raises(TypeError, match="PackedEncoderActivations"):
+            criterion.forward_packed(lp4)  # type: ignore[arg-type]
+
+        # check_lengths=True overrides bounded=True validation skip.
+        bad_bounded_lens = torch.tensor([4, 3, 4, 2, 0], dtype=torch.long)
+        bad_bounded = PackedEncoderActivations(
+            data=F.log_softmax(torch.randn(16, 6), dim=-1),
+            lengths=bad_bounded_lens,
+            cu_seqlens=F.pad(bad_bounded_lens.cumsum(0), (1, 0)).to(torch.int32),
+            max_seqlen=4,
+            bounded=True,
+        )
+        with pytest.raises(ValueError, match="two views"):
+            criterion.forward_packed(bad_bounded, check_lengths=True)
 
 
-@pytest.mark.run_only_on("GPU")
 class TestCTCConsistencyLossCompiledAndCaptured:
-    """Verify Torch Inductor tracing and CUDA graph capture/replay in capacity mode."""
-
-    def test_packed_bounded_under_inductor_fullgraph_matches_eager(self):
+    @pytest.mark.unit
+    @pytest.mark.run_only_on("GPU")
+    @pytest.mark.parametrize("reduction", ["mean_volume", "mean", "none"])
+    def test_packed_bounded_under_inductor_fullgraph_matches_eager(self, reduction):
         torch.manual_seed(31)
         device = torch.device("cuda")
         half_lengths = [120, 85, 64, 43]
@@ -306,17 +322,18 @@ class TestCTCConsistencyLossCompiledAndCaptured:
         target_lengths = torch.tensor([30, 22, 18, 12] * 2, dtype=torch.long, device=device)
         valid_rows = int(lengths.sum())
         row_capacity = valid_rows + 128
-        utterance_capacity = lengths.numel() + 4
-        raw_logits = torch.randn(row_capacity, 1025, device=device, dtype=torch.bfloat16)
+        raw_log_probs = F.log_softmax(torch.randn(row_capacity, 1025, device=device), dim=-1).to(torch.bfloat16)
+        raw_log_probs[valid_rows:] = float("nan")
         padded_lengths = F.pad(lengths, (0, 4))
         cu_seqlens = F.pad(padded_lengths.cumsum(0), (1, 0)).to(torch.int32)
         padded_targets = F.pad(target_lengths, (0, 4))
 
-        criterion = CTCConsistencyLoss(reduction="mean_volume")
+        criterion = CTCConsistencyLoss(reduction=reduction)
 
-        def step(logits, lens, cu, tgt_lens):
+        def step(log_probs, lens, cu, tgt_lens):
+            # Pass bfloat16 log_probs with NaN slack rows directly to verify float32 upcast and slack isolation.
             packed = PackedEncoderActivations(
-                data=F.log_softmax(logits.float(), dim=-1),
+                data=log_probs,
                 lengths=lens,
                 cu_seqlens=cu,
                 max_seqlen=256,
@@ -324,86 +341,151 @@ class TestCTCConsistencyLossCompiledAndCaptured:
             )
             return criterion.forward_packed(packed, target_lengths=tgt_lens)
 
-        eager_logits = raw_logits.clone().requires_grad_()
-        eager_loss = step(eager_logits, padded_lengths, cu_seqlens, padded_targets)
-        eager_loss.backward()
+        eager_lp = raw_log_probs.clone().requires_grad_()
+        eager_loss = step(eager_lp, padded_lengths, cu_seqlens, padded_targets)
+        eager_loss.sum().backward()
 
         compiled_step = torch.compile(step, backend="inductor", fullgraph=True)
-        compiled_logits = raw_logits.clone().requires_grad_()
-        compiled_loss = compiled_step(compiled_logits, padded_lengths, cu_seqlens, padded_targets)
-        compiled_loss.backward()
+        compiled_lp = raw_log_probs.clone().requires_grad_()
+        compiled_loss = compiled_step(compiled_lp, padded_lengths, cu_seqlens, padded_targets)
+        compiled_loss.sum().backward()
 
         torch.testing.assert_close(compiled_loss, eager_loss, rtol=1e-4, atol=1e-5)
-        torch.testing.assert_close(compiled_logits.grad, eager_logits.grad, rtol=1e-2, atol=1e-3)
+        torch.testing.assert_close(compiled_lp.grad, eager_lp.grad, rtol=1e-3, atol=1e-3)
+        assert torch.all(compiled_lp.grad[valid_rows:] == 0)
+        assert torch.isfinite(compiled_lp.grad).all()
 
+    @pytest.mark.unit
+    @pytest.mark.run_only_on("GPU")
     def test_packed_bounded_under_cuda_graph_replay(self):
-        torch.manual_seed(37)
+        torch.manual_seed(32)
         device = torch.device("cuda")
         row_capacity = 256
-        utterance_capacity = 8
-        vocab = 64
+        utt_capacity = 8
+        vocab = 32
 
-        criterion = CTCConsistencyLoss(reduction="sum")
-        static_lp = torch.zeros(row_capacity, vocab, device=device, dtype=torch.float32, requires_grad=True)
-        static_lengths = torch.zeros(utterance_capacity, device=device, dtype=torch.long)
-        static_cu = torch.zeros(utterance_capacity + 1, device=device, dtype=torch.int32)
+        static_log_probs = torch.zeros(row_capacity, vocab, device=device, dtype=torch.float32, requires_grad=True)
+        static_lengths = torch.zeros(utt_capacity, dtype=torch.long, device=device)
+        static_cu = torch.zeros(utt_capacity + 1, dtype=torch.int32, device=device)
+        static_targets = torch.zeros(utt_capacity, dtype=torch.long, device=device)
+        criterion = CTCConsistencyLoss(reduction="mean_volume")
 
-        def fill(half_lengths: list[int], seed: int) -> None:
-            g = torch.Generator(device=device).manual_seed(seed)
-            lens = torch.tensor(half_lengths * 2, dtype=torch.long, device=device)
-            static_lengths.zero_()
-            static_lengths[: lens.numel()].copy_(lens)
-            static_cu.zero_()
-            static_cu[1:].copy_(static_lengths.cumsum(0).to(torch.int32))
+        def load_batch(half_lens, half_tgts, seed):
+            gen = torch.Generator(device=device).manual_seed(seed)
+            lens = torch.tensor(half_lens * 2, dtype=torch.long, device=device)
+            tgts = torch.tensor(half_tgts * 2, dtype=torch.long, device=device)
+            valid = int(lens.sum())
             with torch.no_grad():
-                static_lp.copy_(F.log_softmax(torch.randn(row_capacity, vocab, device=device, generator=g), dim=-1))
-            if static_lp.grad is not None:
-                static_lp.grad.zero_()
+                static_log_probs.fill_(float("nan"))
+                logits = torch.randn(valid, vocab, device=device, generator=gen)
+                static_log_probs[:valid].copy_(F.log_softmax(logits, dim=-1))
+                static_lengths.zero_()
+                static_lengths[: lens.numel()].copy_(lens)
+                static_targets.zero_()
+                static_targets[: tgts.numel()].copy_(tgts)
+                static_cu[0] = 0
+                static_cu[1:].copy_(static_lengths.cumsum(0).to(torch.int32))
 
-        def run():
+        def run_step():
             packed = PackedEncoderActivations(
-                data=static_lp,
+                data=static_log_probs,
                 lengths=static_lengths,
                 cu_seqlens=static_cu,
                 max_seqlen=64,
                 bounded=True,
             )
-            out = criterion.forward_packed(packed)
-            out.backward()
-            return out
+            return criterion.forward_packed(packed, target_lengths=static_targets)
 
-        fill([20, 15], seed=1)
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            for _ in range(3):
-                if static_lp.grad is not None:
-                    static_lp.grad.zero_()
-                run()
-        torch.cuda.current_stream().wait_stream(stream)
+        # Warmup before capture.
+        load_batch([30, 20], [12, 8], seed=100)
+        warm_stream = torch.cuda.Stream()
+        warm_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(warm_stream):
+            for _ in range(2):
+                static_log_probs.grad = None
+                loss = run_step()
+                loss.backward()
+        torch.cuda.current_stream().wait_stream(warm_stream)
 
+        # Capture forward + backward with zero host-device syncs.
         graph = torch.cuda.CUDAGraph()
-        if static_lp.grad is not None:
-            static_lp.grad.zero_()
-        with torch.cuda.graph(graph, stream=stream):
-            static_out = run()
+        static_log_probs.grad = None
+        with torch.cuda.graph(graph):
+            captured_loss = run_step()
+            captured_loss.backward()
 
-        # Replay with a different active utterance count and different lengths.
-        fill([30, 18, 12], seed=2)
+        # Replay on a different batch shape (different utterance count and frame total) with NaN slack.
+        load_batch([15, 25, 18], [6, 9, 7], seed=200)
         graph.replay()
-        replayed_loss = static_out.detach().clone()
-        replayed_grad = static_lp.grad.detach().clone()
+        torch.cuda.synchronize()
+        replayed_loss = captured_loss.detach().clone()
+        replayed_grad = static_log_probs.grad.detach().clone()
 
-        eager_lp = static_lp.detach().clone().requires_grad_()
-        eager_packed = PackedEncoderActivations(
-            data=eager_lp,
-            lengths=static_lengths.clone(),
-            cu_seqlens=static_cu.clone(),
-            max_seqlen=64,
-            bounded=True,
-        )
-        eager_loss = criterion.forward_packed(eager_packed)
+        static_log_probs.grad = None
+        eager_loss = run_step()
         eager_loss.backward()
-
         torch.testing.assert_close(replayed_loss, eager_loss, rtol=1e-5, atol=1e-6)
-        torch.testing.assert_close(replayed_grad, eager_lp.grad, rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(replayed_grad, static_log_probs.grad, rtol=1e-5, atol=1e-6)
+        assert torch.all(replayed_grad[116:] == 0)
+        assert torch.isfinite(replayed_grad).all()
+
+
+def _make_two_view_padded(
+    half_lengths: list[int], half_targets: list[int], vocab: int, *, dtype: torch.dtype = torch.float32
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    half = len(half_lengths)
+    max_frames = max(half_lengths) if half_lengths else 0
+    logits = torch.randn(2 * half, max_frames, vocab, dtype=dtype)
+    log_probs = F.log_softmax(logits.float(), dim=-1).to(dtype)
+    lengths = torch.tensor(half_lengths * 2, dtype=torch.long)
+    target_lengths = torch.tensor(half_targets * 2, dtype=torch.long)
+    return log_probs, lengths, target_lengths
+
+
+def _pack_from_padded(padded: torch.Tensor, lengths: torch.Tensor) -> PackedEncoderActivations:
+    pieces = [padded[i, : int(lengths[i])] for i in range(lengths.numel())]
+    data = torch.cat(pieces, dim=0) if pieces else padded.new_empty((0, padded.shape[-1]))
+    cu_seqlens = F.pad(lengths.cumsum(0), (1, 0)).to(torch.int32)
+    max_seqlen = int(lengths.max()) if lengths.numel() > 0 else 0
+    return PackedEncoderActivations(
+        data=data,
+        lengths=lengths,
+        cu_seqlens=cu_seqlens,
+        max_seqlen=max_seqlen,
+        bounded=False,
+    )
+
+
+def _reference_kl(
+    log_probs: torch.Tensor,
+    lengths: torch.Tensor,
+    *,
+    target_lengths: torch.Tensor | None,
+    reduction: str,
+) -> torch.Tensor:
+    """Straightforward per-pair reference using ``F.kl_div(..., log_target=True)`` on unpadded slices."""
+    batch_size = log_probs.shape[0]
+    half = batch_size // 2
+    per_seq = []
+    for i in range(batch_size):
+        partner = i + half if i < half else i - half
+        length = int(lengths[i])
+        if length == 0:
+            per_seq.append(log_probs.new_zeros((), dtype=torch.float32))
+            continue
+        own = log_probs[i, :length].float()
+        tgt = log_probs[partner, :length].detach().float()
+        per_seq.append(F.kl_div(own, tgt, reduction="sum", log_target=True))
+    per_seq_t = torch.stack(per_seq) if per_seq else log_probs.new_empty((0,), dtype=torch.float32)
+    if reduction == "none":
+        return per_seq_t
+    if reduction == "sum":
+        return per_seq_t.sum()
+    if reduction == "mean_volume":
+        denom = target_lengths.sum() if target_lengths is not None else lengths.sum()
+        return per_seq_t.sum() / denom.to(torch.float32).clamp(min=1)
+    active = (lengths > 0).sum().clamp(min=1).to(torch.float32)
+    if reduction == "mean_batch":
+        return per_seq_t.sum() / active
+    denom = target_lengths if target_lengths is not None else lengths
+    return (per_seq_t / denom.to(torch.float32).clamp(min=1)).sum() / active

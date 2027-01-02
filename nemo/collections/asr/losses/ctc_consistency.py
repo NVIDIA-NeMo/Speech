@@ -16,13 +16,14 @@
 import torch
 from torch import Tensor
 
-from nemo.collections.asr.parts.packed_sequence import PackedEncoderActivations
+from nemo.collections.asr.parts.packed_sequence import PackedEncoderActivations, utterance_of_rows
 from nemo.core.classes import Loss, typecheck
 from nemo.core.neural_types import LengthsType, LogprobsType, LossType, NeuralType
 
 __all__ = ["CTCConsistencyLoss"]
 
-VALID_REDUCTIONS = ("none", "mean", "sum", "mean_batch", "mean_volume")
+_VALID_REDUCTIONS = ("none", "mean", "sum", "mean_batch", "mean_volume")
+_INTEGER_DTYPES = (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
 
 
 class CTCConsistencyLoss(Loss):
@@ -33,13 +34,17 @@ class CTCConsistencyLoss(Loss):
     each view typically under independent SpecAugment masks.
     Each valid frame contributes ``KL(stop_gradient(p_partner) || p_own)`` in float32;
     summing over both halves yields the symmetric loss of the pairs,
-    so normalizing by ``target_lengths.sum()`` (``reduction="mean_volume"``) puts the loss in the same unit
-    as ``CTCLoss(reduction="mean_volume")``.
+    and dividing by the total target tokens of the doubled batch puts the loss in the same unit as
+    ``CTCLoss(reduction="mean_volume")``.
+
+    Supports both padded ``(B, T, V)`` log probabilities via :meth:`forward` and sequence-packed token-flat
+    ``PackedEncoderActivations`` via :meth:`forward_packed` (including static-shape capacity mode for
+    ``torch.compile`` and CUDA-graph capture).
     """
 
     @property
     def input_types(self):
-        """Input type definitions for CTCConsistencyLoss."""
+        """Input types definitions for CTCConsistencyLoss."""
         return {
             "log_probs": NeuralType(("B", "T", "D"), LogprobsType()),
             "input_lengths": NeuralType(tuple("B"), LengthsType()),
@@ -48,24 +53,30 @@ class CTCConsistencyLoss(Loss):
 
     @property
     def output_types(self):
-        """Output type definitions for CTCConsistencyLoss."""
+        """Output types definitions for CTCConsistencyLoss."""
         return {"loss": NeuralType(elements_type=LossType())}
 
-    def __init__(self, reduction: str = "mean_volume", check_lengths: bool = True) -> None:
-        """Initialize the CR-CTC consistency loss.
+    def __init__(self, reduction: str = "mean_batch", check_lengths: bool = True):
+        """Initialize ``CTCConsistencyLoss``.
 
         Args:
-            reduction: One of ``"none"``, ``"mean"``, ``"sum"``, ``"mean_batch"``, or ``"mean_volume"``.
-                ``"mean_volume"`` divides the total KL by ``target_lengths.sum()`` when ``target_lengths`` is given,
-                or by total valid frames otherwise.
-            check_lengths: Validate that the two halves have matching utterance lengths.
-                Disable when running inside a CUDA graph capture or static trace to avoid host synchronization.
+            reduction: How to reduce per-frame KL losses across the batch, matching :class:`CTCLoss`:
+                ``"mean_batch"`` (default) sums over all valid frames and divides by active utterances;
+                ``"mean_volume"`` sums over all valid frames and divides by ``target_lengths.sum()``
+                (or valid frame count if ``target_lengths`` is omitted);
+                ``"mean"`` normalizes each utterance by its target length (or frame length) and averages
+                over active utterances;
+                ``"sum"`` returns the unnormalized sum over all valid frames;
+                ``"none"`` returns per-utterance frame-summed KL losses of shape ``(B,)``.
+            check_lengths: When ``True`` (default), validate that the two views have matching utterance lengths.
+                Automatically skipped in :meth:`forward_packed` when ``log_probs.bounded`` is ``True`` so
+                static-shape capacity mode runs with zero host-device synchronization.
         """
-        if reduction not in VALID_REDUCTIONS:
-            raise ValueError(f"reduction must be one of {VALID_REDUCTIONS}, got {reduction!r}")
+        super().__init__()
+        if reduction not in _VALID_REDUCTIONS:
+            raise ValueError(f"reduction must be one of {_VALID_REDUCTIONS}, got {reduction!r}")
         if not isinstance(check_lengths, bool):
             raise TypeError(f"check_lengths must be a bool, got {type(check_lengths).__name__}")
-        super().__init__()
         self.reduction = reduction
         self.check_lengths = check_lengths
 
@@ -76,40 +87,38 @@ class CTCConsistencyLoss(Loss):
         *,
         check_lengths: bool | None = None,
     ) -> Tensor:
-        """Compute the consistency loss on token-flat log probabilities without forming a padded tensor.
-
-        The two halves of active utterances must have identical lengths in matching order;
-        unused zero-length capacity slots may follow in bounded mode.
-        When ``log_probs.bounded`` is True and ``check_lengths`` is None,
-        length validation is skipped so no host-device synchronization occurs.
+        """Compute the consistency loss on token-flat two-view log probabilities.
 
         Args:
-            log_probs: Token-flat log probabilities of shape ``(T_total, V)``.
-            target_lengths: Optional per-utterance target token counts of shape ``(B,)``,
-                used as denominators by ``"mean"`` and ``"mean_volume"``.
-            check_lengths: Override ``self.check_lengths`` for this call.
+            log_probs: Sequence-packed log probabilities of shape ``(T_total, V)`` whose active utterances
+                form two views ``[view1_0, ..., view1_{N-1}, view2_0, ..., view2_{N-1}]`` (optionally followed
+                by zero-length capacity slots when ``log_probs.bounded`` is ``True``).
+            target_lengths: Optional per-utterance target token counts of shape ``(B,)`` (including trailing
+                zero slots in capacity mode), used as denominators by ``"mean"`` and ``"mean_volume"``.
+            check_lengths: Optional override for two-view length validation. Defaults to
+                ``self.check_lengths and not log_probs.bounded`` so capacity mode avoids host-device syncs.
 
         Returns:
             Consistency loss tensor according to ``self.reduction``.
         """
         if not isinstance(log_probs, PackedEncoderActivations):
-            raise TypeError(
-                f"forward_packed expects PackedEncoderActivations as log_probs, got {type(log_probs).__name__}; "
-                "padded log probabilities go to forward."
-            )
+            raise TypeError(f"log_probs must be PackedEncoderActivations, got {type(log_probs).__name__}")
+        if log_probs.data.ndim != 2:
+            raise ValueError(f"packed log_probs.data must be 2D (T_total, V), got shape {tuple(log_probs.data.shape)}")
+        if check_lengths is not None and not isinstance(check_lengths, bool):
+            raise TypeError(f"check_lengths must be a bool or None, got {type(check_lengths).__name__}")
         data = log_probs.data.float()
         device = data.device
-        lengths = log_probs.lengths.to(device=device, dtype=torch.long)
+        lengths = _as_int_lengths(log_probs.lengths, "log_probs.lengths", device=device)
         if target_lengths is not None:
-            target_lengths = target_lengths.to(device=device, dtype=torch.long)
+            target_lengths = _as_int_lengths(target_lengths, "target_lengths", device=device)
             if target_lengths.shape != lengths.shape:
                 raise ValueError(
-                    f"target_lengths shape {tuple(target_lengths.shape)} must match "
-                    f"lengths shape {tuple(lengths.shape)}"
+                    f"target_lengths shape {tuple(target_lengths.shape)} must match lengths shape {tuple(lengths.shape)}"
                 )
-        should_check = (self.check_lengths and not log_probs.bounded) if check_lengths is None else bool(check_lengths)
+        should_check = (self.check_lengths and not log_probs.bounded) if check_lengths is None else check_lengths
         if should_check:
-            _validate_packed_view_lengths(lengths, target_lengths=target_lengths)
+            _validate_packed_view_lengths(lengths, bounded=log_probs.bounded, target_lengths=target_lengths)
 
         cu_seqlens = log_probs.cu_seqlens.to(device=device, dtype=torch.long)
         total_rows = data.shape[0]
@@ -122,11 +131,18 @@ class CTCConsistencyLoss(Loss):
         safe_target = torch.where(valid_rows.unsqueeze(-1), target, 0.0)
         frame_loss = _kl_frame_loss(data, safe_target)
         frame_loss = torch.where(valid_rows, frame_loss, 0.0)
-        return _reduce_packed_frame_loss(
+        per_seq: Tensor | None = None
+        if self.reduction in ("none", "mean"):
+            batch_size = lengths.numel()
+            seq_ids = utterance_of_rows(rows, cu_seqlens).clamp(min=0, max=batch_size)
+            per_seq = frame_loss.new_zeros((batch_size + 1,))
+            per_seq.scatter_add_(0, seq_ids, frame_loss)
+            per_seq = per_seq[:-1]
+        return _reduce_frame_loss(
             frame_loss=frame_loss,
+            per_seq=per_seq,
             lengths=lengths,
-            cu_seqlens=cu_seqlens,
-            valid_total=valid_total,
+            valid_frames=valid_total,
             target_lengths=target_lengths,
             reduction=self.reduction,
         )
@@ -153,19 +169,18 @@ class CTCConsistencyLoss(Loss):
             raise ValueError(f"log_probs must be 3D (B, T, V), got shape {tuple(log_probs.shape)}")
         batch_size, max_frames, _ = log_probs.shape
         device = log_probs.device
-        lengths = input_lengths.to(device=device, dtype=torch.long)
+        lengths = _as_int_lengths(input_lengths, "input_lengths", device=device)
         if lengths.ndim != 1 or lengths.shape[0] != batch_size:
             raise ValueError(f"input_lengths must have shape ({batch_size},), got {tuple(lengths.shape)}")
         if target_lengths is not None:
-            target_lengths = target_lengths.to(device=device, dtype=torch.long)
+            target_lengths = _as_int_lengths(target_lengths, "target_lengths", device=device)
             if target_lengths.shape != lengths.shape:
                 raise ValueError(
-                    f"target_lengths shape {tuple(target_lengths.shape)} must match "
-                    f"input_lengths shape {tuple(lengths.shape)}"
+                    f"target_lengths shape {tuple(target_lengths.shape)} must match input_lengths shape {tuple(lengths.shape)}"
                 )
         if batch_size == 0:
             if self.reduction == "none":
-                return log_probs.new_empty((0,), dtype=torch.float32)
+                return log_probs.float().sum(dim=(1, 2))
             return log_probs.float().sum() * 0.0
         if batch_size % 2 != 0:
             raise ValueError(f"CTCConsistencyLoss requires an even batch size for two views, got {batch_size}")
@@ -186,12 +201,22 @@ class CTCConsistencyLoss(Loss):
         safe_partner = torch.where(frame_mask.unsqueeze(-1), partner, 0.0)
         frame_loss = _kl_frame_loss(data, safe_partner)
         frame_loss = torch.where(frame_mask, frame_loss, 0.0)
-        return _reduce_padded_frame_loss(
+        per_seq = frame_loss.sum(dim=1) if self.reduction in ("none", "mean") else None
+        return _reduce_frame_loss(
             frame_loss=frame_loss,
+            per_seq=per_seq,
             lengths=lengths,
+            valid_frames=lengths.sum(),
             target_lengths=target_lengths,
             reduction=self.reduction,
         )
+
+
+def _as_int_lengths(tensor: Tensor, name: str, *, device: torch.device) -> Tensor:
+    """Validate that ``tensor`` holds integer lengths and return it on ``device`` as ``torch.long``."""
+    if tensor.dtype not in _INTEGER_DTYPES:
+        raise TypeError(f"{name} must have an integer dtype, got {tensor.dtype}")
+    return tensor.to(device=device, dtype=torch.long)
 
 
 def _kl_frame_loss(log_probs: Tensor, target_log_probs: Tensor) -> Tensor:
@@ -199,70 +224,43 @@ def _kl_frame_loss(log_probs: Tensor, target_log_probs: Tensor) -> Tensor:
     return (target_log_probs.exp() * (target_log_probs - log_probs)).sum(dim=-1)
 
 
-def _validate_packed_view_lengths(lengths: Tensor, *, target_lengths: Tensor | None) -> None:
+def _validate_packed_view_lengths(lengths: Tensor, *, bounded: bool, target_lengths: Tensor | None) -> None:
     """Verify that active utterances in a packed batch form two equal-length halves."""
     if bool((lengths < 0).any()):
         raise ValueError(f"lengths must be non-negative, got {lengths.tolist()}")
-    used = lengths[lengths > 0]
-    half = used.numel() // 2
-    if used.numel() % 2 != 0 or not bool((used[:half] == used[half:]).all()):
+    checked = lengths[lengths > 0] if bounded else lengths
+    half = checked.numel() // 2
+    if checked.numel() % 2 != 0 or not bool((checked[:half] == checked[half:]).all()):
         raise ValueError(f"packed batch is not two views of the same sequences, lengths {lengths.tolist()}")
     if target_lengths is not None and bool((target_lengths < 0).any()):
         raise ValueError(f"target_lengths must be non-negative, got {target_lengths.tolist()}")
 
 
-def _reduce_padded_frame_loss(
+def _reduce_frame_loss(
     *,
     frame_loss: Tensor,
+    per_seq: Tensor | None,
     lengths: Tensor,
+    valid_frames: Tensor,
     target_lengths: Tensor | None,
     reduction: str,
 ) -> Tensor:
-    """Reduce padded per-frame consistency losses of shape ``(B, T)``."""
+    """Reduce per-frame consistency losses according to ``reduction``."""
     if reduction == "sum":
         return frame_loss.sum()
     if reduction == "mean_volume":
-        denom = target_lengths.sum() if target_lengths is not None else lengths.sum()
+        denom = target_lengths.sum() if target_lengths is not None else valid_frames
         return frame_loss.sum() / denom.to(frame_loss.dtype).clamp(min=1)
     if reduction == "mean_batch":
         active = (lengths > 0).sum().clamp(min=1)
         return frame_loss.sum() / active.to(frame_loss.dtype)
-    per_seq = frame_loss.sum(dim=1)
     if reduction == "none":
+        assert per_seq is not None
         return per_seq
-    denom = target_lengths if target_lengths is not None else lengths
-    normalized = per_seq / denom.to(per_seq.dtype).clamp(min=1)
-    active = (lengths > 0).sum().clamp(min=1)
-    return normalized.sum() / active.to(per_seq.dtype)
-
-
-def _reduce_packed_frame_loss(
-    *,
-    frame_loss: Tensor,
-    lengths: Tensor,
-    cu_seqlens: Tensor,
-    valid_total: Tensor,
-    target_lengths: Tensor | None,
-    reduction: str,
-) -> Tensor:
-    """Reduce token-flat per-frame consistency losses of shape ``(T_total,)``."""
-    if reduction == "sum":
-        return frame_loss.sum()
-    if reduction == "mean_volume":
-        denom = target_lengths.sum() if target_lengths is not None else valid_total
-        return frame_loss.sum() / denom.to(frame_loss.dtype).clamp(min=1)
-    if reduction == "mean_batch":
+    if reduction == "mean":
+        assert per_seq is not None
+        denom = target_lengths if target_lengths is not None else lengths
+        normalized = per_seq / denom.to(per_seq.dtype).clamp(min=1)
         active = (lengths > 0).sum().clamp(min=1)
-        return frame_loss.sum() / active.to(frame_loss.dtype)
-    batch_size = lengths.numel()
-    rows = torch.arange(frame_loss.shape[0], device=frame_loss.device, dtype=torch.long)
-    seq_ids = torch.bucketize(rows, cu_seqlens[1:], right=True).clamp(max=batch_size)
-    per_seq = frame_loss.new_zeros((batch_size + 1,))
-    per_seq.scatter_add_(0, seq_ids, frame_loss)
-    per_seq = per_seq[:-1]
-    if reduction == "none":
-        return per_seq
-    denom = target_lengths if target_lengths is not None else lengths
-    normalized = per_seq / denom.to(per_seq.dtype).clamp(min=1)
-    active = (lengths > 0).sum().clamp(min=1)
-    return normalized.sum() / active.to(per_seq.dtype)
+        return normalized.sum() / active.to(per_seq.dtype)
+    raise ValueError(f"unsupported reduction {reduction!r}")

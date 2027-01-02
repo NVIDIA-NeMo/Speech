@@ -18,6 +18,7 @@
 import pytest
 import torch
 import torch._dynamo
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 from torch.utils.checkpoint import checkpoint
 
@@ -1325,27 +1326,40 @@ class TestPackedMemoryEfficientAttention:
         q = torch.randn(2, q_ctx.total_tokens, 16, device="cuda").transpose(0, 1).requires_grad_(requires_grad)
         k = torch.randn(k_ctx.total_tokens, 2, 16, device="cuda", requires_grad=requires_grad)
         v = torch.randn(k_ctx.total_tokens, 2, 16, device="cuda", requires_grad=requires_grad)
-        # eager dropout returns CPU Philox state while capture returns device state (declared in fake for reduce-overhead)
-        test_utils = (
-            ("test_schema", "test_autograd_registration", "test_aot_dispatch_dynamic") if dropout_p > 0.0 else "ALL"
+        args = (
+            q,
+            k,
+            v,
+            q_ctx.cu_seqlens,
+            k_ctx.cu_seqlens,
+            q_ctx.max_seqlen,
+            k_ctx.max_seqlen,
+            dropout_p,
+            causal,
+            0.25,
+            compute_log_sumexp,
         )
+        # eager aten._efficient_attention_forward returns CPU Philox state on some PyTorch versions and with dropout,
+        # while capture returns device state (declared on q.device in fake for reduce-overhead)
         torch.library.opcheck(
             torch.ops.nemo_asr.packed_efficient_attention_fwd,
-            (
-                q,
-                k,
-                v,
-                q_ctx.cu_seqlens,
-                k_ctx.cu_seqlens,
-                q_ctx.max_seqlen,
-                k_ctx.max_seqlen,
-                dropout_p,
-                causal,
-                0.25,
-                compute_log_sumexp,
-            ),
-            test_utils=test_utils,
+            args,
+            test_utils=("test_schema", "test_autograd_registration", "test_aot_dispatch_dynamic"),
         )
+        real_out, real_lse, real_seed, real_offset = torch.ops.nemo_asr.packed_efficient_attention_fwd(*args)
+        with FakeTensorMode() as fake_mode:
+            fake_args = tuple(fake_mode.from_tensor(a) if isinstance(a, torch.Tensor) else a for a in args)
+            fake_out, fake_lse, fake_seed, fake_offset = torch.ops.nemo_asr.packed_efficient_attention_fwd(*fake_args)
+        for real, fake in ((real_out, fake_out), (real_lse, fake_lse)):
+            assert (real.shape, real.stride(), real.dtype, real.device) == (
+                fake.shape,
+                fake.stride(),
+                fake.dtype,
+                fake.device,
+            )
+        for real, fake in ((real_seed, fake_seed), (real_offset, fake_offset)):
+            assert (real.shape, real.dtype) == (fake.shape, fake.dtype)
+            assert fake.device == q.device
 
     @pytest.mark.unit
     @pytest.mark.parametrize("causal", [False, True], ids=["cross", "causal"])

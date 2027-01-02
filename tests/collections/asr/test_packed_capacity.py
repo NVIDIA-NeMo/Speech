@@ -1035,7 +1035,7 @@ class TestPackedCapacityAttentionCuda:
         # memory-efficient attention strides its Philox dropout counter by max_seqlen,
         # so a loose bound draws another mask than dynamic;
         # equal max_seqlen matches dynamic bitwise, and a loose bound is independent of the slack rows
-        same_mask = not (dtype == torch.float32 and 0.0 < dropout_p < 1.0)
+        same_mask = dtype != torch.float32 or dropout_p <= 0.0 or dropout_p >= 1.0
         actual, gradients = run(slack=6, max_seqlen=40 if same_mask else None)
         assert actual.shape[0] == query_rows + 6
         assert torch.equal(actual[query_rows:], torch.zeros_like(actual[query_rows:]))
@@ -1044,7 +1044,7 @@ class TestPackedCapacityAttentionCuda:
             rows = expected_gradient.shape[0]
             assert torch.equal(gradient[rows:], torch.zeros_like(gradient[rows:]))
             torch.testing.assert_close(gradient[:rows], expected_gradient, atol=1e-6, rtol=1e-6)
-        if dtype == torch.float32 and (dropout_p == 0.0 or not same_mask):
+        if dtype == torch.float32 and dropout_p < 1.0:
             loose_a, grads_a = run(slack=6, max_seqlen=40, slack_fill=float("nan"))
             loose_b, grads_b = run(slack=6, max_seqlen=40, slack_fill=float("inf"))
             assert torch.equal(loose_a[query_rows:], torch.zeros_like(loose_a[query_rows:]))

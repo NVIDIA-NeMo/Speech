@@ -20,13 +20,16 @@ import torch
 from omegaconf import DictConfig, ListConfig, OmegaConf, open_dict
 
 from nemo.collections.asr.models import ASRModel, EncDecCTCModel, EncDecMultiTaskModel, EncDecRNNTModel
+from nemo.collections.asr.modules.transformer.transformer_encoders import TransformerEncoderBlock
 from nemo.collections.asr.parts.submodules.adapters import (
+    attention_adapter_mixin,
     multi_head_attention_adapter_module,
     transformer_multi_head_attention_adapter_module,
 )
 from nemo.collections.asr.parts.utils import adapter_utils
 from nemo.collections.common.parts import adapter_modules
 from nemo.core.classes.common import UnsafeTargetError
+from nemo.core.classes.mixins import adapter_mixin_strategies
 from nemo.core.classes.mixins.access_mixins import AccessMixin
 from nemo.core.classes.mixins.adapter_mixins import AdapterModuleMixin, get_registered_adapter
 from nemo.core.utils import numba_utils
@@ -765,6 +768,49 @@ class TestASRAdapterMixin:
             assert loss['adapter_loss'][0] == torch.tensor(0.0)  # initially adapter is 0 init, no loss required.
 
             AccessMixin.reset_registry(model)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize('atype', ['linear', 'relmha'])
+    def test_attention_adapter_compatible_types_do_not_warn(self, conformer_ctc_adapter, monkeypatch, atype):
+        warnings = []
+        monkeypatch.setattr(
+            attention_adapter_mixin.logging, 'warning', lambda msg, *args, **kwargs: warnings.append(msg)
+        )
+
+        conformer_ctc_adapter.eval()
+        conformer_ctc_adapter.add_adapter(name='adapter_0', cfg=get_adapter_cfg(in_features=128, atype=atype))
+        x = torch.randn(2, 512)
+        x_len = torch.tensor([512, 512], dtype=torch.int32)
+        conformer_ctc_adapter(input_signal=x, input_signal_length=x_len)
+
+        assert warnings == []
+
+    @pytest.mark.unit
+    def test_attention_adapter_transformer_mha_skips_post_silently_and_warns_on_incompatible(self, monkeypatch):
+        warnings = []
+        monkeypatch.setattr(
+            attention_adapter_mixin.logging, 'warning', lambda msg, *args, **kwargs: warnings.append(msg)
+        )
+
+        block = TransformerEncoderBlock(hidden_size=16, inner_size=32, num_attention_heads=2)
+        strategy = adapter_mixin_strategies.ResidualAddAdapterStrategy()
+        x = torch.randn(1, 4, 16)
+
+        mha_adapter = transformer_multi_head_attention_adapter_module.TransformerMultiHeadAttentionAdapter(
+            hidden_size=16, num_attention_heads=2
+        )
+        out = block.forward_single_enabled_adapter_(
+            {'x': x, 'loc': 'post'}, mha_adapter, adapter_name='a', adapter_strategy=strategy
+        )
+        assert out['x'] is x
+        assert warnings == []
+
+        out = block.forward_single_enabled_adapter_(
+            {'x': x, 'loc': 'mha'}, torch.nn.Identity(), adapter_name='b', adapter_strategy=strategy
+        )
+        assert out['x'] is x
+        assert len(warnings) == 1
+        assert "No adapter compatible" in warnings[0]
 
 
 @pytest.mark.unit

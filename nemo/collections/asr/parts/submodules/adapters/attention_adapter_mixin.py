@@ -134,6 +134,13 @@ class AttentionAdapterModuleMixin(adapter_mixins.AdapterModuleMixin):
             x = dict(queries=x, keys=x, values=x, attention_mask=att_mask, **packed)
             output = adapter_strategy(x, adapter_module, module=self)
 
+        elif (isinstance(adapter_module, adapter_modules.LinearAdapter) and loc == 'mha') or (
+            isinstance(adapter_module, (conformer_mha.MultiHeadAttention, transformer_mha.MultiHeadAttention))
+            and loc == 'post'
+        ):
+            # Layers invoke adapters at both 'mha' and 'post'; skip the complementary site silently.
+            output = x
+
         else:
             # No adapter compatible, skip
             logging.warning(

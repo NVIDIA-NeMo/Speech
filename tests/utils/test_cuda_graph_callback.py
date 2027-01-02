@@ -555,12 +555,26 @@ class TestCUDAGraphCallbackCompiledStep:
         assert len(set(replayed)) == len(replayed)
 
 
-class _TupleBatchModel(_LossModel):
-    """A model whose training_step consumes tuple batches and emits a tuple entry in outputs."""
+class _TupleBatchModel(LightningModule):
+    """A model whose training step consumes tuple batches and emits a tuple entry in outputs."""
+
+    def __init__(self, lr: float = 0.1):
+        super().__init__()
+        self.net = nn.Sequential(nn.Linear(7, 13), nn.ReLU(), nn.Linear(13, 3))
+        self.lr = lr
+        self.losses = []
 
     def training_step(self, batch, batch_idx):
-        loss, logs = self.training_loss(batch)
-        return {"loss": loss, "extra": (logs["output_norm"], "tag")}
+        features, targets = batch
+        outputs = self.net(features)
+        loss = F.mse_loss(outputs, targets)
+        return {"loss": loss, "extra": (outputs.norm(), "tag")}
+
+    def on_train_batch_end(self, outputs, batch, batch_idx):
+        self.losses.append(float(outputs["loss"]))
+
+    def configure_optimizers(self):
+        return torch.optim.SGD(self.parameters(), lr=self.lr)
 
 
 class _ScheduledLRModel(_LossModel):
@@ -760,6 +774,9 @@ class TestCUDAGraphStaticBuffersAndLR:
                 pass
 
         class _DummyCtx:
+            def __init__(self, *args, **kwargs):
+                pass
+
             def __enter__(self):
                 return self
 
@@ -779,10 +796,10 @@ class TestCUDAGraphStaticBuffersAndLR:
             def __exit__(self, *args):
                 return False
 
-        monkeypatch.setattr(torch.cuda, "Stream", lambda: _DummyStream())
-        monkeypatch.setattr(torch.cuda, "current_stream", lambda: _DummyStream())
-        monkeypatch.setattr(torch.cuda, "stream", lambda s: _DummyCtx())
-        monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: _Graph())
+        monkeypatch.setattr(torch.cuda, "Stream", _DummyStream)
+        monkeypatch.setattr(torch.cuda, "current_stream", _DummyStream)
+        monkeypatch.setattr(torch.cuda, "stream", _DummyCtx)
+        monkeypatch.setattr(torch.cuda, "CUDAGraph", _Graph)
         monkeypatch.setattr(torch.cuda, "graph", _DummyGraphCtx)
         monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
         monkeypatch.setattr(cuda_graph_module.time, "sleep", lambda _: None)

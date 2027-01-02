@@ -22,6 +22,7 @@ from unittest import mock
 import numpy as np
 import pytest
 import torch
+from functorch.compile import aot_function, nop
 from omegaconf import DictConfig, OmegaConf
 
 from nemo.collections.asr.models import EncDecCTCModel
@@ -723,8 +724,26 @@ class TestConformerFeedForwardGemmEpilogue:
         weight2 = torch.randn(64, 256, device="cuda", dtype=torch.bfloat16)
         assert not x.is_contiguous() and not residual.is_contiguous()
         actual = squared_relu_feed_forward(x, weight1, weight2, residual=residual, scale=0.5)
-        expected = squared_relu_feed_forward(x.clone(), weight1, weight2, residual=residual.clone(), scale=0.5)
+        contiguous, before = residual.clone(), residual.clone()
+        expected = squared_relu_feed_forward(x.clone(), weight1, weight2, residual=contiguous, scale=0.5)
         torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
+        # the kernel does not write to the residual, which is the layer's input
+        torch.testing.assert_close(contiguous, before, rtol=0.0, atol=0.0)
+
+    @pytest.mark.unit
+    @pytest.mark.gpu
+    @requires_quack
+    @pytest.mark.parametrize("frozen", ["weights", "input"])
+    def test_gradients_with_frozen_weights_or_input(self, frozen):
+        plain, fused = (module.cuda().to(torch.bfloat16) for module in self._modules())
+        x = torch.randn(150, 64, device="cuda", dtype=torch.bfloat16, requires_grad=frozen == "weights")
+        gradients = []
+        for module in (plain, fused):
+            module.requires_grad_(frozen == "input")
+            leaves = [x] if frozen == "weights" else list(module.parameters())
+            gradients.append(torch.autograd.grad(module(x).float().square().sum(), leaves))
+        for expected, actual in zip(*gradients, strict=True):
+            assert ((actual.float() - expected.float()).norm() / expected.float().norm()).item() < 0.02
 
     @pytest.mark.unit
     @pytest.mark.gpu
@@ -737,6 +756,8 @@ class TestConformerFeedForwardGemmEpilogue:
         traced = torch.jit.trace(fused, x, check_trace=False)
         assert kernel.call_count == 0
         torch.testing.assert_close(traced(x).float(), fused(x).float(), rtol=0.0, atol=0.05)
+        assert kernel.call_count == 1
+        torch.export.export(fused, (x,))
         assert kernel.call_count == 1
 
     @pytest.mark.unit
@@ -781,6 +802,54 @@ class TestConformerFeedForwardGemmEpilogue:
         fused.eval()
         fused(x)
         assert [kwargs["autotune"] for _, kwargs in kernel.call_args_list] == [True, False]
+
+    @pytest.mark.unit
+    @pytest.mark.gpu
+    @requires_quack
+    @pytest.mark.parametrize("with_residual", [False, True])
+    def test_direct_aot_tracing_and_compile(self, with_residual):
+        """The QuACK custom ops trace cleanly under direct aot_function (no Dynamo) and torch.compile."""
+        _, fused = self._modules()
+        fused.cuda()
+        torch.manual_seed(0)
+        x = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        residual = (
+            torch.randn(32, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True) if with_residual else None
+        )
+        probe = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16)
+        w1 = fused.linear1.weight.detach().to(torch.bfloat16).requires_grad_(True)
+        w2 = fused.linear2.weight.detach().to(torch.bfloat16).requires_grad_(True)
+
+        from nemo.collections.asr.parts.quack.feed_forward import squared_relu_feed_forward
+
+        def fn(x_in, w1_in, w2_in, res_in=None):
+            return squared_relu_feed_forward(x_in, w1_in, w2_in, residual=res_in, scale=0.5)
+
+        eager_inputs = (x, w1, w2, residual) if with_residual else (x, w1, w2)
+        eager_out = fn(*eager_inputs)
+        eager_grads = torch.autograd.grad((eager_out * probe).sum(), eager_inputs)
+
+        seen_ops = []
+
+        def record(gm, example_inputs):
+            seen_ops.extend(str(n.target) for n in gm.graph.nodes if n.op == "call_function")
+            return nop(gm, example_inputs)
+
+        traced = aot_function(fn, fw_compiler=record, bw_compiler=record)
+        aot_out = traced(*eager_inputs)
+        aot_grads = torch.autograd.grad((aot_out * probe).sum(), eager_inputs)
+        torch.testing.assert_close(aot_out, eager_out, rtol=0.0, atol=0.0)
+        for g_aot, g_eager in zip(aot_grads, eager_grads, strict=True):
+            torch.testing.assert_close(g_aot, g_eager, rtol=0.0, atol=0.0)
+        assert any("quack_squared_relu_ff_fwd" in op for op in seen_ops)
+        assert any("quack_squared_relu_ff_bwd" in op for op in seen_ops)
+
+        compiled = torch.compile(fn, backend="aot_eager", fullgraph=True)
+        comp_out = compiled(*eager_inputs)
+        comp_grads = torch.autograd.grad((comp_out * probe).sum(), eager_inputs)
+        torch.testing.assert_close(comp_out, eager_out, rtol=0.0, atol=0.0)
+        for g_comp, g_eager in zip(comp_grads, eager_grads, strict=True):
+            torch.testing.assert_close(g_comp, g_eager, rtol=0.0, atol=0.0)
 
 
 class TestConformerConvolutionPointwise:

@@ -25,7 +25,7 @@ from quack.epilogue.frontend import gemm_epilogue
 from quack.epilogue.library import identity_epi, scaled_residual
 from quack.epilogue.math import F2
 
-__all__ = ['SQUARED_RELU_FEED_FORWARD_DTYPES', 'squared_relu_feed_forward']
+__all__ = ["SQUARED_RELU_FEED_FORWARD_DTYPES", "squared_relu_feed_forward"]
 
 SQUARED_RELU_FEED_FORWARD_DTYPES = (torch.bfloat16, torch.float16)
 
@@ -80,7 +80,7 @@ def squared_relu_feed_forward(
                 f" got {residual.dtype} of shape {tuple(residual.shape)} on {residual.device}"
             )
         residual = residual.contiguous()
-    return _SquaredReLUFeedForward.apply(x.contiguous(), weight1, weight2, residual, scale, autotune)
+    return _SquaredReLUFeedForward.apply(x.contiguous(), weight1, weight2, residual, float(scale), autotune)
 
 
 class _SquaredReLUFeedForward(torch.autograd.Function):
@@ -94,13 +94,7 @@ class _SquaredReLUFeedForward(torch.autograd.Function):
         scale: float,
         autotune: bool,
     ) -> torch.Tensor:
-        activation = _relu_sq_epilogue(x, weight1.t(), tuned=autotune)['D']
-        if residual is None:
-            out = _scaled_epilogue(activation, weight2.t(), alpha=scale, tuned=autotune)['D']
-        else:
-            out = scaled_residual(
-                activation, weight2.t(), residual, alpha=scale, out_dtype=residual.dtype, tuned=autotune
-            )['D']
+        out, activation = torch.ops.nemo_asr.quack_squared_relu_ff_fwd(x, weight1, weight2, residual, scale, autotune)
         ctx.save_for_backward(x, activation, weight1, weight2)
         ctx.scale = scale
         ctx.autotune = autotune
@@ -111,32 +105,128 @@ class _SquaredReLUFeedForward(torch.autograd.Function):
     @torch.autograd.function.once_differentiable
     def backward(
         ctx, grad_output: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, None, None]:
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, None, None]:
         x, activation, weight1, weight2 = ctx.saved_tensors
+        needs_x, needs_weight1, needs_weight2 = ctx.needs_input_grad[:3]
         grad_out = grad_output.to(activation.dtype).contiguous()
-        tuned = ctx.autotune
-        grad_scale = 2.0 * ctx.scale
-        grad_hidden = _squared_relu_grad_epilogue(grad_out, weight2, activation, alpha=grad_scale, tuned=tuned)['D']
-        grad_x = identity_epi(grad_hidden, weight1, tuned=tuned)['D']
-        grad_weight1 = identity_epi(grad_hidden.t(), x, tuned=tuned)['D']
-        grad_weight2 = _scaled_epilogue(grad_out.t(), activation, alpha=ctx.scale, tuned=tuned)['D']
-        return grad_x, grad_weight1, grad_weight2, grad_output if ctx.has_residual else None, None, None
+        grad_x, grad_weight1, grad_weight2 = torch.ops.nemo_asr.quack_squared_relu_ff_bwd(
+            grad_out,
+            x,
+            activation,
+            weight1,
+            weight2,
+            ctx.scale,
+            ctx.autotune,
+            needs_x,
+            needs_weight1,
+            needs_weight2,
+        )
+        return (
+            grad_x if needs_x else None,
+            grad_weight1 if needs_weight1 else None,
+            grad_weight2 if needs_weight2 else None,
+            grad_output if ctx.has_residual else None,
+            None,
+            None,
+        )
+
+
+@torch.library.custom_op("nemo_asr::quack_squared_relu_ff_fwd", mutates_args=(), device_types="cuda")
+def _squared_relu_ff_fwd(
+    x: torch.Tensor,
+    weight1: torch.Tensor,
+    weight2: torch.Tensor,
+    residual: torch.Tensor | None,
+    scale: float,
+    autotune: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # the inputs are made contiguous here as well: a compiled graph may feed the op any layout
+    x = x.contiguous()
+    weight1 = weight1.contiguous()
+    weight2 = weight2.contiguous()
+    if residual is not None:
+        residual = residual.contiguous()
+    with torch.cuda.device(x.device):
+        activation = _relu_sq_epilogue(x, weight1.t(), tuned=autotune)["D"]
+        if residual is None:
+            out = _scaled_epilogue(activation, weight2.t(), alpha=scale, tuned=autotune)["D"]
+        else:
+            out = scaled_residual(
+                activation, weight2.t(), residual, alpha=scale, out_dtype=residual.dtype, tuned=autotune
+            )["D"]
+    return out, activation
+
+
+@_squared_relu_ff_fwd.register_fake
+def _squared_relu_ff_fwd_fake(x, weight1, weight2, residual, scale, autotune):
+    del scale, autotune
+    out_dtype = residual.dtype if residual is not None else x.dtype
+    out = x.new_empty((x.shape[0], weight2.shape[0]), dtype=out_dtype)
+    activation = x.new_empty((x.shape[0], weight1.shape[0]), dtype=x.dtype)
+    return out, activation
+
+
+@torch.library.custom_op("nemo_asr::quack_squared_relu_ff_bwd", mutates_args=(), device_types="cuda")
+def _squared_relu_ff_bwd(
+    grad_out: torch.Tensor,
+    x: torch.Tensor,
+    activation: torch.Tensor,
+    weight1: torch.Tensor,
+    weight2: torch.Tensor,
+    scale: float,
+    autotune: bool,
+    needs_x: bool,
+    needs_weight1: bool,
+    needs_weight2: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    grad_out = grad_out.contiguous()
+    x = x.contiguous()
+    activation = activation.contiguous()
+    weight1 = weight1.contiguous()
+    weight2 = weight2.contiguous()
+    grad_x = x.new_empty(0)
+    grad_weight1 = weight1.new_empty(0)
+    grad_weight2 = weight2.new_empty(0)
+    with torch.cuda.device(x.device):
+        if needs_x or needs_weight1:
+            grad_hidden = _squared_relu_grad_epilogue(
+                grad_out, weight2, activation, alpha=2.0 * scale, tuned=autotune
+            )["D"]
+            if needs_x:
+                grad_x = identity_epi(grad_hidden, weight1, tuned=autotune)["D"]
+            if needs_weight1:
+                grad_weight1 = identity_epi(grad_hidden.t(), x, tuned=autotune)["D"]
+        if needs_weight2:
+            grad_weight2 = _scaled_epilogue(grad_out.t(), activation, alpha=scale, tuned=autotune)["D"]
+    return grad_x, grad_weight1, grad_weight2
+
+
+@_squared_relu_ff_bwd.register_fake
+def _squared_relu_ff_bwd_fake(
+    grad_out, x, activation, weight1, weight2, scale, autotune, needs_x, needs_weight1, needs_weight2
+):
+    del grad_out, activation, scale, autotune
+    return (
+        x.new_empty(tuple(x.shape)) if needs_x else x.new_empty(0),
+        weight1.new_empty(tuple(weight1.shape)) if needs_weight1 else weight1.new_empty(0),
+        weight2.new_empty(tuple(weight2.shape)) if needs_weight2 else weight2.new_empty(0),
+    )
 
 
 @gemm_epilogue()
 def _relu_sq_epilogue(acc):
-    return {'D': relu_sq(acc)}
+    return {"D": relu_sq(acc)}
 
 
 @gemm_epilogue()
 def _scaled_epilogue(acc, alpha):
-    return {'D': acc * alpha}
+    return {"D": acc * alpha}
 
 
 @gemm_epilogue()
 def _squared_relu_grad_epilogue(acc, c, alpha):
     # d relu(h)^2 / dh = 2 relu(h) = 2 sqrt(a), with the stored activation a as the operand c
-    return {'D': _sqrt(c) * acc * alpha}
+    return {"D": _sqrt(c) * acc * alpha}
 
 
 def _sqrt(value):

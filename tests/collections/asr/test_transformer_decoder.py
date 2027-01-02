@@ -811,7 +811,6 @@ class TestTransformerDecoderKeyValueCache:
                 for t in range(steps)
             ]
         traced_cache = decoder.decoder.create_kv_cache(encoder_states, encoder_mask, capacity=steps)
-        tensor_attrs = ("self_mask", "cross_keys", "cross_values", "cross_attention_mask", "length", "position_ids")
         slots = []
         seen = set()
         for m in decoder.decoder.modules():
@@ -827,16 +826,21 @@ class TestTransformerDecoderKeyValueCache:
                 if isinstance(v, torch.Tensor) and id(v) not in seen:
                     seen.add(id(v))
                     slots.append((m, n, v, "attr"))
-        n_pb, n_attr, n_layers = len(slots), len(tensor_attrs), len(traced_cache.self_keys)
+        cache_slots = []
+        cache_tensors = []
+        for name, value in vars(traced_cache).items():
+            if isinstance(value, torch.Tensor):
+                cache_slots.append((name, value, len(cache_tensors), None))
+                cache_tensors.append(value)
+            elif isinstance(value, list) and value and all(isinstance(t, torch.Tensor) for t in value):
+                cache_slots.append((name, value, len(cache_tensors), len(value)))
+                cache_tensors.extend(value)
+        n_pb, n_layers = len(slots), len(decoder.decoder.layers)
 
         def step_fn(*args):
             pb = args[:n_pb]
-            attr_vals = args[n_pb : n_pb + n_attr]
-            kvals = list(args[n_pb + n_attr : n_pb + n_attr + n_layers])
-            vvals = list(args[n_pb + n_attr + n_layers : n_pb + n_attr + 2 * n_layers])
+            cache_vals = args[n_pb:-1]
             emb = args[-1]
-            orig_attrs = {a: getattr(traced_cache, a) for a in tensor_attrs}
-            orig_k, orig_v = traced_cache.self_keys, traced_cache.self_values
             for (m, n, _, kind), v in zip(slots, pb):
                 if kind == "param":
                     m._parameters[n] = v
@@ -844,9 +848,11 @@ class TestTransformerDecoderKeyValueCache:
                     m._buffers[n] = v
                 else:
                     setattr(m, n, v)
-            for a, v in zip(tensor_attrs, attr_vals):
-                setattr(traced_cache, a, v)
-            traced_cache.self_keys, traced_cache.self_values = kvals, vvals
+            for name, _, offset, count in cache_slots:
+                if count is None:
+                    setattr(traced_cache, name, cache_vals[offset])
+                else:
+                    setattr(traced_cache, name, list(cache_vals[offset : offset + count]))
             try:
                 return decoder.decoder(emb, None, kv_cache=traced_cache)[0]
             finally:
@@ -857,9 +863,8 @@ class TestTransformerDecoderKeyValueCache:
                         m._buffers[n] = orig
                     else:
                         setattr(m, n, orig)
-                for a, orig in orig_attrs.items():
-                    setattr(traced_cache, a, orig)
-                traced_cache.self_keys, traced_cache.self_values = orig_k, orig_v
+                for name, orig, _, _ in cache_slots:
+                    setattr(traced_cache, name, orig)
 
         seen_ops = []
 
@@ -867,12 +872,7 @@ class TestTransformerDecoderKeyValueCache:
             seen_ops.extend(str(n.target) for n in gm.graph.nodes if n.op == "call_function")
             return nop(gm, example_inputs)
 
-        base_args = (
-            tuple(s[2].detach() for s in slots)
-            + tuple(getattr(traced_cache, a) for a in tensor_attrs)
-            + tuple(traced_cache.self_keys)
-            + tuple(traced_cache.self_values)
-        )
+        base_args = tuple(s[2].detach() for s in slots) + tuple(cache_tensors)
         traced = aot_function(
             step_fn,
             fw_compiler=record,

@@ -21,7 +21,8 @@ from functools import lru_cache
 from importlib.util import find_spec
 
 import torch
-from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+from torch._subclasses.fake_tensor import is_fake
+from torch.nn.attention.flex_attention import flex_attention
 
 from nemo.utils.dependency import is_module_available
 
@@ -45,8 +46,8 @@ _FLASH_ATTN_3_PACKAGE = next(
 
 def _get_flex_attention(x):
     """Select compiled CUDA FlexAttention or its eager CPU implementation."""
-    # An outer `torch.compile` captures `flex_attention` itself.
-    if not x.is_cuda or torch.compiler.is_compiling():
+    # An outer `torch.compile` or direct AOT trace captures `flex_attention` itself.
+    if not x.is_cuda or torch.compiler.is_compiling() or is_fake(x):
         return flex_attention
     return _compiled_flex_attention()
 
@@ -55,11 +56,6 @@ def _get_flex_attention(x):
 def _compiled_flex_attention() -> Callable:
     """Compile FlexAttention on first use, so that importing this module does not load the compiler."""
     return torch.compile(flex_attention, dynamic=True)
-
-
-def _causal_mask(b, h, q_idx, kv_idx):
-    """Return whether a query may attend to a key under causal attention."""
-    return q_idx >= kv_idx
 
 
 def _apply_packed_rope(rope, q, k, position_ids):
@@ -117,78 +113,6 @@ def _can_fuse_packed_rope(rope, q, k, position_ids) -> bool:
     )
 
 
-def _packed_flex_attention_reference(
-    attn,
-    q,
-    k,
-    v,
-    *,
-    lengths,
-    pos_emb,
-    padded_length,
-    causal,
-    sequence_offsets,
-    use_math_reference=False,
-    bounded=False,
-):
-    """Evaluate packed attention one sequence at a time without padded activations.
-
-    The utterance boundaries are copied from the GPU to the CPU, also for a bounded batch (capacity mode),
-    whose rows after the valid tokens come back as zeros.
-    """
-    if sequence_offsets is None:
-        sequence_offsets = tuple(torch.cat([lengths.new_zeros(1), lengths.cumsum(0)]).tolist())
-    outputs = []
-    attn_fn = _get_flex_attention(q)
-    for offset, end in zip(sequence_offsets[:-1], sequence_offsets[1:]):
-        length = end - offset
-        if length == 0:
-            continue
-        qi = q[offset:end].transpose(0, 1).unsqueeze(0)
-        ki = k[offset:end].transpose(0, 1).unsqueeze(0)
-        vi = v[offset:end].transpose(0, 1).unsqueeze(0)
-        score_mod = None
-        if attn._uses_rel_pos:
-            if pos_emb is None or padded_length is None:
-                raise ValueError("Packed relative-position attention requires max-length positional metadata.")
-            pos_i = pos_emb[:, padded_length - length : padded_length + length - 1]
-            score_mod, qi = attn._build_rel_pos_score_mod(qi, pos_i)
-        if use_math_reference:
-            out = _packed_math_attention_reference(qi, ki, vi, causal=causal, score_mod=score_mod)
-        else:
-            block_mask = None
-            if causal:
-                block_mask = create_block_mask(_causal_mask, B=1, H=1, Q_LEN=length, KV_LEN=length, device=q.device)
-            out = attn_fn(qi, ki, vi, block_mask=block_mask, score_mod=score_mod)
-        outputs.append(out.squeeze(0).transpose(0, 1))
-    if not outputs:
-        # Keep every attention branch in the autograd graph even when a rank owns
-        # no valid tokens. FSDP/DDP otherwise observes missing gradients for q/k
-        # (and relative-position parameters), which can break collectives when
-        # another rank in the same step has non-empty input.
-        # Empty slices: a bounded batch without utterances has all its rows here, which are not tokens.
-        anchor = q[:0].sum() + k[:0].sum() + v[:0].sum()
-        if attn._uses_rel_pos:
-            anchor = anchor + 0.0 * (attn.pos_bias_u.sum() + attn.pos_bias_v.sum())
-            anchor = anchor + sum(0.0 * parameter.sum() for parameter in attn.linear_pos.parameters())
-        return torch.zeros_like(v) + anchor.to(v.dtype)
-    if bounded:
-        valid_tokens = sequence_offsets[-1]
-        outputs.append(v.new_zeros((v.shape[0] - valid_tokens,) + tuple(v.shape[1:])))
-    return torch.cat(outputs, dim=0)
-
-
-def _packed_math_attention_reference(q, k, v, *, causal, score_mod):
-    """Compute differentiable CPU reference attention for one packed sequence."""
-    scores = torch.matmul(q, k.transpose(-2, -1)) * (q.shape[-1] ** -0.5)
-    if score_mod is not None:
-        scores = scores + score_mod._relative_position_bias
-    if causal:
-        causal_mask = torch.ones(scores.shape[-2:], dtype=torch.bool, device=scores.device).tril()
-        scores = scores.masked_fill(~causal_mask, torch.finfo(scores.dtype).min)
-    return torch.matmul(torch.softmax(scores, dim=-1).to(v.dtype), v)
-
-
 def _select_flash_attention_varlen(x, *, static_eligible, dtype=None, prefer_fa3: bool = False):
     """Return the varlen provider after cheap per-input checks and cached device probing.
 
@@ -200,22 +124,6 @@ def _select_flash_attention_varlen(x, *, static_eligible, dtype=None, prefer_fa3
     if prefer_fa3 and dtype == torch.bfloat16 and not torch.are_deterministic_algorithms_enabled():
         return _get_flash_attention_varlen_for_device(x.device, prefer_fa3=True)
     return _get_flash_attention_varlen_for_device(x.device)
-
-
-def _can_use_flash_attention_varlen(q):
-    """Return whether packed Q can use an available variable-length FlashAttention provider."""
-    static_eligible = q.shape[-1] <= 256 and q.shape[-1] % 8 == 0
-    return _select_flash_attention_varlen(q, static_eligible=static_eligible) is not None
-
-
-def _can_use_flash_attention_varlen_layout(x, head_dim, dtype=None, *, prefer_fa3: bool = False):
-    """Return whether a packed layout can use variable-length FlashAttention.
-
-    ``dtype`` is as for ``_select_flash_attention_varlen``.
-    """
-    static_eligible = head_dim <= 256 and head_dim % 8 == 0
-    provider = _select_flash_attention_varlen(x, static_eligible=static_eligible, dtype=dtype, prefer_fa3=prefer_fa3)
-    return provider is not None
 
 
 @lru_cache(maxsize=None)

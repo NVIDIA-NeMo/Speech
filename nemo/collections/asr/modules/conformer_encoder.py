@@ -1002,9 +1002,12 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
             else:
                 packed = _forward_packed_module(self.pre_encode, packed)
 
-        key_window = self._packed_key_window(cur_att_context_size, packed.max_seqlen)
+        key_window = self._packed_key_window(cur_att_context_size, packed.max_seqlen, device=packed.data.device)
         attention_context = PackedAttentionContext(
-            packed, key_window=key_window, rel_pos_kernel=self.packed_rel_pos_attention == 'triton'
+            packed,
+            key_window=key_window,
+            key_window_max_reach=self._packed_key_window_max_reach(cur_att_context_size),
+            rel_pos_kernel=self.packed_rel_pos_attention == 'triton',
         )
         # the relative-position table covers the length the attention backend reads:
         # the longest utterance for the Triton kernel, the rounded kernel shape for FlexAttention
@@ -1063,9 +1066,14 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
                 )
                 x = packed.data
                 # the following layers see the reduced utterances, the context size counts reduced frames
-                key_window = self._packed_key_window(cur_att_context_size, packed.max_seqlen)
+                key_window = self._packed_key_window(
+                    cur_att_context_size, packed.max_seqlen, device=packed.data.device
+                )
                 attention_context = PackedAttentionContext(
-                    packed, key_window=key_window, rel_pos_kernel=self.packed_rel_pos_attention == 'triton'
+                    packed,
+                    key_window=key_window,
+                    key_window_max_reach=self._packed_key_window_max_reach(cur_att_context_size),
+                    rel_pos_kernel=self.packed_rel_pos_attention == 'triton',
                 )
                 if conv_layout is not None:
                     conv_layout = packed_slot_layout(packed, gap=conv_gap)
@@ -1265,16 +1273,14 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         return self.att_context_size
 
     def _packed_key_window(
-        self, att_context_size: list[int], max_seqlen: int
+        self, att_context_size: list[int], max_seqlen: int, *, device: torch.device | None = None
     ) -> tuple[torch.Tensor | None, torch.Tensor | None] | None:
         """The attention context as the first and the last key position of every query position of an utterance.
 
         What ``_create_masks`` masks in the padded forward, in the form of ``PackedAttentionContext(key_window=...)``:
         None for the full context, and None in place of a bound for a side without a limit.
-        The bounds are host tensors: they are metadata of ``max_seqlen`` entries,
-        and the context reads their reach for the position table.
         """
-        positions = torch.arange(max_seqlen)
+        positions = torch.arange(max_seqlen, device=device)
         if self.self_attention_model == 'rel_pos_local_attn':
             # the window of the layers' local attention, whatever the style and the drawn size:
             # the attention block decides it (a block may bind another context than the encoder's),
@@ -1300,6 +1306,29 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         left, chunk_size, right = att_context_size
         chunk_start = positions // chunk_size * chunk_size
         return chunk_start - left, chunk_start + chunk_size - 1 + right
+
+    def _packed_key_window_max_reach(self, att_context_size: list[int]) -> int | None:
+        """Upper bound on ``max(|q - k|)`` for ``_packed_key_window`` when bounded on both sides, or None."""
+        if self.self_attention_model == 'rel_pos_local_attn':
+            left, right = _unwrap_checkpoint(self.layers[0]).self_attn.att_context_size
+            return max(left, right)
+        if self._att_context_is_full(att_context_size):
+            return None
+        style = self.att_context_style
+        if style == 'regular':
+            left, right = att_context_size
+            return max(left, right) if left >= 0 and right >= 0 else None
+        if style == 'chunked_limited':
+            left, right = att_context_size
+            if right == -1:
+                return None
+            chunk_size = right + 1
+            left_chunks = left // chunk_size if left >= 0 else 10000
+            return left_chunks * chunk_size + right
+        left, chunk_size, right = att_context_size
+        if left >= 0 and right >= 0:
+            return max(left + chunk_size - 1, chunk_size - 1 + right)
+        return None
 
     def _att_context_is_full(self, att_context_size: list[int]) -> bool:
         """Whether ``att_context_size`` leaves the attention unrestricted under the style, as ``_create_masks``."""

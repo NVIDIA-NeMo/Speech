@@ -877,16 +877,58 @@ class TestPackedCapacityConsumers:
             assert parameter.grad is not None and torch.isfinite(parameter.grad).all(), name
         # the rows are no tokens: the attention gives zeros for them, whatever they hold
         attention = encoder.layers[0].attn
-        attended = attention.forward_sequence_packed(
+        empty_batch = PackedEncoderActivations(
             torch.full((5, 32), 1000.0, requires_grad=True),
-            lengths=lengths,
-            cu_seqlens=lengths_to_cu_seqlens(lengths),
+            lengths,
+            lengths_to_cu_seqlens(lengths),
             max_seqlen=10,
-            pos_emb=torch.zeros(1, 19, 32),
-            padded_length=10,
             bounded=True,
         )
+        context = packed_attention_module.PackedAttentionContext(empty_batch)
+        attended = attention.forward_sequence_packed(
+            empty_batch.data,
+            context,
+            pos_emb=torch.zeros(1, 2 * context.rel_pos_table_len - 1, 32),
+        )
         assert torch.equal(attended, attention.out_proj(torch.zeros(5, 32)))
+
+    def test_transformer_encoder_bounded_causal_tail_equals_dynamic_and_empty_batch(self):
+        """Bounded causal_tail_len matches dynamic on non-finite slack rows and handles empty batches."""
+        torch.manual_seed(5)
+        encoder = TransformerEncoder(
+            feat_in=16,
+            d_model=32,
+            n_heads=2,
+            n_layers=1,
+            subsampling_factor=2,
+            drop_rate=0.0,
+            dropout_pre_encoder=0.0,
+            dropout_emb=0.0,
+            self_attention_model="rope",
+            causal_tail_len=4,
+            causal_tail_block_size=2,
+            pos_emb_max_len=8,
+            sync_max_audio_length=False,
+        )
+        bounded = self._features(slack=46, fill=float("nan"))
+        dynamic = self._features(slack=0, fill=float("nan"))
+        with torch.no_grad():
+            actual = encoder.forward_sequence_packed(bounded, None)
+            expected = encoder.forward_sequence_packed(dynamic, None)
+        rows = expected.data.shape[0]
+        assert actual.bounded and torch.isfinite(actual.data).all()
+        torch.testing.assert_close(actual.data[:rows], expected.data, atol=1e-5, rtol=1e-5)
+        empty_lengths = torch.tensor([], dtype=torch.int64)
+        empty_batch = PackedEncoderActivations(
+            torch.full((6, 16), float("nan")),
+            empty_lengths,
+            lengths_to_cu_seqlens(empty_lengths),
+            max_seqlen=20,
+            bounded=True,
+        )
+        with torch.no_grad():
+            empty_out = encoder.forward_sequence_packed(empty_batch, None)
+        assert empty_out.bounded and empty_out.data.shape == (3, 32) and torch.isfinite(empty_out.data).all()
 
 
 def _transformer_encoder(position="rope", attention="full", pos_emb_max_len=5000, n_layers=2):
@@ -912,7 +954,6 @@ def _check_transformer_bounded_equals_dynamic(consumers, position, attention, pr
 
     The position tables start shorter than the bound of the lengths, and there are more slack rows than the bound,
     so the bounded forward has to extend the tables and to keep the positions of the slack rows in range.
-    Returns the attention backend that ran.
     """
     encoder = _transformer_encoder(position, attention, pos_emb_max_len=8).to(device)
 
@@ -959,7 +1000,6 @@ def _check_transformer_bounded_equals_dynamic(consumers, position, attention, pr
     assert expected_gradients and expected_gradients.keys() == actual_gradients.keys()
     for name, gradient in expected_gradients.items():
         torch.testing.assert_close(actual_gradients[name], gradient, rtol=tolerance, atol=tolerance, msg=name)
-    return encoder.layers[0].attn._last_sequence_packed_backend
 
 
 @pytest.mark.gpu
@@ -1092,7 +1132,10 @@ class TestPackedCapacityTransformerCuda:
         if flash is None:
             pytest.skip("no variable-length FlashAttention provider")
 
+        flash_calls = []
+
         def unwritten_slack_rows(q, k, v, cu_seqlens_q, *args, **kwargs):
+            flash_calls.append(kwargs)
             out = flash(q, k, v, cu_seqlens_q, *args, **kwargs)
             slack = torch.arange(out.shape[0], device=out.device) >= cu_seqlens_q[-1]
             return torch.where(slack.view(-1, 1, 1), float("nan"), out)
@@ -1100,16 +1143,16 @@ class TestPackedCapacityTransformerCuda:
         monkeypatch.setattr(
             transformer_encoder_utils_module,
             "_get_flash_attention_varlen_for_device",
-            lambda device: unwritten_slack_rows,
+            lambda device, *, prefer_fa3=False: unwritten_slack_rows,
         )
-        backend = _check_transformer_bounded_equals_dynamic(
+        _check_transformer_bounded_equals_dynamic(
             TestPackedCapacityConsumers(), position, attention, pre_encoded, device="cuda", dtype=torch.bfloat16
         )
-        assert backend == "flash_attention_varlen"
+        assert flash_calls
 
     @pytest.mark.parametrize("pre_encoded", [False, True])
     @pytest.mark.parametrize("position", ["rope", "abs_pos", "no_pos"])
-    def test_flash_attention_copies_nothing_to_the_cpu(self, position, pre_encoded):
+    def test_flash_attention_copies_nothing_to_the_cpu(self, position, pre_encoded, monkeypatch):
         """Under bfloat16 autocast the bounded forward runs without a synchronizing copy, as a capture needs it."""
         probe = torch.zeros(1, 2, 16, device="cuda", dtype=torch.bfloat16)
         if transformer_encoder_utils_module._select_flash_attention_varlen(probe, static_eligible=True) is None:
@@ -1131,20 +1174,50 @@ class TestPackedCapacityTransformerCuda:
                 encoded = encoder.forward_sequence_packed(features, None, bypass_pre_encode=pre_encoded)
             torch.where(encoded.valid_rows().unsqueeze(1), encoded.data.float(), 0.0).sum().backward()
 
+        flash = transformer_encoder_utils_module._select_flash_attention_varlen(probe, static_eligible=True)
+        flash_calls = []
+
+        def recording_flash(*args, **kwargs):
+            flash_calls.append(None)
+            return flash(*args, **kwargs)
+
+        monkeypatch.setattr(
+            transformer_encoder_utils_module,
+            "_get_flash_attention_varlen_for_device",
+            lambda device, *, prefer_fa3=False: recording_flash,
+        )
         step()  # the first call fills the caches (position tables, provider lookup)
+        flash_calls.clear()
         torch.cuda.set_sync_debug_mode("error")
         try:
             step()
         finally:
             torch.cuda.set_sync_debug_mode("default")
-        assert encoder.layers[0].attn._last_sequence_packed_backend == "flash_attention_varlen"
+        assert flash_calls
 
     @pytest.mark.parametrize("position", ["rope", "rel_pos"])
-    def test_reference_attention_equals_dynamic(self, position):
-        backend = _check_transformer_bounded_equals_dynamic(
+    def test_reference_attention_equals_dynamic(self, position, monkeypatch):
+        backends = []
+        flex = packed_attention_module._flex_packed_attention
+
+        def record_flex(*args, **kwargs):
+            backends.append("flex_attention")
+            return flex(*args, **kwargs)
+
+        monkeypatch.setattr(packed_attention_module, "_flex_packed_attention", record_flex)
+        if TRITON_AVAILABLE:
+            rel_pos = packed_attention_module.packed_rel_pos_attention
+
+            def record_rel_pos(*args, **kwargs):
+                backends.append("rel_pos_kernel")
+                return rel_pos(*args, **kwargs)
+
+            monkeypatch.setattr(packed_attention_module, "packed_rel_pos_attention", record_rel_pos)
+        _check_transformer_bounded_equals_dynamic(
             TestPackedCapacityConsumers(), position, "full", False, device="cuda", dtype=torch.float32
         )
-        assert backend == "flex_attention_reference"
+        expected_backend = "rel_pos_kernel" if position == "rel_pos" and TRITON_AVAILABLE else "flex_attention"
+        assert backends and set(backends) == {expected_backend}
 
 
 class _CapacityStep(torch.nn.Module):

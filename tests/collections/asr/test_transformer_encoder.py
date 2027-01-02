@@ -2558,22 +2558,31 @@ class TestStreamingTransformerEncoderLanguageConditioning:
 
     @pytest.mark.unit
     @pytest.mark.parametrize("training", [False, True])
-    def test_sequence_packed_forward_rejects_limited_attention(self, training):
-        """The packed path attends over the whole utterance, so a limited context would be silently dropped.
-
-        Evaluation runs the pinned ``[8, 3]``; training may sample it although full attention is listed first.
-        """
+    def test_sequence_packed_forward_honors_att_context_size_override(self, training):
+        """The packed path supports limited contexts and honors a per-call att_context_size override."""
+        torch.manual_seed(0)
         enc = StreamingTransformerEncoder(
             feat_in=32,
             d_model=64,
             n_heads=4,
             n_layers=1,
+            drop_rate=0.0,
+            dropout_pre_encoder=0.0,
+            dropout_emb=0.0,
             att_context_style="chunked_limited",
             att_context_size=[[-1, -1], [8, 3]] if training else [[8, 3]],
         )
         enc.train(training)
-        with pytest.raises(NotImplementedError, match="full attention only"):
-            enc.forward_sequence_packed(torch.randn(1, 32, 32), torch.tensor([32]))
+        x = torch.randn(2, 32, 64)
+        lengths = torch.tensor([64, 40])
+        with torch.no_grad():
+            padded, out_lengths = enc(x, lengths, att_context_size=[4, 2])
+            packed = enc.forward_sequence_packed(x, lengths, att_context_size=[4, 2])
+        valid = torch.arange(padded.shape[-1])[None, :] < out_lengths[:, None]
+        torch.testing.assert_close(packed.data, padded.transpose(1, 2)[valid], atol=1e-5, rtol=1e-5)
+        assert enc._att_context_size_override is None
+        with pytest.raises(ValueError, match="pair"):
+            enc.forward_sequence_packed(x, lengths, att_context_size=[8, 1, 0])
 
     @pytest.mark.unit
     def test_sequence_packed_forward_rejects_language_conditioning(self):

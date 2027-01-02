@@ -128,7 +128,18 @@ uv pip install \
     "cuda-bindings>=\${cuda_major_minor}.0,<\${cuda_major}.\${cuda_next_minor}" \
     "cuda-python>=\${cuda_major_minor}.0,<\${cuda_major}.\${cuda_next_minor}"
 SCRIPT
-chmod +x /usr/local/bin/nemo-cuda-flavor /usr/local/bin/nemo-install-cuda-python
+# The trt extra holds the CUDA 13 package of TensorRT, so only the CUDA 13 image installs it.
+# tests/collections/asr/test_tensorrt_encoder.py fails in that image when TensorRT or Polygraphy is missing.
+trt_extra=""
+if [[ "${cuda_flavor}" == cu13 ]]; then
+    trt_extra="--extra trt"
+fi
+cat >/usr/local/bin/nemo-trt-extra <<SCRIPT
+#!/usr/bin/env bash
+set -euo pipefail
+echo "${trt_extra}"
+SCRIPT
+chmod +x /usr/local/bin/nemo-cuda-flavor /usr/local/bin/nemo-install-cuda-python /usr/local/bin/nemo-trt-extra
 echo "Derived CUDA flavor: ${cuda_flavor}"
 echo "Derived CUDA Python major.minor: ${cuda_major_minor}"
 EOF
@@ -138,7 +149,8 @@ COPY pyproject.toml uv.lock /workspace/
 COPY nemo/__init__.py nemo/package_info.py /workspace/nemo/
 RUN <<"EOF" bash -ex
 cuda_flavor="$(nemo-cuda-flavor)"
-uv sync --link-mode copy --locked --extra all --extra "${cuda_flavor}" --group test
+trt_extra="$(nemo-trt-extra)"
+uv sync --link-mode copy --locked --extra all --extra "${cuda_flavor}" ${trt_extra} --group test
 nemo-install-cuda-python
 EOF
 
@@ -244,6 +256,7 @@ elif [[ "${GPU_TARGET}" == "a100" ]]; then
     automodel_extra=compiled-a100
 fi
 cuda_flavor="$(nemo-cuda-flavor)"
+trt_extra="$(nemo-trt-extra)"
 sync_args=(
     --inexact
     --link-mode copy
@@ -251,6 +264,7 @@ sync_args=(
     --extra all
     --extra "${cuda_flavor}"
     --extra "${automodel_extra}"
+    ${trt_extra}
     --group test
 )
 (

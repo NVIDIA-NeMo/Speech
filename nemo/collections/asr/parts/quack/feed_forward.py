@@ -98,7 +98,6 @@ class _SquaredReLUFeedForward(torch.autograd.Function):
         ctx.save_for_backward(x, activation, weight1, weight2)
         ctx.scale = scale
         ctx.autotune = autotune
-        ctx.has_residual = residual is not None
         return out
 
     @staticmethod
@@ -106,26 +105,31 @@ class _SquaredReLUFeedForward(torch.autograd.Function):
     def backward(
         ctx, grad_output: torch.Tensor
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, None, None]:
-        x, activation, weight1, weight2 = ctx.saved_tensors
-        needs_x, needs_weight1, needs_weight2 = ctx.needs_input_grad[:3]
-        grad_out = grad_output.to(activation.dtype).contiguous()
-        grad_x, grad_weight1, grad_weight2 = torch.ops.nemo_asr.quack_squared_relu_ff_bwd(
-            grad_out,
-            x,
-            activation,
-            weight1,
-            weight2,
-            ctx.scale,
-            ctx.autotune,
-            needs_x,
-            needs_weight1,
-            needs_weight2,
-        )
+        needs_x, needs_weight1, needs_weight2, needs_residual = ctx.needs_input_grad[:4]
+        grad_x = grad_weight1 = grad_weight2 = None
+        if needs_x or needs_weight1 or needs_weight2:
+            x, activation, weight1, weight2 = ctx.saved_tensors
+            grad_out = grad_output.to(activation.dtype).contiguous()
+            gx, gw1, gw2 = torch.ops.nemo_asr.quack_squared_relu_ff_bwd(
+                grad_out,
+                x,
+                activation,
+                weight1,
+                weight2,
+                ctx.scale,
+                ctx.autotune,
+                needs_x,
+                needs_weight1,
+                needs_weight2,
+            )
+            grad_x = gx if needs_x else None
+            grad_weight1 = gw1 if needs_weight1 else None
+            grad_weight2 = gw2 if needs_weight2 else None
         return (
-            grad_x if needs_x else None,
-            grad_weight1 if needs_weight1 else None,
-            grad_weight2 if needs_weight2 else None,
-            grad_output if ctx.has_residual else None,
+            grad_x,
+            grad_weight1,
+            grad_weight2,
+            grad_output if needs_residual else None,
             None,
             None,
         )
@@ -158,7 +162,14 @@ def _squared_relu_ff_fwd(
 
 
 @_squared_relu_ff_fwd.register_fake
-def _squared_relu_ff_fwd_fake(x, weight1, weight2, residual, scale, autotune):
+def _squared_relu_ff_fwd_fake(
+    x: torch.Tensor,
+    weight1: torch.Tensor,
+    weight2: torch.Tensor,
+    residual: torch.Tensor | None,
+    scale: float,
+    autotune: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
     del scale, autotune
     out_dtype = residual.dtype if residual is not None else x.dtype
     out = x.new_empty((x.shape[0], weight2.shape[0]), dtype=out_dtype)
@@ -203,8 +214,17 @@ def _squared_relu_ff_bwd(
 
 @_squared_relu_ff_bwd.register_fake
 def _squared_relu_ff_bwd_fake(
-    grad_out, x, activation, weight1, weight2, scale, autotune, needs_x, needs_weight1, needs_weight2
-):
+    grad_out: torch.Tensor,
+    x: torch.Tensor,
+    activation: torch.Tensor,
+    weight1: torch.Tensor,
+    weight2: torch.Tensor,
+    scale: float,
+    autotune: bool,
+    needs_x: bool,
+    needs_weight1: bool,
+    needs_weight2: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     del grad_out, activation, scale, autotune
     return (
         x.new_empty(tuple(x.shape)) if needs_x else x.new_empty(0),

@@ -851,6 +851,41 @@ class TestConformerFeedForwardGemmEpilogue:
         for g_comp, g_eager in zip(comp_grads, eager_grads, strict=True):
             torch.testing.assert_close(g_comp, g_eager, rtol=0.0, atol=0.0)
 
+        # Cover partial-grad fake branches (w2-only and residual-only) plus ConformerFeedForward autocast path.
+        if with_residual:
+            x_f = x.detach()
+            w1_f = w1.detach()
+            w2_t = w2.detach().requires_grad_(True)
+            res_f = residual.detach().to(torch.float32)
+            traced_w2 = aot_function(fn, fw_compiler=nop, bw_compiler=nop)
+            out_w2 = traced_w2(x_f, w1_f, w2_t, res_f)
+            (gw2_aot,) = torch.autograd.grad((out_w2.to(probe.dtype) * probe).sum(), (w2_t,))
+            out_w2_e = fn(x_f, w1_f, w2_t, res_f)
+            (gw2_e,) = torch.autograd.grad((out_w2_e.to(probe.dtype) * probe).sum(), (w2_t,))
+            torch.testing.assert_close(gw2_aot, gw2_e, rtol=0.0, atol=0.0)
+
+            res_only = res_f.detach().requires_grad_(True)
+            traced_res = aot_function(fn, fw_compiler=nop, bw_compiler=nop)
+            out_res = traced_res(x_f, w1_f, w2.detach(), res_only)
+            (gres_aot,) = torch.autograd.grad((out_res * probe.to(torch.float32)).sum(), (res_only,))
+            torch.testing.assert_close(gres_aot, probe.to(torch.float32), rtol=0.0, atol=0.0)
+
+            x3 = torch.randn(2, 16, 64, device="cuda", dtype=torch.float32, requires_grad=True)
+            r3 = torch.randn(2, 16, 64, device="cuda", dtype=torch.float32, requires_grad=True)
+            p3 = torch.randn_like(r3)
+
+            def mod_fn(x_in, r_in):
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    return fused.forward_residual(x_in, r_in, factor=0.5)
+
+            eager_m = mod_fn(x3, r3)
+            eager_mg = torch.autograd.grad((eager_m * p3).sum(), (x3, r3, fused.linear1.weight, fused.linear2.weight))
+            comp_m = torch.compile(mod_fn, backend="aot_eager", fullgraph=True)(x3, r3)
+            comp_mg = torch.autograd.grad((comp_m * p3).sum(), (x3, r3, fused.linear1.weight, fused.linear2.weight))
+            torch.testing.assert_close(comp_m, eager_m, rtol=0.0, atol=0.0)
+            for gc, ge in zip(comp_mg, eager_mg, strict=True):
+                torch.testing.assert_close(gc, ge, rtol=0.0, atol=0.0)
+
 
 class TestConformerConvolutionPointwise:
     """The pointwise convolutions run as linear() on a contiguous time-major input."""

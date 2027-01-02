@@ -14,13 +14,15 @@
 # limitations under the License.
 import contextlib
 import copy
+import math
 import os
 import tempfile
+import types
 from unittest import mock
 
 import pytest
 import torch
-from omegaconf import ListConfig
+from omegaconf import ListConfig, OmegaConf
 
 from nemo.collections.asr.models import ASRModel
 from nemo.collections.asr.parts.packed_sequence import pack_encoder_output, packed_slot_layout
@@ -76,6 +78,385 @@ class TestASRSubsamplingConvChunking:
         assert diff <= 0.2
         diff = torch.mean(torch.abs(logprobs_batch4_split - logprobs_batch4_nosplit))
         assert diff <= 0.2
+
+
+def _streaming_encoder(subsampling="striding", subsampling_factor=8, lookahead=6, cache_size=None):
+    """A small cache-aware encoder with causal subsampling, for pre-encode streaming tests.
+
+    ``cache_size`` replaces the subsampling's pre-encode cache of ``subsampling_factor + 1`` frames.
+    """
+    from nemo.collections.asr.modules.conformer_encoder import ConformerEncoder
+
+    torch.manual_seed(0)
+    encoder = ConformerEncoder(
+        feat_in=16,
+        n_layers=1,
+        d_model=16,
+        n_heads=4,
+        subsampling=subsampling,
+        subsampling_factor=subsampling_factor,
+        subsampling_conv_channels=8,
+        causal_downsampling=True,
+        att_context_style="chunked_limited",
+        att_context_size=[-1, lookahead],
+        conv_context_size="causal",
+    )
+    if cache_size is not None:
+        encoder.pre_encode.get_streaming_cache_size = lambda: [0, cache_size]
+        encoder.setup_streaming_params()
+    return encoder.eval()
+
+
+class _StreamingModel(torch.nn.Module):
+    """The parts of an ASR model that ``CacheAwareStreamingAudioBuffer`` reads."""
+
+    def __init__(self, encoder):
+        super().__init__()
+        self.encoder = encoder
+        self._cfg = OmegaConf.create({"preprocessor": {"normalize": "None", "dither": 0.0, "pad_to": 0}})
+
+    @property
+    def device(self):
+        return torch.device("cpu")
+
+    @staticmethod
+    def from_config_dict(config):
+        return torch.nn.Identity()
+
+
+def _stream_pre_encode(encoder, features, pad_and_drop_preencoded=False):
+    """Run ``encoder.pre_encode`` on the chunks of a ``CacheAwareStreamingAudioBuffer``.
+
+    Each chunk drops ``drop_extra_pre_encoded`` frames after subsampling, except the first one without
+    ``pad_and_drop_preencoded``, and keeps ``valid_out_len`` frames unless it is the last chunk.
+    """
+    from nemo.collections.asr.parts.utils.streaming_utils import CacheAwareStreamingAudioBuffer
+
+    buffer = CacheAwareStreamingAudioBuffer(
+        model=_StreamingModel(encoder), pad_and_drop_preencoded=pad_and_drop_preencoded
+    )
+    buffer.append_processed_signal(features.transpose(1, 2))
+    cfg = encoder.streaming_cfg
+    outputs = []
+    for step, (chunk, chunk_lengths) in enumerate(buffer):
+        encoded, encoded_len = encoder.pre_encode(x=chunk.transpose(1, 2), lengths=chunk_lengths)
+        drop = cfg.drop_extra_pre_encoded if step > 0 or pad_and_drop_preencoded else 0
+        encoded = encoded[:, drop : int(encoded_len[0])]
+        if not buffer.is_buffer_empty():
+            encoded = encoded[:, : cfg.valid_out_len]
+        outputs.append(encoded)
+    return torch.cat(outputs, dim=1)
+
+
+def _full_pre_encode(encoder, features, pad_and_drop_preencoded=False):
+    """The full-pass frames that streaming should reproduce; padded as ``pad_for_streaming`` pads when asked."""
+    from nemo.collections.asr.parts.preprocessing.features import ZERO_LEVEL_SPEC_DB_VAL
+
+    drop = 0
+    if pad_and_drop_preencoded:
+        cache = encoder.streaming_cfg.pre_encode_cache_size
+        cache_size = cache[1] if isinstance(cache, list) else cache
+        features = torch.nn.functional.pad(features, (0, 0, cache_size, 0), value=ZERO_LEVEL_SPEC_DB_VAL)
+        drop = encoder.streaming_cfg.drop_extra_pre_encoded
+    encoded, encoded_len = encoder.pre_encode(x=features, lengths=torch.tensor([features.size(1)]))
+    return encoded[:, drop : int(encoded_len[0])]
+
+
+def _cache_aware_pipeline(**overrides):
+    """The attributes ``BasePipeline.init_bufferer_for_cache_aware_streaming`` reads, for a 0.56 s chunk."""
+    attributes = dict(
+        asr_model=types.SimpleNamespace(check_pre_encode_cache=lambda: None),
+        use_cache=True,
+        num_slots=1,
+        use_feat_cache=False,
+        chunk_size_in_secs=0.56,
+        buffer_size_in_secs=0.65,
+        sample_rate=16000,
+        preprocessor_config={},
+        device="cpu",
+        window_stride=0.01,
+        subsampling_factor=8,
+        tokens_per_frame=7,
+    )
+    attributes.update(overrides)
+    return types.SimpleNamespace(**attributes)
+
+
+class TestStreamingDropExtraPreEncoded:
+    """``drop_extra_pre_encoded`` must remove exactly the frames of a chunk's pre-encode cache.
+
+    Regression tests for https://github.com/NVIDIA-NeMo/Speech/issues/15482: the cache's frames are the ones that
+    start before the chunk on the subsampling grid, not the output length of the cache on its own, and a cache
+    that does not start on that grid, or does not hold the history the subsampling reads, cannot match a full pass.
+    """
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "cache_size,expected_drop",
+        [(11, 1), ([0, 11], 2), (0, 0), ([0, 0], 0)],
+        ids=["scalar", "list", "empty_scalar", "empty_list"],
+    )
+    def test_legacy_pre_encode_drop_size(self, cache_size: int | list[int], expected_drop: int) -> None:
+        from nemo.collections.asr.modules.conformer_encoder import ConformerEncoder
+
+        class LegacyPreEncode(torch.nn.Module):
+            def get_streaming_cache_size(self) -> int | list[int]:
+                return cache_size
+
+        encoder = ConformerEncoder(
+            feat_in=80,
+            n_layers=1,
+            d_model=16,
+            subsampling_factor=8,
+            n_heads=4,
+        )
+        encoder.pre_encode = LegacyPreEncode()
+        encoder.setup_streaming_params()
+
+        assert encoder.streaming_cfg.pre_encode_cache_size == cache_size
+        assert encoder.streaming_cfg.drop_extra_pre_encoded == expected_drop
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "subsampling_factor,cache_size,expected_drop",
+        [(8, 9, 2), (8, 17, 3), (8, 33, 5), (4, 5, 2), (4, 13, 4)],
+    )
+    def test_drop_counts_cache_frames_before_the_chunk(self, subsampling_factor, cache_size, expected_drop):
+        encoder = _streaming_encoder(subsampling_factor=subsampling_factor, cache_size=cache_size)
+
+        assert encoder.streaming_cfg.drop_extra_pre_encoded == expected_drop
+        encoder.check_pre_encode_cache()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("subsampling_factor", [4, 8])
+    @pytest.mark.parametrize("pad_and_drop_preencoded", [False, True])
+    def test_cache_shorter_than_the_history_is_rejected(self, subsampling_factor, pad_and_drop_preencoded):
+        # One cached frame starts on the grid, but the first kept frame reads 6 (factor 4) or 14 (factor 8) back.
+        encoder = _streaming_encoder(subsampling_factor=subsampling_factor, cache_size=1)
+
+        with pytest.raises(ValueError, match="too short"):
+            _stream_pre_encode(encoder, torch.randn(1, 100, 16), pad_and_drop_preencoded)
+
+    @pytest.mark.unit
+    def test_default_cache_of_causal_conv1d_subsampling_is_rejected(self, monkeypatch):
+        # Kernels of 5 read 28 frames back at factor 8, more than the 16 that the default 9-frame cache covers.
+        encoder = _streaming_encoder(subsampling="striding_conv1d", subsampling_factor=8)
+        features = torch.randn(1, 203, 16)
+
+        with monkeypatch.context() as patch, torch.no_grad():
+            patch.setattr(encoder, "check_pre_encode_cache", lambda pad_and_drop_preencoded=False: None)
+            assert not torch.allclose(_stream_pre_encode(encoder, features), _full_pre_encode(encoder, features))
+        with pytest.raises(ValueError, match="too short"):
+            _stream_pre_encode(encoder, features)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "pad_and_drop_preencoded,message",
+        [(False, "does not line up"), (True, "too short")],
+        ids=["unpadded", "padded"],
+    )
+    def test_empty_cache_is_rejected_when_the_subsampling_reads_history(self, pad_and_drop_preencoded, message):
+        encoder = _streaming_encoder(subsampling_factor=8, cache_size=0)
+
+        assert encoder.streaming_cfg.drop_extra_pre_encoded == 0
+        with pytest.raises(ValueError, match=message):
+            _stream_pre_encode(encoder, torch.randn(1, 100, 16), pad_and_drop_preencoded)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("pad_and_drop_preencoded", [False, True])
+    def test_stacking_streams_without_a_cache(self, pad_and_drop_preencoded):
+        # Stacking reads no history, so chunks that start on its grid need no cache.
+        encoder = _streaming_encoder(subsampling="stacking", subsampling_factor=4)
+        features = torch.randn(1, 203, 16)
+
+        with torch.no_grad():
+            streamed = _stream_pre_encode(encoder, features, pad_and_drop_preencoded)
+            full = _full_pre_encode(encoder, features, pad_and_drop_preencoded)
+
+        assert encoder.streaming_cfg.pre_encode_cache_size == 0
+        torch.testing.assert_close(streamed, full)
+
+    @pytest.mark.unit
+    def test_inference_wrapper_checks_the_padded_layout(self):
+        from nemo.collections.asr.inference.model_wrappers.cache_aware_asr_inference_wrapper import (
+            CacheAwareASRInferenceWrapper,
+        )
+
+        def wrapper(encoder):
+            model = CacheAwareASRInferenceWrapper.__new__(CacheAwareASRInferenceWrapper)
+            model.asr_model = types.SimpleNamespace(encoder=encoder)
+            return model
+
+        # The pipelines prepend the cache to every chunk, so a 32-frame cache lines up.
+        wrapper(_streaming_encoder(subsampling_factor=8, cache_size=32)).check_pre_encode_cache()
+        with pytest.raises(ValueError, match="too short"):
+            wrapper(_streaming_encoder(subsampling="striding_conv1d", subsampling_factor=8)).check_pre_encode_cache()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("use_cache", [True, False])
+    def test_cache_aware_pipelines_check_the_cache_when_they_use_it(self, monkeypatch, use_cache):
+        from nemo.collections.asr.inference.pipelines import base_pipeline
+
+        checks = []
+        monkeypatch.setattr(base_pipeline, "BatchedCacheFeatureBufferer", lambda **kwargs: kwargs)
+        pipeline = _cache_aware_pipeline(
+            asr_model=types.SimpleNamespace(check_pre_encode_cache=lambda: checks.append(True)), use_cache=use_cache
+        )
+
+        base_pipeline.BasePipeline.init_bufferer_for_cache_aware_streaming(pipeline)
+
+        assert checks == ([True] if use_cache else [])
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "chunk_size_in_secs,tokens_per_frame,use_feat_cache,match",
+        [
+            # The pipelines round 55 frames up to 7 encoder frames, which step by 56.
+            (0.55, 7, False, "whole number of encoder frames of 0.08 s"),
+            (0.55, 7, True, "whole number of encoder frames of 0.08 s"),
+        ],
+    )
+    def test_cache_aware_pipelines_reject_a_chunk_off_the_encoder_step(
+        self, monkeypatch, chunk_size_in_secs, tokens_per_frame, use_feat_cache, match
+    ):
+        from nemo.collections.asr.inference.pipelines import base_pipeline
+
+        monkeypatch.setattr(base_pipeline, "BatchedCacheFeatureBufferer", lambda **kwargs: kwargs)
+        pipeline = _cache_aware_pipeline(
+            chunk_size_in_secs=chunk_size_in_secs, tokens_per_frame=tokens_per_frame, use_feat_cache=use_feat_cache
+        )
+
+        with pytest.raises(ValueError, match=match):
+            base_pipeline.BasePipeline.init_bufferer_for_cache_aware_streaming(pipeline)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "chunk_size_in_secs,tokens_per_frame,use_feat_cache",
+        [(0.56, 7, False), (0.56, 7, True), (2.32, 29, False), (2.32, 29, True)],
+    )
+    def test_cache_aware_pipelines_accept_a_chunk_of_whole_encoder_frames(
+        self, monkeypatch, chunk_size_in_secs, tokens_per_frame, use_feat_cache
+    ):
+        from nemo.collections.asr.inference.pipelines import base_pipeline
+
+        monkeypatch.setattr(base_pipeline, "BatchedCacheFeatureBufferer", lambda **kwargs: kwargs)
+        pipeline = _cache_aware_pipeline(
+            chunk_size_in_secs=chunk_size_in_secs, tokens_per_frame=tokens_per_frame, use_feat_cache=use_feat_cache
+        )
+
+        base_pipeline.BasePipeline.init_bufferer_for_cache_aware_streaming(pipeline)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("cache_size", [8, 11, 16, 32])
+    def test_cache_off_the_chunk_grid_is_rejected_without_padding(self, cache_size):
+        # Chunks after the first start one frame past the grid, so the cache must too.
+        encoder = _streaming_encoder(subsampling_factor=8, cache_size=cache_size)
+
+        with pytest.raises(ValueError, match="does not line up"):
+            _stream_pre_encode(encoder, torch.randn(1, 100, 16))
+
+    @pytest.mark.unit
+    def test_padded_streaming_accepts_a_cache_off_the_first_chunk_grid(self):
+        # With pad_and_drop_preencoded every chunk starts at a multiple of 56, so a 32-frame cache drops 4 frames.
+        encoder = _streaming_encoder(subsampling_factor=8, cache_size=32)
+        features = torch.randn(1, 150, 16)
+
+        with torch.no_grad():
+            streamed = _stream_pre_encode(encoder, features, pad_and_drop_preencoded=True)
+            full = _full_pre_encode(encoder, features, pad_and_drop_preencoded=True)
+
+        assert encoder.streaming_cfg.shift_size == [49, 56]
+        assert encoder.streaming_cfg.drop_extra_pre_encoded == 4
+        torch.testing.assert_close(streamed, full)
+
+    @pytest.mark.unit
+    def test_padded_streaming_fills_a_short_cache_with_silence(self):
+        # With no lookahead the second chunk starts 8 frames in, so 24 of its 32 cache frames come before the audio.
+        encoder = _streaming_encoder(subsampling_factor=8, lookahead=0, cache_size=32)
+        features = torch.randn(1, 25 * 8, 16)
+
+        with torch.no_grad():
+            streamed = _stream_pre_encode(encoder, features, pad_and_drop_preencoded=True)
+            full = _full_pre_encode(encoder, features, pad_and_drop_preencoded=True)
+
+        torch.testing.assert_close(streamed, full)
+
+    @pytest.mark.unit
+    def test_right_context_asr_view_matches_the_plain_chunks(self):
+        from nemo.collections.asr.parts.utils.streaming_utils import CacheAwareStreamingAudioBuffer
+
+        encoder = _streaming_encoder(subsampling_factor=8, lookahead=0, cache_size=32)
+        features = torch.randn(1, 16, 25 * 8)
+
+        def streaming_buffer():
+            buffer = CacheAwareStreamingAudioBuffer(model=_StreamingModel(encoder), pad_and_drop_preencoded=True)
+            buffer.append_processed_signal(features)
+            return buffer
+
+        plain = [chunk for chunk, _ in streaming_buffer()]
+        views = [asr_chunk for asr_chunk, _, _, _ in streaming_buffer().iter_with_right_context(right_context_size=4)]
+
+        assert len(views) == len(plain)
+        for asr_chunk, chunk in zip(views, plain):
+            torch.testing.assert_close(asr_chunk, chunk)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("conv_strides,cache_size", [([1, 3, 2], 7), ([4, 2], 9)])
+    def test_per_stage_strides_drop_matches_forward(self, conv_strides, cache_size):
+        from nemo.collections.asr.parts.submodules.subsampling import ConvSubsampling
+
+        factor = math.prod(conv_strides)
+        encoder = _streaming_encoder()
+        encoder.pre_encode = ConvSubsampling(
+            subsampling="striding",
+            subsampling_factor=factor,
+            feat_in=16,
+            feat_out=16,
+            conv_channels=8,
+            conv_strides=conv_strides,
+        ).eval()
+        encoder.subsampling_factor = factor
+        encoder.setup_streaming_params()
+
+        with torch.no_grad():
+            _, lengths = encoder.pre_encode(x=torch.zeros(1, cache_size, 16), lengths=torch.tensor([cache_size]))
+        assert encoder.streaming_cfg.pre_encode_cache_size == [0, cache_size]
+        assert encoder.streaming_cfg.drop_extra_pre_encoded == int(lengths[0]) == 2
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("subsampling", ["striding", "dw_striding"])
+    @pytest.mark.parametrize("subsampling_factor", [4, 8])
+    @pytest.mark.parametrize("pad_and_drop_preencoded", [False, True])
+    def test_streaming_pre_encode_matches_full_pass(self, subsampling, subsampling_factor, pad_and_drop_preencoded):
+        encoder = _streaming_encoder(subsampling=subsampling, subsampling_factor=subsampling_factor)
+        features = torch.randn(1, 203, 16)
+
+        with torch.no_grad():
+            streamed = _stream_pre_encode(encoder, features, pad_and_drop_preencoded)
+            full = _full_pre_encode(encoder, features, pad_and_drop_preencoded)
+
+        # 203 frames leave a partial last chunk.
+        torch.testing.assert_close(streamed, full)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("subsampling", ["striding", "dw_striding"])
+    @pytest.mark.parametrize("subsampling_factor", [4, 8])
+    @pytest.mark.parametrize("pad_and_drop_preencoded", [False, True])
+    def test_streaming_without_lookahead(self, subsampling, subsampling_factor, pad_and_drop_preencoded):
+        encoder = _streaming_encoder(subsampling=subsampling, subsampling_factor=subsampling_factor, lookahead=0)
+        # End on a chunk boundary; without padding the first chunk is one frame long.
+        features = torch.randn(1, 25 * subsampling_factor + (0 if pad_and_drop_preencoded else 1), 16)
+
+        with torch.no_grad():
+            streamed = _stream_pre_encode(encoder, features, pad_and_drop_preencoded)
+            full = _full_pre_encode(encoder, features, pad_and_drop_preencoded)
+
+        assert streamed.shape == full.shape
+        kept = torch.ones(full.size(1), dtype=torch.bool)
+        if not pad_and_drop_preencoded:
+            # The second chunk's cache is mostly zeros after the one-frame first chunk; see check_pre_encode_cache.
+            kept[1] = False
+        torch.testing.assert_close(streamed[:, kept], full[:, kept])
 
 
 def _build_conv_subsampling(feat_in=16, conv_channels=8, factor=4):

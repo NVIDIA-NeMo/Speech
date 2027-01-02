@@ -169,6 +169,8 @@ class RNNTRestartMixin:
         if self.encoder.streaming_cfg is None:
             self.encoder.setup_streaming_params()
         cfg = self.encoder.streaming_cfg
+        if hasattr(self.encoder, "check_pre_encode_cache"):
+            self.encoder.check_pre_encode_cache()
 
         def size(value, step):
             return (value[0] if step == 0 else value[1]) if isinstance(value, list) else value

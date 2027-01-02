@@ -23,8 +23,17 @@ from torch import Tensor
 
 from nemo.collections.asr.inference.streaming.buffering.stacked_audio_bufferer import StackedAudioBufferer
 from nemo.collections.asr.inference.streaming.framing.request import Frame
-from nemo.collections.asr.inference.utils.constants import LOG_MEL_ZERO
+from nemo.collections.asr.inference.utils.constants import LOG_MEL_ZERO, ROUND_PRECISION
 from nemo.collections.asr.models import ASRModel
+
+
+def _whole(count: float) -> int:
+    """Truncate a count of frames or samples, first rounding off float error.
+
+    The cache-aware pipelines add a 0.09 s pre-encode cache to a 0.08 s chunk, which gives 0.16999999999999998 s:
+    16.999999999999996 frames at a 0.01 s stride, which plain truncation would make 16.
+    """
+    return int(round(count, ROUND_PRECISION))
 
 
 class BatchedCacheFeatureBufferer:
@@ -83,7 +92,7 @@ class BatchedCacheFeatureBufferer:
         self.extended_chunk_size = self.n_chunk_look_back + self.chunk_size
         # Only the last samples of the audio buffer reach the preprocessor, so only those are kept:
         # the chunk with the look back for the first feature, or the whole buffer when it is as long as the chunk
-        audio_buffer_size = int(self.buffer_size_in_secs * self.sample_rate)
+        audio_buffer_size = _whole(self.buffer_size_in_secs * self.sample_rate)
         if not self.is_buffer_size_equal_to_chunk_size:
             audio_buffer_size = min(audio_buffer_size, self.extended_chunk_size)
         self.audio_bufferer = StackedAudioBufferer(
@@ -94,8 +103,8 @@ class BatchedCacheFeatureBufferer:
             buffer_size=audio_buffer_size,
         )
 
-        self.feature_buffer_len = int(buffer_size_in_secs / self.timestep_duration)
-        self.feature_chunk_len = int(chunk_size_in_secs / self.timestep_duration)
+        self.feature_buffer_len = _whole(buffer_size_in_secs / self.timestep_duration)
+        self.feature_chunk_len = _whole(chunk_size_in_secs / self.timestep_duration)
         self.feature_buffer = torch.full(
             [self.num_slots, self.n_feat, self.feature_buffer_len],
             self.ZERO_LEVEL_SPEC_DB_VAL,

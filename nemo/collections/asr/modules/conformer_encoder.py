@@ -1668,14 +1668,21 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
             streaming_cfg.pre_encode_cache_size = 0
 
         if isinstance(streaming_cfg.pre_encode_cache_size, list):
-            if streaming_cfg.pre_encode_cache_size[1] >= 1:
-                streaming_cfg.drop_extra_pre_encoded = (
-                    1 + (streaming_cfg.pre_encode_cache_size[1] - 1) // self.subsampling_factor
-                )
-            else:
-                streaming_cfg.drop_extra_pre_encoded = 0
+            pre_encode_cache = streaming_cfg.pre_encode_cache_size[1]
         else:
-            streaming_cfg.drop_extra_pre_encoded = streaming_cfg.pre_encode_cache_size // self.subsampling_factor
+            pre_encode_cache = streaming_cfg.pre_encode_cache_size
+
+        if pre_encode_cache <= 0:
+            streaming_cfg.drop_extra_pre_encoded = 0
+        elif hasattr(self.pre_encode, "get_sampling_frames"):
+            # The cache's frames are the ones that start before the chunk on the subsampling grid.
+            # check_pre_encode_cache says when streaming with this cache matches a full pass.
+            streaming_cfg.drop_extra_pre_encoded = -(-pre_encode_cache // self.subsampling_factor)
+        elif isinstance(streaming_cfg.pre_encode_cache_size, list):
+            # Custom pre_encode modules that declare no sampling frames keep the legacy rules.
+            streaming_cfg.drop_extra_pre_encoded = 1 + (pre_encode_cache - 1) // self.subsampling_factor
+        else:
+            streaming_cfg.drop_extra_pre_encoded = pre_encode_cache // self.subsampling_factor
 
         for m in self.layers.modules():
             if hasattr(m, "_max_cache_len"):
@@ -1685,6 +1692,67 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
                     m.cache_drop_size = streaming_cfg.cache_drop_size
 
         self.streaming_cfg = streaming_cfg
+
+    def check_pre_encode_cache(self, pad_and_drop_preencoded: bool = False) -> None:
+        """Check that cache-aware streaming with this pre-encode cache reproduces a full pass.
+
+        The subsampling emits one frame per ``subsampling_factor`` input frames, counted from the start of its
+        input, and every chunk after the first is fed the ``cache_size`` input frames before it. The frames that
+        come before the chunk, the first ``ceil(cache_size / subsampling_factor)``, are dropped. The result matches
+        a full pass only when all of these hold:
+
+        * The chunk shifts after the first are multiples of ``subsampling_factor``, so every later chunk starts at
+          the same point of the grid.
+        * The cache starts on the grid. Without ``pad_and_drop_preencoded``, ``cache_size`` must leave the same
+          remainder as the first shift when divided by ``subsampling_factor``. With it, the first chunk is padded by
+          the cache size, as the full pass is, and any cache size lines up.
+        * The cache holds the history the first kept frame reads: the dropped frames span at least the input frames
+          that the subsampling reads before a frame's own position (``get_streaming_history``). An empty cache
+          passes only for a subsampling that reads no history.
+
+        A subsampling that is not causal also reads ahead, so the last frames of a chunk still differ from a full
+        pass unless the chunk carries that lookahead.
+
+        Without ``pad_and_drop_preencoded``, a first chunk shorter than the cache, as with no lookahead, leaves the
+        second chunk fewer real cache frames than ``cache_size``, and the buffer fills the rest with zeros. A full
+        pass pads each convolution with zeros instead, so the first frames the second chunk keeps can differ from it
+        when the subsampling reads that far back. This is not rejected, because it is how a model streams with no
+        lookahead in this layout; with ``pad_and_drop_preencoded`` the stream matches its padded full pass.
+
+        Args:
+            pad_and_drop_preencoded: whether the first chunk is padded by the cache size and its pre-encoded frames
+                are dropped too, as ``CacheAwareStreamingAudioBuffer`` does with this option and the cache-aware
+                inference pipelines do when they use the cache.
+
+        Raises:
+            ValueError: if a condition does not hold.
+        """
+        if not hasattr(self.pre_encode, "get_sampling_frames"):
+            return
+        cfg = self.streaming_cfg
+        cache = cfg.pre_encode_cache_size
+        cache_size = cache[1] if isinstance(cache, list) else cache
+        factor = self.subsampling_factor
+        shift = cfg.shift_size
+        first_shift, next_shift = (shift[0], shift[1]) if isinstance(shift, list) else (shift, shift)
+        if next_shift % factor != 0:
+            raise ValueError(
+                f"Chunks that start every {next_shift} frames do not stay on the grid of subsampling_factor "
+                f"{factor}: the chunk shift must be a multiple of {factor}."
+            )
+        if not pad_and_drop_preencoded and (first_shift - cache_size) % factor != 0:
+            raise ValueError(
+                f"A pre-encode cache of {cache_size} frames does not line up with chunks that start at frame "
+                f"{first_shift}: with subsampling_factor {factor}, the cache size must leave the same remainder as "
+                f"{first_shift} when divided by {factor}, such as {factor + first_shift % factor}, or the buffer must "
+                f"use pad_and_drop_preencoded."
+            )
+        history = self.pre_encode.get_streaming_history() if hasattr(self.pre_encode, "get_streaming_history") else 0
+        if factor * cfg.drop_extra_pre_encoded < history:
+            raise ValueError(
+                f"A pre-encode cache of {cache_size} frames is too short: the first frame a chunk keeps reads "
+                f"{history} input frames back, but the cache covers {factor * cfg.drop_extra_pre_encoded} of them."
+            )
 
     def get_initial_cache_state(self, batch_size=1, dtype=torch.float32, device=None, max_dim=0):
         if device is None:

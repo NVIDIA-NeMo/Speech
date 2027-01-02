@@ -457,6 +457,8 @@ class BasePipeline(PipelineInterface):
         check_existance_of_required_attributes(
             self,
             [
+                'asr_model',
+                'use_cache',
                 'num_slots',
                 'use_feat_cache',
                 'chunk_size_in_secs',
@@ -464,8 +466,27 @@ class BasePipeline(PipelineInterface):
                 'sample_rate',
                 'preprocessor_config',
                 'device',
+                'window_stride',
+                'subsampling_factor',
+                'tokens_per_frame',
             ],
         )
+
+        # Each stream moves by int(chunk_size_in_secs * sample_rate) samples a step, and the encoder and the token
+        # offsets by whole subsampled frames.
+        step_frames = self.tokens_per_frame * self.subsampling_factor
+        hop = int(self.window_stride * self.sample_rate)
+        chunk_samples = int(self.chunk_size_in_secs * self.sample_rate)
+        if chunk_samples != step_frames * hop:
+            raise ValueError(
+                f"A chunk of {self.chunk_size_in_secs} s is {chunk_samples} samples, but each step moves "
+                f"{self.tokens_per_frame} encoder frames of {self.subsampling_factor} feature frames "
+                f"({step_frames * hop} samples): chunk_size_in_secs must come to a whole number of encoder frames of "
+                f"{self.subsampling_factor * self.window_stride:g} s."
+            )
+
+        if self.use_cache:
+            self.asr_model.check_pre_encode_cache()
 
         if self.use_feat_cache:
             # Only calculate mel-spec features for last chunk

@@ -1585,6 +1585,8 @@ class CacheAwareStreamingAudioBuffer:
         if model.encoder.streaming_cfg is None:
             model.encoder.setup_streaming_params()
         self.streaming_cfg = model.encoder.streaming_cfg
+        if hasattr(model.encoder, "check_pre_encode_cache"):
+            model.encoder.check_pre_encode_cache(pad_and_drop_preencoded=pad_and_drop_preencoded)
 
         self.input_features = model.encoder._feat_in
 
@@ -1662,12 +1664,22 @@ class CacheAwareStreamingAudioBuffer:
                 if start_pre_encode_cache < 0:
                     start_pre_encode_cache = 0
                 cache_pre_encode = self.buffer[:, :, start_pre_encode_cache : self.buffer_idx]
-                if cache_pre_encode.size(-1) < pre_encode_cache_size:
+                missing_cache_frames = pre_encode_cache_size - cache_pre_encode.size(-1)
+                if missing_cache_frames > 0 and self.pad_and_drop_preencoded:
+                    # Like the padded first chunk and the padded full pass, start with log-mel silence.
+                    silence = torch.full(
+                        (audio_chunk.size(0), audio_chunk.size(-2), missing_cache_frames),
+                        ZERO_LEVEL_SPEC_DB_VAL,
+                        device=audio_chunk.device,
+                        dtype=audio_chunk.dtype,
+                    )
+                    cache_pre_encode = torch.cat((silence, cache_pre_encode), dim=-1)
+                elif missing_cache_frames > 0:
                     zeros_pads = torch.zeros(
                         (
                             audio_chunk.size(0),
                             audio_chunk.size(-2),
-                            pre_encode_cache_size - cache_pre_encode.size(-1),
+                            missing_cache_frames,
                         ),
                         device=audio_chunk.device,
                         dtype=audio_chunk.dtype,
@@ -1861,12 +1873,22 @@ class CacheAwareStreamingAudioBuffer:
                 if start_pre_encode_cache < 0:
                     start_pre_encode_cache = 0
                 cache_pre_encode = self.buffer[:, :, start_pre_encode_cache : self.buffer_idx]
-                if cache_pre_encode.size(-1) < pre_encode_cache_size:
+                missing_cache_frames = pre_encode_cache_size - cache_pre_encode.size(-1)
+                if missing_cache_frames > 0 and self.pad_and_drop_preencoded:
+                    # Like the padded first chunk and the padded full pass, start with log-mel silence.
+                    silence = torch.full(
+                        (main_chunk.size(0), main_chunk.size(-2), missing_cache_frames),
+                        ZERO_LEVEL_SPEC_DB_VAL,
+                        device=main_chunk.device,
+                        dtype=main_chunk.dtype,
+                    )
+                    cache_pre_encode = torch.cat((silence, cache_pre_encode), dim=-1)
+                elif missing_cache_frames > 0:
                     zeros_pads = torch.zeros(
                         (
                             main_chunk.size(0),
                             main_chunk.size(-2),
-                            pre_encode_cache_size - cache_pre_encode.size(-1),
+                            missing_cache_frames,
                         ),
                         device=main_chunk.device,
                         dtype=main_chunk.dtype,

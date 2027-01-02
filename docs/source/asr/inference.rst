@@ -427,6 +427,10 @@ See the `Streaming ASR Pipelines tutorial <https://github.com/NVIDIA-NeMo/Speech
 
 See :ref:`cache-aware streaming conformer` for model architecture details.
 
+The cache-aware pipelines move by whole encoder frames, so ``streaming.chunk_size_in_secs`` must be a multiple of
+the subsampling factor times the feature stride: 0.08 s for an 8x FastConformer at a 10 ms stride, so 0.56 s works
+and 0.55 s raises an error. Without it, the pipelines use the model's own chunk size.
+
 .. note::
 
    End-of-utterance models with ``<EOU>``/``<EOB>`` tokens (e.g. ``parakeet_realtime_eou_120m-v1``) and

@@ -92,6 +92,18 @@ class CacheAwareASRInferenceWrapper(ASRInferenceWrapper):
         """
         return self.asr_model.encoder.streaming_cfg.pre_encode_cache_size
 
+    def check_pre_encode_cache(self) -> None:
+        """
+        Check that streaming with the model's pre-encode cache reproduces a full pass.
+        The pipelines that use the cache prepend it to every chunk, the first one included, and drop its
+        pre-encoded frames, the layout that pad_and_drop_preencoded describes.
+        Raises:
+            ValueError: if the cache cannot reproduce a full pass.
+        """
+        encoder = self.asr_model.encoder
+        if hasattr(encoder, "check_pre_encode_cache"):
+            encoder.check_pre_encode_cache(pad_and_drop_preencoded=True)
+
     def get_subsampling_factor(self) -> int:
         """
         Returns the subsampling factor for the ASR encoder.

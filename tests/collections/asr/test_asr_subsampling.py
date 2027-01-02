@@ -19,6 +19,7 @@ from unittest import mock
 
 import pytest
 import torch
+from functorch.compile import aot_function, nop
 from omegaconf import ListConfig
 
 from nemo.collections.asr.models import ASRModel
@@ -766,8 +767,6 @@ class TestPackedChannelsLastConvSubsampling:
     @pytest.mark.unit
     def test_tiled_max_pool_gradient_under_aot_function(self):
         """Direct AOT tracing without Dynamo selects the counted backward form."""
-        from functorch.compile import aot_function, nop
-
         pool = torch.nn.MaxPool2d(kernel_size=(2, 3), stride=(2, 3))
         torch.manual_seed(0)
         x = torch.randint(0, 3, (2, 3, 9, 11)).double().requires_grad_()

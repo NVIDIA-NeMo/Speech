@@ -18,7 +18,9 @@
 import pytest
 import torch
 import torch._dynamo
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+from torch.utils.checkpoint import checkpoint
 
 from nemo.collections.asr.parts.packed_sequence import pack_encoder_output, packed_sequence_ids
 from nemo.collections.asr.parts.submodules import packed_attention as packed_attention_module
@@ -1311,6 +1313,138 @@ class TestPackedMemoryEfficientAttention:
         assert calls == [0.3] * 1000
         assert (first_draw.detach() - second_draw).abs().max() > 1e-3
         torch.testing.assert_close(draw_sum / 1000, without_dropout, atol=0.1, rtol=0)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("causal", [False, True], ids=["cross", "causal"])
+    @pytest.mark.parametrize("dropout_p", [0.0, 0.3])
+    @pytest.mark.parametrize("compute_log_sumexp", [False, True])
+    def test_custom_op_passes_opcheck(self, causal, dropout_p, compute_log_sumexp):
+        """The registered custom operator matches its fake-tensor metadata and autograd schema."""
+        q_ctx = PackedAttentionContext.from_lengths(torch.tensor([5, 13, 3], device="cuda"))
+        k_ctx = q_ctx if causal else PackedAttentionContext.from_lengths(torch.tensor([9, 4, 15], device="cuda"))
+        requires_grad = compute_log_sumexp
+        q = torch.randn(2, q_ctx.total_tokens, 16, device="cuda").transpose(0, 1).requires_grad_(requires_grad)
+        k = torch.randn(k_ctx.total_tokens, 2, 16, device="cuda", requires_grad=requires_grad)
+        v = torch.randn(k_ctx.total_tokens, 2, 16, device="cuda", requires_grad=requires_grad)
+        args = (
+            q,
+            k,
+            v,
+            q_ctx.cu_seqlens,
+            k_ctx.cu_seqlens,
+            q_ctx.max_seqlen,
+            k_ctx.max_seqlen,
+            dropout_p,
+            causal,
+            0.25,
+            compute_log_sumexp,
+        )
+        # eager aten._efficient_attention_forward returns CPU Philox state on some PyTorch versions and with dropout,
+        # while capture returns device state (declared on q.device in fake for reduce-overhead)
+        torch.library.opcheck(
+            torch.ops.nemo_asr.packed_efficient_attention_fwd,
+            args,
+            test_utils=("test_schema", "test_autograd_registration", "test_aot_dispatch_dynamic"),
+        )
+        real_out, real_lse, real_seed, real_offset = torch.ops.nemo_asr.packed_efficient_attention_fwd(*args)
+        with FakeTensorMode() as fake_mode:
+            fake_args = tuple(fake_mode.from_tensor(a) if isinstance(a, torch.Tensor) else a for a in args)
+            fake_out, fake_lse, fake_seed, fake_offset = torch.ops.nemo_asr.packed_efficient_attention_fwd(*fake_args)
+        for real, fake in ((real_out, fake_out), (real_lse, fake_lse)):
+            assert (real.shape, real.stride(), real.dtype, real.device) == (
+                fake.shape,
+                fake.stride(),
+                fake.dtype,
+                fake.device,
+            )
+        for real, fake in ((real_seed, fake_seed), (real_offset, fake_offset)):
+            assert (real.shape, real.dtype) == (fake.shape, fake.dtype)
+            assert fake.device == q.device
+            if dropout_p == 0.0:
+                assert real.device == q.device
+                assert int(real.item()) == 0
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("causal", [False, True], ids=["cross", "causal"])
+    def test_bounded_edge_cases_and_wide_head_dim(self, causal):
+        """Empty batches, all-zero lengths, max_seqlen above total_tokens and wide unaligned heads match reference."""
+        # Empty batch with bounded capacity: exact zero output and zero gradients
+        empty_ctx = PackedAttentionContext.from_lengths(
+            torch.empty(0, dtype=torch.int64, device="cuda"), total_capacity=4, max_seqlen=8
+        )
+        q_empty, k_empty, v_empty = (torch.randn(4, 2, 12, device="cuda", requires_grad=True) for _ in range(3))
+        out_empty = packed_cross_attention(q_empty, k_empty, v_empty, empty_ctx, empty_ctx, causal=causal)
+        assert torch.equal(out_empty, torch.zeros_like(q_empty))
+        assert all(not grad.any() for grad in torch.autograd.grad(out_empty.sum(), (q_empty, k_empty, v_empty)))
+
+        # All-zero lengths with bounded capacity and max_seqlen 0 or > total_capacity
+        for max_seqlen in (0, 20):
+            zero_ctx = PackedAttentionContext.from_lengths(
+                torch.tensor([0, 0], device="cuda"), total_capacity=6, max_seqlen=max_seqlen
+            )
+            qz, kz, vz = (torch.randn(6, 2, 12, device="cuda", requires_grad=True) for _ in range(3))
+            out_z = packed_cross_attention(qz, kz, vz, zero_ctx, zero_ctx, causal=causal)
+            assert torch.equal(out_z, torch.zeros_like(qz))
+            assert all(not grad.any() for grad in torch.autograd.grad(out_z.sum(), (qz, kz, vz)))
+
+        # max_seqlen above total_capacity and head_dim > 256 (outside FlashAttention) match float64 reference
+        torch.manual_seed(0)
+        q_ctx = PackedAttentionContext.from_lengths(
+            torch.tensor([5, 0, 3], device="cuda"), total_capacity=12, max_seqlen=40
+        )
+        k_ctx = (
+            q_ctx
+            if causal
+            else PackedAttentionContext.from_lengths(
+                torch.tensor([4, 2, 0], device="cuda"), total_capacity=10, max_seqlen=40
+            )
+        )
+        q = torch.randn(q_ctx.total_tokens, 2, 300, device="cuda", requires_grad=True)
+        k = torch.randn(k_ctx.total_tokens, 2, 300, device="cuda", requires_grad=True)
+        v = torch.randn(k_ctx.total_tokens, 2, 300, device="cuda", requires_grad=True)
+        out = packed_cross_attention(q, k, v, q_ctx, k_ctx, causal=causal)
+        ref = _efficient_reference(q, k, v, q_ctx, k_ctx, causal, 300**-0.5)
+        torch.testing.assert_close(out.double(), ref, atol=2e-5, rtol=2e-5)
+        upstream = torch.randn_like(ref)
+        grads = torch.autograd.grad((out.double() * upstream).sum(), (q, k, v))
+        ref_grads = torch.autograd.grad((ref * upstream).sum(), (q, k, v))
+        for grad, ref_grad in zip(grads, ref_grads):
+            torch.testing.assert_close(grad.double(), ref_grad.double(), atol=1e-4, rtol=0.05)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("causal", [False, True], ids=["cross", "causal"])
+    @pytest.mark.parametrize("dropout_p", [0.0, 0.3])
+    def test_non_reentrant_activation_checkpointing(self, causal, dropout_p):
+        """Memory-efficient packed attention runs under non-reentrant activation checkpointing."""
+        torch.manual_seed(0)
+        q_ctx = PackedAttentionContext.from_lengths(
+            torch.tensor([5, 0, 7], device="cuda"), total_capacity=16, max_seqlen=20
+        )
+        k_ctx = (
+            q_ctx
+            if causal
+            else PackedAttentionContext.from_lengths(
+                torch.tensor([6, 4, 0], device="cuda"), total_capacity=14, max_seqlen=20
+            )
+        )
+        q = torch.randn(q_ctx.total_tokens, 2, 12, device="cuda", requires_grad=True)
+        k = torch.randn(k_ctx.total_tokens, 2, 12, device="cuda", requires_grad=True)
+        v = torch.randn(k_ctx.total_tokens, 2, 12, device="cuda", requires_grad=True)
+        out = checkpoint(
+            lambda qi, ki, vi: packed_cross_attention(qi, ki, vi, q_ctx, k_ctx, causal=causal, dropout_p=dropout_p),
+            q,
+            k,
+            v,
+            use_reentrant=False,
+        )
+        grads = torch.autograd.grad(out.sum(), (q, k, v))
+        assert torch.isfinite(out).all() and all(torch.isfinite(grad).all() for grad in grads)
+        if dropout_p == 0.0:
+            ref = packed_cross_attention(q, k, v, q_ctx, k_ctx, causal=causal, dropout_p=0.0)
+            ref_grads = torch.autograd.grad(ref.sum(), (q, k, v))
+            torch.testing.assert_close(out, ref)
+            for grad, ref_grad in zip(grads, ref_grads):
+                torch.testing.assert_close(grad, ref_grad)
 
 
 @pytest.mark.unit

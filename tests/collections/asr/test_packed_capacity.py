@@ -29,6 +29,7 @@ from nemo.collections.asr.losses.ctc import CTCLoss
 from nemo.collections.asr.modules import ConformerEncoder, ConvASRDecoder, TransformerEncoder
 from nemo.collections.asr.modules import transformer_encoder_utils as transformer_encoder_utils_module
 from nemo.collections.asr.modules.audio_preprocessing import AudioToMelSpectrogramPreprocessor
+from nemo.collections.asr.modules.transformer.transformer_decoders import TransformerDecoder
 from nemo.collections.asr.parts.packed_sequence import (
     PackedCapacity,
     PackedEncoderActivations,
@@ -1008,19 +1009,19 @@ class TestPackedCapacityAttentionCuda:
         ]
         upstream = torch.randn(query_rows, 2, 16, generator=generator).to("cuda", dtype)
 
-        def run(slack):
+        def run(slack, *, max_seqlen=40, slack_fill=7.0):
             contexts = [
                 PackedAttentionContext.from_lengths(
                     lengths,
                     total_capacity=int(lengths.sum()) + slack if slack else None,
-                    max_seqlen=40 if slack else None,
+                    max_seqlen=(int(lengths.max()) if max_seqlen is None else max_seqlen) if slack else None,
                 )
                 for lengths in (query_lengths, key_lengths)
             ]
             if kind != "cross":
                 contexts[1] = contexts[0]
             # the slack rows hold values the result must not depend on
-            inputs = [torch.cat([t, t.new_full((slack,) + t.shape[1:], 7.0)]) for t in content]
+            inputs = [torch.cat([t, t.new_full((slack,) + t.shape[1:], slack_fill)]) for t in content]
             inputs = [t.requires_grad_() for t in inputs]
             torch.manual_seed(1)
             if kind == "self":
@@ -1031,7 +1032,11 @@ class TestPackedCapacityAttentionCuda:
             return out, gradients
 
         expected, expected_gradients = run(slack=0)
-        actual, gradients = run(slack=6)
+        # memory-efficient attention strides its Philox dropout counter by max_seqlen,
+        # so a loose bound draws another mask than dynamic;
+        # equal max_seqlen matches dynamic bitwise, and a loose bound is independent of the slack rows
+        same_mask = dtype != torch.float32 or dropout_p <= 0.0 or dropout_p >= 1.0
+        actual, gradients = run(slack=6, max_seqlen=40 if same_mask else None)
         assert actual.shape[0] == query_rows + 6
         assert torch.equal(actual[query_rows:], torch.zeros_like(actual[query_rows:]))
         torch.testing.assert_close(actual[:query_rows], expected, atol=1e-6, rtol=1e-6)
@@ -1039,6 +1044,215 @@ class TestPackedCapacityAttentionCuda:
             rows = expected_gradient.shape[0]
             assert torch.equal(gradient[rows:], torch.zeros_like(gradient[rows:]))
             torch.testing.assert_close(gradient[:rows], expected_gradient, atol=1e-6, rtol=1e-6)
+        if dtype == torch.float32 and dropout_p < 1.0:
+            loose_a, grads_a = run(slack=6, max_seqlen=40, slack_fill=float("nan"))
+            loose_b, grads_b = run(slack=6, max_seqlen=40, slack_fill=float("inf"))
+            assert torch.equal(loose_a[query_rows:], torch.zeros_like(loose_a[query_rows:]))
+            torch.testing.assert_close(loose_a, loose_b, atol=0.0, rtol=0.0)
+            for grad_a, grad_b, expected_gradient in zip(grads_a, grads_b, expected_gradients):
+                rows = expected_gradient.shape[0]
+                assert torch.equal(grad_a[rows:], torch.zeros_like(grad_a[rows:]))
+                torch.testing.assert_close(grad_a, grad_b, atol=0.0, rtol=0.0)
+
+    @pytest.mark.parametrize("head_dim", [12, 16])
+    @pytest.mark.parametrize("kind", ["self", "cross", "causal"])
+    def test_memory_efficient_attention_copies_nothing_to_the_cpu(self, kind, head_dim):
+        """Float32 packed attention and cross-attention run bounded batches without a synchronizing host copy."""
+        query_lengths = torch.tensor([5, 0, 13, 3, 0], device="cuda")
+        key_lengths = torch.tensor([9, 4, 0, 30, 0], device="cuda") if kind == "cross" else query_lengths
+        q_cap, k_cap = 32, (48 if kind == "cross" else 32)
+        q = torch.randn(q_cap, 2, head_dim, device="cuda", requires_grad=True)
+        k = torch.randn(k_cap, 2, head_dim, device="cuda", requires_grad=True)
+        v = torch.randn(k_cap, 2, head_dim, device="cuda", requires_grad=True)
+
+        def step():
+            q_ctx = PackedAttentionContext.from_lengths(query_lengths, total_capacity=q_cap, max_seqlen=40)
+            k_ctx = (
+                q_ctx
+                if kind != "cross"
+                else PackedAttentionContext.from_lengths(key_lengths, total_capacity=k_cap, max_seqlen=40)
+            )
+            if kind == "self":
+                out = packed_attention(q, k, v, q_ctx, dropout_p=0.3)
+            else:
+                out = packed_cross_attention(q, k, v, q_ctx, k_ctx, causal=kind == "causal", dropout_p=0.3)
+            return torch.autograd.grad(out.sum(), (q, k, v))
+
+        step()  # warm up allocator and kernel caches before arming sync detection
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            grads = step()
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+        assert all(torch.isfinite(grad).all() for grad in grads)
+
+    @pytest.mark.parametrize("traced", [False, True])
+    @pytest.mark.parametrize("kind", ["cross", "causal"])
+    def test_memory_efficient_attention_is_captured(self, kind, traced):
+        """Float32 packed cross-attention is captured in a CUDA graph, eager and traced with Inductor."""
+        torch.manual_seed(0)
+        causal = kind == "causal"
+        q_cap, k_cap, head_dim = 40, (40 if causal else 56), 12
+        q = torch.randn(q_cap, 2, head_dim, device="cuda", requires_grad=True)
+        k = torch.randn(k_cap, 2, head_dim, device="cuda", requires_grad=True)
+        v = torch.randn(k_cap, 2, head_dim, device="cuda", requires_grad=True)
+        q_lengths = torch.tensor([5, 0, 13, 3, 4, 0], device="cuda")
+        k_lengths = q_lengths.clone() if causal else torch.tensor([9, 4, 0, 30, 1, 0], device="cuda")
+
+        def step(q_in, k_in, v_in, ql, kl):
+            q_ctx = PackedAttentionContext.from_lengths(ql, total_capacity=q_cap, max_seqlen=40)
+            k_ctx = q_ctx if causal else PackedAttentionContext.from_lengths(kl, total_capacity=k_cap, max_seqlen=40)
+            out = packed_cross_attention(q_in, k_in, v_in, q_ctx, k_ctx, causal=causal)
+            loss = (out**2).sum()
+            grads = torch.autograd.grad(loss, (q_in, k_in, v_in))
+            return tuple(tensor.detach() for tensor in (out, *grads))
+
+        compiled_graphs = []
+
+        def inductor(graph_module, example_inputs):
+            compiled_graphs.append(graph_module)
+            return compile_fx_inner(graph_module, example_inputs)
+
+        run = step
+        if traced:
+            with inductor_config.patch(_fast_inductor_options()):
+                run = aot_function(step, fw_compiler=inductor, decompositions=select_decomp_table())
+                run(q, k, v, q_lengths, k_lengths)
+        else:
+            run(q, k, v, q_lengths, k_lengths)
+        assert len(compiled_graphs) == int(traced)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = run(q, k, v, q_lengths, k_lengths)
+        with torch.no_grad():
+            q.copy_(torch.randn_like(q))
+            k.copy_(torch.randn_like(k))
+            v.copy_(torch.randn_like(v))
+            q_lengths.copy_(torch.tensor([0, 10, 2, 0, 15, 7], device="cuda"))
+            if causal:
+                k_lengths.copy_(q_lengths)
+            else:
+                k_lengths.copy_(torch.tensor([3, 0, 15, 8, 12, 0], device="cuda"))
+        graph.replay()
+        assert len(compiled_graphs) == int(traced)
+        replayed = [tensor.clone() for tensor in captured]
+        expected = step(q, k, v, q_lengths, k_lengths)
+        for actual, wanted in zip(replayed, expected):
+            torch.testing.assert_close(actual, wanted, atol=1e-5, rtol=1e-5)
+
+    def test_memory_efficient_attention_dropout_replay_draws_fresh_masks(self):
+        """Replaying a captured float32 dropout step draws fresh masks on every replay."""
+        torch.manual_seed(0)
+        q_cap = 32
+        q = torch.randn(q_cap, 2, 16, device="cuda", requires_grad=True)
+        k = torch.randn(q_cap, 2, 16, device="cuda", requires_grad=True)
+        v = torch.randn(q_cap, 2, 16, device="cuda", requires_grad=True)
+        lengths = torch.tensor([6, 0, 12, 4], device="cuda")
+
+        def step(q_in, k_in, v_in, seq_lengths):
+            ctx = PackedAttentionContext.from_lengths(seq_lengths, total_capacity=q_cap, max_seqlen=20)
+            out = packed_cross_attention(q_in, k_in, v_in, ctx, ctx, causal=True, dropout_p=0.3)
+            grads = torch.autograd.grad((out**2).sum(), (q_in, k_in, v_in))
+            return tuple(tensor.detach() for tensor in (out, *grads))
+
+        with inductor_config.patch(_fast_inductor_options()):
+            run = aot_function(step, fw_compiler=compile_fx_inner, decompositions=select_decomp_table())
+            run(q, k, v, lengths)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = run(q, k, v, lengths)
+        graph.replay()
+        first = [tensor.clone() for tensor in captured]
+        graph.replay()
+        second = [tensor.clone() for tensor in captured]
+        assert all(torch.isfinite(tensor).all() for tensor in (*first, *second))
+        assert (first[0] - second[0]).abs().max() > 1e-3
+
+        def forward(q_in, k_in, v_in, seq_lengths):
+            ctx = PackedAttentionContext.from_lengths(seq_lengths, total_capacity=q_cap, max_seqlen=20)
+            return packed_cross_attention(q_in, k_in, v_in, ctx, ctx, causal=True, dropout_p=0.3)
+
+        compiled = torch.compile(forward, fullgraph=True, mode="reduce-overhead")
+        out_a = compiled(q, k, v, lengths)
+        grads_a = tuple(g.clone() for g in torch.autograd.grad((out_a**2).sum(), (q, k, v)))
+        out_a = out_a.detach().clone()
+        out_b = compiled(q, k, v, lengths)
+        grads_b = torch.autograd.grad((out_b**2).sum(), (q, k, v))
+        assert all(torch.isfinite(tensor).all() for tensor in (out_a, out_b, *grads_a, *grads_b))
+        assert (out_a - out_b.detach()).abs().max() > 1e-3
+
+    def test_float32_decoder_packed_is_captured(self):
+        """TransformerDecoder.forward_packed in float32 traces with Inductor and replays in a CUDA graph."""
+        torch.manual_seed(0)
+        decoder = (
+            TransformerDecoder(
+                num_layers=2,
+                hidden_size=64,
+                inner_size=128,
+                num_attention_heads=4,
+                attn_score_dropout=0.0,
+                attn_layer_dropout=0.0,
+                ffn_dropout=0.0,
+            )
+            .to("cuda")
+            .train()
+        )
+
+        class _PackedDecoder(torch.nn.Module):
+            def __init__(self, module):
+                super().__init__()
+                self.module = module
+
+            def forward(self, dec_in, dec_ctx, enc_in, enc_ctx):
+                return self.module.forward_packed(dec_in, dec_ctx, enc_in, enc_ctx)
+
+        wrapped = _PackedDecoder(decoder)
+        named_parameters = dict(wrapped.named_parameters())
+        param_names = list(named_parameters)
+        q_cap, k_cap = 32, 48
+        dec_in = torch.randn(q_cap, 64, device="cuda", requires_grad=True)
+        enc_in = torch.randn(k_cap, 64, device="cuda", requires_grad=True)
+        loss_weights = torch.randn(q_cap, 64, device="cuda")
+        q_lengths = torch.tensor([5, 0, 11, 4, 0], device="cuda")
+        k_lengths = torch.tensor([8, 4, 0, 18, 0], device="cuda")
+        tensors = [*named_parameters.values(), dec_in, enc_in, loss_weights, q_lengths, k_lengths]
+
+        def step(inputs):
+            state = dict(zip(param_names, inputs))
+            dec_x, enc_x, weights, ql, kl = inputs[len(param_names) :]
+            q_ctx = PackedAttentionContext.from_lengths(ql, total_capacity=q_cap, max_seqlen=24)
+            k_ctx = PackedAttentionContext.from_lengths(kl, total_capacity=k_cap, max_seqlen=32)
+            out = torch.func.functional_call(wrapped, state, (dec_x, q_ctx, enc_x, k_ctx))
+            loss = (torch.where(q_ctx.valid_rows().unsqueeze(1), out, 0.0) * weights).sum()
+            grads = torch.autograd.grad(loss, (*inputs[: len(param_names)], dec_x, enc_x))
+            return tuple(tensor.detach() for tensor in (out, *grads))
+
+        compiled_graphs = []
+
+        def inductor(graph_module, example_inputs):
+            compiled_graphs.append(graph_module)
+            return compile_fx_inner(graph_module, example_inputs)
+
+        with inductor_config.patch(_fast_inductor_options()):
+            run = aot_function(step, fw_compiler=inductor, decompositions=select_decomp_table())
+            run(tensors)
+        assert len(compiled_graphs) == 1
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = run(tensors)
+        with torch.no_grad():
+            dec_in.copy_(torch.randn_like(dec_in))
+            enc_in.copy_(torch.randn_like(enc_in))
+            q_lengths.copy_(torch.tensor([0, 9, 6, 7, 3], device="cuda"))
+            k_lengths.copy_(torch.tensor([4, 14, 0, 12, 6], device="cuda"))
+        graph.replay()
+        assert len(compiled_graphs) == 1
+        replayed = [tensor.clone() for tensor in captured]
+        expected = step(tensors)
+        # verify non-trivial gradients on both decoder and encoder inputs
+        assert expected[-2].abs().max() > 1e-1 and expected[-1].abs().max() > 1e-1
+        for actual, wanted in zip(replayed, expected):
+            torch.testing.assert_close(actual, wanted, atol=1e-4, rtol=1e-4)
 
 
 @pytest.mark.gpu

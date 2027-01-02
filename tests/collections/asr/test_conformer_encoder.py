@@ -22,6 +22,7 @@ import numpy as np
 import pytest
 import torch
 from omegaconf import DictConfig, OmegaConf
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 from nemo.collections.asr.models import EncDecCTCModel
 from nemo.collections.asr.modules import conformer_encoder as conformer_encoder_module
@@ -47,6 +48,7 @@ from nemo.collections.asr.parts.submodules.multi_head_attention import (
     RelPositionMultiHeadAttention,
     RelPositionMultiHeadAttentionLongformer,
 )
+from nemo.collections.asr.parts.submodules.packed_attention import PackedAttentionContext
 from nemo.collections.asr.parts.submodules.subsampling import ConvSubsampling
 from nemo.collections.asr.parts.utils.streaming_utils import CacheAwareStreamingAudioBuffer
 from nemo.core.utils.optional_libs import TRITON_AVAILABLE
@@ -1284,6 +1286,43 @@ class TestPackedConformerEncoderAttentionContext:
         encoder = _packed_encoder(att_context_style="chunked_limited", att_context_size=[[6, 2], [6, -2]]).double()
         assert not encoder.train().supports_sequence_packed_output
         assert encoder.eval().supports_sequence_packed_output
+
+    @pytest.mark.unit
+    def test_packed_key_window_max_reach_and_fake_tensor_table_len(self):
+        cases = [
+            (dict(self_attention_model="rel_pos_local_attn", att_context_size=[24, 24]), None, 24, 128),
+            (dict(att_context_style="regular", att_context_size=[40, 13]), None, 40, 128),
+            (dict(att_context_style="regular", att_context_size=[-1, 13]), None, None, 512),
+            (dict(att_context_style="regular", att_context_size=[-1, -1]), None, None, 512),
+            (dict(att_context_style="chunked_limited", att_context_size=[64, 15]), None, 79, 128),
+            (dict(att_context_style="chunked_limited", att_context_size=[-1, 15]), None, 160015, 512),
+            (dict(att_context_style="chunked_limited", att_context_size=[64, 15]), [64, -1], None, 512),
+            (dict(att_context_style="chunked_limited_with_rc"), [30, 8, 4], 37, 128),
+            (dict(att_context_style="chunked_limited_with_rc"), [-1, -1, -1], None, 512),
+        ]
+        max_seqlen = 300
+        for overrides, default, expected_reach, expected_table in cases:
+            encoder = _packed_encoder(**overrides).eval()
+            if default is not None:
+                encoder.set_default_att_context_size(default)
+            att_context_size = encoder._current_att_context_size()
+            assert encoder._packed_key_window_max_reach(att_context_size) == expected_reach
+            with FakeTensorMode():
+                data = torch.zeros(max_seqlen, 16)
+                lens = torch.tensor([max_seqlen])
+                cu = torch.tensor([0, max_seqlen], dtype=torch.int32)
+                packed = PackedEncoderActivations.from_validated(data, lens, cu, max_seqlen=max_seqlen, bounded=True)
+                window = encoder._packed_key_window(att_context_size, packed.max_seqlen, device=packed.data.device)
+                if window is not None:
+                    for bound in window:
+                        if bound is not None:
+                            assert bound.device == packed.data.device
+                ctx = PackedAttentionContext(
+                    packed,
+                    key_window=window,
+                    key_window_max_reach=expected_reach,
+                )
+                assert ctx.rel_pos_table_len == expected_table
 
 
 @pytest.mark.gpu

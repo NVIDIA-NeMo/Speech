@@ -22,7 +22,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch._dynamo
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
+from torch.nn.attention.flex_attention import flex_attention
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from nemo.collections.asr.modules import transformer_encoder_utils as transformer_encoder_utils_module
@@ -1494,13 +1496,13 @@ def test_sequence_packed_direct_aot_function_with_flex_attention(mode):
         for k, v in list(m.__dict__.items())
         if isinstance(v, torch.Tensor) and k not in m._parameters and k not in m._buffers
     ]
-    n_p, n_b = len(saved_p), len(saved_b)
+    n_p, n_b, n_e = len(saved_p), len(saved_b), len(extra)
 
     def fwd(*args):
-        x_in, cu_in, lens_in = args[:3]
-        p_in = args[3 : 3 + n_p]
-        b_in = args[3 + n_p : 3 + n_p + n_b]
-        e_in = args[3 + n_p + n_b :]
+        p_in = args[:n_p]
+        b_in = args[n_p : n_p + n_b]
+        e_in = args[n_p + n_b : n_p + n_b + n_e]
+        x_in, cu_in, lens_in = args[n_p + n_b + n_e :]
         try:
             for (m, k, _), t in zip(saved_p, p_in):
                 m._parameters[k] = t
@@ -1524,7 +1526,7 @@ def test_sequence_packed_direct_aot_function_with_flex_attention(mode):
             joint_graph_passes(gm)
         return min_cut_rematerialization_partition(gm, joint_inputs, **kwargs)
 
-    all_in = (x, cu_seqlens, lengths) + tuple(v for _, _, v in saved_p + saved_b + extra)
+    all_in = tuple(v for _, _, v in saved_p + saved_b + extra) + (x, cu_seqlens, lengths)
     with inductor_config.patch(comprehensive_padding=False, shape_padding=False):
         compiled = aot_function(
             fwd,
@@ -1543,14 +1545,9 @@ def test_sequence_packed_direct_aot_function_with_flex_attention(mode):
 @pytest.mark.unit
 def test_get_flex_attention_and_streaming_context_under_fake_tensor_mode():
     """_get_flex_attention and StreamingTransformerEncoder._packed_attention_context work with FakeTensors."""
-    from torch._subclasses.fake_tensor import FakeTensorMode
-    from torch.nn.attention.flex_attention import flex_attention
-
-    from nemo.collections.asr.modules.transformer_encoder_utils import _get_flex_attention
-
     with FakeTensorMode():
         fake_cuda = torch.empty((1, 2, 16, 16), device="cuda", dtype=torch.bfloat16)
-        assert _get_flex_attention(fake_cuda) is flex_attention
+        assert transformer_encoder_utils_module._get_flex_attention(fake_cuda) is flex_attention
 
     for style, ctx_size, max_seqlen, expected_table in [
         ("chunked_limited", [64, 15], 300, 128),

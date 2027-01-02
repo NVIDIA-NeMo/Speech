@@ -20,13 +20,16 @@ import torch
 from omegaconf import DictConfig, ListConfig, OmegaConf, open_dict
 
 from nemo.collections.asr.models import ASRModel, EncDecCTCModel, EncDecMultiTaskModel, EncDecRNNTModel
+from nemo.collections.asr.modules.transformer.transformer_encoders import TransformerEncoderBlock
 from nemo.collections.asr.parts.submodules.adapters import (
+    attention_adapter_mixin,
     multi_head_attention_adapter_module,
     transformer_multi_head_attention_adapter_module,
 )
 from nemo.collections.asr.parts.utils import adapter_utils
 from nemo.collections.common.parts import adapter_modules
 from nemo.core.classes.common import UnsafeTargetError
+from nemo.core.classes.mixins import adapter_mixin_strategies
 from nemo.core.classes.mixins.access_mixins import AccessMixin
 from nemo.core.classes.mixins.adapter_mixins import AdapterModuleMixin, get_registered_adapter
 from nemo.core.utils import numba_utils
@@ -769,8 +772,6 @@ class TestASRAdapterMixin:
     @pytest.mark.unit
     @pytest.mark.parametrize('atype', ['linear', 'relmha'])
     def test_attention_adapter_compatible_types_do_not_warn(self, conformer_ctc_adapter, monkeypatch, atype):
-        from nemo.collections.asr.parts.submodules.adapters import attention_adapter_mixin
-
         warnings = []
         monkeypatch.setattr(
             attention_adapter_mixin.logging, 'warning', lambda msg, *args, **kwargs: warnings.append(msg)
@@ -786,10 +787,6 @@ class TestASRAdapterMixin:
 
     @pytest.mark.unit
     def test_attention_adapter_transformer_mha_skips_post_silently_and_warns_on_incompatible(self, monkeypatch):
-        from nemo.collections.asr.modules.transformer.transformer_encoders import TransformerEncoderBlock
-        from nemo.collections.asr.parts.submodules.adapters import attention_adapter_mixin
-        from nemo.core.classes.mixins import adapter_mixin_strategies
-
         warnings = []
         monkeypatch.setattr(
             attention_adapter_mixin.logging, 'warning', lambda msg, *args, **kwargs: warnings.append(msg)

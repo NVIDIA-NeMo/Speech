@@ -69,10 +69,10 @@ import triton.language as tl
 from torch import Tensor
 from triton.runtime.errors import OutOfResources
 
-__all__ = ["PACKED_REL_POS_ATTENTION_DTYPES", "attention_spans", "packed_rel_pos_attention"]
+__all__ = ["PACKED_ATTENTION_KERNEL_DTYPES", "attention_spans", "packed_attention_kernel"]
 
 # the dtypes the kernels read and write; the softmax and the accumulations run in float32 either way
-PACKED_REL_POS_ATTENTION_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
+PACKED_ATTENTION_KERNEL_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
 # Tiles (BLOCK_M, BLOCK_N, warps, pipeline stages);
 # the first entry of each ladder is the configuration tuned on a GB300, the later ones need less shared memory.
@@ -89,7 +89,7 @@ DROPOUT_HEAD_SEED_STRIDE = tl.constexpr(1000003)
 
 
 def attention_spans(key_start: Tensor, key_end: Tensor) -> Tensor:
-    """Return the attention mask for ``packed_rel_pos_attention`` as ranges of rows.
+    """Return the attention mask for ``packed_attention_kernel`` as ranges of rows.
 
     The input gives the range of keys for each query.
     The backward pass also needs the range of queries for each key. This function calculates it.
@@ -110,7 +110,7 @@ def attention_spans(key_start: Tensor, key_end: Tensor) -> Tensor:
     return torch.stack((key_start, key_end, query_start, query_end)).to(torch.int32)
 
 
-def packed_rel_pos_attention(
+def packed_attention_kernel(
     q: Tensor,
     k: Tensor,
     v: Tensor,
@@ -165,8 +165,8 @@ def packed_rel_pos_attention(
     if q.ndim != 3:
         raise ValueError(f"q must have shape (T_total, H, D), got {tuple(q.shape)}.")
     if not q.is_cuda:
-        raise RuntimeError("The packed relative-position attention kernel requires CUDA tensors.")
-    if q.dtype not in PACKED_REL_POS_ATTENTION_DTYPES:
+        raise RuntimeError("The packed attention kernel requires CUDA tensors.")
+    if q.dtype not in PACKED_ATTENTION_KERNEL_DTYPES:
         raise TypeError(f"q must be float32, bfloat16 or float16, got {q.dtype}.")
     if (pos_query is None) != (pos_emb is None):
         raise ValueError("pos_query and pos_emb come together: give both or neither.")
@@ -226,7 +226,7 @@ def packed_rel_pos_attention(
         dropout_seed = torch.randint(0, 2**31 - 1, (1,), dtype=torch.int32, device=q.device)
     else:
         dropout_seed = torch.zeros((1,), dtype=torch.int32, device=q.device)
-    out, _ = torch.ops.nemo_asr.packed_rel_pos_attention_fwd(
+    out, _ = torch.ops.nemo_asr.packed_attention_fwd(
         q.contiguous(),
         k.contiguous(),
         v.contiguous(),
@@ -244,7 +244,7 @@ def packed_rel_pos_attention(
     return out
 
 
-@torch.library.custom_op("nemo_asr::packed_rel_pos_attention_fwd", mutates_args=(), device_types="cuda")
+@torch.library.custom_op("nemo_asr::packed_attention_fwd", mutates_args=(), device_types="cuda")
 def _attention_fwd(
     q: Tensor,
     k: Tensor,
@@ -318,7 +318,7 @@ def _attention_fwd_fake(
     return q.new_empty(tuple(q.shape)), q.new_empty(tuple(q.shape[:2]), dtype=torch.float32)
 
 
-@torch.library.custom_op("nemo_asr::packed_rel_pos_attention_bwd", mutates_args=(), device_types="cuda")
+@torch.library.custom_op("nemo_asr::packed_attention_bwd", mutates_args=(), device_types="cuda")
 def _attention_bwd(
     q: Tensor,
     k: Tensor,
@@ -426,7 +426,7 @@ def _setup_context(ctx, inputs, output):
 def _autograd_backward(ctx, d_out, d_lse):
     del d_lse  # the log-sum-exp is an internal output of the forward
     q, k, v, pos_query, pos_emb, seq_starts, seq_lens, spans, lse, dropout_seed = ctx.saved_tensors
-    dq, dk, dv, d_pos_query, d_pos_emb = torch.ops.nemo_asr.packed_rel_pos_attention_bwd(
+    dq, dk, dv, d_pos_query, d_pos_emb = torch.ops.nemo_asr.packed_attention_bwd(
         q,
         k,
         v,
@@ -446,9 +446,7 @@ def _autograd_backward(ctx, d_out, d_lse):
     return dq, dk, dv, d_pos_query, d_pos_emb, None, None, None, None, None, None, None, None
 
 
-torch.library.register_autograd(
-    "nemo_asr::packed_rel_pos_attention_fwd", _autograd_backward, setup_context=_setup_context
-)
+torch.library.register_autograd("nemo_asr::packed_attention_fwd", _autograd_backward, setup_context=_setup_context)
 
 
 def _padded_rows(pos_emb: Tensor) -> Tensor:
@@ -499,7 +497,7 @@ def _check_lengths(seq_lens: Tensor, max_seqlen: int) -> None:
 
 
 _NO_DEVICE_READ = (
-    "packed_rel_pos_attention(check_lengths=True) reads the lengths from the device, which is impossible {where}: "
+    "packed_attention_kernel(check_lengths=True) reads the lengths from the device, which is impossible {where}: "
     "validate the lengths against max_seqlen outside the compiled or captured region and pass check_lengths=False."
 )
 

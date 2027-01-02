@@ -1525,7 +1525,7 @@ class TestPackedConformerEncoderCuda:
         def no_kernel(*args, **kwargs):
             raise AssertionError("the Triton kernel must not run")
 
-        monkeypatch.setattr(packed_attention_module, "packed_rel_pos_attention", no_kernel, raising=False)
+        monkeypatch.setattr(packed_attention_module, "packed_attention_kernel", no_kernel, raising=False)
         torch.manual_seed(5)
         encoder = _packed_encoder(self_attention_model="rel_pos", dropout_att=0.1, d_model=32, n_heads=2)
         encoder = encoder.cuda().double().train()

@@ -34,7 +34,7 @@ from nemo.collections.asr.parts.packed_sequence import (
 from nemo.core.utils.optional_libs import TRITON_AVAILABLE
 
 if TRITON_AVAILABLE:
-    from nemo.collections.asr.parts.triton.rel_pos_attention import attention_spans, packed_rel_pos_attention
+    from nemo.collections.asr.parts.triton.packed_attention import attention_spans, packed_attention_kernel
 
 __all__ = [
     "ChunkedKeyWindow",
@@ -367,7 +367,7 @@ def packed_attention(
         if reason is not None:
             raise NotImplementedError(reason)
         # the context guarantees max_seqlen, so the kernel does not have to read the lengths back from the GPU
-        return packed_rel_pos_attention(
+        return packed_attention_kernel(
             q,
             k,
             v,

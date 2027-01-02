@@ -38,8 +38,8 @@ if TRITON_AVAILABLE:
     import triton
     import triton.language as tl
 
-    from nemo.collections.asr.parts.triton import rel_pos_attention as kernel_module
-    from nemo.collections.asr.parts.triton.rel_pos_attention import _keep as _kernel_keep
+    from nemo.collections.asr.parts.triton import packed_attention as kernel_module
+    from nemo.collections.asr.parts.triton.packed_attention import _keep as _kernel_keep
 
     @triton.jit
     def _keep_mask_kernel(
@@ -312,7 +312,7 @@ class TestPackedAttentionKeyWindow:
         context = PackedAttentionContext.from_lengths(torch.tensor(lengths, device="cuda"))
         seed = torch.tensor([17], dtype=torch.int32, device="cuda")
         inputs = [torch.randn(60, 2, 32, device="cuda", requires_grad=True) for _ in range(3)]
-        out = kernel_module.packed_rel_pos_attention(
+        out = kernel_module.packed_attention_kernel(
             *inputs,
             None,
             None,
@@ -1150,7 +1150,7 @@ def _relative_norm_error(actual, reference):
 
 @pytest.mark.gpu
 @requires_kernel
-class TestPackedRelPosAttentionKernel:
+class TestPackedAttentionKernel:
     """The Triton kernel against the dense per-utterance reference in float64, on the kernel's own layout."""
 
     @staticmethod
@@ -1161,7 +1161,7 @@ class TestPackedRelPosAttentionKernel:
         if window is not None:
             options, reach = _window_options(window, lens.tolist())
             pos_emb = _rows_in_reach(pos_emb, reach)
-        out = kernel_module.packed_rel_pos_attention(
+        out = kernel_module.packed_attention_kernel(
             q,
             k,
             v,
@@ -1272,7 +1272,7 @@ class TestPackedRelPosAttentionKernel:
                 masks.append(torch.arange(length) >= torch.tensor(ends)[:, None])
             first += length
         spans = kernel_module.attention_spans(torch.tensor(start, device="cuda"), torch.tensor(end, device="cuda"))
-        out = kernel_module.packed_rel_pos_attention(
+        out = kernel_module.packed_attention_kernel(
             *inputs, context.seq_starts, context.seq_lens, context.max_seqlen, spans=spans, scale=scale
         )
         d_out = torch.randn_like(out)
@@ -1335,7 +1335,7 @@ class TestPackedRelPosAttentionKernel:
         pos_emb = _rows_in_reach(inputs[4], reach)
 
         def run():
-            out = kernel_module.packed_rel_pos_attention(
+            out = kernel_module.packed_attention_kernel(
                 *inputs[:4], pos_emb, context.seq_starts, context.seq_lens, length, **options
             )
             # the gradient of the position table is a sum over all queries, so it is always NaN here
@@ -1358,7 +1358,7 @@ class TestPackedRelPosAttentionKernel:
         inputs = (*inputs[:4], _rows_in_reach(inputs[4], reach).detach().requires_grad_())
 
         def attend(*leaves):
-            return kernel_module.packed_rel_pos_attention(
+            return kernel_module.packed_attention_kernel(
                 *leaves,
                 context.seq_starts,
                 context.seq_lens,
@@ -1383,10 +1383,10 @@ class TestPackedRelPosAttentionKernel:
         metadata = (context.seq_starts, context.seq_lens, context.max_seqlen)
         with pytest.raises(ValueError, match="spans must be"):
             spans = _window_options((4, 1, 0), [39])[0]["spans"]
-            kernel_module.packed_rel_pos_attention(q, k, v, pos_query, pos_emb, *metadata, spans=spans)
+            kernel_module.packed_attention_kernel(q, k, v, pos_query, pos_emb, *metadata, spans=spans)
         for lookback in (-1, len(pos_emb)):
             with pytest.raises(ValueError, match="pos_emb must have shape"):
-                kernel_module.packed_rel_pos_attention(q, k, v, pos_query, pos_emb, *metadata, lookback=lookback)
+                kernel_module.packed_attention_kernel(q, k, v, pos_query, pos_emb, *metadata, lookback=lookback)
 
     @pytest.mark.unit
     @pytest.mark.parametrize("dtype, tolerance", [(torch.bfloat16, 3e-2), (torch.float16, 1e-2)])
@@ -1417,7 +1417,7 @@ class TestPackedRelPosAttentionKernel:
 
         def run_forward():
             with torch.no_grad():
-                return kernel_module.packed_rel_pos_attention(
+                return kernel_module.packed_attention_kernel(
                     q, k, v, pos_query, pos_emb, starts, lens, max_seqlen, scale=scale
                 )
 
@@ -1445,7 +1445,7 @@ class TestPackedRelPosAttentionKernel:
         leaves = [torch.randn(0, heads, head_dim, device="cuda", requires_grad=True) for _ in range(4)]
         pos_emb = torch.randn(1, heads, head_dim, device="cuda", requires_grad=True)
         starts = torch.zeros(2, dtype=torch.int32, device="cuda")
-        out = kernel_module.packed_rel_pos_attention(*leaves, pos_emb, starts, starts, 0)
+        out = kernel_module.packed_attention_kernel(*leaves, pos_emb, starts, starts, 0)
         assert out.shape == (0, heads, head_dim)
         grads = torch.autograd.grad(out.sum(), (*leaves, pos_emb))
         assert all(grad.shape == leaf.shape and not grad.any() for grad, leaf in zip(grads, (*leaves, pos_emb)))
@@ -1458,7 +1458,7 @@ class TestPackedRelPosAttentionKernel:
         pos_emb = torch.full((1, heads, head_dim), float("nan"), device="cuda", requires_grad=True)
         starts = torch.tensor([0, 2], device="cuda", dtype=torch.int32)
         lens = torch.zeros(2, device="cuda", dtype=torch.int32)
-        out = kernel_module.packed_rel_pos_attention(*leaves, pos_emb, starts, lens, 0)
+        out = kernel_module.packed_attention_kernel(*leaves, pos_emb, starts, lens, 0)
         assert torch.equal(out, torch.zeros_like(out))
         grads = torch.autograd.grad(out.sum(), (*leaves, pos_emb))
         assert all(torch.equal(grad, torch.zeros_like(leaf)) for grad, leaf in zip(grads, (*leaves, pos_emb)))
@@ -1469,7 +1469,7 @@ class TestPackedRelPosAttentionKernel:
         context = PackedAttentionContext.from_lengths(torch.tensor([20, 5], device="cuda"))
         q, k, v, pos_query, pos_emb = _rel_pos_inputs(context, heads=2, head_dim=32)
         starts, lens, max_seqlen = context.seq_starts, context.seq_lens, context.max_seqlen
-        out = kernel_module.packed_rel_pos_attention(
+        out = kernel_module.packed_attention_kernel(
             q, k, v, pos_query, pos_emb, starts, lens, max_seqlen, dropout_p=1.0
         )
         assert torch.equal(out, torch.zeros_like(q))
@@ -1486,7 +1486,7 @@ class TestPackedRelPosAttentionKernel:
         v = torch.ones_like(q)
         starts = torch.zeros(1, device="cuda", dtype=torch.int32)
         lens = torch.full((1,), 65, device="cuda", dtype=torch.int32)
-        attend = kernel_module.packed_rel_pos_attention
+        attend = kernel_module.packed_attention_kernel
         with pytest.raises(ValueError, match="longest utterance of 65 rows"):
             attend(q, k, v, pos_query, pos_query[:1], starts, lens, 1)
         # the correct bound attends every row: uniform weights over the ones of v
@@ -1520,7 +1520,7 @@ class TestPackedRelPosAttentionKernel:
             assert torch.cuda.current_device() == 0 and torch.cuda.current_stream(device) == stream
             with torch.no_grad():
                 q.add_(0.5)
-            out = kernel_module.packed_rel_pos_attention(q, k, v, pos_query, pos_emb, starts_t, lens_t, max_seqlen)
+            out = kernel_module.packed_attention_kernel(q, k, v, pos_query, pos_emb, starts_t, lens_t, max_seqlen)
             d_out = torch.randn(out.shape, device=device)
             grads = torch.autograd.grad(out, (q, k, v, pos_query, pos_emb), d_out)
         stream.synchronize()
@@ -1600,7 +1600,7 @@ class TestPackedRelPosAttentionKernel:
         starts = torch.tensor([0], device="cuda", dtype=torch.int32)
         lens = torch.tensor([2], device="cuda", dtype=torch.int32)
         for scale in (None, 0.5):
-            out = kernel_module.packed_rel_pos_attention(q, k, v, pos_query, pos_emb, starts, lens, 2, scale=scale)
+            out = kernel_module.packed_attention_kernel(q, k, v, pos_query, pos_emb, starts, lens, 2, scale=scale)
             d_out = torch.zeros_like(out)
             d_out[:, 0, 0] = 60000.0
             grads = torch.autograd.grad(out, (q, k, v, pos_query, pos_emb), d_out)
@@ -1652,7 +1652,7 @@ class TestPackedRelPosAttentionKernel:
         args = (q, k, v, pos_query, pos_emb, context.seq_starts, context.seq_lens, context.max_seqlen)
 
         def attend(seed):
-            return kernel_module.packed_rel_pos_attention(*args, dropout_p=0.5, dropout_seed=seed).detach()
+            return kernel_module.packed_attention_kernel(*args, dropout_p=0.5, dropout_seed=seed).detach()
 
         seed_a = torch.tensor([7], dtype=torch.int32, device="cuda")
         torch.testing.assert_close(attend(seed_a), attend(seed_a), atol=0.0, rtol=0.0)
@@ -1664,7 +1664,7 @@ class TestPackedRelPosAttentionKernel:
         assert not torch.equal(first, second)
         torch.manual_seed(11)
         torch.testing.assert_close(attend(None), first, atol=0.0, rtol=0.0)
-        without_dropout = kernel_module.packed_rel_pos_attention(*args).detach()
+        without_dropout = kernel_module.packed_attention_kernel(*args).detach()
         assert not torch.equal(first, without_dropout)
 
     @pytest.mark.unit
@@ -1686,7 +1686,7 @@ class TestPackedRelPosAttentionKernel:
         leaves = tuple(static.values())
 
         def step():
-            out = kernel_module.packed_rel_pos_attention(
+            out = kernel_module.packed_attention_kernel(
                 *leaves,
                 starts,
                 lens,
@@ -1732,12 +1732,12 @@ class TestPackedRelPosAttentionKernel:
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             for _ in range(2):
-                kernel_module.packed_rel_pos_attention(*args, dropout_p=0.5)
+                kernel_module.packed_attention_kernel(*args, dropout_p=0.5)
         torch.cuda.current_stream().wait_stream(stream)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             # the capture cannot read the lengths: the context's bound holds by construction
-            out = kernel_module.packed_rel_pos_attention(*args, dropout_p=0.5, check_lengths=False)
+            out = kernel_module.packed_attention_kernel(*args, dropout_p=0.5, check_lengths=False)
         graph.replay()
         first = out.clone()
         graph.replay()
@@ -1792,7 +1792,7 @@ class TestPackedRelPosAttentionKernel:
             table = pos_emb.detach().clone().requires_grad_()
             starts_t = torch.tensor([s - begin for s in starts[first:last]], dtype=torch.int32, device="cuda")
             lens_t = torch.tensor(lengths[first:last], dtype=torch.int32, device="cuda")
-            out = kernel_module.packed_rel_pos_attention(*leaves, table, starts_t, lens_t, max_seqlen, scale=scale)
+            out = kernel_module.packed_attention_kernel(*leaves, table, starts_t, lens_t, max_seqlen, scale=scale)
             return [out.detach(), *torch.autograd.grad(out, (*leaves, table), d_out[begin:end])]
 
         half = len(lengths) // 2
@@ -1809,7 +1809,7 @@ class TestPackedRelPosAttentionKernel:
         context = PackedAttentionContext.from_lengths(torch.tensor([20, 5], device="cuda"))
         q, k, v, pos_query, pos_emb = (t.detach() for t in _rel_pos_inputs(context, heads=2, head_dim=32))
         starts, lens, max_seqlen = context.seq_starts, context.seq_lens, context.max_seqlen
-        attend = kernel_module.packed_rel_pos_attention
+        attend = kernel_module.packed_attention_kernel
         with pytest.raises(TypeError, match="float32, bfloat16 or float16"):
             attend(q.double(), k.double(), v.double(), pos_query.double(), pos_emb.double(), starts, lens, max_seqlen)
         with pytest.raises(TypeError, match="pos_emb must be"):
@@ -1827,16 +1827,16 @@ class TestPackedRelPosAttentionKernel:
 
 @pytest.mark.gpu
 @requires_kernel
-class TestPackedRelPosAttentionDispatch:
+class TestPackedAttentionDispatch:
     """``packed_attention`` selects the correct backend for each call."""
 
     @pytest.mark.unit
     @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
     def test_kernel_is_the_default_for_rel_pos_on_cuda(self, monkeypatch, dtype):
         calls = []
-        original = packed_attention_module.packed_rel_pos_attention
+        original = packed_attention_module.packed_attention_kernel
         monkeypatch.setattr(
-            packed_attention_module, "packed_rel_pos_attention", lambda *a, **kw: calls.append(1) or original(*a, **kw)
+            packed_attention_module, "packed_attention_kernel", lambda *a, **kw: calls.append(1) or original(*a, **kw)
         )
         context = PackedAttentionContext.from_lengths(torch.tensor([30, 7], device="cuda"))
         q, k, v, pos_query, pos_emb = _rel_pos_inputs(context, heads=2, head_dim=32, dtype=dtype)
@@ -1862,7 +1862,7 @@ class TestPackedRelPosAttentionDispatch:
     def test_rel_pos_without_triton_raises(self, monkeypatch):
         """On CUDA without Triton, relative positions raise an error, except for float64."""
         monkeypatch.setattr(packed_attention_module, "TRITON_AVAILABLE", False)
-        monkeypatch.setattr(packed_attention_module, "packed_rel_pos_attention", _fail)
+        monkeypatch.setattr(packed_attention_module, "packed_attention_kernel", _fail)
         context = PackedAttentionContext.from_lengths(torch.tensor([30, 7], device="cuda"))
         q, k, v, pos_query, pos_emb = _rel_pos_inputs(context, heads=2, head_dim=32)
         with pytest.raises(NotImplementedError, match="needs Triton"):
@@ -1875,7 +1875,7 @@ class TestPackedRelPosAttentionDispatch:
         if not TestPackedAttentionBackends._flash_attention_available():
             pytest.skip("requires a variable-length FlashAttention provider")
         monkeypatch.setattr(packed_attention_module, "TRITON_AVAILABLE", False)
-        monkeypatch.setattr(packed_attention_module, "packed_rel_pos_attention", _fail)
+        monkeypatch.setattr(packed_attention_module, "packed_attention_kernel", _fail)
         context = PackedAttentionContext.from_lengths(torch.tensor([30, 7], device="cuda"))
         q, k, v = (torch.randn(37, 2, 32, device="cuda", dtype=torch.bfloat16) for _ in range(3))
         assert packed_attention(q, k, v, context).shape == q.shape

@@ -16,6 +16,7 @@
 from nemo.collections.asr.losses.angularloss import AngularSoftmaxLoss
 from nemo.collections.asr.losses.bce_loss import BCELoss, BCEWithLogitsLoss
 from nemo.collections.asr.losses.ctc import CTCLoss
+from nemo.collections.asr.losses.ctc_consistency import CTCConsistencyLoss
 from nemo.collections.asr.losses.ssl_losses.contrastive import ContrastiveLoss
 from nemo.collections.asr.losses.ssl_losses.ctc import CTCLossForSSL
 from nemo.collections.asr.losses.ssl_losses.mlm import MLMLoss, MultiMLMLoss
@@ -25,6 +26,7 @@ __all__ = [
     'AngularSoftmaxLoss',
     'BCELoss',
     'BCEWithLogitsLoss',
+    'CTCConsistencyLoss',
     'CTCLoss',
     'CTCLossForSSL',
     'ContrastiveLoss',

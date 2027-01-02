@@ -472,16 +472,25 @@ class BasePipeline(PipelineInterface):
             ],
         )
 
-        # BatchedCacheFeatureBufferer steps by the chunk's feature frames, truncated to an integer, while the encoder
-        # and the token offsets step by whole subsampled frames.
-        chunk_frames = int(self.chunk_size_in_secs / self.window_stride)
+        # Each stream moves by int(chunk_size_in_secs * sample_rate) samples a step, and the encoder and the token
+        # offsets by whole subsampled frames. With a feature cache the bufferer also keeps only the chunk's frame
+        # count, truncated.
         step_frames = self.tokens_per_frame * self.subsampling_factor
-        if chunk_frames != step_frames:
+        hop = int(self.window_stride * self.sample_rate)
+        chunk_samples = int(self.chunk_size_in_secs * self.sample_rate)
+        if chunk_samples != step_frames * hop:
             raise ValueError(
-                f"A chunk of {self.chunk_size_in_secs} s is {chunk_frames} feature frames at a window stride of "
-                f"{self.window_stride} s, but each step moves {self.tokens_per_frame} encoder frames of "
-                f"{self.subsampling_factor} feature frames ({step_frames}): chunk_size_in_secs must come to a whole "
-                f"number of encoder frames of {self.subsampling_factor * self.window_stride:g} s."
+                f"A chunk of {self.chunk_size_in_secs} s is {chunk_samples} samples, but each step moves "
+                f"{self.tokens_per_frame} encoder frames of {self.subsampling_factor} feature frames "
+                f"({step_frames * hop} samples): chunk_size_in_secs must come to a whole number of encoder frames of "
+                f"{self.subsampling_factor * self.window_stride:g} s."
+            )
+        kept_frames = int(self.chunk_size_in_secs / self.window_stride)
+        if self.use_feat_cache and kept_frames != step_frames:
+            raise ValueError(
+                f"With use_feat_cache, the feature bufferer keeps int({self.chunk_size_in_secs} / "
+                f"{self.window_stride}) = {kept_frames} frames of each chunk, not {step_frames}: choose another "
+                f"chunk_size_in_secs or turn off use_feat_cache."
             )
 
         if self.use_cache:

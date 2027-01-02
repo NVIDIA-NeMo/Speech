@@ -308,28 +308,44 @@ class TestStreamingDropExtraPreEncoded:
         assert checks == ([True] if use_cache else [])
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("use_cache", [True, False])
     @pytest.mark.parametrize(
-        "chunk_size_in_secs,tokens_per_frame",
+        "chunk_size_in_secs,tokens_per_frame,use_feat_cache,match",
         [
             # The pipelines round 55 frames up to 7 encoder frames, which step by 56.
-            (0.55, 7),
-            # 2.32 / 0.01 truncates to 231 frames in the bufferer, one short of 29 encoder frames.
-            (2.32, 29),
+            (0.55, 7, False, "whole number of encoder frames of 0.08 s"),
+            (0.55, 7, True, "whole number of encoder frames of 0.08 s"),
+            # 2.32 s is 232 frames of samples, but the feature cache keeps int(2.32 / 0.01) = 231 of them.
+            (2.32, 29, True, "keeps int"),
         ],
     )
     def test_cache_aware_pipelines_reject_a_chunk_off_the_encoder_step(
-        self, monkeypatch, use_cache, chunk_size_in_secs, tokens_per_frame
+        self, monkeypatch, chunk_size_in_secs, tokens_per_frame, use_feat_cache, match
     ):
         from nemo.collections.asr.inference.pipelines import base_pipeline
 
         monkeypatch.setattr(base_pipeline, "BatchedCacheFeatureBufferer", lambda **kwargs: kwargs)
         pipeline = _cache_aware_pipeline(
-            chunk_size_in_secs=chunk_size_in_secs, tokens_per_frame=tokens_per_frame, use_cache=use_cache
+            chunk_size_in_secs=chunk_size_in_secs, tokens_per_frame=tokens_per_frame, use_feat_cache=use_feat_cache
         )
 
-        with pytest.raises(ValueError, match="whole number of encoder frames of 0.08 s"):
+        with pytest.raises(ValueError, match=match):
             base_pipeline.BasePipeline.init_bufferer_for_cache_aware_streaming(pipeline)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "chunk_size_in_secs,tokens_per_frame,use_feat_cache", [(0.56, 7, False), (0.56, 7, True), (2.32, 29, False)]
+    )
+    def test_cache_aware_pipelines_accept_a_chunk_of_whole_encoder_frames(
+        self, monkeypatch, chunk_size_in_secs, tokens_per_frame, use_feat_cache
+    ):
+        from nemo.collections.asr.inference.pipelines import base_pipeline
+
+        monkeypatch.setattr(base_pipeline, "BatchedCacheFeatureBufferer", lambda **kwargs: kwargs)
+        pipeline = _cache_aware_pipeline(
+            chunk_size_in_secs=chunk_size_in_secs, tokens_per_frame=tokens_per_frame, use_feat_cache=use_feat_cache
+        )
+
+        base_pipeline.BasePipeline.init_bufferer_for_cache_aware_streaming(pipeline)
 
     @pytest.mark.unit
     @pytest.mark.parametrize("cache_size", [8, 11, 16, 32])

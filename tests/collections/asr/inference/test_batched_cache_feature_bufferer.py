@@ -170,6 +170,33 @@ def test_audio_buffer_as_long_as_the_chunk_is_handed_over_whole_and_a_frame_shor
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("use_feat_cache", [True, False])
+@pytest.mark.parametrize("chunk_frames", [8, 232])
+def test_sizes_the_pipelines_add_up_in_seconds_keep_every_frame(use_feat_cache, chunk_frames):
+    # The cache-aware pipelines add a 9-frame pre-encode cache to the chunk in seconds: with no lookahead that is
+    # 0.09 + 0.08 = 0.16999999999999998 s, and a 2.32 s chunk alone is 231.99999999999997 frames of 0.01 s.
+    chunk_size_in_secs = chunk_frames * 0.01
+    buffer_size_in_secs = 9 * 0.01 + chunk_size_in_secs
+    bufferer = BatchedCacheFeatureBufferer(
+        num_slots=1,
+        sample_rate=SAMPLE_RATE,
+        buffer_size_in_secs=buffer_size_in_secs,
+        chunk_size_in_secs=chunk_size_in_secs if use_feat_cache else buffer_size_in_secs,
+        preprocessor_cfg=PREPROCESSOR_CFG,
+        device=torch.device("cpu"),
+    )
+    hop = int(0.01 * SAMPLE_RATE)
+
+    assert bufferer.feature_buffer_len == 9 + chunk_frames
+    if use_feat_cache:
+        assert bufferer.feature_chunk_len == chunk_frames
+        assert bufferer.audio_bufferer.buffer.shape[-1] == (1 + chunk_frames) * hop
+    else:
+        assert bufferer.feature_chunk_len == 9 + chunk_frames
+        assert bufferer.audio_bufferer.buffer.shape[-1] == (9 + chunk_frames) * hop
+
+
+@pytest.mark.unit
 def test_reset_of_an_unfinished_stream_drops_its_audio_and_keeps_the_audio_of_the_other_stream():
     bufferer = _bufferer()
     seen = _audio_seen_by_the_preprocessor(bufferer)

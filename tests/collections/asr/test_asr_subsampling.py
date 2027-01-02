@@ -314,8 +314,6 @@ class TestStreamingDropExtraPreEncoded:
             # The pipelines round 55 frames up to 7 encoder frames, which step by 56.
             (0.55, 7, False, "whole number of encoder frames of 0.08 s"),
             (0.55, 7, True, "whole number of encoder frames of 0.08 s"),
-            # 2.32 s is 232 frames of samples, but the feature cache keeps int(2.32 / 0.01) = 231 of them.
-            (2.32, 29, True, "keeps int"),
         ],
     )
     def test_cache_aware_pipelines_reject_a_chunk_off_the_encoder_step(
@@ -333,7 +331,8 @@ class TestStreamingDropExtraPreEncoded:
 
     @pytest.mark.unit
     @pytest.mark.parametrize(
-        "chunk_size_in_secs,tokens_per_frame,use_feat_cache", [(0.56, 7, False), (0.56, 7, True), (2.32, 29, False)]
+        "chunk_size_in_secs,tokens_per_frame,use_feat_cache",
+        [(0.56, 7, False), (0.56, 7, True), (2.32, 29, False), (2.32, 29, True)],
     )
     def test_cache_aware_pipelines_accept_a_chunk_of_whole_encoder_frames(
         self, monkeypatch, chunk_size_in_secs, tokens_per_frame, use_feat_cache

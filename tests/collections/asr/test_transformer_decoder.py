@@ -810,7 +810,7 @@ class TestTransformerDecoderKeyValueCache:
                 decoder.decoder(decoder.embedding(tokens[:, t : t + 1], start_pos=t), None, kv_cache=cache)[0].clone()
                 for t in range(steps)
             ]
-        cache.reset()
+        traced_cache = decoder.decoder.create_kv_cache(encoder_states, encoder_mask, capacity=steps)
         tensor_attrs = ("self_mask", "cross_keys", "cross_values", "cross_attention_mask", "length", "position_ids")
         slots = []
         seen = set()
@@ -827,16 +827,16 @@ class TestTransformerDecoderKeyValueCache:
                 if isinstance(v, torch.Tensor) and id(v) not in seen:
                     seen.add(id(v))
                     slots.append((m, n, v, "attr"))
-        n_pb, n_sc, n_layers = len(slots), len(tensor_attrs), len(cache.self_keys)
+        n_pb, n_attr, n_layers = len(slots), len(tensor_attrs), len(traced_cache.self_keys)
 
         def step_fn(*args):
             pb = args[:n_pb]
-            svals = args[n_pb : n_pb + n_sc]
-            kvals = list(args[n_pb + n_sc : n_pb + n_sc + n_layers])
-            vvals = list(args[n_pb + n_sc + n_layers : n_pb + n_sc + 2 * n_layers])
+            attr_vals = args[n_pb : n_pb + n_attr]
+            kvals = list(args[n_pb + n_attr : n_pb + n_attr + n_layers])
+            vvals = list(args[n_pb + n_attr + n_layers : n_pb + n_attr + 2 * n_layers])
             emb = args[-1]
-            orig_sc = {a: getattr(cache, a) for a in tensor_attrs}
-            orig_k, orig_v = cache.self_keys, cache.self_values
+            orig_attrs = {a: getattr(traced_cache, a) for a in tensor_attrs}
+            orig_k, orig_v = traced_cache.self_keys, traced_cache.self_values
             for (m, n, _, kind), v in zip(slots, pb):
                 if kind == "param":
                     m._parameters[n] = v
@@ -844,11 +844,11 @@ class TestTransformerDecoderKeyValueCache:
                     m._buffers[n] = v
                 else:
                     setattr(m, n, v)
-            for a, v in zip(tensor_attrs, svals):
-                setattr(cache, a, v)
-            cache.self_keys, cache.self_values = kvals, vvals
+            for a, v in zip(tensor_attrs, attr_vals):
+                setattr(traced_cache, a, v)
+            traced_cache.self_keys, traced_cache.self_values = kvals, vvals
             try:
-                return decoder.decoder(emb, None, kv_cache=cache)[0]
+                return decoder.decoder(emb, None, kv_cache=traced_cache)[0]
             finally:
                 for m, n, orig, kind in slots:
                     if kind == "param":
@@ -857,9 +857,9 @@ class TestTransformerDecoderKeyValueCache:
                         m._buffers[n] = orig
                     else:
                         setattr(m, n, orig)
-                for a, orig in orig_sc.items():
-                    setattr(cache, a, orig)
-                cache.self_keys, cache.self_values = orig_k, orig_v
+                for a, orig in orig_attrs.items():
+                    setattr(traced_cache, a, orig)
+                traced_cache.self_keys, traced_cache.self_values = orig_k, orig_v
 
         seen_ops = []
 
@@ -869,9 +869,9 @@ class TestTransformerDecoderKeyValueCache:
 
         base_args = (
             tuple(s[2].detach() for s in slots)
-            + tuple(getattr(cache, a) for a in tensor_attrs)
-            + tuple(cache.self_keys)
-            + tuple(cache.self_values)
+            + tuple(getattr(traced_cache, a) for a in tensor_attrs)
+            + tuple(traced_cache.self_keys)
+            + tuple(traced_cache.self_values)
         )
         traced = aot_function(
             step_fn,
@@ -884,11 +884,15 @@ class TestTransformerDecoderKeyValueCache:
                 traced(*base_args, decoder.embedding(tokens[:, t : t + 1], start_pos=t)).clone() for t in range(steps)
             ]
         assert seen_ops
-        assert any("index_copy" in op for op in seen_ops)
+        assert sum("index_copy" in op for op in seen_ops) == 1 + 2 * n_layers
         assert not any("select_scatter" in op for op in seen_ops)
-        assert int(cache.length) == steps
+        assert int(traced_cache.length) == steps
         for output, reference in zip(actual, expected):
             torch.testing.assert_close(output, reference, **TOLERANCE)
+        for traced_k, ref_k in zip(traced_cache.self_keys, cache.self_keys):
+            torch.testing.assert_close(traced_k, ref_k, **TOLERANCE)
+        for traced_v, ref_v in zip(traced_cache.self_values, cache.self_values):
+            torch.testing.assert_close(traced_v, ref_v, **TOLERANCE)
 
 
 def _packed_inputs(input_ids, input_lengths, encoder_states, encoder_lengths):

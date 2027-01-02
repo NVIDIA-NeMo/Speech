@@ -40,7 +40,7 @@ class LayerKeyValueCache:
     The masks are additive, as ``form_attention_mask`` builds them.
 
     Attributes:
-        self_keys: self-attention keys (B, H, capacity, D), a view the block writes at ``positions``
+        self_keys: self-attention keys (B, H, capacity, D), the layer buffer the block writes at ``positions``
         self_values: self-attention values (B, H, capacity, D), written like ``self_keys``
         self_attention_mask: mask (B, 1, L_new, capacity) for the queries of the step
         positions: positions (L_new,) of the new tokens in the cache
@@ -117,9 +117,9 @@ class TransformerDecoderKeyValueCache:
         num_layers = len(decoder.layers)
         self_attention = decoder.layers[0].first_sub_layer
         cross_attention = decoder.layers[0].second_sub_layer
-        # One tensor per layer rather than a stacked 5D tensor: under AOTAutograd
-        # (aot_function and torch.compile), mutating a layer slice of a stacked input
-        # forces functionalization to copy the entire all-layers cache via select_scatter.
+        # One tensor per layer rather than a stacked 5D tensor:
+        # under AOTAutograd (aot_function and torch.compile),
+        # mutating a layer slice of a stacked input copies the whole cache via select_scatter.
         self.self_keys = [
             torch.zeros(
                 batch_size,
@@ -280,7 +280,7 @@ class TransformerDecoderKeyValueCache:
             self_attention_mask: the mask from ``self_attention_mask(positions)``
 
         Returns:
-            the views and masks the block of that layer reads and writes
+            the buffers and masks the block of that layer reads and writes
         """
         return LayerKeyValueCache(
             self_keys=self.self_keys[index],

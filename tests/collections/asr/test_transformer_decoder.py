@@ -801,7 +801,6 @@ class TestTransformerDecoderKeyValueCache:
     def test_aot_function_updates_self_cache_without_select_scatter(self):
         """Per-layer self-attention cache tensors stay in place under direct aot_function tracing."""
         decoder = _cache_decoder()
-        torch.manual_seed(0)
         encoder_states, encoder_mask = _encoder([9, 6])
         steps = 4
         tokens = torch.randint(0, decoder.embedding.token_embedding.num_embeddings, (2, steps))
@@ -812,7 +811,7 @@ class TestTransformerDecoderKeyValueCache:
                 for t in range(steps)
             ]
         cache.reset()
-        scalar_attrs = ("self_mask", "cross_keys", "cross_values", "cross_attention_mask", "length", "position_ids")
+        tensor_attrs = ("self_mask", "cross_keys", "cross_values", "cross_attention_mask", "length", "position_ids")
         slots = []
         seen = set()
         for m in decoder.decoder.modules():
@@ -828,7 +827,7 @@ class TestTransformerDecoderKeyValueCache:
                 if isinstance(v, torch.Tensor) and id(v) not in seen:
                     seen.add(id(v))
                     slots.append((m, n, v, "attr"))
-        n_pb, n_sc, n_layers = len(slots), len(scalar_attrs), len(cache.self_keys)
+        n_pb, n_sc, n_layers = len(slots), len(tensor_attrs), len(cache.self_keys)
 
         def step_fn(*args):
             pb = args[:n_pb]
@@ -836,7 +835,7 @@ class TestTransformerDecoderKeyValueCache:
             kvals = list(args[n_pb + n_sc : n_pb + n_sc + n_layers])
             vvals = list(args[n_pb + n_sc + n_layers : n_pb + n_sc + 2 * n_layers])
             emb = args[-1]
-            orig_sc = {a: getattr(cache, a) for a in scalar_attrs}
+            orig_sc = {a: getattr(cache, a) for a in tensor_attrs}
             orig_k, orig_v = cache.self_keys, cache.self_values
             for (m, n, _, kind), v in zip(slots, pb):
                 if kind == "param":
@@ -845,7 +844,7 @@ class TestTransformerDecoderKeyValueCache:
                     m._buffers[n] = v
                 else:
                     setattr(m, n, v)
-            for a, v in zip(scalar_attrs, svals):
+            for a, v in zip(tensor_attrs, svals):
                 setattr(cache, a, v)
             cache.self_keys, cache.self_values = kvals, vvals
             try:
@@ -870,20 +869,22 @@ class TestTransformerDecoderKeyValueCache:
 
         base_args = (
             tuple(s[2].detach() for s in slots)
-            + tuple(getattr(cache, a) for a in scalar_attrs)
+            + tuple(getattr(cache, a) for a in tensor_attrs)
             + tuple(cache.self_keys)
             + tuple(cache.self_values)
         )
         traced = aot_function(
             step_fn,
             fw_compiler=record,
-            num_params_buffers=len(base_args) + 1,
+            num_params_buffers=len(base_args),
             keep_inference_input_mutations=True,
         )
         with torch.no_grad():
             actual = [
                 traced(*base_args, decoder.embedding(tokens[:, t : t + 1], start_pos=t)).clone() for t in range(steps)
             ]
+        assert seen_ops
+        assert any("index_copy" in op for op in seen_ops)
         assert not any("select_scatter" in op for op in seen_ops)
         assert int(cache.length) == steps
         for output, reference in zip(actual, expected):

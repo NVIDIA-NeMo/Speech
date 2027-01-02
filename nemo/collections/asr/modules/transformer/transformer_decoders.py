@@ -117,16 +117,21 @@ class TransformerDecoderKeyValueCache:
         num_layers = len(decoder.layers)
         self_attention = decoder.layers[0].first_sub_layer
         cross_attention = decoder.layers[0].second_sub_layer
-        self.self_keys = torch.zeros(
-            num_layers,
-            batch_size,
-            self_attention.num_attention_heads,
-            capacity,
-            self_attention.attn_head_size,
-            device=device,
-            dtype=dtype,
-        )
-        self.self_values = torch.zeros_like(self.self_keys)
+        # One tensor per layer rather than a stacked 5D tensor: under AOTAutograd
+        # (aot_function and torch.compile), mutating a layer slice of a stacked input
+        # forces functionalization to copy the entire all-layers cache via select_scatter.
+        self.self_keys = [
+            torch.zeros(
+                batch_size,
+                self_attention.num_attention_heads,
+                capacity,
+                self_attention.attn_head_size,
+                device=device,
+                dtype=dtype,
+            )
+            for _ in range(num_layers)
+        ]
+        self.self_values = [torch.zeros_like(k) for k in self.self_keys]
         self.self_mask = torch.zeros(batch_size, capacity, dtype=torch.bool, device=device)
         self.cross_keys = torch.zeros(
             num_layers,
@@ -203,8 +208,8 @@ class TransformerDecoderKeyValueCache:
     def _with_batch(self, select: Callable[[torch.Tensor, int], torch.Tensor]) -> "TransformerDecoderKeyValueCache":
         """A new cache whose batch entries are ``select(tensor, batch_dim)`` of this one."""
         clone = copy.copy(self)
-        clone.self_keys = select(self.self_keys, 1)
-        clone.self_values = select(self.self_values, 1)
+        clone.self_keys = [select(k, 0) for k in self.self_keys]
+        clone.self_values = [select(v, 0) for v in self.self_values]
         clone.self_mask = select(self.self_mask, 0)
         clone.cross_keys = select(self.cross_keys, 1)
         clone.cross_values = select(self.cross_values, 1)
@@ -244,8 +249,9 @@ class TransformerDecoderKeyValueCache:
         Args:
             indices: source row (batch_size,) of every hypothesis
         """
-        self.self_keys.copy_(self.self_keys.index_select(1, indices))
-        self.self_values.copy_(self.self_values.index_select(1, indices))
+        for keys, values in zip(self.self_keys, self.self_values):
+            keys.copy_(keys.index_select(0, indices))
+            values.copy_(values.index_select(0, indices))
         self.self_mask.copy_(self.self_mask.index_select(0, indices))
 
     def self_attention_mask(self, positions: torch.Tensor) -> torch.Tensor:

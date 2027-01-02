@@ -1707,23 +1707,25 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
           remainder as the first shift when divided by ``subsampling_factor``. With it, the first chunk is padded by
           the cache size, as the full pass is, and any cache size lines up.
         * The cache holds the history the first kept frame reads: the dropped frames span at least the input frames
-          that the subsampling reads before a frame's own position (``get_streaming_history``).
+          that the subsampling reads before a frame's own position (``get_streaming_history``). An empty cache
+          passes only for a subsampling that reads no history.
 
         A subsampling that is not causal also reads ahead, so the last frames of a chunk still differ from a full
         pass unless the chunk carries that lookahead.
 
         Args:
             pad_and_drop_preencoded: whether the first chunk is padded by the cache size and its pre-encoded frames
-                are dropped too, as ``CacheAwareStreamingAudioBuffer`` does with this option.
+                are dropped too, as ``CacheAwareStreamingAudioBuffer`` does with this option and the cache-aware
+                inference pipelines do when they use the cache.
 
         Raises:
             ValueError: if a condition does not hold.
         """
+        if not hasattr(self.pre_encode, "get_sampling_frames"):
+            return
         cfg = self.streaming_cfg
         cache = cfg.pre_encode_cache_size
         cache_size = cache[1] if isinstance(cache, list) else cache
-        if cache_size <= 0 or not hasattr(self.pre_encode, "get_sampling_frames"):
-            return
         factor = self.subsampling_factor
         shift = cfg.shift_size
         first_shift, next_shift = (shift[0], shift[1]) if isinstance(shift, list) else (shift, shift)

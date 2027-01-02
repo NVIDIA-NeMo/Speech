@@ -457,6 +457,8 @@ class BasePipeline(PipelineInterface):
         check_existance_of_required_attributes(
             self,
             [
+                'asr_model',
+                'use_cache',
                 'num_slots',
                 'use_feat_cache',
                 'chunk_size_in_secs',
@@ -466,6 +468,9 @@ class BasePipeline(PipelineInterface):
                 'device',
             ],
         )
+
+        if self.use_cache:
+            self.asr_model.check_pre_encode_cache()
 
         if self.use_feat_cache:
             # Only calculate mel-spec features for last chunk

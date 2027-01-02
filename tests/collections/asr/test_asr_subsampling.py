@@ -17,6 +17,7 @@ import copy
 import math
 import os
 import tempfile
+import types
 from unittest import mock
 
 import pytest
@@ -153,7 +154,8 @@ def _full_pre_encode(encoder, features, pad_and_drop_preencoded=False):
 
     drop = 0
     if pad_and_drop_preencoded:
-        cache_size = encoder.streaming_cfg.pre_encode_cache_size[1]
+        cache = encoder.streaming_cfg.pre_encode_cache_size
+        cache_size = cache[1] if isinstance(cache, list) else cache
         features = torch.nn.functional.pad(features, (0, 0, cache_size, 0), value=ZERO_LEVEL_SPEC_DB_VAL)
         drop = encoder.streaming_cfg.drop_extra_pre_encoded
     encoded, encoded_len = encoder.pre_encode(x=features, lengths=torch.tensor([features.size(1)]))
@@ -226,6 +228,72 @@ class TestStreamingDropExtraPreEncoded:
             assert not torch.allclose(_stream_pre_encode(encoder, features), _full_pre_encode(encoder, features))
         with pytest.raises(ValueError, match="too short"):
             _stream_pre_encode(encoder, features)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "pad_and_drop_preencoded,message",
+        [(False, "does not line up"), (True, "too short")],
+        ids=["unpadded", "padded"],
+    )
+    def test_empty_cache_is_rejected_when_the_subsampling_reads_history(self, pad_and_drop_preencoded, message):
+        encoder = _streaming_encoder(subsampling_factor=8, cache_size=0)
+
+        assert encoder.streaming_cfg.drop_extra_pre_encoded == 0
+        with pytest.raises(ValueError, match=message):
+            _stream_pre_encode(encoder, torch.randn(1, 100, 16), pad_and_drop_preencoded)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("pad_and_drop_preencoded", [False, True])
+    def test_stacking_streams_without_a_cache(self, pad_and_drop_preencoded):
+        # Stacking reads no history, so chunks that start on its grid need no cache.
+        encoder = _streaming_encoder(subsampling="stacking", subsampling_factor=4)
+        features = torch.randn(1, 203, 16)
+
+        with torch.no_grad():
+            streamed = _stream_pre_encode(encoder, features, pad_and_drop_preencoded)
+            full = _full_pre_encode(encoder, features, pad_and_drop_preencoded)
+
+        assert encoder.streaming_cfg.pre_encode_cache_size == 0
+        torch.testing.assert_close(streamed, full)
+
+    @pytest.mark.unit
+    def test_inference_wrapper_checks_the_padded_layout(self):
+        from nemo.collections.asr.inference.model_wrappers.cache_aware_asr_inference_wrapper import (
+            CacheAwareASRInferenceWrapper,
+        )
+
+        def wrapper(encoder):
+            model = CacheAwareASRInferenceWrapper.__new__(CacheAwareASRInferenceWrapper)
+            model.asr_model = types.SimpleNamespace(encoder=encoder)
+            return model
+
+        # The pipelines prepend the cache to every chunk, so a 32-frame cache lines up.
+        wrapper(_streaming_encoder(subsampling_factor=8, cache_size=32)).check_pre_encode_cache()
+        with pytest.raises(ValueError, match="too short"):
+            wrapper(_streaming_encoder(subsampling="striding_conv1d", subsampling_factor=8)).check_pre_encode_cache()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("use_cache", [True, False])
+    def test_cache_aware_pipelines_check_the_cache_when_they_use_it(self, monkeypatch, use_cache):
+        from nemo.collections.asr.inference.pipelines import base_pipeline
+
+        checks = []
+        monkeypatch.setattr(base_pipeline, "BatchedCacheFeatureBufferer", lambda **kwargs: kwargs)
+        pipeline = types.SimpleNamespace(
+            asr_model=types.SimpleNamespace(check_pre_encode_cache=lambda: checks.append(True)),
+            use_cache=use_cache,
+            num_slots=1,
+            use_feat_cache=False,
+            chunk_size_in_secs=0.56,
+            buffer_size_in_secs=0.65,
+            sample_rate=16000,
+            preprocessor_config={},
+            device="cpu",
+        )
+
+        base_pipeline.BasePipeline.init_bufferer_for_cache_aware_streaming(pipeline)
+
+        assert checks == ([True] if use_cache else [])
 
     @pytest.mark.unit
     @pytest.mark.parametrize("cache_size", [8, 11, 16, 32])

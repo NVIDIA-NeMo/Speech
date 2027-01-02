@@ -33,7 +33,10 @@
 #    can also lead to silent failure.
 
 import functools
+import gc
 import inspect
+import math
+import numbers
 import os
 import time
 from dataclasses import dataclass
@@ -72,26 +75,97 @@ def struct_copy_one(src):
         return src
 
 
+_STATIC_BUFFER_TYPES = (tuple, list, dict, torch.Tensor)
+
+
+def _scalar_equal(left: Any, right: Any) -> bool:
+    """Compare two immutable non-tensor leaves with exact type matching and NaN-safe equality."""
+    # Exact type match keeps bool distinct from int (True == 1).
+    if type(left) is not type(right):
+        return False
+    if left is right:
+        return True
+    if (
+        isinstance(left, numbers.Real)
+        and not isinstance(left, numbers.Integral)
+        and math.isnan(left)
+        and math.isnan(right)
+    ):
+        return True
+    try:
+        eq = left == right
+        # Unwrap 0-d NumPy boolean scalars without importing numpy.
+        if not isinstance(eq, bool) and getattr(eq, "ndim", None) == 0 and hasattr(eq, "item"):
+            eq = eq.item()
+        return eq if isinstance(eq, bool) else False
+    except (TypeError, ValueError):
+        return False
+
+
 def struct_copy_two(tgt, src):
-    """Copy values between matching nested structures."""
+    """Copy values between matching nested structures into static buffers."""
     if isinstance(src, tuple):
-        raise Exception(f"Unsupported copy for tuple yet: {type(src)}")
+        if not isinstance(tgt, tuple):
+            raise TypeError(f"Static buffer expected {type(tgt).__name__}, got tuple")
+        if len(tgt) != len(src):
+            raise ValueError(
+                f"Static buffer tuple mismatch: expected tuple of length {len(tgt)}, got tuple of length {len(src)}"
+            )
+        for i, item in enumerate(src):
+            if isinstance(item, _STATIC_BUFFER_TYPES):
+                struct_copy_two(tgt[i], item)
+            elif isinstance(tgt[i], _STATIC_BUFFER_TYPES):
+                raise TypeError(
+                    f"Static buffer tuple element {i} expected {type(tgt[i]).__name__}, got {type(item).__name__}"
+                )
+            elif not _scalar_equal(tgt[i], item):
+                raise ValueError(
+                    f"Static buffer tuple element {i} is non-tensor and changed from {tgt[i]!r} to {item!r}"
+                )
     elif isinstance(src, list):
-        for i in range(len(src)):
-            if isinstance(src[i], (tuple, list, dict, torch.Tensor)):
-                struct_copy_two(tgt[i], src[i])
+        if not isinstance(tgt, list):
+            raise TypeError(f"Static buffer expected {type(tgt).__name__}, got list")
+        if len(tgt) != len(src):
+            raise ValueError(
+                f"Static buffer list mismatch: expected list of length {len(tgt)}, got list of length {len(src)}"
+            )
+        for i, item in enumerate(src):
+            if isinstance(item, _STATIC_BUFFER_TYPES):
+                struct_copy_two(tgt[i], item)
+            elif isinstance(tgt[i], _STATIC_BUFFER_TYPES):
+                raise TypeError(
+                    f"Static buffer list element {i} expected {type(tgt[i]).__name__}, got {type(item).__name__}"
+                )
             else:
-                tgt[i] = src[i]
+                tgt[i] = item
     elif isinstance(src, dict):
-        for k in src:
-            if isinstance(src[k], (tuple, list, dict, torch.Tensor)):
-                struct_copy_two(tgt[k], src[k])
+        if not isinstance(tgt, dict):
+            raise TypeError(f"Static buffer expected {type(tgt).__name__}, got dict")
+        if tgt.keys() != src.keys():
+            raise ValueError(
+                f"Static buffer dict keys mismatch: expected {sorted(tgt.keys(), key=repr)}, "
+                f"got {sorted(src.keys(), key=repr)}"
+            )
+        for k, item in src.items():
+            if isinstance(item, _STATIC_BUFFER_TYPES):
+                struct_copy_two(tgt[k], item)
+            elif isinstance(tgt[k], _STATIC_BUFFER_TYPES):
+                raise TypeError(
+                    f"Static buffer dict entry {k!r} expected {type(tgt[k]).__name__}, got {type(item).__name__}"
+                )
             else:
-                tgt[k] = src[k]
+                tgt[k] = item
     elif isinstance(src, torch.Tensor):
+        if not isinstance(tgt, torch.Tensor):
+            raise TypeError(f"Static buffer expected {type(tgt).__name__}, got Tensor")
+        if tgt.shape != src.shape or tgt.dtype != src.dtype:
+            raise ValueError(
+                f"Static buffer tensor mismatch: expected shape {tuple(tgt.shape)} and dtype {tgt.dtype}, "
+                f"got shape {tuple(src.shape)} and dtype {src.dtype}"
+            )
         tgt.copy_(src, non_blocking=True)
     else:
-        raise Exception(f"Expect top-level as container type but got: {type(src)}")
+        raise TypeError(f"Expect top-level as container type or Tensor, got: {type(src)}")
 
 
 class StaticBufferLoader:
@@ -117,12 +191,90 @@ class StaticBufferLoader:
         return len(self.loader)
 
 
-def get_lr(lr_scheduler):
+def _group_device(lr_scheduler: Any, group_idx: int) -> torch.device:
+    """Return the device of the parameters in ``group_idx``, falling back to CPU when empty."""
+    param_groups = lr_scheduler.optimizer.param_groups
+    if group_idx < len(param_groups):
+        for param in param_groups[group_idx]["params"]:
+            if isinstance(param, torch.Tensor):
+                return param.device
+    return torch.device("cpu")
+
+
+def _to_static_lr_tensor(lr: Any, device: torch.device) -> torch.Tensor:
+    """Create a detached 0-d static learning-rate tensor on ``device``."""
+    if isinstance(lr, torch.Tensor):
+        if lr.numel() != 1:
+            raise ValueError(f"Static LR tensor must have 1 element, got shape {tuple(lr.shape)}")
+        return lr.detach().reshape(()).clone().to(device=device)
+    return torch.tensor(float(lr), dtype=torch.float32, device=device)
+
+
+def _restore_last_lr_list(last_lr: Any, was_scalar: list[bool]) -> Any:
+    """Convert originally scalar LR tensors inside a ``_last_lr`` list back to Python floats."""
+    if not isinstance(last_lr, list):
+        return last_lr
+    return [
+        float(v.item()) if i < len(was_scalar) and was_scalar[i] and isinstance(v, torch.Tensor) else v
+        for i, v in enumerate(last_lr)
+    ]
+
+
+def _restore_scheduler_last_lr(scheduler: Any, was_scalar: list[bool]) -> None:
+    """Restore scalar ``_last_lr`` entries on a scheduler and any nested child ``_schedulers``."""
+    if hasattr(scheduler, "_last_lr"):
+        scheduler._last_lr = _restore_last_lr_list(scheduler._last_lr, was_scalar)
+    for child in getattr(scheduler, "_schedulers", ()) or ():
+        _restore_scheduler_last_lr(child, was_scalar)
+
+
+def _restore_scheduler_state_dict_last_lr(state_dict: dict[str, Any], was_scalar: list[bool]) -> None:
+    """Restore scalar ``_last_lr`` entries inside a checkpoint scheduler state dict."""
+    if "_last_lr" in state_dict:
+        state_dict["_last_lr"] = _restore_last_lr_list(state_dict["_last_lr"], was_scalar)
+    children = state_dict.get("_schedulers")
+    if isinstance(children, list):
+        for child in children:
+            if isinstance(child, dict):
+                _restore_scheduler_state_dict_last_lr(child, was_scalar)
+
+
+def _init_static_lrs(lr_scheduler: Any) -> list[bool]:
+    """Convert optimizer param-group LRs to static device tensors before graph capture.
+
+    Returns a per-group mask of whether the original LR was a non-tensor scalar,
+    so ``on_train_end`` and ``on_save_checkpoint`` can restore Python floats.
+    """
+    static_lrs: list[torch.Tensor] = []
+    was_scalar: list[bool] = []
+    for i, group in enumerate(lr_scheduler.optimizer.param_groups):
+        orig_lr = group["lr"]
+        was_scalar.append(not isinstance(orig_lr, torch.Tensor))
+        tensor_lr = _to_static_lr_tensor(orig_lr, _group_device(lr_scheduler, i))
+        group["lr"] = tensor_lr
+        static_lrs.append(tensor_lr)
+    lr_scheduler.static_lrs = static_lrs
+    return was_scalar
+
+
+def get_lr(lr_scheduler: Any) -> list[torch.Tensor]:
+    """Copy scheduler learning rates into static device tensors for CUDA graph replay."""
     lrs = lr_scheduler.__orig_get_lr__()
     if not hasattr(lr_scheduler, "static_lrs"):
-        lr_scheduler.static_lrs = lrs
-    for i in range(len(lrs)):
-        lr_scheduler.static_lrs[i].copy_(lrs[i])
+        lr_scheduler.static_lrs = [
+            _to_static_lr_tensor(lr, _group_device(lr_scheduler, i)) for i, lr in enumerate(lrs)
+        ]
+        return lr_scheduler.static_lrs
+    if len(lr_scheduler.static_lrs) != len(lrs):
+        raise ValueError(f"Static LR group count mismatch: expected {len(lr_scheduler.static_lrs)}, got {len(lrs)}")
+    with torch.no_grad():
+        for i, lr in enumerate(lrs):
+            if isinstance(lr, torch.Tensor):
+                if lr.numel() != 1:
+                    raise ValueError(f"Static LR tensor must have 1 element, got shape {tuple(lr.shape)}")
+                lr_scheduler.static_lrs[i].copy_(lr.detach().reshape(()), non_blocking=True)
+            else:
+                lr_scheduler.static_lrs[i].fill_(float(lr))
     return lr_scheduler.static_lrs
 
 
@@ -186,21 +338,27 @@ def get_optimizer_step(state):
             # Sleep for one second to let environment stable
             time.sleep(1)
             rank_zero_info("CUDAGraphCallback: capturing CUDA graph for module %s.", self.__class__.__name__)
-            with torch.cuda.graph(state.graph, stream=state.stream, capture_error_mode="global"):
-                # PyTorch CUDA graph doc for whole-network capturing mentions:
-                #
-                #   Sets grads to None before capture, so backward() will create
-                #   .grad attributes with allocations from the graph's private pool
-                #
-                # But it's not necessary, and it can lead to CUDA kernels inside
-                # `zero_grad()` being not captured.
-                optimizer.zero_grad(**zero_grad_kwargs)
-                self.__orig_optimizer_step__(
-                    epoch,
-                    batch_idx,
-                    optimizer,
-                    optimizer_closure=optimizer_closure,
-                )
+            gc_was_enabled = gc.isenabled()
+            gc.disable()
+            try:
+                with torch.cuda.graph(state.graph, stream=state.stream, capture_error_mode="global"):
+                    # PyTorch CUDA graph doc for whole-network capturing mentions:
+                    #
+                    #   Sets grads to None before capture, so backward() will create
+                    #   .grad attributes with allocations from the graph's private pool
+                    #
+                    # But it's not necessary, and it can lead to CUDA kernels inside
+                    # `zero_grad()` being not captured.
+                    optimizer.zero_grad(**zero_grad_kwargs)
+                    self.__orig_optimizer_step__(
+                        epoch,
+                        batch_idx,
+                        optimizer,
+                        optimizer_closure=optimizer_closure,
+                    )
+            finally:
+                if gc_was_enabled:
+                    gc.enable()
             torch.cuda.synchronize()
 
         # Graph replay and reconstruct missing result
@@ -349,6 +507,7 @@ class CUDAGraphCallback(Callback):
         os.environ["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = "0"
 
         self.state = CUDAGraphState(capture_iteration=capture_iteration, compile_step=compile_step)
+        self._orig_lr_was_scalar: dict[int, list[bool]] = {}
 
     def setup(self, trainer: "pl.Trainer", pl_module: "pl.LightningModule", stage: str) -> None:
         """Called when fit, validate, test, predict, or tune begins."""
@@ -446,10 +605,27 @@ class CUDAGraphCallback(Callback):
         # Ensure LR scheduler writes to static buffer
         # We don't include LR scheduler in the full CUDA graph for now since
         # its overhead is very small.
+        # PyTorch 2.0 renamed _LRScheduler to LRScheduler; accept both for built-in and NeMo schedulers.
+        lr_scheduler_types = tuple(
+            cls
+            for cls in (
+                getattr(torch.optim.lr_scheduler, "LRScheduler", None),
+                getattr(torch.optim.lr_scheduler, "_LRScheduler", None),
+            )
+            if cls is not None
+        )
+        self._orig_lr_was_scalar.clear()
         for config in trainer.lr_scheduler_configs:
             assert isinstance(
-                config.scheduler, torch.optim.lr_scheduler._LRScheduler
-            ), f"Expect _LRScheduler type but got {type(config.scheduler)}"
+                config.scheduler, lr_scheduler_types
+            ), f"Expect LRScheduler type but got {type(config.scheduler)}"
+            # Eagerly bind static device tensors before capture,
+            # so epoch-interval and composite schedulers update the captured LR addresses.
+            opt_id = id(config.scheduler.optimizer)
+            if opt_id not in self._orig_lr_was_scalar:
+                self._orig_lr_was_scalar[opt_id] = _init_static_lrs(config.scheduler)
+            else:
+                config.scheduler.static_lrs = [g["lr"] for g in config.scheduler.optimizer.param_groups]
             config.scheduler.__orig_get_lr__ = config.scheduler.get_lr
             config.scheduler.get_lr = MethodType(get_lr, config.scheduler)
 
@@ -490,6 +666,15 @@ class CUDAGraphCallback(Callback):
         for config in trainer.lr_scheduler_configs:
             config.scheduler.get_lr = config.scheduler.__orig_get_lr__
             del config.scheduler.__orig_get_lr__
+            if hasattr(config.scheduler, "static_lrs"):
+                del config.scheduler.static_lrs
+            was_scalar = self._orig_lr_was_scalar.get(id(config.scheduler.optimizer))
+            if was_scalar is not None:
+                for i, group in enumerate(config.scheduler.optimizer.param_groups):
+                    if i < len(was_scalar) and was_scalar[i] and isinstance(group["lr"], torch.Tensor):
+                        group["lr"] = float(group["lr"].item())
+                _restore_scheduler_last_lr(config.scheduler, was_scalar)
+        self._orig_lr_was_scalar.clear()
 
         LightningModule._LightningModule__to_tensor = LightningModule.__orig_to_tensor__
         del LightningModule.__orig_to_tensor__
@@ -559,8 +744,23 @@ class CUDAGraphCallback(Callback):
                     v = optimizer_state[k]
                     if isinstance(v, MethodType) and hasattr(v, "__self__"):
                         del optimizer_state[k]
+        if "optimizer_states" in checkpoint:
+            for opt_idx, opt_state in enumerate(checkpoint["optimizer_states"]):
+                if opt_idx < len(trainer.optimizers):
+                    was_scalar = self._orig_lr_was_scalar.get(id(trainer.optimizers[opt_idx]))
+                    if was_scalar is not None and "param_groups" in opt_state:
+                        for i, group in enumerate(opt_state["param_groups"]):
+                            if i < len(was_scalar) and was_scalar[i] and isinstance(group.get("lr"), torch.Tensor):
+                                group["lr"] = float(group["lr"].item())
         if "lr_schedulers" in checkpoint:
-            for lr_scheduler in checkpoint["lr_schedulers"]:
+            for sched_idx, lr_scheduler in enumerate(checkpoint["lr_schedulers"]):
+                lr_scheduler.pop("static_lrs", None)
+                if sched_idx < len(trainer.lr_scheduler_configs):
+                    was_scalar = self._orig_lr_was_scalar.get(
+                        id(trainer.lr_scheduler_configs[sched_idx].scheduler.optimizer)
+                    )
+                    if was_scalar is not None:
+                        _restore_scheduler_state_dict_last_lr(lr_scheduler, was_scalar)
                 for k in list(lr_scheduler.keys()):
                     v = lr_scheduler[k]
                     if isinstance(v, MethodType) and hasattr(v, "__self__"):

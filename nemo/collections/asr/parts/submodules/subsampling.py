@@ -20,6 +20,7 @@ import torch
 import torch.nn as nn
 import torch.nn.modules.module as torch_module
 import torch.utils.checkpoint
+from torch._subclasses.fake_tensor import is_fake
 from torch.nn import LayerNorm
 
 from nemo.collections.asr.parts.packed_sequence import (
@@ -1407,7 +1408,7 @@ def _max_pool2d_tiled(pool: nn.MaxPool2d, x: torch.Tensor) -> torch.Tensor:
     x = x[:, :, : height * kernel_height, : width * kernel_width]
     windows = x.unflatten(3, (width, kernel_width)).unflatten(2, (height, kernel_height))
     # the backward with a cumsum is the fastest and smallest under Inductor, and takes seconds as an eager CUDA kernel
-    return _TiledWindowMaximum.apply(windows, torch.compiler.is_compiling())
+    return _TiledWindowMaximum.apply(windows, torch.compiler.is_compiling() or is_fake(windows))
 
 
 class _TiledWindowMaximum(torch.autograd.Function):

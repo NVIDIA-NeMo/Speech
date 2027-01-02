@@ -764,6 +764,29 @@ class TestPackedChannelsLastConvSubsampling:
         assert torch.equal(actual, expected)
 
     @pytest.mark.unit
+    def test_tiled_max_pool_gradient_under_aot_function(self):
+        """Direct AOT tracing without Dynamo selects the counted backward form."""
+        from functorch.compile import aot_function, nop
+
+        pool = torch.nn.MaxPool2d(kernel_size=(2, 3), stride=(2, 3))
+        torch.manual_seed(0)
+        x = torch.randint(0, 3, (2, 3, 9, 11)).double().requires_grad_()
+        probe = torch.randn_like(pool(x))
+        (expected,) = torch.autograd.grad((pool(x) * probe).sum(), x)
+        seen_ops = []
+
+        def record_bw(gm, example_inputs):
+            seen_ops.extend(n.target for n in gm.graph.nodes if n.op == "call_function")
+            return nop(gm, example_inputs)
+
+        traced = aot_function(
+            lambda t: subsampling_module._max_pool2d_tiled(pool, t), fw_compiler=nop, bw_compiler=record_bw
+        )
+        (actual,) = torch.autograd.grad((traced(x) * probe).sum(), x)
+        assert torch.equal(actual, expected)
+        assert any("cumsum" in str(op) for op in seen_ops)
+
+    @pytest.mark.unit
     def test_forward_packed_gradients_match_the_layers_at_equal_maxima(self):
         """The option's path against the layers on features of three distinct values, through the whole module."""
         torch.manual_seed(0)

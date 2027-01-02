@@ -18,9 +18,11 @@
 import pytest
 import torch
 import torch._dynamo
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
 from nemo.collections.asr.parts.packed_sequence import (
+    PackedEncoderActivations,
     pack_encoder_output,
     packed_encoder_position_ids,
     packed_sequence_ids,
@@ -431,22 +433,22 @@ class TestPackedAttentionKeyWindow:
     @pytest.mark.unit
     def test_key_window_max_reach_and_fake_tensor_table_len(self):
         """key_window_max_reach sizes rel_pos_table_len without reading bounds, and FakeTensors do not sync."""
-        from torch._subclasses.fake_tensor import FakeTensorMode
-
-        from nemo.collections.asr.parts.packed_sequence import PackedEncoderActivations
-
         packed = pack_encoder_output(torch.zeros(3, 300, 1), torch.tensor([300, 0, 3]))
         positions = torch.arange(300)
-        ctx = PackedAttentionContext(packed, key_window=(positions - 64, positions + 15), key_window_max_reach=64)
-        assert ctx.rel_pos_table_len == 128
-        ctx_wide = PackedAttentionContext(
-            packed, key_window=(positions - 200, positions + 2), key_window_max_reach=200
+        # explicit reach overrides reading the bound tensors
+        ctx = PackedAttentionContext(packed, key_window=(positions - 1, positions + 1), key_window_max_reach=200)
+        assert ctx.rel_pos_table_len == 256
+        ctx_narrow = PackedAttentionContext(
+            packed, key_window=(positions - 64, positions + 15), key_window_max_reach=64
         )
-        assert ctx_wide.rel_pos_table_len == 256
+        assert ctx_narrow.rel_pos_table_len == 128
         with pytest.raises(TypeError, match="key_window_max_reach"):
             PackedAttentionContext(packed, key_window=(positions - 1, positions + 1), key_window_max_reach=True)
         with pytest.raises(ValueError, match="key_window_max_reach"):
             PackedAttentionContext(packed, key_window=(positions - 1, positions + 1), key_window_max_reach=-1)
+        for bad_window in (None, (None, None), (positions - 1, None), (None, positions + 1)):
+            with pytest.raises(ValueError, match="key_window_max_reach requires a key_window bounded on both sides"):
+                PackedAttentionContext(packed, key_window=bad_window, key_window_max_reach=10)
         with FakeTensorMode():
             fake_data = torch.zeros(303, 1)
             fake_lens = torch.tensor([300, 0, 3])

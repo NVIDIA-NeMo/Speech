@@ -102,9 +102,9 @@ class PackedAttentionContext:
         key_window_per_token: whether the ``key_window`` bounds are given per token, shape ``(T_total,)``,
             still as positions inside the utterance,
             for a window that differs between utterances, such as one that depends on the utterance length.
-        key_window_max_reach: optional upper bound on ``max(|q - k|)`` across the window as a Python int;
-            lets ``rel_pos_table_len`` size the relative-position table without reading the bound tensors
-            (required when tracing under ``torch.compile`` or direct ``aot_function``).
+        key_window_max_reach: optional upper bound on ``max(|q - k|)`` across a two-sided window as a Python int;
+            lets ``rel_pos_table_len`` narrow the relative-position table without reading the bound tensors
+            (avoids falling back to ``rel_pos_max_seqlen`` under ``torch.compile`` or direct ``aot_function``).
         causal: whether every token attends only to keys at or before its own position, inside the key window.
         rel_pos_kernel: whether relative-position attention runs the Triton kernel where it can (the default),
             or FlexAttention on CUDA whatever the dtype, the backend before the kernel,
@@ -180,6 +180,8 @@ class PackedAttentionContext:
         self.limits_keys = key_window is not None or causal
         # whether the window limits both sides, so that no key is further from its query than the window reaches
         self.key_window_is_bounded = key_window is not None and key_window[0] is not None and key_window[1] is not None
+        if key_window_max_reach is not None and not self.key_window_is_bounded:
+            raise ValueError("key_window_max_reach requires a key_window bounded on both sides.")
         # the Triton kernel reads the relative-position table of the longest utterance (at least one row),
         # FlexAttention one of its rounded length; FlexAttention runs a key window or causal attention
         self.rel_pos_kernel = (
@@ -266,7 +268,7 @@ class PackedAttentionContext:
 
         ``rel_pos_max_seqlen``, or the reach of a key window bounded on both sides plus one,
         rounded up like ``padded_max_seqlen``, so that the compiled FlexAttention kernels see few table shapes;
-        bounds on the device cost a device read.
+        bounds on the device cost a device read unless ``key_window_max_reach`` is given.
         """
         if self._rel_pos_table_len is None:
             table_len = self.rel_pos_max_seqlen
@@ -277,7 +279,12 @@ class PackedAttentionContext:
                 else:
                     first_key, last_key = self.key_window
                     # reading FakeTensors raises DataDependentOutputException during tracing; keep rel_pos_max_seqlen
-                    if not (torch.compiler.is_compiling() or is_fake(first_key) or is_fake(last_key)):
+                    if not (
+                        torch.compiler.is_compiling()
+                        or is_fake(first_key)
+                        or is_fake(last_key)
+                        or is_fake(self.position_ids)
+                    ):
                         if self.key_window_per_token:
                             positions = self.position_ids.to(first_key.device)
                         else:
@@ -994,27 +1001,17 @@ def _flex_packed_attention(
             rel = (center - q_idx + kv_idx).clamp(0, last_index)
             return score + bias[rows[q_idx], h, rel] * scale
 
+    q_flex = pad_tokens(q).transpose(0, 1).unsqueeze(0)
+    k_flex = pad_tokens(k).transpose(0, 1).unsqueeze(0)
+    v_flex = pad_tokens(v).transpose(0, 1).unsqueeze(0)
+    block_mask = context.block_mask()
     if is_traced:
         # An outer torch.compile or direct AOT trace captures flex_attention itself.
-        out = flex_attention(
-            pad_tokens(q).transpose(0, 1).unsqueeze(0),
-            pad_tokens(k).transpose(0, 1).unsqueeze(0),
-            pad_tokens(v).transpose(0, 1).unsqueeze(0),
-            score_mod=score_mod,
-            block_mask=context.block_mask(),
-            scale=scale,
-        )
+        out = flex_attention(q_flex, k_flex, v_flex, score_mod=score_mod, block_mask=block_mask, scale=scale)
     else:
         compiled = _compiled_flex_attention()
         with _recompile_limit_patch():
-            out = compiled(
-                pad_tokens(q).transpose(0, 1).unsqueeze(0),
-                pad_tokens(k).transpose(0, 1).unsqueeze(0),
-                pad_tokens(v).transpose(0, 1).unsqueeze(0),
-                score_mod=score_mod,
-                block_mask=context.block_mask(),
-                scale=scale,
-            )
+            out = compiled(q_flex, k_flex, v_flex, score_mod=score_mod, block_mask=block_mask, scale=scale)
     return out.squeeze(0).transpose(0, 1)[:total_tokens, :, :head_dim]
 
 

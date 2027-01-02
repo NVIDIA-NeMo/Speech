@@ -1766,7 +1766,7 @@ class StreamingTransformerEncoder(LanguageConditioningMixin, TransformerEncoder,
             chunk_start = positions // chunk * chunk
             key_window = (None if left < 0 else chunk_start - left // chunk * chunk, chunk_start + right)
             if left >= 0:
-                max_reach = max(left // chunk * chunk + chunk - 1, right)
+                max_reach = left // chunk * chunk + right
         elif left < 0 and right < 0:
             key_window = None
         else:

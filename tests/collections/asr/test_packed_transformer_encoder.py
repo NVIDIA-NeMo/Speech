@@ -1481,7 +1481,9 @@ def test_sequence_packed_direct_aot_function_with_flex_attention(mode):
     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
         eager_packed = PackedEncoderActivations.from_validated(x, lengths, cu_seqlens, max_seqlen=16, bounded=True)
         eager_out = encoder.forward_sequence_packed(eager_packed, None, bypass_pre_encode=True).data
-    eager_loss = eager_out.float().pow(2).mean()
+    # fixed random projection: the final LayerNorm makes a norm-like loss nearly constant
+    projection = torch.randn_like(eager_out, dtype=torch.float32)
+    eager_loss = (eager_out.float() * projection).sum()
     (eager_gx,) = torch.autograd.grad(eager_loss, (x,))
 
     saved_p = [(m, k, v) for m in encoder.modules() for k, v in list(m._parameters.items()) if v is not None]
@@ -1533,6 +1535,45 @@ def test_sequence_packed_direct_aot_function_with_flex_attention(mode):
             num_params_buffers=len(saved_p) + len(saved_b) + len(extra),
         )
         aot_out = compiled(*all_in)
-        (aot_gx,) = torch.autograd.grad(aot_out.float().pow(2).mean(), (x,))
+        (aot_gx,) = torch.autograd.grad((aot_out.float() * projection).sum(), (x,))
     torch.testing.assert_close(aot_out, eager_out, rtol=1e-2, atol=1e-2)
     torch.testing.assert_close(aot_gx, eager_gx, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.unit
+def test_get_flex_attention_and_streaming_context_under_fake_tensor_mode():
+    """_get_flex_attention and StreamingTransformerEncoder._packed_attention_context work with FakeTensors."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.nn.attention.flex_attention import flex_attention
+
+    from nemo.collections.asr.modules.transformer_encoder_utils import _get_flex_attention
+
+    with FakeTensorMode():
+        fake_cuda = torch.empty((1, 2, 16, 16), device="cuda", dtype=torch.bfloat16)
+        assert _get_flex_attention(fake_cuda) is flex_attention
+
+    for style, ctx_size, max_seqlen, expected_table in [
+        ("chunked_limited", [64, 15], 300, 128),
+        ("chunked_limited", [0, 0], 300, 128),
+        ("chunked_limited", [64, 15], 8, 128),
+        ("chunked_limited", [-1, 15], 300, 512),
+        ("sliding_window", [200, 10], 300, 256),
+        ("sliding_window", [-1, -1], 300, 512),
+    ]:
+        enc = StreamingTransformerEncoder(
+            feat_in=32,
+            d_model=32,
+            n_heads=2,
+            n_layers=1,
+            self_attention_model="rel_pos",
+            att_context_style=style,
+            att_context_size=ctx_size,
+            sync_max_audio_length=False,
+        )
+        with FakeTensorMode():
+            data = torch.zeros(max_seqlen, 32)
+            lens = torch.tensor([max_seqlen])
+            cu = torch.tensor([0, max_seqlen], dtype=torch.int32)
+            packed = PackedEncoderActivations.from_validated(data, lens, cu, max_seqlen=max_seqlen, bounded=True)
+            ctx = enc._packed_attention_context(packed)
+            assert ctx.rel_pos_table_len == expected_table

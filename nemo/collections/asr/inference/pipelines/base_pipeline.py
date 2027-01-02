@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from abc import abstractmethod
@@ -466,8 +467,22 @@ class BasePipeline(PipelineInterface):
                 'sample_rate',
                 'preprocessor_config',
                 'device',
+                'window_stride',
+                'subsampling_factor',
+                'tokens_per_frame',
             ],
         )
+
+        # The bufferer steps by the chunk's feature frames, while the encoder and the token offsets step by whole
+        # subsampled frames.
+        chunk_frames = self.chunk_size_in_secs / self.window_stride
+        step_frames = self.tokens_per_frame * self.subsampling_factor
+        if not math.isclose(chunk_frames, step_frames):
+            raise ValueError(
+                f"A chunk of {self.chunk_size_in_secs} s holds {chunk_frames:g} feature frames, but each step moves "
+                f"{self.tokens_per_frame} encoder frames of {self.subsampling_factor} feature frames ({step_frames}): "
+                f"chunk_size_in_secs must be a multiple of {self.subsampling_factor * self.window_stride:g} s."
+            )
 
         if self.use_cache:
             self.asr_model.check_pre_encode_cache()

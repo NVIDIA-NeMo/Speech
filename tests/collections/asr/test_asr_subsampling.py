@@ -162,6 +162,26 @@ def _full_pre_encode(encoder, features, pad_and_drop_preencoded=False):
     return encoded[:, drop : int(encoded_len[0])]
 
 
+def _cache_aware_pipeline(**overrides):
+    """The attributes ``BasePipeline.init_bufferer_for_cache_aware_streaming`` reads, for a 0.56 s chunk."""
+    attributes = dict(
+        asr_model=types.SimpleNamespace(check_pre_encode_cache=lambda: None),
+        use_cache=True,
+        num_slots=1,
+        use_feat_cache=False,
+        chunk_size_in_secs=0.56,
+        buffer_size_in_secs=0.65,
+        sample_rate=16000,
+        preprocessor_config={},
+        device="cpu",
+        window_stride=0.01,
+        subsampling_factor=8,
+        tokens_per_frame=7,
+    )
+    attributes.update(overrides)
+    return types.SimpleNamespace(**attributes)
+
+
 class TestStreamingDropExtraPreEncoded:
     """``drop_extra_pre_encoded`` must remove exactly the frames of a chunk's pre-encode cache.
 
@@ -279,21 +299,25 @@ class TestStreamingDropExtraPreEncoded:
 
         checks = []
         monkeypatch.setattr(base_pipeline, "BatchedCacheFeatureBufferer", lambda **kwargs: kwargs)
-        pipeline = types.SimpleNamespace(
-            asr_model=types.SimpleNamespace(check_pre_encode_cache=lambda: checks.append(True)),
-            use_cache=use_cache,
-            num_slots=1,
-            use_feat_cache=False,
-            chunk_size_in_secs=0.56,
-            buffer_size_in_secs=0.65,
-            sample_rate=16000,
-            preprocessor_config={},
-            device="cpu",
+        pipeline = _cache_aware_pipeline(
+            asr_model=types.SimpleNamespace(check_pre_encode_cache=lambda: checks.append(True)), use_cache=use_cache
         )
 
         base_pipeline.BasePipeline.init_bufferer_for_cache_aware_streaming(pipeline)
 
         assert checks == ([True] if use_cache else [])
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("use_cache", [True, False])
+    def test_cache_aware_pipelines_reject_a_chunk_off_the_encoder_step(self, monkeypatch, use_cache):
+        from nemo.collections.asr.inference.pipelines import base_pipeline
+
+        monkeypatch.setattr(base_pipeline, "BatchedCacheFeatureBufferer", lambda **kwargs: kwargs)
+        # The pipelines round 55 frames up to 7 encoder frames, which step by 56.
+        pipeline = _cache_aware_pipeline(chunk_size_in_secs=0.55, use_cache=use_cache)
+
+        with pytest.raises(ValueError, match="multiple of 0.08 s"):
+            base_pipeline.BasePipeline.init_bufferer_for_cache_aware_streaming(pipeline)
 
     @pytest.mark.unit
     @pytest.mark.parametrize("cache_size", [8, 11, 16, 32])

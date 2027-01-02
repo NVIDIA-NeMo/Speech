@@ -1667,10 +1667,6 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         else:
             streaming_cfg.pre_encode_cache_size = 0
 
-        # Number of subsampled output frames produced from the pre-encode left-context
-        # cache. This is what we drop after subsampling so chunked inference matches a
-        # full pass. For convolutional subsampling with stride > 1, this is NOT a simple
-        # floor division — see ``ConvSubsampling.get_streaming_drop_size``.
         if isinstance(streaming_cfg.pre_encode_cache_size, list):
             pre_encode_cache = streaming_cfg.pre_encode_cache_size[1]
         else:
@@ -1678,14 +1674,15 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
 
         if pre_encode_cache <= 0:
             streaming_cfg.drop_extra_pre_encoded = 0
-        elif hasattr(self.pre_encode, "get_streaming_drop_size"):
-            streaming_cfg.drop_extra_pre_encoded = self.pre_encode.get_streaming_drop_size(pre_encode_cache)
+        elif hasattr(self.pre_encode, "get_sampling_frames"):
+            streaming_cfg.drop_extra_pre_encoded = self._pre_encode_cache_drop(
+                pre_encode_cache, streaming_cfg.shift_size
+            )
+        elif isinstance(streaming_cfg.pre_encode_cache_size, list):
+            # Custom pre_encode modules that declare no sampling frames keep the legacy rules.
+            streaming_cfg.drop_extra_pre_encoded = 1 + (pre_encode_cache - 1) // self.subsampling_factor
         else:
-            # Preserve the legacy list/scalar rules for custom pre_encode modules.
-            if isinstance(streaming_cfg.pre_encode_cache_size, list):
-                streaming_cfg.drop_extra_pre_encoded = 1 + (pre_encode_cache - 1) // self.subsampling_factor
-            else:
-                streaming_cfg.drop_extra_pre_encoded = pre_encode_cache // self.subsampling_factor
+            streaming_cfg.drop_extra_pre_encoded = pre_encode_cache // self.subsampling_factor
 
         for m in self.layers.modules():
             if hasattr(m, "_max_cache_len"):
@@ -1695,6 +1692,31 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
                     m.cache_drop_size = streaming_cfg.cache_drop_size
 
         self.streaming_cfg = streaming_cfg
+
+    def _pre_encode_cache_drop(self, cache_size: int, shift_size: int | list[int]) -> int:
+        """Number of pre-encoded frames that a chunk's pre-encode cache produces.
+
+        The subsampling emits one frame per ``subsampling_factor`` input frames, counted from the
+        start of its input, whatever the per-stage strides. A chunk after the first is fed the
+        ``cache_size`` frames before it, so its frames match a full pass only when the cache starts
+        on that grid. The frames that come before the chunk are then the first
+        ``ceil(cache_size / subsampling_factor)``. Subsampling the cache on its own can give one
+        frame more, because right padding completes a window that belongs to the chunk.
+
+        Raises:
+            ValueError: if the cache does not start on the grid of the chunks it precedes.
+        """
+        factor = self.subsampling_factor
+        first_shift, next_shift = shift_size if isinstance(shift_size, list) else (shift_size, shift_size)
+        if next_shift % factor != 0 or (first_shift - cache_size) % factor != 0:
+            raise ValueError(
+                f"A pre-encode cache of {cache_size} frames does not line up with chunks that start at frame "
+                f"{first_shift} and every {next_shift} frames after it: with subsampling_factor {factor}, "
+                f"the chunk shifts must be multiples of {factor} after the first, and the cache size must leave "
+                f"the same remainder as {first_shift} when divided by {factor}, such as "
+                f"{factor + first_shift % factor}."
+            )
+        return -(-cache_size // factor)
 
     def get_initial_cache_state(self, batch_size=1, dtype=torch.float32, device=None, max_dim=0):
         if device is None:

@@ -14,6 +14,7 @@
 # limitations under the License.
 import contextlib
 import copy
+import math
 import os
 import tempfile
 from unittest import mock
@@ -78,14 +79,61 @@ class TestASRSubsamplingConvChunking:
         assert diff <= 0.2
 
 
-class TestStreamingDropExtraPreEncoded:
-    """``ConvSubsampling.get_streaming_drop_size`` must match what the encoder actually
-    produces from a ``cache_size``-long input segment.
+def _streaming_encoder(subsampling="striding", subsampling_factor=8, lookahead=6):
+    """A small cache-aware encoder with causal subsampling, for pre-encode streaming tests."""
+    from nemo.collections.asr.modules.conformer_encoder import ConformerEncoder
 
-    Regression test for the streaming/full-pass mismatch reported in
-    https://github.com/NVIDIA-NeMo/NeMo/issues/15482 — the old formula
-    ``1 + (cache_size - 1) // subsampling_factor`` diverges from the true convolutional
-    recurrence for arbitrary ``pre_encode_cache_size``.
+    torch.manual_seed(0)
+    encoder = ConformerEncoder(
+        feat_in=16,
+        n_layers=1,
+        d_model=16,
+        n_heads=4,
+        subsampling=subsampling,
+        subsampling_factor=subsampling_factor,
+        subsampling_conv_channels=8,
+        causal_downsampling=True,
+        att_context_style="chunked_limited",
+        att_context_size=[-1, lookahead],
+        conv_context_size="causal",
+    )
+    return encoder.eval()
+
+
+def _stream_pre_encode(encoder, features):
+    """Run ``encoder.pre_encode`` chunk by chunk the way cache-aware streaming feeds it.
+
+    Each chunk after the first gets the cached frames before it, drops ``drop_extra_pre_encoded``
+    frames after subsampling, and keeps ``valid_out_len`` frames unless it is the last chunk.
+    """
+    cfg = encoder.streaming_cfg
+
+    def pick(value, first):
+        return (value[0] if first else value[1]) if isinstance(value, list) else value
+
+    outputs = []
+    start, first, total = 0, True, features.size(1)
+    while start < total:
+        chunk, shift = pick(cfg.chunk_size, first), pick(cfg.shift_size, first)
+        cache = pick(cfg.pre_encode_cache_size, first)
+        segment = features[:, max(start - cache, 0) : start + chunk]
+        lengths = torch.tensor([segment.size(1)], dtype=torch.int64)
+        encoded, encoded_len = encoder.pre_encode(x=segment, lengths=lengths)
+        drop = 0 if first else cfg.drop_extra_pre_encoded
+        encoded = encoded[:, drop : int(encoded_len[0])]
+        if start + shift < total:
+            encoded = encoded[:, : cfg.valid_out_len]
+        outputs.append(encoded)
+        start, first = start + shift, False
+    return torch.cat(outputs, dim=1)
+
+
+class TestStreamingDropExtraPreEncoded:
+    """``drop_extra_pre_encoded`` must remove exactly the frames of a chunk's pre-encode cache.
+
+    Regression tests for https://github.com/NVIDIA-NeMo/Speech/issues/15482: the cache's frames are
+    the ones that start before the chunk on the subsampling grid, not the output length of the
+    cache on its own, and a cache that does not start on that grid cannot match a full pass.
     """
 
     @pytest.mark.unit
@@ -116,89 +164,79 @@ class TestStreamingDropExtraPreEncoded:
 
     @pytest.mark.unit
     @pytest.mark.parametrize(
-        "subsampling,subsampling_factor",
-        [
-            ("striding", 4),
-            ("striding", 8),
-            ("dw_striding", 4),
-            ("dw_striding", 8),
-        ],
+        "subsampling_factor,cache_size,expected_drop",
+        [(8, 1, 1), (8, 9, 2), (8, 17, 3), (8, 33, 5), (4, 5, 2), (4, 13, 4)],
     )
-    @pytest.mark.parametrize("cache_size", [1, 4, 8, 9, 11, 16, 32])
-    def test_drop_size_matches_forward(self, subsampling, subsampling_factor, cache_size):
-        """For a causal conv subsampling, the number of output frames the actual
-        ``forward`` returns from a ``cache_size``-long input must equal
-        ``get_streaming_drop_size(cache_size)``.
-        """
+    def test_drop_counts_cache_frames_before_the_chunk(self, subsampling_factor, cache_size, expected_drop):
+        encoder = _streaming_encoder(subsampling_factor=subsampling_factor)
+        encoder.pre_encode.get_streaming_cache_size = lambda: [0, cache_size]
+        encoder.setup_streaming_params()
+
+        assert encoder.streaming_cfg.drop_extra_pre_encoded == expected_drop
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("cache_size", [8, 11, 16, 32])
+    def test_cache_off_the_chunk_grid_is_rejected(self, cache_size):
+        # Chunks after the first start one frame past the grid, so the cache must too.
+        encoder = _streaming_encoder(subsampling_factor=8)
+        encoder.pre_encode.get_streaming_cache_size = lambda: [0, cache_size]
+
+        with pytest.raises(ValueError, match="does not line up"):
+            encoder.setup_streaming_params()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("conv_strides,cache_size", [([1, 3, 2], 7), ([4, 2], 9)])
+    def test_per_stage_strides_drop_matches_forward(self, conv_strides, cache_size):
         from nemo.collections.asr.parts.submodules.subsampling import ConvSubsampling
 
-        feat_in = 80
-        sub = ConvSubsampling(
-            subsampling=subsampling,
-            subsampling_factor=subsampling_factor,
-            feat_in=feat_in,
+        factor = math.prod(conv_strides)
+        encoder = _streaming_encoder()
+        encoder.pre_encode = ConvSubsampling(
+            subsampling="striding",
+            subsampling_factor=factor,
+            feat_in=16,
             feat_out=16,
-            conv_channels=16,
-            subsampling_conv_chunking_factor=1,
-            is_causal=True,
-        )
-        sub.eval()
-        x = torch.zeros(1, cache_size, feat_in)
-        lengths = torch.tensor([cache_size], dtype=torch.int64)
+            conv_channels=8,
+            conv_strides=conv_strides,
+        ).eval()
+        encoder.subsampling_factor = factor
+        encoder.setup_streaming_params()
+
         with torch.no_grad():
-            _, out_lengths = sub(x, lengths)
-        expected = int(out_lengths[0].item())
-        assert sub.get_streaming_drop_size(cache_size) == expected
+            _, lengths = encoder.pre_encode(x=torch.zeros(1, cache_size, 16), lengths=torch.tensor([cache_size]))
+        assert encoder.streaming_cfg.pre_encode_cache_size == [0, cache_size]
+        assert encoder.streaming_cfg.drop_extra_pre_encoded == int(lengths[0]) == 2
 
     @pytest.mark.unit
-    def test_drop_size_zero_for_empty_cache(self):
-        from nemo.collections.asr.parts.submodules.subsampling import ConvSubsampling, StackingSubsampling
+    @pytest.mark.parametrize("subsampling", ["striding", "dw_striding"])
+    @pytest.mark.parametrize("subsampling_factor", [4, 8])
+    def test_streaming_pre_encode_matches_full_pass(self, subsampling, subsampling_factor):
+        encoder = _streaming_encoder(subsampling=subsampling, subsampling_factor=subsampling_factor)
+        features = torch.randn(1, 203, 16)
 
-        sub = ConvSubsampling(
-            subsampling="striding",
-            subsampling_factor=8,
-            feat_in=80,
-            feat_out=16,
-            conv_channels=16,
-            subsampling_conv_chunking_factor=1,
-            is_causal=True,
-        )
-        assert sub.get_streaming_drop_size(0) == 0
+        with torch.no_grad():
+            full, full_len = encoder.pre_encode(x=features, lengths=torch.tensor([features.size(1)]))
+            streamed = _stream_pre_encode(encoder, features)
 
-        stack = StackingSubsampling(subsampling_factor=4, feat_in=80, feat_out=16)
-        assert stack.get_streaming_drop_size(0) == 0
+        # 203 frames leave a partial last chunk.
+        torch.testing.assert_close(streamed, full[:, : int(full_len[0])])
 
     @pytest.mark.unit
-    def test_drop_size_legacy_formula_diverges_for_non_default_cache(self):
-        """Document the bug being fixed: at the issue-reported case ``cache_size=11``
-        with ``subsampling_factor=8``, the old formula returns 2 but the true value is 3.
-        """
-        from nemo.collections.asr.parts.submodules.subsampling import ConvSubsampling
+    def test_cache_on_the_grid_of_chunks_that_start_on_it(self):
+        # Chunks of 56 frames start on the grid, so a 32-frame cache ends four frames before frame 56.
+        encoder = _streaming_encoder(subsampling_factor=8)
+        encoder.pre_encode.get_sampling_frames = lambda: 8
+        encoder.pre_encode.get_streaming_cache_size = lambda: [0, 32]
+        encoder.setup_streaming_params()
+        features = torch.randn(1, 150, 16)
 
-        sub = ConvSubsampling(
-            subsampling="striding",
-            subsampling_factor=8,
-            feat_in=80,
-            feat_out=16,
-            conv_channels=16,
-            subsampling_conv_chunking_factor=1,
-            is_causal=True,
-        )
-        cache_size = 11
-        legacy = 1 + (cache_size - 1) // 8
-        assert legacy == 2  # old, wrong
-        assert sub.get_streaming_drop_size(cache_size) == 3  # new, matches the forward pass
+        with torch.no_grad():
+            full, full_len = encoder.pre_encode(x=features, lengths=torch.tensor([features.size(1)]))
+            streamed = _stream_pre_encode(encoder, features)
 
-    @pytest.mark.unit
-    def test_stacking_drop_size(self):
-        from nemo.collections.asr.parts.submodules.subsampling import StackingSubsampling
-
-        stack = StackingSubsampling(subsampling_factor=4, feat_in=80, feat_out=16)
-        # StackingSubsampling.get_streaming_cache_size() returns 0 by default, but the
-        # helper should still answer sensibly for any positive cache_size.
-        assert stack.get_streaming_drop_size(4) == 1
-        assert stack.get_streaming_drop_size(7) == 1
-        assert stack.get_streaming_drop_size(8) == 2
+        assert encoder.streaming_cfg.shift_size == 56
+        assert encoder.streaming_cfg.drop_extra_pre_encoded == 4
+        torch.testing.assert_close(streamed, full[:, : int(full_len[0])])
 
 
 def _build_conv_subsampling(feat_in=16, conv_channels=8, factor=4):

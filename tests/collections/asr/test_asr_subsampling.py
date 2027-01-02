@@ -21,7 +21,7 @@ from unittest import mock
 
 import pytest
 import torch
-from omegaconf import ListConfig
+from omegaconf import ListConfig, OmegaConf
 
 from nemo.collections.asr.models import ASRModel
 from nemo.collections.asr.parts.packed_sequence import pack_encoder_output, packed_slot_layout
@@ -79,8 +79,11 @@ class TestASRSubsamplingConvChunking:
         assert diff <= 0.2
 
 
-def _streaming_encoder(subsampling="striding", subsampling_factor=8, lookahead=6):
-    """A small cache-aware encoder with causal subsampling, for pre-encode streaming tests."""
+def _streaming_encoder(subsampling="striding", subsampling_factor=8, lookahead=6, cache_size=None):
+    """A small cache-aware encoder with causal subsampling, for pre-encode streaming tests.
+
+    ``cache_size`` replaces the subsampling's pre-encode cache of ``subsampling_factor + 1`` frames.
+    """
     from nemo.collections.asr.modules.conformer_encoder import ConformerEncoder
 
     torch.manual_seed(0)
@@ -97,43 +100,72 @@ def _streaming_encoder(subsampling="striding", subsampling_factor=8, lookahead=6
         att_context_size=[-1, lookahead],
         conv_context_size="causal",
     )
+    if cache_size is not None:
+        encoder.pre_encode.get_streaming_cache_size = lambda: [0, cache_size]
+        encoder.setup_streaming_params()
     return encoder.eval()
 
 
-def _stream_pre_encode(encoder, features):
-    """Run ``encoder.pre_encode`` chunk by chunk the way cache-aware streaming feeds it.
+class _StreamingModel(torch.nn.Module):
+    """The parts of an ASR model that ``CacheAwareStreamingAudioBuffer`` reads."""
 
-    Each chunk after the first gets the cached frames before it, drops ``drop_extra_pre_encoded``
-    frames after subsampling, and keeps ``valid_out_len`` frames unless it is the last chunk.
+    def __init__(self, encoder):
+        super().__init__()
+        self.encoder = encoder
+        self._cfg = OmegaConf.create({"preprocessor": {"normalize": "None", "dither": 0.0, "pad_to": 0}})
+
+    @property
+    def device(self):
+        return torch.device("cpu")
+
+    @staticmethod
+    def from_config_dict(config):
+        return torch.nn.Identity()
+
+
+def _stream_pre_encode(encoder, features, pad_and_drop_preencoded=False):
+    """Run ``encoder.pre_encode`` on the chunks of a ``CacheAwareStreamingAudioBuffer``.
+
+    Each chunk drops ``drop_extra_pre_encoded`` frames after subsampling, except the first one without
+    ``pad_and_drop_preencoded``, and keeps ``valid_out_len`` frames unless it is the last chunk.
     """
+    from nemo.collections.asr.parts.utils.streaming_utils import CacheAwareStreamingAudioBuffer
+
+    buffer = CacheAwareStreamingAudioBuffer(
+        model=_StreamingModel(encoder), pad_and_drop_preencoded=pad_and_drop_preencoded
+    )
+    buffer.append_processed_signal(features.transpose(1, 2))
     cfg = encoder.streaming_cfg
-
-    def pick(value, first):
-        return (value[0] if first else value[1]) if isinstance(value, list) else value
-
     outputs = []
-    start, first, total = 0, True, features.size(1)
-    while start < total:
-        chunk, shift = pick(cfg.chunk_size, first), pick(cfg.shift_size, first)
-        cache = pick(cfg.pre_encode_cache_size, first)
-        segment = features[:, max(start - cache, 0) : start + chunk]
-        lengths = torch.tensor([segment.size(1)], dtype=torch.int64)
-        encoded, encoded_len = encoder.pre_encode(x=segment, lengths=lengths)
-        drop = 0 if first else cfg.drop_extra_pre_encoded
+    for step, (chunk, chunk_lengths) in enumerate(buffer):
+        encoded, encoded_len = encoder.pre_encode(x=chunk.transpose(1, 2), lengths=chunk_lengths)
+        drop = cfg.drop_extra_pre_encoded if step > 0 or pad_and_drop_preencoded else 0
         encoded = encoded[:, drop : int(encoded_len[0])]
-        if start + shift < total:
+        if not buffer.is_buffer_empty():
             encoded = encoded[:, : cfg.valid_out_len]
         outputs.append(encoded)
-        start, first = start + shift, False
     return torch.cat(outputs, dim=1)
+
+
+def _full_pre_encode(encoder, features, pad_and_drop_preencoded=False):
+    """The full-pass frames that streaming should reproduce; padded as ``pad_for_streaming`` pads when asked."""
+    from nemo.collections.asr.parts.preprocessing.features import ZERO_LEVEL_SPEC_DB_VAL
+
+    drop = 0
+    if pad_and_drop_preencoded:
+        cache_size = encoder.streaming_cfg.pre_encode_cache_size[1]
+        features = torch.nn.functional.pad(features, (0, 0, cache_size, 0), value=ZERO_LEVEL_SPEC_DB_VAL)
+        drop = encoder.streaming_cfg.drop_extra_pre_encoded
+    encoded, encoded_len = encoder.pre_encode(x=features, lengths=torch.tensor([features.size(1)]))
+    return encoded[:, drop : int(encoded_len[0])]
 
 
 class TestStreamingDropExtraPreEncoded:
     """``drop_extra_pre_encoded`` must remove exactly the frames of a chunk's pre-encode cache.
 
-    Regression tests for https://github.com/NVIDIA-NeMo/Speech/issues/15482: the cache's frames are
-    the ones that start before the chunk on the subsampling grid, not the output length of the
-    cache on its own, and a cache that does not start on that grid cannot match a full pass.
+    Regression tests for https://github.com/NVIDIA-NeMo/Speech/issues/15482: the cache's frames are the ones that
+    start before the chunk on the subsampling grid, not the output length of the cache on its own, and a cache
+    that does not start on that grid, or does not hold the history the subsampling reads, cannot match a full pass.
     """
 
     @pytest.mark.unit
@@ -165,24 +197,58 @@ class TestStreamingDropExtraPreEncoded:
     @pytest.mark.unit
     @pytest.mark.parametrize(
         "subsampling_factor,cache_size,expected_drop",
-        [(8, 1, 1), (8, 9, 2), (8, 17, 3), (8, 33, 5), (4, 5, 2), (4, 13, 4)],
+        [(8, 9, 2), (8, 17, 3), (8, 33, 5), (4, 5, 2), (4, 13, 4)],
     )
     def test_drop_counts_cache_frames_before_the_chunk(self, subsampling_factor, cache_size, expected_drop):
-        encoder = _streaming_encoder(subsampling_factor=subsampling_factor)
-        encoder.pre_encode.get_streaming_cache_size = lambda: [0, cache_size]
-        encoder.setup_streaming_params()
+        encoder = _streaming_encoder(subsampling_factor=subsampling_factor, cache_size=cache_size)
 
         assert encoder.streaming_cfg.drop_extra_pre_encoded == expected_drop
+        encoder.check_pre_encode_cache()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("subsampling_factor", [4, 8])
+    @pytest.mark.parametrize("pad_and_drop_preencoded", [False, True])
+    def test_cache_shorter_than_the_history_is_rejected(self, subsampling_factor, pad_and_drop_preencoded):
+        # One cached frame starts on the grid, but the first kept frame reads 6 (factor 4) or 14 (factor 8) back.
+        encoder = _streaming_encoder(subsampling_factor=subsampling_factor, cache_size=1)
+
+        with pytest.raises(ValueError, match="too short"):
+            _stream_pre_encode(encoder, torch.randn(1, 100, 16), pad_and_drop_preencoded)
+
+    @pytest.mark.unit
+    def test_default_cache_of_causal_conv1d_subsampling_is_rejected(self, monkeypatch):
+        # Kernels of 5 read 28 frames back at factor 8, more than the 16 that the default 9-frame cache covers.
+        encoder = _streaming_encoder(subsampling="striding_conv1d", subsampling_factor=8)
+        features = torch.randn(1, 203, 16)
+
+        with monkeypatch.context() as patch, torch.no_grad():
+            patch.setattr(encoder, "check_pre_encode_cache", lambda pad_and_drop_preencoded=False: None)
+            assert not torch.allclose(_stream_pre_encode(encoder, features), _full_pre_encode(encoder, features))
+        with pytest.raises(ValueError, match="too short"):
+            _stream_pre_encode(encoder, features)
 
     @pytest.mark.unit
     @pytest.mark.parametrize("cache_size", [8, 11, 16, 32])
-    def test_cache_off_the_chunk_grid_is_rejected(self, cache_size):
+    def test_cache_off_the_chunk_grid_is_rejected_without_padding(self, cache_size):
         # Chunks after the first start one frame past the grid, so the cache must too.
-        encoder = _streaming_encoder(subsampling_factor=8)
-        encoder.pre_encode.get_streaming_cache_size = lambda: [0, cache_size]
+        encoder = _streaming_encoder(subsampling_factor=8, cache_size=cache_size)
 
         with pytest.raises(ValueError, match="does not line up"):
-            encoder.setup_streaming_params()
+            _stream_pre_encode(encoder, torch.randn(1, 100, 16))
+
+    @pytest.mark.unit
+    def test_padded_streaming_accepts_a_cache_off_the_first_chunk_grid(self):
+        # With pad_and_drop_preencoded every chunk starts at a multiple of 56, so a 32-frame cache drops 4 frames.
+        encoder = _streaming_encoder(subsampling_factor=8, cache_size=32)
+        features = torch.randn(1, 150, 16)
+
+        with torch.no_grad():
+            streamed = _stream_pre_encode(encoder, features, pad_and_drop_preencoded=True)
+            full = _full_pre_encode(encoder, features, pad_and_drop_preencoded=True)
+
+        assert encoder.streaming_cfg.shift_size == [49, 56]
+        assert encoder.streaming_cfg.drop_extra_pre_encoded == 4
+        torch.testing.assert_close(streamed, full)
 
     @pytest.mark.unit
     @pytest.mark.parametrize("conv_strides,cache_size", [([1, 3, 2], 7), ([4, 2], 9)])
@@ -210,33 +276,17 @@ class TestStreamingDropExtraPreEncoded:
     @pytest.mark.unit
     @pytest.mark.parametrize("subsampling", ["striding", "dw_striding"])
     @pytest.mark.parametrize("subsampling_factor", [4, 8])
-    def test_streaming_pre_encode_matches_full_pass(self, subsampling, subsampling_factor):
+    @pytest.mark.parametrize("pad_and_drop_preencoded", [False, True])
+    def test_streaming_pre_encode_matches_full_pass(self, subsampling, subsampling_factor, pad_and_drop_preencoded):
         encoder = _streaming_encoder(subsampling=subsampling, subsampling_factor=subsampling_factor)
         features = torch.randn(1, 203, 16)
 
         with torch.no_grad():
-            full, full_len = encoder.pre_encode(x=features, lengths=torch.tensor([features.size(1)]))
-            streamed = _stream_pre_encode(encoder, features)
+            streamed = _stream_pre_encode(encoder, features, pad_and_drop_preencoded)
+            full = _full_pre_encode(encoder, features, pad_and_drop_preencoded)
 
         # 203 frames leave a partial last chunk.
-        torch.testing.assert_close(streamed, full[:, : int(full_len[0])])
-
-    @pytest.mark.unit
-    def test_cache_on_the_grid_of_chunks_that_start_on_it(self):
-        # Chunks of 56 frames start on the grid, so a 32-frame cache ends four frames before frame 56.
-        encoder = _streaming_encoder(subsampling_factor=8)
-        encoder.pre_encode.get_sampling_frames = lambda: 8
-        encoder.pre_encode.get_streaming_cache_size = lambda: [0, 32]
-        encoder.setup_streaming_params()
-        features = torch.randn(1, 150, 16)
-
-        with torch.no_grad():
-            full, full_len = encoder.pre_encode(x=features, lengths=torch.tensor([features.size(1)]))
-            streamed = _stream_pre_encode(encoder, features)
-
-        assert encoder.streaming_cfg.shift_size == 56
-        assert encoder.streaming_cfg.drop_extra_pre_encoded == 4
-        torch.testing.assert_close(streamed, full[:, : int(full_len[0])])
+        torch.testing.assert_close(streamed, full)
 
 
 def _build_conv_subsampling(feat_in=16, conv_channels=8, factor=4):

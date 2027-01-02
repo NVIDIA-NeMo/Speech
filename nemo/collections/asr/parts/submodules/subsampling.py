@@ -728,6 +728,20 @@ class ConvSubsampling(torch.nn.Module):
     def get_streaming_cache_size(self):
         return [0, self.subsampling_factor + 1]
 
+    def get_streaming_history(self) -> int:
+        """Input frames before its own position that an output frame reads.
+
+        Each stage reads back its left padding at its own input rate, or its two 3x3 convolutions for vggnet, so a
+        streaming chunk needs this many cached frames before the first frame it keeps.
+        """
+        strides = self._time_strides if self._time_strides is not None else [self._stride] * self._sampling_num
+        stage_history = 2 if self._subsampling == 'vggnet' else self._left_padding
+        history, rate = 0, 1
+        for stride in strides:
+            history += stage_history * rate
+            rate *= stride
+        return history
+
     def _first_conv_output_numel(self, x):
         """Element count of the first conv's output, the largest activation of the default stacks.
 

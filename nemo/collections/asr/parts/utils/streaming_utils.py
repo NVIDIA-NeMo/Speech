@@ -1585,6 +1585,8 @@ class CacheAwareStreamingAudioBuffer:
         if model.encoder.streaming_cfg is None:
             model.encoder.setup_streaming_params()
         self.streaming_cfg = model.encoder.streaming_cfg
+        if hasattr(model.encoder, "check_pre_encode_cache"):
+            model.encoder.check_pre_encode_cache(pad_and_drop_preencoded=pad_and_drop_preencoded)
 
         self.input_features = model.encoder._feat_in
 

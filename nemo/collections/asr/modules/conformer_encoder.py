@@ -1675,9 +1675,9 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         if pre_encode_cache <= 0:
             streaming_cfg.drop_extra_pre_encoded = 0
         elif hasattr(self.pre_encode, "get_sampling_frames"):
-            streaming_cfg.drop_extra_pre_encoded = self._pre_encode_cache_drop(
-                pre_encode_cache, streaming_cfg.shift_size
-            )
+            # The cache's frames are the ones that start before the chunk on the subsampling grid.
+            # check_pre_encode_cache says when streaming with this cache matches a full pass.
+            streaming_cfg.drop_extra_pre_encoded = -(-pre_encode_cache // self.subsampling_factor)
         elif isinstance(streaming_cfg.pre_encode_cache_size, list):
             # Custom pre_encode modules that declare no sampling frames keep the legacy rules.
             streaming_cfg.drop_extra_pre_encoded = 1 + (pre_encode_cache - 1) // self.subsampling_factor
@@ -1693,30 +1693,58 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
 
         self.streaming_cfg = streaming_cfg
 
-    def _pre_encode_cache_drop(self, cache_size: int, shift_size: int | list[int]) -> int:
-        """Number of pre-encoded frames that a chunk's pre-encode cache produces.
+    def check_pre_encode_cache(self, pad_and_drop_preencoded: bool = False) -> None:
+        """Check that cache-aware streaming with this pre-encode cache reproduces a full pass.
 
-        The subsampling emits one frame per ``subsampling_factor`` input frames, counted from the
-        start of its input, whatever the per-stage strides. A chunk after the first is fed the
-        ``cache_size`` frames before it, so its frames match a full pass only when the cache starts
-        on that grid. The frames that come before the chunk are then the first
-        ``ceil(cache_size / subsampling_factor)``. Subsampling the cache on its own can give one
-        frame more, because right padding completes a window that belongs to the chunk.
+        The subsampling emits one frame per ``subsampling_factor`` input frames, counted from the start of its
+        input, and every chunk after the first is fed the ``cache_size`` input frames before it. The frames that
+        come before the chunk, the first ``ceil(cache_size / subsampling_factor)``, are dropped. The result matches
+        a full pass only when all of these hold:
+
+        * The chunk shifts after the first are multiples of ``subsampling_factor``, so every later chunk starts at
+          the same point of the grid.
+        * The cache starts on the grid. Without ``pad_and_drop_preencoded``, ``cache_size`` must leave the same
+          remainder as the first shift when divided by ``subsampling_factor``. With it, the first chunk is padded by
+          the cache size, as the full pass is, and any cache size lines up.
+        * The cache holds the history the first kept frame reads: the dropped frames span at least the input frames
+          that the subsampling reads before a frame's own position (``get_streaming_history``).
+
+        A subsampling that is not causal also reads ahead, so the last frames of a chunk still differ from a full
+        pass unless the chunk carries that lookahead.
+
+        Args:
+            pad_and_drop_preencoded: whether the first chunk is padded by the cache size and its pre-encoded frames
+                are dropped too, as ``CacheAwareStreamingAudioBuffer`` does with this option.
 
         Raises:
-            ValueError: if the cache does not start on the grid of the chunks it precedes.
+            ValueError: if a condition does not hold.
         """
+        cfg = self.streaming_cfg
+        cache = cfg.pre_encode_cache_size
+        cache_size = cache[1] if isinstance(cache, list) else cache
+        if cache_size <= 0 or not hasattr(self.pre_encode, "get_sampling_frames"):
+            return
         factor = self.subsampling_factor
-        first_shift, next_shift = shift_size if isinstance(shift_size, list) else (shift_size, shift_size)
-        if next_shift % factor != 0 or (first_shift - cache_size) % factor != 0:
+        shift = cfg.shift_size
+        first_shift, next_shift = (shift[0], shift[1]) if isinstance(shift, list) else (shift, shift)
+        if next_shift % factor != 0:
+            raise ValueError(
+                f"Chunks that start every {next_shift} frames do not stay on the grid of subsampling_factor "
+                f"{factor}: the chunk shift must be a multiple of {factor}."
+            )
+        if not pad_and_drop_preencoded and (first_shift - cache_size) % factor != 0:
             raise ValueError(
                 f"A pre-encode cache of {cache_size} frames does not line up with chunks that start at frame "
-                f"{first_shift} and every {next_shift} frames after it: with subsampling_factor {factor}, "
-                f"the chunk shifts must be multiples of {factor} after the first, and the cache size must leave "
-                f"the same remainder as {first_shift} when divided by {factor}, such as "
-                f"{factor + first_shift % factor}."
+                f"{first_shift}: with subsampling_factor {factor}, the cache size must leave the same remainder as "
+                f"{first_shift} when divided by {factor}, such as {factor + first_shift % factor}, or the buffer must "
+                f"use pad_and_drop_preencoded."
             )
-        return -(-cache_size // factor)
+        history = self.pre_encode.get_streaming_history() if hasattr(self.pre_encode, "get_streaming_history") else 0
+        if factor * cfg.drop_extra_pre_encoded < history:
+            raise ValueError(
+                f"A pre-encode cache of {cache_size} frames is too short: the first frame a chunk keeps reads "
+                f"{history} input frames back, but the cache covers {factor * cfg.drop_extra_pre_encoded} of them."
+            )
 
     def get_initial_cache_state(self, batch_size=1, dtype=torch.float32, device=None, max_dim=0):
         if device is None:

@@ -14,10 +14,12 @@
 # limitations under the License.
 
 import functools
+import gc
 import inspect
 from collections import OrderedDict
 from types import MethodType, SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 import torch._dynamo
@@ -36,7 +38,10 @@ from nemo.utils.callbacks.cuda_graph import (
     CUDAGraphCallback,
     CUDAGraphState,
     get_compiled_training_loss,
+    get_lr,
+    get_optimizer_step,
     get_training_step,
+    struct_copy_two,
 )
 
 CAPTURE_ITERATION = 12
@@ -121,6 +126,9 @@ class _Graph:
 
     def reset(self):
         self.resets += 1
+
+    def replay(self):
+        pass
 
 
 class TestCUDAGraphCallbackPatches:
@@ -545,3 +553,319 @@ class TestCUDAGraphCallbackCompiledStep:
         _fit(model, "torch_compile", same_batches=True)
         replayed = model.losses[CAPTURE_ITERATION + 1 :]
         assert len(set(replayed)) == len(replayed)
+
+
+class _TupleBatchModel(_LossModel):
+    """A model whose training_step consumes tuple batches and emits a tuple entry in outputs."""
+
+    def training_step(self, batch, batch_idx):
+        loss, logs = self.training_loss(batch)
+        return {"loss": loss, "extra": (logs["output_norm"], "tag")}
+
+
+class _ScheduledLRModel(_LossModel):
+    """A model with configurable LR scheduler mode and capturable AdamW."""
+
+    def __init__(self, lr: float = 0.05, schedule: str = "cosine_step"):
+        super().__init__(lr=lr)
+        self.schedule = schedule
+        self.recorded_lrs = []
+
+    def on_train_batch_end(self, outputs, batch, batch_idx):
+        super().on_train_batch_end(outputs, batch, batch_idx)
+        lr = self.trainer.optimizers[0].param_groups[0]["lr"]
+        self.recorded_lrs.append(float(lr))
+
+    def configure_optimizers(self):
+        if self.schedule == "cpu_tensor_lr":
+            optimizer = torch.optim.AdamW(self.parameters(), lr=torch.tensor(self.lr), capturable=True)
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=STEPS, eta_min=1e-4)
+            return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "interval": "step"}}
+        optimizer = torch.optim.AdamW(self.parameters(), lr=self.lr, capturable=True)
+        if self.schedule == "cosine_step":
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=STEPS, eta_min=1e-4)
+            return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "interval": "step"}}
+        if self.schedule == "step_epoch":
+            scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.1)
+            return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "interval": "epoch"}}
+        if self.schedule == "sequential_step":
+            # Milestone at 14 fires after CAPTURE_ITERATION=12 so the transition runs under replay.
+            first = torch.optim.lr_scheduler.LinearLR(optimizer, start_factor=1.0, end_factor=0.5, total_iters=14)
+            second = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=STEPS - 14, eta_min=1e-4)
+            scheduler = torch.optim.lr_scheduler.SequentialLR(optimizer, [first, second], milestones=[14])
+            return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "interval": "step"}}
+        raise ValueError(f"Unknown schedule: {self.schedule}")
+
+
+class _TupleDataset(torch.utils.data.Dataset):
+    def __init__(self, features, targets):
+        self.features = features
+        self.targets = targets
+
+    def __len__(self):
+        return len(self.features)
+
+    def __getitem__(self, idx):
+        return self.features[idx], self.targets[idx]
+
+
+def _tuple_collate(samples):
+    xs, ys = zip(*samples)
+    return (torch.stack(xs), torch.stack(ys))
+
+
+class TestCUDAGraphStaticBuffersAndLR:
+    @pytest.mark.unit
+    def test_struct_copy_two_supports_tuples_and_nested_containers(self):
+        tgt = (
+            torch.zeros(2, 3),
+            {"x": [torch.zeros(2), 1]},
+            "meta",
+            float("nan"),
+            np.int64(7),
+            np.float32("nan"),
+            10**400,
+        )
+        src = (
+            torch.ones(2, 3),
+            {"x": [torch.full((2,), 5.0), 9]},
+            "meta",
+            float("nan"),
+            np.int64(7),
+            np.float32("nan"),
+            10**400,
+        )
+        struct_copy_two(tgt, src)
+        torch.testing.assert_close(tgt[0], torch.ones(2, 3))
+        torch.testing.assert_close(tgt[1]["x"][0], torch.full((2,), 5.0))
+        assert tgt[1]["x"][1] == 9
+
+    @pytest.mark.unit
+    def test_struct_copy_two_rejects_changed_non_tensor_tuple_element(self):
+        tgt = (torch.zeros(2), "a")
+        with pytest.raises(ValueError, match="tuple element 1 is non-tensor and changed"):
+            struct_copy_two(tgt, (torch.ones(2), "b"))
+        with pytest.raises(ValueError, match="tuple element 1 is non-tensor and changed"):
+            struct_copy_two((torch.zeros(2), 1), (torch.ones(2), True))
+
+    @pytest.mark.unit
+    def test_struct_copy_two_rejects_shape_and_dtype_mismatch_without_broadcasting(self):
+        tgt = torch.zeros(4, 3, dtype=torch.float32)
+        # (1, 3) would silently broadcast into (4, 3) without an explicit shape check.
+        with pytest.raises(ValueError, match="Static buffer tensor mismatch"):
+            struct_copy_two(tgt, torch.ones(1, 3, dtype=torch.float32))
+        with pytest.raises(ValueError, match="Static buffer tensor mismatch"):
+            struct_copy_two(tgt, torch.ones(4, 3, dtype=torch.float16))
+
+    @pytest.mark.unit
+    def test_struct_copy_two_rejects_container_and_slot_type_mismatches(self):
+        with pytest.raises(ValueError, match="tuple mismatch"):
+            struct_copy_two((torch.zeros(2),), (torch.ones(2), torch.ones(2)))
+        with pytest.raises(ValueError, match="list mismatch"):
+            struct_copy_two([torch.zeros(2)], [torch.ones(2), torch.ones(2)])
+        with pytest.raises(ValueError, match="dict keys mismatch"):
+            struct_copy_two({"a": torch.zeros(2)}, {"b": torch.ones(2)})
+        with pytest.raises(TypeError, match="Static buffer expected list, got tuple"):
+            struct_copy_two([torch.zeros(2)], (torch.ones(2),))
+        # Never drop a static tensor or container reference by overwriting it with None.
+        with pytest.raises(TypeError, match="tuple element 0 expected Tensor, got NoneType"):
+            struct_copy_two((torch.zeros(2),), (None,))
+        with pytest.raises(TypeError, match="list element 0 expected Tensor, got NoneType"):
+            struct_copy_two([torch.zeros(2)], [None])
+        with pytest.raises(TypeError, match="dict entry .* expected Tensor, got NoneType"):
+            struct_copy_two({"a": torch.zeros(2)}, {"a": None})
+        with pytest.raises(TypeError, match="dict entry .* expected list, got NoneType"):
+            struct_copy_two({"b": [torch.zeros(2)]}, {"b": None})
+
+    @pytest.mark.unit
+    def test_get_lr_handles_float_and_tensor_schedulers_and_rejects_group_change(self):
+        p0 = nn.Parameter(torch.randn(3))
+        optimizer = torch.optim.SGD([{"params": [p0], "lr": 0.1}, {"params": [], "lr": 0.05}])
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=10, eta_min=0.01)
+        scheduler.__orig_get_lr__ = scheduler.get_lr
+        scheduler.get_lr = MethodType(get_lr, scheduler)
+        optimizer.step()
+        scheduler.step()
+        assert len(scheduler.static_lrs) == 2
+        first_tensors = list(scheduler.static_lrs)
+        first_vals = [float(t) for t in first_tensors]
+        optimizer.step()
+        scheduler.step()
+        assert [t is f for t, f in zip(scheduler.static_lrs, first_tensors)] == [True, True]
+        assert float(scheduler.static_lrs[0]) < first_vals[0]
+        # Verify standalone tensor-returning first call and group-count mismatch refusal.
+        tensor_sched = SimpleNamespace(
+            optimizer=optimizer,
+            __orig_get_lr__=lambda: [torch.tensor(0.2, requires_grad=True), torch.tensor(0.1)],
+        )
+        out = get_lr(tensor_sched)
+        assert out[0].requires_grad is False and float(out[0]) == pytest.approx(0.2)
+        # 1-element 1-d tensor LRs normalize cleanly to 0-d static tensors; multi-element tensors raise.
+        tensor_sched.__orig_get_lr__ = lambda: [torch.tensor([0.3], requires_grad=True), torch.tensor([0.15])]
+        out2 = get_lr(tensor_sched)
+        assert out2[0] is out[0] and out2[0].ndim == 0 and float(out2[0]) == pytest.approx(0.3)
+        tensor_sched.__orig_get_lr__ = lambda: [torch.tensor([0.3, 0.4]), torch.tensor(0.15)]
+        with pytest.raises(ValueError, match="Static LR tensor must have 1 element"):
+            get_lr(tensor_sched)
+        tensor_sched.__orig_get_lr__ = lambda: [torch.tensor(0.3)]
+        with pytest.raises(ValueError, match="Static LR group count mismatch"):
+            get_lr(tensor_sched)
+
+    @pytest.mark.unit
+    def test_train_start_end_and_save_checkpoint_manage_static_lrs(self, monkeypatch):
+        monkeypatch.setenv("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
+        monkeypatch.setattr(cuda_graph_module, "StaticBufferLoader", lambda loader: loader)
+        module = _Module()
+        param = nn.Parameter(torch.randn(2))
+        optimizer = torch.optim.SGD([param], lr=0.1)
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=5)
+        loader = DataLoader(TensorDataset(torch.zeros(2, 1)), batch_size=1)
+        fit_loop = SimpleNamespace(_combined_loader=CombinedLoader(loader), _data_fetcher=_Fetcher())
+        trainer = SimpleNamespace(
+            fit_loop=fit_loop,
+            optimizers=[optimizer],
+            lr_scheduler_configs=[SimpleNamespace(scheduler=scheduler)],
+            lightning_module=module,
+        )
+        callback = CUDAGraphCallback(capture_iteration=12)
+        callback.on_train_start(trainer, module)
+        assert hasattr(scheduler, "static_lrs")
+        assert isinstance(optimizer.param_groups[0]["lr"], torch.Tensor)
+        assert optimizer.param_groups[0]["lr"] is scheduler.static_lrs[0]
+        optimizer.step()
+        scheduler.step()
+        checkpoint = {
+            "optimizer_states": [optimizer.state_dict()],
+            "lr_schedulers": [dict(scheduler.state_dict())],
+        }
+        callback.on_save_checkpoint(trainer, module, checkpoint)
+        assert "static_lrs" not in checkpoint["lr_schedulers"][0]
+        assert isinstance(checkpoint["optimizer_states"][0]["param_groups"][0]["lr"], float)
+        assert isinstance(checkpoint["lr_schedulers"][0]["_last_lr"][0], float)
+        # Live optimizer state still holds the static tensor during training.
+        assert optimizer.param_groups[0]["lr"] is scheduler.static_lrs[0]
+        callback.on_train_end(trainer, module)
+        assert not hasattr(scheduler, "static_lrs")
+        assert isinstance(optimizer.param_groups[0]["lr"], float)
+        assert isinstance(scheduler.get_last_lr()[0], float)
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("initial_gc_enabled", [True, False])
+    @pytest.mark.parametrize("fail_capture", [False, True])
+    def test_gc_is_disabled_during_capture_and_restored(self, monkeypatch, initial_gc_enabled, fail_capture):
+        gc_states = []
+
+        class _DummyStream:
+            def wait_stream(self, other):
+                pass
+
+        class _DummyCtx:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class _DummyGraphCtx:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                gc_states.append(gc.isenabled())
+                if fail_capture:
+                    raise RuntimeError("capture failed")
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        monkeypatch.setattr(torch.cuda, "Stream", lambda: _DummyStream())
+        monkeypatch.setattr(torch.cuda, "current_stream", lambda: _DummyStream())
+        monkeypatch.setattr(torch.cuda, "stream", lambda s: _DummyCtx())
+        monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: _Graph())
+        monkeypatch.setattr(torch.cuda, "graph", _DummyGraphCtx)
+        monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+        monkeypatch.setattr(cuda_graph_module.time, "sleep", lambda _: None)
+        state = CUDAGraphState(
+            capture_iteration=0, graph=_Graph(), stream=_DummyStream(), output={"loss": torch.tensor(0.0)}
+        )
+        module = _Module()
+        module.__orig_optimizer_step__ = lambda *args, **kwargs: None
+        optimizer = SimpleNamespace(zero_grad=lambda **kwargs: None)
+        closure = SimpleNamespace(_result=None)
+        step = get_optimizer_step(state)
+        prev_gc = gc.isenabled()
+        try:
+            if initial_gc_enabled:
+                gc.enable()
+            else:
+                gc.disable()
+            if fail_capture:
+                with pytest.raises(RuntimeError, match="capture failed"):
+                    step(module, 0, 0, optimizer, optimizer_closure=closure)
+            else:
+                step(module, 0, 0, optimizer, optimizer_closure=closure)
+            assert gc_states == [False]
+            assert gc.isenabled() is initial_gc_enabled
+        finally:
+            if prev_gc:
+                gc.enable()
+            else:
+                gc.disable()
+
+    @pytest.mark.run_only_on('GPU')
+    def test_cuda_graph_handles_tuple_batches_and_tuple_outputs(self):
+        torch.manual_seed(0)
+        generator = torch.Generator().manual_seed(0)
+        features = torch.randn(STEPS * 4, 7, generator=generator)
+        targets = torch.randn(STEPS * 4, 3, generator=generator)
+        eager = _TupleBatchModel()
+        captured = _TupleBatchModel()
+        captured.load_state_dict(eager.state_dict())
+        for model, callbacks in ((eager, []), (captured, [CUDAGraphCallback(CAPTURE_ITERATION)])):
+            trainer = Trainer(
+                accelerator="gpu",
+                devices=1,
+                max_steps=STEPS,
+                callbacks=callbacks,
+                logger=False,
+                enable_checkpointing=False,
+                enable_progress_bar=False,
+                enable_model_summary=False,
+            )
+            loader = DataLoader(_TupleDataset(features, targets), batch_size=4, collate_fn=_tuple_collate)
+            trainer.fit(model, loader)
+        torch.testing.assert_close(torch.tensor(captured.losses), torch.tensor(eager.losses), rtol=1e-4, atol=1e-6)
+        for parameter, reference in zip(captured.parameters(), eager.parameters()):
+            torch.testing.assert_close(parameter, reference, rtol=1e-4, atol=1e-6)
+
+    @pytest.mark.run_only_on('GPU')
+    @pytest.mark.parametrize("schedule", ["cosine_step", "step_epoch", "sequential_step", "cpu_tensor_lr"])
+    def test_cuda_graph_with_lr_scheduler_and_capturable_adamw_matches_eager(self, schedule):
+        torch.manual_seed(0)
+        generator = torch.Generator().manual_seed(0)
+        # Use 16 steps/epoch x 2 epochs for step_epoch so the first LR decay happens after capture.
+        steps_per_epoch = 16 if schedule == "step_epoch" else STEPS
+        max_steps = 24 if schedule == "step_epoch" else STEPS
+        features = torch.randn(steps_per_epoch * 4, 7, generator=generator)
+        targets = torch.randn(steps_per_epoch * 4, 3, generator=generator)
+        eager = _ScheduledLRModel(lr=0.05, schedule=schedule)
+        captured = _ScheduledLRModel(lr=0.05, schedule=schedule)
+        captured.load_state_dict(eager.state_dict())
+        for model, callbacks in ((eager, []), (captured, [CUDAGraphCallback(CAPTURE_ITERATION)])):
+            trainer = Trainer(
+                accelerator="gpu",
+                devices=1,
+                max_steps=max_steps,
+                callbacks=callbacks,
+                logger=False,
+                enable_checkpointing=False,
+                enable_progress_bar=False,
+                enable_model_summary=False,
+            )
+            trainer.fit(model, DataLoader(TensorDataset(features, targets), batch_size=4))
+        assert captured.recorded_lrs[-1] < captured.recorded_lrs[CAPTURE_ITERATION]
+        torch.testing.assert_close(torch.tensor(captured.recorded_lrs), torch.tensor(eager.recorded_lrs))
+        torch.testing.assert_close(torch.tensor(captured.losses), torch.tensor(eager.losses), rtol=1e-4, atol=1e-6)
+        for parameter, reference in zip(captured.parameters(), eager.parameters()):
+            torch.testing.assert_close(parameter, reference, rtol=1e-4, atol=1e-6)

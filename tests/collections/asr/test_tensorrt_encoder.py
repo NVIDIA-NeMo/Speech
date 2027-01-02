@@ -15,6 +15,9 @@
 
 """Exercise a real dynamic TensorRT engine without downloading model weights."""
 
+import importlib
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -31,6 +34,17 @@ def test_missing_tensorrt(monkeypatch, runtime):
     monkeypatch.setitem(sys.modules, "tensorrt", None)
     with pytest.raises(ImportError, match="requires TensorRT"):
         runtime("unused.plan")
+
+
+@pytest.mark.unit
+def test_ci_image_installs_tensorrt():
+    """The CUDA 13 CI image installs the ``trt`` extra, so the engine tests must run there and not skip."""
+    command = shutil.which("nemo-trt-extra")  # written by docker/Dockerfile
+    if command is None or not subprocess.run([command], capture_output=True, text=True, check=True).stdout.strip():
+        pytest.skip("Not a CI image that installs the trt extra.")
+    # an import as in the engine fixtures, which skip on any ImportError
+    for name in ["tensorrt", "polygraphy", "onnx"]:
+        importlib.import_module(name)
 
 
 @pytest.fixture(scope="module", params=["float32", "float16"])

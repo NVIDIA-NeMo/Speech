@@ -718,10 +718,17 @@ def test_transcribe_timestamps_no_decoder_reinstantiation(stt_en_fastconformer_t
 
 
 def make_tdt_tensor_decoder(
-    token: int = 0, duration: int = 0, device: str = "cpu", graphs: bool = False
+    token: int = 0,
+    duration: int = 0,
+    device: str = "cpu",
+    graphs: bool = False,
+    blank_on_feature: bool = False,
+    **kwargs,
 ) -> greedy_decode.GreedyBatchedTDTInfer:
     """A greedy TDT decoder whose joint always emits ``token`` with the duration at index ``duration`` of [0, 1, 3].
 
+    With ``blank_on_feature``, a frame whose first encoder feature is positive emits the blank instead.
+    ``kwargs`` are further options of the decoder, such as ``preserve_alignments``.
     The networks come from config dictionaries, so that the decoder artifact can serialize them.
     """
     decoder = Serialization.from_config_dict(
@@ -749,6 +756,9 @@ def make_tdt_tensor_decoder(
             parameter.zero_()
         joint.joint_net[-1].bias[token] = 10
         joint.joint_net[-1].bias[3 + duration] = 10
+        if blank_on_feature:
+            joint.enc.weight[0, 0] = 1
+            joint.joint_net[-1].weight[2, 0] = 20
     return greedy_decode.GreedyBatchedTDTInfer(
         decoder.eval(),
         joint.eval(),
@@ -757,6 +767,7 @@ def make_tdt_tensor_decoder(
         max_symbols_per_step=2,
         include_duration=True,
         use_cuda_graph_decoder=graphs,
+        **kwargs,
     )
 
 
@@ -796,6 +807,59 @@ class TestGreedyBatchedTDTInferTensors:
             assert hypothesis.y_sequence.tolist() == result.tokens[b, :count].tolist()
             assert list(hypothesis.timestamp) == result.timestamps[b, :count].tolist()
             assert list(hypothesis.token_duration) == result.durations[b, :count].tolist()
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        "options",
+        [
+            {"preserve_alignments": True},
+            {"preserve_frame_confidence": True},
+            {"preserve_frame_confidence": True, "exclude_blank_from_confidence": True},
+        ],
+    )
+    @pytest.mark.parametrize("blank_only", [True, False])
+    def test_recorded_blank_steps_are_no_tokens(self, options, blank_only):
+        # every step advances one frame; in the mixed case the frames with a positive first feature emit the blank
+        infer = make_tdt_tensor_decoder(2 if blank_only else 1, 1, blank_on_feature=True, **options)
+        encoded, lengths = torch.zeros(2, 4, 6), torch.tensor([6, 3])
+        encoded[0, 0, [0, 2, 3]] = 1
+        encoded[1, 0, 1] = 1
+        result = infer.decode_tensors(encoded, lengths)
+        expected = [[], []] if blank_only else [[1, 4, 5], [0, 2]]
+        assert result.lengths.tolist() == [len(frames) for frames in expected]
+        assert result.tokens.shape[1] == max(1, max(len(frames) for frames in expected))
+        hypotheses = infer(encoder_output=encoded, encoded_lengths=lengths)[0]
+        for b, (hypothesis, frames) in enumerate(zip(hypotheses, expected)):
+            count = len(frames)
+            assert result.tokens[b, :count].tolist() == hypothesis.y_sequence.tolist() == [1] * count
+            assert result.timestamps[b, :count].tolist() == list(hypothesis.timestamp) == frames
+            assert result.durations[b, :count].tolist() == list(hypothesis.token_duration) == [1] * count
+            assert result.tokens[b, count:].eq(-1).all()
+            assert result.timestamps[b, count:].eq(-1).all()
+            assert result.durations[b, count:].eq(0).all()
+
+    @pytest.mark.unit
+    @pytest.mark.run_only_on("GPU")
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+    def test_recorded_blank_steps_with_graphs_and_smaller_batch(self):
+        infer = make_tdt_tensor_decoder(
+            1, 1, device="cuda", graphs=True, blank_on_feature=True, preserve_alignments=True
+        )
+        # the graph keeps the hypotheses of the largest batch; the second batch is smaller
+        for blank_frames in ([[0, 2, 3], [1], [], [0, 1, 2, 3, 4, 5]], [[5], [0, 4]]):
+            encoded = torch.zeros(len(blank_frames), 4, 6, device="cuda")
+            for b, frames in enumerate(blank_frames):
+                encoded[b, 0, frames] = 1
+            lengths = torch.full([len(blank_frames)], 6, device="cuda")
+            result = infer.decode_tensors(encoded, lengths)
+            hypotheses = infer(encoder_output=encoded, encoded_lengths=lengths)[0]
+            for b, (hypothesis, frames) in enumerate(zip(hypotheses, blank_frames)):
+                expected = [frame for frame in range(6) if frame not in frames]
+                count = result.lengths[b].item()
+                assert result.tokens[b, :count].tolist() == hypothesis.y_sequence.tolist() == [1] * len(expected)
+                assert result.timestamps[b, :count].tolist() == list(hypothesis.timestamp) == expected
+                assert result.tokens[b, count:].eq(-1).all()
+        assert infer.decoding_computer.cuda_graphs_mode is not None
 
     @pytest.mark.unit
     @pytest.mark.parametrize("lengths", [[-1, 2], [5, 2]])

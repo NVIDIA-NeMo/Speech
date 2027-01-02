@@ -2872,14 +2872,16 @@ class GreedyBatchedTDTInfer(_GreedyRNNTInfer, WithOptionalCudaGraphs):
             self.decoder.train(decoder_training_state)
             self.joint.train(joint_training_state)
         batch = encoder_output.shape[0]
-        lengths = batched_hyps.current_lengths[:batch].clone()
+        # with alignments or frame confidence that includes blanks, the hypotheses record the blank steps as well
+        lengths, transcript, timestamps, durations, _ = batched_hyps.get_data_without_blank()
+        lengths = lengths[:batch].clone()
         width = max(1, int(lengths.max()))
         mask = torch.arange(width, device=device)[None, :] < lengths[:, None]
         return BatchedTDTOutput(
-            batched_hyps.transcript[:batch, :width].masked_fill(~mask, -1),
+            transcript[:batch, :width].masked_fill(~mask, -1),
             lengths,
-            batched_hyps.timestamps[:batch, :width].masked_fill(~mask, -1),
-            batched_hyps.token_durations[:batch, :width].masked_fill(~mask, 0),
+            timestamps[:batch, :width].masked_fill(~mask, -1),
+            durations[:batch, :width].masked_fill(~mask, 0),
         )
 
     def _greedy_decode_masked(

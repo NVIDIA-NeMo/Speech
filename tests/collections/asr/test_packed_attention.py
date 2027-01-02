@@ -626,6 +626,30 @@ class TestPackedAttentionKeyWindow:
 
     @pytest.mark.unit
     @pytest.mark.gpu
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+    def test_causal_context_with_dropout_reads_no_future_token_on_cuda(self):
+        """FP32 with dropout runs memory-efficient attention, not FlexAttention.
+
+        Zero queries and keys weigh all allowed keys alike, and the values are the one-hot positions,
+        so the output of a token is its attention row over the positions of its utterance.
+        """
+        torch.manual_seed(0)
+        lengths = torch.tensor([64, 37], device="cuda")
+        packed = pack_encoder_output(torch.zeros(2, 64, 1, device="cuda"), lengths)
+        context = PackedAttentionContext(packed, causal=True)
+        positions = torch.cat([torch.arange(int(length), device="cuda") for length in lengths])
+        q = torch.zeros(context.total_tokens, 2, 64, device="cuda")
+        k = torch.zeros_like(q)
+        v = torch.eye(64, device="cuda")[positions].unsqueeze(1).expand(-1, 2, -1).contiguous()
+
+        out = packed_attention(q, k, v, context, dropout_p=0.3)
+
+        future = torch.arange(64, device="cuda") > positions[:, None]
+        assert out[future[:, None, :].expand_as(out)].abs().max() == 0.0
+        assert out[~future[:, None, :].expand_as(out)].abs().max() > 0.0
+
+    @pytest.mark.unit
+    @pytest.mark.gpu
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA FlexAttention")
     @pytest.mark.parametrize("dtype, tolerance", [(torch.float16, 4e-3), (torch.bfloat16, 2e-2)], ids=["fp16", "bf16"])
     def test_half_precision_window_runs_flex_attention_not_flash(self, dtype, tolerance, monkeypatch):

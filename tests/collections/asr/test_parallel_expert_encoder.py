@@ -2404,14 +2404,9 @@ def test_fastconformer_asr_branch_runs_packed_in_training_mode(monkeypatch):
 @pytest.mark.usefixtures("fast_triton_tiles", "disable_triton_autotune_benchmarking")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="PEE GPU test requires CUDA")
 def test_fastconformer_asr_branch_with_attention_dropout_in_packed_training(monkeypatch):
-    """rel_pos attention over packed sequences keeps its dropout through its Triton kernel;
-    without Triton it runs FlexAttention, which has no dropout.
+    """With Triton, a FastConformer branch trains packed with attention dropout.
 
-    With Triton the FastConformer branch with ``dropout_att > 0`` runs its native packed path.
-    Without it the branch has no native packed form in training mode: its ``supports_sequence_packed_output``
-    says so and the PEE refuses the step with that reason.
-    With ``allow_padded_fallback=True`` the PEE runs that branch on the padded batch,
-    and the step completes forward and backward; in evaluation mode the native path is available again.
+    Without Triton, the forward raises an error.
     """
     # two heads over the 32-wide toy encoders: head dimension 16
     asr_encoder_cfg = toy_asr_encoder_cfg()
@@ -2420,7 +2415,7 @@ def test_fastconformer_asr_branch_with_attention_dropout_in_packed_training(monk
     diarization_model_cfg = toy_diarization_model_cfg()
     diarization_model_cfg.encoder.n_heads = 2
     encoder = build_toy_pe_encoder(asr_encoder_cfg=asr_encoder_cfg, diarization_model_cfg=diarization_model_cfg)
-    # Keep the FastConformer dw_striding stack without cold-compiling unrelated Triton subsampling kernels on fallback.
+    # this test does not need the Triton subsampling kernels
     if hasattr(encoder.asr_encoder.pre_encode, "conv") and hasattr(encoder.asr_encoder.pre_encode.conv, "fuse_triton"):
         encoder.asr_encoder.pre_encode.conv.fuse_triton = False
     encoder = encoder.train().cuda()
@@ -2434,7 +2429,7 @@ def test_fastconformer_asr_branch_with_attention_dropout_in_packed_training(monk
     monkeypatch.setattr(encoder.asr_encoder, "forward_sequence_packed", tracked_native_forward)
     lengths = torch.tensor([80, 53], device="cuda")
     mels = torch.randn(2, _MEL_FEATURES, 80, device="cuda", requires_grad=True)
-    targets = torch.ones(2, 10, _N_SPK, device="cuda")  # external speaker targets: Sortformer is skipped
+    targets = torch.ones(2, 10, _N_SPK, device="cuda")
     if TRITON_AVAILABLE:
         assert encoder.asr_encoder.supports_sequence_packed_output
         packed = encoder.forward_sequence_packed(mels, lengths, spk_targets=targets)
@@ -2449,16 +2444,8 @@ def test_fastconformer_asr_branch_with_attention_dropout_in_packed_training(monk
         native_calls.clear()
     monkeypatch.setattr(packed_attention_module, "TRITON_AVAILABLE", False)
     assert not encoder.asr_encoder.supports_sequence_packed_output
-    with pytest.raises(NotImplementedError, match="keeps its dropout through its Triton kernel"):
+    with pytest.raises(NotImplementedError, match="needs Triton"):
         encoder.forward_sequence_packed(mels, lengths, spk_targets=targets)
-    encoder.allow_padded_fallback = True
-    packed = encoder.forward_sequence_packed(mels, lengths, spk_targets=targets)
-    assert native_calls == [] and torch.isfinite(packed.data).all()
-    packed.data.square().mean().backward()
-    assert mels.grad is not None and torch.isfinite(mels.grad).all()
-    assert encoder.asr_encoder.layers[0].self_attn.linear_q.weight.grad is not None
-    encoder.eval()
-    assert encoder.asr_encoder.supports_sequence_packed_output
 
 
 @pytest.mark.unit
@@ -3243,60 +3230,6 @@ def test_save_to_nemo_preserves_packed_fa3_override(tmp_path, prefer_fa3):
     assert restored.asr_encoder.packed_flash_attention_3 is prefer_fa3
     assert restored._bundle_config.asr_packed_flash_attention_3 is prefer_fa3
     torch.testing.assert_close(restored.state_dict(), encoder.state_dict(), rtol=0, atol=0)
-
-
-@pytest.mark.unit
-def test_bundle_override_selects_the_diarization_attention_backend(tmp_path):
-    """``diar_packed_rel_pos_attention`` is a runtime override of a bundle: it selects the packed attention backend
-    of the diarization ConformerEncoder, leaves the architecture and the strictly loaded weights as they are, and
-    is the only accepted way to reach that setting (``diarization_model_cfg`` is not an override key)."""
-    source = build_toy_pe_encoder().eval()
-    state = {f"encoder.{key}": value for key, value in source.state_dict().items()}
-    archive = tmp_path / "diar-backend.nemo"
-    write_bundle(archive, bundle_config(), state)
-
-    with pytest.raises(ValueError, match="Unsupported ParallelExpertEncoder config_overrides keys"):
-        ParallelExpertEncoderPT.load_from_nemo(
-            str(archive),
-            strict=True,
-            config_overrides={"diarization_model_cfg": {"encoder": {"packed_rel_pos_attention": "flex"}}},
-        )
-    with pytest.raises(ValueError, match="diar_packed_rel_pos_attention must be 'triton' or 'flex'"):
-        ParallelExpertEncoderPT.load_from_nemo(
-            str(archive), strict=True, config_overrides={"diar_packed_rel_pos_attention": "cuda"}
-        )
-
-    restored = ParallelExpertEncoderPT.load_from_nemo(
-        str(archive), strict=True, config_overrides={"diar_packed_rel_pos_attention": "flex"}
-    ).eval()
-    assert restored.diarization_model.encoder.packed_rel_pos_attention == "flex"
-    assert restored.asr_encoder.packed_rel_pos_attention == "triton"
-    assert restored.diar_packed_rel_pos_attention == "flex"
-    assert restored._bundle_config.diar_packed_rel_pos_attention == "flex"
-    assert set(restored.state_dict()) == set(source.state_dict())
-    for key, value in source.state_dict().items():
-        torch.testing.assert_close(restored.state_dict()[key], value)
-    # without the override the bundle keeps its config's backend
-    plain = ParallelExpertEncoderPT.load_from_nemo(str(archive), strict=True)
-    assert plain.diarization_model.encoder.packed_rel_pos_attention == "triton"
-    assert plain.diar_packed_rel_pos_attention is None
-
-    # the override names a ConformerEncoder setting: a Transformer diarization branch has none
-    packed_source = build_toy_packed_pe_encoder().eval()
-    packed_archive = tmp_path / "transformer-diar.nemo"
-    write_bundle(
-        packed_archive,
-        bundle_config(
-            asr_encoder_type="transformer",
-            asr_encoder_cfg=toy_transformer_asr_encoder_cfg(),
-            diarization_model_cfg=toy_packed_diarization_model_cfg(),
-        ),
-        {f"encoder.{key}": value for key, value in packed_source.state_dict().items()},
-    )
-    with pytest.raises(ValueError, match="ConformerEncoder diarization branch"):
-        ParallelExpertEncoderPT.load_from_nemo(
-            str(packed_archive), strict=True, config_overrides={"diar_packed_rel_pos_attention": "flex"}
-        )
 
 
 @pytest.mark.unit

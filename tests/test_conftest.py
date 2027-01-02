@@ -322,28 +322,31 @@ class TestFastTritonTilesAndGpuSelection:
 
         if not TRITON_AVAILABLE:
             pytest.skip("requires Triton")
-        from nemo.collections.asr.parts.triton import packed_depthwise_conv, rel_pos_attention
+        from nemo.collections.asr.parts.triton import packed_attention, packed_depthwise_conv
 
         orig_block_r = packed_depthwise_conv.BLOCK_R
-        orig_fwd = rel_pos_attention.FORWARD_TILES
-        orig_bwd = rel_pos_attention.BACKWARD_TILES
-        orig_wide = rel_pos_attention.BACKWARD_TILES_WIDE
-        orig_cache = rel_pos_attention._tiles_in_use
+        orig_fwd = packed_attention.FORWARD_TILES
+        orig_window = packed_attention.FORWARD_TILES_WINDOW
+        orig_bwd = packed_attention.BACKWARD_TILES
+        orig_wide = packed_attention.BACKWARD_TILES_WIDE
+        orig_cache = packed_attention._tiles_in_use
 
         with monkeypatch.context() as mp:
             root_conftest.fast_triton_tiles.__wrapped__(mp)
             assert packed_depthwise_conv.BLOCK_R == 8
-            assert rel_pos_attention.FORWARD_TILES == (orig_fwd[-1],)
-            assert rel_pos_attention.BACKWARD_TILES == (orig_bwd[-1],)
-            assert rel_pos_attention.BACKWARD_TILES_WIDE == (orig_wide[-1],)
-            assert rel_pos_attention._tiles_in_use == {}
-            assert rel_pos_attention._tiles_in_use is not orig_cache
+            assert packed_attention.FORWARD_TILES == (orig_fwd[-1],)
+            assert packed_attention.FORWARD_TILES_WINDOW == (orig_window[-1],)
+            assert packed_attention.BACKWARD_TILES == (orig_bwd[-1],)
+            assert packed_attention.BACKWARD_TILES_WIDE == (orig_wide[-1],)
+            assert packed_attention._tiles_in_use == {}
+            assert packed_attention._tiles_in_use is not orig_cache
 
         assert packed_depthwise_conv.BLOCK_R == orig_block_r
-        assert rel_pos_attention.FORWARD_TILES == orig_fwd
-        assert rel_pos_attention.BACKWARD_TILES == orig_bwd
-        assert rel_pos_attention.BACKWARD_TILES_WIDE == orig_wide
-        assert rel_pos_attention._tiles_in_use is orig_cache
+        assert packed_attention.FORWARD_TILES == orig_fwd
+        assert packed_attention.FORWARD_TILES_WINDOW == orig_window
+        assert packed_attention.BACKWARD_TILES == orig_bwd
+        assert packed_attention.BACKWARD_TILES_WIDE == orig_wide
+        assert packed_attention._tiles_in_use is orig_cache
 
     @pytest.mark.unit
     def test_gpu_selection_schedule_override_and_fail_closed(self, tmp_path):

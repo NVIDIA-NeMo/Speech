@@ -359,50 +359,22 @@ the variance of utterance lengths in your bucketing.
     model:
       packed_encoder_sequences: true   # default false (padded encoder batches)
 
-With ``packed_encoder_sequences`` a ``ParallelExpertEncoder`` runs its ASR and
-diarization branches over the utterances of a batch token-flat, without padding
-between them, and ``encoder_chunk_size_seconds`` chunks both branches after
-feature stacking (see above). The attention over the packed batch picks its
-backend per branch, device and precision:
+With ``packed_encoder_sequences``, the ASR and diarization encoders process a batch without
+padding between utterances. Both encoders split audio that is longer than
+``encoder_chunk_size_seconds`` into chunks of that length, and encode each chunk independently.
 
-* ``rel_pos`` attention (FastConformer, Sortformer) runs a fused Triton kernel on
-  CUDA in float32, bfloat16 and float16, with attention dropout (``dropout_att``,
-  any value up to ``1.0``). Without Triton it runs FlexAttention, which computes in
-  float32 and has no attention dropout.
-* ``abs_pos`` and ``rope`` attention (Transformer) run variable-length
-  FlashAttention in float16 or bfloat16. Otherwise they run FlexAttention when
-  attention dropout is off, and variable-length memory-efficient attention when it
-  is on, so they keep their attention dropout in every dtype.
-* ``packed_rel_pos_attention: flex`` on a ``ConformerEncoder`` (the
-  ``asr_encoder_cfg``, or the ``encoder`` of the ``diarization_model_cfg``) selects
-  FlexAttention for ``rel_pos`` attention, the backend of packed runs before the
-  kernel, which reproduces their outputs; it has no attention dropout. Keep it for a
-  run that thresholds the diarization probabilities of a frozen Sortformer and has
-  not been validated on the kernel. For an encoder mounted from a bundle
-  (``pe_encoder_path``) the switch of the diarization branch is the override
-  ``diar_packed_rel_pos_attention``, which leaves the bundle's architecture and
-  weights as they are:
+On CUDA, a ``ConformerEncoder`` requires Triton to process packed batches. A
+``TransformerEncoder`` does not require Triton. Without Triton, it uses FlashAttention
+if possible and FlexAttention in all other cases.
 
-  .. code-block:: yaml
+Some encoder configurations do not support packed batches, for example training with causal
+subsampling and ``chunked_limited`` attention. By default, these configurations raise an error
+that gives the reason. To use the padded batch for such an encoder, set
+``allow_padded_fallback: true``.
 
-      model:
-        pe_encoder_path: /path/to/parallel_expert_encoder.nemo
-        pe_encoder_overrides:
-          diar_packed_rel_pos_attention: flex
-
-* A branch whose configuration has no packed form in training mode (attention
-  dropout on a backend without it, among the cases
-  ``ConformerEncoder.sequence_packed_unsupported_reason`` names) runs padded and
-  is re-packed, so the step completes either way, with one exception: when
-  ``encoder_chunk_size_seconds`` requires splitting an utterance of the batch into
-  independent chunks, which has no padded form, the step raises ``TypeError`` with
-  the reason instead. Independent post-stacking chunks also need
-  ``subsampling: feature_stacking`` on the branch; a ``ConvSubsampling`` front end
-  raises ``TypeError`` when such a split is needed, in training and in evaluation.
-  Evaluation mode lifts the dropout condition only: every branch runs packed, and
-  the other packed-mode restrictions (the reasons
-  ``sequence_packed_unsupported_reason`` names, the chunking front end) hold in
-  both modes.
+If an utterance is longer than ``encoder_chunk_size_seconds``, the encoder must support packed
+batches and must use ``subsampling: feature_stacking``. ``allow_padded_fallback`` does not
+apply in this case.
 
 Set ``model.balance_asr_encoder_chunks: true`` to distribute independent ASR
 chunks more evenly within each FSDP shard group during training. This requires
@@ -602,9 +574,8 @@ Model Parameters
   parameters of ``DuplexEARTTS`` (``exclude_norm_from_wd: true``, the default) never get weight decay.
 - **pe_encoder_path**: Path to a standalone ParallelExpertEncoder ``.nemo`` bundle (or a pretrained model
   id) to mount as the perception encoder. Optional **pe_encoder_overrides** adjust the bundle's runtime
-  settings, not its architecture: the speaker-feature contract, normalization, chunking, and
-  ``diar_packed_rel_pos_attention``, the packed attention backend of the diarization branch (see
-  "Packed encoder sequences" above).
+  settings, which are the speaker-feature contract, normalization and chunking. The overrides do not change
+  its architecture.
 - **pe_encoder_config**: Inline ParallelExpertEncoder config, as embedded in consolidated checkpoints.
   It constructs only the encoder architecture: the weights must come from the checkpoint loaded
   afterwards (e.g. via ``init_from_checkpoint``), otherwise the encoder keeps its random initialization.

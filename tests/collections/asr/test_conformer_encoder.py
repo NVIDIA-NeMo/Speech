@@ -47,6 +47,7 @@ from nemo.collections.asr.parts.submodules.multi_head_attention import (
     RelPositionMultiHeadAttention,
     RelPositionMultiHeadAttentionLongformer,
 )
+from nemo.collections.asr.parts.submodules.packed_attention import ChunkedKeyWindow
 from nemo.collections.asr.parts.submodules.subsampling import ConvSubsampling
 from nemo.collections.asr.parts.utils.streaming_utils import CacheAwareStreamingAudioBuffer
 from nemo.core.utils.optional_libs import TRITON_AVAILABLE
@@ -747,8 +748,8 @@ class TestPackedConformerEncoder:
         lengths = torch.tensor([50, 7, 31])
         features = _packed_test_features(lengths)
         padded_out, padded_lengths = padded_encoder(audio_signal=features, length=lengths)
-        _valid_frames(padded_out, padded_lengths).square().mean().backward()
-        packed_encoder.forward_sequence_packed(features, lengths).data.square().mean().backward()
+        _projected_loss(_valid_frames(padded_out, padded_lengths)).backward()
+        _projected_loss(packed_encoder.forward_sequence_packed(features, lengths).data).backward()
         padded_grads = dict(padded_encoder.named_parameters())
         for name, parameter in packed_encoder.named_parameters():
             torch.testing.assert_close(parameter.grad, padded_grads[name].grad, msg=name)
@@ -1045,19 +1046,16 @@ class TestPackedConformerEncoder:
 
     @pytest.mark.unit
     def test_block_arguments_keep_their_positions(self):
-        """``packed_rel_pos_attention`` is keyword-only, after the block arguments: a positional ``None`` after
-        ``use_triton`` still binds to ``pre_encode``, as it did before the option existed."""
+        """``pre_encode`` must stay the next positional argument after ``use_triton``."""
         parameters = list(inspect.signature(ConformerEncoder.__init__).parameters.values())[1:]
         names = [parameter.name for parameter in parameters]
         assert names.index("pre_encode") == names.index("use_triton") + 1
-        option = inspect.signature(ConformerEncoder.__init__).parameters["packed_rel_pos_attention"]
-        assert option.kind is inspect.Parameter.KEYWORD_ONLY and option.default == "triton"
         sizes = {"feat_in": 8, "n_layers": 1, "d_model": 16}
         positional = [
             sizes.get(parameter.name, parameter.default) for parameter in parameters[: names.index("pre_encode")]
         ]
         encoder = ConformerEncoder(*positional, None)
-        assert isinstance(encoder.pre_encode, ConvSubsampling) and encoder.packed_rel_pos_attention == "triton"
+        assert isinstance(encoder.pre_encode, ConvSubsampling)
 
 
 def _limited_context_encoder(self_attention_model, att_context_style, att_context_size, default=None, **overrides):
@@ -1124,8 +1122,8 @@ class TestPackedConformerEncoderAttentionContext:
         padded_valid = _valid_frames(padded_out, padded_lengths)
         torch.testing.assert_close(packed.data, padded_valid)
 
-        padded_valid.square().mean().backward()
-        packed.data.square().mean().backward()
+        _projected_loss(padded_valid).backward()
+        _projected_loss(packed.data).backward()
         padded_grads = dict(padded_encoder.named_parameters())
         for name, parameter in packed_encoder.named_parameters():
             torch.testing.assert_close(parameter.grad, padded_grads[name].grad, msg=name)
@@ -1177,16 +1175,15 @@ class TestPackedConformerEncoderAttentionContext:
         padded_encoder = padded_encoder.double().eval()
         packed_encoder = copy.deepcopy(padded_encoder)
         assert packed_encoder.supports_sequence_packed_output
-        first_key, last_key = packed_encoder._packed_key_window(packed_encoder.att_context_size, 10)
-        assert (int(first_key[3]), int(last_key[3])) == (0, 6)
+        assert packed_encoder._packed_key_window(packed_encoder.att_context_size) == ChunkedKeyWindow(3, 3)
         states = torch.randn(2, 10, 8, dtype=torch.float64)
         lengths = torch.tensor([10, 7])
         padded_out, padded_lengths = padded_encoder(audio_signal=states, length=lengths, bypass_pre_encode=True)
         packed = packed_encoder.forward_sequence_packed(states, lengths, bypass_pre_encode=True)
         padded_valid = _valid_frames(padded_out, padded_lengths)
         torch.testing.assert_close(packed.data, padded_valid)
-        padded_valid.square().mean().backward()
-        packed.data.square().mean().backward()
+        _projected_loss(padded_valid).backward()
+        _projected_loss(packed.data).backward()
         padded_grads = dict(padded_encoder.named_parameters())
         for name, parameter in packed_encoder.named_parameters():
             torch.testing.assert_close(parameter.grad, padded_grads[name].grad, msg=name)
@@ -1231,8 +1228,8 @@ class TestPackedConformerEncoderAttentionContext:
             packed = packed_encoder.forward_sequence_packed(features, lengths)
             padded_valid = _valid_frames(padded_out, padded_lengths)
             torch.testing.assert_close(packed.data, padded_valid, msg=f"seed {seed}")
-            padded_valid.square().mean().backward()
-            packed.data.square().mean().backward()
+            _projected_loss(padded_valid).backward()
+            _projected_loss(packed.data).backward()
             for name, parameter in packed_encoder.named_parameters():
                 torch.testing.assert_close(parameter.grad, padded_grads[name].grad, msg=f"seed {seed}, {name}")
             outputs.append(packed.data.detach())
@@ -1293,9 +1290,9 @@ class TestPackedConformerEncoderAttentionContext:
 
 @pytest.mark.gpu
 @pytest.mark.usefixtures("fast_triton_tiles")
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(not (torch.cuda.is_available() and TRITON_AVAILABLE), reason="requires CUDA and Triton")
 class TestPackedConformerEncoderAttentionContextCuda:
-    """A limited attention context through FlexAttention: the block mask of the window, with and without a bias."""
+    """A limited context on CUDA runs the Triton kernel."""
 
     CONTEXTS = [
         pytest.param("rel_pos", "regular", [40, 13], None, id="regular"),
@@ -1331,11 +1328,9 @@ class TestPackedConformerEncoderAttentionContextCuda:
         packed = packed_encoder.forward_sequence_packed(features, lengths)
         padded_valid = _valid_frames(padded_out, padded_lengths)
         torch.testing.assert_close(packed.data, padded_valid, atol=1e-4, rtol=1e-4)
-        padded_valid.square().mean().backward()
-        packed.data.square().mean().backward()
-        padded_grads = dict(padded_encoder.named_parameters())
-        for name, parameter in packed_encoder.named_parameters():
-            torch.testing.assert_close(parameter.grad, padded_grads[name].grad, atol=1e-4, rtol=1e-3, msg=name)
+        _projected_loss(padded_valid).backward()
+        _projected_loss(packed.data).backward()
+        _assert_gradients_match(_gradients(packed_encoder), _gradients(padded_encoder), tolerance=1e-3)
 
     @pytest.mark.unit
     @pytest.mark.parametrize("self_attention_model, att_context_style, att_context_size, default", CONTEXTS)
@@ -1363,13 +1358,9 @@ class TestPackedConformerEncoderAttentionContextCuda:
             packed = packed_encoder.forward_sequence_packed(features, lengths)
         padded_valid = _valid_frames(padded_out, padded_lengths).float()
         torch.testing.assert_close(packed.data.float(), padded_valid, atol=5e-2, rtol=5e-2)
-        padded_valid.square().mean().backward()
-        packed.data.float().square().mean().backward()
-        padded_grads = dict(padded_encoder.named_parameters())
-        for name, parameter in packed_encoder.named_parameters():
-            # bf16 rounds differently in the padded and the packed kernels, so the gradients are compared in norm
-            reference = padded_grads[name].grad
-            assert (parameter.grad - reference).norm() <= 0.1 * reference.norm() + 1e-5, name
+        _projected_loss(padded_valid).backward()
+        _projected_loss(packed.data.float()).backward()
+        _assert_gradients_match(_gradients(packed_encoder), _gradients(padded_encoder), tolerance=0.1)
 
     @pytest.mark.unit
     def test_training_draws_sizes_under_bf16_autocast(self):
@@ -1388,7 +1379,6 @@ class TestPackedConformerEncoderAttentionContextCuda:
         packed_encoder = copy.deepcopy(padded_encoder)
         lengths = torch.tensor([1800, 1, 900, 0], device="cuda")
         features = _packed_test_features(lengths, dtype=torch.float32, device="cuda")
-        padded_grads = dict(padded_encoder.named_parameters())
         for seed in range(4):
             padded_encoder.zero_grad()
             packed_encoder.zero_grad()
@@ -1399,28 +1389,25 @@ class TestPackedConformerEncoderAttentionContextCuda:
                 packed = packed_encoder.forward_sequence_packed(features, lengths)
             padded_valid = _valid_frames(padded_out, padded_lengths).float()
             torch.testing.assert_close(packed.data.float(), padded_valid, atol=5e-2, rtol=5e-2, msg=f"seed {seed}")
-            padded_valid.square().mean().backward()
-            packed.data.float().square().mean().backward()
-            for name, parameter in packed_encoder.named_parameters():
-                reference = padded_grads[name].grad
-                assert (parameter.grad - reference).norm() <= 0.1 * reference.norm() + 1e-5, (seed, name)
+            _projected_loss(padded_valid).backward()
+            _projected_loss(packed.data.float()).backward()
+            _assert_gradients_match(_gradients(packed_encoder), _gradients(padded_encoder), tolerance=0.1)
 
     @pytest.mark.unit
-    @pytest.mark.parametrize("self_attention_model", ["rel_pos", "abs_pos", "rope", "rel_pos_local_attn"])
-    def test_attention_dropout_is_rejected_in_training(self, self_attention_model):
-        """FlexAttention carries the limited context and has no dropout, in bfloat16 as well."""
-        encoder = _packed_encoder(self_attention_model=self_attention_model, att_context_size=[4, 4], dropout_att=0.1)
+    @pytest.mark.parametrize("self_attention_model", ["rel_pos", "rel_pos_local_attn", "abs_pos", "rope"])
+    def test_attention_dropout_stays_on_in_training(self, self_attention_model):
+        """The encoder trains packed with a limited context and dropout. Each call uses a new dropout mask."""
+        encoder = _packed_encoder(
+            self_attention_model=self_attention_model, att_context_size=[4, 4], dropout_att=0.1, d_model=32, n_heads=2
+        )
         encoder = encoder.cuda().train()
         lengths = torch.tensor([200, 100], device="cuda")
         features = _packed_test_features(lengths, dtype=torch.float32, device="cuda")
         for autocast in (False, True):
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
-                assert not encoder.supports_sequence_packed_output
-                with pytest.raises(NotImplementedError, match="limited attention context"):
-                    encoder.forward_sequence_packed(features, lengths)
-        encoder.eval()
-        assert encoder.supports_sequence_packed_output
-        assert torch.isfinite(encoder.forward_sequence_packed(features, lengths).data).all()
+                assert encoder.supports_sequence_packed_output
+                first, second = (encoder.forward_sequence_packed(features, lengths).data for _ in range(2))
+            assert torch.isfinite(first).all() and not torch.equal(first, second)
 
 
 @pytest.mark.gpu
@@ -1440,11 +1427,9 @@ class TestPackedConformerEncoderCuda:
         packed = packed_encoder.forward_sequence_packed(features, lengths)
         padded_valid = _valid_frames(padded_out, padded_lengths)
         torch.testing.assert_close(packed.data, padded_valid, atol=1e-4, rtol=1e-4)
-        padded_valid.square().mean().backward()
-        packed.data.square().mean().backward()
-        padded_grads = dict(padded_encoder.named_parameters())
-        for name, parameter in packed_encoder.named_parameters():
-            torch.testing.assert_close(parameter.grad, padded_grads[name].grad, atol=1e-4, rtol=1e-3, msg=name)
+        _projected_loss(padded_valid).backward()
+        _projected_loss(packed.data).backward()
+        _assert_gradients_match(_gradients(packed_encoder), _gradients(padded_encoder), tolerance=1e-3)
 
     @pytest.mark.unit
     @pytest.mark.skipif(not TRITON_AVAILABLE, reason="requires Triton")
@@ -1462,11 +1447,9 @@ class TestPackedConformerEncoderCuda:
         packed = packed_encoder.forward_sequence_packed(features, lengths)
         padded_valid = _valid_frames(padded_out, padded_lengths)
         torch.testing.assert_close(packed.data, padded_valid, atol=1e-4, rtol=1e-4)
-        padded_valid.square().mean().backward()
-        packed.data.square().mean().backward()
-        padded_grads = dict(padded_encoder.named_parameters())
-        for name, parameter in packed_encoder.named_parameters():
-            torch.testing.assert_close(parameter.grad, padded_grads[name].grad, atol=1e-4, rtol=1e-3, msg=name)
+        _projected_loss(padded_valid).backward()
+        _projected_loss(packed.data).backward()
+        _assert_gradients_match(_gradients(packed_encoder), _gradients(padded_encoder), tolerance=1e-3)
 
     @staticmethod
     def _half_precision_flash_attention_available():
@@ -1494,13 +1477,9 @@ class TestPackedConformerEncoderCuda:
             packed = packed_encoder.forward_sequence_packed(features, lengths)
         padded_valid = _valid_frames(padded_out, padded_lengths).float()
         torch.testing.assert_close(packed.data.float(), padded_valid, atol=5e-2, rtol=5e-2)
-        padded_valid.square().mean().backward()
-        packed.data.float().square().mean().backward()
-        padded_grads = dict(padded_encoder.named_parameters())
-        for name, parameter in packed_encoder.named_parameters():
-            # bf16 rounds differently in the padded and the packed kernels, so the gradients are compared in norm
-            reference = padded_grads[name].grad
-            assert (parameter.grad - reference).norm() <= 0.1 * reference.norm() + 1e-5, name
+        _projected_loss(padded_valid).backward()
+        _projected_loss(packed.data.float()).backward()
+        _assert_gradients_match(_gradients(packed_encoder), _gradients(padded_encoder), tolerance=0.1)
 
     @pytest.mark.unit
     @pytest.mark.parametrize("self_attention_model", ["abs_pos", "rope"])
@@ -1515,18 +1494,13 @@ class TestPackedConformerEncoderCuda:
         with torch.autocast("cuda", dtype=torch.bfloat16):
             packed = encoder.forward_sequence_packed(features, lengths)
         assert packed.data.shape == (int(packed.lengths.sum()), 32) and torch.isfinite(packed.data).all()
-        packed.data.float().square().mean().backward()
+        _projected_loss(packed.data.float()).backward()
         assert encoder.layers[0].self_attn.linear_q.weight.grad is not None
 
     @pytest.mark.unit
     @pytest.mark.skipif(not TRITON_AVAILABLE, reason="requires Triton")
-    def test_rel_pos_attention_dropout_runs_through_the_kernel(self, monkeypatch):
-        """Attention dropout with rel_pos trains packed, in float32 and under bf16 autocast, without FlexAttention."""
-
-        def no_flex_attention(*args, **kwargs):
-            raise AssertionError("FlexAttention must not run")
-
-        monkeypatch.setattr(packed_attention_module, "_flex_packed_attention", no_flex_attention)
+    def test_rel_pos_attention_dropout_runs_through_the_kernel(self):
+        """A rel_pos encoder trains packed with attention dropout, in float32 and under bf16 autocast."""
         torch.manual_seed(11)
         encoder = _packed_encoder(self_attention_model="rel_pos", dropout_att=0.1, d_model=32, n_heads=2)
         encoder = encoder.cuda().train()
@@ -1540,53 +1514,20 @@ class TestPackedConformerEncoderCuda:
             # the dropout draws a fresh mask per call
             assert not torch.equal(packed.data, again.data)
             encoder.zero_grad()
-            packed.data.float().square().mean().backward()
+            _projected_loss(packed.data.float()).backward()
             assert encoder.layers[0].self_attn.linear_pos.weight.grad is not None
             assert encoder.layers[0].self_attn.pos_bias_v.grad.abs().sum() > 0
 
     @pytest.mark.unit
-    @pytest.mark.skipif(not TRITON_AVAILABLE, reason="requires Triton")
-    def test_flex_attention_stays_selectable_for_rel_pos(self, monkeypatch):
-        """``packed_rel_pos_attention: flex`` keeps the backend before the kernel: FlexAttention over the rounded
-        table, which has no dropout, so attention dropout in training mode is refused as before."""
-        with pytest.raises(ValueError, match="packed_rel_pos_attention"):
-            _packed_encoder(packed_rel_pos_attention="cuda")
-        torch.manual_seed(8)
-        encoder = _packed_encoder(self_attention_model="rel_pos", dropout_att=0.1, packed_rel_pos_attention="flex")
-        encoder = encoder.cuda().train()
-        reason = encoder.sequence_packed_unsupported_reason()
-        assert reason is not None and "FlexAttention" in reason
-        encoder.eval()
-        assert encoder.sequence_packed_unsupported_reason() is None
+    def test_float64_attention_dropout_runs_the_reference(self, monkeypatch):
+        """For float64, the encoder supports attention dropout and uses dense attention."""
 
         def no_kernel(*args, **kwargs):
             raise AssertionError("the Triton kernel must not run")
 
-        monkeypatch.setattr(packed_attention_module, "packed_rel_pos_attention", no_kernel)
-        lengths = torch.tensor([300, 7, 150], device="cuda")
-        features = _packed_test_features(lengths, dtype=torch.float32, device="cuda")
-        padded_out, padded_lengths = encoder(audio_signal=features, length=lengths)
-        packed = encoder.forward_sequence_packed(features, lengths)
-        torch.testing.assert_close(packed.data, _valid_frames(padded_out, padded_lengths), atol=1e-4, rtol=1e-4)
-
-    @pytest.mark.unit
-    @pytest.mark.parametrize("backend", ["flex", "triton"])
-    def test_float64_attention_dropout_runs_the_reference_on_either_backend(self, monkeypatch, backend):
-        """In float64 ``packed_attention`` runs the dense reference attention, with dropout, whichever backend the
-        encoder selects, and the capability check at the encoder entry point follows that dispatch rule."""
-
-        def no_flex_attention(*args, **kwargs):
-            raise AssertionError("FlexAttention must not run")
-
-        def no_kernel(*args, **kwargs):
-            raise AssertionError("the Triton kernel must not run")
-
-        monkeypatch.setattr(packed_attention_module, "_flex_packed_attention", no_flex_attention)
-        monkeypatch.setattr(packed_attention_module, "packed_rel_pos_attention", no_kernel, raising=False)
+        monkeypatch.setattr(packed_attention_module, "packed_attention_kernel", no_kernel, raising=False)
         torch.manual_seed(5)
-        encoder = _packed_encoder(
-            self_attention_model="rel_pos", dropout_att=0.1, d_model=32, n_heads=2, packed_rel_pos_attention=backend
-        )
+        encoder = _packed_encoder(self_attention_model="rel_pos", dropout_att=0.1, d_model=32, n_heads=2)
         encoder = encoder.cuda().double().train()
         assert encoder.sequence_packed_unsupported_reason() is None
         lengths = torch.tensor([40, 7, 25], device="cuda")
@@ -1596,11 +1537,11 @@ class TestPackedConformerEncoderCuda:
         assert packed.data.dtype == torch.float64 and torch.isfinite(packed.data).all()
         # the dropout draws a fresh mask per call
         assert not torch.equal(packed.data, again.data)
-        packed.data.square().mean().backward()
+        _projected_loss(packed.data).backward()
         assert encoder.layers[0].self_attn.linear_pos.weight.grad is not None
 
     @pytest.mark.parametrize("self_attention_model", ["abs_pos", "rope"])
-    def test_flash_and_flex_backends_match_padded_in_bf16(self, self_attention_model):
+    def test_flash_and_kernel_backends_match_padded_in_bf16(self, self_attention_model):
         """The same weights and inputs through both CUDA attention backends, each against the padded forward.
 
         Outputs, lengths, the input gradient at the valid frames and the parameter gradients are compared;
@@ -1620,7 +1561,7 @@ class TestPackedConformerEncoderCuda:
             encoder = copy.deepcopy(reference_encoder)
             x = features.detach().clone().requires_grad_()
             with pytest.MonkeyPatch.context() as patch:
-                if backend == "flex":
+                if backend == "kernel":
                     patch.setattr(packed_attention_module, "_flash_attention_varlen", lambda queries: None)
                 with torch.autocast("cuda", dtype=torch.bfloat16):
                     if backend == "padded":
@@ -1629,52 +1570,61 @@ class TestPackedConformerEncoderCuda:
                     else:
                         packed = encoder.forward_sequence_packed(x, lengths)
                         out, out_lengths = packed.data, packed.lengths
-            out.float().square().mean().backward()
-            grads = {name: parameter.grad for name, parameter in encoder.named_parameters()}
-            return out.float(), out_lengths.tolist(), (x.grad * valid_input).float(), grads
+            _projected_loss(out.float()).backward()
+            return out.float(), out_lengths.tolist(), (x.grad * valid_input).float(), _gradients(encoder)
 
         padded = run("padded")
-        for backend in ("flash", "flex"):
+        for backend in ("flash", "kernel"):
             out, out_lengths, input_grad, grads = run(backend)
             assert out_lengths == padded[1]
             torch.testing.assert_close(out, padded[0], atol=5e-2, rtol=5e-2)
             assert (input_grad - padded[2]).norm() <= 0.1 * padded[2].norm() + 1e-5
-            for name, grad in grads.items():
-                assert (grad - padded[3][name]).norm() <= 0.1 * padded[3][name].norm() + 1e-5, name
-        flash, flex = run("flash"), run("flex")
-        torch.testing.assert_close(flash[0], flex[0], atol=2e-2, rtol=2e-2)
-        assert (flash[2] - flex[2]).norm() <= 0.05 * flex[2].norm() + 1e-5
-        for name, grad in flash[3].items():
-            assert (grad - flex[3][name]).norm() <= 0.05 * flex[3][name].norm() + 1e-5, name
+            _assert_gradients_match(grads, padded[3], tolerance=0.1)
+        flash, kernel = run("flash"), run("kernel")
+        torch.testing.assert_close(flash[0], kernel[0], atol=2e-2, rtol=2e-2)
+        assert (flash[2] - kernel[2]).norm() <= 0.05 * kernel[2].norm() + 1e-5
+        _assert_gradients_match(flash[3], kernel[3], tolerance=0.05)
 
     @pytest.mark.unit
-    def test_attention_dropout_without_flash_attention(self, monkeypatch):
-        """FlexAttention has no dropout: rel_pos attention without its Triton kernel refuses dropout_att.
-        abs_pos attention keeps its dropout where FlashAttention does not run (float32, a head width of 44,
-        the FastConformer Small head) through memory-efficient attention.
-
-        The refusal comes from the support check that ``supports_sequence_packed_output`` shares,
-        so packed perception modules keep their padded path for these configurations instead;
-        the kernel is switched off here, since with it rel_pos attention keeps its dropout.
-        """
+    def test_support_check_refuses_cuda_without_triton(self, monkeypatch):
+        """On CUDA without Triton, the encoder reports that it does not support packed input and raises an error."""
         monkeypatch.setattr(packed_attention_module, "TRITON_AVAILABLE", False)
         lengths = torch.tensor([30, 7], device="cuda")
         features = _packed_test_features(lengths, dtype=torch.float32, device="cuda")
-        encoder = _packed_encoder(self_attention_model="rel_pos", dropout_att=0.1).cuda().train()
+        encoder = _packed_encoder(self_attention_model="rel_pos").cuda()
         assert not encoder.supports_sequence_packed_output
-        with pytest.raises(NotImplementedError, match="dropout_att"):
+        with pytest.raises(NotImplementedError, match="needs Triton"):
             encoder.forward_sequence_packed(features, lengths)
-        encoder.eval()
-        assert encoder.supports_sequence_packed_output
 
-        float32 = _packed_encoder(self_attention_model="abs_pos", dropout_att=0.5).cuda().train()
-        narrow = _packed_encoder(self_attention_model="abs_pos", dropout_att=0.5, d_model=88, n_heads=2).cuda().train()
-        for encoder, autocast in ((float32, False), (narrow, True)):
-            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
-                assert encoder.supports_sequence_packed_output
-                first = encoder.forward_sequence_packed(features, lengths).data
-                second = encoder.forward_sequence_packed(features, lengths).data
-            assert torch.isfinite(first).all() and (first - second).abs().max() > 0
+    @pytest.mark.unit
+    @pytest.mark.skipif(not TRITON_AVAILABLE, reason="requires Triton")
+    @pytest.mark.parametrize("d_model, autocast", [(32, False), (88, True)], ids=["float32", "head_width_44"])
+    def test_attention_dropout_without_flash_attention(self, d_model, autocast):
+        """If FlashAttention does not support the inputs, abs_pos attention still applies dropout."""
+        lengths = torch.tensor([30, 7], device="cuda")
+        features = _packed_test_features(lengths, dtype=torch.float32, device="cuda")
+        encoder = _packed_encoder(self_attention_model="abs_pos", dropout_att=0.5, d_model=d_model, n_heads=2)
+        encoder = encoder.cuda().train()
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
+            assert encoder.supports_sequence_packed_output
+            first, second = (encoder.forward_sequence_packed(features, lengths).data for _ in range(2))
+        assert torch.isfinite(first).all() and (first - second).abs().max() > 0
+
+
+def _gradients(encoder):
+    return {name: parameter.grad for name, parameter in encoder.named_parameters()}
+
+
+def _assert_gradients_match(actual, expected, tolerance):
+    """Check the relative error of every gradient.
+
+    The error is relative to the norm of the gradient, or to 0.001 of the total gradient norm if that is larger.
+    Some gradients, for example the gradient of the key bias, are zero in theory and contain only rounding errors.
+    """
+    total = torch.stack([grad.norm() for grad in expected.values()]).norm()
+    for name, reference in expected.items():
+        error = (actual[name] - reference).norm() / torch.maximum(reference.norm(), 1e-3 * total)
+        assert error <= tolerance, (name, float(error))
 
 
 def _gradient_difference(packed_encoder, padded_encoder):

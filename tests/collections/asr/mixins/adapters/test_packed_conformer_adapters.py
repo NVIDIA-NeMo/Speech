@@ -507,25 +507,6 @@ class TestPackedConformerAdaptersCuda:
             assert error <= 0.9, name
 
     @pytest.mark.unit
-    def test_attention_adapter_dropout_follows_the_attention_dropout_rule(self):
-        """FlexAttention has no dropout, so with ``packed_rel_pos_attention: flex``
-        a ``rel_pos`` adapter with dropout has no packed form in training."""
-        options = dict(dropout_rate=0.1)
-        encoder = self._cuda_encoder("relmha", "rel_pos", options, packed_rel_pos_attention="flex")
-        lengths = torch.tensor([50, 31], device="cuda")
-        features = torch.randn(2, 8, 50, device="cuda")
-        encoder.train()
-        assert "attention adapters" in encoder.sequence_packed_unsupported_reason()
-        with pytest.raises(NotImplementedError, match="has no dropout on the attention weights"):
-            encoder.forward_sequence_packed(features, lengths)
-        encoder.set_enabled_adapters(enabled=False)
-        assert encoder.supports_sequence_packed_output
-        encoder.set_enabled_adapters(enabled=True)
-        encoder.eval()
-        packed = encoder.forward_sequence_packed(features, lengths).data
-        torch.testing.assert_close(packed, _padded_forward(encoder, features, lengths), atol=1e-4, rtol=1e-4)
-
-    @pytest.mark.unit
     @pytest.mark.skipif(not TRITON_AVAILABLE, reason="requires Triton")
     def test_rel_pos_adapter_keeps_its_dropout_through_the_kernel(self):
         """With the Triton kernel of ``rel_pos`` attention, the default backend,
@@ -542,29 +523,11 @@ class TestPackedConformerAdaptersCuda:
         assert adapter.linear_pos.weight.grad is not None
 
     @pytest.mark.unit
-    def test_dropout_rule_follows_the_mode_of_the_adapter(self):
-        """A frozen encoder in evaluation mode with its adapters in training mode, and the reverse."""
-        options = dict(dropout_rate=0.1)
-        encoder = self._cuda_encoder("relmha", "rel_pos", options, packed_rel_pos_attention="flex")
-        adapters = [layer.adapter_layer["adapter_0"] for layer in encoder.layers]
-        encoder.eval()
-        for adapter in adapters:
-            adapter.train()
-        assert "attention adapters" in encoder.sequence_packed_unsupported_reason()
-        encoder.train()
-        for adapter in adapters:
-            adapter.eval()
-        assert encoder.supports_sequence_packed_output
-        lengths = torch.tensor([50, 31], device="cuda")
-        features = torch.randn(2, 8, 50, device="cuda")
-        packed = encoder.forward_sequence_packed(features, lengths).data
-        torch.testing.assert_close(packed, _padded_forward(encoder, features, lengths), atol=1e-4, rtol=1e-4)
+    def test_adapter_without_relative_positions_keeps_its_dropout(self):
+        """An adapter without relative positions trains packed with dropout under bf16 autocast.
 
-    @pytest.mark.unit
-    def test_dropout_rule_reads_every_attention_module(self):
-        """Under bfloat16 autocast an adapter without a position bias keeps its dropout, in a ``rel_pos`` encoder
-        too, whatever its head width (``proj_dim`` 4 gives a width of 2, memory-efficient attention takes it);
-        one module that cannot apply its dropout is enough to refuse, whatever the others can."""
+        The cases include a ``rel_pos`` encoder, a limited context and a head width of 2 (``proj_dim`` 4).
+        """
         lengths = torch.tensor([50, 31], device="cuda")
         features = torch.randn(2, 8, 50, device="cuda")
         with torch.autocast("cuda", dtype=torch.bfloat16):
@@ -574,8 +537,8 @@ class TestPackedConformerAdaptersCuda:
             narrow = self._cuda_encoder("mha", "abs_pos", dict(dropout_rate=0.1, proj_dim=4)).train()
             assert narrow.supports_sequence_packed_output
             assert torch.isfinite(narrow.forward_sequence_packed(features, lengths).data).all()
-            options = dict(dropout_rate=0.1)
-            mixed_bias = self._cuda_encoder(
-                "mha", "rel_pos", options, dropout_att=0.1, packed_rel_pos_attention="flex"
+            limited = self._cuda_encoder(
+                "mha", "rel_pos", dict(dropout_rate=0.1), dropout_att=0.1, att_context_size=[60, 60]
             ).train()
-            assert "has no dropout on the attention weights" in mixed_bias.sequence_packed_unsupported_reason()
+            assert limited.supports_sequence_packed_output
+            assert torch.isfinite(limited.forward_sequence_packed(features, lengths).data).all()

@@ -28,9 +28,9 @@ from nemo.utils.dependency import is_module_available
 _HAVE_TRITON = is_module_available("triton")
 
 if _HAVE_TRITON:
-    from nemo.collections.asr.parts.triton.rel_pos_attention import (
-        PACKED_REL_POS_ATTENTION_DTYPES,
-        packed_rel_pos_attention,
+    from nemo.collections.asr.parts.triton.packed_attention import (
+        PACKED_ATTENTION_KERNEL_DTYPES,
+        packed_attention_kernel,
     )
 
 
@@ -197,7 +197,7 @@ def _packed_math_attention_reference(q, k, v, *, causal, score_mod):
 
 def _can_use_rel_pos_kernel(x: torch.Tensor) -> bool:
     """Return whether rel_pos attention over ``x`` can run the Triton relative-position attention kernel."""
-    return _HAVE_TRITON and x.is_cuda and x.dtype in PACKED_REL_POS_ATTENTION_DTYPES
+    return _HAVE_TRITON and x.is_cuda and x.dtype in PACKED_ATTENTION_KERNEL_DTYPES
 
 
 def _rel_pos_kernel_attention(
@@ -212,8 +212,12 @@ def _rel_pos_kernel_attention(
     max_seqlen: int,
 ) -> torch.Tensor:
     """Transformer-XL attention of token-flat Q/K/V on the Triton kernel; the caller bounds ``seq_lens``."""
-    p = attn.linear_pos(pos_emb[0]).view(-1, attn.n_heads, attn.head_dim).to(q.dtype)
-    return packed_rel_pos_attention(
+    # pos_emb has rows for the padded length, which can be more than max_seqlen.
+    # The kernel accepts only the rows for max_seqlen.
+    center = pos_emb.size(1) // 2
+    pos_emb = pos_emb[0, center - max_seqlen + 1 : center + max_seqlen]
+    p = attn.linear_pos(pos_emb).view(-1, attn.n_heads, attn.head_dim).to(q.dtype)
+    return packed_attention_kernel(
         q + attn.pos_bias_u.to(q.dtype),
         k,
         v,

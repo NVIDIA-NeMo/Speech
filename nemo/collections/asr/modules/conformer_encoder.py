@@ -45,13 +45,13 @@ from nemo.collections.asr.parts.submodules.multi_head_attention import (
     MultiHeadAttention,
     PositionalEncoding,
     RelPositionalEncoding,
-    RelPositionMultiHeadAttention,
     RelPositionMultiHeadAttentionLongformer,
     RotaryPositionalEncoding,
 )
 from nemo.collections.asr.parts.submodules.packed_attention import (
+    ChunkedKeyWindow,
     PackedAttentionContext,
-    packed_attention_supports_dropout,
+    packed_attention_unsupported_reason,
 )
 from nemo.collections.asr.parts.submodules.subsampling import (
     ConvSubsampling,
@@ -108,12 +108,6 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         use_triton (bool, Optional): use the fused Triton subsampling kernels, for CUDA input with
             'dw_striding' subsampling. Defaults to None, enabling them whenever Triton is
             installed. Export always uses the PyTorch path.
-        packed_rel_pos_attention (str): the backend of 'rel_pos' attention over packed sequences
-            (``forward_sequence_packed``) on CUDA: 'triton', the fused attention kernel with attention
-            dropout wherever Triton is installed (FlexAttention otherwise), or 'flex', FlexAttention always,
-            the backend before the kernel, which computes in float32 and has no attention dropout.
-            Keyword-only; defaults to 'triton'. In float64 both run the dense reference attention.
-            A limited attention context runs FlexAttention with either value: the kernel has no key window.
         causal_downsampling_packed (bool): whether ``forward_sequence_packed`` runs an encoder
             with ``causal_downsampling``. Keyword-only; defaults to False, which reports the causal subsampling
             as having no sequence-packed form, so that a wrapper with ``allow_padded_fallback`` keeps running
@@ -410,7 +404,6 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         self_attn: ModuleBlock | None = None,
         norm: ModuleBlock | None = None,
         *,
-        packed_rel_pos_attention: str = 'triton',
         causal_downsampling_packed: bool = False,
     ):
         super().__init__()
@@ -423,9 +416,6 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         self.subsampling_conv_chunking_factor = subsampling_conv_chunking_factor
 
         self.self_attention_model = self_attention_model
-        if packed_rel_pos_attention not in ('triton', 'flex'):
-            raise ValueError(f"packed_rel_pos_attention must be 'triton' or 'flex', got {packed_rel_pos_attention!r}.")
-        self.packed_rel_pos_attention = packed_rel_pos_attention
         if not isinstance(causal_downsampling_packed, bool):
             raise TypeError(f"causal_downsampling_packed must be a bool, got {causal_downsampling_packed!r}.")
         self.causal_downsampling_packed = causal_downsampling_packed
@@ -943,17 +933,17 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         recording, the fused padded forward's own deviation from the plain one, against 2e-5 at most without
         the fusion (see the smoke test).
 
-        A limited attention context (``att_context_size`` with any ``att_context_style``, drawn per forward
-        in training mode as in ``forward``, which a bounded batch refuses like stochastic depth,
-        and ``rel_pos_local_attn`` without global tokens)
-        narrows the keys of every frame inside its utterance; on CUDA it runs through FlexAttention,
-        whose block mask skips the keys outside the context.
+        ``forward_sequence_packed`` applies the same ``att_context_size`` as ``forward``.
+        It supports every ``att_context_style``, and ``rel_pos_local_attn`` without global tokens.
+        If the configuration has more than one context size, each training forward selects one at random.
+        This random selection raises an error for a bounded batch, which has a fixed number of rows so that CUDA
+        can record the training step as a graph. The graph would repeat the first selection in every step.
 
         Configurations without a sequence-packed form (streaming caches, ``rel_pos_local_attn`` with global tokens
         or different context sizes on the two sides, context sizes that ``att_context_style`` does not define,
         VGGNet subsampling, causal subsampling without ``causal_downsampling_packed``,
         the ``save_encoder_tensors`` capture,
-        and in training mode attention dropout where FlexAttention would have to apply it)
+        and attention on CUDA without Triton)
         are named by ``sequence_packed_unsupported_reason`` and refused here with ``NotImplementedError``;
         the parallel expert encoder and the independent dual encoder consult ``supports_sequence_packed_output``
         at dispatch time and refuse them with the same reason unless their ``allow_padded_fallback`` is set,
@@ -1016,18 +1006,15 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
             else:
                 packed = _forward_packed_module(self.pre_encode, packed)
 
-        key_window = self._packed_key_window(cur_att_context_size, packed.max_seqlen)
-        attention_context = PackedAttentionContext(
-            packed, key_window=key_window, rel_pos_kernel=self.packed_rel_pos_attention == 'triton'
-        )
-        # the relative-position table covers the length the attention backend reads:
-        # the longest utterance for the Triton kernel, the rounded kernel shape for FlexAttention
+        key_window = self._packed_key_window(cur_att_context_size)
+        attention_context = PackedAttentionContext(packed, key_window=key_window)
+        # make the position table long enough for the longest utterance
         if packed.bounded:
             # capacity mode: the bound is a host constant, no collective and no device read
-            if attention_context.rel_pos_max_seqlen > self.max_audio_length:
-                self.set_max_audio_length(attention_context.rel_pos_max_seqlen)
+            if packed.max_seqlen > self.max_audio_length:
+                self.set_max_audio_length(packed.max_seqlen)
         else:
-            self.update_max_seq_length(seq_length=attention_context.rel_pos_max_seqlen, device=packed.data.device)
+            self.update_max_seq_length(seq_length=packed.max_seqlen, device=packed.data.device)
         x = packed.data
         if self.self_attention_model == 'rope':
             if self.xscale:
@@ -1046,7 +1033,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
             if self.pos_enc.xscale:
                 x = x * self.pos_enc.xscale
             x = self.pos_enc.dropout(x)
-            pos_emb = self._packed_rel_pos_emb(attention_context, key_window)
+            pos_emb = self._packed_rel_pos_emb(attention_context)
 
         # the depthwise convolutions take the boundaries from the context where their Triton kernel runs;
         # elsewhere, or for a block without the context argument, they run over one gapped layout
@@ -1077,14 +1064,11 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
                 )
                 x = packed.data
                 # the following layers see the reduced utterances, the context size counts reduced frames
-                key_window = self._packed_key_window(cur_att_context_size, packed.max_seqlen)
-                attention_context = PackedAttentionContext(
-                    packed, key_window=key_window, rel_pos_kernel=self.packed_rel_pos_attention == 'triton'
-                )
+                attention_context = PackedAttentionContext(packed, key_window=key_window)
                 if conv_layout is not None:
                     conv_layout = packed_slot_layout(packed, gap=conv_gap)
                 if pos_emb is not None:
-                    pos_emb = self._packed_rel_pos_emb(attention_context, key_window)
+                    pos_emb = self._packed_rel_pos_emb(attention_context)
             if self.is_access_enabled(getattr(self, "model_guid", None)):
                 if self.interctc_capture_at_layers is None:
                     self.interctc_capture_at_layers = self.access_cfg.get('interctc', {}).get('capture_layers', [])
@@ -1135,17 +1119,7 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         so that an encoder which a wrapper ran on the padded batch (``allow_padded_fallback``) stays there.
         With it, training with ``att_context_style: chunked_limited`` and causal subsampling: the padded forward
         then pads every utterance with silence before the subsampling and drops the frames of that padding.
-        Attention dropout in training mode on CUDA: FlexAttention has no dropout, so ``rel_pos`` attention
-        keeps its dropout only through its Triton kernel
-        (``packed_rel_pos_attention: triton``, Triton installed, float32, bfloat16 or float16)
-        or in float64, which runs the dense reference attention on every backend;
-        ``abs_pos`` and ``rope`` attention over the whole utterance keep it in every dtype
-        (variable-length FlashAttention or memory-efficient attention);
-        a limited attention context runs through FlexAttention in every dtype but float64
-        and needs ``dropout_att: 0`` there;
-        see ``packed_attention_supports_dropout``. Off CUDA the dense reference attention applies the dropout.
-        The rule reads every attention module that is in training mode, by its own mode, class and head width:
-        the self-attention of every layer and the enabled attention adapters with their ``dropout_rate``.
+        Packed attention on CUDA requires Triton, except for float64 tensors.
         """
         layers = [_unwrap_checkpoint(layer) for layer in self.layers]
         if self.self_attention_model == 'rel_pos_local_attn':
@@ -1155,7 +1129,6 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
             reason = self_attn.sequence_packed_unsupported_reason()
             if reason is not None:
                 return reason
-            limited_context = True
         else:
             # in training mode any of the sizes may be drawn
             sampled = self.training and len(self.att_context_size_all) > 1
@@ -1164,7 +1137,6 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
                 reason = self._att_context_unsupported_reason(att_context_size)
                 if reason is not None:
                     return reason
-            limited_context = not all(self._att_context_is_full(size) for size in att_context_sizes)
         if self.is_access_enabled(getattr(self, "model_guid", None)) and self.access_cfg.get(
             'save_encoder_tensors', False
         ):
@@ -1196,8 +1168,6 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
                 )
         elif not isinstance(pre_encode, nn.Linear):
             return f"{type(pre_encode).__name__} has no sequence-packed form."
-        # the self-attention of every layer and its enabled attention adapters, which run the same packed attention
-        attention_modules = []
         for layer in layers:
             reason = layer.conv.sequence_packed_unsupported_reason()
             if reason is not None:
@@ -1205,43 +1175,11 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
             reason = layer.sequence_packed_adapters_unsupported_reason()
             if reason is not None:
                 return reason
-            attention_modules.append(layer.self_attn)
-            adapters = [layer.adapter_layer[name] for name in layer.get_enabled_adapters()]
-            attention_modules.extend(adapter for adapter in adapters if isinstance(adapter, MultiHeadAttention))
-        # every module applies its dropout by its own mode: a frozen encoder can hold adapters in training mode
-        dropout_modules = [module for module in attention_modules if module.training and module.dropout_rate > 0]
         parameter = next(self.parameters(), None)
-        if parameter is not None and parameter.device.type == 'cuda' and dropout_modules:
-            # off CUDA the dense per-utterance reference path applies the dropout, with or without a position term
+        if parameter is not None:
             autocast = torch.is_autocast_enabled('cuda')
             dtype = torch.get_autocast_dtype('cuda') if autocast else parameter.dtype
-            rel_pos_modules = [m for m in dropout_modules if isinstance(m, RelPositionMultiHeadAttention)]
-            # the same rule as the dispatch of packed_attention: FlexAttention for every limited context,
-            # else for rel_pos the kernel where it is selected and runs, the dense reference in float64
-            if limited_context:
-                head_dim = dropout_modules[0].d_k
-                if not packed_attention_supports_dropout(parameter.device, dtype, head_dim, limited_context=True):
-                    return (
-                        "A limited attention context over packed sequences runs through FlexAttention, "
-                        "which has no dropout on the attention weights "
-                        "(float64 runs the dense reference attention, which has it): "
-                        "set dropout_att: 0 on the encoder (and dropout_rate: 0 on its attention adapters)."
-                    )
-            elif rel_pos_modules and not packed_attention_supports_dropout(
-                parameter.device,
-                dtype,
-                rel_pos_modules[0].d_k,
-                rel_pos=True,
-                rel_pos_kernel=self.packed_rel_pos_attention == 'triton',
-            ):
-                return (
-                    "rel_pos attention over packed sequences keeps its dropout through its Triton kernel "
-                    "(packed_rel_pos_attention: triton; Triton installed; float32, bfloat16 or float16) "
-                    "or in float64 (the dense reference attention), "
-                    "and FlexAttention, the path otherwise, has no dropout on the attention weights: "
-                    "set dropout_att: 0 on the encoder (and dropout_rate: 0 on its attention adapters) "
-                    "or select the kernel."
-                )
+            return packed_attention_unsupported_reason(parameter.device, dtype)
         return None
 
     def _check_sequence_packed_support(self) -> None:
@@ -1277,26 +1215,11 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
             )
         return packed
 
-    def _packed_rel_pos_emb(
-        self,
-        attention_context: PackedAttentionContext,
-        key_window: tuple[torch.Tensor | None, torch.Tensor | None] | None,
-    ) -> torch.Tensor:
-        """The relative positions the packed attention reads for ``attention_context``, with their dropout."""
-        if self.self_attention_model == 'rel_pos_local_attn':
-            # the relative positions of the window, as LocalAttRelPositionalEncoding.forward
-            pos_emb = self.pos_enc.pe[:, : self.pos_enc.left_context + self.pos_enc.right_context + 1]
-        else:
-            # the relative positions L - 1 down to -(L - 1) for the table length L,
-            # as RelPositionalEncoding.forward
-            center_pos = self.pos_enc.pe.size(1) // 2 + 1
-            table_len = attention_context.rel_pos_max_seqlen
-            if attention_context.key_window_is_bounded and attention_context.max_seqlen > 0:
-                # no key is further from its query than the window reaches, so a shorter table serves it
-                positions = torch.arange(attention_context.max_seqlen)
-                reach = max((positions - key_window[0]).max(), (key_window[1] - positions).max())
-                table_len = min(table_len, int(reach) + 1)
-            pos_emb = self.pos_enc.pe[:, center_pos - table_len : center_pos + table_len - 1]
+    def _packed_rel_pos_emb(self, attention_context: PackedAttentionContext) -> torch.Tensor:
+        """Return one relative position embedding for each distance in ``attention_context.reach``."""
+        left, right = attention_context.reach
+        center = self.pos_enc.pe.size(1) // 2
+        pos_emb = self.pos_enc.pe[:, center - left : center + right + 1]
         if self.pos_enc.dropout_emb:
             pos_emb = self.pos_enc.dropout_emb(pos_emb)
         return pos_emb
@@ -1308,41 +1231,26 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
             return random.choices(self.att_context_size_all, weights=self.att_context_probs)[0]
         return self.att_context_size
 
-    def _packed_key_window(
-        self, att_context_size: list[int], max_seqlen: int
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None] | None:
-        """The attention context as the first and the last key position of every query position of an utterance.
-
-        What ``_create_masks`` masks in the padded forward, in the form of ``PackedAttentionContext(key_window=...)``:
-        None for the full context, and None in place of a bound for a side without a limit.
-        The bounds are host tensors: they are metadata of ``max_seqlen`` entries, and the forward reads their reach.
-        """
-        positions = torch.arange(max_seqlen)
+    def _packed_key_window(self, att_context_size: list[int]) -> ChunkedKeyWindow | None:
+        """Return the packed equivalent of the mask from ``_create_masks``, or None for the full context."""
         if self.self_attention_model == 'rel_pos_local_attn':
             # the window of the layers' local attention, whatever the style and the drawn size:
             # the attention block decides it (a block may bind another context than the encoder's),
             # and the support check admits the same context on both sides only
             left, right = _unwrap_checkpoint(self.layers[0]).self_attn.att_context_size
-            return positions - left, positions + right
+            return ChunkedKeyWindow(left, right)
         if self._att_context_is_full(att_context_size):
             return None
-        style = self.att_context_style
-        if style == 'regular':
-            left, right = att_context_size
-            return positions - left if left >= 0 else None, positions + right if right >= 0 else None
-        if style == 'chunked_limited':
-            left, right = att_context_size
-            if right == -1:
-                return positions - left, None
+        if self.att_context_style == 'chunked_limited_with_rc':
+            left, chunk_size, right = att_context_size
+            return ChunkedKeyWindow(left, right, chunk=chunk_size)
+        left, right = att_context_size
+        if self.att_context_style == 'chunked_limited' and right != -1:
             # the chunk of the query and whole chunks to its left, 10000 of them without a limit, as _create_masks
             chunk_size = right + 1
             left_chunks = left // chunk_size if left >= 0 else 10000
-            chunk_start = positions // chunk_size * chunk_size
-            return chunk_start - left_chunks * chunk_size, chunk_start + right
-        # chunked_limited_with_rc: the chunk of the query with the frames to its left and to its right
-        left, chunk_size, right = att_context_size
-        chunk_start = positions // chunk_size * chunk_size
-        return chunk_start - left, chunk_start + chunk_size - 1 + right
+            return ChunkedKeyWindow(left_chunks * chunk_size, 0, chunk=chunk_size)
+        return ChunkedKeyWindow(left if left >= 0 else None, right if right >= 0 else None)
 
     def _att_context_is_full(self, att_context_size: list[int]) -> bool:
         """Whether ``att_context_size`` leaves the attention unrestricted under the style, as ``_create_masks``."""

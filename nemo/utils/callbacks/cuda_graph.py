@@ -34,6 +34,7 @@
 
 import functools
 import inspect
+import math
 import os
 import time
 from dataclasses import dataclass
@@ -49,13 +50,15 @@ from lightning.pytorch.loops.optimization.automatic import ClosureResult
 from lightning.pytorch.utilities import CombinedLoader, rank_zero_info
 from lightning.pytorch.utilities.signature_utils import is_param_in_hook_signature
 from lightning.pytorch.utilities.types import STEP_OUTPUT
+from torch.func import functional_call
 from torch.nn.parallel import DistributedDataParallel
+from torch.utils._pytree import tree_flatten, tree_unflatten
 
 from nemo.core.classes.modelPT import ModelPT
 
 __all__ = ["CUDAGraphCallback"]
 
-COMPILE_STEP_MODES = ("torch_compile",)
+COMPILE_STEP_MODES = ("torch_compile", "aot_autograd")
 
 
 def struct_copy_one(src):
@@ -260,10 +263,249 @@ def get_training_step_signature_source(step):
     return getattr(step, "__func__", step)
 
 
+class _TrainingLossCaller(torch.nn.Module):
+    """Adapter that lets ``torch.func.functional_call`` invoke ``training_loss``."""
+
+    def __init__(self, module: ModelPT, training_loss: Callable) -> None:
+        super().__init__()
+        self.module = module
+        self._training_loss = training_loss
+
+    def forward(self, *args: Any, **kwargs: Any) -> Any:
+        """Call the wrapped model's ``training_loss``."""
+        return self._training_loss(*args, **kwargs)
+
+
+def _collect_module_state(module: torch.nn.Module) -> tuple[list[torch.Tensor], dict[str, int]]:
+    """Collect deduplicated parameters and non-None buffers from ``module``."""
+    unique_tensors: list[torch.Tensor] = []
+    id_to_idx: dict[int, int] = {}
+    name_to_idx: dict[str, int] = {}
+    named_state = list(module.named_parameters(remove_duplicate=False)) + list(
+        module.named_buffers(remove_duplicate=False)
+    )
+    for name, tensor in named_state:
+        if tensor is None:
+            continue
+        tensor_id = id(tensor)
+        if tensor_id not in id_to_idx:
+            id_to_idx[tensor_id] = len(unique_tensors)
+            unique_tensors.append(tensor)
+        name_to_idx[name] = id_to_idx[tensor_id]
+    return unique_tensors, name_to_idx
+
+
+def _tensor_meta(tensors: list[torch.Tensor]) -> tuple[tuple[Any, ...], ...]:
+    """Return the static shape, stride, dtype, device, layout, and grad metadata of ``tensors``."""
+    return tuple((t.shape, t.stride(), t.dtype, t.device, t.layout, t.requires_grad) for t in tensors)
+
+
+def _non_tensor_equal(left: Any, right: Any) -> bool:
+    """Compare two non-tensor leaves with exact type matching and NaN-safe equality."""
+    if type(left) is not type(right):
+        return False
+    if left is right:
+        return True
+    if isinstance(left, float) and math.isnan(left) and math.isnan(right):
+        return True
+    try:
+        eq = left == right
+        return bool(eq) if isinstance(eq, bool) else False
+    except (TypeError, ValueError):
+        return False
+
+
+def _execution_context(pl_module: ModelPT, tensors: list[torch.Tensor]) -> tuple[Any, ...]:
+    """Capture the training, grad, and autocast state that affects AOT tracing."""
+    device_types = sorted({t.device.type for t in tensors} | {"cpu", "cuda"})
+    autocast = tuple((dev, torch.is_autocast_enabled(dev), torch.get_autocast_dtype(dev)) for dev in device_types)
+    return (pl_module.training, torch.is_grad_enabled(), autocast)
+
+
+def _split_inputs(
+    args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> tuple[list[torch.Tensor], tuple[int, ...], tuple[tuple[int, Any], ...], Any, tuple[tuple[Any, ...], ...]]:
+    """Flatten call arguments into tensor leaves, non-tensor leaves, spec, and tensor metadata."""
+    leaves, spec = tree_flatten((args, kwargs))
+    tensor_positions: list[int] = []
+    tensors: list[torch.Tensor] = []
+    non_tensors: list[tuple[int, Any]] = []
+    for idx, leaf in enumerate(leaves):
+        if isinstance(leaf, torch.Tensor):
+            tensor_positions.append(idx)
+            tensors.append(leaf)
+        else:
+            non_tensors.append((idx, leaf))
+    return tensors, tuple(tensor_positions), tuple(non_tensors), spec, _tensor_meta(tensors)
+
+
+def _validate_aot_call(
+    caller: _TrainingLossCaller,
+    traced_spec: Any,
+    traced_tensor_positions: tuple[int, ...],
+    traced_non_tensors: tuple[tuple[int, Any], ...],
+    traced_tensor_meta: tuple[tuple[Any, ...], ...],
+    traced_context: tuple[Any, ...],
+    traced_state_ids: tuple[int, ...],
+    traced_state_meta: tuple[tuple[Any, ...], ...],
+    spec: Any,
+    tensor_positions: tuple[int, ...],
+    non_tensors: tuple[tuple[int, Any], ...],
+    tensor_meta: tuple[tuple[Any, ...], ...],
+    context: tuple[Any, ...],
+) -> None:
+    """Raise ``ValueError`` if a subsequent ``aot_autograd`` call differs from the traced contract."""
+    if spec != traced_spec or tensor_positions != traced_tensor_positions:
+        raise ValueError(
+            "compile_step='aot_autograd' expects static input structure; "
+            "batch container layout or tensor positions changed after tracing"
+        )
+    if len(non_tensors) != len(traced_non_tensors) or any(
+        p1 != p2 or not _non_tensor_equal(v1, v2) for (p1, v1), (p2, v2) in zip(non_tensors, traced_non_tensors)
+    ):
+        raise ValueError(
+            "compile_step='aot_autograd' expects static non-tensor inputs; "
+            f"got {non_tensors!r} (traced {traced_non_tensors!r})"
+        )
+    if tensor_meta != traced_tensor_meta:
+        raise ValueError(
+            "compile_step='aot_autograd' expects static input shapes, strides, dtypes, and devices; "
+            f"got {tensor_meta} (traced {traced_tensor_meta})"
+        )
+    if context != traced_context:
+        raise ValueError(
+            "compile_step='aot_autograd' expects unchanged training, grad, and autocast state; "
+            f"got {context} (traced {traced_context})"
+        )
+    current_state, _ = _collect_module_state(caller)
+    if tuple(id(t) for t in current_state) != traced_state_ids or _tensor_meta(current_state) != traced_state_meta:
+        raise ValueError("compile_step='aot_autograd' expects unchanged module parameters and buffers after tracing")
+
+
+def _compile_training_loss_aot(pl_module: ModelPT, training_loss: Callable) -> Callable:
+    """Trace ``training_loss`` directly with AOTAutograd and Torch Inductor, bypassing TorchDynamo."""
+    # Defer Inductor imports so importing CUDAGraphCallback pays no Inductor startup cost.
+    from torch._functorch.aot_autograd import aot_function
+    from torch._guards import TracingContext, tracing
+    from torch._inductor.compile_fx import compile_fx_inner, partition_fn
+    from torch._inductor.decomposition import select_decomp_table
+    from torch._inductor.utils import BoxedBool
+    from torch._inductor.virtualized import V
+    from torch._subclasses import FakeTensorMode
+
+    signature_obj = inspect.signature(training_loss)
+    cached: Optional[tuple[Any, ...]] = None
+
+    def _aot_training_loss(*args: Any, **kwargs: Any) -> Any:
+        nonlocal cached
+        bound = signature_obj.bind(*args, **kwargs)
+        bound.apply_defaults()
+        tensors, tensor_positions, non_tensors, spec, tensor_meta = _split_inputs(bound.args, bound.kwargs)
+
+        if cached is not None:
+            (
+                compiled_fn,
+                caller,
+                state_tensors,
+                traced_spec,
+                traced_tensor_positions,
+                traced_non_tensors,
+                traced_tensor_meta,
+                traced_context,
+                traced_state_ids,
+                traced_state_meta,
+            ) = cached
+            context = _execution_context(pl_module, tensors + state_tensors)
+            _validate_aot_call(
+                caller,
+                traced_spec,
+                traced_tensor_positions,
+                traced_non_tensors,
+                traced_tensor_meta,
+                traced_context,
+                traced_state_ids,
+                traced_state_meta,
+                spec,
+                tensor_positions,
+                non_tensors,
+                tensor_meta,
+                context,
+            )
+            return compiled_fn(*state_tensors, *tensors)
+
+        caller = _TrainingLossCaller(pl_module, training_loss)
+        state_tensors, name_to_idx = _collect_module_state(caller)
+        num_state = len(state_tensors)
+        static_input_idxs = tuple(range(num_state))
+        num_leaves = len(tensor_positions) + len(non_tensors)
+        traced_context = _execution_context(pl_module, tensors + state_tensors)
+        traced_state_ids = tuple(id(t) for t in state_tensors)
+        traced_state_meta = _tensor_meta(state_tensors)
+
+        def flat_fn(*all_tensors: torch.Tensor) -> Any:
+            state_dict = {name: all_tensors[idx] for name, idx in name_to_idx.items()}
+            leaves: list[Any] = [None] * num_leaves
+            for pos, tensor in zip(tensor_positions, all_tensors[num_state:]):
+                leaves[pos] = tensor
+            for pos, value in non_tensors:
+                leaves[pos] = value
+            call_args, call_kwargs = tree_unflatten(leaves, spec)
+            return functional_call(caller, state_dict, call_args, call_kwargs)
+
+        fake_mode = FakeTensorMode(allow_non_fake_inputs=True)
+        tracing_ctx = TracingContext(fake_mode)
+
+        def _partition(joint_module, joint_inputs, **part_kwargs):
+            with V.set_fake_mode(fake_mode), tracing(tracing_ctx):
+                return partition_fn(joint_module, joint_inputs, **part_kwargs)
+
+        def _compile_fw(gm, example_inputs):
+            with V.set_fake_mode(fake_mode), tracing(tracing_ctx):
+                return compile_fx_inner(
+                    gm, example_inputs, cudagraphs=BoxedBool(False), static_input_idxs=static_input_idxs
+                )
+
+        def _compile_bw(gm, example_inputs):
+            with V.set_fake_mode(fake_mode), tracing(tracing_ctx):
+                return compile_fx_inner(gm, example_inputs, cudagraphs=BoxedBool(False), is_backward=True)
+
+        compiled_fn = aot_function(
+            flat_fn,
+            fw_compiler=_compile_fw,
+            bw_compiler=_compile_bw,
+            partition_fn=_partition,
+            decompositions=select_decomp_table(),
+            keep_inference_input_mutations=True,
+            num_params_buffers=num_state,
+        )
+        with tracing(tracing_ctx):
+            result = compiled_fn(*state_tensors, *tensors)
+        cached = (
+            compiled_fn,
+            caller,
+            state_tensors,
+            spec,
+            tensor_positions,
+            non_tensors,
+            tensor_meta,
+            traced_context,
+            traced_state_ids,
+            traced_state_meta,
+        )
+        return result
+
+    return _aot_training_loss
+
+
 def get_compiled_training_loss(state: "CUDAGraphState", pl_module: ModelPT) -> Callable:
     """Create the replacement of ``training_loss``: one compiled graph inside the training step, as it is outside."""
     training_loss = pl_module.training_loss
-    compiled = torch.compile(training_loss, dynamic=False, fullgraph=True)
+    if state.compile_step == "aot_autograd":
+        compiled = _compile_training_loss_aot(pl_module, training_loss)
+    elif state.compile_step in (None, "torch_compile"):
+        compiled = torch.compile(training_loss, dynamic=False, fullgraph=True)
+    else:
+        raise ValueError(f"compile_step must be None or one of {COMPILE_STEP_MODES}, got {state.compile_step!r}")
 
     def compiled_training_loss(*args, **kwargs):
         if not state.in_training_step:
@@ -325,8 +567,11 @@ class CUDAGraphCallback(Callback):
         capture_iteration: The iteration at which the graph is captured, after that many eager iterations,
             at least 12. -1 disables the callback.
         compile_step: ``"torch_compile"`` runs the model's ``training_loss`` through ``torch.compile`` as one graph,
-            so the captured graph holds the compiled forward and backward (see ``ModelPT.training_loss``).
-            A graph break raises. Needs ``capture_iteration``, PyTorch 2.9 or newer and automatic optimization.
+            so the captured graph holds the compiled forward and backward (see ``ModelPT.training_loss``);
+            a graph break raises.
+            ``"aot_autograd"`` traces ``training_loss`` directly with AOTAutograd and Torch Inductor
+            without TorchDynamo for static shapes.
+            Needs ``capture_iteration``, PyTorch 2.9 or newer, and automatic optimization.
     """
 
     def __init__(self, capture_iteration: int = -1, compile_step: Optional[str] = None):

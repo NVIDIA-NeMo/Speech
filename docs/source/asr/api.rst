@@ -127,14 +127,12 @@ The result equals the rows of the padded ``forward`` at the valid positions, in 
         hidden = decoder.forward_packed(input_ids[valid], decoder_context, packed_encoder.data, encoder_context)
     # hidden: (sum(input_lengths), D); the log probabilities follow as in the padded path
 
-The attention of the packed path runs variable-length FlashAttention, which sets the requirements on CUDA:
-
-* float16 or bfloat16 inputs, in training through ``torch.autocast``;
-* a head width (``hidden_size / num_attention_heads``) of at most 256 and divisible by 8;
-* a GPU of compute capability 8.0 (Ampere) or newer.
-
-Other CUDA inputs, float32 among them, raise ``NotImplementedError`` instead of falling back to a slower path.
-On the CPU the sequences are attended one at a time with dense attention in any dtype, which is the reference of the unit tests.
+The attention of the packed path runs variable-length FlashAttention on CUDA in half precision
+(float16 or bfloat16, head width at most 256 and divisible by 8, compute capability 8.0 or newer),
+and variable-length memory-efficient attention otherwise (float32, wider or unaligned head widths, older GPUs).
+Both copy nothing to the CPU for bounded contexts (capacity mode).
+On the CPU, and for float64, the sequences are attended one at a time with dense attention,
+which is also the reference of the unit tests.
 
 The packed path covers the training forward and backward and leaves out what the padded ``forward`` does beyond that:
 

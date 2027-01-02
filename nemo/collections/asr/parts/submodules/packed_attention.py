@@ -23,7 +23,6 @@ import torch
 import torch._dynamo
 import torch.nn.functional as F
 from torch import Tensor
-from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.flex_attention import BlockMask, flex_attention
 
 from nemo.collections.asr.parts.packed_sequence import (
@@ -150,7 +149,6 @@ class PackedAttentionContext:
         self._sequence_slices = None
         self._seq_lens = None
         self._key_spans = None
-        self._efficient_self_meta = None
 
     @classmethod
     def from_lengths(
@@ -377,8 +375,8 @@ def packed_attention(
     Elsewhere, and for float64 (FlexAttention's kernels compute in float32 at most),
     the utterances are attended one at a time with dense attention,
     which is also the reference of the unit tests.
-    Dense attention and memory-efficient attention copy the utterance boundaries from the GPU to the CPU,
-    also for a bounded context (capacity mode), so they cannot run inside a CUDA graph capture;
+    Dense attention copies the utterance boundaries from the GPU to the CPU,
+    also for a bounded context (capacity mode), so it cannot run inside a CUDA graph capture;
     the other paths copy nothing.
 
     Args:
@@ -623,9 +621,10 @@ def packed_cross_attention(
     where FlashAttention does not apply (float32, a head width above 256 or not divisible by 8, a GPU before Ampere).
     On the CPU, and for float64, the sequences are attended one at a time with dense attention,
     which is also the reference of the unit tests.
-    Dense attention, memory-efficient attention and the length check of ``causal`` with two context objects
+    Dense attention and the length check of ``causal`` with two context objects
     copy utterance boundaries from the GPU to the CPU, also for bounded contexts (capacity mode),
-    so they cannot run inside a CUDA graph capture; FlashAttention copies nothing.
+    so they cannot run inside a CUDA graph capture;
+    variable-length FlashAttention and memory-efficient attention copy nothing.
 
     Args:
         q: queries, shape ``(Q_total, H, d_k)``.
@@ -711,109 +710,223 @@ def _efficient_packed_attention(
     dropout_p: float,
     scale: float,
 ) -> Tensor:
-    """Variable-length memory-efficient attention over nested jagged tensors, for any dtype and head width on CUDA.
+    """Variable-length memory-efficient attention over ``cu_seqlens`` on CUDA, without host synchronization.
 
-    The kernel takes neither empty sequences nor every head width: the sequences with queries and keys are attended,
-    the queries of a sequence without keys get a zero context, and the head axis is zero-padded and sliced back.
+    Slack rows and rows whose paired sequence has zero length are left unwritten by the kernel,
+    so they are masked before and after it to keep outputs and gradients zero.
     """
-    # empty-slice sums keep the gradient edges to q, k and v, like the empty-batch anchor of packed_cross_attention
-    anchor = (q[:0].sum() + k[:0].sum() + v[:0].sum()).to(q.dtype) if torch.is_grad_enabled() else None
-    if query_context is key_context:
-        meta = query_context._efficient_self_meta
-        if (
-            meta is None
-            or (meta[1] is not None and meta[1].device != q.device)
-            or (meta[2] is not None and meta[2].device != q.device)
-        ):
-            query_lengths = [end - start for start, end in query_context.sequence_slices]
-            kept = [index for index, length in enumerate(query_lengths) if length > 0]
-            if not kept:
-                meta = (False, None, None, 0, 0)
-            else:
-                kept_lengths = [query_lengths[index] for index in kept]
-                query_index = (
-                    None
-                    if query_context.total_tokens == sum(kept_lengths)
-                    else _sequence_rows(query_context, kept, q.device)
-                )
-                totals = [0]
-                running = 0
-                for length in kept_lengths:
-                    running += length
-                    totals.append(running)
-                offsets = torch.tensor(totals, device=q.device, dtype=torch.int64)
-                meta = (True, query_index, offsets, min(kept_lengths), max(kept_lengths))
-            query_context._efficient_self_meta = meta
-        has_kept, query_index, query_offsets, query_min, query_max = meta
-        if not has_kept:
-            zeros = q.new_zeros(q.shape)
-            return zeros + anchor if anchor is not None else zeros
-        if query_index is not None:
-            q, k, v = (tensor.index_select(0, query_index) for tensor in (q, k, v))
-        key_offsets, key_min, key_max = query_offsets, query_min, query_max
-    else:
-        query_lengths = [end - start for start, end in query_context.sequence_slices]
-        key_lengths = [end - start for start, end in key_context.sequence_slices]
-        kept = [index for index, lengths in enumerate(zip(query_lengths, key_lengths)) if min(lengths) > 0]
-        if not kept:
-            zeros = q.new_zeros(q.shape)
-            return zeros + anchor if anchor is not None else zeros
-        query_rows = query_context.total_tokens == sum(query_lengths[index] for index in kept)
-        key_rows = key_context.total_tokens == sum(key_lengths[index] for index in kept)
-        query_index = None
-        if not query_rows:
-            query_index = _sequence_rows(query_context, kept, q.device)
-            q = q.index_select(0, query_index)
-        if not key_rows:
-            key_index = _sequence_rows(key_context, kept, k.device)
-            k, v = k.index_select(0, key_index), v.index_select(0, key_index)
-
-        def jagged_offsets(lengths: list[int]) -> Tensor:
-            totals = [0]
-            running = 0
-            for length in lengths:
-                running += length
-                totals.append(running)
-            return torch.tensor(totals, device=q.device, dtype=torch.int64)
-
-        kept_query_lengths = [query_lengths[index] for index in kept]
-        query_offsets = jagged_offsets(kept_query_lengths)
-        query_min, query_max = min(kept_query_lengths), max(kept_query_lengths)
-        kept_key_lengths = [key_lengths[index] for index in kept]
-        key_offsets = jagged_offsets(kept_key_lengths)
-        key_min, key_max = min(kept_key_lengths), max(kept_key_lengths)
+    if query_context.lengths.numel() == 0:
+        # empty-slice sums keep the gradient edges to q, k and v without summing the inputs
+        anchor = q[:0].sum() + k[:0].sum() + v[:0].sum()
+        return q.new_zeros(q.shape) + anchor.to(q.dtype)
+    mask_rows = query_context.bounded or key_context.bounded or query_context is not key_context
+    valid_q = None
+    if mask_rows:
+        valid_q = query_context.valid_rows()
+        valid_k = key_context.valid_rows()
+        if query_context is not key_context:
+            # clamp slack-row sequence ids (equal to num_sequences) into bounds before indexing lengths
+            last_seq = key_context.lengths.numel() - 1
+            valid_q = valid_q & (key_context.lengths[query_context.sequence_ids.clamp(max=last_seq)] > 0)
+            valid_k = valid_k & (query_context.lengths[key_context.sequence_ids.clamp(max=last_seq)] > 0)
+        q = torch.where(valid_q.view(-1, 1, 1), q, 0.0)
+        k = torch.where(valid_k.view(-1, 1, 1), k, 0.0)
+        v = torch.where(valid_k.view(-1, 1, 1), v, 0.0)
     head_dim = q.shape[-1]
     width_pad = -head_dim % EFFICIENT_HEAD_DIM_MULTIPLE
     if width_pad:
         q, k, v = (F.pad(tensor, (0, width_pad)) for tensor in (q, k, v))
+    # the kernel requires max_seqlen in [1, total_tokens]; no sequence in the buffer can exceed total_tokens
+    max_seqlen_q = max(min(query_context.max_seqlen, query_context.total_tokens), 1)
+    max_seqlen_k = max(min(key_context.max_seqlen, key_context.total_tokens), 1)
+    compute_log_sumexp = torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad)
+    out, _, _, _ = torch.ops.nemo_asr.packed_efficient_attention_fwd(
+        q,
+        k,
+        v,
+        query_context.cu_seqlens,
+        key_context.cu_seqlens,
+        max_seqlen_q,
+        max_seqlen_k,
+        dropout_p,
+        causal,
+        scale,
+        compute_log_sumexp,
+    )
+    if width_pad:
+        out = out[..., :head_dim]
+    if valid_q is not None:
+        out = torch.where(valid_q.view(-1, 1, 1), out, 0.0)
+    return out
 
-    def jagged(values: Tensor, offsets: Tensor, min_len: int, max_len: int) -> Tensor:
-        nested = torch.nested.nested_tensor_from_jagged(
-            values.contiguous(), offsets, min_seqlen=min_len, max_seqlen=max_len
-        )
-        return nested.transpose(1, 2)
 
-    with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
-        out = F.scaled_dot_product_attention(
-            jagged(q, query_offsets, query_min, query_max),
-            jagged(k, key_offsets, key_min, key_max),
-            jagged(v, key_offsets, key_min, key_max),
-            dropout_p=dropout_p,
-            is_causal=causal,
-            scale=scale,
-        )
-    out = out.transpose(1, 2).values()[..., :head_dim]
-    if query_index is None:
-        return out + anchor if anchor is not None else out
-    full = out.new_zeros((query_context.total_tokens,) + tuple(out.shape[1:]))
-    result = full.index_copy(0, query_index, out)
-    return result + anchor if anchor is not None else result
+# Registered as custom operators rather than calling aten._efficient_attention_forward directly:
+# meta__efficient_attention_backward in PyTorch omits the `out` positional argument of the ATen schema,
+# which breaks AOT autograd tracing on fake tensors.
+@torch.library.custom_op("nemo_asr::packed_efficient_attention_fwd", mutates_args=(), device_types="cuda")
+def _efficient_attention_fwd(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    cu_seqlens_q: Tensor,
+    cu_seqlens_k: Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    dropout_p: float,
+    causal: bool,
+    scale: float,
+    compute_log_sumexp: bool,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    out, lse, seed, offset, _, _ = torch.ops.aten._efficient_attention_forward(
+        q.contiguous().unsqueeze(0),
+        k.contiguous().unsqueeze(0),
+        v.contiguous().unsqueeze(0),
+        None,
+        cu_seqlens_q.contiguous(),
+        cu_seqlens_k.contiguous(),
+        max_seqlen_q,
+        max_seqlen_k,
+        dropout_p,
+        int(causal),
+        compute_log_sumexp,
+        scale=scale,
+    )
+    return out.squeeze(0), lse, seed, offset
 
 
-def _sequence_rows(context: PackedAttentionContext, sequences: list[int], device: torch.device) -> Tensor:
-    """Token rows of the given sequences of ``context``, in packing order."""
-    rows = [torch.arange(*context.sequence_slices[index]) for index in sequences]
-    return torch.cat(rows).to(device)
+@_efficient_attention_fwd.register_fake
+def _efficient_attention_fwd_fake(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    cu_seqlens_q: Tensor,
+    cu_seqlens_k: Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    dropout_p: float,
+    causal: bool,
+    scale: float,
+    compute_log_sumexp: bool,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    del k, v, cu_seqlens_k, max_seqlen_k, dropout_p, causal, scale
+    batch_size = cu_seqlens_q.shape[0] - 1
+    if not compute_log_sumexp:
+        lse_dim = 0
+    elif torch.version.hip is not None:
+        lse_dim = max_seqlen_q
+    else:
+        lse_dim = ((max_seqlen_q + 31) // 32) * 32
+    lse = q.new_empty((batch_size, q.shape[1], lse_dim), dtype=torch.float32)
+    # declare Philox state on q.device so Inductor cudagraph trees track it when captured under reduce-overhead
+    seed = q.new_empty((), dtype=torch.int64)
+    offset = q.new_empty((), dtype=torch.int64)
+    return q.new_empty(tuple(q.shape)), lse, seed, offset
+
+
+@torch.library.custom_op("nemo_asr::packed_efficient_attention_bwd", mutates_args=(), device_types="cuda")
+def _efficient_attention_bwd(
+    d_out: Tensor,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    out: Tensor,
+    cu_seqlens_q: Tensor,
+    cu_seqlens_k: Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    lse: Tensor,
+    dropout_p: float,
+    seed: Tensor,
+    offset: Tensor,
+    causal: bool,
+    scale: float,
+) -> tuple[Tensor, Tensor, Tensor]:
+    dq, dk, dv, _ = torch.ops.aten._efficient_attention_backward(
+        d_out.contiguous().unsqueeze(0),
+        q.contiguous().unsqueeze(0),
+        k.contiguous().unsqueeze(0),
+        v.contiguous().unsqueeze(0),
+        None,
+        out.contiguous().unsqueeze(0),
+        cu_seqlens_q.contiguous(),
+        cu_seqlens_k.contiguous(),
+        max_seqlen_q,
+        max_seqlen_k,
+        lse,
+        dropout_p,
+        seed,
+        offset,
+        int(causal),
+        False,
+        scale=scale,
+    )
+    return dq.squeeze(0), dk.squeeze(0), dv.squeeze(0)
+
+
+@_efficient_attention_bwd.register_fake
+def _efficient_attention_bwd_fake(
+    d_out: Tensor,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    out: Tensor,
+    cu_seqlens_q: Tensor,
+    cu_seqlens_k: Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    lse: Tensor,
+    dropout_p: float,
+    seed: Tensor,
+    offset: Tensor,
+    causal: bool,
+    scale: float,
+) -> tuple[Tensor, Tensor, Tensor]:
+    del d_out, out, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, lse, dropout_p, seed, offset, causal, scale
+    return q.new_empty(tuple(q.shape)), k.new_empty(tuple(k.shape)), v.new_empty(tuple(v.shape))
+
+
+def _efficient_attention_setup_context(ctx, inputs, output) -> None:
+    ctx.set_materialize_grads(False)
+    q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, dropout_p, causal, scale, _ = inputs
+    out, lse, seed, offset = output
+    ctx.save_for_backward(q, k, v, out, cu_seqlens_q, cu_seqlens_k, lse, seed, offset)
+    ctx.max_seqlen_q = max_seqlen_q
+    ctx.max_seqlen_k = max_seqlen_k
+    ctx.dropout_p = dropout_p
+    ctx.causal = causal
+    ctx.scale = scale
+
+
+def _efficient_attention_autograd_backward(ctx, d_out, d_lse, d_seed, d_offset):
+    del d_lse, d_seed, d_offset
+    if d_out is None:
+        return (None,) * 11
+    q, k, v, out, cu_seqlens_q, cu_seqlens_k, lse, seed, offset = ctx.saved_tensors
+    dq, dk, dv = torch.ops.nemo_asr.packed_efficient_attention_bwd(
+        d_out,
+        q,
+        k,
+        v,
+        out,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        ctx.max_seqlen_q,
+        ctx.max_seqlen_k,
+        lse,
+        ctx.dropout_p,
+        seed,
+        offset,
+        ctx.causal,
+        ctx.scale,
+    )
+    return dq, dk, dv, None, None, None, None, None, None, None, None
+
+
+torch.library.register_autograd(
+    "nemo_asr::packed_efficient_attention_fwd",
+    _efficient_attention_autograd_backward,
+    setup_context=_efficient_attention_setup_context,
+)
 
 
 def _padded_size(value: int, floor: int) -> int:

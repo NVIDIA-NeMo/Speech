@@ -1713,6 +1713,12 @@ class ConformerEncoder(NeuralModule, StreamingEncoder, Exportable, AccessMixin):
         A subsampling that is not causal also reads ahead, so the last frames of a chunk still differ from a full
         pass unless the chunk carries that lookahead.
 
+        Without ``pad_and_drop_preencoded``, a first chunk shorter than the cache, as with no lookahead, leaves the
+        second chunk fewer real cache frames than ``cache_size``, and the buffer fills the rest with zeros. A full
+        pass pads each convolution with zeros instead, so the first frames the second chunk keeps can differ from it
+        when the subsampling reads that far back. This is not rejected, because it is how a model streams with no
+        lookahead in this layout; with ``pad_and_drop_preencoded`` the stream matches its padded full pass.
+
         Args:
             pad_and_drop_preencoded: whether the first chunk is padded by the cache size and its pre-encoded frames
                 are dropped too, as ``CacheAwareStreamingAudioBuffer`` does with this option and the cache-aware

@@ -356,6 +356,26 @@ class TestStreamingDropExtraPreEncoded:
         # 203 frames leave a partial last chunk.
         torch.testing.assert_close(streamed, full)
 
+    @pytest.mark.unit
+    @pytest.mark.parametrize("subsampling", ["striding", "dw_striding"])
+    @pytest.mark.parametrize("subsampling_factor", [4, 8])
+    @pytest.mark.parametrize("pad_and_drop_preencoded", [False, True])
+    def test_streaming_without_lookahead(self, subsampling, subsampling_factor, pad_and_drop_preencoded):
+        encoder = _streaming_encoder(subsampling=subsampling, subsampling_factor=subsampling_factor, lookahead=0)
+        # End on a chunk boundary; without padding the first chunk is one frame long.
+        features = torch.randn(1, 25 * subsampling_factor + (0 if pad_and_drop_preencoded else 1), 16)
+
+        with torch.no_grad():
+            streamed = _stream_pre_encode(encoder, features, pad_and_drop_preencoded)
+            full = _full_pre_encode(encoder, features, pad_and_drop_preencoded)
+
+        assert streamed.shape == full.shape
+        kept = torch.ones(full.size(1), dtype=torch.bool)
+        if not pad_and_drop_preencoded:
+            # The second chunk's cache is mostly zeros after the one-frame first chunk; see check_pre_encode_cache.
+            kept[1] = False
+        torch.testing.assert_close(streamed[:, kept], full[:, kept])
+
 
 def _build_conv_subsampling(feat_in=16, conv_channels=8, factor=4):
     """A tiny dw_striding ConvSubsampling for unit-testing the 32-bit chunking logic."""

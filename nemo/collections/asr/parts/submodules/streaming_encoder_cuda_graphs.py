@@ -39,9 +39,10 @@ from typing import Any
 
 import torch
 
-from nemo.collections.common.parts.optional_cuda_graphs import WithOptionalCudaGraphs
+from nemo.collections.common.parts.optional_cuda_graphs import WithOptionalCudaGraphs, get_weights_layout
 from nemo.utils import logging
 from nemo.utils.enum import PrettyStrEnum
+from nemo.utils.gc_utils import disable_gc
 
 __all__ = ["CudaGraphsStreamingEncoderStep"]
 
@@ -113,8 +114,7 @@ class CudaGraphsStreamingEncoderStep(WithOptionalCudaGraphs):
         self.allow_cuda_graphs: bool = True
         self._graphs: dict[tuple, _CapturedStep] = {}
         self._key_counts: dict[tuple, int] = {}
-        self._captured_weights: list[torch.Tensor] = []
-        self._captured_weight_addresses: list[int] = []
+        self._captured_weights_layout: tuple | None = None
         self.maybe_enable_cuda_graphs()
 
     # ------------------------------------------------------------------ WithOptionalCudaGraphs API
@@ -150,6 +150,7 @@ class CudaGraphsStreamingEncoderStep(WithOptionalCudaGraphs):
                 torch.cuda.synchronize(device)
         self._graphs.clear()
         self._key_counts.clear()
+        self._captured_weights_layout = None
 
     # ------------------------------------------------------------------------------- dispatching
     def _make_key(self, signal: torch.Tensor, keep_all_outputs: bool, drop_extra_pre_encoded: int | None) -> tuple:
@@ -211,8 +212,8 @@ class CudaGraphsStreamingEncoderStep(WithOptionalCudaGraphs):
         ):
             return self.encoder._cache_aware_stream_step_impl(processed_signal, **eager_kwargs)
 
-        if self._graphs and self._captured_weight_addresses != [w.data_ptr() for w in self._captured_weights]:
-            # the graphs read the weights from the addresses used at capture time
+        if self._graphs and self._captured_weights_layout != get_weights_layout(self.encoder):
+            # the graphs read the weights and buffers from the memory used at capture time
             self.reset_cuda_graphs_state()
 
         key = self._make_key(processed_signal, keep_all_outputs, drop_extra_pre_encoded)
@@ -230,7 +231,9 @@ class CudaGraphsStreamingEncoderStep(WithOptionalCudaGraphs):
         self._key_counts[key] = self._key_counts.get(key, 0) + 1
         if self._key_counts[key] > self.warmup_steps and len(self._graphs) < self.max_graphs:
             try:
-                captured = self._capture(key, eager_kwargs, processed_signal)
+                # Collecting an unreachable graph can invalidate an active capture.
+                with disable_gc():
+                    captured = self._capture(key, eager_kwargs, processed_signal)
             except Exception as e:  # noqa: BLE001 - any capture failure must not break inference
                 if not self.cuda_graphs_allow_fallback:
                     raise RuntimeError(
@@ -264,9 +267,7 @@ class CudaGraphsStreamingEncoderStep(WithOptionalCudaGraphs):
         graphs and removes the need to clone outputs on every replay.
         """
         device = signal.device
-        # kept as a list: walking all modules on every step is slow
-        self._captured_weights = list(self.encoder.parameters())
-        self._captured_weight_addresses = [w.data_ptr() for w in self._captured_weights]
+        self._captured_weights_layout = get_weights_layout(self.encoder)
         with torch.inference_mode():
             static_inputs = {
                 "signal": signal.clone(),

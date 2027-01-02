@@ -30,6 +30,7 @@ from nemo.core.utils.cuda_python_utils import (
     with_conditional_node,
 )
 from nemo.core.utils.optional_libs import CUDA_PYTHON_AVAILABLE, cuda_python_required
+from nemo.utils.gc_utils import disable_gc
 
 if CUDA_PYTHON_AVAILABLE:
     from cuda.bindings import runtime as cudart
@@ -354,7 +355,9 @@ class RNNTGreedyDecodeCudaGraph:
             # reads the weights from addresses that are not valid anymore.
             if self.device != x.device:
                 self.first_call = True
-            self._reinitialize(max_time, batch_size, x, out_len)
+            # Collecting an unreachable graph or conditional-node pool can invalidate an active capture.
+            with disable_gc():
+                self._reinitialize(max_time, batch_size, x, out_len)
             self.captured_weights_fingerprint = weights_fingerprint
 
         self.encoder_output[: x.shape[0], : x.shape[1], ...].copy_(x)

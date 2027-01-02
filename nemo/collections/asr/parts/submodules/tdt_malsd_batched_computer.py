@@ -48,6 +48,7 @@ from nemo.core.utils.cuda_python_utils import (
 from nemo.core.utils.optional_libs import CUDA_PYTHON_AVAILABLE, cuda_python_required
 from nemo.utils import logging
 from nemo.utils.enum import PrettyStrEnum
+from nemo.utils.gc_utils import disable_gc
 
 if CUDA_PYTHON_AVAILABLE:
     from cuda.bindings import runtime as cudart
@@ -960,7 +961,9 @@ class ModifiedALSDBatchedTDTComputer(WithOptionalCudaGraphs, ConfidenceMethodMix
             or self.state.need_reinit(encoder_output)
             or self.captured_weights_fingerprint != weights_fingerprint
         ):
-            self._graph_reinitialize(encoder_output, encoder_output_length)
+            # Collecting an unreachable graph or conditional-node pool can invalidate an active capture.
+            with disable_gc():
+                self._graph_reinitialize(encoder_output, encoder_output_length)
             self.captured_weights_fingerprint = weights_fingerprint
 
         # Copy biasing model IDs before per-chunk init (continuation needs them for fusion score refresh).
